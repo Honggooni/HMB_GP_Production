@@ -798,8 +798,8 @@ try:
     assert restored_general["images"][0]["image_sub_type"] == "Color Mood"
     assert restored_general["images"][0]["owner"] == "Director Camera"
 
-    # Target is Prompt-owned for every verified Main Type. A source rename
-    # updates only the suggested default and never overwrites the authored value.
+    # An untouched target follows the registered default. A source rename
+    # cannot overwrite an explicitly authored target.
     character_state = prompt_library._apply_image_asset_payload(
         prompt_library._default_widget_state(),
         character_payload("Hero Old"),
@@ -811,7 +811,7 @@ try:
         character_payload("Hero New"),
         connected=True,
     )
-    assert renamed_character["images"][0]["owner"] == "Hero Old"
+    assert renamed_character["images"][0]["owner"] == "Hero New"
     assert renamed_character["images"][0]["asset_default_target"] == "Hero New"
     renamed_character["images"][0]["owner"] = "Hero Custom Target"
     authored_character = prompt_library._apply_image_asset_payload(

@@ -1000,6 +1000,7 @@ pre_submit._get_parameters = lambda: {
     target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
     "output_format": "mp4",
     "return_last_frame": False,
+    "reference_images": [],
     "generation_timeout_seconds": 600,
     "poll_interval_seconds": 5,
 }
@@ -1257,6 +1258,7 @@ async def verify_submission_liveness_gates() -> None:
         target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
         "output_format": "mp4",
         "return_last_frame": False,
+        "reference_images": [],
         "generation_timeout_seconds": 600,
         "poll_interval_seconds": 5,
     }
@@ -1317,6 +1319,7 @@ async def verify_submission_liveness_gates() -> None:
         target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
         "output_format": "mp4",
         "return_last_frame": False,
+        "reference_images": [],
         "generation_timeout_seconds": 600,
         "poll_interval_seconds": 5,
     }

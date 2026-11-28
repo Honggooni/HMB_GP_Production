@@ -120,13 +120,17 @@ with tempfile.TemporaryDirectory(prefix="hmb_asset_share_", dir=TEMP_ROOT) as te
     registered_state = initialize_detached_image_asset(node, asset_library, state=registered_state)
     widget_parameter = SimpleNamespace(name=asset_library.WIDGET_STATE_PARAMETER)
     payload = {**registered_state, "__hmb_manifest_poll_nonce": "old-widget"}
-    with patch.object(asset_library, "_asset_manifest_signature", side_effect=AssertionError("implicit manifest read")), \
+    with patch.object(asset_library, "_read_selection_registrations", wraps=asset_library._read_selection_registrations) as verify, \
          patch.object(asset_library, "_catalog_directory_entries", side_effect=AssertionError("implicit folder scan")):
         canonical = node.before_value_set(widget_parameter, json.dumps(payload))
         assert "__hmb_manifest_poll_nonce" not in json.loads(canonical)
         assert not getattr(node, "_hmb_manifest_poll_pending", False)
         assert not getattr(node, "_hmb_manifest_poll_received", False)
+        verify.assert_not_called()
         unchanged = asset_library._load_project_catalog(catalog_root, registered_state)
+        assert verify.call_count == 1
+        assert verify.call_args.args[0] == project_root
+        assert [row["relative_path"] for row in verify.call_args.args[1]] == ["Hero.png"]
         assert unchanged["manifest_signature"] == registered_signature
         assert [row["asset_id"] for row in unchanged["assets"]] == ["Hero"]
 

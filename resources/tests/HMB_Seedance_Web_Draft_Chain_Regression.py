@@ -26,12 +26,15 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import HMB_Seedance_Web_Rerender_Regression as fixture
 from _hmb_web_rerender_settings_fixtures import freeze_command
 import _hmb_web_rerender as web
+import HMBImageAssetLibrary as image_registry
 
 g = fixture.target
 Base, Execution = fixture.Base, fixture.Execution
@@ -225,8 +228,28 @@ class WebDraftChainTests(unittest.TestCase):
 
         self.context.enter_context(mock.patch.object(Execution, '_preflight_output_destination',
                                                     new=synthetic_preflight))
+        catalog = self.directory.resolve() / 'catalog'
+        registered = catalog / PROJECT['project_id'] / 'Ai_Ct_image'
+        registered.mkdir(parents=True)
+        self.registered_image_paths = []
+        for name, color in (('first', 'red'), ('second', 'blue')):
+            path = registered / f'{name}.png'
+            with Image.new('RGB', (32, 32), color) as frame:
+                frame.save(path)
+            image_registry._write_asset_manifest_record(registered, {
+                'path': path.name, 'asset_id': name, 'image_name': name,
+                'image_main_type': 'Character', 'image_sub_type': 'Full Appearance',
+            })
+            self.registered_image_paths.append(str(path))
+        self.context.enter_context(mock.patch.object(image_registry, '_PREVIOUS_PROJECTS_ROOT', str(catalog)))
+        self.expected_image_urls = [f'https://example.com/{Path(path).name}' for path in self.registered_image_paths]
+
+        def synthetic_media_transport(run, params):
+            self.assertEqual(params['reference_images'], self.registered_image_paths)
+            return dict(params, reference_images=self.expected_image_urls)
+
         self.context.enter_context(mock.patch.object(Execution, '_prepare_video_references_for_run',
-            new=lambda self, params: params))
+                                                    new=synthetic_media_transport))
         self.context.enter_context(mock.patch.object(g._HMBWebRerenderOutput, 'build_file',
             new=lambda self: SimpleNamespace(resolve=lambda: str(self.path))))
         self.context.enter_context(mock.patch.object(g, '_resolve_mp4_decode_verifier',
@@ -264,7 +287,8 @@ class WebDraftChainTests(unittest.TestCase):
         self.node = fixture.new_node()
         self.node.parameter_values.update(model_id=g.SEEDANCE_2_5_MODEL_ID,
             resolution='480p', draft_action=g.DRAFT_ACTION_PREVIEW, output_format='mov',
-            duration=4, ratio='16:9', return_last_frame=False, draft_job_id='job-' + 'f' * 32)
+            duration=4, ratio='16:9', return_last_frame=False, draft_job_id='job-' + 'f' * 32,
+            reference_images=list(self.registered_image_paths))
         self.node.parameter_output_values['generation_id'] = PARENT
         self.node._web_original_parameters = deepcopy(self.node.parameter_values)
         self.node._web_original_outputs = g._web_rerender_plain(dict(self.node.parameter_output_values))
@@ -319,7 +343,7 @@ class WebDraftChainTests(unittest.TestCase):
                                  ('480p', '480p', 'mov'))
                 self.assertNotIn('draft_job_id', body)
                 self.assertNotIn('draft_action', body)
-                self.assertEqual(body['image_urls'], snapshot['params']['reference_images'])
+                self.assertEqual(body['image_urls'], self.expected_image_urls)
                 self.assertEqual(body['prompt'], row['agent_result']['text'])
                 self.assertIs(body['generate_audio'], False)
                 self.assertEqual(body['priority'], 0)

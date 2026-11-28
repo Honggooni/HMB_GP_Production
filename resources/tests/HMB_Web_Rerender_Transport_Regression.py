@@ -514,6 +514,9 @@ class TransportRegression(unittest.TestCase):
         module, base, execution = fixture.target, fixture.Base, fixture.Execution
         with ExitStack() as stack:
             folder = stack.enter_context(tempfile.TemporaryDirectory())
+            catalog = fixture.RegisteredTestImages(Path(folder) / "catalog")
+            images = (catalog.add("first.png"), catalog.add("second.png", color="blue"))
+            stack.enter_context(catalog.active())
             stack.enter_context(patch.dict(os.environ, {"LOCALAPPDATA": folder}))
             for owner, name, replacement in (
                 (base, "_runtime_node_is_live", lambda self, **kw: not self._hmb_node_deleted),
@@ -523,7 +526,7 @@ class TransportRegression(unittest.TestCase):
                 (base, "_generation_recovery_blocks_new_submission", lambda self: False),
                 (module.GriptapeNodes, "NodeManager", lambda: SimpleNamespace(get_node_parent_flow_by_name=lambda name: "flow-web")),
                 (execution, "_preflight_output_destination", lambda *a, **kw: None),
-                (execution, "_prepare_video_references_for_run", lambda self, params: params),
+                (execution, "_prepare_video_references_for_run", fixture.staged_references),
                 (module._HMBWebRerenderOutput, "build_file", lambda self: object()),
                 (module, "_resolve_mp4_decode_verifier", lambda: SimpleNamespace(executable="offline", backend="offline")),
                 (module, "_get_build_diagnostics", lambda: {}),
@@ -532,7 +535,7 @@ class TransportRegression(unittest.TestCase):
 
             async def verify():
                 for failure in ("conflict", "timeout"):
-                    node = fixture.new_node()
+                    node = fixture.new_node(images)
                     checkpoints = []
                     def sink(value, *, reason, required):
                         checkpoints.append((deepcopy(value), reason))

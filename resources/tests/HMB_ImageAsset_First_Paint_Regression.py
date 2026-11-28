@@ -288,7 +288,7 @@ class FirstPaintRegression(unittest.TestCase):
             self.assertEqual(library._asset_thumbnail_url(self.image, "hero"), "")
         self.assertEqual(library._ASSET_THUMBNAIL_FLIGHTS, {})
 
-    def test_reopen_keeps_session_catalog_until_explicit_refresh(self):
+    def test_reopen_rechecks_selected_authority_without_a_folder_walk(self):
         for number in range(18):
             (self.project / f"Other{number}").mkdir()
         saved = library._load_project_catalog(self.catalog, self.state, use_shared_cache=False)
@@ -303,8 +303,9 @@ class FirstPaintRegression(unittest.TestCase):
             document["assets"][0]["image_name"] = "서버에서 변경"
             self.manifest.write_text(json.dumps(document), encoding="utf-8")
             reopened = library._load_project_catalog(self.catalog, json.loads(serialized))
-            self.assertEqual(reads.call_count, 0)
-            self.assertEqual(reopened["assets"][0]["image_name"], saved["assets"][0]["image_name"])
+            self.assertLessEqual(reads.call_count, 1)
+            self.assertTrue(all(call.args[1] in {self.project, self.image.parent} for call in reads.call_args_list))
+            self.assertEqual(reopened["assets"][0]["image_name"], "서버에서 변경")
             self.assertEqual(reopened["shot_routing"], saved["shot_routing"])
             self.assertEqual(reopened["assets"][0]["selection_order"], saved["assets"][0]["selection_order"])
         with patch.object(library, "_catalog_directory_entries", wraps=library._catalog_directory_entries) as reads:

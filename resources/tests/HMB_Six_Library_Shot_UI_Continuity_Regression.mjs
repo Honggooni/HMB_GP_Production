@@ -65,8 +65,9 @@ function inspect(state, requestedUuid, previousPicker = {}) {
     if (value.shot.shot_uuid) assert.equal(value.shot.number, ui.shots.find(shot => shot.shot_uuid === requestedUuid).number);
   }
   const promptOptions = prompt.hmbPromptShotOptions(promptState);
-  assert.deepEqual(promptOptions.filter(row => !row.only).map(row => row.shot_uuid), expected);
+  assert.deepEqual(promptOptions.filter(row => row.shot_uuid).map(row => row.shot_uuid), expected);
   assert.equal(promptOptions.find(row => row.selected).shot_uuid, expected.includes(requestedUuid) ? requestedUuid : '');
+  assert.equal(promptOptions.some(row => row.placeholder === true), !expected.includes(requestedUuid));
   let pickerState = picker.hmbApplyPickerShotCatalog(previousPicker, ui);
   assert.deepEqual(pickerState.shot_selections.map(row => row.shot_uuid), expected);
   assert.deepEqual(pickerState.picker_shots.map(row => row.bound_shot_uuid), expected);
@@ -77,7 +78,7 @@ function inspect(state, requestedUuid, previousPicker = {}) {
   }
   else {
     // Picker retains the established adjacent-workspace fallback on deletion;
-    // consumers remain Only until explicitly/backend bound to a valid UUID.
+    // Shot-bound consumers wait until explicitly bound to a valid UUID.
     assert.ok(!pickerState.shot_uuid || expected.includes(pickerState.shot_uuid));
     assert.notEqual(pickerState.shot_uuid, requestedUuid);
   }

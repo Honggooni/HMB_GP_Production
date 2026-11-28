@@ -69,6 +69,7 @@ def make_agent(number: int = 1):
     node._set_agent_execution_phase = mock.Mock()
     node._clear_execution_shot_binding = mock.Mock()
     node._refresh_agent_shot_route = mock.Mock()
+    node._hmb_shot_channel_subscription = lambda: {"enabled": True}
     node.show_message_by_name = mock.Mock()
     node.hide_message_by_name = mock.Mock()
     node.set_parameter_value = lambda key, value, **_kwargs: node.parameter_values.__setitem__(key, value)
@@ -175,6 +176,8 @@ def make_generator(source, number: int = 1):
         "model_id": seedance_module.SEEDANCE_2_0_MODEL_ID,
         seedance_module.TASK_PARAMETER: seedance_module.TASK_TEXT_ONLY,
         "output_format": "mp4", "return_last_frame": False,
+        "reference_images": [], "video_references": [], "reference_audio": [],
+        "first_frame": None, "last_frame": None,
         "generation_timeout_seconds": 60, "poll_interval_seconds": 1,
     }
     # These Agent-result/Broker fixtures have no retained host graph. Supply an

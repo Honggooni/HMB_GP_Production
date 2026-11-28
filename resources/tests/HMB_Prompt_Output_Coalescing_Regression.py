@@ -73,6 +73,17 @@ assert node.ui_options["min_width"] == 760
 assert node.ui_options["min_height"] == prompt.PROMPT_MIN_HEIGHT
 
 base_state = prompt._normalize_state(prompt._default_widget_state())
+base_state["shot"] = {"channel_uuid": "channel-a", "shot_uuid": "shot-a", "number": 1, "name": "A"}
+base_state["multi_shot_enabled"] = True
+# Model an accepted ImageAsset route while exercising the real publication
+# and snapshot checks against the selected Shot.
+image_source = SimpleNamespace(_hmb_node_deleted=False)
+node._hmb_connected_source_nodes[prompt.SHOT_ASSET_INPUT_PARAMETER_NAME] = image_source
+node._hmb_registered_image_shot_source = image_source
+node._hmb_validated_route_content = {"image_asset": (id(image_source),)}
+node._hmb_verified_image_execution_key = prompt._prompt_document_key(base_state["shot"])
+node._reconcile_shared_shot_edges = lambda: None
+node._hmb_write_merged_prompt_state(prompt._json_dumps(base_state))
 base_visible = prompt._build_prompt_package(base_state)
 base_machine = prompt._build_data_only_prompt_package(base_state)
 node._hmb_last_prompt_semantic_fingerprint = prompt._prompt_semantic_fingerprint(

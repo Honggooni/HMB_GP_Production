@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 from HMB_ImageAsset_Concurrent_Add_Regression import deselect_connected_import
+from _hmb_registered_test_images import RegisteredTestImages
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -70,10 +71,9 @@ def register(station_name, directory, barrier):
             state = load(lib, catalog, state)
             assert state["shot_routing"]["shots"][0]["selected_source_uids"] == [anchor["source_uid"]]
         assert sorted(counts.values()) == [1, 1, 1], counts
-        source = root / ("pc-" + station_name) / "repeated.png"
-        from PIL import Image
-        Image.new("RGB", (9, 6), "red" if site == "hq" else "blue").save(source)
-        state, media = lib._merge_import_input(state, [str(source)])
+        registry = RegisteredTestImages(root / "authorized", "Source-" + station_name)
+        source = registry.add("repeated.png", color="red" if site == "hq" else "blue")
+        state, media = lib._merge_import_input(state, [source])
         incoming = next(a for a in state["assets"] if a["source_kind"] == "user")
         assert state["shot_routing"]["shots"][0]["selected_source_uids"] == [anchor["source_uid"], incoming["source_uid"]]
         if site != "hq":
@@ -92,7 +92,8 @@ def register(station_name, directory, barrier):
         else:
             raise AssertionError("a missing folder received a write")
         barrier.wait(25)
-        result = lib._apply_asset_registration(state, request, media)
+        with registry.active():
+            result = lib._apply_asset_registration(state, request, media)
         assert result["asset_registration_result"]["ok"]
         assert sorted(counts.values()) == [1, 1, 1], counts
         registered = next(a for a in result["assets"] if a["registered"] and a["import_source_uid"] == incoming["source_uid"])
@@ -322,14 +323,14 @@ def explicit_import_destinations(root):
     Image.new("RGB", (9, 6), "green").save(manual)
     manual_bytes = manual.read_bytes()
     state = load(lib, catalog)
+    registry = RegisteredTestImages(root / "authorized", "SourceShow")
 
     for site, storage, destination in (
         ("hq", hq, "$default"),
         (first_id, first, f"site:{first_id}/CH"),
         (second_id, second, f"site:{second_id}"),
     ):
-        source = root / f"external-{storage.parents[2].name}.png"
-        Image.new("RGB", (9, 6), "blue").save(source)
+        source = Path(registry.add(f"external-{storage.parents[2].name}.png", color="blue"))
         state, media = lib._merge_import_input(state, [str(source)])
         incoming = next(a for a in state["assets"] if a["source_kind"] == "user")
         request = {"request_id": f"choose-{site}", "project_uid": state["project_uid"],
@@ -350,7 +351,8 @@ def explicit_import_destinations(root):
                 pass
             else:
                 raise AssertionError("An invalid or stale destination received an Add")
-        state = lib._apply_asset_registration(state, request, media)
+        with registry.active():
+            state = lib._apply_asset_registration(state, request, media)
         assert state["asset_registration_result"]["ok"]
         child = "CH" if site == first_id else ""
         saved = storage / child / source.name
@@ -419,7 +421,8 @@ def repeat_same_file(directory, station_name, barrier):
     root = Path(directory)
     lib = station(root / station_name)
     shared = root / "shared"
-    source = shared / "e203/Stone.png"
+    registry = RegisteredTestImages(root / "authorized", "SourceShow")
+    source = registry.directory / "Stone.png"
     catalog = root / "projects"
     hq = catalog / "Show/Ai_Ct_image"
     from _hmb_image_asset_sites import add_site_folder
@@ -432,7 +435,7 @@ def repeat_same_file(directory, station_name, barrier):
                    target_folder=f"site:{site}/e203", image_name="Stone", asset_id="Stone",
                    image_main_type="Custom / Context", image_sub_type="Context", site_settings_revision=profile["revision"])
     barrier.wait(30)
-    with patch.object(lib, "_asset_registration_owner", return_value=station_name):
+    with registry.active(), patch.object(lib, "_asset_registration_owner", return_value=station_name):
         result = lib._apply_asset_registration(active, request, media)
         # Replay the same file via both processes, including a stale catalog.
         for _ in range(49):
@@ -456,7 +459,9 @@ def shared_duplicate_regression(root):
     folder = shared / "e203"
     folder.mkdir(parents=True)
     original = folder / "Stone.png"
-    Image.new("RGB", (9, 9), "green").save(original)
+    registry = RegisteredTestImages(root / "authorized", "SourceShow")
+    source = Path(registry.add("Stone.png", color="green"))
+    original.write_bytes(source.read_bytes())
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(2)
     workers = [ctx.Process(target=repeat_same_file, args=(str(root), who, barrier)) for who in ("alice", "bob")]
@@ -468,11 +473,12 @@ def shared_duplicate_regression(root):
     records = lib._read_asset_manifest(shared)
     assert list(records) == ["e203/stone.png"] and list(folder.iterdir()) == [original]
     assert records["e203/stone.png"]["registration_owner"] in {"alice", "bob"}
-    from_other_pc = root / "verification/Stone.png"
-    from_other_pc.write_bytes(original.read_bytes())
-    imported, media = lib._import_record(str(from_other_pc), 1, defer_thumbnail=True)
-    path, reused, _ = lib._register_external_file(imported, media, shared, "e203", "Show",
-                                                  {"import_source_uid": imported["source_uid"]})
+    other_registry = RegisteredTestImages(root / "authorized", "OtherSourceShow")
+    from_other_pc = other_registry.add("Stone.png", color="green")
+    imported, media = lib._import_record(from_other_pc, 1, defer_thumbnail=True)
+    with other_registry.active():
+        path, reused, _ = lib._register_external_file(imported, media, shared, "e203", "Show",
+                                                      {"import_source_uid": imported["source_uid"]})
     assert path == "e203/Stone.png" and reused == records["e203/stone.png"]
     assert list(folder.iterdir()) == [original]
 
@@ -483,6 +489,7 @@ def shared_duplicate_regression(root):
     manifest = lib._asset_manifest_path(shared)
     data = json.loads(manifest.read_bytes())
     data["assets"][0]["path"] = "e203/Stone_2.png"
+    data["assets"][0]["import_source_uid"] = lib._import_identity_uid("path", original.as_posix().casefold())
     manifest.write_text(json.dumps(data), encoding="utf-8")
     def listed():
         return {row["relative_path"] for row in lib._scan_project_assets(shared)["assets"]}

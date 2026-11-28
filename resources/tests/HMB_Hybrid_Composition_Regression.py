@@ -12,6 +12,7 @@ import sys
 import tempfile
 import types
 
+from _hmb_agent_route_fixture import attach_prompt_shot
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -41,9 +42,8 @@ def prompt_sections(payload: str):
     return json.loads(lines[2]), json.loads(lines[4]), json.loads(lines[6])
 
 
-# The hybrid product supports every non-empty composition of its four nodes.
-# Keep this list explicit: deleting even one supported composition must fail this
-# regression instead of being hidden by a generated powerset.
+# Check all non-empty graph subsets. Each subset may be edited. Execution
+# depends on a registered ImageAsset Shot; Agent also requires its exact Prompt.
 HYBRID_COMPOSITIONS = (
     frozenset({"I"}),
     frozenset({"V"}),
@@ -79,8 +79,8 @@ NODE_CLASSES = {
     "A": agent.HMBAgentLibrary,
 }
 
-# Every library owns a real execution entry point. No member is merely a helper
-# that works only when all four libraries are present.
+# Each node retains its host execution entry point, including nodes whose
+# outputs require a verified Shot.
 for key, node_class in NODE_CLASSES.items():
     assert "process" in node_class.__dict__, f"{key} lost its independent process()"
     assert callable(node_class.__dict__["process"])
@@ -97,9 +97,8 @@ def expected_edges(composition: frozenset[str]) -> set[tuple[str, str]]:
     return edges
 
 
-# A composition activates only edges whose two endpoints are present. Image and
-# Video never acquire a hidden dependency on each other or on Agent, and Agent
-# does not require the HMB source libraries when Prompt is absent.
+# A composition can wire edges whose two endpoints are present. The backend
+# independently validates whether a wired Prompt and Agent have a managed Shot.
 for composition in HYBRID_COMPOSITIONS:
     members = {key: NODE_CLASSES[key] for key in composition}
     assert set(members) == set(composition)
@@ -110,7 +109,7 @@ for composition in HYBRID_COMPOSITIONS:
     assert (("P.PROMPT_OUT", "A.prompt") in edges) is ({"P", "A"} <= composition)
 
 
-# Prompt source inputs are optional, empty by default, and independently typed.
+# The host starts with empty typed ports while ImageAsset Shot routing is pending.
 picker_input = prompt._picker_input_kwargs()
 asset_input = prompt._image_asset_input_kwargs()
 for kwargs, parameter_name in (
@@ -124,7 +123,8 @@ for kwargs, parameter_name in (
     assert kwargs["hide_property"] is True
 
 prompt_doc = inspect.getdoc(prompt.HMBPromptLibrary) or ""
-assert "IMAGE_ASSET_IN and PICKER_IN are optional" in prompt_doc
+assert "ImageAsset-managed Shots" in prompt_doc
+assert "Video Picker and Sound are optional same-Shot inputs" in prompt_doc
 
 base_prompt_state = prompt._default_widget_state()
 canonical_base_prompt_state = prompt._normalize_state(base_prompt_state)
@@ -159,9 +159,8 @@ def assert_prompt_is_additive(state, label: str) -> str:
     return compiled
 
 
-# Exercise the actual Prompt boundary for every composition containing P. A
-# connection contributes only the rows it owns; it cannot make another library,
-# source, companion, or slot mandatory.
+# Exercise the additive compiler for every composition containing P. A media
+# connection contributes only the rows it owns; a companion or slot is optional.
 manual_primary = prompt._default_widget_state()
 manual_primary["videos"][0].update({
     "present": True,
@@ -530,7 +529,9 @@ for forbidden_token in ("Popen", "subprocess.run", "mayabatch", "ffmpeg", "Threa
 prompt_node = prompt.HMBPromptLibrary(name="hybrid_composition_prompt")
 prompt_result = prompt_node.process()
 assert prompt_result is None
-assert prompt_node.parameter_output_values["PROMPT_OUT"]
+assert prompt_node.parameter_output_values["PROMPT_OUT"] == ""
+assert prompt_node.parameter_output_values["SHOT_IMAGE_OUT"] == []
+assert prompt_node.parameter_output_values["SHOT_VIDEO_OUT"] == []
 
 
 class _ProcessContractWarningCapture(logging.Handler):
@@ -566,14 +567,12 @@ finally:
 assert process_warning_capture.messages == []
 
 
-# A plain prompt keeps the untouched Standard Library Agent execution path and
-# does not read or inject the sealed HMB policy. Stub only the native model call
-# so this regression proves routing without making a request.
+# An HMB Agent without a verified Prompt Shot waits without reading policy or
+# executing the native model. Host Standard Agent has its own boundary audit.
 plain_prompt = "Independent non-HMB design assistant request."
-# CI may not load the optional Standard Library implementation. Construct only
-# the HMB routing shell so the test never turns that environment limitation into
-# a model request or skips the non-HMB branch contract.
 agent_node = object.__new__(agent.HMBAgentLibrary)
+agent_node.parameter_values = {}
+agent_node.parameter_output_values = {"agent": {"stale": True}, "output": "stale output"}
 agent_node._hmb_rules_active = False
 agent_node._hmb_ruleset_names = ("", "")
 agent_node._hmb_native_calls_this_process = 0
@@ -599,10 +598,7 @@ agent_node._secure_hmb_outputs = types.MethodType(
     lambda _self: secure_calls.append(True),
     agent_node,
 )
-agent_node._has_canonical_hmb_prompt_connection = types.MethodType(
-    lambda _self: False,
-    agent_node,
-)
+attach_prompt_shot(agent_node, enabled=False)
 agent_node.get_parameter_value = types.MethodType(
     lambda _self, name: plain_prompt if name == "prompt" else None,
     agent_node,
@@ -614,14 +610,16 @@ try:
 except StopIteration as stop:
     agent_result = stop.value
 
-assert agent_result == "native-path-complete"
-assert native_calls == [(plain_prompt, False, 0)]
+assert agent_result is None
+assert native_calls == []
 assert secure_calls == []
 assert agent_node._hmb_rules_active is False
-assert agent_node._hmb_native_calls_this_process == 0  # Stub owns this isolated call.
+assert agent_node._hmb_native_calls_this_process == 0
+assert agent_node._hmb_execution_result_snapshot()["code"] == "SOURCE_UNAVAILABLE"
+assert agent_node._hmb_execution_result_snapshot()["inference_started"] is False
 
 agent_process_source = inspect.getsource(agent.HMBAgentLibrary.process)
-assert "is_hmb = self._has_canonical_hmb_prompt_connection()" in agent_process_source
+assert "self._assert_exact_prompt_shot_route()" in agent_process_source
 assert "_is_hmb_prompt_library_payload(prompt)" not in agent_process_source
 assert "yield from self._run_native_agent_once()" in agent_process_source
 assert "self._secure_hmb_outputs()" in agent_process_source.split("finally:", 1)[1]
@@ -629,6 +627,6 @@ assert "self._secure_hmb_outputs()" in agent_process_source.split("finally:", 1)
 
 print(
     "HMB hybrid composition regression: PASS "
-    "(15 subsets; standalone I/V/P/A; optional Prompt inputs; "
-    "Video sync-only; Agent stock native non-HMB path)"
+    "(15 subsets; managed Prompt and Agent execution; optional same-Shot media; "
+    "Video sync-only; unbound Agent waits before model)"
 )

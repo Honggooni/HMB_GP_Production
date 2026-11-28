@@ -13,6 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from _hmb_agent_route_fixture import attach_prompt_shot
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -223,13 +224,9 @@ class SignedProjectArtifact(unittest.TestCase):
         node.parameter_values = {"prompt": "Original authored prompt {{SIGN}}", "SHOT_PROMPT_IN": "Original authored prompt {{SIGN}}"}
         before = dict(node.parameter_values)
         node.parameter_output_values = {"output": "previous output", "agent": {}}
-        node._hmb_shot_channel_subscription = lambda: {"enabled": False}
-        node._refresh_agent_shot_route = lambda **kwargs: {}
-        def topology():
-            node._hmb_verified_prompt_source_node = source
-            return True
-        node._has_canonical_hmb_prompt_connection = topology
+        attach_prompt_shot(node, source)
         node.get_parameter_value = lambda name: node.parameter_values.get(name)
+        node._native_parameter_value = lambda name, default="": node.parameter_values.get(name, default)
         node._secure_hmb_outputs = lambda: None
         native_calls = []
         native_policy_hashes = []

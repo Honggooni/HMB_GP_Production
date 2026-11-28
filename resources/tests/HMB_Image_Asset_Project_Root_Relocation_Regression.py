@@ -18,13 +18,15 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 old = "//fin-rcomp1/Composite_Team/projects_AI"
 previous = "//192.168.200.19/v/projects"
-new = "P:/projects"
+mapped = "P:/projects"
+new = module._PRODUCTION_PROJECTS_ADDRESS
+assert new in (previous, mapped)
 show = new + "/superwings12/Ai_Ct_image"
 for prefix in (old, old.upper(), old.replace("/", "\\")):
     for suffix, expected in (("", new), ("/superwings12", show), ("/superwings12/캐릭터/Hero.png", show + "/캐릭터/Hero.png")):
         assert module._relocate_image_project_path(prefix + suffix) == expected
         assert module._project_root_text({"path": prefix + suffix}) == expected
-for base in (previous, new):
+for base in (previous, mapped):
     for suffix in ("", "/CH/Hero.png"):
         expected = new + "/superwings12/Ai_Ct_image" + suffix
         assert module._relocate_image_project_path(base + "/Ai_Ct_image/superwings12" + suffix) == expected
@@ -64,7 +66,7 @@ for label in ("Dinoster4", "Katuri7", "Katuri8", "KaturiSP", "superwings10", "su
     row = module._normalize_project_catalog([{"project_id": raw_id, "name": "이전 이름",
         "path": f"P:/projects/{raw_id}/Ai_Ct_image", "project_uid": "unchanged"}])[0]
     assert row == {"project_id": raw_id, "name": label,
-                   "path": f"P:/projects/{raw_id}/Ai_Ct_image", "project_uid": "unchanged"}
+                   "path": f"{new}/{raw_id}/Ai_Ct_image", "project_uid": "unchanged"}
 
 # A saved CGT v2 forest owns independent native slots. Replacing only its
 # retired address must not detach that forest, reissue IDs, or edit authority.
@@ -175,11 +177,12 @@ if os.name == "nt":
     def unmapped(path, *, strict=False):
         attempted.append(path)
         raise FileNotFoundError(path)
-    with patch.object(Path, "resolve", unmapped), patch.object(Path, "is_dir", return_value=False):
+    with patch.object(Path, "resolve", unmapped), patch.object(Path, "is_dir", return_value=False), \
+         patch.object(module, "_PRODUCTION_PROJECTS_ADDRESS", previous):
         try:
             module._discover_project_catalog(previous)
         except ValueError as exc:
-            assert "P:" in str(exc) and attempted == [Path("P:/projects")]
+            assert str(Path(previous)) in str(exc) and attempted == [Path(previous)]
         else:
-            raise AssertionError("An unmapped drive must not read the retired server")
+            raise AssertionError("An unavailable canonical share was accepted")
     print("Mapped storage I/O, remap cache isolation, containment and unavailable drive: PASS")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from _hmb_agent_route_fixture import publish_prompt_shot_snapshot
 import sys
 
 
@@ -77,6 +78,7 @@ assert korean_node._hmb_last_sanitizer_status == "clean"
 # they may not re-enter Shot graph reconciliation while holding Prompt's sync
 # lock; video hydration and Picker callbacks can otherwise wait on each other.
 prompt_node = prompt.HMBPromptLibrary(name="english_video_progression_prompt")
+publish_prompt_shot_snapshot(prompt_node)
 visible = prompt_node._hmb_last_prompt_output
 
 
@@ -97,9 +99,8 @@ assert prompt_node._hmb_agent_shot_context(visible) == (
 try:
     prompt_node._hmb_generator_shot_snapshot([], [])
 except prompt._ShotRoutingContractError:
-    # An independent Only Prompt has no generator Shot identity. The important
-    # boundary here is that it reached the pure local validator without calling
-    # the forbidden graph reconciler above.
+    # The fixture provides the verified preview state but no output media
+    # snapshot. The pure validator must still avoid graph reconciliation.
     pass
 
 

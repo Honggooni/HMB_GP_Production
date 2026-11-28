@@ -201,7 +201,8 @@ class MultishotTests(unittest.TestCase):
     def test_manager_aprocess_never_runs_all_models(self):
         node,_ = manager(); node._hmb_aprocess_locked = Mock(side_effect=AssertionError("Manager launched native inference"))
         asyncio.run(node.aprocess())
-        node._hmb_capture_active_slot.assert_called_once(); node._hmb_aprocess_locked.assert_not_called()
+        self.assertEqual(node._hmb_execution_result_snapshot()["code"], "SOURCE_UNAVAILABLE")
+        node._hmb_aprocess_locked.assert_not_called()
 
     def test_all_five_subscriptions_use_authoritative_names(self):
         node,_ = manager()

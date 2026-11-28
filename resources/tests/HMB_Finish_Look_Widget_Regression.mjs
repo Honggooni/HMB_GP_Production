@@ -125,20 +125,18 @@ assert.deepEqual(
   widget.hmbFinishLookShotOptions(catalogState).map((item) => ({
     number: item.number,
     selected: item.selected,
-    only: item.only,
   })),
   [
-    { number: 0, selected: false, only: true },
-    { number: 1, selected: false, only: false },
-    { number: 3, selected: true, only: false },
-    { number: 5, selected: false, only: false },
+    { number: 1, selected: false },
+    { number: 3, selected: true },
+    { number: 5, selected: false },
   ],
 );
 assert.equal(widget.hmbFinishLookPaletteShotNumber(catalogState), 3);
 assert.equal(widget.hmbFinishLookShotAccent(catalogState), "#10B981");
 assert.equal(
   widget.hmbFinishLookShotOptionLabel(
-    widget.hmbFinishLookShotOptions(catalogState)[2],
+    widget.hmbFinishLookShotOptions(catalogState)[1],
   ),
   "03 · Forest",
 );
@@ -146,7 +144,8 @@ const onlySelection = widget.hmbNormalizeFinishLookWidgetValue({
   ...catalogState,
   shot: {},
 });
-assert.equal(widget.hmbFinishLookShotOptions(onlySelection)[0].selected, true);
+assert.equal(widget.hmbFinishLookShotOptions(onlySelection).some(option => option.selected), false);
+assert.match(widget.hmbRenderFinishLookWidget(onlySelection), /<option value="" disabled selected>Waiting for Shot connection<\/option>/);
 assert.equal(widget.hmbFinishLookPaletteShotNumber(onlySelection), 0);
 assert.equal(
   widget.hmbFinishLookNonShotStateFingerprint(catalogState),
@@ -173,6 +172,8 @@ assert.deepEqual(preservedEn.finish_look,preservedKo.finish_look);
 assert.equal("catalog" in preservedEn, false);
 
 const defaultMarkup = widget.hmbRenderFinishLookWidget(defaultState);
+assert.match(defaultMarkup, /<option value="" disabled selected>샷 연결 대기 중<\/option>/);
+assert.doesNotMatch(defaultMarkup, /<option[^>]*>Only<\/option>/);
 // Every numeric authoring control has exactly one discrete, localized slider.
 assert.deepEqual(Object.keys(widget.HMB_FINISH_LOOK_STEPS), Object.keys(widget.HMB_FINISH_LOOK_NUMBER_RULES));
 assert.equal((defaultMarkup.match(/<input[^>]*type="range"/g) || []).length, 11);

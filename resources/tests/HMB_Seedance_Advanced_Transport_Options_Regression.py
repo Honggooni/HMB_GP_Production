@@ -32,6 +32,7 @@ sys.modules[spec.name] = fixture
 spec.loader.exec_module(fixture)
 t = fixture.t
 from _hmb_cloud_proof_fixtures import CloudInputFixture
+import HMBImageAssetLibrary as image_registry
 
 
 class AdvancedTransportOptionsRegression(unittest.TestCase):
@@ -250,9 +251,17 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                 node = fixture.Node(self.values())
                 node.bridge.server_url = origin
                 node._selected_broker_server_url = lambda: origin
-                cloud = CloudInputFixture(node.base.name)
+                catalog = Path(node.base.name).resolve() / 'catalog'
+                registered = catalog / 'fixture_project' / 'Ai_Ct_image'
+                registered.mkdir(parents=True)
+                cloud = CloudInputFixture(registered)
+                for path in cloud.images:
+                    image_registry._write_asset_manifest_record(registered, {
+                        'path': path.name, 'asset_id': path.stem, 'image_name': path.stem,
+                        'image_main_type': 'Character', 'image_sub_type': 'Full Appearance',
+                    })
                 node._create_gt_cloud_storage_driver = Mock(return_value=cloud)
-                node._reference_video_upload_path = lambda path, model: nullcontext(path)
+                node._reference_video_upload_path = lambda path, model, *, preserve_original=False: nullcontext(path)
                 node._prepare_video_references_for_run = t.HMBSeedanceGeneration._prepare_video_references_for_run.__get__(node)
                 node.bridge._request_json = Mock(return_value={'_http_status': 200, 'provider_submitted': False, 'files': []})
                 if kind == 'frames':
@@ -266,6 +275,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                 node._resolve_exact_shot_generation_inputs = lambda values: dict(values, _hmb_imageasset_project_selection=deepcopy(selection))
                 with (
                     patch.dict(os.environ, {'HMB_CLOUD_PREFLIGHT_V1_BROKER_URL': origin, 'APPDATA': node.base.name}),
+                    patch.object(image_registry, '_PREVIOUS_PROJECTS_ROOT', str(catalog)),
                     patch.object(t._broker_config, 'load_broker_base_url', return_value=origin),
                     patch.object(t, '_resolve_mp4_decode_verifier', return_value=SimpleNamespace(executable='fixture', backend='test')),
                     patch.object(node, '_capture_imageasset_project_selection', return_value=selection),

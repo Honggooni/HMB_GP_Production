@@ -136,7 +136,7 @@ def _run_regression(isolated_root):
         item._submission_start_is_authorized = lambda **kwargs: True
         item._output_file = SimpleNamespace(build_file=lambda: object(), _default_filename="output.mp4")
         item._get_parameters = lambda: {"resume_generation_id": "", "model_id": target.SEEDANCE_2_0_MODEL_ID, target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
-                                        "output_format": "mp4", "return_last_frame": False, "generation_timeout_seconds": 600, "poll_interval_seconds": 5}
+                                        "output_format": "mp4", "return_last_frame": False, "reference_images": [], "generation_timeout_seconds": 600, "poll_interval_seconds": 5}
         # This malformed-create fixture isolates acceptance/recovery, with an
         # explicit stable project snapshot and the real snapshot comparison guard.
         selection = {"schema": target.PROJECT_SELECTION_SCHEMA,

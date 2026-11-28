@@ -161,7 +161,12 @@ class PromptConnectionPreparationTests(unittest.TestCase):
         self.node._reconcile_shared_shot_edges = Mock()
         self.node._hmb_picker_route_hydration_pending = True
         self.node._hmb_prompt_pair_waiting_for_picker = True
-        dashboard = {"images": [{"label": "Verified image"}]}
+        shot = {"channel_uuid": "channel-a", "shot_uuid": "shot-a", "number": 1, "name": "A"}
+        self.node._hmb_connected_source_nodes[prompt.SHOT_ASSET_INPUT_PARAMETER_NAME] = self.source
+        self.node._hmb_registered_image_shot_source = self.source
+        self.node._hmb_validated_route_content = {"image_asset": (id(self.source),)}
+        self.node._hmb_verified_image_execution_key = prompt._prompt_document_key(shot)
+        dashboard = {"shot": shot, "images": [{"label": "Verified image"}]}
         self.node._write_dashboard_state = Mock(return_value=dashboard)
         self.node._compiled_prompt_pair_for_state = Mock()
         previous = copy.deepcopy(self.node.parameter_output_values)

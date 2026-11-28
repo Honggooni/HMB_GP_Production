@@ -1,6 +1,8 @@
 """Registration mutation, required browser skips and unexecuted native proof."""
 from __future__ import annotations
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -76,7 +78,10 @@ with tempfile.TemporaryDirectory(prefix="hmb-coverage-javascript-") as directory
     assert result["summary"] == {"passed": 2, "failed": 0, "not_run": 0}
     assert {r["name"] for r in result["results"]} == set(scripts)
     (root/"resources/tests"/rows[0]["name"]).write_text("process.exitCode=7;", encoding="utf-8")
-    assert coverage.run_registered(root, rows, "javascript", report, node=node) == 1
+    expected_failure = StringIO()
+    with redirect_stdout(expected_failure):
+        assert coverage.run_registered(root, rows, "javascript", report, node=node) == 1
+    assert "HMB_COVERAGE javascript_contract failed HMB_CommonJS_Regression.cjs" in expected_failure.getvalue()
     result = json.loads(report.read_text("utf-8"))
     assert result["summary"] == {"passed": 1, "failed": 1, "not_run": 0}
     assert result["results"][0]["exit_code"] == 7

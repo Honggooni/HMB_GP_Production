@@ -11,6 +11,7 @@ from itertools import combinations
 from pathlib import Path
 
 from _hmb_bundled_policy_session import install_bundled_policy_session
+from _hmb_agent_route_fixture import attach_prompt_shot
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -219,15 +220,12 @@ def exercise_agent_once(
                     "machine_prompt": prompt_value,
                 }
 
-            @staticmethod
-            def _hmb_shot_channel_subscription():
-                return None
-
-        setattr(
-            node,
-            agent._VERIFIED_PROMPT_SOURCE_ATTRIBUTE,
-            PromptSnapshotSource(),
-        )
+        source = PromptSnapshotSource()
+    else:
+        source = None
+    attach_prompt_shot(node, source, enabled=canonical_prompt_connected)
+    node.parameter_values = {}
+    node.parameter_output_values = {"agent": {}, "output": ""}
 
     def native_once(self):
         names = tuple(self._hmb_ruleset_names)
@@ -263,16 +261,18 @@ def exercise_agent_once(
         lambda _self: setattr(_self, "_hmb_last_sanitizer_status", "clean"),
         node,
     )
-    node._has_canonical_hmb_prompt_connection = types.MethodType(
-        lambda _self: canonical_prompt_connected,
-        node,
-    )
+    node._native_parameter_value = lambda name, default="": node.get_parameter_value(name) or default
     iterator = node.process()
     try:
         while True:
             next(iterator)
     except StopIteration as stop:
-        assert stop.value == "agent-output"
+        assert stop.value == ("agent-output" if canonical_prompt_connected else None)
+    if not canonical_prompt_connected:
+        assert not calls
+        assert node._hmb_execution_result_snapshot()["code"] == "SOURCE_UNAVAILABLE"
+        assert node.parameter_output_values["output"] == ""
+        return 0, False, False, 0, 0, 0
     assert len(calls) == 1
     active, opaque_names, name_count, project_rules, shot_rules = calls[0]
     return len(calls), active, opaque_names, name_count, project_rules, shot_rules
@@ -364,19 +364,21 @@ try:
 
             agent_calls = 0
             if "A" in composition:
-                agent_input = compiled if "P" in composition else f"Native goal-only request for {label}."
+                agent_input = compiled if "P" in composition else f"Disconnected input for {label}."
+                has_managed_shot = {"I", "P"} <= composition
                 route = exercise_agent_once(
                     agent_input,
-                    canonical_prompt_connected="P" in composition,
+                    canonical_prompt_connected=has_managed_shot,
                 )
                 agent_calls = route[0]
-                assert route[0] == 1, label
                 if "P" in composition:
                     edges.add("P->A")
-                    assert route[1:] == (True, True, 2, 4, 4), label
+                if has_managed_shot:
+                    assert route == (1, True, True, 2, 4, 4), label
+                    outputs["A"] = "agent-output"
                 else:
-                    assert route[1:] == (False, False, 0, 0, 0), label
-                outputs["A"] = "agent-output"
+                    assert route == (0, False, False, 0, 0, 0), label
+                    outputs["A"] = ""
 
             expected_edges = set()
             if {"I", "P"} <= composition:
@@ -387,7 +389,7 @@ try:
                 expected_edges.add("P->A")
             assert edges == expected_edges, (label, edges, expected_edges)
             assert set(outputs) == set(composition), (label, outputs)
-            assert agent_calls == (1 if "A" in composition else 0), label
+            assert agent_calls == int({"I", "P", "A"} <= composition), label
             runtime_results[label] = {
                 "members": sorted(composition),
                 "edges": sorted(edges),

@@ -166,6 +166,11 @@ class PromptPageViewRollback(unittest.TestCase):
         edited["shot"] = deepcopy(ROWS[2])
         edited["text"][next(iter(prompt.TEXT_FIELD_DEFAULTS))] = "Edited exact inactive Shot 3"
         key = prompt._prompt_document_key(ROWS[2])
+        image_source = SimpleNamespace(_hmb_node_deleted=False)
+        node._hmb_connected_source_nodes[prompt.SHOT_ASSET_INPUT_PARAMETER_NAME] = image_source
+        node._hmb_registered_image_shot_source = image_source
+        node._hmb_validated_route_content = {"image_asset": (id(image_source),)}
+        node._hmb_verified_image_execution_key = prompt._prompt_document_key(state["shot"])
         node._hmb_last_prompt_output = "Stable active Shot 1"
         node._hmb_remember_prompt_shot_view(state, "Stable active Shot 1")
         node._hmb_last_machine_prompt_output = "Stable private active Shot 1"

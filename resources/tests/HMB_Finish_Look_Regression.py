@@ -257,7 +257,7 @@ assert parameters[target.FINISH_LOOK_OUTPUT_PARAMETER_NAME].hide is True
 assert parameters[target.FINISH_LOOK_OUTPUT_PARAMETER_NAME].ui_options["hide_handles"] is True
 assert node._last_valid_state == saved_finish_before_ui_repair
 assert node.parameter_output_values[target.FINISH_LOOK_OUTPUT_PARAMETER_NAME] == default_output
-assert node.parameter_output_values[target.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME] == state
+assert node.parameter_output_values[target.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME] == {}
 assert node.parameter_output_values[target.SHOT_FINISH_LOOK_OUTPUT_PARAMETER_NAME] == {}
 assert node._hmb_shot_channel_subscription() == {
     "schema": target.SHOT_SUBSCRIPTION_SCHEMA,
@@ -333,9 +333,7 @@ shot_routing._same_flow_nodes = lambda _node: (
     "FinishRegressionFlow",
     [node, claimed_two, claimed_four],
 )
-before_shot_finish = copy.deepcopy(
-    node.parameter_output_values[target.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME]
-)
+before_shot_finish = copy.deepcopy(node._last_valid_state)
 node._hmb_prepare_initial_shot_selection("shot-three")
 node._hmb_reconcile_shot_routing(shot_catalog())
 subscription = node._hmb_shot_channel_subscription()
@@ -540,6 +538,22 @@ widget_state = target.default_widget_state()
 widget_state["language"] = "en"
 widget_state["finish_look"]["beauty"]["enabled"] = False
 node.after_value_set(parameters[target.WIDGET_PARAMETER_NAME], widget_state)
+assert node.parameter_output_values[target.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME] == {}
+node._hmb_reconcile_shot_routing(renamed_catalog)
+bound_widget = copy.deepcopy(node._widget_state)
+bound_widget["shot"] = {
+    "channel_uuid": "finish-channel",
+    "shot_uuid": "shot-five",
+    "number": 5,
+    "name": "Finale",
+}
+# Commit the catalog-owned selection while the isolated test has no live router.
+node._hmb_shot_catalog_syncing = True
+try:
+    node._apply_widget_value(bound_widget)
+finally:
+    node._hmb_shot_catalog_syncing = False
+assert node._hmb_shot_channel_subscription()["shot_uuid"] == "shot-five"
 assert node.parameter_output_values[target.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME]["beauty"]["enabled"] is False
 assert node.parameter_output_values[target.FINISH_LOOK_OUTPUT_PARAMETER_NAME] == ""
 local_revision = node.parameter_output_values[target.REMOTE_STATUS_OUTPUT_PARAMETER_NAME]["revision"]
@@ -618,6 +632,7 @@ assert node.parameter_output_values[target.REMOTE_STATUS_OUTPUT_PARAMETER_NAME][
 # is retried, and an edit with unchanged prose publishes only the changed
 # canonical state. Hidden Shot snapshots keep their separate routing gate.
 quiet_node = target.HMBFinishLookLibrary(name="Finish Look Idempotent Publication")
+quiet_node._hmb_reconcile_shot_routing(shot_catalog())
 ordinary_publications = []
 quiet_node.publish_update_to_parameter = lambda name, value: ordinary_publications.append(
     (name, copy.deepcopy(value))
@@ -660,6 +675,7 @@ assert [name for name, _value in ordinary_publications] == [
 ]
 
 reentrant_node = target.HMBFinishLookLibrary(name="Finish Look Reentrant Publication")
+reentrant_node._hmb_reconcile_shot_routing(shot_catalog())
 reentrant_publications = []
 reentered = False
 

@@ -24,6 +24,7 @@ assert.ok(fs.existsSync(executablePath), `Browser unavailable: ${executablePath}
 
 const channel = "11111111-1111-4111-8111-111111111111";
 const shot = "22222222-2222-4222-8222-222222222222";
+const anotherShot = "33333333-3333-4333-8333-333333333333";
 const fixture = () => ({
   ui: { language: "ko" },
   images: [{
@@ -39,7 +40,10 @@ const fixture = () => ({
       publisher_instance_uuid: channel, channel_uuid: channel,
       generation: 1, metadata_sha256: "a".repeat(64),
     },
-    shot_catalog: [{ shot_uuid: shot, channel_uuid: channel, number: 1, name: "Shot 1" }],
+    shot_catalog: [
+      { shot_uuid: shot, channel_uuid: channel, number: 1, name: "Shot 1" },
+      { shot_uuid: anotherShot, channel_uuid: channel, number: 2, name: "Shot 2" },
+    ],
   },
   shot: { shot_uuid: shot, channel_uuid: channel, number: 1, name: "Shot 1" },
 });
@@ -93,12 +97,25 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.waitForFunction(() => window.ready === true);
 
+  const unbound = { ...fixture(), shot: {}, image_asset: {} };
+  await page.evaluate((value) => window.start(value), unbound);
+  const unboundSelector = page.locator("[data-shot-selector]");
+  assert.equal(await unboundSelector.isDisabled(), true);
+  assert.equal(await unboundSelector.locator("option").textContent(), "ImageAsset 샷 연결 필요");
+  assert.equal(await unboundSelector.locator("option").getAttribute("value"), "");
+  await page.evaluate(() => window.updateSibling("shot"));
+  assert.equal(await unboundSelector.locator("option").textContent(), "Connect an ImageAsset Shot");
+  await page.evaluate((value) => window.start(value), { ...unbound, multi_shot_enabled: true });
+  assert.equal(await page.locator(".prompt-shot-empty").count(), 1);
+  assert.match(await page.locator(".prompt-shot-empty").textContent(), /ImageAsset 연결/);
+  console.log("PASS unbound Prompt: connection guidance in both layouts, no Only option");
+
   const cases = [
     ["image main type", ".source-row.image[data-index='0'] [data-field='image_main_type']", "image", "Character"],
     ["image subtype", ".source-row.image[data-index='0'] [data-field='image_sub_type']", "image", "Render Style"],
     ["video main type", ".source-row.video[data-index='0'] [data-field='video_main_type']", "video", "Motion Reference"],
     ["video subtype", ".source-row.video[data-index='0'] [data-field='video_sub_type']", "video", "Mask"],
-    ["Shot selector", "[data-shot-selector]", "shot", "__hmb_only__"],
+    ["Shot selector", "[data-shot-selector]", "shot", anotherShot],
   ];
   for (const [name, selector, sibling, targetValue] of cases) {
     await page.evaluate((value) => window.start(value), fixture());

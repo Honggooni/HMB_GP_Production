@@ -22,13 +22,20 @@ try{
     window.widget=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(source))));
     window.runFailure=async(status,language)=>{
       const host=document.querySelector('#mount');
-      const canonical=widget.hmbNormalizeFinishLookWidgetValue({language});
+      const channelUuid='channel-1';
+      const shot={shot_uuid:'shot-1',number:1,name:'Shot 1',revision:0};
+      const canonical=widget.hmbNormalizeFinishLookWidgetValue({
+        language,shot:{channel_uuid:channelUuid,...shot},
+        shot_catalog:{schema:'hmb-shot-routing-catalog',version:1,publisher_instance_uuid:'publisher-1',
+          channel_uuid:channelUuid,generation:1,metadata_sha256:'a'.repeat(64),shots:[shot]},
+      });
+      const targetKey=channelUuid+'\u001f'+shot.shot_uuid;
       canonical.finish_look.beauty.enabled=true;
       const original=structuredClone(canonical);
       let mode=status,revision=1;
       const calls=[];
       const clock={schema:'hmb-finish-ui-transport',version:1,session_id:'offline-session',
-        revision,target_revisions:{__standalone__:revision},status:'state',
+        revision,target_revisions:{[targetKey]:revision},status:'state',
         client_id:'',client_epoch:'',request_id:'',sequence:0};
       let controller;
       const props={value:{...structuredClone(canonical),ui_transport:clock},onChange:payload=>{
@@ -39,7 +46,7 @@ try{
             Object.assign(canonical,widget.hmbFinishLookPublication(payload));
             Object.assign(reply,structuredClone(canonical));revision++;
           }
-          reply.ui_transport={...clock,revision,target_revisions:{__standalone__:revision},
+          reply.ui_transport={...clock,revision,target_revisions:{[targetKey]:revision},
             status:command.operation==='refresh'?'refreshed':mode,
             client_id:command.client_id,client_epoch:'offline-client-lease',
             request_id:command.request_id,sequence:command.sequence};

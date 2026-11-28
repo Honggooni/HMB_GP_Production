@@ -6677,7 +6677,7 @@ function hmbPromptShotOptionNodes(selector) {
 
 function hmbPromptShotOptionLabel(item) {
   return item.placeholder
-    ? "샷 선택"
+    ? item.name
     : `${String(item.number).padStart(2, "0")} · ${item.name}`;
 }
 

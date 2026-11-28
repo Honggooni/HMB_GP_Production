@@ -26,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hmb_seedance_clean_ci_stubs import install_clean_ci_griptape_stubs
 from _hmb_web_rerender_settings_fixtures import wire_settings, freeze_command
 
+from _hmb_registered_test_images import RegisteredTestImages
+
 install_clean_ci_griptape_stubs()
 spec = importlib.util.spec_from_file_location("seedance_web_rerender", ROOT / "HMBSeedanceGeneration.py")
 assert spec and spec.loader
@@ -42,7 +44,7 @@ sys.modules[worker_spec.name] = worker
 worker_spec.loader.exec_module(worker)
 
 
-def new_node():
+def new_node(images=("https://example.com/first.png", "https://example.com/second.png")):
     node = Base(name="Web Rerender Test")
     # Imported fixtures must freeze the same synthetic origin as their
     # submission bridge, regardless of the workstation's saved Broker.
@@ -57,7 +59,7 @@ def new_node():
         "model_id": target.SEEDANCE_2_0_MODEL_ID,
         "resolution": target.MODEL_DEFAULT_RESOLUTIONS[target.SEEDANCE_2_0_MODEL_ID],
         "duration": 5, "ratio": "adaptive", "prompt": "ORIGINAL PROMPT MUST STAY",
-        "reference_images": ["https://example.com/first.png", "https://example.com/second.png"],
+        "reference_images": list(images),
         "reference_audio": [], target.VIDEO_REFERENCES_PARAMETER: [],
         "generate_audio": False, "watermark": False, "priority": 0,
         "poll_interval_seconds": 1, "generation_timeout_seconds": 30,
@@ -105,9 +107,9 @@ class Broker:
         return {"job_id": "web-new-task", "status": "succeeded", "video_url": "https://example.com/new.mp4"}
 
 
-async def checks(root):
+async def checks(root, images):
     count = source_readiness_contracts()
-    node = new_node()
+    node = new_node(images)
     original_get = Base.get_parameter_value
     def no_prompt_read(self, name):
         assert name != "prompt", "Snapshot consulted the original authored Prompt"
@@ -146,7 +148,7 @@ async def checks(root):
         assert response["task_id"] == "web-new-task" and response["parent_task_id"] == "original-task"
         assert len(bridge.calls) == 1 and bridge.calls[0]["client_request_id"] == "hmb-fixed-web-1"
         assert bridge.calls[0]["prompt"] == result()["text"]
-        assert bridge.calls[0]["image_urls"] == snapshot["params"]["reference_images"]
+        assert bridge.calls[0]["image_urls"] == [synthetic_image_url(path) for path in images]
         try:
             await node._hmb_web_rerender_execute(claim, result(), client_request_id="hmb-fixed-web-1",
                 output_directory=root, checkpoint_sink=sink, submission_bridge=bridge)
@@ -158,7 +160,7 @@ async def checks(root):
 
     # Keep the production bridge's field filtering, JSON encoding, headers and
     # response validation active through the final POST boundary.
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     checkpoints = []
     wire_calls = []
@@ -189,11 +191,11 @@ async def checks(root):
     unchanged(node)
     count += 1
 
-    count += await command_submission_contracts(root)
+    count += await command_submission_contracts(root, images)
 
     for field, value in (("duration", 4), ("reference_images", ["https://example.com/changed.png"]),
                          (target.SHOT_UUID_PARAMETER, "abfda38b-2308-42c7-9db9-679207a2d70b")):
-        node = new_node()
+        node = new_node(images)
         snapshot = node._hmb_web_rerender_capture_inputs()
         async with node._hmb_web_rerender_claim(snapshot) as claim:
             node._hmb_web_rerender_bind_parent_settings(claim, wire_settings(claim.snapshot["generation_settings"]))
@@ -205,23 +207,25 @@ async def checks(root):
                 pass
         count += 1
 
-    node = new_node()
-    local = root / "reference.png"
-    local.write_bytes(b"original bytes")
+    node = new_node(images)
+    local = Path(images[0])
     node.parameter_values["reference_images"] = [str(local)]
     snapshot = node._hmb_web_rerender_capture_inputs()
     async with node._hmb_web_rerender_claim(snapshot) as claim:
         node._hmb_web_rerender_bind_parent_settings(claim, wire_settings(claim.snapshot["generation_settings"]))
         await node._hmb_web_rerender_prepare_media(claim)
+        original_bytes = local.read_bytes()
         local.write_bytes(b"different bytes")
         try:
             await node._hmb_web_rerender_prepare_media(claim)
             raise AssertionError("Mutated media was accepted")
         except RuntimeError as exc:
             assert "reference changed" in str(exc)
+        finally:
+            local.write_bytes(original_bytes)
     count += 1
 
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     def failed_sink(*args, **kwargs):
         raise OSError("simulated journal disk failure")
@@ -239,7 +243,7 @@ async def checks(root):
     unchanged(node)
     count += 1
 
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     tampered = copy.deepcopy(snapshot)
     tampered["params"]["duration"] = 4
@@ -251,7 +255,7 @@ async def checks(root):
     unchanged(node)
     count += 1
 
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     checkpoints = []
     uncertain = Broker(checkpoints)
@@ -274,7 +278,7 @@ async def checks(root):
     unchanged(node)
     count += 1
 
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     checkpoints = []
     gated = Broker(checkpoints)
@@ -296,7 +300,7 @@ async def checks(root):
     assert not gated.calls
     count += 1
 
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     node.parameter_values["reference_images"] = [str(root / "not-yet-available.png")]
     with mock.patch.object(Path, "is_file", side_effect=AssertionError("Readiness touched filesystem")):
@@ -307,10 +311,10 @@ async def checks(root):
             await node._hmb_web_rerender_prepare_media(claim)
             raise AssertionError("Missing media was accepted for execution")
         except ValueError as exc:
-            assert "no longer available" in str(exc)
+            assert "no longer available" in str(exc) or "소스 누락" in str(exc)
     count += 1
 
-    node = new_node()
+    node = new_node(images)
     snapshot = node._hmb_web_rerender_capture_inputs()
     async with node._hmb_web_rerender_claim(snapshot) as claim:
         node._hmb_web_rerender_bind_parent_settings(claim, wire_settings(claim.snapshot["generation_settings"]))
@@ -326,7 +330,7 @@ async def checks(root):
     print(f"PASS web rerender Generator isolation: {count} cases; provider calls=0")
 
 
-async def command_submission_contracts(root):
+async def command_submission_contracts(root, images):
     """Real pipeline, bridge filter and web fence through the final fake POST."""
     raw = result("  WEB {{LITERAL}} \n")
     finish = "Character Beauty: brightness 0, glow OFF. {{FINISH_LITERAL}}"
@@ -381,7 +385,7 @@ async def command_submission_contracts(root):
     protocol = SimpleNamespace(bridge=bare, result=record_prepared)
     journal = SimpleNamespace(transition=lambda *args: transitions.append(args))
     with mock.patch.object(Execution, "_resolve_exact_shot_generation_inputs", resolve_snapshot):
-        node = new_node()
+        node = new_node(images)
         snapshot = node._hmb_web_rerender_capture_inputs()
         assert snapshot["params"]["_hmb_finish_look_out"] == finish
         command["parent_task_id"] = "original-task"
@@ -488,6 +492,14 @@ def source_readiness_contracts():
     return 2
 
 
+def synthetic_image_url(path):
+    return "https://example.com/" + Path(path).name
+
+
+def staged_references(_run, params):
+    return dict(params, reference_images=[synthetic_image_url(path) for path in params["reference_images"]])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="hmb-web-generator-") as temp, \
          mock.patch.dict(os.environ, {"LOCALAPPDATA": temp}), \
@@ -498,9 +510,12 @@ if __name__ == "__main__":
          mock.patch.object(Base, "_generation_recovery_blocks_new_submission", lambda self: False), \
          mock.patch.object(target.GriptapeNodes, "NodeManager", lambda: SimpleNamespace(get_node_parent_flow_by_name=lambda name: "flow-web"), create=True), \
          mock.patch.object(Execution, "_preflight_output_destination", lambda *a, **kw: None), \
-         mock.patch.object(Execution, "_prepare_video_references_for_run", lambda self, params: params), \
+         mock.patch.object(Execution, "_prepare_video_references_for_run", staged_references), \
          mock.patch.object(Execution, "_save_completed_task", fake_save), \
          mock.patch.object(target._HMBWebRerenderOutput, "build_file", lambda self: object()), \
          mock.patch.object(target, "_resolve_mp4_decode_verifier", lambda: SimpleNamespace(executable="offline", backend="offline")), \
          mock.patch.object(target, "_get_build_diagnostics", lambda: {}):
-        asyncio.run(checks(Path(temp)))
+        catalog = RegisteredTestImages(Path(temp) / "catalog")
+        images = (catalog.add("first.png"), catalog.add("second.png", color="blue"))
+        with catalog.active():
+            asyncio.run(checks(Path(temp), images))

@@ -32,10 +32,18 @@ const disabledDefault = widget.hmbNormalizeFinishLookWidgetValue({});
 for (const path of Object.keys(widget.HMB_FINISH_LOOK_STEPS)) {
   assert.equal(widget.hmbFinishLookFieldEnabled(disabledDefault, path), false);
 }
-const enabledState = widget.hmbNormalizeFinishLookWidgetValue({
+const managedShot = { shot_uuid: "shot-1", number: 1, name: "Shot 1", revision: 0 };
+const managedContext = {
+  shot: { channel_uuid: "channel-1", ...managedShot },
+  shot_catalog: { schema: "hmb-shot-routing-catalog", version: 1, publisher_instance_uuid: "publisher-1",
+    channel_uuid: "channel-1", generation: 1, metadata_sha256: "a".repeat(64), shots: [managedShot] },
+};
+const unboundEnabled = widget.hmbNormalizeFinishLookWidgetValue({
   finish_look: { schema_version: 1, beauty: { ...expectedBeauty, enabled: true } },
 });
-assert.equal(enabledState.finish_look.beauty.enabled, true, "An explicit legacy enable is preserved.");
+assert.equal(unboundEnabled.finish_look.beauty.enabled, true, "An explicit legacy enable is preserved.");
+assert.equal(widget.hmbFinishLookFieldEnabled(unboundEnabled, "beauty.glow_brightness"), false);
+const enabledState = widget.hmbNormalizeFinishLookWidgetValue({ ...unboundEnabled, ...managedContext });
 assert.equal(widget.hmbFinishLookFieldEnabled(enabledState, "beauty.glow_brightness"), true);
 assert.equal(widget.hmbFinishLookFieldEnabled(enabledState, "beauty.glow_threshold"), false);
 assert.equal(widget.hmbFinishLookFieldEnabled(enabledState, "beauty.glow_width"), false);
@@ -135,7 +143,7 @@ container.querySelectorAll = selector => selector === "[data-enable]"
     ? [beautySlider, filmSlider, glowSlider, glowThreshold, glowWidth, softenSlider, shadowThreshold] : [];
 const publications = [];
 const onChange = value => publications.push(value);
-const controller = widget.default(container, { value: legacy, onChange });
+const controller = widget.default(container, { value: { ...legacy, ...managedContext }, onChange });
 filmToggle.fire("change");
 unsafeToggle.fire("change");
 filmSlider.value = "3";

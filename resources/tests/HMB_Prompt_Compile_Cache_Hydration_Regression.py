@@ -101,9 +101,23 @@ class CompileCacheHydration(unittest.TestCase):
 
     def test_explicit_sync_flushes_latest_hydration_before_run(self):
         state=copy.deepcopy(self.state);state['text'][next(iter(target.TEXT_FIELD_DEFAULTS))]='latest before Run 0 OFF'
+        state['shot'] = {'channel_uuid': 'channel-a', 'shot_uuid': 'shot-a', 'number': 1, 'name': 'A'}
+        state['multi_shot_enabled'] = True
+        image_source = types.SimpleNamespace(_hmb_node_deleted=False)
+        def reconcile_shot():
+            self.node._hmb_connected_source_nodes[target.SHOT_ASSET_INPUT_PARAMETER_NAME] = image_source
+            self.node._hmb_registered_image_shot_source = image_source
+            self.node._hmb_validated_route_content = {'image_asset': (id(image_source),)}
+            self.node._hmb_verified_image_execution_key = target._prompt_document_key(state['shot'])
         with mock.patch.dict(sys.modules,self.loop_modules()),mock.patch.object(self.node,'_schedule_post_hydration_shot_reconcile',return_value=True):
             self.node.set_parameter_value(target.WIDGET_PARAMETER_NAME,target._json_dumps(state),initial_setup=True)
-        with mock.patch.object(self.node,'_reconcile_connected_source_inputs_from_graph',return_value=True),mock.patch.object(self.node,'_reconcile_shared_shot_edges'),mock.patch.object(self.node,'_write_dashboard_state',side_effect=lambda **_kwargs:target._normalize_state(self.node._current_state())),mock.patch.object(self.node,'_schedule_post_hydration_shot_reconcile',return_value=True),mock.patch.object(self.node,'_sync_prompt_output_from_state',wraps=self.node._sync_prompt_output_from_state) as sync:
+        with (mock.patch.object(self.node, '_reconcile_connected_source_inputs_from_graph', return_value=True),
+              mock.patch.object(self.node, '_reconcile_shared_shot_edges', side_effect=reconcile_shot),
+              mock.patch.object(self.node, '_write_dashboard_state',
+                                side_effect=lambda **_kwargs: target._normalize_state(self.node._current_state())),
+              mock.patch.object(self.node, '_schedule_post_hydration_shot_reconcile', return_value=True),
+              mock.patch.object(self.node, '_sync_prompt_output_from_state',
+                                wraps=self.node._sync_prompt_output_from_state) as sync):
             self.node._sync_prompt_output_now()
             self.assertFalse(self.node._hmb_initial_source_hydration_pending)
             self.assertEqual(sync.call_count,1)

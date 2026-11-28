@@ -9,6 +9,7 @@ import types
 from itertools import combinations
 from pathlib import Path
 
+from _hmb_agent_route_fixture import attach_prompt_shot
 from _hmb_bundled_policy_session import (
     install_bundled_policy_session,
     read_bundled_policy_artifact,
@@ -165,6 +166,24 @@ assert len(all_compositions) == 15
 assert len(agent_compositions) == 8
 
 
+def paired_prompt_source(machine_prompt):
+    if not machine_prompt:
+        return None
+
+    def snapshot(expected_visible):
+        visible = str(expected_visible or "")
+        return {
+            "schema": agent._PAIRED_PROMPT_SNAPSHOT_SCHEMA,
+            "version": agent._PAIRED_PROMPT_SNAPSHOT_VERSION,
+            "generation": 1,
+            "visible_sha256": hashlib.sha256(visible.encode("utf-8")).hexdigest(),
+            "machine_sha256": hashlib.sha256(machine_prompt.encode("utf-8")).hexdigest(),
+            "machine_prompt": machine_prompt,
+        }
+
+    return types.SimpleNamespace(_hmb_agent_prompt_snapshot=snapshot)
+
+
 def exercise_agent_route(
     prompt_value: str,
     *,
@@ -179,29 +198,9 @@ def exercise_agent_route(
     node._hmb_binding_rules = []
     node._hmb_ruleset_names = ("", "")
     node._hmb_native_calls_this_process = 0
+    node.parameter_values = {}
     node.parameter_output_values = {"agent": {}, "output": ""}
-    paired_source = None
-    if canonical_prompt_connected:
-        assert paired_machine_prompt
-
-        class PairedPromptSource:
-            @staticmethod
-            def _hmb_agent_prompt_snapshot(expected_visible):
-                visible = str(expected_visible or "")
-                return {
-                    "schema": agent._PAIRED_PROMPT_SNAPSHOT_SCHEMA,
-                    "version": agent._PAIRED_PROMPT_SNAPSHOT_VERSION,
-                    "generation": 1,
-                    "visible_sha256": hashlib.sha256(
-                        visible.encode("utf-8")
-                    ).hexdigest(),
-                    "machine_sha256": hashlib.sha256(
-                        paired_machine_prompt.encode("utf-8")
-                    ).hexdigest(),
-                    "machine_prompt": paired_machine_prompt,
-                }
-
-        paired_source = PairedPromptSource()
+    attach_prompt_shot(node, paired_prompt_source(paired_machine_prompt), enabled=canonical_prompt_connected)
     observations: list[tuple[bool, bool, int, int, int]] = []
     secured: list[bool] = []
 
@@ -237,34 +236,22 @@ def exercise_agent_route(
         ),
         node,
     )
+    node._native_parameter_value = lambda name, default="": node.get_parameter_value(name) or default
     node._run_native_agent_once = types.MethodType(native_once, node)
     node._secure_hmb_outputs = types.MethodType(secure, node)
-    node._hmb_shot_channel_subscription = types.MethodType(
-        lambda _self: {"enabled": False},
-        node,
-    )
-
-    def canonical_prompt_topology(self):
-        # The production topology verifier clears any retained predecessor and
-        # installs the exact live Prompt instance during this call. Mirror that
-        # paired-source side effect instead of returning a provenance-free bool.
-        setattr(
-            self,
-            agent._VERIFIED_PROMPT_SOURCE_ATTRIBUTE,
-            paired_source if canonical_prompt_connected else None,
-        )
-        return canonical_prompt_connected
-
-    node._has_canonical_hmb_prompt_connection = types.MethodType(
-        canonical_prompt_topology,
-        node,
-    )
     iterator = node.process()
     try:
         while True:
             next(iterator)
     except StopIteration as stop:
-        assert stop.value == "native-complete"
+        assert stop.value == ("native-complete" if canonical_prompt_connected else None)
+    if not canonical_prompt_connected:
+        assert observations == []
+        assert secured == []
+        result = node._hmb_execution_result_snapshot()
+        assert result["code"] == "SOURCE_UNAVAILABLE"
+        assert result["inference_started"] is False
+        return False, False, 0, 0, 0, False
     assert len(observations) == 1
     active, structured, goal_count, project_count, shot_count = observations[0]
     return active, structured, goal_count, project_count, shot_count, bool(secured)
@@ -273,6 +260,7 @@ def exercise_agent_route(
 def exercise_agent_block(
     prompt_value: str,
     *,
+    paired_machine_prompt: str = "",
     topology_failure: bool = False,
 ) -> str:
     node = object.__new__(agent.HMBAgentLibrary)
@@ -283,6 +271,7 @@ def exercise_agent_block(
     node._hmb_binding_rules = ["stale-shot-rule"]
     node._hmb_ruleset_names = ("stale-a", "stale-b")
     node._hmb_native_calls_this_process = 0
+    node.parameter_values = {}
     node.parameter_output_values = {
         "agent": {"stale": True},
         "output": "stale visible output",
@@ -295,17 +284,20 @@ def exercise_agent_block(
             yield None
         return "native-must-not-run"
 
-    def topology(self):
-        if topology_failure:
-            raise RuntimeError("simulated topology lookup failure")
-        return True
+    def failed_topology():
+        raise RuntimeError("simulated topology lookup failure")
 
     node.get_parameter_value = types.MethodType(
-        lambda _self, name: prompt_value if name == "prompt" else None,
+        lambda _self, name: (
+            prompt_value if name in {"prompt", agent._AGENT_SHOT_PROMPT_INPUT_PARAMETER} else None
+        ),
         node,
     )
+    node._native_parameter_value = lambda name, default="": node.get_parameter_value(name) or default
     node._run_native_agent_once = types.MethodType(forbidden_native, node)
-    node._has_canonical_hmb_prompt_connection = types.MethodType(topology, node)
+    attach_prompt_shot(node, paired_prompt_source(paired_machine_prompt))
+    if topology_failure:
+        node._has_canonical_hmb_prompt_connection = failed_topology
     iterator = node.process()
     try:
         while True:
@@ -332,12 +324,13 @@ def exercise_agent_block(
 
 for composition in agent_compositions:
     has_prompt = "P" in composition
+    managed_shot = {"I", "P"} <= composition
     route = exercise_agent_route(
         empty_hmb_prompt if has_prompt else plain_prompt,
-        canonical_prompt_connected=has_prompt,
-        paired_machine_prompt=empty_hmb_machine_prompt if has_prompt else "",
+        canonical_prompt_connected=managed_shot,
+        paired_machine_prompt=empty_hmb_machine_prompt if managed_shot else "",
     )
-    if has_prompt:
+    if managed_shot:
         assert route == (True, True, 2, 4, 4, True), composition
     else:
         assert route == (False, False, 0, 0, 0, False), composition
@@ -409,8 +402,8 @@ for variant_state in payload_variant_states:
         paired_machine_prompt=machine_variant,
     ) == (True, True, 2, 4, 4, True)
 
-# Copied or forged HMB-shaped text is still a native request when the canonical
-# Prompt edge is absent. A canonical edge with a stale/plain payload fails
+# Copied or forged HMB-shaped text cannot run without a managed Prompt Shot.
+# A canonical edge with a stale/plain payload fails
 # closed because the current typed FX/Timing envelope is mandatory.
 assert exercise_agent_route(empty_hmb_prompt) == (False, False, 0, 0, 0, False)
 assert exercise_agent_block(plain_prompt) == agent._HMB_SOURCE_CONTRACT_INVALID_MESSAGE
@@ -440,10 +433,10 @@ try:
         RuntimeError("simulated sealed policy failure")
     )
     for composition in agent_compositions:
-        if "P" not in composition:
+        if not {"I", "P"} <= composition:
             continue
         assert exercise_agent_block(
-            empty_hmb_prompt
+            empty_hmb_prompt, paired_machine_prompt=empty_hmb_machine_prompt
         ) == agent._HMB_POLICY_UNAVAILABLE_MESSAGE
     assert exercise_agent_block(
         empty_hmb_prompt,
@@ -483,6 +476,6 @@ assert r"\\FIN-RCOMP7\D$\agent" not in common_source
 agent._hmb._read_agent_policy_envelope = original_policy_reader
 
 print(
-    "HMB independent hybrid Agent policy integration regression: PASS "
+    "HMB managed hybrid Agent policy integration regression: PASS "
     f"(15 compositions / 8 Agent subsets; contract {identity['contract_sha256'][:12]})"
 )

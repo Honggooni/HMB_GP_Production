@@ -90,12 +90,12 @@ class GenerationModeTests(unittest.TestCase):
             for task in tasks:
                 with self.subTest(model=model, task=task):
                     values = parameters(model, task)
-                    original = deepcopy(values)
                     node = fixture.Node(values)
+                    original = deepcopy(node.values)
                     graph = fixture.Graph(node)
                     node.select("katuri8")
                     node.transport.transform = advertise
-                    with graph.context(), fixture.run_boundaries():
+                    with graph.context(), fixture.run_boundaries(node):
                         asyncio.run(node._process_generation_impl())
                     self.assertEqual(len(node.transport.posts), 1)
                     body = node.transport.posts[0]["body"]

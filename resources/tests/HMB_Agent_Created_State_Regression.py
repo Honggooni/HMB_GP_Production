@@ -1,4 +1,4 @@
-"""Offline native object creation versus real Agent inference completion.
+"""Offline Agent shot binding, native inference, and historical creation facts.
 
 The Standard Agent's process/processor I/O boundaries are fixtures. HMB's real
 async result publication, process, native iterator, and processor wrapper run.
@@ -117,17 +117,36 @@ def make_agent(number, *, prompt="", canonical=False, project="katuri8", pending
     node._hmb_lifecycle_is_live = lambda generation: generation == 1 and not node._hmb_node_deleted
     node._refresh_agent_shot_route = Mock(return_value={})
     node._clear_execution_shot_binding = Mock()
-    node._assert_exact_prompt_shot_route = Mock(return_value={})
+    slot = number % 5 + 1
+    identity = {"schema": "hmb-shot-channel-subscription", "version": 1,
+        "channel_uuid": "11111111-1111-4111-8111-111111111111",
+        "shot_uuid": f"22222222-2222-4222-8222-{slot:012d}",
+        "shot_number": slot, "shot_name": f"Shot {slot}"}
+    node.fixture_shot_bound = canonical
+
+    def subscription(kind):
+        return {**identity, "participant_kind": kind, "enabled": node.fixture_shot_bound}
+
+    def shot_context(value):
+        empty_media = hashlib.sha256(b"[]").hexdigest()
+        return {"schema": target._AGENT_SHOT_CONTEXT_SCHEMA, "version": target._AGENT_SHOT_CONTEXT_VERSION,
+            **{key: identity[key] for key in ("channel_uuid", "shot_uuid", "shot_number", "shot_name")},
+            "prompt_generation": 1, "visible_prompt_sha256": hashlib.sha256(str(value).encode()).hexdigest(),
+            "image_media_sha256": empty_media, "video_media_sha256": empty_media}
+
+    node._hmb_shot_channel_subscription = lambda: subscription("agent")
+    node._assert_exact_prompt_shot_route = Mock(side_effect=node._hmb_shot_channel_subscription)
     node._adopt_verified_execution_shot_binding = Mock()
     node._set_agent_execution_phase = Mock()
     node.show_message_by_name = Mock()
     node.hide_message_by_name = Mock()
     node._set_visible_output = lambda value: native_set(node, "output", value)
-    source = SimpleNamespace(_hmb_project_identity=lambda: target.resolve_project(project))
+    source = SimpleNamespace(_hmb_project_identity=lambda: target.resolve_project(project),
+        _hmb_shot_channel_subscription=lambda: subscription("prompt"), _hmb_agent_shot_context=shot_context)
     node.fixture_source = source
     def topology():
-        node._hmb_verified_prompt_source_node = source if canonical else None
-        return canonical
+        node._hmb_verified_prompt_source_node = source if node.fixture_shot_bound else None
+        return node.fixture_shot_bound
     node._has_canonical_hmb_prompt_connection = topology
     node._hmb_web_rerender_policy_status = Mock(return_value={
         "ready": True, "reason": "project_policy_pending" if pending else "",
@@ -205,24 +224,30 @@ class AgentCreatedState(unittest.TestCase):
             self.assertTrue(result["inference_started"])
             self.assertTrue(result["policy_applied"])
 
-    def test_five_empty_native_agents_create_objects_and_never_load_policy(self):
-        nodes = [make_agent(i, prompt="" if i % 2 else "  ") for i in range(5)]
+    def assert_waiting_for_shot(self, node):
+        result = node._hmb_execution_result_snapshot()
+        self.assertEqual((result["status"], result["code"]), ("failed", "SOURCE_UNAVAILABLE"))
+        self.assertEqual(result["message"], target._HMB_AGENT_SHOT_REQUIRED_MESSAGE)
+        self.assertFalse(result["inference_started"])
+        self.assertFalse(result["policy_applied"])
+        self.assertEqual(result["output_sha256"], "")
+        self.assertEqual(node.parameter_output_values["output"], "")
+        self.assertEqual(node.parameter_output_values["agent"], {})
+
+    def test_five_unbound_agents_wait_with_empty_outputs_and_never_enter_native_processing(self):
+        nodes = [make_agent(i, prompt="" if i % 2 else "Existing manually authored prompt") for i in range(5)]
+        for node in nodes:
+            node.parameter_output_values.update(output="Previous execution output", agent={"historical": True})
         with patch.object(target._hmb, "_bootstrap_agent_policy_session", forbidden):
             self.run_nodes(nodes)
         for node in nodes:
-            result = node._hmb_execution_result_snapshot()
-            self.assertEqual((result["status"], result["code"]), ("created", "AGENT_CREATED"))
-            self.assertEqual((node.native_calls, node.model_calls), (1, 0))
-            self.assertFalse(result["inference_started"])
-            self.assertFalse(result["policy_applied"])
-            self.assertEqual(result["output_sha256"], "")
-            self.assertEqual(node.parameter_output_values["output"], "Agent created.")
-            self.assertEqual(node.parameter_output_values["agent"], {"fixture_object_created": True})
-            node.show_message_by_name.assert_called_with(target._AGENT_CREATED_WARNING)
+            self.assert_waiting_for_shot(node)
+            self.assertEqual((node.native_calls, node.model_calls), (0, 0))
+            node.show_message_by_name.assert_not_called()
             node._load_hmb_rules.assert_not_called()
 
     def test_literal_agent_created_real_model_response_remains_successful(self):
-        node = make_agent(1, prompt="Return the requested literal phrase")
+        node = make_agent(1, prompt="Return the requested literal phrase", canonical=True, pending=True)
         node.fixture_output = "Agent created."
         self.run_nodes([node])
         result = node._hmb_execution_result_snapshot()
@@ -232,30 +257,30 @@ class AgentCreatedState(unittest.TestCase):
         self.assertEqual(node.model_calls, 1)
         self.assertEqual(result["output_sha256"], hashlib.sha256(node.fixture_output.encode()).hexdigest())
 
-    def test_created_then_generated_then_created_resets_run_facts(self):
+    def test_wait_then_bound_inference_then_wait_resets_run_facts_and_downstream_output(self):
         node = make_agent(1)
         self.run_nodes([node])
         first = node._hmb_execution_result_snapshot()
-        node.parameter_values["prompt"] = "Fixture inference"
+        node.fixture_shot_bound = True
+        node.parameter_values["SHOT_PROMPT_IN"] = "Fixture inference"
         self.run_nodes([node])
         second = node._hmb_execution_result_snapshot()
-        node.parameter_values["prompt"] = ""
+        node.fixture_shot_bound = False
         self.run_nodes([node])
         third = node._hmb_execution_result_snapshot()
-        self.assertEqual([item["status"] for item in (first, second, third)], ["created", "succeeded", "created"])
-        self.assertEqual(len({item["run_id"] for item in (first, second, third)}), 3)
-        self.assertEqual(node.model_calls, 1)
-        self.assertFalse(third["inference_started"])
+        self.assertEqual([item["status"] for item in (first, second, third)], ["failed", "succeeded", "failed"])
+        self.assertEqual((node.native_calls, node.model_calls), (1, 1))
+        self.assert_waiting_for_shot(node)
 
-    def test_object_creation_does_not_depend_on_literal_native_output(self):
-        node = make_agent(1)
-        node.fixture_created_output = "Native object initialized with a different display label"
-        self.run_nodes([node])
-        self.assertEqual(node._hmb_execution_result_snapshot()["status"], "created")
-        self.assertEqual(node.parameter_output_values["output"], node.fixture_created_output)
+    def test_direct_process_waits_without_consuming_authored_manual_text(self):
+        node = make_agent(1, prompt="Existing manually authored prompt")
+        self.assertEqual(tuple(node.process()), ())
+        self.assert_waiting_for_shot(node)
+        self.assertEqual(node.parameter_values["prompt"], "Existing manually authored prompt")
+        self.assertEqual((node.native_calls, node.model_calls), (0, 0))
 
     def test_native_inference_failure_does_not_become_object_creation(self):
-        node = make_agent(1, prompt="Fixture inference")
+        node = make_agent(1, prompt="Fixture inference", canonical=True)
         node.fixture_failure = TimeoutError()
         self.run_nodes([node])
         result = node._hmb_execution_result_snapshot()
@@ -272,9 +297,8 @@ class AgentCreatedState(unittest.TestCase):
         self.assertEqual(node.model_calls, 0)
 
     def test_saved_created_facts_restore_advisory_without_a_model_call(self):
-        original = make_agent(1)
-        self.run_nodes([original])
-        stored = original._hmb_execution_result_snapshot()
+        stored = {"status": "created", "code": "AGENT_CREATED", "message": target._AGENT_CREATED_MESSAGE,
+            "run_id": "historical-run", "inference_started": False, "policy_applied": False, "output_sha256": ""}
         restored = make_agent(2)
         restored.parameter_values[target._AGENT_EXECUTION_RESULT_PARAMETER] = stored
         restored._refresh_hmb_execution_result_messages()

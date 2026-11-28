@@ -3595,7 +3595,7 @@
     {
       "name": "HMB_ImageAsset_Workspace_Index_Regression.py",
       "mode": "ci",
-      "coverage": "python_contract",
+      "coverage": "installed_sdk",
       "required": true
     },
     {

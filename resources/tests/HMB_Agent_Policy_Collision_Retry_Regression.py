@@ -122,8 +122,12 @@ def drive(scripted_output: str):
 
     node._refresh_agent_shot_route = MethodType(refresh_route, node)
     node._has_canonical_hmb_prompt_connection = MethodType(lambda self: True, node)
+    node._hmb_shot_channel_subscription = lambda: {
+        "enabled": True, "channel_uuid": "11111111-1111-4111-8111-111111111111",
+        "shot_uuid": "22222222-2222-4222-8222-222222222222",
+    }
     node._assert_exact_prompt_shot_route = MethodType(
-        lambda self: {"enabled": False}, node
+        lambda self: self._hmb_shot_channel_subscription(), node
     )
     node._adopt_verified_execution_shot_binding = MethodType(
         lambda self, _subscription: None, node

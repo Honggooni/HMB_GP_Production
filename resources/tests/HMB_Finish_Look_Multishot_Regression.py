@@ -110,7 +110,7 @@ class FinishMultishot(unittest.TestCase):
         self.assertEqual(n._hmb_finish_merge_snapshot(),original)
         self.assertEqual((dict(n.parameter_values),dict(n.parameter_output_values)),before)
 
-    def test_legacy_raw_blank_identity_and_standalone_output_preserved(self):
+    def test_legacy_raw_blank_identity_preserves_authoring_without_standalone_output(self):
         n=m.HMBFinishLookLibrary(name='Legacy Standalone');raw=m.default_widget_state()
         for key in ('shot_manager','shot_editor_expanded','shot_documents'):raw.pop(key)
         raw['finish_look']['beauty'].update(enabled=True,brightness=1.2)
@@ -118,6 +118,10 @@ class FinishMultishot(unittest.TestCase):
         exported=n._hmb_finish_merge_snapshot();self.assertFalse(exported['active_subscription']['enabled'])
         self.assertEqual(exported['standalone']['finish_look'],raw['finish_look'])
         self.assertEqual(set(exported['documents']),{'__standalone__'})
-        n.process();self.assertEqual(n.parameter_output_values[m.FINISH_LOOK_OUTPUT_PARAMETER_NAME],m.compile_finish_look_prompt(raw['finish_look']))
+        n.process()
+        self.assertEqual(n.parameter_output_values[m.FINISH_LOOK_OUTPUT_PARAMETER_NAME], '')
+        self.assertEqual(n.parameter_output_values[m.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME], {})
+        self.assertEqual(n.parameter_output_values[m.SHOT_FINISH_LOOK_OUTPUT_PARAMETER_NAME], {})
+        self.assertEqual(n._hmb_finish_merge_snapshot()['standalone']['finish_look'],raw['finish_look'])
 
 if __name__=='__main__':unittest.main(verbosity=2)

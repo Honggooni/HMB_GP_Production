@@ -5,7 +5,6 @@ import hashlib
 import os
 from pathlib import Path
 import sys
-import types
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 import HMBAgentLibrary as module  # noqa: E402
 import HMBPromptLibrary as prompt_module  # noqa: E402
 from _hmb_bundled_policy_session import install_bundled_policy_session  # noqa: E402
+from _hmb_agent_route_fixture import attach_prompt_shot  # noqa: E402
 
 
 # A source checkout can exist without the Standard Library's import-time
@@ -110,6 +110,7 @@ original_require_model_invocation_sync = standard_module.require_model_invocatio
 current_native = hasattr(standard_module, "AgentState")
 original_try_throw_error = getattr(standard_module, "try_throw_error", None)
 original_native_process_step = base_agent._process
+original_prompt_connection = module._is_direct_hmb_prompt_library_connection
 
 canonical_state = prompt_module._default_widget_state()
 visible_prompt = prompt_module._build_prompt_package(canonical_state)
@@ -133,25 +134,19 @@ class PairedPromptSource:
             "machine_prompt": machine_prompt,
         }
 
-    @staticmethod
-    def _hmb_agent_shot_context(_prompt_value):
-        return {}
-
-    @staticmethod
-    def _hmb_shot_channel_subscription():
-        return {"participant_kind": "prompt", "enabled": False}
-
-
 real_node = module.HMBAgentLibrary(name="hmb_real_standard_4x4_boundary")
-real_node._hmb_verified_prompt_source_node = PairedPromptSource()
-real_node._refresh_agent_shot_route = types.MethodType(
-    lambda self, **_kwargs: {"ok": True, "code": "ready", "changed": 0},
-    real_node,
-)
-real_node._has_canonical_hmb_prompt_connection = types.MethodType(
-    lambda self: True,
-    real_node,
-)
+attach_prompt_shot(real_node, PairedPromptSource())
+# The fixture represents one already selected snapshot. Without a retained
+# shot catalog a widget phase write tries to switch back to the empty editor
+# slot, which would discard the caller-owned inputs before the native step.
+real_node._set_agent_execution_phase = lambda _phase: None
+
+
+def fixture_prompt_connection(node, **kwargs):
+    # Editor and execution must see the same exact source in this headless flow.
+    if node is real_node:
+        return real_node._has_canonical_hmb_prompt_connection()
+    return original_prompt_connection(node, **kwargs)
 real_node._model_access.raise_if_denied = lambda *args, **kwargs: None
 if current_native:
     real_node._model_access.raise_if_selection_denied = lambda: None
@@ -173,6 +168,7 @@ if stored_visible_prompt is None:
     )
 stored_visible_prompt = str(stored_visible_prompt)
 assert stored_visible_prompt == visible_prompt
+assert real_node._has_canonical_hmb_prompt_connection()
 assert module._paired_machine_prompt(real_node, stored_visible_prompt) == machine_prompt
 real_node.set_parameter_value("additional_context", "CALLER_CONTEXT_MUST_RUN")
 caller_ruleset_parameter = module.Parameter(
@@ -255,6 +251,7 @@ def non_billable_model_step(self, agent, prompt, *native_args):
 
 
 try:
+    module._is_direct_hmb_prompt_library_connection = fixture_prompt_connection
     standard_module.resolve_cloud_api_key = lambda: "non-billable-test-key"
     standard_module.require_model_invocation_sync = lambda *args, **kwargs: None
     if original_try_throw_error is not None:
@@ -276,6 +273,7 @@ try:
     else:
         raise AssertionError("real Standard Agent boundary did not complete")
 finally:
+    module._is_direct_hmb_prompt_library_connection = original_prompt_connection
     standard_module.resolve_cloud_api_key = original_resolve_cloud_api_key
     standard_module.require_model_invocation_sync = (
         original_require_model_invocation_sync
@@ -288,7 +286,7 @@ assert captured["prompt_exact"] is True
 assert captured["paired_snapshot_exact"] is True
 assert captured["caller_context_present"] is True
 assert captured["english_output_contract_count"] == 1
-assert captured["rule_counts"] == [1, 4, 4]
+assert captured["rule_counts"] == [1, 4, 4], ("native rule counts", captured["rule_counts"])
 assert captured["caller_rule_present_during_native_call"] is True
 assert captured["ruleset_names"][0] == "behavior_1"
 sealed_ruleset_names = captured["ruleset_names"][-2:]

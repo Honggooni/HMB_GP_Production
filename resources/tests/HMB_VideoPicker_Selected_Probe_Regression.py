@@ -67,17 +67,25 @@ async def verify_flow(folder, engine, flow):
     print("HMB_SELECTED_VIDEO_PROBES=" + json.dumps(result), flush=True)
     assert counts == {"clip-7": 1} and not result["owner_thread_probes"]
 
-    # Exercise a real direct legacy wire and its regular deferred publisher.
-    # Seed the authored selection locally, then hold actual reference probing.
+    # Exercise the deferred publisher with the supported ImageAsset-owned
+    # Shot and the exact Prompt-to-Agent input edge.
+    import HMBImageAssetLibrary as images
     import HMBPromptLibrary as prompt
     import HMBSeedanceGeneration as seedance
     import HMBAgentLibrary as agents
     from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes as GT
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
+    from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
+    schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_text(encoding="utf-8-sig"))
+    library = LibraryRegistry.generate_new_library(schema)
+    definition = next(item for item in schema.nodes if item.class_name == "HMBPromptLibrary")
+    library.register_lazy_node_type(definition.class_name, definition.metadata, lambda: prompt.HMBPromptLibrary)
+    image = images.HMBImageAssetLibrary(name="ProbeImageAsset")
     receiver = prompt.HMBPromptLibrary(name="SlowDirectPrompt")
     agent = agents.HMBAgentLibrary(name="SlowMediaAgent")
     generator = seedance.HMBSeedanceGeneration(name="SlowMediaGenerator")
-    for entity in (node, receiver, agent, generator):
+    for entity in (image, node, receiver, agent, generator):
+        entity.metadata.update(library=schema.name, node_type=type(entity).__name__)
         flow.add_node(entity)
         workflow = engine.current_workflow()
         engine.object_manager.add_object_by_name_in(workflow, entity.name, entity)
@@ -86,11 +94,38 @@ async def verify_flow(folder, engine, flow):
         result = GT.handle_request(request_type(source_node_name=source.name, source_parameter_name=source_port,
                                target_node_name=target.name, target_parameter_name=target_port))
         assert result.succeeded(), result.result_details
+    image_root = folder / "Projects" / "ProbeShow" / "Ai_Ct_image"
+    image_root.mkdir(parents=True)
+    (image_root / "hmb_image_assets.json").write_text('{"assets":[]}', encoding="utf-8")
+    image._hmb_initial_catalog_scan_pending = False
+    image_state = images._load_project_catalog(image_root.parents[1], image._current_state())
+    image._publish_state(images._select_catalog_project(image_state, image_root))
+    catalog = image._hmb_shot_routing_catalog()
+    shot = {**catalog["shots"][0], "channel_uuid": catalog["channel_uuid"]}
+    node._hmb_reconcile_shot_routing(catalog)
+    bound_picker = node._picker_state()
+    state["picker_shots"][0]["bound_shot_uuid"] = shot["shot_uuid"]
+    for key in ("channel_uuid", "shot_publisher_instance_uuid", "shot_uuid", "shot_number",
+                "shot_name", "shot_selections"):
+        state[key] = bound_picker[key]
+    for key, value in bound_picker.items():
+        if key.startswith("accepted_shot_catalog_"):
+            state[key] = value
+    state = picker._parse_state(state)
+    receiver_state = receiver._current_state()
+    receiver_state["multi_shot_enabled"] = True
+    receiver._hmb_write_merged_prompt_state(prompt._json_dumps(receiver_state))
+    receiver._hmb_reconcile_shot_routing(catalog)
+    agent._hmb_reconcile_shot_routing(catalog)
+    agent.set_parameter_value(agents._AGENT_WIDGET_PARAMETER,
+        agent._hmb_widget_value(shot, catalog, shot_manager=True))
+    assert agent._hmb_shot_channel_subscription()["shot_uuid"] == shot["shot_uuid"]
+    wire(CreateConnectionRequest, image, "SHOT_ASSET_OUT", receiver, "SHOT_ASSET_IN")
+    wire(CreateConnectionRequest, node, "SHOT_PICKER_OUT", receiver, "SHOT_PICKER_IN")
     wire(CreateConnectionRequest, node, "PICKER_OUT", receiver, "PICKER_IN")
-    wire(CreateConnectionRequest, receiver, "PROMPT_OUT", agent, "prompt")
+    wire(CreateConnectionRequest, receiver, "PROMPT_OUT", agent, agents._AGENT_SHOT_PROMPT_INPUT_PARAMETER)
     wire(CreateConnectionRequest, node, "VIDEO_OUT", generator, seedance.VIDEO_REFERENCES_PARAMETER)
-    assert receiver.get_parameter_by_name(prompt.WIDGET_PARAMETER_NAME).ui_options["media_preview_sources"] == {
-        "picker": node._hmb_picker_publisher_uuid}
+    assert receiver._hmb_connected_source_nodes["SHOT_PICKER_IN"] is node
     entered = threading.Event()
     def slow_selected(reference):
         assert Path(reference).stem == "clip-7" and threading.get_ident() != owner
@@ -136,13 +171,17 @@ async def verify_flow(folder, engine, flow):
         await asyncio.to_thread(entered.wait, 2)
         assert entered.is_set()
         wire(DeleteConnectionRequest, node, "PICKER_OUT", receiver, "PICKER_IN")
+        wire(DeleteConnectionRequest, node, "SHOT_PICKER_OUT", receiver, "SHOT_PICKER_IN")
         wire(DeleteConnectionRequest, node, "VIDEO_OUT", generator, seedance.VIDEO_REFERENCES_PARAMETER)
         removed = GT.handle_request(DeleteNodeRequest(node_name=node.name))
         assert removed.succeeded(), removed.result_details
         replacement = picker.HMBVideoPickerLibrary(name=node.name)
+        replacement.metadata.update(library=schema.name, node_type=type(replacement).__name__)
         flow.add_node(replacement)
         engine.object_manager.add_object_by_name_in(workflow, replacement.name, replacement)
         workflow.nodes.name_to_parent_flow_name[replacement.name] = flow.name
+        replacement._hmb_reconcile_shot_routing(catalog)
+        wire(CreateConnectionRequest, replacement, "SHOT_PICKER_OUT", receiver, "SHOT_PICKER_IN")
         wire(CreateConnectionRequest, replacement, "PICKER_OUT", receiver, "PICKER_IN")
         wire(CreateConnectionRequest, replacement, "VIDEO_OUT", generator, seedance.VIDEO_REFERENCES_PARAMETER)
         release_old.set()
@@ -150,7 +189,7 @@ async def verify_flow(folder, engine, flow):
         while node._hmb_video_removal_sync_thread.is_alive():
             assert time.perf_counter() < deadline, "Superseded background worker did not finish"
             await asyncio.sleep(.02)
-    assert receiver.get_parameter_by_name(prompt.WIDGET_PARAMETER_NAME).ui_options["media_preview_sources"]["picker"] == replacement._hmb_picker_publisher_uuid
+    assert receiver._hmb_connected_source_nodes["SHOT_PICKER_IN"] is replacement
     assert "clip-7" not in str(receiver.get_parameter_value("PICKER_IN"))
     assert not generator._hmb_preflight_parameters(bound=False)["video_references"]
     print("HMB stale Picker background completion after rewiring both Prompt and Generator: PASS",flush=True)

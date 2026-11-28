@@ -527,28 +527,33 @@ with tempfile.TemporaryDirectory(prefix="hmb_session_catalog_") as temporary:
             asset["selection_order"] = order.index(asset["source_uid"]) + 1 if asset["selected"] else 0
         states.append(asset_library._normalize_state(state))
     originals = deepcopy(states)
-    # Five already-loaded views cannot schedule a manifest read, a directory
-    # walk, or image decoding during this session, including after a foreign Add.
+    # Five already-loaded views verify just their selected registrations,
+    # without a directory walk or decoding source images.
     manifest_path = asset_library._existing_asset_manifest_path(project)
     manifest = json.loads(manifest_path.read_text("utf-8"))
     new_name = "변경된 등록 이름"
-    manifest["assets"][0]["image_name"] = new_name
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-    with patch.object(asset_library, "_asset_manifest_signature", side_effect=AssertionError("implicit manifest read")), \
+    with patch.object(asset_library, "_read_selection_registrations", wraps=asset_library._read_selection_registrations) as verify, \
          patch.object(asset_library, "_catalog_directory_entries", side_effect=AssertionError("implicit inventory")), \
          patch.object(asset_library, "_asset_dimensions", side_effect=AssertionError("implicit decode")):
         old_views = concurrent_open(catalog, states)
+    assert verify.call_count == len(states)
+    assert all(call.args[0] == project and len(call.args[1]) == 2 for call in verify.call_args_list)
     for original, view in zip(originals, old_views):
         assert view["shot_routing"] == original["shot_routing"]
         assert view["assets"] == original["assets"]
 
     # One explicit refresh updates the session list. Each later open gets
     # those records and retains its own selections, even if edited mid-read.
+    manifest["assets"][0]["image_name"] = new_name
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     updated = asset_library._load_project_catalog(catalog, states[0], use_shared_cache=False)
     assert updated["assets"][0]["image_name"] == new_name
-    with patch.object(asset_library, "_asset_manifest_signature", side_effect=AssertionError("re-read after refresh")), \
-         patch.object(asset_library, "_catalog_directory_entries", side_effect=AssertionError("re-scanned after refresh")):
+    with patch.object(asset_library, "_read_selection_registrations", wraps=asset_library._read_selection_registrations) as verify, \
+         patch.object(asset_library, "_catalog_directory_entries", side_effect=AssertionError("re-scanned after refresh")), \
+         patch.object(asset_library, "_asset_dimensions", side_effect=AssertionError("re-decoded after refresh")):
         results = concurrent_open(catalog, states)
+    assert verify.call_count == len(states)
+    assert all(call.args[0] == project and len(call.args[1]) == 2 for call in verify.call_args_list)
     for state, result in zip(states, results):
         assert result["assets"][0]["image_name"] == new_name
         assert result["shot_routing"] == state["shot_routing"]
@@ -613,5 +618,5 @@ with tempfile.TemporaryDirectory(prefix="hmb_session_catalog_") as temporary:
     for number in range(120):
         asset_library._shared_project_probe_value(base, ("bound", number), reader, ttl=3)
     assert len(asset_library._SHARED_PROBE_RESULTS) == asset_library._SHARED_PROBE_LIMIT
-print("Session catalog: five nodes with 25 shot UUIDs kept selections and read no manifests or folders on reopen; explicit refresh, legacy ACK and cache isolation: PASS")
+print("Session catalog: five nodes with 25 shot UUIDs kept selections with bounded registration checks; explicit refresh, legacy ACK and cache isolation: PASS")
 print("HMB shared catalog/cache/probe/portable media identity and incremental reuse regression: PASS")

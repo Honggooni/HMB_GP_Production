@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+
+from _hmb_registered_test_images import RegisteredTestImages
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -308,48 +310,53 @@ class ErrorDetailTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_project_run_shows_original_name_after_cloud_staging(self):
-        async def check():
-            node = self.node()
-            node._clear_execution_status = mock.Mock()
-            node._clear_generation_recovery_checkpoint()
-            node._submission_start_is_authorized = lambda **kwargs: True
-            node._output_file = SimpleNamespace(build_file=lambda: object(), _default_filename="output.mp4")
-            node._get_parameters = lambda: {
-                "resume_generation_id": "", "model_id": target.SEEDANCE_2_0_MODEL_ID,
-                target.TASK_PARAMETER: target.TASK_REFERENCE_TO_VIDEO, "output_format": "mp4", "return_last_frame": False,
-                "generation_timeout_seconds": 600, "poll_interval_seconds": 5, "reference_images": ["Titan.png", "Titan.png"],
-            }
-            selection = {"schema": target.PROJECT_SELECTION_SCHEMA,
-                         "project": {"project_id": "superwings12", "project_name": "슈퍼윙즈12"}}
-            node._capture_imageasset_project_selection = lambda: deepcopy(selection)
-            node._manual_agent_prompt_source = lambda: None
-            node._resolve_exact_shot_generation_inputs = lambda p: {
-                **p, **selection["project"], "_hmb_imageasset_project_selection": deepcopy(selection)}
-            node._validate_parameters = lambda p: None
-            node._preflight_output_destination = lambda *args: None
-            node._start_review_case = mock.Mock()
-            staged = ["https://cloud.invalid/secret-blob?sig=secret-signature"] * 2
-            node._prepare_video_references_for_run = lambda p: {**p, "reference_images": staged}
-            node._build_broker_payload = lambda p: {"image_urls": p["reference_images"]}
-            opener = FailHTTP(422, {"error_code": "cloud_length_mismatch", "provider_submitted": False, "files": [
-                {"field": "image_urls", "index": 1, "attempts": [
-                    {"number": 1, "bytes": 4, "total_ms": 15, "first_byte_ms": 2, "result": "cloud_length_mismatch"}]}]})
-            bridge = target._HMBAIBrokerBridge(opener=opener)
-            def submit(payload, *, timeout, **kwargs):
-                self.assertEqual(payload["image_urls"], staged)
-                return bridge._request_json("POST", "/api/v1/generate/video", payload=payload, timeout=timeout, submission=True)
-            node._ensure_broker_connected = mock.AsyncMock(return_value=SimpleNamespace(generate_seedance=submit))
-            with mock.patch.object(target._broker_transport, "_broker_load_token", return_value="secret-login"), \
-                    mock.patch.object(target, "_negotiate_cloud_reference_proof", new_callable=mock.AsyncMock, return_value=True), \
-                    mock.patch.object(target, "_resolve_mp4_decode_verifier", return_value=SimpleNamespace(executable="fake", backend="regression")):
-                await node._aprocess_impl()
-            details = node._set_status_results.call_args.kwargs["result_details"]
-            self.assertIn("image_urls[1] · 슬롯 2 · Titan.png", details)
-            self.assertIn("시도 1 · 수신 4 B · 소요 15 ms", details)
-            self.assertNotIn("secret", details)
-            self.assertNotIn("image_urls[0]", details)
-            self.assertEqual(len(opener.calls), 1)
-        asyncio.run(check())
+        with tempfile.TemporaryDirectory(prefix="hmb-error-images-") as folder:
+            catalog = RegisteredTestImages(folder)
+            titan = catalog.add("Titan.png")
+            with catalog.active():
+                asyncio.run(self._check_project_run_shows_original_name(titan))
+
+    async def _check_project_run_shows_original_name(self, titan):
+        node = self.node()
+        node._clear_execution_status = mock.Mock()
+        node._clear_generation_recovery_checkpoint()
+        node._submission_start_is_authorized = lambda **kwargs: True
+        node._output_file = SimpleNamespace(build_file=lambda: object(), _default_filename="output.mp4")
+        node._get_parameters = lambda: {
+            "resume_generation_id": "", "model_id": target.SEEDANCE_2_0_MODEL_ID,
+            target.TASK_PARAMETER: target.TASK_REFERENCE_TO_VIDEO, "output_format": "mp4", "return_last_frame": False,
+            "generation_timeout_seconds": 600, "poll_interval_seconds": 5, "reference_images": [titan, titan],
+        }
+        selection = {"schema": target.PROJECT_SELECTION_SCHEMA,
+                     "project": {"project_id": "superwings12", "project_name": "슈퍼윙즈12"}}
+        node._capture_imageasset_project_selection = lambda: deepcopy(selection)
+        node._manual_agent_prompt_source = lambda: None
+        node._resolve_exact_shot_generation_inputs = lambda p: {
+            **p, **selection["project"], "_hmb_imageasset_project_selection": deepcopy(selection)}
+        node._validate_parameters = lambda p: None
+        node._preflight_output_destination = lambda *args: None
+        node._start_review_case = mock.Mock()
+        staged = ["https://cloud.invalid/secret-blob?sig=secret-signature"] * 2
+        node._prepare_video_references_for_run = lambda p: {**p, "reference_images": staged}
+        node._build_broker_payload = lambda p: {"image_urls": p["reference_images"]}
+        opener = FailHTTP(422, {"error_code": "cloud_length_mismatch", "provider_submitted": False, "files": [
+            {"field": "image_urls", "index": 1, "attempts": [
+                {"number": 1, "bytes": 4, "total_ms": 15, "first_byte_ms": 2, "result": "cloud_length_mismatch"}]}]})
+        bridge = target._HMBAIBrokerBridge(opener=opener)
+        def submit(payload, *, timeout, **kwargs):
+            self.assertEqual(payload["image_urls"], staged)
+            return bridge._request_json("POST", "/api/v1/generate/video", payload=payload, timeout=timeout, submission=True)
+        node._ensure_broker_connected = mock.AsyncMock(return_value=SimpleNamespace(generate_seedance=submit))
+        with mock.patch.object(target._broker_transport, "_broker_load_token", return_value="secret-login"), \
+                mock.patch.object(target, "_negotiate_cloud_reference_proof", new_callable=mock.AsyncMock, return_value=True), \
+                mock.patch.object(target, "_resolve_mp4_decode_verifier", return_value=SimpleNamespace(executable="fake", backend="regression")):
+            await node._aprocess_impl()
+        details = node._set_status_results.call_args.kwargs["result_details"]
+        self.assertIn("image_urls[1] · 슬롯 2 · Titan.png", details)
+        self.assertIn("시도 1 · 수신 4 B · 소요 15 ms", details)
+        self.assertNotIn("secret", details)
+        self.assertNotIn("image_urls[0]", details)
+        self.assertEqual(len(opener.calls), 1)
 
     def test_malformed_oversized_and_html_http_bodies_are_bounded(self):
         for body in (b"<html>private-canary</html>", b"not-json-private-canary", b"x" * 70000):

@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from _hmb_agent_route_fixture import publish_prompt_shot_snapshot
 import sys
 
 
@@ -142,9 +143,17 @@ expect_rejected(lambda: agent._paired_machine_prompt(legacy, machine_prompt))
 expect_rejected(lambda: agent._paired_machine_prompt(legacy, visible_prompt))
 
 
-# A real Prompt instance publishes only the human view and privately pairs the
-# exact seven-line machine envelope from the same initial state.
-live_prompt = prompt.HMBPromptLibrary(name="paired_prompt_live")
+# Pairing checks below model an already verified Shot. The retained-mode
+# save/reopen regression verifies that access requires the actual graph.
+def verified_pair_fixture(name):
+    node = prompt.HMBPromptLibrary(name=name)
+    publish_prompt_shot_snapshot(node)
+    return node
+
+
+# A verified Prompt publishes the human view and privately pairs the exact
+# seven-line machine envelope from the same initial state.
+live_prompt = verified_pair_fixture("paired_prompt_live")
 live_visible = live_prompt.parameter_output_values["PROMPT_OUT"]
 assert "IMAGE SOURCE:" in live_visible and "VIDEO SOURCE:" in live_visible
 assert "TARGET GENERATOR:" not in live_visible
@@ -189,9 +198,7 @@ hydration_failures: list[str] = []
 # A saved visible document that differs from the constructor default previously
 # exposed the exact SOURCE CONTRACT INVALID path: the Agent input was restored,
 # but the source instance still owned the constructor generation's private pair.
-restored_visible_prompt = prompt.HMBPromptLibrary(
-    name="paired_prompt_restored_visible"
-)
+restored_visible_prompt = verified_pair_fixture("paired_prompt_restored_visible")
 restored_visible_publications: list[tuple[object, ...]] = []
 restored_visible_prompt.publish_update_to_parameter = (
     lambda *args: restored_visible_publications.append(args)
@@ -283,9 +290,7 @@ assert restored_visible_publications == []
 # A restored edit can therefore leave visible bytes equal to the constructor
 # default while changing the machine envelope. Visible-hash validation alone
 # must not silently accept the stale constructor machine generation.
-restored_machine_only_prompt = prompt.HMBPromptLibrary(
-    name="paired_prompt_restored_machine_only"
-)
+restored_machine_only_prompt = verified_pair_fixture("paired_prompt_restored_machine_only")
 restored_machine_only_publications: list[tuple[object, ...]] = []
 restored_machine_only_prompt.publish_update_to_parameter = (
     lambda *args: restored_machine_only_publications.append(args)

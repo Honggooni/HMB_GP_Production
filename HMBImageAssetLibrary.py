@@ -3890,10 +3890,10 @@ def require_registered_shared_image(value: Any) -> Path:
     if re.match(r"^(?:data:|[A-Za-z][A-Za-z0-9+.-]*://)", str(value).strip(), re.IGNORECASE):
         raise ValueError(message)
     try:
-        from griptape_nodes.files.file import File
-
         path = Path(value)
         if not path.is_absolute():
+            from griptape_nodes.files.file import File
+
             path = Path(File(str(value)).resolve())
         if not path.is_absolute() or path.suffix.casefold() not in IMAGE_EXTENSIONS:
             raise ValueError(message)

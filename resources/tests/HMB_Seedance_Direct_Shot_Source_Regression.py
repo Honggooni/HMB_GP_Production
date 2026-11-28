@@ -790,7 +790,13 @@ def publish_hydrated_finish(name, value, *, live, stage_output=True):
 
 
 hydrated_finish._publish_parameter = publish_hydrated_finish
-hydrated_finish._reconcile_shared_shot_routing = lambda: hydrated_finish._hmb_publish_routed_finish_snapshot(force=True)
+def reconcile_hydrated_finish():
+    # Model the retained router delivering the ImageAsset-managed catalog.
+    hydrated_finish._hmb_shot_catalog_snapshot = deepcopy(legacy_saved_widget["shot_catalog"])
+    return hydrated_finish._hmb_publish_routed_finish_snapshot(force=True)
+
+
+hydrated_finish._reconcile_shared_shot_routing = reconcile_hydrated_finish
 with mock.patch.object(target._shot_routing, "schedule_post_hydration_reconcile", return_value=False):
     hydrated_finish.after_deserialize()
 assert hydrated_finish._hmb_finish_live_publication_owner > 0

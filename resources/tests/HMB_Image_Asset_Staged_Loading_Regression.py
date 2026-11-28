@@ -1437,8 +1437,15 @@ try:
         catalog_state,
         catalog_project_path,
     )
-    external_path = temporary / "External.png"
+    authority_root = temporary / "AuthorizedProjects"
+    external_root = authority_root / "SourceShow" / "Ai_Ct_image"
+    external_root.mkdir(parents=True)
+    external_path = external_root / "External.png"
     external_path.write_bytes(png_bytes((13, 13), (120, 30, 180)))
+    asset_library._write_asset_manifest_record(external_root, {
+        "path": external_path.name, "asset_id": "External", "image_name": "External",
+        "image_main_type": "Character", "image_sub_type": "Full Appearance",
+    })
     catalog_state, media_by_uid = asset_library._merge_import_input(
         catalog_state,
         [str(external_path)],
@@ -1489,11 +1496,12 @@ try:
     )
     asset_library._asset_thumbnail_url = lambda _path, asset_id: f"memory://{asset_id}"
     try:
-        added = asset_library._apply_asset_registration(
-            catalog_state,
-            request,
-            media_by_uid,
-        )
+        with patch.object(asset_library, "_PREVIOUS_PROJECTS_ROOT", str(authority_root.resolve())):
+            added = asset_library._apply_asset_registration(
+                catalog_state,
+                request,
+                media_by_uid,
+            )
     finally:
         asset_library._scan_project_assets = original_scan
         asset_library._asset_thumbnail_url = original_thumbnail_url

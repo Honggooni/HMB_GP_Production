@@ -113,7 +113,12 @@ only_agent = SimpleNamespace(
     _hmb_shot_channel_subscription=lambda: only_subscription,
 )
 setattr(only_agent, agent._VERIFIED_PROMPT_SOURCE_ATTRIBUTE, only_prompt_source)
-assert agent.HMBAgentLibrary._assert_exact_prompt_shot_route(only_agent) == {}
+try:
+    agent.HMBAgentLibrary._assert_exact_prompt_shot_route(only_agent)
+except RuntimeError as error:
+    assert "ImageAsset-managed Shot" in str(error)
+else:
+    raise AssertionError("An unbound Prompt must not authorize Agent execution")
 
 prompt_source._hmb_shot_channel_subscription = lambda: subscription(
     "prompt",
@@ -264,9 +269,7 @@ with ThreadPoolExecutor(max_workers=5) as executor:
 assert len(set(identities)) == 5
 assert [identity[2] for identity in identities] == [1, 2, 3, 4, 5]
 
-# process() receives this exact empty verified result for a canonical HMB Prompt
-# in Only mode. It must clear a stale execution binding and continue without
-# attempting to capture a Shot identity.
+# Clearing an invalid binding must discard any stale execution identity.
 only_gate_probe = agents[0]
 only_gate_probe._hmb_execution_shot_binding = subscription(
     "agent",

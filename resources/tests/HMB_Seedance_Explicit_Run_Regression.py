@@ -57,7 +57,7 @@ def make_node(shot=1):
         "resume_generation_id": node.get_parameter_value("resume_generation_id") or "",
         "model_id": target.SEEDANCE_2_0_MODEL_ID, target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
         "output_format": "mp4", "return_last_frame": False,
-        "generation_timeout_seconds": 30, "poll_interval_seconds": 1,
+        "generation_timeout_seconds": 30, "poll_interval_seconds": 1, "reference_images": [],
     }
     # Explicit-Run transport fixture has no retained graph. Keep the selected
     # project snapshot and production boundary comparisons explicit.

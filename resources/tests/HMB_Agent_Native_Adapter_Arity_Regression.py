@@ -43,12 +43,14 @@ GLOBALS = {
     '__name__': __name__, 'Any': object, 'hashlib': hashlib, 'json': __import__('json'),
     '_HMBWebRerenderExecution': type('WebExecution', (), {}),
     '_HMBAgentShotSource': type('ManagedShotSource', (), {}),
+    '_FrozenHMBPromptShotSource': type('FrozenShotSource', (), {}),
     '_VERIFIED_PROMPT_SOURCE_ATTRIBUTE': '_verified_source',
     '_with_english_agent_output_contract': lambda prompt: prompt,
     '_prompt_text_sha256': lambda text: hashlib.sha256(text.encode('utf-8')).hexdigest(),
     'NativeBoundary': NativeBoundary,
 }
-FUNCTIONS = [method('_run_native_with_literal_hmb_input'), method('_hmb_native_failure_code')]
+FUNCTIONS = [method('_run_native_with_literal_hmb_input'), method('_hmb_native_failure_code'),
+             method('_hmb_required_registered_images')]
 ERROR_CLASSES = [deepcopy(next(
     n for n in TREE.body
     if isinstance(n, ast.ClassDef) and n.name == name

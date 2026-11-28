@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from _hmb_agent_route_fixture import publish_prompt_shot_snapshot
 import sys
 
 
@@ -125,6 +126,7 @@ assert node.parameter_output_values["agent"]["memory"] == "public"
 
 # A live Prompt's exact hashed machine snapshot is opaque Agent input.
 prompt_node = prompt.HMBPromptLibrary(name="policy_identity_prompt")
+publish_prompt_shot_snapshot(prompt_node)
 visible = prompt_node._hmb_last_prompt_output
 machine = prompt_node._hmb_last_machine_prompt_output
 snapshot = {
