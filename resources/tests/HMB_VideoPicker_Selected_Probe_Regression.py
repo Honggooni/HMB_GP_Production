@@ -198,7 +198,9 @@ async def verify_flow(folder, engine, flow):
 if __name__ == "__main__":
     from griptape_nodes.retained_mode.engine import engine_scope
     with tempfile.TemporaryDirectory(prefix="hmb-selected-probe-") as t:
-        folder = Path(t)
+        # The catalog enumerates canonical paths even when TEMP uses an NTFS
+        # short alias (for example RUNNER~1 on hosted Windows).
+        folder = Path(t).resolve()
         env = {k: str(folder / k) for k in ("LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "GTN_CONFIG_WORKSPACE_DIRECTORY")}
         if not os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"):
             env["HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"] = str(os.environ.get("HMB_STANDARD_LIBRARY_ROOT") or (Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"))

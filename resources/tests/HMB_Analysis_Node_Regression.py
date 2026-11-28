@@ -709,6 +709,9 @@ class AnalysisNodeRegression(unittest.TestCase):
         for path in (registered, private):
             path.write_bytes(b"same bytes on a shared and private path")
         manifest.write_text(json.dumps({"assets": [{"path": registered.name}]}), encoding="utf-8")
+        # Windows runners can put the temporary fixture under a DOS 8.3 alias.
+        # The configured registry root must match the canonical source path.
+        shared_registry_root = str(shared.resolve(strict=True))
         rows = {name: {"kind": "image", "source_id": name, "name": path.name, "path": str(path),
                        "shot_reference": "@image1"}
                 for name, path in (("shared", registered), ("private", private))}
@@ -721,10 +724,12 @@ class AnalysisNodeRegression(unittest.TestCase):
             runtime = SimpleNamespace(GriptapeNodes=SimpleNamespace(
                 EventManager=lambda: SimpleNamespace(event_loop=asyncio.get_running_loop())))
             with (mock.patch.dict(sys.modules, {"griptape_nodes.retained_mode.griptape_nodes": runtime}),
-                  mock.patch.object(image_assets, "_PREVIOUS_PROJECTS_ROOT", str(shared)),
+                  mock.patch.object(image_assets, "_PREVIOUS_PROJECTS_ROOT", shared_registry_root),
                   mock.patch.object(self.prompt, "_hmb_analysis_sources_for", return_value=list(rows.values())),
                   mock.patch.object(self.prompt, "_hmb_analysis_reference_for", side_effect=lambda source_id, **_: rows.get(source_id)),
                   mock.patch("_hmb_reference_analysis.analyze_reference", return_value=result) as analyzer):
+                self.assertEqual(image_assets.require_registered_shared_image(rows["shared"]["path"]),
+                                 registered.resolve(strict=True))
                 self.assertTrue(self.node._hmb_pick_prompt_reference(self.prompt, **scope, kind="image", source_id="shared"))
                 self.command("analyze", model="gemini-4-argon", confirmed_paid=True, reanalyze=True)
                 self.assertEqual(await asyncio.wrap_future(self.node._job_completion), "")

@@ -501,7 +501,9 @@ def shared_duplicate_regression(root):
 def run():
     from PIL import Image
     with TemporaryDirectory(prefix="hmb-site-") as home:
-        root = Path(home)
+        # Legacy origin UIDs encode the canonical path used by the scan, not
+        # the short TEMP alias that may appear on a hosted Windows runner.
+        root = Path(home).resolve()
         for path in paths(root):
             (path / "CH").mkdir(parents=True)
         hq, gwangju, busan = paths(root)
