@@ -671,6 +671,7 @@ LEGACY_VIDEO_REFERENCE_SLOTS = 3
 MAX_AUDIO_BYTES = 15 * 1024 * 1024
 SEEDANCE_REFERENCE_VIDEO_COPY_RATE = 5_000_000
 SEEDANCE_REFERENCE_VIDEO_COPY_THRESHOLD = 8_000_000
+SEEDANCE_REFERENCE_VIDEO_MAX_BYTES = 200_000_000
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024
 MAX_LAST_FRAME_BYTES = 64 * 1024 * 1024
 
@@ -2098,8 +2099,61 @@ def _validate_captured_display_title_response(result: dict[str, Any], task_id: s
         raise _BrokerProtocolError("Broker acknowledged another captured-title snapshot.")
 
 
+def _broker_submission_is_preparing(exc: _BrokerError, server_url: str, *, task_id: str = "") -> bool:
+    """Recognize only an explicit preparing reply for this exact request."""
+    response = exc.__cause__
+    if (
+        exc.status_code != 503
+        or not isinstance(response, urllib.error.HTTPError)
+        or getattr(response, "_hmb_submission_preparing", False) is not True
+    ):
+        return False
+    path = f"/api/v1/jobs/{quote(task_id, safe='')}/refresh" if task_id else "/api/v1/generate/video"
+    return response.geturl() == _broker_config.join_broker_url(server_url, path)
+
+
+def _broker_prior_submission_task(exc: _BrokerError, server_url: str) -> str:
+    response = exc.__cause__
+    if exc.status_code != 409 or not isinstance(response, urllib.error.HTTPError):
+        return ""
+    if response.geturl() != _broker_config.join_broker_url(server_url, "/api/v1/generate/video"):
+        return ""
+    return getattr(response, "_hmb_prior_submission_task", "")
+
+
 class _HMBAIBrokerBridge(_BrokerTransport):
     """Seedance operations over the shared authenticated transport."""
+
+    @classmethod
+    def _safe_http_error_message(
+        cls, exc: urllib.error.HTTPError, *, body: bytes | None = None, secret: str = ""
+    ) -> str:
+        # The shared transport consumes the error stream and preserves its
+        # HTTPError cause. Retain only the typed flag for Generator recovery.
+        content_type = (exc.headers or {}).get("Content-Type", "").partition(";")[0].strip().lower()
+        if exc.code in (409, 503) and content_type == "application/json":
+            if body is None:
+                try:
+                    body = exc.read(cls._MAX_ERROR_CLASSIFICATION_BYTES + 1)
+                except Exception:
+                    body = b""
+            if len(body) <= cls._MAX_ERROR_CLASSIFICATION_BYTES:
+                try:
+                    fields = json.loads(body, object_pairs_hook=tuple)
+                except (TypeError, ValueError, RecursionError):
+                    fields = None
+                if isinstance(fields, tuple):
+                    detail = dict(fields)
+                    if len(fields) == len(detail):
+                        code = detail.get("error_code")
+                        if exc.code == 503 and code == "submission_preparing" and detail.get("resubmit_allowed") is False:
+                            exc._hmb_submission_preparing = True
+                        if exc.code == 409 and code == "prior_submission_attempt":
+                            task_id = detail.get("job_id")
+                            if isinstance(task_id, str) and re.fullmatch(r"job-[0-9a-f]{32}", task_id):
+                                exc._hmb_prior_submission_task = task_id
+        return super()._safe_http_error_message(exc, body=body, secret=secret)
+
     _ALLOWED_GENERATION_FIELDS = frozenset(
         {
             "provider",
@@ -2813,6 +2867,15 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             request_payload.pop("omni_reference_task_type", None)
             request_payload.pop("output_format", None)
             request_payload.pop("return_last_frame", None)
+        # Capture the native, project-connected Shot before an older Broker
+        # capability profile removes optional display provenance from the body.
+        prefer_async_draft = (
+            draft and admission is None and
+            request_payload.get("project_selection_schema") == PROJECT_SELECTION_SCHEMA and
+            request_payload.get(GENERATION_MODE_METADATA_FIELD) == "shot" and
+            bool(_generation_submission_shot(request_payload.get(GENERATION_SHOT_METADATA_FIELD))) and
+            getattr(_BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", False) is True
+        )
         self._apply_generation_mode_metadata(request_payload, task=task, timeout=timeout)
         priority = request_payload.get("priority")
         if model != SEEDANCE_2_0_MODEL_ID and priority not in (None, 0):
@@ -2836,6 +2899,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             timeout=timeout,
             submission=True,
             idempotency_key=client_request_id,
+            **({"prefer_async_draft": True} if prefer_async_draft and client_request_id else {}),
             **queue_kwargs,
         )
 
@@ -12803,6 +12867,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         videos = self._generation_video_reference_values(params)
         audio = params.get("reference_audio") or []
         model = params.get("model_id")
+        # Normal reference video follows the stock node when the source already meets provider limits.
+        preserve_video_reference = (
+            model == SEEDANCE_2_5_MODEL_ID
+            and params.get(TASK_PARAMETER) == TASK_REFERENCE_TO_VIDEO
+            and params.get("draft_action", DRAFT_ACTION_OFF) == DRAFT_ACTION_OFF
+            and not params.get("_private_draft_preview")
+        )
 
         def source_key(kind: str, value: Any) -> tuple[str, str]:
             text = str(self._coerce_reference_value(value)).strip()
@@ -12839,7 +12910,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     source = scratch.enter_context(self._cloud_reference_source(kind, value))
                     if kind == "video":
                         path = self._resolve_local_video_path(source)
-                        staged = scratch.enter_context(self._reference_video_upload_path(path, model))
+                        reference_options = {"preserve_original": True} if preserve_video_reference else {}
+                        staged = scratch.enter_context(self._reference_video_upload_path(path, model, **reference_options))
                         prepared[key] = staged, staged.name, None
                         continue
                     if kind == "image":
@@ -12949,8 +13021,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     @staticmethod
     @contextmanager
-    def _reference_video_upload_path(path: Path, model_id: Any) -> Iterator[Path]:
-        """Make a bounded H.264 upload copy when Ark would need a heavy decode."""
+    def _reference_video_upload_path(
+        path: Path, model_id: Any, *, preserve_original: bool = False,
+    ) -> Iterator[Path]:
+        """Prepare a compatible upload copy when the selected task needs one."""
         from _hmb_video_tools import _find_ffmpeg, probe_video
 
         # Select movie demuxers explicitly. FFmpeg can otherwise identify a
@@ -12969,11 +13043,18 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             and 407_696 <= area <= 8_847_360 and .4 <= ratio <= 2.5
         )
         seconds = metadata.get("duration")
+        source_size = path.stat().st_size
         heavy = bool(model_id == SEEDANCE_2_5_MODEL_ID and seconds
-                     and path.stat().st_size * 8 > seconds * SEEDANCE_REFERENCE_VIDEO_COPY_THRESHOLD)
+                     and source_size * 8 > seconds * SEEDANCE_REFERENCE_VIDEO_COPY_THRESHOLD)
+        keep_heavy_original = (
+            preserve_original and seconds is not None and 2 <= seconds <= 30
+            and 24 <= (metadata.get("frame_rate") or 0) <= 60
+            and 0 < source_size <= SEEDANCE_REFERENCE_VIDEO_MAX_BYTES
+        )
         supported_codec = metadata.get("video_codec") in {"h264", "hevc"}
         movie_container = bool({"mov", "mp4"} & set(metadata["container_format"].split(",")))
-        if valid_geometry and not heavy and supported_codec and movie_container and path.suffix.lower() in {".mp4", ".mov"}:
+        if (valid_geometry and (not heavy or keep_heavy_original) and supported_codec
+                and movie_container and path.suffix.lower() in {".mp4", ".mov"}):
             yield path
             return
 
@@ -13097,7 +13178,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             requested_id=requested_id, identifier=identifier)
 
     async def _recover_gateway_timed_out_submission(
-        self, bridge: Any, broker_origin: str, client_request_id: str,
+        self, bridge: Any, broker_origin: str, client_request_id: str, *,
+        preparing_only: bool = False, expected_job_id: str = "",
     ) -> dict[str, Any] | None:
         """Look up the durable reservation for the exact key used by the create call."""
         # Refresh can wait behind the Broker's in-flight provider poll. A
@@ -13109,7 +13191,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             try:
                 response = await asyncio.to_thread(bridge.refresh_job, client_request_id, timeout=timeout)
             except _BrokerError as exc:
-                transient = isinstance(exc, _BrokerUnavailableError) or exc.status_code in (404, 502, 503, 504)
+                if preparing_only:
+                    transient = _broker_submission_is_preparing(exc, broker_origin, task_id=client_request_id)
+                else:
+                    transient = isinstance(exc, _BrokerUnavailableError) or exc.status_code in (404, 502, 503, 504)
                 if timeout == 30.0 or not transient:
                     return None
                 await self._sleep(2.0)
@@ -13119,6 +13204,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return None
         job_id = response.get("job_id") or response.get("id") or response.get("task_id")
         if not isinstance(job_id, str) or not job_id.startswith("job-"):
+            return None
+        if expected_job_id and job_id != expected_job_id:
             return None
         try:
             task = self._normalize_broker_task(response, server_url=broker_origin)
@@ -14267,6 +14354,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
             previous = getattr(_BROKER_NATIVE_SUBMISSION_CONTEXT, "callbacks", None)
             _BROKER_NATIVE_SUBMISSION_CONTEXT.callbacks = (check_before_http, note_rejected, note_started)
+            # Web rerender shares this worker and its cancellation callbacks.
+            # Set an independent, instance-derived opt-in for this transaction.
+            previous_native_draft = getattr(_BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", False)
+            _BROKER_NATIVE_SUBMISSION_CONTEXT.native_draft_preview = (
+                isinstance(self, HMBSeedanceGeneration) and not isinstance(self, _HMBWebRerenderExecution)
+            )
             try:
                 # Capability refreshes happen here. The transport additionally
                 # paces actual POSTs and rechecks this native run after waits.
@@ -14276,6 +14369,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 return result
             finally:
                 _BROKER_NATIVE_SUBMISSION_CONTEXT.callbacks = previous
+                _BROKER_NATIVE_SUBMISSION_CONTEXT.native_draft_preview = previous_native_draft
 
         operation = asyncio.create_task(asyncio.to_thread(invoke_paced_submission))
         try:
@@ -14891,8 +14985,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             try:
                 response = await asyncio.to_thread(bridge.refresh_job, generation_id, timeout=300)
             except _BrokerError as exc:
-                if exc.status_code != 504:
+                preparing = _broker_submission_is_preparing(exc, broker_origin, task_id=generation_id)
+                if exc.status_code != 504 and not preparing:
                     raise
+                if preparing:
+                    await self._sleep(2.0)
                 if (not self._runtime_node_is_live(require_registered=True)
                         or self._authoritative_existing_generation_id() != generation_id):
                     return
@@ -15776,6 +15873,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 if not self._runtime_node_is_live(require_registered=True):
                     return
                 recovered_task = None
+                prior_task_id = _broker_prior_submission_task(exc, broker_origin)
+                if prior_task_id:
+                    # A competing attempt may still need the same uploaded objects.
+                    exc.submission_outcome_unknown = True
                 if isinstance(exc, _CloudReferenceCheckError):
                     exc.with_sources(cloud_display_sources)
                 if getattr(exc, "_hmb_web_submission_not_started", False) is True:
@@ -15810,9 +15911,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         required=False,
                         reason="submission_unknown",
                     )
-                    if exc.status_code == 504 and self._runtime_node_is_live(require_registered=True):
+                    preparing = _broker_submission_is_preparing(exc, broker_origin)
+                    if self._runtime_node_is_live(require_registered=True) and (exc.status_code == 504 or preparing or prior_task_id):
                         recovered_task = await self._recover_gateway_timed_out_submission(
-                            bridge, broker_origin, client_request_id,
+                            bridge, broker_origin, client_request_id, preparing_only=preparing,
+                            expected_job_id=prior_task_id,
                         )
                 elif (
                     exc.status_code is not None
@@ -15977,7 +16080,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     timeout=min(300.0, max(1.0, deadline - now)),
                 )
             except _BrokerError as exc:
-                if exc.status_code != 504 or consecutive_gateway_timeouts == 2:
+                preparing = _broker_submission_is_preparing(exc, broker_origin, task_id=generation_id)
+                if consecutive_gateway_timeouts == 2 or (exc.status_code != 504 and not preparing):
                     raise
                 consecutive_gateway_timeouts += 1
                 remaining = deadline - self._monotonic()

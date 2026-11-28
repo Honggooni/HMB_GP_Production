@@ -1284,6 +1284,7 @@ class _HMBAIBrokerBridge:
         queue_admission: Any = None,
         queue_operation: str = "",
         expected_auth_digest: str = "",
+        prefer_async_draft: bool = False,
     ) -> dict[str, Any]:
         if not path.startswith("/") or path.startswith("//"):
             raise _BrokerProtocolError("FN AI Broker request path is invalid.")
@@ -1303,6 +1304,14 @@ class _HMBAIBrokerBridge:
                 queue_headers = self._queue_admission_headers(queue_admission, queue_operation)
         headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
         headers.update(queue_headers)
+        if prefer_async_draft:
+            if (getattr(_BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", False) is not True
+                    or not submission or method.upper() != "POST" or path != "/api/v1/generate/video"
+                    or queue_admission is not None or not idempotency_key or not isinstance(payload, dict)
+                    or payload.get("client_request_id") != idempotency_key or payload.get("draft") is not True
+                    or payload.get("draft_job_id") or payload.get("my_box_selection")):
+                raise _BrokerProtocolError("Async Draft preference requires an idempotent project Draft create.")
+            headers["Prefer"] = "respond-async"
         if idempotency_key:
             if _TASK_ID_PATTERN.fullmatch(idempotency_key) is None:
                 raise _BrokerProtocolError(
