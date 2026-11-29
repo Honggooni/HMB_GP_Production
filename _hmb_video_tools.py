@@ -263,8 +263,12 @@ def probe_video(path: str | Path, *, allowed_formats: str = "") -> dict[str, Any
         frame_rate = (_positive_media_number(video.get("avg_frame_rate"))
                       or _positive_media_number(video.get("r_frame_rate")))
         audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
-        duration = (_positive_media_number(video.get("duration"))
-                    or _positive_media_number(payload.get("format", {}).get("duration")))
+        duration_text = video.get("duration")
+        duration = _positive_media_number(duration_text)
+        container_duration_text = payload.get("format", {}).get("duration")
+        if duration_text in (None, "", "N/A"):
+            duration_text = container_duration_text
+        duration = duration or _positive_media_number(container_duration_text)
         return {
             "probe_backend": "ffprobe",
             "container_format": str(payload.get("format", {}).get("format_name") or ""),
@@ -274,6 +278,7 @@ def probe_video(path: str | Path, *, allowed_formats: str = "") -> dict[str, Any
             "video_stream_index": int(video.get("index", streams.index(video))),
             "frame_rate": frame_rate,
             "duration": duration,
+            "duration_text": duration_text,
             "has_audio": isinstance(audio, dict),
             "video_codec": str(video.get("codec_name") or ""),
             "pixel_format": str(video.get("pix_fmt") or ""),

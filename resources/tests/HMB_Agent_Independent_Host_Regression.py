@@ -63,6 +63,8 @@ async def exercise(engine, work):
         await send(CreateNodeRequest(node_type=entry.class_name, specific_library_name=schema.name, node_name=name))
         original = engine.node_manager.get_node_by_name(name)
         original.set_parameter_value("prompt", "보존할 Agent 입력")
+        original._set_visible_output("보존할 이전 결과")
+        original._hmb_capture_active_slot()
         options = {key: original.get_parameter_value(key) for key in ("model", "model_provider", "prompt")}
         serialized = await send(SerializeFlowToCommandsRequest(flow_name=engine.context_manager.get_current_flow().name))
         saved = work / "agent.py"
@@ -75,6 +77,16 @@ async def exercise(engine, work):
         await open_view(RunWorkflowFromScratchRequest(file_path=str(saved)))
         restored = engine.node_manager.get_node_by_name(name)
         assert type(restored) is hmb.HMBAgentLibrary and restored is not original
+        assert {key: restored.get_parameter_value(key) for key in options} == options
+        with patch.object(restored, "_run_native_agent_once") as native_run:
+            await restored.aprocess()
+            await restored.aprocess()
+        native_run.assert_not_called()
+        assert restored._hmb_execution_result["status"] == "failed"
+        assert restored._hmb_execution_result["code"] == "SOURCE_UNAVAILABLE"
+        assert restored.parameter_output_values["output"] == ""
+        restored._hmb_capture_active_slot()
+        assert restored._hmb_shot_slots["__hmb_only__"]["outputs"]["output"] == "보존할 이전 결과"
         assert {key: restored.get_parameter_value(key) for key in options} == options
         if "--require-tools" in sys.argv:
             import _hmb_native_agent
@@ -94,7 +106,7 @@ async def exercise(engine, work):
                 else:
                     raise AssertionError("An incompatible preloaded date parser was accepted")
                 assert str(_calculator().tools["calculate"].function("6 * 7")) == "42"
-    print("HMB_PINNED_AGENT=PASS native create/save/reopen, preserved model and wire, Standard absent")
+    print("HMB_PINNED_AGENT=PASS saved authoring preserved; unbound execution blocked before inference; Standard absent")
 
 
 def main():

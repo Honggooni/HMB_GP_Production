@@ -13096,6 +13096,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # Acquire and check every input before issuing the first upload. Keep
             # video files open to the preparation scope and bound in-memory bytes.
             prepared: dict[tuple[str, str], tuple[bytes | Path, str, str | None]] = {}
+            video_durations: dict[tuple[str, str], int] = {}
+            video_slot_durations: dict[int, int] = {}
             memory_left = MAX_IMAGE_BYTES
             spill_dir = None
             fields = (("first_frame", "image", images[:1]), ("last_frame", "image", images[1:2]),
@@ -13116,14 +13118,20 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             for field, kind, index, value in (*local_slots, *remote_slots):
                 try:
                     key = source_key(kind, value)
+                    if kind == "video":
+                        if key not in video_durations:
+                            source = scratch.enter_context(self._cloud_reference_source(kind, value))
+                            path = self._resolve_local_video_path(source)
+                            staged, duration = scratch.enter_context(self._reference_video_upload_path(
+                                path, model, editing=params.get(TASK_PARAMETER) == TASK_VIDEO_EDITING,
+                            ))
+                            video_durations[key] = duration
+                            prepared[key] = staged, staged.name, None
+                        video_slot_durations[index] = video_durations[key]
+                        continue
                     if key in prepared:
                         continue
                     source = scratch.enter_context(self._cloud_reference_source(kind, value))
-                    if kind == "video":
-                        path = self._resolve_local_video_path(source)
-                        staged = scratch.enter_context(self._reference_video_upload_path(path, model))
-                        prepared[key] = staged, staged.name, None
-                        continue
                     if kind == "image":
                         content, mime, name = self._read_image_for_cloud_upload(source, reference_ordinal=index + 1)
                     else:
@@ -13152,6 +13160,21 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                                 if re.fullmatch(r"[\w .()+\[\]-]{1,150}\.[\w]{1,12}", basename):
                                     name = basename
                     raise self._reference_intake_error(field, kind, slot, name, exc) from exc
+            # The broker totals wire slots in selection order, including repeated sources.
+            total_video_duration = 0
+            for index, value in enumerate(videos):
+                total_video_duration += video_slot_durations[index]
+                if total_video_duration > 30_000_000:
+                    if display is None:
+                        display = self._cloud_reference_display_sources(params, include_widget_slots=False)
+                    slot, name = display.get(
+                        ("video_urls", index), (index + 1, self._reference_display_filename(value)),
+                    )
+                    seconds = f"{total_video_duration / 1_000_000:.6f}".rstrip("0").rstrip(".")
+                    reason = _UnsupportedOriginalVideoError(
+                        f"여기까지 참조 영상 합계가 {seconds}초입니다. 참조 영상 합계를 30초 이하로 줄이세요."
+                    )
+                    raise self._reference_intake_error("video_urls", "video", slot, name, reason)
             tos_context = None
             if prepared:
                 tos_fallback = (
@@ -13261,8 +13284,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     @staticmethod
     @contextmanager
-    def _reference_video_upload_path(path: Path, model_id: Any) -> Iterator[Path]:
-        """Validate one Seedance 2.5 video and yield its original path."""
+    def _reference_video_upload_path(
+        path: Path, model_id: Any, *, editing: bool = False,
+    ) -> Iterator[tuple[Path, int]]:
+        """Validate the original video once and yield its path and duration in microseconds."""
+        from fractions import Fraction
         from _hmb_video_tools import probe_video
 
         if model_id != SEEDANCE_2_5_MODEL_ID:
@@ -13289,6 +13315,15 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             raise _UnsupportedOriginalVideoError(
                 f"참조 영상은 {frame_rate:g}fps입니다. 23.8~60fps 범위의 영상 원본을 첨부하세요."
             )
+        try:
+            duration = Fraction(str(metadata.get("duration_text", metadata["duration"])))
+        except (ValueError, ZeroDivisionError):
+            raise _UnsupportedOriginalVideoError("참조 영상의 길이를 확인할 수 없습니다.") from None
+        min_duration = 4 if editing else 2
+        if not min_duration <= duration <= 30:
+            raise _UnsupportedOriginalVideoError(
+                f"참조 영상 길이는 {float(duration):g}초입니다. {min_duration}~30초인 영상 원본을 첨부하세요."
+            )
         width, height = metadata["width"], metadata["height"]
         if not (
             300 <= min(width, height) <= max(width, height) <= 6000
@@ -13302,7 +13337,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         source_args = ["-format_whitelist", formats, "-i", str(path)]
         stream = f"0:{metadata['video_stream_index']}"
         HMBSeedanceGeneration._check_reference_track(source_args, "v", stream=stream)
-        yield path
+        microseconds = duration * 1_000_000
+        yield path, -(-microseconds.numerator // microseconds.denominator)
 
     @staticmethod
     def _delete_temporary_video_uploads(

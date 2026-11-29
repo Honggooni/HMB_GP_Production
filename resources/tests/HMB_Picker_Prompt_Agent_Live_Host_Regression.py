@@ -9,24 +9,19 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 
 ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT", Path(__file__).resolve().parents[2]))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-DEFAULT_STANDARD_ROOT = (
-    Path.home()
-    / "Documents"
-    / "GriptapeNodes"
-    / "libraries"
-    / "griptape-nodes-library-standard"
-)
-if (DEFAULT_STANDARD_ROOT / "griptape_nodes_library" / "agents" / "agent.py").is_file():
-    os.environ.setdefault(
-        "HMB_GRIPTAPE_STANDARD_LIBRARY_PATH",
-        str(DEFAULT_STANDARD_ROOT),
-    )
+STANDARD_ROOT = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH")
+    or os.environ.get("HMB_STANDARD_LIBRARY_ROOT")
+    or Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard")
+STANDARD_AGENT_AVAILABLE = (STANDARD_ROOT / "griptape_nodes_library/agents/agent.py").is_file()
+if STANDARD_AGENT_AVAILABLE:
+    os.environ.setdefault("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH", str(STANDARD_ROOT))
 
 try:
     from griptape_nodes.exe_types.flow import ControlFlow
@@ -47,6 +42,7 @@ except Exception:
     raise SystemExit(0)
 
 import HMBAgentLibrary as agent_library
+from HMBImageAssetLibrary import HMBImageAssetLibrary
 import HMBPromptLibrary as prompt_library
 import HMBVideoPickerLibrary as picker_library
 
@@ -444,28 +440,50 @@ assert edited_disconnect["images"][0]["color_picks"] == ["Green"]
 # PROMPT_OUT has the same late-publication requirement. Use the real Agent
 # target and mutate Prompt state without an enclosing host value-set callback;
 # the explicit retained-mode graph update must refresh Agent.prompt.
-if (DEFAULT_STANDARD_ROOT / "griptape_nodes_library" / "agents" / "agent.py").is_file():
+if STANDARD_AGENT_AVAILABLE:
+    from HMB_Finish_Multishot_Consolidation_Host_Regression import media_fixture
+
     agent = agent_library.HMBAgentLibrary(name=f"LiveAgent_{stamp}")
-    register(flow, agent)
-    connect(target, "PROMPT_OUT", agent, "prompt")
-    prompt_state = target._current_state()
-    prompt_state["videos"][0]["present"] = True
-    prompt_state["videos"][0]["label"] = "late-agent-visible.mp4"
-    # Store the new state through the base hydration path, then publish after
-    # that transaction has ended to reproduce the deferred callback.
-    super(prompt_library.HMBPromptLibrary, target).set_parameter_value(
-        prompt_library.WIDGET_PARAMETER_NAME,
-        prompt_library._json_dumps(prompt_state),
-        initial_setup=True,
+    shot_source = HMBImageAssetLibrary(name=f"LiveShotSource_{stamp}")
+    shot_prompt = prompt_library.HMBPromptLibrary(name=f"LiveShotPrompt_{stamp}")
+    # Direct construction avoids palette setup. Supply the same registration
+    # identity that the native palette gives an ImageAsset publisher.
+    shot_source.metadata.update(library="HMB_GP_Production", node_type="HMBImageAssetLibrary")
+    for node in (agent, shot_source, shot_prompt):
+        register(flow, node)
+    connect(shot_prompt, "PROMPT_OUT", agent, "prompt")
+    shot_prompt._sync_prompt_output_now()
+    assert not shot_prompt.parameter_output_values.get("PROMPT_OUT")
+    catalog = media_fixture(shot_source)
+    connect(shot_source, "SHOT_ASSET_OUT", shot_prompt, "SHOT_ASSET_IN")
+    shot_prompt._hmb_reconcile_shot_routing(catalog)
+    shot_prompt._sync_prompt_output_now()
+    prompt_state = shot_prompt._current_state()
+    assert shot_prompt._hmb_has_verified_execution_shot(prompt_state)
+    late_text = "Late visible update from the bound shot"
+    late_label = "late-agent-visible.mp4"
+    prompt_state["text"]["SCENE_CONTEXT"] = late_text
+    prompt_state["videos"][0].update(present=True, manual=True, label=late_label)
+    prompt_state[prompt_library.UI_EDIT_REVISION_KEY] = (
+        int(prompt_state.get(prompt_library.UI_EDIT_REVISION_KEY) or 0) + 1
     )
-    target._sync_prompt_output_now()
-    visible = target.parameter_output_values["PROMPT_OUT"]
-    assert "late-agent-visible.mp4" in visible
+    prompt_library._store_prompt_shot_document(prompt_state)
+    # Keep the normal edit transaction intact while deferring its requested
+    # publication until the setter has returned.
+    with patch.object(shot_prompt, "_schedule_prompt_sync") as schedule:
+        set_value(shot_prompt, prompt_library.WIDGET_PARAMETER_NAME, prompt_library._json_dumps(prompt_state), "str")
+        schedule.assert_called()
+    assert late_label not in agent.get_parameter_value("prompt")
+    shot_prompt._sync_prompt_output_now()
+    visible = shot_prompt.parameter_output_values["PROMPT_OUT"]
+    assert late_label in visible
+    assert late_text not in visible
     agent_prompt = agent.get_parameter_value("prompt")
-    assert "late-agent-visible.mp4" in agent_prompt
+    assert late_label in agent_prompt
     assert agent_prompt.rstrip("\r\n") == visible.rstrip("\r\n")
-    snapshot = target._hmb_agent_prompt_snapshot(agent_prompt)
+    snapshot = shot_prompt._hmb_agent_prompt_snapshot(agent_prompt)
     assert snapshot["schema"] == "hmb-prompt-paired-snapshot"
+    assert late_text in snapshot["machine_prompt"]
 
 
 # A synchronous publisher subscriber may publish generation g2 while g1 still
@@ -529,7 +547,6 @@ assert reentrant_sink.seen == ["g2-prompt"]
 
 # Scope follows real incoming edges even when an old copy of the node state
 # exists elsewhere in the same SDK document.
-from HMBImageAssetLibrary import HMBImageAssetLibrary
 image_source = HMBImageAssetLibrary(name=f"ImageDirect_{stamp}")
 register(flow, image_source)
 connect(image_source, "IMAGE_ASSET_OUT", hydration_prompt, "IMAGE_ASSET_IN")

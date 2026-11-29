@@ -144,14 +144,21 @@ def _volc_failure_reason(response: Any) -> str:
     if diagnostic is None and isinstance(result, dict):
         diagnostic = result.get("provider_failure_diagnostics")
     projected = isinstance(diagnostic, dict) and diagnostic.get("schema") == "hmb-provider-failure-diagnostics-v1"
-    if projected and diagnostic.get("code") == "InvalidParameter" and isinstance(diagnostic.get("reference_failure"), dict):
-        message = response.get("error")
-        if isinstance(message, str) and re.fullmatch(
-            r"참조 (?:이미지|영상|오디오|미디어) (?:다운로드|처리) 시간 초과 "
-            r"\([\w가-힣 .()·\[\]-]{1,155}\)\. 해당 (?:이미지|영상|오디오|미디어) 파일을 다시 첨부해 주세요\.",
-            message,
-        ):
-            return _broker_safe_error_text(message)
+    reference = diagnostic.get("reference_failure") if projected and diagnostic.get("code") == "InvalidParameter" else None
+    if isinstance(reference, dict):
+        stage, kind = reference.get("stage"), reference.get("kind")
+        if stage in ("download", "process") and kind in ("image", "video", "audio", "media"):
+            media = {"image": "이미지", "video": "영상", "audio": "오디오", "media": "미디어"}[kind]
+            action = "다운로드" if stage == "download" else "처리"
+            name = reference.get("name")
+            filename = _broker_safe_error_text(name) if isinstance(name, str) and re.fullmatch(
+                r"[\w .()·-]{1,155}\.[A-Za-z0-9]{1,8}", name,
+            ) else ""
+            details = [f"파일명 {filename}" if filename else "원본 파일 미확인"]
+            index = reference.get("index")
+            if type(index) is int and 0 <= index <= 9999:
+                details.append(f"Ark 진단 번호 content[{index}]")
+            return f"Ark 참조 {media} {action} 시간 초과 (" + " · ".join(details) + ")."
     error = diagnostic if projected else response.get("error")
     if isinstance(error, dict):
         code = error.get("code")
@@ -1487,7 +1494,7 @@ class _HMBAIBrokerBridge:
         me_result: dict[str, Any] = {}
         try:
             me_result = self._request_json(
-                "GET", "/api/me", payload=None, timeout=3
+                "GET", "/api/me", payload=None, timeout=10 if connect else 3
             )
             logged_in = True
         except _BrokerAuthenticationError:

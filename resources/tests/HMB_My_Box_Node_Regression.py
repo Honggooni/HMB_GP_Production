@@ -456,7 +456,7 @@ class MyBoxNodeTests(unittest.TestCase):
                 node = self.create('Cloud proof ' + kind)
                 cloud = CloudInputFixture(self.folder)
                 node._create_gt_cloud_storage_driver = mock.Mock(return_value=cloud)
-                node._reference_video_upload_path = lambda path, model: nullcontext(path)
+                node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
                 if kind == 'frames':
                     node.set_parameter_value('task', target.TASK_FIRST_LAST_FRAME)
                     node.set_parameter_value('ratio', 'adaptive')
@@ -1852,7 +1852,7 @@ class MyBoxNodeTests(unittest.TestCase):
         self.node.set_parameter_value('draft_action', target.DRAFT_ACTION_OFF)
         self.node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
         cloud = self.use_stock_cloud_fixture(self.node)
-        self.node._reference_video_upload_path = lambda path, model: nullcontext(path)
+        self.node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
         sources = [cloud.images[1], cloud.images[0], cloud.images[1], cloud.video, cloud.audio]
         self.node.set_parameter_value('reference_images', [str(path) for path in sources[:3]])
         self.node.set_parameter_value(target.VIDEO_REFERENCES_PARAMETER, [str(cloud.video)])
@@ -1967,7 +1967,7 @@ class MyBoxNodeTests(unittest.TestCase):
         cloud = self.use_stock_cloud_fixture(node)
         node.set_parameter_value(target.VIDEO_REFERENCES_PARAMETER, [str(cloud.video)])
         node._create_gt_cloud_storage_driver.side_effect = RuntimeError('No approved Cloud storage driver')
-        node._reference_video_upload_path = lambda path, model: nullcontext(path)
+        node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
         node._create_tos_storage_context = mock.Mock(side_effect=forbidden)
         self.run_node(node)
         self.assertFalse(node._execution_succeeded)

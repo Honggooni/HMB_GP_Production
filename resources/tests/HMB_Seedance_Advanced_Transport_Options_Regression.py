@@ -81,7 +81,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
         node = fixture.Node(self.values())
         cloud = CloudInputFixture(Path(node.base.name))
         node._assert_operation_project_selection = Mock()
-        node._reference_video_upload_path = lambda path, model: nullcontext(path)
+        node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
         cloud_driver = Mock()
         node._create_gt_cloud_storage_driver = Mock(return_value=cloud_driver)
         node._temporary_video_uploads = []
@@ -332,7 +332,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                         'image_main_type': 'Character', 'image_sub_type': 'Full Appearance',
                     })
                 node._create_gt_cloud_storage_driver = Mock(return_value=cloud)
-                node._reference_video_upload_path = lambda path, model: nullcontext(path)
+                node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
                 node._prepare_video_references_for_run = t.HMBSeedanceGeneration._prepare_video_references_for_run.__get__(node)
                 node.bridge._request_json = Mock(return_value={'_http_status': 200, 'provider_submitted': False, 'files': []})
                 if kind == 'frames':

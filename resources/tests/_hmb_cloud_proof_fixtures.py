@@ -12,7 +12,7 @@ from PIL import Image
 def movie_bytes():
     from _hmb_video_tools import _find_ffmpeg
     return subprocess.check_output(
-        [_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=854x480:d=0.2",
+        [_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=854x480:r=24:d=4",
          "-an", "-c:v", "libx264", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"],
         timeout=30,
     )

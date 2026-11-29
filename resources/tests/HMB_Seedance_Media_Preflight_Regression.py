@@ -86,11 +86,11 @@ def check_seedance_reference_video_originals():
 
         heavy = folder / "Picker-original.mov"
         generate_video(
-            heavy, "testsrc2=s=854x480:r=24:d=2",
+            heavy, "testsrc2=s=854x480:r=24:d=4",
             "-vf", "noise=alls=50:allf=t+u", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0",
         )
         source_bytes = heavy.read_bytes()
-        assert len(source_bytes) * 8 / 2 > 8_000_000  # Exceeds the former automatic transcode threshold.
+        assert len(source_bytes) * 8 / 4 > 8_000_000  # Exceeds the former automatic transcode threshold.
         drafts_and_tasks = (
             (normal_task, seedance.DRAFT_ACTION_OFF, False),
             (normal_task, seedance.DRAFT_ACTION_PREVIEW, False),
@@ -110,7 +110,7 @@ def check_seedance_reference_video_originals():
         assert all(path.name == heavy.name and content == source_bytes for path, content in uploaded)
         assert heavy.read_bytes() == source_bytes
         with upload_path(heavy, model_25) as prepared:
-            assert prepared == heavy
+            assert prepared == (heavy, 4_000_000)
 
         # Keep the same source bytes at every FPS boundary; only its probe metadata varies.
         metadata = probe_video(heavy)
@@ -131,6 +131,73 @@ def check_seedance_reference_video_originals():
                     assert allowed and result["video_references"][0].endswith(expected_proof(source_bytes))
                     assert len(uploaded) == prior_uploads + 1
             assert heavy.read_bytes() == source_bytes
+
+        for task, duration, allowed in (
+            (normal_task, "1.999999", False),
+            (normal_task, "2", True),
+            (normal_task, "30", True),
+            (normal_task, "30.000001", False),
+            (seedance.TASK_VIDEO_EDITING, "3.999999", False),
+            (seedance.TASK_VIDEO_EDITING, "4", True),
+        ):
+            prior_uploads = len(uploaded)
+            with mock.patch("_hmb_video_tools.probe_video", return_value={**metadata, "duration_text": duration}):
+                try:
+                    result = node._prepare_video_references_for_run({
+                        **common, "task": task, "video_references": [str(heavy)],
+                    }, cloud_driver=cloud)
+                except ValueError as exc:
+                    assert not allowed
+                    assert "참조 영상 1번" in str(exc) and heavy.name in str(exc) and "길이" in str(exc)
+                    assert len(uploaded) == prior_uploads
+                else:
+                    assert allowed and result["video_references"][0].endswith(expected_proof(source_bytes))
+                    assert len(uploaded) == prior_uploads + 1
+
+        repeated = {**common, "task":normal_task, "video_references": [str(heavy)] * 3}
+        with mock.patch("_hmb_video_tools.probe_video", return_value={**metadata, "duration_text": "10"}) as inspect:
+            prior_uploads = len(uploaded)
+            result = node._prepare_video_references_for_run(repeated, cloud_driver=cloud)
+            assert inspect.call_count == 1 and len(uploaded) == prior_uploads + 1 and len(result["video_references"]) == 3
+        with mock.patch("_hmb_video_tools.probe_video", return_value={**metadata, "duration_text": "10.000001"}) as inspect:
+            prior_uploads = len(uploaded)
+            try:
+                node._prepare_video_references_for_run(repeated, cloud_driver=cloud)
+            except ValueError as exc:
+                assert "참조 영상 3번" in str(exc) and heavy.name in str(exc) and "합계" in str(exc)
+                assert "30.000003초" in str(exc)
+            else:
+                raise AssertionError("Overlong aggregate reached the upload path")
+            assert inspect.call_count == 1 and len(uploaded) == prior_uploads
+
+        remote_video = "https://media.invalid/first-reference.mp4"
+
+        async def read_remote_video(url, *, destination, **_):
+            assert url == remote_video
+            destination.write(small_bytes)
+            return b""
+
+        def mixed_video_metadata(path, **_):
+            return {**metadata, "duration_text": "10" if path == heavy else "11"}
+
+        # Local sources are opened first, but the failure must identify the
+        # reference slot that crosses the limit in the Broker's wire order.
+        with (
+            mock.patch.object(node, "_download_external_media", side_effect=read_remote_video) as download,
+            mock.patch("_hmb_video_tools.probe_video", side_effect=mixed_video_metadata) as inspect,
+        ):
+            prior_uploads = len(uploaded)
+            try:
+                node._prepare_video_references_for_run({
+                    **common, "task": normal_task,
+                    "video_references": [remote_video, str(heavy), str(heavy)],
+                }, cloud_driver=cloud)
+            except ValueError as exc:
+                assert "참조 영상 3번" in str(exc) and heavy.name in str(exc) and "합계" in str(exc), str(exc)
+            else:
+                raise AssertionError("Overlong mixed references reached the upload path")
+            assert download.await_count == 1 and inspect.call_count == 2 and len(uploaded) == prior_uploads
+        assert heavy.read_bytes() == source_bytes
 
         for legacy_model in (seedance.SEEDANCE_2_0_MODEL_ID, seedance.SEEDANCE_2_0_FAST_MODEL_ID):
             try:
@@ -480,7 +547,7 @@ with tempfile.TemporaryDirectory() as temporary:
         "auto_publish_local_videos": False, "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_TOS,
     }
     with (
-        mock.patch.object(cloud_node, "_reference_video_upload_path", side_effect=lambda path, model: nullcontext(path)) as staged_video,
+        mock.patch.object(cloud_node, "_reference_video_upload_path", side_effect=lambda path, model, **kwargs: nullcontext((path, 4_000_000))) as staged_video,
         mock.patch.object(cloud_node, "_read_image_for_cloud_upload", wraps=cloud_node._read_image_for_cloud_upload) as read_image,
         mock.patch.object(seedance, "MAX_IMAGE_BYTES", len(image_bytes) + 1),
         mock.patch.object(seedance, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as scratch,
@@ -509,7 +576,7 @@ with tempfile.TemporaryDirectory() as temporary:
     # Proofs for each slot use the original image bytes that this driver received.
     proof_driver = LegacyCloudDriver()
     with mock.patch.object(
-        cloud_node, "_reference_video_upload_path", side_effect=lambda path, model: nullcontext(path),
+        cloud_node, "_reference_video_upload_path", side_effect=lambda path, model, **kwargs: nullcontext((path, 4_000_000)),
     ):
         tested = cloud_node._prepare_video_references_for_run(
             dict(cloud_params, _hmb_cloud_reference_proof_v1=True), cloud_driver=proof_driver,

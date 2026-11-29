@@ -119,6 +119,26 @@ async def exercise(engine, directory):
         agent = create("HMBAgentLibrary", "Synthetic Agent manager")
         finish = create("HMBFinishLookLibrary", "Synthetic Finish manager")
         gens = [create("HMBSeedanceGeneration", f"Opaque Generator {9-number}") for number in range(1, 6)]
+
+        unbound = prompts._normalize_state(prompts._default_widget_state())
+        unbound["text"].update(korean_shot_fields(1))
+        prompt._hmb_write_merged_prompt_state(prompts._json_dumps(unbound))
+        old_output = "Saved standalone Prompt output"
+        prompts.set_output(prompt, "PROMPT_OUT", old_output)
+        prompts.set_output(prompt, prompts.SHOT_IMAGE_OUTPUT_PARAMETER_NAME, ["saved-image"])
+        prompts.set_output(prompt, prompts.SHOT_VIDEO_OUTPUT_PARAMETER_NAME, ["saved-video"])
+        await prompt.aprocess()
+        assert prompt.parameter_output_values["PROMPT_OUT"] == ""
+        assert prompt.parameter_output_values[prompts.SHOT_IMAGE_OUTPUT_PARAMETER_NAME] == []
+        assert prompt.parameter_output_values[prompts.SHOT_VIDEO_OUTPUT_PARAMETER_NAME] == []
+        assert prompt._current_state()["text"] == unbound["text"]
+        try:
+            prompt._hmb_agent_prompt_snapshot(old_output)
+        except prompts._ShotRoutingContractError:
+            pass
+        else:
+            raise AssertionError("Unbound Prompt produced a runnable machine prompt")
+
         catalog_document = dict(channel_uuid=CHANNEL, generation=10,
             shots=[dict(shot_uuid=row["shot_uuid"], number=row["number"], name=row["name"], revision=10)
                 for row in SHOTS])

@@ -105,6 +105,35 @@ class ErrorDetailTests(unittest.TestCase):
                          "code": "", "http_status": 400, "hint": "provider_content_rejected"})
         self.assertIn("사유 미확인", task["error_details"])
 
+    def test_ark_diagnostic_index_is_not_presented_as_an_input_slot(self):
+        legacy = (
+            "참조 영상 처리 시간 초과 (content[15] · 파일명 미확인). "
+            "해당 영상 파일을 다시 첨부해 주세요."
+        )
+        diagnostic = {"schema": "hmb-provider-failure-diagnostics-v1", "code": "InvalidParameter",
+                      "reference_failure": {"kind": "video", "stage": "process", "index": 15}}
+        task = self.task(error=legacy, result={"provider_failure_diagnostics": diagnostic})
+        detail = task["error_details"]
+        self.assertIn("Ark 참조 영상 처리 시간 초과", detail)
+        self.assertIn("Ark 진단 번호 content[15]", detail)
+        self.assertIn("원본 파일 미확인", detail)
+        self.assertNotIn("다시 첨부", detail)
+        self.assertEqual((task["id"], task["status"], task["terminal"]), ("job-diag", "failed", True))
+
+    def test_only_structured_reference_filename_and_bounded_index_are_displayed(self):
+        diagnostic = {"schema": "hmb-provider-failure-diagnostics-v1", "code": "InvalidParameter",
+                      "reference_failure": {"kind": "image", "stage": "download", "name": "cage_v2.png"}}
+        confirmed = self.task(provider_failure_diagnostics=diagnostic, error="untrusted broker text")
+        self.assertIn("Ark 참조 이미지 다운로드 시간 초과 (파일명 cage_v2.png)", confirmed["error_details"])
+        for invalid_index in (True, "15", -1, 10000):
+            with self.subTest(index=invalid_index):
+                invalid = deepcopy(diagnostic)
+                invalid["reference_failure"].update(name="https://private.invalid/cage.png?secret=canary", index=invalid_index)
+                task = self.task(provider_failure_diagnostics=invalid, error="guessed-file.png")
+                self.assertIn("원본 파일 미확인", task["error_details"])
+                for value in ("canary", "guessed-file.png", "content["):
+                    self.assertNotIn(value, task["error_details"])
+
     def test_validation_detail_preserves_field_not_input_or_context(self):
         task = self.task(detail=[{"loc": ["body", "resolution"], "msg": "Unsupported 1080p", "type": "value_error",
                                  "input": "private-input-canary", "ctx": {"secret": "private-context-canary"}}])
@@ -157,6 +186,20 @@ class ErrorDetailTests(unittest.TestCase):
         self.assertTrue(task["terminal"])
         self.assertEqual(len(opener.calls), 1)
         self.assertTrue(opener.calls[0][1].endswith("/job-diag/refresh"))
+
+    def test_initial_broker_connection_allows_a_slow_read_without_creating_a_task(self):
+        bridge = target._HMBAIBrokerBridge()
+        with mock.patch.object(bridge, "_request_json", return_value={}) as request:
+            self.assertTrue(bridge.account_snapshot(connect=True).connected)
+            self.assertTrue(bridge.account_snapshot(connect=False).connected)
+        self.assertEqual(request.call_args_list, [
+            mock.call("GET", "/api/me", payload=None, timeout=10),
+            mock.call("GET", "/api/me", payload=None, timeout=3),
+        ])
+        with mock.patch.object(bridge, "_request_json", side_effect=target._BrokerUnavailableError("slow read")) as request:
+            with self.assertRaises(target._BrokerUnavailableError):
+                bridge.account_snapshot(connect=True)
+        request.assert_called_once_with("GET", "/api/me", payload=None, timeout=10)
 
     def test_cloud_project_files_use_authored_slots_and_do_not_echo_server_values(self):
         private_url = "https://secret-user:secret-login@private.invalid/folder/두번째.mp4?sig=secret-sig#secret-fragment"
