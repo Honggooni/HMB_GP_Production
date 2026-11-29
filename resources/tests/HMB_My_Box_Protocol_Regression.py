@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from email.message import Message
 import hashlib
 import io
@@ -157,6 +157,41 @@ rejects(lambda: box.prepare_invocation(PAYLOAD, selection=SELECTION, title="", c
 rejects(lambda: box.prepare_invocation(PAYLOAD, selection=SELECTION, title="개인", client_request_id=TID))
 rejects(lambda: box.prepare_invocation(dict(PAYLOAD, seed=float("nan")), selection=SELECTION, title="개인", client_request_id=CID))
 
+# Retired models are valid history. Fresh private requests are pinned to the
+# sole company provider and active model at both preparation and submission.
+retired_models = ("doubao-seedance-2-0-260128", "doubao-seedance-2-0-fast-260128")
+for provider, model in [*((PAYLOAD["provider"], old) for old in retired_models),
+                        ("griptape", PAYLOAD["model"])]:
+    bridge, client = ready()
+    old_wire = dict(INVOCATION.payload(), provider=provider, model=model, draft=False)
+    rejects(lambda: box.prepare_invocation(old_wire, selection=SELECTION,
+        title=old_wire["my_box_title"], client_request_id=CID), "MY_BOX_UNSUPPORTED")
+    old_invocation = replace(INVOCATION, provider=provider, model=model, _payload_json=box._json(old_wire))
+    rejects(lambda: client.create(old_invocation), "MY_BOX_UNSUPPORTED")
+    check([(method, path) for method, path, _ in bridge.calls] == [("GET", box.API + "/capabilities")])
+    if model in retired_models:
+        bridge.job["model"] = model
+        check(client.detail(TID, selection=SELECTION)["model"] == model)
+        check(client.refresh(TID, selection=SELECTION, client_request_id=CID)["model"] == model)
+        check(not any(path == "/api/v1/generate/video" for _, path, _ in bridge.calls))
+
+# Stock-only controls cannot leak into a fallback flat request. The legacy
+# editing and extension tasks retain their existing automatic length.
+for overrides in ({"duration": -1}, {"duration_seconds": -1},
+                  {"image_urls": [], "audio_urls": ["https://media.example.test/voice.wav"]}):
+    flat = dict(INVOCATION.payload(), draft=False, **overrides)
+    rejects(lambda: box.prepare_invocation(flat, selection=SELECTION,
+        title=flat["my_box_title"], client_request_id=CID), "MY_BOX_UNSUPPORTED")
+    bridge, client = ready()
+    rejects(lambda: client.create(replace(INVOCATION, _payload_json=box._json(flat))), "MY_BOX_UNSUPPORTED")
+    check([(method, path) for method, path, _ in bridge.calls] == [("GET", box.API + "/capabilities")])
+
+for task in ("Video Editing", "Video Extension"):
+    editing = dict(PAYLOAD, draft=False, hmb_generation_task=task, duration_seconds=-1,
+                   image_urls=[], video_urls=["https://media.example.test/video.mp4"])
+    invocation = box.prepare_invocation(editing, selection=SELECTION, title="기존 영상 길이", client_request_id=CID)
+    check(invocation.payload()["duration_seconds"] == -1)
+
 # No construction I/O; GET never creates. Explicit creation uses one owner-bound
 # POST only if the queried workspace does not already exist.
 bridge = Bridge()
@@ -284,6 +319,7 @@ bridge, client = ready()
 bridge._opener = Opener()
 check(client.download_info(COMPLETE).url == COMPLETE["download_url"])
 check(client.download_result(COMPLETE) == VIDEO)
+check(client.download_stock_final_result(COMPLETE) == (VIDEO, "mov"))
 request = bridge._opener.calls[0][0]
 check(request.get_method() == "GET" and request.get_header("Authorization") == "Bearer OFFLINE_TEST_TOKEN")
 check(request.full_url.endswith("/media?download=1"))
@@ -385,6 +421,26 @@ STATE = {"schema": box.DRAFT_FINAL_SCHEMA, "version": 1, "state": "available", "
 check(box.parse_draft_final_state(COMPLETE) is None)
 check(box.parse_draft_final_state(dict(COMPLETE, draft_final=STATE)) == STATE)
 check(len(STATE["final_client_request_id"]) == 45)
+stock_final_body = {"model": "dreamina-seedance-2-5-260628", "resolution": "4k",
+    "content": [{"type": "draft_task", "draft_task": {"id": "cgt-20991129121112-arkdraft"}}],
+    "output_format": "mov", "watermark": False, "return_last_frame": False}
+stock_final_wire = {"provider": PAYLOAD["provider"], "model": PAYLOAD["model"], "draft_job_id": TID,
+    box.STOCK_FIELD: {"payload": stock_final_body, "cloud_proofs": []}}
+stock_final_invocation = box.prepare_invocation(stock_final_wire, selection=SELECTION, title="개인 검증",
+    client_request_id=STATE["final_client_request_id"])
+check(stock_final_invocation.payload()[box.STOCK_FIELD]["payload"] == stock_final_body)
+for field, bad in (("output_format", "avi"), ("watermark", "false"), ("return_last_frame", 1), ("watermark", None)):
+    bridge = Bridge()
+    bridge.capability = copy.deepcopy(new_caps)
+    client = box.MyBoxBroker(bridge)
+    client.capabilities()
+    wire = stock_final_invocation.payload()
+    wire[box.STOCK_FIELD]["payload"][field] = bad
+    rejects(lambda: box.prepare_invocation(wire, selection=SELECTION, title="개인 검증",
+        client_request_id=STATE["final_client_request_id"]), "MY_BOX_UNSUPPORTED")
+    forged = replace(stock_final_invocation, _payload_json=box._json(wire))
+    rejects(lambda: client.create(forged), "MY_BOX_UNSUPPORTED")
+    check([method for method, _, _ in bridge.calls] == ["GET"], "Malformed Stock Final reached owner lookup or create")
 for key in STATE:
     state = copy.deepcopy(STATE)
     state.pop(key)

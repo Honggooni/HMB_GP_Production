@@ -100,11 +100,20 @@ class ResponseBridge:
         raise AssertionError("Recovery must not submit a render")
 
 
+class SavedLookupFailureBridge(ResponseBridge):
+    def refresh_job(self, job_id, **_kwargs):
+        self.lookups.append(job_id)
+        raise self.response
+
+
 class TimedOutCreateBridge(ResponseBridge):
     def __init__(self, *responses):
         super().__init__(None)
         self.responses = iter(responses)
         self.create_key = ""
+
+    def require_seedance_features(self, *, output_format, **_kwargs):
+        return output_format
 
     def generate_seedance(self, payload, **_kwargs):
         self.create_count += 1
@@ -122,7 +131,8 @@ class TimedOutCreateBridge(ResponseBridge):
 async def run_timed_out_create(bridge):
     node = node_with_checkpoint(task_id="")
     node._manual_agent_prompt_source = lambda: None  # Text-only fixture has no upstream Agent.
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
+    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
+    node.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)
     node.set_parameter_value(target.TASK_PARAMETER, target.TASK_TEXT_ONLY)
     node.set_parameter_value("prompt", "synthetic request")
     node.set_parameter_value("duration", 5)
@@ -193,6 +203,33 @@ async def verify_recovery():
     await node._refresh_async()
     assert bridge.create_count == 0 and bridge.lookups == ["job-already-created"] * 2
     assert node._generation_recovery_state()["terminal"]
+
+    # A server response during Refresh is separate from the saved job failure.
+    terminal_id = "job-known-terminal"
+    original_error = "Reference video processing timed out"
+    for code, expected in (
+        (404, "The Broker could not return this saved job (HTTP 404)."),
+        (403, "The Broker denied access to this saved job (HTTP 403)."),
+        (None, "Refresh could not contact the Broker."),
+    ):
+        node = node_with_checkpoint(terminal_id, "broker_task")
+        node._set_generation_recovery_checkpoint(
+            stage="terminal", task_id=terminal_id, task_identity="broker_task",
+            status="failed", terminal=True,
+        )
+        node._restore_generation_recovery_preview()
+        node.parameter_output_values.update(
+            generation_id=terminal_id, generation_status="failed",
+            provider_response={"status": "failed", "terminal": True, "error_details": original_error},
+        )
+        bridge = SavedLookupFailureBridge(target._BrokerError("test lookup failure", status_code=code))
+        node._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
+        await node._refresh_async()
+        details = node._set_status_results.call_args.kwargs["result_details"]
+        assert expected in details and original_error in details and terminal_id in details
+        assert bridge.create_count == 0 and set(bridge.lookups) == {terminal_id}
+        checkpoint = node._generation_recovery_state()
+        assert checkpoint["terminal"] is True and checkpoint["task_id"] == terminal_id
 
     # The canonical failed job recovered after an unknown POST unlocks Run,
     # while keeping the ID as terminal history. Refresh never creates a job.

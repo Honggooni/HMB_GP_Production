@@ -11,7 +11,9 @@ try{
  for(const kind of (baseline?['single_selection_drop_first','drop_first','late_first','callback_throw','callback_reject']:['single_selection_drop_first','drop_first','late_first','no_event','scope_changed','disposed','callback_throw','callback_reject','lease_recreated','expired_timer','late_after_deadline',...structuredCases])){
   const context=await browser.newContext({viewport:{width:1450,height:950}}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',r=>{if(r.request().url()==='http://127.0.0.1/authority-timeout')return r.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'});proof.external_requests++;return r.abort()});
-  await page.clock.install({time:new Date(0)});await page.goto('http://127.0.0.1/authority-timeout');await page.clock.pauseAt(new Date(1000));
+  await page.clock.install({time:new Date(0)});
+  await page.clock.pauseAt(new Date(60_000));
+  await page.goto('http://127.0.0.1/authority-timeout');
   await page.evaluate(async({main,bridge,kind})=>{const imp=s=>import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(s)))),m=await imp(main),b=await imp(bridge),id=n=>`80000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
    document.body.innerHTML='<article class="react-flow__node" data-id="Timeout Asset" style="width:1300px"><div id="asset"></div><div data-parameter-name="HMB_IMAGE_ASSET_THUMBNAIL_PATCH"><div id="carrier"></div></div></article>';
    const f={m,b,kind,id,requests:[],writes:[],userSelections:0,node:document.querySelector('article'),main:document.getElementById('asset'),carrier:document.getElementById('carrier'),closed:false};

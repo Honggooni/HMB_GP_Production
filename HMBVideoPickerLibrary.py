@@ -16653,7 +16653,7 @@ class HMBVideoPickerLibrary(DataNode):
     def _hmb_shot_edit_locks_changed(self):
         if getattr(self, "workflow", None) and not getattr(self, "_hmb_node_deleted", False):
             state = self._picker_state()
-            flags = _shot_routing.source_shot_status_fields(self, state)
+            flags = _shot_routing.source_shot_status_fields(self, state, require_render=True)
             revision = self._retain_picker_shot_status(state, flags)
             _shot_routing.publish_source_widget_view(self, WIDGET_STATE_PARAMETER,
                 {**state, **flags, "picker_shot_status_revision": revision})
@@ -18839,7 +18839,7 @@ class HMBVideoPickerLibrary(DataNode):
             incoming["pending_action"] = ""
             incoming["pending_action_id"] = ""
             result = _parse_state(incoming)
-            view = _shot_routing.source_shot_status_fields(self, result)
+            view = _shot_routing.source_shot_status_fields(self, result, require_render=True)
             revision = self._retain_picker_shot_status(result, view)
             if any(view.values()):
                 result.update(view)

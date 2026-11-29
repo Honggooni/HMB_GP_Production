@@ -323,7 +323,7 @@ class ErrorDetailTests(unittest.TestCase):
         node._submission_start_is_authorized = lambda **kwargs: True
         node._output_file = SimpleNamespace(build_file=lambda: object(), _default_filename="output.mp4")
         node._get_parameters = lambda: {
-            "resume_generation_id": "", "model_id": target.SEEDANCE_2_0_MODEL_ID,
+            "resume_generation_id": "", "model_id": target.SEEDANCE_2_5_MODEL_ID,
             target.TASK_PARAMETER: target.TASK_REFERENCE_TO_VIDEO, "output_format": "mp4", "return_last_frame": False,
             "generation_timeout_seconds": 600, "poll_interval_seconds": 5, "reference_images": [titan, titan],
         }
@@ -346,7 +346,10 @@ class ErrorDetailTests(unittest.TestCase):
         def submit(payload, *, timeout, **kwargs):
             self.assertEqual(payload["image_urls"], staged)
             return bridge._request_json("POST", "/api/v1/generate/video", payload=payload, timeout=timeout, submission=True)
-        node._ensure_broker_connected = mock.AsyncMock(return_value=SimpleNamespace(generate_seedance=submit))
+        node._ensure_broker_connected = mock.AsyncMock(return_value=SimpleNamespace(
+            generate_seedance=submit,
+            require_seedance_features=lambda *, output_format, **_kwargs: output_format,
+        ))
         with mock.patch.object(target._broker_transport, "_broker_load_token", return_value="secret-login"), \
                 mock.patch.object(target, "_negotiate_cloud_reference_proof", new_callable=mock.AsyncMock, return_value=True), \
                 mock.patch.object(target, "_resolve_mp4_decode_verifier", return_value=SimpleNamespace(executable="fake", backend="regression")):

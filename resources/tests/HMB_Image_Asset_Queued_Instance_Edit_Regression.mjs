@@ -12,7 +12,9 @@ try{
  for(const kind of ['rapid_twenty','copy_delete','repeat_copy_remove','session_failure','busy_recover','busy_auto_recover','bounded_read_failure','unknown_ack','foreign_owner','dispose']){
   const context=await browser.newContext({viewport:{width:1450,height:950}}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',r=>{if(r.request().url()==='http://127.0.0.1/instance-edit')return r.fulfill({contentType:'text/html',body:'<!doctype html><body></body>'});result.external_requests++;return r.abort()});
-  await page.clock.install({time:new Date(0)});await page.goto('http://127.0.0.1/instance-edit');await page.clock.pauseAt(new Date(1000));
+  await page.clock.install({time:new Date(0)});
+  await page.clock.pauseAt(new Date(60_000));
+  await page.goto('http://127.0.0.1/instance-edit');
   await setupImageAssetQueueFixture(page,main,bridge,kind);
   await page.evaluate(()=>{fixture.copy(fixture.originalIds[0]);fixture.copy(fixture.originalIds[0]);});
   await page.clock.runFor(200);assert.equal((await snapshot(page)).writes,0,'collect before send');

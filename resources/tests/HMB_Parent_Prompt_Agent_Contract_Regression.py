@@ -248,6 +248,7 @@ def exercise_agent_route(
         ("stale-a", "stale-b") if policy_failure else ("", "")
     )
     node._hmb_native_calls_this_process = 0
+    node.parameter_values = {}
     node.parameter_output_values = {
         "agent": {"stale": True},
         "output": "stale visible output",
@@ -315,6 +316,21 @@ def exercise_agent_route(
             }
 
     paired_source = PairedPromptSource()
+    subscription = {
+        "schema": "hmb-shot-channel-subscription", "version": 1, "participant_kind": "agent",
+        "enabled": direct_prompt_edge, "channel_uuid": "11111111-1111-4111-8111-111111111111",
+        "shot_uuid": "22222222-2222-4222-8222-222222222222", "shot_number": 1, "shot_name": "Shot 1",
+    }
+    paired_source._hmb_shot_channel_subscription = lambda: {**subscription, "participant_kind": "prompt"}
+    paired_source._hmb_agent_shot_context = lambda value: {
+        "schema": agent._AGENT_SHOT_CONTEXT_SCHEMA, "version": agent._AGENT_SHOT_CONTEXT_VERSION,
+        **{key: subscription[key] for key in ("channel_uuid", "shot_uuid", "shot_number", "shot_name")},
+        "prompt_generation": 1, "visible_prompt_sha256": hashlib.sha256(value.encode()).hexdigest(),
+        "image_media_sha256": "a" * 64, "video_media_sha256": "b" * 64,
+    }
+    node._refresh_agent_shot_route = lambda *, strict: {"ok": True, "code": "ready"}
+    node._hmb_shot_channel_subscription = lambda: subscription
+    node._assert_exact_prompt_shot_route = lambda: subscription
 
     def canonical_prompt_topology(self):
         setattr(
@@ -377,6 +393,12 @@ def exercise_agent_route(
         assert node._hmb_runtime_prompt == ""
         return (False, False, 0, 0, 0, False, len(policy_loads), 0)
     except StopIteration as stop:
+        if not direct_prompt_edge:
+            assert stop.value is None
+            assert observations == policy_loads == secured == []
+            assert node.parameter_output_values["output"] == ""
+            assert node._hmb_execution_result_snapshot()["message"] == agent._HMB_AGENT_SHOT_REQUIRED_MESSAGE
+            return (False, False, 0, 0, 0, False, 0, 0)
         assert stop.value == "native-complete"
 
     assert len(observations) == 1
@@ -401,21 +423,21 @@ def exercise_agent_route(
 compiled_prompt_copy = prompt._build_data_only_prompt_package(
     prompt._default_widget_state()
 )
-native_route = (False, False, 0, 0, 0, False, 0, 1)
+unbound_route = (False, False, 0, 0, 0, False, 0, 0)
 hmb_route = (True, True, 2, 4, 4, True, 1, 1)
 
 assert exercise_agent_route(
     compiled_prompt_copy,
     direct_prompt_edge=False,
-) == native_route
+) == unbound_route
 assert exercise_agent_route(
     "HMB_GP_Production\nTARGET GENERATOR:\nIMAGE SOURCE:\nVIDEO SOURCE:\n",
     direct_prompt_edge=False,
-) == native_route
+) == unbound_route
 assert exercise_agent_route(
     "ordinary standalone Agent request",
     direct_prompt_edge=False,
-) == native_route
+) == unbound_route
 
 # The paired transport still requires non-empty visible and machine snapshots,
 # but Agent treats every non-empty Prompt-owned document as opaque authored data.
@@ -613,9 +635,14 @@ assert {
 }
 foreign_blob = json.dumps(foreign_state, ensure_ascii=False, sort_keys=True)
 foreign_visible = prompt_node.parameter_output_values["PROMPT_OUT"]
-foreign_compiled = prompt_node._hmb_agent_prompt_snapshot(
-    foreign_visible
-)["machine_prompt"]
+assert foreign_visible == ""
+try:
+    prompt_node._hmb_agent_prompt_snapshot(foreign_visible)
+except prompt._ShotRoutingContractError:
+    pass
+else:
+    raise AssertionError("Foreign sources activated an unbound Prompt")
+foreign_compiled = prompt._build_data_only_prompt_package(foreign_state)
 for preserved_token in (
     "KEEP_FOREIGN_ASSET_INTENT",
     "KEEP_FOREIGN_PICKER_INTENT",

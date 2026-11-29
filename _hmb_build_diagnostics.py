@@ -65,6 +65,7 @@ RUNTIME_FILE_PATHS = (
     "_hmb_library_bootstrap.py", "_hmb_deletion_guard.py", "_hmb_connection_management.py", "_hmb_workflow_migration.py", "_hmb_workflow_serialization_compat.py", "_hmb_project.py", "_hmb_review.py", "_hmb_web_rerender.py", "_hmb_shot_routing.py", "_hmb_mp4_verify.py", "_hmb_common.py",
     "_hmb_node_controls.py",
     "_hmb_broker_transport.py",
+    "_hmb_seedance_stock_request.py",
     "_hmb_color_lut.py", "_hmb_client_review_media.py", "_hmb_color_lut_usage.py", "_hmb_screen_space.py", "_hmb_video_tools.py",
     "_hmb_cgt.py", "_hmb_shot_basket.py",
     "_hmb_image_bash_compat.py", "_hmb_image_bash_render.py", "_hmb_image_bash_state.py",
@@ -149,10 +150,14 @@ def _expected_records(value: Any, *, historical: bool = False) -> list[dict[str,
         seen.add(name)
         rows.append({"path": name, "bytes": row["bytes"], "sha256": _sha(row["sha256"])})
     current_paths = set(RUNTIME_FILE_PATHS)
-    before_private_agent = {name for name in current_paths if not name.startswith("_hmb_native_agent/")}
+    before_stock_request = current_paths - {"_hmb_seedance_stock_request.py"}
+    before_private_agent = {name for name in before_stock_request if not name.startswith("_hmb_native_agent/")}
     before_review_media = before_private_agent.difference(_REVIEW_MEDIA_FILES, {"_hmb_client_review_media.py"})
     if seen != current_paths and not (
-        historical and seen in (before_private_agent, before_review_media, before_review_media - {"_hmb_shot_basket.py"})
+        historical and seen in (
+            before_stock_request, before_private_agent, before_review_media,
+            before_review_media - {"_hmb_shot_basket.py"},
+        )
     ):
         raise ValueError("incomplete_inventory")
     return rows

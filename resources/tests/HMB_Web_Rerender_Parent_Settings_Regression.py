@@ -131,6 +131,8 @@ class ParentSettingsRegression(unittest.TestCase):
             self.assertEqual(settings["task"], task)
             self.assertEqual(context["duration"], duration)
         for settings in ({**wire_settings(), "model": "retired-or-invented"},
+                         {**wire_settings(), "model": g.SEEDANCE_2_0_MODEL_ID},
+                         {**wire_settings(), "model": g.SEEDANCE_2_0_FAST_MODEL_ID},
                          {**wire_settings(), "omni_reference_task_type": "invented"},
                          {**wire_settings(), "input_mode": "Text Only"},
                          {**wire_settings(), "resolution": "1080p"}):
@@ -138,11 +140,11 @@ class ParentSettingsRegression(unittest.TestCase):
                 g._web_rerender_parent_execution_settings(settings)
 
     def test_scalar_aliases_map_without_defaults_in_context(self):
-        wire = {"model": g.SEEDANCE_2_0_MODEL_ID, "input_mode": g.INPUT_MODE_TEXT_ONLY,
-                "resolution": "1080p", "duration": -1, "ratio": "9:16", "generate_audio": False}
+        wire = {"model": g.SEEDANCE_2_5_MODEL_ID, "input_mode": g.INPUT_MODE_TEXT_ONLY,
+                "resolution": "1080p", "duration": 5, "ratio": "9:16", "generate_audio": False}
         validated = web.parent_generation_settings(freeze_command(worker_fixture.command(), wire))
         settings, context = g._web_rerender_parent_execution_settings(validated)
-        self.assertEqual((settings["resolution"], settings["duration"], settings["ratio"]), ("1080p", -1, "9:16"))
+        self.assertEqual((settings["resolution"], settings["duration"], settings["ratio"]), ("1080p", 5, "9:16"))
         self.assertNotIn("priority", context)
         self.assertNotIn("output_format", context)
 

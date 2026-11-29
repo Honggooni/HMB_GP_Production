@@ -16,6 +16,120 @@ STANDARD = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH",
                                Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"))
 
 
+async def check_stock_seedance_wire():
+    """Run the pinned Standard builder against HMB's company Broker envelope."""
+    import httpx
+
+    def forbidden_network(*args, **kwargs):
+        raise AssertionError("Preparing the Stock request must not call a provider or upload media.")
+
+    with (
+        patch.object(sys, "path", [str(STANDARD), *sys.path]),
+        patch.object(httpx.AsyncClient, "request", side_effect=forbidden_network),
+        patch.object(httpx.Client, "request", side_effect=forbidden_network),
+    ):
+        from _hmb_seedance_stock_request import STOCK_REQUEST_FIELD, build_stock_request
+        from griptape_nodes_library.video import seedance_2_5_video_generation as stock
+
+        assert Path(stock.__file__).resolve().is_relative_to(STANDARD.resolve())
+        cloud_host = "gtcazureservicesaprod.blob.core.windows.net"
+        references = [
+            (kind, f"https://{cloud_host}/fixtures/{kind}-{number}?sig=synthetic", f"{number:064x}", 100 + number)
+            for kind, indexes in (("image", range(1, 8)), ("video", range(8, 11)))
+            for number in indexes
+        ]
+        values = {
+            "project_id": "superwings12", "project_name": "슈퍼윙즈12",
+            "client_request_id": "hmb-" + "1" * 32, "hmb_generation_mode": "shot",
+            "task": "Reference to Video", "prompt": "Preserve {{TITLE}} and OFF 0.",
+            "resolution": "480p", "aspect_ratio": "16:9", "duration_seconds": 5,
+            "draft": True, "output_format": "mov", "generate_audio": False,
+            "return_last_frame": False, "watermark": False,
+        }
+        for kind in ("image", "video"):
+            values[kind + "_urls"] = [
+                f"{url}#hmb-v1={digest}:{size}"
+                for ref_kind, url, digest, size in references if ref_kind == kind
+            ]
+        draft = await build_stock_request(values, cloud_host=cloud_host)
+        content = [{"type": "text", "text": values["prompt"]}]
+        for kind, url, _, _ in references:
+            name = kind + "_url"
+            content.append({"type": name, name: {"url": url}, "role": "reference_" + kind})
+        assert draft[STOCK_REQUEST_FIELD] == {
+            "payload": {
+                "model": "dreamina-seedance-2-5-260628", "content": content, "draft": True,
+                "resolution": "480p", "ratio": "16:9", "duration": 5,
+                "output_format": "mov", "generate_audio": False, "return_last_frame": False,
+                "watermark": False, "omni_reference_task_type": "reference",
+            },
+            "cloud_proofs": [
+                {"content_index": index, "bytes": size, "sha256": digest}
+                for index, (_, _, digest, size) in enumerate(references, 1)
+            ],
+        }
+        assert draft["client_request_id"] == values["client_request_id"]
+        assert draft["project_id"] == values["project_id"]
+        assert "image_urls" not in draft and "video_urls" not in draft
+        authored_mp4 = {"output_format": "mp4", "watermark": True, "return_last_frame": True}
+        mp4_draft = await build_stock_request({**values, **authored_mp4}, cloud_host=cloud_host)
+        expected_mp4 = {**draft[STOCK_REQUEST_FIELD],
+                        "payload": {**draft[STOCK_REQUEST_FIELD]["payload"], **authored_mp4}}
+        assert mp4_draft[STOCK_REQUEST_FIELD] == expected_mp4
+
+        normal = {key: value for key, value in values.items() if key not in {"draft", "image_urls", "video_urls"}}
+        audio_url = f"https://{cloud_host}/fixtures/audio.wav?sig=synthetic"
+        normal.update(hmb_generation_mode="only", resolution="720p", duration_seconds=-1,
+                      audio_urls=[f"{audio_url}#hmb-v1={'a' * 64}:192044"])
+        result = (await build_stock_request(normal, cloud_host=cloud_host))[STOCK_REQUEST_FIELD]
+        assert result["payload"]["duration"] == -1
+        assert result["payload"]["content"] == [
+            content[0], {"type": "audio_url", "audio_url": {"url": audio_url}, "role": "reference_audio"},
+        ]
+        assert result["cloud_proofs"] == [{"content_index": 1, "bytes": 192044, "sha256": "a" * 64}]
+
+        prompt_only = {key: value for key, value in normal.items() if key != "audio_urls"}
+        prompt_only.update(task="First/Last Frame", aspect_ratio="adaptive")
+        for draft_mode in (False, True):
+            selected = {**prompt_only, "draft": draft_mode}
+            empty_frames = await build_stock_request(selected, cloud_host=cloud_host)
+            text_only = await build_stock_request({**selected, "task": "Text to Video"}, cloud_host=cloud_host)
+            assert empty_frames == {**text_only, "hmb_generation_task": "First/Last Frame"}
+            assert empty_frames[STOCK_REQUEST_FIELD]["payload"]["content"] == [content[0]]
+            assert empty_frames[STOCK_REQUEST_FIELD]["cloud_proofs"] == []
+
+        with_frame = await build_stock_request({**prompt_only, "first_frame": values["image_urls"][:1]},
+                                               cloud_host=cloud_host)
+        assert "hmb_generation_task" not in with_frame
+        assert with_frame[STOCK_REQUEST_FIELD]["payload"]["content"][1]["role"] == "first_frame"
+
+        from _hmb_my_box import SCOPE, SELECTION_SCHEMA
+
+        private = {key: value for key, value in prompt_only.items() if key not in {"project_id", "project_name"}}
+        private["my_box_selection"] = {"schema": SELECTION_SCHEMA, "version": 1, "scope": SCOPE,
+            "selection_source": "only_my_box", "workspace_id": "mbx_" + "3" * 32, "explicit_selection": True}
+        private_request = await build_stock_request(private, cloud_host=cloud_host, private=True)
+        assert "hmb_generation_task" not in private_request
+        assert private_request[STOCK_REQUEST_FIELD]["payload"]["content"] == [content[0]]
+
+        parent = "job-" + "2" * 32
+        provider_parent = "cgt-20261129034743-fixture"
+        for resolution in ("1080p", "4k"):
+            options = authored_mp4 if resolution == "4k" else {
+                "output_format": "mov", "watermark": False, "return_last_frame": False,
+            }
+            final = await build_stock_request({
+                "project_id": values["project_id"], "draft_job_id": parent, "resolution": resolution,
+                **options,
+            }, cloud_host=cloud_host, provider_draft_id=provider_parent)
+            body = final[STOCK_REQUEST_FIELD]
+            assert final["draft_job_id"] == parent and body["payload"]["resolution"] == resolution
+            assert {key: body["payload"][key] for key in options} == options
+            assert body["payload"]["content"] == [{"type": "draft_task", "draft_task": {"id": provider_parent}}]
+            assert body["cloud_proofs"] == []
+    print("HMB_STOCK_SEEDANCE_SDK_WIRE=PASS (Draft formats and ordered media, Normal Auto/audio, optional frames, both Final targets)")
+
+
 async def draft_final(engine, owner, other):
     """Use the real Final button callback, SDK idle check and Generator with an offline broker."""
     import HMB_Seedance_Draft_Shot_Regression as fixture
@@ -438,6 +552,7 @@ def main():
         if "open_workflow" not in EnsureWorkflowAndFlowResultSuccess.__dataclass_fields__:
             print("HMB_DESKTOP031_WORKFLOW_ENVELOPE=SKIP (Desktop 0.31 multi-workflow API required)")
             return
+        asyncio.run(check_stock_seedance_wire())
         with engine_scope() as engine:
             from griptape_nodes.common.log_capture import configure_diagnostic_logging
             patches.callback(configure_diagnostic_logging, log_to_file=False, buffer_lines=0)

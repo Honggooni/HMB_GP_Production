@@ -42,55 +42,106 @@ def expected_proof(content: bytes) -> str:
     return f"#hmb-v1={hashlib.sha256(content).hexdigest()}:{len(content)}"
 
 
-def check_seedance_reference_upload_copy():
+def check_seedance_reference_video_originals():
     from _hmb_video_tools import _find_ffmpeg, probe_video
 
+    def generate_video(path, source, *options):
+        subprocess.run(
+            [_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", source, *options, str(path)],
+            check=True, timeout=30,
+        )
+
     with tempfile.TemporaryDirectory() as directory:
-        original = Path(directory) / 'source.mp4'
-        subprocess.run([_find_ffmpeg(), '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
-                        'color=c=blue:s=640x360:r=24:d=2', '-c:v', 'libx264', '-pix_fmt',
-                        'yuv420p', str(original)], check=True, timeout=20)
-        original_bytes = original.read_bytes()
+        folder = Path(directory)
+        small = folder / "too-small.mp4"
+        generate_video(small, "color=c=blue:s=640x360:r=24:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p")
+        small_bytes = small.read_bytes()
         upload_path = seedance.HMBSeedanceGeneration._reference_video_upload_path
-        with upload_path(original, seedance.SEEDANCE_2_5_MODEL_ID) as copy:
-            assert copy != original and copy.name == original.name
-            probed = probe_video(copy)
-            assert (probed['width'], probed['height'], probed['frame_rate'], probed['duration']) == (854, 480, 24.0, 2.0)
-            transport = object.__new__(seedance.HMBSeedanceGeneration)
-            uploaded = []
-            def upload_file(*, path, file_content, timeout):
-                uploaded.append(file_content)
-                return 'https://storage.example/transcoded.mp4?b=%2f&a=2&a=1'
-            result = transport._upload_local_video_to_griptape_cloud(
-                SimpleNamespace(upload_file=upload_file), copy, Path('probe.mp4'), cloud_proof_v1=True,
+        model_25 = seedance.SEEDANCE_2_5_MODEL_ID
+        normal_task = seedance.TASK_REFERENCE_TO_VIDEO
+
+        node = object.__new__(seedance.HMBSeedanceGeneration)
+        node.name = "Reference video byte parity"
+        node._temporary_video_uploads = []
+
+        uploaded = []
+
+        def upload_file(*, path, file_content, timeout):
+            uploaded.append((path, file_content))
+            return "https://storage.example/reference.mov?b=%2f&a=2&a=1"
+
+        cloud = SimpleNamespace(upload_file=upload_file)
+        common = {"model_id": model_25, "_hmb_cloud_reference_proof_v1": True}
+
+        try:
+            node._prepare_video_references_for_run(
+                {**common, "task": normal_task, "video_references": [str(small)]}, cloud_driver=cloud,
             )
-            assert uploaded == [copy.read_bytes()] and uploaded[0] != original_bytes
-            assert result == 'https://storage.example/transcoded.mp4?b=%2f&a=2&a=1' + expected_proof(uploaded[0])
-            with upload_path(copy, seedance.SEEDANCE_2_5_MODEL_ID) as existing:
-                assert existing == copy
-        assert not copy.exists() and original.read_bytes() == original_bytes
-        with upload_path(original, seedance.SEEDANCE_2_0_MODEL_ID) as unchanged:
-            assert unchanged == original
+        except ValueError as exc:
+            message = str(exc)
+            assert "참조 영상 1번" in message and small.name in message and "640×360" in message
+        else:
+            raise AssertionError("Out-of-bounds Seedance 2.5 video reached the upload path")
+        assert not uploaded and small.read_bytes() == small_bytes
 
-        heavy = Path(directory) / "Picker-original.mov"
-        subprocess.run([_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi",
-                        "-i", "testsrc2=s=854x480:r=24:d=2",
-                        "-vf", "noise=alls=50:allf=t+u", "-c:v", "libx264",
-                        "-preset", "ultrafast", "-crf", "0", str(heavy)], check=True, timeout=30)
+        heavy = folder / "Picker-original.mov"
+        generate_video(
+            heavy, "testsrc2=s=854x480:r=24:d=2",
+            "-vf", "noise=alls=50:allf=t+u", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0",
+        )
         source_bytes = heavy.read_bytes()
-        assert len(source_bytes) * 8 / 2 > seedance.SEEDANCE_REFERENCE_VIDEO_COPY_THRESHOLD
-        with upload_path(heavy, seedance.SEEDANCE_2_5_MODEL_ID) as copy:
-            assert copy.suffix == ".mp4" and copy != heavy
-            assert copy.stat().st_size < len(source_bytes) / 2
-            media = probe_video(copy)
-            assert (media["width"], media["height"], media["frame_rate"], media["duration"],
-                    media["video_codec"]) == (854, 480, 24.0, 2.0, "h264")
-            encoded = copy.read_bytes()
-            assert encoded.index(b"moov") < encoded.index(b"mdat")
-        assert heavy.read_bytes() == source_bytes and not copy.exists()
+        assert len(source_bytes) * 8 / 2 > 8_000_000  # Exceeds the former automatic transcode threshold.
+        drafts_and_tasks = (
+            (normal_task, seedance.DRAFT_ACTION_OFF, False),
+            (normal_task, seedance.DRAFT_ACTION_PREVIEW, False),
+            (seedance.TASK_VIDEO_EDITING, seedance.DRAFT_ACTION_OFF, False),
+            (seedance.TASK_VIDEO_EXTENSION, seedance.DRAFT_ACTION_OFF, False),
+            (normal_task, seedance.DRAFT_ACTION_OFF, True),
+        )
+        for task, draft_action, private_preview in drafts_and_tasks:
+            ready = node._prepare_video_references_for_run({
+                **common, "task": task, "draft_action": draft_action, "_private_draft_preview": private_preview,
+                "video_references": [str(heavy)],
+            }, cloud_driver=cloud)
+            assert ready["video_references"] == [
+                "https://storage.example/reference.mov?b=%2f&a=2&a=1" + expected_proof(source_bytes),
+            ], (task, draft_action, private_preview)
+        assert len(uploaded) == len(drafts_and_tasks)
+        assert all(path.name == heavy.name and content == source_bytes for path, content in uploaded)
+        assert heavy.read_bytes() == source_bytes
+        with upload_path(heavy, model_25) as prepared:
+            assert prepared == heavy
+
+        # Keep the same source bytes at every FPS boundary; only its probe metadata varies.
+        metadata = probe_video(heavy)
+        for frame_rate, allowed in ((23.79, False), (23.8, True), (24000 / 1001, True),
+                                    (24, True), (24.2, True), (24.21, True),
+                                    (60, True), (60.01, False)):
+            prior_uploads = len(uploaded)
+            with mock.patch("_hmb_video_tools.probe_video", return_value={**metadata, "frame_rate": frame_rate}):
+                try:
+                    result = node._prepare_video_references_for_run({
+                        **common, "task": normal_task, "video_references": [str(heavy)],
+                    }, cloud_driver=cloud)
+                except ValueError as exc:
+                    assert not allowed
+                    assert "참조 영상 1번" in str(exc) and heavy.name in str(exc) and f"{frame_rate:g}fps" in str(exc)
+                    assert len(uploaded) == prior_uploads
+                else:
+                    assert allowed and result["video_references"][0].endswith(expected_proof(source_bytes))
+                    assert len(uploaded) == prior_uploads + 1
+            assert heavy.read_bytes() == source_bytes
+
+        for legacy_model in (seedance.SEEDANCE_2_0_MODEL_ID, seedance.SEEDANCE_2_0_FAST_MODEL_ID):
+            try:
+                with upload_path(small, legacy_model):
+                    raise AssertionError("Retired model opened a new reference preparation")
+            except ValueError as exc:
+                assert "Only Seedance 2.5" in str(exc)
+        assert small.read_bytes() == small_bytes
 
 
-check_seedance_reference_upload_copy()
+check_seedance_reference_video_originals()
 
 
 def check_original_image_after_overwrite():
@@ -155,12 +206,20 @@ def check_original_image_cloud_wire():
             "first_frame": str(png), "last_frame": str(webp),
             "reference_images": [str(webp), str(png), str(webp)],
         }
+        def signed_put(client, method, url, **options):
+            assert method == "PUT" and url.startswith("https://")
+            assert not client.trust_env and not client.cookies and not options["follow_redirects"]
+            client.cookies.set("unexpected", "test-value")
+            return mock.Mock()
+
         with (
             mock.patch.object(seedance, "MAX_IMAGE_BYTES", len(originals[png.name]) + 1),
             mock.patch.object(seedance, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as scratch,
-            mock.patch.object(seedance.httpx, "request") as put,
+            mock.patch.object(seedance.httpx.Client, "request", autospec=True, side_effect=signed_put) as put,
         ):
             ready = node._prepare_video_references_for_run(params, cloud_driver=driver)
+        clients = [call.args[0] for call in put.call_args_list]
+        assert len(clients) == 2 and clients[0] is clients[1] and clients[0].is_closed
         assert sum(call.kwargs.get("prefix") == "hmb-render-inputs-" for call in scratch.call_args_list) == 1
         keys = [call.args[0] for call in driver.create_signed_upload_url.call_args_list]
         assert [key.name for key in keys] == [png.name, webp.name]
@@ -168,7 +227,7 @@ def check_original_image_cloud_wire():
         cases = (("first_frame", "image/png"), ("last_frame", "image/webp"))
         for (slot, mime), key, call in zip(cases, keys, put.call_args_list, strict=True):
             source = originals[key.name]
-            assert call.args[0] == "PUT" and call.kwargs["content"] == source
+            assert call.args[1] == "PUT" and call.kwargs["content"] == source
             headers = {name.lower(): value for name, value in call.kwargs["headers"].items()}
             assert len(headers) == len(call.kwargs["headers"])
             assert headers["content-type"] == headers["x-ms-blob-content-type"] == mime

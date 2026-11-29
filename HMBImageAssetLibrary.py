@@ -11251,7 +11251,7 @@ class HMBImageAssetLibrary(DataNode):
                 self._publish_source_status_if_changed(state)
 
     def _publish_source_status_if_changed(self, state, *, committed=False):
-        view = _hmb_shot_routing.source_shot_status_fields(self, state, committed=committed)
+        view = _hmb_shot_routing.source_shot_status_fields(self, state, committed=committed, require_render=True)
         previous = getattr(self, "_hmb_last_shot_status", None)
         if view == previous or (previous is None and not any(view.values())):
             return
@@ -13520,7 +13520,7 @@ class HMBImageAssetLibrary(DataNode):
         # The retained tree repeats every asset ID. The widget derives its
         # folder tree from folders/counts, so never copy that full export here.
         dto = {key: value for key, value in state.items() if key not in {"assets", "catalog_page", "tree"}}
-        dto.update(shot_status if shot_status is not None else _hmb_shot_routing.source_shot_status_fields(self, state))
+        dto.update(shot_status if shot_status is not None else _hmb_shot_routing.source_shot_status_fields(self, state, require_render=True))
         cached = page.get("cached_thumbnails", {})
         dto["assets"] = [
             {**row, "thumbnail_url": entry[1]}

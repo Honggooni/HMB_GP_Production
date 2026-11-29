@@ -24,6 +24,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +44,7 @@ from griptape_nodes.retained_mode.events.node_events import (
 )
 from griptape_nodes.serialization.values import decode_value
 from _hmb_cloud_proof_fixtures import CloudInputFixture
+from PIL import Image
 
 BASE = 'https://broker.invalid/GripTapeServer'
 WID = 'mbx_' + '1' * 32
@@ -71,6 +73,13 @@ MOV = (b'\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  isom'
 assert target._video_container_matches_format(MOV,'mov'), 'The fixture must pass the real MOV container parser'
 MP4=MOV.replace(b'qt  ',b'mp42')
 assert target._video_container_matches_format(MP4,'mp4'), 'The fixture must pass the real MP4 container parser'
+with io.BytesIO() as frame_stream:
+    Image.new('RGB', (2, 2), '#457caa').save(frame_stream, format='PNG')
+    FRAME = frame_stream.getvalue()
+ARK_DRAFT_ID = 'cgt-20991129121112-fixture'
+STOCK_CAPABILITY = dict(schema=protocol.STOCK_SCHEMA, scope=protocol.SCOPE, route='ark',
+    cloud_host=protocol.STOCK_CLOUD_HOST, workspace_id=WID, draft_preview=True,
+    normal_generation=True, return_last_frame=True)
 FORBIDDEN_PROJECT_FIELDS = {'project_id','project_name','hmb_shot','user_id','owner_id',
     'project_selection','hmb_project_selection','shot_id','shot_name','generation_origin'}
 
@@ -86,7 +95,7 @@ def local_connect(sock, address):
 class VideoResponse(io.BytesIO):
     def __init__(self, url, raw=MOV):
         super().__init__(raw); self.url=url; self.status=200; self.headers=Message()
-        self.headers['Content-Type']='video/quicktime' if raw==MOV else 'video/mp4'
+        self.headers['Content-Type']='image/png' if raw==FRAME else 'video/quicktime' if raw==MOV else 'video/mp4'
         self.headers['Content-Length']=str(len(raw))
         self.headers['ETag']='"'+hashlib.sha256(raw).hexdigest()+'"'
     def geturl(self): return self.url
@@ -96,6 +105,9 @@ class Backend:
         self.server_url=BASE; self.calls=[]; self.created=[]; self.downloads=[]; self.jobs={}
         self.capabilities=deepcopy(CAPABILITIES); self.workspace=deepcopy(WORKSPACE)
         self.create_error=None; self.capability_error=None; self.refresh_error=None; self.status='completed'
+        self.cloud_proof_reply = {'_http_status': 200, 'provider_submitted': False, 'files': []}
+        self.token = 'OFFLINE_FIXTURE_TOKEN'
+        self.refresh_step = None
         self.block_stage=''; self.started=threading.Event(); self.release=threading.Event()
         self.after_download=None; self.before_create=None; self.features=[]
         self.bridge=self.Bridge(self)
@@ -106,15 +118,22 @@ class Backend:
     def job(self, payload, number):
         tid='job-mybox-'+f'{number:032x}'
         url=self.server_url+protocol.API+'/items/'+tid+'/media?download=1'
+        options = payload.get(protocol.STOCK_FIELD, {}).get('payload', payload)
         job=dict(schema=protocol.JOB_SCHEMA,version=1,task_id=tid,job_id=tid,workspace_id=WID,
             scope=protocol.SCOPE,publish_to_reviews=False,generation_mode='only',resubmit_allowed=False,
             client_request_id=payload['client_request_id'],provider=payload['provider'],model=payload['model'],
             task=payload.get('hmb_generation_task',target.TASK_TEXT_ONLY),
-            output_format=payload.get('output_format','mov'),
+            output_format=options.get('output_format','mov'),
             status=self.status,download_url=url if self.status=='completed' else None,
             video_url=url if self.status=='completed' else None,created_at=1)
-        if self.capabilities.get('draft_final_detail_supported') and payload.get('draft'):
+        if self.capabilities.get('draft_final_detail_supported') and options.get('draft'):
             job['draft_final']=self.projection(tid)
+            if protocol.STOCK_FIELD in payload:
+                job['draft_final'].update(stock_request_required=True, stock_draft_source=dict(
+                    broker_job_id=tid, provider_draft_id=ARK_DRAFT_ID, workspace_id=WID,
+                    expires_at=job['draft_final']['expires_at'], route='ark'))
+        if self.status=='completed' and options.get('return_last_frame'):
+            job.update(last_frame_status='ready', last_frame_url=url.rsplit('/',1)[0]+'/last-frame')
         if payload.get('draft_job_id'):
             job['draft_parent_task_id']=payload['draft_job_id']
         return job
@@ -138,17 +157,29 @@ class Backend:
         return projection
     class Bridge:
         def __init__(self, backend): self.backend=backend; self.server_url=backend.server_url; self._opener=self
-        def _load_access_token(self): return 'OFFLINE_FIXTURE_TOKEN'
+        def _load_access_token(self): return self.backend.token
         def require_seedance_features(self, **kwargs):
             self.backend.features.append(('normal',deepcopy(kwargs))); return kwargs['output_format']
         def require_seedance_draft_features(self, **kwargs):
             self.backend.features.append(('draft',deepcopy(kwargs))); return kwargs['output_format']
         def _request_json(self, method, path, **kwargs):
-            b=self.backend; b.calls.append((method,path,deepcopy(kwargs)))
+            b=self.backend
+            digest = kwargs.get('expected_auth_digest')
+            if digest and digest != hashlib.sha256(self._load_access_token().encode()).hexdigest():
+                raise target._DraftFinalPreflightError('offline auth digest mismatch')
+            b.calls.append((method,path,deepcopy(kwargs)))
+            if path == '/api/v1/preflight/griptape-cloud':
+                assert method == 'POST' and kwargs['payload'] == {}
+                return deepcopy(b.cloud_proof_reply)
             if path.endswith('/capabilities'):
                 b.wait('capabilities')
                 if b.capability_error: raise b.capability_error
-                return deepcopy(b.capabilities)
+                reply = deepcopy(b.capabilities)
+                if 'stock_request' in reply:
+                    reply['workspace'] = deepcopy(b.workspace)
+                    if b.workspace is None:
+                        reply.pop('stock_request')
+                return deepcopy(reply)
             if path.endswith('/workspace'):
                 if method=='POST':
                     assert kwargs['payload']=={'explicit_selection':True}
@@ -168,12 +199,19 @@ class Backend:
                     target_client_request_id=kwargs['payload']['target_client_request_id'],expires_at=9999999999,
                     url=b.server_url+protocol.API+'/provider-source/'+'A'*43)
             identifier=path.removesuffix('/refresh').rsplit('/',1)[-1]
-            if path.endswith('/refresh') and b.refresh_error: raise b.refresh_error
+            if path.endswith('/refresh'):
+                if b.refresh_error:
+                    raise b.refresh_error
+                if b.refresh_step is not None:
+                    b.refresh_step(identifier)
             matches=[job for key,job in b.jobs.items() if key==identifier or job['client_request_id']==identifier]
             if len(matches)!=1: raise AssertionError('Unmatched private Task lookup: '+identifier)
             return deepcopy(matches[0])
         def open(self, request, timeout):
             b=self.backend; b.downloads.append(request.full_url); b.wait('download')
+            if request.full_url.endswith('/last-frame'):
+                assert any(job.get('last_frame_url') == request.full_url for job in b.jobs.values())
+                return VideoResponse(request.full_url, FRAME)
             matched=[job for job in b.jobs.values() if job.get('download_url')==request.full_url]
             raw=MP4 if matched and matched[0].get('output_format')=='mp4' else MOV
             result=VideoResponse(request.full_url,raw)
@@ -1009,6 +1047,122 @@ class MyBoxNodeTests(unittest.TestCase):
             self.run_node()
         self.assertTrue(self.checkpoint().get('job_id')); self.assertFalse(self.node._execution_succeeded)
         immediate.assert_not_called(); self.assertTrue(deferred.called,'Unconfirmed remote Task references were not retained')
+        self.assertEqual(len(self.backend.posts('/refresh')), 3)
+
+    def test_existing_manual_refresh_recovers_429_and_503_with_same_authenticated_task(self):
+        self.run_node(); video = self.assert_success()
+        checkpoint = self.checkpoint()
+        failures = iter((429, 503))
+
+        def step(identifier):
+            self.assertEqual(identifier, checkpoint['job_id'])
+            if (status := next(failures, None)) is not None:
+                raise target._BrokerError('transient private lookup', status_code=status)
+
+        self.backend.refresh_step = step
+        with mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock) as sleep:
+            self.run_node(refresh=True)
+        self.assertEqual(sleep.await_count, 2)
+        self.assertEqual(self.assert_success(), video)
+        refreshes = self.backend.posts('/refresh')
+        self.assertEqual(len(refreshes), 3)
+        self.assertEqual({path for _, path, _ in refreshes}, {'/api/v1/jobs/' + checkpoint['job_id'] + '/refresh'})
+        digest = hashlib.sha256(self.backend.token.encode()).hexdigest()
+        self.assertTrue(all(options['expected_auth_digest'] == digest and options['submission'] is False for _, _, options in refreshes))
+        self.assertEqual(len(self.backend.created), 1)
+
+    def test_auto_poll_recovers_504_and_wrapped_read_timeout_without_create_replay(self):
+        self.backend.status = 'pending'
+        cycle = iter(('504', 'timeout', 'completed'))
+
+        def step(identifier):
+            action = next(cycle)
+            if action == '504':
+                raise target._BrokerError('transient gateway timeout', status_code=504)
+            if action == 'timeout':
+                raise target._BrokerUnavailableError('transient read timeout') from urllib.error.URLError(TimeoutError('read timed out'))
+            self.backend.status = 'completed'
+            self.backend.jobs[identifier] = self.backend.job(self.backend.created[0], 1)
+
+        self.backend.refresh_step = step
+        with mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock) as sleep:
+            self.run_node()
+        self.assert_success()
+        self.assertEqual(sleep.await_count, 3)
+        self.assertEqual(len(self.backend.created), 1)
+        expected = '/api/v1/jobs/' + self.checkpoint()['job_id'] + '/refresh'
+        self.assertEqual([path for _, path, _ in self.backend.posts('/refresh')], [expected] * 3)
+
+    def test_rate_limit_exhaustion_after_accept_preserves_pending_reference_lease(self):
+        self.backend.status = 'pending'
+        self.backend.refresh_error = target._BrokerError('read rate-limited', status_code=429)
+        immediate_patch, defer_patch = self.cleanup_spies()
+        with immediate_patch as immediate, defer_patch as deferred, \
+                mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock), \
+                mock.patch.object(self.node, '_reject_unsubmitted_reference_lease') as rejected:
+            self.run_node()
+        rejected.assert_not_called()
+        immediate.assert_not_called()
+        deferred.assert_called_once()
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(len(self.backend.posts('/refresh')), 3)
+        self.assertTrue(self.checkpoint()['job_id'])
+        self.assertEqual(self.checkpoint()['status'], 'pending')
+
+    def test_existing_task_retrieval_stops_on_auth_and_wrong_response_identity(self):
+        self.run_node(); saved = self.assert_success()
+        checkpoint = self.checkpoint()
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.backend.refresh_error = target._BrokerError('read denied', status_code=status)
+                count = len(self.backend.posts('/refresh'))
+                with mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock) as sleep:
+                    self.run_node(refresh=True)
+                sleep.assert_not_awaited()
+                self.assertEqual(len(self.backend.posts('/refresh')), count + 1)
+        self.backend.refresh_error = None
+        original = deepcopy(self.backend.jobs[checkpoint['job_id']])
+        for modifications in (
+                {'workspace_id': 'mbx_' + 'a' * 32},
+                {'job_id': 'job-mybox-' + 'f' * 32, 'task_id': 'job-mybox-' + 'f' * 32},
+        ):
+            with self.subTest(response=modifications):
+                self.backend.jobs[checkpoint['job_id']] = {**original, **modifications}
+                count = len(self.backend.posts('/refresh'))
+                with mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock) as sleep:
+                    self.run_node(refresh=True)
+                sleep.assert_not_awaited()
+                self.assertEqual(len(self.backend.posts('/refresh')), count + 1)
+                self.assertEqual(self.checkpoint()['job_id'], checkpoint['job_id'])
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(saved.read_bytes(), MOV)
+
+    def test_existing_task_stops_when_broker_token_changes_before_or_during_lookup(self):
+        self.run_node(); self.assert_success()
+        checkpoint = self.checkpoint()
+        self.backend.refresh_error = target._BrokerError('transient private lookup', status_code=503)
+
+        async def switch_account(_delay):
+            self.backend.token = 'OFFLINE_OTHER_ACCOUNT'
+
+        with mock.patch.object(self.node, '_sleep', side_effect=switch_account):
+            self.run_node(refresh=True)
+        self.assertEqual(len(self.backend.posts('/refresh')), 1)
+        self.assertIn('account changed', self.node.parameter_output_values['result_details'])
+
+        self.backend.refresh_error = None
+        self.backend.token = 'OFFLINE_FIXTURE_TOKEN'
+
+        def change_on_response(_identifier):
+            self.backend.token = 'OFFLINE_OTHER_ACCOUNT'
+
+        self.backend.refresh_step = change_on_response
+        before = len(self.backend.downloads)
+        self.run_node(refresh=True)
+        self.assertEqual(len(self.backend.posts('/refresh')), 2)
+        self.assertEqual(len(self.backend.downloads), before)
+        self.assertEqual(self.checkpoint()['job_id'], checkpoint['job_id'])
+        self.assertEqual(len(self.backend.created), 1)
     def test_editing_and_extension_use_explicit_video_after_source_field_removal(self):
         reference = 'https://93.184.216.34/synthetic-fixture-only/explicit-source.mp4'
         cloud = self.use_external_video_fixture(reference)
@@ -1325,36 +1479,36 @@ class MyBoxNodeTests(unittest.TestCase):
                 self.assertEqual(self.checkpoint()['job_id'],source)
                 self.assertEqual(Path(self.node.parameter_output_values['VIDEO_OUT'].value),original)
                 self.assertEqual(original.read_bytes(),MOV)
-    def test_other_models_keep_hidden_draft_actions_dormant_during_new_runs(self):
+    def test_retired_model_hydration_keeps_hidden_draft_actions_dormant_during_new_runs(self):
         for model in (target.MODEL_NAME_SEEDANCE_2_0,target.MODEL_NAME_SEEDANCE_2_0_FAST):
             for hidden in (target.DRAFT_ACTION_PREVIEW,target.DRAFT_ACTION_FINAL):
                 with self.subTest(model=model,hidden=hidden):
                     node=self.create('Dormant '+model+' '+hidden)
-                    for key,value in dict(model_id=model,resolution='720p',output_format='mp4').items():
-                        node.set_parameter_value(key,value,initial_setup=True)
-                    # A stale hidden value from an older saved workflow is
-                    # authored state; it must remain dormant in another model.
-                    node.parameter_values['draft_action']=hidden
-                    self.assertEqual(node.parameter_values['draft_action'],hidden)
+                    for key, value in (('model_id', model), ('resolution', '720p'),
+                                       ('output_format', 'mp4'), ('draft_action', hidden)):
+                        node.set_parameter_value(key, value, initial_setup=True)
+                    self.assertEqual(node.get_parameter_value('model_id'), target.MODEL_NAME_SEEDANCE_2_5)
+                    self.assertEqual(node._get_parameters()['draft_action'], target.DRAFT_ACTION_OFF)
                     before=self.authored(node); count=len(self.backend.created); feature_count=len(self.backend.features)
                     asyncio.run(node._aprocess_impl()); self.assert_success(node,expected=MP4)
                     self.assertEqual(len(self.backend.created),count+1)
                     payload=self.backend.created[-1]
-                    self.assertEqual(payload['model'],target.MODEL_ID_ALIASES[model])
+                    self.assertEqual(payload['model'],target.SEEDANCE_2_5_MODEL_ID)
                     self.assertNotIn('draft',payload); self.assertNotIn('draft_job_id',payload)
                     self.assertEqual(payload['quality'],'720p'); self.assertEqual(self.authored(node),before)
-                    self.assertEqual(node.parameter_values['draft_action'],hidden)
                     self.assertTrue(all(kind=='normal' for kind,kwargs in self.backend.features[feature_count:]))
-    def test_old_25_draft_checkpoint_does_not_turn_other_model_run_into_final(self):
+
+    def test_old_25_draft_checkpoint_does_not_turn_migrated_model_run_into_final(self):
         self.backend.enable_final(); self.run_node(); original=self.assert_success()
         source=self.checkpoint()['job_id']
-        for key,value in dict(model_id=target.MODEL_NAME_SEEDANCE_2_0,resolution='720p',output_format='mp4').items():
-            self.node.set_parameter_value(key,value,initial_setup=True)
-        self.node.parameter_values['draft_action']=target.DRAFT_ACTION_FINAL
+        for key, value in (('draft_action', target.DRAFT_ACTION_FINAL), ('resolution', '720p'),
+                           ('output_format', 'mp4'), ('model_id', target.MODEL_NAME_SEEDANCE_2_0)):
+            self.node.set_parameter_value(key, value, initial_setup=True)
+        self.assertEqual(self.node._get_parameters()['draft_action'], target.DRAFT_ACTION_OFF)
         before=self.authored(); asyncio.run(self.node._aprocess_impl()); self.assert_success(expected=MP4)
         self.assertEqual(len(self.backend.created),2); self.assertNotIn('draft_job_id',self.backend.created[-1])
         self.assertEqual(self.authored(),before); self.assertEqual(original.read_bytes(),MOV)
-        self.assertEqual(self.node.parameter_values['draft_action'],target.DRAFT_ACTION_FINAL)
+        self.assertEqual(self.backend.created[-1]['model'], target.SEEDANCE_2_5_MODEL_ID)
         self.assertNotEqual(self.checkpoint()['job_id'],source)
     def test_final_scheduler_respects_other_running_flow_and_inactive_node(self):
         self.backend.enable_final(); self.run_node(); self.assert_success(); source=self.checkpoint()['job_id']
@@ -1480,6 +1634,384 @@ class MyBoxNodeTests(unittest.TestCase):
         self.run_node(final=True,expected_source_task_id=old)
         self.assertEqual(len(self.backend.created),count)
         self.assertEqual(self.checkpoint()['job_id'],newest)
+
+    def test_private_stock_normal_first_workspace_keeps_original_and_optional_frame(self):
+        self.backend.workspace = None
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.node.set_parameter_value('draft_action', target.DRAFT_ACTION_OFF)
+        self.node.set_parameter_value('return_last_frame', True)
+        self.run_node(); self.assert_success()
+        sent, = self.backend.created
+        self.assertEqual(sent['my_box_selection'], SELECTION)
+        self.assertFalse(set(sent) & FORBIDDEN_PROJECT_FIELDS)
+        self.assertIs(sent[protocol.STOCK_FIELD]['payload']['return_last_frame'], True)
+        self.assertEqual(len([x for x in self.backend.calls if x[1].endswith('/capabilities')]), 2)
+        current = self.checkpoint()
+        self.assertEqual(current['stage'], 'local_succeeded')
+        self.assertTrue(self.backend.downloads[-1].endswith('/'+current['job_id']+'/last-frame'))
+        video_path = Path(current['output_file'])
+        frame_path = video_path.with_name(video_path.stem + '-last.png')
+        self.assertEqual(frame_path.read_bytes(), FRAME)
+        self.run_node(refresh=True)
+        self.assertEqual(len(self.backend.created), 1)
+
+    def test_private_stock_final_is_bound_to_owned_private_parent(self):
+        self.backend.enable_final()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        for key, value in (('output_format', 'mp4'), ('watermark', True), ('return_last_frame', True)):
+            self.node.set_parameter_value(key, value)
+
+        def preview_keeps_legacy_mov(**kwargs):
+            return 'mov' if kwargs['final_resolution'] is None else kwargs['output_format']
+
+        with mock.patch.object(self.backend.bridge, 'require_seedance_draft_features', side_effect=preview_keeps_legacy_mov) as features:
+            self.run_node(); original = self.assert_success()
+            preview = self.checkpoint()['job_id']
+            self.assertTrue(self.checkpoint()['draft_final']['stock_request_required'])
+            self.run_node(final=True, expected_source_task_id=preview)
+        result = self.assert_success(expected=MP4)
+        self.assertEqual(result.suffix, '.mp4')
+        self.assertEqual(original.read_bytes(), MOV)
+        self.assertEqual(features.call_args_list[-1].kwargs, dict(output_format='mp4', allow_output_fallback=False,
+            final_resolution='1080p', stock_output=True))
+        draft, final = self.backend.created
+        self.assertTrue(draft[protocol.STOCK_FIELD]['payload']['draft'])
+        self.assertEqual(final['draft_job_id'], preview)
+        self.assertEqual(final[protocol.STOCK_FIELD]['payload'], dict(model='dreamina-seedance-2-5-260628',
+            resolution='1080p', content=[{'type':'draft_task','draft_task':{'id': ARK_DRAFT_ID}}],
+            output_format='mp4', watermark=True, return_last_frame=True))
+        self.assertEqual(final['my_box_selection'], SELECTION)
+        self.assertFalse(set(final) & FORBIDDEN_PROJECT_FIELDS)
+        self.assertEqual(result.with_name(result.stem + '-last.png').read_bytes(), FRAME)
+        final_id = self.checkpoint()['job_id']
+        self.run_node(refresh=True)
+        self.assertEqual(self.checkpoint()['job_id'], final_id)
+        self.assertEqual(len(self.backend.created), 2)
+
+    def test_private_stock_final_rejects_unadvertised_output_and_changed_draft(self):
+        self.backend.enable_final()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.node.set_parameter_value('return_last_frame', True)
+        self.run_node(); original = self.assert_success()
+        preview = self.checkpoint()['job_id']
+        self.node.set_parameter_value('watermark', True)
+        self.assertFalse(self.controller().draft_ui_state()['final_available'])
+        self.run_node(final=True, expected_source_task_id=preview)
+        self.assertEqual(len(self.backend.created), 1)
+        self.node.set_parameter_value('watermark', False)
+        self.backend.capabilities['stock_request'] = dict(STOCK_CAPABILITY, return_last_frame=False)
+        self.run_node(final=True, expected_source_task_id=preview)
+        self.assertEqual(len(self.backend.created), 1)
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        with mock.patch.object(self.backend.bridge, 'require_seedance_draft_features', return_value='mp4'):
+            self.run_node(final=True, expected_source_task_id=preview)
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(self.checkpoint()['job_id'], preview)
+        self.assertEqual(original.read_bytes(), MOV)
+
+    def test_private_existing_stock_final_recovers_owned_child_format(self):
+        self.backend.enable_final()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.run_node(); original = self.assert_success()
+        preview = self.checkpoint()['job_id']
+        key = 'mbx-final-v1-' + preview.removeprefix('job-mybox-')
+        child = self.backend.job(dict(provider='volcengine_ark', model=target.SEEDANCE_2_5_MODEL_ID,
+            client_request_id=key, hmb_generation_task=target.TASK_TEXT_ONLY, draft_job_id=preview,
+            output_format='mp4'), 2)
+        child_id = child['job_id']
+        self.backend.jobs[child_id] = dict(child, status='pending', download_url=None, video_url=None)
+        self.backend.jobs[preview]['draft_final'] = self.backend.projection(preview, 'running', child_id, 'pending')
+        ordinary = self.backend.bridge._request_json
+
+        def stock_child_wire(method, path, **kwargs):
+            reply = ordinary(method, path, **kwargs)
+            if reply.get('job_id') == child_id:
+                reply.pop('output_format', None)  # Only the media endpoint publishes the original container.
+            return reply
+
+        def complete_child(identifier):
+            self.assertEqual(identifier, child_id)
+            self.backend.jobs[child_id] = child
+
+        self.backend.refresh_step = complete_child
+        with mock.patch.object(self.backend.bridge, '_request_json', side_effect=stock_child_wire), \
+                mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock):
+            self.run_node(final=True, expected_source_task_id=preview)
+        self.assertEqual(self.assert_success(expected=MP4).suffix, '.mp4')
+        self.assertEqual(self.checkpoint()['job_id'], child_id)
+        self.assertEqual(original.read_bytes(), MOV)
+        self.assertEqual(len(self.backend.created), 1)
+
+    def test_private_stock_draft_frame_publishes_after_detail_and_restores_offline(self):
+        self.backend.enable_final()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.node.set_parameter_value('return_last_frame', True)
+        controller = self.controller()
+        actual_publish = controller._publish_frame
+        observed = []
+
+        async def inspect_publish(cp, *args, **kwargs):
+            observed.append(cp.get('draft_final', {}).get('stock_draft_source'))
+            return await actual_publish(cp, *args, **kwargs)
+
+        with mock.patch.object(controller, '_publish_frame', side_effect=inspect_publish):
+            self.run_node()
+        video = self.assert_success()
+        frame = video.with_name(video.stem + '-last.png')
+        checkpoint = self.checkpoint()
+        self.assertEqual(observed, [checkpoint['draft_final']['stock_draft_source']])
+        self.assertIsNotNone(observed[0])
+        self.assertEqual(checkpoint['saved_frame'], dict(journal_id=checkpoint['journal_id'],
+            workspace_id=WID, job_id=checkpoint['job_id'], sha256=hashlib.sha256(FRAME).hexdigest()))
+        self.assertEqual(Path(self.node.parameter_output_values['last_frame_url'].value), frame)
+
+        calls = len(self.backend.calls)
+        downloads = len(self.backend.downloads)
+        reopened = self.reopen()
+        controller = self.controller(reopened)
+        reopen_checkpoint = self.checkpoint(reopened)
+
+        def offline_restore():
+            return asyncio.run(controller._reuse_local(reopen_checkpoint, epoch=controller._epoch, origin=self.origin))
+
+        self.assertTrue(offline_restore())
+        self.assertEqual(Path(reopened.parameter_output_values['last_frame_url'].value), frame)
+        self.assertEqual(self.assert_success(reopened), video)
+        frame.write_bytes(b'corrupted PNG')
+        self.assertTrue(offline_restore())
+        self.assertIsNone(reopened.parameter_output_values.get('last_frame_url'))
+        self.assertIsNone(reopened._hmb_last_success_last_frame_url)
+        self.assertEqual(self.assert_success(reopened), video)
+        self.assertEqual((len(self.backend.calls), len(self.backend.downloads)), (calls, downloads))
+        self.assertEqual(len(self.backend.created), 1)
+
+    def test_private_stock_saved_frame_rejects_foreign_owner_workspace_and_task(self):
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.node.set_parameter_value('return_last_frame', True)
+        self.run_node()
+        checkpoint = self.checkpoint()
+        for field, value in (('journal_id', '2' * 32), ('workspace_id', 'mbx_' + '2' * 32),
+                             ('job_id', 'job-mybox-' + '2' * 32)):
+            with self.subTest(field=field):
+                modified = deepcopy(checkpoint)
+                modified['saved_frame'][field] = value
+                with self.assertRaises(ValueError):
+                    controller_module.normalize_checkpoint(modified)
+        self.controller().invalidate()
+        self.assertIsNone(self.node.parameter_output_values.get('last_frame_url'))
+        self.assertIsNone(self.node._hmb_last_success_last_frame_url)
+        self.run_node(refresh=True)
+        self.assertIsNotNone(self.node.parameter_output_values.get('last_frame_url'))
+        self.backend.refresh_error = protocol.MyBoxError('private owner denied', code='my_box_not_found', status_code=404)
+        self.run_node(refresh=True)
+        self.assertIsNone(self.node.parameter_output_values.get('last_frame_url'))
+        self.assertNotIn('saved_frame', self.checkpoint())
+        self.assertEqual(len(self.backend.created), 1)
+
+    def use_stock_cloud_fixture(self, node, *, upload_host=None):
+        cloud = CloudInputFixture(self.folder)
+
+        def upload_file(*, path, file_content, timeout):
+            url = f'https://{protocol.STOCK_CLOUD_HOST}/fixture/{len(cloud.uploads)}?sv=fixture&sig=a%2Fb'
+            cloud.uploads.append((bytes(file_content), url))
+            return url
+
+        cloud.upload_file = upload_file
+        node._create_gt_cloud_storage_driver = mock.Mock(return_value=cloud)
+        if upload_host is not None:
+            downloads = {}
+
+            def signed_download(path):
+                return f'https://{protocol.STOCK_CLOUD_HOST}/{path.as_posix()}?sv=fixture&sig=read%2Fonly'
+
+            def signed_upload(path):
+                url = f'https://{upload_host}/{path.as_posix()}?sv=fixture&sig=write%2Fonly'
+                downloads[url] = signed_download(path)
+                return {'method': 'PUT', 'url': url, 'headers': {}}
+
+            def confirmed_put(client, method, url, *, content, **kwargs):
+                self.assertFalse(client.trust_env)
+                self.assertEqual(method, 'PUT')
+                self.assertFalse(kwargs['follow_redirects'])
+                self.assertIsInstance(content, bytes)
+                cloud.uploads.append((content, downloads[url]))
+                return SimpleNamespace(raise_for_status=lambda: None)
+
+            cloud.create_signed_upload_url = mock.Mock(side_effect=signed_upload)
+            cloud.create_signed_download_url = mock.Mock(side_effect=signed_download)
+            cloud.cloud_put = mock.Mock(side_effect=confirmed_put)
+
+            def mock_client_request(client, method, url, **kwargs):
+                return cloud.cloud_put(client, method, url, **kwargs)
+
+            self.enterContext(mock.patch.object(target.httpx.Client, 'request', new=mock_client_request))
+        return cloud
+
+    def test_private_stock_reference_proofs_follow_actual_media_order(self):
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.node.set_parameter_value('draft_action', target.DRAFT_ACTION_OFF)
+        self.node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+        cloud = self.use_stock_cloud_fixture(self.node)
+        self.node._reference_video_upload_path = lambda path, model: nullcontext(path)
+        sources = [cloud.images[1], cloud.images[0], cloud.images[1], cloud.video, cloud.audio]
+        self.node.set_parameter_value('reference_images', [str(path) for path in sources[:3]])
+        self.node.set_parameter_value(target.VIDEO_REFERENCES_PARAMETER, [str(cloud.video)])
+        self.node.set_parameter_value('reference_audio', [str(cloud.audio)])
+        self.run_node(); self.assert_success()
+        sent, = self.backend.created
+        envelope = sent[protocol.STOCK_FIELD]
+        items = envelope['payload']['content']
+        self.assertEqual([item['role'] for item in items[1:]], ['reference_image'] * 3 + ['reference_video', 'reference_audio'])
+        for index, (item, proof, source) in enumerate(zip(items[1:], envelope['cloud_proofs'], sources, strict=True), start=1):
+            url, _proof = cloud.expected(source).split('#', 1)
+            raw = source.read_bytes()
+            self.assertEqual(item[item['type']]['url'], url)
+            self.assertEqual(proof, dict(content_index=index, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()))
+        self.assertEqual(len(cloud.uploads), 4)
+        self.assertFalse(any(p == '/api/v1/preflight/griptape-cloud' for _, p, _ in self.backend.calls))
+
+    def test_private_stock_auto_wav_only_normal_then_draft(self):
+        self.backend.workspace = None
+        self.backend.enable_final()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        for is_draft in (False, True):
+            with self.subTest(draft=is_draft):
+                node = self.create('Private WAV Draft') if is_draft else self.node
+                node.set_parameter_value('draft_action', target.DRAFT_ACTION_PREVIEW if is_draft else target.DRAFT_ACTION_OFF)
+                node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+                node.set_parameter_value('duration', -1)
+                cloud = self.use_stock_cloud_fixture(node, upload_host=protocol.STOCK_CLOUD_HOST)
+                node.set_parameter_value('reference_audio', [str(cloud.audio)])
+                calls = len(self.backend.calls)
+                self.assertEqual(self.controller(node).preflight()['duration'], -1)
+                self.assertEqual(len(self.backend.calls), calls)
+                self.run_node(node); self.assert_success(node)
+                self.assertEqual(len(self.backend.created), 2 if is_draft else 1)
+                envelope = self.backend.created[-1][protocol.STOCK_FIELD]
+                stock = envelope['payload']
+                self.assertIs(stock.get('draft', False), is_draft)
+                self.assertEqual(stock['duration'], -1)
+                self.assertEqual(len(cloud.uploads), 1)
+                body, url = cloud.uploads[0]
+                self.assertEqual(body, cloud.audio.read_bytes())
+                self.assertEqual(stock['content'][1:], [dict(type='audio_url', audio_url={'url': url}, role='reference_audio')])
+                self.assertEqual(envelope['cloud_proofs'], [dict(content_index=1, bytes=len(body), sha256=hashlib.sha256(body).hexdigest())])
+                operations = [(method, path) for method, path, _ in self.backend.calls[calls:]]
+                self.assertLess(operations.index(('POST', '/api/v1/preflight/griptape-cloud')),
+                                operations.index(('POST', '/api/v1/generate/video')))
+                if not is_draft:
+                    self.assertEqual(len([p for _, p, _ in self.backend.calls[calls:] if p.endswith('/capabilities')]), 2)
+
+    def test_private_without_scoped_stock_refuses_new_only_settings_before_upload(self):
+        for index, (action, mode) in enumerate((
+                (target.DRAFT_ACTION_OFF, None), (target.DRAFT_ACTION_PREVIEW, None),
+                (target.DRAFT_ACTION_OFF, {**STOCK_CAPABILITY, 'normal_generation': False}),
+                (target.DRAFT_ACTION_PREVIEW, {**STOCK_CAPABILITY, 'cloud_host': 'unapproved-storage.example'}),
+        )):
+            for option in ('auto_duration', 'wav_only'):
+                with self.subTest(action=action, condition=index, option=option):
+                    node = self.create(f'Unapproved {index} {option}')
+                    node.set_parameter_value('draft_action', action)
+                    if mode is None:
+                        self.backend.capabilities.pop('stock_request', None)
+                    else:
+                        self.backend.capabilities['stock_request'] = mode
+                    cloud = self.use_stock_cloud_fixture(node)
+                    if option == 'auto_duration':
+                        node.set_parameter_value('duration', -1)
+                    else:
+                        node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+                        node.set_parameter_value('reference_audio', [str(cloud.audio)])
+                    calls = len(self.backend.calls)
+                    self.controller(node).preflight()
+                    self.assertEqual(len(self.backend.calls), calls)
+                    self.run_node(node)
+                    self.assertFalse(node._execution_succeeded)
+                    self.assertFalse(cloud.uploads)
+                    self.assertFalse(self.backend.created)
+                    node._create_gt_cloud_storage_driver.assert_not_called()
+                    self.assertFalse(any(path == '/api/v1/preflight/griptape-cloud' for _, path, _ in self.backend.calls[calls:]))
+
+    def test_private_advanced_options_require_cloud_proof_before_storage(self):
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        for index, response in enumerate((
+                {'_http_status': 404, 'error': 'API를 찾을 수 없습니다'},
+                {'_http_status': 200, 'files': [], 'provider_submitted': True},
+                {'_http_status': 200, 'files': [{}], 'provider_submitted': False},
+        )):
+            with self.subTest(response=response):
+                node = self.create(f'My Box invalid Cloud proof {index}')
+                node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+                node.set_parameter_value('local_video_upload_service', target.LOCAL_VIDEO_UPLOAD_TOS)
+                cloud = self.use_stock_cloud_fixture(node)
+                node.set_parameter_value('reference_audio', [str(cloud.audio)])
+                node._create_tos_storage_context = mock.Mock(side_effect=forbidden)
+                self.backend.cloud_proof_reply = response
+                calls = len(self.backend.calls)
+                self.run_node(node)
+                self.assertFalse(node._execution_succeeded)
+                self.assertFalse(cloud.uploads)
+                self.assertFalse(self.backend.created)
+                node._create_gt_cloud_storage_driver.assert_not_called()
+                node._create_tos_storage_context.assert_not_called()
+                scopes = [(method, path) for method, path, _ in self.backend.calls[calls:]]
+                self.assertIn(('POST', '/api/v1/preflight/griptape-cloud'), scopes)
+
+    def test_private_advanced_auto_does_not_use_tos_when_cloud_is_unavailable(self):
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        node = self.node
+        node.set_parameter_value('draft_action', target.DRAFT_ACTION_OFF)
+        node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+        node.set_parameter_value('duration', -1)
+        node.set_parameter_value('local_video_upload_service', target.LOCAL_VIDEO_UPLOAD_TOS)
+        cloud = self.use_stock_cloud_fixture(node)
+        node.set_parameter_value(target.VIDEO_REFERENCES_PARAMETER, [str(cloud.video)])
+        node._create_gt_cloud_storage_driver.side_effect = RuntimeError('No approved Cloud storage driver')
+        node._reference_video_upload_path = lambda path, model: nullcontext(path)
+        node._create_tos_storage_context = mock.Mock(side_effect=forbidden)
+        self.run_node(node)
+        self.assertFalse(node._execution_succeeded)
+        self.assertFalse(cloud.uploads)
+        self.assertFalse(self.backend.created)
+        self.assertEqual(node.get_parameter_value('local_video_upload_service'), target.LOCAL_VIDEO_UPLOAD_TOS)
+        node._create_gt_cloud_storage_driver.assert_called_once()
+        node._create_tos_storage_context.assert_not_called()
+
+    def test_private_advanced_rejects_wrong_signed_upload_host_before_bytes(self):
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        node = self.node
+        node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+        cloud = self.use_stock_cloud_fixture(node, upload_host='wrong-storage.example')
+        node.set_parameter_value('reference_audio', [str(cloud.audio)])
+        self.run_node(node)
+        self.assertFalse(node._execution_succeeded)
+        cloud.create_signed_upload_url.assert_called_once()
+        cloud.cloud_put.assert_not_called()
+        self.assertFalse(cloud.uploads)
+        self.assertFalse(self.backend.created)
+
+    def test_private_stock_final_refuses_changed_provider_id_at_submission(self):
+        self.backend.enable_final()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.run_node(); original = self.assert_success()
+        draft = self.checkpoint()['job_id']
+        ordinary = self.backend.bridge._request_json
+        reads = 0
+
+        def detail_changed(method, path, **kwargs):
+            nonlocal reads
+            reply = ordinary(method, path, **kwargs)
+            if method == 'GET' and path == protocol.API + '/items/' + draft:
+                reads += 1
+                if reads == 2:
+                    reply['draft_final']['stock_draft_source']['provider_draft_id'] = 'cgt-20991129121112-changed'
+            return reply
+
+        with mock.patch.object(self.backend.bridge, '_request_json', side_effect=detail_changed):
+            self.run_node(final=True, expected_source_task_id=draft)
+        self.assertEqual(reads, 2)
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(original.read_bytes(), MOV)
 
 if __name__=='__main__':
     if '--inspect-draft' in sys.argv:

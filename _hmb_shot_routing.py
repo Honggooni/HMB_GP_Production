@@ -4199,9 +4199,12 @@ def _release_receiver_link(source, identity, ref=None):
         checked = getattr(source, "_hmb_source_checks", {})
         remove = {scope for scope, key in link.receipts.items() if checked.get(scope) == key
                   and not any(other.receipts.get(scope) == key for other in links.values())}
+        marked = {scope for scope, (_, receiver_link) in getattr(source, "_hmb_render_source_markers", {}).items()
+                  if receiver_link is link}
+        removed_render = _clear_render_source_markers(source, marked)
         if remove:
             source._hmb_source_checks = {scope: key for scope, key in checked.items() if scope not in remove}
-    if remove:
+    if remove or removed_render:
         _notify_source_shot_status(source)
 
 
@@ -4240,7 +4243,7 @@ def current_prompt_sources(reads, channel, shot):
 
 
 def accept_prompt_source_reads(reads, channel, shot):
-    """Publish only the selected Shot's checks after a complete, current Prompt read."""
+    """Record current dependency receipts without authorizing render badges."""
     scoped = tuple(row for (ch, sh, _), row in reads.items() if (ch, sh) == (channel, shot))
     if not current_prompt_sources(scoped, channel, shot):
         return None
@@ -4268,6 +4271,57 @@ def _publish_source_shot_checks(scoped, channel, shot):
             if receipts.get(scope) != key:
                 receipts = {owner: token for owner, token in receipts.items() if owner[0] == channel and owner != scope}
                 node._hmb_source_checks = {**dict(list(receipts.items())[-(MAX_SHOTS - 1):]), scope: key}
+                _clear_render_source_markers(node, {scope})
+                changed.append(node)
+    for node in changed:
+        _notify_source_shot_status(node)
+    return True
+
+
+def _clear_render_source_markers(node, scopes):
+    markers = getattr(node, "_hmb_render_source_markers", {})
+    removed = any(scope in markers for scope in scopes)
+    if removed:
+        node._hmb_render_source_markers = {scope: key for scope, key in markers.items() if scope not in scopes}
+    return removed
+
+
+def reset_render_source_markers(generator, channel, shot):
+    """Clear a single Shot's display badges when a new render is starting."""
+    scope = channel, shot
+    with _SHOT_EDIT_GUARD:
+        if _SHOT_EDIT_OWNERS.get(id(generator)) is not generator or generator._hmb_render_edit_lock != scope:
+            return
+    with _shot_edit_workflow(generator):
+        _, nodes = _same_flow_nodes(generator)
+    with _SHOT_EDIT_GUARD:
+        if _SHOT_EDIT_OWNERS.get(id(generator)) is not generator or generator._hmb_render_edit_lock != scope:
+            return
+        changed = [node for node in nodes if _clear_render_source_markers(node, {scope})]
+    for node in changed:
+        _notify_source_shot_status(node)
+
+
+def confirm_render_prompt_source_reads(generator, sources, channel, shot):
+    """Mark only physical Prompt reads confirmed for this Generator's live Shot."""
+    scope = channel, shot
+    if not current_prompt_sources(sources, channel, shot):
+        return False
+    changed = []
+    with _SHOT_EDIT_GUARD:
+        if (_SHOT_EDIT_OWNERS.get(id(generator)) is not generator
+                or generator._hmb_render_edit_lock != scope
+                or getattr(generator, "is_cancellation_requested", False) is True
+                or any(not link.active or link.receipts.get(scope) != key
+                       or getattr(node, "_hmb_source_checks", {}).get(scope) != key
+                       for node, key, link in sources)):
+            return False
+        for node, key, link in sources:
+            markers = getattr(node, "_hmb_render_source_markers", {})
+            if markers.get(scope) != (key, link):
+                keep = [(owner, token) for owner, token in markers.items()
+                        if owner[0] == channel and owner != scope]
+                node._hmb_render_source_markers = {**dict(keep[-(MAX_SHOTS - 1):]), scope: (key, link)}
                 changed.append(node)
     for node in changed:
         _notify_source_shot_status(node)
@@ -4285,6 +4339,7 @@ def _revoke_source_receipts(node, outdated):
         if not revoked:
             return
         node._hmb_source_checks = {scope: token for scope, token in checked.items() if scope not in revoked}
+        _clear_render_source_markers(node, revoked)
         for link in list(getattr(node, "_hmb_shot_receiver_links", {}).values()):
             previous = {scope: link.receipts.pop(scope) for scope in revoked if scope in link.receipts}
             recipient = link.receiver()
@@ -4310,13 +4365,16 @@ def invalidate_changed_source_receipts(node, state):
                                    if node._hmb_source_shot_key(state, *scope) != token})
 
 
-def source_shot_status_fields(node, state, *, committed=False):
+def source_shot_status_fields(node, state, *, committed=False, require_render=False):
     receipts = getattr(node, "_hmb_source_checks", {})
+    markers = getattr(node, "_hmb_render_source_markers", {})
     checked = []
     outdated = {}
     for (channel, shot), token in receipts.items():
         if node._hmb_source_shot_key(state, channel, shot) == token:
-            checked.append({"channel_uuid": channel, "shot_uuid": shot})
+            marker = markers.get((channel, shot))
+            if not require_render or (marker is not None and marker[0] == token and marker[1].active):
+                checked.append({"channel_uuid": channel, "shot_uuid": shot})
         elif committed:
             outdated[(channel, shot)] = token
     _revoke_source_receipts(node, outdated)

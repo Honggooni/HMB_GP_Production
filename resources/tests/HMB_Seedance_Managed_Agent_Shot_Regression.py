@@ -135,6 +135,27 @@ class ManagedShotTests(unittest.IsolatedAsyncioTestCase):
         await second._prepare_managed_agent_shot()
         first._assert_agent_result_available(allow_resume=False)
 
+    def test_single_shot_source_badge_requires_current_generator_route(self):
+        node = self.nodes[0]
+        scope = {key: node.subscription[key] for key in ("channel_uuid", "shot_uuid")}
+        node._hmb_running_edit_shot = scope
+        node.values["resume_generation_id"] = ""
+        prompt = mock.Mock()
+        source = mock.Mock()
+        source._hmb_reference_analysis_owner.return_value = prompt
+        with mock.patch.object(node, "_manual_agent_prompt_source", return_value=source):
+            node._hmb_confirm_single_shot_render_sources()
+        source._hmb_reference_analysis_owner.assert_called_once_with(**scope)
+        prompt._hmb_confirm_render_source_reads.assert_called_once_with(generator=node, **scope)
+        prompt.reset_mock()
+        with mock.patch.object(node, "_manual_agent_prompt_source", side_effect=[source, object()]):
+            node._hmb_confirm_single_shot_render_sources()
+        prompt._hmb_confirm_render_source_reads.assert_not_called()
+        node.values["resume_generation_id"] = fixture.JOB
+        with mock.patch.object(node, "_manual_agent_prompt_source") as current:
+            node._hmb_confirm_single_shot_render_sources()
+        current.assert_not_called()
+
     async def test_acknowledge_only_the_prompt_actually_bound_for_submission(self):
         node = self.nodes[0]
         receive = self.manager._hmb_ack_generator_shot_result = mock.Mock(return_value=True)

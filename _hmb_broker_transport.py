@@ -1305,10 +1305,21 @@ class _HMBAIBrokerBridge:
         headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
         headers.update(queue_headers)
         if prefer_async_draft:
+            envelope = payload.get("seedance_stock_request") if isinstance(payload, dict) else None
+            stock = envelope.get("payload") if isinstance(envelope, dict) else None
+            stock_draft = (
+                isinstance(stock, dict)
+                and "draft" not in payload and stock.get("draft") is True
+                and stock.get("resolution") == "480p"
+                and stock.get("model") == "dreamina-seedance-2-5-260628"
+                and stock.get("omni_reference_task_type") == "reference"
+                and payload.get("hmb_generation_mode") == "shot"
+            )
             if (getattr(_BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", False) is not True
                     or not submission or method.upper() != "POST" or path != "/api/v1/generate/video"
                     or queue_admission is not None or not idempotency_key or not isinstance(payload, dict)
-                    or payload.get("client_request_id") != idempotency_key or payload.get("draft") is not True
+                    or payload.get("client_request_id") != idempotency_key
+                    or (payload.get("draft") is not True and not stock_draft)
                     or payload.get("draft_job_id") or payload.get("my_box_selection")):
                 raise _BrokerProtocolError("Async Draft preference requires an idempotent project Draft create.")
             headers["Prefer"] = "respond-async"

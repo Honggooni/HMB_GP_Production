@@ -101,11 +101,26 @@ with images._hmb_shot_routing.collect_prompt_source_reads(node) as reads:
 assert scope not in view(node,state)["verified_shots"]
 assert images._hmb_shot_routing.accept_prompt_source_reads(reads, channel, scope["shot_uuid"])
 assert scope in view(node,state)["verified_shots"]
+assert view(node,state,require_render=True)["verified_shots"] == []
+router = images._hmb_shot_routing
+render_owner = mock.Mock(workflow=None, _hmb_render_edit_lock=(channel, scope["shot_uuid"]))
+accepted = router.accept_prompt_source_reads(reads, channel, scope["shot_uuid"])
+assert not router.confirm_render_prompt_source_reads(render_owner, accepted, channel, scope["shot_uuid"])
+with mock.patch.dict(router._SHOT_EDIT_OWNERS, {id(render_owner): render_owner}):
+    assert not router.confirm_render_prompt_source_reads(render_owner, accepted, channel, shots[1]["shot_uuid"])
+    assert router.confirm_render_prompt_source_reads(render_owner, accepted, channel, scope["shot_uuid"])
+    assert view(node,state,require_render=True)["verified_shots"] == [scope]
+    with mock.patch.object(router, "_same_flow_nodes", return_value=("fixture", [node])):
+        router.reset_render_source_markers(render_owner, channel, scope["shot_uuid"])
+    assert view(node,state,require_render=True)["verified_shots"] == []
+    assert scope in view(node,state)["verified_shots"], "Resetting the display must preserve dependency receipts."
+    assert router.confirm_render_prompt_source_reads(render_owner, accepted, channel, scope["shot_uuid"])
 other_reader = mock.Mock()
 with images._hmb_shot_routing.collect_prompt_source_reads(other_reader) as independent_read:
     exact(1, cached_only=True)
 assert images._hmb_shot_routing.accept_prompt_source_reads(independent_read, channel, scope["shot_uuid"])
 images._hmb_shot_routing.release_source_receiver(node, node)
+assert view(node,state,require_render=True)["verified_shots"] == []
 assert scope in view(node,state)["verified_shots"]
 assert images._hmb_shot_routing.accept_prompt_source_reads(reads, channel, scope["shot_uuid"]) is None
 images._hmb_shot_routing.release_source_receiver(node, other_reader)

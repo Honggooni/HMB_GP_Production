@@ -173,7 +173,7 @@ def make_generator(source, number: int = 1):
     node._get_parameters = lambda: {
         "prompt": node.parameter_values["prompt"],
         "resume_generation_id": node.parameter_values["resume_generation_id"],
-        "model_id": seedance_module.SEEDANCE_2_0_MODEL_ID,
+        "model_id": seedance_module.SEEDANCE_2_5_MODEL_ID,
         seedance_module.TASK_PARAMETER: seedance_module.TASK_TEXT_ONLY,
         "output_format": "mp4", "return_last_frame": False,
         "reference_images": [], "video_references": [], "reference_audio": [],

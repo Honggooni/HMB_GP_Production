@@ -56,11 +56,11 @@ def make_generator(name="Render A", **overrides):
 # including task-specific values retained from Only mode.
 cases = [
     ({}, (8, "explicit", "16:9", "1080p")),
-    ({"duration": -1}, (5, "explicit", "16:9", "1080p")),
-    ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EDITING, "duration": 8}, (5, "explicit", "adaptive", "1080p")),
-    ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EXTENSION, "duration": -1}, (5, "explicit", "16:9", "1080p")),
-    ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0, "duration": -1}, (None, "provider_smart", "16:9", "1080p")),
-    ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0_FAST, "resolution": "1080p"}, (8, "explicit", "16:9", "720p")),
+    ({"duration": -1}, (None, "provider_smart", "16:9", "1080p")),
+    ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EDITING, "duration": 8}, (None, "provider_smart", "adaptive", "1080p")),
+    ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EXTENSION, "duration": -1}, (None, "provider_smart", "16:9", "1080p")),
+    ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0, "duration": -1}, (5, "explicit", "16:9", "1080p")),
+    ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0_FAST, "resolution": "1080p"}, (8, "explicit", "16:9", "1080p")),
     ({"duration": True, "ratio": "invalid", "resolution": "invalid"}, (5, "explicit", "adaptive", "480p")),
 ]
 for overrides, expected in cases:
@@ -90,8 +90,9 @@ legacy_model = make_generator(model_id=generator.MODEL_NAME_SEEDANCE_2_0,
                               output_format="mov", return_last_frame=True,
                               draft_action=generator.DRAFT_ACTION_PREVIEW, generate_audio=True)
 legacy_settings = legacy_model._hmb_agent_generation_settings()
-assert legacy_settings["output_format"] == "mp4" and legacy_settings["generate_audio"] is True
-assert legacy_settings["return_last_frame"] is False
+assert legacy_settings["model_id"] == generator.SEEDANCE_2_5_MODEL_ID
+assert legacy_settings["output_format"] == "mov" and legacy_settings["generate_audio"] is True
+assert legacy_settings["return_last_frame"] is True
 assert legacy_settings["draft_action"] == generator.DRAFT_ACTION_OFF
 
 # Compare the read-only observer against the real existing UI synchronizer for
@@ -114,9 +115,13 @@ for model, task, duration, ratio, resolution in itertools.product(
     native.get_parameter_by_name = lambda key: SimpleNamespace(ui_options={})
     native.set_parameter_value = lambda key, value, **kwargs: native.values.__setitem__(key, value)
     native._synchronize_model_output_contract = lambda model_id: None
+    native._hmb_seedance_execution_mode = lambda: "shot"
+    native._duration_control_choices = lambda model_id, selected_task: generator.HMBSeedanceGeneration._duration_control_choices(
+        native, model_id, selected_task,
+    )
     generator.HMBSeedanceGeneration._synchronize_model_resolution(native)
     effective_duration = native.values["duration"]
-    if effective_duration not in generator.MODEL_DURATION_CHOICES[model]:
+    if effective_duration not in generator.DURATION_STORAGE_CHOICES:
         effective_duration = 5
     assert observed["duration_seconds"] == (effective_duration if effective_duration > 0 else None)
     assert observed["resolution"] == native.values["resolution"]

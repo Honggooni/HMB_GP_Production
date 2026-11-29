@@ -147,7 +147,9 @@ async def exercise(engine):
             assert self._hmb_run_policy_applied is True
             runtime_private = [row for row in native_context.state.rulesets if row.get("name") in self._hmb_ruleset_names]
             assert runtime_private == private
-            assert str(prompt).count(self._hmb_shot_source.machine) == 1
+            parts = prompt if isinstance(prompt, (list, tuple)) else (prompt,)
+            text = [part for part in parts if isinstance(part, str)]
+            assert sum(part.count(self._hmb_shot_source.machine) for part in text) == 1
             policy_observations.append({"shot": number, "policy_applied": True,
                 "identity": deepcopy(self._hmb_policy_identity),
                 "rule_hashes": [[hashlib.sha256(value.encode("utf-8")).hexdigest() for value in row["rules"]] for row in private]})
@@ -233,6 +235,21 @@ async def exercise(engine):
         project_root = Path.cwd() / "synthetic-projects" / "Katuri8"
         project_root.mkdir(parents=True, exist_ok=True)
         (project_root / "hmb_image_assets.json").write_text('{"assets": []}', encoding="utf-8")
+        from PIL import Image
+
+        registered_fixture = {}
+        for number in range(1, 6):
+            path = project_root / f"manager-image-{number}.png"
+            Image.new("RGB", (320, 320), (number, 20, 30)).save(path)
+            registered_fixture[f"https://fixture.invalid/{path.name}"] = path
+
+        def resolve_registered_fixture(value):
+            path = registered_fixture.get(str(value))
+            if path is None:
+                raise ValueError("Only the current test fixture's images are registered.")
+            return path
+
+        stack.enter_context(mock.patch.object(image_module, "require_registered_shared_image", resolve_registered_fixture))
         source_state = image_module._select_catalog_project(
             image_module._load_project_catalog(project_root.parent, source._current_state()), project_root)
         # A bound Shot intentionally uses Reference to Video. Supply one
@@ -501,6 +518,10 @@ async def exercise(engine):
         # Only the physically connected receiver may acknowledge the latest issued Shot document.
         identity = dict(channel_uuid=CHANNEL, shot_uuid=SHOTS[2]["shot_uuid"])
         verified_prompt = f"{CHANNEL}/{identity['shot_uuid']}"
+        def image_render_badges():
+            return routing.source_shot_status_fields(source, source._current_state(), require_render=True)["verified_shots"]
+
+        assert image_render_badges() == [], "Opening and linking the Shot graph must not mark source reads."
         selected_finish = finish_manager._widget_state["shot"]
         finish_manager._hmb_source_checks = {}
         finish_manager.process()
@@ -520,12 +541,14 @@ async def exercise(engine):
         assert not prompt._hmb_ack_agent_shot_document(agent=manager, document=deepcopy(delivered), **identity)
         assert prompt._hmb_ack_agent_shot_document(agent=manager, document=delivered, **identity)
         assert verified_prompt in prompt._hmb_completed_prompt_shots
+        assert image_render_badges() == [], "An independent Prompt/Agent receipt cannot authorize render badges."
         prompt._hmb_set_prompt_completion([verified_prompt], False)
         assert not prompt._hmb_ack_agent_shot_document(agent=manager, document=delivered, **identity)
 
         # One selected Generator invokes exactly one model although the shared
         # manager declares five available Shots.
         participants = await resolve([generators[2]])
+        assert image_render_badges() == [identity], "Only the selected Generator may authorize its Shot badge."
         assert (CHANNEL, identity["shot_uuid"]) in finish_manager._hmb_source_checks
         assert sum(node is manager for node in participants) == 1, [node.name for node in participants]
         assert [number for kind, number, _ in events if kind == "model_started"] == [3], (events,
@@ -816,6 +839,8 @@ async def exercise(engine):
         changed = event.result
         assert changed.succeeded(), changed.result_details
         assert source._hmb_sound_unchanged_image_request_id == "desktop-edit-image-selection-1"
+        assert all(badge["shot_uuid"] != SHOTS[0]["shot_uuid"] for badge in image_render_badges())
+        assert identity in image_render_badges(), "Editing Shot 1 must preserve Shot 3's receipt."
         assert all(node.state == stale for node in chain)
         assert all(node.state == resolved for node in independent) and not events, ([n.state for n in independent], events)
         print("PASS native green checks: image edit invalidates its downstream DAG, independent Video/Sound/Analysis stay resolved; before/after Analysis invalidates exact Shot recipients; no model or render on edit")

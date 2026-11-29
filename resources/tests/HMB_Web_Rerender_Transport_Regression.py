@@ -578,19 +578,39 @@ class TransportRegression(unittest.TestCase):
         self.assertEqual(self.journal.read(key)["state"], "render_preparing")
 
     def test_actual_generator_filtered_payload_is_prepared_fingerprint(self):
-        wire = RecordingOpener()
+        class CapableOpener(RecordingOpener):
+            def open(self, request, *, timeout):
+                if request.get_method() != "GET":
+                    return super().open(request, timeout=timeout)
+                self_outer.assertEqual(request.full_url, ORIGIN + generator.BROKER_SEEDANCE_CAPABILITIES_PATH)
+                capability = {
+                    "schema": generator.BROKER_SEEDANCE_CAPABILITIES_SCHEMA,
+                    "version": generator.BROKER_SEEDANCE_CAPABILITIES_VERSION,
+                    "models": {generator.SEEDANCE_2_5_MODEL_ID: {
+                        "tasks": [generator.TASK_BROKER_SLUGS[generator.TASK_TEXT_ONLY]],
+                        "output_formats": ["mp4"],
+                        "return_last_frame": True,
+                    }},
+                }
+                response = io.BytesIO(json.dumps(capability).encode())
+                response.status = 200
+                response.geturl = lambda: request.full_url
+                return response
+
+        self_outer = self
+        wire = CapableOpener()
         with patch.object(generator._broker_transport, "_broker_load_token", return_value="offline-synthetic-token"), patch.object(generator._broker_transport, "_broker_validated_server_url", return_value=ORIGIN):
             bridge = generator._HMBAIBrokerBridge(opener=wire, server_url=ORIGIN)
-            bridge.queue_admission = lambda **kwargs: None  # Native filtered-POST fixture, no discovery server.
+            bridge.queue_admission = lambda **kwargs: None  # This fake HTTP transport also answers capability GETs.
             protocol = PreparedProtocol(bridge)
-            current = freeze_command(command(), {"model": generator.SEEDANCE_2_0_MODEL_ID,
+            current = freeze_command(command(), {"model": generator.SEEDANCE_2_5_MODEL_ID,
                 "input_mode": generator.INPUT_MODE_TEXT_ONLY, "resolution": "1080p",
                 "duration_seconds": 4, "aspect_ratio": "16:9", "generate_audio": False})
             key = self.prepared(current)
             live = threading.Event(); live.set()
             result = agent_result()
             wrapped = target.command_bridge(protocol, current, self.journal, key, result, live)
-            payload = {"model": generator.SEEDANCE_2_0_MODEL_ID, "provider": "volcengine_ark",
+            payload = {"model": generator.SEEDANCE_2_5_MODEL_ID, "provider": "volcengine_ark",
                        "project_id": "superwings12", "project_name": "슈퍼윙즈12",
                        "prompt": TEXT, "task": generator.TASK_TEXT_ONLY,
                        "output_format": "mp4", "return_last_frame": True,

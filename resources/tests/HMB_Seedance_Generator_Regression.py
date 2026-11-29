@@ -8,6 +8,7 @@ import hashlib
 import io
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -195,6 +196,10 @@ class FakeBrokerBridge:
                 current = ""
         yield current
 
+    def require_seedance_features(self, *, model_id: str, output_format: str, **_kwargs) -> str:
+        assert model_id == target.SEEDANCE_2_5_MODEL_ID
+        return output_format
+
     def generate_seedance(self, payload: dict, *, timeout: float) -> dict:
         assert timeout > 0
         self.generate_payloads.append(dict(payload))
@@ -294,9 +299,10 @@ class RuntimeRegisteredSeedance(target.HMBSeedanceGeneration):
 class BrokerScriptedNode(RuntimeRegisteredSeedance):
     def __init__(self, bridge: FakeBrokerBridge) -> None:
         super().__init__(name="HMB Seedance Broker Scripted Regression")
-        # The scripted result bytes and expected payload are the legacy 2.0
-        # MP4 contract, independent of the fresh-node 2.5 MOV defaults.
-        self.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
+        # Exercise the normal 2.5 render with the fixture's MP4 result.
+        self.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
+        self.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)
+        self.set_parameter_value("output_format", "mp4")
         self.set_parameter_value("duration", 5)
         self.set_parameter_value("ratio", "adaptive")
         self.set_parameter_value(target.TASK_PARAMETER, target.TASK_TEXT_ONLY)
@@ -787,13 +793,16 @@ def assert_constructor_and_public_contract() -> None:
     assert saved_audio_node.get_parameter_value("generate_audio") is True
     assert saved_audio_node._get_parameters()["generate_audio"] is True
     node.set_parameter_value("local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_TOS)
+    assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_TOS
+    assert node._get_parameters()["local_video_upload_service"] == target.LOCAL_VIDEO_UPLOAD_TOS
+    assert node.get_parameter_by_name("auto_publish_local_videos").hide is True
+    assert node.get_parameter_by_name("local_video_upload_service").hide is False
+    for tos_option in ("tos_region", "tos_endpoint", "tos_url_validity_seconds"):
+        assert node.get_parameter_by_name(tos_option).hide is False
+    node.set_parameter_value("local_video_upload_service", "Griptape Cloud (Existing)", initial_setup=True)
+    node._update_parameter_visibility()
     assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_GRIPTAPE
-    for legacy_setting in ("auto_publish_local_videos", "local_video_upload_service",
-                           "tos_region", "tos_endpoint", "tos_url_validity_seconds"):
-        assert node.get_parameter_by_name(legacy_setting).hide is True
-    node.set_parameter_value(
-        "local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_GRIPTAPE
-    )
+    assert node.get_parameter_by_name("tos_region").hide is True
 
     video_parameter = node.get_parameter_by_name("video_url")
     assert video_parameter.allowed_modes == {target.ParameterMode.PROPERTY}
@@ -3863,11 +3872,19 @@ class FakeCloudDriver:
         self.deletes.append(path)
 
 
+def write_reference_video(path: Path) -> bytes:
+    from _hmb_video_tools import _find_ffmpeg
+
+    subprocess.run([_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi",
+                    "-i", "color=c=blue:s=854x480:r=24:d=2", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", str(path)], check=True, timeout=30)
+    return path.read_bytes()
+
+
 def assert_local_video_temporary_publication() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         local_video = Path(temporary) / "picker-reference.mp4"
-        local_bytes = b"\x00\x00\x00\x18ftypmp42local-reference"
-        local_video.write_bytes(local_bytes)
+        local_bytes = write_reference_video(local_video)
         driver = FakeCloudDriver()
         bridge = FakeBrokerBridge(
             [
@@ -3889,7 +3906,7 @@ def assert_local_video_temporary_publication() -> None:
         node._create_gt_cloud_storage_driver = lambda: driver
         asyncio.run(node.aprocess())
 
-        assert len(driver.uploads) == 1
+        assert len(driver.uploads) == 1, node.parameter_output_values.get("result_details")
         upload = driver.uploads[0]
         assert upload["file_content"] == local_bytes
         assert upload["timeout"] == 120.0
@@ -3945,8 +3962,8 @@ def assert_local_video_temporary_publication() -> None:
                 missing_node._process_generation_impl()
             )
         except target.LocalReferenceVideoError as exc:
-            assert "does not exist in the active project" in str(exc)
-            assert "credentials" not in str(exc)
+            assert "missing-picker-reference.mp4" in str(exc)
+            assert "reference_video_1" in str(exc)
         else:
             raise AssertionError("Missing local video received a generic upload error")
         assert missing_bridge.generate_payloads == []
@@ -4154,7 +4171,7 @@ def assert_local_video_temporary_publication() -> None:
 def assert_legacy_tos_setting_uses_cloud_and_old_leases_can_be_cleaned() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         local_video = Path(temporary) / "team-reference.mp4"
-        local_video.write_bytes(b"\x00\x00\x00\x18ftypmp42tos-reference")
+        write_reference_video(local_video)
         tos_client = mock.Mock()
         bridge = FakeBrokerBridge(
             [
@@ -4177,10 +4194,12 @@ def assert_legacy_tos_setting_uses_cloud_and_old_leases_can_be_cleaned() -> None
         node.set_parameter_value(
             "local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_TOS
         )
-        assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_GRIPTAPE
+        assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_TOS
         driver = FakeCloudDriver()
         node._create_gt_cloud_storage_driver = lambda: driver
-        with mock.patch.object(node, "_create_tos_storage_context", side_effect=AssertionError("Unexpected TOS setup")) as create_tos:
+        with mock.patch.object(
+            target, "_negotiate_cloud_reference_proof", new=mock.AsyncMock(return_value=False),
+        ), mock.patch.object(node, "_create_tos_storage_context", side_effect=AssertionError("Unexpected TOS setup")) as create_tos:
             asyncio.run(node.aprocess())
         create_tos.assert_not_called()
         assert [upload["file_content"] for upload in driver.uploads] == [local_video.read_bytes()]

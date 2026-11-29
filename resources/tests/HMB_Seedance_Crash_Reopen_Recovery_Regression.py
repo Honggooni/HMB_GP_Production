@@ -996,7 +996,7 @@ pre_submit._runtime_node_is_live = lambda *, require_registered=False: True
 pre_submit._output_file = SimpleNamespace(build_file=lambda: object())
 pre_submit._get_parameters = lambda: {
     "resume_generation_id": "",
-    "model_id": target.SEEDANCE_2_0_MODEL_ID,
+    "model_id": target.SEEDANCE_2_5_MODEL_ID,
     target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
     "output_format": "mp4",
     "return_last_frame": False,
@@ -1219,6 +1219,69 @@ async def verify_missing_client_request_is_not_proof_of_rejection() -> None:
 asyncio.run(verify_missing_client_request_is_not_proof_of_rejection())
 
 
+async def verify_retired_model_terminal_checkpoints_are_lookup_only() -> None:
+    models = (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID)
+    variants = ((True, False), (False, False), (False, True))
+    cases = [(model, saved, hydrate_first) for model in models for saved, hydrate_first in variants]
+    for index, (old_model, has_checkpoint_model, hydrate_first) in enumerate(cases):
+        task_id = f"job-retired-terminal-{index}"
+        node = target.HMBSeedanceGeneration(name=f"Restored Retired Model {index}")
+        if hydrate_first:
+            node.set_parameter_value("model_id", old_model, initial_setup=True)
+        node.set_parameter_value(
+            target.SEEDANCE_RECOVERY_PARAMETER,
+            {
+                "schema": target.SEEDANCE_RECOVERY_SCHEMA,
+                "version": target.SEEDANCE_RECOVERY_VERSION,
+                "revision": 18,
+                "stage": "terminal",
+                "task_id": task_id,
+                "task_identity": "broker_task",
+                "status": "failed",
+                "terminal": True,
+                "updated_at_ms": 18,
+                **({"model_id": old_model} if has_checkpoint_model else {}),
+                "output_format": "mp4",
+                "return_last_frame": False,
+                "output_file": f"retired-{index}.mp4",
+            },
+            initial_setup=True,
+            emit_change=False,
+        )
+        if not hydrate_first:
+            node.set_parameter_value("model_id", old_model, initial_setup=True)
+        if hydrate_first:
+            with (mock.patch.object(node, "_restore_generation_recovery_preview"),
+                  mock.patch.object(node, "_hmb_refresh_prompt_sound_audio")):
+                node._hmb_post_hydration_state_restore()
+            assert node.get_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER)["model_id"] == old_model
+        node._runtime_node_is_live = lambda *, require_registered=False: True
+        bridge = RecordingBridge()
+        bridge.refresh_job = mock.Mock(return_value={"id": task_id, "status": "failed", "terminal": True})
+        with (
+            mock.patch.object(node, "_ensure_broker_connected", new=mock.AsyncMock(return_value=bridge)),
+            mock.patch.object(node, "_set_status_results", create=True),
+            mock.patch.object(node, "_await_local_render_preflight", new_callable=mock.AsyncMock) as preflight,
+        ):
+            await node._refresh_async()
+            bridge.refresh_job.assert_called_once_with(task_id, timeout=300)
+            await node._aprocess_impl()
+            preflight.assert_not_awaited()
+        assert bridge.refresh_job.call_args_list == [mock.call(task_id, timeout=300)] * 2
+        assert bridge.create_calls == []
+        checkpoint = node._generation_recovery_state()
+        assert (checkpoint["task_id"], checkpoint["model_id"], checkpoint["status"]) == (task_id, old_model, "failed")
+        assert checkpoint["output_file"] == f"retired-{index}.mp4"
+        assert node.parameter_output_values["generation_id"] == task_id
+        reopened = target.HMBSeedanceGeneration(name=f"Reopened Retired Model {index}")
+        reopened.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, deepcopy(checkpoint),
+                                     initial_setup=True, emit_change=False)
+        assert reopened._retired_model_recovery_only(reopened._generation_recovery_state())
+
+
+asyncio.run(verify_retired_model_terminal_checkpoints_are_lookup_only())
+
+
 async def verify_submission_liveness_gates() -> None:
     # The last gate is inside the paced worker, immediately before the create
     # callback. Deletion while waiting for the cadence slot wins without POST.
@@ -1254,7 +1317,7 @@ async def verify_submission_liveness_gates() -> None:
     saved_node._output_file = SimpleNamespace(build_file=lambda: object())
     saved_node._get_parameters = lambda: {
         "resume_generation_id": "",
-        "model_id": target.SEEDANCE_2_0_MODEL_ID,
+        "model_id": target.SEEDANCE_2_5_MODEL_ID,
         target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
         "output_format": "mp4",
         "return_last_frame": False,
@@ -1315,7 +1378,7 @@ async def verify_submission_liveness_gates() -> None:
     stopped_node._output_file = SimpleNamespace(build_file=lambda: object())
     stopped_node._get_parameters = lambda: {
         "resume_generation_id": "",
-        "model_id": target.SEEDANCE_2_0_MODEL_ID,
+        "model_id": target.SEEDANCE_2_5_MODEL_ID,
         target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
         "output_format": "mp4",
         "return_last_frame": False,
@@ -1379,7 +1442,7 @@ print(
     "(persisted same-job action, submitting checkpoint, no-ID fail-closed, "
     "checkpoint-only refresh, stale-output priority, late-output repair, "
     "monotonic local success, missing-media recovery, "
-    "terminal no-restart, refresh-only backend path, "
+    "terminal and retired-model no-restart, refresh-only backend path, "
     "five-node serialized save coordinator, pre-submit save billing boundary, "
     "missing client lookup retention, original output target, submission gates)"
 )

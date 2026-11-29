@@ -56,8 +56,8 @@ def new_node(images=("https://example.com/first.png", "https://example.com/secon
         "project": {"project_id": "superwings12", "project_name": "슈퍼윙즈12"},
     }
     node.parameter_values.update({
-        "model_id": target.SEEDANCE_2_0_MODEL_ID,
-        "resolution": target.MODEL_DEFAULT_RESOLUTIONS[target.SEEDANCE_2_0_MODEL_ID],
+        "model_id": target.SEEDANCE_2_5_MODEL_ID,
+        "resolution": target.MODEL_DEFAULT_RESOLUTIONS[target.SEEDANCE_2_5_MODEL_ID],
         "duration": 5, "ratio": "adaptive", "prompt": "ORIGINAL PROMPT MUST STAY",
         "reference_images": list(images),
         "reference_audio": [], target.VIDEO_REFERENCES_PARAMETER: [],
@@ -85,6 +85,27 @@ def result(text="WEB AGENT RESULT {{LITERAL}}"):
             "observation": {"status": "observed"}}
 
 
+def seedance_capabilities_response(request):
+    assert request.full_url == target.AI_BROKER_INTERNAL_ORIGIN + target.BROKER_SEEDANCE_CAPABILITIES_PATH
+    body = {
+        "schema": target.BROKER_SEEDANCE_CAPABILITIES_SCHEMA,
+        "version": target.BROKER_SEEDANCE_CAPABILITIES_VERSION,
+        "models": {target.SEEDANCE_2_5_MODEL_ID: {
+            "tasks": [target.TASK_BROKER_SLUGS[target.TASK_REFERENCE_TO_VIDEO]],
+            "output_formats": ["mp4", "mov"],
+            "return_last_frame": True,
+        }},
+    }
+
+    class Reply(io.BytesIO):
+        status = 200
+
+        def geturl(self):
+            return request.full_url
+
+    return Reply(json.dumps(body).encode())
+
+
 async def fake_save(self, final_task, generation_id, destination, *args, **kwargs):
     self.parameter_output_values.update(generation_id=generation_id, generation_status="succeeded",
                                        video_url=target.VideoUrlArtifact(value=str(self._output_file.path)))
@@ -94,6 +115,9 @@ async def fake_save(self, final_task, generation_id, destination, *args, **kwarg
 
 
 class Broker:
+    def require_seedance_features(self, *, output_format, **_kwargs):
+        return output_format
+
     server_url = target.AI_BROKER_INTERNAL_ORIGIN
 
     def __init__(self, checkpoints):
@@ -170,11 +194,14 @@ async def checks(root, images):
             return target.AI_BROKER_INTERNAL_ORIGIN + "/api/v1/generate/video"
     class Opener:
         def open(self, request, *, timeout):
+            if request.get_method() == "GET":
+                return seedance_capabilities_response(request)
             body = json.loads(request.data)
             assert request.full_url.endswith("/api/v1/generate/video") and request.get_method() == "POST"
             assert request.get_header("Idempotency-key") == body["client_request_id"] == "hmb-wire-intent"
             assert body["prompt"] == "  WEB {{LITERAL}} \n"
-            assert body["priority"] == 0 and body["generate_audio"] is False and body["watermark"] is False
+            assert "priority" not in body
+            assert body["generate_audio"] is False and body["watermark"] is False
             assert checkpoints[-1][1] == "pre_submit"
             wire_calls.append(body)
             return Response(json.dumps({"job_id": "web-new-task", "status": "succeeded", "video_url": "https://example.com/new.mp4"}).encode())
@@ -357,6 +384,8 @@ async def command_submission_contracts(root, images):
             return target.AI_BROKER_INTERNAL_ORIGIN + "/api/v1/generate/video"
     class Opener:
         def open(self, request, *, timeout):
+            if request.get_method() == "GET":
+                return seedance_capabilities_response(request)
             body = json.loads(request.data)
             assert request.full_url.endswith("/api/v1/generate/video") and request.get_method() == "POST"
             assert request.get_header("Idempotency-key") == body["client_request_id"] == command["render_key"]

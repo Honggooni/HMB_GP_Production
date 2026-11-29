@@ -199,14 +199,20 @@ async def exercise(engine, phase, out):
         assert resolved["reference_audio"] == [row["path"] for row in selected if row["purpose"] in {"reference", "both"}]
         assert resolved["_hmb_sound_tracks"] == selected
         assert resolved["prompt"] == params["prompt"]
-        # Sparse source fixture intentionally has no visual media. The ordinary
-        # native model constraints still reject audio-only submission.
+        # This exact project Shot can author audio-only Stock input. It still
+        # needs a verified Ark Stock scope before the Generator uploads media.
+        assert resolved["_hmb_generation_mode"] == "shot"
+        assert resolved["_hmb_imageasset_project_selection"]["project"]["project_id"] == "katuri8"
+        generator._validate_parameters(resolved)
+
+        # Without a project Shot selection the legacy visual requirement holds.
+        unscoped = {**resolved, "_hmb_imageasset_project_selection": None}
         try:
-            generator._validate_parameters(resolved)
+            generator._validate_parameters(unscoped)
         except ValueError as exc:
             assert "image or video" in str(exc) or "at least one reference image, video" in str(exc)
         else:
-            raise AssertionError("Sound bypassed ordinary model visual-reference requirement")
+            raise AssertionError("Unscoped Sound bypassed the legacy visual-reference requirement")
         foreign = prompt._hmb_prompt_shot_document(channel_uuid=harness.CHANNEL, shot_uuid=harness.SHOTS[1]["shot_uuid"])
         assert helper.resolve_sound_tracks(foreign["audio_sources"], channel_uuid=harness.CHANNEL,
             shot_uuid=harness.SHOTS[1]["shot_uuid"], project_id="katuri8") == []

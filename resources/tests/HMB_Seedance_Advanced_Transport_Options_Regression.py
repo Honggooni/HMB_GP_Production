@@ -56,6 +56,86 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
             with self.assertRaises(t._BrokerError):
                 asyncio.run(probe(bridge, target, ref))
 
+    def test_tos_capability_binds_only_the_selected_broker_and_hostname(self):
+        origin = "https://test.example/GripTapeTest"
+        host = "fixture-bucket.tos-cn-beijing.volces.com"
+        bridge = Mock(server_url=origin)
+        values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS, video_references=["shot.mov"])
+        probe = t._negotiate_cloud_reference_proof
+        baseline = {"_http_status": 200, "files": [], "provider_submitted": False}
+        for advertised, expected in ((None, ""), ({"host": host, "prefix": "hmb-seedance-temp"}, host),
+                ({"host": "foreign.example", "prefix": "hmb-seedance-temp"}, ""),
+                ({"host": host + ":443", "prefix": "hmb-seedance-temp"}, ""),
+                ({"host": host, "prefix": "wrong"}, "")):
+            with self.subTest(advertised=advertised):
+                bridge._request_json.return_value = {**baseline, "tos_video_reference_proof_v1": advertised}
+                self.assertTrue(asyncio.run(probe(bridge, origin, values)))
+                self.assertEqual(values["_hmb_tos_reference_host"], expected)
+        bridge._request_json.reset_mock()
+        with self.assertRaises(t._BrokerProtocolError):
+            asyncio.run(probe(bridge, "https://wrong.example", values))
+        bridge._request_json.assert_not_called()
+        self.assertNotIn("_hmb_tos_reference_host", values)
+
+    def test_tos_fallback_is_video_only_and_never_retries_a_cloud_put(self):
+        node = fixture.Node(self.values())
+        cloud = CloudInputFixture(Path(node.base.name))
+        node._assert_operation_project_selection = Mock()
+        node._reference_video_upload_path = lambda path, model: nullcontext(path)
+        cloud_driver = Mock()
+        node._create_gt_cloud_storage_driver = Mock(return_value=cloud_driver)
+        node._temporary_video_uploads = []
+        node._temporary_tos_video_uploads = []
+        node._upload_local_video_to_griptape_cloud = Mock(return_value="https://blob.example/source.mov")
+        node._create_tos_storage_context = Mock()
+        node._upload_local_video_to_tos = Mock(return_value="https://fixture-bucket.tos-cn-beijing.volces.com/source.mov")
+        prepare = t.HMBSeedanceGeneration._prepare_video_references_for_run.__get__(node)
+        values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS, video_references=[str(cloud.video)],
+                             _hmb_cloud_reference_proof_v1=True, _hmb_tos_reference_host="fixture-bucket.tos-cn-beijing.volces.com")
+        self.assertEqual(prepare(values)["video_references"], ["https://blob.example/source.mov"])
+        node._create_tos_storage_context.assert_not_called()
+        node._upload_local_video_to_griptape_cloud.side_effect = OSError("mock PUT failed")
+        with self.assertRaises(OSError):
+            prepare(values)
+        node._create_tos_storage_context.assert_not_called()
+
+        node._create_gt_cloud_storage_driver.return_value = None
+        with self.assertRaisesRegex(t._StockDraftPreflightError, "Griptape Cloud"):
+            prepare(dict(values, _hmb_stock_settings_required=True))
+        node._create_tos_storage_context.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "TOS"):
+            prepare(dict(values, _hmb_tos_reference_host=""))
+        node._create_tos_storage_context.assert_not_called()
+        self.assertEqual(prepare(values)["video_references"],
+                         ["https://fixture-bucket.tos-cn-beijing.volces.com/source.mov"])
+        node._create_tos_storage_context.assert_called_once()
+        node._upload_local_video_to_tos.assert_called_once_with(cloud.video, values, node._create_tos_storage_context.return_value)
+        node._create_tos_storage_context.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "Griptape Cloud"):
+            prepare(dict(values, reference_images=[str(cloud.images[0])]))
+        node._create_tos_storage_context.assert_not_called()
+
+    def test_stock_signed_upload_is_checked_before_media_bytes_are_sent(self):
+        node = fixture.Node(self.values())
+        node._temporary_video_uploads = []
+        media = Path(node.base.name, "video.mp4")
+        media.write_bytes(b"offline test bytes")
+        cloud = SimpleNamespace(
+            create_signed_upload_url=Mock(return_value={"url": "https://foreign.example/input", "method": "PUT"}),
+            create_signed_download_url=Mock(),
+            upload_file=Mock(),
+        )
+        for driver in (cloud, SimpleNamespace(upload_file=Mock())):
+            with self.subTest(signed=driver is cloud), patch.object(t.httpx, "request") as request:
+                with self.assertRaises(t._StockDraftPreflightError):
+                    node._upload_cloud_reference_bytes(driver, b"source", "image.png", expected_cloud_host=t._STOCK_DRAFT_CLOUD_HOST)
+                with self.assertRaises(t._StockDraftPreflightError):
+                    node._upload_local_video_to_griptape_cloud(driver, media, Path("source.mp4"),
+                                                               expected_cloud_host=t._STOCK_DRAFT_CLOUD_HOST)
+                request.assert_not_called()
+                driver.upload_file.assert_not_called()
+        cloud.create_signed_download_url.assert_not_called()
+
     def tearDown(self):
         while fixture.TEMPORARIES:
             fixture.TEMPORARIES.pop().cleanup()
@@ -140,27 +220,18 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
             with self.subTest(value=value):
                 self.invalid(execution_expires_after=value)
 
-    def test_full_seedance20_priorities_zero_through_nine_survive_wire(self):
-        for priority in range(10):
-            with self.subTest(priority=priority):
-                values = self.values(model_id=t.SEEDANCE_2_0_MODEL_ID, priority=priority)
-                node = self.validate(values)
-                self.assertEqual(node._build_broker_payload(values)["priority"], priority)
-
-    def test_invalid_priorities_fail_before_payload_or_upload(self):
-        for value in (-1, 10, True, False, 1.0, "0", None):
-            with self.subTest(value=value):
-                self.invalid(model_id=t.SEEDANCE_2_0_MODEL_ID, priority=value)
-
-    def test_fast_and_seedance25_allow_zero_and_omit_unsupported_priority(self):
-        for model in (t.SEEDANCE_2_0_FAST_MODEL_ID, t.SEEDANCE_2_5_MODEL_ID):
+    def test_retired_models_fail_before_payload_or_upload(self):
+        for model in (t.SEEDANCE_2_0_MODEL_ID, t.SEEDANCE_2_0_FAST_MODEL_ID):
             with self.subTest(model=model):
-                values = self.values(model_id=model, priority=0)
-                node = self.validate(values)
-                self.assertNotIn("priority", node._build_broker_payload(values))
-                self.assertEqual(values["priority"], 0)
-                for unsupported in (1, 9):
-                    self.invalid(model_id=model, priority=unsupported)
+                self.invalid(model_id=model, priority=0)
+
+    def test_seedance25_rejects_priority_and_omits_hidden_zero(self):
+        values = self.values(model_id=t.SEEDANCE_2_5_MODEL_ID, priority=0)
+        node = self.validate(values)
+        self.assertNotIn("priority", node._build_broker_payload(values))
+        for unsupported in (-1, 1, 9, 10, True, False, 1.0, "0", None):
+            with self.subTest(priority=unsupported):
+                self.invalid(model_id=t.SEEDANCE_2_5_MODEL_ID, priority=unsupported)
 
     def test_false_audio_watermark_and_last_frame_are_not_replaced_by_defaults(self):
         values = self.values(generate_audio=False, watermark=False, return_last_frame=False,
@@ -188,7 +259,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                         self.assertNotIn(field, body)
                     self.assertEqual(values, original)
 
-    def test_retired_tos_ttl_does_not_block_cloud_requests(self):
+    def test_tos_ttl_is_validated_only_when_fallback_is_needed(self):
         for ttl in (3600, 86400, 2592000, 3599, 2592001, 0, True, False, 3600.0, "3600", None):
             with self.subTest(ttl=ttl):
                 values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS,
@@ -261,7 +332,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                         'image_main_type': 'Character', 'image_sub_type': 'Full Appearance',
                     })
                 node._create_gt_cloud_storage_driver = Mock(return_value=cloud)
-                node._reference_video_upload_path = lambda path, model, *, preserve_original=False: nullcontext(path)
+                node._reference_video_upload_path = lambda path, model: nullcontext(path)
                 node._prepare_video_references_for_run = t.HMBSeedanceGeneration._prepare_video_references_for_run.__get__(node)
                 node.bridge._request_json = Mock(return_value={'_http_status': 200, 'provider_submitted': False, 'files': []})
                 if kind == 'frames':

@@ -678,24 +678,40 @@ class DraftTests(unittest.TestCase):
         value = t.HMBSeedanceGeneration._get_parameters(node)
         self.assertEqual((value["resolution"], value["output_format"], value["return_last_frame"]), ("720p", "mov", True))
 
-    def test_non25_normal_run_preserves_mp4_settings(self):
-        node = Node()
-        node.parameter_values.update(params())
-        node.parameter_values.update(model_id=t.MODEL_NAME_SEEDANCE_2_0, resolution="720p",
-                                     draft_action=t.DRAFT_ACTION_OFF, output_format="mp4")
-        value = t.HMBSeedanceGeneration._get_parameters(node)
-        self.assertEqual((value["draft_action"], value["resolution"], value["output_format"]),
-                         (t.DRAFT_ACTION_OFF, "720p", "mp4"))
-        payload = node._build_broker_payload(value)
-        # Seedance 2.0 retains its v1 body and implicit MP4 contract.
-        self.assertNotIn("output_format", payload)
-        self.assertEqual(t.DEFAULT_OUTPUT_FORMAT, "mp4")
-        self.assertNotIn("draft", payload)
-        self.assertNotIn("draft_job_id", payload)
+    def test_migrated_normal_run_preserves_explicit_mp4_settings(self):
+        for model in (t.MODEL_NAME_SEEDANCE_2_0, t.MODEL_NAME_SEEDANCE_2_0_FAST):
+            with self.subTest(model=model):
+                node = Node()
+                node.parameter_values.update(params())
+                node.parameter_values.update(model_id=model, resolution="720p",
+                                             draft_action=t.DRAFT_ACTION_OFF, output_format="mp4")
+                value = t.HMBSeedanceGeneration._get_parameters(node)
+                self.assertEqual((value["model_id"], value["draft_action"], value["resolution"], value["output_format"]),
+                                 (t.SEEDANCE_2_5_MODEL_ID, t.DRAFT_ACTION_OFF, "720p", "mp4"))
+                payload = node._build_broker_payload(value)
+                self.assertEqual(payload["output_format"], "mp4")
+                self.assertNotIn("draft", payload)
+                self.assertNotIn("draft_job_id", payload)
 
-    def test_model_specific_default_format_without_authored_choice(self):
-        for model, expected in ((t.MODEL_NAME_SEEDANCE_2_0, "mp4"),
-                                (t.MODEL_NAME_SEEDANCE_2_0_FAST, "mp4"),
+    def test_saved_draft_preview_format_is_preserved_in_preflight_and_render(self):
+        for authored, expected in (("mp4", "mp4"), ("mov", "mov"), (None, "mov")):
+            with self.subTest(authoring=authored):
+                node = Node(params(t.DRAFT_ACTION_PREVIEW))
+                node.parameter_values.update(node.values)
+                node.parameter_values["output_format"] = authored
+                preflight = node._hmb_preflight_parameters(bound=False)
+                values = t.HMBSeedanceGeneration._get_parameters(node)
+                self.assertEqual(preflight["output_format"], expected)
+                self.assertEqual(values["output_format"], expected)
+                self.assertEqual(values["resolution"], "480p")
+                node._validate_parameters(values)
+                payload = node._build_broker_payload(values)
+                self.assertIs(payload["draft"], True)
+                self.assertEqual(payload["output_format"], expected)
+
+    def test_current_default_format_without_authored_choice(self):
+        for model, expected in ((t.MODEL_NAME_SEEDANCE_2_0, "mov"),
+                                (t.MODEL_NAME_SEEDANCE_2_0_FAST, "mov"),
                                 (t.MODEL_NAME_SEEDANCE_2_5, "mov")):
             with self.subTest(model=model):
                 node = Node()
@@ -889,18 +905,21 @@ class DraftTests(unittest.TestCase):
             with self.assertRaises(t._AgentResultUnavailable):
                 t.HMBSeedanceGeneration._assert_agent_result_available(node)
 
-    def test_hidden_draft_actions_are_dormant_outside_only_25(self):
+    def test_hidden_draft_actions_stay_dormant_in_legacy_and_unbound_workflows(self):
         for action in (t.DRAFT_ACTION_PREVIEW, t.DRAFT_ACTION_FINAL):
-            for model, only in ((t.MODEL_NAME_SEEDANCE_2_5, False), (t.MODEL_NAME_SEEDANCE_2_0, True)):
-                node = Node()
-                node.values["_hmb_draft_only"] = only
-                node.parameter_values.update(draft_action=action, model_id=model, resolution="720p",
-                                             output_format="mp4", return_last_frame=False)
-                values = t.HMBSeedanceGeneration._get_parameters(node)
-                self.assertEqual(values["draft_action"], t.DRAFT_ACTION_OFF)
-                self.assertEqual(values["resolution"], "720p")
-                self.assertEqual(node.get_parameter_value("draft_action"), action)
-                self.assertEqual(t.HMBSeedanceGeneration._validate_draft_parameters(values), t.DRAFT_ACTION_OFF)
+            for model, only in ((t.MODEL_NAME_SEEDANCE_2_5, False),
+                                (t.MODEL_NAME_SEEDANCE_2_0, True),
+                                (t.MODEL_NAME_SEEDANCE_2_0_FAST, True)):
+                with self.subTest(model=model, action=action):
+                    node = Node()
+                    node.values["_hmb_draft_only"] = only
+                    node.parameter_values.update(draft_action=action, model_id=model, resolution="720p",
+                                                 output_format="mp4", return_last_frame=False)
+                    values = t.HMBSeedanceGeneration._get_parameters(node)
+                    self.assertEqual(values["draft_action"], t.DRAFT_ACTION_OFF)
+                    self.assertEqual(values["resolution"], "720p")
+                    self.assertEqual(t.HMBSeedanceGeneration._validate_draft_parameters(values), t.DRAFT_ACTION_OFF)
+                    self.assertEqual(node.bridge.posts, [])
 
     def test_explicit_resume_uses_frozen_draft_path_no_new_post(self):
         for action in (t.DRAFT_ACTION_PREVIEW, t.DRAFT_ACTION_FINAL):

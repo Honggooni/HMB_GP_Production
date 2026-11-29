@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from griptape_nodes.retained_mode.engine import current_engine
 from griptape_nodes.retained_mode.events.connection_events import (
     CreateConnectionRequest,
     CreateConnectionResultSuccess,
@@ -28,6 +29,8 @@ from griptape_nodes.retained_mode.events.workflow_events import (
     DeleteWorkflowResultSuccess,
 )
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+from hmb_host_workflow import scoped_fixture_workflow
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,7 +59,6 @@ seedance = load_module(
 
 def register_node(flow: Any, node: Any) -> None:
     from _hmb_fixture_sdk import register_fixture_node
-    from griptape_nodes.retained_mode.engine import current_engine
     register_fixture_node(current_engine(), flow, node)
 
 
@@ -183,10 +185,18 @@ def assert_host_connection_reorder_and_payload() -> None:
     )
     GriptapeNodes.EventManager().initialize_queue()
     stamp = time.time_ns()
+    flow_name = f"HMBPickerSeedanceVideoFlow_{stamp}"
+    with scoped_fixture_workflow(current_engine(), flow_name):
+        exercise_picker_seedance_connection(stamp, flow_name)
+    assert not context_manager.has_current_workflow()
+    assert not context_manager.has_current_flow()
+
+
+def exercise_picker_seedance_connection(stamp: int, flow_name: str) -> None:
     ensured = GriptapeNodes.handle_request(
         EnsureWorkflowAndFlowRequest(
             display_name=f"HMB Picker Seedance Video Integration {stamp}",
-            flow_name=f"HMBPickerSeedanceVideoFlow_{stamp}",
+            flow_name=flow_name,
         )
     )
     assert isinstance(ensured, EnsureWorkflowAndFlowResultSuccess), (
@@ -256,43 +266,14 @@ def assert_host_connection_reorder_and_payload() -> None:
         destination._validate_parameters(four_params)
         assert destination._build_broker_payload(four_params)["video_urls"] == reordered_four
 
-        # Explicit 2.0 must reject four references before authentication or a
-        # billable POST. Guard the current Broker route, not the retired node
-        # _request_json method. Both guarded call counts must remain zero.
-        destination.set_parameter_value("model_id", seedance.SEEDANCE_2_0_MODEL_ID)
-        # This retained SDK fixture contains the Picker/Generator video route,
-        # while Project_Source_Routing independently tests ImageAsset authority.
-        # Supply that required selected-project snapshot so the existing model
-        # video-limit assertion still reaches its intended preflight boundary.
-        selected_project = {
-            "schema": seedance.PROJECT_SELECTION_SCHEMA,
-            "project": {"project_id": "superwings12", "project_name": "슈퍼윙즈12"},
-            "flow": flow.name,
-            "owner": id(destination),
-            "sources": [],
-            "edges": [],
-        }
-        with mock.patch.object(
-            destination, "_capture_imageasset_project_selection",
-            return_value=selected_project,
-        ) as project_selection, mock.patch.object(
-            destination, "_ensure_broker_connected",
-            side_effect=AssertionError("Broker authentication occurred before local preflight"),
-        ) as broker_connect, mock.patch.object(
-            seedance._HMBAIBrokerBridge, "_request_json",
-            side_effect=AssertionError("Broker request occurred before local preflight"),
-        ) as broker_request:
-            try:
-                asyncio.run(destination._process_generation_impl())
-            except ValueError as exc:
-                assert "Seedance 2.0 accepts at most 3" in str(exc)
-                assert "No request was submitted" in str(exc)
-            else:
-                raise AssertionError("Four connected Picker videos were accepted by explicit 2.0")
-            assert broker_connect.call_count == 0
-            assert broker_request.call_count == 0
-            assert project_selection.call_count >= 1
-        assert destination.get_parameter_value(seedance.VIDEO_REFERENCES_PARAMETER) == reordered_four
+        # A workflow carrying a retired model label still resolves its
+        # Picker order under the current model's reference budget.
+        destination.set_parameter_value("model_id", seedance.SEEDANCE_2_0_MODEL_ID, initial_setup=True)
+        migrated = destination._get_parameters()
+        assert migrated["model_id"] == seedance.SEEDANCE_2_5_MODEL_ID
+        assert migrated["video_references"] == reordered_four
+        destination._validate_parameters(migrated)
+        assert destination._build_broker_payload(migrated)["video_urls"] == reordered_four
 
         # Deselecting only the fourth-position item leaves the requested 4->1
         # order intact. The resulting three URLs become Ark content in that order.
@@ -316,8 +297,6 @@ def assert_host_connection_reorder_and_payload() -> None:
             type(deleted).__name__,
             getattr(deleted, "result_details", ""),
         )
-        assert not context_manager.has_current_workflow()
-        assert not context_manager.has_current_flow()
 
 
 assert_host_connection_reorder_and_payload()

@@ -29,11 +29,20 @@ _JOURNAL_ID = re.compile(r"[a-f0-9]{32}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _STAGES = frozenset(("prepared", "submitting", "polling", "remote_completed", "local_succeeded", "failed", "not_submitted", "interrupted"))
 _STATUSES = protocol.JOB_ACTIVE_STATUSES | protocol.JOB_SUCCESS_STATUSES | protocol.JOB_FAILURE_STATUSES | {"not_submitted", "cancelled_locally", "timed_out"}
-_FIELDS = frozenset(("schema", "version", "journal_id", "revision", "selection", "broker_server_url", "client_request_id", "job_id", "stage", "status", "model_id", "task", "output_format", "output_file", "saved_file_sha256", "request_fingerprint", "render_input_sha256", "updated_at_ms", "draft_preview", "draft_source_task_id", "draft_source", "draft_final", "draft_final_resolution", "draft_outputs", "reference_lease_id", "queue_only_headers"))
+_REFRESH_RETRY_STATUSES = frozenset((429, 503, 504))
+_REFRESH_TIMEOUTS = (300.0, 6.0, 30.0)
+_REFRESH_RETRY_DELAY = 2.0
+_REFRESH_WINDOW = sum(_REFRESH_TIMEOUTS) + _REFRESH_RETRY_DELAY * (len(_REFRESH_TIMEOUTS) - 1)
+_FIELDS = frozenset(("schema", "version", "journal_id", "revision", "selection", "broker_server_url", "client_request_id", "job_id", "stage", "status", "model_id", "task", "output_format", "output_file", "saved_file_sha256", "saved_frame", "request_fingerprint", "render_input_sha256", "updated_at_ms", "draft_preview", "draft_source_task_id", "draft_source", "draft_final", "draft_final_resolution", "draft_outputs", "reference_lease_id", "queue_only_headers"))
 
 
 def _preview_task_id(cp: dict[str, Any]) -> str:
     return cp.get("job_id", "") if cp.get("draft_preview") else cp.get("draft_source_task_id", "")
+
+
+def _has_stock_draft_source(projection: dict[str, Any]) -> bool:
+    return any(slot.get("stock_request_required") is True
+        for slot in (projection, *projection.get("finals_by_resolution", {}).values()))
 
 
 def _host(node: Any) -> Any:
@@ -99,18 +108,26 @@ def normalize_checkpoint(raw: Any) -> dict[str, Any]:
     for field in ("saved_file_sha256", "request_fingerprint", "render_input_sha256"):
         if raw.get(field) and (not isinstance(raw[field], str) or _SHA.fullmatch(raw[field]) is None):
             raise ValueError("The private My Box recovery checksum is invalid.")
+    if "saved_frame" in raw:
+        frame = raw["saved_frame"]
+        if (not isinstance(frame, dict) or set(frame) != {"journal_id", "workspace_id", "job_id", "sha256"}
+                or raw["stage"] != "local_succeeded" or not raw.get("job_id") or not raw.get("saved_file_sha256")
+                or frame["journal_id"] != raw["journal_id"] or frame["workspace_id"] != raw["selection"]["workspace_id"]
+                or frame["job_id"] != raw["job_id"]
+                or not isinstance(frame["sha256"], str) or not _SHA.fullmatch(frame["sha256"])):
+            raise ValueError("The private My Box last-frame receipt is invalid.")
     # Final metadata is a bounded, validated protocol projection, never raw detail.
     for field in ("draft_final", "draft_source"):
         if field in raw and not isinstance(raw[field], dict):
             raise ValueError("The private My Box Draft recovery record is invalid.")
         value = raw.get(field, {})
-        allowed = {"schema", "version", "state", "eligible", "source_task_id", "child_task_id", "child_status", "expires_at", "expiry_basis", "workspace_id", "selection", "final_client_request_id", "eligibility_scope", "resubmit_allowed", "reason_code"}
-        if set(value) - allowed - {"finals_by_resolution"} or any(isinstance(v, (dict, list)) for k, v in value.items() if k not in {"selection", "finals_by_resolution"}):
+        allowed = {"schema", "version", "state", "eligible", "source_task_id", "child_task_id", "child_status", "expires_at", "expiry_basis", "workspace_id", "selection", "final_client_request_id", "eligibility_scope", "resubmit_allowed", "reason_code", "stock_request_required", "stock_draft_source"}
+        if set(value) - allowed - {"finals_by_resolution"} or any(isinstance(v, (dict, list)) for k, v in value.items() if k not in {"selection", "finals_by_resolution", "stock_draft_source"}):
             raise ValueError("The private My Box recovery record contains unsupported Draft data.")
         if value:
             if value.get("workspace_id") != raw["selection"]["workspace_id"] or protocol.normalize_selection(value.get("selection")) != raw["selection"]:
                 raise ValueError("The private Draft workspace changed.")
-            if "finals_by_resolution" in value:
+            if any(key in value for key in ("finals_by_resolution", "stock_request_required", "stock_draft_source")):
                 normalized = protocol.normalize_draft_final_projection(value, source_task_id=_preview_task_id(raw), workspace_id=raw["selection"]["workspace_id"])
                 if normalized != value:
                     raise ValueError("The private Draft checkpoint contains unexpected target fields.")
@@ -173,6 +190,7 @@ class MyBoxController:
         self._projection_checked_at = 0.0
         self._restore_future = None
         self._final_dispatch = None
+        self._published_frame = None
         self._run_epoch = 0
         self._run_origin = ""
 
@@ -181,6 +199,10 @@ class MyBoxController:
         self._deleted = self._deleted or deleted
         self._capabilities = None
         self._projection_checked_at = 0.0
+        if (not deleted and self._published_frame is not None
+                and getattr(self.node, "_hmb_last_success_last_frame_url", None) is self._published_frame):
+            with suppress(Exception):
+                self._set_frame_output(None)
 
     def checkpoint(self) -> dict[str, Any]:
         return normalize_checkpoint(self.node.get_parameter_value(CHECKPOINT_PARAMETER))
@@ -247,9 +269,9 @@ class MyBoxController:
             "first_frame": get("first_frame"), "last_frame": get("last_frame"),
             "resolution": str(get("resolution") or m.MODEL_DEFAULT_RESOLUTIONS.get(model, "720p")), "ratio": str(get("ratio") or "adaptive"),
             "duration": get("duration"), "generate_audio": bool(get("generate_audio")), "watermark": bool(get("watermark")),
-            "output_format": str(get("output_format") or ("mov" if model == m.SEEDANCE_2_5_MODEL_ID else "mp4")).lower(),
+            "output_format": str(get("output_format") or m.NEW_NODE_OUTPUT_FORMAT).lower(),
             "return_last_frame": bool(get("return_last_frame")), "execution_expires_after": get("execution_expires_after"),
-            "priority": get("priority") if model == m.SEEDANCE_2_0_MODEL_ID else 0,
+            "priority": 0,
             "poll_interval_seconds": get("poll_interval_seconds"), "generation_timeout_seconds": get("generation_timeout_seconds"),
             "auto_publish_local_videos": bool(get("auto_publish_local_videos")),
             "local_video_upload_service": get("local_video_upload_service") or m.LOCAL_VIDEO_UPLOAD_GRIPTAPE,
@@ -262,6 +284,8 @@ class MyBoxController:
             raise ValueError("Select Only and My Box explicitly before private generation.")
         self.node._assert_only_mode_inputs()
         params = self._snapshot()
+        # Start validation is local. Check the authored shape here; run()
+        # still needs the fresh workspace's capability before preparing media.
         self._validate_snapshot(params, self.node.get_parameter_value(TITLE_PARAMETER), "")
         return params
 
@@ -270,10 +294,9 @@ class MyBoxController:
             raise ValueError("Enter a valid My Box Title (1–128 characters).")
         if not isinstance(source, str) or (source and protocol.TASK_ID.fullmatch(source) is None):
             raise ValueError("My Box Source must be an owned job-mybox-... Task ID.")
-        if params["model_id"] == _host(self.node).SEEDANCE_2_5_MODEL_ID and params["return_last_frame"]:
-            raise ValueError("My Box does not yet return a separate last-frame image. Turn return_last_frame OFF; no video was submitted.")
         # The owned-source grant is resolved only at execution, not UI selection.
         validation = deepcopy(params)
+        validation["_hmb_private_stock_options"] = True
         if source:
             validation["video_references"] = ["https://owned-source.invalid/private-video", *validation["video_references"]]
         self.node._validate_parameters(validation)
@@ -319,6 +342,40 @@ class MyBoxController:
     async def _broker(self, origin: str) -> Any:
         bridge = await self.node._ensure_broker_connected(server_url=origin)
         return self.broker_factory(bridge)
+
+    async def _refresh_owned_task(self, broker: Any, cp: dict[str, Any], *, epoch: int, origin: str,
+                                  auth_digest: str, deadline: float) -> dict[str, Any]:
+        from _hmb_broker_transport import _BrokerUnavailableError
+
+        known_job = cp.get("job_id")
+        identifier = known_job or cp["client_request_id"]
+        timeouts = _REFRESH_TIMEOUTS if known_job else _REFRESH_TIMEOUTS[:1]
+        for attempt, timeout in enumerate(timeouts, start=1):
+            self._guard(epoch, origin)
+            current = self.checkpoint()
+            if any(current.get(key) != cp.get(key) for key in (
+                    "journal_id", "broker_server_url", "selection", "client_request_id", "job_id")):
+                raise protocol.MyBoxError("The saved My Box task changed during retrieval.", code="MY_BOX_IDENTITY_MISMATCH")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("My Box retrieval time limit reached. Retrieve this same Task; it can continue remotely.")
+            try:
+                return await asyncio.to_thread(broker.refresh, identifier, selection=cp["selection"],
+                    client_request_id=cp["client_request_id"], timeout=min(timeout, remaining),
+                    expected_auth_digest=auth_digest)
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                cause = exc.__cause__
+                read_timeout = (isinstance(exc, TimeoutError) or isinstance(exc, _BrokerUnavailableError)
+                                and isinstance(getattr(cause, "reason", cause), TimeoutError))
+                if attempt == len(timeouts) or (status not in _REFRESH_RETRY_STATUSES and not (status is None and read_timeout)):
+                    raise
+                self._guard(epoch, origin)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                await self.node._sleep(min(_REFRESH_RETRY_DELAY, remaining))
+        raise AssertionError("My Box retrieval retry budget is empty.")
 
     async def _persist(self, value: dict[str, Any], *, required: bool = True) -> dict[str, Any]:
         current = self.checkpoint()
@@ -376,11 +433,15 @@ class MyBoxController:
                 raise
 
     async def _payload(self, params: dict[str, Any], broker: Any, selection: dict[str, Any], client_id: str,
-                       *, epoch: int, origin: str, final_source: dict[str, Any] | None = None) -> dict[str, Any]:
+                       *, epoch: int, origin: str, final_source: dict[str, Any] | None = None,
+                       stock: bool = False) -> dict[str, Any]:
         node, m = self.node, _host(self.node)
         if final_source:
+            flags = ({"watermark": params["watermark"], "return_last_frame": params["return_last_frame"]} if stock
+                     else {"return_last_frame": True} if params["return_last_frame"] else {})
             return {"provider": "volcengine_ark", "model": params["model_id"], "hmb_generation_task": final_source["task"],
-                "draft_job_id": final_source["job_id"], "quality": params["resolution"], "resolution": params["resolution"], "output_format": params["output_format"]}
+                "draft_job_id": final_source["job_id"], "quality": params["resolution"], "resolution": params["resolution"], "output_format": params["output_format"],
+                **flags}
         source_id = params.get("_private_source_id", "")
         deferred_source = ""
         if source_id:
@@ -394,24 +455,27 @@ class MyBoxController:
                     raise ValueError("Private queue source identity changed.")
             else:
                 params = dict(params, video_references=[grant["url"], *params["video_references"]])
-        if await m._negotiate_cloud_reference_proof(getattr(broker, "_bridge", None), origin, params):
+        require_proof = params.get("_hmb_stock_settings_required") is True
+        if require_proof:
+            # Advanced Stock inputs use the negotiated Cloud host. Preserve the
+            # saved upload preference, but this request may not fall back to TOS.
+            params = dict(params, local_video_upload_service=m.LOCAL_VIDEO_UPLOAD_GRIPTAPE)
+        proof = (not stock or require_proof) and await m._negotiate_cloud_reference_proof(
+            getattr(broker, "_bridge", None), origin, params)
+        if stock or proof:
             params = dict(params, _hmb_cloud_reference_proof_v1=True)
         params = await node._run_blocking_generation_stage(node._prepare_video_references_for_run, params)
         self._guard(epoch, origin)
         input_mode = m.TASK_INPUT_MODES[params["task"]]
         payload = {"provider": "volcengine_ark", "model": params["model_id"], "hmb_generation_task": params["task"],
             "task": params["task"], "input_mode": input_mode, "prompt": params["prompt"], "duration_seconds": params["duration"],
-            "quality": params["resolution"], "resolution": params["resolution"] if params["model_id"] == m.SEEDANCE_2_5_MODEL_ID else ("720x1280" if params["ratio"] in {"9:16", "3:4"} else "1280x720"),
+            "quality": params["resolution"], "resolution": params["resolution"],
             "aspect_ratio": params["ratio"], "generate_audio": params["generate_audio"], "watermark": params["watermark"],
-            "execution_expires_after": params["execution_expires_after"], "output_format": params["output_format"], "return_last_frame": False}
-        if params["model_id"] == m.SEEDANCE_2_5_MODEL_ID:
-            # Private Only posts directly through MyBoxBroker, so it must carry
-            # the same provider subtask as the ordinary Generator bridge.
-            omni_task = m.TASK_OMNI_REFERENCE_TYPES.get(params["task"])
-            if omni_task:
-                payload["omni_reference_task_type"] = omni_task
-        if params["model_id"] == m.SEEDANCE_2_0_MODEL_ID:
-            payload["priority"] = params["priority"]
+            "execution_expires_after": params["execution_expires_after"], "output_format": params["output_format"],
+            "return_last_frame": params["return_last_frame"]}
+        omni_task = m.TASK_OMNI_REFERENCE_TYPES.get(params["task"])
+        if omni_task:
+            payload["omni_reference_task_type"] = omni_task
         if params.get("_private_draft_preview"):
             payload["draft"] = True
         fields = []
@@ -477,12 +541,14 @@ class MyBoxController:
     async def _adopt(self, cp: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
         if job["model"] != cp["model_id"] or job.get("task") != cp["task"]:
             raise protocol.MyBoxError("My Box result changed the submitted model or task.", code="MY_BOX_IDENTITY_MISMATCH")
-        if (cp.get("draft_source", {}).get("finals_by_resolution") and cp.get("draft_source_task_id")
+        source = cp.get("draft_source", {})
+        if ((source.get("finals_by_resolution") or _has_stock_draft_source(source)) and cp.get("draft_source_task_id")
                 and job.get("draft_parent_task_id") != cp["draft_source_task_id"]):
             raise protocol.MyBoxError("Private Final belongs to a different Draft.", code="MY_BOX_IDENTITY_MISMATCH")
         await self.node._run_blocking_generation_stage(self._observe_reference_job, cp, job)
         cp = {**cp, "job_id": job["job_id"], "status": job["status"],
               "stage": "remote_completed" if job["status"] == "completed" else "failed" if job["status"] == "failed" else "polling"}
+        cp.pop("saved_frame", None)
         cp = await self._persist(cp, required=False)
         self._status("succeeded" if job["status"] == "completed" else job["status"], job["job_id"])
         return cp
@@ -497,7 +563,20 @@ class MyBoxController:
         node, m = self.node, _host(self.node)
         self._guard(epoch, origin)
         self._status("downloading", job["job_id"])
-        data = await asyncio.to_thread(broker.download_result, job, is_alive=lambda: self._alive(epoch, origin), timeout=300)
+        def is_alive() -> bool:
+            return self._alive(epoch, origin)
+        if (cp.get("draft_source_task_id") and not cp.get("request_fingerprint")
+                and _has_stock_draft_source(cp.get("draft_source", {}))):
+            # An adopted child has no local request snapshot. Its authenticated
+            # original determines the extension, including after pending recovery.
+            data, output_format = await asyncio.to_thread(broker.download_stock_final_result,
+                job, is_alive=is_alive, timeout=300)
+            if not m._video_container_matches_format(data, output_format):
+                raise ValueError("The existing private Stock Final container does not match its original format.")
+            cp = {**cp, "output_format": output_format,
+                "output_file": str(Path(cp["output_file"]).with_suffix("." + output_format))}
+        else:
+            data = await asyncio.to_thread(broker.download_result, job, is_alive=is_alive, timeout=300)
         self._guard(epoch, origin)
         self._status("verifying", job["job_id"])
         destination = m._SeedanceDraftOutputDestination(cp["output_file"])
@@ -539,11 +618,12 @@ class MyBoxController:
         with suppress(Exception):
             self._status("succeeded", cp["job_id"], successful=True,
                 details=f"SUCCESS: My Box task {cp['job_id']} completed.\nSaved {cp['output_format'].upper()}: {path}")
-        return cp
+        return await self._publish_frame(cp, broker, job, epoch=epoch, origin=origin)
 
     def _publish_local(self, cp: dict[str, Any]) -> None:
         node, m = self.node, _host(self.node)
         artifact = m.VideoUrlArtifact(value=cp["output_file"], name=Path(cp["output_file"]).name)
+        self._set_frame_output(None)
         # Clear production provenance BEFORE any new artifact event can travel
         # to a downstream LUT; a private result must never borrow an old Shot.
         node._hmb_generated_video_source = {}
@@ -552,22 +632,95 @@ class MyBoxController:
         self._output("VIDEO_OUT", artifact)
         node._hmb_last_success_video = artifact
         self._output("video_url", node._native_local_video_preview_artifact(artifact))
-        self._output("last_frame_url", None)
         node._hmb_generation_media_revision += 1
 
-    async def _reuse_local(self, cp: dict[str, Any], *, epoch: int, origin: str) -> bool:
+    def _set_frame_output(self, path: Path | None) -> None:
+        artifact = _host(self.node).ImageUrlArtifact(value=str(path), name=path.name) if path is not None else None
+        self._published_frame = artifact
+        self.node._hmb_last_success_last_frame_url = artifact
+        self._output("last_frame_url", artifact)
+
+    @staticmethod
+    def _frame_path(cp: dict[str, Any]) -> Path:
+        video = Path(cp["output_file"])
+        return video.with_name(video.stem + "-last.png")
+
+    def _same_saved_output(self, cp: dict[str, Any]) -> bool:
+        current = self.checkpoint()
+        return (current.get("stage") == "local_succeeded" and cp["journal_id"] == self._journal_owner()
+                and all(current.get(field) == cp.get(field) for field in
+                        ("journal_id", "selection", "job_id", "broker_server_url", "output_file", "saved_file_sha256", "saved_frame")))
+
+    async def _forget_frame(self, cp: dict[str, Any]) -> dict[str, Any]:
+        self._set_frame_output(None)
+        if cp.get("saved_frame") and self._same_saved_output(cp):
+            cp = dict(cp)
+            cp.pop("saved_frame")
+            return await self._persist(cp, required=False)
+        return cp
+
+    async def _publish_frame(self, cp: dict[str, Any], broker: Any, job: dict[str, Any], *, epoch: int, origin: str) -> dict[str, Any]:
+        if job.get("job_id") != cp["job_id"]:
+            return cp
+        if job.get("last_frame_status") != "ready":
+            if job.get("last_frame_status") == "unavailable" and self._alive(epoch, origin) and self._same_saved_output(cp):
+                return await self._forget_frame(cp)
+            return cp
+        node, m = self.node, _host(self.node)
+        # A missing optional frame cannot undo a verified and saved original video.
+        with suppress(Exception):
+            self._guard(epoch, origin)
+            if not self._same_saved_output(cp):
+                return cp
+            data = await asyncio.to_thread(broker.download_last_frame, job, selection=cp["selection"],
+                is_alive=lambda: self._alive(epoch, origin))
+            png = await asyncio.to_thread(m._normalize_returned_last_frame, data)
+            self._guard(epoch, origin)
+            target = self._frame_path(cp)
+            if not await asyncio.to_thread(lambda: target.is_file() and not target.is_symlink()
+                                            and target.stat().st_size == len(png) and target.read_bytes() == png):
+                await node._atomic_publish_completed_png(m._SeedanceDraftOutputDestination(str(target)), png)
+            self._guard(epoch, origin)
+            if not self._same_saved_output(cp):
+                return cp
+            receipt = {"journal_id": cp["journal_id"], "workspace_id": cp["selection"]["workspace_id"],
+                       "job_id": cp["job_id"], "sha256": hashlib.sha256(png).hexdigest()}
+            if cp.get("saved_frame") != receipt:
+                cp = await self._persist({**cp, "saved_frame": receipt}, required=False)
+            self._guard(epoch, origin)
+            if self._same_saved_output(cp):
+                self._set_frame_output(target)
+        return cp
+
+    async def _reuse_local(self, cp: dict[str, Any], *, epoch: int, origin: str, restore_frame: bool = True) -> bool:
         if cp.get("stage") != "local_succeeded" or not cp.get("saved_file_sha256"):
             return False
-        def verify() -> bool:
-            path = Path(cp["output_file"])
-            return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == cp["saved_file_sha256"]
-        if not await asyncio.to_thread(verify):
-            return False
+        def verify() -> tuple[bool, Path | None]:
+            video = Path(cp["output_file"])
+            if not video.is_file() or hashlib.sha256(video.read_bytes()).hexdigest() != cp["saved_file_sha256"]:
+                return False, None
+            if restore_frame and (receipt := cp.get("saved_frame")):
+                frame = self._frame_path(cp)
+                with suppress(OSError):
+                    if frame.is_file() and not frame.is_symlink() and 0 < frame.stat().st_size <= protocol.MAX_FRAME_BYTES:
+                        with frame.open("rb") as source:
+                            content = source.read(protocol.MAX_FRAME_BYTES + 1)
+                        if len(content) <= protocol.MAX_FRAME_BYTES and hashlib.sha256(content).hexdigest() == receipt["sha256"]:
+                            return True, frame
+            return True, None
+        video_ok, frame = await asyncio.to_thread(verify)
         self._guard(epoch, origin)
+        if not self._same_saved_output(cp):
+            return False
+        if not video_ok:
+            self._set_frame_output(None)
+            return False
         with suppress(Exception):
             self._publish_local(cp)
         with suppress(Exception):
             self._status("succeeded", cp["job_id"], successful=True, details="SUCCESS: Existing private My Box original restored locally. " + cp["job_id"])
+        if frame is not None and self._same_saved_output(cp):
+            self._set_frame_output(frame)
         return True
 
     async def _final_source(self, broker: Any, cp: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -806,6 +959,8 @@ class MyBoxController:
                 except Exception as exc:
                     destination_error = exc
             cp = await self._recover_checkpoint(cp)
+            if not final and self.node._retired_model_recovery_only(cp):
+                refresh = True
             edited_failed = bool(cp.get("stage") == "failed" and frozen_digest and cp.get("render_input_sha256")
                                  and cp["render_input_sha256"] != frozen_digest)
             may_create = not refresh and not resume and (not cp or cp.get("stage") in {"local_succeeded", "not_submitted"} or edited_failed)
@@ -845,26 +1000,32 @@ class MyBoxController:
                 raise ValueError("Restore the original Broker address to retrieve this My Box Task.")
             broker = await self._broker(origin)
             self._guard(epoch, origin)
+            token = await asyncio.to_thread(broker._bridge._load_access_token)
+            auth_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            del token
             self._capabilities = None
             self._projection_checked_at = 0.0
             self._capabilities = await asyncio.to_thread(broker.capabilities)
             self._guard(epoch, origin)
             current_workspace = self._capabilities.workspace
             if cp and (refreshing or final) and current_workspace is not None and current_workspace["workspace_id"] != cp["selection"]["workspace_id"]:
+                cp = await self._forget_frame(cp)
                 raise ValueError("Restore the original account workspace to retrieve this private My Box Task.")
             if refreshing:
                 # Existing task lookup is the authorization authority, including
                 # when the current account no longer has a workspace projection.
-                job = await asyncio.to_thread(broker.refresh, cp.get("job_id") or cp["client_request_id"], selection=cp["selection"], client_request_id=cp["client_request_id"], timeout=300)
+                job = await self._refresh_owned_task(broker, cp, epoch=epoch, origin=origin,
+                    auth_digest=auth_digest, deadline=time.monotonic() + _REFRESH_WINDOW)
                 self._guard(epoch, origin)
                 if job["status"] in protocol.JOB_FAILURE_STATUSES and not cp.get("render_input_sha256"):
                     with suppress(ValueError, RuntimeError, TypeError, KeyError, AttributeError):
                         cp = {**cp, "render_input_sha256": frozen_digest or self.node._render_authoring_digest()}
                 await self.node._run_blocking_generation_stage(self._observe_reference_job, cp, job)
-                if job["status"] == "completed" and await self._reuse_local(cp, epoch=epoch, origin=origin):
+                if job["status"] == "completed" and await self._reuse_local(cp, epoch=epoch, origin=origin, restore_frame=False):
                     if _preview_task_id(cp):
                         with suppress(Exception):
-                            await self._final_source(broker, cp)
+                            cp, _ = await self._final_source(broker, cp)
+                    await self._publish_frame(cp, broker, job, epoch=epoch, origin=origin)
                     return
                 cp = await self._adopt(cp, job)
                 params = {"generation_timeout_seconds": int(self.node.get_parameter_value("generation_timeout_seconds") or 3600),
@@ -872,6 +1033,7 @@ class MyBoxController:
             else:
                 projection = None
                 if final:
+                    saved_projection = cp.get("draft_final", {})
                     cp, source_projection = await self._final_source(broker, cp)
                     self._guard(epoch, origin)
                     parent_id = _preview_task_id(cp)
@@ -890,9 +1052,13 @@ class MyBoxController:
                         if job.get("draft_parent_task_id") != parent_id or (
                                 source_projection.get("finals_by_resolution") and job["client_request_id"] != projection["final_client_request_id"]):
                             raise ValueError("The private Final child does not match this source Draft. No new render was submitted.")
+                        stock_projection = next((source for source in (source_projection, saved_projection)
+                            if _has_stock_draft_source(source)), None)
                         cp = {**cp, "job_id": child, "client_request_id": job["client_request_id"], "draft_preview": False,
-                            "draft_source_task_id": parent_id, "draft_source": source_projection, "draft_final": source_projection,
+                            "draft_source_task_id": parent_id, "draft_source": stock_projection or source_projection, "draft_final": source_projection,
                             "output_file": str(Path(cp["output_file"]).with_name(Path(cp["output_file"]).stem + "-final-" + child + "." + cp["output_format"]))}
+                        if stock_projection:
+                            cp["request_fingerprint"] = ""
                         if source_projection.get("finals_by_resolution"):
                             cp["draft_final_resolution"] = final_resolution
                         cp = await self._adopt(cp, job)
@@ -910,12 +1076,13 @@ class MyBoxController:
                         # Validate the frozen snapshot, not controls edited while
                         # authentication/capabilities were in flight.
                         self._validate_snapshot(params, frozen_title, frozen_source)
-                        if destination_error is not None:
-                            raise destination_error
                     source_cp = {**cp, "job_id": parent_id} if final else None
+                    stock_required = bool(final and projection.get("stock_request_required") is True)
                     if final:
                         self._active_final_resolution = final_resolution
-                        params.update(model_id=source_cp["model_id"], resolution=final_resolution, output_format=source_cp["output_format"], task=source_cp["task"], return_last_frame=False)
+                        params.update(model_id=source_cp["model_id"], resolution=final_resolution, task=source_cp["task"])
+                        if not stock_required:
+                            params["output_format"] = source_cp["output_format"]
                         client_id = projection.get("final_client_request_id") or "mbx-final-v1-" + source_cp["job_id"].removeprefix("job-mybox-")
                         selection = source_cp["selection"]
                     else:
@@ -927,18 +1094,57 @@ class MyBoxController:
                         if raw_draft == _host(self.node).DRAFT_ACTION_FINAL:
                             raise ValueError("Use Draft final for the completed private Draft; a new Run does not reuse a Final action.")
                         if raw_draft == _host(self.node).DRAFT_ACTION_PREVIEW:
-                            params.update(resolution="480p", return_last_frame=False, _private_draft_preview=True)
+                            params.update(resolution="480p", _private_draft_preview=True)
+                        if current_workspace is None and self._capabilities._queue_admission is None:
+                            # Creating a workspace can make its private Stock capability visible.
+                            self._capabilities = await asyncio.to_thread(broker.capabilities)
+                            self._guard(epoch, origin)
+                            self._capabilities.require_submission("only")
+                    capability = getattr(self._capabilities, "stock_request", None)
+                    stock = (capability if self._capabilities._queue_admission is None and capability
+                             and capability["workspace_id"] == selection["workspace_id"] else None)
+                    stock_source = projection.get("stock_draft_source") if final else None
+                    stock_enabled = (stock_required if final else bool(stock and stock.get(
+                        "draft_preview" if params.get("_private_draft_preview") else "normal_generation") is True))
+                    if not final:
+                        m = _host(self.node)
+                        if m._requires_stock_seedance_settings(params["task"], params["duration"], audio=params["reference_audio"],
+                                visual=params["reference_images"] or params["video_references"] or frozen_source):
+                            if not stock_enabled:
+                                raise ValueError("Automatic duration and audio-only references require this My Box workspace's Stock capability.")
+                            params["_hmb_stock_settings_required"] = True
+                    if stock_required and (not stock or stock.get("draft_preview") is not True or not stock_source):
+                        raise ValueError("This My Box workspace cannot finalize its Stock Draft. Retrieve the same source.")
+                    if params["return_last_frame"] and not (stock_enabled and stock and stock.get("return_last_frame") is True):
+                        if final and not stock_required:
+                            # The legacy Final call has no independent last-frame option.
+                            params["return_last_frame"] = False
+                        else:
+                            raise ValueError("This My Box workspace cannot return a separate last-frame image.")
                     # Capability checks are read-only; never call production create.
                     bridge = broker._bridge
                     if params.get("_private_draft_preview") or final:
-                        params["output_format"] = await asyncio.to_thread(bridge.require_seedance_draft_features,
-                            output_format=params["output_format"], allow_output_fallback=True, final_resolution=final_resolution if final else None)
+                        output_format = await asyncio.to_thread(bridge.require_seedance_draft_features,
+                            output_format=params["output_format"], allow_output_fallback=not stock_required,
+                            final_resolution=final_resolution if final else None, **({"stock_output": True} if stock_required else {}))
+                        if stock_required and output_format != params["output_format"]:
+                            raise ValueError("This My Box workspace cannot use the selected Stock Final output format.")
+                        params["output_format"] = output_format
                     else:
                         params["output_format"] = await asyncio.to_thread(bridge.require_seedance_features,
-                            model_id=params["model_id"], task=params["task"], output_format=params["output_format"], return_last_frame=False, allow_output_fallback=True)
+                            model_id=params["model_id"], task=params["task"], output_format=params["output_format"], return_last_frame=params["return_last_frame"], allow_output_fallback=True)
                     self._guard(epoch, origin)
-                    base = await self._payload(params, broker, selection, client_id, epoch=epoch, origin=origin, final_source=source_cp)
-                    invocation = protocol.prepare_invocation(base, selection=selection, title=frozen_title, client_request_id=client_id,
+                    base = await self._payload(params, broker, selection, client_id, epoch=epoch, origin=origin,
+                        final_source=source_cp, stock=stock_enabled)
+                    wire = base
+                    if stock_enabled:
+                        from _hmb_seedance_stock_request import build_stock_request
+
+                        wire = await build_stock_request({**base, "hmb_generation_mode": "only", "my_box_selection": selection},
+                            cloud_host=protocol.STOCK_CLOUD_HOST, private=True,
+                            provider_draft_id=stock_source["provider_draft_id"] if stock_source else "")
+                        self._guard(epoch, origin)
+                    invocation = protocol.prepare_invocation(wire, selection=selection, title=frozen_title, client_request_id=client_id,
                         queue_admission=self._capabilities._queue_admission)
                     if frozen_destination is None:
                         frozen_destination = self.node._build_generation_output_destination(draft=True).resolve()
@@ -971,17 +1177,20 @@ class MyBoxController:
                 self._guard(epoch, origin)
                 if job["status"] == "submission_unknown":
                     raise protocol.MyBoxError("My Box acceptance is unconfirmed. Retrieve this same Task; no automatic resubmission was performed.", code="MY_BOX_SUBMISSION_UNKNOWN", submission_outcome_unknown=True)
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError("My Box polling time limit reached. Retrieve this same Task; it can continue remotely.")
-                await self.node._sleep(params["poll_interval_seconds"])
+                await self.node._sleep(min(params["poll_interval_seconds"], remaining))
                 self._guard(epoch, origin)
-                job = await asyncio.to_thread(broker.refresh, cp["job_id"], selection=cp["selection"], client_request_id=cp["client_request_id"], timeout=300)
+                job = await self._refresh_owned_task(broker, cp, epoch=epoch, origin=origin,
+                    auth_digest=auth_digest, deadline=deadline)
                 self._guard(epoch, origin)
                 cp = await self._adopt(cp, job)
             if job["status"] == "completed":
                 completion_attempted = True
                 cp = await self._complete(cp, broker, job, epoch=epoch, origin=origin)
             else:
+                self._set_frame_output(None)
                 self._status("failed", cp.get("job_id", ""), successful=False, details="FAILURE: My Box Task failed. The saved Task and previous local video are retained.")
         except (Exception, asyncio.CancelledError) as exc:
             if not self._deleted and not getattr(self.node, "_hmb_node_deleted", False):
@@ -989,7 +1198,7 @@ class MyBoxController:
                     current = self.checkpoint()
                     if current and current.get("client_request_id") == cp.get("client_request_id") and current.get("stage") == "local_succeeded":
                         cp = current
-                rejection = bool(submitted_this_run and (getattr(exc, "definitive_submission_rejection", False) or
+                rejection = bool(submitted_this_run and not cp.get("job_id") and (getattr(exc, "definitive_submission_rejection", False) or
                     (getattr(exc, "status_code", None) in {400, 401, 403, 404, 409, 413, 422, 429}
                      and not getattr(exc, "submission_outcome_unknown", False))
                     or getattr(exc, "code", "") == "MY_BOX_CANCELLED" and not self._post_started))
@@ -1008,6 +1217,10 @@ class MyBoxController:
                 identifier = cp.get("job_id") or cp.get("client_request_id", "")
                 message = "Local My Box wait stopped; an accepted Task can continue remotely. Retrieve the same Task." if isinstance(exc, asyncio.CancelledError) else self.node._safe_exception_message(exc)
                 if not origin or self._alive(epoch, origin, allow_cancelled=True):
+                    if (getattr(exc, "code", "") == "MY_BOX_IDENTITY_MISMATCH"
+                            or ((refreshing or final) and getattr(exc, "status_code", None) in {401, 403, 404})):
+                        with suppress(Exception):
+                            cp = await self._forget_frame(cp)
                     self._status("submission_unknown" if ambiguous else "cancelled_locally" if isinstance(exc, asyncio.CancelledError) else "failed", identifier,
                         successful=False, details="FAILURE: " + message + ("\nExisting My Box request: " + identifier if identifier else ""))
             if isinstance(exc, asyncio.CancelledError):

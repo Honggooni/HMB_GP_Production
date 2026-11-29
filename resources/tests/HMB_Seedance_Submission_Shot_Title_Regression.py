@@ -203,12 +203,12 @@ class SubmissionShotTitleTests(unittest.TestCase):
                 bridge.generate_seedance(build()[0], timeout=2)
                 self.assertEqual(len(opener.posts), 1)
                 self.assertNotIn(FIELD, opener.posts[0]["body"])
-        # 2.0 Text needs no capability for rendering; optional display discovery
+        # Standard Text with legacy MP4 controls needs no advanced capability; optional display discovery
         # can fail without cancelling it or clearing this account's token.
         opener = TitleOpener()
         opener.transform = lambda *args: TimeoutError("Synthetic capability timeout")
         bridge, _ = self.bridge(opener)
-        bridge.generate_seedance(build(model=t.SEEDANCE_2_0_FAST_MODEL_ID, task=t.TASK_TEXT_ONLY)[0], timeout=2)
+        bridge.generate_seedance(build(model=t.SEEDANCE_2_5_MODEL_ID, task=t.TASK_TEXT_ONLY)[0], timeout=2)
         self.assertNotIn(FIELD, opener.posts[0]["body"])
         bridge._clear_access_token.assert_not_called()
 

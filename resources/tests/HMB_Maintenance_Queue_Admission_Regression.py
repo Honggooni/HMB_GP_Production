@@ -302,20 +302,26 @@ class AdmissionTests(unittest.TestCase):
         self.bridge = target._HMBAIBrokerBridge(server_url=fixture.ORIGIN, opener=SimpleNamespace(open=self.open))
         return target, self.bridge
 
-    def test_all_three_video_models_use_pure_queue_syntax_and_keep_options(self):
+    def test_only_seedance25_uses_queue_syntax_and_keeps_options(self):
         target, bridge = self.video_bridge()
         for row in self.raw["video_models"]:
             body = {**row, "prompt": "literal", "quality": "720p", "resolution": "720p", "aspect_ratio": "16:9",
                 "task": "Reference to Video", "input_mode": "multimodal_references", "image_urls": ["data:image/png;base64,fixture"],
                 "generate_audio": False, "client_request_id": CID, "output_format": "mov"}
+            if row["model"] != target.SEEDANCE_2_5_MODEL_ID:
+                count = len(self.posts())
+                with self.assertRaises(target._BrokerProtocolError):
+                    bridge.generate_seedance(body, timeout=5)
+                self.assertEqual(len(self.posts()), count)
+                continue
             bridge.generate_seedance(body, timeout=5)
             posted = self.posts()[-1][2]
             self.assertEqual(posted["model"], row["model"])
             self.assertIs(posted["generate_audio"], False)
             self.assertEqual(posted["client_request_id"], CID)
             self.assertNotIn("queue_only", posted)
-            self.assertEqual(posted.get("output_format"), "mov" if row["model"] == target.SEEDANCE_2_5_MODEL_ID else None)
-        self.assertEqual(len(self.posts()), 3)
+            self.assertEqual(posted.get("output_format"), "mov")
+        self.assertEqual(len(self.posts()), 1)
 
     def test_video_final_keeps_source_and_1080_target_and_blocks_expiry(self):
         target, bridge = self.video_bridge()
@@ -339,7 +345,7 @@ class AdmissionTests(unittest.TestCase):
         self.raw["admission_generation"] += 1
         bridge.queue_admission(refresh=True)
         with self.assertRaises(queue.QueueAdmissionError):
-            bridge.generate_seedance({"model": target.SEEDANCE_2_0_MODEL_ID, "prompt": "literal", "client_request_id": CID},
+            bridge.generate_seedance({"model": target.SEEDANCE_2_5_MODEL_ID, "prompt": "literal", "client_request_id": CID},
                 timeout=5, queue_only_headers=headers)
         self.assertEqual(self.posts(), [])
 

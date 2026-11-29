@@ -540,7 +540,7 @@ class RenderOptionMatrix(unittest.TestCase):
                     values = values_for(model, **{name: value})
                     allowed = type(value) is int
                     if name == "execution_expires_after": allowed = allowed and 3600 <= value <= 259200
-                    elif name == "priority": allowed = allowed and 0 <= value <= 9 and (model == t.SEEDANCE_2_0_MODEL_ID or value == 0)
+                    elif name == "priority": allowed = allowed and value == 0
                     else: allowed = allowed and 0 < values["poll_interval_seconds"] <= values["generation_timeout_seconds"]
                     with self.subTest(model=model, field=name, value=value):
                         if allowed: prepared_wire(values)

@@ -55,7 +55,7 @@ def make_node(shot=1):
     node._capture_generated_video_origin = lambda: dict(node.origin)
     node._get_parameters = lambda: {
         "resume_generation_id": node.get_parameter_value("resume_generation_id") or "",
-        "model_id": target.SEEDANCE_2_0_MODEL_ID, target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
+        "model_id": target.SEEDANCE_2_5_MODEL_ID, target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
         "output_format": "mp4", "return_last_frame": False,
         "generation_timeout_seconds": 30, "poll_interval_seconds": 1, "reference_images": [],
     }

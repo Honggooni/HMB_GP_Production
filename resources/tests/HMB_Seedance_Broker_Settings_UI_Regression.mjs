@@ -134,7 +134,7 @@ try {
       <div class="native-slot flex-shrink-0 overflow-hidden" id="command-slot" style="height:40px;min-height:40px;margin-bottom:4px">
         <div data-parameter-name="HMB_SEEDANCE_REFRESH_COMMAND"><div class="widget-container" id="command-container"></div></div>
       </div>
-      <div class="native-slot" id="model-slot"><div data-parameter-name="model_id" id="model"><label>Model</label><select id="model-select"><option>Seedance 2.0</option><option selected>Seedance 2.5</option></select></div></div>
+      <div class="native-slot" id="model-slot"><div data-parameter-name="model_id" id="model"><label>Model</label><select id="model-select"><option selected>Seedance 2.5</option></select></div></div>
       <div class="native-slot flex-shrink-0 overflow-hidden" id="broker-slot" style="height:40px;min-height:40px;margin-bottom:4px">
         <div data-parameter-name="broker_server_url"><div class="widget-container" id="broker-container"></div></div>
       </div>
@@ -167,7 +167,7 @@ try {
   assert.equal(await gallery.count(), 1, "Exactly one gallery action beside Broker settings");
   await assertCompactModelSpacing("Initial real host allocation");
   assert.equal(await page.locator("#model-select").inputValue(), "Seedance 2.5");
-  assert.equal(await page.locator("#model-select option").count(), 2);
+  assert.deepEqual(await page.locator("#model-select option").allTextContents(), ["Seedance 2.5"]);
   const bounds = await page.evaluate(() => {
     const select = document.getElementById("model-select").getBoundingClientRect();
     const icon = document.querySelector(".hmb-seedance-broker-icon").getBoundingClientRect();
@@ -251,12 +251,13 @@ try {
     const replacement = document.createElement("div");
     replacement.id = "model";
     replacement.setAttribute("data-parameter-name", "model_id");
-    replacement.innerHTML = '<label>Model</label><select id="model-select"><option>Seedance 2.0</option><option selected>Seedance 2.5</option></select>';
+    replacement.innerHTML = '<label>Model</label><select id="model-select"><option selected>Seedance 2.5</option></select>';
     old.replaceWith(replacement);
   });
   await page.waitForFunction(() => document.querySelectorAll("#model .hmb-seedance-broker-icon").length === 1);
   assert.equal(await gallery.count(), 1);
   await assertCompactModelSpacing("Native Model React rerender");
+  assert.deepEqual(await page.locator("#model-select option").allTextContents(), ["Seedance 2.5"]);
   await icon.click();
   await dialog.waitFor();
   assert.equal(await dialog.locator("[data-broker-url]").inputValue(), "https://other.example.com:8443/GripTapeServer");

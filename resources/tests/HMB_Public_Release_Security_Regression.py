@@ -74,6 +74,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "_hmb_agent_session.py",
     "_hmb_broker_config.py",
     "_hmb_broker_transport.py",
+    "_hmb_seedance_stock_request.py",
     "_hmb_build_diagnostics.py",
     "_hmb_library_bootstrap.py",
     "_hmb_deletion_guard.py",
@@ -1219,7 +1220,13 @@ with zipfile.ZipFile(io.BytesIO(first_archive), "r") as archive:
         assert not any(secret in content for secret in configured_secret_values)
         assert not any(marker in content for marker in FORBIDDEN_PACKAGE_POLICY_MARKERS)
         assert not any(marker in content for marker in RETIRED_USAGE_MARKERS)
-        assert not any(marker in content for marker in RETIRED_DIRECT_PROVIDER_MARKERS)
+        provider_content = content
+        if relative == "_hmb_seedance_stock_request.py":
+            # Permit only the installed Stock builder on the prepared URL adapter.
+            # The SDK's direct authentication, submit and refresh paths stay forbidden.
+            provider_content = content.replace(b"await PreparedStockSeedance(values)._build_payload()", b"")
+            assert not any(name in content for name in (b"_submit_generation", b"_process_generation", b"httpx", b"urllib.request"))
+        assert not any(marker in provider_content for marker in RETIRED_DIRECT_PROVIDER_MARKERS), relative
 
 # The exact signed runtime DAT is allowed, while all other DAT and policy
 # documents remain forbidden. Inspect nested ZIPs because installers may wrap

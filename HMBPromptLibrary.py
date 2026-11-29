@@ -12611,6 +12611,26 @@ class HMBPromptLibrary(DataNode):
                     and active_analysis_routes(self, channel_uuid, shot_uuid) == issued[6]
                     and self._hmb_agent_ack_documents.get(key) is issued)
 
+    def _hmb_confirm_render_source_reads(self, *, generator, channel_uuid, shot_uuid, document=None):
+        """Display only the exact source receipts inspected by the selected render."""
+        from _hmb_shot_routing import accept_prompt_source_reads, collect_prompt_source_reads, confirm_render_prompt_source_reads
+        key = f"{channel_uuid}/{shot_uuid}"
+        with self._hmb_sync_lock:
+            if document is None:
+                # A single-Shot Agent can already have a valid result when
+                # Generator starts. Confirm its connected Prompt's source read
+                # without replacing an Agent execution document.
+                with collect_prompt_source_reads(self) as reads:
+                    self._hmb_prompt_shot_document(channel_uuid=channel_uuid, shot_uuid=shot_uuid)
+                sources = accept_prompt_source_reads(reads, channel_uuid, shot_uuid)
+            else:
+                issued = self._hmb_agent_ack_documents.get(key)
+                if (not issued or issued[0]() is not document
+                        or not self._hmb_agent_execution_source_reads_current(channel_uuid=channel_uuid, shot_uuid=shot_uuid)):
+                    return False
+                sources = issued[4]
+            return sources is not None and confirm_render_prompt_source_reads(generator, sources, channel_uuid, shot_uuid)
+
     def _hmb_ack_agent_shot_document(self, *, agent, channel_uuid, shot_uuid, document):
         """Acknowledge the exact document only after its connected Agent has accepted it."""
         key = f"{channel_uuid}/{shot_uuid}"
@@ -13817,6 +13837,14 @@ class HMBPromptLibrary(DataNode):
         )
         if not (crossed or source_advanced_without_ui):
             return value
+        if (source_is_newer and incoming_ui == accepted_ui
+                and isinstance(value, str)
+                and value is getattr(self, "_hmb_source_widget_publication", None)
+                and _prompt_document_key(incoming.get("shot")) == _prompt_document_key(accepted.get("shot"))):
+            # This exact value was projected by the backend from the current
+            # editor generation. Reapplying the old UI here undoes Picker's
+            # remap or detach restore. A newer UI epoch still merges below.
+            return value
         source_state = incoming if source_is_newer else accepted
         ui_state = incoming if ui_is_newer else accepted
         if source_advanced_without_ui:
@@ -14174,7 +14202,11 @@ class HMBPromptLibrary(DataNode):
             # and Picker synchronization authoritative, but publish the widget
             # parameter only when either operation actually changed its value.
             if state != current_state or not isinstance(raw_widget_value, str):
-                _set_parameter_value(self, WIDGET_PARAMETER_NAME, serialized_state)
+                self._hmb_source_widget_publication = serialized_state
+                try:
+                    _set_parameter_value(self, WIDGET_PARAMETER_NAME, serialized_state)
+                finally:
+                    self._hmb_source_widget_publication = None
                 accepted = getattr(self, "_hmb_last_accepted_widget_state", None)
                 if isinstance(accepted, str) and accepted != serialized_state:
                     # The host setter may have merged a newer authoring edit.

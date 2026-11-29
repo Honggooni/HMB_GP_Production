@@ -438,7 +438,7 @@ resolved = node._resolve_exact_shot_generation_inputs(
 assert resolved["prompt"] == "manual Agent text"
 assert resolved["task"] == TASK_REFERENCE_TO_VIDEO
 assert resolved["_hmb_generation_mode"] == "shot"
-assert resolved["duration"] == 5
+assert resolved["duration"] == -1
 assert resolved["first_frame"] is None
 assert resolved["last_frame"] is None
 assert resolved["reference_images"] == ["@image2", "@image1"]
@@ -452,7 +452,7 @@ assert resolved["_hmb_finish_look_out"] == ""
 def valid_params(*, prompt: str = "") -> dict[str, Any]:
     return {
         "resume_generation_id": "",
-        "model_id": target.SEEDANCE_2_0_MODEL_ID,
+        "model_id": target.SEEDANCE_2_5_MODEL_ID,
         "task": TASK_TEXT_ONLY,
         "input_mode": target.INPUT_MODE_TEXT_ONLY,
         "prompt": prompt,
@@ -880,8 +880,6 @@ assert target.TASK_VIDEO_EDITING == TASK_VIDEO_EDITING
 assert target.TASK_VIDEO_EXTENSION == TASK_VIDEO_EXTENSION
 assert target.TASK_STORAGE_CHOICES == TASK_STORAGE_CHOICES
 assert target.MODEL_TASK_CHOICES == {
-    target.SEEDANCE_2_0_MODEL_ID: TASK_STORAGE_CHOICES[:3],
-    target.SEEDANCE_2_0_FAST_MODEL_ID: TASK_STORAGE_CHOICES[:3],
     target.SEEDANCE_2_5_MODEL_ID: TASK_STORAGE_CHOICES,
 }
 assert "task" in target._HMBAIBrokerBridge._ALLOWED_GENERATION_FIELDS
@@ -891,22 +889,16 @@ assert "omni_reference_task_type" in target._HMBAIBrokerBridge._MODEL_GENERATION
 assert "task" not in target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS[
     target.SEEDANCE_2_5_MODEL_ID
 ]
-for broker_model_id in (
-    target.SEEDANCE_2_0_MODEL_ID,
-    target.SEEDANCE_2_0_FAST_MODEL_ID,
-):
-    assert "task" not in target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS[
-        broker_model_id
-    ]
+assert set(target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS) == {SEEDANCE_2_5_MODEL_ID}
 for retired_model in target.RETIRED_SEEDANCE_MODEL_VALUES:
-    assert target.MODEL_ID_ALIASES[retired_model] == target.SEEDANCE_2_0_MODEL_ID
+    assert target.MODEL_ID_ALIASES[retired_model] == SEEDANCE_2_5_MODEL_ID
 
 
 # Exercise serialized hydration through the real HMB override while replacing
 # only SuccessFailureNode.set_parameter_value with Griptape's relevant Options
 # behavior: a value outside ``simple_dropdown`` is coerced to its first choice.
 # Both host replay orders must preserve a saved 2.5 duration of 30 seconds, and
-# the post-load pass must narrow an incompatible 2.0 workflow back to 4..15.
+# legacy selections must normalize safely to the current 2.5 controls.
 def hydration_probe() -> tuple[
     target.HMBSeedanceGeneration,
     dict[str, Any],
@@ -921,18 +913,14 @@ def hydration_probe() -> tuple[
     parameters = {
         "model_id": types.SimpleNamespace(
             ui_options={
-                "simple_dropdown": [
-                    target.MODEL_NAME_SEEDANCE_2_0,
-                    target.MODEL_NAME_SEEDANCE_2_0_FAST,
-                    target.MODEL_NAME_SEEDANCE_2_5,
-                ]
+                "simple_dropdown": [target.MODEL_NAME_SEEDANCE_2_5]
             }
         ),
         "resolution": types.SimpleNamespace(
             ui_options={"simple_dropdown": ["4k", "1080p", "720p", "480p"]}
         ),
         "duration": types.SimpleNamespace(
-            ui_options={"simple_dropdown": [-1, *range(4, 16)]}
+            ui_options={"simple_dropdown": [*range(4, 31)]}
         ),
         "task": types.SimpleNamespace(
             ui_options={"simple_dropdown": list(TASK_STORAGE_CHOICES)}
@@ -1001,7 +989,7 @@ try:
             SEEDANCE_2_5_MODEL_ID
         )
         assert saved_model_state["model_id"] == target.MODEL_NAME_SEEDANCE_2_5
-        # The saved non-default 4K choice is now valid on both models.
+        # Preserve the saved non-default 4K choice.
         assert saved_model_state["resolution"] == "4k"
         assert saved_model_state["duration"] == 30
         assert saved_parameters["duration"].ui_options["simple_dropdown"] == (
@@ -1012,7 +1000,7 @@ try:
     # resolution was supplied. An explicitly serialized 1080p selection must
     # still survive when it arrives before the model field.
     default_resolution_probe, default_resolution_state, _ = hydration_probe()
-    default_resolution_state["resolution"] = "1080p"
+    default_resolution_state["resolution"] = None
     default_resolution_probe.set_parameter_value(
         "model_id",
         SEEDANCE_2_5_BYTEPLUS_ALIAS,
@@ -1058,38 +1046,19 @@ try:
             duration_2_5_choices
         )
 
-    saved_2_0_probe, saved_2_0_state, saved_2_0_parameters = hydration_probe()
-    saved_2_0_probe.set_parameter_value(
-        "model_id",
-        target.MODEL_NAME_SEEDANCE_2_0,
-        initial_setup=True,
-    )
-    saved_2_0_probe.set_parameter_value("duration", 30, initial_setup=True)
-    assert saved_2_0_state["model_id"] == target.MODEL_NAME_SEEDANCE_2_0
-    assert saved_2_0_state["duration"] == 5
-    assert saved_2_0_parameters["duration"].ui_options["simple_dropdown"] == [
-        -1,
-        *range(4, 16),
-    ]
-
-    # The 2.5 converter expansion must never retire 2.0's smart duration.
-    for smart_order in (
-        (("model_id", target.MODEL_NAME_SEEDANCE_2_0), ("duration", -1)),
-        (("duration", -1), ("model_id", target.MODEL_NAME_SEEDANCE_2_0)),
-    ):
-        smart_probe, smart_state, smart_parameters = hydration_probe()
-        for parameter_name, smart_value in smart_order:
-            smart_probe.set_parameter_value(
-                parameter_name,
-                smart_value,
-                initial_setup=True,
-            )
-        assert smart_state["model_id"] == target.MODEL_NAME_SEEDANCE_2_0
-        assert smart_state["duration"] == -1
-        assert smart_parameters["duration"].ui_options["simple_dropdown"] == [
-            -1,
-            *range(4, 16),
-        ]
+    for legacy_model in (target.MODEL_NAME_SEEDANCE_2_0, target.MODEL_NAME_SEEDANCE_2_0_FAST,
+                         target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID):
+        for controls in (
+            (("model_id", legacy_model), ("duration", 8)),
+            (("duration", 8), ("model_id", legacy_model)),
+        ):
+            probe, state, parameters = hydration_probe()
+            for name, value in controls:
+                probe.set_parameter_value(name, value, initial_setup=True)
+            assert probe._synchronize_model_resolution() == SEEDANCE_2_5_MODEL_ID
+            assert state["model_id"] == target.MODEL_NAME_SEEDANCE_2_5
+            assert state["duration"] == 8
+            assert parameters["duration"].ui_options["simple_dropdown"] == duration_2_5_choices
 
     # Task and model values are independent serialized/connected inputs, so
     # neither replay order may lose a 2.5-only task before the model arrives.
@@ -1118,62 +1087,18 @@ try:
             TASK_STORAGE_CHOICES
         )
 
-    # A stale 2.5-only task cannot survive hydration under either 2.0 model.
-    # Fall back to Reference to Video, which preserves the former Multimodal
-    # References meaning and is valid for both legacy models.
-    for legacy_model_name in (
-        target.MODEL_NAME_SEEDANCE_2_0,
-        target.MODEL_NAME_SEEDANCE_2_0_FAST,
-    ):
-        for task_hydration_order in (
-            (
-                ("model_id", legacy_model_name),
-                ("task", TASK_VIDEO_EXTENSION),
-            ),
-            (
-                ("task", TASK_VIDEO_EXTENSION),
-                ("model_id", legacy_model_name),
-            ),
-        ):
-            task_probe, task_state, task_parameters = hydration_probe()
-            for parameter_name, saved_value in task_hydration_order:
-                task_probe.set_parameter_value(
-                    parameter_name,
-                    saved_value,
-                    initial_setup=True,
-                )
-            task_probe._synchronize_model_resolution()
-            assert task_state["model_id"] == legacy_model_name
-            assert task_state["task"] == TASK_REFERENCE_TO_VIDEO
-            assert task_parameters["task"].ui_options["simple_dropdown"] == list(
-                TASK_STORAGE_CHOICES[:3]
-            )
-
-    # A live model switch carries an explicit non-default quality forward, but
-    # replaces the previous model's untouched default and invalid duration.
-    switch_probe, switch_state, switch_parameters = hydration_probe()
-    switch_state.update(
-        {
-            "model_id": target.MODEL_NAME_SEEDANCE_2_5,
-            "resolution": "1080p",
-            "duration": 30,
-        }
-    )
-    switch_probe._hmb_model_switch_previous_id = target.SEEDANCE_2_0_MODEL_ID
-    assert switch_probe._synchronize_model_resolution() == SEEDANCE_2_5_MODEL_ID
-    assert switch_state["resolution"] == "480p"
-    assert switch_state["duration"] == 30
-    switch_state["model_id"] = target.MODEL_NAME_SEEDANCE_2_0
-    switch_probe._hmb_model_switch_previous_id = SEEDANCE_2_5_MODEL_ID
-    assert switch_probe._synchronize_model_resolution() == (
-        target.SEEDANCE_2_0_MODEL_ID
-    )
-    assert switch_state["resolution"] == "1080p"
-    assert switch_state["duration"] == 5
-    assert switch_parameters["duration"].ui_options["simple_dropdown"] == [
-        -1,
-        *range(4, 16),
-    ]
+    # A supported task and explicit resolution remain valid on the new model
+    # after the legacy selection hydrates, irrespective of wire field order.
+    for legacy_model in (target.MODEL_NAME_SEEDANCE_2_0, target.MODEL_NAME_SEEDANCE_2_0_FAST):
+        probe, state, parameters = hydration_probe()
+        probe.set_parameter_value("resolution", "720p", initial_setup=True)
+        probe.set_parameter_value("model_id", legacy_model, initial_setup=True)
+        probe.set_parameter_value("task", TASK_VIDEO_EXTENSION, initial_setup=True)
+        probe._synchronize_model_resolution()
+        assert state["model_id"] == target.MODEL_NAME_SEEDANCE_2_5
+        assert state["resolution"] == "720p"
+        assert state["task"] == TASK_VIDEO_EXTENSION
+        assert parameters["task"].ui_options["simple_dropdown"] == list(TASK_STORAGE_CHOICES)
 finally:
     target._shot_routing.schedule_post_hydration_reconcile = (
         original_post_hydration_schedule
@@ -1197,8 +1122,7 @@ def assert_invalid_seedance_params(
     raise AssertionError(f"Seedance accepted invalid {description} parameters.")
 
 
-# Model-specific limits must expand only 2.5.  Full/Fast 2.0 retain their
-# existing 4..15 second and 9-image/3-video/3-audio bounds.
+# The current generation contract retains the larger 2.5 limits.
 seedance_2_5_audio_visual = valid_params(prompt="2.5 visual and audio reference capacity")
 seedance_2_5_audio_visual.update(
     {
@@ -1215,7 +1139,7 @@ seedance_2_5_audio_visual.update(
 )
 validation_probe = object.__new__(target.HMBSeedanceGeneration)
 validation_probe._validate_parameters(seedance_2_5_audio_visual)
-for model_id in (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID, SEEDANCE_2_5_MODEL_ID):
+for model_id in (SEEDANCE_2_5_MODEL_ID,):
     unsupported_audio_only = deepcopy(seedance_2_5_audio_visual)
     unsupported_audio_only.update(model_id=model_id, duration=4,
                                   reference_images=[], video_references=[],
@@ -1255,21 +1179,12 @@ def task_params(model_id: str, task_name: str) -> dict[str, Any]:
     return params
 
 
-# Only mode exposes exactly three tasks on both 2.0 models and all five tasks
-# on 2.5. Validation, not dropdown coercion, remains the final fail-closed
-# boundary for a stale or programmatically supplied unsupported task.
-for model_id, allowed_tasks in (
-    (target.SEEDANCE_2_0_MODEL_ID, TASK_STORAGE_CHOICES[:3]),
-    (target.SEEDANCE_2_0_FAST_MODEL_ID, TASK_STORAGE_CHOICES[:3]),
-    (SEEDANCE_2_5_MODEL_ID, TASK_STORAGE_CHOICES),
-):
-    assert target.MODEL_TASK_CHOICES[model_id] == allowed_tasks
-    for task_name in allowed_tasks:
-        allowed_params = task_params(model_id, task_name)
-        validation_probe._validate_parameters(allowed_params)
-        assert validation_probe._build_broker_payload(allowed_params)["task"] == (
-            task_name
-        )
+# All five tasks validate and reach the sole supported model's Broker body.
+assert target.MODEL_TASK_CHOICES[SEEDANCE_2_5_MODEL_ID] == TASK_STORAGE_CHOICES
+for task_name in TASK_STORAGE_CHOICES:
+    allowed_params = task_params(SEEDANCE_2_5_MODEL_ID, task_name)
+    validation_probe._validate_parameters(allowed_params)
+    assert validation_probe._build_broker_payload(allowed_params)["task"] == task_name
 
 # Provider task constraints remain, but the client must not infer intent from
 # English keywords. Authored non-English edit/extension instructions pass
@@ -1286,7 +1201,7 @@ for task_name, authored_prompt in (
     )
 
 sparse_legacy_slots = task_params(
-    target.SEEDANCE_2_0_MODEL_ID,
+    SEEDANCE_2_5_MODEL_ID,
     TASK_REFERENCE_TO_VIDEO,
 )
 sparse_legacy_slots["video_reference_slots"] = [
@@ -1299,26 +1214,7 @@ sparse_legacy_slots["video_references"] = [
 ]
 validation_probe._validate_parameters(sparse_legacy_slots)
 
-# Stock 2.0 Multimodal References remains a valid prompt-only selection, while
-# 2.5 Reference-to-Video is a declared provider subtask and needs a reference.
-seedance_2_0_empty_multimodal = task_params(
-    target.SEEDANCE_2_0_MODEL_ID,
-    TASK_REFERENCE_TO_VIDEO,
-)
-seedance_2_0_empty_multimodal["reference_images"] = []
-seedance_2_0_empty_multimodal["video_references"] = []
-seedance_2_0_empty_multimodal["reference_audio"] = []
-validation_probe._validate_parameters(seedance_2_0_empty_multimodal)
-empty_multimodal_payload = validation_probe._build_broker_payload(
-    seedance_2_0_empty_multimodal
-)
-assert empty_multimodal_payload["input_mode"] == (
-    target.INPUT_MODE_MULTIMODAL_REFERENCES
-)
-assert "image_urls" not in empty_multimodal_payload
-assert "video_urls" not in empty_multimodal_payload
-assert "audio_urls" not in empty_multimodal_payload
-
+# A new Reference-to-Video request requires at least one visual input.
 seedance_2_5_empty_reference = task_params(
     SEEDANCE_2_5_MODEL_ID,
     TASK_REFERENCE_TO_VIDEO,
@@ -1331,21 +1227,10 @@ except ValueError as exc:
 else:
     raise AssertionError("Seedance 2.5 accepted empty Reference-to-Video input.")
 
-for model_id in (
-    target.SEEDANCE_2_0_MODEL_ID,
-    target.SEEDANCE_2_0_FAST_MODEL_ID,
-):
-    for unsupported_task in (TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION):
-        try:
-            validation_probe._validate_parameters(
-                task_params(model_id, unsupported_task)
-            )
-        except ValueError as exc:
-            assert "task" in str(exc).casefold()
-        else:
-            raise AssertionError(
-                f"{model_id} accepted unsupported Only task {unsupported_task!r}."
-            )
+for retired_id in (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID):
+    invalid_legacy = task_params(SEEDANCE_2_5_MODEL_ID, TASK_REFERENCE_TO_VIDEO)
+    invalid_legacy["model_id"] = retired_id
+    assert_invalid_seedance_params(invalid_legacy, description="raw retired model on new create")
 
 unknown_task = task_params(SEEDANCE_2_5_MODEL_ID, TASK_REFERENCE_TO_VIDEO)
 unknown_task["task"] = "Browser Supplied Unknown Task"
@@ -1455,39 +1340,12 @@ for field, values in (
         description=f"2.5 {field} overflow",
     )
 
-seedance_2_0_duration_overflow = valid_params(prompt="2.0 duration bound")
-seedance_2_0_duration_overflow["duration"] = 16
-assert_invalid_seedance_params(
-    seedance_2_0_duration_overflow,
-    description="2.0 duration 16",
-)
-for field, values in (
-    (
-        "reference_images",
-        [f"https://media.example/legacy-image-{index:02d}.png" for index in range(10)],
-    ),
-    (
-        "video_references",
-        [f"https://media.example/legacy-video-{index:02d}.mp4" for index in range(4)],
-    ),
-    (
-        "reference_audio",
-        [f"https://media.example/legacy-audio-{index:02d}.wav" for index in range(4)],
-    ),
-):
-    invalid = valid_params(prompt="2.0 reference bound")
-    invalid["task"] = TASK_REFERENCE_TO_VIDEO
-    invalid["input_mode"] = target.INPUT_MODE_MULTIMODAL_REFERENCES
-    invalid[field] = values
-    if field == "reference_audio":
-        invalid["reference_images"] = ["https://media.example/anchor.png"]
-    assert_invalid_seedance_params(
-        invalid,
-        description=f"2.0 {field} overflow",
-    )
+seedance_2_5_duration_overflow = valid_params(prompt="2.5 duration bound")
+seedance_2_5_duration_overflow["duration"] = 31
+assert_invalid_seedance_params(seedance_2_5_duration_overflow, description="2.5 duration 31")
 
 
-# Direct Shot routing remains model-agnostic: 2.5 receives the exact ordered
+# Direct Shot routing preserves the sole model’s exact ordered
 # Loader media and does not weaken Shot ownership/provenance while using its
 # larger documented reference limits.
 seedance_2_5_image_media = {
@@ -2289,13 +2147,15 @@ assert '"usage":"analysis_reference"' in mixed_payload["prompt"]
 assert mixed_payload["prompt"].startswith(mixed_params["prompt"])
 assert "@analysis_original_audio_4" in mixed_payload["prompt"]
 
-originals.append({"kind": "audio", "path": "https://media.example/over-limit.wav",
-    "shot_reference": "@analysis_original_audio_5"})
+# Three distinct slots are already active. The 2.5 cap is ten even when
+# Analysis originals are merged with the Sound library's own references.
+originals.extend({"kind": "audio", "path": f"https://media.example/over-limit-{index}.wav",
+    "shot_reference": f"@analysis_original_audio_{index}"} for index in range(5, 13))
 try:
     mixed_analysis_node._resolve_exact_shot_generation_inputs(mixed_params)
     raise AssertionError("all Analysis originals must be counted against the model's audio limit")
 except ValueError as exc:
-    assert "4 reference audio tracks" in str(exc) and "at most 3" in str(exc)
+    assert "11 reference audio tracks" in str(exc) and "at most 10" in str(exc)
 
 def forbidden_original_read(**_scope):
     raise AssertionError("Results Only should not load analysis originals")

@@ -49,6 +49,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-diag-") as directory:
     assert "_hmb_image_limits.py" in result["runtime"]["file_sha256"]
     assert "_hmb_deletion_guard.py" in result["runtime"]["file_sha256"]
     assert "_hmb_workflow_serialization_compat.py" in result["runtime"]["file_sha256"]
+    assert "_hmb_seedance_stock_request.py" in result["runtime"]["file_sha256"]
     assert result["channel"] == "local_even"
     assert result["policy"]["signature_status"] == "not_checked"
     assert result["policy"]["source_status"] == "not_inspected"
@@ -126,7 +127,9 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-override-") as directory:
     manifest_path.write_text(json.dumps({"metadata":{"library_version":"0.8.9"}}), encoding="utf-8")
     rows = [{"path":name,"bytes":(root/name).stat().st_size,
              "sha256":hashlib.sha256((root/name).read_bytes()).hexdigest()}
-            for name in runtime_paths if name not in {"_hmb_shot_basket.py", "_hmb_client_review_media.py"}
+            for name in runtime_paths if name not in {
+                "_hmb_shot_basket.py", "_hmb_client_review_media.py", "_hmb_seedance_stock_request.py",
+            }
             and not name.startswith(("resources/media-tools/", "_hmb_native_agent/"))]
     old_receipt = {"schema":"hmb-install-receipt","version":1,"release_version":"0.8.9",
                    "runtime_files":rows,"runtime_fingerprint_sha256":diag.inventory_fingerprint(rows)}
@@ -147,6 +150,13 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-override-") as directory:
     previous = dict(old_receipt, runtime_files=previous_rows,
                     runtime_fingerprint_sha256=diag.inventory_fingerprint(previous_rows))
     receipt_path.write_text(json.dumps(previous), encoding="utf-8")
+    assert diag.get_build_diagnostics(root, verify_policy=False)["install"]["receipt_status"] == "historical_record"
+    pre_stock_rows = [{"path": name, "bytes": (root / name).stat().st_size,
+                       "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
+                      for name in runtime_paths if name != "_hmb_seedance_stock_request.py"]
+    pre_stock = dict(old_receipt, runtime_files=pre_stock_rows,
+                     runtime_fingerprint_sha256=diag.inventory_fingerprint(pre_stock_rows))
+    receipt_path.write_text(json.dumps(pre_stock), encoding="utf-8")
     assert diag.get_build_diagnostics(root, verify_policy=False)["install"]["receipt_status"] == "historical_record"
     old_receipt["release_version"] = "0.8.11"
     receipt_path.write_text(json.dumps(old_receipt), encoding="utf-8")

@@ -436,7 +436,8 @@ class HMBSoundLibrary(DataNode):
         if getattr(self, "workflow", None) and not getattr(self, "_hmb_node_deleted", False):
             with self._lock:
                 if self._ui_previous and self._ui_catalog_cache:
-                    state = {**self._ui_previous[1], **_shot_routing.source_shot_status_fields(self, self._state_sound)}
+                    state = {**self._ui_previous[1], **_shot_routing.source_shot_status_fields(
+                        self, self._state_sound, require_render=True)}
                     _shot_routing.publish_source_widget_view(self, UI, self._sound_ui_projection(state))
 
     def _sound_ui_projection(self, state: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
@@ -474,7 +475,8 @@ class HMBSoundLibrary(DataNode):
     def _sound_ui_state(self, *, committed: bool = False) -> tuple[dict[str, Any], tuple]:
         """Build the display snapshot and candidate catalog cache without writes."""
         state = copy.deepcopy({key: value for key, value in self._state_sound.items() if key != "assets"})
-        state.update(_shot_routing.source_shot_status_fields(self, self._state_sound, committed=committed))
+        state.update(_shot_routing.source_shot_status_fields(
+            self, self._state_sound, committed=committed, require_render=True))
         state["site_settings"] = copy.deepcopy(getattr(self, "_site_profile", {"links": [], "revision": "0", "write_site_id": "hq"}))
         state["site_settings_result"] = copy.deepcopy(getattr(self, "_site_result", {}))
         state["site_picker_draft"] = dict(getattr(self, "_site_picker", {}))

@@ -1,6 +1,6 @@
 """Offline execution-snapshot provenance through the real authenticated bridge.
 
-The 22 mode/model/Task wire combinations are transport fixtures, not new Shot
+The 10 mode/Task wire combinations are transport fixtures, not new Shot
 operations. Bound Shot production still resolves to Reference to Video. All
 opener responses, media URLs and projects here are synthetic; no paid calls.
 """
@@ -105,8 +105,7 @@ class GenerationModeTests(unittest.TestCase):
                     self.assertNotIn("task", body)
                     self.assertEqual(node.values, original)
                     self.assertEqual(len(node.saved), 1)
-                    if model != t.SEEDANCE_2_5_MODEL_ID:
-                        self.assertNotIn("omni_reference_task_type", body)
+                    self.assertEqual(body.get("omni_reference_task_type"), t.TASK_OMNI_REFERENCE_TYPES.get(task))
                     cases += 1
         self.assertEqual(cases, sum(map(len, t.MODEL_TASK_CHOICES.values())))
 
@@ -125,10 +124,10 @@ class GenerationModeTests(unittest.TestCase):
                         self.assertEqual((body[MODE], body[TASK]), (mode, task))
                         self.assertNotIn("task", body)
                         self.assertFalse(any(value is None or value == [] for value in body.values()))
-                        expected = t.TASK_OMNI_REFERENCE_TYPES.get(task) if model == t.SEEDANCE_2_5_MODEL_ID else None
+                        expected = t.TASK_OMNI_REFERENCE_TYPES.get(task)
                         self.assertEqual(body.get("omni_reference_task_type"), expected)
                         cases += 1
-        self.assertEqual(cases, 22)
+        self.assertEqual(cases, 10)
 
     def test_snapshot_never_rereads_ui_or_guesses_only_from_project_schema(self):
         values = parameters(t.SEEDANCE_2_5_MODEL_ID, t.TASK_VIDEO_EDITING)
@@ -164,18 +163,28 @@ class GenerationModeTests(unittest.TestCase):
                 def transform(doc, draft, occurrence):
                     return {**doc, "generation_mode_metadata": deepcopy(capability)}
                 bridge, opener = self.bridge(transform)
-                payload = wire_payload(t.SEEDANCE_2_0_FAST_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO)
+                payload = wire_payload(t.SEEDANCE_2_5_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO)
                 bridge.generate_seedance(payload, timeout=2)
                 legacy_bridge, legacy_opener = self.bridge(transform)
                 legacy_bridge.generate_seedance({key: value for key, value in payload.items() if key not in META}, timeout=2)
                 self.assertEqual(opener.posts[0], legacy_opener.posts[0])
                 self.assertFalse(META & opener.posts[0]["body"].keys())
 
+    def test_retired_raw_model_ids_cannot_create_even_with_broker_advertisement(self):
+        for model in (t.SEEDANCE_2_0_MODEL_ID, t.SEEDANCE_2_0_FAST_MODEL_ID):
+            with self.subTest(model=model):
+                bridge, opener = self.bridge()
+                payload = wire_payload(t.SEEDANCE_2_5_MODEL_ID, t.TASK_TEXT_ONLY)
+                payload["model"] = model
+                with self.assertRaises(t._BrokerProtocolError):
+                    bridge.generate_seedance(payload, timeout=2)
+                self.assertEqual(opener.posts, [])
+
     def test_optional_discovery_failure_keeps_legacy_render_and_does_not_retry_post(self):
         for failure in (401, 404, 429, 503, TimeoutError("offline timeout")):
             with self.subTest(failure=failure):
                 bridge, opener = self.bridge(lambda *args: failure)
-                bridge.generate_seedance(wire_payload(t.SEEDANCE_2_0_MODEL_ID, t.TASK_TEXT_ONLY), timeout=2)
+                bridge.generate_seedance(wire_payload(t.SEEDANCE_2_5_MODEL_ID, t.TASK_TEXT_ONLY), timeout=2)
                 self.assertEqual(len(opener.posts), 1)
                 self.assertFalse(META & opener.posts[0]["body"].keys())
                 bridge._clear_access_token.assert_not_called()
@@ -183,7 +192,7 @@ class GenerationModeTests(unittest.TestCase):
 
     def test_nullable_metadata_is_omitted_without_additional_discovery(self):
         bridge, opener = self.bridge()
-        payload = wire_payload(t.SEEDANCE_2_0_FAST_MODEL_ID, t.TASK_TEXT_ONLY)
+        payload = wire_payload(t.SEEDANCE_2_5_MODEL_ID, t.TASK_TEXT_ONLY)
         payload.update({MODE: None, TASK: None, "omni_reference_task_type": None})
         bridge.generate_seedance(payload, timeout=2)
         self.assertFalse(META & opener.posts[0]["body"].keys())
@@ -193,7 +202,7 @@ class GenerationModeTests(unittest.TestCase):
     def test_capability_only_sends_common_literals_and_refreshes_after_upgrade(self):
         bridge, opener = self.bridge(lambda doc, *args: {
             key: value for key, value in doc.items() if key != "generation_mode_metadata"})
-        payload = wire_payload(t.SEEDANCE_2_0_FAST_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO)
+        payload = wire_payload(t.SEEDANCE_2_5_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO)
         bridge.generate_seedance(payload, timeout=2)
         self.assertFalse(META & opener.posts[-1]["body"].keys())
         opener.transform = advertise
@@ -214,7 +223,7 @@ class GenerationModeTests(unittest.TestCase):
             return {**doc, "generation_mode_metadata": {**metadata_capability(),
                 "choices": ["only"], "tasks": [t.TASK_TEXT_ONLY]}}
         bridge, opener = self.bridge(partial)
-        bridge.generate_seedance(wire_payload(t.SEEDANCE_2_0_FAST_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO, "shot"), timeout=2)
+        bridge.generate_seedance(wire_payload(t.SEEDANCE_2_5_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO, "shot"), timeout=2)
         self.assertFalse(META & opener.posts[0]["body"].keys())
 
 

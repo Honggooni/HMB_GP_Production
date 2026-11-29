@@ -78,16 +78,16 @@ assert grouped_defaults == {
 assert node._output_file._default_filename == "volcengine_seedance_video.mov"
 
 # Materialize the recorded group children as Griptape itself does before a
-# user switches models. The 2.0 compatibility route must normalize MOV→MP4.
+# a retired model label is loaded. Current Draft controls remain available.
 for name, value in grouped_defaults.items():
     if name != target.PROMPT_SOUND_AUDIO_DISPLAY_PARAMETER:
         node.set_parameter_value(name, value, initial_setup=True)
 node.set_parameter_value(
     "output_file", "volcengine_seedance_video.mov", initial_setup=True
 )
-node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
-assert node.get_parameter_value("output_format") == "mp4"
-assert node.get_parameter_value("output_file") == "volcengine_seedance_video.mp4"
-assert node.get_parameter_value("resolution") == "1080p"
+node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0, initial_setup=True)
+assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
+assert node.get_parameter_value("output_format") == "mov"
+assert node.get_parameter_value("output_file") == "volcengine_seedance_video.mov"
 
-print("HMB Seedance new-node defaults and 2.0 compatibility: PASS")
+print("HMB Seedance new-node defaults and retired-model migration: PASS")

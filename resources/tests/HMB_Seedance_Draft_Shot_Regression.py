@@ -355,16 +355,18 @@ class DraftShotTests(unittest.TestCase):
         asyncio.run(node._query_draft_final_server_state(node._draft_source_record()))
         self.assertTrue(node._draft_ui_state()['final_available'])
 
-    def test_seedance20_cannot_expose_or_submit_draft(self):
-        node = Node()
-        node._store_draft_source(completed_source(node))
-        node.parameter_values.update(model_id=t.MODEL_NAME_SEEDANCE_2_0,
-                                     draft_action=t.DRAFT_ACTION_PREVIEW, resolution='720p')
-        self.assertFalse(node._draft_ui_state()['visible'])
-        self.assertFalse(node._draft_ui_state()['final_available'])
-        self.assertEqual(node._get_parameters()['draft_action'], t.DRAFT_ACTION_OFF)
-        with self.assertRaises(ValueError):
-            node._validated_draft_final_source()
+    def test_legacy_shot_model_does_not_enable_saved_draft_intent(self):
+        for model in (t.MODEL_NAME_SEEDANCE_2_0, t.MODEL_NAME_SEEDANCE_2_0_FAST):
+            with self.subTest(model=model):
+                node = Node()
+                node._store_draft_source(completed_source(node))
+                node.parameter_values.update(model_id=model, draft_action=t.DRAFT_ACTION_PREVIEW,
+                                             resolution='720p')
+                self.assertFalse(node._draft_ui_state()['final_available'])
+                values = node._get_parameters()
+                self.assertEqual(values['model_id'], t.SEEDANCE_2_5_MODEL_ID)
+                self.assertEqual(values['draft_action'], t.DRAFT_ACTION_OFF)
+                self.assertEqual(node.bridge.posts, [])
 
     def test_final_reservation_disables_second_request_and_remains_refreshable(self):
         node = Node()

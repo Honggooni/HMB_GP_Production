@@ -226,6 +226,9 @@ async def exercise(engine, phase, out):
                 assert node.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] == wanted["intent"]
                 assert node.metadata["preserved_literal"] == wanted["literal"]
                 assert authored(t, node) == wanted["authored"], (name, authored(t, node), wanted["authored"])
+                if wanted["authored"]["values"]["duration"] == -1:
+                    assert node.get_parameter_by_name("duration").ui_options["simple_dropdown"] == list(t.DURATION_STORAGE_CHOICES)
+                    node._validate_local_render_preflight()
                 actual = node._hmb_seedance_execution_mode()
                 if wanted["intent"]["mode"] == "only":
                     assert actual == "only" and not node._hmb_shot_channel_subscription()["enabled"]
@@ -364,7 +367,25 @@ async def exercise(engine, phase, out):
 
         # Preserve waiting bindings across native save; they must not open as Only.
         node._hmb_clear_shot_routing_catalog()
-        all_nodes = [only, *generators, target, legacy]
+        automatic = create("Project Only Auto audio")
+        saved_intent = automatic.metadata.pop(t.SEEDANCE_EXECUTION_MODE_METADATA)
+        for key, value in (
+            ("model_id", t.MODEL_NAME_SEEDANCE_2_5), ("resolution", "720p"),
+            ("draft_action", t.DRAFT_ACTION_OFF), ("duration", -1),
+            ("only_project", t.project_display_name("superwings12")),
+        ):
+            automatic.set_parameter_value(key, value, initial_setup=True)
+        assert automatic.get_parameter_value("duration") == -1
+        automatic.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] = saved_intent
+        automatic._restore_seedance_shot_route()
+        assert automatic.get_parameter_by_name("duration").ui_options["simple_dropdown"] == list(t.DURATION_STORAGE_CHOICES)
+        audio = automatic.get_parameter_by_name("reference_audio").add_child_parameter()
+        automatic.set_parameter_value(audio.name, "https://media.invalid/synthetic-audio.wav", initial_setup=True)
+        effective = automatic._validate_local_render_preflight()
+        assert effective["duration"] == -1 and len(effective["reference_audio"]) == 1
+        assert not effective["reference_images"] and not effective["video_references"]
+        record("project_only_keeps_saved_auto_and_validates_audio_only", providers=0)
+        all_nodes = [only, *generators, target, legacy, automatic]
         expected = {n.name: dict(intent=deepcopy(n.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]),
             literal=deepcopy(n.metadata["preserved_literal"]), authored=authored(t, n)) for n in all_nodes}
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
@@ -374,7 +395,7 @@ async def exercise(engine, phase, out):
         calls = {__import__("ast").unparse(n.func).rsplit(".", 1)[-1] for n in __import__("ast").walk(tree) if isinstance(n, __import__("ast").Call)}
         assert not calls & {"StartFlowRequest", "StartFlowFromNodeRequest", "ExecuteNodeRequest", "ResolveNodeRequest"}, calls
         expected_file.write_text(json.dumps(expected, ensure_ascii=False, indent=2), encoding="utf-8")
-        record("actual_native_save_seven_generators_including_legacy_pending", path=str(saved), SHA256=hashlib.sha256(saved.read_bytes()).hexdigest(), execute_calls=0)
+        record("actual_native_save_including_legacy_pending_and_auto", path=str(saved), SHA256=hashlib.sha256(saved.read_bytes()).hexdigest(), execute_calls=0)
 
         # Separate disposable flow: a manually connected HMB manager is a local
         # admission failure. Native StartFlow must finish, without inference.

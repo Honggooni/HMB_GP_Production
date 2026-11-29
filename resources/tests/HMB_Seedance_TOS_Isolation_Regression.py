@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from contextlib import suppress
 from dataclasses import dataclass
+import hashlib
 import importlib
 import json
 import os
@@ -32,9 +33,11 @@ NS = dict(Any=Any, Path=Path, os=os, re=re, json=json, subprocess=subprocess, th
           time=time, dataclass=dataclass, suppress=suppress, urlparse=urlparse, _THIS_DIR=ROOT)
 exec(compile(ast.Module(body=PARTS, type_ignores=[]), str(SOURCE), "exec"), NS)
 GEN = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "HMBSeedanceGeneration")
-METHODS = {"_create_tos_storage_context", "_upload_local_video_to_tos", "_delete_temporary_tos_video_uploads"}
+METHODS = {"_create_tos_storage_context", "_upload_local_video_to_tos", "_delete_temporary_tos_video_uploads",
+           "_append_cloud_upload_proof"}
 SHELL = ast.ClassDef(name="Generator", bases=[], keywords=[], body=[n for n in GEN.body if isinstance(n, ast.FunctionDef) and n.name in METHODS], decorator_list=[], type_params=[])
-NS.update(TOS_ACCESS_KEY_ID_SECRET="AK", TOS_SECRET_ACCESS_KEY_SECRET="SK", TOS_BUCKET_NAME_SECRET="BUCKET",
+NS.update(hashlib=hashlib, MIN_TOS_URL_VALIDITY_SECONDS=3600, MAX_TOS_URL_VALIDITY_SECONDS=2592000,
+          TOS_ACCESS_KEY_ID_SECRET="AK", TOS_SECRET_ACCESS_KEY_SECRET="SK", TOS_BUCKET_NAME_SECRET="BUCKET",
           TOS_TEMP_OBJECT_PREFIX="hmb-seedance-temp", _TOS_BUCKET_PATTERN=re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"))
 import mimetypes
 from uuid import uuid4
@@ -43,6 +46,7 @@ exec(compile(ast.fix_missing_locations(ast.Module(body=[SHELL], type_ignores=[])
 Proxy = NS["_IsolatedTOSClient"]
 AUTH = dict(ak="AK_SENTINEL_PRIVATE", sk="SK_SENTINEL_PRIVATE", endpoint="tos-cn-beijing.volces.com", region="cn-beijing")
 KEY = "hmb-seedance-temp/" + "a" * 32 + ".mov"
+HOST = "bucket-name." + AUTH["endpoint"]
 
 
 class Child:
@@ -56,7 +60,9 @@ class Child:
     def communicate(self, input=None, timeout=None):
         self.inputs.append(input)
         self.returncode = 0
-        return json.dumps(dict(version=1, ok=True, status_code=200, signed_url="https://bucket.tos-cn-beijing.volces.com/" + KEY + "?signed=fixture")).encode(), None
+        request = json.loads(input) if input else {}
+        url = "https://" + HOST + "/" + request.get("key", KEY) + "?signed=fixture"
+        return json.dumps(dict(version=1, ok=True, status_code=200, signed_url=url)).encode(), None
 
     def poll(self):
         return self.returncode
@@ -133,11 +139,25 @@ class Isolation(unittest.TestCase):
         node._runtime_node_is_live = lambda **kwargs: True
         before = {name: sys.modules.get(name) for name in ("tos", "wrapt")}
         with mock.patch.dict(NS, _isolated_tos_runtime_python=lambda: Path("C:/fixture/.venv-tos/Scripts/python.exe")):
-            module, proxy, bucket = node._create_tos_storage_context(dict(tos_endpoint=AUTH["endpoint"], tos_region=AUTH["region"]))
+            module, proxy, bucket = node._create_tos_storage_context(dict(tos_endpoint=AUTH["endpoint"], tos_region=AUTH["region"],
+                                                                 tos_url_validity_seconds=86400, _hmb_tos_reference_host=HOST))
         self.assertIsInstance(proxy, Proxy)
         self.assertEqual(bucket, "bucket-name")
         self.assertEqual(module.HttpMethodType.Http_Method_Get, "GET")
         self.assertEqual({name:sys.modules.get(name) for name in before}, before)
+
+    def test_unadvertised_bucket_wrong_region_or_ttl_stop_before_child(self):
+        node = NS["Generator"]()
+        node._get_optional_secret = {"AK": AUTH["ak"], "SK": AUTH["sk"], "BUCKET": "bucket-name"}.get
+        node._normalize_tos_endpoint = lambda value: value
+        params = dict(tos_endpoint=AUTH["endpoint"], tos_region=AUTH["region"],
+                      tos_url_validity_seconds=86400, _hmb_tos_reference_host=HOST)
+        with mock.patch.dict(NS, _isolated_tos_runtime_python=mock.Mock()) as namespace:
+            for invalid in ({"_hmb_tos_reference_host": ""}, {"tos_region": "cn-shanghai"},
+                            {"tos_url_validity_seconds": True}, {"tos_url_validity_seconds": 0}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    node._create_tos_storage_context(dict(params, **invalid))
+            namespace["_isolated_tos_runtime_python"].assert_not_called()
 
     def test_request_bound_rejects_before_child_start(self):
         client = self.client()
@@ -198,10 +218,14 @@ class Isolation(unittest.TestCase):
                 return super().communicate(input=input,timeout=timeout)
         node=NS["Generator"]();node._temporary_tos_video_uploads=[]
         client=self.client()
-        with mock.patch.object(subprocess,"Popen",RecordingChild):
-            value=node._upload_local_video_to_tos(Path("C:/fixture.mov"),dict(tos_url_validity_seconds=86400),(NS["_IsolatedTOSModule"],client,"bucket-name"))
-            self.assertTrue(value.startswith("https://"))
-            self.assertEqual(len(node._temporary_tos_video_uploads),1)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(subprocess,"Popen",RecordingChild):
+            path = Path(directory) / "fixture.mov"
+            content = b"fixture-video-original"
+            path.write_bytes(content)
+            params = dict(tos_url_validity_seconds=86400, _hmb_tos_reference_host=HOST)
+            value = node._upload_local_video_to_tos(path, params, (NS["_IsolatedTOSModule"], client, "bucket-name"))
+            self.assertEqual(value, f"https://{HOST}/{requests[1]['key']}?signed=fixture#hmb-v1={hashlib.sha256(content).hexdigest()}:{len(content)}")
+            self.assertEqual(len(node._temporary_tos_video_uploads), 1)
             node._delete_temporary_tos_video_uploads(node._temporary_tos_video_uploads)
         self.assertEqual([r['operation'] for r in requests],["put","presign","delete"])
         self.assertEqual(len({r['key'] for r in requests}),1)
@@ -219,8 +243,12 @@ class Isolation(unittest.TestCase):
                         self.returncode=0;return b'{"version":1,"ok":true,"signed_url":"https://secret@invalid.example/"}',None
                 return super().communicate(input=input,timeout=timeout)
         node=NS["Generator"]();node._temporary_tos_video_uploads=[];client=self.client()
-        with mock.patch.object(subprocess,"Popen",BadSignChild),self.assertRaises(RuntimeError):
-            node._upload_local_video_to_tos(Path("C:/fixture.mov"),dict(tos_url_validity_seconds=3600),(NS["_IsolatedTOSModule"],client,"bucket-name"))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(subprocess,"Popen",BadSignChild):
+            path = Path(directory) / "fixture.mov"
+            path.write_bytes(b"fixture")
+            params = dict(tos_url_validity_seconds=3600, _hmb_tos_reference_host=HOST)
+            with self.assertRaises(RuntimeError):
+                node._upload_local_video_to_tos(path, params, (NS["_IsolatedTOSModule"], client, "bucket-name"))
         self.assertEqual([r['operation'] for r in requests],["put","presign","delete"])
         self.assertEqual(node._temporary_tos_video_uploads,[])
         self.assertTrue(client._closed)

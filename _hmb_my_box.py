@@ -30,6 +30,13 @@ LEGACY_DRAFT_REUSE_SECONDS = 7 * 86400
 SCOPE = "personal_my_box"
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+STOCK_FIELD = "seedance_stock_request"
+STOCK_SCHEMA = "hmb-seedance-stock-request-v1"
+STOCK_CLOUD_HOST = "gtcazureservicesaprod.blob.core.windows.net"
+STOCK_DRAFT_ID = re.compile(r"cgt-[0-9]{14}-[a-z0-9]{2,30}\Z")
+_ARK_PROVIDER = "volcengine_ark"
+_SEEDANCE_MODEL = "doubao-seedance-2-5-260628"
 WORKSPACE_ID = re.compile(r"mbx_[a-f0-9]{32}\Z")
 TASK_ID = re.compile(r"job-mybox-[a-f0-9]{32}\Z")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
@@ -41,7 +48,9 @@ PAYLOAD_FIELDS = frozenset(("provider", "model", "type", "task", "hmb_generation
     "my_box_selection", "my_box_title", "client_request_id", "prompt", "quality", "resolution", "duration",
     "duration_seconds", "aspect_ratio", "ratio", "generate_audio", "watermark", "return_last_frame", "input_mode",
     "omni_reference_task_type", "output_format", "draft", "draft_job_id", "priority", "execution_expires_after",
-    "seed", "camera_fixed", "first_frame", "last_frame", "image_urls", "video_urls", "audio_urls"))
+    "seed", "camera_fixed", "first_frame", "last_frame", "image_urls", "video_urls", "audio_urls", STOCK_FIELD))
+_STOCK_FIELDS = frozenset(("provider", "model", "type", "hmb_generation_mode", "hmb_generation_task",
+    "my_box_selection", "my_box_title", "client_request_id", "draft_job_id", STOCK_FIELD))
 
 
 class MyBoxError(ValueError):
@@ -127,6 +136,7 @@ class MyBoxCapabilities:
     draft_final_detail_supported: bool = False
     _draft_final_contract_json: str = "null"
     _queue_admission: Any = field(default=None, repr=False, compare=False)
+    _stock_request_json: str = "null"
 
     @property
     def workspace(self) -> dict[str, Any] | None:
@@ -135,6 +145,10 @@ class MyBoxCapabilities:
     @property
     def draft_final_contract(self) -> dict[str, Any] | None:
         return json.loads(self._draft_final_contract_json)
+
+    @property
+    def stock_request(self) -> dict[str, Any] | None:
+        return json.loads(self._stock_request_json)
 
     def require_generation(self) -> None:
         if not self.implemented or not self.enabled or not self.generation_enabled or self.reason_code:
@@ -194,9 +208,18 @@ def parse_capabilities(raw: Any) -> MyBoxCapabilities:
             window = final_contract["reuse_window_seconds"]
             if type(window) is not int or window <= 0:
                 _fail("Broker My Box Draft reuse window is invalid.")
+    stock = raw.get("stock_request")
+    if "stock_request" in raw:
+        if (not isinstance(stock, dict) or workspace is None or stock.get("schema") != STOCK_SCHEMA
+                or stock.get("scope") != SCOPE or stock.get("route") != "ark"
+                or stock.get("cloud_host") != STOCK_CLOUD_HOST or stock.get("workspace_id") != workspace["workspace_id"]
+                or stock.get("draft_preview") is not True
+                or any(key in stock and type(stock[key]) is not bool for key in ("return_last_frame", "normal_generation"))):
+            _fail("Broker My Box Stock capabilities do not match the selected private workspace.")
+        stock = {key: stock[key] for key in ("workspace_id", "return_last_frame", "draft_preview", "normal_generation") if key in stock}
     return MyBoxCapabilities(*(raw[k] for k in ("implemented", "enabled", "generation_enabled", "workspace_management_enabled")),
         reason or "", raw["budget_limits_supported"], raw["project_source_reuse_enabled"], _json(workspace),
-        final_supported, _json(final_contract, limit=8192))
+        final_supported, _json(final_contract, limit=8192), _stock_request_json=_json(stock, limit=2048))
 
 
 @dataclass(frozen=True)
@@ -228,12 +251,26 @@ def prepare_invocation(base_payload: Any, *, selection: dict[str, Any], title: s
     payload = json.loads(_json(base_payload))
     if payload.get("hmb_generation_mode", "only") != "only" or payload.get("type", "video") != "video":
         _fail("My Box accepts only explicit Only video generation.", "MY_BOX_ONLY_REQUIRED")
+    if STOCK_FIELD in payload:
+        if set(payload) - _STOCK_FIELDS or queue_admission is not None:
+            _fail("Private Stock requests require the direct My Box route.", "MY_BOX_MIXED_SCOPE")
+        _stock_payload(payload)
+    elif not payload.get("draft_job_id"):
+        task = payload.get("hmb_generation_task") or payload.get("task")
+        auto_duration = (-1 in (payload.get("duration_seconds"), payload.get("duration"))
+                         and task not in ("Video Editing", "Video Extension"))
+        audio_only = bool(payload.get("audio_urls") and not (payload.get("image_urls") or payload.get("video_urls")))
+        if auto_duration or audio_only:
+            _fail("Automatic duration and audio-only references require this workspace's Stock capability.",
+                  "MY_BOX_UNSUPPORTED")
     for key, expected in (("my_box_selection", selected), ("client_request_id", client), ("my_box_title", title)):
         if key == "my_box_selection" and key in payload:
             normalize_selection(payload[key])
         if key in payload and payload[key] != expected:
             _fail("My Box input does not match its frozen invocation.", "MY_BOX_IDENTITY_MISMATCH")
     provider, model = _text(payload.get("provider")), _text(payload.get("model"))
+    if (provider, model) != (_ARK_PROVIDER, _SEEDANCE_MODEL):
+        _fail("New My Box renders require Seedance 2.5 through the company Ark route.", "MY_BOX_UNSUPPORTED")
     _text(title, limit=128)
     if not isinstance(payload.get("prompt", ""), str):
         _fail("My Box prompt must be text.")
@@ -242,6 +279,27 @@ def prepare_invocation(base_payload: Any, *, selection: dict[str, Any], title: s
         queue_admission.require("draft_final" if payload.get("draft_job_id") else "only")
     return MyBoxInvocation(client, selected["workspace_id"], provider, model, _json(payload), queue_admission,
         json.dumps(queue_admission.headers, sort_keys=True) if queue_admission is not None else "{}")
+
+
+def _stock_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    envelope = payload.get(STOCK_FIELD)
+    stock = envelope.get("payload") if isinstance(envelope, dict) else None
+    if (not isinstance(stock, dict) or set(envelope) - {"payload", "cloud_proofs"}
+            or (payload.get("provider"), payload.get("model")) != (_ARK_PROVIDER, _SEEDANCE_MODEL)
+            or stock.get("model") != "dreamina-seedance-2-5-260628"):
+        _fail("Private Stock request does not match the company Seedance 2.5 route.")
+    if "draft_job_id" in payload:
+        _task_id(payload["draft_job_id"])
+        content = stock.get("content")
+        item = content[0] if isinstance(content, list) and len(content) == 1 else None
+        task = item.get("draft_task") if isinstance(item, dict) and item.get("type") == "draft_task" else None
+        draft = task.get("id") if isinstance(task, dict) else None
+        if not isinstance(draft, str) or STOCK_DRAFT_ID.fullmatch(draft) is None or stock.get("resolution") not in ("1080p", "4k"):
+            _fail("Private Stock Final requires its provider Draft identity.")
+        if (stock.get("output_format") not in ("mp4", "mov") or type(stock.get("watermark")) is not bool
+                or type(stock.get("return_last_frame")) is not bool):
+            _fail("Private Stock Final requires a supported output format and boolean output flags.", "MY_BOX_UNSUPPORTED")
+    return stock
 
 
 def validate_job(raw: Any, *, selection: dict[str, Any] | None = None, expected_job_id: str = "",
@@ -343,7 +401,17 @@ def _private_draft_final_slot(state: Any, checked: dict[str, Any], resolution: s
         _fail("Private Draft-final reason is invalid.")
     if name == "available" and reason is not None:
         _fail("Private Draft-final eligible state has a blocking reason.")
-    return json.loads(_json({k: state[k] for k in required}, limit=8192))
+    result = {k: state[k] for k in required}
+    if "stock_request_required" in state or "stock_draft_source" in state:
+        proof = state.get("stock_draft_source")
+        if (state.get("stock_request_required") is not True or name != "available" or not isinstance(proof, dict)
+                or set(proof) != {"broker_job_id", "provider_draft_id", "workspace_id", "expires_at", "route"}
+                or proof["broker_job_id"] != checked["task_id"] or proof["workspace_id"] != checked["workspace_id"]
+                or type(proof["expires_at"]) is not int or proof["expires_at"] != expires or proof["route"] != "ark"
+                or not isinstance(proof["provider_draft_id"], str) or STOCK_DRAFT_ID.fullmatch(proof["provider_draft_id"]) is None):
+            _fail("Private Stock Draft identity changed.", "MY_BOX_IDENTITY_MISMATCH")
+        result.update(stock_request_required=True, stock_draft_source=proof)
+    return json.loads(_json(result, limit=8192))
 
 
 def draft_final_target(state: dict[str, Any], resolution: str) -> dict[str, Any]:
@@ -457,6 +525,17 @@ class MyBoxBroker:
             intent = admission.workspace_intent
             if intent is None or intent["selection"] != invocation.selection:
                 _fail("Private queue workspace intent does not match the invocation.", "MY_BOX_IDENTITY_MISMATCH")
+        checked = prepare_invocation(payload, selection=invocation.selection, title=payload.get("my_box_title"),
+            client_request_id=invocation.client_request_id, queue_admission=admission)
+        if checked != invocation:
+            _fail("My Box invocation no longer matches its snapshot.", "MY_BOX_IDENTITY_MISMATCH")
+        stock = _stock_payload(payload) if STOCK_FIELD in payload else None
+        if stock is not None:
+            capability = self._capabilities.stock_request
+            mode = "draft_preview" if stock.get("draft") is True or operation == "draft_final" else "normal_generation"
+            if (not capability or capability["workspace_id"] != invocation.workspace_id or capability.get(mode) is not True
+                    or (stock.get("return_last_frame") is True and capability.get("return_last_frame") is not True)):
+                _fail("My Box Stock generation is unavailable for this workspace.", "MY_BOX_UNSUPPORTED")
         if payload.get("draft_job_id"):
             if not self._capabilities.draft_final_detail_supported:
                 _fail("This Broker has not advertised private Draft Final state.", "MY_BOX_UNSUPPORTED")
@@ -464,15 +543,16 @@ class MyBoxBroker:
             final = parse_draft_final_state(detail)
             scoped_key_required = bool(final and final.get("finals_by_resolution")) or invocation.client_request_id.startswith("mbx-final-v2-")
             if final is not None:
-                final = draft_final_target(final, payload["resolution"])
+                final = draft_final_target(final, stock["resolution"] if stock is not None else payload["resolution"])
             if (final is None or not final["eligible"] or final["state"] != "available" or final.get("child_task_id")
                     or scoped_key_required and final["final_client_request_id"] != invocation.client_request_id
                     or type(final.get("expires_at")) is not int or time.time() >= final["expires_at"]):
                 _fail("Private Draft Final is no longer eligible. Retrieve the same source.", "MY_BOX_RESULT_NOT_READY")
-        checked = prepare_invocation(payload, selection=invocation.selection, title=payload.get("my_box_title"),
-            client_request_id=invocation.client_request_id, queue_admission=admission)
-        if checked != invocation:
-            _fail("My Box invocation no longer matches its snapshot.", "MY_BOX_IDENTITY_MISMATCH")
+            if final.get("stock_request_required") is True:
+                if stock is None or stock["content"][0]["draft_task"]["id"] != final["stock_draft_source"]["provider_draft_id"]:
+                    _fail("Private Stock Draft identity changed. Retrieve the same source.", "MY_BOX_IDENTITY_MISMATCH")
+            elif stock is not None:
+                _fail("Private Stock Final requires the owner-verified Draft source.", "MY_BOX_IDENTITY_MISMATCH")
         if on_submission_prepared is not None:
             on_submission_prepared(invocation)
         _alive(is_alive)
@@ -487,10 +567,21 @@ class MyBoxBroker:
             raise
 
     def refresh(self, identifier: str, *, selection: dict[str, Any], client_request_id: str = "",
-                invocation: MyBoxInvocation | None = None, timeout: float = 300) -> dict[str, Any]:
+                invocation: MyBoxInvocation | None = None, timeout: float = 300,
+                expected_auth_digest: str = "") -> dict[str, Any]:
+        from _hmb_broker_transport import _DraftFinalPreflightError
+
         selected = normalize_selection(selection)
         identifier = _identifier(identifier)
-        raw = self._request("POST", "/api/v1/jobs/" + quote(identifier, safe="") + "/refresh", timeout=timeout)
+        auth = {"expected_auth_digest": expected_auth_digest} if expected_auth_digest else {}
+        try:
+            raw = self._request("POST", "/api/v1/jobs/" + quote(identifier, safe="") + "/refresh", timeout=timeout, **auth)
+        except _DraftFinalPreflightError as exc:
+            if not expected_auth_digest:
+                raise
+            raise MyBoxError("The Broker account changed during My Box retrieval.", code="MY_BOX_IDENTITY_MISMATCH") from exc
+        if expected_auth_digest and hashlib.sha256(self._bridge._load_access_token().encode("utf-8")).hexdigest() != expected_auth_digest:
+            _fail("The Broker account changed during My Box retrieval.", "MY_BOX_IDENTITY_MISMATCH")
         return self._checked_response(raw, selection=selected, expected_job_id=identifier, client_request_id=client_request_id, invocation=invocation)
 
     def detail(self, task_id: str, *, selection: dict[str, Any], client_request_id: str = "",
@@ -510,15 +601,49 @@ class MyBoxBroker:
 
     def download_result(self, job: dict[str, Any], *, max_bytes: int = MAX_VIDEO_BYTES,
                         is_alive: Callable[[], bool] | None = None, timeout: float = 300) -> bytes:
+        raw, _ = self._download_video(job, max_bytes=max_bytes, is_alive=is_alive, timeout=timeout)
+        return raw
+
+    def download_stock_final_result(self, job: dict[str, Any], *,
+                                    is_alive: Callable[[], bool] | None = None, timeout: float = 300) -> tuple[bytes, str]:
+        raw, mime = self._download_video(job, max_bytes=MAX_VIDEO_BYTES, is_alive=is_alive, timeout=timeout)
+        container = {"video/mp4": "mp4", "video/quicktime": "mov"}.get(mime)
+        if not container:
+            _fail("The existing private Stock Final has no supported original container.", "MY_BOX_DOWNLOAD_INVALID")
+        return raw, container
+
+    def _download_video(self, job: dict[str, Any], *, max_bytes: int,
+                        is_alive: Callable[[], bool] | None, timeout: float) -> tuple[bytes, str]:
         _alive(is_alive)
         self._bound_bridge()
         info = self.download_info(job)
         if type(max_bytes) is not int or not 0 < max_bytes <= MAX_VIDEO_BYTES:
             _fail("My Box video download size limit is invalid.")
-        request = urllib.request.Request(info.url, headers={"Accept": "video/mp4,video/quicktime,video/webm",
+        raw, mime = self._download_private_artifact(info.url, ("video/mp4", "video/quicktime", "video/webm"),
+            max_bytes=max_bytes, is_alive=is_alive, timeout=timeout)
+        if (mime in ("video/mp4", "video/quicktime") and (len(raw) < 12 or raw[4:8] != b"ftyp")) or (mime == "video/webm" and not raw.startswith(b"\x1aE\xdf\xa3")):
+            _fail("My Box original video container does not match its type.", "MY_BOX_DOWNLOAD_INVALID")
+        return raw, mime
+
+    def download_last_frame(self, job: dict[str, Any], *, selection: dict[str, Any],
+                            is_alive: Callable[[], bool] | None = None, timeout: float = 30) -> bytes:
+        _alive(is_alive)
+        self._bound_bridge()
+        checked = validate_job(job, selection=selection)
+        expected = self.server_url + API + "/items/" + checked["task_id"] + "/last-frame"
+        if (checked["status"] != "completed" or checked.get("last_frame_status") != "ready"
+                or checked.get("last_frame_url") != expected):
+            _fail("Broker did not authorize the private last-frame URL for this Task.", "MY_BOX_RESULT_UNTRUSTED")
+        raw, _mime = self._download_private_artifact(expected, ("image/png", "image/jpeg"),
+            max_bytes=MAX_FRAME_BYTES, is_alive=is_alive, timeout=timeout)
+        return raw
+
+    def _download_private_artifact(self, url: str, types: tuple[str, ...], *, max_bytes: int,
+                                   is_alive: Callable[[], bool] | None, timeout: float) -> tuple[bytes, str]:
+        request = urllib.request.Request(url, headers={"Accept": ",".join(types),
             "Authorization": "Bearer " + self._bridge._load_access_token()}, method="GET")
         with self._bridge._opener.open(request, timeout=timeout) as response:
-            if response.geturl() != info.url or getattr(response, "status", 200) != 200:
+            if response.geturl() != url or getattr(response, "status", 200) != 200:
                 _fail("My Box original download changed its origin, path or range.", "MY_BOX_RESULT_UNTRUSTED")
             headers = response.headers
             def header(name: str) -> str:
@@ -528,7 +653,7 @@ class MyBoxBroker:
                 return str(values[0])
             mime = header("Content-Type").split(";", 1)[0].strip().lower()
             length, etag = header("Content-Length"), header("ETag")
-            if (mime not in ("video/mp4", "video/quicktime", "video/webm") or re.fullmatch(r"[1-9][0-9]{0,12}", length) is None
+            if (mime not in types or re.fullmatch(r"[1-9][0-9]{0,12}", length) is None
                     or not 0 < int(length) <= max_bytes or re.fullmatch(r'"[a-fA-F0-9]{64}"', etag) is None
                     or headers.get("Transfer-Encoding") or headers.get("Content-Encoding", "identity").lower() != "identity"):
                 _fail("My Box original download metadata is invalid.", "MY_BOX_DOWNLOAD_INVALID")
@@ -546,11 +671,8 @@ class MyBoxBroker:
                 checksum.update(chunk)
             if size != expected_length or not hmac.compare_digest(checksum.hexdigest(), expected_sha):
                 _fail("My Box original download failed its length or checksum check.", "MY_BOX_DOWNLOAD_INVALID")
-        raw = b"".join(chunks)
-        if (mime in ("video/mp4", "video/quicktime") and (len(raw) < 12 or raw[4:8] != b"ftyp")) or (mime == "video/webm" and not raw.startswith(b"\x1aE\xdf\xa3")):
-            _fail("My Box original video container does not match its type.", "MY_BOX_DOWNLOAD_INVALID")
         _alive(is_alive)
-        return raw
+        return b"".join(chunks), mime
 
     def source_reference(self, source_task_id: str, target_client_request_id: str, task: str, *,
                          selection: dict[str, Any], timeout: float = 15) -> dict[str, Any]:

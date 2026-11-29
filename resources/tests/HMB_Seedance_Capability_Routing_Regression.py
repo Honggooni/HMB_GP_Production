@@ -94,8 +94,22 @@ def seedance_generation_capabilities(*, draft=False):
 
 CAP_PATH = t.BROKER_SEEDANCE_CAPABILITIES_PATH
 DRAFT_PATH = CAP_PATH + "?draft=1"
+STOCK_DRAFT_PATH = DRAFT_PATH + "&project_id=" + base.PROJECT["project_id"]
+STOCK_NORMAL_PATH = CAP_PATH + "?project_id=" + base.PROJECT["project_id"]
 GENERATE_PATH = "/api/v1/generate/video"
 SYNTHETIC_TOKEN = "offline-capability-routing-token"
+STOCK_MODULE = "_hmb_seedance_stock_request"
+STOCK_FIELD = "seedance_stock_request"
+STOCK_CLOUD = "gtcazureservicesaprod.blob.core.windows.net"
+STOCK_PROVIDER_DRAFT = "cgt-20261129010101-stockparent"
+STOCK_PROFILE = {"schema": "hmb-seedance-stock-request-v1", "draft_preview": True,
+                 "cloud_host": STOCK_CLOUD, "project_id": base.PROJECT["project_id"], "route": "ark"}
+STOCK_NORMAL_PROFILE = {key: value for key, value in STOCK_PROFILE.items() if key != "draft_preview"}
+STOCK_NORMAL_PROFILE["normal_generation"] = True
+STOCK_SHOT = {"channel_uuid": "97183e76-7edb-47ec-8a72-a7d48467de89",
+              "shot_uuid": "69e40d84-d57d-4ce3-beed-1168820c095a",
+              "source_node_instance_id": "82bac222-0692-41bb-8121-de206682a74f",
+              "number": 1, "name": "QA Shot"}
 METRICS = Counter()
 
 
@@ -121,8 +135,13 @@ class RouteOpener:
         self.calls = []
         self.responses = []
         self.transform = lambda document, draft, occurrence: document
+        self.scoped_transform = None
+        self.scoped_normal_transform = None
+        self.response_url = lambda request: request.full_url
         self.get_count = Counter()
         self.job_id = "job-" + "c" * 32
+        self.final_state_by_resolution = None
+        self.cloud_preflight = {"provider_submitted": False, "files": []}
 
     @property
     def posts(self):
@@ -132,7 +151,7 @@ class RouteOpener:
     @property
     def capability_paths(self):
         return [call["path"] for call in self.calls
-                if call["method"] == "GET" and call["path"] in (CAP_PATH, DRAFT_PATH)]
+                if call["method"] == "GET" and call["path"] in (CAP_PATH, DRAFT_PATH, STOCK_DRAFT_PATH, STOCK_NORMAL_PATH)]
 
     @property
     def state_paths(self):
@@ -151,33 +170,52 @@ class RouteOpener:
         method = request.get_method()
         body = json.loads(request.data) if request.data is not None else None
         self.calls.append({"method": method, "path": path, "body": deepcopy(body),
-                           "idempotency_key": request.get_header("Idempotency-key", "")})
+                           "idempotency_key": request.get_header("Idempotency-key", ""),
+                           "prefer": request.get_header("Prefer", "")})
         METRICS["synthetic_authenticated_requests"] += 1
         if (method == "GET" and parsed.path.startswith("/api/v1/reviews/tasks/")
                 and parsed.path.endswith("/draft-final")):
-            assert parsed.query == "resolution=1080p"
             assert request.data is None
             source_id = parsed.path.split("/")[-2]
             assert source_id == base.JOB
-            now = int(time.time())
-            result = {"schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
-                "source_task_id": source_id, "state": "available", "is_draft": True,
-                "eligible": True, "consumed": False, "checked_at": now, "expires_at": now + 604800,
-                "owner_user_id": 1, "idempotency_key": t._seedance_draft_final_request_id(source_id),
-                "child_task_id": None, "child_status": None, **base.PROJECT}
+            if self.final_state_by_resolution is not None:
+                assert parsed.query in ("resolution=1080p", "resolution=4k")
+                result = self.final_state_by_resolution(parsed.query.partition("=")[2])
+            else:
+                assert parsed.query == "resolution=1080p"
+                now = int(time.time())
+                result = {"schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
+                    "source_task_id": source_id, "state": "available", "is_draft": True,
+                    "eligible": True, "consumed": False, "checked_at": now, "expires_at": now + 604800,
+                    "owner_user_id": 1, "idempotency_key": t._seedance_draft_final_request_id(source_id),
+                    "child_task_id": None, "child_status": None, **base.PROJECT}
             METRICS["synthetic_draft_final_state_gets"] += 1
         elif method == "GET" and path == "/api/v1/maintenance-intake/capabilities":
             # This fixture represents the older native-only Broker. Preserve
             # all original capability/body assertions; the optional new route
             # is explicitly absent rather than a forged queue-readiness flag.
             raise urllib.error.HTTPError(request.full_url, 404, "No intake adapter", {}, io.BytesIO(b'{}'))
-        elif method == "GET":
-            assert path in (CAP_PATH, DRAFT_PATH), path
+        elif method == "GET" and path == "/api/v1/reviews/capabilities":
             assert request.data is None
-            draft = path == DRAFT_PATH
-            self.get_count[draft] += 1
-            document = self.transform(seedance_generation_capabilities(draft=draft),
-                                      draft, self.get_count[draft])
+            result = {"schema": "hmb-review-portal", "version": 1, "review_portal": True,
+                      "page_url": "/reviews", "page_size": 20, "retention_days": 30,
+                      "project_routing": {
+                          "generation_project_selection_schemas": [t.PROJECT_SELECTION_SCHEMA, t.ONLY_PROJECT_SELECTION_SCHEMA],
+                      }}
+        elif method == "GET":
+            assert path in (CAP_PATH, DRAFT_PATH, STOCK_DRAFT_PATH, STOCK_NORMAL_PATH), path
+            assert request.data is None
+            if path == STOCK_DRAFT_PATH:
+                assert self.scoped_transform is not None, "Unexpected scoped capability lookup"
+                document = self.scoped_transform(seedance_generation_capabilities(draft=True))
+            elif path == STOCK_NORMAL_PATH:
+                assert self.scoped_normal_transform is not None, "Unexpected Normal scoped capability lookup"
+                document = self.scoped_normal_transform(seedance_generation_capabilities())
+            else:
+                draft = path == DRAFT_PATH
+                self.get_count[draft] += 1
+                document = self.transform(seedance_generation_capabilities(draft=draft),
+                                          draft, self.get_count[draft])
             if isinstance(document, BaseException):
                 raise document
             if isinstance(document, int):
@@ -185,6 +223,9 @@ class RouteOpener:
                     "Synthetic capability rejection", {}, io.BytesIO(b'{"error":"offline rejection"}'))
             self.responses.append((path, deepcopy(document)))
             result = document
+        elif method == "POST" and path == "/api/v1/preflight/griptape-cloud":
+            assert body == {}
+            result = self.cloud_preflight
         elif method == "POST" and path == GENERATE_PATH:
             assert request.get_header("Idempotency-key") == body["client_request_id"]
             METRICS["synthetic_generation_posts"] += 1
@@ -197,7 +238,7 @@ class RouteOpener:
             raise AssertionError(f"Unexpected synthetic transport: {method} {path}")
         response = io.BytesIO(json.dumps(result).encode())
         response.status = 200
-        response.geturl = lambda: request.full_url
+        response.geturl = lambda: self.response_url(request)
         return response
 
 
@@ -208,6 +249,155 @@ def bridge_for(opener):
     bridge._load_access_token = mock.Mock(return_value=SYNTHETIC_TOKEN)
     bridge._clear_access_token = mock.Mock()
     return bridge
+
+
+def advertise_stock(opener, profile=STOCK_PROFILE, *, discovery="project", status=None):
+    def advertise(document, draft, _occurrence):
+        if draft and discovery is not None:
+            document["models"][t.SEEDANCE_2_5_MODEL_ID]["stock_request_scope"] = discovery
+        document["generation_shot_metadata"] = {
+            "schema": t.GENERATION_SHOT_METADATA_SCHEMA, "version": 1,
+            "field": t.GENERATION_SHOT_METADATA_FIELD, "enabled": True,
+        }
+        return document
+
+    def scoped(document):
+        if status is not None:
+            return status
+        if profile is not None:
+            document["models"][t.SEEDANCE_2_5_MODEL_ID]["stock_request"] = deepcopy(profile)
+        return document
+
+    opener.transform = advertise
+    opener.scoped_transform = scoped
+
+
+def advertise_stock_normal(opener, profile=STOCK_NORMAL_PROFILE, *, discovery=True):
+    # Draft capability remains independently advertised; it must never be
+    # mistaken for Normal consent or queried for a Normal request.
+    advertise_stock(opener)
+    previous = opener.transform
+
+    def ordinary(document, draft, occurrence):
+        document = previous(document, draft, occurrence)
+        if not draft and discovery:
+            document["models"][t.SEEDANCE_2_5_MODEL_ID]["stock_request_scope"] = "project"
+        return document
+
+    def scoped(document):
+        if profile is not None:
+            document["models"][t.SEEDANCE_2_5_MODEL_ID]["stock_request"] = deepcopy(profile)
+        return document
+
+    opener.transform = ordinary
+    opener.scoped_normal_transform = scoped
+
+
+def stock_reference(filename, digest):
+    url = f"https://{STOCK_CLOUD}/artifact_url_storage/fixtures/{filename}?sig=fixture%2F%2B&se=2099-12-01T00%3A00%3A00Z"
+    return url + "#hmb-v1=" + digest * 64 + ":321"
+
+
+def stock_draft_flat():
+    return {"model": t.SEEDANCE_2_5_MODEL_ID, "provider": "volcengine_ark",
+            "task": t.TASK_REFERENCE_TO_VIDEO, "input_mode": t.INPUT_MODE_MULTIMODAL_REFERENCES,
+            "draft": True, "resolution": "480p", "quality": "480p", "aspect_ratio": "16:9",
+            "duration_seconds": 5, "output_format": "mov", "generate_audio": False,
+            "watermark": False, "return_last_frame": False, "execution_expires_after": 172800,
+            "prompt": "Keep {{SIGN}} literal. 이미지와 영상 순서를 유지.",
+            "image_urls": [stock_reference("ref.png", "a")],
+            "video_urls": [stock_reference("ref.mp4", "b")],
+            "hmb_generation_mode": "shot", "hmb_shot": deepcopy(STOCK_SHOT),
+            "client_request_id": "hmb-" + "e" * 32, "project_selection_schema": t.PROJECT_SELECTION_SCHEMA,
+            **base.PROJECT}
+
+
+def stock_normal_flat(*, task=t.TASK_TEXT_ONLY, mode="shot"):
+    payload = stock_draft_flat()
+    payload.pop("draft")
+    payload.update(task=task, input_mode=t.TASK_INPUT_MODES[task], output_format="mp4",
+                   quality="720p", resolution="720p")
+    if task == t.TASK_TEXT_ONLY:
+        payload.pop("image_urls")
+        payload.pop("video_urls")
+    if mode == "only":
+        payload.pop("hmb_shot")
+        payload.update(hmb_generation_mode="only", project_selection_schema=t.ONLY_PROJECT_SELECTION_SCHEMA)
+    return payload
+
+
+async def fake_stock_builder(flat, *, cloud_host):
+    """Predict the pure adapter result without importing the Griptape SDK."""
+    assert cloud_host == STOCK_CLOUD
+    content = [{"type": "text", "text": flat["prompt"]}]
+    proofs = []
+    for field, kind in (("image_urls", "image"), ("video_urls", "video"), ("audio_urls", "audio")):
+        for reference in flat.get(field, ()):
+            url, proof = reference.split("#hmb-v1=")
+            digest, size = proof.split(":")
+            key = kind + "_url"
+            proofs.append({"content_index": len(content), "sha256": digest, "bytes": int(size)})
+            content.append({"type": key, key: {"url": url}, "role": "reference_" + kind})
+    outer = {key: flat[key] for key in ("project_id", "project_name", "project_selection_schema",
+                                        "client_request_id", "hmb_generation_mode", "hmb_shot") if key in flat}
+    payload = {"model": "dreamina-seedance-2-5-260628", "content": content,
+               "resolution": flat["resolution"], "ratio": flat["aspect_ratio"],
+               "duration": flat["duration_seconds"], "output_format": flat["output_format"],
+               "generate_audio": flat["generate_audio"], "watermark": flat["watermark"],
+               "return_last_frame": flat["return_last_frame"]}
+    if flat.get("draft") is True:
+        payload["draft"] = True
+    if flat.get("task") == t.TASK_REFERENCE_TO_VIDEO:
+        payload["omni_reference_task_type"] = "reference"
+    return {**outer, STOCK_FIELD: {"payload": payload, "cloud_proofs": proofs}}
+
+
+def stock_ark_final_flat(resolution):
+    return {"provider": "volcengine_ark", "model": t.SEEDANCE_2_5_MODEL_ID,
+            "draft_job_id": base.JOB, "resolution": resolution, "output_format": "mov",
+            "client_request_id": t._seedance_draft_final_request_id(base.JOB, resolution, version=1),
+            **base.PROJECT}
+
+
+def advertise_stock_ark_final(opener, children=None, *, transform=lambda document: document):
+    children = children if children is not None else {}
+    now = int(time.time())
+    expires_at = now + 604800
+
+    def capability(document, draft, _occurrence):
+        if draft:
+            document["models"][t.SEEDANCE_2_5_MODEL_ID]["draft_final_resolutions"] = ["1080p", "4k"]
+        return document
+
+    def state(resolution):
+        child = children.get(resolution)
+        result = {"schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
+            "source_task_id": base.JOB, "resolution": resolution, "is_draft": True,
+            "state": "completed" if child else "available", "eligible": not child,
+            "consumed": bool(child), "child_task_id": child,
+            "child_status": "completed" if child else None, "owner_user_id": 7,
+            "checked_at": now, "expires_at": expires_at,
+            "idempotency_key": stock_ark_final_flat(resolution)["client_request_id"], **base.PROJECT}
+        if child is None:
+            result.update(stock_request_required=True, stock_draft_source={
+                "broker_job_id": base.JOB, "provider_draft_id": STOCK_PROVIDER_DRAFT,
+                "project_id": base.PROJECT["project_id"], "expires_at": expires_at, "route": "ark"})
+        return transform(result)
+
+    opener.transform = capability
+    opener.final_state_by_resolution = state
+
+
+async def fake_stock_ark_final_builder(flat, *, cloud_host, provider_draft_id):
+    assert cloud_host == STOCK_CLOUD
+    assert provider_draft_id == STOCK_PROVIDER_DRAFT
+    outer = {key: flat[key] for key in ("project_id", "project_name", "client_request_id", "draft_job_id")}
+    payload = {"model": "dreamina-seedance-2-5-260628", "resolution": flat["resolution"],
+               "output_format": flat["output_format"], "content": [
+                   {"type": "draft_task", "draft_task": {"id": provider_draft_id}},
+               ]}
+    payload.update({key: flat[key] for key in ("watermark", "return_last_frame") if key in flat})
+    return {**outer, STOCK_FIELD: {"payload": payload, "cloud_proofs": []}}
 
 
 class RoutingNode(base.Node):
@@ -397,6 +587,706 @@ class CapabilityRoutingTests(unittest.TestCase):
         METRICS["same_draft480_mov_generators"] += len(nodes)
         METRICS["completed_agent_result_fences"] += len(nodes)
 
+    def test_authenticated_stock_opt_in_uses_one_exact_draft_request(self):
+        opener = RouteOpener()
+        advertise_stock(opener)
+        bridge = bridge_for(opener)
+        payload = stock_draft_flat()
+        frozen = deepcopy(payload)
+        build = mock.AsyncMock(side_effect=fake_stock_builder)
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+        ):
+            response = bridge.generate_seedance(payload, timeout=2)
+        build.assert_awaited_once()
+        self.assertEqual(build.await_args.kwargs, {"cloud_host": STOCK_CLOUD})
+        self.assertEqual(payload, frozen)
+        self.assertEqual(response["id"], opener.job_id)
+        self.assertEqual(set(opener.capability_paths), {DRAFT_PATH, STOCK_DRAFT_PATH})
+        self.assertEqual(opener.capability_paths.count(STOCK_DRAFT_PATH), 1)
+        self.assertEqual(opener.capability_paths[-1], STOCK_DRAFT_PATH)
+        self.assertEqual(len(opener.posts), 1)
+        post = opener.posts[0]
+        self.assertEqual(post["idempotency_key"], frozen["client_request_id"])
+        self.assertEqual(post["prefer"], "respond-async")
+        self.assertEqual(post["body"], asyncio.run(fake_stock_builder(frozen, cloud_host=STOCK_CLOUD)))
+        self.assertEqual(post["body"][STOCK_FIELD]["payload"]["content"][0]["text"], frozen["prompt"])
+
+    def test_missing_or_invalid_stock_profile_keeps_authenticated_legacy_draft(self):
+        for profile in (None, "not-a-profile", {**STOCK_PROFILE, "draft_preview": 1},
+                        {**STOCK_PROFILE, "schema": "unknown"},
+                        {**STOCK_PROFILE, "cloud_host": "another.blob.core.windows.net"},
+                        {key: value for key, value in STOCK_PROFILE.items() if key != "project_id"},
+                        {**STOCK_PROFILE, "project_id": "superwings12"},
+                        {**STOCK_PROFILE, "project_id": base.PROJECT["project_id"].upper()}):
+            with self.subTest(profile=profile):
+                opener = RouteOpener()
+                advertise_stock(opener, profile)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Legacy request reached the Stock adapter"))
+                payload = stock_draft_flat()
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                ):
+                    bridge.generate_seedance(payload, timeout=2)
+                build.assert_not_awaited()
+                self.assertEqual(opener.capability_paths.count(STOCK_DRAFT_PATH), 1)
+                self.assertEqual(len(opener.posts), 1)
+                post = opener.posts[0]
+                self.assertNotIn(STOCK_FIELD, post["body"])
+                self.assertIs(post["body"]["draft"], True)
+                self.assertEqual(post["body"]["image_urls"], payload["image_urls"])
+                self.assertEqual(post["prefer"], "respond-async")
+                self.assertEqual(post["idempotency_key"], payload["client_request_id"])
+
+    def test_scoped_nonark_stock_draft_route_is_rejected_before_create(self):
+        for route in (None, "managed", "griptape", "unknown", "ARK", True):
+            with self.subTest(route=route):
+                opener = RouteOpener()
+                profile = deepcopy(STOCK_PROFILE)
+                if route is None:
+                    profile.pop("route")
+                else:
+                    profile["route"] = route
+                advertise_stock(opener, profile)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Non-Ark route reached the Stock builder"))
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                    self.assertRaises(t._StockDraftPreflightError),
+                ):
+                    bridge.generate_seedance(stock_draft_flat(), timeout=2)
+                build.assert_not_awaited()
+                self.assertEqual(opener.capability_paths.count(STOCK_DRAFT_PATH), 1)
+                self.assertEqual(opener.posts, [])
+
+    def test_missing_or_nonliteral_project_discovery_never_queries_scoped_capability(self):
+        for discovery in (None, "PROJECT", True):
+            with self.subTest(discovery=discovery):
+                opener = RouteOpener()
+                advertise_stock(opener, discovery=discovery)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Unscoped request reached the Stock adapter"))
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                ):
+                    bridge.generate_seedance(stock_draft_flat(), timeout=2)
+                build.assert_not_awaited()
+                self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
+                self.assertEqual(len(opener.posts), 1)
+                self.assertNotIn(STOCK_FIELD, opener.posts[0]["body"])
+
+    def test_advertisement_does_not_reinterpret_nonstock_native_inputs_or_other_routes(self):
+        cases = {
+            "custom_expiry": {"execution_expires_after": 86400},
+            "noncloud_video": {"video_urls": ["https://assets.example.invalid/video.mp4"]},
+            "cloud_without_proof": {"image_urls": [stock_reference("ref.png", "a").partition("#")[0]]},
+            "only": {"hmb_generation_mode": "only", "hmb_shot": None, "project_selection_schema": None},
+            "normal": {"draft": False},
+        }
+        for name, changes in cases.items():
+            with self.subTest(case=name):
+                opener = RouteOpener()
+                advertise_stock(opener)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Unsupported request reached the Stock adapter"))
+                payload = {**stock_draft_flat(), **changes}
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                ):
+                    bridge.generate_seedance(payload, timeout=2)
+                build.assert_not_awaited()
+                self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
+                self.assertEqual(len(opener.posts), 1)
+                post = opener.posts[0]
+                self.assertNotIn(STOCK_FIELD, post["body"])
+                self.assertEqual(post["idempotency_key"], payload["client_request_id"])
+                if name == "custom_expiry":
+                    self.assertEqual(post["body"]["execution_expires_after"], 86400)
+
+    def test_broken_stock_builder_stops_before_create_without_fallback(self):
+        opener = RouteOpener()
+        advertise_stock(opener)
+        bridge = bridge_for(opener)
+        build = mock.AsyncMock(side_effect=ValueError("Stock builder refused current installed contract"))
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+            self.assertRaises(t._StockDraftPreflightError) as caught,
+        ):
+            bridge.generate_seedance(stock_draft_flat(), timeout=2)
+        build.assert_awaited_once()
+        self.assertFalse(caught.exception.submission_outcome_unknown)
+        self.assertEqual(opener.posts, [])
+
+    def test_authenticated_scoped_lookup_failures_never_fall_back_to_create(self):
+        for failure in (401, 403, 404, 503, "redirect", "invalid-response"):
+            with self.subTest(failure=failure):
+                opener = RouteOpener()
+                advertise_stock(opener, status=failure if type(failure) is int else None)
+                if failure == "redirect":
+                    opener.response_url = lambda request: (
+                        "https://redirect.invalid" + STOCK_DRAFT_PATH
+                        if "?draft=1&project_id=" in request.full_url else request.full_url)
+                if failure == "invalid-response":
+                    opener.scoped_transform = lambda document: {**document, "version": 9}
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Unverified profile reached the Stock adapter"))
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                    self.assertRaises(t._StockDraftPreflightError),
+                ):
+                    bridge.generate_seedance(stock_draft_flat(), timeout=2)
+                build.assert_not_awaited()
+                self.assertEqual(opener.capability_paths.count(STOCK_DRAFT_PATH), 1)
+                self.assertEqual(opener.posts, [])
+
+    def test_project_normal_text_mp4_uses_independent_stock_scope_and_literal_false_flags(self):
+        opener = RouteOpener()
+        advertise_stock_normal(opener)
+        bridge = bridge_for(opener)
+        payload = stock_normal_flat()
+        frozen = deepcopy(payload)
+        build = mock.AsyncMock(side_effect=fake_stock_builder)
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+        ):
+            response = bridge.generate_seedance(payload, timeout=2)
+        build.assert_awaited_once()
+        self.assertEqual(build.await_args.kwargs, {"cloud_host": STOCK_CLOUD})
+        self.assertEqual(build.await_args.args[0]["task"], t.TASK_TEXT_ONLY)
+        self.assertEqual(payload, frozen)
+        self.assertEqual(response["id"], opener.job_id)
+        self.assertIn(CAP_PATH, opener.capability_paths)
+        self.assertEqual(opener.capability_paths.count(STOCK_NORMAL_PATH), 1)
+        self.assertNotIn(DRAFT_PATH, opener.capability_paths)
+        self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
+        self.assertEqual(len(opener.posts), 1)
+        post = opener.posts[0]
+        self.assertEqual(post["idempotency_key"], frozen["client_request_id"])
+        self.assertEqual(post["prefer"], "")
+        self.assertEqual(post["body"], asyncio.run(fake_stock_builder(frozen, cloud_host=STOCK_CLOUD)))
+        nested = post["body"][STOCK_FIELD]["payload"]
+        self.assertEqual(nested["output_format"], "mp4")
+        for flag in ("generate_audio", "watermark", "return_last_frame"):
+            self.assertIs(nested[flag], False)
+
+    def test_fixed_normal_stock_cannot_submit_as_another_account_after_scoped_get(self):
+        opener = RouteOpener()
+        advertise_stock_normal(opener)
+        bridge = bridge_for(opener)
+        payload = stock_normal_flat()
+        self.assertGreater(payload["duration_seconds"], 0)
+
+        async def switch_account_after_scope(flat, **kwargs):
+            self.assertEqual(opener.capability_paths.count(STOCK_NORMAL_PATH), 1)
+            bridge._load_access_token.return_value = "fixture-different-account"
+            return await fake_stock_builder(flat, **kwargs)
+
+        builder = mock.AsyncMock(side_effect=switch_account_after_scope)
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}),
+            mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+            mock.patch.object(bridge, "_request_json", wraps=bridge._request_json) as request,
+            self.assertRaisesRegex(t._StockDraftPreflightError, "account changed"),
+        ):
+            bridge.generate_seedance(payload, timeout=2)
+
+        builder.assert_awaited_once()
+        scoped = [call for call in request.call_args_list if call.args == ("GET", STOCK_NORMAL_PATH)]
+        self.assertEqual(len(scoped), 1)
+        self.assertEqual(scoped[0].kwargs["expected_auth_digest"], hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        self.assertEqual(opener.posts, [])
+
+    def test_recent_draft_discovery_does_not_hide_first_normal_opt_in(self):
+        opener = RouteOpener()
+        advertise_stock_normal(opener)
+        bridge = bridge_for(opener)
+        self.assertEqual(bridge.require_seedance_draft_features(output_format="mov"), "mov")
+        self.assertEqual(opener.capability_paths, [DRAFT_PATH])
+        opener.calls.clear()
+
+        build = mock.AsyncMock(side_effect=fake_stock_builder)
+        payload = stock_normal_flat()
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+        ):
+            bridge.generate_seedance(payload, timeout=2)
+        build.assert_awaited_once()
+        self.assertEqual(opener.capability_paths, [CAP_PATH, STOCK_NORMAL_PATH])
+        self.assertEqual(len(opener.posts), 1)
+        self.assertIn(STOCK_FIELD, opener.posts[0]["body"])
+        self.assertEqual(opener.posts[0]["prefer"], "")
+
+    def test_project_only_normal_reference_preserves_signed_original_proofs(self):
+        for proven in (True, False):
+            with self.subTest(proven=proven):
+                opener = RouteOpener()
+                advertise_stock_normal(opener)
+                bridge = bridge_for(opener)
+                payload = stock_normal_flat(task=t.TASK_REFERENCE_TO_VIDEO, mode="only")
+                if not proven:
+                    payload["video_urls"][0] = payload["video_urls"][0].partition("#")[0]
+                build = mock.AsyncMock(side_effect=fake_stock_builder)
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                    mock.patch.object(bridge, "require_generation_project_selection") as selection,
+                ):
+                    bridge.generate_seedance(payload, timeout=2)
+                selection.assert_called_once()
+                self.assertEqual(selection.call_args.args[0], t.ONLY_PROJECT_SELECTION_SCHEMA)
+                self.assertEqual(len(opener.posts), 1)
+                self.assertEqual(opener.posts[0]["prefer"], "")
+                if proven:
+                    build.assert_awaited_once()
+                    self.assertEqual(opener.capability_paths.count(STOCK_NORMAL_PATH), 1)
+                    self.assertEqual(opener.posts[0]["body"],
+                                     asyncio.run(fake_stock_builder(payload, cloud_host=STOCK_CLOUD)))
+                else:
+                    build.assert_not_awaited()
+                    self.assertNotIn(STOCK_NORMAL_PATH, opener.capability_paths)
+                    self.assertNotIn(STOCK_FIELD, opener.posts[0]["body"])
+                    self.assertEqual(opener.posts[0]["body"]["video_urls"], payload["video_urls"])
+
+    def test_normal_stock_needs_normal_discovery_and_route_while_retaining_legacy(self):
+        dispositions = (
+            ("no_normal_discovery", False, STOCK_NORMAL_PROFILE, False),
+            ("optional_normal_descriptor_missing", True, None, False),
+            ("draft_only_flag", True, STOCK_PROFILE, False),
+            ("normal_route_is_managed", True, {**STOCK_NORMAL_PROFILE, "route": "griptape"}, True),
+        )
+        for name, discovery, profile, denied in dispositions:
+            with self.subTest(case=name):
+                opener = RouteOpener()
+                advertise_stock_normal(opener, profile, discovery=discovery)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Unverified Normal request reached Stock"))
+                payload = stock_normal_flat()
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                ):
+                    if denied:
+                        with self.assertRaises(t._BrokerProtocolError):
+                            bridge.generate_seedance(payload, timeout=2)
+                    else:
+                        bridge.generate_seedance(payload, timeout=2)
+                build.assert_not_awaited()
+                self.assertEqual(opener.capability_paths.count(STOCK_NORMAL_PATH), int(discovery))
+                self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
+                if denied:
+                    self.assertEqual(opener.posts, [])
+                else:
+                    self.assertEqual(len(opener.posts), 1)
+                    self.assertNotIn(STOCK_FIELD, opener.posts[0]["body"])
+                    self.assertEqual(opener.posts[0]["idempotency_key"], payload["client_request_id"])
+
+    def test_normal_stock_does_not_reinterpret_non_native_or_explicit_expiry(self):
+        for native, expires in ((False, 172800), (True, 86400)):
+            with self.subTest(native=native, expires=expires):
+                opener = RouteOpener()
+                advertise_stock_normal(opener)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Out-of-scope request reached Stock Normal"))
+                payload = {**stock_normal_flat(), "execution_expires_after": expires}
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", native, create=True),
+                ):
+                    bridge.generate_seedance(payload, timeout=2)
+                build.assert_not_awaited()
+                self.assertNotIn(STOCK_NORMAL_PATH, opener.capability_paths)
+                self.assertEqual(len(opener.posts), 1)
+                self.assertNotIn(STOCK_FIELD, opener.posts[0]["body"])
+                self.assertEqual(opener.posts[0]["body"]["execution_expires_after"], expires)
+
+    def test_native_project_normal_and_draft_preserve_auto_duration_and_audio_only_in_stock(self):
+        cases = (("only", False, False), ("only", False, True), ("shot", False, True),
+                 ("only", True, False), ("only", True, True), ("shot", True, True))
+        for mode, draft, audio_only in cases:
+            with self.subTest(mode=mode, draft=draft, audio_only=audio_only):
+                opener = RouteOpener()
+                advertise_stock_normal(opener)
+                bridge = bridge_for(opener)
+                payload = stock_normal_flat(
+                    mode=mode, task=t.TASK_REFERENCE_TO_VIDEO if audio_only else t.TASK_TEXT_ONLY,
+                )
+                payload["duration_seconds"] = -1
+                if draft:
+                    payload.update(draft=True, quality="480p", resolution="480p", output_format="mov")
+                if audio_only:
+                    payload.pop("image_urls")
+                    payload.pop("video_urls")
+                    payload["audio_urls"] = [stock_reference("shared.wav", "a")]
+                builder = mock.AsyncMock(side_effect=fake_stock_builder)
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
+                ):
+                    response = bridge.generate_seedance(payload, timeout=2)
+                self.assertEqual(response["id"], opener.job_id)
+                self.assertEqual(len(opener.posts), 1)
+                bundle = opener.posts[0]["body"][STOCK_FIELD]
+                self.assertEqual(bundle["payload"].get("draft", False), draft)
+                self.assertEqual(bundle["payload"]["duration"], -1)
+                self.assertEqual(len(bundle["payload"]["content"]), 2 if audio_only else 1)
+                if audio_only:
+                    self.assertEqual(bundle["payload"]["content"][1]["role"], "reference_audio")
+                    self.assertEqual(bundle["cloud_proofs"], [{"content_index": 1, "sha256": "a" * 64, "bytes": 321}])
+                self.assertEqual(opener.posts[0]["idempotency_key"], payload["client_request_id"])
+
+    def test_stock_only_options_cannot_fall_back_to_flat_wire(self):
+        for name in ("legacy", "missing_scope", "managed", "foreign_proof", "custom_expiry", "web", "unbound_shot", "draft_legacy"):
+            with self.subTest(case=name):
+                opener = RouteOpener()
+                profile = {
+                    "missing_scope": None,
+                    "managed": {**STOCK_NORMAL_PROFILE, "route": "griptape"},
+                }.get(name, STOCK_NORMAL_PROFILE)
+                if name == "draft_legacy":
+                    advertise_stock(opener, discovery=None)
+                else:
+                    advertise_stock_normal(opener, profile, discovery=name != "legacy")
+                bridge = bridge_for(opener)
+                payload = stock_normal_flat(mode="shot" if name == "unbound_shot" else "only", task=t.TASK_REFERENCE_TO_VIDEO)
+                if name == "unbound_shot":
+                    payload.pop("hmb_shot")
+                if name == "draft_legacy":
+                    payload.update(draft=True, quality="480p", resolution="480p", output_format="mov")
+                payload.pop("image_urls")
+                payload.pop("video_urls")
+                payload["audio_urls"] = [stock_reference("shared.wav", "a") if name != "foreign_proof"
+                                        else "https://other.example/shared.wav"]
+                if name == "custom_expiry":
+                    payload["execution_expires_after"] = 86400
+                builder = mock.AsyncMock(side_effect=AssertionError("Unverified settings reached Stock"))
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}),
+                    mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", name != "web", create=True),
+                    self.assertRaises(t._StockDraftPreflightError),
+                ):
+                    bridge.generate_seedance(payload, timeout=2)
+                builder.assert_not_awaited()
+                self.assertEqual(opener.posts, [])
+
+    def test_stock_preview_keeps_authored_options_or_stops_before_media_preparation(self):
+        for output, missing in (("mp4", ""), ("mov", ""), ("mp4", "format"), ("mov", "frame")):
+            with self.subTest(output=output, missing=missing):
+                node = RoutingNode(t.DRAFT_ACTION_PREVIEW, output_format=output)
+                node.values.update(_hmb_generation_mode="shot", execution_expires_after=172800,
+                    _hmb_draft_authored_output={"output_format": output, "watermark": True, "return_last_frame": True})
+                node._capture_generated_video_origin = mock.Mock(return_value=deepcopy(STOCK_SHOT))
+                advertise_stock(node.transport)
+                scoped = node.transport.scoped_transform
+
+                def selected_profile(document):
+                    response = scoped(document)
+                    profile = response["models"][t.SEEDANCE_2_5_MODEL_ID]
+                    if missing == "format":
+                        profile["draft_output_formats"] = ["mov"]
+                    if missing == "frame":
+                        profile["return_last_frame"] = False
+                    return response
+
+                node.transport.scoped_transform = selected_profile
+                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=fake_stock_builder)}):
+                    if missing:
+                        with self.assertRaises(t._StockDraftPreflightError):
+                            asyncio.run(node._process_generation_impl())
+                    else:
+                        asyncio.run(node._process_generation_impl())
+
+                self.assertEqual(node.upload_calls, 0 if missing else 1)
+                self.assertEqual(len(node.transport.posts), 0 if missing else 1)
+                self.assertEqual(node.transport.capability_paths.count(STOCK_DRAFT_PATH), 1)
+                if not missing:
+                    body = node.transport.posts[0]["body"][STOCK_FIELD]["payload"]
+                    self.assertEqual((body["output_format"], body["watermark"], body["return_last_frame"]),
+                                     (output, True, True))
+                    self.assertTrue(node.saved[0][1].endswith("." + output))
+                    self.assertTrue(node._generation_recovery_state()["return_last_frame"])
+
+    def test_stock_final_uses_authored_options_instead_of_legacy_mov(self):
+        for output, unsupported in (("mp4", ""), ("mov", ""), ("mp4", "format"), ("mov", "frame")):
+            with self.subTest(output=output, unsupported=unsupported):
+                node = RoutingNode(t.DRAFT_ACTION_FINAL)
+                node.values["_hmb_draft_authored_output"] = {
+                    "output_format": output, "watermark": True, "return_last_frame": True,
+                }
+                advertise_stock_ark_final(node.transport, transform=lambda receipt: {**receipt, "owner_user_id": 1})
+                if unsupported:
+                    original = node.transport.transform
+
+                    def unavailable(document, draft, count):
+                        response = original(document, draft, count)
+                        if unsupported == "format":
+                            return route_formats(response, draft=["mov"])
+                        response["models"][t.SEEDANCE_2_5_MODEL_ID]["return_last_frame"] = False
+                        return response
+
+                    node.transport.transform = unavailable
+                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=fake_stock_ark_final_builder)}):
+                    if unsupported:
+                        with self.assertRaisesRegex(t._BrokerError, "has not enabled"):
+                            asyncio.run(node._process_generation_impl())
+                    else:
+                        asyncio.run(node._process_generation_impl())
+
+                self.assertEqual(node.upload_calls, 0)
+                self.assertEqual(len(node.transport.posts), 0 if unsupported else 1)
+                if not unsupported:
+                    wire = node.transport.posts[0]["body"]
+                    self.assertEqual(wire["draft_job_id"], base.JOB)
+                    self.assertEqual(wire[STOCK_FIELD]["cloud_proofs"], [])
+                    body = wire[STOCK_FIELD]["payload"]
+                    self.assertEqual(body["content"], [{"type": "draft_task", "draft_task": {"id": STOCK_PROVIDER_DRAFT}}])
+                    self.assertEqual((body["output_format"], body["watermark"], body["return_last_frame"]),
+                                     (output, True, True))
+                    self.assertTrue(node.saved[0][1].endswith("." + output))
+
+    def test_existing_stock_ark_draft_final_uses_one_bound_wire_per_resolution(self):
+        owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        for order in (("1080p", "4k"), ("4k", "1080p")):
+            with self.subTest(order=order):
+                opener = RouteOpener()
+                children = {}
+                advertise_stock_ark_final(opener, children)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=fake_stock_ark_final_builder)
+                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}):
+                    for index, resolution in enumerate(order, 1):
+                        payload = stock_ark_final_flat(resolution)
+                        frozen = deepcopy(payload)
+                        opener.job_id = "job-" + str(index) * 32
+                        response = bridge.generate_seedance(payload, timeout=5, draft_final_identity=owner)
+                        children[resolution] = response["id"]
+                        self.assertEqual(payload, frozen)
+                        self.assertEqual(len(opener.posts), index)
+                        sent = opener.posts[-1]
+                        self.assertEqual(sent["idempotency_key"], frozen["client_request_id"])
+                        self.assertEqual(sent["prefer"], "")
+                        self.assertEqual(sent["body"], asyncio.run(fake_stock_ark_final_builder(
+                            frozen, cloud_host=STOCK_CLOUD, provider_draft_id=STOCK_PROVIDER_DRAFT)))
+                        self.assertEqual(build.await_args.kwargs,
+                                         {"cloud_host": STOCK_CLOUD, "provider_draft_id": STOCK_PROVIDER_DRAFT})
+                self.assertEqual(len(set(children.values())), 2)
+                self.assertEqual(build.await_count, 2)
+                state_prefix = "/api/v1/reviews/tasks/" + base.JOB + "/draft-final?resolution="
+                self.assertEqual(opener.state_paths, [state_prefix + "1080p", state_prefix + "4k"] * 2)
+                self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
+
+    def test_stock_required_settings_check_project_and_cloud_before_upload(self):
+        for draft in (False, True):
+            for reason in ("legacy", "no_scope", "other_project", "managed", "no_cloud"):
+                with self.subTest(draft=draft, reason=reason):
+                    node = RoutingNode(t.DRAFT_ACTION_PREVIEW if draft else t.DRAFT_ACTION_OFF)
+                    node.values.update(
+                        _hmb_generation_mode="only", task=t.TASK_REFERENCE_TO_VIDEO,
+                        input_mode=t.INPUT_MODE_MULTIMODAL_REFERENCES, duration=-1,
+                        execution_expires_after=172800, reference_audio=["original.wav"],
+                    )
+                    node.selection["schema"] = t.ONLY_PROJECT_SELECTION_SCHEMA
+                    profile = deepcopy(STOCK_PROFILE if draft else STOCK_NORMAL_PROFILE)
+                    if reason == "other_project":
+                        profile["project_id"] = "other"
+                    if reason == "managed":
+                        profile["route"] = "griptape"
+                    if reason in {"legacy", "no_scope"}:
+                        profile = None
+                    if draft:
+                        advertise_stock(node.transport, profile, discovery=None if reason == "legacy" else "project")
+                    else:
+                        advertise_stock_normal(node.transport, profile, discovery=reason != "legacy")
+                    if reason == "no_cloud":
+                        node.transport.cloud_preflight = {"provider_submitted": False, "files": None}
+
+                    with self.assertRaises(t._BrokerError):
+                        asyncio.run(node._process_generation_impl())
+
+                    self.assertEqual(node.upload_calls, 0)
+                    self.assertEqual(node.transport.posts, [])
+                    cloud_probes = [call for call in node.transport.calls if call["path"] == "/api/v1/preflight/griptape-cloud"]
+                    self.assertEqual(len(cloud_probes), int(reason == "no_cloud"))
+                    self.assertEqual(node.transport.capability_paths.count(STOCK_DRAFT_PATH if draft else STOCK_NORMAL_PATH), 1)
+
+    def test_stock_auto_run_reuses_same_project_check_and_blocks_account_change(self):
+        for draft, changed_account in ((False, False), (True, False), (True, True)):
+            with self.subTest(draft=draft, changed_account=changed_account):
+                node = RoutingNode(t.DRAFT_ACTION_PREVIEW if draft else t.DRAFT_ACTION_OFF)
+                node.values.update(_hmb_generation_mode="shot", duration=-1, execution_expires_after=172800)
+                node._capture_generated_video_origin = mock.Mock(return_value=deepcopy(STOCK_SHOT))
+                advertise_stock_normal(node.transport)
+                builder = mock.AsyncMock(side_effect=fake_stock_builder)
+                if changed_account:
+                    prepare = node._prepare_video_references_for_run
+
+                    def change_account(values):
+                        node.bridge._load_access_token.return_value = "fixture-different-account"
+                        return prepare(values)
+
+                    node._prepare_video_references_for_run = change_account
+                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}):
+                    if changed_account:
+                        with self.assertRaisesRegex(t._StockDraftPreflightError, "account changed"):
+                            asyncio.run(node._process_generation_impl())
+                    else:
+                        asyncio.run(node._process_generation_impl())
+
+                self.assertEqual(node.transport.capability_paths.count(STOCK_DRAFT_PATH if draft else STOCK_NORMAL_PATH), 1)
+                self.assertEqual(len(node.transport.posts), int(not changed_account))
+                if not changed_account:
+                    body = node.transport.posts[0]["body"][STOCK_FIELD]["payload"]
+                    self.assertEqual(body["duration"], -1)
+                    self.assertEqual(body.get("draft", False), draft)
+                    self.assertEqual(node.transport.posts[0]["prefer"], "")
+
+    def test_stock_ark_final_with_invalid_or_conflicting_receipt_has_no_flat_fallback(self):
+        owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        variants = (
+            ("required_without_receipt", "missing", "stock_draft_source", None),
+            ("receipt_without_required", "missing", "stock_request_required", None),
+            ("nonliteral_required", "row", "stock_request_required", 1),
+            ("wrong_draft", "handle", "broker_job_id", "job-" + "f" * 32),
+            ("bad_provider_id", "handle", "provider_draft_id", "cgt-20261129010101-x"),
+            ("wrong_project", "handle", "project_id", "superwings12"),
+            ("wrong_expiry", "handle", "expires_at", 1),
+            ("missing_route", "missing_handle", "route", None),
+            ("foreign_provider", "handle", "route", "griptape"),
+            ("managed_route", "handle", "route", "managed"),
+            ("unknown_route", "handle", "route", "unknown"),
+            ("nonliteral_ark_route", "handle", "route", "ARK"),
+            ("extra_receipt_field", "handle", "extra_url", "https://private.invalid/example"),
+            ("different_target_handle", "second", "provider_draft_id", "cgt-20261129010101-otherdraft"),
+        )
+        for label, scope, field, value in variants:
+            with self.subTest(case=label):
+                def mutate(row):
+                    if scope == "missing":
+                        row.pop(field)
+                    elif scope == "missing_handle":
+                        row["stock_draft_source"].pop(field)
+                    elif scope == "row":
+                        row[field] = value
+                    elif scope != "second" or row["resolution"] == "4k":
+                        row["stock_draft_source"][field] = value
+                    return row
+
+                opener = RouteOpener()
+                advertise_stock_ark_final(opener, transform=mutate)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=AssertionError("Invalid receipt reached the Stock Ark builder"))
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    self.assertRaises(t._DraftFinalPreflightError),
+                ):
+                    bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5, draft_final_identity=owner)
+                build.assert_not_awaited()
+                self.assertEqual(opener.posts, [])
+
+    def test_unmarked_existing_ark_draft_final_keeps_legacy_wire(self):
+        def ordinary(row):
+            row.pop("stock_request_required")
+            row.pop("stock_draft_source")
+            return row
+
+        owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        opener = RouteOpener()
+        advertise_stock_ark_final(opener, transform=ordinary)
+        bridge = bridge_for(opener)
+        build = mock.AsyncMock(side_effect=AssertionError("Legacy Ark Final reached the Stock builder"))
+        payload = stock_ark_final_flat("1080p")
+        with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}):
+            response = bridge.generate_seedance(payload, timeout=5, draft_final_identity=owner)
+        build.assert_not_awaited()
+        self.assertEqual(response["id"], opener.job_id)
+        self.assertEqual(len(opener.posts), 1)
+        sent = opener.posts[0]
+        self.assertEqual(sent["idempotency_key"], payload["client_request_id"])
+        self.assertEqual(sent["body"], payload)
+        self.assertEqual(sent["prefer"], "")
+
+    def test_previously_verified_stock_ark_final_blocks_withdrawn_binding(self):
+        opener = RouteOpener()
+        advertise_stock_ark_final(opener)
+        bridge = bridge_for(opener)
+        owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        source = {"draft_job_id": base.JOB, "broker_server_url": bridge.server_url, **base.PROJECT}
+        snapshot = bridge.get_draft_final_state(source, timeout=5)
+        previously_verified = snapshot["finals_by_resolution"]["1080p"]["stock_draft_source"]
+
+        def withdraw(row):
+            row.pop("stock_request_required")
+            row.pop("stock_draft_source")
+            return row
+
+        advertise_stock_ark_final(opener, transform=withdraw)
+        with self.assertRaises(t._DraftFinalPreflightError):
+            bridge.generate_seedance(
+                stock_ark_final_flat("1080p"), timeout=5, draft_final_identity=owner,
+                expected_stock_draft_source=previously_verified,
+            )
+        self.assertEqual(opener.posts, [])
+
+    def test_stock_ark_final_requires_scoped_authenticated_identity(self):
+        credential_digest = hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest()
+        for identity in (None, (6, credential_digest), (7, "a" * 64)):
+            with self.subTest(identity=identity):
+                opener = RouteOpener()
+                advertise_stock_ark_final(opener)
+                bridge = bridge_for(opener)
+                build = mock.AsyncMock(side_effect=fake_stock_ark_final_builder)
+                with (
+                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    self.assertRaises(t._BrokerError),
+                ):
+                    bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5,
+                                             draft_final_identity=identity)
+                self.assertEqual(opener.posts, [])
+
+    def test_stock_ark_final_does_not_use_maintenance_admission(self):
+        opener = RouteOpener()
+        advertise_stock_ark_final(opener)
+        bridge = bridge_for(opener)
+        queue_profile = opener.transform(seedance_generation_capabilities(draft=True), True, 1)
+        queue_document = {"video_models": [{"provider": "volcengine_ark", "model": t.SEEDANCE_2_5_MODEL_ID}]}
+        admission = SimpleNamespace(principal_id=7, profile=lambda _name: deepcopy(queue_profile),
+                                    _document=json.dumps(queue_document))
+        bridge.queue_admission = mock.Mock(return_value=admission)
+        bridge._queue_admission_headers = mock.Mock(return_value={})
+        build = mock.AsyncMock(side_effect=AssertionError("Maintenance request reached the Stock builder"))
+        owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            self.assertRaises(t._DraftFinalPreflightError),
+        ):
+            bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5, draft_final_identity=owner)
+        self.assertEqual(len(opener.state_paths), 2)
+        build.assert_not_awaited()
+        self.assertEqual(opener.posts, [])
+
+    def test_stock_ark_final_builder_failure_has_no_flat_fallback(self):
+        opener = RouteOpener()
+        advertise_stock_ark_final(opener)
+        bridge = bridge_for(opener)
+        build = mock.AsyncMock(side_effect=ValueError("Stock builder refused the Ark Final"))
+        owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
+        with (
+            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            self.assertRaises(t._DraftFinalPreflightError),
+        ):
+            bridge.generate_seedance(stock_ark_final_flat("4k"), timeout=5, draft_final_identity=owner)
+        build.assert_awaited_once()
+        self.assertEqual(opener.posts, [])
+
     def test_only_and_shot_direct_final_query_draft_once_no_agent_or_upstream(self):
         async def scenario(bound):
             node = shot.Node(shot=bound)
@@ -570,8 +1460,9 @@ class CapabilityRoutingTests(unittest.TestCase):
                     node = RoutingNode()
                     original = base.params(action)
                     saved_path = str(Path(node.base.name, "original-stage." + frozen_format))
+                    frozen_frame = frozen_format == "mp4"
                     original.update(resolution="480p" if action == t.DRAFT_ACTION_PREVIEW else "1080p",
-                        output_format=frozen_format, _hmb_output_file=saved_path,
+                        output_format=frozen_format, return_last_frame=frozen_frame, _hmb_output_file=saved_path,
                         _hmb_broker_server_url=base.ORIGIN, _hmb_draft_project=deepcopy(base.PROJECT))
                     node._set_generation_recovery_checkpoint(stage="pre_submit", task_id="hmb-previous",
                         task_identity="client_request", status="submitting", params=original)
@@ -588,6 +1479,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     self.assertEqual(node.transport.calls[0]["path"], "/api/v1/jobs/" + base.JOB + "/refresh")
                     self.assertEqual((node.saved[0][1], node.saved[0][2]["output_format"]),
                                      (saved_path, frozen_format))
+                    self.assertIs(node.saved[0][2]["return_last_frame"], frozen_frame)
                     METRICS["frozen_resume_no_generation_post_cases"] += 1
 
     def test_missing_authentication_cannot_reach_opener_or_submit(self):

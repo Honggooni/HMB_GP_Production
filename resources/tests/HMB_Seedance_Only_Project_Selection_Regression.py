@@ -317,7 +317,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                     else:
                         values["model_id"] = (t.SEEDANCE_2_0_MODEL_ID if problem == "model-2.0"
                                               else t.SEEDANCE_2_0_FAST_MODEL_ID)
-                        expected = "does not support task"
+                        expected = "selected|지원|model|Model"
                     before = deepcopy(values)
                     node = Node(values); graph = Graph(node); node.select("katuri8")
                     node._ensure_broker_connected = mock.AsyncMock(side_effect=AssertionError("Invalid inputs accessed Broker"))
