@@ -28,9 +28,16 @@ def digest(path: Path) -> str:
 def check_library(selection):
     library = Path(selection["library"])
     receipt = json.loads((library / RECEIPT).read_bytes())
-    for key in ("release_version", "stage_local_archive_sha256", "source_manifest_sha256"):
+    if receipt.get("schema") != "hmb-install-receipt":
+        raise ValueError("The Local install receipt format is unrecognized.")
+    for key in ("release_version", "source_manifest_sha256"):
         if receipt.get(key) != selection[key]:
             raise ValueError(f"The Local install receipt changed ({key}).")
+    # The official installer pins the ZIP manifest in its receipt. Older
+    # staged installs also recorded the hash of the entire ZIP.
+    archive_key = "stage_local_archive_sha256"
+    if archive_key in receipt and receipt[archive_key] != selection[archive_key]:
+        raise ValueError("The Local install receipt changed (stage_local_archive_sha256).")
     for row in selection["files"]:
         file = library / row["path"]
         if (file.resolve() != file or not file.is_relative_to(library)

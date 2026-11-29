@@ -602,8 +602,17 @@ Write-Output ("BUILD_FINGERPRINT=$($manifest.build_fingerprint_sha256)")
 Write-Output ("SOURCE_MANIFEST_SHA256=$manifestSha256")
 Write-Output ("PRESERVED_USER_MEMBERS=$($relocatedUserMembers.Count)")
 Write-Output ("RECEIPT=$receiptPath")
-Write-Output ("NATIVE_EDITOR_SHA256=$($nativeEditorResult.sha256)")
-Write-Output ("NATIVE_EDITOR_CHANGED=$($nativeEditorResult.changed)")
+$nativeEditorHash = $nativeEditorResult.PSObject.Properties['sha256']
+if ($null -eq $nativeEditorHash) {
+    $nativeEditorHash = $nativeEditorResult.PSObject.Properties['candidate_sha256']
+}
+if ($null -ne $nativeEditorHash) {
+    Write-Output ("NATIVE_EDITOR_SHA256=$($nativeEditorHash.Value)")
+}
+$nativeEditorChanged = $nativeEditorResult.PSObject.Properties['changed']
+if ($null -ne $nativeEditorChanged) {
+    Write-Output ("NATIVE_EDITOR_CHANGED=$($nativeEditorChanged.Value)")
+}
 }
 finally {
     if ($ownsInstallMutex) { $installMutex.ReleaseMutex() }
