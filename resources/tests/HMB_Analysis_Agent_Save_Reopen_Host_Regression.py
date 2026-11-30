@@ -72,6 +72,12 @@ async def exercise(engine, phase: str, out: Path) -> None:
         assert channel_uuid == CHANNEL and shot_uuid in {row["shot_uuid"] for row in SHOTS}
         return [] if shot_uuid == SHOTS[1]["shot_uuid"] else [source(shot_uuid)]
 
+    def registered_fixture_image(value):
+        path = Path(value)
+        if not path.is_file() or path not in {Path(source(row["shot_uuid"])["path"]) for row in SHOTS}:
+            raise ValueError("The analysis fixture has no such registered image.")
+        return path
+
     def fixture_analysis(node, *, source: str, kind: str, **kwargs) -> dict:
         assert kind == "image" and kwargs["is_live"]()
         assert kwargs["model_config"] is config and kwargs["model"] == config.model
@@ -161,6 +167,7 @@ async def exercise(engine, phase: str, out: Path) -> None:
          mock.patch.object(prompt_module.HMBPromptLibrary, "_hmb_analysis_upstream_sources_for", fixture_sources), \
          mock.patch.object(prompt_module.HMBPromptLibrary, "_hmb_analysis_upstream_reference_for", fixture_reference), \
          mock.patch("HMBAgentLibrary.get_same_shot_analysis_model", return_value=config), \
+         mock.patch.object(images, "require_registered_shared_image", registered_fixture_image), \
          mock.patch.object(backend, "analyze_reference", fixture_analysis), ExitStack() as workflow_context:
         if phase == "save":
             ensured = host.send(engine, EnsureWorkflowAndFlowRequest(flow_name="AnalysisSaveReopenFixture"))
@@ -233,7 +240,7 @@ async def exercise(engine, phase: str, out: Path) -> None:
                 async with asyncio.timeout(10):
                     while node.get_parameter_value(analysis.UI)["running"]:
                         await asyncio.sleep(.01)
-                assert not node.get_parameter_value(analysis.UI)["error"]
+                assert not node.get_parameter_value(analysis.UI)["error"], node.get_parameter_value(analysis.UI)["error"]
                 auto = analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=shot_uuid, destination="agent")
                 assert [item["category"] for item in auto["items"]] == ["composition", "lighting_reference"]
                 edits = {"result_text": "Revised lighting from the current shot"} if index == 0 else {}

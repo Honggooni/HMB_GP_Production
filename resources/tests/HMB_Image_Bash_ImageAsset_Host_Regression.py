@@ -132,6 +132,8 @@ async def exercise(engine):
     ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name="SyntheticImageBashWorkspace"))
     assert ensured.succeeded(), ensured.result_details
     with ExitStack() as patches:
+        if getattr(ensured, "open_workflow", None) is not None:
+            patches.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
         for name in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile", "reconcile_shot_routing"):
             patches.enter_context(mock.patch.object(routing, name))
         created = engine.handle_request(CreateNodeRequest(node_type="HMBImageAssetLibrary", specific_library_name=schema.name,

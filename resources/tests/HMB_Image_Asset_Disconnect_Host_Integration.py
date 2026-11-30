@@ -110,8 +110,18 @@ if current_engine is None:
 else:
     flow = ControlFlow(name=f"HMBImageDisconnectFlow_{stamp}", engine=current_engine())
 
-from _hmb_fixture_sdk import ensure_fixture_flow
-flow = ensure_fixture_flow(GriptapeNodes, flow.name)
+from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+from contextlib import ExitStack
+import atexit
+
+ensured = GriptapeNodes.handle_request(EnsureWorkflowAndFlowRequest(flow_name=flow.name))
+assert ensured.succeeded(), ensured.result_details
+fixture_scope = ExitStack()
+atexit.register(fixture_scope.close)
+if getattr(ensured, "open_workflow", None) is not None:
+    engine = current_engine()
+    fixture_scope.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
+flow = GriptapeNodes.FlowManager().get_flow_by_name(ensured.flow_name)
 
 image_a = "https://example.test/host-disconnect-a.png"
 image_b = "https://example.test/host-disconnect-b.png"

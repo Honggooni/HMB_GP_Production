@@ -1,7 +1,7 @@
 """Build a versioned Broker envelope by calling the installed stock Seedance builder.
 
-Only verified, already-prepared HTTPS references can cross this adapter. The
-caller negotiates the Broker contract before using the returned request.
+The caller negotiates which reference forms the Broker accepts. Cloud
+upload evidence is kept separately from the provider URL.
 """
 from __future__ import annotations
 
@@ -44,6 +44,15 @@ _PRIVATE_DRAFT_ID = re.compile(r"job-mybox-[a-f0-9]{32}")
 _ARK_DRAFT_ID = re.compile(r"cgt-[0-9]{14}-[a-z0-9]{1,32}")
 _CLOUD_PROOF = re.compile(r"hmb-v1=([a-f0-9]{64}):([1-9][0-9]{0,9})")
 _CLOUD_HOST = re.compile(r"[a-z0-9]{3,24}\.blob\.core\.windows\.net")
+_PROVIDER_ASSET = re.compile(r"asset://[A-Za-z0-9][A-Za-z0-9._-]*")
+_PUBLIC_DNS_HOST = re.compile(
+    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z"
+)
+_NON_PUBLIC_DNS_SUFFIXES = frozenset({
+    "alt", "arpa", "corp", "example", "home", "internal", "intranet", "invalid",
+    "lan", "local", "localhost", "onion", "test",
+})
 _LEGACY_STOCK_FIELDS = {
     "quality": "resolution",
     "resolution": "resolution",
@@ -76,18 +85,52 @@ class PreparedStockSeedance(Seedance25VideoGeneration):
         # The SDK may include the source URL in its diagnostic text.
         pass
 
+    def _private_assets_active(self) -> bool:
+        # Company-Ark asset identifiers are already registered on that account.
+        return False
 
-def _read_prepared_reference(value: object, cloud_host: str) -> tuple[str, str, int]:
+    async def _prepare_frame_url_async(self, frame_input, *, frame_label):
+        return getattr(frame_input, "value", frame_input)
+
+
+def is_public_reference_url(value: str) -> bool:
+    if any(ch.isspace() or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        if (parts.scheme != "https" or not host or parts.fragment
+                or parts.netloc.lower() not in (host, host + ":443")):
+            return False
+        ascii_host = host.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return False
+    return (_PUBLIC_DNS_HOST.fullmatch(ascii_host) is not None
+            and ascii_host.rsplit(".", 1)[-1] not in _NON_PUBLIC_DNS_SUFFIXES)
+
+
+def is_provider_asset_url(value: str) -> bool:
+    return _PROVIDER_ASSET.fullmatch(value) is not None
+
+
+def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mixed: bool) -> tuple[str, tuple[str, int] | None]:
     if not isinstance(value, str):
         raise ValueError("A Stock request requires a prepared Cloud reference URL.")
     url, separator, evidence = value.partition("#")
     proof = _CLOUD_PROOF.fullmatch(evidence) if separator else None
     parts = urlsplit(url)
+    if allow_mixed and not separator:
+        if is_provider_asset_url(value) or (
+            is_public_reference_url(value) and parts.hostname != cloud_host
+        ):
+            return value, None
+        if kind == "audio" and value.startswith(("data:audio/wav;base64,", "data:audio/mp3;base64,")):
+            return value, None
     if (proof is None or parts.scheme != "https" or parts.netloc != cloud_host
             or not parts.path.startswith("/") or not parts.query
             or any(ord(char) < 33 or ord(char) > 126 for char in url)):
         raise ValueError("A Stock reference requires an allowed signed Cloud URL and source proof.")
-    return url, proof[1], int(proof[2])
+    return url, (proof[1], int(proof[2]))
 
 
 async def build_stock_request(
@@ -96,6 +139,7 @@ async def build_stock_request(
     cloud_host: str,
     provider_draft_id: str = "",
     private: bool = False,
+    allow_mixed: bool = False,
 ) -> dict[str, object]:
     """Project HMB's verified references and authored settings onto the stock SDK.
 
@@ -158,11 +202,13 @@ async def build_stock_request(
             raise ValueError("A Stock reference list contains an invalid number or shape of inputs.")
         ready[field] = []
         for reference in refs:
-            url, digest, size = _read_prepared_reference(reference, cloud_host)
+            url, evidence = _read_prepared_reference(reference, cloud_host, kind, allow_mixed and not private)
             ready[field].append(url)
             media_key = kind + "_url"
             expected_content.append({"type": media_key, media_key: {"url": url}, "role": role})
-            proofs.append({"content_index": len(expected_content), "bytes": size, "sha256": digest})
+            if evidence is not None:
+                digest, size = evidence
+                proofs.append({"content_index": len(expected_content), "bytes": size, "sha256": digest})
     values.update(
         first_frame=next(iter(ready["first_frame"]), None),
         last_frame=next(iter(ready["last_frame"]), None),

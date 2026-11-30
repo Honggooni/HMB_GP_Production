@@ -373,8 +373,10 @@ class MyBoxNodeTests(unittest.TestCase):
         reselect()
         self.assertEqual(self.node._render_authoring_digest(), saved)
         self.assertTrue(self.controller().draft_ui_state()["run_locked"])
+        self.node._create_gt_cloud_storage_driver = mock.Mock(return_value=cloud)
         self.run_node()
-        self.assertEqual(len(self.backend.created), 1)
+        self.assert_success()
+        self.assertEqual(len(self.backend.created), 2)
         # A Project Only node uses the same stock control and shared verifier.
         self.node = self.create("Project Only manual references")
         self.node.set_parameter_value("only_project", target.ONLY_PROJECT_CHOICES[1])
@@ -456,7 +458,7 @@ class MyBoxNodeTests(unittest.TestCase):
                 node = self.create('Cloud proof ' + kind)
                 cloud = CloudInputFixture(self.folder)
                 node._create_gt_cloud_storage_driver = mock.Mock(return_value=cloud)
-                node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
+                node._reference_video_upload_path = lambda path, model, *, editing=False, output_resolution=None: nullcontext((path, 4_000_000))
                 if kind == 'frames':
                     node.set_parameter_value('task', target.TASK_FIRST_LAST_FRAME)
                     node.set_parameter_value('ratio', 'adaptive')
@@ -579,10 +581,10 @@ class MyBoxNodeTests(unittest.TestCase):
             self.node.set_parameter_value('prompt', f'Private Draft version {i}')
             before=self.authored()
             self.run_node(); paths.append(self.assert_success()); self.assertEqual(self.authored(),before)
-            self.run_node()
-            self.assertEqual(len(self.backend.created), i + 1)
-        self.assertEqual(len({p.resolve() for p in paths}),4)
-        self.assertEqual(len({p['client_request_id'] for p in self.backend.created}),4)
+            self.run_node(); paths.append(self.assert_success())
+            self.assertEqual(len(self.backend.created), (i + 1) * 2)
+        self.assertEqual(len({p.resolve() for p in paths}),8)
+        self.assertEqual(len({p['client_request_id'] for p in self.backend.created}),8)
         self.assertTrue(all(p.read_bytes()==MOV for p in paths))
         self.assertTrue(all(row['resolution']=='480p' and row['draft'] is True for row in self.backend.created))
     def test_native_output_component_preserves_named_folder_and_basename_mov_mp4(self):
@@ -667,7 +669,7 @@ class MyBoxNodeTests(unittest.TestCase):
         self.backend.create_error=None; self.run_node(reopened); self.assert_success(reopened)
         self.assertEqual(len(self.backend.created),1)
         self.assertTrue(any(p=='/api/v1/jobs/'+request+'/refresh' for m,p,k in self.backend.calls))
-    def test_unchanged_failed_run_retrieves_original_and_edited_inputs_start_new_work(self):
+    def test_refresh_retrieves_original_failure_then_explicit_run_starts_new_work(self):
         self.backend.status = "failed"
         self.run_node()
         first = self.checkpoint()
@@ -676,14 +678,9 @@ class MyBoxNodeTests(unittest.TestCase):
         legacy.pop("render_input_sha256", None)
         asyncio.run(self.controller()._persist(legacy))
         reopened = self.reopen()
-        reopened.set_parameter_value("prompt", "Edited on reopen before legacy failure was checked")
-        self.run_node(reopened)
+        self.run_node(reopened, refresh=True)
         self.assertEqual(len(self.backend.created), 1)
         self.assertEqual(self.checkpoint(reopened)["job_id"], first["job_id"])
-        self.assertEqual(self.checkpoint(reopened)["render_input_sha256"], reopened._render_authoring_digest())
-        self.assertTrue(any(path == "/api/v1/jobs/" + first["job_id"] + "/refresh"
-                            for _, path, _ in self.backend.calls))
-        reopened.set_parameter_value("prompt", "Updated private shot direction")
         self.run_node(reopened)
         self.assertEqual(len(self.backend.created), 2)
         self.assertNotEqual(first["client_request_id"], self.checkpoint(reopened)["client_request_id"])
@@ -1211,11 +1208,11 @@ class MyBoxNodeTests(unittest.TestCase):
         self.assertEqual(payload['resolution'],'1080p'); self.assertNotIn('draft',payload)
         self.assertFalse(FORBIDDEN_PROJECT_FIELDS & set(payload))
         self.run_node(final=True); self.assertEqual(len(self.backend.created),2)
-        self.run_node(); self.assertEqual(len(self.backend.created),2)
+        self.run_node(); self.assertEqual(len(self.backend.created),3)
         self.node.set_parameter_value('prompt', 'Edited prompt for the next Draft')
         before=self.authored()
-        self.run_node(); self.assert_success(); self.assertEqual(len(self.backend.created),3)
-        self.assertEqual(self.backend.created[2]['resolution'],'480p'); self.assertEqual(self.authored(),before)
+        self.run_node(); self.assert_success(); self.assertEqual(len(self.backend.created),4)
+        self.assertEqual(self.backend.created[3]['resolution'],'480p'); self.assertEqual(self.authored(),before)
 
     def test_native_resolution_edit_releases_private_draft_and_revert_restores_its_button(self):
         self.backend.enable_final()
@@ -1852,7 +1849,7 @@ class MyBoxNodeTests(unittest.TestCase):
         self.node.set_parameter_value('draft_action', target.DRAFT_ACTION_OFF)
         self.node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
         cloud = self.use_stock_cloud_fixture(self.node)
-        self.node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
+        self.node._reference_video_upload_path = lambda path, model, *, editing=False, output_resolution=None: nullcontext((path, 4_000_000))
         sources = [cloud.images[1], cloud.images[0], cloud.images[1], cloud.video, cloud.audio]
         self.node.set_parameter_value('reference_images', [str(path) for path in sources[:3]])
         self.node.set_parameter_value(target.VIDEO_REFERENCES_PARAMETER, [str(cloud.video)])
@@ -1967,7 +1964,7 @@ class MyBoxNodeTests(unittest.TestCase):
         cloud = self.use_stock_cloud_fixture(node)
         node.set_parameter_value(target.VIDEO_REFERENCES_PARAMETER, [str(cloud.video)])
         node._create_gt_cloud_storage_driver.side_effect = RuntimeError('No approved Cloud storage driver')
-        node._reference_video_upload_path = lambda path, model, *, editing=False: nullcontext((path, 4_000_000))
+        node._reference_video_upload_path = lambda path, model, *, editing=False, output_resolution=None: nullcontext((path, 4_000_000))
         node._create_tos_storage_context = mock.Mock(side_effect=forbidden)
         self.run_node(node)
         self.assertFalse(node._execution_succeeded)

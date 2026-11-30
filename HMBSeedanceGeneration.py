@@ -160,7 +160,7 @@ import _hmb_broker_config as _broker_config
 import _hmb_my_box_node as _my_box_node
 import _hmb_reference_leases as _reference_leases
 from _hmb_image_limits import MAX_IMAGE_BYTES, SeedanceImageLimitError, inspect_seedance_image_payload
-from _hmb_project import project_display_name, resolve_routing_project as resolve_project
+from _hmb_project import PROJECTS, project_display_name, resolve_routing_project as resolve_project
 from _hmb_build_diagnostics import get_build_diagnostics as _get_build_diagnostics
 import _hmb_broker_transport as _broker_transport
 from _hmb_broker_transport import (
@@ -432,6 +432,7 @@ DRAFT_ACTION_PREVIEW = "Draft 480p"
 DRAFT_ACTION_FINAL = "Finalize Draft 1080p"
 DRAFT_FINAL_RESOLUTIONS = ("1080p", "4k")
 DRAFT_ACTION_CHOICES = (DRAFT_ACTION_OFF, DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL)
+STOCK_MODE_ACTIONS = {"Normal": DRAFT_ACTION_OFF, "Draft": DRAFT_ACTION_PREVIEW, "Final": DRAFT_ACTION_FINAL}
 DRAFT_SOURCE_PARAMETER = "HMB_SEEDANCE_DRAFT_SOURCE"
 DRAFT_SOURCES_PARAMETER = "HMB_SEEDANCE_DRAFT_SOURCES"
 COMPLETED_RENDER_INPUTS_PARAMETER = "HMB_SEEDANCE_COMPLETED_INPUTS"
@@ -449,8 +450,7 @@ PROJECT_SELECTION_SCHEMA = "hmb-imageasset-project-selection-v1"
 ONLY_PROJECT_SELECTION_SCHEMA = "hmb-only-project-selection-v1"
 ONLY_PROJECT_PARAMETER = "only_project"
 ONLY_PROJECT_UNSELECTED = "Select Project"
-ONLY_ACTIVE_PROJECT_IDS = ("superwings12", "katuri8")
-ONLY_PROJECT_CHOICES = (ONLY_PROJECT_UNSELECTED, *(project_display_name(key) for key in ONLY_ACTIVE_PROJECT_IDS),
+ONLY_PROJECT_CHOICES = (ONLY_PROJECT_UNSELECTED, *(project_display_name(key) for key in PROJECTS),
                         _my_box_node.protocol.MY_BOX_LABEL)
 
 # Public guidance for a native text Agent feeding an independent Super Wings render.
@@ -2138,6 +2138,8 @@ class _VerifiedStockProject:
     auth_digest: str
     draft_output_formats: tuple[str, ...] = ()
     return_last_frame: bool = False
+    reference_draft_only: bool = False
+    mixed_references: bool = False
 
     def require_draft_output(self, output_format: str, return_last_frame: bool) -> None:
         if output_format not in self.draft_output_formats or (return_last_frame and not self.return_last_frame):
@@ -2459,6 +2461,9 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             self._stock_draft_project_scope = (
                 isinstance(profile, dict) and profile.get("stock_request_scope") == "project"
             )
+            self._stock_draft_reference_scope = (
+                isinstance(profile, dict) and profile.get("stock_draft_reference_scope") == "project"
+            )
         capability = response.get("generation_mode_metadata")
         if (not isinstance(capability, dict)
                 or capability.get("schema") != GENERATION_MODE_METADATA_SCHEMA
@@ -2652,7 +2657,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
 
     def _stock_project_scope(
         self, project_id: str, *, draft: bool, timeout: float, expected_auth_digest: str,
-        require_discovery: bool = True,
+        require_discovery: bool = True, reference_draft: bool = False,
     ) -> dict[str, Any] | None:
         """Check the exact project on the authenticated company's Ark route."""
         profile = getattr(self, "_seedance_draft_task_capabilities", None)
@@ -2680,10 +2685,12 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         discovery = (bool(getattr(self, "_stock_draft_project_scope", False)
                           or profile and profile.get("stock_request_project_scope")) if draft
                      else self._stock_normal_project_scope)
-        if require_discovery and not discovery:
+        if require_discovery and not (discovery or reference_draft):
             return None
         query = {"draft": "1"} if draft else {}
         query["project_id"] = project_id
+        if reference_draft:
+            query["stock_draft_task"] = "reference"
         suffix = urlencode(query)
         try:
             response = self._request_json(
@@ -2707,14 +2714,24 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             return None
         if stock.get("route") != "ark":
             raise _StockDraftPreflightError("The selected project's Stock Seedance request is not enabled on the company Ark route.")
+        if reference_draft and stock.get("normal_generation") is not False:
+            raise _StockDraftPreflightError("The Broker returned an incompatible Reference Draft capability.")
         return selected
+
+    def _uses_reference_draft_scope(self, *, task: str, mode: str, draft: bool, resolution: str) -> bool:
+        return (
+            draft and mode == "shot" and task == TASK_REFERENCE_TO_VIDEO and resolution == "480p"
+            and getattr(self, "_stock_draft_reference_scope", False) is True
+        )
 
     def _verify_stock_project(
         self, project_id: str, *, mode: str, draft: bool, timeout: float, required: bool = True,
+        reference_draft: bool = False,
     ) -> _VerifiedStockProject | None:
         digest = hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest()
         profile = self._stock_project_scope(project_id, draft=draft, timeout=timeout,
-                                            expected_auth_digest=digest, require_discovery=not required)
+                                            expected_auth_digest=digest, require_discovery=not required,
+                                            reference_draft=reference_draft)
         if profile is None:
             if required:
                 raise _StockDraftPreflightError(
@@ -2722,9 +2739,10 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 )
             return None
         formats = profile.get("draft_output_formats")
+        mixed = reference_draft and profile["stock_request"].get("reference_transports") == "mixed-v1"
         return _VerifiedStockProject(self, self.server_url, project_id, mode, draft, digest,
             tuple(item for item in formats if item in OUTPUT_FORMAT_CHOICES) if isinstance(formats, list) else (),
-            profile.get("return_last_frame") is True)
+            profile.get("return_last_frame") is True, reference_draft, mixed)
 
     def _stock_generation_wire(
         self, payload: dict[str, Any], *, task: str, timeout: float, draft: bool,
@@ -2740,7 +2758,8 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             reference for field in ("first_frame", "last_frame", "image_urls", "video_urls", "audio_urls")
             for reference in payload.get(field, ())
         )
-        if any(
+        mixed_references = stock_scope is not None and stock_scope.mixed_references
+        if not mixed_references and any(
             not isinstance(reference, str)
             or not reference.startswith(f"https://{_STOCK_DRAFT_CLOUD_HOST}/")
             or "#hmb-v1=" not in reference
@@ -2751,10 +2770,16 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         if stock_scope is None:
             stock_scope = self._verify_stock_project(
                 project_id, mode=mode, draft=draft, timeout=timeout, required=False,
+                reference_draft=self._uses_reference_draft_scope(
+                    task=task, mode=mode, draft=draft, resolution=payload.get("resolution")),
             )
         elif (stock_scope.bridge is not self or stock_scope.origin != self.server_url
               or stock_scope.project_id != project_id or stock_scope.mode != mode or stock_scope.draft != draft):
             raise _StockDraftPreflightError("The verified company Ark Stock project or operation changed.")
+        if stock_scope is not None and stock_scope.reference_draft_only and not (
+            mode == "shot" and draft and task == TASK_REFERENCE_TO_VIDEO and payload.get("resolution") == "480p"
+        ):
+            raise _StockDraftPreflightError("The verified project scope requires a 480p Reference to Video Draft shot.")
         if draft and stock_scope is not None:
             stock_scope.require_draft_output(output_format, return_last_frame)
         try:
@@ -2763,6 +2788,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             wire = asyncio.run(build_stock_request(
                 {**payload, "task": task, "output_format": output_format, "return_last_frame": return_last_frame},
                 cloud_host=_STOCK_DRAFT_CLOUD_HOST,
+                **({"allow_mixed": True} if mixed_references else {}),
             ))
             return (wire if stock_scope is not None else legacy_project_request(payload, wire)), stock_scope
         except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
@@ -3740,6 +3766,15 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         _broker_config.subscribe_broker_changes(self._on_shared_broker_address_changed)
         self.add_parameter(
             ParameterString(
+                name="mode", default_value="Draft",
+                allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
+                traits={Options(choices=list(STOCK_MODE_ACTIONS))},
+                tooltip="Normal generation, a 480p Draft, or Final from a completed Broker Draft.",
+                ui_options={"display_name": "Mode"},
+            )
+        )
+        self.add_parameter(
+            ParameterString(
                 name=TASK_PARAMETER,
                 default_value=TASK_REFERENCE_TO_VIDEO,
                 tooltip=(
@@ -3970,6 +4005,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 },
                 max_items=MAX_VIDEO_REFERENCES,
             )
+        )
+        self.get_parameter_by_name(VIDEO_REFERENCES_PARAMETER).set_badge(
+            variant="cloud-upload", title="Media Upload", hide_clear_button=False,
+            message=("Seedance reads reference videos through a public URL. "
+                     "Local videos use the selected upload service (Griptape Cloud or TOS)."),
         )
         self.add_parameter(
             ParameterList(
@@ -7397,6 +7437,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     def _hmb_post_hydration_state_restore(self) -> None:
         """Restore durable preview state after the newest serialized replay."""
 
+        self._refresh_only_project_choices()
         saved = _seedance_recovery_value(self.get_parameter_value(SEEDANCE_RECOVERY_PARAMETER))
         retired = getattr(self, "_hmb_retired_model_value", "")
         if saved["task_id"] and not saved.get("model_id") and retired in RETIRED_SEEDANCE_MODEL_VALUES:
@@ -7431,6 +7472,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 raise ValueError("선택 가능한 샷 목록이 바뀌었습니다. 남은 번호에서 선택하세요.")
             if param_name in _SHOT_RENDER_EDIT_FIELDS and value != self.get_parameter_value(param_name):
                 self._assert_render_setting_editable(param_name)
+        if param_name == "mode":
+            if value not in STOCK_MODE_ACTIONS:
+                raise ValueError(f"Unsupported Seedance Mode: {value!r}")
+            # Keep one authoring state for saved Shot, Only and wired inputs.
+            # The hidden legacy property also drives the Draft receipt and Final checks.
+            if self.get_parameter_by_name("draft_action") is not None:
+                action = STOCK_MODE_ACTIONS[value]
+                if self.get_parameter_value("draft_action") != action:
+                    self.set_parameter_value("draft_action", action, initial_setup=initial_setup,
+                                             emit_change=emit_change)
+                return
         if initial_setup and param_name in (DRAFT_SOURCE_PARAMETER, DRAFT_SOURCES_PARAMETER, SEEDANCE_RECOVERY_PARAMETER):
             self._remember_restored_draft_picker(param_name, value)
         if param_name == "local_video_upload_service" and value not in LOCAL_VIDEO_UPLOAD_SERVICES:
@@ -7692,6 +7744,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if param_name == "model_id" and not initial_setup:
                 with suppress(AttributeError):
                     del self._hmb_model_switch_previous_id
+        if param_name == "draft_action" and self.get_parameter_by_name("mode") is not None:
+            stored = self.get_parameter_value("draft_action")
+            mode = next((label for label, action in STOCK_MODE_ACTIONS.items() if action == stored), None)
+            if mode is not None and self.get_parameter_value("mode") != mode:
+                super().set_parameter_value("mode", mode, initial_setup=initial_setup, emit_change=emit_change)
         if (param_name == "draft_action" and not initial_setup
                 and value == DRAFT_ACTION_PREVIEW
                 and self.get_parameter_value("draft_action") == DRAFT_ACTION_PREVIEW
@@ -8652,21 +8709,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         draft_state = self._draft_ui_state()
         draft_parameter = self.get_parameter_by_name("draft_action")
         if draft_parameter is not None:
-            choices = [DRAFT_ACTION_OFF]
-            if draft_state["preview_available"] or (draft_state["busy"] and draft_state["action"] == DRAFT_ACTION_PREVIEW):
-                choices.append(DRAFT_ACTION_PREVIEW)
-            if (draft_state["final_available"] and not draft_state.get("run_locked")
-                    or draft_state["busy"] and draft_state["action"] == DRAFT_ACTION_FINAL):
-                choices.append(DRAFT_ACTION_FINAL)
-            draft_parameter.ui_options = {**draft_parameter.ui_options, "simple_dropdown": choices}
-        if draft_state["visible"]:
-            self.show_parameter_by_name("draft_action")
-            if draft_state["job_id"]:
-                self.show_parameter_by_name("draft_job_id")
-            else:
-                self.hide_parameter_by_name("draft_job_id")
+            draft_parameter.ui_options = {**draft_parameter.ui_options, "simple_dropdown": list(DRAFT_ACTION_CHOICES)}
+        self.hide_parameter_by_name("draft_action")
+        (self.show_parameter_by_name if seedance_25_active else self.hide_parameter_by_name)("mode")
+        if draft_state["visible"] and draft_state["job_id"]:
+            self.show_parameter_by_name("draft_job_id")
         else:
-            self.hide_parameter_by_name(["draft_action", "draft_job_id"])
+            self.hide_parameter_by_name("draft_job_id")
         draft_output_fixed = (
             seedance_25_active
             and self._draft_mode_supported()
@@ -8677,6 +8726,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             )
         )
         manual_output_controls = seedance_25_active and not draft_output_fixed
+        self._refresh_only_project_choices()
         if self._draft_only_mode():
             self.show_parameter_by_name(ONLY_PROJECT_PARAMETER)
         else:
@@ -8711,14 +8761,22 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self.hide_parameter_by_name(tos_parameters)
         self.hide_parameter_by_name("auto_publish_local_videos")
 
+    def _refresh_only_project_choices(self) -> None:
+        parameter = self.get_parameter_by_name(ONLY_PROJECT_PARAMETER)
+        if parameter is not None:
+            choices = list(ONLY_PROJECT_CHOICES)
+            if parameter.ui_options.get("simple_dropdown") != choices:
+                parameter.ui_options = {**parameter.ui_options, "simple_dropdown": choices}
+
     def _duration_control_choices(self, model_id: str, task: str) -> tuple[int, ...] | None:
         if model_id == SEEDANCE_2_5_MODEL_ID:
             if task == TASK_VIDEO_EDITING:
                 return (-1,)
             route = self._hmb_seedance_execution_mode()
-            has_destination = route == "shot" or (
-                route == "only" and self.get_parameter_value(ONLY_PROJECT_PARAMETER) in ONLY_PROJECT_CHOICES[1:]
-            )
+            has_destination = route == "shot"
+            if route == "only":
+                with suppress(ValueError):
+                    has_destination = _my_box_node.is_selected(self) or bool(self._selected_only_project())
             if (task == TASK_VIDEO_EXTENSION
                     or (has_destination and self.get_parameter_value("draft_action") in (None, DRAFT_ACTION_OFF, DRAFT_ACTION_PREVIEW))):
                 return DURATION_STORAGE_CHOICES
@@ -10272,8 +10330,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if not isinstance(value, str):
             raise ValueError("Select a valid Project (Only) before rendering.")
         project = resolve_project(value, default_legacy=False)
-        if project["project_id"] not in ONLY_ACTIVE_PROJECT_IDS:
-            raise ValueError("This project is not active. Select superwings12 or Katuri8 in Project (Only).")
         return {key: project[key] for key in ("project_id", "project_name")}
 
     def _hmb_generation_project(self) -> dict[str, str]:
@@ -11717,6 +11773,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         def checked(field, index, value, *, token=None):
             try:
                 source = str(self._coerce_reference_value(value))
+                if params.get("_hmb_stock_mixed_references") and source.startswith(("asset://", "https://", "http://")):
+                    return source  # The negotiated transport validates these before use.
                 if token in imports and imports[token] == source:
                     return resolve_render_import(source, workflow=getattr(self, "workflow", None))
                 return str(require_registered_shared_image(source))
@@ -13108,17 +13166,22 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     def _prepare_video_references_for_run(
         self, params: dict[str, Any], cloud_driver: Any = _CLOUD_DRIVER_UNSET,
     ) -> dict[str, Any]:
-        """Stage every client-supplied render file in Cloud before building the Broker request."""
+        """Validate provider references and stage inputs that need Cloud storage."""
         self._assert_operation_project_selection()
         params = params.copy()
         display = params.pop("_hmb_intake_display_sources", None)
         cloud_proof_v1 = params.get("_hmb_cloud_reference_proof_v1") is True
+        mixed_references = params.get("_hmb_stock_mixed_references") is True
+        if mixed_references:
+            from _hmb_seedance_stock_request import is_provider_asset_url, is_public_reference_url
         upload_options = ({"expected_cloud_host": _STOCK_DRAFT_CLOUD_HOST}
                           if params.get("_hmb_stock_settings_required") is True else {})
         images = [params.get("first_frame"), params.get("last_frame"), *(params.get("reference_images") or [])]
         videos = self._generation_video_reference_values(params)
         audio = params.get("reference_audio") or []
         model = params.get("model_id")
+        task = params.get(TASK_PARAMETER)
+        video_task = task in (TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION, TASK_REFERENCE_TO_VIDEO)
 
         def source_key(kind: str, value: Any) -> tuple[str, str]:
             text = str(self._coerce_reference_value(value)).strip()
@@ -13130,6 +13193,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # Acquire and check every input before issuing the first upload. Keep
             # video files open to the preparation scope and bound in-memory bytes.
             prepared: dict[tuple[str, str], tuple[bytes | Path, str, str | None]] = {}
+            direct: dict[tuple[str, str], str] = {}
             video_durations: dict[tuple[str, str], int] = {}
             video_slot_durations: dict[int, int] = {}
             memory_left = MAX_IMAGE_BYTES
@@ -13152,12 +13216,28 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             for field, kind, index, value in (*local_slots, *remote_slots):
                 try:
                     key = source_key(kind, value)
+                    if key in direct:
+                        continue
+                    raw = key[1]
+                    if mixed_references and raw.startswith(("asset://", "https://", "http://")):
+                        if not (is_provider_asset_url(raw) if raw.startswith("asset://") else is_public_reference_url(raw)):
+                            raise ValueError("참조는 공개 HTTPS 주소 또는 회사 Ark의 asset:// ID여야 합니다.")
+                        if urlparse(raw).hostname != _STOCK_DRAFT_CLOUD_HOST:
+                            direct[key] = raw
+                            continue
+                    if mixed_references and kind == "audio" and raw.startswith("data:"):
+                        content, name = self._read_cloud_reference_audio(raw)
+                        self._check_reference_track(["-f", Path(name).suffix[1:], "-i", "pipe:0"], "a", content)
+                        mime = AUDIO_MIME_BY_SUFFIX[Path(name).suffix]
+                        direct[key] = f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+                        continue
                     if kind == "video":
                         if key not in video_durations:
                             source = scratch.enter_context(self._cloud_reference_source(kind, value))
                             path = self._resolve_local_video_path(source)
                             staged, duration = scratch.enter_context(self._reference_video_upload_path(
-                                path, model, editing=params.get(TASK_PARAMETER) == TASK_VIDEO_EDITING,
+                                path, model, editing=task == TASK_VIDEO_EDITING,
+                                output_resolution=params.get("resolution") if video_task else None,
                             ))
                             video_durations[key] = duration
                             prepared[key] = staged, staged.name, None
@@ -13197,7 +13277,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # The broker totals wire slots in selection order, including repeated sources.
             total_video_duration = 0
             for index, value in enumerate(videos):
-                total_video_duration += video_slot_durations[index]
+                total_video_duration += video_slot_durations.get(index, 0)
                 if total_video_duration > 30_000_000:
                     if display is None:
                         display = self._cloud_reference_display_sources(params, include_widget_slots=False)
@@ -13243,6 +13323,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
             def upload_once(kind: str, value: Any) -> str:
                 key = source_key(kind, value)
+                if key in direct:
+                    return direct[key]
                 if key not in uploaded:
                     blob, name, mime = prepared.pop(key)
                     if kind == "video" and tos_context is not None:
@@ -13319,9 +13401,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     @staticmethod
     @contextmanager
     def _reference_video_upload_path(
-        path: Path, model_id: Any, *, editing: bool = False,
+        path: Path, model_id: Any, *, editing: bool = False, output_resolution: str | None = None,
     ) -> Iterator[tuple[Path, int]]:
-        """Validate the original required by the Broker without rewriting it."""
+        """Validate the source and prepare the actual reference for the requested output size."""
         from fractions import Fraction
         from _hmb_video_tools import probe_video
 
@@ -13372,8 +13454,48 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         stream = f"0:{metadata['video_stream_index']}"
         microseconds = duration * 1_000_000
         rounded_duration = -(-microseconds.numerator // microseconds.denominator)
+        if output_resolution == "1080p" and (max(width, height) > 1920 or min(width, height) > 1080):
+            # Fit the reference to the requested output without changing the file
+            # selected in Load Video. Other output resolutions keep their source.
+            with TemporaryDirectory(prefix="hmb-reference-1080-") as temporary:
+                staged = Path(temporary) / (path.stem + "-reference-1080p-h264-faststart.mp4")
+                HMBSeedanceGeneration._prepare_1080p_reference_copy(path, staged, metadata, formats)
+                yield staged, rounded_duration
+            return
         HMBSeedanceGeneration._check_reference_track(source_args, "v", stream=stream)
         yield path, rounded_duration
+
+    @staticmethod
+    def _prepare_1080p_reference_copy(path: Path, staged: Path, source: dict[str, Any], formats: str) -> None:
+        from _hmb_video_tools import _find_ffmpeg, probe_video
+
+        width, height = source["width"], source["height"]
+        box = "1920:1080" if width >= height else "1080:1920"
+        scale = f"scale={box}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+        command = [
+            shutil.which("ffmpeg") or _find_ffmpeg(), "-nostdin", "-v", "error", "-xerror", "-n",
+            "-format_whitelist", formats, "-protocol_whitelist", "file,pipe", "-noautorotate", "-i", str(path),
+            "-map", f"0:{source['video_stream_index']}", "-map", "0:a?", "-vf", scale, "-fps_mode", "passthrough",
+            "-c:v", "libx264", "-threads", "6", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-maxrate", "5000000", "-bufsize", "10000000", "-c:a", "aac", "-movflags", "+faststart", str(staged),
+        ]
+        try:
+            subprocess.run(command, check=True, timeout=180, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _UnsupportedOriginalVideoError("1080p 참조 영상의 전송 사본을 만들지 못했습니다.") from exc
+        result = probe_video(staged, allowed_formats=formats)
+        if (not 0 < staged.stat().st_size <= SEEDANCE_REFERENCE_VIDEO_MAX_BYTES
+                or result["video_codec"] != "h264" or result["pixel_format"] != "yuv420p"
+                or max(result["width"], result["height"]) > 1920 or min(result["width"], result["height"]) > 1080
+                or abs(result["width"] * height - result["height"] * width) > 2 * max(width, height)
+                or result["has_audio"] != source["has_audio"]
+                or abs(result["frame_rate"] - source["frame_rate"]) > 0.001
+                or abs(result["duration"] - source["duration"]) > 0.001):
+            raise _UnsupportedOriginalVideoError("1080p 참조 영상 전송 사본의 영상 규격 또는 재생 시간이 일치하지 않습니다.")
+        HMBSeedanceGeneration._check_reference_track(["-format_whitelist", formats, "-i", str(staged)], "v",
+                                                    stream=f"0:{result['video_stream_index']}")
+
 
     @staticmethod
     def _delete_temporary_video_uploads(
@@ -15709,12 +15831,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if (not matching_resume or recovery_before_run.get("status") in TERMINAL_FAILURE_STATUSES) and self._retry_uses_existing_generation(recovery_before_run):
             await self._refresh_async(from_active_run=True)
             return
-        if not requested_resume_id and not self._draft_final_requested() and self._matching_completed_render():
-            return
         if not requested_resume_id and (not self._draft_final_requested() or self._manual_reference_unverified()):
             await self._await_manual_reference_content()
-            if not self._draft_final_requested() and self._matching_completed_render():
-                return
         if not requested_resume_id or (
             self._generation_recovery_blocks_new_submission()
             and requested_resume_id != recovery_before_run.get("task_id")
@@ -15895,8 +16013,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             audio=params.get("reference_audio"),
             visual=params.get("reference_images") or self._generation_video_reference_values(params),
         )
+        reference_draft_scope = _HMBAIBrokerBridge._uses_reference_draft_scope(
+            bridge, task=str(params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO),
+            mode=params.get("_hmb_generation_mode"), draft=draft_action == DRAFT_ACTION_PREVIEW,
+            resolution=params.get("resolution"),
+        )
         stock_draft_advertised = (not resume_generation_id and draft_action == DRAFT_ACTION_PREVIEW
-                                  and getattr(bridge, "_stock_draft_project_scope", False) is True)
+                                  and (getattr(bridge, "_stock_draft_project_scope", False) is True or reference_draft_scope))
         if requires_stock_settings or stock_draft_advertised:
             mode = params.get("_hmb_generation_mode")
             native_stock_project = (
@@ -15919,9 +16042,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 stock_scope = await asyncio.to_thread(
                     bridge._verify_stock_project, project["project_id"], mode=mode,
                     draft=draft_action == DRAFT_ACTION_PREVIEW, timeout=10.0, required=requires_stock_settings,
+                    **({"reference_draft": True} if reference_draft_scope else {}),
                 )
                 if stock_scope is not None:
                     params["_hmb_stock_settings_required"] = True
+                    params["_hmb_stock_mixed_references"] = stock_scope.mixed_references
                     if stock_scope.draft:
                         params.update(draft_output_options)
                         params["output_format"] = authored_output_format
@@ -16863,8 +16988,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 else:
                     await self._refresh_async(from_active_run=True)
                 return
-            if not self._draft_final_requested() and self._matching_completed_render():
-                return
             self._clear_execution_status()
             self._hmb_local_preflight_failure = ""
             if recovery["status"] in TERMINAL_FAILURE_STATUSES and not self.get_parameter_value("resume_generation_id"):
@@ -16875,8 +16998,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 self._publish_generation_preview("preparing", generation_id="", action="none")
             if not self.get_parameter_value("resume_generation_id") and (not self._draft_final_requested() or self._manual_reference_unverified()):
                 await self._await_manual_reference_content()
-                if not self._draft_final_requested() and self._matching_completed_render():
-                    return
             try:
                 await self._await_local_render_preflight()
                 self._assert_sdk_shot_image_order()

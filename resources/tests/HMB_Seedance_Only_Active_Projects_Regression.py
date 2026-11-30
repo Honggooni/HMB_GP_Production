@@ -1,4 +1,4 @@
-"""Only's two active projects and separate personal My Box choice.
+"""Only uses every registered project and keeps a separate personal My Box choice.
 
 The existing synthetic graph imports the actual Generator implementation.
 No account token, live API, provider request, user workflow or media is used.
@@ -19,8 +19,7 @@ from _hmb_project import PROJECTS, resolve_project
 from _hmb_my_box import MY_BOX_LABEL
 
 t, Graph, Node = fixture.t, fixture.Graph, fixture.Node
-ACTIVE = ("superwings12", "katuri8")
-EXPECTED_CHOICES = [t.ONLY_PROJECT_UNSELECTED, "superwings12", "Katuri8", MY_BOX_LABEL]
+EXPECTED_CHOICES = [t.ONLY_PROJECT_UNSELECTED, "Dinoster5", "Katuri8", "superwings12", MY_BOX_LABEL]
 
 
 class OnlyActiveProjects(unittest.TestCase):
@@ -46,7 +45,7 @@ class OnlyActiveProjects(unittest.TestCase):
         while fixture.base.TEMPORARIES:
             fixture.base.TEMPORARIES.pop().cleanup()
 
-    def test_new_only_selector_has_two_active_project_names_in_production_order(self):
+    def test_new_only_selector_has_all_registered_project_names(self):
         node = t.HMBSeedanceGeneration(name="Only active project parameter fixture")
         parameter = node.get_parameter_by_name(t.ONLY_PROJECT_PARAMETER)
         self.assertEqual(parameter.ui_options["simple_dropdown"], EXPECTED_CHOICES)
@@ -54,17 +53,22 @@ class OnlyActiveProjects(unittest.TestCase):
         traits = find_traits(t.Options) if callable(find_traits) else list(getattr(parameter, "traits", ()))
         self.assertFalse(traits, "Stored labels must survive reopening verbatim")
         self.assertEqual(node.get_parameter_value(t.ONLY_PROJECT_PARAMETER), t.ONLY_PROJECT_UNSELECTED)
-        self.assertEqual(EXPECTED_CHOICES, ["Select Project", "superwings12", "Katuri8", "My Box"])
+        self.assertEqual(EXPECTED_CHOICES, ["Select Project", "Dinoster5", "Katuri8", "superwings12", "My Box"])
         self.assertEqual(EXPECTED_CHOICES.count(MY_BOX_LABEL), 1)
         self.assertNotIn(MY_BOX_LABEL, PROJECTS)
         self.assertFalse(any(row["project_name"] == MY_BOX_LABEL for row in PROJECTS.values()))
         node.set_parameter_value(t.ONLY_PROJECT_PARAMETER, "까투리8", initial_setup=True)
         self.assertEqual(node.get_parameter_value(t.ONLY_PROJECT_PARAMETER), "까투리8")
+        parameter.ui_options["simple_dropdown"] = ["Select Project", "superwings12", "Katuri8", "My Box"]
+        node._hmb_post_hydration_state_restore()
+        self.assertEqual(parameter.ui_options["simple_dropdown"], EXPECTED_CHOICES)
+        self.assertEqual(node.get_parameter_value(t.ONLY_PROJECT_PARAMETER), "까투리8")
         self.assertEqual(node._selected_only_project()["project_name"], PROJECTS["katuri8"]["project_name"])
 
     def test_saved_active_ids_names_and_supported_aliases_resolve_without_network(self):
         aliases = {"superwings12": ("superwings12", "슈퍼윙즈12", "슈퍼윙스12", "Super Wings 12"),
-                   "katuri8": ("katuri8", "까투리8", "Katuri8")}
+                   "katuri8": ("katuri8", "까투리8", "Katuri8"),
+                   "dinoster5": ("dinoster5", "Dinoster5", "다이노스터", "다이노스터5")}
         for project_id, values in aliases.items():
             for value in values:
                 with self.subTest(project=project_id, saved=value):
@@ -72,6 +76,9 @@ class OnlyActiveProjects(unittest.TestCase):
                     before = deepcopy(node.parameter_values)
                     self.assertEqual(node._selected_only_project(), {
                         "project_id": project_id, "project_name": PROJECTS[project_id]["project_name"]})
+                    with mock.patch.object(node, "_hmb_seedance_execution_mode", return_value="only"):
+                        self.assertEqual(node._duration_control_choices(t.SEEDANCE_2_5_MODEL_ID, t.TASK_REFERENCE_TO_VIDEO),
+                                         t.DURATION_STORAGE_CHOICES)
                     graph = Graph(node)
                     with graph.context():
                         snapshot = node._capture_imageasset_project_selection()
@@ -81,8 +88,8 @@ class OnlyActiveProjects(unittest.TestCase):
                     self.assertEqual(node.transport.calls, [])
                     self.assertEqual(node.bridge.posts, [])
 
-    def test_inactive_dinoster_only_selection_fails_before_auth_upload_or_create(self):
-        for value in ("dinoster5", "Dinoster5", "다이노스터", "다이노스터5"):
+    def test_unknown_only_selection_fails_before_auth_upload_or_create(self):
+        for value in ("unregistered-project", "unknown-project"):
             with self.subTest(saved=value):
                 node = Node(fixture.values_for(t.TASK_VIDEO_EDITING)); node.select(value)
                 authored = deepcopy(node.parameter_values)

@@ -961,9 +961,7 @@ class MyBoxController:
             cp = await self._recover_checkpoint(cp)
             if not final and self.node._retired_model_recovery_only(cp):
                 refresh = True
-            edited_failed = bool(cp.get("stage") == "failed" and frozen_digest and cp.get("render_input_sha256")
-                                 and cp["render_input_sha256"] != frozen_digest)
-            may_create = not refresh and not resume and (not cp or cp.get("stage") in {"local_succeeded", "not_submitted"} or edited_failed)
+            may_create = not refresh and not resume and (not cp or cp.get("stage") in {"local_succeeded", "not_submitted", "failed"})
             if may_create and final and frozen_params["model_id"] != _host(self.node).SEEDANCE_2_5_MODEL_ID:
                 raise ValueError("Private Draft final requires Seedance 2.5.")
             if (manual_paths and may_create and
@@ -975,9 +973,6 @@ class MyBoxController:
             if may_create and cp.get("render_input_sha256"):
                 if final and frozen_digest != cp["render_input_sha256"]:
                     raise ValueError("Restore the completed private Draft's original inputs and settings before finalizing.")
-                if not final and cp["stage"] == "local_succeeded" and cp["render_input_sha256"] == frozen_digest:
-                    return
-            historical_unresolved = bool(cp and cp["stage"] not in {"local_succeeded", "failed", "not_submitted"})
             if expected_source_task_id and (not final or _preview_task_id(cp) != expected_source_task_id):
                 raise ValueError("The private Draft source changed; no Final was submitted.")
             if resume and (not cp or resume not in {cp.get("job_id"), cp.get("client_request_id")}):
@@ -986,12 +981,7 @@ class MyBoxController:
                 raise ValueError("There is no saved My Box Task to retrieve.")
             unresolved = bool(cp and cp["stage"] not in {"local_succeeded", "failed", "not_submitted"})
             historical_unresolved = unresolved
-            # A repeated Run follows the original private task, including a
-            # confirmed failure until the authored inputs have changed.
-            failed_retry = bool(cp and cp["stage"] == "failed" and not final and (
-                not cp.get("render_input_sha256") or not frozen_digest
-                or cp["render_input_sha256"] == frozen_digest))
-            refreshing = bool(refresh or resume or unresolved or failed_retry)
+            refreshing = bool(refresh or resume or unresolved)
             self._capabilities = None
             self._projection_checked_at = 0.0
             origin = cp["broker_server_url"] if refreshing or final else self.node._selected_broker_server_url()

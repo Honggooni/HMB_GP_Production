@@ -1027,12 +1027,16 @@ def assert_draft_hides_inapplicable_output_controls_without_losing_authorship() 
          mock.patch.object(node, "_draft_source_record", return_value=incomplete) as draft_record:
         node._update_parameter_visibility()
         assert not node._draft_ui_state()["final_available"]
-        assert target.DRAFT_ACTION_FINAL not in node.get_parameter_by_name("draft_action").ui_options["simple_dropdown"]
+        assert node.get_parameter_by_name("draft_action").hide
+        assert not node.get_parameter_by_name("mode").hide
+        assert node.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft", "Final"]
+        assert node.get_parameter_by_name(target.VIDEO_REFERENCES_PARAMETER).get_badge().variant == "cloud-upload"
         draft_record.return_value = source
         node._update_parameter_visibility()
         assert node._draft_ui_state()["final_available"]
-        for action in (target.DRAFT_ACTION_PREVIEW, target.DRAFT_ACTION_FINAL):
-            node.set_parameter_value("draft_action", action)
+        for mode, action in (("Draft", target.DRAFT_ACTION_PREVIEW), ("Final", target.DRAFT_ACTION_FINAL)):
+            node.set_parameter_value("mode", mode)
+            assert node.get_parameter_value("draft_action") == action
             node._update_parameter_visibility()
             check_visibility(False)
             params = node._get_parameters()

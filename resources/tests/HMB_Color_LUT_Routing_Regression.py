@@ -416,6 +416,11 @@ def no_network(*_args, **_kwargs):
 def deletion_order_tests():
     """Real LUT catalog/switch/hydration methods, five original UUIDs, all orders."""
     lut_module = load("hmb_color_lut_node_routing_regression", "HMBColorLUTLibrary.py")
+    with mock.patch.object(lut_module.HMBColorLUTLibrary, "parameters", None, create=True):
+        exercise_deletion_orders(lut_module)
+
+
+def exercise_deletion_orders(lut_module):
     shot_ids = [SHOT_A, SHOT_B, "66666666-6666-4666-8666-666666666666",
                 "77777777-7777-4777-8777-777777777777", "88888888-8888-4888-8888-888888888888"]
     transitions = 0

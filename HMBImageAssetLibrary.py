@@ -1873,7 +1873,7 @@ def _import_payload_size(
     reference = value if isinstance(value, (str, Path)) else artifact_value
     if isinstance(reference, (str, Path)):
         text = _clean(reference)
-        if text and not text.startswith(("http://", "https://", "blob:", "data:")):
+        if text and not text.startswith(("http://", "https://", "blob:", "data:", "asset://")):
             try:
                 candidate = _resolve_image_path(Path(_decode_file_uri(text)).expanduser())
                 if candidate.is_file():
@@ -2023,10 +2023,11 @@ def _import_record(
             and Path(artifact_name).suffix.casefold() in IMAGE_EXTENSIONS
             else _embedded_extension(reference)
         )
-    elif reference.lower().startswith(("http://", "https://", "blob:")):
+    elif reference.lower().startswith(("http://", "https://", "blob:", "asset://")):
         media_ref_kind = "url"
         display_reference = reference
-        parsed_path = unquote(urlparse(reference).path)
+        parsed = urlparse(reference)
+        parsed_path = unquote(parsed.netloc if parsed.scheme == "asset" else parsed.path)
         image_name = Path(parsed_path).stem or f"Imported Image {index:02d}"
         extension = Path(parsed_path).suffix.casefold()
     else:
@@ -10155,6 +10156,19 @@ def _propagate_image_output_to_connections(
     if not node._scan_owner_is_current() or not still_owned():
         return
     workflow = getattr(node, "workflow", None)
+    if workflow is None:
+        # A detached node can stage its outputs before a workflow opens. There
+        # are no live graph edges to notify during that interval.
+        try:
+            from griptape_nodes.retained_mode.engine import current_engine, has_current_engine
+        except ImportError:
+            pass
+        else:
+            if not has_current_engine():
+                return
+            open_workflows = getattr(current_engine(), "open_workflows", None)
+            if open_workflows is not None and not open_workflows.all_open():
+                return
     request = getattr(workflow, "handle_request", GriptapeNodes.handle_request)
     result = request(
         ListConnectionsForNodeRequest(

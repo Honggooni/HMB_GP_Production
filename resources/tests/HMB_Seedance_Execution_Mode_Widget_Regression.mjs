@@ -110,12 +110,12 @@ try {
     fixture.cleanup();
     return { locked, other, restored, hadDraftRetry, oldDraftRetryHidden };
   });
-  assert.deepEqual(runStyles.locked, ["0.45", "default", "none", true]);
+  assert.deepEqual(runStyles.locked, runStyles.other);
   assert.deepEqual(runStyles.other, ["0.9", "pointer", "auto", false]);
   assert.deepEqual(runStyles.restored, runStyles.other);
   assert.equal(runStyles.hadDraftRetry, true);
   assert.equal(runStyles.oldDraftRetryHidden, true);
-  report.cases.push("completed_render_styles_only_the_native_Run_button_until_inputs_change");
+  report.cases.push("completed_render_leaves_native_Run_clickable");
 
   // Missing catalog is a waiting Shot, never independent Only. Old hosts keep
   // their previous shape/selector semantics, including their Only fallback.

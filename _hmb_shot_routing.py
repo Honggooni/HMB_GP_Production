@@ -1179,10 +1179,12 @@ def restored_shot_catalog_generation_floor(
 def _flow_migration_is_pending(flow_name: str) -> bool:
     """Do not route a partially hydrated legacy graph during consolidation."""
     try:
-        from griptape_nodes.retained_mode.engine import current_engine  # type: ignore
+        from griptape_nodes.retained_mode import engine as sdk_engine  # type: ignore
         from _hmb_workflow_migration import flow_migration_pending
 
-        engine = current_engine()
+        if hasattr(sdk_engine, "has_current_engine") and not sdk_engine.has_current_engine():
+            return False
+        engine = sdk_engine.current_engine()
         return bool(engine is not None and flow_migration_pending(engine, flow_name))
     except (ImportError, AttributeError):
         # Older SDKs and pure contract fixtures have no workflow coordinator.
@@ -1192,10 +1194,12 @@ def _flow_migration_is_pending(flow_name: str) -> bool:
 def _flow_migration_blockage(flow_name: str) -> dict[str, Any] | None:
     """A failed consolidation suspends automatic cleanup, without a busy loop."""
     try:
-        from griptape_nodes.retained_mode.engine import current_engine  # type: ignore
+        from griptape_nodes.retained_mode import engine as sdk_engine  # type: ignore
         from _hmb_workflow_migration import flow_migration_blocked
 
-        engine = current_engine()
+        if hasattr(sdk_engine, "has_current_engine") and not sdk_engine.has_current_engine():
+            return None
+        engine = sdk_engine.current_engine()
         value = flow_migration_blocked(engine, flow_name) if engine is not None else None
         return value if isinstance(value, dict) else None
     except (ImportError, AttributeError):

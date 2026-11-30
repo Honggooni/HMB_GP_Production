@@ -352,6 +352,17 @@ async def fake_stock_builder(flat, *, cloud_host):
     return {**outer, STOCK_FIELD: {"payload": payload, "cloud_proofs": proofs}}
 
 
+def mock_stock_builder(builder):
+    """Keep the offline adapter fixture compatible with both negotiated wire forms."""
+    def project_legacy(flat, envelope):
+        text = envelope[STOCK_FIELD]["payload"]["content"][0]["text"]
+        return {**flat, "prompt": text}
+
+    return mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(
+        build_stock_request=builder, legacy_project_request=project_legacy,
+    )})
+
+
 def stock_ark_final_flat(resolution):
     return {"provider": "volcengine_ark", "model": t.SEEDANCE_2_5_MODEL_ID,
             "draft_job_id": base.JOB, "resolution": resolution, "output_format": "mov",
@@ -595,7 +606,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         frozen = deepcopy(payload)
         build = mock.AsyncMock(side_effect=fake_stock_builder)
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock_stock_builder(build),
             mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
         ):
             response = bridge.generate_seedance(payload, timeout=2)
@@ -624,14 +635,14 @@ class CapabilityRoutingTests(unittest.TestCase):
                 opener = RouteOpener()
                 advertise_stock(opener, profile)
                 bridge = bridge_for(opener)
-                build = mock.AsyncMock(side_effect=AssertionError("Legacy request reached the Stock adapter"))
+                build = mock.AsyncMock(side_effect=fake_stock_builder)
                 payload = stock_draft_flat()
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                 ):
                     bridge.generate_seedance(payload, timeout=2)
-                build.assert_not_awaited()
+                build.assert_awaited_once()
                 self.assertEqual(opener.capability_paths.count(STOCK_DRAFT_PATH), 1)
                 self.assertEqual(len(opener.posts), 1)
                 post = opener.posts[0]
@@ -654,7 +665,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 bridge = bridge_for(opener)
                 build = mock.AsyncMock(side_effect=AssertionError("Non-Ark route reached the Stock builder"))
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                     self.assertRaises(t._StockDraftPreflightError),
                 ):
@@ -669,13 +680,13 @@ class CapabilityRoutingTests(unittest.TestCase):
                 opener = RouteOpener()
                 advertise_stock(opener, discovery=discovery)
                 bridge = bridge_for(opener)
-                build = mock.AsyncMock(side_effect=AssertionError("Unscoped request reached the Stock adapter"))
+                build = mock.AsyncMock(side_effect=fake_stock_builder)
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                 ):
                     bridge.generate_seedance(stock_draft_flat(), timeout=2)
-                build.assert_not_awaited()
+                build.assert_awaited_once()
                 self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
                 self.assertEqual(len(opener.posts), 1)
                 self.assertNotIn(STOCK_FIELD, opener.posts[0]["body"])
@@ -693,14 +704,14 @@ class CapabilityRoutingTests(unittest.TestCase):
                 opener = RouteOpener()
                 advertise_stock(opener)
                 bridge = bridge_for(opener)
-                build = mock.AsyncMock(side_effect=AssertionError("Unsupported request reached the Stock adapter"))
+                build = mock.AsyncMock(side_effect=fake_stock_builder)
                 payload = {**stock_draft_flat(), **changes}
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                 ):
                     bridge.generate_seedance(payload, timeout=2)
-                build.assert_not_awaited()
+                (build.assert_awaited_once if name == "normal" else build.assert_not_awaited)()
                 self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
                 self.assertEqual(len(opener.posts), 1)
                 post = opener.posts[0]
@@ -715,7 +726,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         bridge = bridge_for(opener)
         build = mock.AsyncMock(side_effect=ValueError("Stock builder refused current installed contract"))
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock_stock_builder(build),
             mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
             self.assertRaises(t._StockDraftPreflightError) as caught,
         ):
@@ -738,7 +749,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 bridge = bridge_for(opener)
                 build = mock.AsyncMock(side_effect=AssertionError("Unverified profile reached the Stock adapter"))
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                     self.assertRaises(t._StockDraftPreflightError),
                 ):
@@ -755,7 +766,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         frozen = deepcopy(payload)
         build = mock.AsyncMock(side_effect=fake_stock_builder)
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock_stock_builder(build),
             mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
         ):
             response = bridge.generate_seedance(payload, timeout=2)
@@ -792,7 +803,7 @@ class CapabilityRoutingTests(unittest.TestCase):
 
         builder = mock.AsyncMock(side_effect=switch_account_after_scope)
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}),
+            mock_stock_builder(builder),
             mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
             mock.patch.object(bridge, "_request_json", wraps=bridge._request_json) as request,
             self.assertRaisesRegex(t._StockDraftPreflightError, "account changed"),
@@ -816,7 +827,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         build = mock.AsyncMock(side_effect=fake_stock_builder)
         payload = stock_normal_flat()
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock_stock_builder(build),
             mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
         ):
             bridge.generate_seedance(payload, timeout=2)
@@ -837,7 +848,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     payload["video_urls"][0] = payload["video_urls"][0].partition("#")[0]
                 build = mock.AsyncMock(side_effect=fake_stock_builder)
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                     mock.patch.object(bridge, "require_generation_project_selection") as selection,
                 ):
@@ -869,10 +880,10 @@ class CapabilityRoutingTests(unittest.TestCase):
                 opener = RouteOpener()
                 advertise_stock_normal(opener, profile, discovery=discovery)
                 bridge = bridge_for(opener)
-                build = mock.AsyncMock(side_effect=AssertionError("Unverified Normal request reached Stock"))
+                build = mock.AsyncMock(side_effect=fake_stock_builder)
                 payload = stock_normal_flat()
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                 ):
                     if denied:
@@ -880,7 +891,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                             bridge.generate_seedance(payload, timeout=2)
                     else:
                         bridge.generate_seedance(payload, timeout=2)
-                build.assert_not_awaited()
+                (build.assert_not_awaited if denied else build.assert_awaited_once)()
                 self.assertEqual(opener.capability_paths.count(STOCK_NORMAL_PATH), int(discovery))
                 self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
                 if denied:
@@ -899,7 +910,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 build = mock.AsyncMock(side_effect=AssertionError("Out-of-scope request reached Stock Normal"))
                 payload = {**stock_normal_flat(), "execution_expires_after": expires}
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", native, create=True),
                 ):
                     bridge.generate_seedance(payload, timeout=2)
@@ -929,7 +940,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     payload["audio_urls"] = [stock_reference("shared.wav", "a")]
                 builder = mock.AsyncMock(side_effect=fake_stock_builder)
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}),
+                    mock_stock_builder(builder),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True),
                 ):
                     response = bridge.generate_seedance(payload, timeout=2)
@@ -968,14 +979,17 @@ class CapabilityRoutingTests(unittest.TestCase):
                                         else "https://other.example/shared.wav"]
                 if name == "custom_expiry":
                     payload["execution_expires_after"] = 86400
-                builder = mock.AsyncMock(side_effect=AssertionError("Unverified settings reached Stock"))
+                builder = mock.AsyncMock(side_effect=fake_stock_builder)
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}),
+                    mock_stock_builder(builder),
                     mock.patch.object(t._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", name != "web", create=True),
                     self.assertRaises(t._StockDraftPreflightError),
                 ):
                     bridge.generate_seedance(payload, timeout=2)
-                builder.assert_not_awaited()
+                if name in {"legacy", "missing_scope", "draft_legacy"}:
+                    builder.assert_awaited_once()
+                else:
+                    builder.assert_not_awaited()
                 self.assertEqual(opener.posts, [])
 
     def test_stock_preview_keeps_authored_options_or_stops_before_media_preparation(self):
@@ -998,7 +1012,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     return response
 
                 node.transport.scoped_transform = selected_profile
-                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=fake_stock_builder)}):
+                with mock_stock_builder(fake_stock_builder):
                     if missing:
                         with self.assertRaises(t._StockDraftPreflightError):
                             asyncio.run(node._process_generation_impl())
@@ -1034,7 +1048,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                         return response
 
                     node.transport.transform = unavailable
-                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=fake_stock_ark_final_builder)}):
+                with mock_stock_builder(fake_stock_ark_final_builder):
                     if unsupported:
                         with self.assertRaisesRegex(t._BrokerError, "has not enabled"):
                             asyncio.run(node._process_generation_impl())
@@ -1062,7 +1076,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 advertise_stock_ark_final(opener, children)
                 bridge = bridge_for(opener)
                 build = mock.AsyncMock(side_effect=fake_stock_ark_final_builder)
-                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}):
+                with mock_stock_builder(build):
                     for index, resolution in enumerate(order, 1):
                         payload = stock_ark_final_flat(resolution)
                         frozen = deepcopy(payload)
@@ -1134,7 +1148,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                         return prepare(values)
 
                     node._prepare_video_references_for_run = change_account
-                with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=builder)}):
+                with mock_stock_builder(builder):
                     if changed_account:
                         with self.assertRaisesRegex(t._StockDraftPreflightError, "account changed"):
                             asyncio.run(node._process_generation_impl())
@@ -1185,7 +1199,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 bridge = bridge_for(opener)
                 build = mock.AsyncMock(side_effect=AssertionError("Invalid receipt reached the Stock Ark builder"))
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     self.assertRaises(t._DraftFinalPreflightError),
                 ):
                     bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5, draft_final_identity=owner)
@@ -1204,7 +1218,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         bridge = bridge_for(opener)
         build = mock.AsyncMock(side_effect=AssertionError("Legacy Ark Final reached the Stock builder"))
         payload = stock_ark_final_flat("1080p")
-        with mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}):
+        with mock_stock_builder(build):
             response = bridge.generate_seedance(payload, timeout=5, draft_final_identity=owner)
         build.assert_not_awaited()
         self.assertEqual(response["id"], opener.job_id)
@@ -1245,7 +1259,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 bridge = bridge_for(opener)
                 build = mock.AsyncMock(side_effect=fake_stock_ark_final_builder)
                 with (
-                    mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+                    mock_stock_builder(build),
                     self.assertRaises(t._BrokerError),
                 ):
                     bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5,
@@ -1265,7 +1279,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         build = mock.AsyncMock(side_effect=AssertionError("Maintenance request reached the Stock builder"))
         owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock_stock_builder(build),
             self.assertRaises(t._DraftFinalPreflightError),
         ):
             bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5, draft_final_identity=owner)
@@ -1280,7 +1294,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         build = mock.AsyncMock(side_effect=ValueError("Stock builder refused the Ark Final"))
         owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
         with (
-            mock.patch.dict(sys.modules, {STOCK_MODULE: SimpleNamespace(build_stock_request=build)}),
+            mock_stock_builder(build),
             self.assertRaises(t._DraftFinalPreflightError),
         ):
             bridge.generate_seedance(stock_ark_final_flat("4k"), timeout=5, draft_final_identity=owner)

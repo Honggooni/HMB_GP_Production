@@ -270,6 +270,21 @@ class SeedanceImagePipelineIntegrationRegression(unittest.TestCase):
             keys.append(wire["client_request_id"])
         self.assertEqual(len(set(keys)), 5)
         self.assertEqual([path.read_bytes() for path in paths], contents)
+        # A separate explicit Run on each completed line may reuse its inputs.
+        # The five completed receipts must never swallow these five new clicks.
+        for node in batch.nodes:
+            # The fixture replaces the file publisher. Record the checkpoint that
+            # the real publisher writes only after saving a verified local file.
+            cp = node._set_generation_recovery_checkpoint(
+                stage="local_succeeded", task_id=node.saved[-1][0], task_identity="broker_task",
+                status="succeeded", params={"_hmb_render_input_sha256": node._render_authoring_digest()},
+            )
+            node._remember_completed_render(cp)
+        asyncio.run(batch.execute())
+        for node in batch.nodes:
+            self.assertIs(node.results[-1]["was_successful"], True, node.results[-1])
+            self.assertEqual(len(node.bridge.posts), 2)
+            self.assertNotIn(node.bridge.posts[-1]["client_request_id"], keys)
 
     def test_invalid_data_uri_fails_before_cloud_or_billable_post(self):
         good = self.project / "character.png"

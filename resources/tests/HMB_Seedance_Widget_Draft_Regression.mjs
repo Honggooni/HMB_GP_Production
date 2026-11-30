@@ -36,10 +36,10 @@ try {
   await page.setContent('<!doctype html><meta charset="utf-8"><style>body{background:#080c14;color:#fff}.react-flow__node{width:650px;margin:12px}</style><main></main>');
   await page.evaluate(async ({code, playableVideo}) => {
     window.widget = await import(`data:text/javascript;base64,${btoa(unescape(encodeURIComponent(code)))}`);
-    const ids = [1, 2, 3, 4].map((n) => `10000000-0000-4000-8000-${String(n).padStart(12, "0")}`);
+    const ids = [1, 2, 3, 4, 5, 6, 7].map((n) => `10000000-0000-4000-8000-${String(n).padStart(12, "0")}`);
     const catalog = { schema: "hmb-shot-routing-catalog", version: 1, publisher_instance_uuid: ids[0],
       channel_uuid: ids[1], generation: 1, metadata_sha256: "a".repeat(64),
-      shots: [2, 3].map((index) => ({ shot_uuid: ids[index], number: index - 1, name: `Shot ${index - 1}`, revision: 1 })) };
+      shots: [2, 3, 4, 5, 6].map((index) => ({ shot_uuid: ids[index], number: index - 1, name: `Shot ${index - 1}`, revision: 1 })) };
     window.makeState = (shot = 1, changes = {}) => ({ schema: "hmb-seedance-shot-ui", schema_version: 2,
       shot_catalog: catalog, shot: shot ? { channel_uuid: ids[1], shot_uuid: ids[shot + 1], number: shot, name: `Shot ${shot}` } : {},
       generation: { schema: "hmb-seedance-generation-preview", version: 1, phase: "succeeded", job_id: `draft-${shot}`, media_revision: 1 },
@@ -143,7 +143,28 @@ try {
     await callback(); receipt.cases.push({ name, passed: true });
     await page.evaluate(() => { window.fixtures.splice(0).forEach((f) => f.cleanup()); });
   };
-  await check("native-run-lock-follows-draft-edits-and-header-remount", async () => {
+  await check("five-native-run-buttons-accept-clicks-while-only-two-shots-are-edit-locked", async () => {
+    const shots = await page.evaluate(() => {
+      const states = [1, 2, 3, 4, 5].map(n => makeState(n));
+      const locks = states.slice(3).map(s => ({ channel_uuid: s.shot.channel_uuid, shot_uuid: s.shot.shot_uuid }));
+      return states.map((s, i) => {
+        const f = createFixture({...s, shot_edit_locks: locks, draft: {...s.draft, run_locked: i === 0}});
+        const {run} = addNativeHeader(f);
+        let clicks = 0;
+        run.addEventListener("click", () => ++clicks);
+        return {run, read: () => [clicks, run.inert, run.disabled, f.container.querySelector(".hmb-seedance-shot__select").disabled]};
+      }).map(({run, read}, i) => {
+        run.id = "independent-run-" + i;
+        window.readIndependentRun ??= [];
+        window.readIndependentRun.push(read);
+        return run.id;
+      });
+    });
+    for (const id of shots) await page.locator("#" + id).click({timeout: 3000});
+    const values = await page.evaluate(() => window.readIndependentRun.map(read => read()));
+    assert.deepEqual(values, [false, false, false, true, true].map(locked => [1, false, false, locked]));
+  });
+  await check("native-run-remains-clickable-across-draft-edits-and-header-remount", async () => {
     const observed = await page.evaluate(async () => {
       const f = createFixture(makeState(1, { run_locked: true }));
       let { run } = addNativeHeader(f);
@@ -158,11 +179,11 @@ try {
       run.disabled = true; // Independently owned stock engine disablement.
       f.container.querySelector("[data-hmb-native-actions]").append(run);
       f.update(makeState(1, { run_locked: true }));
-      const restored = run.inert && !f.button().hidden && !f.button().disabled;
+      const restored = !run.inert && !f.button().hidden && !f.button().disabled;
       f.update(changed);
       return { locked, released, restored, hostStillDisabled: run.disabled && !run.inert };
     });
-    assert.deepEqual(observed, { locked: true, released: true, restored: true, hostStillDisabled: true });
+    assert.deepEqual(observed, { locked: false, released: true, restored: true, hostStillDisabled: true });
   });
   await check("completed-current-Shot-and-Only-visible-without-preview-option", async () => {
     const results = await page.evaluate(() => [1, 0].map((shot) => window.view(createFixture(makeState(shot)))));
