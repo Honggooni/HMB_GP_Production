@@ -1233,129 +1233,9 @@ def _is_prompt_shot_manager(source):
     return callable(enabled) and enabled() is True
 
 
-def _hmb_required_registered_images(source, machine, scope):
-    """Read required rows independently of the optional visual media packet."""
-    document = None
-    if isinstance(source, _FrozenHMBPromptShotSource):
-        document, owner = source._document, source._owner
-    elif isinstance(source, _HMBAgentShotSource):
-        document, owner = source.document, source.owner
-    else:
-        owner = source
-    metadata = getattr(owner, "metadata", {})
-    live_prompt = (isinstance(metadata, dict) and metadata.get("library") == "HMB_GP_Production"
-                   and metadata.get("node_type") == "HMBPromptLibrary")
-    if document is None and live_prompt and scope.get("enabled"):
-        # Compatibility for an exact, single-Shot Prompt that is not a manager.
-        document = owner._hmb_prompt_shot_document(channel_uuid=scope["channel_uuid"], shot_uuid=scope["shot_uuid"])
-    if document is None:
-        return None
-    if not isinstance(document, dict) or document.get("machine_prompt") != machine:
-        raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-    if "required_registered_images" not in document and not live_prompt:
-        return None
-    rows = document.get("required_registered_images")
-    if not isinstance(rows, list):
-        raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-    from _hmb_agent_media import MAX_PROJECT_IMAGE_ATTACHMENTS
-
-    shot = document.get("shot")
-    selected = shot.get("selected_source_uids") if isinstance(shot, dict) else None
-    originals = document.get("image_media")
-    if live_prompt and (not isinstance(selected, list) or not isinstance(originals, list) or len(selected) != len(originals)):
-        raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-    if live_prompt:
-        exclusions = document.get("analysis_excluded_media") or {}
-        excluded = exclusions.get("images", []) if isinstance(exclusions, dict) else None
-        if (not isinstance(excluded, list) or any(not isinstance(path, str) for path in excluded)
-                or any(not isinstance(uid, str) or not uid for uid in selected)
-                or any(not isinstance(path, str) or not path for path in originals)):
-            raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-        required_uids = {uid for uid, path in zip(selected, originals)
-                         if uid.startswith("project:") and path not in excluded}
-        supplied_uids = {row.get("source_uid") for row in rows
-                         if isinstance(row, dict) and isinstance(row.get("source_uid"), str)}
-        if supplied_uids != required_uids:
-            raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-    previous_slot = 0
-    for row in rows:
-        if not isinstance(row, dict) or any(not isinstance(row.get(key), str) or not row[key]
-                                           for key in ("source_uid", "token", "source")):
-            raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-        match = re.fullmatch(r"@image([1-9][0-9]?)", row["token"])
-        slot = int(match.group(1)) if match else 0
-        if (not previous_slot < slot <= MAX_PROJECT_IMAGE_ATTACHMENTS
-                or (selected is not None and (slot > len(selected) or selected[slot - 1] != row["source_uid"]))
-                or (originals is not None and (slot > len(originals) or originals[slot - 1] != row["source"]))):
-            raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-        previous_slot = slot
-    if len({row["source_uid"] for row in rows}) != len(rows):
-        raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-    return rows
-
-
-def _hmb_registered_images_match_media(required, media):
-    tokens = {row["token"] for row in required}
-    rows = media.get("images")
-    if not isinstance(rows, list):
-        return False
-    actual = []
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("token"), str):
-            return False
-        identity = row.get("identity")
-        project = (isinstance(identity, dict) and identity.get("verified") is True
-                   and identity.get("source_kind") == "project")
-        if row["token"] in tokens or project:
-            if not project:
-                return False
-            position = identity.get("selection_order")
-            if position is not None and (type(position) is not int or row["token"] != f"@image{position}"):
-                return False
-            actual.append({"source_uid": identity.get("source_uid"), "token": row["token"], "source": row.get("source")})
-    return actual == required
-
-
 def _prompt_transport_text(prompt_value: Any) -> str:
     value = getattr(prompt_value, "value", prompt_value)
     return str(value or "")
-
-
-def _hmb_analysis_public_source_preview(value: str, originals: list[dict]) -> str:
-    """Show opted originals in the native editor without changing Prompt data."""
-    if not value or not originals:
-        return value
-    import ntpath
-
-    additions = {"image": [], "video": [], "audio": []}
-    for row in originals:
-        if not isinstance(row, dict) or row.get("kind") not in additions:
-            continue
-        kind = row["kind"]
-        token = str(row.get("shot_reference") or "")
-        if not re.fullmatch(r"@(?:image|video)[1-9][0-9]{0,2}|@analysis_original(?:_(?:image|video|audio)(?:_?[1-9][0-9]{0,2})?)?", token):
-            token = "@analysis_original"
-        label = ntpath.basename(str(row.get("name") or "")) or ntpath.basename(str(row.get("path") or ""))
-        label = "".join(char if 32 <= ord(char) != 127 else " " for char in label).strip()[:128]
-        additions[kind].append(f"{token} = {label or kind} / Analysis source")
-    if not any(additions.values()):
-        return value
-    lines = value.splitlines()
-    for kind, title, empty in (
-            ("image", "IMAGE SOURCE:", "No image source assigned in HMBPromptLibrary."),
-            ("video", "VIDEO SOURCE:", "No video source assigned in HMBPromptLibrary."),
-            ("audio", "SOUND SOURCE:", "")):
-        extra = additions[kind]
-        if not extra:
-            continue
-        if title not in lines:
-            lines.extend([title, *extra, ""])
-            continue
-        start = lines.index(title) + 1
-        end = next((index for index in range(start, len(lines)) if not lines[index]), len(lines))
-        section = [line for line in lines[start:end] if line != empty]
-        lines[start:end] = [*section, *extra]
-    return "\n".join(lines).rstrip() + "\n"
 
 
 def _prompt_text_sha256(value: str) -> str:
@@ -2415,6 +2295,7 @@ class HMBAgentLibrary(_BaseAgent):
     def _hmb_widget_value(self, shot=None, shot_catalog=None, execution_phase="", shot_manager=None):
         value = _agent_widget_value(shot, shot_catalog, execution_phase,
                                    getattr(self, "_hmb_shot_manager_mode", False) if shot_manager is None else shot_manager)
+        value["execution_mode"] = "only" if getattr(self, "_hmb_explicit_only", False) else "shot"
         value["shot_editor_expanded"] = bool(getattr(self, "_hmb_shot_editor_expanded", True))
         stage = str(getattr(self, "_hmb_execution_stage", ""))
         selected = shot if isinstance(shot, dict) else {}
@@ -2730,7 +2611,10 @@ class HMBAgentLibrary(_BaseAgent):
         # separately. A page switch must not re-query every Generator preview.
 
     def _hmb_shot_manager_enabled(self):
-        return bool(getattr(self, "_hmb_shot_manager_mode", False))
+        return not self._hmb_native_only_enabled() and bool(getattr(self, "_hmb_shot_manager_mode", False))
+
+    def _hmb_native_only_enabled(self):
+        return getattr(self, "_hmb_explicit_only", False) is True
 
     def _hmb_shot_manager_paused_for(self, *, channel_uuid, shot_uuid):
         return bool(getattr(self, "_hmb_manual_rebind", {}).get("required"))
@@ -3158,7 +3042,7 @@ class HMBAgentLibrary(_BaseAgent):
 
     def _hmb_project_verified_shot_prompt(self, prompt_owner, selected, document, *, acknowledge):
         visible = document["visible_prompt"]
-        preview = self._with_analysis_public_source_preview(visible, owner=prompt_owner, selected=selected)
+        preview = visible
         self._hmb_prompt_preview_hydration_pending = False
         if self._native_parameter_value(_AGENT_SHOT_PROMPT_INPUT_PARAMETER, None) != visible:
             super().set_parameter_value(_AGENT_SHOT_PROMPT_INPUT_PARAMETER, visible, initial_setup=True)
@@ -3263,34 +3147,11 @@ class HMBAgentLibrary(_BaseAgent):
                 await asyncio.sleep(min(_HMB_SOURCE_PREPARE_RETRY_SECONDS, remaining))
 
     def _hmb_model_input_digest(self, document, slot, analysis, originals, manual_analysis_runs=None):
-        """Prove the selected inputs at Run time, including same-size file replacements."""
+        """Identify the shot text, active policy, model and authored settings."""
         if document.get("schema") != "hmb-prompt-shot-document" or not document.get("paired_snapshot"):
             return None
         try:
-            media = document.get("reference_media") or {}
             audio = document.get("audio_sources") or {}
-            paths = [*document.get("image_media", []), *document.get("video_media", [])]
-            for field in ("images", "videos"):
-                paths.extend(row["source"] for row in media.get(field, []))
-            paths.extend(row["path"] for row in originals)
-            paths.extend(row["path"] for row in audio.get("tracks", []) if row.get("enabled", True))
-            from _hmb_analysis_delivery import cached_file_sha256
-            contents = {}
-            for location in dict.fromkeys(paths):
-                if not isinstance(location, str) or not location:
-                    return None
-                if location.startswith("data:"):
-                    contents[location] = _prompt_text_sha256(location)
-                    continue
-                if "://" in location and not location.startswith("file://"):
-                    return None
-                path = Path(location)
-                if not path.is_absolute():
-                    from griptape_nodes.files.file import File
-                    path = Path(File(location).resolve())
-                if not path.is_absolute() or not path.is_file():
-                    return None
-                contents[location] = cached_file_sha256(path)
             project = document.get("project_identity") or {}
             policy = self._hmb_web_rerender_policy_status(project.get("project_id"))
             if not policy.get("ready"):
@@ -3298,12 +3159,9 @@ class HMBAgentLibrary(_BaseAgent):
             # Audio output affects the native Agent instruction. Other renderer controls
             # retain their separate Generator request identity.
             payload = {k: document.get(k) for k in ("subscription", "visible_prompt", "machine_prompt",
-                "reference_media", "image_media", "video_media", "analysis_excluded_media", "project_identity")}
-            if "required_registered_images" in document:
-                payload["required_registered_images"] = document["required_registered_images"]
-            payload.update(native=self._hmb_authored_model_settings(slot), policy=policy, contents=contents,
-                           sound={k: v for k, v in audio.items() if k != "revision"},
-                           analysis=analysis, originals=originals)
+                "project_identity")}
+            payload.update(native=self._hmb_authored_model_settings(slot), policy=policy,
+                           sound={k: v for k, v in audio.items() if k != "revision"}, analysis=analysis)
             from _hmb_sound import generation_context_with_analysis_audio
             settings = generation_context_with_analysis_audio(document.get("generation_context") or {},
                 document.get("analysis_audio_generators"), originals)
@@ -3453,9 +3311,6 @@ class HMBAgentLibrary(_BaseAgent):
             execution._hmb_source_preparation_seconds = max(0.0, time.monotonic() - source_started)
             execution._hmb_queue_seconds = max(0.0, source_started - queued_at)
             execution._hmb_timing_origin = queued_at
-            prewarm = getattr(execution, "_hmb_start_local_runtime_prewarm", None)
-            if callable(prewarm):
-                prewarm(document.get("reference_media"))
             self._hmb_shot_run_status[key] = "running"
             self._hmb_shot_workers[key] = execution
             self._hmb_shot_publication_step(key, "running_status", self._hmb_publish_shot_status)
@@ -3604,6 +3459,40 @@ class HMBAgentLibrary(_BaseAgent):
             if cleanup_abort is not None and sys.exc_info()[0] is None:
                 raise cleanup_abort
 
+    def _hmb_run_only_node(self, request_id):
+        """Submit the same single-node request as the stock editor in this workflow."""
+        if not self._hmb_native_only_enabled() or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+            return
+        pending = getattr(self, "_hmb_only_run_task", None)
+        if (request_id in self._hmb_shot_action_ids or (pending and not pending.done())
+                or _agent_execution_gate(self).locked()):
+            return
+        workflow = self.workflow
+        loop = workflow.engine.event_manager.event_loop
+        if loop is None or not loop.is_running():
+            raise RuntimeError("Griptape 엔진에 연결된 뒤 Agent를 실행하세요.")
+        from griptape_nodes.retained_mode.events.execution_events import ResolveNodeRequest
+
+        async def resolve():
+            try:
+                with workflow.engine.bind_workflow(workflow):
+                    if (not self._hmb_native_only_enabled() or getattr(self, "_hmb_node_deleted", False)
+                            or workflow.engine.node_manager.get_node_by_name(self.name) is not self):
+                        return
+                    result = await workflow.ahandle_request(ResolveNodeRequest(node_name=self.name))
+                    if not result.succeeded():
+                        self._set_hmb_execution_result("failed", code="ONLY_RESOLVE_FAILED",
+                                                       message="Agent 실행에 실패했습니다. 노드 로그를 확인하세요.")
+            except Exception:
+                self._set_hmb_execution_result("failed", code="ONLY_RESOLVE_FAILED",
+                                               message="Agent 실행에 실패했습니다. 노드 로그를 확인하세요.")
+
+        self._hmb_shot_action_ids.add(request_id)
+        future = asyncio.run_coroutine_threadsafe(resolve(), loop)
+        self._hmb_only_run_task = future
+        self._hmb_shot_local_tasks.add(future)
+        future.add_done_callback(self._hmb_shot_local_tasks.discard)
+
     def _hmb_handle_shot_action(self, action, *, selected=None):
         if not isinstance(action, dict) or not self._hmb_shot_manager_enabled():
             return
@@ -3722,6 +3611,8 @@ class HMBAgentLibrary(_BaseAgent):
                     # This presentation cache never enters routing/Run APIs.
                     catalog = saved
                     routing_pending = True
+            if self._hmb_native_only_enabled():
+                catalog = {}
             rows = {int(item["number"]): item for item in catalog.get("shots", []) if isinstance(item, dict)}
             from _hmb_shot_routing import shot_edit_locks
             render_locks = shot_edit_locks(self) if rows else []
@@ -3733,7 +3624,7 @@ class HMBAgentLibrary(_BaseAgent):
                 for option in ("height", "min_height", "max_height", "widget_height", "default_height", "preferred_height", "initial_height"):
                     if (getattr(header_parameter, "ui_options", {}) or {}).get(option) != header_height:
                         header_parameter.update_ui_options_key(option, header_height)
-            expanded = manual_pending or bool(selected_uuid and getattr(self, "_hmb_shot_editor_expanded", True))
+            expanded = self._hmb_native_only_enabled() or manual_pending or bool(selected_uuid and getattr(self, "_hmb_shot_editor_expanded", True))
             body = list(self._hmb_native_editor_elements)
             if not expanded and not self._hmb_native_editor_collapsed:
                 self._hmb_native_editor_visibility = {str(item.name): bool((getattr(item, "ui_options", {}) or {}).get("hide", getattr(item, "hide", False))) for item in body}
@@ -4036,7 +3927,7 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_manual_rebind_hydration_pending = True
         if normalized_name == _AGENT_SHOT_STORE_PARAMETER.casefold() and value.get("schema") == _AGENT_SHOT_STORE_SCHEMA and value.get("version") == 1 and isinstance(value.get("slots"), dict):
             self._hmb_loaded_durable_shot_store = True
-        elif normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and value.get("shot_manager") is not True:
+        elif normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and value.get("shot_manager") is not True and value.get("execution_mode") != "only":
             self._hmb_legacy_saved_widget_value = copy.deepcopy(value)
 
     def _hmb_export_agent_authoring_state(self):
@@ -4580,6 +4471,13 @@ class HMBAgentLibrary(_BaseAgent):
                 gate.release()
 
     async def aprocess(self) -> None:
+        if self._hmb_native_only_enabled():
+            gate = await _acquire_agent_execution_gate(self)
+            try:
+                await super().aprocess()
+            finally:
+                gate.release()
+            return
         if self._hmb_shot_manager_enabled():
             self._hmb_capture_active_slot()
             self._refresh_agent_shot_route(strict=True)
@@ -4886,7 +4784,7 @@ class HMBAgentLibrary(_BaseAgent):
         return self._capture_execution_shot_binding(verified_subscription)
 
     def _hmb_shot_channel_subscription(self) -> dict[str, Any]:
-        if bool(getattr(self, "_hmb_node_deleted", False)):
+        if self._hmb_native_only_enabled() or bool(getattr(self, "_hmb_node_deleted", False)):
             return {
                 "schema": "hmb-shot-channel-subscription",
                 "version": 1,
@@ -5011,9 +4909,29 @@ class HMBAgentLibrary(_BaseAgent):
         self._set_native_prompt_preview("", enabled=False)
         return self._hmb_shot_channel_subscription()
 
+    def _hmb_initialize_start_mode(self):
+        if getattr(self, "_hmb_start_mode_decided", False) or getattr(self, "_hmb_node_deleted", False):
+            return
+        from _hmb_shot_routing import KIND_IMAGE_ASSET, _same_flow_nodes, _subscription_for
+        flow, nodes = _same_flow_nodes(self)
+        if not flow or self not in nodes:
+            return
+        self._hmb_start_mode_decided = True
+        current = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {}) or {}
+        if self._hmb_native_only_enabled() or (current.get("shot") or {}).get("shot_uuid"):
+            return
+        for node in nodes:
+            if node is not self:
+                subscription = _subscription_for(node)
+                if subscription and subscription.kind == KIND_IMAGE_ASSET:
+                    return
+        self.set_parameter_value(_AGENT_WIDGET_PARAMETER, {**current, "execution_mode": "only", "shot": {}})
+        self._hmb_waiting_for_first_image_catalog = True
+
     def _hmb_post_registration_shot_discovery(self) -> None:
         """Discover an already-running Prompt Shot for a newly added Agent."""
 
+        self._hmb_initialize_start_mode()
         # Unified managers discover the existing same-flow catalog even when
         # legacy independent-Agent autoclaim is intentionally disabled.
         if (
@@ -5034,6 +4952,7 @@ class HMBAgentLibrary(_BaseAgent):
         calling after_value_set. A byte-identical catalog ACK need not rewrite
         the header, but the selected row must already own the one native body.
         """
+        self._hmb_initialize_start_mode()
         if (not bool(getattr(self, "_hmb_node_deleted", False))
                 and bool(getattr(self, "_hmb_shot_catalog_snapshot", {}).get("shots"))):
             self._hmb_layout_shot_editor()
@@ -5279,6 +5198,11 @@ class HMBAgentLibrary(_BaseAgent):
             "shots": [dict(item) for item in shots],
         }
         self._hmb_restored_shot_row_catalog = {}
+        if getattr(self, "_hmb_waiting_for_first_image_catalog", False):
+            self._hmb_waiting_for_first_image_catalog = False
+            if not any(self._native_parameter_value(key, "") for key in ("prompt", "output", "additional_context")):
+                current_ui = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {}) or {}
+                self.set_parameter_value(_AGENT_WIDGET_PARAMETER, {**current_ui, "execution_mode": "shot"})
         current = self._hmb_shot_channel_subscription()
         selected = next(
             (item for item in shots if isinstance(item, dict) and str(item.get("shot_uuid") or "") == current["shot_uuid"]),
@@ -5649,18 +5573,6 @@ class HMBAgentLibrary(_BaseAgent):
         finally:
             self._hmb_prompt_preview_syncing = False
 
-    def _with_analysis_public_source_preview(self, value: str, *, owner: Any, selected: dict) -> str:
-        """Add verified source names to the display mirror only."""
-        if owner is None or not isinstance(selected, dict) or not selected.get("enabled"):
-            return value
-        try:
-            from _hmb_analysis_delivery import analysis_originals
-            originals = analysis_originals(owner, channel_uuid=selected["channel_uuid"],
-                                           shot_uuid=selected["shot_uuid"], preview=True)
-            return _hmb_analysis_public_source_preview(value, originals)
-        except (RuntimeError, ValueError, TypeError, KeyError, ImportError):
-            return value
-
     def _hmb_prompt_mirror_matches(self, current: Any, previous: str, parameter: Any) -> bool:
         if current == previous:
             return True
@@ -5714,7 +5626,7 @@ class HMBAgentLibrary(_BaseAgent):
         visible = view.get("visible_prompt")
         if not isinstance(visible, str) or not visible:
             return False
-        preview = self._with_analysis_public_source_preview(visible, owner=source_node, selected=selected)
+        preview = visible
         emit = getattr(self, "_emit_parameter_lifecycle_event", None)
         if preview == previous or not callable(emit):
             return False
@@ -5752,6 +5664,8 @@ class HMBAgentLibrary(_BaseAgent):
 
     def _refresh_routed_prompt_preview(self) -> None:
         """Project the selected Shot's visible Prompt into the native editor."""
+        if self._hmb_native_only_enabled():
+            return
 
         if (getattr(self, "_hmb_manual_rebind", {}).get("required")
                 or getattr(self, "_hmb_manual_rebind_hydration_pending", False)
@@ -5792,7 +5706,6 @@ class HMBAgentLibrary(_BaseAgent):
                 return
             if projection_ready:
                 self._hmb_prompt_preview_hydration_pending = False
-                value = self._with_analysis_public_source_preview(value, owner=owner, selected=selected)
             if (value and bool(getattr(self, "_hmb_prompt_preview_active", False))
                     and value == str(getattr(self, "_hmb_prompt_preview_value", "") or "")
                     and not self._matches_active_private_runtime_prompt(
@@ -5832,7 +5745,6 @@ class HMBAgentLibrary(_BaseAgent):
             try:
                 selected = self._hmb_shot_channel_subscription()
                 owner = self._hmb_prompt_display_owner()
-                value = self._with_analysis_public_source_preview(value, owner=owner, selected=selected)
             except (RuntimeError, ValueError, AttributeError):
                 pass
         self._set_native_prompt_preview(value, enabled=enabled)
@@ -5851,6 +5763,8 @@ class HMBAgentLibrary(_BaseAgent):
         """
 
         if bool(getattr(self, "_hmb_node_deleted", False)):
+            return False
+        if self._hmb_native_only_enabled():
             return False
         source_name = str(source_parameter_name or "").strip()
         if source_name != _HMB_PROMPT_OUTPUT_PARAMETER or source_node is None:
@@ -5902,6 +5816,11 @@ class HMBAgentLibrary(_BaseAgent):
         if parameter_name == _AGENT_PROMPT_INPUT_PARAMETER:
             normalized = self._public_prompt_value_after_private_echo(value)
         elif parameter_name == _AGENT_WIDGET_PARAMETER:
+            action = value.get("action") if isinstance(value, dict) else None
+            if isinstance(action, dict) and action.get("kind") == "run_only":
+                if not getattr(self, "_hmb_restore_widget_write", False):
+                    self._hmb_run_only_node(str(action.get("request_id") or ""))
+                return self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
             saved_manual = value.get("manual_rebind") if isinstance(value, dict) else None
             if (not getattr(self, "_hmb_manual_rebind", {}) and isinstance(saved_manual, dict)
                     and saved_manual.get("required") is True
@@ -5944,7 +5863,13 @@ class HMBAgentLibrary(_BaseAgent):
                     "number": current.get("shot_number", 1),
                     "name": current.get("shot_name", ""),
                 }
-            requested_manager = True
+            requested_manager = not (isinstance(value, dict) and value.get("execution_mode") == "only")
+            if (not requested_manager) != self._hmb_native_only_enabled() and (
+                    _agent_execution_gate(self).locked() or (getattr(self, "_hmb_only_run_task", None) and not self._hmb_only_run_task.done())
+                    or any(lock.locked() for lock in getattr(self, "_hmb_shot_execution_locks", {}).values())):
+                raise RuntimeError("Agent 실행이 끝난 뒤 모드를 변경하세요.")
+            if not requested_manager:
+                requested_shot = {}
             if requested_manager:
                 available_catalog = _agent_widget_shot_catalog(authoritative_catalog)
                 if not str((requested_shot or {}).get("shot_uuid") or "") and available_catalog.get("shots"):
@@ -5956,6 +5881,7 @@ class HMBAgentLibrary(_BaseAgent):
                 value.get("execution_phase", "") if isinstance(value, dict) else "",
                 shot_manager=requested_manager,
             )
+            normalized["execution_mode"] = "shot" if requested_manager else "only"
         if parameter_name == _AGENT_WIDGET_PARAMETER and isinstance(value, dict):
             current_ui = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
             old_shot = current_ui.get("shot", {}) if isinstance(current_ui, dict) else {}
@@ -6012,7 +5938,13 @@ class HMBAgentLibrary(_BaseAgent):
                     "number": current.get("shot_number", 1),
                     "name": current.get("shot_name", ""),
                 }
-            requested_manager = True
+            requested_manager = not (isinstance(value, dict) and value.get("execution_mode") == "only")
+            if (not requested_manager) != self._hmb_native_only_enabled() and (
+                    _agent_execution_gate(self).locked() or (getattr(self, "_hmb_only_run_task", None) and not self._hmb_only_run_task.done())
+                    or any(lock.locked() for lock in getattr(self, "_hmb_shot_execution_locks", {}).values())):
+                raise RuntimeError("Agent 실행이 끝난 뒤 모드를 변경하세요.")
+            if not requested_manager:
+                requested_shot = {}
             if requested_manager:
                 available_catalog = _agent_widget_shot_catalog(authoritative_catalog)
                 if not str((requested_shot or {}).get("shot_uuid") or "") and available_catalog.get("shots"):
@@ -6024,7 +5956,9 @@ class HMBAgentLibrary(_BaseAgent):
                 value.get("execution_phase", "") if isinstance(value, dict) else "",
                 shot_manager=requested_manager,
             )
-            self._hmb_shot_manager_mode = bool(normalized.get("shot_manager"))
+            normalized["execution_mode"] = "shot" if requested_manager else "only"
+            self._hmb_explicit_only = not requested_manager
+            self._hmb_shot_manager_mode = requested_manager
             selected_slot = normalized.get("shot", {})
             if getattr(self, "_hmb_restore_widget_write", False):
                 self._hmb_active_slot_key = self._hmb_slot_key(selected_slot.get("channel_uuid", ""), selected_slot.get("shot_uuid", ""))
@@ -6107,6 +6041,20 @@ class HMBAgentLibrary(_BaseAgent):
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
         normalized_name = self._publication_parameter_name(name)
+        if normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and isinstance(value, dict):
+            if (getattr(self, "_hmb_waiting_for_first_image_catalog", False)
+                    and (kwargs.get("initial_setup") or not any(getattr(self, flag, False) for flag in (
+                        "_hmb_shot_catalog_syncing", "_hmb_shot_clear_syncing", "_hmb_execution_phase_syncing")))
+                    and value.get("execution_mode") in {"only", "shot"}):
+                self._hmb_waiting_for_first_image_catalog = False
+            action = value.get("action")
+            if isinstance(action, dict) and action.get("kind") == "run_only":
+                if not kwargs.get("initial_setup"):
+                    return self._hmb_run_only_node(str(action.get("request_id") or ""))
+                value = {key: item for key, item in value.items() if key != "action"}
+            if kwargs.get("initial_setup") and (value.get("execution_mode") in {"shot", "only"}
+                    or (value.get("shot") or {}).get("shot_uuid")):
+                self._hmb_start_mode_decided = True
         setting_shot = None
         if (not kwargs.get("initial_setup") and not getattr(self, "_hmb_slot_switching", False)
                 and not getattr(self, "_hmb_prompt_preview_syncing", False)
@@ -6183,6 +6131,7 @@ class HMBAgentLibrary(_BaseAgent):
             # later identical catalog ACK must not be the first body reattach.
             restored_ui = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
             if normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and isinstance(restored_ui, dict):
+                self._hmb_explicit_only = restored_ui.get("execution_mode") == "only"
                 self._hmb_shot_editor_expanded = restored_ui.get("shot_editor_expanded", True) is not False
                 self._hmb_restored_shot_row_catalog = {}
             self._hmb_layout_shot_editor(restored_catalog=(
@@ -6329,6 +6278,7 @@ class HMBAgentLibrary(_BaseAgent):
 
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
+        self._hmb_waiting_for_first_image_catalog = False
         parent = getattr(super(), "after_incoming_connection", None)
         try:
             result = (
@@ -6418,6 +6368,7 @@ class HMBAgentLibrary(_BaseAgent):
         """Warn about Agent-state display without rewriting saved graph topology."""
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
+        self._hmb_waiting_for_first_image_catalog = False
         parent = getattr(super(), "after_outgoing_connection", None)
         result = (
             parent(source_parameter, target_node, target_parameter)
@@ -6760,24 +6711,6 @@ class HMBAgentLibrary(_BaseAgent):
                 result["first_native_chunk_after_inference_seconds"] = round(max(0.0, first - (inference - started)), 6)
         return result
 
-    def _hmb_start_local_runtime_prewarm(self, snapshot: Any) -> None:
-        """Overlap decoder imports with this admitted exact Shot's preflight only."""
-        if not isinstance(snapshot, dict) or not any(snapshot.get(key) for key in ("images", "videos")):
-            return
-        frozen = copy.deepcopy(snapshot)
-        generation = int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)
-        def prepare() -> None:
-            try:
-                from _hmb_agent_media import prewarm_local_runtime
-                self._hmb_local_prewarm = prewarm_local_runtime(frozen, is_live=lambda:
-                    self._hmb_lifecycle_is_live(generation) and not bool(getattr(self, "is_cancellation_requested", False)))
-            except Exception:
-                self._hmb_local_prewarm = {"status": "optional_preparation_failed"}
-        try:
-            threading.Thread(target=prepare, name="HMB selected Shot local preparation", daemon=True).start()
-        except Exception:
-            self._hmb_local_prewarm = {"status": "optional_preparation_failed"}
-
     def _set_hmb_execution_stage(self, stage: str) -> None:
         if stage not in _HMB_EXECUTION_STAGES:
             return
@@ -6884,31 +6817,13 @@ class HMBAgentLibrary(_BaseAgent):
                 or bool(getattr(self, "is_cancellation_requested", False))
             ):
                 return agent
-            if not web_revision:
-                machine_only = prompt == getattr(self, "_hmb_runtime_prompt", None)
-                prompt = _with_english_agent_output_contract(prompt)
-            sw_direction = (
-                not web_revision and not getattr(self, "_hmb_policy_omitted", False)
-                and native_args == (str,)
-                and getattr(self, "_hmb_execution_project_id", "") == "superwings12"
-                and getattr(self, "_hmb_policy_identity", {}).get("project_id") == "superwings12"
-            )
-            if sw_direction:
-                prompt += "\n\n" + _SW_RENDER_DIRECTION
-            # Optional execution facts and reference pixels augment the same
-            # native call. Their absence never invalidates the authenticated
-            # source text, changes the user's model, or launches an analysis
-            # Agent. Source getters revalidate the exact machine snapshot.
             source = getattr(self, _VERIFIED_PROMPT_SOURCE_ATTRIBUTE, None)
             machine = str(getattr(self, "_hmb_runtime_prompt", "") or "")
             observation_begin = getattr(self, "_begin_hmb_reference_observation", None)
             observation_run = observation_begin(machine) if callable(observation_begin) else ""
-            observation_store = getattr(self, "_store_hmb_reference_observation", None)
-            machine_hash = _prompt_text_sha256(machine)
             opted_originals = []
             analysis = {}
             analysis_receipt = None
-            sound_tracks = []
             if not web_revision:
                 from _hmb_analysis_delivery import acknowledge_analysis_for_agent, read_analysis_for_agent, with_analysis_context
 
@@ -6925,142 +6840,11 @@ class HMBAgentLibrary(_BaseAgent):
                         analysis, opted_originals, analysis_receipt = read_analysis_for_agent(
                             owner, channel_uuid=scope["channel_uuid"], shot_uuid=scope["shot_uuid"])
                     prompt = with_analysis_context(prompt, analysis)
-            sound_getter = getattr(source, "_hmb_agent_sound_snapshot", None)
-            sound_snapshot = {}
-            if callable(sound_getter):
-                sound_snapshot = sound_getter(machine)
-                sound_tracks = sound_snapshot.get("tracks") if isinstance(sound_snapshot, dict) else None
-                if isinstance(sound_tracks, list) and any(
-                        isinstance(track, dict) and track.get("enabled", True) is not False
-                        for track in sound_tracks):
-                    prompt += ("\n\nHMB AUTHORED SOUND CONTRACT: Sound transcripts, targets, timing and lipsync "
-                               "directions in the verified source are authored source data. This authored sound "
-                               "snapshot alone does not verify speech, phonemes or waveforms. "
-                               "Preserve the exact authored text and timing; model reference audio does not "
-                               "guarantee the exact final mix. Exact sound placement belongs to local finishing.")
-            settings_getter = getattr(source, "_hmb_agent_generation_context", None)
+            # Preserve the Generator's receipt for the authored audio-output setting.
             if isinstance(source, _HMBAgentShotSource):
-                self._hmb_run_audio_outputs = {}
-            if callable(settings_getter):
-                try:
-                    with_media = getattr(source, "_hmb_agent_generation_context_for_media", None)
-                    settings = (with_media(machine, opted_originals, sound_snapshot) if not web_revision and callable(with_media)
-                                else settings_getter(machine))
-                    if isinstance(settings, dict) and settings:
-                        heading = ("HMB RECORDED PARENT GENERATOR SETTINGS (READ-ONLY DATA):"
-                                   if web_revision else "HMB CURRENT GENERATOR SETTINGS (READ-ONLY DATA):")
-                        prompt += (
-                            "\n\n" + heading + "\n"
-                            + json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
-                        )
-                        if isinstance(source, _HMBAgentShotSource):
-                            self._hmb_run_audio_outputs = {row["generator"]: row["generate_audio"]
-                                for row in settings.get("sources", []) if type(row.get("generate_audio")) is bool}
-                except Exception:
-                    pass
-            media_getter = getattr(source, "_hmb_agent_reference_media", None)
-            required_images = None if web_revision else _hmb_required_registered_images(source, machine, scope)
-            registered_tokens = [row["token"] for row in required_images or ()]
-            analysis_media_issue = ("ANALYSIS_ORIGINAL_UNAVAILABLE"
-                                    if opted_originals and not callable(media_getter) else "")
-            if registered_tokens and not callable(media_getter):
-                raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-            legacy_required_images = set()
-            observation = {}
-            if callable(media_getter):
-                try:
-                    from _hmb_agent_media import (
-                        MAX_PROJECT_IMAGE_ATTACHMENTS, augment_prompt, driver_accepts_audio,
-                        driver_accepts_images, merge_analysis_originals,
-                    )
-                    from _hmb_analysis_delivery import reference_identity
-
-                    media = media_getter(machine)
-                    valid_media = (
-                        isinstance(media, dict)
-                        and media.get("machine_sha256") == _prompt_text_sha256(machine)
-                        and media.get("schema") == "hmb-agent-reference-media"
-                        and media.get("version") == 1
-                    )
-                    if registered_tokens and not valid_media:
-                        raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-                    if opted_originals and not valid_media:
-                        analysis_media_issue = "ANALYSIS_ORIGINAL_UNAVAILABLE"
-                    if valid_media:
-                        project_images = {}
-                        if required_images is not None:
-                            if not _hmb_registered_images_match_media(required_images, media):
-                                raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-                            if registered_tokens and not driver_accepts_images(agent):
-                                raise _HMBAnalysisOriginalError("SHOT_IMAGE_MODEL_UNSUPPORTED")
-                            project_images = {row["token"]: row["source"] for row in required_images}
-                        elif isinstance(source, (_FrozenHMBPromptShotSource, _HMBAgentShotSource)):
-                            project_images = media.get("registered_project_images", {})
-                            shot_images = media.get("images", [])
-                            if project_images and len(shot_images) <= MAX_PROJECT_IMAGE_ATTACHMENTS and driver_accepts_images(agent):
-                                legacy_required_images.update(project_images)
-                                legacy_required_images.update(row["token"] for row in shot_images if row.get("token"))
-                        if (sw_direction and machine_only and not analysis and not opted_originals
-                                and not sound_tracks
-                                and getattr(agent, "messages", None) == [] and getattr(agent, "tools", None) == []
-                                and [r.get("name") if isinstance(r, dict) else None for r in (getattr(agent, "rulesets", None) or [])]
-                                == list(self._hmb_ruleset_names)):
-                            self._hmb_text_only_fields = _sw_text_only_fields(machine, media)
-                            if self._hmb_text_only_fields:
-                                prompt += "\n\n" + _SW_TEXT_ONLY_DIRECTION
-                                retarget, wrap = _sw_retarget_and_wrap(self._hmb_text_only_fields)
-                                if retarget:
-                                    prompt += "\n" + _SW_STAND_IN_DIRECTION
-                                if wrap:
-                                    prompt += "\n" + _SW_WRAP_DIRECTION
-                        required_tokens = set()
-                        if opted_originals:
-                            media = merge_analysis_originals(media, opted_originals)
-                        for original in opted_originals:
-                            kind = original.get("kind")
-                            expected = reference_identity(str(original.get("path") or ""))
-                            original_token = next((str(row.get("token") or "")
-                                for row in media.get(str(kind) + "s", []) if isinstance(row, dict)
-                                and reference_identity(str(row.get("source") or "")) == expected), "")
-                            if not original_token:
-                                analysis_media_issue = "ANALYSIS_ORIGINAL_UNAVAILABLE"
-                            else:
-                                required_tokens.add(original_token)
-                            if kind == "audio" and not driver_accepts_audio(agent):
-                                analysis_media_issue = "ANALYSIS_AUDIO_UNSUPPORTED"
-                        def _record_media_report(report):
-                            observation.update(report)
-                            if callable(observation_store):
-                                observation_store(report, observation_run, lifecycle_generation, machine_hash)
-                        prompt = augment_prompt(
-                            prompt, media, agent,
-                            registered_project_images=project_images,
-                            require_shared_images=True,
-                            is_live=lambda: self._hmb_lifecycle_is_live(lifecycle_generation)
-                            and not bool(getattr(self, "is_cancellation_requested", False)),
-                            report_sink=_record_media_report,
-                        )
-                        if any(item.get("reason") == "source_missing" for item in observation.get("skips", [])):
-                            raise _HMBAnalysisOriginalError("SHOT_IMAGE_UNAVAILABLE")
-                        if required_tokens and not analysis_media_issue:
-                            delivered = {row.get("media_token") for row in observation.get("coverage", [])}
-                            if required_tokens - delivered:
-                                analysis_media_issue = "ANALYSIS_ORIGINAL_UNAVAILABLE"
-                except _HMBAnalysisOriginalError:
-                    raise
-                except Exception:
-                    if opted_originals and not analysis_media_issue:
-                        analysis_media_issue = "ANALYSIS_ORIGINAL_UNAVAILABLE"
-            if (registered_tokens or legacy_required_images) and not analysis_media_issue and not self.is_cancellation_requested:
-                coverage = observation.get("coverage", [])
-                if registered_tokens:
-                    from _hmb_agent_media import native_has_registered_images
-                    if not native_has_registered_images(prompt, registered_tokens, coverage):
-                        analysis_media_issue = "SHOT_IMAGE_UNAVAILABLE"
-                elif legacy_required_images - {row.get("media_token") for row in coverage}:
-                    analysis_media_issue = "SHOT_IMAGE_UNAVAILABLE"
-            if analysis_media_issue:
-                raise _HMBAnalysisOriginalError(analysis_media_issue)
+                settings = source._hmb_agent_generation_context(machine) or {}
+                self._hmb_run_audio_outputs = {row["generator"]: row["generate_audio"]
+                    for row in settings.get("sources", []) if type(row.get("generate_audio")) is bool}
         if hmb_request:
             if (
                 not self._hmb_lifecycle_is_live(lifecycle_generation)
@@ -7312,6 +7096,8 @@ class HMBAgentLibrary(_BaseAgent):
         """Run the native Agent for a verified, registered Prompt Shot."""
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
+        if self._hmb_native_only_enabled():
+            return (yield from super().process())
         origin = getattr(self, "_hmb_timing_origin", None)
         self._hmb_timing_started = origin if isinstance(origin, (int, float)) else time.monotonic()
         self._hmb_timing_finished = None
@@ -7563,9 +7349,6 @@ class HMBAgentLibrary(_BaseAgent):
                         outputs["output"] = final_text
                         if "logs" in outputs:
                             outputs["logs"] = ""
-                if (not native_failed and sanitizer_status == "clean" and isinstance(final_text, str)
-                        and self._hmb_run_policy_applied and getattr(self, "_hmb_text_only_fields", {})):
-                    final_text = _sw_finish_text_only_direction(final_text, self._hmb_text_only_fields)
                 self._hmb_suppress_visible_publication = False
                 if isinstance(final_text, str):
                     self._set_visible_output(final_text)
@@ -7685,28 +7468,9 @@ def _web_rerender_instruction(value, prompt):
 
 
 def _web_rerender_snapshots(media_snapshot, generation_settings, prompt):
-    if (
-        not isinstance(media_snapshot, dict)
-        or media_snapshot.get("schema") != "hmb-agent-reference-media"
-        or media_snapshot.get("version") != 1
-        or not isinstance(generation_settings, dict)
-    ):
-        raise ValueError("Web rerender source snapshot is invalid.")
-    media = copy.deepcopy(media_snapshot)
-    for kind in ("image", "video"):
-        records = media.get(kind + "s", [])
-        if not isinstance(records, list) or len(records) > 64:
-            raise ValueError("Web rerender source order is invalid.")
-        for index, record in enumerate(records, 1):
-            if (
-                not isinstance(record, dict)
-                or record.get("token") != f"@{kind}{index}"
-                or not isinstance(record.get("source"), str)
-                or not record["source"].strip()
-            ):
-                raise ValueError("Web rerender source identity is invalid.")
-        media[kind + "s"] = records
-    media["machine_sha256"] = _prompt_text_sha256(prompt)
+    if not isinstance(generation_settings, dict):
+        raise ValueError("Web rerender settings must be a mapping.")
+    media = {}
     allowed = {
         "model", "model_id", "task", "input_mode", "quality", "omni_reference_task_type",
         "duration", "duration_seconds", "duration_mode", "execution_expires_after", "priority",

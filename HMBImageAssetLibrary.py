@@ -3882,6 +3882,26 @@ def _registered_linked_shared_image(path: Path, resolved: Path, shared: Path) ->
     return False
 
 
+def resolve_render_import(reference: str, *, workflow=None) -> str:
+    """Resolve one selected IMAGE_IMPORT_IN reference in the owning workflow."""
+    if reference.startswith(("data:image/", "https://", "http://")):
+        return reference  # Media preparation validates the actual image bytes.
+    text = _decode_file_uri(reference)
+    if "://" not in text:
+        try:
+            path = Path(text)
+            if not path.is_absolute():
+                from griptape_nodes.files.file import File
+
+                file = File(text, workflow=workflow) if workflow is not None else File(text)
+                path = Path(file.resolve())
+            if path.is_absolute() and path.is_file() and path.suffix.casefold() in IMAGE_EXTENSIONS:
+                return str(path)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    raise ValueError("IMAGE_IMPORT_IN에서 선택한 원본 이미지 파일을 읽을 수 없습니다.")
+
+
 def require_registered_shared_image(value: Any) -> Path:
     """Resolve an image from the production registry before any transfer."""
     message = "소스 누락: 서버 프로젝트에 등록된 원본 이미지를 선택하세요."
@@ -7007,19 +7027,28 @@ def _safe_import_filename(
     return f"{stem[:180]}{extension}"
 
 
+def _import_original(asset: Dict[str, Any], media_value: Any) -> tuple[Path | None, bytes | None]:
+    """Resolve the connected file or the image bytes already supplied by its node."""
+    source = _local_import_source(asset, media_value)
+    if source is not None:
+        return source, None
+    if asset.get("media_ref_kind") in {"bytes", "embedded"}:
+        payload = _import_media_bytes(media_value)
+        if payload is not None:
+            return None, payload
+    raise ValueError("IMAGE_IMPORT_IN에 읽을 수 있는 원본 파일 또는 이미지 데이터를 연결하세요.")
+
+
 def _copy_import_to_project(
     asset: Dict[str, Any],
     media_value: Any,
     project_root: Path,
     target_folder: Any,
+    *,
+    original: tuple[Path | None, bytes | None] | None = None,
 ) -> Path:
     target_parent = _registration_folder_path(project_root, target_folder)
-    local_source = _local_import_source(asset, media_value)
-    payload = None if local_source is not None else _import_media_bytes(media_value)
-    if local_source is None and payload is None:
-        raise ValueError(
-            "This external image has no readable local or embedded payload to copy."
-        )
+    local_source, payload = original if original is not None else _import_original(asset, media_value)
     if local_source is not None:
         _verified_image_dimensions(local_source)
     else:
@@ -7071,7 +7100,10 @@ def _copy_import_to_project(
 def _register_external_file(asset, media, root, folder, project_id, record):
     root = _resolve_image_path(root, strict=True)
     parent = _registration_folder_path(root, folder)
-    source = require_registered_shared_image(_local_import_source(asset, media))
+    source, payload = _import_original(asset, media)
+    if source is not None and (_is_shared_unc_path(source) or source.is_relative_to(Path(_PREVIOUS_PROJECTS_ROOT))):
+        source = require_registered_shared_image(source)
+    embedded_digest = hashlib.sha256(payload).digest() if payload is not None else None
     filename = Path(_safe_import_filename(asset, media, source))
     numbered_name = re.compile(re.escape(filename.stem) + r"_[1-9][0-9]*" + re.escape(filename.suffix), re.I)
     # Choose or create the file and claim its registration in one shared
@@ -7102,8 +7134,7 @@ def _register_external_file(asset, media, root, folder, project_id, record):
                 left, right = _file_content_key(source), _file_content_key(candidate)
                 same = left[1] == right[1] and _image_content_digest(*left) == _image_content_digest(*right)
             else:
-                payload = _import_media_bytes(media)
-                same = payload is not None and hashlib.sha256(payload).digest() == _image_content_digest(*_file_content_key(candidate))
+                same = embedded_digest == _image_content_digest(*_file_content_key(candidate))
             if same:
                 destination = candidate
                 break
@@ -7111,7 +7142,7 @@ def _register_external_file(asset, media, root, folder, project_id, record):
             destination = parent / source.name
         created = destination is None
         if created:
-            destination = _copy_import_to_project(asset, media, root, folder)
+            destination = _copy_import_to_project(asset, media, root, folder, original=(source, payload))
         try:
             relative = destination.relative_to(root).as_posix()
             path, relative, _ = _resolve_project_asset_file(root, project_id, relative, allow_user_import_path=False)
@@ -11095,6 +11126,9 @@ class HMBImageAssetLibrary(DataNode):
         generation remains authoritative and suppresses this default request.
         """
 
+        # Publish the registered Shot identities independently of the asset scan.
+        # The router defers saved workflows until their hydration barrier closes.
+        _hmb_shot_routing.reconcile_shot_routing(self)
         self._ensure_scan_runtime_state()
         self._ensure_thumbnail_runtime_state()
         self._ensure_catalog_probe_runtime_state()
@@ -12012,6 +12046,8 @@ class HMBImageAssetLibrary(DataNode):
         current_identity = _shot_routing_catalog_identity(self._current_state(), normalized=True)
         if current_identity == token:
             self._hmb_last_reconciled_shot_catalog_identity = token
+            from _hmb_analysis_delivery import schedule_analysis_refresh
+            schedule_analysis_refresh(self)
 
     def _publish_completed_catalog_scan(
         self,

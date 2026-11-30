@@ -131,7 +131,9 @@ function renderPreview(source, slot) {
 
 const style = `
   .react-flow__node:has(.hmb-analysis .ha-content[data-locked-shot="true"]) [data-parameter-name="HMB_ANALYSIS_FILE"]{filter:grayscale(1);pointer-events:none;interactivity:inert}
-  .hmb-analysis .ha-content[data-locked-shot="true"]{filter:grayscale(1);color:#edf0f4}
+  .hmb-analysis [data-locked-shot="true"]{filter:grayscale(1)!important}
+.hmb-analysis :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
+.hmb-analysis .ha-content[data-locked-shot="true"]{filter:grayscale(1);color:#edf0f4}
   .hmb-analysis .ha-tabs button[data-locked-shot="true"]{--shot:#94a3b8!important;color:#edf0f4}
   .hmb-analysis [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}.hmb-analysis [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
   .hmb-analysis [data-locked-shot="true"] .ha-check{color:#e2e8f0}
@@ -432,7 +434,7 @@ ${escape(fieldText)}</textarea></label>
       <div class="ha-row ha-model-route" data-ha-key="settings">
         <label>분석 모델 <select data-model${disabled(editDisabled || !usable)}><option value="">${escape(state.default_model || "None")}</option><option value="gemini-4-carbon" title="운영 Broker 분석 모델"${carbonSelected ? " selected" : ""}>Gemini 4 Carbon</option><option value="gemini-4-argon" title="운영 Broker 분석 모델"${argonSelected ? " selected" : ""}>Gemini 4 Argon</option></select></label>
         ${role === "after" ? `<div class="ha-delivery" role="group" aria-label="전달 방식">
-          <label class="ha-results-toggle-wrap" title="체크하면 분석용 원본을 Agent와 Generator에서 제외합니다."><input type="checkbox" data-results-only aria-label="Agent에 분석 결과만 전달"${checked(resultsOnly)}${disabled(editDisabled)}><span class="ha-results-toggle-ui"><b>Agent에 분석 결과만 전달</b><em>${resultsOnly ? "ON" : "OFF"}</em></span></label>
+          <label class="ha-results-toggle-wrap" title="체크하면 Generator에 분석용 원본을 보내지 않습니다. Agent에는 분석 텍스트를 전달합니다."><input type="checkbox" data-results-only aria-label="Generator에서 분석 원본 제외"${checked(resultsOnly)}${disabled(editDisabled)}><span class="ha-results-toggle-ui"><b>Generator에서 분석 원본 제외</b><em>${resultsOnly ? "ON" : "OFF"}</em></span></label>
         </div>` : ""}
       </div>
       ${review}

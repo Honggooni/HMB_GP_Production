@@ -44,6 +44,18 @@ _PRIVATE_DRAFT_ID = re.compile(r"job-mybox-[a-f0-9]{32}")
 _ARK_DRAFT_ID = re.compile(r"cgt-[0-9]{14}-[a-z0-9]{1,32}")
 _CLOUD_PROOF = re.compile(r"hmb-v1=([a-f0-9]{64}):([1-9][0-9]{0,9})")
 _CLOUD_HOST = re.compile(r"[a-z0-9]{3,24}\.blob\.core\.windows\.net")
+_LEGACY_STOCK_FIELDS = {
+    "quality": "resolution",
+    "resolution": "resolution",
+    "aspect_ratio": "ratio",
+    "duration_seconds": "duration",
+    "draft": "draft",
+    "generate_audio": "generate_audio",
+    "watermark": "watermark",
+    "output_format": "output_format",
+    "return_last_frame": "return_last_frame",
+    "omni_reference_task_type": "omni_reference_task_type",
+}
 
 
 class PreparedStockSeedance(Seedance25VideoGeneration):
@@ -171,3 +183,16 @@ async def build_stock_request(
             envelope["hmb_generation_task"] = "First/Last Frame"
     envelope[STOCK_REQUEST_FIELD] = {"payload": payload, "cloud_proofs": proofs}
     return envelope
+
+
+def legacy_project_request(flat: Mapping[str, object], envelope: Mapping[str, object]) -> dict[str, object]:
+    """Project the Stock body onto the fields supported by an older Broker."""
+    native = envelope[STOCK_REQUEST_FIELD]["payload"]
+    result = dict(flat)
+    for field, stock_field in _LEGACY_STOCK_FIELDS.items():
+        if field in result and stock_field in native:
+            result[field] = native[stock_field]
+    # HMB proof URLs remain attached to their original slots. Stock payload
+    # construction already verified the exact role, order and underlying URLs.
+    result["prompt"] = native["content"][0]["text"]
+    return result

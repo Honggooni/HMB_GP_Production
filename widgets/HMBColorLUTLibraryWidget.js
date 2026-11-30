@@ -66,7 +66,8 @@ function projectOptions(state) {
 export function hmbColorLUTShotOptions(value) {
   const state = record(value), catalog = hmbColorLUTShotCatalog(state.shot_catalog);
   const selected = catalog.channel_uuid === state.shot?.channel_uuid && catalog.shots?.find((s) => s.shot_uuid === state.shot?.shot_uuid);
-  return [{ key: HMB_COLOR_LUT_ONLY_SHOT_VALUE, ...onlyShot(), number: 0, only: true, selected: !selected }, ...(catalog.shots || []).map((shot) => ({
+  return [{ key: HMB_COLOR_LUT_ONLY_SHOT_VALUE, ...onlyShot(), number: 0, only: true, selected: !selected }, ...(catalog.shots || []).filter(shot =>
+    shot.shot_uuid === selected?.shot_uuid || !(state.claimed_lut_shots || []).includes(shot.shot_uuid)).map((shot) => ({
     ...shot, channel_uuid: catalog.channel_uuid, key: `${catalog.channel_uuid}\u001f${shot.shot_uuid}`, only: false, selected: shot.shot_uuid === selected?.shot_uuid,
   }))];
 }
@@ -92,6 +93,8 @@ export function hmbColorLUTState(input = {}) {
   const projects = (Array.isArray(s.upload_projects) ? s.upload_projects : []).slice(0, 100).map(uploadProject).filter(Boolean);
   const manualReady = manualProject.id && projects.some(p => p.id === manualProject.id && p.name === manualProject.name) && source.path;
   return { schema_version: 1, revision: Math.max(0, Math.trunc(finite(s.revision))), language: s.language === "en" ? "en" : "ko",
+    shot_edit_locks: Array.isArray(s.shot_edit_locks) ? s.shot_edit_locks : [],
+    claimed_lut_shots: Array.isArray(s.claimed_lut_shots) ? s.claimed_lut_shots : [],
     shot, shot_catalog: catalog, project_id: clean(s.project_id), project: record(s.project), preset_name: clean(s.preset_name, 80), preset_id: clean(s.preset_id, 128), profiles,
     project_display_name: clean(s.project_display_name, 256),
     manual_project_display_name: clean(s.manual_project_display_name, 256),
@@ -315,6 +318,8 @@ export function hmbRenderColorLUTWidget(input = {}) {
     <small data-text="soundNote">${t.soundNote}</small>
   </div>`;
   return `<style>
+.hmb-color-lut[data-render-locked="true"] .cl-grade,.hmb-color-lut[data-render-locked="true"] .cl-output,.hmb-color-lut[data-render-locked="true"] [data-lut-shot-number]{filter:grayscale(1)!important}
+.hmb-color-lut :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmb-color-lut{--cl-accent:${accent};--cl-rgb:${accent.slice(1).match(/../g).map((x) => parseInt(x, 16)).join(",")};--cl-bg:#090c16;--cl-panel:#0f1726;--cl-line:#283347;--cl-muted:#a7b3c6;color:#e8eef7;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px;line-height:1.45;background:var(--cl-bg);border:1px solid rgba(var(--cl-rgb),.5);border-radius:11px;overflow:auto;width:100%;height:100%;min-height:640px;container-type:inline-size;color-scheme:dark;box-shadow:0 8px 24px #0004}
 .hmb-color-lut *{box-sizing:border-box}.hmb-color-lut [hidden]{display:none!important}.hmb-color-lut :is(button,input,select):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){font:inherit}.hmb-color-lut :is(button,select,input[type=text]):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){min-height:32px;border:1px solid #344057;border-radius:6px;background:#0b111d;color:#edf2fa;padding:5px 9px}.hmb-color-lut button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){cursor:pointer}.hmb-color-lut :disabled:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){opacity:.5;cursor:default}.hmb-color-lut :focus-visible:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){outline:2px solid var(--cl-accent);outline-offset:2px}.hmb-color-lut button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *)[aria-pressed=true]{border-color:var(--cl-accent);background:rgba(var(--cl-rgb),.19)}.hmb-color-lut label{min-width:0}
 .hmb-color-lut .cl-head{display:flex;align-items:center;gap:12px;padding:0 16px;height:68px;background:linear-gradient(90deg,rgba(var(--cl-rgb),.2),#090c16fa);border-bottom:1px solid rgba(var(--cl-rgb),.4)}.hmb-color-lut .cl-mark{flex:0 0 30px;width:30px;height:30px;display:grid;place-items:center;border:1px solid var(--cl-accent);border-radius:8px;color:var(--cl-accent);font-size:9px;font-weight:950;letter-spacing:.06em}.hmb-color-lut .cl-brand{flex:1;min-width:0;overflow:hidden}.hmb-color-lut .cl-brand strong{display:block;font-size:15px;font-weight:800;white-space:nowrap}.hmb-color-lut .cl-brand small{display:block;color:var(--cl-muted);font-size:9px;white-space:nowrap}.hmb-color-lut .cl-shot-shell{display:flex;gap:7px;align-items:center;flex:0 1 210px;width:210px;min-width:120px}.hmb-color-lut .cl-shot-shell>span{font-size:8px;color:var(--cl-muted);font-weight:900}.hmb-color-lut .cl-shot-shell select{width:100%;height:44px;font-size:13px;font-weight:800;border-color:rgba(var(--cl-rgb),.6);background:rgba(var(--cl-rgb),.1)}.hmb-color-lut option{background:#0b111d}.hmb-color-lut .cl-lang{height:30px;min-width:58px;font-size:12px;font-weight:800;border-color:rgba(var(--cl-rgb),.6)}
@@ -571,6 +576,12 @@ function hmbNativeUiImplementation(container, props = {}) {
     for (const el of all("[data-text]")) el.textContent = t[el.getAttribute("data-text")] || "";
     for (const el of all("[data-low]")) el.textContent = t.low[Number(el.getAttribute("data-low"))];
     for (const el of all("[data-high]")) el.textContent = t.high[Number(el.getAttribute("data-high"))];
+    const renderLocked = state.shot_edit_locks.some(lock =>
+      lock.channel_uuid === state.shot.channel_uuid && lock.shot_uuid === state.shot.shot_uuid);
+    root.setAttribute("data-render-locked", String(renderLocked));
+    for (const el of all(".cl-grade,.cl-sourcebar [data-action=browse_video],.cl-output input,.cl-output select,.cl-output button:not([data-action=cancel]),[data-action=browse_video]")) {
+      el.inert = renderLocked;
+    }
     const shot = q("[data-shot-selector]"), options = shotMarkup(state); if (shot.innerHTML !== options) shot.innerHTML = options;
     shot.value = hmbColorLUTShotOptions(state).find((s) => s.selected)?.key || HMB_COLOR_LUT_ONLY_SHOT_VALUE; shot.setAttribute("aria-label", t.shot);
     const badge = q("[data-lut-shot-number]");
@@ -649,7 +660,9 @@ function hmbNativeUiImplementation(container, props = {}) {
     upload.textContent = uploadLabels[state.web_upload.phase] || (state.audio_mix.enabled ? t.uploadSource : t.upload);
     q("[data-upload-reason]").textContent = groupReadOnlyDestination(state) ? t.groupBrowseOnly : (upload.hidden ? uploadDestinationHint(state) : state.web_upload.reason);
     q("[data-progress]").hidden = !busy; q("[data-progress]").value = state.status.progress;
-    q("[data-status]").textContent = localMessage || state.status.message || t.ready;
+    q("[data-status]").textContent = renderLocked
+      ? (state.language === "ko" ? "렌더 중 · 읽기 전용" : "Rendering · read only")
+      : localMessage || state.status.message || t.ready;
     const result = q("[data-result]"); result.textContent = t.result; result.hidden = !state.result.url; if (state.result.url && /^(https?:|blob:|\/)/i.test(state.result.url)) result.href = state.result.url; else { result.removeAttribute("href"); result.hidden = true; }
     for (const key of ["seek"]) q(`[data-${key}]`).setAttribute("aria-label", t[key]); canvas.setAttribute("aria-label", t.preview);
     q(".cl-before").hidden = mode === "graded"; q(".cl-after").hidden = mode === "original"; q(".cl-seam").hidden = mode !== "compare"; q(".cl-seam").style.left = `${wipe * 100}%`;
@@ -789,6 +802,9 @@ function hmbNativeUiImplementation(container, props = {}) {
       if (disposed) return;
       latestProps = nextProps; const incoming = hmbColorLUTState(nextProps), sameShot = incoming.shot.channel_uuid === state.shot.channel_uuid && incoming.shot.shot_uuid === state.shot.shot_uuid;
       const previousResponseState = responseStateKey();
+      // Permissions are live even when an older settings revision is in flight.
+      state.shot_edit_locks = incoming.shot_edit_locks;
+      state.claimed_lut_shots = incoming.claimed_lut_shots;
       if (incoming.project_id !== state.project_id) {
         // Project selection belongs to ImageAsset. A local slider revision may
         // run ahead while its debounce is pending, so compare host revisions
@@ -824,7 +840,10 @@ function hmbNativeUiImplementation(container, props = {}) {
               (shot) => `${incoming.shot_catalog.channel_uuid}\u001f${shot.shot_uuid}` === pendingShot.targetKey,
             );
           const catalogAdvanced = Number(incoming.shot_catalog.generation || 0) > Number(state.shot_catalog.generation || 0);
-          if (!targetAvailable && catalogAdvanced) {
+          const claimed = (incoming.shot_catalog.shots || []).some(shot =>
+            pendingShot.targetKey === `${incoming.shot_catalog.channel_uuid}\u001f${shot.shot_uuid}` &&
+            incoming.claimed_lut_shots.includes(shot.shot_uuid));
+          if (claimed || (!targetAvailable && catalogAdvanced)) {
             pendingShot = null;
             settingsCache.set(cacheKey(), copy(state.settings)); state = incoming; settingsCache.set(cacheKey(), copy(state.settings));
             acceptResponseState(previousResponseState);

@@ -216,6 +216,33 @@ def build_0132(source: str, components: str, basket: str) -> str:
     components = replace_once(components, "const isCurrent = () => controller.current &&",
                               "const isCurrent = () => controller.current && nO.getState().workflowId === originId &&")
     transport = """const hmb132Toast = p;
+let hmb132WorkflowSessionWait;
+function hmb132BindSession(sessionId) {
+  Nt.setSessionId(sessionId);
+  if (sessionId) hmb132WorkflowSessionWait?.finish();
+}
+function Le(fields) {
+  if (Nt.getSessionId()) return hmb132ListWorkflows(fields);
+  if (!hmb132WorkflowSessionWait) {
+    let finish;
+    const promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        hmb132WorkflowSessionWait = undefined;
+        reject(new Error("작업공간 세션 연결을 확인해 주세요."));
+      }, 15000);
+      finish = () => {
+        clearTimeout(timer);
+        hmb132WorkflowSessionWait = undefined;
+        resolve();
+      };
+    });
+    hmb132WorkflowSessionWait = {promise, finish};
+  }
+  return hmb132WorkflowSessionWait.promise.then(() => {
+    if (!Nt.getSessionId()) throw new Error("작업공간 세션 연결이 해제되었습니다.");
+    return hmb132ListWorkflows(fields);
+  });
+}
 function hmb132Request(type, payload, options) {
   const id = nO.getState().workflowId;
   if (id) return Nt.forWorkflow(id).request(type, payload, options);
@@ -224,6 +251,10 @@ function hmb132Request(type, payload, options) {
   }
   return Promise.reject(new Error("작업공간 연결을 확인해 주세요."));
 }"""
+    patch("Tn as Le,Tr as Re", "Tn as hmb132ListWorkflows,Tr as Re")
+    patch("onSessionState:e=>Nt.setSessionId(e.sessionId)", "onSessionState:e=>hmb132BindSession(e.sessionId)")
+    patch("Nt.setSessionId(e.config.sessionId??null),e.config",
+          "hmb132BindSession(e.config.sessionId??null),e.config")
     # Invalidate pending deletes and connection actions as soon as the active
     # tab changes, before React can dispose the previous canvas layout.
     root = ("function DBn(){Y.useLayoutEffect(()=>nO.subscribe((next,previous)=>{"

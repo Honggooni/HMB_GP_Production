@@ -107,8 +107,9 @@ class NativeTransport(unittest.TestCase):
         self.structured_field = "instruction"
         self.patchers = ExitStack()
         self.patchers.enter_context(mock.patch.object(asset_module, "_PREVIOUS_PROJECTS_ROOT", server_projects.as_posix()))
+        native_get = hmb._BaseAgent.get_parameter_value
         self.patchers.enter_context(mock.patch.object(hmb._BaseAgent, "get_parameter_value",
-            lambda _self, name: self.values.get(name)))
+            lambda _self, name: self.values[name] if name in self.values and _self is self.node else native_get(_self, name)))
         self.patchers.enter_context(mock.patch.object(hmb._BaseAgent, "get_parameter_list_value",
             lambda _self, name: ([{"name": "caller", "rules": ["Keep caller-owned rule."]}] if name == "rulesets"
                 else [{"tool_type": "Calculator"}] if name == "tools" else [])))
@@ -167,7 +168,7 @@ class NativeTransport(unittest.TestCase):
         self.assertEqual(steps, 1)
         return returned
 
-    def assert_bound(self, *, pixels=1):
+    def assert_bound(self):
         self.assertEqual(len(self.captured), 1)
         body = self.captured[0]
         self.assertEqual(body["model"], VISION_MODEL_CHOICES[0])
@@ -178,21 +179,12 @@ class NativeTransport(unittest.TestCase):
         self.assertIn(self.node._hmb_runtime_prompt, texts)
         self.assertIn(LITERAL, texts)
         self.assertIn('"zero":0,"off":false,"unset":""', texts)
-        self.assertEqual(texts.count(hmb._AGENT_ENGLISH_OUTPUT_CONTRACT), 1)
-        self.assertIn('"resolution":"480p"', texts)
-        self.assertIn('"generate_audio":false', texts)
         self.assertIn("Keep caller-owned rule.", serialized)
         for rule in self.node._hmb_policy_rules + self.node._hmb_binding_rules:
             self.assertEqual(serialized.count(json.dumps(rule, ensure_ascii=False)[1:-1]), 1)
         self.assertIn("prior authored input", serialized)
-        images = [] if isinstance(current, str) else [p for p in current if p["type"] == "image_url"]
-        self.assertEqual(len(images), pixels)
-        if images:
-            encoded = images[0]["image_url"]["url"]
-            self.assertTrue(encoded.startswith("data:image/png;base64,"))
-            with Image.open(io.BytesIO(base64.b64decode(encoded.split(",", 1)[1]))) as frame:
-                self.assertEqual(frame.size, (4, 3))
-                self.assertEqual(frame.convert("RGB").getpixel((0, 0)), (233, 14, 75))
+        if isinstance(current, list):
+            self.assertTrue(all(part["type"] == "text" for part in current))
         self.assertNotIn(str(self.image), serialized)
         self.assertIn("calculate", serialized)
         self.assertEqual(self.values["additional_context"]["zero"], 0)
@@ -246,11 +238,37 @@ class NativeTransport(unittest.TestCase):
         self.assertEqual(analysis["items"][0]["observation"], observation)
         self.assertEqual(analysis["items"][0]["start_source_seconds"], 0)
         self.assertEqual(analysis["source_reference"], "@video2")
-        self.assertEqual(text.count(hmb._AGENT_ENGLISH_OUTPUT_CONTRACT), 1)
         self.assertNotIn("\ufffd", text)
         self.assertEqual(result.output, self.final_text)
         self.assertEqual(self.node.parameter_output_values["output"], self.final_text)
         self.assertFalse(ATTEMPTS)
+
+
+    def test_explicit_only_native_execution(self):
+        self.node._clear_hmb_runtime_policy()
+        self.node.set_parameter_value(hmb._AGENT_WIDGET_PARAMETER, {"execution_mode":"only"})
+        self.assertTrue(self.node._hmb_native_only_enabled())
+        self.assertFalse(self.node._hmb_shot_manager_enabled())
+        self.assertFalse(self.node._hmb_shot_channel_subscription()["enabled"])
+        self.values["prompt"] = "Direct native input"
+        with mock.patch.object(self.node, "_load_hmb_rules", side_effect=AssertionError("Shot policy accessed")), mock.patch.object(self.node,"_refresh_agent_shot_route", side_effect=AssertionError("Shot route accessed")):
+            asyncio.run(self.node.aprocess())
+        self.assertEqual(self.node.parameter_output_values["output"], FINAL)
+        self.assertEqual(len(self.captured), 1)
+        body=json.dumps(self.captured[0],ensure_ascii=False)
+        self.assertIn("Direct native input", body)
+        self.assertIn("Keep caller-owned rule.", body)
+        self.assertNotIn("private-project-scope", body)
+
+    def test_only_selection_replay_and_return_to_shot(self):
+        node = hmb.HMBAgentLibrary(name="Replay Only")
+        self.assertFalse(node._hmb_native_only_enabled())
+        saved = {**node._hmb_widget_value(), "execution_mode":"only"}
+        node.set_parameter_value(hmb._AGENT_WIDGET_PARAMETER, saved, initial_setup=True)
+        self.assertTrue(node._hmb_native_only_enabled())
+        self.assertFalse(node._hmb_shot_channel_subscription()["enabled"])
+        node.set_parameter_value(hmb._AGENT_WIDGET_PARAMETER, {**saved,"execution_mode":"shot"})
+        self.assertTrue(node._hmb_shot_manager_enabled())
 
     def test_current_structured_output_and_native_tools(self):
         self.values["output_schema"] = {"type": "object", "properties": {"instruction": {"type": "string"}},
@@ -304,10 +322,9 @@ class NativeTransport(unittest.TestCase):
             model=VISION_MODEL_CHOICES[0], base_url="https://offline-fixture.invalid/v1", api_key="offline-never-sent")
         result = self.run_native()
         self.assertEqual(result.output, FINAL)
-        self.assert_bound(pixels=0)
-        self.assertEqual(self.node._hmb_reference_observation["status"], "no_vision_driver")
+        self.assert_bound()
 
-    def test_verified_shot_missing_image_stops_before_native_request(self):
+    def test_verified_shot_missing_image_keeps_text_inference(self):
         machine = self.node._hmb_runtime_prompt
         missing = str(Path(self.temporary.name) / "unavailable.png")
         self.snapshot["images"][0]["token"] = "@image1"
@@ -319,21 +336,17 @@ class NativeTransport(unittest.TestCase):
                     "reference_media": self.snapshot}
         source = hmb._HMBAgentShotSource(self.source, document, subscription)
         setattr(self.node, hmb._VERIFIED_PROMPT_SOURCE_ATTRIBUTE, source)
-        with self.assertRaisesRegex(RuntimeError, "Protected native Agent scheduler step failed"):
-            self.run_native()
-        self.assertEqual(self.node._hmb_native_failure_code, "SHOT_IMAGE_UNAVAILABLE")
-        self.assertEqual(self.captured, [])
-        self.assertIn("@image2", self.node._hmb_reference_observation["unobserved_media_tokens"])
+        with mock.patch.object(media, "augment_prompt", side_effect=AssertionError("media access")):
+            self.assertEqual(self.run_native().output, FINAL)
+        self.assert_bound()
 
-    def test_private_local_image_stops_before_native_model_post(self):
+    def test_private_local_image_is_not_read_for_inference(self):
         private_image = Path(self.temporary.name) / "private-image.png"
         private_image.write_bytes(self.image.read_bytes())
         self.snapshot["images"][0]["source"] = str(private_image)
-        with self.assertRaisesRegex(RuntimeError, "Protected native Agent scheduler step failed"):
-            self.run_native()
-        self.assertEqual(self.node._hmb_native_failure_code, "SHOT_IMAGE_UNAVAILABLE")
-        self.assertEqual(self.captured, [])
-        self.assertFalse(ATTEMPTS)
+        with mock.patch.object(media, "augment_prompt", side_effect=AssertionError("media access")):
+            self.assertEqual(self.run_native().output, FINAL)
+        self.assert_bound()
 
     def test_untrusted_state_shape_cannot_activate_binary_transport(self):
         state = SimpleNamespace(model=ModelConfig(provider=ModelProvider.GRIPTAPE_CLOUD, model=VISION_MODEL_CHOICES[0]))
@@ -405,30 +418,28 @@ class NativeTransport(unittest.TestCase):
             sound.writeframes(b"\x10\x00" * 16000)
         return {"kind": "audio", "path": str(path), "source_id": "fixture-audio", "start": .1, "end": .6}
 
-    def test_opted_original_audio_reaches_native_agent_once(self):
+    def test_analysis_audio_keeps_agent_text_only(self):
         original = self.audio_original_fixture()
         self.values["model"] = "gemini-2.5-flash"
         with mock.patch("_hmb_analysis_delivery.get_analysis_originals", return_value=[original]) as getter:
             self.assertEqual(self.run_native().output, FINAL)
-        getter.assert_called_once_with(self.source, channel_uuid="fixture-channel",
-                                       shot_uuid="fixture-shot", preview=False)
-        user = [row for row in self.captured[0]["messages"] if row["role"] == "user"][-1]
-        self.assertEqual(sum(part["type"] == "input_audio" for part in user["content"]), 1)
-        self.assertIn("@analysis_original", json.dumps(user))
-        self.assertNotIn(original["path"], json.dumps(user, ensure_ascii=False).replace("\\\\", "\\"))
+        getter.assert_not_called()
+        user = [msg for msg in self.captured[0]["messages"] if msg["role"] == "user"][-1]
+        content = user["content"]
+        self.assertTrue(isinstance(content, str) or all(p["type"] == "text" for p in content))
+        self.assertNotIn(original["path"], str(user))
 
-    def test_unsupported_audio_model_stops_before_native_request(self):
+
+    def test_text_model_can_infer_without_analyzer_audio(self):
         original = self.audio_original_fixture()
         self.values["model"] = "claude-sonnet-5"
         with mock.patch("_hmb_analysis_delivery.get_analysis_originals", return_value=[original]) as getter:
-            with self.assertRaisesRegex(RuntimeError, "Protected native Agent scheduler step failed"):
-                self.run_native()
-        getter.assert_called_once_with(self.source, channel_uuid="fixture-channel",
-                                       shot_uuid="fixture-shot", preview=False)
-        self.assertEqual(self.captured, [])
-        self.assertEqual(self.node._hmb_native_failure_code, "ANALYSIS_AUDIO_UNSUPPORTED")
-        self.assertIn("음원 입력을 지원하지 않습니다",
-                      hmb._hmb_execution_failure_message(self.node._hmb_native_failure_code))
+            self.assertEqual(self.run_native().output, FINAL)
+        getter.assert_not_called()
+        user = [msg for msg in self.captured[0]["messages"] if msg["role"] == "user"][-1]
+        content = user["content"]
+        self.assertTrue(isinstance(content, str) or all(p["type"] == "text" for p in content))
+        self.assertNotIn(original["path"], str(user))
 
 
 if __name__ == "__main__":

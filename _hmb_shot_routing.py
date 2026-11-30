@@ -765,6 +765,12 @@ def _resolve_shot_owner(node: Any, kind: str, channel_uuid: str, shot_uuid: str)
 
 
 def _same_flow_nodes(node: Any) -> tuple[str, list[Any]]:
+    """Resolve same-flow events against the owner's workflow, including worker callbacks."""
+    with _shot_edit_workflow(node):
+        return _registered_flow_nodes(node)
+
+
+def _registered_flow_nodes(node: Any) -> tuple[str, list[Any]]:
     """Return registered nodes from exactly the caller's retained-mode flow."""
 
     try:
@@ -1353,6 +1359,10 @@ def _schedule_post_reconcile(node: Any, *, phase: str) -> bool:
         current = node_ref()
         if current is None:
             return
+        with _shot_edit_workflow(current):
+            run_registered_attempt(current, attempt)
+
+    def run_registered_attempt(current: Any, attempt: int) -> None:
         with _ROUTING_LOCK:
             if _POST_REGISTRATION_PENDING.get(current) is not pending:
                 return
@@ -1431,7 +1441,12 @@ def _schedule_post_reconcile(node: Any, *, phase: str) -> bool:
                 )
                 if callable(discovery):
                     try:
-                        discovery()
+                        result = discovery()
+                        if isinstance(result, dict) and result.get("code") in {
+                            "not_registered", "reentrant", "hydration_pending",
+                        } and attempt + 1 < _POST_REGISTRATION_MAX_ATTEMPTS:
+                            queue_delayed_attempt(attempt + 1)
+                            return
                     except Exception:
                         pass
             clear_pending(current)
@@ -1765,6 +1780,13 @@ def _clear_hmb_route(
         item_source_parameter = str(getattr(item, "source_parameter_name", ""))
         if source_name not in subscriptions or item_source_parameter != source_parameter:
             continue
+        if target_parameter == "prompt" and source_parameter == "output":
+            # The public wire between two Only nodes belongs to the user.
+            source = subscriptions[source_name]
+            native_only = getattr(source.node, "_hmb_native_only_enabled", None)
+            target_mode = getattr(target, "_hmb_seedance_execution_mode", None)
+            if source.kind == KIND_AGENT and callable(native_only) and native_only() and callable(target_mode) and target_mode() == "only":
+                continue
         if not _delete_connection(item, target):
             return removed, "unable to clear stale HMB route"
         removed += 1
@@ -2918,6 +2940,10 @@ def reconcile_shot_routing(
                                 )
                             except Exception:
                                 pass
+                    if recipient.kind == KIND_COLOR_LUT and not recipient.channel_uuid:
+                        prepare_initial = getattr(recipient.node, "_hmb_prepare_initial_shot_selection", None)
+                        if callable(prepare_initial):
+                            prepare_initial(source.shot_uuid)
                     if recipient.kind == KIND_FINISH_LOOK and not recipient.channel_uuid:
                         prepare_initial = getattr(
                             recipient.node,
@@ -3527,6 +3553,9 @@ def reconcile_shot_routing(
                         try:
                             finalize_initial()
                         except Exception as exc:
+                            if _hmb_source_is_preparing(exc):
+                                _notify_status(prompt.node, ok=True, code="source_preparing")
+                                continue
                             detail = _clean(exc, 256) or exc.__class__.__name__
                             failures.append(
                                 f"{prompt.node_name}: initial_sync_failed: {detail}"

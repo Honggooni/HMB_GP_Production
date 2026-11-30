@@ -1196,10 +1196,10 @@ def _git_override_apply_active_unlocked() -> dict:
 
 EDITOR_0130_OVERLAY_INPUTS = {
     "tools/hmb_editor_0130_header.py": "75e6bec05306df685a3bb9457dcba1f6d5a1d6ab5503cba4e4853b69bfe63cee",
-    "tools/restore_rodong_local_editor.py": "36c17d8a81c5015bf802543f46d2d86c73a43dec926ae4e4bec328a144b6dbc7",
-    "tools/hmb_rodong_editor_0130.py": "41b870614599db533344254fc3afd06eed7e8669f15f25ee04536d0f4430c9ed",
+    "tools/restore_rodong_local_editor.py": "c1daad3191de72374286351a841b35dc16e0546a7f4647a1548fa19b3edc16f7",
+    "tools/hmb_rodong_editor_0130.py": "5c36fe9ce091ee87e7da871adab4c091f980bd069fcbfd0f1f9d5d1dfa38bac0",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
-    "resources/editor/hmb-header-0130.js": "488c40fdb65327be7f30c74a2e33203aa2e29948ad66b6c2c894fd5a35c54a04",
+    "resources/editor/hmb-header-0130.js": "e9dd5bf7135aa7788e4f22f13dc7fa18f8a829a1a7c7cfe3aa1ca92ab6f61981",
     "resources/editor/hmb-rodong-editor-0130.js": "87a8b9b8deeb6410c43198c48c24bb69e08285a3c0efce858545bbf492d07354",
     "resources/editor/hmb-continue-work-art.js": "419ba13a410851923241a8ec8bafa5f17c0d4cbf22162ca5b21216f05514c411",
     "resources/editor/hmb-continue-work-01-10.webp": "2b0f9df9cb56c9efda1e972010e5ea68ef9130f7791c2ee4301de084d03626d5",

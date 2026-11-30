@@ -220,16 +220,56 @@ async def verify_recovery():
         node._restore_generation_recovery_preview()
         node.parameter_output_values.update(
             generation_id=terminal_id, generation_status="failed",
-            provider_response={"status": "failed", "terminal": True, "error_details": original_error},
+            provider_response={"id": terminal_id, "status": "failed", "terminal": True, "error_details": original_error},
         )
         bridge = SavedLookupFailureBridge(target._BrokerError("test lookup failure", status_code=code))
         node._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
         await node._refresh_async()
         details = node._set_status_results.call_args.kwargs["result_details"]
         assert expected in details and original_error in details and terminal_id in details
+        assert details.index(expected) < details.index("Saved result:") < details.index(original_error)
         assert bridge.create_count == 0 and set(bridge.lookups) == {terminal_id}
         checkpoint = node._generation_recovery_state()
         assert checkpoint["terminal"] is True and checkpoint["task_id"] == terminal_id
+
+    # The render failure must survive reopening even when the original Broker
+    # response is gone and a subsequent lookup returns an ownership-safe 404.
+    node = node_with_checkpoint(terminal_id, "broker_task")
+    confirmed = ResponseBridge({"job_id": terminal_id, "status": "failed", "error": original_error})
+    node._ensure_broker_connected = mock.AsyncMock(return_value=confirmed)
+    await node._refresh_async()
+    checkpoint = json.loads(json.dumps(node._generation_recovery_state()))
+    assert original_error in checkpoint["terminal_diagnostic"]["error_details"]
+    node._set_generation_recovery_checkpoint(stage="terminal", task_id=terminal_id, task_identity="broker_task",
+                                            status="failed", terminal=True, terminal_task={"status": "failed"})
+    checkpoint = json.loads(json.dumps(node._generation_recovery_state()))
+    assert original_error in checkpoint["terminal_diagnostic"]["error_details"]
+    reopened = node_with_checkpoint(task_id="")
+    reopened.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, checkpoint)
+    reopened._restore_generation_recovery_preview()
+    assert original_error in reopened.parameter_output_values["provider_response"]["error_details"]
+    restored_checkpoint = reopened._generation_recovery_state()
+    missing = SavedLookupFailureBridge(target._BrokerError("조회 가능한 영상 작업이 없습니다.", status_code=404))
+    reopened._ensure_broker_connected = mock.AsyncMock(return_value=missing)
+    await reopened._refresh_async()
+    details = reopened._set_status_results.call_args.kwargs["result_details"]
+    assert "HTTP 404" in details and "project access" in details and original_error in details
+    assert missing.lookups == [terminal_id] and missing.create_count == 0
+    assert reopened._generation_recovery_state() == restored_checkpoint
+
+    # A new canonical task is never assigned the preceding job's diagnostics.
+    reopened._set_generation_recovery_checkpoint(stage="terminal", task_id="job-other", task_identity="broker_task",
+                                                status="failed", terminal=True)
+    assert "terminal_diagnostic" not in reopened._generation_recovery_state()
+
+    active = node_with_checkpoint("job-unconfirmed", "broker_task")
+    missing = SavedLookupFailureBridge(target._BrokerError("missing", status_code=404))
+    active._ensure_broker_connected = mock.AsyncMock(return_value=missing)
+    await active._refresh_async()
+    details = active._set_status_results.call_args.kwargs["result_details"]
+    assert "HTTP 404" in details and "render status is unconfirmed" in details
+    assert active._generation_recovery_state()["status"] == "running"
+    assert missing.lookups == ["job-unconfirmed"] and missing.create_count == 0
 
     # The canonical failed job recovered after an unknown POST unlocks Run,
     # while keeping the ID as terminal history. Refresh never creates a job.

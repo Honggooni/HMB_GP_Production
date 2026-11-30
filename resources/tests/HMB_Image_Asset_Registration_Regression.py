@@ -292,21 +292,23 @@ try:
         assert not (project_root / "external_source.png").exists()
         assert manifest_path.read_bytes() == manifest_before_root_rejection
 
-    for source in (test_root / "private_source.png", source_root / "unregistered_server_source.png"):
-        source.write_bytes(PNG_1X1)
-        rejected_state, rejected_media = asset_library._merge_import_input(registered_state, [str(source)])
+    unregistered_shared = source_root / "unregistered_server_source.png"
+    unregistered_shared.write_bytes(PNG_1X1)
+    for value, reason in ((str(unregistered_shared), "서버 프로젝트에 등록된 원본"),
+                          ("https://example.invalid/remote.png", "읽을 수 있는 원본 파일")):
+        rejected_state, rejected_media = asset_library._merge_import_input(registered_state, [value])
         rejected_asset = next(item for item in rejected_state["assets"] if item["source_kind"] == "user")
-        rejected_request = dict(import_request, request_id=f"reject-{source.stem}",
+        rejected_request = dict(import_request, request_id="reject-unverified-import",
                                 asset_library_id=rejected_asset["asset_library_id"],
                                 source_uid=rejected_asset["source_uid"])
         try:
             register_import(rejected_state, rejected_request, rejected_media)
         except ValueError as exc:
-            assert "서버 프로젝트에 등록된 원본" in str(exc)
+            assert reason in str(exc)
         else:
-            raise AssertionError("A private or unregistered source cannot be copied into the shared project.")
+            raise AssertionError("An unregistered shared source or an unresolved URL cannot be registered.")
         assert manifest_path.read_bytes() == manifest_before_root_rejection
-        assert not (project_root / "Environment" / "Background" / source.name).exists()
+        assert not (project_root / "Environment" / "Background" / Path(value).name).exists()
 
     imported_registered = register_import(
         imported_state,
@@ -477,21 +479,17 @@ try:
         "image_sub_type": "Full Appearance",
         "custom_source_type": "",
     }
-    manifest_before_embedded = manifest_path.read_bytes()
-    try:
-        register_import(embedded_state, embedded_request, embedded_media)
-    except ValueError as exc:
-        assert "서버 프로젝트에 등록된 원본" in str(exc)
-    else:
-        raise AssertionError("Embedded local bytes cannot be registered as a server original.")
+    embedded_registered = register_import(embedded_state, embedded_request, embedded_media)
     embedded_copy = (
         project_root
         / "Character Appearance"
         / "Full body - full appearance"
         / "generated_frame.png"
     )
-    assert not embedded_copy.exists()
-    assert manifest_path.read_bytes() == manifest_before_embedded
+    assert embedded_copy.read_bytes() == PNG_1X1
+    assert embedded_registered["asset_registration_result"]["ok"]
+    embedded_relative = embedded_copy.relative_to(project_root).as_posix()
+    assert asset_library._read_asset_manifest(project_root)[embedded_relative.casefold()]["import_source_uid"] == embedded_asset["source_uid"]
 
     # A freshly imported image starts unclassified. The backend can preserve an
     # explicit unclassified record for compatibility, while the UI requires the
@@ -896,6 +894,26 @@ try:
         assert (case/folder/(stem+".png")).read_bytes() == PNG_1X1
     assert [saved[f]["image_name"] for f in folders] == [stem, f"{stem} [BG/e202]", "사용자 지정 이름"]
     assert saved[folders[0]]["asset_id"] == stem
+
+    # The workstation file stays outside the shared project until an explicit Add.
+    workstation = test_root / "workstation-original.png"
+    workstation.write_bytes(PNG_1X1)
+    connected, data = asset_library._merge_import_input(live, [str(workstation)])
+    uid, = data
+    imported = next(item for item in connected["assets"] if item["source_uid"] == uid)
+    assert imported["source_kind"] == "user" and imported["registered"] is False
+    relative = f"{folders[2]}/{workstation.name}"
+    future_file = case / relative
+    assert not future_file.exists()
+    live = register_import(connected, dict(import_request, request_id="add-workstation-original",
+        project_uid=connected["project_uid"], asset_library_id=imported["asset_library_id"],
+        source_uid=uid, target_folder=folders[2], image_name="External Workstation Original",
+        asset_id="WorkstationOriginal"), data)
+    assert live["asset_registration_result"]["ok"] and future_file.read_bytes() == PNG_1X1
+    selected = asset_library._resolve_selected_assets(live)["resolved"]
+    assert any(item["relative_path"] == relative for item in selected)
+    assert asset_library._read_asset_manifest(case)[relative.casefold()]["import_source_uid"] == uid
+    assert workstation.read_bytes() == PNG_1X1
 finally:
     shutil.rmtree(test_root, ignore_errors=True)
 

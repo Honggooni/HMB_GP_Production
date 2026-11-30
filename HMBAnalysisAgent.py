@@ -558,6 +558,20 @@ class HMBAnalysisAgent(DataNode):
             return {}
         return row
 
+    def _image_catalog(self):
+        from _hmb_connection_management import relationship_suspended
+
+        flow, nodes = _same_flow_nodes(self)
+        if not flow or self not in nodes:
+            return {}
+        image_class = _registered_node_class("HMBImageAssetLibrary")
+        sources = [node for node in nodes if type(node) is image_class
+                   and not getattr(node, "_hmb_node_deleted", False)
+                   and not relationship_suspended(node, self)]
+        if len(sources) != 1:
+            return {}
+        return _normalize_catalog(sources[0]._hmb_shot_routing_catalog())
+
     def _refresh_sources(self, *, preserve_results: bool = False, page_only: bool = False) -> None:
         self._ensure_registered_role()
         with self._lock:
@@ -568,6 +582,7 @@ class HMBAnalysisAgent(DataNode):
             expected_active = self._active
         channel, shot = expected_active
         catalogs = self._registered_catalogs()
+        image_catalog = self._image_catalog()
         if preserve_results and channel and shot and self._exact_owner(catalogs, channel, shot) is None:
             catalogs = []  # Keep the saved selection while its connection is absent.
         channels = {catalog["channel_uuid"] for _, catalog in catalogs}
@@ -579,6 +594,9 @@ class HMBAnalysisAgent(DataNode):
             other["number"] == row["number"] or other["shot_uuid"] == row["shot_uuid"]
             for other in all_rows
         ) == 1]
+        if image_catalog and (not preserve_results or not channel or channel == image_catalog["channel_uuid"]):
+            channel = image_catalog["channel_uuid"]
+            rows = image_catalog["shots"]
         rows.sort(key=lambda row: row["number"])
         owner = None
         if rows:
@@ -589,7 +607,10 @@ class HMBAnalysisAgent(DataNode):
             if self._active != expected_active:
                 return
             if owner is None:
-                self._catalog, self._sources, self._selected_source = {}, [], {}
+                self._catalog = {"channel_uuid": channel, "shots": rows} if rows else {}
+                if rows:
+                    self._active = (channel, shot)
+                self._sources, self._selected_source = [], {}
                 self._default_model = None
                 self._preview_request = None
                 return
@@ -905,7 +926,9 @@ class HMBAnalysisAgent(DataNode):
             self._publish()
 
         try:
-            loop.call_soon_threadsafe(refresh)
+            from _hmb_shot_routing import _shot_edit_workflow
+            with _shot_edit_workflow(self):
+                loop.call_soon_threadsafe(refresh)
         except RuntimeError:
             with self._lock:
                 self._refresh_queued = False
@@ -1335,7 +1358,9 @@ class HMBAnalysisAgent(DataNode):
         key = _scope(channel, shot)
         owner = self._exact_owner(self._registered_catalogs(), channel, shot)
         if owner is None:
-            raise _AnalysisStateError("현재 샷의 Prompt 리모트 연결을 확인하세요.")
+            catalog = self._image_catalog() if action == "select_shot" else {}
+            if channel != catalog.get("channel_uuid") or not any(row["shot_uuid"] == shot for row in catalog.get("shots", [])):
+                raise _AnalysisStateError("현재 샷의 Prompt 리모트 연결을 확인하세요.")
         if action not in ("select_shot", "cancel"):
             self._require_editable_shot(channel, shot)
         with self._lock:

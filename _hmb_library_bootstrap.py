@@ -234,7 +234,17 @@ _HMB_EDITOR_0130_ENTRY_SHA256 = "2fa27383826cec99c81d4784643aa658d5ab797821cd741
 
 
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("a12e2180ba51172957ccdb3da97388dc3c5fae1e955ab5a6d263d443653dd87b",
+     "b8f6c9b6dfddfda8b2dcf8ce98e730d697e47cb5ab4923eb7a8db2929226158b"),
+    ("23cdf9247a9a5124833835a5fb5c5f5e0176e28ed9652f1f3fa61f8866b5f49e",
+     "aca8b7a3768a79632b84e2cc3a59249f06c99701778618090d21457a2e3655d9"),
+    ("3db77b43a06965b6e73fa1d034772cfdeac5dd8ef6d28f52929999bb3a5064bc",
+     "f8584e60977a731365a428d2a320871b1449e8c6cdba944f3f2e46ab9074441f"),
+    ("f45254dc0aac1741e5ceeb9888171cdcf8483a567ebc580d34ad60d6ee0ca2d5",
+     "a96dd863a5268ef9f3d423ed96b563e3071c77ba89188aba150c9bc07f65f6bf"),
     (_HMB_EDITOR_0130_ENTRY_SHA256, _HMB_EDITOR_0130_OVERLAY_SHA256),
+    ("a0d9a43c9201edaa942befa3b7d5efcb2751f49b5c13b08cfabe3b75e5db102f",
+     "119a6916510e365c08e56ecd90da9807a7d8b3808d79c3b70b9f1f3e75cc245c"),
     ("5ee4187030752f343ec9851f157bed84d31cd5c0d49dd4da36ad4011dfb09dbd",
      "a66b4418781b1f850b93011cd2868a0cb5bb0cb5329546d9016f31b9542c255a"),
     ("e1805f017291eac8139569f6f79cba33b1e0189cf00babd6e19788d065c5a88d",
@@ -2178,6 +2188,9 @@ class _Registration:
                     and _kind_metadata(node) == "HMBImageAssetLibrary"):
                 with self.lock:
                     self.loaded_image_nodes.add(node)
+                from _hmb_legacy_shared_media import capture_saved_image_dimensions
+
+                capture_saved_image_dimensions(node, request.value)
             if (request.parameter_name == "bash_image"
                     and "fields" in getattr(type(request), "__dataclass_fields__", {}) and request.fields is None
                     and is_loading_workflow() is True and _kind_metadata(node) == _BASH_NODE_TYPE

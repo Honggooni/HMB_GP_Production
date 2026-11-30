@@ -50,7 +50,7 @@ from _hmb_native_agent.utils.cloud_credential_utils import (
     missing_credential_error,
     resolve_cloud_api_key,
 )
-from _hmb_native_agent.utils.cloud_legacy_models import CLOUD_LEGACY_MODEL_VALUES
+from _hmb_native_agent.utils.cloud_legacy_models import cloud_legacy_values_for
 from _hmb_native_agent.utils.model_invocation import require_model_invocation_sync
 from _hmb_native_agent.utils.provider_selection_component import ProviderSelectionComponent
 
@@ -122,7 +122,7 @@ class Agent(ControlNode):
             parameter=model_param,
             model_choices=MODEL_CHOICES,
             default_model=DEFAULT_MODEL,
-            deprecated_values=CLOUD_LEGACY_MODEL_VALUES,
+            deprecated_values=cloud_legacy_values_for(MODEL_CHOICES),
         )
 
         self._provider = ProviderSelectionComponent(

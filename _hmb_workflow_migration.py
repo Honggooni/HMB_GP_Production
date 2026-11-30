@@ -787,9 +787,15 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
         if all(len(nodes) <= 1 for nodes in groups.values()) and not requires_upgrade:
             # Loading an already consolidated graph suspended its constructor
             # callbacks too. Resume its exact publisher once after pending clears.
+            shared_media = {}
+            if groups["prompt"]:
+                from _hmb_legacy_shared_media import restore_shared_shot_media
+
+                shared_media = await restore_shared_shot_media(engine, flow, groups["prompt"][0])
             _finish_manual_rebind(engine, flow, existing)
             committed = True
-            return _result(engine, flow_name, {"ok": True, "code": "already_single", "flow_name": flow_name})
+            return _result(engine, flow_name, {"ok": True, "code": "already_single", "flow_name": flow_name,
+                **({"shared_media": shared_media} if shared_media else {})})
         survivors = {kind: nodes[0] for kind, nodes in groups.items() if nodes}
         affected = {node.name for nodes in groups.values() for node in nodes}
         mapping = {node.name: survivors[kind].name for kind, nodes in groups.items() for node in nodes}

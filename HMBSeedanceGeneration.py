@@ -1306,6 +1306,16 @@ def _seedance_recovery_value(value: Any = None) -> dict[str, Any]:
         "generation_origin": _generated_video_origin(source.get("generation_origin")) if task_id else {},
         "reference_lease_id": _reference_leases.lease_id(source.get("reference_lease_id")) if task_id else "",
     }
+    diagnostic = source.get("terminal_diagnostic")
+    if (stage == "terminal" and identity == "broker_task" and checkpoint["terminal"]
+            and status in TERMINAL_FAILURE_STATUSES and isinstance(diagnostic, dict)):
+        safe_detail = _broker_safe_error_text(diagnostic.get("error_details"))
+        raw_code = diagnostic.get("error_code")
+        safe_code = raw_code if isinstance(raw_code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", raw_code) else ""
+        terminal_diagnostic = {key: value for key, value in (
+            ("error_details", safe_detail), ("error_code", safe_code)) if value}
+        if terminal_diagnostic:
+            checkpoint["terminal_diagnostic"] = terminal_diagnostic
     if task_id and re.fullmatch(r"[0-9a-f]{64}", str(source.get("render_input_sha256") or "")):
         checkpoint["render_input_sha256"] = source["render_input_sha256"]
     if source.get("draft_action") in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}:
@@ -2742,21 +2752,19 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             stock_scope = self._verify_stock_project(
                 project_id, mode=mode, draft=draft, timeout=timeout, required=False,
             )
-            if stock_scope is None:
-                return payload, None
         elif (stock_scope.bridge is not self or stock_scope.origin != self.server_url
               or stock_scope.project_id != project_id or stock_scope.mode != mode or stock_scope.draft != draft):
             raise _StockDraftPreflightError("The verified company Ark Stock project or operation changed.")
-        if draft:
+        if draft and stock_scope is not None:
             stock_scope.require_draft_output(output_format, return_last_frame)
         try:
-            from _hmb_seedance_stock_request import build_stock_request
+            from _hmb_seedance_stock_request import build_stock_request, legacy_project_request
 
             wire = asyncio.run(build_stock_request(
                 {**payload, "task": task, "output_format": output_format, "return_last_frame": return_last_frame},
                 cloud_host=_STOCK_DRAFT_CLOUD_HOST,
             ))
-            return wire, stock_scope
+            return (wire if stock_scope is not None else legacy_project_request(payload, wire)), stock_scope
         except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
             raise _StockDraftPreflightError(
                 "The installed Stock Seedance 2.5 builder could not prepare this generation request."
@@ -3223,6 +3231,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     """
 
     def __init__(self, **kwargs: Any) -> None:
+        metadata = kwargs.get("metadata")
+        if metadata is None:
+            metadata = {}
+        if isinstance(metadata, dict) and "size" not in metadata:
+            kwargs["metadata"] = {**metadata, "size": {"width": 750, "height": 1400}}
         super().__init__(**kwargs)
         self.category = "HMB_GP_Production"
         self.description = (
@@ -5097,11 +5110,18 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         status: str,
         params: dict[str, Any] | None = None,
         terminal: bool = False,
+        terminal_task: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Update the serializable, bounded checkpoint without emitting UI state."""
 
         previous = self._generation_recovery_state()
         source_params = params if isinstance(params, dict) else {}
+        terminal_diagnostic = (dict(previous.get("terminal_diagnostic", {}))
+            if previous.get("task_id") == task_id and previous.get("status") == status else {})
+        if terminal_task:
+            for key in ("error_details", "error_code"):
+                if terminal_task.get(key):
+                    terminal_diagnostic[key] = terminal_task[key]
         previous_model = previous.get("model_id")
         historical_model = previous_model if (
             stage != "pre_submit" and previous.get("task_id") == task_id
@@ -5170,6 +5190,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 "task_identity": task_identity,
                 "status": status,
                 "terminal": terminal,
+                "terminal_diagnostic": terminal_diagnostic,
                 "updated_at_ms": max(int(time.time() * 1000), previous["updated_at_ms"] + 1),
                 "model_id": model_id,
                 "output_format": raw_format,
@@ -5941,6 +5962,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             and str(provider_response.get("status") or "").strip().lower()
             == restored_status
             and (not terminal or provider_response.get("terminal") is True)
+            and all(provider_response.get(key) == value
+                    for key, value in checkpoint.get("terminal_diagnostic", {}).items())
         )
         outputs_match_recovery = bool(
             current_generation_id == generation_id
@@ -5969,6 +5992,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 "status": restored_status,
                 **({"terminal": True} if terminal else {}),
             }
+        self.parameter_output_values["provider_response"].update(checkpoint.get("terminal_diagnostic", {}))
         if video_present:
             self._hmb_last_success_video = current_video
         persisted_checkpoint = _seedance_recovery_value(
@@ -6075,18 +6099,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return True
         if self._retired_model_recovery_only(checkpoint):
             return True
-        if checkpoint.get("status") not in TERMINAL_FAILURE_STATUSES:
-            return False
-        if self.get_parameter_value("resume_generation_id"):
-            return True
-        saved_digest = checkpoint.get("render_input_sha256")
-        if saved_digest:
-            try:
-                current_digest = self._render_authoring_digest()
-                return not current_digest or saved_digest == current_digest
-            except (ValueError, RuntimeError, TypeError, KeyError, AttributeError):
-                pass  # An unreadable upstream cannot authorize a replacement.
-        return True
+        return (
+            checkpoint.get("status") in TERMINAL_FAILURE_STATUSES
+            and str(self.get_parameter_value("resume_generation_id") or "").strip() == checkpoint["task_id"]
+        )
 
     def _assert_new_submission_is_safe(self) -> None:
         """A Run cannot supersede a task whose provider outcome is unknown."""
@@ -7407,6 +7423,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         """
 
         if not initial_setup and not getattr(self, "_hmb_shot_syncing", False):
+            # Options coerces stale labels to its first choice (Only). Reject the
+            # original value before that conversion can detach a bound Shot.
+            if (param_name == SHOT_SELECTOR_PARAMETER and value != SHOT_ONLY_LABEL
+                    and getattr(self, "_hmb_shot_catalog_snapshot", None)
+                    and str(value or "") not in self._hmb_shot_selector_map):
+                raise ValueError("선택 가능한 샷 목록이 바뀌었습니다. 남은 번호에서 선택하세요.")
             if param_name in _SHOT_RENDER_EDIT_FIELDS and value != self.get_parameter_value(param_name):
                 self._assert_render_setting_editable(param_name)
         if initial_setup and param_name in (DRAFT_SOURCE_PARAMETER, DRAFT_SOURCES_PARAMETER, SEEDANCE_RECOVERY_PARAMETER):
@@ -11638,7 +11660,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return _seedance_draft_ui_value({"visible": supported and (resolution == "480p" or bool(source)),
             "render_completed": render_completed and not verifying and not busy
                 and (not resume_id or resume_id == checkpoint.get("task_id")),
-            "run_locked": (run_locked or (verifying and not self.get_parameter_value("resume_generation_id")
+            "run_locked": (run_locked or (verifying and native_input and bool(received_digest or draft_digest or task_digest)
                 and not self._generation_recovery_blocks_new_submission())) and not busy,
             "action": action if supported else DRAFT_ACTION_OFF,
             "preview_available": supported and resolution == "480p" and not busy,
@@ -11681,11 +11703,23 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return action
 
     def _registered_image_inputs(self, params: dict[str, Any]) -> dict[str, Any]:
-        from HMBImageAssetLibrary import require_registered_shared_image
+        from HMBImageAssetLibrary import require_registered_shared_image, resolve_render_import
 
-        def checked(field, index, value):
+        # Analysis can renumber a Shot reference. Match the exact ImageAsset
+        # source to its final wire slot before accepting an external import.
+        imports = {
+            row["provider_reference"]: row["source"] for row in params.get("_hmb_shot_image_sources", ())
+            if row.get("provider_reference") and row["metadata"].get("source_kind") == "user"
+            and row["metadata"].get("binding_mode") == "external_image"
+            and row["metadata"].get("source_uid") == row["source_uid"]
+        }
+
+        def checked(field, index, value, *, token=None):
             try:
-                return str(require_registered_shared_image(str(self._coerce_reference_value(value))))
+                source = str(self._coerce_reference_value(value))
+                if token in imports and imports[token] == source:
+                    return resolve_render_import(source, workflow=getattr(self, "workflow", None))
+                return str(require_registered_shared_image(source))
             except ValueError as exc:
                 name = self._reference_display_filename(value)
                 raise ValueError(f"{field} {index} ({name}) · {exc}") from exc
@@ -11694,7 +11728,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         for field in ("first_frame", "last_frame"):
             if self._has_reference_value(params.get(field)):
                 result[field] = checked(field, 1, params[field])
-        result["reference_images"] = [checked("참조 이미지", index, value)
+        result["reference_images"] = [checked("참조 이미지", index, value, token=f"@image{index}")
                                       for index, value in enumerate(params["reference_images"], 1)]
         return result
 
@@ -13287,7 +13321,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     def _reference_video_upload_path(
         path: Path, model_id: Any, *, editing: bool = False,
     ) -> Iterator[tuple[Path, int]]:
-        """Validate the original video once and yield its path and duration in microseconds."""
+        """Validate the original required by the Broker without rewriting it."""
         from fractions import Fraction
         from _hmb_video_tools import probe_video
 
@@ -13336,9 +13370,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             )
         source_args = ["-format_whitelist", formats, "-i", str(path)]
         stream = f"0:{metadata['video_stream_index']}"
-        HMBSeedanceGeneration._check_reference_track(source_args, "v", stream=stream)
         microseconds = duration * 1_000_000
-        yield path, -(-microseconds.numerator // microseconds.denominator)
+        rounded_duration = -(-microseconds.numerator // microseconds.denominator)
+        HMBSeedanceGeneration._check_reference_track(source_args, "v", stream=stream)
+        yield path, rounded_duration
 
     @staticmethod
     def _delete_temporary_video_uploads(
@@ -13581,27 +13616,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 ("audio_urls", "audio", list(params["reference_audio"])),
             )
         self._preflight_broker_media_size(payload, reference_fields)
-        if input_mode == INPUT_MODE_FIRST_LAST_FRAME:
-            if params["first_frame"]:
-                payload["first_frame"] = [
-                    self._prepare_image_payload_reference("first_frame", 1, params["first_frame"])
-                ]
-            if params["last_frame"]:
-                payload["last_frame"] = [
-                    self._prepare_image_payload_reference("last_frame", 1, params["last_frame"])
-                ]
-        elif input_mode == INPUT_MODE_MULTIMODAL_REFERENCES:
-            payload["image_urls"] = [
-                self._prepare_image_payload_reference("image_urls", slot, value)
-                for slot, value in enumerate(params["reference_images"], 1)
-            ]
-            payload["video_urls"] = [
-                self._prepare_media_reference("video", value)
-                for value in params["video_references"]
-            ]
-            payload["audio_urls"] = [
-                self._prepare_media_reference("audio", value)
-                for value in params["reference_audio"]
+        for field, kind, values in reference_fields:
+            payload[field] = [
+                self._prepare_image_payload_reference(field, slot, value)
+                if kind == "image" else self._prepare_media_reference(kind, value)
+                for slot, value in enumerate(values, 1)
             ]
         payload = {
             key: value
@@ -15350,6 +15369,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         status in TERMINAL_FAILURE_STATUSES
                         or task.get("terminal") is True
                     ),
+                    terminal_task=task if status in TERMINAL_FAILURE_STATUSES else None,
                 )
                 await self._force_save_generation_recovery_checkpoint(
                     required=False,
@@ -15464,22 +15484,14 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             safe_detail = (
                 str(exc) if isinstance(exc, _BrokerError) else type(exc).__name__
             )
-            known_status = str(
-                self.parameter_output_values.get("generation_status") or ""
-            ).strip().lower()
+            saved_task = recovery_checkpoint if recovery_checkpoint.get("task_id") == generation_id else {}
             known_response = self.parameter_output_values.get("provider_response")
-            known_terminal = known_status in TERMINAL_FAILURE_STATUSES or bool(
-                isinstance(known_response, dict)
-                and known_response.get("terminal") is True
-            )
-            if known_terminal:
-                terminal_task = (
-                    dict(known_response)
-                    if isinstance(known_response, dict)
-                    else {}
-                )
-                terminal_task["status"] = known_status or "failed"
-                status_code = exc.status_code if isinstance(exc, _BrokerError) else None
+            if not isinstance(known_response, dict) or known_response.get("id") != generation_id:
+                known_response = {}
+            known_status = saved_task.get("status") or str(known_response.get("status") or "").strip().lower()
+            status_code = exc.status_code if isinstance(exc, _BrokerError) else None
+            if known_status in TERMINAL_FAILURE_STATUSES:
+                terminal_task = {**known_response, **saved_task.get("terminal_diagnostic", {}), "status": known_status}
                 if status_code in {404, 410}:
                     refresh_message = f"The Broker could not return this saved job (HTTP {status_code})."
                 elif status_code in {401, 403}:
@@ -15488,16 +15500,19 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     refresh_message = f"The Broker returned HTTP {status_code} while checking this saved job."
                 else:
                     refresh_message = "Refresh could not contact the Broker."
-                detail = (
-                    self._broker_terminal_failure_message(
-                        terminal_task,
-                        generation_id or "ID",
-                    )
-                    + f" {refresh_message} The saved terminal status was kept. "
-                    "No replacement render was submitted. Details: "
-                    + safe_detail
-                )
+                saved_result = self._broker_terminal_failure_message(terminal_task, generation_id or "ID")
+                if status_code == 404:
+                    detail = (f"{refresh_message} Check the Broker account and project access used to submit this job. "
+                              "No replacement render was submitted.\nSaved result: " + saved_result)
+                else:
+                    detail = (f"{refresh_message} No replacement render was submitted.\nSaved result: "
+                              + saved_result + "\nLookup details: " + safe_detail)
                 preview_action = "none"
+            elif status_code == 404:
+                detail = (f"The Broker could not return task {generation_id or 'ID'} (HTTP 404). "
+                          "Its render status is unconfirmed. Check the Broker account and project access used to submit it. "
+                          "Refresh / Retrieve Result checks this same task only. No replacement render was submitted.")
+                preview_action = "refresh_existing" if generation_id else "none"
             else:
                 detail = (
                     "The Broker connection is currently unavailable, but the existing "
@@ -16278,6 +16293,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     status in TERMINAL_FAILURE_STATUSES
                     or task.get("terminal") is True
                 ),
+                terminal_task=task if status in TERMINAL_FAILURE_STATUSES else None,
             )
             # If this best-effort save fails, the required pre-submit save still
             # retains the same idempotent client request for safe retrieval.
@@ -16468,6 +16484,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     status=status,
                     params=params,
                     terminal=True,
+                    terminal_task=task,
                 )
                 await self._force_save_generation_recovery_checkpoint(
                     required=False,
@@ -16848,11 +16865,18 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 return
             if not self._draft_final_requested() and self._matching_completed_render():
                 return
+            self._clear_execution_status()
+            self._hmb_local_preflight_failure = ""
+            if recovery["status"] in TERMINAL_FAILURE_STATUSES and not self.get_parameter_value("resume_generation_id"):
+                # A new Run owns its own diagnostics even if it fails before submit.
+                # Refresh and unresolved submissions returned above with the original ID.
+                self._clear_generation_recovery_checkpoint()
+                self._set_safe_defaults()
+                self._publish_generation_preview("preparing", generation_id="", action="none")
             if not self.get_parameter_value("resume_generation_id") and (not self._draft_final_requested() or self._manual_reference_unverified()):
                 await self._await_manual_reference_content()
                 if not self._draft_final_requested() and self._matching_completed_render():
                     return
-            self._clear_execution_status()
             try:
                 await self._await_local_render_preflight()
                 self._assert_sdk_shot_image_order()
@@ -17238,7 +17262,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             manager_api = getattr(source, "_hmb_shot_manager_enabled", None)
             if callable(manager_api) and manager_api():
                 raise _AgentResultUnavailable("The selected Shot Agent has not been prepared for this Generator run.")
-            getter = getattr(source, "_hmb_execution_result_snapshot", None)
+            native_only = getattr(source, "_hmb_native_only_enabled", None)
+            getter = None if callable(native_only) and native_only() else getattr(source, "_hmb_execution_result_snapshot", None)
         if not callable(getter):
             if text.startswith(reserved_errors):
                 raise _AgentResultUnavailable("Upstream Agent failed. No new render was submitted; independent shots continue.")

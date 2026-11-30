@@ -250,6 +250,12 @@ class SeedanceImagePipelineIntegrationRegression(unittest.TestCase):
             path.write_bytes(content)
         self.register_images(paths)
         batch = self.batch(list(map(str, paths)))
+        # Rework one failed line with unchanged inputs alongside four fresh lines.
+        first = batch.nodes[0]
+        first._set_generation_recovery_checkpoint(
+            stage="terminal", task_id="job-previous-failure", task_identity="broker_task",
+            status="failed", terminal=True, params={"_hmb_render_input_sha256": first._render_authoring_digest()},
+        )
         before = [deepcopy(node.values) for node in batch.nodes]
         asyncio.run(batch.execute())
         keys = []

@@ -1582,13 +1582,14 @@ class HMBFinishLookLibrary(DataNode):
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return self._hmb_shot_channel_subscription()
         with self._state_lock:
+            if self._widget_state["shot"].get("shot_uuid"):
+                self._hmb_initial_shot_autoclaim_pending = False
             self._hmb_shot_catalog_snapshot = {}
             self._hmb_finish_route_ready = False
             self._widget_state["shot_catalog"] = {}
             self._widget_state["shot"] = _shot_only()
             if self._hmb_shot_manager_enabled():
                 self._hmb_finish_activate("__standalone__")
-            self._hmb_initial_shot_autoclaim_pending = False
             self._hmb_initial_shot_preferred_uuid = ""
             self._restore_widget_parameter(live=True)
         self._publish_all(live=True)

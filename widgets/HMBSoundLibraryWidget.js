@@ -319,6 +319,8 @@ const shotColor = shot => shotColors[Number(shot?.number) - 1] || shotColors[0];
 const assetLabel = (name, chosen) => name + (chosen ? " · 연결됨" : " · 선택한 샷에 연결");
 
 const style = `
+.hmb-sound [data-render-locked="true"]{filter:grayscale(1)!important}
+.hmb-sound :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmb-sound [data-render-locked="true"] .hs-bound-list,.hs-detail[data-render-locked="true"]{filter:saturate(.30)}
 .hmb-sound [data-shot-lock]{color:#e2e8f0;font-size:10px}.hmb-sound [data-render-locked="true"] .hs-shot-head>:not([data-hmb-shot-check]){filter:saturate(.30)}
 .hmb-sound:has([data-shot-row]:not([data-shot-row=""])) [data-hmb-native-actions] div:is(.bg-green-600,.bg-blue-600):has(>span.leading-none){display:none!important}

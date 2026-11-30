@@ -47,7 +47,7 @@ try{
    sync();return [...observed,body.inert];
  });
  assert.deepEqual(renderLock,['false','로동중... 수정불가',true,false,true,'true',false,
-   'true','01','완료','"✓"','rgb(74, 222, 128)','none','로동중... 수정불가','true',false]);
+   'true','01','완료','"✓"','rgb(74, 222, 128)','grayscale(1)','로동중... 수정불가','true',false]);
  receipt.cases.push('Only the generating Shot locks its native body and Run. Worker progress never receives a completed stage.');
  const immediate=await page.evaluate(()=>{
   timing={start:performance.now(),start_frame:frames};rows[3].querySelector('.agent-shot-tab').click();

@@ -14,7 +14,7 @@ from typing import NamedTuple
 STOCK_BUNDLE = "index-B4peacnU.js"
 STOCK_DIGEST = "841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e"
 STOCK_ENTRY_DIGEST = "561a68840af19500274dbbb8ef2c46e9ac8a619564e246b8b285137e63569a82"
-OVERLAY_DIGEST = "6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f"
+OVERLAY_DIGEST = "a96dd863a5268ef9f3d423ed96b563e3071c77ba89188aba150c9bc07f65f6bf"
 OVERLAY = f"index-hmb-rodong-{OVERLAY_DIGEST[:16]}.js"
 STOCK_REF = f"./assets/{STOCK_BUNDLE}".encode("ascii")
 STOCK_SCRIPT = b'<script type="module" crossorigin src="' + STOCK_REF + b'"></script>'
@@ -41,19 +41,19 @@ EDITOR_1300 = EditorProfile(STOCK_BUNDLE, STOCK_DIGEST, STOCK_ENTRY_DIGEST, OVER
 EDITOR_1302 = EditorProfile("index-DW0x78hS.js",
     "8433f4e108e2416707c6877354234607aaa2cb8b4e15fe080856fdd656771d17",
     "17312cf62335309843550d34f0b7eedd2ddd8dce0584eb9c116448e202abebc3",
-    "a66b4418781b1f850b93011cd2868a0cb5bb0cb5329546d9016f31b9542c255a")
+    "f8584e60977a731365a428d2a320871b1449e8c6cdba944f3f2e46ab9074441f")
 
 
 EDITOR_1303 = EditorProfile("index-Dq4UDcw5.js",
     "b0c4f9d4c8d78243b5f1d505187d1c5e49119854912a2e516be03170590fc4fc",
     "c6e7a5b5b5604ae3fd0330c90570ab4e203884e67d187712bc360538065ef582",
-    "19ffa1631d33cc31ab62724563b25355202a99924461be936fec9fd44a5f372b")
+    "aca8b7a3768a79632b84e2cc3a59249f06c99701778618090d21457a2e3655d9")
 
 
 EDITOR_1320 = EditorProfile("index-BnKynVUp.js",
     "547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4",
     "885afee77565b37d5905fc32a09b4017c5d34d9f391e19db9ff0ff7d2a6ffebe",
-    "74bc17db683bd39f60cb4bee552074bb2f063ee8457f37c267b0eecd154155ba")
+    "b8f6c9b6dfddfda8b2dcf8ce98e730d697e47cb5ab4923eb7a8db2929226158b")
 
 
 def editor_profile(entry: bytes) -> EditorProfile:
@@ -77,10 +77,11 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
     if sha256(entry).hexdigest() == profile.entry_digest:
         return entry
     previous = {
-        EDITOR_1300: (*PREVIOUS_OVERLAYS, "index-hmb-rodong-355e3f9500e457ae.js"),
-        EDITOR_1302: ("index-hmb-rodong-ba1b96f56bc3c465.js",),
-        EDITOR_1320: ("index-hmb-rodong-cd8e6758c89ead31.js",),
-        EDITOR_1303: ("index-hmb-rodong-38cbcd43a1959b4f.js",),
+        EDITOR_1300: ("index-hmb-rodong-6520db2fe138c84b.js", *PREVIOUS_OVERLAYS, "index-hmb-rodong-355e3f9500e457ae.js"),
+        EDITOR_1302: ("index-hmb-rodong-a66b4418781b1f85.js", "index-hmb-rodong-ba1b96f56bc3c465.js",),
+        EDITOR_1320: ("index-hmb-rodong-119a6916510e365c.js", "index-hmb-rodong-74bc17db683bd39f.js",
+                      "index-hmb-rodong-cd8e6758c89ead31.js"),
+        EDITOR_1303: ("index-hmb-rodong-19ffa1631d33cc31.js", "index-hmb-rodong-38cbcd43a1959b4f.js",),
     }[profile]
     for name in (overlay_name, *previous):
         overlay_ref = f"./assets/{name}".encode("ascii")

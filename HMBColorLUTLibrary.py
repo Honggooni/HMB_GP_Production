@@ -682,6 +682,30 @@ class HMBColorLUTLibrary(DataNode):
             allow_input=False, allow_output=True, allow_property=False, allowed_modes=_mode("OUTPUT"),
             ui_options={"display_name": "video_url"})
 
+    def _hmb_shot_edit_locks_changed(self):
+        from _hmb_shot_routing import shot_edit_locks
+        locks = shot_edit_locks(self)
+        if locks != getattr(self, "_render_edit_locks", []):
+            self._render_edit_locks = locks
+            self._publish()
+
+    def _claimed_lut_shots(self, channel, *, before_self=False):
+        from _hmb_shot_routing import _same_flow_nodes
+        if not channel:
+            return set()
+        _, nodes = _same_flow_nodes(self)
+        claimed = set()
+        for peer in nodes:
+            if peer is self:
+                if before_self:
+                    break
+                continue
+            if type(peer) is type(self) and not getattr(peer, "_hmb_node_deleted", False):
+                row = peer._hmb_shot_channel_subscription()
+                if row.get("channel_uuid") == channel and row.get("shot_uuid"):
+                    claimed.add(row["shot_uuid"])
+        return claimed
+
     def _publish(self) -> None:
         if self._hmb_node_deleted:
             return
@@ -712,6 +736,8 @@ class HMBColorLUTLibrary(DataNode):
                     {**row, "display_name": project_display_name(row["id"], row["name"])}
                     for row in self._manual_projects
                 ]
+                state["shot_edit_locks"] = list(getattr(self, "_render_edit_locks", ()))
+                state["claimed_lut_shots"] = sorted(getattr(self, "_other_lut_shots", ()))
                 state["_web_node_id"] = self._web_node_id
                 _set_parameter_silently(self, UI, state)
                 publisher = getattr(self, "publish_update_to_parameter", None)
@@ -2258,6 +2284,19 @@ class HMBColorLUTLibrary(DataNode):
             shot = _normalize_shot_selection(value.get("shot"), self._hmb_color_lut_state["shot_catalog"])
             project = self._hmb_color_lut_state["project_id"]  # ImageAsset owns this field.
             changed = shot != self._hmb_color_lut_state["shot"] or project != self._hmb_color_lut_state["project_id"]
+            if not initial_setup:
+                if changed and shot.get("shot_uuid") in self._claimed_lut_shots(shot.get("channel_uuid")):
+                    self._publish()
+                    return
+                if not changed and shot.get("shot_uuid"):
+                    from _hmb_shot_routing import assert_shot_editable
+                    try:
+                        assert_shot_editable(self, shot["channel_uuid"], shot["shot_uuid"])
+                    except ValueError:
+                        self._publish()
+                        if command:
+                            self._command(command)
+                        return
             if changed and not initial:
                 self._switch(shot, project)
             else:
@@ -2485,6 +2524,14 @@ class HMBColorLUTLibrary(DataNode):
             if action == "refresh_upload_episodes":
                 self._schedule_episodes()
                 return
+            shot = self._hmb_color_lut_state["shot"]
+            if shot.get("shot_uuid"):
+                from _hmb_shot_routing import assert_shot_editable
+                try:
+                    assert_shot_editable(self, shot["channel_uuid"], shot["shot_uuid"])
+                except ValueError as exc:
+                    self._status("blocked", str(exc))
+                    return
             if action in {"export", "export_upload", "browse_video", "upload_web"} and self._worker is not None and self._worker.is_alive():
                 self._status("busy", "A local operation is already running.")
                 return
@@ -3060,10 +3107,19 @@ class HMBColorLUTLibrary(DataNode):
             previous = self._hmb_color_lut_state["shot_catalog"]
             if previous.get("channel_uuid") == catalog.get("channel_uuid") and int(previous.get("generation", 0)) > catalog["generation"]:
                 return
+            self._other_lut_shots = self._claimed_lut_shots(catalog["channel_uuid"])
             self._hmb_color_lut_state["shot_catalog"] = catalog
             shot = _normalize_shot_selection(self._hmb_color_lut_state["shot"], catalog)
+            # Older saved flows can restore two LUTs with the same assignment.
+            # Preserve the first registered owner; the other retains its saved settings in Only.
+            if (shot.get("shot_uuid") in self._other_lut_shots and
+                    shot["shot_uuid"] in self._claimed_lut_shots(catalog["channel_uuid"], before_self=True)):
+                shot = _shot_only()
+                self._hmb_initial_shot_autoclaim_pending = False
             if self._hmb_initial_shot_autoclaim_pending and self._hmb_initial_shot_preferred_uuid:
-                match = next((s for s in catalog["shots"] if s["shot_uuid"] == self._hmb_initial_shot_preferred_uuid), None)
+                available = [s for s in catalog["shots"] if s["shot_uuid"] not in self._other_lut_shots]
+                match = next((s for s in available if s["shot_uuid"] == self._hmb_initial_shot_preferred_uuid),
+                             available[0] if available else None)
                 if match:
                     shot = {"channel_uuid": catalog["channel_uuid"], **{k: match[k] for k in ("shot_uuid", "number", "name")}}
                     self._hmb_initial_shot_autoclaim_pending = False
@@ -3075,9 +3131,11 @@ class HMBColorLUTLibrary(DataNode):
     @hmb_binding_mutation
     def _hmb_clear_shot_routing_catalog(self, reason: str = "publisher_unavailable") -> dict[str, Any]:
         with self._lock:
+            if self._hmb_color_lut_state["shot"].get("shot_uuid"):
+                self._hmb_initial_shot_autoclaim_pending = False
             self._hmb_color_lut_state["shot_catalog"] = {}
+            self._other_lut_shots = set()
             self._switch(_shot_only())
-            self._hmb_initial_shot_autoclaim_pending = False
             self._hmb_color_lut_state["revision"] += 1
         self._publish()
         return self._hmb_shot_channel_subscription()
@@ -3122,6 +3180,7 @@ class HMBColorLUTLibrary(DataNode):
 
     def _hmb_post_registration_shot_discovery(self) -> None:
         if not self._hmb_node_deleted:
+            self._hmb_shot_edit_locks_changed()
             self._reconcile()
             self._hmb_post_hydration_state_restore()
             self._schedule_manual_projects()

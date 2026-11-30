@@ -52,7 +52,7 @@ ORIGINAL_LAMBERT_ASSIGNMENT_MODE = (
 )
 ORIGINAL_MATERIAL_PASS_SETS = ("AIPicker_SET", "AIPickerM_SET")
 MASK_MATERIAL_PASS_SETS = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v3"
+MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v4"
 SCREEN_SPACE_PATTERN_PROFILE = "hmb_screen_space_pattern_post_v2"
 SCREEN_SPACE_PATTERN_LINEAR_SCALE_DIVISOR = 3
 SCREEN_SPACE_PATTERN_BASE_CELL_DIVISOR = 8
@@ -4159,6 +4159,8 @@ def _original_plugin_dependency_report(source_plug):
 
 
 def _original_is_redshift_color_correction(node):
+    if _original_node_type(node).casefold() == "redshiftcolorcorrection":
+        return True
     return (_original_plugin_node_state(node) == "unavailable"
             and _original_plugin_node_record(node, "unavailable")["real_class"].casefold()
             == "redshiftcolorcorrection")
@@ -5006,6 +5008,15 @@ class _OriginalLambertOverrideController(object):
                 if destination.endswith(".surfaceShader"):
                     material_sources[source.split(".", 1)[0]] = source
                 plugin_report = _original_plugin_dependency_report(source)
+                # A loaded Redshift surface can render solid white in a VP2
+                # Mask even when its authored eye texture resolves correctly.
+                loaded = plugin_report["loaded_plugin_nodes"]
+                if (self.material_pass_only and destination.endswith(".surfaceShader")
+                        and _original_node_type(source.split(".", 1)[0]).casefold() == "redshiftmaterial"
+                        and any(r["node_type"].casefold() == "redshiftcolorcorrection" for r in loaded)
+                        and _original_upstream_file_nodes(source)):
+                    group = destination.rsplit(".", 1)[0]
+                    self.eye_fallback_groups.setdefault(group, {}).update({r["node"]: r for r in loaded})
                 for record in plugin_report["loaded_plugin_nodes"]:
                     loaded_plugins[record["node"]] = record
                 for record in plugin_report["unavailable_plugin_nodes"]:
@@ -5172,7 +5183,10 @@ class _OriginalLambertOverrideController(object):
         if source in self.eye_native_resolving or len(self.eye_native_resolving) >= 64:
             return ""
         dependency = _original_plugin_dependency_report(source)
-        if not dependency["unavailable_plugin_nodes"]:
+        mask_correction = self.material_pass_only and any(
+            r["node_type"].casefold() == "redshiftcolorcorrection" for r in dependency["loaded_plugin_nodes"]
+        )
+        if not dependency["unavailable_plugin_nodes"] and not mask_correction:
             return _original_supported_source(source, controller=self)
         self.eye_native_resolving.add(source)
         try:
@@ -5340,10 +5354,16 @@ class _OriginalLambertOverrideController(object):
         self.report["eye_fallback_records"].append({
             "shading_engine": group, "source_shader_plug": source,
             "native_shader": shader, "affected_shapes": shapes,
-            "reason": "unavailable_plugin_dependency",
+            "reason": ("unavailable_plugin_dependency" if any(
+                r["state"] == "unavailable" for r in self.eye_fallback_groups[group].values()
+            ) else "mask_viewport_redshift_eye"),
+            "loaded_plugin_nodes": [
+                r for r in self.eye_fallback_groups[group].values() if r["state"] == "loaded_plugin"
+            ],
             "unavailable_plugin_nodes": [
                 self.eye_fallback_groups[group][node]
                 for node in sorted(self.eye_fallback_groups[group])
+                if self.eye_fallback_groups[group][node]["state"] == "unavailable"
             ],
             **self.eye_fallback_shader_info[shader],
         })
@@ -5397,7 +5417,7 @@ class _OriginalLambertOverrideController(object):
         return group
 
     def _apply_material_pass_only(self, active_groups, eye_plan):
-        """Mask keeps native pass materials; only unavailable providers use fallback."""
+        """Apply viewport-compatible shading to the planned pass memberships."""
         for group in active_groups:
             if group not in eye_plan or group not in self.eye_fallback_groups:
                 continue

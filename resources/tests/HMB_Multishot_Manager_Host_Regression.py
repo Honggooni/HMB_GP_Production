@@ -435,6 +435,21 @@ async def exercise(engine):
         current = prompt._current_state()
         first = current["shot"]
         scope = {"channel_uuid": CHANNEL, "shot_uuid": first["shot_uuid"]}
+        # Two busy Generators lock only their own rows. Releasing one owner
+        # must leave the other lock intact.
+        scopes = [{"channel_uuid": CHANNEL, "shot_uuid": shot["shot_uuid"]} for shot in SHOTS]
+        try:
+            for i in (3, 4):
+                routing.set_shot_edit_lock(generators[i], scopes[i])
+            assert {lock["shot_uuid"] for lock in routing.shot_edit_locks(prompt)} == {
+                scopes[3]["shot_uuid"], scopes[4]["shot_uuid"]}
+            for free in scopes[:3]:
+                routing.assert_shot_editable(prompt, free["channel_uuid"], free["shot_uuid"])
+            routing.set_shot_edit_lock(generators[4], None)
+            assert routing.shot_edit_locks(prompt) == [scopes[3]]
+        finally:
+            for i in (3, 4):
+                routing.set_shot_edit_lock(generators[i], None)
         with mock.patch.object(routing, "publish_source_widget_view", wraps=routing.publish_source_widget_view) as publish:
             routing.set_shot_edit_lock(generators[0], scope)
             prompt_events = [call.args[-1] for call in publish.call_args_list if call.args[0] is prompt]

@@ -110,7 +110,7 @@ class WorkspaceIndex(unittest.TestCase):
         new_file.write_text(json.dumps(bad), encoding="utf-8")
         self.assertIsNone(image._read_local_catalog_snapshot(self.project, self.state))
 
-    def test_only_server_registered_images_can_leave_the_workstation(self):
+    def test_images_without_an_exact_import_binding_require_registration(self):
         source = self.project / "item.png"
         private = self.catalog.parent / "item.png"
         private.write_bytes(b"same name outside the project")
@@ -130,6 +130,25 @@ class WorkspaceIndex(unittest.TestCase):
             for candidate in (private, "data:image/png;base64,AA==", "https://example.invalid/item.png"):
                 with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, "소스 누락"):
                     node._registered_image_inputs({"first_frame": str(candidate), "reference_images": []})
+
+    def test_selected_import_matches_exact_final_slot_and_original(self):
+        from HMBSeedanceGeneration import HMBSeedanceGeneration
+
+        node = HMBSeedanceGeneration.__new__(HMBSeedanceGeneration)
+        imported = self.catalog.parent / "imported.png"
+        imported.write_bytes((self.project / "item.png").read_bytes())
+        source = imported.as_uri()
+        row = {"source_uid": "test-import", "source": source, "provider_reference": "@image1",
+               "metadata": {"source_kind": "user", "binding_mode": "external_image", "source_uid": "test-import"}}
+        params = {"reference_images": [source], "_hmb_shot_image_sources": [row]}
+        self.assertEqual(node._registered_image_inputs(params)["reference_images"], [str(imported)])
+        for other in (dict(row, provider_reference="@image2"), dict(row, source=str(imported)),
+                      dict(row, metadata=dict(row["metadata"], source_uid="other"))):
+            with self.subTest(row=other), self.assertRaisesRegex(ValueError, "소스 누락"):
+                node._registered_image_inputs(dict(params, _hmb_shot_image_sources=[other]))
+        imported.unlink()
+        with self.assertRaisesRegex(ValueError, "IMAGE_IMPORT_IN"):
+            node._registered_image_inputs(params)
 
     def _teammate_saved_shot(self):
         manifest = self.project / ".json" / image.MANIFEST_NAMES[0]

@@ -405,6 +405,7 @@ async def exercise(engine, phase, out):
             guards.enter_context(engine.context_manager.flow(blocked_flow))
         # Keep a deliberately invalid pre-existing wire long enough to inspect
         # the native pre-run guard. Normal HMB routing removes this wire earlier.
+        reconcile_live = routing.reconcile_shot_routing
         guards.enter_context(mock.patch.object(routing, "reconcile_shot_routing",
             lambda *a, **k: dict(ok=True, changed=0, failures=[])))
         gen = create("Blocked Only")
@@ -442,6 +443,16 @@ async def exercise(engine, phase, out):
         assert not process_calls
         record("native_StartFlow_locally_skips_only_manager_without_inference", upstream_process_calls=0,
                scope="Native invalid-wire validation with automatic route cleanup held; normal routing removes the wire earlier.")
+        send(engine, DeleteConnectionRequest(**connection))
+
+        manager.set_parameter_value("HMB_AGENT_UI", {**manager._hmb_widget_value(), "execution_mode": "only"})
+        assert manager._hmb_native_only_enabled() and not manager._hmb_shot_manager_enabled()
+        send(engine, CreateConnectionRequest(**connection, initial_setup=True))
+        reconcile_live(gen)
+        assert gen._manual_agent_prompt_source() is manager
+        gen._assert_only_mode_inputs()
+        gen._assert_agent_result_available("Synthetic native Agent output", allow_resume=False)
+        record("wired_HMB_Only_Agent_to_Only_Generator_after_route_refresh", provider_calls=0)
         send(engine, DeleteConnectionRequest(**connection))
 
         # A true installed Standard Agent and an ordinary SDK text source have

@@ -212,13 +212,11 @@ def read_analysis_for_agent(prompt_owner, *, channel_uuid, shot_uuid):
     links = ({shot_receiver_link(prompt_owner, agent) for agent in prompt_owner._hmb_connected_shot_agents()}
              if token else set())
     analysis = analysis_delivery_context(prompt_owner, destination="agent", **scope)
-    originals = analysis_originals(prompt_owner, **scope)
+    originals = []  # The Agent receives the analyzer text; Generator resolves originals separately.
     if node is None or not token:
         return analysis, originals, None
     with node._lock:
-        slot = node._slots.get(key, {})
-        selected_original = any(row.get("source_id") == slot.get("source_id") for row in originals)
-        if not analysis and not (selected_original and (slot.get("send_original") or slot.get("origin") == "direct")):
+        if not analysis:
             return analysis, originals, None
         if token != node._hmb_analysis_delivery_token(key):
             raise _AnalysisStateError("분석기를 읽는 동안 해당 샷이 변경되었습니다.")

@@ -4403,6 +4403,21 @@ def _project_unavailable_prompt_images(state: Dict[str, Any], missing: Dict[str,
             row["asset_last_source_path"] = path
 
 
+def _restore_shared_image_row_identity(state, selected_source_uids, aliases):
+    """Keep the authored row when workflow loading proves its new file identity."""
+    rows = [*state["images"], *state["image_asset"]["dormant_asset_rows"]]
+    existing = {_image_asset_row_uid(row) for row in rows}
+    selected = set(selected_source_uids)
+    for row in rows:
+        old = _image_asset_row_uid(row)
+        new = aliases.get(old)
+        if new not in selected or new in existing:
+            continue
+        row["asset_source_uid"] = new
+        row["asset_library_id"] = new.removeprefix("project:") if new.startswith("project:") else ""
+        existing.add(new)
+
+
 def _same_griptape_input_file(first: Path, second: Path | None) -> bool:
     if second is None:
         return False
@@ -11653,6 +11668,9 @@ class HMBPromptLibrary(DataNode):
                     image_snapshot, selected_shot
                 )
                 normalized["shot"] = selected_shot
+                aliases = getattr(self, "_hmb_legacy_image_aliases", None)
+                if aliases:
+                    _restore_shared_image_row_identity(normalized, selected_shot["selected_source_uids"], aliases)
                 restored, retired = _restore_external_macro_row_authoring(
                     normalized, image_snapshot, selected_shot, workflow=getattr(image_source_node, "workflow", None))
                 if restored and getattr(self, "_hmb_ui_syncing", False):
@@ -12343,7 +12361,13 @@ class HMBPromptLibrary(DataNode):
             return changed
 
     def _hmb_notify_prompt_view_consumers(self, keys: set[str] | None = None) -> None:
-        """Refresh changed display recipients through physical output edges."""
+        """Refresh display recipients in this Prompt's own workflow."""
+        from _hmb_shot_routing import _shot_edit_workflow
+        with _shot_edit_workflow(self):
+            self._notify_registered_prompt_views(keys)
+
+    def _notify_registered_prompt_views(self, keys):
+        """Deliver each changed page once to each connected recipient."""
         try:
             from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
             connections = GriptapeNodes.FlowManager().get_connections()
@@ -12356,6 +12380,7 @@ class HMBPromptLibrary(DataNode):
                 if (getattr(edge, "source_node", None) is not self or not callable(refresh)
                         or id(target) in seen or bool(getattr(target, "lock", False))):
                     continue
+                seen.add(id(target))
                 try:
                     if keys is not None:
                         subscription = target._hmb_shot_channel_subscription()
@@ -12367,7 +12392,6 @@ class HMBPromptLibrary(DataNode):
                                     notify(channel_uuid=channel, shot_uuid=shot)
                         if _prompt_document_key(subscription) not in keys:
                             continue
-                    seen.add(id(target))
                     refresh(self, "PROMPT_OUT")
                 except Exception:
                     continue
@@ -13127,12 +13151,9 @@ class HMBPromptLibrary(DataNode):
         state["picker"] = picker
         return _json_dumps(_normalize_state(state))
 
-    def _hmb_post_registration_shot_discovery(self) -> None:
-        """Discover already-running Shot publishers for a newly dragged node."""
-
-        if not bool(getattr(self, "_hmb_initial_shot_autoclaim_pending", False)):
-            return
-        self._reconcile_shared_shot_edges()
+    def _hmb_post_registration_shot_discovery(self):
+        """Discover publishers even when a saved selection precludes autoclaim."""
+        return self._reconcile_shared_shot_edges()
 
     def _hmb_prepare_initial_shot_selection(self, shot_uuid: Any = "") -> None:
         """Capture ImageAsset's active UUID before accepting its first catalog."""
@@ -13521,7 +13542,7 @@ class HMBPromptLibrary(DataNode):
         if isinstance(value, dict):
             self._hmb_shot_route_status = copy.deepcopy(value)
 
-    def _reconcile_shared_shot_edges(self) -> None:
+    def _reconcile_shared_shot_edges(self):
         if bool(getattr(self, "_hmb_node_deleted", False)) or self._hmb_shared_routing_in_progress:
             return
         try:
@@ -13537,7 +13558,7 @@ class HMBPromptLibrary(DataNode):
             if result.get("code") == "ready":
                 self._hmb_prompt_input_topology_ready = any(source is not None
                     for source in getattr(self, "_hmb_connected_source_nodes", {}).values())
-            return
+            return result
         if not isinstance(result, dict):
             return
         self._hmb_prompt_input_topology_ready = False
@@ -13550,6 +13571,7 @@ class HMBPromptLibrary(DataNode):
         ]
         if own_failures:
             raise _ShotRoutingContractError("; ".join(own_failures))
+        return result
 
     def _schedule_post_hydration_shot_reconcile(self) -> bool:
         """Re-run same-flow routing after the serialized selector is restored."""

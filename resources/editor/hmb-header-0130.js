@@ -1,11 +1,6 @@
-const hmb130PassiveHeaders = new Set([
-  "HMBAnalysisAgent", "HMBColorLUTLibrary", "HMBFinishLookLibrary", "HMBImageAssetLibrary",
-  "HMBSoundLibrary", "HMBVideoPickerLibrary",
-]);
-
 function hmb130HeaderItems(nodeType, library, nativeItems) {
   if (library !== "HMB_GP_Production") return nativeItems || ["lock", "run", "startFlow"];
-  return hmb130PassiveHeaders.has(nodeType) ? ["lock", "reset"] : ["lock", "reset", "run"];
+  return nodeType === "HMBSeedanceGeneration" ? ["lock", "reset", "run"] : ["lock", "reset"];
 }
 
 const hmb130PendingRefreshes = new Map();

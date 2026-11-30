@@ -329,7 +329,7 @@ class ErrorDetailTests(unittest.TestCase):
             node._set_broker_task_outputs(task, generation_id="job-diag", status=task["status"])
             self.assertEqual(node.get_parameter_value("resume_generation_id"), "job-diag")
 
-    def test_saved_failed_resume_rechecks_same_task_on_every_run(self):
+    def test_explicit_resume_reads_failure_then_new_run_uses_current_inputs(self):
         async def check():
             node = self.node()
             node._clear_execution_status = mock.Mock()
@@ -343,13 +343,30 @@ class ErrorDetailTests(unittest.TestCase):
                                       "error": "provider task ended with status failed"}),
             )
             node._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
-            for _ in range(2):
-                await node._aprocess_impl()
-                self.assertFalse(node.get_parameter_value("resume_generation_id"))
-                self.assertEqual(node._generation_recovery_state()["task_id"], "job-old")
-                self.assertIn("confirmed terminal", node._set_status_results.call_args.kwargs["result_details"])
+            await node._aprocess_impl()
+            self.assertFalse(node.get_parameter_value("resume_generation_id"))
+            self.assertEqual(node._generation_recovery_state()["task_id"], "job-old")
+            self.assertIn("confirmed terminal", node._set_status_results.call_args.kwargs["result_details"])
+            fresh = target.HMBSeedanceGeneration(name="New library after failure")
+            self.assertFalse(fresh._generation_recovery_state()["task_id"])
+            self.assertFalse(fresh.parameter_output_values.get("provider_response"))
+            node._matching_completed_render = mock.Mock(return_value=False)
+            node._await_manual_reference_content = mock.AsyncMock()
+            node._await_local_render_preflight = mock.AsyncMock(side_effect=ValueError("current missing input"))
+            await node._aprocess_impl()
+            self.assertFalse(node._generation_recovery_state()["task_id"])
+            self.assertFalse(node.parameter_output_values.get("generation_id"))
+            self.assertIn("current missing input", node._set_status_results.call_args.kwargs["result_details"])
+            self.assertNotIn("job-old", node._set_status_results.call_args.kwargs["result_details"])
+            node._await_local_render_preflight = mock.AsyncMock()
+            node._prepare_managed_agent_shot = mock.AsyncMock()
+            node._assert_agent_result_available = mock.Mock()
+            node._hmb_confirm_single_shot_render_sources = mock.Mock()
+            node._process_generation = mock.AsyncMock()
+            await node._aprocess_impl()
+            node._process_generation.assert_awaited_once()
             bridge.generate_seedance.assert_not_called()
-            self.assertEqual([call.args[0] for call in bridge.refresh_job.call_args_list], ["job-old"] * 2)
+            self.assertEqual([call.args[0] for call in bridge.refresh_job.call_args_list], ["job-old"])
         asyncio.run(check())
 
     def test_project_run_shows_original_name_after_cloud_staging(self):

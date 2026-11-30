@@ -705,7 +705,9 @@ function render(state) {
       .hmb-seedance-shot__progress{flex:none;color:#e2e8f0;font-weight:750;font-size:12px}
       .hmb-seedance-shot__progress:empty{display:none}
       .hmb-seedance-shot[data-locked-shot="false"] .hmb-seedance-shot__progress{color:#86efac}
-      .hmb-seedance-shot[data-locked-shot="true"] :is(.hmb-seedance-shot__number,.hmb-seedance-shot__select){filter:grayscale(1);color:#e5e7eb;opacity:1}
+      .hmb-seedance-shot[data-locked-shot="true"]{filter:grayscale(1)!important}
+.hmb-seedance-shot :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
+.hmb-seedance-shot[data-locked-shot="true"] :is(.hmb-seedance-shot__number,.hmb-seedance-shot__select){filter:grayscale(1);color:#e5e7eb;opacity:1}
       .react-flow__node:has(.hmb-seedance-shot[data-locked-shot="true"]) [data-parameter-name][inert]{filter:grayscale(1)}
       .hmb-seedance-shot [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}.hmb-seedance-shot [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
       /* HMB_SHOT_PROGRESS_END */
@@ -2005,7 +2007,8 @@ function syncCompletedRunControl(container, locked) {
 export function hmbSeedanceSyncDraftAction(container, state) {
   if (!container) return false;
   const draft = state.draft;
-  syncCompletedRunControl(container, draft.run_locked && !draft.busy && !container.__hmbSeedancePendingShot);
+  const renderLocked = hmbSeedanceShotLocked(state) && state.generation?.action !== "refresh_existing";
+  syncCompletedRunControl(container, renderLocked || (draft.run_locked && !draft.busy && !container.__hmbSeedancePendingShot));
   const node = hmbSeedanceNodeRoot(container);
   const sourceScope = draftScope(state);
   const verifiedAvailable = !draft.final_state || draft.final_state === "available";

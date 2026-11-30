@@ -148,7 +148,8 @@ export function hmbAgentState(props) {
     policy_vault: "sealed", policy_injection: "runtime_only", output_sanitizer: true,
     execution_phase: executionPhase,
     ...hmbAgentPublicProgress(state),
-    shot_manager: true,
+    execution_mode: state.execution_mode === "only" ? "only" : "shot",
+    shot_manager: state.execution_mode !== "only",
     shot_editor_expanded: state.shot_editor_expanded !== false,
     shot_states: Object.fromEntries(Object.entries(state.shot_states || {}).filter(([, value]) => ["preparing", "running", "succeeded", "failed", "cancelled"].includes(value))),
     shot_catalog: catalogMatchesChannel ? catalog : {},
@@ -262,7 +263,7 @@ function hmbAgentExecutionStatus(phase) {
 
 function hmbAgentDashboardStatus(state) {
   return hmbAgentProgressLabel(state, hmbAgentExecutionStatus(state.execution_phase))
-    || (state.shot.shot_uuid ? "" : "ImageAsset 샷이 연결된 HMBPrompt를 선택하세요");
+    || (!state.shot_manager || state.shot.shot_uuid ? "" : "ImageAsset 샷이 연결된 HMBPrompt를 선택하세요");
 }
 
 export function hmbAgentWidgetHeight(state) { return state?.manual_rebind?.required ? 144 : 64; }
@@ -273,6 +274,9 @@ function renderAgentDashboard(state, container) {
   const height = hmbAgentWidgetHeight(state);
   return `
     <style>
+      .hmb-agent-dashboard .agent-mode{color:inherit;background:#161826;border:1px solid var(--hmb-shot-line);border-radius:5px;flex:0 0 clamp(100px,25cqw,182px);width:clamp(100px,25cqw,182px);height:40px;padding:0 10px;font-weight:700;text-overflow:ellipsis}
+      .hmb-agent-dashboard .agent-only-run{width:32px;height:32px;flex:none;border:1px solid var(--hmb-shot-line);border-radius:6px;background:#161826;color:inherit;cursor:pointer}
+      .hmb-agent-dashboard .agent-only-run[hidden]{display:none}
       .hmb-agent-dashboard :is(button,input,select,textarea):not([data-hmb-native-identity] *):not([data-hmb-native-actions] *){font-family:inherit}
       .hmb-agent-dashboard{--hmb-shot-accent:#F472B6;--hmb-shot-rgb:244,114,182;--hmb-shot-deep:#BE185D;--hmb-shot-soft:#FBCFE8;--hmb-shot-line:rgba(244,114,182,.48);--hmb-shot-glow:rgba(244,114,182,.2);--hmb-bg-top:#0b1020;--hmb-bg-bottom:#060912;--hmb-line:var(--hmb-shot-line);--hmb-accent:var(--hmb-shot-accent);--hmb-highlight:var(--hmb-shot-soft);--hmb-text:#e6edf7;--hmb-muted:#8fa3b8;--hmb-haze:var(--hmb-shot-glow);--hmb-head-wash:rgba(var(--hmb-shot-rgb),.22);--hmb-mark-bg:rgba(var(--hmb-shot-rgb),.12);--hmb-mark-line:var(--hmb-shot-line);--hmb-mark-glow:var(--hmb-shot-glow);--hmb-chip-bg:rgba(var(--hmb-shot-rgb),.18);--hmb-chip-line:var(--hmb-shot-line);--hmb-chip-text:var(--hmb-shot-soft);--hmb-chip-glow:var(--hmb-shot-glow);--hmb-status-error:#FB7185;--hmb-status-warning:#FBBF24;--hmb-status-success:#34D399;container-type:inline-size;position:relative;width:100%;height:64px;overflow:hidden;border:1px solid var(--hmb-line);border-radius:11px;background:radial-gradient(circle at 8% -42%,var(--hmb-haze),transparent 54%),linear-gradient(90deg,var(--hmb-head-wash),rgba(14,23,38,.95) 46%,var(--hmb-bg-bottom));color:var(--hmb-text);box-shadow:inset 0 1px 0 rgba(255,255,255,.035),0 8px 24px rgba(0,0,0,.24),0 0 18px var(--hmb-chip-glow);font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;box-sizing:border-box;user-select:none}
       .hmb-agent-dashboard[data-shot-number="2"]{--hmb-shot-accent:#3B82F6;--hmb-shot-rgb:59,130,246;--hmb-shot-deep:#1D4ED8;--hmb-shot-soft:#DBEAFE;--hmb-shot-line:rgba(59,130,246,.5);--hmb-shot-glow:rgba(59,130,246,.2)}
@@ -297,13 +301,16 @@ function renderAgentDashboard(state, container) {
       .hmb-agent-dashboard .agent-shot-tab b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hmb-agent-dashboard .agent-row-status{margin-left:auto;color:var(--hmb-muted);font-size:9px}
       .hmb-agent-dashboard .agent-shot-run{flex:0 0 29px;height:29px;margin-right:6px;border:1px solid rgba(var(--row-rgb),.5);border-radius:7px;background:rgba(var(--row-rgb),.12);color:var(--hmb-shot-accent);font-size:16px}
       .hmb-agent-dashboard .agent-native-identity,.hmb-agent-dashboard .agent-native-actions{display:none;min-width:0;--node-header-text:var(--hmb-text)}
+      .hmb-agent-dashboard [data-hmb-native-actions] button:has(svg:is(.lucide-square-play,.lucide-play-square,.lucide-fast-forward)){display:none!important}
       .hmb-agent-dashboard[data-hmb-native-header="active"] .agent-mark,.hmb-agent-dashboard[data-hmb-native-header="active"] .agent-heading{display:none}
       .hmb-agent-dashboard[data-hmb-native-header="active"] .agent-native-identity{display:flex;align-items:center;flex:1;min-width:0}
       .hmb-agent-dashboard[data-hmb-native-header="active"] .agent-native-actions{display:flex;align-items:center;flex:0 0 auto}
       .hmb-agent-dashboard .agent-native-identity>div{min-width:0;max-width:100%}.hmb-agent-dashboard .agent-native-actions svg{flex-shrink:0}
       .hmb-agent-dashboard[data-hmb-native-header="active"] .agent-topbar{cursor:grab}.hmb-agent-dashboard[data-hmb-native-header="active"] .agent-topbar:active{cursor:grabbing}
       .hmb-agent-dashboard[data-hmb-managed-shot=true] [data-hmb-native-actions] div:is(.bg-green-600,.bg-blue-600):has(>span.leading-none){display:none!important}
-      .hmb-agent-dashboard .agent-shot-row[data-render-locked=true]{--hmb-shot-accent:#939aa6;background:#232630;color:#c1c4cb;box-shadow:none;border-color:#555d68}
+      .hmb-agent-dashboard .agent-shot-row[data-render-locked=true]{filter:grayscale(1)!important}
+.hmb-agent-dashboard :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
+.hmb-agent-dashboard .agent-shot-row[data-render-locked=true]{--hmb-shot-accent:#939aa6;background:#232630;color:#c1c4cb;box-shadow:none;border-color:#555d68}
       .hmb-agent-dashboard .agent-shot-row[data-stage-completed=true]:not([data-render-locked=true]) .agent-row-status{color:#92e5ad}
       [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}
       [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
@@ -313,8 +320,10 @@ function renderAgentDashboard(state, container) {
         <div class="agent-mark" aria-hidden="true"><span>AG</span></div>
         <div class="agent-heading"><b>HMB Agent</b></div>
         <div class="agent-native-identity" data-hmb-native-identity></div>
-        <div class="agent-native-actions nodrag" data-hmb-native-actions></div>
         <span class="agent-publication-status" role="status" aria-live="polite" aria-atomic="true">${hmbAgentEscape(executionStatus)}</span>
+        <div class="agent-native-actions nodrag" data-hmb-native-actions></div>
+        <button type="button" class="agent-only-run nodrag" aria-label="Run Only Agent" title="이 Agent만 실행" hidden>▷</button>
+        <select class="agent-mode nodrag" aria-label="Agent mode"><option value="shot">Shot</option><option value="only">Only</option></select>
       </header>
       <div class="agent-rebind-panel nodrag"><span role="status"></span><select class="agent-rebind-select" aria-label="기존 Agent를 연결할 샷 선택"></select><button type="button" class="agent-rebind-confirm">직접 재연결</button></div>
     </div>`;
@@ -339,13 +348,32 @@ function hmbRefreshAgentDashboard(container, props) {
   const paletteShotNumber = hmbAgentDisplayShotNumber(container, state);
   const error = container.__hmbAgentShotChangeError || "";
   const signature = JSON.stringify([paletteShotNumber, state.execution_phase, state.execution_stage, state.execution_elapsed_seconds, error,
-    state.shot_manager, state.shot, state.shot_catalog,state.manual_rebind,
+    props?.disabled, state.execution_mode, state.shot_states, state.shot_manager, state.shot, state.shot_catalog,state.manual_rebind,
     container.__hmbAgentManualPending?.request_id,container.__hmbAgentManualError]);
   if (root.__hmbAgentPresentationSignature === signature) return true;
   root.__hmbAgentPresentationSignature = signature;
   hmbAgentSetAttribute(root,"data-shot-number",String(paletteShotNumber));
   hmbAgentSetAttribute(root,"data-hmb-managed-shot",String(Boolean(state.shot?.shot_uuid)));
   hmbAgentSetAttribute(root,"data-execution-phase",state.execution_phase || "");
+  const mode = root.querySelector?.(".agent-mode");
+  const busy = Boolean(props?.disabled || state.execution_phase || Object.values(state.shot_states || {}).includes("running"));
+  if (mode) {
+    const choices = hmbAgentShotOptions(state);
+    const markup = (choices.length ? choices.map(item =>
+      `<option value="${hmbAgentEscape(item.key)}">${hmbAgentEscape(hmbAgentShotOptionLabel(item))}</option>`
+    ).join("") : '<option value="shot">Shot</option>') + '<option value="only">Only</option>';
+    if (mode.__hmbMarkup !== markup) {
+      mode.innerHTML = markup;
+      mode.__hmbMarkup = markup;
+    }
+    mode.value = state.execution_mode === "only" ? "only" : hmbAgentShotKey(state) || choices[0]?.key || "shot";
+    mode.disabled = busy || Boolean(state.manual_rebind?.required);
+  }
+  const run = root.querySelector?.(".agent-only-run");
+  if (run) {
+    run.hidden = state.execution_mode !== "only";
+    run.disabled = busy;
+  }
   const select = root.querySelector?.(".agent-shot-select");
   if (select) {
     hmbSyncAgentShotSelect(select, state);
@@ -565,6 +593,7 @@ function hmbNativeUiImplementation(container, props) {
     ".hmb-agent-dashboard",
   );
   hmbPrepareAgentCanvasGestures(container);
+  hmbRefreshAgentDashboard(container, props);
   const documentRef = container.ownerDocument || (typeof document !== "undefined" ? document : null);
   const announceNativeHeader = (phase) => {
     const Event = documentRef?.defaultView?.CustomEvent || (typeof CustomEvent !== "undefined" ? CustomEvent : null);
@@ -655,6 +684,32 @@ function hmbNativeUiImplementation(container, props) {
       Promise.resolve(result).catch(rollback);
     }
   };
+  const modeSelect = container.querySelector?.(".agent-mode");
+  const changeMode = () => {
+    const state = hmbAgentState(container.__hmbAgentLatestProps || props);
+    const selected = hmbAgentShotOptions(state).find(item => item.key === modeSelect.value);
+    state.execution_mode = modeSelect.value === "only" ? "only" : "shot";
+    state.shot_manager = state.execution_mode === "shot";
+    state.shot = selected ? {channel_uuid:selected.channel_uuid, shot_uuid:selected.shot_uuid,
+      number:selected.number, name:selected.name} : {channel_uuid:"",shot_uuid:"",number:1,name:""};
+    shotChangeHandler(state);
+  };
+  const onlyRun = container.querySelector?.(".agent-only-run");
+  const runOnly = async () => {
+    const live = container.__hmbAgentLatestProps || props;
+    const current = hmbAgentState(live);
+    if (current.execution_mode !== "only" || live?.disabled || onlyRun.disabled || !live?.onChange) return;
+    onlyRun.disabled = true;
+    try {
+      await live.onChange({...current, action:{kind:"run_only", request_id:Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("")}});
+    } catch {
+      if (ownsLifecycle()) hmbSetAgentStatus(container, "Agent 실행 요청 실패", "Agent 실행 요청 실패");
+    } finally {
+      if (ownsLifecycle()) onlyRun.disabled = Boolean(hmbAgentState(container.__hmbAgentLatestProps || props).execution_phase);
+    }
+  };
+  onlyRun?.addEventListener?.("click", runOnly);
+  modeSelect?.addEventListener?.("change", changeMode);
   const legacyShotChangeHandler = () => shotChangeHandler();
   shotSelect?.addEventListener?.("change", legacyShotChangeHandler);
   const stopSelectedNodeDeleteShortcut = (event) => hmbGuardSelectedNodeKeyboardDelete(container, event);
@@ -686,6 +741,8 @@ function hmbNativeUiImplementation(container, props) {
     container.removeEventListener?.("keydown", stopNodeDeleteShortcut);
     container.removeEventListener?.("pointerdown", stopInteriorNodeSelection);
     container.removeEventListener?.("hmb-color-lut-header-state", nativeHeaderState);
+    onlyRun?.removeEventListener?.("click", runOnly);
+    modeSelect?.removeEventListener?.("change", changeMode);
     shotSelect?.removeEventListener?.("change", legacyShotChangeHandler);
     manualSelect?.removeEventListener?.("change",manualSelectHandler);manualConfirm?.removeEventListener?.("click",manualConfirmHandler);
     const manualPending=container.__hmbAgentManualPending;if(manualPending){clearTimeout(manualPending.timer);manualPending.guardCleanup?.();delete container.__hmbAgentManualPending;}

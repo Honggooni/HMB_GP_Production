@@ -88,7 +88,7 @@ BLENDER_RUNNER = _THIS_DIR / "resources" / "blender" / "HMB_Blender_Background_P
 MARKER_CATALOG_PATH = _THIS_DIR / "resources" / "picker" / "HMB_Marker_Catalog.json"
 ORIGINAL_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
 MASK_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v3"
+MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v4"
 WIDGET_NAME = "HMBVideoPickerLibraryWidget"
 WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 
@@ -13258,7 +13258,6 @@ def _original_eye_fallback_report_is_valid(
         )
     if (
         source["eye_fallback_verified"] is not True
-        or counts["eye_unavailable_plugin_dependency_count"] <= 0
         or not 0 < counts["eye_fallback_shading_engine_count"] <= counts["preserved_eye_shading_engine_count"]
         or not 0 < counts["eye_fallback_shape_count"] <= counts["preserved_eye_shape_count"]
         or not 0 < counts["eye_fallback_material_count"] <= counts["eye_fallback_shading_engine_count"]
@@ -13266,8 +13265,8 @@ def _original_eye_fallback_report_is_valid(
     ):
         return False
 
-    def plugin_records(raw: Any) -> Optional[Dict[str, Dict[str, Any]]]:
-        if not isinstance(raw, list) or not raw:
+    def plugin_records(raw: Any, state: str = "unavailable") -> Optional[Dict[str, Dict[str, Any]]]:
+        if not isinstance(raw, list):
             return None
         result: Dict[str, Dict[str, Any]] = {}
         for item in raw:
@@ -13277,7 +13276,7 @@ def _original_eye_fallback_report_is_valid(
                     "node", "node_type", "state", "plugin", "real_class",
                 ))
                 or not _clean(item["node"])
-                or item["state"] != "unavailable"
+                or item["state"] != state
                 or item["node"] in result
             ):
                 return None
@@ -13299,7 +13298,6 @@ def _original_eye_fallback_report_is_valid(
             or "." in record["native_shader"]
             or record["native_shader"] == record["source_shader_plug"].split(".", 1)[0]
             or record["shading_engine"] in shading_engines
-            or record.get("reason") != "unavailable_plugin_dependency"
             or record.get("color_mode") not in {"native_texture", "cached_numeric", "maya_default"}
             or not isinstance(record.get("color_source"), str)
             or not isinstance(record.get("affected_shapes"), list)
@@ -13322,6 +13320,17 @@ def _original_eye_fallback_report_is_valid(
             return False
         dependencies = plugin_records(record.get("unavailable_plugin_nodes"))
         if dependencies is None or record["native_shader"] in dependencies:
+            return False
+        if record.get("reason") == "mask_viewport_redshift_eye":
+            loaded = plugin_records(record.get("loaded_plugin_nodes"), "loaded_plugin")
+            declared = plugin_records(source.get("eye_loaded_plugin_nodes"), "loaded_plugin")
+            material = record["source_shader_plug"].split(".", 1)[0]
+            if (source.get("profile") != MASK_MATERIAL_PASS_PROFILE or dependencies
+                    or not loaded or not declared or any(declared.get(k) != v for k, v in loaded.items())
+                    or loaded.get(material, {}).get("node_type", "").casefold() != "redshiftmaterial"
+                    or not any(v["node_type"].casefold() == "redshiftcolorcorrection" for v in loaded.values())):
+                return False
+        elif record.get("reason") != "unavailable_plugin_dependency" or not dependencies:
             return False
         for node, dependency in dependencies.items():
             if node in unavailable_nodes and unavailable_nodes[node] != dependency:
@@ -16471,12 +16480,12 @@ class HMBVideoPickerLibrary(DataNode):
         finally:
             self._hmb_shared_routing_in_progress = False
 
-    def _hmb_post_registration_shot_discovery(self) -> None:
+    def _hmb_post_registration_shot_discovery(self):
         """Adopt the live ImageAsset catalog when this Picker is newly added."""
 
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return
-        self._reconcile_shared_shot_routing()
+        return self._reconcile_shared_shot_routing()
 
     @staticmethod
     def _shot_video_metadata(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -18952,6 +18961,14 @@ class HMBVideoPickerLibrary(DataNode):
         )
         return bool(callable(scheduler) and scheduler(self))
 
+    def _picker_worker_context(self):
+        workflow = getattr(self, "workflow", None)
+        bind = getattr(getattr(workflow, "engine", None), "bind_workflow", None)
+        if callable(bind):
+            with bind(workflow):
+                return copy_context()
+        return copy_context()
+
     def _schedule_action_worker(
         self,
         action: str,
@@ -18961,7 +18978,7 @@ class HMBVideoPickerLibrary(DataNode):
         """Start one worker after the current retained-mode request has completed."""
         # SDK workflow/engine scope belongs to the request that scheduled the
         # action. A bare thread loses those ContextVars before publishing ACKs.
-        action_context = copy_context()
+        action_context = self._picker_worker_context()
 
         def launch() -> None:
             if getattr(self, "_hmb_node_deleted", False):
@@ -19641,7 +19658,7 @@ class HMBVideoPickerLibrary(DataNode):
                         if self._hmb_video_import_poster_worker is threading.current_thread():
                             self._hmb_video_import_poster_worker = None
 
-            worker = threading.Thread(target=enrich, name="HMBPicker-ImportPosters", daemon=True)
+            worker = threading.Thread(target=self._picker_worker_context().run, args=(enrich,), name="HMBPicker-ImportPosters", daemon=True)
             self._hmb_video_import_poster_worker = worker
             worker.start()
 
@@ -19846,7 +19863,7 @@ class HMBVideoPickerLibrary(DataNode):
         # The SDK's workflow and engine are ContextVars. Forward the caller's
         # scope so the owner-loop publication can find the same physical edges
         # after this worker finishes probing the selected reference.
-        host_context = copy_context()
+        host_context = self._picker_worker_context()
         worker = threading.Thread(target=host_context.run, args=(publish_latest,), name="HMBPicker-RemovalOutputs", daemon=True)
         self._hmb_video_removal_sync_thread = worker
         worker.start()
@@ -20189,7 +20206,7 @@ class HMBVideoPickerLibrary(DataNode):
                     _video_tools.default_picker_tools_status(workspace_uuid),
                     job_id=action_id, operation=operation, status="running",
                     result_picker_shot_uuid=job["result_picker_shot_uuid"], result_source_uid=job["result_source_uid"])
-                thread = threading.Thread(target=self._run_picker_video_tool, args=(job,), name="HMBPicker-VideoTools", daemon=True)
+                thread = threading.Thread(target=self._picker_worker_context().run, args=(self._run_picker_video_tool, job), name="HMBPicker-VideoTools", daemon=True)
                 job["thread"] = thread
                 self._write_state(state)
                 thread.start()
@@ -21407,12 +21424,7 @@ class HMBVideoPickerLibrary(DataNode):
             ) == owner_generation:
                 return False
             self._hmb_thumbnail_recovery_generation = owner_generation
-            workflow = getattr(self, "workflow", None)
-            if workflow is not None:
-                with workflow.engine.bind_workflow(workflow):
-                    recovery_context = copy_context()
-            else:
-                recovery_context = copy_context()
+            recovery_context = self._picker_worker_context()
             worker = threading.Thread(
                 target=recovery_context.run,
                 args=(self._recover_missing_video_thumbnails, owner_generation),
