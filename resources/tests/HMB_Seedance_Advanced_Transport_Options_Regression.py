@@ -42,12 +42,12 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
         ref = {"reference_images": ["image.png"]}
         bridge._request_json.return_value = {"_http_status": 200, "files": [], "provider_submitted": False}
         probe = t._negotiate_cloud_reference_proof
-        with patch.dict(os.environ, {"HMB_CLOUD_PREFLIGHT_V1_BROKER_URL": target}):
+        with patch.dict(os.environ, {"HMB_CLOUD_PREFLIGHT_V3_BROKER_URL": target}):
             self.assertFalse(asyncio.run(probe(bridge, "https://other.example", ref)))
             self.assertFalse(asyncio.run(probe(bridge, target, {"video_reference_slots": [None, ""]})))
             bridge._request_json.assert_not_called()
             self.assertTrue(asyncio.run(probe(bridge, target, ref)))
-            bridge._request_json.assert_called_once_with("POST", "/api/v1/preflight/griptape-cloud", payload={}, timeout=10.0)
+            bridge._request_json.assert_called_once_with("POST", "/api/v3/preflight/griptape-cloud", payload={}, timeout=10.0)
             for changed in ({"_http_status": 204}, {"files": [{}]}, {"provider_submitted": 0}):
                 bridge._request_json.return_value = {"_http_status": 200, "files": [], "provider_submitted": False, **changed}
                 with self.assertRaises(t._BrokerProtocolError):
@@ -140,16 +140,18 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
         ref = {"reference_audio": ["audio.wav"]}
         opener = Mock()
         bridge = t._HMBAIBrokerBridge(opener=opener, server_url=origin)
-        url = origin + "/api/v1/preflight/griptape-cloud"
+        url = origin + "/api/v3/preflight/griptape-cloud"
         legacy = {"error": "API를 찾을 수 없습니다"}
         def error(code, body, content_type="application/json"):
             return HTTPError(url, code, "test", {"Content-Type": content_type},
                              io.BytesIO(json.dumps(body).encode()))
-        with patch.dict(os.environ, {"HMB_CLOUD_PREFLIGHT_V1_BROKER_URL": ""}), \
+        with patch.dict(os.environ, {"HMB_CLOUD_PREFLIGHT_V3_BROKER_URL": ""}), \
                 patch.object(bridge, "_load_access_token", return_value="test"), \
                 patch.object(bridge, "_clear_access_token"):
             opener.open.side_effect = error(404, legacy)
-            self.assertFalse(asyncio.run(t._negotiate_cloud_reference_proof(bridge, origin, ref)))
+            with self.assertRaisesRegex(t._BrokerProtocolError, "v3 reference preflight") as missing:
+                asyncio.run(t._negotiate_cloud_reference_proof(bridge, origin, ref))
+            self.assertEqual(missing.exception.status_code, 404)
             req = opener.open.call_args.args[0]
             self.assertEqual((req.full_url, req.method, req.data), (url, "POST", b"{}"))
             self.assertEqual(req.get_header("Authorization"), "Bearer test")
@@ -158,6 +160,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                 opener.open.side_effect = exc
                 with self.assertRaises(t._BrokerError):
                     asyncio.run(t._negotiate_cloud_reference_proof(bridge, origin, ref))
+            self.assertEqual({call.args[0].full_url for call in opener.open.call_args_list}, {url})
             with patch.object(bridge, "_request_json", return_value={
                     "_http_status": 200, "files": [], "provider_submitted": False}):
                 self.assertTrue(asyncio.run(t._negotiate_cloud_reference_proof(bridge, origin, ref)))
@@ -340,7 +343,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                 selection = {'schema': t.PROJECT_SELECTION_SCHEMA, 'project': deepcopy(fixture.PROJECT)}
                 node._resolve_exact_shot_generation_inputs = lambda values: dict(values, _hmb_imageasset_project_selection=deepcopy(selection))
                 with (
-                    patch.dict(os.environ, {'HMB_CLOUD_PREFLIGHT_V1_BROKER_URL': origin, 'APPDATA': node.base.name}),
+                    patch.dict(os.environ, {'HMB_CLOUD_PREFLIGHT_V3_BROKER_URL': origin, 'APPDATA': node.base.name}),
                     patch.object(image_registry, '_PREVIOUS_PROJECTS_ROOT', str(catalog)),
                     patch.object(t._broker_config, 'load_broker_base_url', return_value=origin),
                     patch.object(t, '_resolve_mp4_decode_verifier', return_value=SimpleNamespace(executable='fixture', backend='test')),
@@ -354,7 +357,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                         node.bridge._request_json.assert_not_called()
                         self.assertFalse(cloud.uploads)
                     else:
-                        node.bridge._request_json.assert_called_once_with('POST', '/api/v1/preflight/griptape-cloud', payload={}, timeout=10.0)
+                        node.bridge._request_json.assert_called_once_with('POST', '/api/v3/preflight/griptape-cloud', payload={}, timeout=10.0)
                         cloud.assert_payload(self, payload, frames=kind == 'frames')
                     job_id = node.saved[-1][0]
                     node.values['resume_generation_id'] = job_id

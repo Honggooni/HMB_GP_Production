@@ -29,6 +29,7 @@ logger = logging.getLogger("griptape_nodes")
 
 AI_BROKER_INTERNAL_ORIGIN = "http://192.168.203.245:8080"
 AI_BROKER_SERVER_URL = _broker_config.DEFAULT_BROKER_BASE_URL
+CLOUD_REFERENCE_PREFLIGHT_PATH = "/api/v3/preflight/griptape-cloud"
 # This is the same operated Broker behind its public gateway, not a general
 # credential fallback for user-entered third-party addresses.
 _BROKER_LEGACY_AUTH_GATEWAY = "https://app.funnyflux.kr/GripTapeServer"
@@ -1373,20 +1374,11 @@ class _HMBAIBrokerBridge:
                     status_code=401,
                 ) from exc
             error_body: bytes | None = getattr(exc, "_hmb_interval_response_body", None)
-            if (exc.code == 404 and method == "POST" and path == "/api/v1/preflight/griptape-cloud"
-                    and self.server_url == _broker_config.DEFAULT_BROKER_BASE_URL and payload == {}
-                    and not submission):
+            if exc.code == 404 and method == "POST" and path == CLOUD_REFERENCE_PREFLIGHT_PATH:
                 _broker_require_exact_response_url(exc, request.full_url)
-                content_type = (exc.headers or {}).get("Content-Type", "").partition(";")[0].strip().lower()
-                if content_type == "application/json":
-                    with exc:
-                        error_body = exc.read(1025)
-                    try:
-                        missing = json.loads(error_body) if len(error_body) <= 1024 else None
-                    except (UnicodeError, ValueError):
-                        missing = None
-                    if missing == {"error": "API를 찾을 수 없습니다"}:
-                        return {"_http_status": 404, **missing}
+                raise _BrokerProtocolError(
+                    "The selected Broker does not provide v3 reference preflight.", status_code=404,
+                ) from exc
             if submission and path == "/api/v1/generate/video" and exc.code in {422, 429}:
                 if error_body is None:
                     try:

@@ -168,7 +168,7 @@ class Backend:
             if digest and digest != hashlib.sha256(self._load_access_token().encode()).hexdigest():
                 raise target._DraftFinalPreflightError('offline auth digest mismatch')
             b.calls.append((method,path,deepcopy(kwargs)))
-            if path == '/api/v1/preflight/griptape-cloud':
+            if path == '/api/v3/preflight/griptape-cloud':
                 assert method == 'POST' and kwargs['payload'] == {}
                 return deepcopy(b.cloud_proof_reply)
             if path.endswith('/capabilities'):
@@ -443,7 +443,7 @@ class MyBoxNodeTests(unittest.TestCase):
 
     def test_cloud_proof_private_submission_retrieve_download_and_final(self):
         self.backend.enable_final()
-        proof_route = '/api/v1/preflight/griptape-cloud'
+        proof_route = '/api/v3/preflight/griptape-cloud'
         probes = []
         ordinary_request = self.backend.bridge._request_json
         def dispatch(method, path, **kwargs):
@@ -453,7 +453,7 @@ class MyBoxNodeTests(unittest.TestCase):
                 return {'_http_status': 200, 'provider_submitted': False, 'files': []}
             return ordinary_request(method, path, **kwargs)
         self.enterContext(mock.patch.object(self.backend.bridge, '_request_json', side_effect=dispatch))
-        self.enterContext(mock.patch.dict(os.environ, {'HMB_CLOUD_PREFLIGHT_V1_BROKER_URL': self.origin}))
+        self.enterContext(mock.patch.dict(os.environ, {'HMB_CLOUD_PREFLIGHT_V3_BROKER_URL': self.origin}))
         for kind in ('references', 'frames', 'text'):
             with self.subTest(kind=kind):
                 node = self.create('Cloud proof ' + kind)
@@ -1866,7 +1866,7 @@ class MyBoxNodeTests(unittest.TestCase):
             self.assertEqual(item[item['type']]['url'], url)
             self.assertEqual(proof, dict(content_index=index, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()))
         self.assertEqual(len(cloud.uploads), 4)
-        self.assertFalse(any(p == '/api/v1/preflight/griptape-cloud' for _, p, _ in self.backend.calls))
+        self.assertFalse(any(p == '/api/v3/preflight/griptape-cloud' for _, p, _ in self.backend.calls))
 
     def test_private_stock_auto_wav_only_normal_then_draft(self):
         self.backend.workspace = None
@@ -1895,7 +1895,7 @@ class MyBoxNodeTests(unittest.TestCase):
                 self.assertEqual(stock['content'][1:], [dict(type='audio_url', audio_url={'url': url}, role='reference_audio')])
                 self.assertEqual(envelope['cloud_proofs'], [dict(content_index=1, bytes=len(body), sha256=hashlib.sha256(body).hexdigest())])
                 operations = [(method, path) for method, path, _ in self.backend.calls[calls:]]
-                self.assertLess(operations.index(('POST', '/api/v1/preflight/griptape-cloud')),
+                self.assertLess(operations.index(('POST', '/api/v3/preflight/griptape-cloud')),
                                 operations.index(('POST', '/api/v1/generate/video')))
                 if not is_draft:
                     self.assertEqual(len([p for _, p, _ in self.backend.calls[calls:] if p.endswith('/capabilities')]), 2)
@@ -1928,7 +1928,7 @@ class MyBoxNodeTests(unittest.TestCase):
                     self.assertFalse(cloud.uploads)
                     self.assertFalse(self.backend.created)
                     node._create_gt_cloud_storage_driver.assert_not_called()
-                    self.assertFalse(any(path == '/api/v1/preflight/griptape-cloud' for _, path, _ in self.backend.calls[calls:]))
+                    self.assertFalse(any(path == '/api/v3/preflight/griptape-cloud' for _, path, _ in self.backend.calls[calls:]))
 
     def test_private_advanced_options_require_cloud_proof_before_storage(self):
         self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
@@ -1953,7 +1953,7 @@ class MyBoxNodeTests(unittest.TestCase):
                 node._create_gt_cloud_storage_driver.assert_not_called()
                 node._create_tos_storage_context.assert_not_called()
                 scopes = [(method, path) for method, path, _ in self.backend.calls[calls:]]
-                self.assertIn(('POST', '/api/v1/preflight/griptape-cloud'), scopes)
+                self.assertIn(('POST', '/api/v3/preflight/griptape-cloud'), scopes)
 
     def test_private_advanced_auto_does_not_use_tos_when_cloud_is_unavailable(self):
         self.backend.capabilities['stock_request'] = STOCK_CAPABILITY

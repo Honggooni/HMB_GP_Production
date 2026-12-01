@@ -329,6 +329,55 @@ def main():
                 assert n.parameter_output_values["VIDEO_OUT"] == expected
                 counts.append("inactive_shot_verification_cached_without_loop_io")
 
+                # The browser sends all Shot rows when the user edits one.
+                # A higher row revision from an older browser view may still
+                # carry a pending reorder on the Shot the Generator now owns.
+                state = picker._append_video_asset(n._picker_state(), {
+                    "video_uid": "first-shot-second-clip",
+                    "video_path": "//isolated.invalid/share/first-extra.mp4",
+                }, picker_shot_uuid=first, defer_thumbnail=True)
+                n._write_state(state)
+                state = n._picker_state()
+                first_row, second_row = state["picker_shots"]
+                assert first_row["workspace_uuid"] == first and len(first_row["selected_video_uids"]) == 2
+                assert second_row["workspace_uuid"] == second["workspace_uuid"]
+                channel = state.get("channel_uuid") or n._hmb_picker_publisher_uuid
+                shot_uuid = first_row["bound_shot_uuid"] if state.get("channel_uuid") else first
+                locked_scope = {"channel_uuid": channel, "shot_uuid": shot_uuid}
+                parameter = picker._get_parameter_obj(n, picker.WIDGET_STATE_PARAMETER)
+                first_uid = first_row["selected_video_uids"][0]
+                original_video = next(video for video in state["videos"] if video["video_uid"] == first_uid)
+                assert original_video["frame_metadata"]["video_slot"] == "@video1"
+                browser = copy.deepcopy(state)
+                browser["state_writer"] = "widget"
+                browser["active_picker_shot_uuid"] = second_row["workspace_uuid"]
+                browser["picker_shots"][0].update(
+                    name="Stale edit to render-owned Shot",
+                    custom_name=True,
+                    revision=first_row["revision"] + 5,
+                    selected_video_uids=list(reversed(first_row["selected_video_uids"])),
+                )
+                browser["picker_shots"][1].update(
+                    name="Edited second Shot", custom_name=True, revision=second_row["revision"] + 1,
+                )
+                with patch.object(picker._shot_routing, "shot_edit_locks", return_value=[locked_scope]):
+                    accepted = n.before_value_set(parameter, browser)
+                    assert accepted["picker_shots"][0] == first_row, accepted["picker_shots"][0]
+                    assert accepted["picker_shots"][1]["name"] == "Edited second Shot"
+                    assert accepted["active_picker_shot_uuid"] == second_row["workspace_uuid"]
+                    projected = next(video for video in accepted["videos"] if video["video_uid"] == first_uid)
+                    assert projected["frame_metadata"]["video_slot"] == ""
+                    browser["picker_shots"].pop(0)
+                    partial = n.before_value_set(parameter, json.dumps(browser))
+                    assert partial["picker_shots"][0] == first_row, partial["picker_shots"][0]
+                    assert partial["picker_shots"][1]["name"] == "Edited second Shot"
+                    assert partial["shot_edit_locks"] == [locked_scope]
+                    n.set_parameter_value(picker.WIDGET_STATE_PARAMETER, json.dumps(browser))
+                    saved = n._picker_state()
+                    assert saved["picker_shots"][0] == first_row
+                    assert saved["picker_shots"][1]["name"] == "Edited second Shot"
+                counts.append("browser_locked_row_preserved_while_other_shot_edit_commits")
+
                 # A newer Run can finish first. The late older worker cannot
                 # replace its verified result or invalidate its ready cache.
                 n = node()

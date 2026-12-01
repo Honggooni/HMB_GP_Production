@@ -165,6 +165,7 @@ from _hmb_project import PROJECTS, project_display_name, resolve_routing_project
 from _hmb_build_diagnostics import get_build_diagnostics as _get_build_diagnostics
 import _hmb_broker_transport as _broker_transport
 from _hmb_broker_transport import (
+    CLOUD_REFERENCE_PREFLIGHT_PATH,
     _HMBAIBrokerBridge as _BrokerTransport,
     AI_BROKER_DEVICE_AUTH_TIMEOUT_SECONDS,
     AI_BROKER_DEVICE_POLL_MAX_CONSECUTIVE_TRANSPORT_ERRORS,
@@ -2045,8 +2046,8 @@ def _requires_stock_seedance_settings(task: str, duration: int | None, *, audio:
 async def _negotiate_cloud_reference_proof(
     bridge: Any, origin: str, params: dict[str, Any], *, expected_auth_digest: str = "",
 ) -> bool:
-    """Discover the production Broker contract, or require v1 on an explicitly selected Broker."""
-    target = os.environ.get("HMB_CLOUD_PREFLIGHT_V1_BROKER_URL", "").strip()
+    """Verify reference proof on the configured Broker through its v3 route."""
+    target = os.environ.get("HMB_CLOUD_PREFLIGHT_V3_BROKER_URL", "").strip()
     required = params.get("_hmb_stock_settings_required") is True or (
         bool(target) and _broker_validated_server_url(target) == origin
     )
@@ -2064,18 +2065,16 @@ async def _negotiate_cloud_reference_proof(
     # The authenticated probe has no URLs and cannot download media or create a render.
     try:
         response = await asyncio.to_thread(
-            bridge._request_json, "POST", "/api/v1/preflight/griptape-cloud", payload={}, timeout=10.0,
+            bridge._request_json, "POST", CLOUD_REFERENCE_PREFLIGHT_PATH, payload={}, timeout=10.0,
             **({"expected_auth_digest": expected_auth_digest} if expected_auth_digest else {}),
         )
     except _DraftFinalPreflightError as exc:
         if not expected_auth_digest:
             raise
         raise _StockDraftPreflightError("The Broker account changed before media preparation.") from exc
-    if not required and response == {"_http_status": 404, "error": "API를 찾을 수 없습니다"}:
-        return False
     if (not isinstance(response, dict) or response.get("_http_status") != 200
             or response.get("provider_submitted") is not False or response.get("files") != []):
-        raise _BrokerProtocolError("The selected Broker could not confirm Cloud reference preflight v1.")
+        raise _BrokerProtocolError("The selected Broker could not confirm Cloud reference preflight v3.")
     if wants_tos:
         host = _tos_reference_host(response.get(_TOS_REFERENCE_PROOF_FIELD))
         if host:

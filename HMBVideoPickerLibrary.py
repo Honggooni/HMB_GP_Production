@@ -26,7 +26,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from fractions import Fraction
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Collection, Dict, List, Optional, Sequence
 from urllib.parse import quote, unquote, urlparse
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -15207,8 +15207,20 @@ class HMBVideoPickerLibrary(DataNode):
             self._hmb_latest_widget_state = dict(normalized)
             _shot_routing.invalidate_changed_source_receipts(self, normalized)
 
+    def _merge_render_guarded_widget_state(self, authoritative, incoming):
+        # A widget echo contains every row even when the user edits a different Shot.
+        locked_workspaces = set()
+        for lock in _shot_routing.shot_edit_locks(self):
+            row = self._picker_source_row(authoritative, lock["channel_uuid"], lock["shot_uuid"])
+            if row is not None:
+                locked_workspaces.add(row.get("workspace_uuid"))
+        return self._merge_widget_state(authoritative, incoming, locked_workspaces=locked_workspaces)
+
     @staticmethod
-    def _merge_widget_state(authoritative: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    def _merge_widget_state(
+        authoritative: Dict[str, Any], incoming: Dict[str, Any], *,
+        locked_workspaces: Collection[str] = (),
+    ) -> Dict[str, Any]:
         merged = dict(_parse_state(authoritative))
         # Preserve the raw UUID-scoped UI delta before normalization. A stale
         # browser echo may carry an incomplete catalog/ownership list; parsing
@@ -15239,6 +15251,8 @@ class HMBVideoPickerLibrary(DataNode):
         # back a newer queue/crop draft.
         authored_tools = merged.get("video_tools_by_shot", {})
         for workspace_uuid, entry in incoming.get("video_tools_by_shot", {}).items():
+            if workspace_uuid in locked_workspaces:
+                continue
             current = authored_tools.get(workspace_uuid)
             if current is not None and int(entry.get("revision") or 0) >= int(current.get("revision") or 0):
                 if int(entry.get("revision") or 0) > int(current.get("revision") or 0) or int(incoming.get("state_revision") or 0) >= int(merged.get("state_revision") or 0):
@@ -15322,6 +15336,7 @@ class HMBVideoPickerLibrary(DataNode):
                 # the Python-owned selection/order/preview remains authoritative.
                 if (
                     isinstance(incoming_row, dict)
+                    and workspace_uuid not in locked_workspaces
                     and incoming_row_revision > row_revision
                 ):
                     accepted_workspace_delta = True
@@ -16651,12 +16666,14 @@ class HMBVideoPickerLibrary(DataNode):
                   "generation_role", "video_role", "camera", "source_fps", "output_fps",
                   "source_frame_count", "output_frame_count", "decoded_frame_count", "start_frame",
                   "end_frame", "source_duration_seconds", "output_duration_seconds", "output_width",
-                  "output_height", "motion_guide_report", "frame_metadata")
+                  "output_height", "motion_guide_report")
         def media_key(uid):
             video = by_uid.get(uid, {})
             markers = [{key: value for key, value in marker.items() if key != "video_slot"}
                        for marker in video.get("markers", ())]
-            return tuple(video.get(k) for k in fields), markers
+            frame_metadata = {key: value for key, value in (video.get("frame_metadata") or {}).items()
+                              if key != "video_slot"}
+            return tuple(video.get(k) for k in fields), frame_metadata, markers
         return row.get("name"), order, tuple(media_key(uid) for uid in order)
 
     def _hmb_shot_edit_locks_changed(self):
@@ -18834,7 +18851,7 @@ class HMBVideoPickerLibrary(DataNode):
                     if authoritative:
                         # Keep raw Shot-row presence for legacy cursor clients;
                         # the merge itself performs complete state normalization.
-                        incoming = self._merge_widget_state(authoritative, value)
+                        incoming = self._merge_render_guarded_widget_state(authoritative, value)
                         self._assert_locked_shots_unchanged(authoritative, incoming)
 
                     action_id = _clean(incoming.get("pending_action_id"))
@@ -21071,7 +21088,7 @@ class HMBVideoPickerLibrary(DataNode):
                     # row revisions; otherwise its ACK can remain older than
                     # the mounted selection even after Maya finishes.
                     with self._hmb_catalog_state_commit():
-                        authored = self._merge_widget_state(
+                        authored = self._merge_render_guarded_widget_state(
                             self._picker_state(), value
                         )
                         self._write_state(authored)
@@ -21111,7 +21128,7 @@ class HMBVideoPickerLibrary(DataNode):
                 self._sync_outputs_from_state(restored)
                 return
 
-            merged = self._merge_widget_state(previous_state, value)
+            merged = self._merge_render_guarded_widget_state(previous_state, value)
             merged = self._apply_selected_view_fields(merged)
             self._reconcile_video_tools_state(merged)
             self._synchronize_picker_expanded_geometry_metadata(merged)
