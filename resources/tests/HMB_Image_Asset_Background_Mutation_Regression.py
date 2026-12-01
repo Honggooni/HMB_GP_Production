@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hmb_image_asset_detached_fixture import initialize_detached_image_asset
@@ -422,6 +423,27 @@ try:
 finally:
     root_release.set()
     asset_library._load_project_catalog = original_catalog_loader
+
+
+# Publishing a verified catalog rewrites the displayed legacy alias, even
+# though both spellings are already the same effective project location.
+root_field = asset_library.PROJECT_ROOT_PARAMETER
+widget_field = asset_library.WIDGET_STATE_PARAMETER
+picker_node = object.__new__(asset_library.HMBImageAssetLibrary)
+initialize_detached_image_asset(picker_node, asset_library, state=asset_library._default_state())
+picker_node.parameter_values = {root_field: r"\\192.168.200.19\v\projects"}
+picker_node.get_parameter_value = lambda name: picker_node.parameter_values.get(name)
+picker_node.set_parameter_value = lambda name, value: picker_node.parameter_values.__setitem__(name, value)
+picker_node._sync_thumbnail_bridge_identity = lambda _state: None
+with patch.object(asset_library, "_PRODUCTION_PROJECTS_ADDRESS", "P:/projects"):
+    picker_node._publish_state({**asset_library._default_state(), "catalog_root": "P:/projects"},
+                               preserve_outputs=True, reconcile_graph=False)
+    assert picker_node.parameter_values[root_field] == "P:/projects"
+    picker_node.parameter_values[root_field] = "D:/chosen-projects"
+    assert asset_library._restored_catalog_root(picker_node, "P:/projects") == "D:/chosen-projects"
+    picker_node.parameter_values.pop(root_field)
+    assert asset_library._restored_catalog_root(picker_node, "P:/projects") == "P:/projects"
+    assert widget_field in picker_node.parameter_values
 
 
 print(

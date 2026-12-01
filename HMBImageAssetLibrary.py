@@ -816,6 +816,14 @@ def _get_parameter_raw(node: Any, name: str) -> Any:
         return getattr(parameter, "default_value", "") if parameter is not None else ""
 
 
+def _restored_catalog_root(node: Any, saved_catalog_root: Any) -> str:
+    picker_root = _project_root_text(_get_parameter_raw(node, PROJECT_ROOT_PARAMETER))
+    # Native setup stores an authored picker value separately from its default.
+    if picker_root and PROJECT_ROOT_PARAMETER in getattr(node, "parameter_values", {}):
+        return picker_root
+    return _project_root_text(saved_catalog_root) or picker_root
+
+
 def _set_parameter_value(node: Any, name: str, value: Any) -> None:
     try:
         node.set_parameter_value(name, value)
@@ -11158,10 +11166,7 @@ class HMBImageAssetLibrary(DataNode):
 
         snapshot = self._current_state()
         requested_root = (
-            _project_root_text(snapshot.get("catalog_root"))
-            or _project_root_text(
-                _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-            )
+            _restored_catalog_root(self, snapshot.get("catalog_root"))
             or _project_root_text(
                 getattr(self, "_hmb_initial_catalog_root", "")
             )
@@ -13888,13 +13893,14 @@ class HMBImageAssetLibrary(DataNode):
             # it must be paintable without touching a manifest, image, or share.
             self._cache_shot_routing_snapshot(normalized, normalized=True)
         catalog_root = _project_root_text(normalized.get("catalog_root"))
-        current_root = _project_root_text(
-            _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-        )
+        raw_root = _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
+        # Compare the stored spelling. Resolving the current value first
+        # considers a saved UNC alias equal and leaves the old path in the picker.
+        current_root = str(raw_root or "").strip().replace("\\", "/").rstrip("/")
         if (
             catalog_root
             and not normalized.get("error")
-            and catalog_root.casefold() != current_root.casefold()
+            and catalog_root.rstrip("/").casefold() != current_root.casefold()
         ):
             self._hmb_root_syncing = True
             try:
@@ -16791,14 +16797,10 @@ class HMBImageAssetLibrary(DataNode):
         saved_state["thumbnail_busy"] = False
         saved_state["thumbnail_request"] = {}
         saved_state["thumbnail_result"] = {}
-        saved_root = _project_root_text(saved_state.get("catalog_root"))
-        parameter_root = _project_root_text(
-            _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-        )
         # Deserialization is a retained-mode/UI callback.  Pick the saved
         # candidate without probing it here; discovery and asset walking run
         # in the generation-owned worker below.
-        root_value = saved_root or parameter_root or str(DEFAULT_PROJECTS_ROOT)
+        root_value = _restored_catalog_root(self, saved_state.get("catalog_root")) or str(DEFAULT_PROJECTS_ROOT)
         if root_value:
             self._hmb_root_syncing = True
             try:
