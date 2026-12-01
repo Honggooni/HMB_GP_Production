@@ -213,7 +213,7 @@ def _production_projects_address() -> str:
 _PRODUCTION_PROJECTS_ADDRESS = _production_projects_address()
 
 
-def _relocate_image_project_path(value: Any) -> str:
+def _relocate_image_project_path(value: Any, *, preserve_mapped_drive: bool = False) -> str:
     """Replace retired saved addresses in memory; never read the old storage."""
     text = str(value or "").strip()
     path = text.replace("\\", "/")
@@ -231,7 +231,8 @@ def _relocate_image_project_path(value: Any) -> str:
         return text
     for alias in (_PREVIOUS_PROJECTS_ROOT, PRODUCTION_PROJECTS_ROOT):
         if path.casefold() == alias.casefold() or path.casefold().startswith(alias.casefold() + "/"):
-            path = destination + path[len(alias):]
+            selected = alias if preserve_mapped_drive and alias == PRODUCTION_PROJECTS_ROOT else destination
+            path = selected + path[len(alias):]
             break
     else:
         return text
@@ -469,9 +470,9 @@ def _project_root_text(value: Any) -> str:
         if current is None or depth > MAX_INPUT_NESTING:
             continue
         if isinstance(current, Path):
-            return _relocate_image_project_path(current)
+            return _relocate_image_project_path(current, preserve_mapped_drive=True)
         if isinstance(current, bytes):
-            return _relocate_image_project_path(current.decode("utf-8", errors="replace"))
+            return _relocate_image_project_path(current.decode("utf-8", errors="replace"), preserve_mapped_drive=True)
         if isinstance(current, dict):
             identity = id(current)
             if identity in visited:
@@ -515,7 +516,7 @@ def _project_root_text(value: Any) -> str:
                 pass
         if text.casefold().startswith("file:"):
             text = _decode_file_uri(text)
-        return _relocate_image_project_path(os.path.expandvars(text))
+        return _relocate_image_project_path(os.path.expandvars(text), preserve_mapped_drive=True)
     return ""
 
 
@@ -958,6 +959,13 @@ def _nested_image_project_root(show: Path) -> Path | None:
     return _image_project_child(show, "Ai_Ct_image")
 
 
+def _is_image_project_root(root: Path) -> bool:
+    return root.name.casefold() == "ai_ct_image" or (
+        root.parent.parent.name.casefold() == "projects"
+        and re.fullmatch(r"ai_ct_image_[a-z0-9][a-z0-9_-]*", root.name, re.I) is not None
+    )
+
+
 def _discover_project_catalog(projects_root: Any) -> Dict[str, Any]:
     root_text = _project_root_text(projects_root) or str(DEFAULT_PROJECTS_ROOT)
     root = Path(root_text).expanduser()
@@ -974,7 +982,7 @@ def _discover_project_catalog(projects_root: Any) -> Dict[str, Any]:
     own_nested_root = None if root.name.casefold() == "projects" else _nested_image_project_root(root)
     if own_nested_root is not None:
         project_paths = [own_nested_root]
-    elif root.name.casefold() == "ai_ct_image" or (root.name.casefold() != "projects" and _looks_like_direct_project(root)):
+    elif _is_image_project_root(root) or (root.name.casefold() != "projects" and _looks_like_direct_project(root)):
         project_paths = [root]
     else:
         project_paths = []
@@ -2243,7 +2251,7 @@ def _embedded_extension(value: str) -> str:
 
 
 def _project_id(root: Path) -> str:
-    return root.parent.name if root.name.casefold() == "ai_ct_image" else root.name
+    return root.parent.name if _is_image_project_root(root) else root.name
 
 
 def _project_identity_key(value: Any) -> str:
@@ -4306,7 +4314,7 @@ def _normalize_asset(raw: Any) -> Dict[str, Any] | None:
     library_id = _clean(raw.get("asset_library_id") or raw.get("asset_key"))
     asset_id = _clean(raw.get("asset_id"))
     image_name = _clean(raw.get("image_name") or raw.get("label"))
-    path = _relocate_image_project_path(raw.get("path") or raw.get("asset_path")).replace("\\", "/")
+    path = _relocate_image_project_path(raw.get("path") or raw.get("asset_path"), preserve_mapped_drive=True).replace("\\", "/")
     if not library_id or not asset_id or not image_name:
         return None
     source_kind = _clean(raw.get("source_kind")).casefold()
@@ -4481,7 +4489,7 @@ def _normalize_project_catalog(value: Any) -> List[Dict[str, str]]:
     for raw in value[:MAX_PROJECTS]:
         if not isinstance(raw, dict):
             continue
-        path = _relocate_image_project_path(raw.get("path")).replace("\\", "/")
+        path = _project_root_text(raw.get("path")).replace("\\", "/")
         name = _clean(raw.get("name")) or (Path(path).name if path else "")
         project_id = _clean(raw.get("project_id"))
         project_uid = _clean(raw.get("project_uid"))
@@ -5059,11 +5067,11 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
     source = _parse_mapping(value)
     state = _default_state()
     catalog_root = (
-        _relocate_image_project_path(source.get("catalog_root")).replace("\\", "/")
+        _project_root_text(source.get("catalog_root")).replace("\\", "/")
         or str(DEFAULT_PROJECTS_ROOT).replace("\\", "/")
     )
     projects = _normalize_project_catalog(source.get("projects"))
-    project_root = _relocate_image_project_path(source.get("project_root")).replace("\\", "/")
+    project_root = _project_root_text(source.get("project_root")).replace("\\", "/")
     project_id = _clean(source.get("project_id"))
     project_uid = _clean(source.get("project_uid"))
     project_cache_uid = _clean(source.get("project_cache_uid"))
@@ -15033,7 +15041,7 @@ class HMBImageAssetLibrary(DataNode):
                 _load_project_catalog(requested_root, previous),
                 captured_import_value,
             ),
-            failure_state=previous,
+            failure_state=candidate,
         )
 
     def _consume_pending_import_thumbnail_result(self) -> bool:
@@ -15863,6 +15871,10 @@ class HMBImageAssetLibrary(DataNode):
             self,
             IMAGE_IMPORT_PARAMETER,
         )
+        if refresh_requested and (requested_catalog.casefold() != current_catalog.casefold() or state.get("error")):
+            # Retry the native picker, even when the widget carries an older
+            # catalog snapshot after an interrupted or failed folder discovery.
+            return self._schedule_catalog_root_change(current_catalog)
         if requested_catalog.casefold() != current_catalog.casefold():
             self._hmb_refresh_authority = None
             state["asset_refresh_review"] = {}

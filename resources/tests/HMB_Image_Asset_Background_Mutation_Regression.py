@@ -5,6 +5,7 @@ import importlib.util
 import inspect
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 from types import SimpleNamespace
@@ -444,6 +445,41 @@ with patch.object(asset_library, "_PRODUCTION_PROJECTS_ADDRESS", "P:/projects"):
     picker_node.parameter_values.pop(root_field)
     assert asset_library._restored_catalog_root(picker_node, "P:/projects") == "P:/projects"
     assert widget_field in picker_node.parameter_values
+
+
+regional_root = "P:/projects/superwings12/Ai_Ct_image_Gwangju"
+with patch.object(asset_library, "_PRODUCTION_PROJECTS_ADDRESS", asset_library._PREVIOUS_PROJECTS_ROOT):
+    # At the regional office P: can be mapped to a different server. A native
+    # picker selection should keep that drive through failure and refresh.
+    assert asset_library._project_root_text(regional_root) == regional_root
+    root_node.get_parameter_value = lambda name: regional_root if name == root_field else []
+    attempts = []
+
+    def regional_load(root, previous):
+        attempts.append(root)
+        if len(attempts) == 1:
+            raise OSError("simulated regional mount delay")
+        return {**previous, "catalog_root": root, "error": ""}
+
+    with patch.object(asset_library, "_load_project_catalog", regional_load):
+        root_node._schedule_catalog_root_change(regional_root)
+        failed = finish_worker(root_node, root_live)
+        assert failed["catalog_root"] == regional_root
+        assert "regional mount delay" in failed["error"]
+        # The widget can still send the previous root with the refresh event.
+        stale = {**failed, "catalog_root": asset_library._PREVIOUS_PROJECTS_ROOT,
+                 "refresh_revision": root_node._hmb_refresh_revision + 1}
+        with patch.object(root_node, "_expand_widget_edit", return_value=stale):
+            root_node._apply_widget_state(stale)
+        recovered = finish_worker(root_node, root_live)
+        assert recovered["catalog_root"] == regional_root and not recovered["error"]
+        assert attempts == [regional_root, regional_root]
+
+with TemporaryDirectory(prefix="hmb-regional-project-root-") as directory:
+    site = Path(directory) / "projects" / "superwings12" / "Ai_Ct_image_Gwangju"
+    (site / "BG").mkdir(parents=True)
+    catalog = asset_library._discover_project_catalog(site)
+    assert [(row["project_id"], Path(row["path"])) for row in catalog["projects"]] == [("superwings12", site)]
 
 
 print(
