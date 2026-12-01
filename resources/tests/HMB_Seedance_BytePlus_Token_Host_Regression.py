@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-STANDARD = Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"
+STANDARD = Path(os.environ.get("HMB_STANDARD_LIBRARY_ROOT") or
+                Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard")
 sys.path[:0] = [str(ROOT), str(STANDARD)]
 GENERATION_ID = "51f52de5-8e9f-4800-a088-0300dddf75a0"
 DRAFT_ID = "cgt-20261201001300-fixture"

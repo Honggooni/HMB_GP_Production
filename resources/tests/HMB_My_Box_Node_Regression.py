@@ -272,6 +272,7 @@ class MyBoxNodeTests(unittest.TestCase):
         values=dict(model_id=target.MODEL_NAME_SEEDANCE_2_5,task=target.TASK_TEXT_ONLY,
             prompt='Private exact {literal} 0 OFF 한국어',resolution='480p',duration=4,output_format='mov',
             generate_audio=False,draft_action=target.DRAFT_ACTION_PREVIEW,only_project=protocol.MY_BOX_LABEL,
+            local_video_upload_service=target.LOCAL_VIDEO_UPLOAD_GRIPTAPE,
             output_file=str(self.folder/'original.mov'))
         # Author through the real editor callback path. initial_setup=True
         # deliberately skips metadata refresh and cannot model a user opening

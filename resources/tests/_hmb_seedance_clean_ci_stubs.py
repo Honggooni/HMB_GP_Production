@@ -341,6 +341,14 @@ def install_clean_ci_griptape_stubs() -> None:
     module(
         "griptape_nodes.node_library.library_registry",
         LibraryRegistry=types.SimpleNamespace(get_library=lambda _name: None),
+        get_declared_models=lambda _node: (),
+    )
+    module(
+        "griptape_nodes.retained_mode.managers.authorization_checkpoint",
+        AuthorizationCheckpoint=StubValue,
+        CheckpointAction=types.SimpleNamespace(INVOKE_MODEL="invoke_model"),
+        CheckpointAttribute=types.SimpleNamespace(ID="id", PROVIDER_ID="provider_id", MODEL_FAMILIES="model_families"),
+        CheckpointSubjectType=types.SimpleNamespace(MODEL="model"),
     )
     module(
         "griptape_nodes.retained_mode.file_metadata.sidecar_metadata",

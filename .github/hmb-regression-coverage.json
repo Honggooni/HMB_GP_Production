@@ -610,6 +610,19 @@
       "required": true
     },
     {
+      "name": "HMB_Seedance_TOS_Reuse_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_Seedance_BytePlus_Token_Host_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "sdk": "desktop_031",
+      "required": true
+    },
+    {
       "name": "HMB_Native_Widget_Disabled_Contract_Regression.mjs",
       "mode": "ci",
       "coverage": "host_browser",

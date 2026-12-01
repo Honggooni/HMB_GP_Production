@@ -63,57 +63,52 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
         values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS, video_references=["shot.mov"])
         probe = t._negotiate_cloud_reference_proof
         baseline = {"_http_status": 200, "files": [], "provider_submitted": False}
-        for advertised, expected in ((None, ""), ({"host": host, "prefix": "hmb-seedance-temp"}, host),
-                ({"host": "foreign.example", "prefix": "hmb-seedance-temp"}, ""),
-                ({"host": host + ":443", "prefix": "hmb-seedance-temp"}, ""),
-                ({"host": host, "prefix": "wrong"}, "")):
+        approved = {"host": host, "prefix": t.TOS_TEMP_OBJECT_PREFIX, "fields": sorted(t._TOS_REFERENCE_FIELDS)}
+        for advertised, expected in ((None, ""), (approved, host),
+                ({**approved, "host": "foreign.example"}, ""),
+                ({**approved, "host": host + ":443"}, ""),
+                ({**approved, "prefix": "wrong"}, ""),
+                ({**approved, "fields": ["video_urls"]}, "")):
             with self.subTest(advertised=advertised):
-                bridge._request_json.return_value = {**baseline, "tos_video_reference_proof_v1": advertised}
+                bridge._request_json.return_value = {**baseline, "tos_reference_proof_v1": advertised}
                 self.assertTrue(asyncio.run(probe(bridge, origin, values)))
-                self.assertEqual(values["_hmb_tos_reference_host"], expected)
+                self.assertEqual(values.get("_hmb_tos_reference_host", ""), expected)
         bridge._request_json.reset_mock()
         with self.assertRaises(t._BrokerProtocolError):
             asyncio.run(probe(bridge, "https://wrong.example", values))
         bridge._request_json.assert_not_called()
         self.assertNotIn("_hmb_tos_reference_host", values)
 
-    def test_tos_fallback_is_video_only_and_never_retries_a_cloud_put(self):
+    def test_explicit_tos_uses_only_tos_when_proof_is_available(self):
         node = fixture.Node(self.values())
-        cloud = CloudInputFixture(Path(node.base.name))
+        media = CloudInputFixture(Path(node.base.name))
         node._assert_operation_project_selection = Mock()
         node._reference_video_upload_path = lambda path, model, *, editing=False, output_resolution=None: nullcontext((path, 4_000_000))
-        cloud_driver = Mock()
-        node._create_gt_cloud_storage_driver = Mock(return_value=cloud_driver)
+        node._create_gt_cloud_storage_driver = Mock(side_effect=AssertionError("TOS used the Cloud driver"))
         node._temporary_video_uploads = []
         node._temporary_tos_video_uploads = []
-        node._upload_local_video_to_griptape_cloud = Mock(return_value="https://blob.example/source.mov")
-        node._create_tos_storage_context = Mock()
-        node._upload_local_video_to_tos = Mock(return_value="https://fixture-bucket.tos-cn-beijing.volces.com/source.mov")
+        node._create_tos_storage_context = Mock(return_value=(object(), Mock(), "fixture-bucket"))
+        host = "fixture-bucket.tos-cn-beijing.volces.com"
+        node._upload_local_video_to_tos = Mock(
+            side_effect=lambda path, params, context, *, media_name, content_type: f"https://{host}/{media_name}")
         prepare = t.HMBSeedanceGeneration._prepare_video_references_for_run.__get__(node)
-        values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS, video_references=[str(cloud.video)],
-                             _hmb_cloud_reference_proof_v1=True, _hmb_tos_reference_host="fixture-bucket.tos-cn-beijing.volces.com")
-        self.assertEqual(prepare(values)["video_references"], ["https://blob.example/source.mov"])
+        values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS, video_references=[str(media.video)],
+                             reference_images=[str(media.images[0])],
+                             _hmb_cloud_reference_proof_v1=True, _hmb_tos_reference_host=host)
+        for missing_proof in ({"_hmb_tos_reference_host": ""}, {"_hmb_cloud_reference_proof_v1": False}):
+            with self.assertRaisesRegex(RuntimeError, "TOS"):
+                prepare(dict(values, **missing_proof))
         node._create_tos_storage_context.assert_not_called()
-        node._upload_local_video_to_griptape_cloud.side_effect = OSError("mock PUT failed")
+        result = prepare(values)
+        self.assertEqual(result["reference_images"], [f"https://{host}/{media.images[0].name}"])
+        self.assertEqual(result["video_references"], [f"https://{host}/{media.video.name}"])
+        node._create_tos_storage_context.assert_called_once()
+        node._create_tos_storage_context.return_value[1].close.assert_called_once()
+        self.assertEqual(node._upload_local_video_to_tos.call_count, 2)
+        node._upload_local_video_to_tos.side_effect = OSError("mock TOS PUT failed")
         with self.assertRaises(OSError):
             prepare(values)
-        node._create_tos_storage_context.assert_not_called()
-
-        node._create_gt_cloud_storage_driver.return_value = None
-        with self.assertRaisesRegex(t._StockDraftPreflightError, "Griptape Cloud"):
-            prepare(dict(values, _hmb_stock_settings_required=True))
-        node._create_tos_storage_context.assert_not_called()
-        with self.assertRaisesRegex(RuntimeError, "TOS"):
-            prepare(dict(values, _hmb_tos_reference_host=""))
-        node._create_tos_storage_context.assert_not_called()
-        self.assertEqual(prepare(values)["video_references"],
-                         ["https://fixture-bucket.tos-cn-beijing.volces.com/source.mov"])
-        node._create_tos_storage_context.assert_called_once()
-        node._upload_local_video_to_tos.assert_called_once_with(cloud.video, values, node._create_tos_storage_context.return_value)
-        node._create_tos_storage_context.reset_mock()
-        with self.assertRaisesRegex(RuntimeError, "Griptape Cloud"):
-            prepare(dict(values, reference_images=[str(cloud.images[0])]))
-        node._create_tos_storage_context.assert_not_called()
+        node._create_gt_cloud_storage_driver.assert_not_called()
 
     def test_stock_signed_upload_is_checked_before_media_bytes_are_sent(self):
         node = fixture.Node(self.values())
