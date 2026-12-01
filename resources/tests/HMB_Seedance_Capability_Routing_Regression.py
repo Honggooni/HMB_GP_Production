@@ -1313,16 +1313,18 @@ class CapabilityRoutingTests(unittest.TestCase):
                                          output_format="mov", ratio="9:16")
             shot.forbid_upstream_work(node)
             with shot.run_boundaries(node), shot.engine_loop_patch(asyncio.get_running_loop()), \
+                 mock.patch.object(t.GriptapeNodes, "FlowManager",
+                    return_value=SimpleNamespace(check_for_existing_running_flow=lambda: False)), \
                  mock.patch.object(t.GriptapeNodes, "handle_request",
                     side_effect=AssertionError("Final executed upstream graph"), create=True), \
                  mock.patch.object(t.GriptapeNodes, "ahandle_request",
                     side_effect=AssertionError("Final executed async upstream graph"), create=True):
                 first = node._on_finalize_draft_clicked(None, None,
                     action_id="route-final-first", expected_draft_job_id=base.JOB)
+                self.assertTrue(first.success, first.details)
                 future = node._hmb_draft_finalize_future
                 duplicate = node._on_finalize_draft_clicked(None, None,
                     action_id="route-final-duplicate", expected_draft_job_id=base.JOB)
-                self.assertTrue(first.success)
                 self.assertTrue(duplicate.success)
                 self.assertIs(node._hmb_draft_finalize_future, future)
                 await asyncio.wrap_future(future)

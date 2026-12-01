@@ -201,6 +201,31 @@ class ErrorDetailTests(unittest.TestCase):
                 bridge.account_snapshot(connect=True)
         request.assert_called_once_with("GET", "/api/me", payload=None, timeout=10)
 
+    def test_busy_account_retries_only_the_authenticated_read_during_connect(self):
+        busy = target._BrokerError("Broker connection busy", status_code=503)
+        for connect, responses, sleeps, succeeds in (
+            (True, (busy, busy, {}), (2.0, 8.0), True),
+            (True, (busy, busy, busy), (2.0, 8.0), False),
+            (False, (busy,), (), False),
+        ):
+            with self.subTest(connect=connect, succeeds=succeeds):
+                bridge = target._HMBAIBrokerBridge()
+                with (
+                    mock.patch.object(bridge, "_request_json", side_effect=responses) as request,
+                    mock.patch.object(target._broker_transport.time, "sleep") as sleep,
+                    mock.patch.object(target._broker_transport, "_broker_device_login") as login,
+                ):
+                    if succeeds:
+                        self.assertTrue(bridge.account_snapshot(connect=connect).connected)
+                    else:
+                        with self.assertRaises(target._BrokerError) as error:
+                            bridge.account_snapshot(connect=connect)
+                        self.assertEqual(error.exception.status_code, 503)
+                self.assertEqual(request.call_args_list,
+                    [mock.call("GET", "/api/me", payload=None, timeout=10 if connect else 3)] * len(responses))
+                self.assertEqual(sleep.call_args_list, [mock.call(delay) for delay in sleeps])
+                login.assert_not_called()
+
     def test_cloud_project_files_use_authored_slots_and_do_not_echo_server_values(self):
         private_url = "https://secret-user:secret-login@private.invalid/folder/두번째.mp4?sig=secret-sig#secret-fragment"
         node = self.node()

@@ -165,13 +165,15 @@ async def verify_recovery():
     running = {"status": "running", "job_id": "job-already-created"}
     failed = {"status": "failed", "job_id": "job-already-created"}
     gateway_timeout = target._BrokerError("HTTP 504", status_code=504)
-    bridge = TimedOutCreateBridge(running, gateway_timeout, failed)
-    node, exc = await run_timed_out_create(bridge)
-    assert "ended with status failed" in str(exc), str(exc)
-    assert bridge.create_count == 1, str(exc)
-    assert bridge.lookups == [bridge.create_key, "job-already-created", "job-already-created"]
-    assert node._generation_recovery_state()["task_id"] == "job-already-created"
-    assert node._generation_recovery_state()["terminal"] is True
+    service_unavailable = target._BrokerError("HTTP 503", status_code=503)
+    for gateway_error in (gateway_timeout, service_unavailable):
+        bridge = TimedOutCreateBridge(running, gateway_error, failed)
+        node, exc = await run_timed_out_create(bridge)
+        assert "ended with status failed" in str(exc), str(exc)
+        assert bridge.create_count == 1, str(exc)
+        assert bridge.lookups == [bridge.create_key, "job-already-created", "job-already-created"]
+        assert node._generation_recovery_state()["task_id"] == "job-already-created"
+        assert node._generation_recovery_state()["terminal"] is True
 
     # The client misses the first refresh while the Broker is still polling.
     # A delayed 202 must reconnect to the one already-running provider task.
@@ -196,13 +198,15 @@ async def verify_recovery():
         assert recovery["task_id"] == bridge.create_key
         assert recovery["task_identity"] == "client_request" and not recovery["terminal"]
 
-    # Manual refresh also retries only its recorded task after a transient 504.
-    bridge = TimedOutCreateBridge(gateway_timeout, failed)
-    node = node_with_checkpoint("job-already-created", "broker_task")
-    node._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
-    await node._refresh_async()
-    assert bridge.create_count == 0 and bridge.lookups == ["job-already-created"] * 2
-    assert node._generation_recovery_state()["terminal"]
+    # Manual refresh retries only its recorded task after a temporary gateway error.
+    for gateway_error in (gateway_timeout, service_unavailable):
+        bridge = TimedOutCreateBridge(gateway_error, failed)
+        node = node_with_checkpoint("job-already-created", "broker_task")
+        node._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
+        node._sleep = mock.AsyncMock()
+        await node._refresh_async()
+        assert bridge.create_count == 0 and bridge.lookups == ["job-already-created"] * 2
+        assert node._generation_recovery_state()["terminal"]
 
     # A server response during Refresh is separate from the saved job failure.
     terminal_id = "job-known-terminal"

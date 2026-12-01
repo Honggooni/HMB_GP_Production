@@ -1,0 +1,202 @@
+"""Exercise the installed Standard Seedance node through HMB with network denied."""
+
+import asyncio
+from contextlib import ExitStack
+import logging
+import os
+from pathlib import Path
+import socket
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+STANDARD = Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"
+sys.path[:0] = [str(ROOT), str(STANDARD)]
+GENERATION_ID = "51f52de5-8e9f-4800-a088-0300dddf75a0"
+DRAFT_ID = "cgt-20261201001300-fixture"
+
+
+def deny(*args, **kwargs):
+    raise AssertionError("This regression must never connect, upload, or call the company Broker")
+
+
+def send(engine, request):
+    request.broadcast_result = False
+    result = engine.handle_request(request)
+    assert result.succeeded(), result.result_details
+    return result
+
+
+async def exercise(engine):
+    import httpx
+    import HMBSeedanceGeneration as hmb
+    from _hmb_seedance_managed import BYTEPLUS_USE_TOKEN, CHECKPOINT, DRAFT_INPUT, DRAFT_OUTPUT, stock_node
+    from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
+    from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes_library.proxy import griptape_proxy_node as proxy
+    from griptape_nodes_library.video import seedance_2_5_video_generation as standard
+
+    for file, class_name, cls in (
+        (ROOT / "griptape-nodes-library.json", "HMBSeedanceGeneration", hmb.HMBSeedanceGeneration),
+        (STANDARD / "griptape_nodes_library.json", "Seedance25VideoGeneration", standard.Seedance25VideoGeneration),
+    ):
+        schema = LibrarySchema.model_validate_json(file.read_text(encoding="utf-8-sig"))
+        library = LibraryRegistry.generate_new_library(schema)
+        definition = next(row for row in schema.nodes if row.class_name == class_name)
+        library.register_lazy_node_type(class_name, definition.metadata, lambda cls=cls: cls)
+
+    engine.event_manager.initialize_queue()
+    project = send(engine, EnsureWorkflowAndFlowRequest(flow_name="BytePlusOffline"))
+    with engine.bind_workflow(engine.open_workflows.get(project.workflow_id)), ExitStack() as guards:
+        for name in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile"):
+            guards.enter_context(patch.object(hmb._shot_routing, name, return_value=False))
+        for name in ("_ensure_broker_connected", "_prepare_video_references_for_run", "_capture_imageasset_project_selection"):
+            guards.enter_context(patch.object(hmb.HMBSeedanceGeneration, name, side_effect=deny))
+
+        created = send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration", node_name="Generator",
+            specific_library_name="HMB_GP_Production", initial_setup=True, create_error_proxy_on_failure=False))
+        owner = engine.node_manager.get_node_by_name(created.node_name)
+        route = "local_video_upload_service"
+        assert owner.get_parameter_value(route) == "Volcengine TOS"
+        assert tuple(owner.get_parameter_by_name(route).ui_options["simple_dropdown"]) == (
+            "Griptape Cloud", "Volcengine TOS", BYTEPLUS_USE_TOKEN,
+        )
+        owner.set_parameter_value(route, "Griptape Cloud", initial_setup=True)
+        assert owner.get_parameter_value(route) == "Griptape Cloud"
+        owner.set_parameter_value(route, BYTEPLUS_USE_TOKEN)
+        owner._hmb_commit_seedance_mode("")
+        for name, value in (
+            ("mode", "Draft"), ("task", "Reference to Video"), ("prompt", "Animate @image1 with @video1."),
+            ("ratio", "16:9"), ("duration", 4), ("output_format", "mov"), ("return_last_frame", True),
+            ("reference_images", ["https://media.example.net/a.png", "https://media.example.net/b.png"]),
+            (hmb.VIDEO_REFERENCES_PARAMETER, ["https://media.example.net/clip.mp4?k=example"]),
+            ("reference_audio", ["https://media.example.net/sound.wav"]),
+        ):
+            owner.set_parameter_value(name, value, initial_setup=not isinstance(value, list))
+
+        params = owner._get_parameters_for_start_validation()
+        values = owner._managed_stock_values(params)
+        native = stock_node(owner, values)
+        assert type(native) is standard.Seedance25VideoGeneration and not native._is_byok_enabled()
+        assert native._get_parameters()["mode"] == "Draft"
+        assert native._get_parameters()["return_last_frame"] is True
+        assert native._get_parameters()["reference_images"][1].value.endswith("/b.png")
+        assert native._get_parameters()["reference_videos"] == ["https://media.example.net/clip.mp4?k=example"]
+        assert native._get_parameters()["reference_audio"][0].value.endswith("/sound.wav")
+        for task, prompt, duration, roles, operation in (
+            ("Text Only", "Animate a tree.", 4, [], None),
+            ("First/Last Frame", "Animate a transition.", 4, ["first_frame", "last_frame"], None),
+            ("Video Editing", "Replace the background in @video1.", -1, ["reference_video"], "edit"),
+            ("Video Extension", "Extend @video1 forward.", 4, ["reference_video"], "extend"),
+        ):
+            task_params = {
+                **params, "task": task, "prompt": prompt, "ratio": "adaptive", "duration": duration,
+                "reference_images": [], "reference_audio": [],
+                "video_references": values["reference_videos"] if operation else [],
+                "first_frame": "https://media.example.net/start.png" if roles == ["first_frame", "last_frame"] else None,
+                "last_frame": "https://media.example.net/end.png" if roles == ["first_frame", "last_frame"] else None,
+            }
+            task_node = stock_node(owner, owner._managed_stock_values(task_params))
+            wire = await task_node._build_payload()
+            assert wire["draft"] and wire["resolution"] == "480p"
+            assert wire.get("omni_reference_task_type") == operation
+            assert [item["role"] for item in wire["content"][1:]] == roles
+
+        def response(status, body):
+            return httpx.Response(status, json=body, request=httpx.Request("POST", "https://test.invalid"))
+
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = response(200, {"generation_id": GENERATION_ID})
+        guards.enter_context(patch.object(proxy.httpx, "AsyncClient", return_value=client))
+        guards.enter_context(patch.object(proxy.GriptapeProxyNode, "_validate_api_key", return_value="synthetic-token"))
+        headers = guards.enter_context(patch.object(proxy, "build_griptape_cloud_headers_async",
+            new=AsyncMock(return_value={"Authorization": "Bearer synthetic-token"})))
+        guards.enter_context(patch.object(proxy.GriptapeProxyNode, "_poll_generation_status", new=AsyncMock(return_value=True)))
+        guards.enter_context(patch.object(proxy.GriptapeProxyNode, "_fetch_generation_result",
+            new=AsyncMock(return_value={"id": DRAFT_ID, "draft": True})))
+        status_read = guards.enter_context(patch.object(proxy.GriptapeProxyNode, "_fetch_status_for_refresh",
+            new=AsyncMock(return_value={"status": "COMPLETED"})))
+
+        async def save(seedance, generation_id, output, artifact_factory, **kwargs):
+            assert generation_id == GENERATION_ID
+            seedance.parameter_output_values[output] = artifact_factory("{outputs}/fixture.mov", "fixture.mov")
+            seedance._set_status_results(was_successful=True, result_details="Retrieved fixture")
+            return True
+
+        guards.enter_context(patch.object(proxy.GriptapeProxyNode, "_save_generated_media", new=save))
+        await owner.aprocess()
+        assert client.post.await_count == 1, owner.parameter_output_values.get("result_details")
+        args, kwargs = client.post.await_args
+        payload = kwargs["json"]
+        assert args[0].endswith("/models/" + standard.SEEDANCE_2_5_MODEL_ID)
+        assert "X-GTC-PROXY-AUTH-INFO" not in kwargs["headers"]
+        assert [call.kwargs for call in headers.await_args_list] == [{"attribution": True}, {"attribution": False}]
+        assert payload["draft"] is True and payload["resolution"] == "480p" and payload["output_format"] == "mov"
+        assert [row.get("role", "text") for row in payload["content"]] == [
+            "text", "reference_image", "reference_image", "reference_video", "reference_audio",
+        ]
+        assert payload["content"][0]["text"] == values["prompt"]
+        assert owner.parameter_output_values["VIDEO_OUT"].value.endswith("/fixture.mov")
+        assert owner.parameter_output_values[DRAFT_OUTPUT] == DRAFT_ID
+        checkpoint = owner.get_parameter_value(CHECKPOINT)
+        assert checkpoint["generation_id"] == GENERATION_ID and checkpoint["status"] == "succeeded"
+        assert owner._generation_recovery_state()["task_id"] == ""
+
+        owner.set_parameter_value(route, "Griptape Cloud")
+        await owner._refresh_async()
+        assert status_read.await_args.args[0] == GENERATION_ID
+        assert client.post.await_count == 1
+
+        owner.set_parameter_value(route, BYTEPLUS_USE_TOKEN)
+        owner.set_parameter_value("mode", "Final")
+        assert owner.get_parameter_value("mode") == "Final"
+        owner.set_parameter_value(DRAFT_INPUT, DRAFT_ID)
+        final = stock_node(owner, owner._managed_stock_values(owner._get_parameters()))
+        assert (await final._build_payload())["content"] == [{"type": "draft_task", "draft_task": {"id": DRAFT_ID}}]
+        owner.set_parameter_value(DRAFT_INPUT, "job-" + "a" * 32)
+        try:
+            owner._managed_stock_values(owner._get_parameters())
+        except ValueError as error:
+            assert "provider Draft Task ID" in str(error)
+        else:
+            raise AssertionError("A company Broker Draft ID must not reach BytePlus")
+
+        owner.set_parameter_value(DRAFT_INPUT, DRAFT_ID)
+        client.post.return_value = response(503, {})
+        await owner.aprocess()
+        assert client.post.await_count == 2
+        assert owner.get_parameter_value(CHECKPOINT)["status"] == "submission_unknown"
+        await owner.aprocess()
+        assert client.post.await_count == 2
+        print("BytePlus SDK selection, all five Draft tasks, managed POST, result, same-ID Refresh, Final, and ambiguity guard passed")
+
+
+if __name__ == "__main__":
+    from griptape_nodes.retained_mode.engine import engine_scope
+
+    with TemporaryDirectory(prefix="hmb-byteplus-offline-") as folder, ExitStack() as guards:
+        local = Path(folder)
+        env = {key: str(local / key) for key in (
+            "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+            "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY",
+        )}
+        for folder in env.values():
+            Path(folder).mkdir()
+        guards.enter_context(patch.dict(os.environ, env))
+        os.chdir(local)
+        logging.disable(logging.CRITICAL)
+        try:
+            with asyncio.Runner() as runner:
+                runner.get_loop()
+                guards.enter_context(patch.object(socket.socket, "connect", deny))
+                guards.enter_context(patch.object(socket.socket, "connect_ex", deny))
+                guards.enter_context(patch.object(socket, "create_connection", deny))
+                with engine_scope() as engine:
+                    runner.run(exercise(engine))
+        finally:
+            logging.shutdown()
+            os.chdir(ROOT)

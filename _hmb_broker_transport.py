@@ -1484,6 +1484,17 @@ class _HMBAIBrokerBridge:
         return result
 
     def account_snapshot(self, *, connect: bool) -> _BrokerAccountSnapshot:
+        def read_account() -> dict[str, Any]:
+            delays = iter((2.0, 8.0) if connect else ())
+            while True:
+                try:
+                    return self._request_json("GET", "/api/me", payload=None, timeout=10 if connect else 3)
+                except _BrokerError as exc:
+                    delay = next(delays, None) if exc.status_code == 503 else None
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
+
         # Only this call's authenticated /api/me response can authorize release
         # of temporary references. Never reuse a prior account after 401/error.
         with self._reference_auth_lock:
@@ -1493,9 +1504,7 @@ class _HMBAIBrokerBridge:
         login_result: dict[str, Any] = {}
         me_result: dict[str, Any] = {}
         try:
-            me_result = self._request_json(
-                "GET", "/api/me", payload=None, timeout=10 if connect else 3
-            )
+            me_result = read_account()
             logged_in = True
         except _BrokerAuthenticationError:
             logged_in = False
@@ -1512,7 +1521,7 @@ class _HMBAIBrokerBridge:
         me = (
             me_result
             if logged_in
-            else self._request_json("GET", "/api/me", payload=None, timeout=10)
+            else read_account()
         )
         account = self._account_from_mapping(me) or account
         # The transport binds only the principal from this exact /api/me

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import importlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,8 @@ NAMES = {"_TOS_RPC_BYTES", "_TOS_RUNTIME_REQUIREMENT", "_TOS_HELPER_SOURCE",
 PARTS = [n for n in TREE.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in NAMES
          or isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in NAMES for t in n.targets)]
 NS = dict(Any=Any, Path=Path, os=os, re=re, json=json, subprocess=subprocess, threading=threading,
-          time=time, dataclass=dataclass, suppress=suppress, urlparse=urlparse, _THIS_DIR=ROOT)
+          time=time, dataclass=dataclass, suppress=suppress, urlparse=urlparse, _THIS_DIR=ROOT,
+          logger=logging.getLogger(__name__))
 exec(compile(ast.Module(body=PARTS, type_ignores=[]), str(SOURCE), "exec"), NS)
 GEN = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "HMBSeedanceGeneration")
 METHODS = {"_create_tos_storage_context", "_upload_local_video_to_tos", "_delete_temporary_tos_video_uploads",
@@ -38,14 +40,14 @@ METHODS = {"_create_tos_storage_context", "_upload_local_video_to_tos", "_delete
 SHELL = ast.ClassDef(name="Generator", bases=[], keywords=[], body=[n for n in GEN.body if isinstance(n, ast.FunctionDef) and n.name in METHODS], decorator_list=[], type_params=[])
 NS.update(hashlib=hashlib, MIN_TOS_URL_VALIDITY_SECONDS=3600, MAX_TOS_URL_VALIDITY_SECONDS=2592000,
           TOS_ACCESS_KEY_ID_SECRET="AK", TOS_SECRET_ACCESS_KEY_SECRET="SK", TOS_BUCKET_NAME_SECRET="BUCKET",
-          TOS_TEMP_OBJECT_PREFIX="hmb-seedance-temp", _TOS_BUCKET_PATTERN=re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"))
+          TOS_TEMP_OBJECT_PREFIX="griptape-references", _TOS_BUCKET_PATTERN=re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"))
 import mimetypes
 from uuid import uuid4
 NS.update(mimetypes=mimetypes, uuid4=uuid4)
 exec(compile(ast.fix_missing_locations(ast.Module(body=[SHELL], type_ignores=[])), str(SOURCE), "exec"), NS)
 Proxy = NS["_IsolatedTOSClient"]
 AUTH = dict(ak="AK_SENTINEL_PRIVATE", sk="SK_SENTINEL_PRIVATE", endpoint="tos-cn-beijing.volces.com", region="cn-beijing")
-KEY = "hmb-seedance-temp/" + "a" * 32 + ".mov"
+KEY = "griptape-references/" + "a" * 32 + ".mov"
 HOST = "bucket-name." + AUTH["endpoint"]
 
 
@@ -62,7 +64,8 @@ class Child:
         self.returncode = 0
         request = json.loads(input) if input else {}
         url = "https://" + HOST + "/" + request.get("key", KEY) + "?signed=fixture"
-        return json.dumps(dict(version=1, ok=True, status_code=200, signed_url=url)).encode(), None
+        return json.dumps(dict(version=1, ok=True, status_code=200, signed_url=url,
+                               object_key=request.get("key", KEY), disposition="reused")).encode(), None
 
     def poll(self):
         return self.returncode
@@ -210,7 +213,7 @@ class Isolation(unittest.TestCase):
             self.client(lambda:next(live,False)).put_object_from_file("bucket-name",KEY,"C:/fixture.mov",content_type="video/quicktime")
         self.assertEqual(json.loads(children[-1].inputs[0])["operation"],"delete")
 
-    def test_original_upload_presign_cleanup_contract_keeps_unique_key_and_expiry(self):
+    def test_shared_reference_keeps_content_key_expiry_and_avoids_cleanup_lease(self):
         requests=[]
         class RecordingChild(Child):
             def communicate(self,input=None,timeout=None):
@@ -225,15 +228,14 @@ class Isolation(unittest.TestCase):
             params = dict(tos_url_validity_seconds=86400, _hmb_tos_reference_host=HOST)
             value = node._upload_local_video_to_tos(path, params, (NS["_IsolatedTOSModule"], client, "bucket-name"))
             self.assertEqual(value, f"https://{HOST}/{requests[1]['key']}?signed=fixture#hmb-v1={hashlib.sha256(content).hexdigest()}:{len(content)}")
-            self.assertEqual(len(node._temporary_tos_video_uploads), 1)
+            self.assertEqual(len(node._temporary_tos_video_uploads), 0)
             node._delete_temporary_tos_video_uploads(node._temporary_tos_video_uploads)
-        self.assertEqual([r['operation'] for r in requests],["put","presign","delete"])
+        self.assertEqual([r['operation'] for r in requests],["reuse_or_create","presign"])
         self.assertEqual(len({r['key'] for r in requests}),1)
+        self.assertTrue(requests[0]['key'].startswith('griptape-references/' + hashlib.sha256(content).hexdigest()[:32]))
         self.assertEqual(requests[1]['expires'],86400)
-        self.assertTrue(client._closed)
-        self.assertFalse(client._auth)
 
-    def test_presign_error_deletes_uploaded_object_and_closes_client(self):
+    def test_presign_error_preserves_shared_object(self):
         requests=[]
         class BadSignChild(Child):
             def communicate(self,input=None,timeout=None):
@@ -249,9 +251,8 @@ class Isolation(unittest.TestCase):
             params = dict(tos_url_validity_seconds=3600, _hmb_tos_reference_host=HOST)
             with self.assertRaises(RuntimeError):
                 node._upload_local_video_to_tos(path, params, (NS["_IsolatedTOSModule"], client, "bucket-name"))
-        self.assertEqual([r['operation'] for r in requests],["put","presign","delete"])
+        self.assertEqual([r['operation'] for r in requests],["reuse_or_create","presign"])
         self.assertEqual(node._temporary_tos_video_uploads,[])
-        self.assertTrue(client._closed)
 
     def run_helper(self,operation,**changes):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,6 +278,11 @@ class Client:
   assert Path(path).read_bytes()==b"fixture-video"
   print("SDK diagnostic SK_SENTINEL_PRIVATE")
   return types.SimpleNamespace(status_code=200)
+ def head_object(self,bucket,key):
+  error=RuntimeError();error.status_code=404;raise error
+ def list_objects_type2(self,bucket,**kwargs):
+  assert kwargs["prefix"]=="griptape-references/"
+  return types.SimpleNamespace(contents=[],is_truncated=False)
  def pre_signed_url(self,method,bucket,key,**kwargs):
   assert method=="GET"
   return types.SimpleNamespace(signed_url="https://bucket.tos-cn-beijing.volces.com/"+key+"?fixture=signature")
@@ -302,6 +308,13 @@ sys.modules["wrapt"]=types.SimpleNamespace()
         for operation in ("put","presign","delete"):
             with self.subTest(operation=operation):
                 self.assertTrue(self.run_helper(operation)["ok"])
+
+    def test_real_child_shared_reference_creation_stays_in_the_isolated_runtime(self):
+        content = b"fixture-video"
+        digest = hashlib.sha256(content).hexdigest()
+        key = "griptape-references/" + digest[:32] + ".mov"
+        result = self.run_helper("reuse_or_create", key=key, size=len(content), sha256=digest)
+        self.assertEqual(result, {"version": 1, "ok": True, "object_key": key, "disposition": "created"})
 
     def test_real_child_rejects_foreign_prefix_and_oversized_stdin(self):
         self.assertFalse(self.run_helper("probe",runtime_root=str(ROOT))["ok"])

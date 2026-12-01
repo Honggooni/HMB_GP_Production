@@ -10,6 +10,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 
 import httpx
 from PIL import Image
@@ -171,6 +172,41 @@ class ReturnedFrameFormats(unittest.TestCase):
         bridge._load_access_token = lambda: "synthetic-token"
         bridge._opener = SimpleNamespace(open=lambda *args, **kwargs: Response(video))
         self.assertEqual(bridge.download_trusted_result(ASSET, max_bytes=1024, media_type="video"), video)
+
+    def test_completed_video_retries_only_unavailable_asset_get(self):
+        video = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  "
+        for replies, delays, error_status in (
+            ((503, 503, 200), (2.0, 8.0), None),
+            ((503, 503, 503), (2.0, 8.0), 503),
+            ((403,), (), 403),
+            ((200,), (), None),
+        ):
+            with self.subTest(replies=replies):
+                bridge = t._HMBAIBrokerBridge(server_url=ORIGIN)
+                bridge._load_access_token = lambda: "synthetic-token"
+                expected = iter(replies)
+
+                def opened(request, *, timeout):
+                    self.assertEqual(request.get_method(), "GET")
+                    self.assertEqual(request.full_url, ASSET)
+                    self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-token")
+                    status = next(expected)
+                    if status != 200:
+                        raise HTTPError(ASSET, status, "fixture", {}, None)
+                    return Response(video)
+
+                bridge._opener = SimpleNamespace(open=mock.Mock(side_effect=opened))
+                node = object.__new__(t.HMBSeedanceGeneration)
+                node._broker_bridge_instance = bridge
+                node._sleep = mock.AsyncMock()
+                if error_status is None:
+                    self.assertEqual(asyncio.run(node._download_broker_video(ASSET)), video)
+                else:
+                    with self.assertRaises(t._BrokerError) as error:
+                        asyncio.run(node._download_broker_video(ASSET))
+                    self.assertEqual(error.exception.status_code, error_status)
+                self.assertEqual(bridge._opener.open.call_count, len(replies))
+                self.assertEqual(node._sleep.await_args_list, [mock.call(delay) for delay in delays])
 
 
 if __name__ == "__main__": unittest.main(verbosity=2)

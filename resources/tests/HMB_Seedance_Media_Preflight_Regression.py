@@ -544,7 +544,7 @@ with tempfile.TemporaryDirectory() as temporary:
         "first_frame": str(image_path), "last_frame": str(image_path),
         "reference_images": [image_data_uri, remote_image, {"url":remote_image}, {"path":str(image_path)}],
         "reference_audio": [audio_uri, audio_uri], "video_reference_slots": [str(upload_path), str(upload_path)],
-        "auto_publish_local_videos": False, "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_TOS,
+        "auto_publish_local_videos": False, "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_GRIPTAPE,
     }
     with (
         mock.patch.object(cloud_node, "_reference_video_upload_path", side_effect=lambda path, model, **kwargs: nullcontext((path, 4_000_000))) as staged_video,

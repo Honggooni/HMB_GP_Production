@@ -159,6 +159,7 @@ import _hmb_review as _review
 import _hmb_broker_config as _broker_config
 import _hmb_my_box_node as _my_box_node
 import _hmb_reference_leases as _reference_leases
+import _hmb_seedance_managed as _managed_seedance
 from _hmb_image_limits import MAX_IMAGE_BYTES, SeedanceImageLimitError, inspect_seedance_image_payload
 from _hmb_project import PROJECTS, project_display_name, resolve_routing_project as resolve_project
 from _hmb_build_diagnostics import get_build_diagnostics as _get_build_diagnostics
@@ -244,8 +245,10 @@ _DRAFT_OWNERS_GUARD = threading.Lock()
 
 LOCAL_VIDEO_UPLOAD_GRIPTAPE = "Griptape Cloud"
 LOCAL_VIDEO_UPLOAD_TOS = "Volcengine TOS"
-LOCAL_VIDEO_UPLOAD_SERVICES = (LOCAL_VIDEO_UPLOAD_GRIPTAPE, LOCAL_VIDEO_UPLOAD_TOS)
-_TOS_VIDEO_PROOF_FIELD = "tos_video_reference_proof_v1"
+
+LOCAL_VIDEO_UPLOAD_SERVICES = (LOCAL_VIDEO_UPLOAD_GRIPTAPE, LOCAL_VIDEO_UPLOAD_TOS, _managed_seedance.BYTEPLUS_USE_TOKEN)
+_TOS_REFERENCE_PROOF_FIELD = "tos_reference_proof_v1"
+_TOS_REFERENCE_FIELDS = {"first_frame", "last_frame", "image_urls", "video_urls", "audio_urls"}
 DEFAULT_TOS_REGION = "cn-beijing"
 DEFAULT_TOS_ENDPOINT = "tos-cn-beijing.volces.com"
 
@@ -360,7 +363,7 @@ def _is_valid_png(value: bytes | bytearray) -> bool:
 DEFAULT_TOS_URL_VALIDITY_SECONDS = 24 * 60 * 60
 MIN_TOS_URL_VALIDITY_SECONDS = 60 * 60
 MAX_TOS_URL_VALIDITY_SECONDS = 30 * 24 * 60 * 60
-TOS_TEMP_OBJECT_PREFIX = "hmb-seedance-temp"
+TOS_TEMP_OBJECT_PREFIX = "griptape-references"
 
 INPUT_MODE_TEXT_ONLY = "Text Only"
 INPUT_MODE_FIRST_LAST_FRAME = "First/Last Frame"
@@ -1699,7 +1702,7 @@ _TOS_BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 _TOS_RPC_BYTES = 32 * 1024
 _TOS_RUNTIME_REQUIREMENT = "tos==2.9.2"
 _TOS_HELPER_SOURCE = r'''
-import contextlib, importlib, importlib.metadata, importlib.util, json, logging, re, sys
+import contextlib, hashlib, importlib, importlib.metadata, importlib.util, json, logging, re, sys
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -1714,6 +1717,67 @@ logging.disable(logging.CRITICAL)
 client = None
 request = {}
 reply = {"version": 1, "ok": False}
+
+def existing_blob(client, bucket, key, size, digest):
+    # A missing object is the only negative lookup that permits an upload.
+    try:
+        head = client.head_object(bucket, key)
+        if head.content_length != size:
+            return False
+        body = client.get_object(bucket, key, if_match=head.etag or None)
+    except Exception as error:
+        if getattr(error, "status_code", None) == 404:
+            return None
+        raise
+    sha = hashlib.sha256()
+    count = 0
+    for chunk in body:
+        count += len(chunk)
+        if count > size:
+            raise ValueError("reference object changed while verifying")
+        sha.update(chunk)
+    return count == size and sha.hexdigest() == digest
+
+def reuse_or_create_blob(client, bucket, key, path, content_type, size, digest):
+    same = existing_blob(client, bucket, key, size, digest)
+    if same is True:
+        return key, "reused"
+    if same is False:
+        raise ValueError("content-addressed object conflict")
+
+    tokens = {None}
+    token = None
+    while True:
+        page = client.list_objects_type2(bucket, prefix="griptape-references/",
+                                        continuation_token=token, max_keys=1000, list_only_once=True)
+        for item in page.contents:
+            if (item.key != key and item.size == size
+                    and re.fullmatch(r"griptape-references/[0-9a-f]{32}\.[a-z0-9]{1,12}", item.key)
+                    and existing_blob(client, bucket, item.key, size, digest)):
+                return item.key, "reused"
+        if not page.is_truncated:
+            break
+        token = page.next_continuation_token
+        if not token or token in tokens or len(tokens) >= 100:
+            raise ValueError("incomplete reference object listing")
+        tokens.add(token)
+
+    if not path.is_file() or path.stat().st_size != size:
+        raise ValueError("file")
+    with path.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+            raise ValueError("file changed after media preparation")
+    try:
+        response = client.put_object_from_file(bucket, key, str(path), content_type=content_type,
+                                               content_length=size, content_sha256=digest, forbid_overwrite=True)
+    except Exception as error:
+        if getattr(error, "status_code", None) in (409, 412) and existing_blob(client, bucket, key, size, digest):
+            return key, "reused"
+        raise
+    if not 200 <= int(response.status_code) < 300:
+        raise ValueError("upload")
+    return key, "created"
+
 try:
     raw = sys.stdin.buffer.read(32769)
     if len(raw) > 32768:
@@ -1745,26 +1809,35 @@ try:
             raise ValueError("endpoint")
         bucket, key = request["bucket"], request["key"]
         if (not isinstance(bucket, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket)
-                or not isinstance(key, str) or not re.fullmatch(r"hmb-seedance-temp/[0-9a-f]{32}\.[a-z0-9]{1,12}", key)):
+                or not isinstance(key, str) or not re.fullmatch(r"griptape-references/[0-9a-f]{32}\.[a-z0-9]{1,12}", key)):
             raise ValueError("object")
         operation = request["operation"]
-        if operation not in {"put", "presign", "delete"}:
+        if operation not in {"put", "reuse_or_create", "presign", "delete"}:
             raise ValueError("operation")
         tos_module = importlib.import_module("tos")
         client = tos_module.TosClientV2(auth["ak"], auth["sk"], auth["endpoint"], auth["region"],
             connection_time=10, socket_timeout=30, max_retry_count=0)
-        if operation == "put":
+        if operation in {"put", "reuse_or_create"}:
             path = Path(request["path"]).resolve(strict=True)
             if not path.is_file() or not 0 < path.stat().st_size <= 1073741824:
                 raise ValueError("file")
             content_type = request["content_type"]
             if not isinstance(content_type, str) or not re.fullmatch(r"[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+", content_type):
                 raise ValueError("content_type")
-            response = client.put_object_from_file(bucket, key, str(path), content_type=content_type)
-            status = int(getattr(response, "status_code", 200) or 200)
-            if not 200 <= status < 300:
-                raise ValueError("upload")
-            reply = {"version": 1, "ok": True, "status_code": status}
+            if operation == "reuse_or_create":
+                size, digest = request["size"], request["sha256"]
+                if (type(size) is not int or not 0 < size <= 1073741824 or not isinstance(digest, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                        or not key.startswith(f"griptape-references/{digest[:32]}.")):
+                    raise ValueError("reference proof")
+                selected, disposition = reuse_or_create_blob(client, bucket, key, path, content_type, size, digest)
+                reply = {"version": 1, "ok": True, "object_key": selected, "disposition": disposition}
+            else:
+                response = client.put_object_from_file(bucket, key, str(path), content_type=content_type)
+                status = int(getattr(response, "status_code", 200) or 200)
+                if not 200 <= status < 300:
+                    raise ValueError("upload")
+                reply = {"version": 1, "ok": True, "status_code": status}
         elif operation == "presign":
             expires = request["expires"]
             if type(expires) is not int or not 3600 <= expires <= 2592000:
@@ -1867,7 +1940,7 @@ class _IsolatedTOSClient:
                     cwd=str(self._runtime_root), env=environment, close_fds=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                deadline = time.monotonic() + (180.0 if operation == "put" else 45.0)
+                deadline = time.monotonic() + (300.0 if operation == "reuse_or_create" else 180.0 if operation == "put" else 45.0)
                 first = True
                 while True:
                     if time.monotonic() >= deadline or operation != "delete" and not self._is_live():
@@ -1917,6 +1990,16 @@ class _IsolatedTOSClient:
             raise RuntimeError("TOS did not return a signed HTTPS URL.")
         return _IsolatedTOSResponse(signed_url=value)
 
+    def reuse_or_create_object(self, bucket: str, key: str, path: str, *, content_type: str, size: int, digest: str) -> str:
+        result = self._request("reuse_or_create", bucket, key, path=path, content_type=content_type, size=size, sha256=digest)
+        selected = result.get("object_key")
+        if (not isinstance(selected, str)
+                or not re.fullmatch(r"griptape-references/[0-9a-f]{32}\.[a-z0-9]{1,12}", selected)
+                or result.get("disposition") not in {"created", "reused"}):
+            raise RuntimeError("TOS did not confirm the selected reference object.")
+        logger.info("TOS reference %s (%s bytes, SHA-256 %s)", result["disposition"], size, digest)
+        return selected
+
     def delete_object(self, bucket: str, key: str) -> None:
         self._request("delete", bucket, key)
 
@@ -1941,6 +2024,10 @@ _DATA_URI_PATTERN = re.compile(
 def _tos_reference_host(value: Any) -> str:
     if not isinstance(value, dict) or value.get("prefix") != TOS_TEMP_OBJECT_PREFIX:
         return ""
+    fields = value.get("fields")
+    if (not isinstance(fields, list) or not all(isinstance(field, str) for field in fields)
+            or set(fields) != _TOS_REFERENCE_FIELDS):
+        return ""
     host = value.get("host")
     if not isinstance(host, str) or not re.fullmatch(
         r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.tos(?:-[a-z0-9]+)+\.volces\.com", host,
@@ -1963,11 +2050,7 @@ async def _negotiate_cloud_reference_proof(
     required = params.get("_hmb_stock_settings_required") is True or (
         bool(target) and _broker_validated_server_url(target) == origin
     )
-    wants_tos = params.get("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS and any(
-        HMBSeedanceGeneration._has_reference_value(value)
-        for field in ("video_references", "video_reference_slots")
-        for value in params.get(field) or ()
-    )
+    wants_tos = params.get("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS
     params.pop("_hmb_tos_reference_host", None)
     if not required and origin != _broker_config.DEFAULT_BROKER_BASE_URL and not wants_tos:
         return False
@@ -1994,7 +2077,12 @@ async def _negotiate_cloud_reference_proof(
             or response.get("provider_submitted") is not False or response.get("files") != []):
         raise _BrokerProtocolError("The selected Broker could not confirm Cloud reference preflight v1.")
     if wants_tos:
-        params["_hmb_tos_reference_host"] = _tos_reference_host(response.get(_TOS_VIDEO_PROOF_FIELD))
+        host = _tos_reference_host(response.get(_TOS_REFERENCE_PROOF_FIELD))
+        if host:
+            params["_hmb_tos_reference_host"] = host
+            endpoint = host.split(".", 1)[1]
+            params["tos_endpoint"] = endpoint
+            params["tos_region"] = endpoint.removeprefix("tos-").removesuffix(".volces.com")
     return True
 
 
@@ -4226,12 +4314,31 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             )
             ParameterString(
                 name="local_video_upload_service",
-                default_value=LOCAL_VIDEO_UPLOAD_GRIPTAPE,
-                tooltip=("Griptape Cloud is preferred. Volcengine TOS is a fallback for local video-only "
-                         "inputs when approved by the selected Broker."),
+                default_value=LOCAL_VIDEO_UPLOAD_TOS,
+                tooltip="Griptape Cloud and Volcengine TOS use the company Broker. BytePlus Use Token uses the installed Standard Seedance node and your Griptape account.",
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
                 traits={Options(choices=list(LOCAL_VIDEO_UPLOAD_SERVICES))},
-                ui_options={"display_name": "Local Video Upload"},
+                ui_options={"display_name": "Render Route"},
+            )
+            ParameterString(
+                name=_managed_seedance.DRAFT_INPUT, default_value="",
+                allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY}, hide=True,
+                ui_options={"display_name": "BytePlus Draft Task ID"},
+            )
+            ParameterString(
+                name=_managed_seedance.FINAL_RESOLUTION, default_value="1080p",
+                allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY}, hide=True,
+                traits={Options(choices=list(DRAFT_FINAL_RESOLUTIONS))},
+                ui_options={"display_name": "BytePlus Final Resolution"},
+            )
+            ParameterString(
+                name=_managed_seedance.DRAFT_OUTPUT, default_value="",
+                allowed_modes={ParameterMode.OUTPUT, ParameterMode.PROPERTY}, settable=False, hide=True,
+                ui_options={"display_name": "BytePlus Completed Draft Task ID"},
+            )
+            ParameterDict(
+                name=_managed_seedance.CHECKPOINT, default_value={},
+                allowed_modes={ParameterMode.PROPERTY}, hide=True, hide_label=True, hide_property=True,
             )
             ParameterString(
                 name="tos_region",
@@ -4252,7 +4359,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 default_value=DEFAULT_TOS_URL_VALIDITY_SECONDS,
                 tooltip=(
                     "Validity of the temporary signed HTTPS URL. 86400 seconds "
-                    "is recommended so queued tasks have time to fetch the video."
+                    "is recommended so queued tasks have time to fetch the references."
                 ),
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
                 ui_options={"display_name": "TOS URL Validity (seconds)"},
@@ -5042,7 +5149,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         generation_id = str(
             self.parameter_output_values.get("generation_id") or ""
         ).strip()
-        if not generation_id or _TASK_ID_PATTERN.fullmatch(generation_id) is None:
+        if (not generation_id or generation_id == self._managed_seedance_checkpoint().get("generation_id")
+                or _TASK_ID_PATTERN.fullmatch(generation_id) is None):
             return checkpoint
         status = str(
             self.parameter_output_values.get("generation_status") or ""
@@ -5125,6 +5233,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         )
         output_id = self.parameter_output_values.get("generation_id")
         resume_id = self.get_parameter_value("resume_generation_id")
+        if self._should_refresh_managed_seedance():
+            native = self._managed_seedance_checkpoint().get("generation_id")
+            return str(native or resume_id or "")
+        if output_id == self._managed_seedance_checkpoint().get("generation_id"):
+            output_id = None
         if checkpoint_requires_resolution:
             candidates = (checkpoint_id, output_id, resume_id)
         elif checkpoint_status in TERMINAL_FAILURE_STATUSES:
@@ -7486,7 +7599,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if initial_setup and param_name in (DRAFT_SOURCE_PARAMETER, DRAFT_SOURCES_PARAMETER, SEEDANCE_RECOVERY_PARAMETER):
             self._remember_restored_draft_picker(param_name, value)
         if param_name == "local_video_upload_service" and value not in LOCAL_VIDEO_UPLOAD_SERVICES:
-            value = LOCAL_VIDEO_UPLOAD_GRIPTAPE
+            value = LOCAL_VIDEO_UPLOAD_TOS
         elif param_name == "auto_publish_local_videos":
             value = True
         if param_name == BROKER_SERVER_URL_PARAMETER:
@@ -8716,8 +8829,16 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self.show_parameter_by_name("draft_job_id")
         else:
             self.hide_parameter_by_name("draft_job_id")
+        managed = self._uses_managed_seedance()
+        managed_final = managed and self.get_parameter_value("mode") == "Final"
+        (self.show_parameter_by_name if managed_final else self.hide_parameter_by_name)(
+            [_managed_seedance.DRAFT_INPUT, _managed_seedance.FINAL_RESOLUTION])
+        (self.show_parameter_by_name if managed else self.hide_parameter_by_name)(_managed_seedance.DRAFT_OUTPUT)
+        (self.hide_parameter_by_name if managed else self.show_parameter_by_name)(
+            ["execution_expires_after", "poll_interval_seconds", "generation_timeout_seconds"])
         draft_output_fixed = (
             seedance_25_active
+            and not managed
             and self._draft_mode_supported()
             and (
                 draft_state["action"] in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}
@@ -8748,13 +8869,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self.show_parameter_by_name(["last_frame_url", "last_frame_file"])
         else:
             self.hide_parameter_by_name(["last_frame_url", "last_frame_file"])
-        video_service_visible = (
-            (shot_enabled or TASK_INPUT_MODES.get(task) == INPUT_MODE_MULTIMODAL_REFERENCES)
-            and draft_state["action"] != DRAFT_ACTION_FINAL
-        )
+        video_service_visible = seedance_25_active
         update_video_service = self.show_parameter_by_name if video_service_visible else self.hide_parameter_by_name
         update_video_service("local_video_upload_service")
-        tos_parameters = ["tos_region", "tos_endpoint", "tos_url_validity_seconds"]
+        self.hide_parameter_by_name(["tos_region", "tos_endpoint"])
+        tos_parameters = ["tos_url_validity_seconds"]
         if video_service_visible and self.get_parameter_value("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS:
             self.show_parameter_by_name(tos_parameters)
         else:
@@ -9707,8 +9826,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         only_guard = getattr(self, "_assert_only_mode_inputs", None)
         if callable(only_guard):
             only_guard()
-        selection = self._capture_imageasset_project_selection()
-        params = {**params, **selection["project"], "_hmb_imageasset_project_selection": selection}
+        if not self._draft_only_mode() or params.get("local_video_upload_service") != _managed_seedance.BYTEPLUS_USE_TOKEN:
+            selection = self._capture_imageasset_project_selection()
+            params = {**params, **selection["project"], "_hmb_imageasset_project_selection": selection}
         subscription = self._hmb_shot_channel_subscription()
         # Capture the actual resolved execution branch, not the pre-reconcile
         # selector or the ImageAsset/manual project's provenance schema.
@@ -10415,7 +10535,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "ratio": "adaptive", "poll_interval_seconds": 30, "generation_timeout_seconds": 3600,
             "execution_expires_after": 172800, "priority": 0, "return_last_frame": False,
             "first_frame": None, "last_frame": None, "tos_url_validity_seconds": 172800,
-            "local_video_upload_service": LOCAL_VIDEO_UPLOAD_GRIPTAPE,
+            "local_video_upload_service": LOCAL_VIDEO_UPLOAD_TOS,
             "tos_region": DEFAULT_TOS_REGION, "tos_endpoint": DEFAULT_TOS_ENDPOINT,
             "resume_generation_id": "", "draft_action": DRAFT_ACTION_OFF, "draft_job_id": "",
         }.items()}
@@ -10901,7 +11021,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 "generation_timeout_seconds"
             ),
             "auto_publish_local_videos": True,
-            "local_video_upload_service": self.get_parameter_value("local_video_upload_service") or LOCAL_VIDEO_UPLOAD_GRIPTAPE,
+            "local_video_upload_service": self.get_parameter_value("local_video_upload_service") or LOCAL_VIDEO_UPLOAD_TOS,
             "tos_region": str(
                 self.get_parameter_value("tos_region") or DEFAULT_TOS_REGION
             ).strip(),
@@ -10917,6 +11037,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         # never let it override or block an ordinary Shot run.
         if model_id != SEEDANCE_2_5_MODEL_ID or params["_hmb_draft_supported"] is not True:
             params["draft_action"] = DRAFT_ACTION_OFF
+        if params["local_video_upload_service"] == _managed_seedance.BYTEPLUS_USE_TOKEN:
+            return params
         if params["draft_action"] in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}:
             params["_hmb_draft_authored_output"] = {
                 key: params[key] for key in ("output_format", "return_last_frame", "watermark")
@@ -11622,6 +11744,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return deepcopy(record)
 
     def _draft_ui_state(self) -> dict[str, Any]:
+        if self._uses_managed_seedance():
+            return _seedance_draft_ui_value()
         if _my_box_node.is_selected(self):
             return self._hmb_my_box_controller().draft_ui_state()
         model = str(self.get_parameter_value("model_id") or "")
@@ -12020,9 +12144,147 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             params["prompt"] = "HMB connected prompt pending execution"
         return params
 
+    def _uses_managed_seedance(self) -> bool:
+        return self.get_parameter_value("local_video_upload_service") == _managed_seedance.BYTEPLUS_USE_TOKEN
+
+    def _managed_seedance_checkpoint(self) -> dict[str, Any]:
+        value = self.get_parameter_value(_managed_seedance.CHECKPOINT)
+        return value if isinstance(value, dict) else {}
+
+    def _managed_seedance_pending(self) -> bool:
+        return self._managed_seedance_checkpoint().get("status") in {
+            "submission_unknown", "queued", "running", "timed_out", "result_failed", "cancelled_locally",
+        }
+
+    def _should_refresh_managed_seedance(self) -> bool:
+        if self._generation_recovery_blocks_new_submission():
+            return False
+        if self._managed_seedance_pending() or self._uses_managed_seedance():
+            return True
+        if self.get_parameter_value("resume_generation_id"):
+            return False
+        active_id = self.parameter_output_values.get("generation_id")
+        return bool(active_id and active_id == self._managed_seedance_checkpoint().get("generation_id"))
+
+    def _managed_stock_values(self, params: dict[str, Any]) -> dict[str, Any]:
+        from _hmb_seedance_stock_request import _INPUT_TASKS
+
+        if _my_box_node.is_selected(self):
+            raise ValueError("BytePlus Use Token uses your Griptape account. Select Only without My Box, or a Shot.")
+        mode = self.get_parameter_value("mode") or "Draft"
+        values = {"mode": mode, **{key: params.get(key) for key in ("output_format", "watermark", "return_last_frame")}}
+        for name in ("output_file", "last_frame_file"):
+            values[name] = self.get_parameter_value(name)
+        if mode == "Final":
+            draft_id = str(self.get_parameter_value(_managed_seedance.DRAFT_INPUT) or "").strip()
+            if draft_id.startswith(("job-", "hmb-")):
+                raise ValueError("BytePlus Final requires a provider Draft Task ID from the Griptape Seedance route.")
+            return {**values, "draft_task_id": draft_id,
+                    "final_resolution": self.get_parameter_value(_managed_seedance.FINAL_RESOLUTION)}
+
+        def source(value):
+            return str(value) if isinstance(value, Path) else value
+
+        task = _INPUT_TASKS[params[TASK_PARAMETER]]
+        values.update(task=task, prompt=self._seedance_submission_prompt(params),
+                      **{key: params.get(key) for key in ("resolution", "ratio", "duration", "generate_audio")})
+        for name in ("first_frame", "last_frame"):
+            values[name] = source(params.get(name))
+        for name, param in (("reference_images", "reference_images"),
+                            ("reference_videos", "video_references"), ("reference_audio", "reference_audio")):
+            values[name] = [source(value) for value in params.get(param, ())]
+        return values
+
+    async def _process_managed_seedance(self, *, refresh: bool = False) -> None:
+        state = self._managed_seedance_checkpoint()
+        resume = str(self.get_parameter_value("resume_generation_id") or "").strip()
+        if refresh:
+            generation_id = state.get("generation_id") if self._managed_seedance_pending() else resume or state.get("generation_id")
+            if not generation_id:
+                generation_id = resume
+            if not generation_id:
+                details = ("BytePlus submission could not be confirmed. Enter its Griptape generation ID to retrieve it."
+                           if state.get("status") == "submission_unknown" else
+                           "No BytePlus generation ID is available. Enter a Griptape generation ID in Resume Task ID.")
+                self._set_status_results(was_successful=False, result_details=details)
+                return
+            generation_id = _managed_seedance.proxy_id(generation_id)
+            state = state if state.get("generation_id") == generation_id else {}
+            settings = state.get("settings") or {
+                name: self.get_parameter_value(name) for name in ("output_format", "output_file", "last_frame_file", "return_last_frame")
+            }
+            native = _managed_seedance.stock_node(self, settings)
+            native.parameter_output_values["generation_id"] = generation_id
+            if settings.get("mode") == "Draft":
+                native._submitted_draft_generation_id = generation_id
+            checkpoint = {**state, "generation_id": generation_id, "settings": settings, "status": "result_failed"}
+        else:
+            params = self._get_parameters()
+            if not self._draft_final_requested():
+                params = self._resolve_exact_shot_generation_inputs(params)
+            settings = self._managed_stock_values(params)
+            native = _managed_seedance.stock_node(self, settings)
+            native._validate_parameters(native._get_parameters())
+            if isinstance(selection := params.get("_hmb_imageasset_project_selection"), dict):
+                self._assert_imageasset_project_selection(selection)
+            checkpoint = {"origin": self._capture_generated_video_origin(), "status": "preparing", "settings": {
+                key: settings[key] for key in ("mode", "output_format", "output_file", "last_frame_file", "return_last_frame")
+            }}
+            self._hmb_pending_sound = {
+                "snapshot": deepcopy(params.get("_hmb_sound_snapshot") or {}),
+                "tracks": deepcopy(params.get("_hmb_sound_tracks") or []),
+                "provenance": deepcopy(params.get("_hmb_sound_provenance") or {}),
+                "origin": checkpoint["origin"],
+            }
+            self._set_safe_defaults()
+            self._begin_generation_preview()
+            self.parameter_output_values[_managed_seedance.DRAFT_OUTPUT] = ""
+
+        def mark(status: str, generation_id: str) -> None:
+            checkpoint.update(status=status, generation_id=generation_id)
+            self.set_parameter_value(_managed_seedance.CHECKPOINT, dict(checkpoint))
+            self.parameter_output_values["generation_id"] = generation_id
+            self._set_generation_status(status, generation_id=generation_id)
+
+        try:
+            if refresh:
+                await native._refresh_async()
+            else:
+                await _managed_seedance.run_stock(native, mark)
+        finally:
+            outputs = native.parameter_output_values
+            generation_id = outputs.get("generation_id") or checkpoint.get("generation_id", "")
+            video = outputs.get("video_url")
+            native_status = str(outputs.get("generation_status") or "").lower()
+            succeeded = bool(native._execution_succeeded and video is not None)
+            if succeeded:
+                status = "succeeded"
+            elif native_status == "completed":
+                status = "result_failed"
+            elif native_status in {"failed", "errored", "cancelled", "timed_out", "running", "queued"}:
+                status = native_status
+            else:
+                status = checkpoint["status"] if generation_id or checkpoint["status"] == "submission_unknown" else "failed"
+            mark(status, generation_id)
+            self.parameter_output_values["provider_response"] = self._redact_sensitive(outputs.get("provider_response"))
+            if succeeded:
+                self.parameter_output_values["VIDEO_OUT"] = video
+                self.parameter_output_values["video_url"] = self._native_local_video_preview_artifact(video)
+                self.parameter_output_values["last_frame_url"] = outputs.get("last_frame_url")
+                self.parameter_output_values[_managed_seedance.DRAFT_OUTPUT] = outputs.get("draft_task_id_output") or ""
+                self._record_completed_video_source(checkpoint.get("origin"), generation_id, File(video.value))
+                self._publish_generation_preview("succeeded", generation_id=generation_id)
+            details = outputs.get("result_details") or "BytePlus generation result is pending."
+            self._set_status_results(was_successful=succeeded, result_details=self._safe_exception_message(details))
+
     def _validate_local_render_preflight(self) -> dict[str, Any]:
         """Validate this render before its managed Agent or billable submission."""
         params = self._get_parameters_for_start_validation()
+        if params.get("local_video_upload_service") == _managed_seedance.BYTEPLUS_USE_TOKEN:
+            if not params.get("resume_generation_id"):
+                native = _managed_seedance.stock_node(self, self._managed_stock_values(params))
+                native._validate_parameters(native._get_parameters())
+            return params
         self._validate_parameters(params)
         if not params.get("resume_generation_id"):
             self._validate_broker_model(params.get("model_id"))
@@ -12070,7 +12332,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 caller_loop = None
             if caller_loop is not host_loop:
                 return
-        if _my_box_node.is_selected(self):
+        if _my_box_node.is_selected(self) and not self._uses_managed_seedance():
             # Private selection is validated without production project/Agent IO.
             try:
                 self._hmb_my_box_controller().validate_start()
@@ -12983,52 +13245,37 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         local_path: Path,
         params: dict[str, Any],
         context: tuple[Any, Any, str],
+        *,
+        media_name: str | None = None,
+        content_type: str | None = None,
     ) -> str:
+        """Reuse a verified reference or create its shared content-addressed object."""
         tos_module, client, bucket_name = context
-        suffix = local_path.suffix.lower() or ".mp4"
-        object_key = f"{TOS_TEMP_OBJECT_PREFIX}/{uuid4().hex}{suffix}"
-        content_type = mimetypes.guess_type(local_path.name)[0] or "video/mp4"
-        uploaded = False
-        try:
-            size = local_path.stat().st_size
-            with local_path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            response = client.put_object_from_file(
-                bucket_name,
-                object_key,
-                str(local_path),
-                content_type=content_type,
-            )
-            status_code = int(getattr(response, "status_code", 200) or 200)
-            if not 200 <= status_code < 300:
-                raise RuntimeError(f"TOS upload returned HTTP {status_code}.")
-            uploaded = True
-            signed = client.pre_signed_url(
-                tos_module.HttpMethodType.Http_Method_Get,
-                bucket_name,
-                object_key,
-                expires=int(params["tos_url_validity_seconds"]),
-            )
-            signed_url = str(getattr(signed, "signed_url", "") or "").strip()
-            parsed = urlparse(signed_url)
-            if (parsed.scheme != "https" or parsed.netloc != params["_hmb_tos_reference_host"]
-                    or parsed.path != f"/{object_key}" or not parsed.query or parsed.fragment):
-                raise RuntimeError("TOS did not return a signed HTTPS URL for the approved object.")
-            signed_url = self._append_cloud_upload_proof(signed_url, digest, size)
-        except Exception:
-            if uploaded:
-                with suppress(Exception):
-                    client.delete_object(bucket_name, object_key)
-            if not any(item[0] is client for item in self._temporary_tos_video_uploads):
-                close = getattr(client, "close", None)
-                if callable(close):
-                    with suppress(Exception):
-                        close()
-            raise
-        self._temporary_tos_video_uploads.append(
-            (client, bucket_name, object_key)
+        name = media_name or local_path.name
+        content_type = content_type or mimetypes.guess_type(name)[0] or "video/mp4"
+        suffix = {"image/jpeg": ".jpg", "audio/mpeg": ".mp3"}.get(content_type)
+        suffix = suffix or mimetypes.guess_extension(content_type) or Path(name).suffix.lower() or ".mp4"
+        size = local_path.stat().st_size
+        with local_path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        key = f"{TOS_TEMP_OBJECT_PREFIX}/{digest[:32]}{suffix}"
+        object_key = client.reuse_or_create_object(
+            bucket_name, key, str(local_path), content_type=content_type, size=size, digest=digest,
         )
-        return signed_url
+        signed = client.pre_signed_url(
+            tos_module.HttpMethodType.Http_Method_Get,
+            bucket_name,
+            object_key,
+            expires=int(params["tos_url_validity_seconds"]),
+        )
+        signed_url = str(getattr(signed, "signed_url", "") or "").strip()
+        parsed = urlparse(signed_url)
+        if (parsed.scheme != "https" or parsed.netloc != params["_hmb_tos_reference_host"]
+                or parsed.path != f"/{object_key}" or not parsed.query or parsed.fragment):
+            raise RuntimeError("TOS did not return a signed HTTPS URL for the approved object.")
+        # Shared objects can be used by a different job or process. Never put
+        # them in the render's tempfile deletion lease.
+        return self._append_cloud_upload_proof(signed_url, digest, size)
 
     @contextmanager
     def _cloud_reference_source(self, kind: str, value: Any) -> Iterator[str]:
@@ -13172,6 +13419,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         display = params.pop("_hmb_intake_display_sources", None)
         cloud_proof_v1 = params.get("_hmb_cloud_reference_proof_v1") is True
         mixed_references = params.get("_hmb_stock_mixed_references") is True
+        use_tos = params.get("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS
         if mixed_references:
             from _hmb_seedance_stock_request import is_provider_asset_url, is_public_reference_url
         upload_options = ({"expected_cloud_host": _STOCK_DRAFT_CLOUD_HOST}
@@ -13225,7 +13473,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         if urlparse(raw).hostname != _STOCK_DRAFT_CLOUD_HOST:
                             direct[key] = raw
                             continue
-                    if mixed_references and kind == "audio" and raw.startswith("data:"):
+                    if not use_tos and mixed_references and kind == "audio" and raw.startswith("data:"):
                         content, name = self._read_cloud_reference_audio(raw)
                         self._check_reference_track(["-f", Path(name).suffix[1:], "-i", "pipe:0"], "a", content)
                         mime = AUDIO_MIME_BY_SUFFIX[Path(name).suffix]
@@ -13290,25 +13538,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     )
                     raise self._reference_intake_error("video_urls", "video", slot, name, reason)
             tos_context = None
-            if prepared:
-                tos_fallback = (
-                    params.get("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS
-                    and not remote_slots
-                    and all(kind == "video" for kind, _ in prepared)
-                )
+            tos_spool = None
+            if prepared and use_tos:
+                if not cloud_proof_v1 or not params.get("_hmb_tos_reference_host"):
+                    raise RuntimeError("선택한 브로커에서 TOS 참조 파일 검증을 활성화해야 합니다.")
+                tos_context = self._create_tos_storage_context(params)
+                scratch.callback(tos_context[1].close)
+            elif prepared:
                 if cloud_driver is _CLOUD_DRIVER_UNSET:
-                    cloud_driver = (
-                        self._try_create_gt_cloud_storage_driver() if tos_fallback
-                        else self._create_gt_cloud_storage_driver()
-                    )
+                    cloud_driver = self._create_gt_cloud_storage_driver()
                 if cloud_driver is None:
-                    if params.get("_hmb_stock_settings_required"):
-                        raise _StockDraftPreflightError("This Stock Seedance operation requires Griptape Cloud reference storage.")
-                    if not tos_fallback:
-                        raise RuntimeError("Griptape Cloud 저장소에 연결할 수 없습니다. 로그인과 버킷 설정을 확인하세요.")
-                    if not cloud_proof_v1 or not params.get("_hmb_tos_reference_host"):
-                        raise RuntimeError("선택한 브로커가 TOS 참조 영상 검증을 지원하지 않습니다. Griptape Cloud를 확인하세요.")
-                    tos_context = self._create_tos_storage_context(params)
+                    raise RuntimeError("Griptape Cloud 저장소에 연결할 수 없습니다. 로그인과 버킷 설정을 확인하세요.")
 
             uploaded: dict[tuple[str, str], str] = {}
             upload_client = None
@@ -13322,13 +13562,23 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 return upload_client.request(method, url, **kwargs)
 
             def upload_once(kind: str, value: Any) -> str:
+                nonlocal tos_spool
                 key = source_key(kind, value)
                 if key in direct:
                     return direct[key]
                 if key not in uploaded:
                     blob, name, mime = prepared.pop(key)
-                    if kind == "video" and tos_context is not None:
-                        uploaded[key] = self._upload_local_video_to_tos(blob, params, tos_context)
+                    if tos_context is not None:
+                        if isinstance(blob, bytes):
+                            if tos_spool is None:
+                                tos_spool = Path(scratch.enter_context(TemporaryDirectory(prefix="hmb-tos-reference-")))
+                            staged = tos_spool / uuid4().hex
+                            staged.write_bytes(blob)
+                        else:
+                            staged = blob
+                        uploaded[key] = self._upload_local_video_to_tos(
+                            staged, params, tos_context, media_name=name, content_type=mime,
+                        )
                     elif kind == "video":
                         remote = Path("artifact_url_storage") / uuid4().hex / name
                         self._temporary_video_uploads.append((cloud_driver, remote))
@@ -13629,21 +13879,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         )
         return task
 
-    def _build_broker_payload(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Map the HMB media contract to the FN AI Broker Seedance schema."""
-        self._assert_operation_project_selection()
-        self._validate_parameters(params)
-        self._validate_broker_model(params.get("model_id"))
-        if params.get("draft_action") == DRAFT_ACTION_FINAL:
-            source = _seedance_draft_source_value(params.get("_hmb_draft_source"))
-            resolved_project = (source if source.get("draft_job_id") == params["draft_job_id"] else resolve_project(params))
-            project = {key: resolved_project[key] for key in ("project_id", "project_name")}
-            params["_hmb_draft_project"] = dict(project)
-            payload = {"provider": "volcengine_ark", "model": SEEDANCE_2_5_MODEL_ID,
-                    "draft_job_id": params["draft_job_id"], "resolution": params["resolution"], "output_format": params["output_format"], **project}
-            if params.get("_hmb_stock_draft_output") is True:
-                payload.update(watermark=bool(params.get("watermark")), return_last_frame=params["return_last_frame"])
-            return payload
+    def _seedance_submission_prompt(self, params: dict[str, Any]) -> str:
         submitted_prompt = self._compose_finish_look_prompt(
             params.get("prompt"),
             params.get("_hmb_finish_look_out"),
@@ -13671,6 +13907,24 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 + json.dumps(bindings, ensure_ascii=False, separators=(",", ":"))
                 + "\nSound Library @soundN labels in the authored direction use the provider @audioN inputs mapped above. "
                   "Preserve existing manually authored @audioN references and all original wording.")
+        return submitted_prompt
+
+    def _build_broker_payload(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Map the HMB media contract to the FN AI Broker Seedance schema."""
+        self._assert_operation_project_selection()
+        self._validate_parameters(params)
+        self._validate_broker_model(params.get("model_id"))
+        if params.get("draft_action") == DRAFT_ACTION_FINAL:
+            source = _seedance_draft_source_value(params.get("_hmb_draft_source"))
+            resolved_project = (source if source.get("draft_job_id") == params["draft_job_id"] else resolve_project(params))
+            project = {key: resolved_project[key] for key in ("project_id", "project_name")}
+            params["_hmb_draft_project"] = dict(project)
+            payload = {"provider": "volcengine_ark", "model": SEEDANCE_2_5_MODEL_ID,
+                    "draft_job_id": params["draft_job_id"], "resolution": params["resolution"], "output_format": params["output_format"], **project}
+            if params.get("_hmb_stock_draft_output") is True:
+                payload.update(watermark=bool(params.get("watermark")), return_last_frame=params["return_last_frame"])
+            return payload
+        submitted_prompt = self._seedance_submission_prompt(params)
         broker_resolution = params["resolution"]
         task = str(params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO)
         input_mode = TASK_INPUT_MODES[task]
@@ -14056,14 +14310,24 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         # The active Run/Refresh pins a bridge before result retrieval. Never
         # reselect today's UI origin while downloading an older paid task.
         bridge = self._broker_bridge_instance or self._get_broker_bridge()
-        if bridge.is_trusted_broker_url(url):
-            return await asyncio.to_thread(
-                bridge.download_trusted_result,
-                url,
-                max_bytes=MAX_DOWNLOAD_BYTES,
-                media_type="video",
-            )
-        return await self._download_video(url)
+        if not bridge.is_trusted_broker_url(url):
+            return await self._download_video(url)
+        # A completed job can temporarily return HTTP 503 from the asset route.
+        # Retry the same authenticated download.
+        delays = iter((2.0, 8.0))
+        while True:
+            try:
+                return await asyncio.to_thread(
+                    bridge.download_trusted_result,
+                    url,
+                    max_bytes=MAX_DOWNLOAD_BYTES,
+                    media_type="video",
+                )
+            except _BrokerError as exc:
+                delay = next(delays, None) if exc.status_code == 503 else None
+                if delay is None:
+                    raise
+                await self._sleep(delay)
 
     async def _download_broker_image(self, url: str) -> bytes:
         """Download one returned PNG without leaking Broker auth off-origin."""
@@ -15311,7 +15575,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return True
 
     async def _refresh_async(self, *, from_active_run: bool = False) -> None:
-        """Refresh one Broker job without ever creating a replacement task."""
+        """Refresh the original route without ever creating a replacement task."""
+        if not self._runtime_node_is_live(require_registered=True):
+            return
+        if self._generation_run_active.is_set() and not from_active_run:
+            return
+        if self._should_refresh_managed_seedance():
+            try:
+                await self._process_managed_seedance(refresh=True)
+            except Exception as exc:
+                self._set_status_results(was_successful=False, result_details=self._safe_exception_message(exc))
+            return
         if _my_box_node.is_selected(self) or self._hmb_my_box_existing_task():
             await self._hmb_my_box_controller().run(refresh=True)
             return
@@ -15366,9 +15640,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 response = await asyncio.to_thread(bridge.refresh_job, generation_id, timeout=300)
             except _BrokerError as exc:
                 preparing = _broker_submission_is_preparing(exc, broker_origin, task_id=generation_id)
-                if exc.status_code != 504 and not preparing:
+                if exc.status_code not in {503, 504} and not preparing:
                     raise
-                if preparing:
+                if preparing or exc.status_code == 503:
                     await self._sleep(2.0)
                 if (not self._runtime_node_is_live(require_registered=True)
                         or self._authoritative_existing_generation_id() != generation_id):
@@ -15790,6 +16064,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return parent(*args, **kwargs) if callable(parent) else None
 
     async def _process_generation(self) -> None:
+        if self._uses_managed_seedance() and not self._generation_recovery_blocks_new_submission():
+            await self._process_managed_seedance(refresh=bool(self.get_parameter_value("resume_generation_id")))
+            return
         self._hmb_project_selection_guard = None
         self._hmb_review_case_id = ""
         self._hmb_review_inputs = {}
@@ -16116,7 +16393,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         deadline = started + timeout
         poll_interval = params["poll_interval_seconds"]
         final_task: dict[str, Any] | None = None
-        consecutive_gateway_timeouts = 0
+        consecutive_status_retries = 0
 
         if resume_generation_id:
             generation_id = self._validate_task_id(resume_generation_id)
@@ -16524,14 +16801,14 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 )
             except _BrokerError as exc:
                 preparing = _broker_submission_is_preparing(exc, broker_origin, task_id=generation_id)
-                if consecutive_gateway_timeouts == 2 or (exc.status_code != 504 and not preparing):
+                if consecutive_status_retries == 2 or (exc.status_code not in {503, 504} and not preparing):
                     raise
-                consecutive_gateway_timeouts += 1
+                consecutive_status_retries += 1
                 remaining = deadline - self._monotonic()
                 if remaining > 0:
                     await self._sleep(min(poll_interval, remaining))
                 continue
-            consecutive_gateway_timeouts = 0
+            consecutive_status_retries = 0
             if not self._runtime_node_is_live(require_registered=True):
                 return
             task = self._normalize_broker_task(
@@ -16964,6 +17241,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     async def _aprocess_impl(self) -> None:
         if not self._runtime_node_is_live(require_registered=True):
             return
+        if self._managed_seedance_pending() and not self._generation_recovery_blocks_new_submission():
+            await self._refresh_async(from_active_run=True)
+            return
+        if self._uses_managed_seedance() and not self._generation_recovery_blocks_new_submission():
+            if _my_box_node.is_selected(self):
+                self._set_status_results(was_successful=False,
+                    result_details="BytePlus Use Token uses your Griptape account. Select Only without My Box, or a Shot.")
+                return
+            if self.get_parameter_value("resume_generation_id"):
+                await self._refresh_async(from_active_run=True)
+                return
         if _my_box_node.is_selected(self):
             # Never enter production preflight, managed Agent, public recovery
             # ledger or review publishing for a private Only invocation.
@@ -16977,9 +17265,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self._hmb_expected_agent_result = None
         self._hmb_agent_submission_prompt = None
         self._hmb_managed_agent_request = None
+        render_route = self.get_parameter_value("local_video_upload_service")
         try:
             recovery = self._generation_recovery_state()
-            if self._retry_uses_existing_generation(recovery):
+            if self._retry_uses_existing_generation(recovery) and (
+                not self._uses_managed_seedance() or self._generation_recovery_blocks_new_submission()
+            ):
                 resume_id = str(self.get_parameter_value("resume_generation_id") or "").strip()
                 if resume_id == recovery["task_id"] and recovery["status"] not in TERMINAL_FAILURE_STATUSES:
                     # Explicit Resume validates the frozen output destination
@@ -17025,6 +17316,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self._assert_agent_result_available()
             if self._hmb_managed_agent_request is None:
                 self._hmb_confirm_single_shot_render_sources()
+            if render_route != self.get_parameter_value("local_video_upload_service"):
+                raise ValueError("The render route changed during preparation. Run again with the intended route.")
             await self._process_generation()
         except _AgentResultUnavailable as exc:
             self._publish_agent_result_skipped(str(exc))

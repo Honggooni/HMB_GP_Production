@@ -113,7 +113,7 @@ def is_provider_asset_url(value: str) -> bool:
     return _PROVIDER_ASSET.fullmatch(value) is not None
 
 
-def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mixed: bool) -> tuple[str, tuple[str, int] | None]:
+def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mixed: bool, *, allow_tos: bool = True) -> tuple[str, tuple[str, int] | None]:
     if not isinstance(value, str):
         raise ValueError("A Stock request requires a prepared Cloud reference URL.")
     url, separator, evidence = value.partition("#")
@@ -126,7 +126,10 @@ def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mi
             return value, None
         if kind == "audio" and value.startswith(("data:audio/wav;base64,", "data:audio/mp3;base64,")):
             return value, None
-    if (proof is None or parts.scheme != "https" or parts.netloc != cloud_host
+    tos_reference = allow_tos and re.fullmatch(
+        r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.tos(?:-[a-z0-9]+)+\.volces\.com", parts.netloc,
+    ) and re.fullmatch(r"/griptape-references/[0-9a-f]{32}\.[a-z0-9]{1,12}", parts.path)
+    if (proof is None or parts.scheme != "https" or (parts.netloc != cloud_host and not tos_reference)
             or not parts.path.startswith("/") or not parts.query
             or any(ord(char) < 33 or ord(char) > 126 for char in url)):
         raise ValueError("A Stock reference requires an allowed signed Cloud URL and source proof.")
@@ -202,7 +205,9 @@ async def build_stock_request(
             raise ValueError("A Stock reference list contains an invalid number or shape of inputs.")
         ready[field] = []
         for reference in refs:
-            url, evidence = _read_prepared_reference(reference, cloud_host, kind, allow_mixed and not private)
+            url, evidence = _read_prepared_reference(
+                reference, cloud_host, kind, allow_mixed and not private, allow_tos=not private,
+            )
             ready[field].append(url)
             media_key = kind + "_url"
             expected_content.append({"type": media_key, media_key: {"url": url}, "role": role})

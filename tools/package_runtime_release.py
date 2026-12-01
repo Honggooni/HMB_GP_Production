@@ -18,8 +18,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.03"
-RELEASE_VERSION = "1.0.3"
+RELEASE_LABEL = "v1.0.07"
+RELEASE_VERSION = "1.0.7"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -103,6 +103,7 @@ RUNTIME_INSTALL_FILES = (
     "_hmb_agent_session.py",
     "_hmb_broker_config.py",
     "_hmb_broker_transport.py",
+    "_hmb_seedance_managed.py",
     "_hmb_seedance_stock_request.py",
     "_hmb_build_diagnostics.py",
     "_hmb_library_bootstrap.py",
@@ -192,7 +193,7 @@ CANONICAL_LF_SOURCE_FILES = {
     if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 111 or len(DISTRIBUTION_ONLY_FILES) != 22:
+if len(RUNTIME_INSTALL_FILES) != 112 or len(DISTRIBUTION_ONLY_FILES) != 22:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
