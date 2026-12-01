@@ -1,7 +1,9 @@
 # Temporary reference lifetime
 
-Generator stages render references in Griptape Cloud for each explicit Seedance invocation.
-Previously created TOS handles follow the same lease cleanup rules.
+Generator stages local render references in the selected Griptape Cloud or Volcengine TOS
+storage for a company Broker invocation. TOS can reuse an existing object after its hash
+and size are verified. The installed Standard Seedance node handles BytePlus Use Token
+through Griptape's managed route.
 Before create, their live storage handles transfer into a process-private lease
 bound to the original Broker origin, authenticated account fingerprint and
 client request ID. A validated response from that create or same-key lookup may
@@ -14,11 +16,11 @@ The official production Broker is detected automatically. Set
 including its gateway prefix. Project and My Box reference submissions first
 send an authenticated empty POST to `/api/v1/preflight/griptape-cloud`. The
 client requires HTTP 200, an empty `files` array and `provider_submitted: false`.
-The empty probe has no media to download. For automatic production detection,
-only the older Broker's exact JSON route-not-found response permits the legacy
-format. Network errors, authentication errors and unrecognized replies stop the
-submission before upload. An explicitly configured endpoint always requires v1.
-Other custom Broker addresses retain their existing format.
+The empty probe has no media to download. A missing route, network failure,
+authentication error or unexpected response stops preparation before upload.
+TOS selection requires the Broker to advertise its reference host, prefix and
+supported fields. Custom origins outside the configured v1 contract retain
+their Griptape Cloud behavior.
 
 On the designated Broker, the download URL carries
 `#hmb-v1=<sha256>:<bytes>`. Both values describe the uploaded representation.
@@ -27,13 +29,10 @@ on to the provider. The client leaves per-file download retries to the Broker.
 Existing job lookup, result download and Draft-ID-only Final keep their original
 request paths.
 
-Coordinate the production switch with the Broker owner. Deploy support for
-both client formats on every routed worker and verify the diagnostic route
-through the gateway. Then enable the exact production origin on upgraded
-clients. Enforce v1 after upgrading remaining clients and accounting for queued
-legacy reference jobs. A strict-only Broker like the initial TEST build needs
-a coordinated cutover that keeps old clients and queued legacy creates off
-that route. Keep status and result retrieval available throughout.
+Coordinate a change of preflight path with the Broker owner. Verify the
+authenticated v1 probe and TOS capability through the public gateway before
+releasing or installing the matching client. Preserve existing queued jobs,
+status checks and result retrieval throughout the switch.
 
 Cleanup authority also follows the exact authenticated HTTP response. A bearer
 change, sign-out, failed token load or stale response invalidates the private

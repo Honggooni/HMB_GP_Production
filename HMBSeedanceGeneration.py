@@ -2047,7 +2047,7 @@ async def _negotiate_cloud_reference_proof(
     bridge: Any, origin: str, params: dict[str, Any], *, expected_auth_digest: str = "",
 ) -> bool:
     """Verify reference proof on the configured Broker through its v3 route."""
-    target = os.environ.get("HMB_CLOUD_PREFLIGHT_V3_BROKER_URL", "").strip()
+    target = os.environ.get("HMB_CLOUD_PREFLIGHT_V1_BROKER_URL", "").strip()
     required = params.get("_hmb_stock_settings_required") is True or (
         bool(target) and _broker_validated_server_url(target) == origin
     )
@@ -2074,7 +2074,7 @@ async def _negotiate_cloud_reference_proof(
         raise _StockDraftPreflightError("The Broker account changed before media preparation.") from exc
     if (not isinstance(response, dict) or response.get("_http_status") != 200
             or response.get("provider_submitted") is not False or response.get("files") != []):
-        raise _BrokerProtocolError("The selected Broker could not confirm Cloud reference preflight v3.")
+        raise _BrokerProtocolError("The selected Broker could not confirm Cloud reference preflight v1.")
     if wants_tos:
         host = _tos_reference_host(response.get(_TOS_REFERENCE_PROOF_FIELD))
         if host:

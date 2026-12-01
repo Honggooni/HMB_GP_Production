@@ -223,7 +223,7 @@ class RouteOpener:
                     "Synthetic capability rejection", {}, io.BytesIO(b'{"error":"offline rejection"}'))
             self.responses.append((path, deepcopy(document)))
             result = document
-        elif method == "POST" and path == "/api/v3/preflight/griptape-cloud":
+        elif method == "POST" and path == "/api/v1/preflight/griptape-cloud":
             assert body == {}
             result = self.cloud_preflight
         elif method == "POST" and path == GENERATE_PATH:
@@ -1128,7 +1128,7 @@ class CapabilityRoutingTests(unittest.TestCase):
 
                     self.assertEqual(node.upload_calls, 0)
                     self.assertEqual(node.transport.posts, [])
-                    cloud_probes = [call for call in node.transport.calls if call["path"] == "/api/v3/preflight/griptape-cloud"]
+                    cloud_probes = [call for call in node.transport.calls if call["path"] == "/api/v1/preflight/griptape-cloud"]
                     self.assertEqual(len(cloud_probes), int(reason == "no_cloud"))
                     self.assertEqual(node.transport.capability_paths.count(STOCK_DRAFT_PATH if draft else STOCK_NORMAL_PATH), 1)
 

@@ -29,7 +29,7 @@ logger = logging.getLogger("griptape_nodes")
 
 AI_BROKER_INTERNAL_ORIGIN = "http://192.168.203.245:8080"
 AI_BROKER_SERVER_URL = _broker_config.DEFAULT_BROKER_BASE_URL
-CLOUD_REFERENCE_PREFLIGHT_PATH = "/api/v3/preflight/griptape-cloud"
+CLOUD_REFERENCE_PREFLIGHT_PATH = "/api/v1/preflight/griptape-cloud"
 # This is the same operated Broker behind its public gateway, not a general
 # credential fallback for user-entered third-party addresses.
 _BROKER_LEGACY_AUTH_GATEWAY = "https://app.funnyflux.kr/GripTapeServer"
@@ -1377,7 +1377,7 @@ class _HMBAIBrokerBridge:
             if exc.code == 404 and method == "POST" and path == CLOUD_REFERENCE_PREFLIGHT_PATH:
                 _broker_require_exact_response_url(exc, request.full_url)
                 raise _BrokerProtocolError(
-                    "The selected Broker does not provide v3 reference preflight.", status_code=404,
+                    "The selected Broker does not provide v1 reference preflight.", status_code=404,
                 ) from exc
             if submission and path == "/api/v1/generate/video" and exc.code in {422, 429}:
                 if error_body is None:
