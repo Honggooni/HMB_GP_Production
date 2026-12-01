@@ -110,6 +110,59 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
             prepare(values)
         node._create_gt_cloud_storage_driver.assert_not_called()
 
+    def test_managed_tos_stages_ordered_media_without_desktop_keys_or_cloud_driver(self):
+        node = fixture.Node(self.values())
+        media = CloudInputFixture(Path(node.base.name))
+        node._assert_operation_project_selection = Mock()
+        node._reference_video_upload_path = lambda path, model, **kwargs: nullcontext((path, 4_000_000))
+        node._check_reference_track = Mock()
+        node._create_tos_storage_context = Mock(side_effect=AssertionError("Desktop TOS credentials were accessed"))
+        node._create_gt_cloud_storage_driver = Mock(side_effect=AssertionError("Cloud fallback was accessed"))
+        node._runtime_node_is_live = Mock(return_value=True)
+        bridge = Mock(server_url="https://broker.example")
+        bridge._load_access_token.return_value = "isolated-test-token"
+        host = "fixture-bucket.tos-ap-southeast-1.volces.com"
+        bridge._request_json.return_value = {
+            "_http_status": 200, "files": [], "provider_submitted": False,
+            "tos_reference_proof_v1": {"host": host, "prefix": t.TOS_TEMP_OBJECT_PREFIX,
+                                       "fields": sorted(t._TOS_REFERENCE_FIELDS)},
+            "tos_managed_upload_v1": {"path": "/api/v1/references/tos/prepare", "max_items": 64,
+                                      "put_expires_seconds": 900, "get_expires_seconds": 172800},
+        }
+        values = self.values(local_video_upload_service=t.LOCAL_VIDEO_UPLOAD_TOS,
+            first_frame=str(media.images[0]), last_frame=str(media.images[1]),
+            reference_images=[str(media.images[0])], video_references=[str(media.video)],
+            reference_audio=[str(media.audio)])
+        values["_hmb_cloud_reference_proof_v1"] = asyncio.run(
+            t._negotiate_cloud_reference_proof(bridge, bridge.server_url, values)
+        )
+        prepare = t.HMBSeedanceGeneration._prepare_video_references_for_run.__get__(node)
+        urls = [f"https://{host}/fixture/{index}" for index in range(4)]
+        with patch("_hmb_managed_tos.stage_references", return_value=urls) as stage:
+            result = prepare(values, managed_tos=(bridge, ""))
+        stage.assert_called_once()
+        self.assertIs(stage.call_args.args[0], bridge)
+        self.assertEqual(stage.call_args.kwargs["host"], host)
+        entries = stage.call_args.kwargs["entries"]
+        self.assertEqual([(field, mime) for field, mime, _ in entries],
+                         [("first_frame", "image/png"), ("last_frame", "image/png"),
+                          ("video_urls", "video/mp4"), ("audio_urls", "audio/wav")])
+        self.assertEqual([blob.read_bytes() if isinstance(blob, Path) else blob for _, _, blob in entries],
+                         [path.read_bytes() for path in (*media.images, media.video, media.audio)])
+        self.assertEqual(result["first_frame"], urls[0])
+        self.assertEqual(result["last_frame"], urls[1])
+        self.assertEqual(result["reference_images"], urls[:1])
+        self.assertEqual(result["video_references"], urls[2:3])
+        self.assertEqual(result["reference_audio"], urls[3:4])
+        self.assertNotIn("_hmb_managed_tos_upload", result)
+        node._create_tos_storage_context.assert_not_called()
+        node._create_gt_cloud_storage_driver.assert_not_called()
+
+        bridge._request_json.return_value["tos_managed_upload_v1"]["path"] = "https://wrong.example/stage"
+        with self.assertRaises(t._BrokerProtocolError):
+            asyncio.run(t._negotiate_cloud_reference_proof(bridge, bridge.server_url, values))
+        self.assertNotIn("_hmb_managed_tos_upload", values)
+
     def test_stock_signed_upload_is_checked_before_media_bytes_are_sent(self):
         node = fixture.Node(self.values())
         node._temporary_video_uploads = []

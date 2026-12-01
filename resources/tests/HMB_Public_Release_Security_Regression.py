@@ -74,6 +74,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "_hmb_agent_session.py",
     "_hmb_broker_config.py",
     "_hmb_broker_transport.py",
+    "_hmb_managed_tos.py",
     "_hmb_seedance_managed.py",
     "_hmb_seedance_stock_request.py",
     "_hmb_build_diagnostics.py",

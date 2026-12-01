@@ -13,6 +13,13 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 t = fixture.t
 
+
+def picker_preparing():
+    pending = ValueError('Picker pending')
+    pending.hmb_picker_media_preparing = True
+    return pending
+
+
 def node(error=None, *, existing=False):
     value = t.HMBSeedanceGeneration.__new__(t.HMBSeedanceGeneration)
     value.name = 'Preflight isolated shot'
@@ -29,7 +36,7 @@ def node(error=None, *, existing=False):
     value._assert_agent_result_available = mock.Mock()
     value._process_generation = mock.AsyncMock()
     value._generation_recovery_state = lambda: {
-        'task_id': 'job-existing', 'status': 'succeeded', 'stage': 'local_succeeded'} if existing else {}
+        'task_id': 'job-existing', 'status': 'succeeded', 'stage': 'local_succeeded'} if existing else {'status': ''}
     value._publish_generation_preview = mock.Mock()
     value._set_generation_status = mock.Mock()
     value._set_status_results = mock.Mock()
@@ -161,15 +168,42 @@ class LocalPreflightTests(unittest.TestCase):
 
     def test_changed_binding_while_preparing_cannot_submit(self):
         value = node()
-        pending = ValueError('pending media')
-        pending.hmb_picker_media_preparing = True
-        value._validate_parameters.side_effect = pending
+        value._validate_parameters.side_effect = picker_preparing()
         value._capture_imageasset_project_selection = lambda: {'owner': 'A'}
         value._assert_imageasset_project_selection = mock.Mock(side_effect=ValueError('binding changed'))
         with mock.patch.object(type(value), 'is_cancellation_requested', False, create=True):
             asyncio.run(value._aprocess_impl())
         value._prepare_managed_agent_shot.assert_not_awaited()
         value._process_generation.assert_not_awaited()
+
+    def test_late_source_wait_rejects_changed_shot_picker_or_route(self):
+        for changed in ('shot_uuid', 'picker', 'route'):
+            with self.subTest(changed=changed):
+                value = node()
+                current = {'channel_uuid': 'channel', 'shot_uuid': 'A', 'picker': object(), 'route': 'original'}
+                value._shot_identity = lambda: current
+                value._exact_incoming_source = lambda *args, **kwargs: current['picker']
+                value.get_parameter_value = lambda name: current['route']
+                value._capture_imageasset_project_selection = lambda: {'owner': 'A'}
+                value._assert_imageasset_project_selection = mock.Mock()
+                value.is_cancellation_requested = False
+                read = mock.Mock(side_effect=[picker_preparing(), {'unexpected': 'different source'}])
+
+                async def change_while_waiting(_seconds):
+                    current[changed] = object()
+
+                with mock.patch.object(t.asyncio, 'sleep', side_effect=change_while_waiting):
+                    with self.assertRaisesRegex(RuntimeError, 'SOURCE_SHOT_IDENTITY_MISMATCH'):
+                        asyncio.run(value._await_render_source_read(read))
+                read.assert_called_once()
+
+    def test_source_wait_distinguishes_timeout_and_invalid_media(self):
+        value = node()
+        with mock.patch.object(t._shot_routing, '_HMB_SOURCE_PREPARE_TIMEOUT_SECONDS', 0):
+            with self.assertRaisesRegex(RuntimeError, 'SOURCE_PREPARATION_TIMEOUT'):
+                asyncio.run(value._await_render_source_read(mock.Mock(side_effect=picker_preparing())))
+        with self.assertRaisesRegex(ValueError, 'Original file is unavailable'):
+            asyncio.run(value._await_render_source_read(mock.Mock(side_effect=ValueError('Original file is unavailable'))))
 
     def test_accepted_edit_finishes_before_its_shot_locks_for_inference(self):
         value = node()

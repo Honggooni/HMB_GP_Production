@@ -73,12 +73,13 @@ class Scenario:
             ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name="ProgressiveOwner_" + case))
             assert ensured.succeeded(), ensured.result_details
             workflow = engine.open_workflows.get(ensured.workflow_id)
-            created = engine.handle_request(CreateFlowRequest(parent_flow_name=None, flow_name="ProgressiveFlow_" + case))
-            assert created.succeeded(), created.result_details
-            flow = engine.flow_manager.get_flow_by_name_in(workflow, created.flow_name)
-            flow.add_node(self.node)
-            engine.object_manager.add_object_by_name_in(workflow, self.node.name, self.node)
-            workflow.nodes.name_to_parent_flow_name[self.node.name] = flow.name
+            with engine.bind_workflow(workflow):
+                created = engine.handle_request(CreateFlowRequest(parent_flow_name=None, flow_name="ProgressiveFlow_" + case))
+                assert created.succeeded(), created.result_details
+                flow = engine.flow_manager.get_flow_by_name_in(workflow, created.flow_name)
+                flow.add_node(self.node)
+                engine.object_manager.add_object_by_name_in(workflow, self.node.name, self.node)
+                workflow.nodes.name_to_parent_flow_name[self.node.name] = flow.name
         self.node._prepare_run_state = lambda *_a, **_k: None
         state = self.node._picker_state()
         first = copy.deepcopy(state["picker_shots"][0])
@@ -406,6 +407,76 @@ class ProgressiveSelectedGenerationRegression(unittest.TestCase):
             result = case.run()
             self.assertEqual(case.entered, ["depth", "motion_guide"], result.get("message"))
             self.assertEqual([item["generation_role"] for item in result["videos"]], case.entered)
+
+    def test_mask_command_stays_independent_of_another_generator_shot(self):
+        case = Scenario("independent-generator-and-mask", roles=("mask",))
+        node = case.node
+        routing = picker._shot_routing
+        state = node._picker_state()
+        channel = state["channel_uuid"]
+        shots = state["picker_shots"]
+        for number in range(3, 6):
+            shots.append(picker._new_picker_workspace_row(number, bound_shot_uuid=str(uuid.uuid4())))
+        first_scene = {field: copy.deepcopy(state[field]) for field in picker._PICKER_SCENE_FIELDS if field in state}
+        for row in shots:
+            state["picker_scene_states"][row["workspace_uuid"]] = copy.deepcopy(first_scene)
+        node._write_state(state)
+
+        class GeneratorLockOwner:
+            pass
+
+        owner = GeneratorLockOwner()
+
+        def mask_command(workspace):
+            action_id = uuid.uuid4().hex
+            node._handle_picker_command({"action": "run_video", "action_id": action_id,
+                "runtime_instance_id": node._hmb_runtime_instance_id,
+                "payload": {"picker_shot_uuid": workspace, "include_mask": True, "include_original": False,
+                            "include_depth": False, "include_motion_guide": False}})
+            return action_id
+
+        with mock.patch.object(routing, "_same_flow_nodes", return_value=("fixture", [owner, node])):
+            for locked in shots:
+                scope = {"channel_uuid": channel, "shot_uuid": locked["bound_shot_uuid"]}
+                routing.set_shot_edit_lock(owner, scope)
+                try:
+                    with self.assertRaisesRegex(ValueError, "Generator"):
+                        mask_command(locked["workspace_uuid"])
+                    for target in shots:
+                        if target is locked:
+                            continue
+                        with self.subTest(locked=locked["number"], target=target["number"]):
+                            live = node._picker_state()
+                            before = {row["workspace_uuid"]: list(row["video_asset_uids"]) for row in live["picker_shots"]}
+                            node._write_state(picker._activate_picker_workspace_projection(live, target["workspace_uuid"]))
+                            case.owner = target["workspace_uuid"]
+                            case.run_index += 1
+                            case.entered, case.completed = [], []
+                            case.expected_preview = None
+                            if (locked["number"], target["number"]) == (1, 2):
+                                case.navigate_at = "mask"
+                                case.other = shots[2]["workspace_uuid"]
+                            else:
+                                case.navigate_at = ""
+                            action_id = mask_command(case.owner)
+                            current = node._picker_state()
+                            self.assertEqual(current["backend_ack_action_id"], action_id)
+                            self.assertEqual(case.entered, ["mask"], current.get("message"))
+                            self.assertEqual(case.completed, ["mask"], current.get("message"))
+                            self.assertEqual(routing.shot_edit_locks(node), [scope])
+                            self.assertEqual(current["active_picker_shot_uuid"],
+                                             case.other if case.navigate_at else case.owner)
+                            after = {row["workspace_uuid"]: row["video_asset_uids"] for row in current["picker_shots"]}
+                            for workspace, uids in before.items():
+                                if workspace == case.owner:
+                                    self.assertEqual(after[workspace][:-1], uids)
+                                    self.assertEqual(len(after[workspace]), len(uids) + 1)
+                                else:
+                                    self.assertEqual(after[workspace], uids)
+                            added = next(item for item in current["videos"] if item["video_uid"] == after[case.owner][-1])
+                            self.assertEqual(added["generation_role"], "mask")
+                finally:
+                    routing.set_shot_edit_lock(owner, None)
 
     def test_failure_of_each_role_continues_later_roles_once(self):
         for failed in ROLES:

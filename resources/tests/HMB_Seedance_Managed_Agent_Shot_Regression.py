@@ -119,6 +119,25 @@ class ManagedShotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(node.values, before)
         self.assertIsNone(self.nodes[0]._hmb_managed_agent_request)
 
+    async def test_late_picker_preparation_waits_before_and_after_agent_without_rerunning_it(self):
+        node = self.nodes[0]
+        read = node._resolve_exact_shot_generation_inputs
+        pending = ValueError("VideoPicker media is still preparing; keep the current Shot selection.")
+        pending.hmb_picker_media_preparing = True
+        pending_reads = {1, 3}
+
+        def read_source(params):
+            if source.call_count in pending_reads:
+                raise pending
+            return read(params)
+
+        with (mock.patch.object(node, "_resolve_exact_shot_generation_inputs", side_effect=read_source) as source,
+              mock.patch.object(node, "_capture_imageasset_project_selection", return_value={"project": "fixed"})):
+            await node._prepare_managed_agent_shot()
+        self.assertEqual(source.call_count, 4)
+        self.assertEqual(self.manager.calls, [node.subscription["shot_uuid"]])
+        node._assert_agent_result_available()
+
     async def test_five_concurrent_results_keep_distinct_tokens_and_observations(self):
         await asyncio.gather(*(node._prepare_managed_agent_shot() for node in self.nodes))
         for node in self.nodes:

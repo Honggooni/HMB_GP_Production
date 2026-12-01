@@ -65,6 +65,7 @@ RUNTIME_FILE_PATHS = (
     "_hmb_library_bootstrap.py", "_hmb_deletion_guard.py", "_hmb_connection_management.py", "_hmb_workflow_migration.py", "_hmb_legacy_shared_media.py", "_hmb_workflow_serialization_compat.py", "_hmb_project.py", "_hmb_review.py", "_hmb_web_rerender.py", "_hmb_shot_routing.py", "_hmb_mp4_verify.py", "_hmb_common.py",
     "_hmb_node_controls.py",
     "_hmb_broker_transport.py",
+    "_hmb_managed_tos.py",
     "_hmb_seedance_managed.py",
     "_hmb_seedance_stock_request.py",
     "_hmb_color_lut.py", "_hmb_client_review_media.py", "_hmb_color_lut_usage.py", "_hmb_screen_space.py", "_hmb_video_tools.py",

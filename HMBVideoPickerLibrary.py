@@ -16576,7 +16576,10 @@ class HMBVideoPickerLibrary(DataNode):
                     state = state_snapshot if isinstance(state_snapshot, dict) else self._picker_state()
                     identity = self._execution_media_identity(state)
                     prepared = getattr(self, "_hmb_verified_media", None)
-                    if isinstance(prepared, tuple) and prepared[0] == identity:
+                    if isinstance(prepared, tuple) and (
+                        prepared[0] == identity
+                        or self._has_verified_shot_media(prepared, state, expected_channel_uuid, _target_shot_uuid)
+                    ):
                         probe_cache = dict(prepared[1])
                         # The cache and snapshot must use the very same read;
                         # a concurrent UI worker may replace state after this.
@@ -16622,6 +16625,9 @@ class HMBVideoPickerLibrary(DataNode):
             snapshot = self._hmb_shot_routing_snapshot(
                 expected_channel_uuid=channel, state_snapshot=state, probe_cache=probe_cache,
                 validate_media=validate_media, _target_shot_uuid=target)
+        except _HMBPickerMediaPreparing:
+            # An accepted Shot receipt remains valid while its media is being rechecked.
+            raise
         except ValueError:
             if validate_media:
                 _shot_routing.clear_source_shot_check(self, channel, target)
@@ -17076,7 +17082,7 @@ class HMBVideoPickerLibrary(DataNode):
                     and still_owned()
                     and verified_identity == identity_reader(state)
                     and verified_identity == identity_reader(self._picker_state())):
-                    self._hmb_verified_media = (verified_identity, dict(probe_cache))
+                    self._remember_verified_media(verified_identity, state, probe_cache)
             if not still_owned():
                 return ""
             text = _json_text(payload)
@@ -19845,7 +19851,7 @@ class HMBVideoPickerLibrary(DataNode):
                             if (execution != int(getattr(self, "_hmb_execution_prepare_generation", 0))
                                 or bool(getattr(self, "_hmb_execution_preparing", False))):
                                 return True
-                            self._hmb_verified_media = (identity, dict(probe_cache))
+                            self._remember_verified_media(identity, state, probe_cache)
                             envelope = self._shot_picker_dependency_envelope(state_snapshot=state, probe_cache=probe_cache)
                             self._sync_outputs_from_state(state, _prepared_publication=(payload, media, envelope))
                             return True
@@ -26377,6 +26383,32 @@ class HMBVideoPickerLibrary(DataNode):
             "runtime": getattr(self, "_hmb_runtime_instance_id", ""),
         })
 
+    def _shot_media_probe_owner(self, state: Dict[str, Any]) -> tuple[Any, ...]:
+        publisher = getattr(self, "_hmb_picker_publisher_uuid", "")
+        return (state.get("channel_uuid") or publisher,
+                state.get("shot_publisher_instance_uuid") or publisher,
+                getattr(self, "_hmb_runtime_instance_id", ""),
+                getattr(self, "_hmb_lifecycle_generation", 0))
+
+    def _remember_verified_media(
+        self, identity: str, state: Dict[str, Any], probe_cache: Dict[str, Optional[Path]],
+    ) -> None:
+        owner = self._shot_media_probe_owner(state)
+        row_id = "bound_shot_uuid" if state.get("channel_uuid") else "workspace_uuid"
+        shots = {row.get(row_id) for row in state.get("picker_shots", ())}
+        shots.update(state.get("picker_legacy_membership_fallbacks") or {})
+        keys = {shot: self._hmb_source_shot_key(state, owner[0], shot) for shot in shots if shot}
+        self._hmb_verified_media = (identity, dict(probe_cache), owner, keys)
+
+    def _has_verified_shot_media(self, prepared: tuple, state: Dict[str, Any], channel: str, shot: str) -> bool:
+        """Let exact reads reuse verified paths across independent Shot edits and navigation."""
+        if not shot or len(prepared) != 4:
+            return False
+        owner = self._shot_media_probe_owner(state)
+        key = prepared[3].get(shot)
+        return bool(owner == prepared[2] and channel == owner[0] and key is not None
+                    and key == self._hmb_source_shot_key(state, channel, shot))
+
     @staticmethod
     def _prepare_execution_media(state: Dict[str, Any]) -> tuple[Any, Any, Any]:
         """Detached I/O only: never mutate state, node caches or graph outputs."""
@@ -26418,7 +26450,7 @@ class HMBVideoPickerLibrary(DataNode):
                 if (self._hmb_node_deleted or generation != self._hmb_execution_prepare_generation
                     or identity != self._execution_media_identity(current)):
                     raise ValueError("VideoPicker sources or Shot changed while preparing; run again with the current selection.")
-                self._hmb_verified_media = (identity, dict(probe_cache))
+                self._remember_verified_media(identity, state, probe_cache)
                 envelope = self._shot_picker_dependency_envelope(state_snapshot=state, probe_cache=probe_cache)
                 self._sync_outputs_from_state(state, propagate_connections=False,
                     _prepared_publication=(payload, media, envelope))

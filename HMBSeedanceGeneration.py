@@ -31,7 +31,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import quote, unquote, urlencode, urljoin, urlparse
 from uuid import UUID, uuid4
 
@@ -2046,13 +2046,14 @@ def _requires_stock_seedance_settings(task: str, duration: int | None, *, audio:
 async def _negotiate_cloud_reference_proof(
     bridge: Any, origin: str, params: dict[str, Any], *, expected_auth_digest: str = "",
 ) -> bool:
-    """Verify reference proof on the configured Broker through its v3 route."""
+    """Verify reference proof on the configured Broker through its v1 route."""
     target = os.environ.get("HMB_CLOUD_PREFLIGHT_V1_BROKER_URL", "").strip()
     required = params.get("_hmb_stock_settings_required") is True or (
         bool(target) and _broker_validated_server_url(target) == origin
     )
     wants_tos = params.get("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS
     params.pop("_hmb_tos_reference_host", None)
+    params.pop("_hmb_managed_tos_upload", None)
     if not required and origin != _broker_config.DEFAULT_BROKER_BASE_URL and not wants_tos:
         return False
     refs = [params.get("first_frame"), params.get("last_frame")]
@@ -2076,7 +2077,13 @@ async def _negotiate_cloud_reference_proof(
             or response.get("provider_submitted") is not False or response.get("files") != []):
         raise _BrokerProtocolError("The selected Broker could not confirm Cloud reference preflight v1.")
     if wants_tos:
+        from _hmb_managed_tos import managed_upload_advertised
+
         host = _tos_reference_host(response.get(_TOS_REFERENCE_PROOF_FIELD))
+        if "tos_managed_upload_v1" in response:
+            if not host or not managed_upload_advertised(response["tos_managed_upload_v1"]):
+                raise _BrokerProtocolError("The selected Broker returned an invalid managed TOS capability.")
+            params["_hmb_managed_tos_upload"] = True
         if host:
             params["_hmb_tos_reference_host"] = host
             endpoint = host.split(".", 1)[1]
@@ -12220,7 +12227,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         else:
             params = self._get_parameters()
             if not self._draft_final_requested():
-                params = self._resolve_exact_shot_generation_inputs(params)
+                params = await self._await_render_source_read(
+                    lambda: self._resolve_exact_shot_generation_inputs(params)
+                )
             settings = self._managed_stock_values(params)
             native = _managed_seedance.stock_node(self, settings)
             native._validate_parameters(native._get_parameters())
@@ -12291,26 +12300,47 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     async def _await_local_render_preflight(self) -> None:
         """Allow the existing media worker to finish before starting the Agent."""
+        await self._await_render_source_read(self._validate_local_render_preflight)
+
+    async def _await_render_source_read(self, read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Wait for a local source snapshot without starting Agent or provider work."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 30.0
+        deadline = loop.time() + _shot_routing._HMB_SOURCE_PREPARE_TIMEOUT_SECONDS
         delay = 0.05
         selection = None
+        shot = None
+        route = None
+        picker = None
+
+        def shot_key() -> tuple[Any, Any]:
+            current = self._shot_identity()
+            return current.get("channel_uuid"), current.get("shot_uuid")
+
+        def picker_source() -> Any:
+            return self._exact_incoming_source(SHOT_PICKER_INPUT_PARAMETER, "SHOT_PICKER_OUT", required=False)
+
         while True:
             if selection is not None:
                 if self.is_cancellation_requested or not self._runtime_node_is_live(require_registered=True):
                     raise asyncio.CancelledError()
                 self._assert_imageasset_project_selection(selection)
+                if (shot != shot_key() or route != self.get_parameter_value("local_video_upload_service")
+                        or (shot[1] and picker is not picker_source())):
+                    raise _shot_routing._HMBSourcePreparationError("SOURCE_SHOT_IDENTITY_MISMATCH")
             try:
-                self._validate_local_render_preflight()
-                return
+                return read()
             except ValueError as exc:
                 if not _shot_routing._hmb_source_is_preparing(exc):
                     raise
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    raise
+                    raise _shot_routing._HMBSourcePreparationError("SOURCE_PREPARATION_TIMEOUT") from None
                 if selection is None:
                     selection = self._capture_imageasset_project_selection()
+                    shot = shot_key()
+                    route = self.get_parameter_value("local_video_upload_service")
+                    if shot[1]:
+                        picker = picker_source()
             await asyncio.sleep(min(remaining, delay))
             delay = min(0.5, delay * 2)
 
@@ -13411,11 +13441,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     def _prepare_video_references_for_run(
         self, params: dict[str, Any], cloud_driver: Any = _CLOUD_DRIVER_UNSET,
+        managed_tos: tuple[_HMBAIBrokerBridge, str] | None = None,
     ) -> dict[str, Any]:
         """Validate provider references and stage inputs that need Cloud storage."""
         self._assert_operation_project_selection()
         params = params.copy()
         display = params.pop("_hmb_intake_display_sources", None)
+        use_managed_tos = params.pop("_hmb_managed_tos_upload", False) is True
         cloud_proof_v1 = params.get("_hmb_cloud_reference_proof_v1") is True
         mixed_references = params.get("_hmb_stock_mixed_references") is True
         use_tos = params.get("local_video_upload_service") == LOCAL_VIDEO_UPLOAD_TOS
@@ -13536,20 +13568,58 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         f"여기까지 참조 영상 합계가 {seconds}초입니다. 참조 영상 합계를 30초 이하로 줄이세요."
                     )
                     raise self._reference_intake_error("video_urls", "video", slot, name, reason)
+            uploaded: dict[tuple[str, str], str] = {}
             tos_context = None
             tos_spool = None
             if prepared and use_tos:
                 if not cloud_proof_v1 or not params.get("_hmb_tos_reference_host"):
                     raise RuntimeError("선택한 브로커에서 TOS 참조 파일 검증을 활성화해야 합니다.")
-                tos_context = self._create_tos_storage_context(params)
-                scratch.callback(tos_context[1].close)
+                if use_managed_tos:
+                    if managed_tos is None:
+                        raise _BrokerProtocolError("The managed TOS upload has no authenticated Broker context.")
+                    from _hmb_managed_tos import stage_references
+
+                    bridge, auth_digest = managed_tos
+
+                    def token_digest() -> str:
+                        return hashlib.sha256(bridge._load_access_token().encode("utf-8")).hexdigest()
+
+                    auth_digest = auth_digest or token_digest()
+
+                    def check_live() -> None:
+                        if self.is_cancellation_requested or not self._runtime_node_is_live(require_registered=True):
+                            raise asyncio.CancelledError()
+                        self._assert_operation_project_selection()
+                        if token_digest() != auth_digest:
+                            raise _BrokerAuthenticationError("The Broker account changed during managed TOS upload.")
+
+                    entries = {}
+                    for field, kind, values in fields:
+                        for value in values:
+                            if not self._has_reference_value(value):
+                                continue
+                            key = source_key(kind, value)
+                            if key in prepared and key not in entries:
+                                blob, name, mime = prepared[key]
+                                suffix = Path(name).suffix.lower()
+                                if kind == "audio":
+                                    mime = "audio/mpeg" if suffix == ".mp3" else "audio/wav"
+                                elif kind == "video":
+                                    mime = "video/quicktime" if suffix == ".mov" else "video/mp4"
+                                entries[key] = (field, mime, blob)
+                    urls = stage_references(bridge, host=params["_hmb_tos_reference_host"],
+                                            expected_auth_digest=auth_digest,
+                                            entries=list(entries.values()), check_live=check_live)
+                    uploaded.update(zip(entries, urls, strict=True))
+                else:
+                    tos_context = self._create_tos_storage_context(params)
+                    scratch.callback(tos_context[1].close)
             elif prepared:
                 if cloud_driver is _CLOUD_DRIVER_UNSET:
                     cloud_driver = self._create_gt_cloud_storage_driver()
                 if cloud_driver is None:
                     raise RuntimeError("Griptape Cloud 저장소에 연결할 수 없습니다. 로그인과 버킷 설정을 확인하세요.")
 
-            uploaded: dict[tuple[str, str], str] = {}
             upload_client = None
 
             def send_cloud_upload(method, url, *, trust_env, **kwargs):
@@ -16126,7 +16196,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # Resolve and validate the selected ImageAsset/VideoPicker Shot
             # before destination preparation, authentication, uploads, or a
             # billable Broker create-task request. Prompt text remains manual.
-            params = self._resolve_exact_shot_generation_inputs(params)
+            params = await self._await_render_source_read(
+                lambda: self._resolve_exact_shot_generation_inputs(params)
+            )
             if not isinstance(self, _HMBWebRerenderExecution):
                 params["_hmb_render_input_sha256"] = self._render_authoring_digest()
                 selection = params.get("_hmb_imageasset_project_selection")
@@ -16442,9 +16514,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 cloud_display_sources = self._cloud_reference_display_sources(
                     params, include_widget_slots=params.get("_hmb_cloud_reference_proof_v1") is True,
                 )
+                storage_context = ()
+                if params.get("_hmb_managed_tos_upload") is True:
+                    storage_context = (_CLOUD_DRIVER_UNSET, (bridge, stock_scope.auth_digest if stock_scope else ""))
                 params = await self._run_blocking_generation_stage(
                     self._prepare_video_references_for_run,
                     dict(params, _hmb_intake_display_sources=cloud_display_sources),
+                    *storage_context,
                 )
                 self._assert_operation_project_selection()
             if not self._runtime_node_is_live(require_registered=True):
@@ -17569,7 +17645,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 lifecycle_generation=int(getattr(source, "_hmb_lifecycle_generation", 0) or 0), generator=self)
         # Validate project and direct source identity before any model call.
         # This validation copy is never persisted or submitted as a prompt.
-        validation = self._resolve_exact_shot_generation_inputs(self._get_parameters())
+        validation = await self._await_render_source_read(
+            lambda: self._resolve_exact_shot_generation_inputs(self._get_parameters())
+        )
         HMBSeedanceGeneration._assert_prompt_shot_image_parity(prompt_document, validation)
         selection = validation.get("_hmb_imageasset_project_selection")
         if not isinstance(selection, dict):
@@ -17593,6 +17671,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             }
         if not self._runtime_node_is_live(require_registered=True) or self.is_cancellation_requested:
             raise asyncio.CancelledError()
+        current_inputs = await self._await_render_source_read(
+            lambda: self._resolve_exact_shot_generation_inputs(self._get_parameters())
+        )
         self._assert_imageasset_project_selection(selection)
         current = self._hmb_shot_channel_subscription()
         current_origin = self._capture_generated_video_origin()
@@ -17601,7 +17682,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 or any(current_origin.get(key) != origin.get(key)
                        for key in ("channel_uuid", "shot_uuid", "source_node_instance_id"))):
             raise _AgentResultUnavailable("The selected Shot changed during Agent execution. No render was submitted.")
-        current_inputs = self._resolve_exact_shot_generation_inputs(self._get_parameters())
         if self._managed_agent_input_fingerprint(current_inputs) != prepared_inputs:
             raise _AgentResultUnavailable(
                 "The selected Shot media or generation settings changed during Agent execution. "

@@ -1,4 +1,4 @@
-"""Offline: an explicit Run resolves an existing Broker submission before new work.
+"""Offline: unresolved submissions and explicit retrieval preserve their task IDs.
 
 No provider requests, uploads, renders, workflow saves, or media deletion.
 """
@@ -108,11 +108,15 @@ async def matrix():
                 "job_id": old_id, "status": "failed", "error": "Fixture terminal failure"}
             node._prepare_managed_agent_shot = mock.AsyncMock()
             node._await_local_render_preflight = mock.AsyncMock()
-            for _ in range(2):
-                await node.aprocess()
-                assert node._generation_recovery_state()["task_id"] == old_id
-                assert "Fixture terminal failure" in node._set_status_results.call_args.kwargs["result_details"]
-                assert not node._generation_run_active.is_set()
+            if status in target.TERMINAL_FAILURE_STATUSES:
+                node.set_parameter_value("resume_generation_id", old_id)
+            await node.aprocess()
+            assert node._generation_recovery_state()["task_id"] == old_id
+            assert "Fixture terminal failure" in node._set_status_results.call_args.kwargs["result_details"]
+            assert not node._generation_run_active.is_set()
+            await node._refresh_async()
+            assert node._generation_recovery_state()["task_id"] == old_id
+            assert "Fixture terminal failure" in node._set_status_results.call_args.kwargs["result_details"]
             assert [c.args[0] for c in node.bridge.refresh_job.call_args_list] == [old_id] * 2
             node.bridge.generate_seedance.assert_not_called()
             node._prepare_managed_agent_shot.assert_not_awaited()
@@ -145,14 +149,15 @@ async def unknown_then_run():
     node.bridge.refresh_job.return_value = {"job_id": "job-canonical", "status": "failed", "error": "fixture rejection"}
     await node.aprocess()
     assert node._generation_recovery_state()["task_id"] == "job-canonical"
-    await node.aprocess()
+    await node._refresh_async()
     assert node.bridge.refresh_job.call_args.args[0] == "job-canonical"
     node.bridge.generate_seedance.assert_called_once()
-    node.set_parameter_value("prompt", "Changed authored shot")
+    # A fresh Run after confirmed terminal failure is a new intent.
     node.bridge.generate_seedance.side_effect = None
     await node.aprocess()
     assert node.bridge.generate_seedance.call_count == 2
     assert node.bridge.generate_seedance.call_args.args[0]["client_request_id"] != key
+    assert node._generation_recovery_state()["task_id"] == "new-shot-1"
 
 
 async def reopened_legacy_receipts():
@@ -169,13 +174,16 @@ async def reopened_legacy_receipts():
         old_id = old_receipt["task_id"]
         reopened.bridge.refresh_job.side_effect = None
         reopened.bridge.refresh_job.return_value = {"job_id": old_id, "status": "failed"}
-        await reopened.aprocess()
+        if initial == "submission_unknown":
+            await reopened.aprocess()
+        else:
+            await reopened._refresh_async()
         reopened.bridge.generate_seedance.assert_not_called()
         assert [call.args[0] for call in reopened.bridge.refresh_job.call_args_list] == [old_id]
         verified = reopened._generation_recovery_state()
         assert verified["task_id"] == old_id and verified["terminal"]
         assert verified["render_input_sha256"] == reopened._render_authoring_digest()
-        await reopened.aprocess()
+        await reopened._refresh_async()
         reopened.bridge.generate_seedance.assert_not_called()
         reopened.set_parameter_value("prompt", "An intentional edit after confirmed terminal status")
         await reopened.aprocess()
@@ -243,7 +251,7 @@ async def active_lock_and_shots():
     nodes[0].bridge.generate_seedance.side_effect = None
     nodes[0].bridge.refresh_job.side_effect = None
     nodes[0].bridge.refresh_job.return_value = {"job_id": "new-shot-1", "status": "failed"}
-    await nodes[0].aprocess()
+    await nodes[0]._refresh_async()
     assert nodes[0].bridge.generate_seedance.call_count == 1
     assert nodes[0].bridge.refresh_job.call_args.args[0] == "new-shot-1"
     for node in nodes:
@@ -266,6 +274,7 @@ async def explicit_resume():
     node.bridge.generate_seedance.assert_not_called()
     assert node.bridge.refresh_job.call_args.args[0] == old_id
     assert not node.get_parameter_value("resume_generation_id")
+    node.set_parameter_value("resume_generation_id", "canonical-existing")
     await node.aprocess()
     assert node.bridge.refresh_job.call_args.args[0] == "canonical-existing"
     node.bridge.generate_seedance.assert_not_called()
@@ -282,4 +291,4 @@ async def main():
 
 
 asyncio.run(main())
-print("PASS: 45 recovery cases across 5 shots, repeated unknown and terminal retrievals without re-submission, changed inputs, locking and validation gates")
+print("PASS: 45 recovery cases across 5 shots, same-ID retrieval, fresh Run after terminal failure, locking and validation gates")

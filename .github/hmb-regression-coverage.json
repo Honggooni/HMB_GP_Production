@@ -1098,6 +1098,12 @@
       "required": true
     },
     {
+      "name": "HMB_Seedance_Managed_TOS_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
       "name": "HMB_Seedance_Web_Draft_Final_Parity_Regression.py",
       "mode": "ci",
       "coverage": "python_contract",
