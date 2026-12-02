@@ -22,7 +22,7 @@ function harness(names = ["HMB_A", "ordinary"]) {
   const ctx = vm.createContext({
     console, Map, Set, WeakMap, WeakSet, Promise, Date,
     Xd: {
-      request: async (name, args, options) => { calls.push(["request", name, args, options]); if (response instanceof Error) throw response; return typeof response === "function" ? response() : response; },
+      request: async (name, args, options) => { calls.push(["request", name, args, options]); if (response instanceof Error) throw response; return typeof response === "function" ? response(name) : response; },
       send: (name, args) => calls.push(["send", name, args]),
     },
     ig: { warning: (title, options) => notices.push([title, options]), error: (title, options) => notices.push([title, options]) },
@@ -51,7 +51,8 @@ function harness(names = ["HMB_A", "ordinary"]) {
   h.setResponse(lostReply);
   h.handler([{ type: "remove", id: "HMB_A" }]);
   await tick(); await tick();
-  check(h.calls[0][3]?.timeoutMs === 10000, "Deletion preflight has an explicit bounded read timeout");
+  check(h.calls[0][1] === "HMBCheckNodeDeletionRequest" && h.calls[0][2]?.confirm_libraries === true
+    && h.calls[0][3]?.timeoutMs === 10000, "Deletion confirmation preflight has an explicit bounded read timeout");
   check(h.notices.length === 1 && h.notices[0][1].description.includes("timed out"), "A lost read reply ends with the actual diagnostic");
   check(h.nodes.length === 2 && !h.applied.length && !h.cleared.length, "A timed out preflight never deletes or clears edits");
   h.setResponse({ protection_ready: true, protection_version: 2, can_delete: true, hmb_node_names: ["HMB_A"] });
@@ -60,14 +61,42 @@ function harness(names = ["HMB_A", "ordinary"]) {
 }
 {
   const h = harness();
-  h.setResponse(() => new Promise((resolve, reject) => {
-    if (h.calls.at(-1)?.[3]?.timeoutMs === 10000) Promise.resolve().then(() => reject(Error("Request timed out after 10000ms")));
-  }));
-  vm.runInContext("hmbNativeOpenBlockedConnections(['HMB_A'])", h.ctx);
-  await tick(); await tick();
-  check(h.calls[0][3]?.timeoutMs === 10000, "Blocked-connection lookup also has an explicit bounded read timeout");
-  check(h.notices.length === 1 && h.notices[0][0] === "연결을 확인할 수 없습니다", "Blocked-connection read failure is visible");
-  check(!h.applied.length && !h.cleared.length, "Blocked-connection timeout cannot mutate the graph");
+  let opened = 0, isolated = 0;
+  h.ctx.window = { __hmbOpenFlowMap: () => opened++ };
+  const openFlow = vm.runInContext("hmbNativeOpenFlowMap", h.ctx);
+  openFlow({ preventDefault: () => isolated++, stopPropagation: () => isolated++ });
+  check(opened === 1 && isolated === 2, "The link opens the read-only Flow map and stays local to its button");
+  check(!h.calls.length && !h.applied.length && !h.cleared.length, "Opening the Flow map never performs deletion preflight or graph edits");
+}
+{
+  const h = harness();
+  const plan = { nodes: [{ name: "HMB_A", kind: "prompt", shots: ["Shot 3"], connections: [] }] };
+  const reply = { protection_ready: true, protection_version: 2, can_delete: true,
+    confirmation: plan, check_token: "fixture", hmb_node_names: ["HMB_A"] };
+  const removals = [{ type: "remove", id: "HMB_A" }];
+  const shown = [];
+  let accepted = false;
+  h.ctx.hmbNativeConfirmLibraryDeletion = async received => { shown.push(received); return accepted; };
+  h.setResponse({ ...reply, check_token: "" });
+  h.handler(removals); await tick();
+  check(h.calls.length === 1 && !shown.length, "A missing check token cannot open the confirmation or dispatch deletion");
+  h.setResponse(reply);
+  h.handler(removals); await tick();
+  check(h.calls.length === 2 && shown[0] === plan, "Cancelling the approved confirmation sends only a read preflight");
+  accepted = true;
+  h.setResponse(name => {
+    if (name === "HMBDeleteCheckedNodeRequest") throw Error("connection changed before deletion");
+    return reply;
+  });
+  h.handler(removals); await tick();
+  const checked = h.calls.at(-1);
+  check(h.calls.length === 4 && checked[1] === "HMBDeleteCheckedNodeRequest" && checked[2].node_name === "HMB_A"
+    && checked[2].check_token === "fixture" && checked[2].confirmed === true && checked[3]?.timeoutMs === 10000,
+    "Acceptance alone dispatches the bounded, token-bound checked delete");
+  check(h.notices.length === 1 && h.notices[0][1].description === "connection changed before deletion",
+    "A final checked-delete denial still explains which race blocked deletion");
+  check(h.nodes.length === 2 && !h.applied.length && !h.cleared.length,
+    "Cancellation or a final checked-delete denial leaves nodes and pending edits intact");
 }
 for (const reason of ["visible wire", "remote binding"]) {
   const h = harness();

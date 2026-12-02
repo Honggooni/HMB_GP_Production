@@ -416,18 +416,47 @@ assert.doesNotMatch(
   /beginMiddlePan|moveMiddlePan|endMiddlePan|setPointerCapture|globalPanTarget|__hmbImageAssetViewportPanning|__hmbImageAssetCancelViewportPan/,
   "The Asset viewport must not own, capture, or mutate middle-button drag state.",
 );
-// The CGT modal is draggable by its left-button title bar. Its local pointer
-// capture is unrelated to the canvas middle-button pan contract above.
+// The open CGT modal owns its gestures locally; the Asset viewport still
+// passes middle-button pan through to the surrounding canvas.
 const hierarchyDragSource = assetSource.slice(
   assetSource.indexOf("function hmbInstallShotHierarchyDragging("),
   assetSource.indexOf("export function hmbOpenShotHierarchyDialog("),
 );
-assert.match(hierarchyDragSource, /if \(event\.button !== 0 \|\| !event\.target\.closest\?\.\("\[data-hier-drag-handle\]"\)/,
-  "CGT dragging may start only with the left button on its own title bar.");
-assert.match(hierarchyDragSource, /event\.target\.closest\?\.\("button,input,select,a"\)/,
-  "CGT title controls must not start modal dragging.");
-assert.match(hierarchyDragSource, /dialog\.setPointerCapture\?\.\(event\.pointerId\)/,
-  "Only the local CGT dialog owns its drag pointer.");
+const installHierarchyDragging = new Function(`${hierarchyDragSource}\nreturn hmbInstallShotHierarchyDragging;`)();
+const hierarchyHandlers = new Map();
+const capturedPointers = [];
+const hierarchyDialog = {
+  addEventListener: (type, handler) => hierarchyHandlers.set(type, handler),
+  setPointerCapture: (id) => capturedPointers.push(id),
+  getBoundingClientRect: () => ({ width: 200, height: 100, left: 100, top: 100 }),
+  offsetWidth: 200,
+  offsetHeight: 100,
+};
+const disposeHierarchyDragging = installHierarchyDragging(hierarchyDialog, {
+  defaultView: { addEventListener() {}, removeEventListener() {} },
+});
+for (const [button, target, captures] of [
+  [0, "heading", true], [0, "body", false], [0, "button", false],
+  [1, "heading", true], [1, "body", true], [1, "textarea", false],
+  [2, "heading", false],
+]) {
+  capturedPointers.length = 0;
+  let prevented = false;
+  let stopped = false;
+  hierarchyHandlers.get("pointerdown")({
+    button, pointerId: 7, timeStamp: 0, clientX: 120, clientY: 120,
+    target: { closest(selector) {
+      return selector === "[data-hier-drag-handle]" ? target !== "body" : selector.split(",").includes(target);
+    } },
+    preventDefault: () => { prevented = true; },
+    stopPropagation: () => { stopped = true; },
+  });
+  assert.deepEqual(capturedPointers, captures ? [7] : [], `CGT pointer capture for button ${button} on ${target}`);
+  assert.equal(prevented, captures, `CGT default handling for button ${button} on ${target}`);
+  assert.equal(stopped, captures, `CGT gesture isolation for button ${button} on ${target}`);
+  hierarchyHandlers.get("pointercancel")({ type: "pointercancel", pointerId: 7 });
+}
+disposeHierarchyDragging();
 assert.doesNotMatch(
   assetSource,
   /on\(assetScroll, "(?:pointerdown|pointermove|pointerup|pointercancel|mousedown|mousemove|mouseup|auxclick)"/,
@@ -955,10 +984,17 @@ assert.equal([...agentSource.matchAll(agentNativeDragRules)].length, 2,
 // selectors, other frame declarations and every interactive body rule remain.
 const scrollFrameRule = /(^|\})\s*\.react-flow \[data-hmb-scroll-frame\]\s*\{([^{}]*)\}/g;
 const passThrough = /(^|;)\s*pointer-events\s*:\s*none\s*!important\s*(?=;|$)/;
+const onlyRunRule = /(^|\})\s*\.hmb-agent-dashboard \.agent-only-run\s*\{([^{}]*)\}/g;
+const disabledControlsRule = /(^|\})\s*\.hmb-agent-dashboard :is\(button:disabled,\[role="button"\]\[aria-disabled="true"\],button\[inert\]\)\s*\{([^{}]*)\}/g;
 const unexpectedHitRule = /(?:^|[;{])\s*cursor\s*:|pointer-events\s*:/m;
 function agentBodyUnderTest(source) {
-  return source.replace(agentNativeDragRules, "").replace(scrollFrameRule, (rule, _boundary, declarations) =>
-    rule.replace(declarations, declarations.replace(passThrough, "$1")));
+  return source.replace(agentNativeDragRules, "")
+    .replace(scrollFrameRule, (rule, _boundary, declarations) =>
+      rule.replace(declarations, declarations.replace(passThrough, "$1")))
+    .replace(onlyRunRule, (rule, _boundary, declarations) =>
+      rule.replace(declarations, declarations.replace(/(^|;)\s*cursor\s*:\s*pointer\s*(?=;|$)/, "$1")))
+    .replace(disabledControlsRule, (rule, _boundary, declarations) =>
+      rule.replace(declarations, declarations.replace(/(^|;)\s*cursor\s*:\s*not-allowed\s*(?=;|$)/, "$1")));
 }
 const frames = [...agentSource.matchAll(scrollFrameRule)];
 assert.equal(frames.length, 1);
@@ -972,13 +1008,15 @@ for (const prohibited of [
   ".agent-topbar, .react-flow [data-hmb-scroll-frame] { pointer-events: none !important; }",
   ".react-flow [data-hmb-scroll-frame] { pointer-events: auto !important; }",
   ".react-flow [data-hmb-scroll-frame] { cursor: grab; pointer-events: none !important; }",
+  ".hmb-agent-dashboard .agent-only-run { cursor: pointer; pointer-events: none; }",
+  ".hmb-agent-dashboard .agent-only-run, .agent-topbar { cursor: pointer; }",
 ]) {
   assert.match(agentBodyUnderTest(prohibited), unexpectedHitRule);
 }
 assert.doesNotMatch(agentSource, /<select\b[^>]*class="agent-shot-select\b/i,
   "The singleton Agent must not render the retired header Shot selector.");
 assert.doesNotMatch(agentSource, /<button\b[^>]*class="agent-only-toggle\b/i,
-  "The singleton Agent must not render an independent Only mode control.");
+  "The mode selector replaces the retired independent Only toggle.");
 assert.match(agentSource, /data-agent-shot="\$\{hmbAgentEscape\(state\.shot\.shot_uuid \|\| ""\)\}" aria-expanded="false"/,
   "Each native row must expose its exact Shot identity and accordion state.");
 assert.match(agentSource, /rawValue\?\.schema === "hmb-agent-shot-row"\) return hmbAgentShotRowWidget\(container, props\)/,
@@ -988,8 +1026,8 @@ assert.doesNotMatch(agentSource, /<(?:input|textarea)\b/i,
 const agentCustomButtons = [...agentSource.matchAll(/<button\b[^>]*class="([^"]+)"/g)]
   .map((match) => match[1].split(/\s+/)[0]);
 assert.deepEqual([...new Set(agentCustomButtons)].sort(),
-  ["agent-rebind-confirm", "agent-shot-run", "agent-shot-tab"],
-  "Custom Agent buttons are limited to per-Shot selection/execution and explicit legacy recovery.");
+  ["agent-only-run", "agent-rebind-confirm", "agent-shot-run", "agent-shot-tab"],
+  "Custom Agent buttons are limited to standalone and per-Shot execution, Shot selection, and explicit recovery.");
 assert.match(agentSource, /panel\.style\.display\s*=\s*manual\.required\s*\?\s*"flex"\s*:\s*"none"/,
   "Explicit recovery controls must stay hidden during ordinary Agent use.");
 assert.match(agentSource, /if\(!ownsLifecycle\(\)\s*\|\|\s*!manual\?\.required\s*\|\|\s*live\.disabled\s*\|\|\s*container\.__hmbAgentManualPending/,

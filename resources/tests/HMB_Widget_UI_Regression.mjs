@@ -195,8 +195,12 @@ const agentNativeHeader = agentGestureContainer.innerHTML.match(/<header\b[^>]*c
 assert.ok(agentNativeHeader, "The native Agent header must remain present.");
 assert.match(agentNativeHeader[1], /data-hmb-native-identity/);
 assert.match(agentNativeHeader[1], /data-hmb-native-actions/);
-assert.doesNotMatch(agentNativeHeader[1], /<(?:select|button)\b/i,
-  "Ordinary native header controls must not be reintroduced by legacy recovery.");
+const onlyRunMarkup = /<button\b[^>]*class="agent-only-run nodrag"[^>]*\baria-label="Run Only Agent"[^>]*\bhidden>[^<]*<\/button>/;
+const modeMarkup = /<select\b[^>]*class="agent-mode nodrag"[^>]*\baria-label="Agent mode"[^>]*>\s*<option value="shot">Shot<\/option>\s*<option value="only">Only<\/option>\s*<\/select>/;
+assert.match(agentNativeHeader[1], onlyRunMarkup, "The standalone run control must start hidden in Shot mode.");
+assert.match(agentNativeHeader[1], modeMarkup, "The Agent header must expose its Shot and Only modes.");
+assert.doesNotMatch(agentNativeHeader[1].replace(onlyRunMarkup, "").replace(modeMarkup, ""), /<(?:select|button)\b/i,
+  "The mode selector and standalone run control must not bring back the duplicate native header controls.");
 assert.doesNotMatch(agentGestureContainer.innerHTML,
   /<(?:select|button)\b[^>]*class="[^"]*\bagent-(?:only-toggle|shot-select)\b/i,
   "The native Agent header must not render retired Only or Shot controls.");

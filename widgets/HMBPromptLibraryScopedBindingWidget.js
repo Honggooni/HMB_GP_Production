@@ -7551,7 +7551,7 @@ function render(state, includeStyle = true) {
     .hmb-dashboard[data-prompt-manager=true] [data-hmb-native-actions] div:is(.bg-green-600,.bg-blue-600):has(>span.leading-none){display:none!important}
     .prompt-shot-section>.prompt-shot-row:is([data-render-locked],[data-stage-completed]){grid-template-columns:auto minmax(0,1fr) auto}
     .prompt-shot-lock{color:#f1eddc;font-weight:600;font-size:10px}
-    .prompt-shot-row[data-render-locked],.prompt-shot-content[data-render-locked]{filter:grayscale(1)!important}
+    .prompt-shot-row[data-render-locked]:not([data-stage-completed]),.prompt-shot-content[data-render-locked]{filter:grayscale(1)!important}
 .prompt-shot-content :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .prompt-shot-row[data-render-locked]{background:#232630;color:#c1c4cb;border-color:#555d68;box-shadow:none}
     .prompt-shot-row[data-render-locked] .prompt-shot-number:not([data-hmb-shot-check=true]),.prompt-shot-content[data-render-locked]{filter:saturate(.2)}

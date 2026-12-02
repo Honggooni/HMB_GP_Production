@@ -566,11 +566,13 @@ try {
       result_text: ""};
     window.controller.update(window.props());
   });
-  assert.equal(await page.locator("[data-results-only]").isEnabled(), true,
+  const excludeGeneratorSourceLabel = "Generator에서 분석 원본 제외";
+  const excludeGeneratorSource = page.getByRole("checkbox", {name: excludeGeneratorSourceLabel, exact: true});
+  assert.equal(await excludeGeneratorSource.isEnabled(), true,
     "Per-Shot results-only policy can be set before choosing a source");
-  assert.equal(await page.locator(".ha-results-toggle-ui b").textContent(), "Agent에 분석 결과만 전달");
+  assert.equal(await page.locator(".ha-results-toggle-ui b").textContent(), excludeGeneratorSourceLabel);
   assert.equal(await page.locator(".ha-results-toggle-ui em").textContent(), "OFF");
-  await page.locator("[data-results-only]").check();
+  await excludeGeneratorSource.check();
   assert.equal((await page.evaluate(() => window.commands.at(-1))).results_only, true);
   assert.equal(await page.locator(".ha-results-toggle-ui em").textContent(), "ON");
   await page.evaluate(() => {

@@ -13146,10 +13146,10 @@ function hmbNativeUiImplementation(container, props) {
   const sharedImportInputMarkup = `
           <input type="file" id="import-video-asset" data-picker-shared-import-input accept=".mp4,video/mp4" multiple hidden/>`;
   const fixedTopPaintMarkup = `<style>
-    .hmbvp [data-render-locked="true"],.hmbvp [data-render-edit-disabled]{filter:grayscale(1)!important}
+    .hmbvp [data-render-locked="true"]:not(:has(.picker-shot-number[data-hmb-shot-check="true"])),.hmbvp [data-render-edit-disabled]{filter:grayscale(1)!important}
 .hmbvp :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmbvp [data-picker-shot-row][data-render-locked="true"]{--shot-rgb:115,121,135!important;--shot-accent:#c7cbd2!important;--local-shot-accent:#8b929f!important;--local-shot-deep:#454b56!important}
-    .hmbvp [data-render-locked="true"] .compact-shot-assets{filter:saturate(.30)}
+    .hmbvp [data-render-locked="true"] .compact-shot-assets{filter:grayscale(1)}
     .hmbvp .picker-shot-lock{color:#f8dd9d;font-size:10px;white-space:nowrap}
     .hmbvp [data-picker-shot-badges]:empty{display:none}
     .hmbvp .picker-shot-tabs[data-picker-shot-layout="expanded"]>.picker-shot-tab:has([data-picker-shot-badges]:not(:empty)){flex:0 0 auto;min-width:64px;width:auto;max-width:none}
