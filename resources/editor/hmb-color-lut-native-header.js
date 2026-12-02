@@ -74,7 +74,7 @@ async function hmbNativeRefreshConnections(nodeName) {
       "HMBGetNodeConnectionsRequest", scope, { timeoutMs: 10000 }), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (snapshot.detached) {
-      hmbNativeOpenConnections(nodeName);
+      ig.info("연결을 다시 적용할 수 없습니다", { description: snapshot.details || "HMB Flow에서 연결을 확인해 주세요." });
       return;
     }
     if (snapshot.can_refresh !== true) {
@@ -105,27 +105,10 @@ async function hmbNativeRefreshConnections(nodeName) {
     if (hmbNativeRebindPending.get(nodeName) === epoch) hmbNativeRebindPending.delete(nodeName);
   }
 }
-function hmbNativeOpenConnections(nodeNames) {
-  const names = [...new Set((Array.isArray(nodeNames) ? nodeNames : [nodeNames])
-    .filter(name => typeof name === "string" && name.trim()))];
-  if (!names.length || typeof document === "undefined") return;
-  document.dispatchEvent(new CustomEvent("hmb-native-open-connections", {
-    detail: { names, epoch: hmbNativeStudioFlowEpoch },
-  }));
-}
-function hmbNativeOpenBlockedConnections(nodeNames) {
-  const epoch = hmbNativeStudioFlowEpoch;
-  Promise.resolve().then(() => Xd.request("HMBCheckNodeDeletionRequest", { node_names: nodeNames }, { timeoutMs: 10000 }))
-    .then(result => {
-      if (epoch !== hmbNativeStudioFlowEpoch) return;
-      const names = Object.keys(result?.blocked || {});
-      // A refused standard group may own HMB children. Only the engine's
-      // actual blocked HMB keys are connection-manager targets.
-      if (names.length) hmbNativeOpenConnections(names);
-      else ig.warning("연결 상태가 변경되었습니다", { description: "현재 연결을 다시 확인해 주세요." });
-    }).catch(reason => {
-      if (epoch === hmbNativeStudioFlowEpoch) ig.error("연결을 확인할 수 없습니다", { description: vg(reason) });
-    });
+function hmbNativeOpenFlowMap(event) {
+  event.preventDefault();
+  event.stopPropagation();
+  window.__hmbOpenFlowMap?.();
 }
 function hmbNativeConnectionDeletionNotice(request, message) {
   if (typeof message !== "string" || !message.includes("HMB_DELETE_CONNECTED")) return false;
@@ -136,38 +119,25 @@ function hmbNativeConnectionDeletionNotice(request, message) {
   const key = `${epoch}:${names.join("\n")}:${message}`;
   if ((hmbNativeConnectionNotices.get(key) || 0) + 1000 < Date.now()) {
     hmbNativeConnectionNotices.clear(); hmbNativeConnectionNotices.set(key, Date.now());
-    ig.warning(request?.request_type === "ResetNodeToDefaultsRequest" ? "초기화할 수 없습니다" : "삭제할 수 없습니다", { description: message, duration: 6000,
-      action: { label: "연결 관리", onClick: () => {
-        if (epoch === hmbNativeStudioFlowEpoch) hmbNativeOpenBlockedConnections(names);
-      } } });
+    ig.warning(request?.request_type === "ResetNodeToDefaultsRequest" ? "초기화할 수 없습니다" : "삭제할 수 없습니다",
+      { description: message, duration: 6000 });
   }
   return true;
 }
 function hmbNativeConnectionActions(nodeName, library, actions, className, style) {
   if (!hmbNativeConnectionManaged(library) || !actions) return actions;
   const stop = event => event.stopPropagation();
-  const button = (0, R.jsx)("button", { type: "button", "data-hmb-connection-manager-button": nodeName,
-    className: `${className || ""} nodrag`, title: "연결 관리", "aria-label": `연결 관리 · ${nodeName}`,
+  const button = (0, R.jsx)("button", { type: "button", "data-hmb-flow-map-button": nodeName,
+    className: `${className || ""} nodrag`, title: "HMB Flow 연결 지도 열기", "aria-label": "HMB Flow 연결 지도 열기",
     onPointerDown: stop, onDoubleClick: stop,
-    onClick: event => { event.preventDefault(); event.stopPropagation(); hmbNativeOpenConnections(nodeName); },
+    onClick: hmbNativeOpenFlowMap,
     style: { ...style, width: 24, height: 24, padding: 3, display: "inline-flex", alignItems: "center",
       justifyContent: "center", flexShrink: 0, alignSelf: "center", cursor: "pointer" },
     children: (0, R.jsxs)("svg", { viewBox: "0 0 24 24", width: 17, height: 17, fill: "none",
       stroke: "currentColor", strokeWidth: 1.7, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true,
       children: [(0, R.jsx)("path", { d: "M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7" }),
-        (0, R.jsx)("path", { d: "M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" })] }) }, "hmb-manage-connections");
+        (0, R.jsx)("path", { d: "M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" })] }) }, "hmb-flow-map");
   return (0, S.cloneElement)(actions, { children: [button, actions.props.children] });
-}
-function hmbNativeConnectionMenu(props, nativeItems) {
-  const node = props.hmbConnectionNode;
-  if (!hmbNativeConnectionManaged(node?.data?.metadata?.library)) return nativeItems;
-  return (0, R.jsxs)(R.Fragment, { children: [(0, R.jsxs)("button", {
-    type: "button", className: H8, "data-hmb-context-connections": node.id,
-    onClick: event => { event.preventDefault(); event.stopPropagation();
-      props.hmbClose?.(); hmbNativeOpenConnections(node.id); },
-    children: [(0, R.jsx)("span", { className: U8, "aria-hidden": true, children: "↔" }),
-      (0, R.jsx)("span", { className: W8, children: "연결 관리" })],
-  }, "hmb-context-connections"), nativeItems] });
 }
 function hmbNativeConnectionSnapshot(value, nodeName) {
   if (!value || value.node_name !== nodeName || typeof value.state_token !== "string" || !value.state_token
@@ -189,198 +159,68 @@ function hmbNativeConnectionSnapshot(value, nodeName) {
   }
   return value;
 }
-const hmbNativeConnectionElement = (tag, props, ...children) =>
-  (0, R.jsx)(tag, { ...props, children: children.length === 1 ? children[0] : children });
 function hmbNativeConnectionDirty() {
   if (typeof kq !== "undefined") kq.getState().setDirty(true);
 }
-function hmbUseNativeConnectionManager() {
-  const [view, setView] = (0, S.useState)(null);
-  const [snapshot, setSnapshot] = (0, S.useState)(null);
-  const [busy, setBusy] = (0, S.useState)(false);
-  const [error, setError] = (0, S.useState)("");
-  const sequence = (0, S.useRef)(0), pending = (0, S.useRef)(false), dialog = (0, S.useRef)(null);
-  const readiness = (0, S.useRef)({ view: null, until: 0 });
-  const close = () => { sequence.current += 1; pending.current = false; setView(null); };
-  (0, S.useEffect)(() => {
-    const open = event => {
-      const detail = event.detail;
-      if (detail?.epoch !== hmbNativeStudioFlowEpoch || !Array.isArray(detail.names) || !detail.names.length) return;
-      const names = detail.names.filter(name => typeof name === "string" && name.trim());
-      if (!names.length) return;
-      setView(previous => previous?.epoch === detail.epoch && previous.nodeName === names[0]
-        && previous.names.join("\n") === names.join("\n") ? previous
-        : { names, nodeName: names[0], epoch: detail.epoch, nonce: 0, returnFocus: document.activeElement });
-    };
-    const reset = () => { sequence.current += 1; pending.current = false; setView(null); };
-    document.addEventListener("hmb-native-open-connections", open);
-    document.addEventListener("hmb-native-connection-context-reset", reset);
-    return () => { sequence.current += 1; pending.current = false;
-      document.removeEventListener("hmb-native-open-connections", open);
-      document.removeEventListener("hmb-native-connection-context-reset", reset); };
-  }, []);
-  (0, S.useEffect)(() => {
-    if (!view) { setSnapshot(null); setBusy(false); setError(""); return; }
-    readiness.current = { view, until: Date.now() + 30000 };
-    const current = ++sequence.current; let cancelled = false;
-    pending.current = true; setBusy(true); setError(""); setSnapshot(null);
-    Promise.resolve().then(() => Xd.request("HMBGetNodeConnectionsRequest", { node_name: view.nodeName }, { timeoutMs: 10000 }))
-      .then(value => {
-        if (cancelled || current !== sequence.current || view.epoch !== hmbNativeStudioFlowEpoch) return;
-        setSnapshot(hmbNativeConnectionSnapshot(value, view.nodeName));
-      }).catch(reason => {
-        if (!cancelled && current === sequence.current && view.epoch === hmbNativeStudioFlowEpoch) setError(vg(reason));
-      }).finally(() => {
-        if (!cancelled && current === sequence.current) { pending.current = false; setBusy(false); }
-      });
-    return () => { cancelled = true;
-      if (current === sequence.current) { sequence.current += 1; pending.current = false; } };
-  }, [view]);
-  (0, S.useEffect)(() => {
-    // Only an open, visible dialog with temporarily unavailable connected
-    // controls needs readiness checks. Never poll an idle/closed editor or
-    // replay a connection mutation. The engine remains the only authority.
-    if (!view || !snapshot || busy || error || snapshot.detached || snapshot.can_disconnect
-      || snapshot.can_reconnect || snapshot.can_forget_missing || !snapshot.connections.length
-      || readiness.current.view !== view || Date.now() >= readiness.current.until
-      || document.visibilityState === "hidden") return;
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      if (cancelled || pending.current || view.epoch !== hmbNativeStudioFlowEpoch
-        || document.visibilityState === "hidden" || Date.now() >= readiness.current.until) return;
-      const current = ++sequence.current; pending.current = true;
-      Promise.resolve().then(() => Xd.request("HMBGetNodeConnectionsRequest", { node_name: view.nodeName }, { timeoutMs: 10000 }))
-        .then(value => {
-          if (!cancelled && current === sequence.current && view.epoch === hmbNativeStudioFlowEpoch)
-            setSnapshot(hmbNativeConnectionSnapshot(value, view.nodeName));
-        }).catch(reason => {
-          if (!cancelled && current === sequence.current && view.epoch === hmbNativeStudioFlowEpoch) {
-            setError(vg(reason)); setSnapshot(null);
-          }
-        }).finally(() => {
-          if (current === sequence.current) pending.current = false;
-        });
-    }, 1000);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [view, snapshot, busy, error]);
-  (0, S.useLayoutEffect)(() => {
-    if (!view) return;
-    dialog.current?.focus();
-    const target = view.returnFocus;
-    return () => { if (target?.isConnected) target.focus?.({ preventScroll: true }); };
-  }, [view?.nodeName]);
-  (0, S.useLayoutEffect)(() => {
-    if (!view || !dialog.current) return;
-    const focused = document.activeElement;
-    // A capability-only action may disappear after a successful reply.
-    // Keep Escape/Tab in this modal when its removed button lost focus.
-    if (!focused || focused === document.body || !focused.isConnected) dialog.current.focus();
-  }, [view?.nodeName, snapshot, busy]);
-  const manage = operation => {
-    if (!view || !snapshot || pending.current || busy || error || view.epoch !== hmbNativeStudioFlowEpoch
-      || !(operation === "disconnect" ? snapshot.can_disconnect : operation === "reconnect" ? snapshot.can_reconnect
-        : operation === "refresh" ? snapshot.can_refresh
-        : operation === "forget_missing" && snapshot.can_forget_missing === true)) return;
-    const current = ++sequence.current; pending.current = true; setBusy(true); setError("");
-    Promise.resolve().then(() => Xd.request("HMBManageNodeConnectionsRequest", {
-      node_name: view.nodeName, operation, expected_state_token: snapshot.state_token,
-    }, { timeoutMs: 10000 })).then(value => {
-      if (view.epoch !== hmbNativeStudioFlowEpoch) return;
-      const accepted = hmbNativeConnectionSnapshot(value, view.nodeName);
-      // A committed action still needs saving when its dialog was dismissed
-      // while awaiting the engine. It never reopens that dismissed dialog.
-      if (operation !== "refresh" || accepted.refresh_confirmed !== null) hmbNativeConnectionDirty();
-      if (current === sequence.current) setSnapshot(accepted);
-    }).catch(async reason => {
-      const timedOut = /timed out|timeout/i.test(vg(reason));
-      // A timeout is not a rejected mutation: it may already have committed.
-      // Keep save available and read the current graph once, never resubmit.
-      if (timedOut && view.epoch === hmbNativeStudioFlowEpoch) hmbNativeConnectionDirty();
-      if (current === sequence.current && view.epoch === hmbNativeStudioFlowEpoch) {
-        setError(timedOut ? `${vg(reason)} · 연결 변경 결과를 확인 중입니다. 다시 전송하지 않습니다.` : vg(reason));
-        setSnapshot(null);
-        if (timedOut) {
-          try {
-            const observed = hmbNativeConnectionSnapshot(await Xd.request("HMBGetNodeConnectionsRequest", {
-              node_name: view.nodeName,
-            }, { timeoutMs: 10000 }), view.nodeName);
-            if (current === sequence.current && view.epoch === hmbNativeStudioFlowEpoch) {
-              setSnapshot(observed);
-              setError("연결 변경 응답이 지연되어 현재 상태를 다시 조회했습니다. 상태를 확인한 뒤 계속하세요.");
-            }
-          } catch (readError) {
-            if (current === sequence.current && view.epoch === hmbNativeStudioFlowEpoch)
-              setError(`${vg(reason)} · 현재 연결 조회도 완료되지 않았습니다. 상태를 다시 확인해 주세요. ${vg(readError)}`);
-          }
-        }
+// HMB_DELETE_CONFIRM_BEGIN
+async function hmbNativeConfirmLibraryDeletion(plan) {
+  const nodes = plan?.nodes;
+  if (!Array.isArray(nodes) || !nodes.length || nodes.some(n =>
+    !n || ["image_asset", "video_picker", "sound"].includes(n.kind))) return false;
+  const impact = {
+    prompt: "이 인스턴스에 작성한 샷별 프롬프트와 전달 연결이 해제됩니다.",
+    agent: "이 Agent의 지시와 분석 결과를 받아 쓰던 Generator의 연결이 해제됩니다.",
+    seedance: "이 Generator의 생성 설정과 결과 출력 연결이 해제됩니다. 저장된 영상 파일은 보존됩니다.",
+    ref_analysis: "이 분석 인스턴스의 참조 선택과 Prompt·Agent로 전달하던 결과 연결이 해제됩니다.",
+    image_bash: "이 Image Bash의 캔버스 설정과 합성 결과를 전달하던 연결이 해제됩니다.",
+    finish_look: "이 Finish Look의 샷별 룩 설정과 전달 연결이 해제됩니다."
+  };
+  const simple = nodes.every(n => ["image_generation", "color_lut"].includes(n.kind));
+  const overlay = document.createElement("dialog");
+  overlay.dataset.hmbDeleteConfirm = "";
+  overlay.setAttribute("aria-label", "라이브러리 삭제 확인");
+  overlay.style.cssText = "position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);margin:0;box-sizing:border-box;" +
+    "width:min(440px,calc(100vw - 44px));max-height:76vh;overflow:auto;" +
+    "border:1px solid #47534f;border-radius:12px;padding:23px;background:#202624;color:#eef4f0;" +
+    "font:14px/1.5 'Malgun Gothic',system-ui,sans-serif;box-shadow:0 16px 65px #0009";
+  const add = (tag,text,parent=overlay) => {
+    const el=document.createElement(tag);el.textContent=text;parent.append(el);return el;
+  };
+  const title=add("h2", nodes.length===1 ? nodes[0].name+" 삭제할까요?" : "라이브러리 "+nodes.length+"개를 삭제할까요?");
+  title.style.cssText="font-size:19px;margin:0 0 12px;overflow-wrap:anywhere";
+  if (!simple || nodes.length>1) for (const node of nodes) {
+    if (nodes.length>1) add("strong",node.name);
+    if (["image_generation","color_lut"].includes(node.kind)) continue;
+    add("p",impact[node.kind] || "이 노드의 작성값과 연결이 해제됩니다.").style.color="#d3ddd7";
+    add("p",(node.shots?.length ? node.shots.join(" · ") : "연결된 샷 없음")).style.color="#a6c9b4";
+    const rows = node.connections || [];
+    if (rows.length) {
+      const list = add("ul","");list.style.cssText="margin:0;padding:0;list-style:none";
+      for(const row of rows) {
+        const li=add("li",row.source+" → "+row.target,list);
+        li.style.cssText="padding:5px 0;border-top:1px solid #36403b;overflow-wrap:anywhere";
+        const detail=[row.kind==="remote"?"샷 바인딩":[row.source_port,row.target_port].filter(Boolean).join(" → "),
+          (row.shots||[]).join(", ")].filter(Boolean).join(" · ");
+        if(detail) add("small",detail,li).style.cssText="display:block;color:#aab9af";
       }
-    }).finally(() => {
-      if (current === sequence.current) { pending.current = false; setBusy(false); }
-    });
-  };
-  if (!view || view.epoch !== hmbNativeStudioFlowEpoch) return null;
-  const el = hmbNativeConnectionElement;
-  const button = { border: "1px solid #465166", borderRadius: 7, padding: "7px 12px", color: "inherit",
-    background: "#202938", font: "inherit", cursor: "pointer", whiteSpace: "nowrap" };
-  const actionStyle = disabled => ({ ...button, opacity: disabled ? 0.45 : 1, cursor: disabled ? "default" : "pointer" });
-  const onKeyDown = event => {
-    event.stopPropagation();
-    if (event.key === "Escape") { event.preventDefault(); close(); }
-    if (event.key === "Tab") {
-      const controls = [...(dialog.current?.querySelectorAll("button:not(:disabled),select:not(:disabled),[tabindex='0']") || [])];
-      const first = controls[0], last = controls[controls.length - 1];
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) {
-        event.preventDefault(); last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-    }
-  };
-  return (0, T.createPortal)(el("div", {
-    "data-hmb-connection-manager-overlay": true, className: "nodrag nopan nowheel",
-    onPointerDown: event => event.stopPropagation(), onWheel: event => event.stopPropagation(), onKeyDown,
-    onClick: event => { if (event.target === event.currentTarget) close(); },
-    style: { position: "fixed", inset: 0, zIndex: 10000, background: "#020611aa", display: "grid", placeItems: "center", padding: 24 },
-  }, el("section", { ref: dialog, role: "dialog", "aria-modal": true, "aria-labelledby": "hmb-connection-manager-title", tabIndex: -1,
-    "data-hmb-connection-manager": view.nodeName,
-    style: { width: "min(760px,calc(100vw - 48px))", maxHeight: "calc(100vh - 48px)", boxSizing: "border-box", display: "flex", flexDirection: "column",
-      background: "#101725", color: "#e3e8f0", border: "1px solid #52617b", borderRadius: 14,
-      boxShadow: "0 20px 90px #0009", font: '14px "Segoe UI",sans-serif', overflow: "hidden", outline: "none" },
-  }, el("header", { style: { display: "flex", alignItems: "center", gap: 12, padding: 18, borderBottom: "1px solid #313c50" } },
-    el("strong", { id: "hmb-connection-manager-title", style: { flex: 1, minWidth: 0, overflowWrap: "anywhere", fontSize: 17 } }, `연결 관리 · ${view.nodeName}`),
-    el("button", { type: "button", style: button, onClick: close, "aria-label": "연결 관리 닫기" }, "닫기")),
-  view.names.length > 1 ? el("select", { value: view.nodeName, disabled: busy,
-    style: { ...button, margin: "14px 18px 0" },
-    onChange: event => setView(previous => previous ? { ...previous, nodeName: event.target.value } : previous),
-    "aria-label": "연결을 확인할 노드" }, view.names.map(name => el("option", { key: name, value: name }, name))) : null,
-  el("div", { style: { padding: 18, overflowY: "auto", minHeight: 120 }, "aria-busy": busy },
-    error ? el("p", { role: "alert", style: { color: "#f6b3b3", margin: "0 0 12px" } }, error) : null,
-    busy ? el("p", { role: "status" }, "연결 확인 중…") : null,
-    snapshot ? el("p", { role: "status", "data-hmb-connections-detached": String(snapshot.detached),
-      style: { color: "#bfcbdc", margin: "0 0 12px" } },
-      typeof snapshot.details === "string" && snapshot.details
-        ? snapshot.details : snapshot.detached ? "연결 해제됨 · 샷과 결과 보존" : "현재 연결 상태") : null,
-    snapshot?.can_forget_missing === true ? el("p", { "data-hmb-forget-missing-description": true,
-      style: { color: "#bfcbdc", fontSize: 12, lineHeight: 1.5, margin: "0 0 12px" } },
-      "삭제된 상대의 복구 기록을 정리합니다. 이후 기존 샷 설정에 따른 연결 검색이 다시 허용됩니다. 입력·결과는 유지되며 새 실행은 하지 않습니다.") : null,
-    snapshot && !snapshot.connections.length ? el("p", {}, snapshot.detached ? "연결이 해제되어 있습니다." : "연결된 항목이 없습니다.") : null,
-    ...(snapshot?.connections || []).map((row, index) => el("article", { key: `${row.kind}:${row.peer_name}:${index}`,
-      style: { border: "1px solid #354157", borderRadius: 8, padding: 12, marginBottom: 9 } },
-      el("div", { style: { display: "flex", gap: 10, alignItems: "center" } },
-        el("span", { style: { color: row.kind === "remote" ? "#d3b3ec" : "#a7ccec", fontSize: 12, minWidth: 64 } }, row.kind === "remote" ? "REMOTE" : "선 연결"),
-        el("strong", { style: { overflowWrap: "anywhere" } }, row.peer_name)),
-      el("div", { style: { color: "#aeb9ca", fontSize: 12, paddingTop: 6, overflowWrap: "anywhere" } },
-        `${row.source_node_name}${row.source_parameter_name ? ` · ${row.source_parameter_name}` : ""} → ${row.target_node_name}${row.target_parameter_name ? ` · ${row.target_parameter_name}` : ""}`),
-      row.shots.length ? el("div", { style: { paddingTop: 6, color: "#c9d2df", fontSize: 12, overflowWrap: "anywhere" } },
-        row.shots.map(shot => `${shot.number == null ? "" : `${String(shot.number).padStart(2, "0")} · `}${typeof shot.name === "string" ? shot.name : ""}`).join(" / ")) : null))),
-  el("footer", { style: { display: "flex", flexWrap: "wrap", gap: 10, justifyContent: "flex-end", padding: 18, borderTop: "1px solid #313c50" } },
-    el("button", { type: "button", style: actionStyle(busy), disabled: busy,
-      onClick: () => setView(previous => previous ? { ...previous, nonce: previous.nonce + 1 } : previous) }, "상태 확인"),
-    snapshot?.can_refresh === true ? el("button", { type: "button", style: actionStyle(busy || !!error),
-      disabled: busy || !!error, onClick: () => manage("refresh") }, "연결 다시 적용") : null,
-    el("button", { type: "button", style: actionStyle(busy || !!error || !snapshot?.can_disconnect), disabled: busy || !!error || !snapshot?.can_disconnect, onClick: () => manage("disconnect") }, "연결 해제"),
-    el("button", { type: "button", style: actionStyle(busy || !!error || !snapshot?.can_reconnect), disabled: busy || !!error || !snapshot?.can_reconnect, onClick: () => manage("reconnect") }, "다시 연결"),
-    snapshot?.can_forget_missing === true ? el("button", { type: "button", style: actionStyle(busy || !!error),
-      disabled: busy || !!error, onClick: () => manage("forget_missing") }, "삭제된 연결 기록 정리") : null))), document.body, "hmb-native-connection-manager");
+    } else add("p","해제할 연결 없음");
+  }
+  const actions=add("div","");actions.style.cssText="display:flex;justify-content:flex-end;gap:8px;margin-top:20px";
+  const cancel=add("button","취소",actions),accept=add("button","삭제",actions);
+  cancel.dataset.deleteCancel="";accept.dataset.deleteAccept="";
+  cancel.type=accept.type="button";cancel.autofocus=true;
+  for (const b of [cancel,accept]) b.style.cssText="color:#fff;background:#3b4641;border:1px solid #69736d;border-radius:6px;padding:6px 18px;cursor:pointer";
+  accept.style.background="#853d40";accept.style.borderColor="#a35154";
+  document.body.append(overlay);
+  return new Promise(resolve => {
+    function finish(answer){if(overlay.open)overlay.close();overlay.remove();resolve(answer);}
+    cancel.onclick=()=>finish(false);accept.onclick=()=>finish(true);
+    overlay.addEventListener("cancel",e=>{e.preventDefault();finish(false);},{once:true});
+    overlay.addEventListener("close",()=>{overlay.remove();resolve(false);},{once:true});
+    try {overlay.showModal();cancel.focus();} catch {finish(false);}
+  });
 }
+// HMB_DELETE_CONFIRM_END
 let hmbNativeDeletionHostCount = 0;
 function hmbUseNativeDeletionGuardHost() {
   (0, S.useLayoutEffect)(() => {
@@ -406,9 +246,6 @@ function hmbNativeStudioResetCollapseIntents() {
   hmbNativeStudioFlowEpoch += 1;
   hmbNativeDeletionPending.clear();
   hmbNativeConnectionNotices.clear();
-  if (typeof document !== "undefined" && typeof CustomEvent === "function") {
-    document.dispatchEvent?.(new CustomEvent("hmb-native-connection-context-reset"));
-  }
 }
 function hmbNativeDeletionFinished(nodeName) {
   if (typeof nodeName === "string") hmbNativeDeletionPending.delete(nodeName);
@@ -430,8 +267,8 @@ function hmbNativeGuardNodeDeletion(changes, nodes, apply) {
   const release = () => names.forEach(name => {
     if (hmbNativeDeletionPending.get(name) === operation) hmbNativeDeletionPending.delete(name);
   });
-  Promise.resolve().then(() => Xd.request("HMBCheckNodeDeletionRequest", { node_names: names }, { timeoutMs: 10000 }))
-    .then(result => {
+  Promise.resolve().then(() => Xd.request("HMBCheckNodeDeletionRequest", { node_names: names, confirm_libraries: true }, { timeoutMs: 10000 }))
+    .then(async result => {
       if (epoch !== hmbNativeStudioFlowEpoch) { release(); return; }
       if (result?.protection_ready !== true || result?.protection_version !== 2) {
         release();
@@ -445,11 +282,27 @@ function hmbNativeGuardNodeDeletion(changes, nodes, apply) {
         release();
         ig.warning("삭제할 수 없습니다", {
           description: result?.message || "연결을 해제한 뒤 삭제해 주세요.", duration: 6000,
-          action: { label: "연결 관리", onClick: () => {
-            if (epoch === hmbNativeStudioFlowEpoch) hmbNativeOpenConnections(
-              Object.keys(result?.blocked || {}).length ? Object.keys(result.blocked) : names);
-          } },
         });
+        return;
+      }
+      const libraryPlan = result.confirmation;
+      if (libraryPlan?.nodes?.length) {
+        operation.until = Number.POSITIVE_INFINITY;
+        if (!result.check_token || !await hmbNativeConfirmLibraryDeletion(libraryPlan) || epoch !== hmbNativeStudioFlowEpoch) {
+          release(); return;
+        }
+        const planned = new Set(libraryPlan.nodes.map(item => item.name));
+        for (const name of names.filter(name => planned.has(name))) {
+          if (epoch !== hmbNativeStudioFlowEpoch || hmbNativeDeletionPending.get(name) !== operation) {
+            release(); return;
+          }
+          await Xd.request("HMBDeleteCheckedNodeRequest", {
+            node_name: name, check_token: result.check_token, confirmed: true
+          }, { timeoutMs: 10000 });
+        }
+        release();
+        const remaining = removals.filter(change => !planned.has(change.id));
+        if (remaining.length && epoch === hmbNativeStudioFlowEpoch) hmbNativeGuardNodeDeletion(remaining, nodes, apply);
         return;
       }
       // Older guarded engines may omit ownership details. In that case defer

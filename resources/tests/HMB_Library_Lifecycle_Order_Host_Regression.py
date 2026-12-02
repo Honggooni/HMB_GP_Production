@@ -24,7 +24,7 @@ from unittest import mock
 
 from hmb_host_workflow import run_in_fixture_workflow
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 KINDS = ("HMBImageAssetLibrary", "HMBVideoPickerLibrary", "HMBPromptLibrary",
@@ -171,6 +171,7 @@ async def scenario(engine, modules, state, order, label, replacement=None):
     engine.event_manager.initialize_queue()
     flow = engine.flow_manager.get_flow_by_name(send(engine, EnsureWorkflowAndFlowRequest(flow_name=label)).flow_name)
     nodes = {}
+    guard_owner = None
     def create(kind, name, seed_source=True):
         result = send(engine, CreateNodeRequest(node_type=kind, specific_library_name=schema.name,
             node_name=name, create_error_proxy_on_failure=False))
@@ -305,7 +306,46 @@ async def scenario(engine, modules, state, order, label, replacement=None):
             before_uuids = {g.name:g._hmb_shot_channel_subscription()["shot_uuid"] for g in nodes[KINDS[5]]}
             if kind==KINDS[0]:
                 print("SOURCE_REPLACEMENT_BEFORE "+json.dumps({key:json.loads(value)["text"].get(text_key) for key,value in prompt._hmb_prompt_merge_snapshot()["materialized_documents"].items()}),flush=True)
-            if kind==KINDS[1]:
+            if label.startswith("ConfirmedBlank"):
+                import _hmb_deletion_guard as deletion
+                import _hmb_library_bootstrap as bootstrap
+                guard_owner = bootstrap.HMBProductionLibrary.__new__(bootstrap.HMBProductionLibrary)
+                guard_owner._registrations = set()
+                with mock.patch.object(bootstrap, "_hmb_coordinate_native_editor_update", return_value=None):
+                    guard_owner.before_library_nodes_loaded(schema, library)
+                assert deletion.protection_readiness(engine) == (True, "")
+                plan = send(engine, deletion.HMBCheckNodeDeletionRequest(node_names=[old.name], confirm_libraries=True))
+                assert plan.can_delete and len(plan.confirmation["nodes"][0]["shots"]) == 5
+                async def checked(confirmed):
+                    return await engine.ahandle_request(deletion.HMBDeleteCheckedNodeRequest(
+                        node_name=old.name, check_token=plan.check_token, confirmed=confirmed))
+                original_edges = edges(engine, flow)
+                assert not (await checked(False)).succeeded()
+                assert edges(engine, flow) == original_edges
+                if kind == KINDS[2]:
+                    # During the SDK's authorised input clear, a write to another
+                    # field, another node, or a non-default value must still fail.
+                    remove_input = agent.remove_parameter_value
+                    probes = []
+                    def guarded_clear(name):
+                        if name == "SHOT_PROMPT_IN":
+                            for target, port in ((agent, "additional_context"), (agent, name), (old, "SHOT_ASSET_IN")):
+                                try:
+                                    target.set_parameter_value(port, "unrelated edit during unlink")
+                                except RuntimeError as exc:
+                                    assert "[HMB_DELETE_IN_PROGRESS]" in str(exc), str(exc)
+                                    probes.append((target.name, port))
+                                else:
+                                    raise AssertionError(f"Concurrent edit accepted for {target.name}.{port}")
+                        return remove_input(name)
+                    with mock.patch.object(agent, "remove_parameter_value", guarded_clear):
+                        outcome = await checked(True)
+                    assert len(probes) == 3, probes
+                else:
+                    outcome = await checked(True)
+                assert outcome.succeeded(), outcome.result_details
+                assert edges(engine, flow) == {edge for edge in original_edges if old.name not in (edge[0], edge[2])}
+            elif kind==KINDS[1]:
                 original_mark=prompt._mark_deleted_document_source
                 def mark_probe(retiring,target_name):
                     live=prompt._current_state()
@@ -400,7 +440,19 @@ async def scenario(engine, modules, state, order, label, replacement=None):
                 catalog_identity={key:source_state[key] for key in ("catalog_root","project_root","project_uid","project_cache_uid","manifest_signature","folder_signature","scan_revision")},
                 selected_source_uids=[row["source_uid"] for row in sorted(source_state["assets"],key=lambda row:row["selection_order"]) if row["selected"]],
                 edits={"shot_routing":route})
-            send(engine,SetParameterValueRequest(node_name=source.name,parameter_name=images.WIDGET_STATE_PARAMETER,value=json.dumps(edit)))
+            native_root = images._project_root_text(source.get_parameter_value(images.PROJECT_ROOT_PARAMETER))
+            assert native_root.replace("\\", "/").casefold() == source_state["catalog_root"].replace("\\", "/").casefold()
+            # The Windows picker and serialized catalog can spell the same
+            # root differently. Reordering verified sources must publish one
+            # new snapshot without treating the edit as catalog discovery.
+            with (
+                mock.patch.object(source, "_schedule_catalog_scan", side_effect=AssertionError("Unexpected catalog scan")),
+                mock.patch.object(images, "_build_shot_routing_snapshot", wraps=images._build_shot_routing_snapshot) as build_snapshot,
+            ):
+                send(engine, SetParameterValueRequest(
+                    node_name=source.name, parameter_name=images.WIDGET_STATE_PARAMETER, value=json.dumps(edit),
+                ))
+                build_snapshot.assert_called_once()
             shots=source._hmb_shot_routing_snapshot(cached_only=True)["shots"]
             def selection_published():
                 rows=prompt._current_state()["images"]
@@ -451,6 +503,8 @@ async def scenario(engine, modules, state, order, label, replacement=None):
             preserved_survivor_authoring=True,retained_edges=len(edges(engine, flow))))
         print("LIFECYCLE_CASE_PASS "+label,flush=True)
     finally:
+        if guard_owner is not None:
+            guard_owner.before_library_unregistered(schema, library)
         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)
 
 
@@ -486,6 +540,8 @@ def main():
                 cases=[(order,f"LifecycleOrder{index}",None) for index,order in enumerate(orders)]
                 cases += [(KINDS,f"HydratedReplacement{index}",(kind,True)) for index,kind in enumerate(KINDS)]
                 cases += [(KINDS,f"BlankReplacement{index}",(kind,False)) for index,kind in enumerate(KINDS)]
+                cases += [(KINDS, "ConfirmedBlankPrompt", (KINDS[2], False)),
+                          (KINDS, "ConfirmedBlankAgent", (KINDS[3], False))]
                 selected_case=os.environ.get("HMB_LIFECYCLE_CASE")
                 if selected_case:
                     selected=set(selected_case.split(","))

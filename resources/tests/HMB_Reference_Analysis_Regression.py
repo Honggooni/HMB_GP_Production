@@ -460,13 +460,19 @@ class ReferenceAnalysisTest(unittest.TestCase):
         originals = [{"kind": "video", "shot_reference": "@video2", "name": "scene.mov",
                       "path": r"P:\projects\private\scene.mov"},
                      {"kind": "audio", "shot_reference": "@analysis_original_audio_1",
-                      "name": r"C:\private\dialogue.wav", "path": r"C:\private\dialogue.wav"}]
+                      "name": r"C:\private\dialogue.wav", "path": r"C:\private\dialogue.wav"},
+                     {"kind": "image", "shot_reference": "@analysis_original_image_1",
+                      "name": "https://fixture.invalid/picture.png?signature=private",
+                      "path": "data:image/png;base64,private"}]
         preview = agent_module._hmb_analysis_public_source_preview(visible, originals)
         self.assertIn("@video2 = scene.mov / Analysis source", preview)
         self.assertIn("@analysis_original_audio_1 = dialogue.wav / Analysis source", preview)
         self.assertNotIn("No video source assigned", preview)
         self.assertNotIn("P:\\projects", preview)
         self.assertNotIn("C:\\private", preview)
+        self.assertIn("@analysis_original_image_1 = image / Analysis source", preview)
+        self.assertNotIn("signature=", preview)
+        self.assertNotIn("base64,", preview)
         self.assertEqual(agent_module._hmb_analysis_public_source_preview(visible, []), visible)
         self.assertIn("No video source assigned", visible)
 

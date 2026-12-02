@@ -10,7 +10,7 @@ import {
 
 const fullPalette = [
   "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
-  "Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Direction Checker", "Sky Grid",
+  "Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage", "Direction Checker", "Sky Grid",
   "Floor Grid", "Position Pattern",
 ];
 

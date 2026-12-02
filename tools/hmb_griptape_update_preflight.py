@@ -8,21 +8,32 @@ from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
 
 from audit_regression_coverage import classify_result
 from hmb_editor_0130_header import HEADER_SOURCE
 from hmb_rodong_editor_0130 import STOCK_SHA256, build
-from package_runtime_release import WIDGET_FILES, validate_widget_declarations
+from package_runtime_release import RUNTIME_INSTALL_FILES, WIDGET_FILES, parity_normalized_source_data, validate_widget_declarations
 from restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, editor_profile, entry_for_overlay, stock_entry_from_active
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "resources/tests"
 PYTHON_ROOT = Path("resources/engine-bundle/python")
+DESKTOP_NAME = "griptape-nodes-desktop.exe"
+DESKTOP_SMOKE_SCHEMA = "hmb-griptape-desktop-smoke/v1"
+DESKTOP_SMOKE_CHECKS = (
+    "desktop_started",
+    "workflow_connections_restored",
+    "workflow_saved_closed_reopened",
+    "connected_node_deletion_protected",
+    "same_launcher_after_rollback",
+)
 STOCK_EDITOR_ASSET = "index-B4peacnU.js"
 EDITOR_0130_FIXTURES = {
     STOCK_EDITOR_ASSET: STOCK_SHA256,
@@ -116,6 +127,10 @@ WORKFLOW_SCOPED_CHECKS = (
     ("HMB_Seedance_Standalone_Host_Regression.py", {}),
     ("HMB_Agent_Model_Identity_Host_Regression.py", {}),
     ("HMB_Real_Standard_Agent_Boundary_Regression.py", {}),
+    ("HMB_Agent_Shot_Failure_Isolation_Host_Regression.py", {}),
+    ("HMB_Shot_Routing_Five_Shot_Local_Failure_Host_Regression.py", {}),
+    ("HMB_Sound_Wire_Chain_Host_Regression.py", {}),
+    ("HMB_Shot_Basket_Host_Regression.py", {}),
 )
 WORKFLOW_SCOPED_BROWSER_CHECKS = ("HMB_Editor_0132_Rodong_Launch_Regression.mjs",)
 
@@ -138,6 +153,8 @@ OUT_ARGUMENT_CHECKS = frozenset((
     "HMB_Connected_Deletion_Guard_Host_Regression.py", "HMB_Common_Connection_Management_Host_Regression.py",
     "HMB_Page_Only_Shot_Switch_Host_Regression.py", "HMB_Analysis_Agent_Save_Reopen_Host_Regression.py",
     "HMB_Seedance_Execution_Mode_Host_Regression.py",
+    "HMB_Shot_Routing_Five_Shot_Local_Failure_Host_Regression.py",
+    "HMB_Sound_Wire_Chain_Host_Regression.py", "HMB_Shot_Basket_Host_Regression.py",
 ))
 
 
@@ -188,6 +205,29 @@ def source_tree_digest(root: Path) -> str:
     return sha256(json.dumps(sorted(files), separators=(",", ":")).encode()).hexdigest()
 
 
+def desktop_distribution(candidate: Path) -> dict[str, str]:
+    path = candidate / "sq.version"
+    try:
+        details = ElementTree.parse(path).find("{*}metadata")
+    except ElementTree.ParseError as exc:
+        raise ValueError("Invalid Desktop distribution metadata") from exc
+    if details is None or details.findtext("{*}id") != "ai.griptape.nodes.desktop":
+        raise ValueError("Desktop distribution metadata does not identify Griptape")
+    release = details.findtext("{*}version", "").strip()
+    channel = details.findtext("{*}channel", "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", release) or not channel:
+        raise ValueError("Desktop distribution metadata is missing its stable version or channel")
+    return {"version": release, "channel": channel, "metadata_sha256": digest(path)}
+
+
+def standard_identity(standard: Path) -> dict[str, str]:
+    manifest = standard / "griptape_nodes_library.json"
+    version = json.loads(manifest.read_bytes())["metadata"]["library_version"]
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("Standard Library manifest is missing its version")
+    return {"version": version, "manifest_sha256": digest(manifest), "source_sha256": source_tree_digest(standard)}
+
+
 def inspect_candidate(candidate: Path, *, header_source: Path = HEADER_SOURCE) -> dict:
     site = candidate / PYTHON_ROOT / "Lib/site-packages"
     sdk = version(site, "griptape_nodes")
@@ -214,9 +254,10 @@ def inspect_candidate(candidate: Path, *, header_source: Path = HEADER_SOURCE) -
             raise ValueError("HMB Editor asset differs from the reviewed build")
     else:
         raise ValueError("Editor entry does not reference a reviewed asset")
-    files = [candidate / "griptape-nodes-desktop.exe", candidate / "resources/app.asar",
+    files = [candidate / DESKTOP_NAME, candidate / "resources/app.asar",
              candidate / PYTHON_ROOT / "python.exe", entry, active]
-    return {"sdk": sdk, "engine": engine, "editor": editor_version, "editor_overlay": active == patched,
+    return {"desktop": desktop_distribution(candidate), "sdk": sdk, "engine": engine,
+            "editor": editor_version, "editor_overlay": active == patched,
             "editor_fixture_sha256": fixture_sha, "compiled_overlay_sha256": patched_sha,
             "sdk_source_sha256": source_tree_digest(site / "griptape_nodes"),
             "files_sha256": {path.relative_to(candidate).as_posix(): digest(path) for path in files}}
@@ -251,6 +292,14 @@ def product_digest() -> str:
     files.update(path for path in TESTS.iterdir() if path.suffix in {".py", ".mjs", ".cjs"})
     files.update(path for path in (ROOT / "resources/editor").iterdir() if path.is_file())
     inventory = {path.relative_to(ROOT).as_posix(): digest(path) for path in sorted(files)}
+    return sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+
+
+def runtime_source_digest(root: Path = ROOT) -> str:
+    inventory = {
+        name: sha256(parity_normalized_source_data(name, (root / name).read_bytes())).hexdigest()
+        for name in RUNTIME_INSTALL_FILES
+    }
     return sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
 
 
@@ -300,6 +349,50 @@ def validate_wheel_evidence(proof: Path, stock_sha: str) -> None:
         raise ValueError("Wheel evidence is missing the catalog refresh or Prompt selection check")
 
 
+def desktop_evidence_scope(host: dict, standard: dict, hmb_source_sha256: str, hmb_runtime_sha256: str) -> dict:
+    # The stock and HMB-patched copies can have different HTML entries. Their
+    # actual exe and app content, SDK, reviewed assets and built overlay must match.
+    return {
+        "desktop": host["desktop"],
+        "application_sha256": {name: host["files_sha256"][name]
+                               for name in (DESKTOP_NAME, "resources/app.asar", (PYTHON_ROOT / "python.exe").as_posix())},
+        "sdk": host["sdk"],
+        "sdk_source_sha256": host["sdk_source_sha256"],
+        "engine": host["engine"],
+        "editor": host["editor"],
+        "editor_fixture_sha256": host["editor_fixture_sha256"],
+        "compiled_overlay_sha256": host["compiled_overlay_sha256"],
+        "standard": standard,
+        "hmb_source_sha256": hmb_source_sha256,
+        "hmb_runtime_source_sha256": hmb_runtime_sha256,
+    }
+
+
+def validate_desktop_evidence(proof: Path, scope: dict) -> tuple[dict, str]:
+    raw = proof.read_bytes()
+    receipt = json.loads(raw)
+    if (not isinstance(receipt, dict) or receipt.get("schema") != DESKTOP_SMOKE_SCHEMA
+            or receipt.get("scope") != scope):
+        raise ValueError("Desktop smoke evidence differs from the tested release or host")
+    steps = receipt.get("checks")
+    nodes = receipt.get("registered_node_types")
+    widgets = receipt.get("tested_widgets")
+    installation = receipt.get("installation")
+    visible_widgets = {name for name in WIDGET_FILES if "BridgeWidget" not in name}
+    if (not isinstance(steps, dict) or any(steps.get(name) is not True for name in DESKTOP_SMOKE_CHECKS)
+            or not isinstance(nodes, list) or any(not isinstance(name, str) for name in nodes)
+            or sorted(nodes) != sorted(LIBRARY_CHECKS)
+            or not isinstance(widgets, list) or any(not isinstance(name, str) for name in widgets)
+            or sorted(widgets) != sorted(visible_widgets)
+            or not isinstance(installation, dict) or installation.get("mode") != "all"
+            or installation.get("runtime_source_sha256") != scope["hmb_runtime_source_sha256"]
+            or not isinstance(installation.get("manifest_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", installation["manifest_sha256"])
+            or type(receipt.get("paid_calls")) is not int or receipt["paid_calls"] != 0):
+        raise ValueError("Desktop smoke evidence is missing required no-render interactions")
+    return receipt, sha256(raw).hexdigest()
+
+
 def required_check_outcome(code: int, log: Path) -> int | str:
     if code:
         return code
@@ -309,10 +402,10 @@ def required_check_outcome(code: int, log: Path) -> int | str:
 
 
 def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_fixture: Path | None = None,
-        *, header_source: Path = HEADER_SOURCE) -> int:
+        *, header_source: Path = HEADER_SOURCE, desktop_evidence: Path | None = None) -> int:
     expected = {name for name, _ in CHECKS} | set(BROWSER_CHECKS)
     result = {"candidate": str(candidate), "status": "BLOCKED", "checks": {}, "desktop_interaction_checked": False,
-              "activation_approved": False, "mandatory_checks": sorted(expected)}
+              "activation_approved": False, "release_ready": False, "mandatory_checks": sorted(expected)}
     try:
         result["library_checks"] = check_inventory()
         result["header_source"] = str(header_source)
@@ -326,9 +419,13 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
             expected = {name for name, _ in host_checks} | set(browser_checks)
             result["mandatory_checks"] = sorted(expected)
         result["hmb_source_sha256"] = product_digest()
-        standard_manifest = standard / "griptape_nodes_library.json"
-        result["standard_manifest_sha256"] = digest(standard_manifest)
-        result["standard_source_sha256"] = source_tree_digest(standard)
+        result["hmb_runtime_source_sha256"] = runtime_source_digest()
+        result["standard"] = standard_identity(standard)
+        result["standard_manifest_sha256"] = result["standard"]["manifest_sha256"]
+        result["standard_source_sha256"] = result["standard"]["source_sha256"]
+        result["desktop_evidence_scope"] = desktop_evidence_scope(
+            result["identity"], result["standard"], result["hmb_source_sha256"], result["hmb_runtime_source_sha256"],
+        )
         python = candidate / PYTHON_ROOT / "python.exe"
         editor = python.parent / "Lib/site-packages/griptape_nodes_editor_dist/editor"
         # Compile into evidence only. Never modify a staged or active Desktop to run a test.
@@ -387,9 +484,9 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
         if (inspect_candidate(candidate, header_source=header_source) != result["identity"]
                 or digest(header_source) != result["header_source_sha256"]
                 or product_digest() != result["hmb_source_sha256"]
+                or runtime_source_digest() != result["hmb_runtime_source_sha256"]
                 or digest(reviewed_header) != result["tested_header_sha256"]
-                or digest(standard_manifest) != result["standard_manifest_sha256"]
-                or source_tree_digest(standard) != result["standard_source_sha256"]
+                or standard_identity(standard) != result["standard"]
                 or (legacy_editor_fixture is not None and digest(legacy_editor_fixture) != result["legacy_fixture_sha256"])):
             raise ValueError("Candidate or source identity changed while checks ran")
         proof = output / "HMB_Image_Bash_Apply_Readiness_Host_Regression/bash/APPLY-REOPEN-HOST-RESULT.json"
@@ -409,8 +506,13 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
             result["evidence_sha256"] = {
                 path.relative_to(output).as_posix(): digest(path) for path in (proof, header_proof, deletion_proof, wheel_proof)
             }
-            result["status"] = "AUTOMATED_CHECKS_PASSED"
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            if desktop_evidence is None:
+                result["status"] = "AUTOMATED_CHECKS_PASSED"
+            else:
+                _, desktop_evidence_sha256 = validate_desktop_evidence(desktop_evidence, result["desktop_evidence_scope"])
+                result.update(status="DESKTOP_CHECKS_PASSED", desktop_interaction_checked=True, release_ready=True,
+                              desktop_evidence_sha256=desktop_evidence_sha256)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         result["error"] = str(exc)
     passed = sum(code == 0 for code in result["checks"].values())
     result["check_counts"] = {
@@ -419,7 +521,7 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
     }
     (output / "upgrade-check.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"{result['status']}: {output / 'upgrade-check.json'}")
-    return 0 if result["status"] == "AUTOMATED_CHECKS_PASSED" else 1
+    return 0 if result["status"] in {"AUTOMATED_CHECKS_PASSED", "DESKTOP_CHECKS_PASSED"} else 1
 
 
 def main() -> int:
@@ -431,6 +533,8 @@ def main() -> int:
                         help="Hash-checked original editor fixture used for the existing native React test harness")
     parser.add_argument("--header-source", type=Path, default=HEADER_SOURCE,
                         help="Local Editor header source to compile and test in the staged candidate")
+    parser.add_argument("--desktop-evidence", type=Path,
+                        help="No-render interaction evidence from this exact Desktop and HMB candidate")
     parser.add_argument("--output", type=Path, required=True, help="New directory for isolated profiles and evidence")
     args = parser.parse_args()
     if not args.node:
@@ -445,7 +549,7 @@ def main() -> int:
         parser.error("Keep evidence outside the Desktop program files")
     output.mkdir(parents=True, exist_ok=False)
     return run(candidate, standard, output, args.node, args.legacy_editor_fixture,
-               header_source=args.header_source.resolve())
+               header_source=args.header_source.resolve(), desktop_evidence=args.desktop_evidence)
 
 
 if __name__ == "__main__":

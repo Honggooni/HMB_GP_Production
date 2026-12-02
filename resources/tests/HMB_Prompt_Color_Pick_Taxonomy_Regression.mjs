@@ -4,7 +4,7 @@ import fs from "node:fs";
 import * as prompt from "../../widgets/HMBPromptLibraryScopedBindingWidget.js";
 
 const actor = ["Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown"];
-const ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive"];
+const ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"];
 const patterns = ["Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern"];
 const object = [...ghost, ...patterns];
 const all = [...actor, ...object];
@@ -123,8 +123,9 @@ for (const language of ["ko", "en"]) {
   assert.match(select.innerHTML, language === "ko"
     ? /value="Lavender" >라벤더<\/option>/
     : /value="Lavender" >Lavender<\/option>/);
-  prompt.hmbSyncSelectOptions(select, ["Teal", "Brown", "Olive"], "Brown", "—", restored);
-  for (const [name, korean] of [["Teal", "틸"], ["Brown", "브라운"], ["Olive", "올리브"]]) {
+  const labels = [["Teal", "틸"], ["Brown", "브라운"], ["Olive", "올리브"], ["Dusty Plum", "더스티 플럼"], ["Sage", "세이지"]];
+  prompt.hmbSyncSelectOptions(select, labels.map(([name]) => name), "Dusty Plum", "—", restored);
+  for (const [name, korean] of labels) {
     const label = language === "ko" ? korean : name;
     assert.match(select.innerHTML, new RegExp(`value="${name}"[^>]*>${label}</option>`));
   }

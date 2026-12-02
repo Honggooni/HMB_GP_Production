@@ -23,6 +23,8 @@ LICENSE text eol=lf
 *.webp binary
 *.zip binary
 *.mp4 binary
+resources/editor/flow-window/*.dll binary
+resources/editor/flow-window/*.cs text eol=lf
 resources/media-tools/win64/*.exe binary
 resources/media-tools/source/*.tar.gz binary
 resources/media-tools/source/*.tar.xz binary

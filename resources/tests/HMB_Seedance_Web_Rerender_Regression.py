@@ -85,6 +85,17 @@ def result(text="WEB AGENT RESULT {{LITERAL}}"):
             "observation": {"status": "observed"}}
 
 
+class JsonReply(io.BytesIO):
+    status = 200
+
+    def __init__(self, url, payload):
+        super().__init__(json.dumps(payload).encode())
+        self.url = url
+
+    def geturl(self):
+        return self.url
+
+
 def seedance_capabilities_response(request):
     assert request.full_url == target.AI_BROKER_INTERNAL_ORIGIN + target.BROKER_SEEDANCE_CAPABILITIES_PATH
     body = {
@@ -97,13 +108,7 @@ def seedance_capabilities_response(request):
         }},
     }
 
-    class Reply(io.BytesIO):
-        status = 200
-
-        def geturl(self):
-            return request.full_url
-
-    return Reply(json.dumps(body).encode())
+    return JsonReply(request.full_url, body)
 
 
 async def fake_save(self, final_task, generation_id, destination, *args, **kwargs):
@@ -124,6 +129,9 @@ class Broker:
         self.calls, self.checkpoints = [], checkpoints
     def account_snapshot(self, **kwargs):
         return SimpleNamespace(connected=True)
+    def _request_json(self, method, path, *, payload, **kwargs):
+        assert (method, path, payload) == ("POST", target.CLOUD_REFERENCE_PREFLIGHT_PATH, {})
+        return {"_http_status": 200, "provider_submitted": False, "files": []}
     def generate_seedance(self, payload, **kwargs):
         assert self.checkpoints and self.checkpoints[-1][1] == "pre_submit", "Create preceded durable identity"
         assert self.checkpoints[-1][0]["client_request_id"] == payload["client_request_id"]
@@ -188,15 +196,14 @@ async def checks(root, images):
     snapshot = node._hmb_web_rerender_capture_inputs()
     checkpoints = []
     wire_calls = []
-    class Response(io.BytesIO):
-        status = 200
-        def geturl(self):
-            return target.AI_BROKER_INTERNAL_ORIGIN + "/api/v1/generate/video"
     class Opener:
         def open(self, request, *, timeout):
             if request.get_method() == "GET":
                 return seedance_capabilities_response(request)
             body = json.loads(request.data)
+            if request.full_url.endswith(target.CLOUD_REFERENCE_PREFLIGHT_PATH):
+                assert request.get_method() == "POST" and body == {}
+                return JsonReply(request.full_url, {"provider_submitted": False, "files": []})
             assert request.full_url.endswith("/api/v1/generate/video") and request.get_method() == "POST"
             assert request.get_header("Idempotency-key") == body["client_request_id"] == "hmb-wire-intent"
             assert body["prompt"] == "  WEB {{LITERAL}} \n"
@@ -204,7 +211,8 @@ async def checks(root, images):
             assert body["generate_audio"] is False and body["watermark"] is False
             assert checkpoints[-1][1] == "pre_submit"
             wire_calls.append(body)
-            return Response(json.dumps({"job_id": "web-new-task", "status": "succeeded", "video_url": "https://example.com/new.mp4"}).encode())
+            return JsonReply(request.full_url, {"job_id": "web-new-task", "status": "succeeded",
+                                                "video_url": "https://example.com/new.mp4"})
     wire_bridge = target._HMBAIBrokerBridge(opener=Opener(), server_url=target.AI_BROKER_INTERNAL_ORIGIN)
     wire_bridge._load_access_token = lambda: "offline-test"
     wire_bridge.queue_admission = lambda **kwargs: None  # Native POST-only transport fixture.
@@ -378,15 +386,14 @@ async def command_submission_contracts(root, images):
                "lease_id": "web-lease", "fence": 7}
     lease = threading.Event()
     lease.set()
-    class Response(io.BytesIO):
-        status = 200
-        def geturl(self):
-            return target.AI_BROKER_INTERNAL_ORIGIN + "/api/v1/generate/video"
     class Opener:
         def open(self, request, *, timeout):
             if request.get_method() == "GET":
                 return seedance_capabilities_response(request)
             body = json.loads(request.data)
+            if request.full_url.endswith(target.CLOUD_REFERENCE_PREFLIGHT_PATH):
+                assert request.get_method() == "POST" and body == {}
+                return JsonReply(request.full_url, {"provider_submitted": False, "files": []})
             assert request.full_url.endswith("/api/v1/generate/video") and request.get_method() == "POST"
             assert request.get_header("Idempotency-key") == body["client_request_id"] == command["render_key"]
             assert request.get_header("X-hmb-rerender-operation") == command["operation_id"]
@@ -402,8 +409,8 @@ async def command_submission_contracts(root, images):
                                  "project_id": "superwings12", "project_name": "슈퍼윙즈12"}]
             assert transitions == [("local-operation", {"render_preparing"}, "submitting")]
             wire_calls.append(body)
-            return Response(json.dumps({"job_id": "web-finish-task", "status": "succeeded",
-                                        "video_url": "https://example.com/new.mp4"}).encode())
+            return JsonReply(request.full_url, {"job_id": "web-finish-task", "status": "succeeded",
+                                                "video_url": "https://example.com/new.mp4"})
     bare = target._HMBAIBrokerBridge(opener=Opener(), server_url=target.AI_BROKER_INTERNAL_ORIGIN)
     bare._load_access_token = lambda: "offline-test"
     bare.queue_admission = lambda **kwargs: None  # Native POST-only transport fixture.

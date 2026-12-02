@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import nullcontext
+from functools import lru_cache
 from pathlib import Path
 import hashlib
 import importlib.util
@@ -8846,6 +8847,10 @@ def _apply_picker_payload(state: Dict[str, Any], payload: Dict[str, Any], connec
             continue
         try:
             marker_uid = _clean_string(raw.get("video_uid") or raw.get("source_uid"))
+            if marker_uid and payload_slot_by_uid and marker_uid not in payload_slot_by_uid:
+                # A detached Mask can share a slot number with the current
+                # video. Its assignment cannot author a binding on that video.
+                continue
             video_slot = int(
                 payload_slot_by_uid.get(marker_uid)
                 or raw.get("video_slot")
@@ -10057,6 +10062,88 @@ def _public_user_description_data(
     return payload
 
 
+@lru_cache(maxsize=1)
+def _solid_marker_hex_codes() -> Dict[str, str]:
+    """Use the Picker's nominal swatches, independent of shaded video pixels."""
+    path = _THIS_DIR / "resources" / "picker" / "HMB_Marker_Catalog.json"
+    try:
+        catalog = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _diagnostic("Picker color catalog unavailable for HEX annotations")
+        return {}
+    return {
+        item["name"]: "#" + "".join(f"{int(value * 255 + 0.5):02X}" for value in item["rgb"])
+        for item in catalog["character"] + catalog["background"]
+        if item["kind"] == "solid"
+    }
+
+
+def _add_selected_mask_targets(state: dict, job: dict) -> None:
+    """Resolve this Shot's selections against their own Picker Mask only."""
+    picker = state["picker"]
+    if not picker["enabled"]:
+        return
+    sources = {row["token"]: row for row in state["videos"]}
+    for video in job["videos"]:
+        token = video["video"]
+        source = sources[token]
+        if source["video_sub_type"] != "Mask" or source.get("picker_companion_validated"):
+            continue
+        uid = _picker_video_uid(source)
+        if uid and uid not in picker["ordered_video_uids"]:
+            continue
+        # Older Picker records have slot addresses only. Never fall back to
+        # the current occupant of a slot when the saved record carries a UID.
+        if uid:
+            markers = [row for row in picker["markers"] if _picker_video_uid(row) == uid]
+        else:
+            markers = [row for row in picker["markers"] if not _picker_video_uid(row)
+                       and not picker["order_managed"] and row.get("video_slot") == source["slot"]]
+        if not markers and not (uid and source.get("picker_managed")):
+            continue
+
+        # An empty/removed local binding still takes precedence over the
+        # assignments in the source Mask. A palette option is never a selection.
+        selections = [
+            (binding["marker_color"], image["target_id"], image["identity"].get("asset_id", ""), image["image"])
+            for image in job["images"] for binding in image["bindings"] if binding["video"] == token
+        ]
+        selections.extend((row["marker_color"], row["target_id"], "", "")
+                          for row in job["control_only_bindings"] if row["video"] == token)
+        for audio in job.get("audios", []):
+            speaker = audio.get("speaker_reference", {})
+            if speaker.get("source") == token:
+                selections.append((speaker.get("mask_color", ""), "", "", audio["audio"]))
+
+        targets = []
+        for color, target, asset, reference in selections:
+            if not color or color == VIDEO_WIDE_RANGE_MARKER:
+                continue
+            row = _nonempty_identity({"marker_color": color, "target_id": target, "reference": reference})
+            matches = [marker for marker in markers if marker.get("color") == color]
+            if asset or target:
+                # A named instance on this Mask is more precise than a shared asset ID.
+                by_root = [marker for marker in matches if target and target == marker.get("subject_root")]
+                matches = by_root or [marker for marker in matches if marker.get("asset_id") == (asset or target)]
+            if len(matches) == 1:
+                row.update(_nonempty_identity({key: matches[0].get(key) for key in ("asset_id", "subject_root")}))
+            if row not in targets:
+                targets.append(row)
+        if not selections:
+            for marker in markers:
+                if marker.get("color") and (marker.get("subject_root") or marker.get("asset_id")):
+                    row = _nonempty_identity({"marker_color": marker["color"], "asset_id": marker.get("asset_id"),
+                                              "subject_root": marker.get("subject_root")})
+                    if row not in targets:
+                        targets.append(row)
+        if targets:
+            hex_codes = _solid_marker_hex_codes()
+            for row in targets:
+                if code := hex_codes.get(row["marker_color"]):
+                    row["reference_hex"] = code
+            video["selected_mask_targets"] = targets
+
+
 def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
     state = _normalize_state(state)
     text = state["text"]
@@ -10080,6 +10167,7 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
         job_data["connections"]["sound"] = True
     if state.get("sound_direction"):
         job_data["sound_direction"] = state["sound_direction"]
+    _add_selected_mask_targets(state, job_data)
     fx_timing_contract = _build_fx_timing_source_contract(
         state,
         active_images,
@@ -14668,7 +14756,8 @@ class HMBPromptLibrary(DataNode):
                 job = json.loads(lines[lines.index(PUBLIC_JOB_CONTRACT_HEADER) + 1])
                 fx = json.loads(lines[lines.index(FX_TIMING_CONTRACT_HEADER) + 1])
                 metadata = {
-                    row["video_slot"]: copy.deepcopy(row)
+                    row["video_slot"]: {key: copy.deepcopy(value) for key, value in row.items()
+                                        if key != "available_color_picks"}
                     for row in state.get("picker", {}).get("frame_metadata", [])
                     if isinstance(row, dict) and row.get("video_slot")
                 }

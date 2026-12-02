@@ -165,7 +165,11 @@ function hmbNativeConnectionDeletionNotice(request, message) {''')
 
 
 _SOUND_READ_PREVIOUS_CANDIDATE = "033e68f8583319ee9e4d6f4c80089b736f9057d09b2c7a2fc8644eded8b06f50"
-_SHOT_BASKET_BASE = "1abf6fb7d18cbf32bb556fe93c4c5c05a20829407423ad62ba446d5c62ab1da6"
+_PRE_CONFIRM_BASE = "1abf6fb7d18cbf32bb556fe93c4c5c05a20829407423ad62ba446d5c62ab1da6"
+_PRE_CONFIRM_FINALS = (
+    "3b4d4ad3b820c2fc194b230b4678baa3c63c0341efec2275f19eb2d9536430db",
+)
+_SHOT_BASKET_BASE = "460faafd93353b852620d77c27140c4ddc7d70e213ec34b020e7d462ae42ce32"
 _SHOT_BASKET_PREVIOUS_CANDIDATE = "d7f5a296f6dbed3db3ea6018e4116caa98d70a4d9e2efba86364c80d963b096b"
 _SHOT_BASKET_HEADER_PREVIOUS_CANDIDATE = "9e601029eba8cdb0ad72f93b66700d463be2ccf09d48122a842a185bebf0f128"
 _SHOT_BASKET_SPRITE_PREVIOUS_CANDIDATE = "60dd6a2d4cfb03455be340c1bf6db83a35ad4b4d42d6bcc679c5feed0d18f44c"
@@ -175,11 +179,14 @@ _SHOT_BASKET_FLICKER_PREVIOUS_CANDIDATE = "21e6bac07d06895989328cb7bfd22fe4ea29a
 _SHOT_BASKET_HEADER_FADE_PREVIOUS_CANDIDATE = "3faf55400109cc2f7ce8fadae0533c188399d67b7e20f47365d7e15175d041c7"
 # Payload integrity only. The reviewed candidate hash below remains an
 # independent admission gate; changing UI bytes never approves a new editor.
-_SHOT_BASKET_UI_SHA256 = "5a4213870298c7d2fa1d5087e08065ac1b2c3008244f9cce44b3d019f84b8fbc"
+_SHOT_BASKET_UI_SHA256 = "0ced9cf37569ed0c607c08459ee6d9f5692b2435831d7b298f9e79fc483039d0"
 _SHOT_BASKET_ARTWORK_SHA256 = "e152f842096b8abdf976c9d843197fdc90e0189bc96ca712f16738601ceb6cfa"
 _SHOT_BASKET_EXTRA_ARTWORK_SHA256 = "2a17375f028dfdeb019ed2a39ca61dac5bf4b247de9618da77e370d9895b128e"
 _SHOT_BASKET_HEADER_ARTWORK_SHA256 = "d41540bd6b75b4c7d73962948f223ff1aacc0cf41f88a6ef00b6c443ae9f7b9c"
-_SHOT_BASKET_CANDIDATE = "3b4d4ad3b820c2fc194b230b4678baa3c63c0341efec2275f19eb2d9536430db"
+_SHOT_BASKET_EMBEDDED_FLOW = "2a089ab65d679ff187f2d1f0940d43b89bc37af6242ff0884b3758ad198adb54"
+_SHOT_BASKET_PREVIOUS_FLOW = "de85dfc51e27336fab6279a8246c8d1ceffb5dce28943b6fabe92954468b406d"
+_SHOT_BASKET_PREVIOUS_FLOW_ENTRY = "d8f61ecdde5ccc28a5be1f2f39411eaff5d9b40003b150b83ca8a020e9a9806e"
+_SHOT_BASKET_CANDIDATE = "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070"
 _REVIEWED_PREVIOUS_CANDIDATES = (
     _SOUND_READ_PREVIOUS_CANDIDATE,
     "47950ae47b76152c2923597fb47a6b514e3ce87dcfe4bf9291270512fa92e2df",
@@ -925,8 +932,6 @@ function hmbShotBasketCanvas({ready, empty, hasBasket, flowName, workflowName, o
                  '"data-hmb-mart-native-header":hmbLibrary===`HMB_GP_Production`?``:void 0,')
     source = one(source, '(0,z.jsx)(f$,{icon:R}),(0,z.jsxs)(`span`,{className:`flex overflow-hidden flex-row gap-2 mr-4 h-full text-sm`,',
                  'hmbLibrary===`HMB_GP_Production`?(0,z.jsx)(`span`,{"data-hmb-mart-node-icon":true,children:(0,z.jsx)(f$,{icon:R})}):(0,z.jsx)(f$,{icon:R}),(0,z.jsxs)(`span`,{className:`flex overflow-hidden flex-row gap-2 mr-4 h-full text-sm`,')
-    source = one(source, 'el("header", { style: { display: "flex", alignItems: "center", gap: 12, padding: 18, borderBottom: "1px solid #313c50" } },',
-                 'el("header", { ref: header => { if (header) window.__hmbStylePopupHeader?.(header, header.parentElement); }, style: { display: "flex", alignItems: "center", gap: 12, padding: 18, borderBottom: "1px solid #313c50" } },')
     source = one(source, 'P9i();let l=e.hash||c||``,{isOpen:u,close:d,open:f}=N8(),{isOpen:p',
                  'P9i();hmbUseRodongMartReadAhead(a);let l=e.hash||c||``,{isOpen:u,close:d,open:f}=N8(),hmbStartup=hmbUseRodongMartStartup(f),{isOpen:p')
     source = one(source, 'else x(!1),f()}catch(e){console.error(`Failed to check workflow context:`,e),x(!1),f()}})()},[t,a,l,r,f]);',
@@ -951,6 +956,49 @@ function hmbShotBasketCanvas({ready, empty, hasBasket, flowName, workflowName, o
                'await v();}}),(0,z.jsx)(Dui,{isLoading:Ut||!e,workflowReady:e,')
 
 
+def _install_confirmation_in_previous(source: str, helper: str) -> str:
+    """Preserve host-specific native decorations around the two updated functions."""
+    compiled = _compiled_helper(helper)
+    host_marker = "let hmbNativeDeletionHostCount = 0;"
+    dialog = compiled[compiled.index("// HMB_DELETE_CONFIRM_BEGIN"):compiled.index(host_marker)]
+    guard = "function hmbNativeGuardNodeDeletion("
+    after = "\nfunction hmbNativeStudioCurrentController("
+    begin = source.index(guard)
+    end = source.index(after, begin)
+    new_guard = compiled[compiled.index(guard):compiled.index(after, compiled.index(guard))]
+    source = source[:begin] + new_guard + source[end:]
+    confirm_marker = "// HMB_DELETE_CONFIRM_BEGIN"
+    if confirm_marker in source:
+        source = source[:source.index(confirm_marker)] + source[source.index(host_marker):]
+    return one(source, host_marker, dialog + host_marker)
+
+
+def _flow_header_entry(source: str, helper: str) -> str:
+    if "function hmbUseNativeConnectionManager(" in source:
+        refreshed_helper = _compiled_helper(helper)
+        start, end = "const hmbNativeRebindPending =", "let hmbNativeDeletionHostCount ="
+        source = source[:source.index(start)] + refreshed_helper[refreshed_helper.index(start):refreshed_helper.index(end)] + source[source.index(end):]
+        source = one(source, '''  if (typeof document !== "undefined" && typeof CustomEvent === "function") {
+    document.dispatchEvent?.(new CustomEvent("hmb-native-connection-context-reset"));
+  }
+''', "")
+        previous_notice = '''          action: { label: "연결 관리", onClick: () => {
+            if (epoch === hmbNativeStudioFlowEpoch) hmbNativeOpenConnections(
+              Object.keys(result?.blocked || {}).length ? Object.keys(result.blocked) : names);
+          } },
+'''
+        if previous_notice in source:
+            source = one(source, previous_notice, "")
+    for old, new in (
+        ("let hmbConnectionManager=hmbUseNativeConnectionManager();", ""),
+        ("children:[hmbConnectionManager,", "children:["),
+        ("hmbNativeConnectionMenu(e,_e)}var O0r=", "_e}var O0r="),
+        ("hmbConnectionNode:d||E[0]?.node,hmbClose:()=>c(!1),", ""),
+    ):
+        source = one(source, old, new)
+    return source
+
+
 def build_candidate(source: str, helper: str) -> str:
     """Add the launcher only to the exact reviewed modern canvas."""
     import base64
@@ -963,12 +1011,26 @@ def build_candidate(source: str, helper: str) -> str:
                         _SHOT_BASKET_COMPACT_PREVIOUS_CANDIDATE, _SHOT_BASKET_STARTUP_PREVIOUS_CANDIDATE,
                         *current_art_revisions)
     previous = (_SHOT_BASKET_PREVIOUS_CANDIDATE, *previous_headers)
-    if digest in (_SHOT_BASKET_CANDIDATE, *previous) and hashlib.sha256(helper.encode("utf-8")).hexdigest() != approval_evidence()["helper_sha256"]:
+    reviewed = approval_evidence()
+    embedded_flow_revisions = (_SHOT_BASKET_EMBEDDED_FLOW, _SHOT_BASKET_PREVIOUS_FLOW)
+    if digest not in (reviewed["source_sha256"], _SHOT_BASKET_CANDIDATE, _SHOT_BASKET_PREVIOUS_FLOW_ENTRY,
+                      *embedded_flow_revisions,
+                      _SHOT_BASKET_BASE, _PRE_CONFIRM_BASE, *_PRE_CONFIRM_FINALS, *previous,
+                      *_REVIEWED_PREVIOUS_CANDIDATES):
+        raise ValueError("HMB Shot Basket requires the reviewed modern canvas.")
+    if hashlib.sha256(helper.encode("utf-8")).hexdigest() != reviewed["helper_sha256"]:
         raise ValueError("HMB Shot Basket requires the reviewed native helper.")
-    if digest == _SHOT_BASKET_CANDIDATE:
+    if digest == _SHOT_BASKET_PREVIOUS_FLOW_ENTRY:
+        before, after = "// HMB_DELETE_CONFIRM_BEGIN\n", "\n// HMB_DELETE_CONFIRM_END"
+        start, end = source.index(before), source.index(after)
+        refreshed = _compiled_helper(helper)
+        return source[:start] + refreshed[refreshed.index(before):refreshed.index(after)] + source[end:]
+    if digest == _SHOT_BASKET_CANDIDATE and digest not in embedded_flow_revisions:
         return source
-    if digest in current_art_revisions:
+    if digest in embedded_flow_revisions:
         base = source
+    elif digest in (*current_art_revisions, *_PRE_CONFIRM_FINALS, _PRE_CONFIRM_BASE, _SHOT_BASKET_BASE):
+        base = _install_confirmation_in_previous(source, helper)
     elif digest in previous:
         # The previous exact install already contains the reviewed base. Remove
         # only its launcher script and JSX before checking that base's identity.
@@ -999,8 +1061,8 @@ def build_candidate(source: str, helper: str) -> str:
                 base = one(base, old, new)
     else:
         base = _build_base_candidate(source, helper)
-    if digest not in current_art_revisions and hashlib.sha256(base.encode("utf-8")).hexdigest() != _SHOT_BASKET_BASE:
-        raise ValueError("HMB Shot Basket requires the reviewed modern canvas.")
+    if hashlib.sha256(base.encode("utf-8")).hexdigest() == _PRE_CONFIRM_BASE:
+        base = _install_confirmation_in_previous(base, helper)
     ui_path = Path(__file__).resolve().parents[1] / "resources/editor/hmb-shot-basket.js"
     ui = ui_path.read_bytes()
     if hashlib.sha256(ui).hexdigest() != _SHOT_BASKET_UI_SHA256:
@@ -1016,7 +1078,18 @@ def build_candidate(source: str, helper: str) -> str:
             raise ValueError("HMB Rodong Mart artwork differs from the approved launcher.")
         artwork_url = 'data:image/webp;base64,' + base64.b64encode(artwork).decode('ascii')
         script = one(script, placeholder, artwork_url)
+    if digest in (*embedded_flow_revisions, *_PRE_CONFIRM_FINALS):
+        component = base.index('\nfunction hmbUseRodongMartHeaderArtwork(')
+        starts = [base.rfind(marker, 0, component) for marker in (
+            '(() => {\n  // Full approved card bounds in sheet pixels,',
+            '(() => {\n  const media = [\n    { type: "image", label: "이미지" },',
+        )]
+        script_start = max(starts)
+        if script_start < 0:
+            raise ValueError("Reviewed Shot Basket script could not be located.")
+        return _flow_header_entry(base[:script_start] + script + '\n' + base[component:], helper)
     if digest in current_art_revisions:
+        source = base
         # This exact revision has the current startup/read-ahead integration.
         # Replace the art script and mount anchor without rewinding that integration.
         start = source.index('(() => {\n  const media = [\n    { type: "image", label: "이미지" },')
@@ -1038,7 +1111,7 @@ def build_candidate(source: str, helper: str) -> str:
     header = 'let c;t[117]===a?c=t[118]:(c=(0,z.jsxs)(`div`,{className:`flex flex-row justify-between items-start px-8 pt-6 pb-4 w-full border-b border-gray-200 dark:border-gray-700`,children:[o,(0,z.jsx)(wG,{className:`mt-1 ml-4`,onClick:a,size:`icon`,variant:`ghost`,children:s})]}),t[117]=a,t[118]=c);let l;'
     styled_header = header.replace('let c;t[117]===a?', 'const hmbPopupOwned=Boolean(hmbUiScope);let c;t[117]?.[0]===a&&t[117]?.[1]===hmbPopupOwned?')
     styled_header = styled_header.replace('{className:', '{ref:header=>{if(header)window.__hmbStylePopupHeader?.(header,header.parentElement,{artworkOnly:true,enabled:hmbPopupOwned})},className:', 1)
-    return one(candidate, header, styled_header.replace('t[117]=a,', 't[117]=[a,hmbPopupOwned],'))
+    return _flow_header_entry(one(candidate, header, styled_header.replace('t[117]=a,', 't[117]=[a,hmbPopupOwned],')), helper)
 
 def approval_evidence() -> dict:
     """Exact reviewed capability evidence; Desktop and team release are separate."""
@@ -1052,7 +1125,7 @@ def approval_evidence() -> dict:
                        'The Local overlay requires separate launcher, request, and saved-workflow verification.',
      'source_sha256': '157e06c446d68d77bab30cba4578f5a71289da74d62c44c95b0b6ddd046edde6',
      'candidate_sha256': _SHOT_BASKET_CANDIDATE,
-     'helper_sha256': '67612a63afe072a654c2b2ce7c0ae98ffdce10f580799595c5542560c1c942bf',
+     'helper_sha256': '84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb',
      'verification_sha256': {
          'reports/sound-readonly-sync-local862-20261105/native/BUILD.json': 'a112f931f5449726b15d52b448cbe5defaf66d4761078c1ee53693bae571e747',
          'reports/sound-readonly-sync-local862-20261105/widget/browser-current-v2.log': '422cba7e4f06ad3189fd6d2bb1281fe844f0d57bc8600b895da03866812993b6',
@@ -1069,10 +1142,11 @@ def patch_editor_source(source: str, helper: str) -> tuple[str, dict]:
     evidence = approval_evidence()
     observed = tuple(hashlib.sha256(value.encode("utf-8")).hexdigest() for value in (source, result, helper))
     reviewed = tuple(evidence[key] for key in ("source_sha256", "candidate_sha256", "helper_sha256"))
-    previous = (*_REVIEWED_PREVIOUS_CANDIDATES, _SHOT_BASKET_BASE, _SHOT_BASKET_PREVIOUS_CANDIDATE,
+    previous = (*_REVIEWED_PREVIOUS_CANDIDATES, _SHOT_BASKET_BASE, _PRE_CONFIRM_BASE, *_PRE_CONFIRM_FINALS, _SHOT_BASKET_PREVIOUS_CANDIDATE,
                 _SHOT_BASKET_HEADER_PREVIOUS_CANDIDATE, _SHOT_BASKET_SPRITE_PREVIOUS_CANDIDATE,
                 _SHOT_BASKET_COMPACT_PREVIOUS_CANDIDATE, _SHOT_BASKET_STARTUP_PREVIOUS_CANDIDATE,
-                _SHOT_BASKET_FLICKER_PREVIOUS_CANDIDATE, _SHOT_BASKET_HEADER_FADE_PREVIOUS_CANDIDATE)
+                _SHOT_BASKET_FLICKER_PREVIOUS_CANDIDATE, _SHOT_BASKET_HEADER_FADE_PREVIOUS_CANDIDATE,
+                _SHOT_BASKET_EMBEDDED_FLOW, _SHOT_BASKET_PREVIOUS_FLOW, _SHOT_BASKET_PREVIOUS_FLOW_ENTRY)
     if observed != reviewed and not (observed[0] in (*previous, reviewed[1]) and observed[1:] == reviewed[1:]):
         evidence = {"status":"unvalidated", "structural_anchors":"matched", "live_renderer_verified":False, "deletion_verified":False}
     return result, evidence

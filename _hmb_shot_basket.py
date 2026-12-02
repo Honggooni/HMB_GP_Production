@@ -54,6 +54,8 @@ class _Session:
     receipts: dict[tuple, tuple[list[dict], dict]] = field(default_factory=dict)
     staged_videos: dict[tuple, dict[str, dict]] = field(default_factory=dict)
     browsing: set[tuple] = field(default_factory=set)
+    flow_map_ids: dict = field(default_factory=dict)
+    flow_window: Any = None
 
 
 def _session(engine: Any) -> _Session:
@@ -395,14 +397,13 @@ def _bind_prepared(engine: Any, flow: Any, kinds: dict, project: dict, projects:
         raise
 
 
-def _shot_state(kinds: dict, shot_uuid: str = "") -> tuple[dict, dict | None]:
-    state = kinds["image"]._current_state()
+def _shot_row(state: dict, shot_uuid: str = "") -> dict | None:
     routing = state.get("shot_routing") or {}
     target = shot_uuid or routing.get("active_shot_uuid")
     shot = next((row for row in routing.get("shots", []) if row.get("shot_uuid") == target), None)
     if shot_uuid and shot is None:
         raise BasketError("현재 작업의 샷을 다시 선택하세요.")
-    return state, shot
+    return shot
 
 
 def _node_ready(node: Any) -> bool:
@@ -454,7 +455,7 @@ def initial_seedance_shot(generator: Any, image: Any) -> str:
     return shot["shot_uuid"] if shot else ""
 
 
-def _status(flow: Any, kinds: dict, projects: list[dict], discovering: bool) -> dict:
+def _status(flow: Any, kinds: dict, projects: list[dict], discovering: bool, *, image_state: dict | None = None) -> dict:
     result = {
         "ok": True, "flow_name": getattr(flow, "name", ""), "project_id": "",
         "shot_uuid": "", "shots": [], "nodes": {kind: node.name for kind, node in kinds.items()},
@@ -468,7 +469,7 @@ def _status(flow: Any, kinds: dict, projects: list[dict], discovering: bool) -> 
         elif flow is not None and flow.nodes:
             result["status"] = "occupied"
         return result
-    state = kinds["image"]._current_state()
+    state = image_state if image_state is not None else kinds["image"]._current_state()
     target = marker["project_id"]
     shots = state["shot_routing"]["shots"]
     shot = _active_basket_shot(state, shots)
@@ -519,7 +520,7 @@ def _catalog(kinds: dict, image: dict, shot: dict, kind: str, query: str, offset
     channel_uuid = image["shot_routing"]["channel_uuid"]
     staged_results = {}
     if kind == "image":
-        rows = [row for row in image["assets"] if _image_selectable(row)]
+        rows = (row for row in image["assets"] if _image_selectable(row))
         selected = set(shot["selected_source_uids"])
     elif kind == "video":
         node = kinds[kind]
@@ -650,7 +651,7 @@ def _apply_images(node: Any, state: dict, shot: dict, items: list[dict]) -> list
         "edits": {"shot_routing": routing},
     }
     node.set_parameter_value(WIDGET_STATE_PARAMETER, _json_text(edit))
-    _, live = _shot_state({"image": node}, shot["shot_uuid"])
+    live = _shot_row(node._current_state(), shot["shot_uuid"])
     if live["selected_source_uids"] != desired:
         raise BasketError("이미지 선택 반영을 확인하지 못했습니다. 목록을 다시 확인하세요.")
     return results
@@ -904,7 +905,7 @@ def handle_workspace_request(engine: Any, request: dict) -> dict:
     if not isinstance(request, dict):
         raise BasketError("로동마트 요청 형식을 확인하세요.")
     action = _text(request.get("action"))
-    if action not in {"status", "prepare", "create", "catalog", "apply", "browse"}:
+    if action not in {"status", "prepare", "create", "catalog", "apply", "browse", "flow_map"}:
         raise BasketError("지원하지 않는 로동마트 요청입니다.")
     session = _session(engine)
     expected = _text(request.get("flow_name", ""), 512)
@@ -915,11 +916,25 @@ def handle_workspace_request(engine: Any, request: dict) -> dict:
                 or context.get_current_workflow_name() != expected_workflow):
             raise BasketError("작업공간이 바뀌었습니다. 로동마트를 다시 여세요.")
         flow = _active_flow(engine, expected, exact=action != "status")
+        if action == "flow_map":
+            if "native_view" in request:
+                key = _uuid(request.get("view_id"))
+                if not key or request["native_view"] not in ("open", "poll", "close"):
+                    raise BasketError("HMB Flow 창 요청을 확인하세요.")
+                from _hmb_flow_window import native_view_response
+                return native_view_response(flow, session, request, key, (expected_workflow, expected))
+            from _hmb_flow_map import flow_map_response
+            return flow_map_response(flow, session, request)
         kinds = _owned_nodes(engine, flow) if flow is not None else {}
         projects, discovering, notice = _project_options(
             session, foreground_status=action == "status" and request.get("prewarm") is not True
         ) if action in {"status", "prepare", "create"} else ([], False, "")
-        response = _status(flow, kinds, projects, discovering)
+        image_state = None
+        if kinds and action in {"catalog", "apply", "browse"}:
+            image = kinds["image"]
+            if image.metadata[_MARKER].get("reserved") is not True:
+                image_state = image._current_state()
+        response = _status(flow, kinds, projects, discovering, image_state=image_state)
         if response["status"] == "unavailable" and not response.get("message") and notice:
             response["message"] = notice
         if action == "status":
@@ -968,9 +983,10 @@ def handle_workspace_request(engine: Any, request: dict) -> dict:
         shot_uuid = _uuid(request.get("shot_uuid"))
         if not shot_uuid:
             raise BasketError("적용할 샷을 먼저 선택하세요.")
-        if response["status"] != "ready":
+        if response["status"] != "ready" or image_state is None:
             return {**response, "items": [], "next_offset": None}
-        state, shot = _shot_state(kinds, shot_uuid)
+        state = image_state
+        shot = _shot_row(state, shot_uuid)
         response["shot_uuid"] = shot_uuid
         request_id = _text(request.get("request_id", ""), 128)
         workspace_id = kinds["image"].metadata[_MARKER]["workspace_id"]

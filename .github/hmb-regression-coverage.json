@@ -55,6 +55,12 @@
       "required": true
     },
     {
+      "name": "HMB_Local_Launcher_All_Versions_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
       "name": "HMB_ImageAsset_Site_Settings_Regression.py",
       "mode": "ci",
       "coverage": "python_contract",
@@ -97,7 +103,7 @@
       "mode": "manual",
       "coverage": "host_browser",
       "required": true,
-      "reason": "Requires the Local Editor 0.130 overlay and a reviewed stock fixture to verify header integration and reconnect across every HMB node type."
+      "reason": "Requires a built Local overlay and a reviewed stock fixture to verify all HMB headers, Flow entry and safe refresh."
     },
     {
       "name": "HMB_Image_Bash_Owned_Editor_Browser_Regression.mjs",
@@ -257,15 +263,9 @@
       "required": true
     },
     {
-      "name": "HMB_Native_Connection_Manager_Regression.mjs",
+      "name": "HMB_Flow_Window_Session_Regression.py",
       "mode": "ci",
-      "coverage": "host_browser",
-      "required": true
-    },
-    {
-      "name": "HMB_Native_Connection_Readiness_Regression.mjs",
-      "mode": "ci",
-      "coverage": "host_browser",
+      "coverage": "python_contract",
       "required": true
     },
     {

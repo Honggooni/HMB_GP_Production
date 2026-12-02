@@ -353,7 +353,7 @@ class BlenderWorkerRegression(unittest.TestCase):
             job, result, process = self._run_job(
                 directory, scene, "render", width=384, height=240,
                 apply_marker_shaders=True,
-                marker_catalog_version=6,
+                marker_catalog_version=7,
                 marker_catalog_snapshot=json.loads(CATALOG.read_text(encoding="utf-8")),
                 marker_catalog_path=str(V5_CATALOG),
                 bindings=[
@@ -384,7 +384,7 @@ class BlenderWorkerRegression(unittest.TestCase):
             self.assertEqual(markers["Teal"]["rgb"], [0.0, 128 / 255, 128 / 255])
             self.assertEqual(markers["Brown"]["rgb"], [139 / 255, 69 / 255, 19 / 255])
             self.assertEqual(markers["Olive"]["rgb"], [128 / 255, 128 / 255, 0.0])
-            self.assertEqual(sidecar["marker_catalog_version"], 6)
+            self.assertEqual(sidecar["marker_catalog_version"], 7)
             for folder, name in (("frames", "preview"), ("depth", "depth"), ("motion", "motion")):
                 for index in (0, 1):
                     frame = directory / "render" / folder / (name + ".{:06d}.png".format(index))
@@ -419,27 +419,35 @@ class BlenderWorkerRegression(unittest.TestCase):
                 shutil.copytree(directory / "snapshot", destination / "snapshot", dirs_exist_ok=True)
 
     def test_extended_solid_colors_survive_pattern_render_path(self):
-        with tempfile.TemporaryDirectory(prefix="hmb-blender-palette-pattern-") as temporary:
-            directory = Path(temporary)
-            scene = self._make_scene(directory)
-            job, result, process = self._run_job(
-                directory, scene, "render", width=320, height=200,
-                start_frame=1, end_frame=1, apply_marker_shaders=True,
-                bindings=[
-                    {"full_dag_path": "|Cube", "color": "Cyan", "enabled": True},
-                    {"full_dag_path": "|PatternSky", "color": "Lavender", "enabled": True},
-                    {"full_dag_path": "|PatternFloor", "color": "Sky Grid", "enabled": True},
-                ],
-            )
-            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
-            self.assertTrue(result["ok"], result.get("error"))
-            self.assertEqual(result["render_profile"], "hmb_blender_eevee_world_patterns_v1")
-            with Image.open(Path(job["frames_folder"]) / "preview.000000.png") as image:
-                pixels = list(image.convert("RGB").get_flattened_data())
-                # Raw emission keeps the new solids distinct from the pure
-                # cyan Pattern ID and from one another in the mixed pass.
-                self.assertGreater(sum(max(abs(channel - expected) for channel, expected in zip(pixel, (0, 217, 217))) <= 2 for pixel in pixels), 100)
-                self.assertGreater(sum(max(abs(channel - expected) for channel, expected in zip(pixel, (184, 166, 217))) <= 2 for pixel in pixels), 100)
+        pairs = [
+            (("Cyan", (0, 217, 217)), ("Lavender", (184, 166, 217))),
+            (("Dusty Plum", (147, 107, 168)), ("Sage", (120, 162, 143))),
+        ]
+        for pair in pairs:
+            with self.subTest(pair=pair), tempfile.TemporaryDirectory(prefix="hmb-blender-palette-pattern-") as temporary:
+                self._check_palette_pair_with_pattern(Path(temporary), pair)
+
+    def _check_palette_pair_with_pattern(self, directory, pair):
+        scene = self._make_scene(directory)
+        job, result, process = self._run_job(
+            directory, scene, "render", width=320, height=200,
+            start_frame=1, end_frame=1, apply_marker_shaders=True,
+            bindings=[
+                {"full_dag_path": "|Cube", "color": pair[0][0], "enabled": True},
+                {"full_dag_path": "|PatternSky", "color": pair[1][0], "enabled": True},
+                {"full_dag_path": "|PatternFloor", "color": "Sky Grid", "enabled": True},
+            ],
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["render_profile"], "hmb_blender_eevee_world_patterns_v1")
+        with Image.open(Path(job["frames_folder"]) / "preview.000000.png") as image:
+            pixels = list(image.convert("RGB").get_flattened_data())
+            # Raw emission keeps the new solids distinct from the pure
+            # cyan Pattern ID and from one another in the mixed pass.
+            for name, expected_rgb in pair:
+                matching = sum(max(abs(channel - expected) for channel, expected in zip(pixel, expected_rgb)) <= 2 for pixel in pixels)
+                self.assertGreater(matching, 100, name)
 
     def test_job_palette_snapshot_survives_missing_file_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-job-palette-") as temporary:
@@ -451,13 +459,13 @@ class BlenderWorkerRegression(unittest.TestCase):
                 "bindings": [{"full_dag_path": "|Cube", "color": "Teal"}], "end_frame": 1,
             }
             job, result, process = self._run_job(
-                directory, scene, "snapshot", marker_catalog_version=6,
+                directory, scene, "snapshot", marker_catalog_version=snapshot["version"],
                 marker_catalog_path=str(directory / "removed.json"), **fields,
             )
             self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
             self.assertTrue(result["ok"], result.get("error"))
             sidecar = json.loads(Path(job["sidecar_path"]).read_text(encoding="utf-8"))
-            self.assertEqual(sidecar["marker_catalog_version"], 6)
+            self.assertEqual(sidecar["marker_catalog_version"], snapshot["version"])
             self.assertEqual(sidecar["markers"][0]["rgb"], [0, 128 / 255, 128 / 255])
             self.assertEqual(len(list(Path(job["frames_folder"]).glob("*.png"))), 1)
 

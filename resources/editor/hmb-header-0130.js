@@ -14,7 +14,7 @@ async function hmb130RefreshConnections(nodeName) {
       "HMBGetNodeConnectionsRequest", node, {timeoutMs:10000}), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (status.detached || !status.can_refresh) {
-      hmbNativeOpenConnections(nodeName);
+      z.warning("연결을 다시 적용할 수 없습니다", {description:status.details || "HMB Flow에서 연결을 확인해 주세요."});
       return;
     }
     const refreshed = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(
@@ -23,7 +23,7 @@ async function hmb130RefreshConnections(nodeName) {
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (refreshed.altered_workflow_state === true) hmbNativeConnectionDirty();
     if (refreshed.refresh_confirmed === true) z.success("연결 다시 적용 완료");
-    else hmbNativeOpenConnections(nodeName);
+    else z.warning("연결 재적용을 확인할 수 없습니다", {description:refreshed.details || "HMB Flow에서 연결을 확인해 주세요."});
   } catch (error) {
     if (epoch === hmbNativeStudioFlowEpoch) z.error("연결을 다시 적용하지 못했습니다", {description:hmb130ConnectionError(error)});
   } finally {

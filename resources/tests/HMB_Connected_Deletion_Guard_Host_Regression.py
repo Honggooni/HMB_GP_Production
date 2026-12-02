@@ -20,8 +20,9 @@ import sys
 import tempfile
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / "resources/tests")]
+TEST_ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", TEST_ROOT)).resolve()
+sys.path[:0] = [str(ROOT), str(TEST_ROOT / "resources/tests")]
 sys.dont_write_bytecode = True
 import HMB_Seedance_Execution_Mode_Host_Regression as harness
 
@@ -215,6 +216,95 @@ async def exercise(engine, _phase, out):
             patches.enter_context(mock.patch.object(migration, "schedule_loaded_flow_migrations", lambda *a: None))
             for key in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile"):
                 patches.enter_context(mock.patch.object(routing, key, lambda *a, **k: False))
+            flow = open_flow("DeletionGuardSDK")
+            def plan_for(*nodes):
+                return harness.send(engine, guard.HMBCheckNodeDeletionRequest(
+                    node_names=[n.name for n in nodes], confirm_libraries=True))
+
+            def commit(node, plan, confirmed=True):
+                return engine.ahandle_request(guard.HMBDeleteCheckedNodeRequest(
+                    node_name=node.name, check_token=plan.check_token, confirmed=confirmed))
+
+            guarded_types = {definition.class_name for definition in schema.nodes}
+            assert guarded_types == set(guard._LIBRARY_KINDS), guarded_types
+            kept = create("Library unaffected")
+            peer = create("Library wire")
+            wire(peer, kept)
+            for class_name, kind in guard._LIBRARY_KINDS.items():
+                node = create("Confirm " + kind)
+                node.metadata["node_type"] = class_name
+                if kind in guard._FIXED:
+                    clean = snapshot(engine)
+                    assert not plan_for(node).can_delete
+                    assert not (await engine.ahandle_request(DeleteNodeRequest(node_name=node.name))).succeeded()
+                    assert clean == snapshot(engine)
+                    node.metadata["node_type"] = "FutureHMBTool"
+                    await harness.asend(engine, DeleteNodeRequest(node_name=node.name))
+                    harness.record("fixed_" + kind + "_direct_and_checked_protection")
+                    continue
+                node.subscription = subscription("prompt")
+                node.deps = [kept]
+                wire(peer, node)
+                node.parameter_values["input"] = "old user edit"
+                before = snapshot(engine)
+                plan = plan_for(node)
+                assert plan.can_delete and plan.check_token, plan
+                item, = plan.confirmation["nodes"]
+                assert item["kind"] == kind and item["shots"] == ["Shot 1 · Kept shot"], item
+                assert {(r["source"], r["target"], r["kind"]) for r in item["connections"]} == {
+                    (peer.name, node.name, "wire"), (kept.name, node.name, "remote")}
+                assert snapshot(engine) == before
+                assert not (await commit(node, plan, False)).succeeded()
+                assert not (await engine.ahandle_request(DeleteNodeRequest(node_name=node.name))).succeeded()
+                assert snapshot(engine) == before
+                node.deps = []
+                assert not (await commit(node, plan)).succeeded()
+                node.deps = [kept]
+                plan = plan_for(node)
+                assert (await commit(node, plan)).succeeded()
+                after = snapshot(engine)
+                assert node.deleted_calls == 1 and node.name not in after["nodes"]
+                assert after["edges"] == {e for e in before["edges"] if node.name not in (e[0], e[2])}
+                assert after["nodes"][kept.name] == before["nodes"][kept.name]
+                again = create(node.name); again.metadata["node_type"] = class_name
+                assert again is not node and again.deps == [] and again.subscription is None
+                assert again.parameter_values.get("input") != "old user edit"
+                assert plan_for(again).confirmation["nodes"][0]["connections"] == []
+                assert not (await commit(again, plan)).succeeded()
+                assert (await commit(again, plan_for(again))).succeeded()
+                harness.record("confirmed_" + kind + "_cancel_stale_disconnect_fresh_readd",
+                               affected_shots=1, retained_sdk_wire=True, same_flow_remote=True)
+            await harness.asend(engine, DeleteConnectionRequest(source_node_name=peer.name, source_parameter_name="output",
+                                                               target_node_name=kept.name, target_parameter_name="input"))
+            for node in (kept, peer):
+                await harness.asend(engine, DeleteNodeRequest(node_name=node.name))
+            # Real product constructors, deletion hooks and actual palette
+            # recreation, in their own disposable workflow. No Resolve call.
+            for definition in schema.nodes:
+                cls = getattr(importlib.import_module(definition.class_name), definition.class_name)
+                library.register_lazy_node_type(definition.class_name, definition.metadata, lambda cls=cls: cls)
+            for class_name, kind in guard._LIBRARY_KINDS.items():
+                create_request = lambda: CreateNodeRequest(node_type=class_name, specific_library_name=schema.name,
+                    node_name="Product " + kind, initial_setup=True, create_error_proxy_on_failure=False)
+                real_name = harness.send(engine, create_request()).node_name
+                real = engine.node_manager.get_node_by_name(real_name)
+                plan = plan_for(real)
+                if kind in guard._FIXED:
+                    assert not plan.can_delete and not plan.check_token
+                    harness.record("product_constructor_" + kind + "_refresh_only")
+                    continue
+                assert plan.can_delete, (kind, plan.message, plan.blocked)
+                assert plan.confirmation["nodes"][0]["kind"] == kind
+                real.metadata["hmb_delete_fixture_note"] = "old instance"
+                assert (await commit(real, plan)).succeeded(), kind
+                again_name = harness.send(engine, create_request()).node_name
+                again = engine.node_manager.get_node_by_name(again_name)
+                assert again.name == real.name and again is not real and "hmb_delete_fixture_note" not in again.metadata
+                assert not (await commit(again, plan)).succeeded()
+                assert (await commit(again, plan_for(again))).succeeded()
+                harness.record("product_constructor_" + kind + "_confirmed_delete_and_palette_recreate")
+            await harness.asend(engine, guard.HMBPrepareWorkflowTransitionRequest())
+            view.close()
             flow = open_flow("DeletionGuardSDK")
             source, target = create("connected source"), create("connected target")
             edge = wire(source, target)
@@ -1272,7 +1362,19 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hmb-connected-deletion-") as temp:
         env = {key: str(Path(temp) / key) for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY")}
         for value in env.values(): Path(value).mkdir(parents=True, exist_ok=True)
-        with mock.patch.dict(os.environ, env), mock.patch.object(socket, "create_connection", harness.deny):
+        native_connect = socket.socket.connect
+
+        def isolated_connect(sock, address):
+            # Windows asyncio constructs its internal wake-up socket pair
+            # through a temporary loopback listener in this stdlib function.
+            if sys._getframe(1).f_code is getattr(getattr(socket, "_fallback_socketpair", None), "__code__", None):
+                return native_connect(sock, address)
+            return harness.deny()
+
+        with (mock.patch.dict(os.environ, env),
+              mock.patch.object(socket, "create_connection", harness.deny),
+              mock.patch.object(socket.socket, "connect", isolated_connect),
+              mock.patch.object(socket.socket, "connect_ex", harness.deny)):
             from griptape_nodes.retained_mode.engine import engine_scope
             logging.disable(logging.CRITICAL)
             passed = False
@@ -1286,7 +1388,7 @@ def main():
                     provider_or_paid_calls=0, forbidden_execution_attempts=len(harness.ATTEMPTS),
                     source_sha256={name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
                         for name in ("_hmb_deletion_guard.py", "_hmb_library_bootstrap.py")},
-                    scope="Installed native SDK; retained synthetic nodes and all current HMB metadata types; no live desktop, provider or render")
+                    scope="Installed native SDK; retained synthetic fixtures plus all 11 product constructors; no live desktop, provider or render")
                 (out / "connected-deletion-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 logging.shutdown()
     print(json.dumps(dict(passed=True, cases=len(harness.RESULTS), paid_calls=0)))

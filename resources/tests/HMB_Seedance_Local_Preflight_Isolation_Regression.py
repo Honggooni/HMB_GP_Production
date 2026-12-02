@@ -1,6 +1,7 @@
 """Local render admission preserves independent shots and existing paid tasks."""
 from __future__ import annotations
 import asyncio
+from hashlib import sha256
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,20 @@ def node(error=None, *, existing=False):
     return value
 
 class LocalPreflightTests(unittest.TestCase):
+    def test_exact_managed_agent_record_reaches_generator_admission(self):
+        value = node()
+        text = "The approved prompt for this Shot"
+        output_hash = sha256(text.encode()).hexdigest()
+        result = {"status": "succeeded", "run_id": "fixture-run", "output_sha256": output_hash}
+        record = {"result": result, "text": text, "shot": {"shot_uuid": "shot-2"}}
+        source = SimpleNamespace(_hmb_agent_shot_result=mock.Mock(return_value=record))
+        value._manual_agent_prompt_source = lambda: source
+        value._hmb_managed_agent_request = {"source": source, "record": record,
+                                            "channel_uuid": "fixture-channel", "shot_uuid": "shot-2"}
+        with mock.patch.object(t.HMBSeedanceGeneration, "_assert_managed_prompt_current"):
+            t.HMBSeedanceGeneration._assert_agent_result_available(value)
+        self.assertEqual(value._hmb_expected_agent_result, (id(source), result["run_id"], output_hash))
+
     def test_upstream_resolve_can_never_silently_change_the_clicked_image_order(self):
         value = node()
         active = ('channel', 'shot-3')
@@ -196,6 +211,7 @@ class LocalPreflightTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'SOURCE_SHOT_IDENTITY_MISMATCH'):
                         asyncio.run(value._await_render_source_read(read))
                 read.assert_called_once()
+                value._publish_generation_preview.assert_called_once_with("source_preparing", generation_id="")
 
     def test_source_wait_distinguishes_timeout_and_invalid_media(self):
         value = node()

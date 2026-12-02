@@ -402,9 +402,262 @@ try {
   await page.waitForFunction(() => document.querySelectorAll("[data-prompt-shot]").length === 5);
   assert.equal(await recoveryField.inputValue(), "Independent draft");
   assert.equal(await page.locator(".center").count(), 1);
+
+  await page.evaluate(raw => window.start(raw), fixture);
+  const expandedKeys = ["PROJECT_STYLE_LOOK", "SCENE_CONTEXT", "EMOTION_INTENT", "PRESERVED_TEXT", "VIDEO_VFX"];
+  const pencil = key => page.locator(`[data-prompt-expand-text="${key}"]`);
+  const panel = key => page.locator(`[data-prompt-expanded-editor="${key}"]`);
+  const editor = key => panel(key).locator("textarea");
+  const inline = key => page.locator(`textarea[data-text-key="${key}"]`);
+  const firstKey = expandedKeys[0];
+  const allPanels = page.locator("[data-prompt-expanded-editor]");
+  const activePanel = page.locator("[data-prompt-expanded-editor][data-active]");
+  const geometryOf = async keys => Object.fromEntries(await Promise.all(keys.map(async key =>
+    [key, await panel(key).boundingBox()])));
+  const expectActive = async key => {
+    assert.equal(await activePanel.count(), 1);
+    assert.equal(await activePanel.getAttribute("data-prompt-expanded-editor"), key);
+  };
+  const raiseViaPencil = async key => {
+    if (await activePanel.getAttribute("data-prompt-expanded-editor") !== key) await pencil(key).press("Enter");
+    await expectActive(key);
+  };
+  const dragBy = async (point, dx, dy) => {
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    await page.mouse.move(point.x + dx, point.y + dy, { steps: 5 });
+    await page.mouse.up();
+  };
+  const assertHeaderControlGeometry = async () => {
+    const controls = await allPanels.locator("[data-prompt-expanded-size], [data-prompt-expanded-close]").evaluateAll(buttons =>
+      buttons.map(button => {
+        const header = button.closest("header");
+        const headerStyle = getComputedStyle(header);
+        const headerRect = header.getBoundingClientRect();
+        const box = button.getBoundingClientRect();
+        const svg = button.querySelector("svg");
+        const icon = svg?.getBoundingClientRect();
+        const headerContentCenter = (headerRect.top + parseFloat(headerStyle.borderTopWidth) + parseFloat(headerStyle.paddingTop)
+          + headerRect.bottom - parseFloat(headerStyle.borderBottomWidth) - parseFloat(headerStyle.paddingBottom)) / 2;
+        return {
+          buttonSize: [box.width, box.height],
+          iconSize: icon ? [icon.width, icon.height] : [],
+          iconOffset: icon ? [icon.x + icon.width / 2 - box.x - box.width / 2, icon.y + icon.height / 2 - box.y - box.height / 2] : [],
+          headerOffsetY: box.y + box.height / 2 - headerContentCenter,
+          iconAriaHidden: svg?.getAttribute("aria-hidden"),
+        };
+      }));
+    assert.equal(controls.length, 10);
+    for (const control of controls) {
+      assert.deepEqual(control.buttonSize, [38, 38]);
+      assert.deepEqual(control.iconSize, [22, 22]);
+      assert.deepEqual(control.iconOffset, [0, 0]);
+      assert.ok(Math.abs(control.headerOffsetY) <= 0.5, JSON.stringify(control));
+      assert.equal(control.iconAriaHidden, "true");
+    }
+  };
+
+  const pencils = await page.locator("[data-prompt-expand-text]").evaluateAll(buttons =>
+    buttons.map(button => [button.dataset.promptExpandText, button.offsetWidth, button.offsetHeight]));
+  assert.deepEqual(pencils, expandedKeys.map(key => [key, 24, 24]));
+  await pencil(firstKey).press("Enter");
+  const sharedBar = page.locator(".hmb-prompt-expanded-fields, [data-prompt-expand-shortcut]");
+  assert.equal(await sharedBar.count(), 0);
+  assert.equal(await pencil(firstKey).getAttribute("aria-expanded"), "true");
+  assert.equal(await editor(firstKey).evaluate(field => document.activeElement === field), true);
+  const sourceHeight = (await inline(firstKey).boundingBox()).height;
+  const initialEditorHeight = (await editor(firstKey).boundingBox()).height;
+  const screen = page.viewportSize();
+  assert.ok(initialEditorHeight >= Math.min(sourceHeight * 5, screen.height - 150) - 2,
+    `The default expanded editor should target five inline heights. Inline=${sourceHeight}, expanded=${initialEditorHeight}`);
+  const firstGeometry = await panel(firstKey).boundingBox();
+  const peers = expandedKeys.slice(1);
+  for (const key of peers) await pencil(key).press("Enter");
+  assert.equal(await allPanels.count(), 5);
+  assert.equal(await sharedBar.count(), 0, "Opening all five editors must not add a shared selection bar.");
+  assert.equal(await page.locator("[data-prompt-expanded-editor]:visible").count(), 5);
+  await assertHeaderControlGeometry();
+  assert.deepEqual(await panel(firstKey).boundingBox(), firstGeometry, "Opening other windows must leave the first window in place.");
+  const lastKey = expandedKeys.at(-1);
+  await expectActive(lastKey);
+
+  const peerGeometry = await geometryOf(peers);
+  await pencil(lastKey).press("Enter");
+  await expectActive(expandedKeys.at(-2));
+  assert.equal(await panel(lastKey).evaluate(root => {
+    const level = Number(root.style.zIndex);
+    return [...root.parentElement.children].every(peer => peer === root || Number(peer.style.zIndex) > level);
+  }), true, "Activating the open field's pencil again sends its topmost window behind all peers.");
+  assert.deepEqual(await geometryOf(expandedKeys), { [firstKey]: firstGeometry, ...peerGeometry });
+  await raiseViaPencil(lastKey);
+  assert.deepEqual(await geometryOf(expandedKeys), { [firstKey]: firstGeometry, ...peerGeometry });
+  const overlaps = box => firstGeometry.x < box.x + box.width && firstGeometry.x + firstGeometry.width > box.x
+    && firstGeometry.y < box.y + box.height && firstGeometry.y + firstGeometry.height > box.y;
+  assert.ok(Object.values(peerGeometry).some(overlaps), "The independent default windows may overlap like desktop windows.");
+  const moveBar = panel(firstKey).locator("[data-prompt-expanded-move]");
+  const exposed = await moveBar.evaluate(bar => {
+    const box = bar.getBoundingClientRect();
+    for (let y = Math.max(0, box.top) + 5; y < Math.min(innerHeight, box.bottom) - 5; y += 5) {
+      for (let x = Math.max(0, box.left) + 7; x < Math.min(innerWidth, box.right) - 7; x += 7) {
+        const top = document.elementFromPoint(x, y);
+        if (bar.contains(top) && !top.closest("button")) return { x, y };
+      }
+    }
+    return null;
+  });
+  assert.ok(exposed, "An older, overlapping titlebar must have an exposed click target.");
+  await page.mouse.click(exposed.x, exposed.y);
+  await expectActive(firstKey);
+  assert.equal(await editor(firstKey).evaluate(field => document.activeElement === field), true,
+    "Selecting a window by its titlebar directs typing to that window's textarea.");
+  const activeOnTop = await panel(firstKey).evaluate(root => {
+    const box = root.getBoundingClientRect();
+    return root.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  });
+  assert.equal(activeOnTop, true);
+  const dx = firstGeometry.x + firstGeometry.width + 70 < screen.width ? 46 : -46;
+  const dy = firstGeometry.y + firstGeometry.height + 90 < screen.height ? 38 : -38;
+  await dragBy(exposed, dx, dy);
+  const moved = await panel(firstKey).boundingBox();
+  assert.ok(Math.abs(moved.x - firstGeometry.x - dx) <= 1 && Math.abs(moved.y - firstGeometry.y - dy) <= 1);
+  assert.deepEqual([moved.width, moved.height], [firstGeometry.width, firstGeometry.height]);
+  assert.deepEqual(await geometryOf(peers), peerGeometry);
+
+  const grip = await panel(firstKey).locator("[data-prompt-expanded-resize]").boundingBox();
+  assert.ok(grip);
+  await dragBy({ x: grip.x + grip.width / 2, y: grip.y + grip.height / 2 }, -65, -47);
+  const resized = await panel(firstKey).boundingBox();
+  assert.ok(Math.abs(resized.width - moved.width + 65) <= 1 && Math.abs(resized.height - moved.height + 47) <= 1);
+  assert.deepEqual([resized.x, resized.y], [moved.x, moved.y]);
+  assert.deepEqual(await geometryOf(peers), peerGeometry);
+  const maximize = panel(firstKey).locator("[data-prompt-expanded-size]");
+  const closeFirst = panel(firstKey).locator("[data-prompt-expanded-close]");
+  const closeLabel = `${await inline(firstKey).getAttribute("aria-label")} 닫기`;
+  const sizeGlyph = maximize.locator("svg path");
+  const overlappingSquares = "M9 5h10v10M5 9h10v10H5z";
+  assert.equal(await sizeGlyph.getAttribute("d"), overlappingSquares);
+  assert.equal(await maximize.getAttribute("aria-label"), "최대화");
+  assert.equal(await maximize.getAttribute("aria-pressed"), "false");
+  assert.equal(await closeFirst.getAttribute("aria-label"), closeLabel);
+  await maximize.click();
+  const maximized = await panel(firstKey).boundingBox();
+  assert.notEqual(await panel(firstKey).getAttribute("data-maximized"), null);
+  assert.equal(await maximize.getAttribute("aria-label"), "이전 크기로 복원");
+  assert.equal(await maximize.getAttribute("aria-pressed"), "true");
+  assert.equal(await closeFirst.getAttribute("aria-label"), closeLabel);
+  assert.equal(await sizeGlyph.getAttribute("d"), overlappingSquares, "The approved icon is identical in both size states.");
+  await assertHeaderControlGeometry();
+  assert.ok(maximized.width >= screen.width - 70 && maximized.height >= screen.height - 150);
+  assert.equal(maximized.y, 14, "A maximized editor keeps only the viewport margin above it.");
+  assert.equal(await page.locator("[data-prompt-expanded-editor]:visible").count(), 5,
+    "Maximizing a window keeps the other windows restored behind it.");
+  assert.deepEqual(await geometryOf(peers), peerGeometry);
+  await maximize.click();
+  assert.equal(await panel(firstKey).getAttribute("data-maximized"), null);
+  assert.equal(await maximize.getAttribute("aria-label"), "최대화");
+  assert.equal(await maximize.getAttribute("aria-pressed"), "false");
+  assert.equal(await sizeGlyph.getAttribute("d"), overlappingSquares);
+  assert.deepEqual(await panel(firstKey).boundingBox(), resized, "Restore returns the individually moved and resized bounds.");
+  assert.deepEqual(await geometryOf(peers), peerGeometry);
+  for (const [index, key] of expandedKeys.entries()) {
+    await raiseViaPencil(key);
+    assert.equal(await editor(key).getAttribute("maxlength"), await inline(key).getAttribute("maxlength"));
+    const value = `확장 입력 ${index + 1} {literal}\n@image1`;
+    await editor(key).fill(value);
+    assert.equal(await inline(key).inputValue(), value);
+    await page.waitForFunction(({ key, value }) => window.latest.text?.[key] === value, { key, value });
+  }
+  assert.equal(await allPanels.count(), 5, "Editing retains all independently opened panels.");
+
+  const inlineDraft = "원래 입력란에서 쓴 문장";
+  await inline(firstKey).evaluate((field, value) => {
+    field.value = value;
+    field.dispatchEvent(new InputEvent("input", { bubbles: true, data: value }));
+  }, inlineDraft);
+  assert.equal(await editor(firstKey).inputValue(), inlineDraft);
+  await page.waitForFunction(({ key, value }) => window.latest.text?.[key] === value, { key: firstKey, value: inlineDraft });
+
+  const prior = await inline(firstKey).inputValue();
+  const composing = await editor(firstKey).evaluate(async (field, key) => {
+    const before = window.changes;
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "ㅎ" }));
+    field.value = "한글 입력 중";
+    field.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true, data: field.value }));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    return {
+      inline: document.querySelector(`textarea[data-text-key="${key}"]`).value,
+      saved: window.latest.text[key],
+      publications: window.changes - before,
+    };
+  }, firstKey);
+  assert.deepEqual(composing, { inline: "한글 입력 중", saved: prior, publications: 0 });
+  await editor(firstKey).evaluate(field => {
+    field.value = "한글 원문\n[Dialogue] 그대로";
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: field.value }));
+  });
+  const completedText = "한글 원문\n[Dialogue] 그대로";
+  await page.waitForFunction(({ key, value }) => window.latest.text?.[key] === value, { key: firstKey, value: completedText });
+  assert.equal(await inline(firstKey).inputValue(), completedText);
+
+  const rejectPaneWrite = async () => {
+    await page.waitForFunction(key => document.querySelector(`[data-prompt-expanded-editor="${key}"] textarea`)?.readOnly, firstKey);
+    const result = await editor(firstKey).evaluate(async (field, key) => {
+      const before = window.changes;
+      field.value = "must not overwrite the active Shot";
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, data: field.value }));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return { saved: window.latest.text[key], publications: window.changes - before };
+    }, firstKey);
+    assert.deepEqual(result, { saved: completedText, publications: 0 });
+    assert.equal(await inline(firstKey).inputValue(), completedText);
+  };
+  await page.evaluate(() => window.controller.update({ ...window.props(window.latest), disabled: true }));
+  await rejectPaneWrite();
+  await page.evaluate(shot => window.controller.update({
+    ...window.props(window.latest), ui_options: { shot_status_revision: 1, shot_edit_locks: [shot] },
+  }), shots[0]);
+  await page.waitForFunction(() => Boolean(document.querySelector(".prompt-shot-content[data-render-locked]")));
+  await rejectPaneWrite();
+  await page.evaluate(() => window.controller.update({
+    ...window.props(window.latest), ui_options: { shot_status_revision: 2, shot_edit_locks: [] },
+  }));
+  await page.waitForFunction(key => !document.querySelector(`[data-prompt-expanded-editor="${key}"] textarea`).readOnly, firstKey);
+  const finalGeometry = await geometryOf(expandedKeys);
+  for (const [index, key] of [...expandedKeys].reverse().entries()) {
+    await raiseViaPencil(key);
+    if (index === 0) await editor(key).press("Escape");
+    else await panel(key).locator("[data-prompt-expanded-close]").click();
+    assert.equal(await allPanels.count(), 4 - index);
+    assert.equal(await pencil(key).getAttribute("aria-expanded"), "false");
+    const remaining = expandedKeys.slice(0, 4 - index);
+    assert.deepEqual(await geometryOf(remaining), Object.fromEntries(remaining.map(remainingKey =>
+      [remainingKey, finalGeometry[remainingKey]])), "Closing a window must leave the rest in place.");
+  }
+  assert.equal(await inline(firstKey).inputValue(), completedText);
+  for (const key of expandedKeys.slice(1)) {
+    await pencil(key).click();
+    assert.equal(await panel(key).isVisible(), true);
+    await panel(key).locator("[data-prompt-expanded-close]").click();
+  }
+
+  await pencil(firstKey).press("Enter");
+  await editor(firstKey).evaluate(field => { window.retiredExpandedEditor = field; });
+  await choose(1);
+  assert.equal(await allPanels.count(), 0);
+  const otherShotValue = await inline(firstKey).inputValue();
+  await page.evaluate(() => {
+    const field = window.retiredExpandedEditor;
+    field.value = "stale expanded editor";
+    field.dispatchEvent(new InputEvent("input", { bubbles: true, data: field.value }));
+    delete window.retiredExpandedEditor;
+  });
+  assert.equal(await inline(firstKey).inputValue(), otherShotValue);
+  await choose(0);
+  assert.equal(await inline(firstKey).inputValue(), completedText);
+
   assert.equal(externalRequests, 0);
   assert.deepEqual(failures, []);
-  console.log("HMB Prompt multi Shot browser: PASS (5 independent touch tabs, 5 editor groups, saved sizes/new 1490×1544px default across zoom, VFX reachable, Korean IME/caret, exact echo callback/disabled/draft/source guards, 25 identical props cause 0 publications/mutations; external requests 0)");
+  console.log("HMB Prompt multi Shot browser: PASS (5 independent touch tabs; overlapping editor windows without a shared selection bar, pointer activation/move/resize, pencil stacking, maximize/restore, live edits, IME, lock/disabled protection, isolated closing and Shot switch; native sizing, VFX, echo guards and no external requests)");
 } finally {
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

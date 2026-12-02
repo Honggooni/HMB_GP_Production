@@ -15,18 +15,17 @@ const COLOR_RGB = {
   Beige: [219, 199, 163],
   Lavender: [184, 166, 217],
   Olive: [128, 128, 0],
+  "Dusty Plum": [147, 107, 168],
+  Sage: [120, 162, 143],
 };
 
 const FALLBACK_ACTOR_MARKER_OPTIONS = [
   "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
 ];
-const FALLBACK_GHOST_MARKER_OPTIONS = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive"];
-const MARKER_CATALOG_VERSION = 6;
-const MARKER_LABELS_KO = { Teal: "틸", Brown: "브라운", Olive: "올리브" };
+const FALLBACK_GHOST_MARKER_OPTIONS = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"];
+const MARKER_CATALOG_VERSION = 7;
+const MARKER_LABELS_KO = { Teal: "틸", Brown: "브라운", Olive: "올리브", "Dusty Plum": "더스티 플럼", Sage: "세이지" };
 
-function markerDisplayName(name, language) {
-  return language === "ko" && Object.hasOwn(MARKER_LABELS_KO, name) ? MARKER_LABELS_KO[name] : name;
-}
 const FALLBACK_PATTERN_MARKER_OPTIONS = [
   "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern",
 ];
@@ -6152,6 +6151,7 @@ export function hmbNormalizePickerMarkerCatalog(markerCatalog) {
   const supported = object.length === FALLBACK_PATTERN_MARKER_OPTIONS.length && (
     (actor.length === 7 && ghost.length === 3)
     || (actor.length === 8 && ghost.length === 4)
+    || (actor.length === 10 && ghost.length === 5)
     || (actor.length === FALLBACK_ACTOR_MARKER_OPTIONS.length && ghost.length === FALLBACK_GHOST_MARKER_OPTIONS.length)
   );
   // Earlier catalogs are prefixes of each solid group. Append only the missing
@@ -6209,8 +6209,9 @@ export function hmbPickerMarkerAllowsRepeat(name, markerCatalog) {
 
 function markerRgb(name, markerCatalog) {
   const row = markerCatalogRows(markerCatalog).find((item) => clean(item?.name) === clean(name));
+  if (row?.kind !== "solid") return null;
   const source = Array.isArray(row?.rgb) && row.rgb.length === 3 ? row.rgb : COLOR_RGB[name];
-  if (!Array.isArray(source) || source.length !== 3) return [100, 116, 139];
+  if (!Array.isArray(source) || source.length !== 3 || !source.every(Number.isFinite)) return null;
   return source.map((channel) => {
     const numeric = Number(channel);
     const scaled = numeric >= 0 && numeric <= 1 ? numeric * 255 : numeric;
@@ -6218,12 +6219,22 @@ function markerRgb(name, markerCatalog) {
   });
 }
 
+function markerHex(name, markerCatalog) {
+  const rgb = markerRgb(name, markerCatalog);
+  return rgb ? "#" + rgb.map(channel => channel.toString(16).padStart(2, "0")).join("").toUpperCase() : "";
+}
+
+export function hmbPickerMarkerLabel(name, language, markerCatalog, hex = markerHex(name, markerCatalog)) {
+  const label = language === "ko" && Object.hasOwn(MARKER_LABELS_KO, name) ? MARKER_LABELS_KO[name] : name;
+  return hex ? `${label} · ${hex}` : (label || "");
+}
+
 export function hmbPickerColorStyle(name, markerCatalog) {
   if (name === "Direction Checker") return "background-color:#000;background-image:linear-gradient(45deg,#fff 25%,transparent 25%),linear-gradient(-45deg,#fff 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#fff 75%),linear-gradient(-45deg,transparent 75%,#fff 75%);background-size:10px 10px;background-position:0 0,0 5px,5px -5px,-5px 0";
   if (name === "Sky Grid") return "background-color:#5cb8ff;background-image:linear-gradient(rgba(255,255,255,.9) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.9) 1px,transparent 1px);background-size:7px 7px";
   if (name === "Floor Grid") return "background-color:#ad925f;background-image:linear-gradient(#ffe9a6 1px,transparent 1px),linear-gradient(90deg,#ffe9a6 1px,transparent 1px);background-size:7px 7px";
   if (name === "Position Pattern") return "background:conic-gradient(from 45deg,#ff4d4d 0 25%,#52d68b 0 50%,#4a74ff 0 75%,#ffe04a 0)";
-  const rgb = markerRgb(name, markerCatalog);
+  const rgb = markerRgb(name, markerCatalog) || [100, 116, 139];
   return `background:rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
 }
 
@@ -11706,6 +11717,11 @@ export function hmbPatchPickerOutlinerFeedback(container, state, locked = false)
 
 export function hmbApplyPickerPaletteSelectionToDom(container, state, locked = false) {
   const selectedNode = hmbPickerSelectedOutlinerNode(state);
+  const label = container?.querySelector?.("[data-selected-marker-label]");
+  if (label) {
+    const text = hmbPickerMarkerLabel(state.selected_color, state.language, state.marker_catalog);
+    if (label.textContent !== text) label.textContent = text;
+  }
   for (const button of container?.querySelectorAll?.("[data-color]") || []) {
     const active = clean(button.getAttribute?.("data-color")) === clean(state?.selected_color);
     if (active) button.classList?.add?.("active");
@@ -13009,6 +13025,12 @@ function hmbNativeUiImplementation(container, props) {
   // closure may retain it. Every post-mount interaction consults
   // pickerLocalInteractionLocked() against the current regional state.
   const initialLocked = runningOperation;
+  function solidPaletteButton(name, groupLabel, scope = "") {
+    const hex = markerHex(name, state.marker_catalog);
+    const label = hmbPickerMarkerLabel(name, state.language, state.marker_catalog, hex);
+    const title = scope ? `${label} · ${scope}` : label;
+    return `<button type="button" class="palette-button ${state.selected_color === name ? "active" : ""}" data-color="${escapeHtml(name)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(`${groupLabel}: ${title}`)}" style="background:${hex || '#64748B'}" ${initialLocked || !selectedNode ? "disabled" : ""}><span class="palette-hex">${hex}</span></button>`;
+  }
   const bindings = selectedBindings(state, 1);
   const frameMetadata = selectedFrameMetadata(state, video, selectedSlot);
   const selectedNode = hmbPickerAllOutlinerNodes(state).find((item) => clean(item.full_path) === state.selected_outliner_path) || null;
@@ -13251,8 +13273,12 @@ function hmbNativeUiImplementation(container, props) {
       .hmbvp[data-theme] .camera-menu{background:linear-gradient(180deg,var(--hmb-panel-top),var(--hmb-panel-bottom));border-color:var(--hmb-line);box-shadow:0 8px 18px rgba(0,0,0,.5)}
       .hmbvp[data-theme] .camera-menu button:hover,.hmbvp[data-theme] .camera-menu button.active{background:var(--hmb-hover)}
       .hmbvp[data-theme] .palette-button.active{border-color:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.65)}
-      .hmbvp .palette-grid[data-palette-kind="actor"]{flex-wrap:nowrap;gap:clamp(1px,.25cqw,4px)}
-      .hmbvp .palette-grid[data-palette-kind="actor"]>.palette-button{min-width:0;flex:0 1 20px}
+      .hmbvp .palette-group:has(.palette-hex){grid-template-columns:repeat(auto-fill,minmax(49px,1fr));gap:3px}
+      .hmbvp .palette-group:has(.palette-hex)>.palette-label{grid-column:span 2}
+      .hmbvp .palette-grid:has(.palette-hex){display:contents}
+      .hmbvp .palette-button:has(.palette-hex){width:100%;height:27px;display:flex;align-items:flex-end;overflow:hidden}
+      .hmbvp .palette-hex{width:100%;background:#192129;color:#f1f5f8;font:10px/13px monospace;text-align:center;pointer-events:none}
+      .hmbvp [data-selected-marker-label]{margin-left:auto;font-variant-numeric:tabular-nums}
       .hmbvp[data-theme] .radio-row input,.hmbvp[data-theme] .setting-checks input{accent-color:var(--hmb-accent)}
       .hmbvp .app-header{border-radius:10px 10px 0 0}
 
@@ -13324,14 +13350,14 @@ function hmbNativeUiImplementation(container, props) {
           <div class="panel-title">${escapeHtml(tr.outliner)} <small>(${escapeHtml(tr.filteredPolygon)})</small></div>
           <div class="outliner-palette">
             <div class="palette-head">
-              <div class="palette-group"><div class="palette-label">${escapeHtml(tr.presetActor)}</div><div class="palette-grid" data-palette-kind="actor">${actorOptions.map((name) => `<button type="button" class="palette-button ${state.selected_color === name ? "active" : ""}" data-color="${escapeHtml(name)}" title="${escapeHtml(markerDisplayName(name, state.language))}" aria-label="${escapeHtml(`${tr.presetActor}: ${markerDisplayName(name, state.language)}`)}" style="${hmbPickerColorStyle(name, state.marker_catalog)}" ${initialLocked || !selectedNode ? "disabled" : ""}></button>`).join("")}</div></div>
-              <div class="palette-group"><div class="palette-label" title="${escapeHtml(tr.presetGhostScope)}">${escapeHtml(tr.presetGhost)}</div><div class="palette-grid" data-palette-kind="ghost" data-palette-scope="actor-background">${ghostOptions.map((name) => `<button type="button" class="palette-button ${state.selected_color === name ? "active" : ""}" data-color="${escapeHtml(name)}" title="${escapeHtml(`${markerDisplayName(name, state.language)} · ${tr.presetGhostScope}`)}" aria-label="${escapeHtml(`${tr.presetGhost}: ${markerDisplayName(name, state.language)}. ${tr.presetGhostScope}`)}" style="${hmbPickerColorStyle(name, state.marker_catalog)}" ${initialLocked || !selectedNode ? "disabled" : ""}></button>`).join("")}</div></div>
+              <div class="palette-group"><div class="palette-label">${escapeHtml(tr.presetActor)}</div><div class="palette-grid" data-palette-kind="actor">${actorOptions.map((name) => solidPaletteButton(name, tr.presetActor)).join("")}</div></div>
+              <div class="palette-group"><div class="palette-label" title="${escapeHtml(tr.presetGhostScope)}">${escapeHtml(tr.presetGhost)}</div><div class="palette-grid" data-palette-kind="ghost" data-palette-scope="actor-background">${ghostOptions.map((name) => solidPaletteButton(name, tr.presetGhost, tr.presetGhostScope)).join("")}</div></div>
               <div class="palette-group"><div class="palette-label">${escapeHtml(tr.presetObject)}</div><div class="palette-grid" data-palette-kind="object">${objectOptions.map((name) => `<span class="palette-pattern-chip"><button type="button" class="palette-button ${state.selected_color === name ? "active" : ""}" data-color="${escapeHtml(name)}" title="${escapeHtml(name)}" aria-label="${escapeHtml(`${tr.presetObject}: ${name}`)}" ${initialLocked || !selectedNode ? "disabled" : ""}></button><span class="palette-pattern-visual" aria-hidden="true" style="${hmbPickerColorStyle(name, state.marker_catalog)}"></span></span>`).join("")}</div></div>
             </div>
           </div>
           <div class="outliner-toolbar"><input id="outliner-search" class="search-input" value="${escapeHtml(state.outliner_search)}" placeholder="${escapeHtml(tr.search)}" aria-label="${escapeHtml(tr.search)}"/></div>
           <style>.hmbvp .depth-range-settings{display:flex;flex-direction:column;gap:6px;padding:9px;border-top:1px solid var(--hmb-line-soft,#303947);font-size:11px;flex-shrink:0}.hmbvp .depth-range-settings[hidden]{display:none}.hmbvp .depth-range-settings select{min-height:30px;background:#0d1420;color:inherit;border:1px solid var(--hmb-line-soft,#303947);border-radius:4px;padding:4px}</style>
-          <div class="column-head"><span>${escapeHtml(tr.name)}</span></div>
+          <div class="column-head"><span>${escapeHtml(tr.name)}</span><span data-selected-marker-label>${escapeHtml(hmbPickerMarkerLabel(state.selected_color, state.language, state.marker_catalog))}</span></div>
           <div class="outliner-scroll nowheel">${outlinerHtml(state, bindings, tr, initialLocked, outlinerRenderOptions)}</div>
           <div class="depth-range-settings" ${depthChecked ? "" : "hidden"}><label for="depth-distance-range">${escapeHtml(tr.depthRange)}</label><select id="depth-distance-range" ${initialLocked ? "disabled" : ""}>${[["close", tr.depthClose], ["middle", tr.depthMiddle], ["far", tr.depthFar]].map(([value, label]) => `<option value="${value}" ${state.depth_settings.range === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}</select></div>
         </section>

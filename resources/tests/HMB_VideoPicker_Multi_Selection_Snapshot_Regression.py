@@ -179,8 +179,9 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-multi-snapshot-") as tempora
     assert cloned_many["slot_assignments"] == many_state["slot_assignments"]
     many_job = node._selected_slot_job_bindings(cloned_many, 1)
     assert len(many_job) == 128
-    assert {item["color"] for item in many_job} == set(picker.MARKER_ORDER)
-    assert len(picker.MARKER_ORDER) == 19
+    assigned_colors = {item["color"] for item in many_job}
+    assert assigned_colors == set(picker.MARKER_ORDER)
+    assert len(assigned_colors) == 21 and {"Dusty Plum", "Sage"} <= assigned_colors
     assert len(picker._normalize_markers(many_job + copy.deepcopy(many_job), 1)) == 128
     repeated_many = copy.deepcopy(cloned_many)
     for item in repeated_many["slot_assignments"][0]["bindings"]:

@@ -103,7 +103,7 @@ const paletteGroups = pickerModule.hmbPickerPaletteGroups({
 assert.deepEqual(paletteGroups.actor, [
   "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
 ]);
-assert.deepEqual(paletteGroups.ghost, ["Sky Blue", "Mint", "Beige", "Lavender", "Olive"]);
+assert.deepEqual(paletteGroups.ghost, ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"]);
 assert.deepEqual(paletteGroups.object, [
   "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern",
 ]);

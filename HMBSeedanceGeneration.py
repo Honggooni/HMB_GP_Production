@@ -154,6 +154,7 @@ from _hmb_mp4_verify import (
     validate_decodable_mp4_file as _validate_decodable_mp4_file,
 )
 import _hmb_shot_routing as _shot_routing
+from _hmb_flow_map import record_generator_media_read
 from _hmb_shot_basket import SEEDANCE_SETUP_PENDING, initial_seedance_shot
 import _hmb_review as _review
 import _hmb_broker_config as _broker_config
@@ -744,6 +745,7 @@ GENERATION_PREVIEW_PHASES = frozenset(
     {
         "idle",
         "preparing",
+        "source_preparing",
         "submitting",
         "queued",
         "running",
@@ -770,6 +772,7 @@ GENERATION_PREVIEW_REFRESH_PHASES = frozenset(
 GENERATION_PREVIEW_GUIDANCE = {
     "idle": "",
     "preparing": "입력과 출력 위치를 확인하고 있습니다.",
+    "source_preparing": "이 샷의 최신 참조를 기다리고 있습니다. 다른 샷은 계속 편집할 수 있습니다.",
     "submitting": "새 작업을 서버에 제출하고 있습니다.",
     "queued": "서버 렌더 대기열에서 순서를 기다리고 있습니다.",
     "running": "서버에서 영상을 생성하고 있습니다.",
@@ -6666,7 +6669,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             current = self.get_parameter_value(SEEDANCE_SHOT_WIDGET_PARAMETER)
         except Exception:
             current = getattr(parameter, "default_value", None)
-        parameter.default_value = deepcopy(next_value)
+        if parameter.default_value != next_value:
+            parameter.default_value = deepcopy(next_value)
         last_published = getattr(
             self,
             "_hmb_last_published_seedance_shot_widget",
@@ -9821,6 +9825,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self,
         params: dict[str, Any],
     ) -> dict[str, Any]:
+        self._hmb_flow_media_reads = {}
         # A newly added or deserialized Seedance node may still have a blank
         # durable quartet. Reconcile the same-flow catalog before deciding
         # whether remote execution can proceed; a missing catalog fails closed.
@@ -9997,6 +10002,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 ]
             else:
                 videos = selected_media
+        direct_media_reads = {SHOT_ASSET_INPUT_PARAMETER: (image_node, images),
+                              SHOT_PICKER_INPUT_PARAMETER: (picker_node, videos)}
         from _hmb_analysis_delivery import analysis_video_reference_bindings, reference_identity, route_analysis_media
 
         originals, excluded = [], {}
@@ -10136,6 +10143,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         media_bindings = image_bindings + video_bindings
         sound_snapshot, sound_tracks, sound_provenance = self._resolve_exact_shot_sound(subscription, params)
         reference_tracks = [row for row in sound_tracks if row.get("purpose") in {"reference", "both"}]
+        if sound_provenance.get("kind") == "sound_library" or sound_provenance.get("base_source_node"):
+            sound_source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
+            direct_media_reads[SHOT_SOUND_INPUT_PARAMETER] = (sound_source, [row["path"] for row in reference_tracks])
         audio, audio_bindings = route_analysis_media("audio", [row["path"] for row in reference_tracks], (), originals)
         media_bindings.extend(audio_bindings)
         if media_bindings:
@@ -10163,6 +10173,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         resolved["input_mode"] = TASK_INPUT_MODES[resolved[TASK_PARAMETER]]
         if params.get("draft_action") == DRAFT_ACTION_PREVIEW:
             resolved["_hmb_draft_source_bindings"] = draft_source_bindings
+        record_generator_media_read(self, subscription, direct_media_reads, resolved)
         return resolved
 
     def _resolve_exact_shot_sound(self, subscription: Mapping[str, Any], params: Mapping[str, Any]) -> tuple[dict, list, dict]:
@@ -10335,6 +10346,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         visited: set[int] = set()
         active: set[int] = set()
         sources: dict[int, dict[str, Any]] = {}
+        image_roots: set[str] = set()
         edges: set[tuple[int, str, int, str]] = set()
         supported = {"HMBImageAssetLibrary", "HMBPromptLibrary", "HMBAgentLibrary"}
         intent_getter = getattr(self, "_hmb_seedance_mode_intent", None)
@@ -10378,6 +10390,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     raise ValueError("Selected ImageAsset project identity is unavailable.")
                 project = resolve_project(getter(), default_legacy=False)
                 sources[id(node)] = {key: project[key] for key in ("project_id", "project_name")}
+                root_getter = getattr(node, "_hmb_render_project_root", None)
+                if callable(root_getter) and (root := root_getter()):
+                    image_roots.add(root)
             else:
                 for edge in self._project_incoming_connections(node):
                     # SDK IncomingConnection omits target_node_name; the typed
@@ -10397,7 +10412,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     if node_kind == "generator":
                         if target == SHOT_ASSET_INPUT_PARAMETER:
                             allowed = {"HMBImageAssetLibrary": {"SHOT_ASSET_OUT"}}; strict = True
-                        elif self._connection_targets_parameter_or_list_child("reference_images", target):
+                        elif (target in {"first_frame", "last_frame"}
+                              or self._connection_targets_parameter_or_list_child("reference_images", target)):
                             allowed = {"HMBImageAssetLibrary": {"IMAGE_OUT"}}
                         elif target in {"prompt", "SHOT_PROMPT_IN"}:
                             allowed = {"HMBAgentLibrary": {"output"}, "HMBPromptLibrary": {"PROMPT_OUT"}}
@@ -10447,7 +10463,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             raise ValueError("The Only project selection does not match the connected ImageAsset project.")
         return {"schema": PROJECT_SELECTION_SCHEMA, "project": dict(identities[0]),
                 "flow": flow_name, "owner": id(self),
-                "sources": sorted(sources), "edges": sorted(edges), **mode_guard}
+                "sources": sorted(sources), "edges": sorted(edges),
+                **({"image_roots": sorted(image_roots)} if image_roots else {}), **mode_guard}
 
     def _selected_only_project(self) -> dict[str, str]:
         value = self.get_parameter_value(ONLY_PROJECT_PARAMETER)
@@ -10600,6 +10617,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     def _hmb_preflight_row(self, expected: dict[str, Any], *, nodes: dict[str, Any], source: Any = None,
             source_snapshot: Any = None, source_issue: str = "") -> dict[str, Any]:
+        self._hmb_flow_media_reads = {}
+        direct_media_reads = {}
         bound = bool(expected.get("shot_uuid"))
         row = {"channel_uuid": expected.get("channel_uuid", ""), "shot_uuid": expected.get("shot_uuid", ""),
             "number": expected.get("shot_number", 1), "name": expected.get("shot_name", SHOT_ONLY_LABEL),
@@ -10658,6 +10677,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         issue("image_edge_missing", "선택한 이미지가 있지만 Generator의 ImageAsset 입력선이 없습니다.")
                     if image is not None:
                         params["reference_images"] = selected
+                        direct_media_reads[SHOT_ASSET_INPUT_PARAMETER] = (image, selected)
                 picker = edge_source(SHOT_PICKER_INPUT_PARAMETER, "SHOT_PICKER_OUT", "HMBVideoPickerLibrary")
                 if picker is not None:
                     if self._direct_source_subscription(picker, "video_picker").get("channel_uuid") != expected["channel_uuid"]:
@@ -10668,6 +10688,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     if (selected["number"], selected["name"]) != (expected["shot_number"], expected["shot_name"]):
                         raise ValueError("picker_identity")
                     params["video_references"] = [snap["media_by_source_uid"][uid] for uid in selected["selected_source_uids"]]
+                    direct_media_reads[SHOT_PICKER_INPUT_PARAMETER] = (picker, params["video_references"])
                 else:
                     available = [candidate for candidate in nodes.values()
                         if self._hmb_preflight_kind(candidate) == "HMBVideoPickerLibrary"
@@ -10699,6 +10720,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         if item["enabled"] and item["channel_uuid"] == expected["channel_uuid"]
                         and item["shot_uuid"] == expected["shot_uuid"] and item["purpose"] in {"reference", "both"}]
                     row["connections"]["Sound"] = "UUID 일치 · 모델 참고/최종 믹스 분리"
+                    direct_media_reads[SHOT_SOUND_INPUT_PARAMETER] = (sound, params["reference_audio"])
                 agent_edges = [edge for edge in edges if getattr(edge, "target_parameter_name", "") == "prompt"]
                 if len(agent_edges) > 1:
                     raise ValueError("ambiguous_prompt")
@@ -10781,6 +10803,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             issue("output_extension", "출력 파일 확장자를 MP4/MOV로 확인하세요.", "warning")
         issue("offline_scope", "파일 접근·서버 권한·실제 미디어 디코딩은 실행하지 않았습니다.", "info")
         row["status"] = "error" if any(item["severity"] == "error" for item in row["issues"]) else "warning" if any(item["severity"] == "warning" for item in row["issues"]) else "ready"
+        if bound and not sparse and not analysis_cache_unavailable and not any(
+            item["code"] in {"source_route", "shot_identity"} for item in row["issues"]
+        ):
+            record_generator_media_read(self, expected, direct_media_reads, params)
         return row
 
     def _hmb_render_preflight_report(self) -> dict[str, Any]:
@@ -11889,7 +11915,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return action
 
     def _registered_image_inputs(self, params: dict[str, Any]) -> dict[str, Any]:
-        from HMBImageAssetLibrary import require_registered_shared_image, resolve_render_import
+        from HMBImageAssetLibrary import require_registered_render_image, resolve_render_import
+
+        selection = params.get("_hmb_imageasset_project_selection") or {}
+        project_id = params.get("project_id") or selection.get("project", {}).get("project_id", "")
+        project_roots = selection.get("image_roots", ())
 
         # Analysis can renumber a Shot reference. Match the exact ImageAsset
         # source to its final wire slot before accepting an external import.
@@ -11907,7 +11937,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     return source  # The negotiated transport validates these before use.
                 if token in imports and imports[token] == source:
                     return resolve_render_import(source, workflow=getattr(self, "workflow", None))
-                return str(require_registered_shared_image(source))
+                return str(require_registered_render_image(source, project_id=project_id, project_roots=project_roots))
             except ValueError as exc:
                 name = self._reference_display_filename(value)
                 raise ValueError(f"{field} {index} ({name}) · {exc}") from exc
@@ -12341,6 +12371,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     route = self.get_parameter_value("local_video_upload_service")
                     if shot[1]:
                         picker = picker_source()
+                    self._publish_generation_preview("source_preparing", generation_id="")
             await asyncio.sleep(min(remaining, delay))
             delay = min(0.5, delay * 2)
 
@@ -17750,25 +17781,28 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     or record.get("shot") != managed["record"]["shot"]
                     or record.get("text") != managed["record"]["text"]):
                 raise _AgentResultUnavailable("The selected Shot Agent result changed before submission.")
-            getter = lambda: snapshot
         else:
             manager_api = getattr(source, "_hmb_shot_manager_enabled", None)
             if callable(manager_api) and manager_api():
                 raise _AgentResultUnavailable("The selected Shot Agent has not been prepared for this Generator run.")
             native_only = getattr(source, "_hmb_native_only_enabled", None)
-            getter = None if callable(native_only) and native_only() else getattr(source, "_hmb_execution_result_snapshot", None)
-        if not callable(getter):
-            if text.startswith(reserved_errors):
-                raise _AgentResultUnavailable("Upstream Agent failed. No new render was submitted; independent shots continue.")
-            if getattr(self, "_hmb_expected_agent_result", None) is not None:
-                raise _AgentResultUnavailable("Agent source changed during preparation. No new render was submitted.")
-            return  # Manual text/other nodes and valid saved legacy outputs stay native.
-        try:
-            snapshot = getter()
-        except Exception:
-            raise _AgentResultUnavailable(
-                "Agent execution result is unavailable. No new render was submitted."
-            ) from None
+            native_only_mode = bool(callable(native_only) and native_only())
+            getter = getattr(source, "_hmb_native_only_execution_result_snapshot" if native_only_mode
+                             else "_hmb_execution_result_snapshot", None)
+            snapshot = None
+            if callable(getter):
+                try:
+                    snapshot = getter()
+                except Exception:
+                    raise _AgentResultUnavailable(
+                        "Agent execution result is unavailable. No new render was submitted."
+                    ) from None
+            if not callable(getter) or (native_only_mode and snapshot == {}):
+                if text.startswith(reserved_errors):
+                    raise _AgentResultUnavailable("Upstream Agent failed. No new render was submitted; independent shots continue.")
+                if getattr(self, "_hmb_expected_agent_result", None) is not None:
+                    raise _AgentResultUnavailable("Agent source changed during preparation. No new render was submitted.")
+                return  # Manual text/other nodes and valid saved legacy outputs stay native.
         if not isinstance(snapshot, dict):
             raise _AgentResultUnavailable("Agent execution result is unavailable. No new render was submitted.")
         status = snapshot.get("status")

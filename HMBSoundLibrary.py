@@ -226,7 +226,7 @@ class HMBSoundLibrary(DataNode):
         if not state.get("project_root"):
             return {}
         return normalize_sound_snapshot({"schema": SCHEMA, "version": VERSION,
-            **{k: copy.deepcopy(state[k]) for k in ("project_id", "project_root", "project_uid", "channel_uuid", "revision", "tracks")},
+            **{k: state[k] for k in ("project_id", "project_root", "project_uid", "channel_uuid", "revision", "tracks")},
             **({"preparing": True} if self._sound_preparing else {}),
             **({"preparation_error": self._sound_preparation_error} if self._sound_preparation_error else {})})
 
@@ -419,7 +419,7 @@ class HMBSoundLibrary(DataNode):
                     _shot_routing.observe_prompt_source_read(self, self._state_sound, channel_uuid, shot_uuid)
                 else:
                     _shot_routing.clear_source_shot_check(self, channel_uuid, shot_uuid)
-            return copy.deepcopy(snapshot)
+            return snapshot  # Normalization creates new track and range dictionaries.
 
     def _hmb_current_source_shot_key(self, channel, shot):
         with self._lock:
@@ -564,37 +564,52 @@ class HMBSoundLibrary(DataNode):
             self._notify_consumers(edited_shot)
 
     def _notify_consumers(self, edited_shot: tuple[str, str] | None = None) -> None:
+        from _hmb_connection_management import is_detached
+
+        if getattr(self, "_hmb_node_deleted", False) or is_detached(self):
+            return
         try:
+            workflow = getattr(self, "_workflow", None)
+            connections = workflow.flows.connections if workflow is not None else self.engine.flow_manager.get_connections()
+            targets = [
+                (edge.target_node, edge.target_parameter.name)
+                for name in OUTPUTS
+                if (parameter := self.get_parameter_by_name(name)) is not None
+                for edge in connections.get_outgoing_connections_from_parameter(self, parameter)
+                if edge.source_node is self and edge.source_parameter is parameter
+            ]
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+            # Compatible hosts without the outgoing index can still publish.
             from _hmb_shot_routing import _same_flow_nodes, _incoming_connections
-            from _hmb_connection_management import is_detached
+
             _flow, nodes = _same_flow_nodes(self)
-            if is_detached(self):
-                return
-            for node in nodes:
-                if node is self or is_detached(node):
+            targets = [(node, getattr(edge, "target_parameter_name", ""))
+                       for node in nodes for edge in _incoming_connections(node)
+                       if getattr(edge, "source_node_name", "") == self.name
+                       and getattr(edge, "source_parameter_name", "") in OUTPUTS]
+        notified = set()
+        for node, parameter_name in targets:
+            try:
+                if node is self or id(node) in notified or is_detached(node):
                     continue
-                for edge in _incoming_connections(node):
-                    if getattr(edge, "source_node_name", "") == self.name and getattr(edge, "source_parameter_name", "") in OUTPUTS:
-                        # One managed Generator projects a single exact Shot.
-                        # Managers, Only mode and unresolved scopes still see
-                        # the full update, just as they do for catalog edits.
-                        if (edited_shot and all(edited_shot) and getattr(edge, "target_parameter_name", "") == "SHOT_SOUND_IN"
-                                and _shot_routing._seedance_execution_mode(node) == "shot"):
-                            sub = _shot_routing._subscription_for(node)
-                            if (sub is not None and sub.kind == _shot_routing.KIND_SEEDANCE and sub.enabled
-                                    and sub.channel_uuid and sub.shot_uuid
-                                    and (sub.channel_uuid, sub.shot_uuid) != edited_shot):
-                                continue
-                        callback = getattr(node, "_hmb_hydrate_sound_source", None)
-                        if callable(callback):
-                            callback(self)
-                        else:
-                            node.set_parameter_value(getattr(edge, "target_parameter_name"), copy.deepcopy(self._snapshot()))
-                        break
-        except Exception:
-            # Exact execution readers resolve from the retained source again.
-            # Presentation notification failure cannot alter stored selection.
-            pass
+                if (edited_shot and all(edited_shot) and parameter_name == "SHOT_SOUND_IN"
+                        and _shot_routing._seedance_execution_mode(node) == "shot"):
+                    sub = _shot_routing._subscription_for(node)
+                    if (sub is not None and sub.kind == _shot_routing.KIND_SEEDANCE and sub.enabled
+                            and sub.channel_uuid and sub.shot_uuid
+                            and (sub.channel_uuid, sub.shot_uuid) != edited_shot):
+                        continue
+                notified.add(id(node))
+                callback = getattr(node, "_hmb_hydrate_sound_source", None)
+                if callable(callback):
+                    callback(self)
+                else:
+                    with self._lock:
+                        snapshot = self._snapshot()
+                    node.set_parameter_value(parameter_name, snapshot)
+            except Exception:
+                # A broken projection on one receiver cannot stop its siblings.
+                continue
 
     def _registered_image_context(self, expected_project: Any = None, expected_catalog: Any = None) -> dict[str, Any] | None:
         """Resolve current project metadata from one real retained Image publisher."""

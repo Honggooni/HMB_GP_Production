@@ -11,6 +11,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import hmb_griptape_update_preflight as preflight
+import check_griptape_upgrade as installed
 
 
 class PreflightGuardTests(unittest.TestCase):
@@ -71,6 +72,7 @@ class PreflightGuardTests(unittest.TestCase):
             self.assertEqual(result["checks"], {})
             self.assertFalse(result["activation_approved"])
             self.assertFalse(result["desktop_interaction_checked"])
+            self.assertFalse(result["release_ready"])
             self.assertEqual(result["check_counts"], {
                 "required": len(result["mandatory_checks"]), "passed": 0, "failed": 0,
                 "not_run": len(result["mandatory_checks"]),
@@ -167,6 +169,61 @@ class PreflightGuardTests(unittest.TestCase):
             self.assertEqual(preflight.source_tree_digest(root), before)
             source.write_text("def bind(workflow, owner): pass\n", encoding="utf-8")
             self.assertNotEqual(preflight.source_tree_digest(root), before)
+
+    def test_desktop_distribution_reports_griptape_version_and_channel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            candidate = Path(temporary)
+            metadata = candidate / "sq.version"
+            valid = ('<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">'
+                     '<metadata><id>ai.griptape.nodes.desktop</id><version>0.31.0</version>'
+                     '<channel>win-x64-stable</channel></metadata></package>')
+            metadata.write_text(valid, encoding="utf-8")
+            self.assertEqual(preflight.desktop_distribution(candidate), {
+                "version": "0.31.0", "channel": "win-x64-stable", "metadata_sha256": preflight.digest(metadata),
+            })
+            metadata.write_text(valid.replace("ai.griptape.nodes.desktop", "other.desktop"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not identify Griptape"):
+                preflight.desktop_distribution(candidate)
+
+    def test_desktop_evidence_requires_exact_new_host_and_all_observed_interactions(self):
+        scope = {"sdk": "0.106.0", "standard": {"version": "0.92.0"}, "hmb_source_sha256": "new",
+                 "hmb_runtime_source_sha256": "runtime"}
+        checks = dict.fromkeys(preflight.DESKTOP_SMOKE_CHECKS, True)
+        nodes = list(preflight.LIBRARY_CHECKS)
+        widgets = [name for name in preflight.WIDGET_FILES if "BridgeWidget" not in name]
+        valid = {"schema": preflight.DESKTOP_SMOKE_SCHEMA, "scope": scope, "checks": checks,
+                 "registered_node_types": nodes, "tested_widgets": widgets, "paid_calls": 0,
+                 "installation": {"mode": "all", "manifest_sha256": "1" * 64, "runtime_source_sha256": "runtime"}}
+        with tempfile.TemporaryDirectory() as temporary:
+            proof = Path(temporary) / "desktop-smoke.json"
+            proof.write_text(json.dumps(valid))
+            preflight.validate_desktop_evidence(proof, scope)
+            cases = (
+                {"scope": {**scope, "standard": {"version": "0.91.1"}}},
+                {"scope": {**scope, "hmb_source_sha256": "previous install"}},
+                {"checks": {**checks, "workflow_saved_closed_reopened": False}},
+                {"registered_node_types": nodes[:-1]},
+                {"tested_widgets": widgets[:-1]},
+                {"tested_widgets": widgets + [1]},
+                {"paid_calls": 1},
+                {"installation": {**valid["installation"], "runtime_source_sha256": "previous install"}},
+            )
+            for changes in cases:
+                with self.subTest(changes=changes):
+                    proof.write_text(json.dumps({**valid, **changes}))
+                    with self.assertRaisesRegex(ValueError, "Desktop smoke evidence"):
+                        preflight.validate_desktop_evidence(proof, scope)
+
+    def test_installed_check_refuses_a_different_desktop_interpreter_before_tests(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with mock.patch.object(installed, "inspect_candidate", side_effect=AssertionError("Tests must not run")):
+                report = installed.inspect_installed(directory / "other-desktop", directory / "standard", directory)
+            self.assertEqual(report["status"], "BLOCKED")
+            self.assertIn("bundled Python", report["error"])
+            self.assertEqual(report["sdk_checks"], {})
+            self.assertFalse(report["desktop_interaction_checked"])
+            self.assertFalse(report["release_ready"])
 
     def test_test_environment_does_not_inherit_user_tokens(self):
         with tempfile.TemporaryDirectory(prefix="hmb-update-env-") as temporary:

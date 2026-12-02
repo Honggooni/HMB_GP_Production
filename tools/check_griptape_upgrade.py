@@ -1,136 +1,187 @@
-"""Run the no-render SDK checks before rolling out a Griptape update."""
+"""Check the installed Windows Desktop host without opening a workflow or rendering."""
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
-import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-from audit_regression_coverage import classify_result
-from hmb_griptape_update_preflight import REVIEWED_HOSTS, inspect_editor_fixtures, source_tree_digest
+from hmb_griptape_update_preflight import (
+    DELETION_CHECK, DESKTOP_NAME, OUT_ARGUMENT_CHECKS, PYTHON_ROOT, ROOT, TESTS, check_inventory,
+    desktop_evidence_scope, digest, inspect_candidate, isolated_environment, product_digest, required_check_outcome,
+    runtime_source_digest, standard_identity, validate_deletion_evidence, validate_desktop_evidence,
+)
+from prepare_hmb_local_host import RECEIPT as HOST_RECEIPT, verified_host
+from restore_rodong_local_editor import editor_profile
+from set_hmb_local_launcher import (
+    APPROVALS, MARKER, RECEIPT, RUNNER, SPEC, STABLE, check_all_library, launcher_identity, read_receipt,
+    verify_current_desktop,
+)
 
 
-ROOT = Path(__file__).resolve().parents[1]
-TESTS = (
+INSTALLED_CHECKS = (
     "HMB_Connected_Deletion_Guard_Host_Regression.py",
     "HMB_Prompt_Save_Roundtrip_Host_Regression.py",
 )
+WORKFLOW_SCOPED_INSTALLED_CHECKS = (
+    "HMB_Desktop031_Workflow_Envelope_Host_Regression.py",
+    "HMB_Seedance_Standalone_Host_Regression.py",
+)
+
+
+def verify_all_launcher(home: Path, desktop: Path, scope: dict, host: dict) -> dict:
+    stable = home / STABLE
+    batch = stable.read_bytes()
+    lines = batch.splitlines()
+    if (not batch.startswith(MARKER) or len(lines) != 7 or lines[1:3] != [b"@echo off", b"setlocal"]
+            or lines[4:] != [b"if not errorlevel 1 exit /b 0", b"pause", b"exit /b 1"]):
+        raise ValueError("The selected HMB Local shortcut does not match the reviewed launcher")
+    match = re.fullmatch(
+        rb'"%~dp0hosts\\(desktop-\d+\.\d+\.\d+-[a-f0-9]{8}-[a-f0-9]{8})'
+        rb'\\resources\\engine-bundle\\python\\python.exe" -I -B '
+        rb'"%~dp0launchers\\(all-[a-f0-9]{16})\\verify_and_start.py"',
+        lines[3],
+    )
+    if match is None:
+        raise ValueError("The selected HMB Local shortcut is not the reviewed ALL launcher")
+    gold_name, runner_name = map(bytes.decode, match.groups())
+    source = home / "launchers" / runner_name
+    raw = (source / SPEC).read_bytes()
+    selection = json.loads(raw)
+    if (selection.get("mode") != "all" or selection.get("gold") != gold_name
+            or runner_name != launcher_identity(selection, (source / RUNNER).read_bytes(), raw)):
+        raise ValueError("The HMB Local selector differs from the active shortcut identity")
+    gold = home / "hosts" / gold_name
+    if gold.resolve() != gold or source.resolve() != source or stable.resolve() != stable:
+        raise ValueError("The HMB Local shortcut paths are redirected")
+    verified_host(gold, json.loads((gold / HOST_RECEIPT).read_bytes()))
+    gold_host = host if gold == desktop else inspect_candidate(gold)
+    if desktop_evidence_scope(gold_host, scope["standard"], scope["hmb_source_sha256"],
+                              scope["hmb_runtime_source_sha256"]) != scope:
+        raise ValueError("The HMB Local shortcut selects a different Griptape host than the checked Desktop")
+    library = Path(selection["library"])
+    version = check_all_library(library, home / APPROVALS)
+    receipt = read_receipt(library)
+    runtime = runtime_source_digest(library)
+    execution = {}
+    if "canonical_host" in selection:
+        current = verify_current_desktop(selection["canonical_host"], receipt)
+        execution["execution_root"] = str(current)
+    return {
+        "status": "verified_before_launch", "mode": "all", "release_version": version,
+        "library": str(library), "host": str(gold), **execution,
+        "shortcut_sha256": digest(stable), "selector_sha256": digest(source / SPEC),
+        "runner_sha256": digest(source / RUNNER), "install_receipt_sha256": digest(library / RECEIPT),
+        "manifest_sha256": receipt["source_manifest_sha256"],
+        "runtime_fingerprint_sha256": receipt["runtime_fingerprint_sha256"],
+        "runtime_source_sha256": runtime, "checked_hmb_source_matches_installed": runtime == scope["hmb_runtime_source_sha256"],
+    }
+
+
+def run_installed_check(command: list[str], folder: Path, env: dict, *, timeout: int = 180) -> bool:
+    log = folder / "test.log"
+    with log.open("wb") as output:
+        try:
+            run = subprocess.run(command, cwd=folder, env=env, stdout=output,
+                                 stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            output.write(str(error).encode("utf-8", errors="replace"))
+            return False
+    return required_check_outcome(run.returncode, log) == 0
+
+
+def inspect_installed(desktop: Path, standard: Path, report_dir: Path, launcher_home: Path | None = None,
+                      desktop_evidence: Path | None = None) -> dict:
+    report = {"status": "BLOCKED", "desktop_root": str(desktop), "sdk_checks": {}, "editor_bundle_reviewed": False,
+              "stock_deletion_safety": False, "desktop_interaction_checked": False, "release_ready": False}
+    try:
+        python = desktop / PYTHON_ROOT / "python.exe"
+        if python.resolve() != Path(sys.executable).resolve():
+            raise ValueError("Run the checker with the requested Desktop's bundled Python")
+        host = inspect_candidate(desktop)
+        report.update(sdk=host["sdk"], engine=host["engine"], editor_version=host["editor"],
+                      editor_bundle_reviewed=True, identity=host, standard=standard_identity(standard),
+                      hmb_source_sha256=product_digest(), library_checks=check_inventory())
+        scope = desktop_evidence_scope(host, report["standard"], report["hmb_source_sha256"], runtime_source_digest())
+        report["desktop_evidence_scope"] = scope
+        if launcher_home is not None:
+            report["launcher"] = verify_all_launcher(launcher_home, desktop, scope, host)
+        editor = python.parent / "Lib/site-packages/griptape_nodes_editor_dist/editor"
+        stock = editor / "assets" / editor_profile((editor / "index-editor.html").read_bytes()).bundle
+        tests = INSTALLED_CHECKS
+        if host["editor"] == "0.132.0":
+            tests += WORKFLOW_SCOPED_INSTALLED_CHECKS
+        for script in tests:
+            folder = report_dir / Path(script).stem
+            folder.mkdir()
+            command = [str(python), "-X", "utf8", "-B", str(TESTS / script)]
+            if script in OUT_ARGUMENT_CHECKS:
+                command += ["--out", str(folder / "evidence")]
+            report["sdk_checks"][script] = run_installed_check(command, folder, isolated_environment(folder, standard, editor))
+
+        folder = report_dir / Path(DELETION_CHECK).stem
+        folder.mkdir()
+        evidence = folder / "stock-editor-deletion.json"
+        env = {**os.environ, "HMB_STOCK_EDITOR_0130_SOURCE": str(stock)}
+        report["stock_deletion_safety"] = run_installed_check(
+            ["node", str(TESTS / DELETION_CHECK), "--evidence-path", str(evidence)], folder, env, timeout=120,
+        )
+        if report["stock_deletion_safety"]:
+            validate_deletion_evidence(evidence, host["editor_fixture_sha256"][stock.name])
+        if (inspect_candidate(desktop) != host or standard_identity(standard) != report["standard"]
+                or product_digest() != report["hmb_source_sha256"]
+                or runtime_source_digest() != scope["hmb_runtime_source_sha256"]):
+            raise ValueError("Desktop, Standard Library or HMB sources changed while checks ran")
+        if launcher_home is not None:
+            current = verify_all_launcher(launcher_home, desktop, scope, host)
+            if current != report["launcher"]:
+                raise ValueError("The HMB Local shortcut or installation changed while checks ran")
+        if all(report["sdk_checks"].values()) and report["stock_deletion_safety"]:
+            report["status"] = "INSTALLED_CHECKS_PASSED"
+            if desktop_evidence is not None:
+                if not report.get("launcher", {}).get("checked_hmb_source_matches_installed"):
+                    raise ValueError("Desktop interaction requires the checked source to match the approved local installation")
+                receipt, desktop_evidence_sha256 = validate_desktop_evidence(desktop_evidence, scope)
+                if receipt["installation"]["manifest_sha256"] != report["launcher"]["manifest_sha256"]:
+                    raise ValueError("Desktop evidence references a different installed HMB manifest")
+                report.update(status="INSTALLED_AND_DESKTOP_CHECKS_PASSED", desktop_interaction_checked=True,
+                              desktop_evidence_sha256=desktop_evidence_sha256)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        report.update(status="BLOCKED", error=str(error))
+    return report
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--desktop-root", type=Path,
+                        help="Desktop directory containing the bundled interpreter running this command")
+    parser.add_argument("--standard", type=Path, default=Path(os.environ.get(
+        "HMB_GRIPTAPE_STANDARD_LIBRARY_PATH", Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard",
+    )))
+    parser.add_argument("--launcher-home", type=Path,
+                        help="Validate the ALL shortcut, host, and currently approved HMB installation before launch")
+    parser.add_argument("--desktop-evidence", type=Path, help="Documented visual Desktop checks for this exact host")
     args = parser.parse_args()
-    sdk = importlib.metadata.version("griptape-nodes")
-    try:
-        engine = importlib.metadata.version("griptape-nodes-engine")
-    except importlib.metadata.PackageNotFoundError:
-        engine = None
-    try:
-        editor = importlib.metadata.distribution("griptape-nodes-editor-dist")
-    except importlib.metadata.PackageNotFoundError:
-        editor = None
+    desktop = args.desktop_root
+    if desktop is None:
+        executable = Path(sys.executable).resolve()
+        if len(executable.parents) <= 3 or not (executable.parents[3] / DESKTOP_NAME).is_file():
+            parser.error("Use Griptape Desktop's bundled Python or specify --desktop-root")
+        desktop = executable.parents[3]
     report_dir = args.report_dir.resolve()
-    report_dir.mkdir(parents=True, exist_ok=True)
-
-    results = {}
-    tests = list(TESTS)
-    standard = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH",
-                                   Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"))
-    standard_manifest = standard / "griptape_nodes_library.json"
-    standard_identity = None
-    if standard_manifest.is_file():
-        metadata = json.loads(standard_manifest.read_bytes())["metadata"]
-        standard_identity = {"version": metadata["library_version"], "source_sha256": source_tree_digest(standard)}
-    if editor is not None and editor.version == "0.132.0":
-        tests.extend(("HMB_Desktop031_Workflow_Envelope_Host_Regression.py",
-                      "HMB_Seedance_Standalone_Host_Regression.py"))
-    for name in tests:
-        command = [sys.executable, "-X", "utf8", "-B", str(ROOT / "resources/tests" / name)]
-        if name == "HMB_Connected_Deletion_Guard_Host_Regression.py":
-            command.extend(("--out", str(report_dir / Path(name).stem)))
-        result = subprocess.run(
-            command,
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=180,
-        )
-        output = result.stdout + result.stderr
-        (report_dir / (name + ".log")).write_text(output, encoding="utf-8")
-        results[name] = classify_result({"required": True}, result.returncode, output)[0] == "passed"
-
-    resources = Path(os.environ["LOCALAPPDATA"]) / "ai.griptape.nodes.desktop/current/resources"
-    legacy_entry = resources / "editor-bundle/index-editor.html"
-    if legacy_entry.is_file():
-        sys.path.insert(0, str(ROOT))
-        from tools import hmb_color_lut_native_header_patch as patcher
-        try:
-            descriptor, _ = patcher._release_descriptor()
-            active = patcher._active_git_profile(descriptor)
-            editor_reviewed = active is not None
-            if active is not None and active[1] is not None:
-                target, profile = active
-                editor_reviewed = sha256(target.read_bytes()).hexdigest() in (
-                    profile["source_sha256"], profile["candidate_sha256"],
-                    *profile.get("previous_candidate_sha256", []),
-                )
-        except (OSError, ValueError):
-            editor_reviewed = False
-    else:
-        editor_reviewed = False
-
-    stock_result = None
-    source = None
-    if editor is not None:
-        from hmb_rodong_editor_0130 import verify_installed
-        from restore_rodong_local_editor import editor_profile
-
-        directory = Path(editor.locate_file("griptape_nodes_editor_dist/editor"))
-        entry = directory / "index-editor.html"
-        host = REVIEWED_HOSTS.get((sdk, editor.version))
-        editor_reviewed = False
-        if host is not None and engine == host[0]:
-            try:
-                data = entry.read_bytes()
-                profile = editor_profile(data)
-                fixtures = host[1]
-                inspect_editor_fixtures(directory / "assets", fixtures)
-                if fixtures.get(profile.bundle) != profile.stock_digest:
-                    raise ValueError("Editor entry and package identify different builds")
-                if sha256(data).hexdigest() != profile.entry_digest:
-                    verify_installed(directory)
-                source = directory / "assets" / profile.bundle
-                editor_reviewed = True
-            except (OSError, ValueError):
-                pass
-
-    if source is not None:
-        test = ROOT / "resources/tests/HMB_Native_Stock_Deletion_Safety_Browser_Regression.mjs"
-        evidence = report_dir / "stock-editor-deletion.json"
-        try:
-            run = subprocess.run(
-                ["node", str(test), "--evidence-path", str(evidence)],
-                cwd=ROOT, env={**os.environ, "HMB_STOCK_EDITOR_0130_SOURCE": str(source)},
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-            )
-            (report_dir / "stock-editor-deletion.log").write_text(run.stdout + run.stderr, encoding="utf-8")
-            stock_result = classify_result({"required": True}, run.returncode, run.stdout + run.stderr)[0] == "passed"
-        except (OSError, subprocess.TimeoutExpired) as error:
-            (report_dir / "stock-editor-deletion.log").write_text(str(error), encoding="utf-8")
-            stock_result = False
-
-    if standard_identity is not None and source_tree_digest(standard) != standard_identity["source_sha256"]:
-        results["standard_source_unchanged_during_check"] = False
-    report = {"sdk": sdk, "engine": engine, "standard": standard_identity,
-              "sdk_checks": results, "editor_version": editor.version if editor else None,
-              "editor_bundle_reviewed": editor_reviewed, "stock_deletion_safety": stock_result,
-              "desktop_interaction_checked": False}
-    (report_dir / "upgrade-check.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps(report))
-    return 0 if all(results.values()) and editor_reviewed and stock_result is not False else 1
+    desktop = desktop.resolve()
+    if report_dir.is_relative_to(desktop):
+        parser.error("Keep evidence outside the Desktop program files")
+    report_dir.mkdir(parents=True, exist_ok=False)
+    report = inspect_installed(desktop, args.standard.resolve(), report_dir,
+                               args.launcher_home.resolve() if args.launcher_home else None, args.desktop_evidence)
+    (report_dir / "upgrade-check.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"{report['status']}: {report_dir / 'upgrade-check.json'}")
+    return 0 if report["status"] in {"INSTALLED_CHECKS_PASSED", "INSTALLED_AND_DESKTOP_CHECKS_PASSED"} else 1
 
 
 if __name__ == "__main__":

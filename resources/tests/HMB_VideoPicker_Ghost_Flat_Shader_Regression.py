@@ -29,13 +29,15 @@ runner._load_marker_catalog({
     "marker_catalog_version": catalog["version"],
 })
 assert len(runner.CHARACTER_MARKERS) == 10
-assert len(runner.BACKGROUND_MARKERS) == 9
-assert len(runner.MARKER_OPTIONS) == 19
+assert len(runner.BACKGROUND_MARKERS) == 11
+assert len(runner.MARKER_OPTIONS) == 21
 assert runner.MARKER_COLORS["Cyan"] == (0.0, 217 / 255, 217 / 255)
 assert runner.MARKER_COLORS["Lavender"] == (184 / 255, 166 / 255, 217 / 255)
 assert runner.MARKER_COLORS["Teal"] == (0, 128 / 255, 128 / 255)
 assert runner.MARKER_COLORS["Brown"] == (139 / 255, 69 / 255, 19 / 255)
 assert runner.MARKER_COLORS["Olive"] == (128 / 255, 128 / 255, 0)
+assert runner.MARKER_COLORS["Dusty Plum"] == (147 / 255, 107 / 255, 168 / 255)
+assert runner.MARKER_COLORS["Sage"] == (120 / 255, 162 / 255, 143 / 255)
 solid_rgb8 = {
     name: tuple(round(channel * 255) for channel in rgb)
     for name, rgb in runner.MARKER_COLORS.items()
@@ -47,9 +49,6 @@ assert actor_rgb8.isdisjoint(ghost_rgb8), "Actor/Ghost categories share an RGB c
 pattern_ids = set(runner.MARKER_PATTERN_IDS.values())
 assert len(pattern_ids) == 4
 assert set(solid_rgb8.values()).isdisjoint(pattern_ids), "Solid marker aliases a reserved Pattern ID"
-for color in ("Cyan", "Lavender", "Teal", "Brown", "Olive"):
-    rgb8 = tuple(round(channel * 255) for channel in runner.MARKER_COLORS[color])
-    assert rgb8 not in pattern_ids, "New solid marker aliases a screen-space Pattern ID"
 
 
 class ShaderCommands:
@@ -127,14 +126,13 @@ actors = [
     {"color": name, "asset_id": "Actor" + name, "subject_root": "|Actor" + name}
     for name in sorted(runner.CHARACTER_MARKERS)
 ]
-ghosts = [
-    {"color": "Sky Blue", "asset_id": "GhostSky", "subject_root": "|GhostSky"},
-    {"color": "Mint", "asset_id": "GhostMint", "subject_root": "|GhostMint"},
-    {"color": "Beige", "asset_id": "GhostBeige", "subject_root": "|GhostBeige"},
-    {"color": "Lavender", "asset_id": "GhostLavender", "subject_root": "|GhostLavender"},
-    {"color": "Olive", "asset_id": "GhostOlive", "subject_root": "|GhostOlive"},
-    {"color": "Sky Blue", "asset_id": "GhostRepeat", "subject_root": "|GhostRepeat"},
-]
+ghosts = []
+for row in catalog["background"]:
+    if row["kind"] == "solid":
+        target = "Ghost" + row["name"].replace(" ", "")
+        ghosts.append({"color": row["name"], "asset_id": target, "subject_root": "|" + target})
+assert {item["color"] for item in ghosts} == set(runner.MARKER_COLORS) - set(runner.CHARACTER_MARKERS)
+ghosts.append({"color": "Sky Blue", "asset_id": "GhostRepeat", "subject_root": "|GhostRepeat"})
 hidden = {"color": "Mint", "asset_id": "HiddenGhost", "subject_root": "|HiddenGhost"}
 job = {"result_path": str(ROOT / "reports" / "unused-ghost-result.json")}
 warnings = runner._apply_marker_shaders(actors + ghosts + [hidden], job)
@@ -165,7 +163,7 @@ for record in actors + ghosts:
         assert fake.values[shader + ".ambientColor"] == (0.0, 0.0, 0.0)
         assert fake.values[shader + ".incandescence"] == tuple(channel * 0.25 for channel in rgb)
 
-assert assignments["|GhostSky|shape"] == assignments["|GhostRepeat|shape"]
+assert assignments["|GhostSkyBlue|shape"] == assignments["|GhostRepeat|shape"]
 actor_values = {plug: value for plug, value in fake.values.items() if "_Lambert." in plug}
 runner._apply_marker_shaders([
     {"color": "Beige", "asset_id": "ActorRed", "subject_root": "|ActorRed"},
@@ -186,16 +184,17 @@ for record in payload[len(actors):]:
     assert record["shading_profile"]["receives_shadows"] is False
 
 # Legacy catalogs embedded in existing jobs retain their original RGB/shaders.
-for version, historical_size in ((4, 7), (5, 8)):
+for version, actor_count, background_count in ((4, 7, 7), (5, 8, 8), (6, 10, 9)):
     legacy_path = Path(__file__).with_name("fixtures") / f"marker_catalog_v{version}.json"
     legacy_catalog = json.loads(legacy_path.read_text(encoding="utf-8"))
     runner._load_marker_catalog({"marker_catalog_path": str(legacy_path), "marker_catalog_version": version})
-    assert len(runner.MARKER_OPTIONS) == historical_size * 2
-    assert len(runner.CHARACTER_MARKERS) == historical_size
-    assert len(runner.BACKGROUND_MARKERS) == historical_size
-    assert {"Teal", "Brown", "Olive"}.isdisjoint(runner.MARKER_OPTIONS)
-    assert ("Cyan" in runner.MARKER_OPTIONS) == (version == 5)
-    assert ("Lavender" in runner.MARKER_OPTIONS) == (version == 5)
+    assert len(runner.MARKER_OPTIONS) == actor_count + background_count
+    assert len(runner.CHARACTER_MARKERS) == actor_count
+    assert len(runner.BACKGROUND_MARKERS) == background_count
+    for color in ("Teal", "Brown", "Olive"):
+        assert (color in runner.MARKER_OPTIONS) == (version >= 6)
+    for color in ("Cyan", "Lavender"):
+        assert (color in runner.MARKER_OPTIONS) == (version >= 5)
     assert runner.MARKER_PATTERN_IDS == {
         row["name"]: tuple(row["screen_space_id_rgb"])
         for row in legacy_catalog["background"] if row["kind"] == "pattern"
@@ -207,9 +206,9 @@ for version, historical_size in ((4, 7), (5, 8)):
 # Older retained engines wrote the then-current version into the job but used
 # the mutable installed palette path. Exercise those actual version pairs.
 paths = {version: Path(__file__).with_name('fixtures') / f'marker_catalog_v{version}.json'
-         for version in (4, 5)}
-paths[6] = catalog_path
-for expected, installed in ((4, 5), (4, 6), (5, 6)):
+         for version in (4, 5, 6)}
+paths[7] = catalog_path
+for expected, installed in ((4, 5), (4, 6), (5, 6), (4, 7), (5, 7), (6, 7)):
     original = json.loads(paths[expected].read_text(encoding='utf-8'))
     active = runner._load_marker_catalog({'marker_catalog_version': expected, 'marker_catalog_path': str(paths[installed])})
     for group in ('character', 'background'):
@@ -222,12 +221,12 @@ for expected, installed in ((4, 5), (4, 6), (5, 6)):
                 assert runner.MARKER_PATTERNS[row['name']] == row['pattern']
                 assert runner.MARKER_PATTERN_IDS[row['name']] == tuple(row['screen_space_id_rgb'])
     assert active['version'] == installed
-    if installed == 6:
+    if installed >= 6:
         assert {'Teal','Brown','Olive'}.issubset(runner.MARKER_COLORS)
 
 with TemporaryDirectory() as scratch:
     tested = TestCase()
-    for expected, installed in ((6, 5), (5, 4), (7, 6)):
+    for expected, installed in ((6, 5), (5, 4), (7, 6), (8, 7)):
         with tested.assertRaisesRegex(RuntimeError, f'expected {expected}, got {installed}'):
             runner._load_marker_catalog({'marker_catalog_version': expected, 'marker_catalog_path': str(paths[installed])})
     for group, name, field, replacement in (
@@ -238,7 +237,7 @@ with TemporaryDirectory() as scratch:
         next(row for row in changed[group] if row['name'] == name)[field] = replacement
         changed_path = Path(scratch) / 'changed.json'
         changed_path.write_text(json.dumps(changed), encoding='utf-8')
-        with tested.assertRaisesRegex(RuntimeError, 'expected 5, got 6'):
+        with tested.assertRaisesRegex(RuntimeError, 'expected 5, got 7'):
             runner._load_marker_catalog({'marker_catalog_version': 5, 'marker_catalog_path': str(changed_path)})
 
     pinned_job = {'marker_catalog_version': 5, 'marker_catalog_snapshot': json.loads(paths[5].read_text(encoding='utf-8'))}
@@ -255,4 +254,4 @@ with TemporaryDirectory() as scratch:
         with tested.assertRaisesRegex(RuntimeError, 'invalid RGB'):
             runner._load_marker_catalog(invalid_rgb)
 
-print("HMB VideoPicker Ghost flat shader: PASS (exact colors and shader assignment, archived and mixed v4/v5/v6 jobs, changed RGB/IDs and downgrades rejected)")
+print("HMB VideoPicker Ghost flat shader: PASS (exact colors and shader assignment, v4-v7 job compatibility, changed RGB/IDs and downgrades rejected)")

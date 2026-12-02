@@ -44,6 +44,11 @@ for name, x in [('ActorTeal', -2.0), ('ActorBrown', 0.0), ('GhostOlive', 2.0)]:
     root = cmds.group(mesh, name=name)
     cmds.setAttr(root+'.translateX', x)
     cmds.setAttr(root+'.translateY', 1.8)
+for name, x in [('GhostDustyPlum', -1.5), ('GhostSage', 1.5)]:
+    mesh = cmds.polyCube(name=name+'Mesh', width=1.0, height=1.0, depth=1.0)[0]
+    root = cmds.group(mesh, name=name)
+    cmds.setAttr(root+'.translateX', x)
+    cmds.setAttr(root+'.translateY', -1.8)
 if sys.argv[2] == '1':
     mesh = cmds.polyPlane(name='SkyGridMesh', width=12.0, height=8.0,
                          subdivisionsX=2, subdivisionsY=2, axis=(0.0, 0.0, 1.0))[0]
@@ -104,6 +109,8 @@ def run_job(mayabatch, scene, folder, *, original=False, mixed_pattern=False):
             {"color": "Teal", "asset_id": "ActorTeal", "subject_root": "|ActorTeal", "full_dag_path": "|ActorTeal", "enabled": True},
             {"color": "Brown", "asset_id": "ActorBrown", "subject_root": "|ActorBrown", "full_dag_path": "|ActorBrown", "enabled": True},
             {"color": "Olive", "asset_id": "GhostOlive", "subject_root": "|GhostOlive", "full_dag_path": "|GhostOlive", "enabled": True},
+            {"color": "Dusty Plum", "asset_id": "GhostDustyPlum", "subject_root": "|GhostDustyPlum", "full_dag_path": "|GhostDustyPlum", "enabled": True},
+            {"color": "Sage", "asset_id": "GhostSage", "subject_root": "|GhostSage", "full_dag_path": "|GhostSage", "enabled": True},
         ] if not original else [],
         "hidden_paths": [],
         "character_outline_mode": "native_lambert",
@@ -181,7 +188,7 @@ def main():
     mayapy = mayabatch.with_name("mayapy.exe")
     ffmpeg = picker._find_ffmpeg(mayabatch)
     assert mayapy.is_file() and ffmpeg is not None
-    assert picker.MARKER_CATALOG["version"] == 6
+    assert picker.MARKER_CATALOG["version"] == 7
     output = Path(tempfile.mkdtemp(prefix="hmb-palette-maya-", dir=ROOT / ".tmp"))
     execute([str(mayapy), "-c", BUILD_SCENE, str(output), "1" if args.mixed_pattern else "0"], output / "build.log")
     report = {"ok": True, "output_folder": str(output), "maya_binary": str(mayabatch), "mixed_pattern": args.mixed_pattern, "scenes": []}
@@ -192,12 +199,15 @@ def main():
         mask_job, mask = run_job(mayabatch, scene, output / (extension + "_render"), mixed_pattern=args.mixed_pattern)
         sidecar = json.loads(Path(mask_job["sidecar_path"]).read_text(encoding="utf-8"))
         markers = {row["color"]: row for row in sidecar["markers"]}
-        expected = {"Cyan", "Lavender", "Teal", "Brown", "Olive"}
+        expected = {"Cyan", "Lavender", "Teal", "Brown", "Olive", "Dusty Plum", "Sage"}
         assert set(markers) == (expected | {"Sky Grid"} if args.mixed_pattern else expected)
-        assert sidecar["marker_catalog_version"] == 6
+        assert sidecar["marker_catalog_version"] == picker.MARKER_CATALOG["version"]
         assert markers["Teal"]["shader_model"] == markers["Brown"]["shader_model"] == "lambert"
         assert markers["Olive"]["shader_model"] == "surfaceShader"
         assert markers["Olive"]["shading_profile"]["palette_rgb"] == [128 / 255, 128 / 255, 0]
+        for name, rgb in (("Dusty Plum", [147, 107, 168]), ("Sage", [120, 162, 143])):
+            assert markers[name]["shader_model"] == "surfaceShader"
+            assert markers[name]["shading_profile"]["palette_rgb"] == [value / 255 for value in rgb]
         assert markers["Cyan"]["shader_model"] == "lambert"
         assert markers["Lavender"]["shader_model"] == "surfaceShader"
         assert markers["Lavender"]["shading_profile"]["palette_rgb"] == [184 / 255, 166 / 255, 217 / 255]
@@ -234,6 +244,21 @@ def main():
                 "Olive": sum(x > image.width * 0.6 and min(r, g) > 60 and abs(r - g) < 25 and b < 50 for x, (r, g, b) in upper),
             }
             assert all(count > 20 for count in new_pixels.values()), new_pixels
+            # Sample the two separate lower meshes so a backdrop or another
+            # marker cannot satisfy the new Ghost's byte-color check.
+            lower = [(i % image.width, color) for i, color in enumerate(pixels) if i // image.width > image.height * 0.62]
+            ghost_pixels = {
+                name: sum(
+                    (x < image.width / 2) == left_mesh and
+                    max(abs(c - target) for c, target in zip(pixel, rgb)) <= 2
+                    for x, pixel in lower
+                )
+                for name, rgb, left_mesh in [
+                    ("Dusty Plum", (147, 107, 168), True),
+                    ("Sage", (120, 162, 143), False),
+                ]
+            }
+            assert all(count > 30 for count in ghost_pixels.values()), ghost_pixels
             left = [pixel for index, pixel in enumerate(pixels) if index % image.width < image.width // 2]
             right = [pixel for index, pixel in enumerate(pixels) if index % image.width >= image.width // 2]
             assert sum(r < 60 and g > 70 and b > 70 and abs(g - b) < 30 for r, g, b in left) > 100
@@ -261,6 +286,7 @@ def main():
             "frames_per_output": 2, "cyan_pixel_count": cyan_count,
             "lavender_pixel_count": lavender_count,
             "v6_color_pixel_counts": new_pixels,
+            "v7_ghost_pixel_counts": ghost_pixels,
             "actor_saturated_cyan_pixel_count": actor_saturated_cyan_count,
             "sky_grid_filler_pixel_count": sky_grid_filler_count,
             "world_pattern_report": world_report, "videos": videos,

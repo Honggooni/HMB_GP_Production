@@ -19,6 +19,7 @@
   const headerHeights = [112, 112, 114, 113, 106, 105, 101, 101, 114, 114, 92, 90, 91, 85, 92];
   let previousLauncherCard = -1;
   let previousHeaderCard = -1;
+  let openActiveFlow;
   const popupHeaders = new WeakMap();
   function nextArtwork(previous) {
     const draw = Math.floor(Math.random() * (launcherCards.length - Number(previous >= 0)));
@@ -126,6 +127,9 @@
 .hmb-shot-basket{--hmb-mart-width:min(545px,calc(100vw - 40px),72vh);position:absolute;top:16px;left:16px;z-index:10;pointer-events:none;color:#e9edf5;font:13px/1.45 system-ui,sans-serif}
 .hmb-shot-basket *{box-sizing:border-box}
 .hmb-shot-basket [hidden]{display:none!important}
+.hmb-flow-fallback{position:fixed;inset:0;margin:auto;z-index:101;width:min(82vw,1420px);height:min(72vh,870px);padding:0;border:1px solid #506069;background:#171b1e;color:white}
+.hmb-flow-fallback iframe{display:block;border:0;width:100%;height:100%}
+.hmb-flow-pending-close{position:absolute;right:8px;top:6px;z-index:1}
 .hmb-shot-basket[data-empty-canvas=true]{top:50%;left:50%;transform:translate(-50%,-50%)}
 .hmb-shot-basket-launcher,.hmb-shot-basket dialog{pointer-events:auto;background:#151a25;border:1px solid #42465c;border-radius:14px;color:inherit}
 .hmb-shot-basket-launcher{display:flex;align-items:center;gap:14px;padding:9px 10px 9px 14px;box-shadow:0 5px 20px #05081188}
@@ -300,6 +304,138 @@
     let imagePicker;
     let imagePickerTimer;
     let imagePickerRetries = 0;
+    let mapLink;
+
+    function closeFlowMap() {
+      const link=mapLink;
+      if(!link)return;
+      mapLink=null;
+      clearTimeout(link.timer);
+      if(link.nativeId){
+        void request("flow_map",{native_view:"close",view_id:link.nativeId}).catch(()=>{});
+        return;
+      }
+      link.displays?.removeEventListener("screenschange",link.place);
+      if(link.dialog)link.dialog.remove();
+      else if(link.win&&!link.win.closed)link.win.close();
+    }
+
+    function openFlowMap() {
+      if (destroyed || !root.isConnected || context.ready !== true || !context.flowName || !context.workflowName) return;
+      if(mapLink?.nativeId)return;
+      if(mapLink?.win&&!mapLink.win.closed){mapLink.win.focus();return}
+      closeFlowMap();
+      const parent=doc.defaultView;
+      const onWindows=/Windows/i.test(parent.navigator.userAgent);
+      if(onWindows && /Electron\/|griptape.nodes.desktop/i.test(parent.navigator.userAgent)){
+        openNativeFlowMap();
+        return;
+      }
+      openBrowserFlowMap(true,onWindows);
+    }
+
+    function openNativeFlowMap() {
+      const nativeId=doc.defaultView.crypto?.randomUUID?.();
+      if(!nativeId){openBrowserFlowMap(false,false);return}
+      const link={nativeId};
+      mapLink=link;
+      async function sync(first){
+        try{
+          const response=await request("flow_map",{native_view:first?"open":"poll",view_id:nativeId});
+          if(mapLink!==link||destroyed){
+            if(first)void request("flow_map",{native_view:"close",view_id:nativeId}).catch(()=>{});
+            return;
+          }
+          if(response?.native_view==="closed"){
+            mapLink=null;
+            return;
+          }
+          if(response?.native_view!=="starting"&&response?.native_view!=="ready")throw Error();
+          // One outstanding local read while this window is open. Unchanged revisions send no graph.
+          link.timer=setTimeout(()=>sync(false),500);
+        }catch{
+          if(mapLink!==link||destroyed)return;
+          closeFlowMap();
+          openBrowserFlowMap(false,false);
+        }
+      }
+      void sync(true);
+    }
+
+    function openBrowserFlowMap(allowPopup,tryNative) {
+      const parent=doc.defaultView;
+      const link={revision:"",initialized:false};
+      const bounds=s=>{
+        const width=Math.min(s.availWidth||1280,1420),height=Math.min(s.availHeight||800,870);
+        return {width,height,left:Math.round((s.availLeft??parent.screenX??0)+((s.availWidth||width)-width)/2),
+          top:Math.round((s.availTop??parent.screenY??0)+((s.availHeight||height)-height)/2)};
+      };
+      const initial=bounds(parent.screen);
+      const features=Object.entries(initial).map(([key,n])=>key+"="+n).join(",");
+      // Reserve the browsing context on the click, before the engine round trip.
+      if(allowPopup)try{link.win=parent.open("about:blank","_blank","popup=yes,"+features)}catch{}
+      if(!link.win&&tryNative){openNativeFlowMap();return}
+      if(!link.win){
+        const frame=element("iframe",{title:"HMB Flow"});
+        link.pendingClose=button("닫기",closeFlowMap,{class:"hmb-flow-pending-close"});
+        link.dialog=element("dialog",{class:"hmb-flow-fallback","aria-label":"HMB Flow"},[frame,link.pendingClose]);
+        doc.body.append(link.dialog);link.dialog.show();link.win=frame.contentWindow;
+        link.dialog.addEventListener("close",()=>{if(mapLink===link)closeFlowMap()});
+      }
+      mapLink=link;
+      const win=link.win;
+      const active=()=>mapLink===link&&!destroyed&&!win.closed;
+      if(!link.dialog && typeof parent.getScreenDetails==="function"){
+        parent.getScreenDetails().then(details=>{
+          if(!active())return;
+          link.displays=details;
+          link.place=()=>{
+            if(!active())return;
+            const screen=details.screens.find(s=>s!==details.currentScreen)||details.currentScreen||parent.screen;
+            const b=bounds(screen);
+            try{win.resizeTo(b.width,b.height);win.moveTo(b.left,b.top)}catch{}
+          };
+          details.addEventListener("screenschange",link.place);link.place();
+        }).catch(()=>{});
+      }
+      function notice(text){
+        const d=win.document;
+        let n=d.getElementById("hmb-flow-live-status");
+        if(!text){n?.remove();return}
+        if(!n){n=d.createElement("div");n.id="hmb-flow-live-status";n.setAttribute("role","status");
+          n.style.cssText="position:fixed;top:10px;left:12px;z-index:50;padding:6px 12px;background:#20292d;color:#eef3ef";d.body.append(n)}
+        n.textContent=text;
+      }
+      notice("현재 플로우를 읽는 중입니다.");
+      async function sync(){
+        if(!active()){if(mapLink===link)closeFlowMap();return}
+        try{
+          const r=await request("flow_map",{flow_name:context.flowName,include_html:!link.initialized,revision:link.revision});
+          if(!active())return;
+          if(!r?.ok||r.flow_name!==context.flowName)throw Error(r?.message||"작업공간 연결을 확인하세요.");
+          if(!link.initialized){
+            if(typeof r.html!=="string"||!r.html.startsWith("<!doctype html>"))throw Error("설치된 HMB Flow 화면을 확인하세요.");
+            win.__HMB_FLOW_INSTALLED__=true;
+            const d=win.document;d.open();d.write(r.html);d.close();
+            link.initialized=true;
+            if(link.dialog){
+              win.close=()=>{if(mapLink===link)closeFlowMap()};
+              link.pendingClose.remove();
+            }
+          }
+          if(r.snapshot&&!win.HMBFlowPreview?.connectLive(r.snapshot))throw Error("플로우 연결 정보를 확인하세요.");
+          link.revision=r.revision;notice("");
+        }catch(e){
+          if(!active())return;
+          link.revision="";
+          win.HMBFlowPreview?.connectLive({shots:[],instances:[],edges:[],slots:[]});
+          notice(e.message||"플로우 조회가 지연되고 있습니다.");
+        }finally{
+          if(active())link.timer=setTimeout(sync,win.document.hidden?4500:1800);
+        }
+      }
+      void sync();
+    }
     function setText(node, text) {
       if (node.textContent !== text) node.textContent = text;
     }
@@ -391,6 +527,7 @@
       if (destroyed) return;
       const switched = context.flowName !== next.flowName || context.workflowName !== next.workflowName || context.epoch !== next.epoch;
       if (switched) {
+        closeFlowMap();
         const createInNewFlow = ["create", "prepare"].includes(pending?.action) && !pending.flowName && !!next.flowName
           && (!pending.transitioned || pending.transitioned === next.flowName);
         const createdFlow = !context.flowName && !!next.flowName && state?.flow_name === next.flowName;
@@ -410,6 +547,8 @@
 
     function syncEntry() {
       entry.hidden = context.ready !== true || context.empty !== true;
+      if (context.ready === true && context.flowName && context.workflowName) openActiveFlow = openFlowMap;
+      else if (openActiveFlow === openFlowMap) openActiveFlow = undefined;
     }
 
     function retryStatusWhenReady() {
@@ -547,6 +686,8 @@
       setContext, open,
       destroy() {
         destroyed = true;
+        if (openActiveFlow === openFlowMap) openActiveFlow = undefined;
+        closeFlowMap();
         resetView();
         root.remove();
       },
@@ -554,6 +695,7 @@
   }
 
   if (typeof window !== "undefined") {
+    window.__hmbOpenFlowMap = () => openActiveFlow?.();
     window.__hmbMountShotBasket = mount;
     window.__hmbMountRodongMartStartup = mountStartup;
     window.__hmbStylePopupHeader = stylePopupHeader;

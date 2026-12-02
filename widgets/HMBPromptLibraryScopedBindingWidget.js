@@ -20,7 +20,7 @@ const DEFAULT_ACTOR_COLOR_PICK_CHOICES = Object.freeze([
   "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
 ]);
 const DEFAULT_OBJECT_COLOR_PICK_CHOICES = Object.freeze([
-  "Sky Blue", "Mint", "Beige", "Lavender", "Olive",
+  "Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage",
   "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern",
 ]);
 let ACTOR_COLOR_PICK_CHOICES = [...DEFAULT_ACTOR_COLOR_PICK_CHOICES];
@@ -547,6 +547,8 @@ const HMB_OPTION_KO = {
   "Beige": "베이지",
   "Lavender": "라벤더",
   "Olive": "올리브",
+  "Dusty Plum": "더스티 플럼",
+  "Sage": "세이지",
   "Direction Checker": "방향 체커",
   "Sky Grid": "하늘 그리드",
   "Floor Grid": "바닥 그리드",
@@ -6565,8 +6567,377 @@ function renderVideoRow(item, index, images, state) {
 function textField(key, label, value, placeholder, state) {
   const localized = localizedTextField(key, label, placeholder, state);
   const maxChars = key === "VIDEO_VFX" ? MAX_VIDEO_VFX_CHARS : MAX_DESCRIPTION_CHARS;
-  const tag = `<textarea data-text-key="${escapeHtml(key)}" maxlength="${maxChars}" ${hmbTextareaAttrs(state, hmbTextareaKey("text", key, "value"))} rows="2" placeholder="${escapeHtml(localized[1])}">${escapeHtml(value)}</textarea>`;
-  return `<label class="text-field"><span>${escapeHtml(localized[0])}</span>${tag}</label>`;
+  const title = escapeHtml(localized[0]);
+  const expand = escapeHtml(uiLanguage(state) === "ko" ? `${localized[0]} 크게 편집` : `Expand ${localized[0]}`);
+  return `<div class="text-field"><div class="text-field-heading"><span>${title}</span>
+    <button type="button" class="prompt-expand-text nodrag nopan" data-prompt-expand-text="${key}" aria-label="${expand}" title="${expand}" aria-haspopup="dialog" aria-expanded="false">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M13.5 6.5l4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20z"/></svg>
+    </button></div>
+    <textarea data-text-key="${key}" aria-label="${title}" maxlength="${maxChars}" ${hmbTextareaAttrs(state, hmbTextareaKey("text", key, "value"))} rows="2" placeholder="${escapeHtml(localized[1])}">${escapeHtml(value)}</textarea></div>`;
+}
+
+const HMB_PROMPT_EXPANDED_EDITOR_OWNERS = new WeakMap();
+const HMB_PROMPT_WINDOW_ICONS = {
+  windowSize: "M9 5h10v10M5 9h10v10H5z",
+  close: "m6 6 12 12M18 6 6 18",
+};
+const HMB_PROMPT_EXPANDED_EDITOR_STYLE = `
+  .hmb-prompt-expanded{position:fixed;inset:0;z-index:90;pointer-events:none;
+    font:14px/1.45 system-ui,"Malgun Gothic",sans-serif;color:#e6ecf7}
+  .hmb-prompt-expanded *{box-sizing:border-box}
+  .hmb-prompt-expanded-space{position:absolute;inset:0;z-index:0}
+  .hmb-prompt-expanded-panel{position:absolute;pointer-events:auto;display:flex;flex-direction:column;overflow:hidden;
+    background:#101522;border:1px solid #465879;border-radius:12px;
+    box-shadow:0 12px 36px #030712b0;color-scheme:dark}
+  .hmb-prompt-expanded-panel[data-active]{border-color:#85a8ef;box-shadow:0 0 0 1px #526b9f,0 12px 36px #030712b0}
+  .hmb-prompt-expanded-panel header{flex:0 0 auto;min-height:49px;display:flex;align-items:center;gap:8px;
+    padding:5px 10px 5px 15px;box-shadow:inset 0 -1px #2d3b54;background:#1a2436;cursor:grab;touch-action:none;user-select:none}
+  .hmb-prompt-expanded-panel[data-maximized] header{cursor:default}
+  .hmb-prompt-expanded-panel h2{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    font-size:14px;font-weight:650;margin:0}
+  .hmb-prompt-expanded-panel header button{display:grid;place-items:center;width:38px;height:38px;flex:0 0 38px;padding:0;
+    border:1px solid #384963;border-radius:7px;background:#131d2e;color:#c2d6f4;cursor:pointer}
+  .hmb-prompt-expanded-panel header button svg{display:block;width:22px;height:22px;pointer-events:none}
+  .hmb-prompt-expanded-panel header button:hover,.hmb-prompt-expanded-panel header button:focus-visible{color:white;border-color:#8ba9e7;outline:none}
+  .hmb-prompt-expanded-panel textarea{flex:1 1 auto;width:calc(100% - 22px);min-height:0;margin:11px;padding:13px;
+    border:1px solid #303d56;border-radius:8px;background:#0c111b;color:#e6ecf7;resize:none;outline:none;
+    font:15px/1.65 system-ui,"Malgun Gothic",sans-serif;overscroll-behavior:contain}
+  .hmb-prompt-expanded-panel textarea:focus{border-color:#6491de}
+  .hmb-prompt-expanded-panel textarea::placeholder{color:#94a4be}
+  .hmb-prompt-expanded-panel textarea[readonly]{color:#aab5c6}
+  .hmb-prompt-expanded-panel [data-prompt-expanded-resize]{position:absolute;right:2px;bottom:2px;width:21px;height:21px;
+    border:0;border-radius:4px;background:linear-gradient(135deg,transparent 54%,#526889 55% 59%,transparent 60% 67%,#526889 68% 72%,transparent 73%);
+    cursor:nwse-resize;touch-action:none}
+  .hmb-prompt-expanded-panel [data-prompt-expanded-resize]:hover,.hmb-prompt-expanded-panel [data-prompt-expanded-resize]:focus-visible{outline:1px solid #8ba9e7}
+  .hmb-prompt-expanded-panel[data-maximized] [data-prompt-expanded-resize]{display:none}
+`;
+
+function hmbPromptWindowIcon(button, name) {
+  const doc = button.ownerDocument;
+  const svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const path = doc.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", HMB_PROMPT_WINDOW_ICONS[name]);
+  svg.append(path);
+  button.append(svg);
+}
+
+function hmbInstallPromptExpandedEditors(container, context, flush) {
+  const doc = container.ownerDocument;
+  const panels = new Map();
+  let layer, space, activeKey, ownerScope;
+  let zIndex = 0;
+  const inline = key => container.querySelector(`textarea[data-text-key="${key}"]`);
+  const pencil = key => container.querySelector(`[data-prompt-expand-text="${key}"]`);
+  const canEdit = (state, field) => Boolean(field && !state.disabled && !field.disabled && !field.readOnly
+    && !field.inert && !field.closest("[inert],[data-render-locked]"));
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  function desktopBounds() {
+    const margin = 14;
+    return {x:margin, y:margin, width:Math.max(1, space.clientWidth - margin * 2),
+      height:Math.max(1, space.clientHeight - margin * 2)};
+  }
+  function fitBounds(bounds, desktop) {
+    const width = clamp(bounds.width, Math.min(310, desktop.width), desktop.width);
+    const height = clamp(bounds.height, Math.min(178, desktop.height), desktop.height);
+    const x = clamp(bounds.x, desktop.x, desktop.x + desktop.width - width);
+    const y = clamp(bounds.y, desktop.y, desktop.y + desktop.height - height);
+    return {x, y, width, height};
+  }
+  function place(panel, desktop = desktopBounds()) {
+    const {x, y, width, height} = panel.maximized ? desktop : panel.bounds;
+    Object.assign(panel.root.style, {left:`${x}px`, top:`${y}px`, width:`${width}px`, height:`${height}px`});
+  }
+  function initialBounds(height, desktop) {
+    const width = Math.min(1160, desktop.width * .82);
+    const vertical = Math.min(height, desktop.height);
+    const stepX = Math.min(66, (desktop.width - width) / 4);
+    const stepY = Math.min(54, (desktop.height - vertical) / 4);
+    const used = new Set(Array.from(panels.values(), panel => panel.slot));
+    let slot = 0;
+    while (used.has(slot)) slot++;
+    return {
+      slot,
+      bounds:fitBounds({
+        x:desktop.x + (desktop.width - width) / 2 + (slot - 2) * stepX,
+        y:desktop.y + (desktop.height - vertical) / 2 + (slot - 2) * stepY,
+        width, height:vertical,
+      }, desktop),
+    };
+  }
+  function fitViewport() {
+    const desktop = desktopBounds();
+    for (const panel of panels.values()) {
+      panel.bounds = fitBounds(panel.bounds, desktop);
+      place(panel, desktop);
+    }
+  }
+  function indicateActive() {
+    for (const [key, panel] of panels) panel.root.toggleAttribute("data-active", key === activeKey);
+  }
+  function activate(key) {
+    const panel = panels.get(key);
+    if (!panel || activeKey === key) return;
+    activeKey = key;
+    panel.level = ++zIndex;
+    panel.root.style.zIndex = String(panel.level);
+    indicateActive();
+  }
+  function sendBehindPeers(key) {
+    const others = [...panels.keys()].filter(other => other !== key)
+      .sort((a, b) => panels.get(a).level - panels.get(b).level);
+    [key, ...others].forEach((item, index) => {
+      const panel = panels.get(item);
+      panel.level = index + 1;
+      panel.root.style.zIndex = String(panel.level);
+    });
+    zIndex = panels.size;
+    activeKey = others.at(-1);
+    indicateActive();
+    panels.get(activeKey).editor.focus({preventScroll:true});
+  }
+  function updateWindowControls(panel) {
+    const title = panel.heading.textContent;
+    const sizeLabel = panel.ko
+      ? (panel.maximized ? "이전 크기로 복원" : "최대화")
+      : (panel.maximized ? "Restore window size" : "Maximize");
+    panel.maximize.setAttribute("aria-label", sizeLabel);
+    panel.maximize.title = sizeLabel;
+    panel.maximize.setAttribute("aria-pressed", String(panel.maximized));
+    panel.dismiss.setAttribute("aria-label", panel.ko ? `${title} 닫기` : `Close ${title}`);
+    panel.dismiss.title = panel.ko ? "닫기" : "Close";
+    panel.grip.setAttribute("aria-label", panel.ko ? "창 크기 조절" : "Resize window");
+    panel.grip.title = panel.ko ? "모서리를 끌어 창 크기 조절" : "Drag to resize window";
+  }
+  function attachWindowGesture(panel, handle, resize) {
+    let drag;
+    const adjust = (start, dx, dy, desktop) => {
+      const {x, y, width, height} = start;
+      if (resize) {
+        panel.bounds = {
+          x, y,
+          width:clamp(width + dx, Math.min(310, desktop.width), desktop.x + desktop.width - x),
+          height:clamp(height + dy, Math.min(178, desktop.height), desktop.y + desktop.height - y),
+        };
+      } else panel.bounds = fitBounds({...start, x:x + dx, y:y + dy}, desktop);
+      place(panel, desktop);
+    };
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || panel.maximized || (!resize && event.target.closest("button"))) return;
+      drag = {id:event.pointerId, x:event.clientX, y:event.clientY, start:panel.bounds, desktop:desktopBounds()};
+      handle.setPointerCapture(event.pointerId);
+      panel.editor.focus({preventScroll:true});
+      event.preventDefault();
+    });
+    handle.addEventListener("pointermove", event => {
+      if (event.pointerId !== drag?.id) return;
+      adjust(drag.start, event.clientX - drag.x, event.clientY - drag.y, drag.desktop);
+    });
+    const end = event => { if (event.pointerId === drag?.id) drag = undefined; };
+    for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(event, end);
+    if (resize) handle.addEventListener("keydown", event => {
+      const direction = {ArrowLeft:[-1,0], ArrowRight:[1,0], ArrowUp:[0,-1], ArrowDown:[0,1]}[event.key];
+      if (!direction || panel.maximized) return;
+      event.preventDefault();
+      const step = event.shiftKey ? 40 : 10;
+      adjust(panel.bounds, direction[0] * step, direction[1] * step, desktopBounds());
+    });
+  }
+  function closeAll() {
+    for (const key of panels.keys()) pencil(key)?.setAttribute("aria-expanded", "false");
+    panels.clear();
+    if (layer) {
+      doc.defaultView.removeEventListener("resize", fitViewport);
+      layer.remove();
+    }
+    layer = space = activeKey = ownerScope = undefined;
+    zIndex = 0;
+    if (doc && HMB_PROMPT_EXPANDED_EDITOR_OWNERS.get(doc) === closeAll) HMB_PROMPT_EXPANDED_EDITOR_OWNERS.delete(doc);
+  }
+  function close(key) {
+    const panel = panels.get(key);
+    if (!panel) return;
+    const {state} = context();
+    const field = inline(key);
+    if (panel.composing && field && ownerScope === hmbPromptDocumentKey(state.shot)) {
+      field.value = state.text[key];
+    }
+    const button = pencil(key);
+    panel.root.remove();
+    panels.delete(key);
+    button?.setAttribute("aria-expanded", "false");
+    if (panels.size) {
+      activeKey = [...panels.keys()].reduce((top, candidate) => panels.get(candidate).level > panels.get(top).level ? candidate : top);
+      indicateActive();
+      panels.get(activeKey).editor.focus({preventScroll:true});
+    } else {
+      closeAll();
+      if (button?.isConnected && button.getClientRects().length) button.focus({preventScroll:true});
+    }
+    flush();
+  }
+  function refresh() {
+    if (!panels.size) return;
+    const {state, active} = context();
+    if (!active) return;
+    if (ownerScope !== hmbPromptDocumentKey(state.shot)) {
+      closeAll();
+      return;
+    }
+    for (const [key, panel] of panels) {
+      const field = inline(key);
+      panel.editor.readOnly = !canEdit(state, field);
+      const title = field?.getAttribute("aria-label");
+      if (panel.editor.readOnly && panel.composing) {
+        panel.composing = false;
+        if (field) field.value = state.text[key];
+      }
+      if (title && panel.heading.textContent !== title) {
+        panel.heading.textContent = title;
+        panel.root.setAttribute("aria-label", title);
+        panel.editor.setAttribute("aria-label", title);
+        panel.ko = uiLanguage(state) === "ko";
+        updateWindowControls(panel);
+      }
+      if (field && panel.editor.placeholder !== field.placeholder) panel.editor.placeholder = field.placeholder;
+      if (!panel.composing && field && panel.editor.value !== field.value) panel.editor.value = field.value;
+      pencil(key)?.setAttribute("aria-expanded", "true");
+    }
+  }
+  function open(key) {
+    const {state, active} = context();
+    const field = inline(key);
+    if (!active || !doc?.body) return;
+    refresh();
+    const existing = panels.get(key);
+    if (existing) {
+      if (activeKey === key && panels.size > 1) sendBehindPeers(key);
+      else {
+        activate(key);
+        existing.editor.focus({preventScroll:true});
+      }
+      return;
+    }
+    if (!canEdit(state, field)) return;
+    if (!layer) {
+      HMB_PROMPT_EXPANDED_EDITOR_OWNERS.get(doc)?.();
+      HMB_PROMPT_EXPANDED_EDITOR_OWNERS.set(doc, closeAll);
+      ownerScope = hmbPromptDocumentKey(state.shot);
+      layer = doc.createElement("div");
+      layer.className = "hmb-prompt-expanded nodrag nopan nowheel";
+      const style = doc.createElement("style");
+      style.textContent = HMB_PROMPT_EXPANDED_EDITOR_STYLE;
+      space = doc.createElement("div");
+      space.className = "hmb-prompt-expanded-space";
+      for (const name of ["pointerdown", "mousedown", "click", "dblclick", "wheel", "keydown", "keyup"]) {
+        layer.addEventListener(name, event => event.stopPropagation());
+      }
+      layer.append(style, space);
+      doc.body.append(layer);
+      doc.defaultView.addEventListener("resize", fitViewport);
+    }
+    const root = doc.createElement("section");
+    root.className = "hmb-prompt-expanded-panel";
+    root.dataset.promptExpandedEditor = key;
+    root.setAttribute("role", "dialog");
+    const title = field.getAttribute("aria-label");
+    root.setAttribute("aria-label", title);
+    const header = doc.createElement("header");
+    header.dataset.promptExpandedMove = "";
+    const heading = doc.createElement("h2");
+    heading.textContent = title;
+    const maximize = doc.createElement("button");
+    maximize.type = "button";
+    maximize.dataset.promptExpandedSize = "";
+    hmbPromptWindowIcon(maximize, "windowSize");
+    const dismiss = doc.createElement("button");
+    dismiss.type = "button";
+    dismiss.dataset.promptExpandedClose = "";
+    const ko = uiLanguage(state) === "ko";
+    hmbPromptWindowIcon(dismiss, "close");
+    const grip = doc.createElement("button");
+    grip.type = "button";
+    grip.dataset.promptExpandedResize = "";
+    const editor = doc.createElement("textarea");
+    editor.setAttribute("aria-label", title);
+    editor.maxLength = field.maxLength;
+    editor.placeholder = field.placeholder;
+    editor.value = field.value;
+    const desktop = desktopBounds();
+    const height = Math.max(300, Math.ceil(field.getBoundingClientRect().height * 5) + 73);
+    const {slot, bounds} = initialBounds(height, desktop);
+    const panel = {root, editor, heading, maximize, dismiss, grip, ko, slot, bounds,
+      level:0, maximized:false, composing:false};
+    const synchronize = composing => {
+      const current = context();
+      const input = inline(key);
+      if (!current.active || panels.get(key) !== panel
+          || ownerScope !== hmbPromptDocumentKey(current.state.shot) || !canEdit(current.state, input)) {
+        refresh();
+        return;
+      }
+      input.value = editor.value;
+      if (!composing && current.state.text[key] !== input.value) {
+        input.dispatchEvent(new doc.defaultView.Event("input", {bubbles:true}));
+      }
+    };
+    editor.addEventListener("compositionstart", () => { panel.composing = true; });
+    editor.addEventListener("compositionend", () => { panel.composing = false; synchronize(false); });
+    editor.addEventListener("input", event => synchronize(panel.composing || event.isComposing));
+    root.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !event.isComposing && !panel.composing) {
+        event.preventDefault();
+        close(key);
+      }
+    });
+    const toggleSize = () => {
+      activate(key);
+      panel.maximized = !panel.maximized;
+      root.toggleAttribute("data-maximized", panel.maximized);
+      place(panel);
+      updateWindowControls(panel);
+      editor.focus({preventScroll:true});
+    };
+    maximize.addEventListener("click", toggleSize);
+    header.addEventListener("dblclick", event => { if (!event.target.closest("button")) toggleSize(); });
+    root.addEventListener("pointerdown", () => activate(key), true);
+    root.addEventListener("focusin", () => activate(key));
+    attachWindowGesture(panel, header, false);
+    attachWindowGesture(panel, grip, true);
+    dismiss.addEventListener("click", () => close(key));
+    header.append(heading, maximize, dismiss);
+    root.append(header, editor, grip);
+    panels.set(key, panel);
+    space.append(root);
+    place(panel, desktop);
+    updateWindowControls(panel);
+    pencil(key)?.setAttribute("aria-expanded", "true");
+    activate(key);
+    editor.focus({preventScroll:true});
+  }
+  const click = event => {
+    const button = event.target?.closest?.("[data-prompt-expand-text]");
+    if (!button || !container.contains(button) || button.disabled) return;
+    open(button.dataset.promptExpandText);
+  };
+  container.addEventListener("click", click, true);
+  return {
+    refresh, closeAll,
+    syncInput(key, value) {
+      const panel = panels.get(key);
+      if (panel && !panel.composing && panel.editor.value !== value) panel.editor.value = value;
+    },
+    cleanup() {
+      container.removeEventListener("click", click, true);
+      closeAll();
+    },
+  };
 }
 
 export const HMB_JEWEL_NIGHT_SHOT_PALETTE = Object.freeze({
@@ -6804,7 +7175,7 @@ function renderPromptShotRows(state, editorMarkup = "") {
   const hasActiveShot = catalog.some((shot) => (
     shot.shot_uuid === selected.shot_uuid && shot.channel_uuid === selected.channel_uuid
   ));
-  const fallback = hasActiveShot ? "" : `<section class="prompt-shot-section" data-shot-uuid="" data-prompt-editor-fallback="${escapeHtml(selected.shot_uuid)}">${!catalog.length ? `<div class="prompt-shot-empty" role="status">${escapeHtml(uiLanguage(state) === "ko" ? "샷 연결 대기 중 · 편집은 계속할 수 있습니다. 연결 관리에서 ImageAsset 연결을 확인하세요." : "Waiting for Shot connection. You can keep editing. Check ImageAsset in Connection Management.")}</div>` : ""}${editorMarkup ? `<div class="prompt-shot-content" data-shot-editor="${escapeHtml(selected.shot_uuid)}">${editorMarkup}</div>` : ""}</section>`;
+  const fallback = hasActiveShot ? "" : `<section class="prompt-shot-section" data-shot-uuid="" data-prompt-editor-fallback="${escapeHtml(selected.shot_uuid)}">${!catalog.length ? `<div class="prompt-shot-empty" role="status">${escapeHtml(uiLanguage(state) === "ko" ? "샷 연결 대기 중 · 헤더의 체인 아이콘을 눌러 HMB Flow에서 ImageAsset 연결을 확인하세요." : "Waiting for a Shot connection. Open HMB Flow from the header's chain icon to check the ImageAsset connection.")}</div>` : ""}${editorMarkup ? `<div class="prompt-shot-content" data-shot-editor="${escapeHtml(selected.shot_uuid)}">${editorMarkup}</div>` : ""}</section>`;
   return `<div class="prompt-shot-list nodrag"${catalog.length ? ' role="tablist" aria-label="Prompt Shots"' : ""}>${catalog.map((shot) => {
     const active = hasActiveShot && shot.shot_uuid === selected.shot_uuid;
     const expanded = active;
@@ -7012,6 +7383,12 @@ function render(state, includeStyle = true) {
       </main>
     </div>`;
   return `${includeStyle ? `<style>
+      .text-field-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
+      .text-field .text-field-heading>span{margin:0}
+      .prompt-expand-text{display:grid;place-items:center;width:24px;height:24px;flex:0 0 24px;padding:0;box-sizing:border-box;
+        border:1px solid #34455f;border-radius:6px;background:#141e30;color:#a9c7fa;cursor:pointer}
+      .prompt-expand-text:hover,.prompt-expand-text:focus-visible,.prompt-expand-text[aria-expanded="true"]{color:#e1efff;border-color:#7aa2e9;outline:none}
+      .prompt-expand-text:disabled{opacity:.45;cursor:default}
       .sound-card .group-body{padding:8px;display:flex;flex-direction:column;gap:8px}.sound-binding-row{border:1px solid rgba(148,163,184,.25);border-radius:6px;padding:7px;background:#101827}.sound-binding-main{display:grid;grid-template-columns:minmax(120px,1.2fr) 100px 100px minmax(120px,1fr) auto auto;align-items:center;gap:8px}.sound-binding-main b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sound-card label{display:flex;flex-direction:column;gap:3px;font-size:10px;color:#a8b8cf}.sound-card input,.sound-card select,.sound-card textarea{min-width:0;width:100%;box-sizing:border-box;background:#0a1120;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:5px;font-size:11px}.sound-card .sound-toggle{flex-direction:row;align-items:center;white-space:nowrap}.sound-toggle input{width:14px;height:14px}.sound-binding-detail{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}.sound-timing{display:grid;grid-template-columns:repeat(4,minmax(50px,1fr)) auto;gap:6px;align-items:end}.sound-direction textarea,.sound-transcript textarea{resize:vertical;min-height:36px}.sound-binding-empty{color:#94a3b8;padding:8px;border:1px dashed #334155;font-size:11px}@container(max-width:1000px){.sound-binding-main{grid-template-columns:1fr 1fr 1fr}.sound-binding-detail{grid-template-columns:1fr}}@container(max-width:620px){.sound-binding-main,.sound-timing{grid-template-columns:1fr 1fr}}
       .sound-speaker-reference{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
       .sound-speaker-reference label{flex:1 1 150px;min-width:0}
@@ -8835,9 +9212,19 @@ function hmbNativeUiImplementation(container, props) {
   if (initialStatus && initialStatus.options.shot_status_revision >= (shotRunOptions.shot_status_revision || 0)) {
     shotRunOptions = initialStatus.options;
   }
-  const applyShotRunState = () => hmbApplyPromptShotRunState(container, state.shot?.channel_uuid, shotRunOptions);
   let state = hmbMergeStoredGroupHeights(container, parseValue(props.value));
   state.disabled = Boolean(props.disabled);
+  const expandedEditors = hmbInstallPromptExpandedEditors(container,
+    () => ({state, active:lifecycleCurrent() && !preparingViews}),
+    () => {
+      if (lifecycleCurrent() && !state.disabled && !hmbShouldDeferPromptTextCommit(container)) {
+        hmbFlushImmediateStateCommit(container, props, state);
+      }
+    });
+  const applyShotRunState = () => {
+    hmbApplyPromptShotRunState(container, state.shot?.channel_uuid, shotRunOptions);
+    expandedEditors.refresh();
+  };
   hmbRememberPromptRevisionState(container, state, state.disabled, false);
   state.ui = state.ui && typeof state.ui === "object" ? state.ui : defaultUi();
   let listeners = [];
@@ -10110,6 +10497,7 @@ function hmbNativeUiImplementation(container, props) {
       const key = field.getAttribute("data-text-key");
       const inputHandler = () => {
         state.text[key] = field.value;
+        expandedEditors.syncInput(key, field.value);
         hmbRememberPromptDirtyTextControl(container, field, state);
         hmbScheduleImmediateStateCommit(container, props, state);
       };
@@ -10223,6 +10611,7 @@ function hmbNativeUiImplementation(container, props) {
       state.disabled = Boolean(nextProps.disabled);
       hmbRememberPromptRevisionState(container, state, state.disabled, false);
       hmbApplyPromptDisabledFeedback(container, state.disabled);
+      expandedEditors.refresh();
       return;
     }
     delete container.__hmbPromptNavigationEcho;
@@ -10239,6 +10628,7 @@ function hmbNativeUiImplementation(container, props) {
       state.disabled = Boolean(nextProps?.disabled);
       hmbRememberPromptRevisionState(container, state, state.disabled, false);
       hmbApplyPromptDisabledFeedback(container, state.disabled);
+      expandedEditors.refresh();
       return;
     }
     const revisionMergedState = hmbTakePromptRevisionMerge(container);
@@ -10251,6 +10641,7 @@ function hmbNativeUiImplementation(container, props) {
     const publisherChanged = hmbPromptPublisherChanged(state.image_asset.shot_catalog_routing,
       parsedIncoming.state?.image_asset?.shot_catalog_routing);
     if (publisherChanged) {
+      expandedEditors.closeAll();
       // Finish any draft through its original callback before adopting the
       // replacement workflow. Never archive that draft in the incoming file.
       hmbReleasePromptCompositionLatch(container);
@@ -10347,6 +10738,7 @@ function hmbNativeUiImplementation(container, props) {
       hmbApplyPromptShotFeedback(container, state);
       applyShotRunState();
       hmbApplyPromptDisabledFeedback(container, state.disabled);
+      expandedEditors.refresh();
       try { container.__hmbPromptLastPaintedValue = JSON.stringify(state); } catch (_e) {}
     } else {
       remount(null, !hadUncommittedText, publisherChanged);
@@ -10418,6 +10810,7 @@ function hmbNativeUiImplementation(container, props) {
   const cleanup = () => {
     hmbAnnouncePromptNativeHeader(container, "retire");
     disposeLifecycle();
+    expandedEditors.cleanup();
     delete container.__hmbSyncMediaPreview;
     for (const preview of pendingMedia.values()) clearTimeout(preview.timer);
     pendingMedia.clear();

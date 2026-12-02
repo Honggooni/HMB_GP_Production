@@ -99,6 +99,15 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "_hmb_web_rerender.py",
     "_hmb_shot_routing.py",
     "_hmb_shot_basket.py",
+    "_hmb_flow_map.py",
+    "_hmb_flow_window.py",
+    "resources/editor/hmb-flow-map.html",
+    "resources/editor/flow-window/HmbFlowWindow.cs",
+    "resources/editor/flow-window/Start-HmbFlowWindow.ps1",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.Core.dll",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.WinForms.dll",
+    "resources/editor/flow-window/WebView2Loader.dll",
+    "resources/editor/flow-window/LICENSE.txt",
     "_hmb_cgt.py",
     "_hmb_mp4_verify.py",
     "_hmb_common.py",
@@ -627,7 +636,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         # All reviewed history pairs and the previously shipped suffix schemas
         # must bind the corresponding exact patcher constants.
         history = native_descriptor["previous_candidates"]
-        assert len(history) == 8
+        assert len(history) == 11
         for start in range(len(history) - 1):
             previous_schema = dict(native_descriptor, previous_candidates=history[start:])
             descriptor_file.write_text(json.dumps(previous_schema), encoding="utf-8")
@@ -636,9 +645,9 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         patcher_file = native_root / native_descriptor["patcher_path"]
         original_patcher = patcher_file.read_bytes()
         for field, key in (("CANDIDATE", "bundle_sha256"), ("HELPER", "helper_sha256")):
-            old_constant = f'SUPPORTED_SOUND_READ_PREVIOUS_{field}_SHA256 = "{history[0][key]}"'
+            old_constant = f'SUPPORTED_FLOW_ENTRY_{field}_SHA256 = "{history[0][key]}"'
             changed_patcher = original_patcher.replace(old_constant.encode(),
-                f'SUPPORTED_SOUND_READ_PREVIOUS_{field}_SHA256 = "{"0" * 64}"'.encode(), 1)
+                f'SUPPORTED_FLOW_ENTRY_{field}_SHA256 = "{"0" * 64}"'.encode(), 1)
             assert changed_patcher != original_patcher
             patcher_file.write_bytes(changed_patcher)
             # Even a descriptor that truthfully hashes the altered tool may
@@ -650,7 +659,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
             except RuntimeError as error:
                 assert "patcher and previous candidates differ" in str(error)
             else:
-                raise AssertionError("Native editor accepted changed capsule previous constants.")
+                raise AssertionError("Native editor accepted changed previous Flow entry constants.")
             patcher_file.write_bytes(original_patcher)
         descriptor_file.write_text(json.dumps(native_descriptor), encoding="utf-8")
         # Reviewed profiles must bind exact packaged bytes. Unknown structural
@@ -878,7 +887,7 @@ for canonical_crlf_member in builder.CANONICAL_CRLF_SOURCE_FILES:
 expected_lf_members = {
     PurePosixPath(relative)
     for relative in EXPECTED_SOURCE_FILES
-    if PurePosixPath(relative).suffix in {".py", ".js", ".json", ".md", ".txt", ".sh"}
+    if PurePosixPath(relative).suffix in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
 expected_text_members = expected_lf_members | builder.CANONICAL_CRLF_SOURCE_FILES

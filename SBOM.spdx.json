@@ -2,8 +2,8 @@
   "SPDXID": "SPDXRef-DOCUMENT",
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
-  "name": "HMB_GP_Production-1.0.15",
-  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.15",
+  "name": "HMB_GP_Production-1.0.21",
+  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.21",
   "creationInfo": {
     "created": "2026-08-05T00:00:00Z",
     "creators": [
@@ -15,12 +15,23 @@
     {
       "SPDXID": "SPDXRef-HMB-GP-Production",
       "name": "hmb-gp-production",
-      "versionInfo": "1.0.15",
+      "versionInfo": "1.0.21",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "LicenseRef-HMB-Internal-1.0",
       "licenseDeclared": "LicenseRef-HMB-Internal-1.0",
       "copyrightText": "Copyright (c) 2026 HMB Pipeline"
+    },
+    {
+      "SPDXID": "SPDXRef-WebView2-SDK",
+      "name": "Microsoft.Web.WebView2",
+      "versionInfo": "1.0.2903.40",
+      "downloadLocation": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (C) Microsoft Corporation. All rights reserved.",
+      "comment": "The Flow window uses the bundled .NET Framework WinForms and Core assemblies and x64 WebView2Loader with the system WebView2 Runtime."
     },
     {
       "SPDXID": "SPDXRef-Pillow",
@@ -98,6 +109,11 @@
     }
   ],
   "relationships": [
+    {
+      "spdxElementId": "SPDXRef-HMB-GP-Production",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-WebView2-SDK"
+    },
     {
       "spdxElementId": "SPDXRef-DOCUMENT",
       "relationshipType": "DESCRIBES",

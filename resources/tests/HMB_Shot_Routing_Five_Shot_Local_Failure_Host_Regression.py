@@ -44,6 +44,7 @@ async def exercise(engine, phase, out):
     engine.event_manager.initialize_queue()
     counters = {"compile": Counter(), "submit": Counter()}
     observed = []
+    cancelled_agent_rows = set()
     overlap = dict(enabled=False, active=0, peak=0, peak_tickets=0)
     overlap_gate = asyncio.Event()
     with ExitStack() as guard:
@@ -57,7 +58,10 @@ async def exercise(engine, phase, out):
         native_agent_module = importlib.import_module(agents._BaseAgent.__module__)
         guard.enter_context(mock.patch.object(native_agent_module, "resolve_cloud_api_key", return_value="offline-fixture-not-a-credential"))
         state = base.create_project(images, out / "fixture-media")
-        flow = engine.flow_manager.get_flow_by_name(host.send(engine, EnsureWorkflowAndFlowRequest(flow_name="FiveShotAdmissionIsolation")).flow_name)
+        ensured = host.send(engine, EnsureWorkflowAndFlowRequest(flow_name="FiveShotAdmissionIsolation"))
+        if getattr(ensured, "open_workflow", None) is not None:
+            guard.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
+        flow = engine.flow_manager.get_flow_by_name(ensured.flow_name)
         nodes = {}
         for kind in base.KINDS:
             names = [f"Isolated Generator {i}" for i in range(1, 6)] if kind == base.KINDS[-1] else [f"Isolated {kind}"]
@@ -137,6 +141,8 @@ async def exercise(engine, phase, out):
             assert f"Offline authored {shot_uuid} {{literal}} OFF 0" in document["machine_prompt"]
             subscription = generator._hmb_shot_channel_subscription()
             assert subscription["enabled"] and subscription["shot_uuid"] == shot_uuid
+            if shot_uuid in cancelled_agent_rows:
+                raise agents._HMBLocalShotCancellation()
             counters["compile"][generator.name] += 1
             text = "Offline completed exact Shot " + shot_uuid
             run_id = f"offline-{generator.name}-{counters['compile'][generator.name]}"
@@ -230,8 +236,13 @@ async def exercise(engine, phase, out):
                 expected = 0 if node in invalid else 1
                 assert delta["compile"][node.name] == delta["submit"][node.name] == expected, observation
                 if node in invalid:
-                    assert values[node.name]["successful"] is False and values[node.name]["status"] == "skipped", observation
-                    assert values[node.name]["details"].startswith("SKIPPED:") and not values[node.name]["task_id"], observation
+                    outcome = values[node.name]
+                    assert outcome["successful"] is False and not outcome["task_id"], observation
+                    if node._hmb_shot_channel_subscription().get("shot_uuid") in cancelled_agent_rows:
+                        assert outcome["status"] in {"cancelled", "failed", "skipped"}, observation
+                        assert "cancelled for this shot" in outcome["details"].casefold(), observation
+                    else:
+                        assert outcome["status"] == "skipped" and outcome["details"].startswith("SKIPPED:"), observation
                 else:
                     assert values[node.name]["successful"] is True, observation
             assert not getattr(manager, "_hmb_shot_request_records", {}), "Per-run exact tickets leaked"
@@ -248,6 +259,9 @@ async def exercise(engine, phase, out):
         waiting.update(shot_uuid="44444444-4444-4444-8444-444444444444", shot_name="Missing original Shot", revision=waiting["revision"]+1)
         if SELECTED_CASES == "all":
             await run_case("five_healthy_exact_shots")
+            cancelled_agent_rows.add(shots[0]["shot_uuid"])
+            await run_case("one_agent_row_cancelled_four_continue", invalid=(first,))
+            cancelled_agent_rows.clear()
             first.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] = waiting
             routing.reconcile_shot_routing(first)
             assert first._hmb_seedance_execution_mode() == "waiting"

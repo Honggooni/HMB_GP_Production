@@ -201,6 +201,40 @@ if report.get('ok') is not True:
     return ($output | ConvertFrom-Json)
 }
 
+function Register-HmbLocalLauncherRelease {
+    param([string]$ManifestPath, [string]$ManifestSha256)
+
+    $approvals = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) `
+        'HMB_GP_Production\launcher-releases'
+    if (-not (Test-Path -LiteralPath $approvals -PathType Container)) { return }
+    Assert-HmbNoReparsePath -Path $approvals
+
+    $approved = Join-Path $approvals ($ManifestSha256 + '.json')
+    Assert-HmbNoReparsePath -Path $approved
+    if (-not (Test-Path -LiteralPath $approved -PathType Leaf)) {
+        $pending = Join-Path $approvals ('.approve-' + [guid]::NewGuid().ToString('N'))
+        try {
+            Copy-Item -LiteralPath $ManifestPath -Destination $pending
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $pending).Hash -ine $ManifestSha256) {
+                throw 'The verified release manifest changed before Local launcher registration.'
+            }
+            try { [System.IO.File]::Move($pending, $approved) }
+            catch [System.IO.IOException] {
+                if (-not (Test-Path -LiteralPath $approved -PathType Leaf)) { throw }
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $pending -PathType Leaf) {
+                Remove-Item -LiteralPath $pending
+            }
+        }
+    }
+    Assert-HmbNoReparsePath -Path $approved
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $approved).Hash -ine $ManifestSha256) {
+        throw 'The existing Local launcher approval was modified.'
+    }
+}
+
 function Invoke-HmbNativeEditorPatch {
     param([ValidateSet('prepare', 'apply', 'rollback')][string]$Action, [string]$Plan)
     $python = Get-HmbFullPath -Path $EnginePython
@@ -290,9 +324,9 @@ if ($records.Count -ne [int]$manifest.file_count) {
     throw 'HMB release manifest file_count does not match its file list.'
 }
 if (
-    [int]$manifest.install_file_count -ne 113 -or
+    [int]$manifest.install_file_count -ne 122 -or
     [int]$manifest.distribution_file_count -ne 22 -or
-    $records.Count -ne 135
+    $records.Count -ne 144
 ) {
     throw 'HMB release manifest install/distribution boundary mismatch.'
 }
@@ -550,6 +584,7 @@ try {
     $receiptPath = Join-Path $target '.hmb-install-receipt.json'
     [System.IO.File]::WriteAllText($receiptPath, (ConvertTo-Json -InputObject $receipt -Depth 8),
         (New-Object System.Text.UTF8Encoding($false)))
+    Register-HmbLocalLauncherRelease -ManifestPath $manifestPath -ManifestSha256 $manifestSha256
 }
 catch {
     $installFailure = $_

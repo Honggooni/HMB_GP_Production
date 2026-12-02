@@ -4,9 +4,9 @@
 
 ## 사용자 동작
 
-- 실제 선 또는 유효한 REMOTE 바인딩이 있으면 source와 consumer 어느 쪽의 삭제도 차단하고 연결 상대를 알린다.
-- 사용자가 선과 REMOTE 바인딩을 먼저 해제한 뒤 다시 삭제하면 허용한다. 삭제 요청이 자동으로 연결을 끊어서는 안 된다.
-- 연결이 없는 Only 툴은 삭제할 수 있다. Only로 표시되어도 실제 native 선이 남아 있으면 선 연결로 보호한다.
+- 기본 ImageAsset·VideoPicker·Sound는 헤더에서 새로고침할 수 있다.
+- 확인형 삭제를 지원하는 HMB 라이브러리는 실제 연결과 샷에 맞는 안내를 보여 준다. 확인하면 삭제하고 해당 노드의 관계를 정리한다. Image Gen과 Color LUT는 간단한 삭제 확인을 사용한다.
+- 삭제할 수 없는 상태에서는 사유와 관련 상대를 알린다. Only로 표시된 노드도 실제 연결이 있으면 삭제 검사에서 그 선을 확인한다.
 - 차단·조회 실패는 기존 노드, 선, 샷 UUID, 입력, 설정, 결과, Task ID, 미디어를 변경하지 않는다.
 - 그룹·flow 일괄 삭제는 연결된 자식이 있는지 전체를 먼저 검사한다. 첫 자식을 삭제한 다음 다음 자식에서 차단하는 방식은 허용하지 않는다.
 - 현재 공통 guard는 native Reset에도 같은 사전 검사를 적용한다. 정상 워크플로 New/Close/Open의 메모리 해제는 기존 저장·닫기 절차를 거치는 전용 전환 경로를 사용하며, 일반 Delete/Clear의 우회 수단으로 제공하지 않는다.
@@ -15,7 +15,7 @@
 
 ## 공통 연결 관리 API
 
-현재 구현의 공통 backend는 `_hmb_connection_management.py`다. HMB native 헤더의 연결 관리에서 현재 툴의 visible wire 및 REMOTE 관계를 조회하고 해제·다시 연결한다. 새 HMB 타입도 library metadata와 dependency hook으로 같은 API를 사용한다.
+체인 아이콘은 [HMB Flow](HMB_CONNECTION_MANAGEMENT.md)를 연다. Flow는 현재 연결을 조회한다. 아래 `_hmb_connection_management.py`의 계약은 기존 저장본의 연결 상태와 엔진 호출을 해석하는 데 사용한다.
 
 | 요청 | 필드 | 결과 |
 |---|---|---|
@@ -24,7 +24,7 @@
 
 성공 DTO는 `node_name`, `detached`, `state_token`, `can_disconnect`, `can_reconnect`, `connections`, `details`를 제공한다. 각 연결 행은 `kind` (`wire` / `remote`), `peer_name`, source/target node·parameter 이름과 `shots` 배열을 가진다. 실패는 `result_details`를 표시하며 이전 조회의 token으로 상태를 변경하지 않는다. token은 현재 workflow/flow, exact 객체, 현재 연결과 보존 recipe를 묶는 불투명 값이다. UI는 값을 해석하거나 재구성하지 않는다.
 
-`can_forget_missing`, `missing_count`, `forget_missing_reason`은 삭제된 원본의 기록 정리 가능 여부·개수·사유를 제공한다. UI의 **삭제된 연결 기록 정리**는 `forget_missing`을 호출한다. 설명은 “삭제된 상대의 복구 기록을 정리합니다. 이후 기존 샷 설정에 따른 연결 검색이 다시 허용됩니다. 입력·결과는 유지되며 새 실행은 하지 않습니다.”로 표시한다. retained UUID owner/source/target가 완전히 사라진 기록만 정리한다. 살아 있는 원본의 일시 해제, 다른 flow로 이동한 원본, 동일 UUID가 여러 개 있는 경우는 정리하지 않는다. 이 동작도 잠금·실행 중·context·token 검사와 metadata rollback을 거치며 즉시 reconcile/새 실행을 시작하지 않는다.
+`can_forget_missing`, `missing_count`, `forget_missing_reason`은 삭제된 원본의 기록 정리 가능 여부·개수·사유를 제공한다. 엔진의 `forget_missing`은 retained UUID의 owner/source/target가 완전히 사라진 기록에 적용한다. 이 동작도 잠금·실행 중·context·token 검사와 metadata rollback을 거친다.
 
 조회는 node identity를 생성하지 않고 현재 상태를 변경하지 않는다. 최초 해제 transaction이 `metadata.hmb_connection_identity_v1`에 persistent UUID를 저장하고, `metadata.hmb_connection_management_v1`에 detached 상태와 원본 연결 recipe를 저장한다. 양 endpoint의 `metadata.hmb_connection_fences_v1`가 해당 관계의 자동 재바인딩을 억제한다. 이 metadata는 native workflow 저장·재오픈을 통해 유지된다.
 

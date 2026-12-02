@@ -769,7 +769,7 @@ def _load_marker_catalog() -> Dict[str, Any]:
     actor = [dict(item) for item in payload.get("character", []) if isinstance(item, dict)]
     object_items = [dict(item) for item in payload.get("background", []) if isinstance(item, dict)]
     names = [_clean_catalog_name(item.get("name")) for item in actor + object_items]
-    if (len(actor), len(object_items)) not in {(7, 7), (8, 8), (10, 9)} or len(names) != len(set(names)) or any(not name for name in names):
+    if (len(actor), len(object_items)) not in {(7, 7), (8, 8), (10, 9), (10, 11)} or len(names) != len(set(names)) or any(not name for name in names):
         raise RuntimeError("Invalid HMB Actor/Object palette size or duplicate or empty marker name.")
     pattern_ids = []
     for item in object_items:
@@ -9239,17 +9239,27 @@ def _append_snapshot_history_record(
     return result
 
 
-def _parse_state(value: Any) -> Dict[str, Any]:
+def _state_nonnegative_int(value: Any) -> int:
+    try:
+        return max(0, int(float(value or 0)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _picker_state_object(value: Any) -> Dict[str, Any]:
     if isinstance(value, dict):
-        source = value
-    else:
-        try:
-            source = json.loads(str(value or ""))
-        except Exception:
-            source = {}
+        return value
+    try:
+        source = json.loads(str(value or ""))
+    except Exception:
+        return {}
+    return source if isinstance(source, dict) else {}
+
+
+def _parse_state(value: Any) -> Dict[str, Any]:
+    source = _picker_state_object(value)
     state = _default_widget_state()
-    if isinstance(source, dict):
-        state.update(source)
+    state.update(source)
     # Render leases and checks are process-local views. Never replay a saved
     # or browser-supplied lease into the authoritative media catalog.
     state.pop("shot_edit_locks", None)
@@ -9280,10 +9290,7 @@ def _parse_state(value: Any) -> Dict[str, Any]:
         "state_revision", "writer_lifecycle_generation",
         "state_published_at_ms", "frontend_seen_revision",
     ):
-        try:
-            state[key] = max(0, int(float(state.get(key) or 0)))
-        except Exception:
-            state[key] = 0
+        state[key] = _state_nonnegative_int(state.get(key))
     state["state_writer"] = _clean(state.get("state_writer"))
     state["writer_runtime_instance_id"] = _clean(
         state.get("writer_runtime_instance_id")
@@ -14855,12 +14862,13 @@ class HMBVideoPickerLibrary(DataNode):
 
     def _picker_state(self) -> Dict[str, Any]:
         """Return the newest committed state without reviving stale widget caches."""
-        raw_state = _parse_state(_raw_parameter_value(self, WIDGET_STATE_PARAMETER))
+        raw = _picker_state_object(_raw_parameter_value(self, WIDGET_STATE_PARAMETER))
         authoritative = getattr(self, "_hmb_authoritative_state", None)
-        if isinstance(authoritative, dict):
-            authoritative_state = _parse_state(authoritative)
-            if int(authoritative_state.get("state_revision") or 0) >= int(raw_state.get("state_revision") or 0):
-                return authoritative_state
+        if (isinstance(authoritative, dict)
+                and _state_nonnegative_int(authoritative.get("state_revision"))
+                >= _state_nonnegative_int(raw.get("state_revision"))):
+            return _parse_state(authoritative)
+        raw_state = _parse_state(raw)
         self._hmb_authoritative_state = dict(raw_state)
         self._hmb_state_revision = max(
             int(getattr(self, "_hmb_state_revision", 0) or 0),
@@ -16574,11 +16582,10 @@ class HMBVideoPickerLibrary(DataNode):
                 if validate_media and loop is not None:
                     self._hmb_output_owner_loop = loop
                     state = state_snapshot if isinstance(state_snapshot, dict) else self._picker_state()
-                    identity = self._execution_media_identity(state)
                     prepared = getattr(self, "_hmb_verified_media", None)
-                    if isinstance(prepared, tuple) and (
-                        prepared[0] == identity
-                        or self._has_verified_shot_media(prepared, state, expected_channel_uuid, _target_shot_uuid)
+                    if isinstance(prepared, tuple) and prepared and (
+                        self._has_verified_shot_media(prepared, state, expected_channel_uuid, _target_shot_uuid)
+                        or prepared[0] == self._execution_media_identity(state)
                     ):
                         probe_cache = dict(prepared[1])
                         # The cache and snapshot must use the very same read;

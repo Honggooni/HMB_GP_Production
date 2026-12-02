@@ -393,11 +393,12 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                     node.values.update(task=t.TASK_REFERENCE_TO_VIDEO, input_mode=t.INPUT_MODE_MULTIMODAL_REFERENCES,
                                        reference_images=[str(path) for path in (*cloud.images, cloud.images[0])],
                                        video_reference_slots=[str(cloud.video)] * 2, reference_audio=[str(cloud.audio)] * 2)
-                selection = {'schema': t.PROJECT_SELECTION_SCHEMA, 'project': deepcopy(fixture.PROJECT)}
+                selection = {'schema': t.PROJECT_SELECTION_SCHEMA, 'project': deepcopy(fixture.PROJECT),
+                             'image_roots': [str(registered)]}
                 node._resolve_exact_shot_generation_inputs = lambda values: dict(values, _hmb_imageasset_project_selection=deepcopy(selection))
                 with (
                     patch.dict(os.environ, {'HMB_CLOUD_PREFLIGHT_V1_BROKER_URL': origin, 'APPDATA': node.base.name}),
-                    patch.object(image_registry, '_PREVIOUS_PROJECTS_ROOT', str(catalog)),
+                    patch.object(image_registry, '_discover_shared_image_projects', side_effect=AssertionError('global roster read')),
                     patch.object(t._broker_config, 'load_broker_base_url', return_value=origin),
                     patch.object(t, '_resolve_mp4_decode_verifier', return_value=SimpleNamespace(executable='fixture', backend='test')),
                     patch.object(node, '_capture_imageasset_project_selection', return_value=selection),
@@ -406,6 +407,7 @@ class AdvancedTransportOptionsRegression(unittest.TestCase):
                     asyncio.run(node._process_generation())
                     self.assertEqual(len(node.bridge.posts), 1)
                     payload = node.bridge.posts[0]
+                    self.assertNotIn('image_roots', payload)
                     if kind == 'text':
                         node.bridge._request_json.assert_not_called()
                         self.assertFalse(cloud.uploads)

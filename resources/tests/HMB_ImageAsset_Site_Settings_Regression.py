@@ -109,6 +109,26 @@ class SiteSettingsRegression(unittest.TestCase):
             self.assertEqual((last["links"], last["write_site_id"]), ([], "hq"))
             self.assertEqual(restored.site_profiles(projects, "image"), {"p": last})
 
+    def test_add_and_save_image_profile_past_previous_folder_limit(self):
+        folders = [self.path / "vendor" / f"originals-{index:03}" for index in range(129)]
+        for folder in folders:
+            folder.mkdir(parents=True)
+        links = [{"id": folder.name, "label": folder.name, "root": str(folder)} for folder in folders[:-1]]
+        first = self.sites.save_site_settings(self.project, links, "hq", "0")
+
+        with patch.object(self.sites, "_check_directory_route", wraps=self.sites._check_directory_route) as check:
+            added, site_id = self.sites.add_site_folder(self.project, str(folders[-1]), "image")
+            self.assertEqual([call.args[0] for call in check.call_args_list], [folders[-1]])
+        self.assertEqual(added["links"][:-1], first["links"])
+        self.assertEqual(Path(added["links"][-1]["root"]), folders[-1])
+        self.assertEqual(added["selected_site_id"], site_id)
+
+        saved = self.sites.save_site_settings(self.project, added["links"], site_id, added["revision"],
+                                             existing_only=True)
+        self.assertEqual(len(saved["links"]), 129)
+        self.assertEqual(saved["write_site_id"], site_id)
+        self.assertEqual(load_module().get_site_settings(self.project), saved)
+
     def test_done_upgrades_legacy_selection_without_changing_folder_contents(self):
         for media, base in (("image", self.project), ("sound", self.sound)):
             with self.subTest(media=media):

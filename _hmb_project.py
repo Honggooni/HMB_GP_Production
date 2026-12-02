@@ -76,7 +76,9 @@ def _identity(value: Any, *, path: bool = False) -> str:
         # projects/<show>/Ai_Ct_image. The catalog root itself is never a
         # project. Keep identity validation on the known immediate show name,
         # including all explicit-field mismatch checks below.
-        if text.casefold() == "ai_ct_image" and len(pieces) > 1:
+        regional_collection = (len(pieces) > 2 and pieces[-3].casefold() == "projects"
+                               and re.fullmatch(r"ai_ct_image_[a-z0-9][a-z0-9_-]*", text, re.I))
+        if len(pieces) > 1 and (text.casefold() == "ai_ct_image" or regional_collection):
             text = pieces[-2]
     elif "/" in text or "\\" in text or ":" in text:
         raise ValueError("project_identity_invalid")

@@ -276,6 +276,8 @@ GHOST_COLOR_PICK_CHOICES = [
     "Beige",
     "Lavender",
     "Olive",
+    "Dusty Plum",
+    "Sage",
 ]
 PATTERN_COLOR_PICK_CHOICES = [
     "Direction Checker",

@@ -1,5 +1,10 @@
 # Third-party notices
 
+The Windows HMB Flow viewer uses Microsoft.Web.WebView2 SDK 1.0.2903.40.
+Its WinForms and Core assemblies and x64 loader are distributed with the
+original BSD-3-Clause license in `resources/editor/flow-window/LICENSE.txt`.
+The viewer uses the workstation's installed Microsoft Edge WebView2 Runtime.
+
 HMB's private Agent implementation includes reviewed parts of Griptape Nodes
 Library Standard under Apache-2.0 (library 0.91.1, Python project 0.86.0,
 commit `29e91f362343e2eba4fb3d2d48ef05d43bb34d53`). The source and modified

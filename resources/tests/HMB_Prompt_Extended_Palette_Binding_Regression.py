@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 
+from _hmb_agent_route_fixture import publish_prompt_shot_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -29,10 +30,10 @@ catalog = json.loads((ROOT / "resources/picker/HMB_Marker_Catalog.json").read_te
 actor = [item["name"] for item in catalog["character"]]
 objects = [item["name"] for item in catalog["background"]]
 colors = actor + objects
-assert catalog["version"] == 6
+assert catalog["version"] == 7
 assert actor[-3:] == ["Cyan", "Teal", "Brown"]
-assert objects[:5] == ["Sky Blue", "Mint", "Beige", "Lavender", "Olive"]
-assert len(colors) == 19
+assert objects[:7] == ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"]
+assert len(colors) == 21
 
 
 def fixture(engine: str) -> tuple[dict, dict]:
@@ -139,23 +140,75 @@ for engine in ("maya", "blender"):
         assert [item["bindings"][0]["marker_color"] for item in job["images"]] == colors
         assert all(item["bindings"][0]["video"] == "@video3" for item in job["images"])
         assert [item["video"] for item in job["videos"]] == ["@video1", "@video2", "@video3", "@video4"]
+        targets = job["videos"][2]["selected_mask_targets"]
+        solids = {item["name"]: "#" + "".join(f"{int(x * 255 + 0.5):02X}" for x in item["rgb"])
+                  for item in catalog["character"] + catalog["background"] if item["kind"] == "solid"}
+        assert [(row["marker_color"], row.get("reference_hex")) for row in targets] == [
+            (color, solids.get(color)) for color in colors]
+        assert all("selected_mask_targets" not in row for i, row in enumerate(job["videos"]) if i != 2)
         for color in colors:
             assert any(
                 "Video: @video3" in line.split(" / ")
                 and f"Color: {color}" in line.split(" / ")
                 for line in visible.splitlines()
             )
-        # Use a real Prompt instance and its private paired snapshot, as the
-        # Agent does after workflow hydration; no provider call is needed.
+        # Supply the fixture's verified Shot and exercise its real Prompt
+        # publication and the Agent's paired snapshot read after hydration.
         node = prompt.HMBPromptLibrary(name=f"palette-{engine}-{language}")
         node.set_parameter_value(
             prompt.WIDGET_PARAMETER_NAME, json.dumps(restored), initial_setup=True
         )
+        publish_prompt_shot_snapshot(node)
         transported = agent._paired_machine_prompt(
             SimpleNamespace(_hmb_verified_prompt_source_node=node), visible
         )
         assert transported == machine
+        node._hmb_current_shot_videos = [row["video_path"] for row in payload["videos"]]
+        reference_media = node._hmb_agent_reference_media(machine)
+        mask_metadata = reference_media["videos"][2]["frame_metadata"]
+        assert mask_metadata["fps"] == 24 and "available_color_picks" not in mask_metadata
         machine_outputs.append(machine)
     assert machine_outputs[0] == machine_outputs[1]
+
+    # A selected sheet narrows an actual Mask containing more assigned roots.
+    state, payload = fixture(engine)
+    selected = next(row for row in state["images"] if row["label"] == "Dusty Plum asset")
+    state["images"] = [selected]
+    state["text"]["PRESERVED_TEXT"] = "Literal #13579B."
+    payload["markers"].append({**payload["markers"][0], "asset_id": "other-ghost",
+                               "subject_root": "other-root", "color": "Dusty Plum"})
+    payload["markers"].append({**payload["markers"][0], "asset_id": "stale-assignment",
+                               "video_uid": "another-shot-mask", "color": "Sage"})
+    scoped = prompt._apply_picker_payload(state, payload, connected=True)
+
+    def published_mask(state):
+        machine = prompt._build_data_only_prompt_package(state)
+        lines = machine.splitlines()
+        job = json.loads(lines[lines.index(prompt.PUBLIC_JOB_CONTRACT_HEADER) + 1])
+        return machine, job["videos"][2].get("selected_mask_targets", [])
+
+    machine, targets = published_mask(scoped)
+    assert len(targets) == 1 and targets[0]["reference_hex"] == "#936BA8"
+    assert targets[0]["subject_root"] == selected["owner"]
+    assert all(word not in machine for word in ("other-root", "#78A28F", "stale-assignment"))
+    assert "Literal #13579B." in machine
+    scoped["images"][0]["color_picks"] = ["Sage"]
+    machine, targets = published_mask(scoped)
+    assert len(targets) == 1 and targets[0]["reference_hex"] == "#78A28F"
+    assert "#936BA8" not in machine and "subject_root" not in targets[0]
+    scoped["images"][0]["color_picks"] = [""]
+    assert not published_mask(scoped)[1]
+
+    # Without a sheet, retain actual per-Mask assignments (including two
+    # same-color roots); available_color_picks alone is never an assignment.
+    state["images"] = []
+    payload["markers"] = [row for row in payload["markers"] if row["color"] == "Dusty Plum"]
+    mask_only = prompt._apply_picker_payload(state, payload, connected=True)
+    machine, targets = published_mask(mask_only)
+    assert {row["subject_root"] for row in targets} == {selected["owner"], "other-root"}
+    assert "#78A28F" not in machine
+    mask_only["text"]["VIDEO_VFX"] = ("CONTROL_ONLY_BINDING: @video3 | Target = other-root | "
+                                      "Function = emitter | Marker = Dusty Plum | Boundary = local point")
+    assert [row["subject_root"] for row in published_mask(mask_only)[1]] == ["other-root"]
 
 print(f"HMB Prompt extended palette binding regression: PASS ({len(colors)} markers, Maya/Blender, Korean/English save/reload, Agent paired snapshot)")

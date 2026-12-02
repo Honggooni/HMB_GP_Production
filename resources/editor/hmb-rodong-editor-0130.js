@@ -163,23 +163,23 @@ function hmb130GuardRemovals(changes, nodes, apply) {
   names.forEach(name => hmb130PendingDeletes.set(name, operation));
   void (async () => {
     try {
-      const result = await yn.request("HMBCheckNodeDeletionRequest", {node_names: names}, {timeoutMs: 10000});
+      const result = await yn.request("HMBCheckNodeDeletionRequest", {node_names: names, confirm_libraries: true}, {timeoutMs: 10000});
       if (epoch !== hmbNativeStudioFlowEpoch) return;
       if (result.protection_ready !== true || result.protection_version !== 2) {
         throw new Error(result.readiness_error || "현재 엔진에서 연결 상태를 확인할 수 없습니다.");
       }
       if (result.can_delete !== true) {
-        z.warning("연결된 노드를 삭제할 수 없습니다", {
+        z.warning("노드 삭제", {
           description: result.message || "연결 상태를 확인하세요.",
-          action: {label: "연결 관리", onClick: () => {
-            if (epoch === hmbNativeStudioFlowEpoch) hmbNativeOpenConnections(Object.keys(result.blocked || {}));
-          }},
         });
         return;
       }
       if (!Array.isArray(result.hmb_node_names) || !result.check_token) {
         throw new Error("삭제 확인 응답이 올바르지 않습니다.");
       }
+      const plan = result.confirmation;
+      const confirmed = plan?.nodes?.length ? await hmbNativeConfirmLibraryDeletion(plan) : false;
+      if (epoch !== hmbNativeStudioFlowEpoch || (plan?.nodes?.length && !confirmed)) return;
       const guarded = new Set(result.hmb_node_names);
       for (const name of names) {
         if (hmb130Library(byName.get(name)?.data)) guarded.add(name);
@@ -190,7 +190,7 @@ function hmb130GuardRemovals(changes, nodes, apply) {
           // The native success event removes the node and its edges. Keep the
           // editor state intact if a new connection blocks the final delete.
           await yn.request("HMBDeleteCheckedNodeRequest", {
-            node_name: name, check_token: result.check_token,
+            node_name: name, check_token: result.check_token, confirmed,
           }, {timeoutMs: 10000});
         }
       }
@@ -216,7 +216,6 @@ function Hmb130ConnectionManager({flowName, workflowName}) {
     const scope = workflowName && flowName ? {workflow_name:workflowName, flow_name:flowName} : null;
     hmb130CanvasScope = scope;
     hmb130PendingDeletes.clear();
-    document.dispatchEvent(new Event("hmb-native-connection-context-reset"));
     return () => {
       if (hmb130CanvasScope === scope) hmb130CanvasScope = null;
       hmbNativeStudioFlowEpoch += 1;
@@ -231,7 +230,7 @@ function Hmb130ConnectionManager({flowName, workflowName}) {
       root.removeAttribute("data-hmb-native-deletion-protection-version");
     };
   }, []);
-  return hmbUseNativeConnectionManager();
+  return null;
 }
 
 function hmbMartCanvas({ready, empty, hasBasket, flowName, workflowName, onCreated}) {

@@ -275,6 +275,8 @@ async def exercise(engine, phase, out):
             expected = json.loads(identity.read_text("utf-8"))
             reopened = await harness.asend(engine, RunWorkflowWithCurrentStateRequest(file_path=str(saved)))
             assert reopened.status.name == "GOOD", reopened.status
+            if hasattr(engine, "bind_workflow"):
+                guards.enter_context(engine.bind_workflow(engine.open_workflows.get(reopened.workflow_id)))
             flow_name = engine.context_manager.get_current_flow().name
             status = await wait_for(lambda: request("status", flow_name=flow_name),
                                     lambda data: data["status"] == "ready" and data["shot_uuid"] == expected["active_shot_id"])
@@ -303,6 +305,8 @@ async def exercise(engine, phase, out):
         assert before["status"] == "empty" and not before["shot_uuid"] and not engine.context_manager.has_current_flow()
         project_id = next(row["project_id"] for row in before["projects"] if row["project_id"].casefold() == PROJECT_ID)
         ensured = await harness.asend(engine, EnsureWorkflowAndFlowRequest(display_name="Rodong Mart regression"))
+        if hasattr(engine, "bind_workflow"):
+            guards.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
         flow_name, workflow_name = ensured.flow_name, ensured.workflow_name
         prepared = await request("prepare", flow_name=flow_name, workflow_name=workflow_name)
         assert prepared["prepared"] and prepared["created"]
@@ -413,7 +417,23 @@ async def exercise(engine, phase, out):
         harness.record("native_workflow_saved_without_executing_the_graph", workflow_sha256=hashlib.sha256(saved.read_bytes()).hexdigest())
 
 
+def check_first_page_is_bounded():
+    from _hmb_shot_basket import _catalog, _PAGE_SIZE
+
+    def large_image_collection():
+        for index in range(_PAGE_SIZE + 1):
+            yield {"source_uid": f"image-{index}", "image_name": f"Plate {index}", "registered": True}
+        raise AssertionError("The first page inspected the remaining image catalog.")
+
+    state = {"assets": large_image_collection(), "shot_routing": {"channel_uuid": "fixture-channel"}}
+    shot = {"shot_uuid": "fixture-shot", "selected_source_uids": ["image-0"]}
+    page = _catalog({}, state, shot, "image", "", 0, {}, False)
+    assert len(page["items"]) == page["next_offset"] == _PAGE_SIZE
+    assert page["items"][0]["selected"]
+
+
 def main():
+    check_first_page_is_bounded()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("save", "reopen"))
     parser.add_argument("--out", type=Path, required=True)

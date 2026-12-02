@@ -96,6 +96,7 @@ async def exercise(engine):
     model_owners = []
     finish_authored = {}
     finish_observations = []
+    agent_receipts = {}
     finish_manager = None
     original_policy_readiness = agent_module.HMBAgentLibrary._hmb_web_rerender_policy_status
 
@@ -190,6 +191,8 @@ async def exercise(engine):
         assert self.get_parameter_value("prompt") != params["prompt"] or self._hmb_managed_agent_request
         self._assert_agent_result_available(params["prompt"], allow_resume=False)
         shot_record = self._hmb_managed_agent_request["record"]
+        agent_receipts.setdefault(number, []).append((shot_record["result"]["run_id"],
+                                                      shot_record["result"].get("reused_from_run_id")))
         assert shot_record["shot"]["shot_uuid"] == SHOTS[number - 1]["shot_uuid"]
         prepared = self._resolve_exact_shot_generation_inputs(params)
         assert prepared["reference_images"] == [f"https://fixture.invalid/manager-image-{number}.png"], prepared["reference_images"]
@@ -438,18 +441,29 @@ async def exercise(engine):
         # Two busy Generators lock only their own rows. Releasing one owner
         # must leave the other lock intact.
         scopes = [{"channel_uuid": CHANNEL, "shot_uuid": shot["shot_uuid"]} for shot in SHOTS]
+        from types import SimpleNamespace
+        from _hmb_flow_map import flow_map_response
+        map_session = SimpleNamespace(flow_map_ids={})
+        def map_locks():
+            snapshot = flow_map_response(flow, map_session, {})["snapshot"]
+            assert {r["uuid"] for r in snapshot["shots"]} == {s["shot_uuid"] for s in scopes}
+            return {r["uuid"] for r in snapshot["shots"] if r["busy"]}
+        assert not map_locks()
         try:
             for i in (3, 4):
                 routing.set_shot_edit_lock(generators[i], scopes[i])
             assert {lock["shot_uuid"] for lock in routing.shot_edit_locks(prompt)} == {
                 scopes[3]["shot_uuid"], scopes[4]["shot_uuid"]}
+            assert map_locks() == {scopes[3]["shot_uuid"], scopes[4]["shot_uuid"]}
             for free in scopes[:3]:
                 routing.assert_shot_editable(prompt, free["channel_uuid"], free["shot_uuid"])
             routing.set_shot_edit_lock(generators[4], None)
             assert routing.shot_edit_locks(prompt) == [scopes[3]]
+            assert map_locks() == {scopes[3]["shot_uuid"]}
         finally:
             for i in (3, 4):
                 routing.set_shot_edit_lock(generators[i], None)
+        assert not map_locks()
         with mock.patch.object(routing, "publish_source_widget_view", wraps=routing.publish_source_widget_view) as publish:
             routing.set_shot_edit_lock(generators[0], scope)
             prompt_events = [call.args[-1] for call in publish.call_args_list if call.args[0] is prompt]
@@ -595,7 +609,9 @@ async def exercise(engine):
             await resolve(generators)
         finally:
             native_mode["parallel_probe"] = None
-        assert sorted(number for kind, number, _ in events if kind == "model_started") == [1, 2, 3, 4, 5], events
+        assert sorted(number for kind, number, _ in events if kind == "model_started") == [1, 2, 4, 5], events
+        first_third, next_third = agent_receipts[3]
+        assert next_third[0] != first_third[0] and next_third[1] == first_third[0]
         assert sorted(number for kind, number, _ in events if kind == "generation_finished") == [1, 2, 3, 4, 5], events
         started = sorted(at for kind, _, at in events if kind == "model_started")
         first_finished = min(at for kind, _, at in events if kind == "model_finished")
@@ -641,10 +657,12 @@ async def exercise(engine):
         assert all(generator._manual_agent_prompt_source() is manager for generator in generators)
         events.clear()
 
-        # Reusing the same selected Generator creates one new Agent intent,
-        # while Resume and Draft Final each execute zero additional models.
+        # Identical authored inputs get a new intent backed by the same Agent receipt.
+        # Resume and Draft Final skip the Agent stage entirely.
         await resolve([generators[0]])
-        assert [n for kind, n, _ in events if kind == "model_started"] == [1], events
+        assert [kind for kind, _, _ in events] == ["generation_finished"], events
+        assert agent_receipts[1][-1][1] == agent_receipts[1][0][0]
+        assert agent_receipts[1][-1][0] != agent_receipts[1][0][0]
         events.clear()
         generators[0].set_parameter_value("resume_generation_id", "job-" + "a" * 32, initial_setup=True)
         await resolve([generators[0]])
@@ -658,6 +676,9 @@ async def exercise(engine):
 
         # A failed one-shot request cannot consume a previous successful text
         # or abort another Generator that shares the manager.
+        manager.set_parameter_value(agent_module._AGENT_WIDGET_PARAMETER,
+            manager._hmb_widget_value(shot={"channel_uuid": CHANNEL, **SHOTS[0]}, shot_catalog=catalog, shot_manager=True))
+        manager.set_parameter_value("additional_context", "Changed Shot 1 instructions before failure")
         native_mode["fail"] = 1
         await resolve(generators[:2])
         assert [n for kind, n, _ in events if kind == "generation_finished"] == [2], events

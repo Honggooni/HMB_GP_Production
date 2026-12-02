@@ -45,6 +45,17 @@ _subflow_teardown: ContextVar[Any] = ContextVar("hmb_deletion_subflow_teardown",
 _group_mutation: ContextVar[Any] = ContextVar("hmb_deletion_group_mutation", default=None)
 _HANDLERS = globals().get("_HANDLERS", weakref.WeakKeyDictionary())
 _checked_delete_identity: ContextVar[Any] = ContextVar("hmb_checked_delete_identity", default=None)
+_confirmed_delete: ContextVar[Any] = ContextVar("hmb_confirmed_library_delete", default=None)
+_disconnect_input_reset: ContextVar[Any] = ContextVar("hmb_disconnect_input_reset", default=None)
+_NOT_PROVIDED = object()
+_LIBRARY_KINDS = {
+    "HMBImageAssetLibrary": "image_asset", "HMBVideoPickerLibrary": "video_picker",
+    "HMBSoundLibrary": "sound", "HMBAnalysisAgent": "ref_analysis",
+    "HMBPromptLibrary": "prompt", "HMBAgentLibrary": "agent", "HMBSeedanceGeneration": "seedance",
+    "HMBImageBash": "image_bash", "HMBFinishLookLibrary": "finish_look",
+    "HMBImageGeneration": "image_generation", "HMBColorLUTLibrary": "color_lut",
+}
+_FIXED = frozenset({"image_asset", "video_picker", "sound"})
 _BINDING_BARRIERS = globals().get("_BINDING_BARRIERS", weakref.WeakKeyDictionary())
 _BINDING_BARRIERS_LOCK = globals().get("_BINDING_BARRIERS_LOCK", threading.RLock())
 
@@ -172,7 +183,7 @@ def request_workflow_scope(engine: Any, request: Any, context: Any):
 
 
 @contextmanager
-def binding_mutation(node: Any, *, operation: str = "", parameter: str = ""):
+def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", value: Any = _NOT_PROVIDED):
     """Reserve a retained HMB flow briefly while a binding state is changed.
 
     Constructors and standalone unit tests have no retained owner and stay
@@ -231,7 +242,22 @@ def binding_mutation(node: Any, *, operation: str = "", parameter: str = ""):
         authorized_reset_handoff = bool(allowed_operation and permit and permit.get("active") and permit.get("thread") == threading.get_ident()
             and permit.get("barrier") is barrier and permit.get("node") is node
             and permit.get("flow") == flow and engine.node_manager.get_node_by_name(name) is node)
-        if (barrier.identity_changes or (barrier.deleting_flows.get(flow, 0) and not authorized_reset_handoff)
+        disconnect = _disconnect_input_reset.get()
+        clearing_input = False
+        if (disconnect is not None and disconnect["active"] and disconnect["barrier"] is barrier
+                and disconnect["thread"] == threading.get_ident() and disconnect["target"] is node
+                and operation in {"set_parameter_value", "after_value_set"}):
+            clearing_input = parameter == disconnect["port"] and value is disconnect["default"]
+            # Disconnecting the managed Prompt also clears the Agent's native preview.
+            if (type(node).__name__ == "HMBAgentLibrary" and disconnect["port"] == "SHOT_PROMPT_IN"
+                    and getattr(node, "_hmb_prompt_preview_syncing", False)):
+                if parameter == "prompt":
+                    clearing_input = isinstance(value, str) and value == ""
+                elif operation == "after_value_set" and parameter == "HMB_AGENT_SHOT_STATES":
+                    # Its native store setter has already completed. Allow the
+                    # synchronous restore hook for this programmatic preview only.
+                    clearing_input = bool(getattr(node, "_hmb_shot_store_syncing", False))
+        if (barrier.identity_changes or (barrier.deleting_flows.get(flow, 0) and not (authorized_reset_handoff or clearing_input))
                 or ((barrier.moving_flows.get(flow, 0) or active_subflow) and not own_group_change)):
             raise RuntimeError("[HMB_DELETE_IN_PROGRESS] 같은 작업의 노드 삭제가 진행 중입니다. 완료 후 다시 시도하세요.")
         barrier._increment(barrier.binding_changes, [flow])
@@ -250,7 +276,8 @@ def hmb_binding_mutation(fn: Any) -> Any:
     def wrapped(node: Any, *args: Any, **kwargs: Any) -> Any:
         first = args[0] if args else kwargs.get("param_name", kwargs.get("parameter"))
         parameter = first if isinstance(first, str) else getattr(first, "name", "")
-        with binding_mutation(node, operation=fn.__name__, parameter=parameter):
+        value = args[1] if len(args) > 1 else kwargs.get("value", _NOT_PROVIDED)
+        with binding_mutation(node, operation=fn.__name__, parameter=parameter, value=value):
             return fn(node, *args, **kwargs)
     return wrapped
 
@@ -375,7 +402,7 @@ class _HandlerDeletionBarrier:
         mapping = getattr(manager, "_request_type_to_manager", None)
         return (manager is not None and isinstance(mapping, dict)
                 and getattr(manager, HANDLER_BARRIER_ATTRIBUTE, None) is self
-                and len(self.entries) == len(_DESTRUCTIVE) + 6
+                and len(self.entries) == len(_DESTRUCTIVE) + 7
                 and all(mapping.get(request_type) is wrapper and getattr(owner, name, None) is wrapper
                         for request_type, owner, name, _original, wrapper in self.entries))
 
@@ -386,6 +413,7 @@ class _HandlerDeletionBarrier:
             raise RuntimeError("[HMB_DELETE_GUARD_NOT_READY] SDK 삭제 핸들러 등록을 확인할 수 없습니다.")
         handlers = dict(_DESTRUCTIVE)
         handlers["CreateConnectionRequest"] = ("connection_events", "CreateConnectionResultFailure")
+        handlers["DeleteConnectionRequest"] = ("connection_events", "DeleteConnectionResultFailure")
         handlers["CreateNodeRequest"] = ("node_events", "CreateNodeResultFailure")
         handlers["MoveNodeToNewFlowRequest"] = ("node_events", "MoveNodeToNewFlowResultFailure")
         handlers["RenameObjectRequest"] = ("object_events", "RenameObjectResultFailure")
@@ -574,6 +602,41 @@ class _HandlerDeletionBarrier:
                                 self._decrement(self.moving_flows, flows)
                     return wrapped
                 wrapper = make_move(original)
+            elif name == "DeleteConnectionRequest":
+                if inspect.iscoroutinefunction(original):
+                    raise RuntimeError("[HMB_DELETE_GUARD_NOT_READY] SDK 연결 해제 경계가 동기 방식이 아닙니다.")
+                def make_disconnect(fn: Any) -> Any:
+                    @functools.wraps(fn)
+                    def wrapped(request: Any, *args: Any, **kwargs: Any) -> Any:
+                        confirmed = _confirmed_delete.get()
+                        if not confirmed or confirmed[1] not in (request.source_node_name, request.target_node_name):
+                            return fn(request, *args, **kwargs)
+                        from griptape_nodes.retained_mode.events.connection_events import DeleteConnectionResultFailure
+                        key = (request.source_node_name, request.target_node_name, "wire",
+                               request.source_parameter_name, request.target_parameter_name)
+                        witness = confirmed[3].get(key)
+                        engine = self.engine_ref()
+                        nodes = _retained_nodes(engine) if engine is not None else {}
+                        if (not witness or key[0] not in nodes or key[1] not in nodes
+                                or nodes[key[0]] is not witness[0]() or nodes[key[1]] is not witness[1]()
+                                or confirmed[1] not in self.deleting):
+                            return DeleteConnectionResultFailure(result_details="[HMB_DELETE_SELECTION_CHANGED] 삭제 확인 시의 연결이 아닙니다.")
+                        target = nodes[key[1]]
+                        param = target.get_parameter_by_name(request.target_parameter_name)
+                        if param is None:
+                            return DeleteConnectionResultFailure(result_details="[HMB_DELETE_SELECTION_CHANGED] 수신 포트를 확인할 수 없습니다.")
+                        # The SDK clears the removed wire's input synchronously. Permit its own
+                        # default write only; queued callbacks cannot inherit permission after return.
+                        permit = dict(active=True, barrier=self, thread=threading.get_ident(), target=target,
+                                      port=param.name, default=param.default_value)
+                        token = _disconnect_input_reset.set(permit)
+                        try:
+                            return fn(request, *args, **kwargs)
+                        finally:
+                            permit["active"] = False
+                            _disconnect_input_reset.reset(token)
+                    return wrapped
+                wrapper = make_disconnect(original)
             elif name == "CreateConnectionRequest":
                 if inspect.iscoroutinefunction(original):
                     raise RuntimeError("[HMB_DELETE_GUARD_NOT_READY] SDK 연결 생성 경계가 동기 방식이 아닙니다.")
@@ -924,6 +987,45 @@ def protection_readiness(engine: Any) -> tuple[bool, str]:
 def _is_hmb(node: Any) -> bool:
     metadata = getattr(node, "metadata", None)
     return isinstance(metadata, dict) and metadata.get("library") == LIBRARY
+
+
+def _library_kind(node: Any) -> str:
+    if not _is_hmb(node):
+        return ""
+    return _LIBRARY_KINDS.get(type(node).__name__) or _LIBRARY_KINDS.get(node.metadata.get("node_type"), "")
+
+
+def _library_deletion_plan(engine: Any, node: Any, retained: dict, parents: dict) -> tuple[dict, tuple, dict]:
+    """Describe exactly what this instance will release, without hydrating media."""
+    from _hmb_connection_management import _relations
+    from _hmb_shot_routing import _subscription_for, _manager_shot_subscriptions, _is_shot_manager
+
+    def shot_label(number: Any, name: Any) -> str:
+        return " · ".join(str(v) for v in (f"Shot {number}" if number else "", name) if v)
+
+    sub = _subscription_for(node)
+    own = (_manager_shot_subscriptions(node, sub.kind) if _is_shot_manager(node) else (sub,)) if sub else ()
+    own_shots = tuple(sorted((s.channel_uuid, s.shot_uuid, s.shot_number, s.shot_name)
+                             for s in own if s.enabled and s.shot_uuid))
+    titles = {shot_label(n, label) for _, _, n, label in own_shots}
+    rows = []
+    witnesses = {}
+    for relation in _relations(engine, node, retained, parents):
+        source, target = relation["source_node_name"], relation["target_node_name"]
+        shot_ids = tuple(sorted((str(s.get("channel_uuid", "")), str(s.get("shot_uuid", "")),
+                                 str(s.get("number") or ""), str(s.get("name") or ""))
+                                for s in relation["shots"]))
+        labels = [shot_label(n, label) for _, _, n, label in shot_ids]
+        titles.update(labels)
+        row = dict(kind=relation["kind"], source=source, target=target,
+                   source_port=relation["source_parameter_name"], target_port=relation["target_parameter_name"],
+                   shots=[label for label in labels if label])
+        rows.append(row)
+        key = (source, target, row["kind"], row["source_port"], row["target_port"])
+        witnesses[key] = (weakref.ref(retained[source]), weakref.ref(retained[target]), shot_ids,
+                          bool(relation.get("is_node_group_internal")))
+    rows.sort(key=lambda r: (r["source"], r["target"], r["kind"], r["source_port"], r["target_port"]))
+    return dict(name=node.name, kind=_library_kind(node), shots=sorted(filter(None, titles)), connections=rows), own_shots, witnesses
 
 
 def _flow_parent(engine: Any, flow: str) -> str | None:
@@ -1352,9 +1454,32 @@ def guard_request(engine: Any, request: Any) -> Any:
         blocked = connected_targets(engine, scope)
         ungrouped = (_subflow_ungrouped(engine, scope)
                      if kind in {"DeleteNodeRequest", "ResetNodeToDefaultsRequest"} else {})
+        if kind in {"DeleteFlowRequest", "ClearAllObjectStateRequest", "DeleteWorkflowRequest"}:
+            retained = _retained_nodes(engine)
+            if any(_library_kind(retained.get(name)) for name in scope):
+                return result_type(result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 워크플로 전체 전환은 편집기의 닫기를 사용하세요.")
+        if kind == "DeleteNodeRequest":
+            retained = _retained_nodes(engine)
+            known = {n: _library_kind(retained[n]) for n in scope if n in retained and _library_kind(retained[n])}
+            fixed = [n for n, k in known.items() if k in _FIXED]
+            if fixed:
+                return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다. " + ", ".join(fixed))
+            if known:
+                confirmed = _confirmed_delete.get()
+                if not confirmed or confirmed[0] is not request or set(known) != {confirmed[1]}:
+                    return result_type(result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 해당 라이브러리의 삭제 내용을 확인하세요.")
+                name, previous_shots, expected_rows = confirmed[1:]
+                from _hmb_connection_management import _busy
+                parents = {n: _parent(engine, obj) for n, obj in retained.items()}
+                _, live_shots, live_rows = _library_deletion_plan(engine, retained[name], retained, parents)
+                if _busy(retained[name]) or previous_shots != live_shots or expected_rows != live_rows:
+                    return result_type(result_details="[HMB_DELETE_SELECTION_CHANGED] 작업이나 연결이 바뀌었습니다. 다시 확인하세요.")
+                blocked.pop(name, None)
         hmb_reset = False
         if kind == "ResetNodeToDefaultsRequest":
             retained = _retained_nodes(engine)
+            if any(_library_kind(retained.get(name)) in _FIXED for name in scope):
+                return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다.")
             hmb_reset = any(name in retained and _is_hmb(retained[name]) for name in scope)
     except Exception:
         return result_type(result_details=(
@@ -1397,7 +1522,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
             raise RuntimeError("[HMB_DELETE_GUARD_RESTART_REQUIRED] 이전 삭제 보호 payload가 Engine에 남아 있습니다. Griptape를 다시 시작하세요.")
     existing_result = globals().get("HMBCheckNodeDeletionResultSuccess")
     if existing_result is not None and not {
-            "protection_ready", "protection_version", "readiness_error", "check_token"}.issubset(
+            "protection_ready", "protection_version", "readiness_error", "check_token", "confirmation"}.issubset(
                 {row.name for row in fields(existing_result)}):
         raise RuntimeError("[HMB_DELETE_GUARD_RESTART_REQUIRED] 이전 삭제 보호 응답 형식이 남아 있습니다. Griptape를 다시 시작하세요.")
 
@@ -1416,6 +1541,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
         @dataclass
         class HMBCheckNodeDeletionRequest(RequestPayload):
             node_names: list[str] = field(default_factory=list)
+            confirm_libraries: bool = False
 
         @PayloadRegistry.register
         @dataclass
@@ -1428,6 +1554,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
             protection_version: int = PROTECTION_VERSION
             readiness_error: str = ""
             check_token: str = ""
+            confirmation: dict = field(default_factory=dict)
 
         @PayloadRegistry.register
         @dataclass
@@ -1446,6 +1573,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
         class HMBDeleteCheckedNodeRequest(RequestPayload):
             node_name: str = ""
             check_token: str = ""
+            confirmed: bool = False
 
         @PayloadRegistry.register
         @dataclass
@@ -1473,7 +1601,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
             self.selections: dict[str, Any] = {}
             self.selection_lock = threading.RLock()
 
-        def _issue_selection(self, current: Any, selected: list[str], names: list[str], retained: dict[str, Any]) -> str:
+        def _issue_selection(self, current: Any, selected: list[str], names: list[str], retained: dict[str, Any], plans: dict) -> str:
             # An in-memory, short-lived identity receipt. It is never persisted
             # or accepted as authorization to bypass the final connection guard.
             if any(name not in retained for name in names):
@@ -1487,7 +1615,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                 if len(self.selections) >= 64:
                     self.selections.pop(next(iter(self.selections)))
                 self.selections[token] = {"until": now + 60, "nodes": identities,
-                    "selected": set(selected), "consumed": set(), "inflight": set(),
+                    "selected": set(selected), "consumed": set(), "completed": set(), "inflight": set(), "plans": plans,
                     "scopes": {name: set(_selection_scope(current, [name])) for name in selected}}
             return token
 
@@ -1514,6 +1642,30 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                 for group_name, nodes in ungrouped.items():
                     blocked[group_name] = sorted(set(blocked.get(group_name, ())) | set(nodes))
                 hmb = {name for name in names if name in retained and _is_hmb(retained[name])}
+                confirmation = []
+                plans = {}
+                refusal = ""
+                parents = {name: _parent(current, node) for name, node in retained.items()}
+                from _hmb_connection_management import _busy
+                for name in sorted(hmb):
+                    node = retained[name]
+                    kind = _library_kind(node)
+                    if not kind:
+                        continue
+                    if kind in _FIXED:
+                        refusal = "기본 라이브러리 " + name + "는 새로고침만 할 수 있습니다."
+                    elif request.confirm_libraries is not True or name not in request.node_names:
+                        refusal = name + " 라이브러리를 직접 선택하고 삭제 내용을 확인하세요."
+                    elif _busy(node):
+                        refusal = name + "의 작업을 마치고 편집 잠금을 해제하세요."
+                    else:
+                        plan, shots, rows = _library_deletion_plan(current, node, retained, parents)
+                        confirmation.append(plan)
+                        plans[name] = (shots, rows)
+                        if name not in ungrouped:
+                            blocked.pop(name, None)
+                        continue
+                    blocked.setdefault(name, [])
                 # A selected standard group owns its HMB children. Keep that
                 # group visible until native deletion succeeds as well; a new
                 # child connection between preflight and Delete must not leave
@@ -1530,13 +1682,14 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                         owner = getattr(retained.get(owner_name), "parent_group", None)
                 return globals()["HMBCheckNodeDeletionResultSuccess"](
                     can_delete=not blocked, blocked=blocked, hmb_node_names=sorted(hmb),
-                    message=(("[HMB_SUBFLOW_UNGROUPED] 그룹 하위 작업에 그룹에 속하지 않은 노드가 있어 "
+                    confirmation={"nodes": confirmation} if confirmation and not blocked else {},
+                    message=refusal or (("[HMB_SUBFLOW_UNGROUPED] 그룹 하위 작업에 그룹에 속하지 않은 노드가 있어 "
                               "삭제를 중단했습니다. 해당 노드를 그룹에 추가하거나 다른 작업으로 옮긴 뒤 다시 시도하세요.\n"
                               + "\n".join(f"{name} → {', '.join(nodes)}" for name, nodes in ungrouped.items()))
                              if ungrouped else message(blocked) if blocked else ""),
                     result_details="HMB deletion preflight completed.",
                     protection_ready=True,
-                    check_token=self._issue_selection(current, request.node_names, names, retained) if not blocked else "")
+                    check_token=self._issue_selection(current, request.node_names, names, retained, plans) if not blocked else "")
             except Exception:
                 return failure(result_details="[HMB_DELETE_CHECK_FAILED] 연결 상태 확인에 실패하여 삭제하지 않았습니다.")
 
@@ -1561,6 +1714,9 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                             or request.node_name in selection["inflight"]):
                         return failure(node_name=request.node_name, result_details=error)
                     retained = _retained_nodes(current)
+                    plan = selection["plans"].get(request.node_name)
+                    if plan is not None and request.confirmed is not True:
+                        return failure(node_name=request.node_name, result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 삭제 확인이 필요합니다.")
                     identity = selection["nodes"].get(request.node_name)
                     if (identity is None or retained.get(request.node_name) is not identity[0]()
                             or _parent(current, retained[request.node_name]) != identity[1]
@@ -1580,6 +1736,14 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                             return failure(node_name=request.node_name, result_details=error)
                     selection["inflight"].add(request.node_name)
                     acquired = True
+                native_request = DeleteNodeRequest(node_name=request.node_name)
+                confirmation = None
+                if plan is not None:
+                    shots, rows = plan
+                    expected = {key: value for key, value in rows.items()
+                                if not selection["completed"].intersection(key[:2])}
+                    confirmation = (native_request, request.node_name, shots, expected)
+                witness = _confirmed_delete.set(confirmation)
                 marker = _checked_delete_identity.set((request.node_name, identity[0]))
                 try:
                     # A receipt is never an automatic retry ticket, including
@@ -1587,11 +1751,14 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                     with self.selection_lock:
                         selection["consumed"].add(request.node_name)
                     submitted = True
-                    result = await current.ahandle_request(DeleteNodeRequest(node_name=request.node_name))
+                    result = await current.ahandle_request(native_request)
                 finally:
                     _checked_delete_identity.reset(marker)
+                    _confirmed_delete.reset(witness)
                 if not result.succeeded():
                     return failure(node_name=request.node_name, result_details=result.result_details)
+                with self.selection_lock:
+                    selection["completed"].add(request.node_name)
                 return globals()["HMBDeleteCheckedNodeResultSuccess"](
                     node_name=request.node_name, result_details="Checked node deletion completed.")
             except Exception:

@@ -192,6 +192,24 @@ async def exercise(engine, phase, out):
         source_view = agents._HMBAgentShotSource(prompt, document, {**document["subscription"], "participant_kind": "agent"})
         assert source_view._hmb_agent_sound_snapshot(document["machine_prompt"]) == snapshot
         assert agent._hmb_sound_snapshot_for(channel_uuid=harness.CHANNEL, shot_uuid=harness.SHOTS[0]["shot_uuid"]) == snapshot
+        scope = {"channel_uuid": harness.CHANNEL, "shot_uuid": harness.SHOTS[0]["shot_uuid"]}
+        detached_snapshot = sound._hmb_sound_snapshot_for(**scope)
+        detached_snapshot["tracks"][0]["transcript"] = "changed only in caller"
+        assert sound._hmb_sound_snapshot_for(**scope)["tracks"][0]["transcript"] == "안녕 {{SIGN}} 0 OFF"
+        with (mock.patch.object(routing, "_incoming_connections",
+                    side_effect=AssertionError("indexed fanout scanned workflow nodes")) as incoming,
+              mock.patch.object(prompt, "_hmb_hydrate_sound_source",
+                    side_effect=RuntimeError("synthetic receiver failure")) as failed_receiver,
+              mock.patch.object(generator, "_hmb_hydrate_sound_source") as active_receiver):
+            sound._notify_consumers((scope["channel_uuid"], scope["shot_uuid"]))
+            incoming.assert_not_called()
+            failed_receiver.assert_called_once_with(sound)
+            active_receiver.assert_called_once_with(sound)
+            failed_receiver.reset_mock()
+            active_receiver.reset_mock()
+            sound._notify_consumers((scope["channel_uuid"], harness.SHOTS[1]["shot_uuid"]))
+            failed_receiver.assert_called_once_with(sound)
+            active_receiver.assert_not_called()
         params = generator._get_parameters()
         params.update(model_id=generators.SEEDANCE_2_5_MODEL_ID, duration=5, resolution="480p", prompt="Exact authored visual prompt")
         resolved = generator._resolve_exact_shot_generation_inputs(params)

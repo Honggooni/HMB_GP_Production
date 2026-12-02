@@ -1,0 +1,106 @@
+"""Verify native viewer revision delivery and window ownership without showing a window."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root))
+import _hmb_flow_map as projection
+import _hmb_flow_window as viewer
+
+
+def until(check, timeout=4):
+    end = monotonic() + timeout
+    while monotonic() < end:
+        result = check()
+        if result:
+            return result
+        sleep(.02)
+    raise AssertionError("Timed out waiting for viewer")
+
+
+def run(work):
+    graph = {"shots": [], "slots": [], "edges": [], "instances": []}
+    revision = ["idle"]
+    children = []
+
+    def project(flow, session, request):
+        result = {"revision": revision[0]}
+        if request["revision"] != revision[0]:
+            result["snapshot"] = graph.copy()
+        return result
+
+    def launch():
+        capture = work / ("received-" + str(len(children)) + ".jsonl")
+        program = (
+            "import sys\nwith open(sys.argv[1],'wb') as out:\n"
+            " print('{\"ready\":true}',flush=True)\n"
+            " for line in sys.stdin.buffer:\n  out.write(line);out.flush()\n"
+        )
+        child = subprocess.Popen([sys.executable, "-u", "-c", program, str(capture)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        children.append((child, capture))
+        return child
+
+    def received(index):
+        path = children[index][1]
+        return [json.loads(line)["snapshot"] for line in path.read_bytes().splitlines()] if path.exists() else []
+
+    first, second = str(uuid4()), str(uuid4())
+    scope = ("episode", "shot flow")
+    session = SimpleNamespace(flow_window=None)
+
+    def call(key, op, context=scope):
+        return viewer.native_view_response(None, session, {"native_view": op}, key, context)["native_view"]
+
+    try:
+        with patch.object(viewer, "_start_viewer", launch), patch.object(projection, "flow_map_response", project):
+            assert call(first, "poll") == "closed" and not children
+            assert call(first, "open") in ("starting", "ready")
+            assert call(first, "open") in ("starting", "ready")
+            until(lambda: call(first, "poll") == "ready")
+            until(lambda: len(received(0)) == 1)
+            assert len(children) == 1 and received(0) == [graph]
+            assert call(second, "close") == "closed" and session.flow_window
+            assert call(first, "poll", ("other", scope[1])) == "closed"
+            for _ in range(10):
+                assert call(first, "poll") == "ready"
+            revision[0] = "changed"
+            graph["shots"] = [{"uuid": first, "label": "샷 01", "busy": True}]
+            call(first, "poll")
+            until(lambda: len(received(0)) == 2)
+            assert received(0)[-1] == graph
+            call(second, "open")
+            until(lambda: call(second, "poll") == "ready")
+            assert len(children) == 2
+            assert call(first, "poll") == "closed"
+            until(lambda: len(received(1)) == 1)
+            assert received(1)[0] == graph
+            assert call(second, "close") == "closed"
+            until(lambda: all(child.poll() == 0 for child, _ in children))
+            assert session.flow_window is None
+            with patch.object(viewer, "_start_viewer", side_effect=OSError("unavailable")):
+                assert call(first, "open") in ("starting", "unavailable")
+                until(lambda: call(first, "poll") in ("unavailable", "closed"))
+    finally:
+        if session.flow_window:
+            session.flow_window.close()
+        for child, _ in children:
+            child.wait(timeout=6)
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        with TemporaryDirectory() as tmp:
+            run(Path(tmp))
+        print("Native viewer session: open, healthy, scoped refresh, deduplication, switch, close, startup failure PASS")
+    else:
+        session = SimpleNamespace(flow_window=None)
+        assert viewer.native_view_response(None, session, {"native_view":"open"}, str(uuid4()), ("w","f"))["native_view"] == "unavailable"
+        print("Non-Windows viewer fallback PASS")

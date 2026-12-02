@@ -9,6 +9,7 @@ import hmac
 import importlib.util
 import json
 import math
+import ntpath
 import os
 import re
 import secrets
@@ -265,6 +266,15 @@ _HMB_TOPOLOGY_UNAVAILABLE_MESSAGE = (
     "Agent 실행을 중단했습니다. 연결 상태를 확인한 뒤 재시도하십시오."
 )
 _HMB_AGENT_SHOT_REQUIRED_MESSAGE = "ImageAsset 샷이 연결된 HMBPrompt를 선택하세요."
+
+
+class _HMBLocalShotCancellation(RuntimeError):
+    """An artist stopped one Shot without cancelling the Griptape Flow."""
+
+    def __init__(self):
+        super().__init__("Agent preparation was cancelled for this Shot. No new render was submitted.")
+
+
 class _HMBSourcePreparation:
     """Cancelable reservation, never a native Agent or a saved input value."""
 
@@ -1236,6 +1246,42 @@ def _is_prompt_shot_manager(source):
 def _prompt_transport_text(prompt_value: Any) -> str:
     value = getattr(prompt_value, "value", prompt_value)
     return str(value or "")
+
+
+def _hmb_analysis_public_source_preview(value: str, originals: list[dict]) -> str:
+    """Project only display names from verified analysis sources."""
+    additions = {"image": [], "video": [], "audio": []}
+    for row in originals:
+        kind = row.get("kind") if isinstance(row, dict) else None
+        if kind not in additions:
+            continue
+        token = str(row.get("shot_reference") or "")
+        if not re.fullmatch(r"@(?:image|video|audio)[1-9][0-9]{0,2}|@analysis_original(?:_(?:image|video|audio)_?[1-9][0-9]{0,2})?", token):
+            token = "@analysis_original"
+        name = str(row.get("name") or "")
+        path = str(row.get("path") or "")
+        label = ntpath.basename(name) if not name.startswith("data:") and "://" not in name else ""
+        if not label and not path.startswith("data:") and "://" not in path:
+            label = ntpath.basename(path)
+        label = "".join(char if char.isprintable() else " " for char in label).strip()[:128]
+        additions[kind].append(f"{token} = {label or kind} / Analysis source")
+    if not value or not any(additions.values()):
+        return value
+    lines = value.splitlines()
+    for kind, title, placeholder in (
+            ("image", "IMAGE SOURCE:", "No image source assigned in HMBPromptLibrary."),
+            ("video", "VIDEO SOURCE:", "No video source assigned in HMBPromptLibrary."),
+            ("audio", "SOUND SOURCE:", "")):
+        extra = additions[kind]
+        if not extra:
+            continue
+        if title not in lines:
+            lines.extend([title, *extra, ""])
+            continue
+        start = lines.index(title) + 1
+        end = next((index for index in range(start, len(lines)) if not lines[index]), len(lines))
+        lines[start:end] = [line for line in lines[start:end] if line != placeholder] + extra
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _prompt_text_sha256(value: str) -> str:
@@ -3042,7 +3088,7 @@ class HMBAgentLibrary(_BaseAgent):
 
     def _hmb_project_verified_shot_prompt(self, prompt_owner, selected, document, *, acknowledge):
         visible = document["visible_prompt"]
-        preview = visible
+        preview = self._hmb_analysis_preview_text(visible, prompt_owner, selected)
         self._hmb_prompt_preview_hydration_pending = False
         if self._native_parameter_value(_AGENT_SHOT_PROMPT_INPUT_PARAMETER, None) != visible:
             super().set_parameter_value(_AGENT_SHOT_PROMPT_INPUT_PARAMETER, visible, initial_setup=True)
@@ -3234,7 +3280,7 @@ class HMBAgentLibrary(_BaseAgent):
                     or (generator is not None and bool(getattr(generator, "is_cancellation_requested", False)))):
                 raise asyncio.CancelledError()
             await asyncio.sleep(0.05)
-        execution = None
+        execution = preparation = None
         admitted_result = False
         admitted_run_id = ""
         try:
@@ -3397,6 +3443,13 @@ class HMBAgentLibrary(_BaseAgent):
                     getattr(self, "_hmb_verified_shot_inputs", {}).pop(key, None)
                 self._hmb_shot_publication_step(key, "failure_publication",
                     lambda: self._hmb_publish_shot_failure(key, execution, cancelled=True))
+                task = asyncio.current_task()
+                if (generator is not None and task is not None and not task.cancelling()
+                        and not generator.is_cancellation_requested
+                        and any(getattr(worker, "_hmb_shot_cancelled", False) for worker in (preparation, execution))):
+                    # In the SDK DAG a cancelled await tears down the entire
+                    # Flow. A row's local stop must stay with its Generator.
+                    raise _HMBLocalShotCancellation() from None
             raise
         except Exception as exc:
             if not self._hmb_lifecycle_is_live(lifecycle_generation):
@@ -4154,6 +4207,15 @@ class HMBAgentLibrary(_BaseAgent):
             result = getattr(self, "parameter_values", {}).get(_AGENT_EXECUTION_RESULT_PARAMETER)
         return copy.deepcopy(result) if isinstance(result, dict) else {}
 
+    def _hmb_native_only_execution_result_snapshot(self) -> dict[str, Any]:
+        """Expose only fresh native execution state for the connected Generator."""
+        if not self._hmb_native_only_enabled():
+            return {}
+        result = self._hmb_execution_result_snapshot()
+        if result.get("execution_mode") == "only" and result.get("status") in {"created", "failed", "running"}:
+            return result
+        return {}
+
     def _refresh_hmb_execution_result_messages(self) -> None:
         """Restore result advisories from saved facts, never displayed output."""
         result = self._hmb_execution_result_snapshot()
@@ -4236,6 +4298,8 @@ class HMBAgentLibrary(_BaseAgent):
             "policy_status": ("absent" if getattr(self, "_hmb_run_policy_omitted", False)
                               else "applied" if getattr(self, "_hmb_run_policy_applied", False) else "not_applied"),
         }
+        if self._hmb_native_only_enabled():
+            result["execution_mode"] = "only"
         timings = self._hmb_timing_snapshot()
         if timings:
             result["timing"] = timings
@@ -4474,7 +4538,7 @@ class HMBAgentLibrary(_BaseAgent):
         if self._hmb_native_only_enabled():
             gate = await _acquire_agent_execution_gate(self)
             try:
-                await super().aprocess()
+                await self._hmb_aprocess_native_only()
             finally:
                 gate.release()
             return
@@ -4501,6 +4565,47 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_capture_active_slot()
         finally:
             gate.release()
+
+    async def _hmb_aprocess_native_only(self) -> None:
+        """Keep Standard execution while handling errors at this node's boundary."""
+        if self._hmb_node_deleted:
+            return
+        self._hmb_native_inference_started = False
+        self._hmb_timing_started = time.monotonic()
+        self._hmb_timing_finished = None
+        self._hmb_execution_stage = ""
+        self._hmb_stage_durations = {}
+        self._hmb_first_native_chunk_seconds = None
+        self._hmb_inference_started_at = None
+        self._hmb_run_policy_applied = self._hmb_run_policy_omitted = False
+        self._hmb_run_project_identity = {}
+        self._set_hmb_execution_result("running")
+        try:
+            await super().aprocess()
+            if self.is_cancellation_requested:
+                raise asyncio.CancelledError()
+        except asyncio.CancelledError:
+            self._hmb_finish_native_only_failure(
+                "CANCELLED", "[HMB EXECUTION CANCELLED] Agent execution was cancelled. No new render was submitted.")
+            raise
+        except Exception as error:
+            code = _hmb_native_failure_code(error)
+            self._hmb_finish_native_only_failure(
+                code, _hmb_execution_failure_message(code, stage=self._hmb_execution_stage))
+            return
+        self._set_hmb_execution_stage("complete")
+        if self._hmb_native_inference_started:
+            self._set_hmb_execution_result("succeeded")
+        else:
+            self._set_hmb_execution_result("created", code="AGENT_CREATED", message=_AGENT_CREATED_MESSAGE)
+
+    def _hmb_finish_native_only_failure(self, code: str, message: str) -> None:
+        if self._hmb_node_deleted:
+            return
+        self._set_hmb_execution_stage("complete")
+        self.parameter_output_values["agent"] = {}
+        self._set_visible_output(message)
+        self._set_hmb_execution_result("failed", code=code, message=message)
 
     def _hmb_wait_for_shot_connection(self) -> None:
         self._hmb_capture_active_slot()
@@ -5592,6 +5697,19 @@ class HMBAgentLibrary(_BaseAgent):
                 return True  # The exact connection is valid; retain the authored editor.
         return self._hmb_hydrate_shot_prompt_from_source(source_node, _HMB_PROMPT_OUTPUT_PARAMETER)
 
+    @staticmethod
+    def _hmb_analysis_preview_text(value: str, owner: Any, selected: dict) -> str:
+        if not value or owner is None or not selected.get("enabled"):
+            return value
+        from _hmb_analysis_delivery import analysis_originals
+
+        try:
+            originals = analysis_originals(owner, channel_uuid=selected["channel_uuid"],
+                                           shot_uuid=selected["shot_uuid"], preview=True)
+        except (RuntimeError, ValueError, TypeError, KeyError):
+            return value
+        return _hmb_analysis_public_source_preview(value, originals)
+
     def _hmb_refresh_analysis_source_preview(self, source_node: Any, *, channel_uuid: str, shot_uuid: str) -> bool:
         """Update the owned public mirror through one native parameter event."""
         if (source_node is not None and source_node is getattr(self, _VERIFIED_PROMPT_SOURCE_ATTRIBUTE, None)
@@ -5626,7 +5744,7 @@ class HMBAgentLibrary(_BaseAgent):
         visible = view.get("visible_prompt")
         if not isinstance(visible, str) or not visible:
             return False
-        preview = visible
+        preview = self._hmb_analysis_preview_text(visible, source_node, selected)
         emit = getattr(self, "_emit_parameter_lifecycle_event", None)
         if preview == previous or not callable(emit):
             return False
@@ -5689,7 +5807,7 @@ class HMBAgentLibrary(_BaseAgent):
                         raise RuntimeError("HMB Prompt display connection is unavailable.")
                     view = self._hmb_prompt_manager_view(owner, subscription=selected)
                     if view is not None:
-                        value = view["visible_prompt"]
+                        value = self._hmb_analysis_preview_text(view["visible_prompt"], owner, selected)
                         projection_ready = True
                     else:
                         projection_pending = True
@@ -5745,6 +5863,7 @@ class HMBAgentLibrary(_BaseAgent):
             try:
                 selected = self._hmb_shot_channel_subscription()
                 owner = self._hmb_prompt_display_owner()
+                value = self._hmb_analysis_preview_text(value, owner, selected)
             except (RuntimeError, ValueError, AttributeError):
                 pass
         self._set_native_prompt_preview(value, enabled=enabled)

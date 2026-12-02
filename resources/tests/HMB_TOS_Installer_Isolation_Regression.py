@@ -205,6 +205,7 @@ class InstallerTransaction(unittest.TestCase):
         self.engine_python = sys.executable
         self.target = self.base / "libraries" / "HMB_GP_Production"
         self.rollback = self.base / "rollback"
+        self.launcher_approvals = self.base / "launcher-releases"
         self.source = self.base / "source"
         self.source.mkdir()
         self.target.mkdir(parents=True)
@@ -227,6 +228,14 @@ class InstallerTransaction(unittest.TestCase):
         expected_parent = "Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'GriptapeNodes\\libraries'"
         self.assertEqual(TEXT.count(expected_parent), 1)
         fixture_text = TEXT.replace(expected_parent, "'" + str(self.target.parent).replace("'", "''") + "'")
+        approval_root = (
+            "$approvals = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "
+            "`\n        'HMB_GP_Production\\launcher-releases'"
+        )
+        self.assertEqual(fixture_text.count(approval_root), 1)
+        fixture_text = fixture_text.replace(
+            approval_root, "$approvals = '" + str(self.launcher_approvals).replace("'", "''") + "'",
+        )
         fixture_text = fixture_text.replace("    $receiptPath = Join-Path $target '.hmb-install-receipt.json'",
             "    if ($global:fixtureFailure -eq 'receipt') { throw 'INJECTED receipt failure after native apply' }\n"
             "    $receiptPath = Join-Path $target '.hmb-install-receipt.json'")
@@ -534,11 +543,16 @@ try {
         self.assert_reparse_rejected(self.make_junction(engine))
 
     def test_success_verifies_runtime_closure_and_preserves_user_state(self):
+        self.launcher_approvals.mkdir()
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("HMB_RUNTIME_INSTALL_OK", result.stdout)
         self.assertIn(f"RUNTIME_FILES={len(self.runtime)}", result.stdout)
         receipt = json.loads((self.target / ".hmb-install-receipt.json").read_text("utf-8-sig"))
+        self.assertEqual(
+            (self.launcher_approvals / (receipt["source_manifest_sha256"] + ".json")).read_bytes(),
+            (self.source / "release-manifest.json").read_bytes(),
+        )
         self.assertEqual(receipt["runtime_fingerprint_sha256"], self.fingerprint(self.runtime))
         self.assertEqual(len(receipt["runtime_files"]), len(self.runtime))
         self.assertTrue(receipt["native_editor_patch"]["changed"])
@@ -555,10 +569,19 @@ try {
                                                      if name in ("old-runtime.py", ".hmb-install-receipt.json")
                                                      or name.startswith(".venv/")})
 
+    def test_invalid_launcher_approval_rolls_back_installation(self):
+        self.launcher_approvals.mkdir()
+        manifest_sha = hashlib.sha256((self.source / "release-manifest.json").read_bytes()).hexdigest()
+        approved = self.launcher_approvals / (manifest_sha + ".json")
+        approved.write_bytes(b"modified approval")
+        self.assert_preserved_failure("none", "The existing Local launcher approval was modified.")
+        self.assertEqual(approved.read_bytes(), b"modified approval")
+
     def test_first_install_retains_editor_and_ui_support(self):
         self.target.rename(self.base / "unused-existing-install")
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.launcher_approvals.exists())
         receipt_path = self.target / ".hmb-install-receipt.json"
         receipt = json.loads(receipt_path.read_text("utf-8-sig"))
         self.assertEqual(receipt["runtime_fingerprint_sha256"], self.fingerprint(self.runtime))

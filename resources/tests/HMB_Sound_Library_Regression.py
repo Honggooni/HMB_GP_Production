@@ -931,7 +931,11 @@ class SoundNodeRegression(SoundLibraryRegression):
         def edge(node):
             return [types.SimpleNamespace(source_node_name=self.node.name, source_parameter_name="SHOT_SOUND_OUT",
                                           target_parameter_name=node.port)]
-        with (mock.patch.object(routing, "_same_flow_nodes", return_value=("test", peers)),
+        workflow = getattr(self.node, "_workflow", None)
+        connections = workflow.flows.connections if workflow is not None else self.node.engine.flow_manager.get_connections()
+        with (mock.patch.object(type(connections), "get_outgoing_connections_from_parameter",
+                                side_effect=AttributeError("synthetic SDK without outgoing index"), create=True),
+              mock.patch.object(routing, "_same_flow_nodes", return_value=("test", peers)),
               mock.patch.object(routing, "_incoming_connections", side_effect=edge),
               mock.patch.object(routing, "_subscription_for", side_effect=lambda node: node.identity),
               mock.patch("_hmb_connection_management.is_detached", return_value=False)):

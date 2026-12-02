@@ -3919,25 +3919,37 @@ def resolve_render_import(reference: str, *, workflow=None) -> str:
     raise ValueError("IMAGE_IMPORT_IN에서 선택한 원본 이미지 파일을 읽을 수 없습니다.")
 
 
-def require_registered_shared_image(value: Any) -> Path:
-    """Resolve an image from the production registry before any transfer."""
-    message = "소스 누락: 서버 프로젝트에 등록된 원본 이미지를 선택하세요."
+_REGISTERED_IMAGE_REQUIRED = "소스 누락: 서버 프로젝트에 등록된 원본 이미지를 선택하세요."
+
+
+def _registered_source_paths(value: Any) -> tuple[Path, Path]:
+    """Read the selected file's physical address before consulting any registry."""
     if not isinstance(value, (str, Path)) or not str(value).strip():
-        raise ValueError(message)
-    if re.match(r"^(?:data:|[A-Za-z][A-Za-z0-9+.-]*://)", str(value).strip(), re.IGNORECASE):
-        raise ValueError(message)
+        raise ValueError(_REGISTERED_IMAGE_REQUIRED)
+    text = str(value).strip()
+    if re.match(r"^(?:data:|[A-Za-z][A-Za-z0-9+.-]*://)", text, re.IGNORECASE):
+        raise ValueError(_REGISTERED_IMAGE_REQUIRED)
     try:
-        path = Path(value)
+        path = Path(text)
         if not path.is_absolute():
             from griptape_nodes.files.file import File
 
-            path = Path(File(str(value)).resolve())
-        if not path.is_absolute() or path.suffix.casefold() not in IMAGE_EXTENSIONS:
-            raise ValueError(message)
-        shared = Path(_PREVIOUS_PROJECTS_ROOT)
+            path = Path(File(text).resolve())
+        if not path.is_absolute() or path.suffix.casefold() not in IMAGE_EXTENSIONS or _is_reparse_point(path):
+            raise ValueError(_REGISTERED_IMAGE_REQUIRED)
         resolved = path.resolve(strict=True)
-        if not resolved.is_file() or _is_reparse_point(path):
-            raise ValueError(message)
+        if not resolved.is_file():
+            raise ValueError(_REGISTERED_IMAGE_REQUIRED)
+        return path, resolved
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(_REGISTERED_IMAGE_REQUIRED) from exc
+
+
+def require_registered_shared_image(value: Any) -> Path:
+    """Resolve an image for ImageAsset's cross-project registration copy."""
+    path, resolved = _registered_source_paths(value)
+    shared = Path(_PREVIOUS_PROJECTS_ROOT)
+    try:
         if resolved.is_relative_to(shared):
             relative = resolved.relative_to(shared)
             if (len(relative.parts) >= 3 and relative.parts[1].casefold() == "ai_ct_image"
@@ -3945,14 +3957,78 @@ def require_registered_shared_image(value: Any) -> Path:
                 return resolved
         if _registered_linked_shared_image(path, resolved, shared):
             return resolved
-        raise ValueError(message)
     except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError(message) from exc
+        raise ValueError(_REGISTERED_IMAGE_REQUIRED) from exc
+    raise ValueError(_REGISTERED_IMAGE_REQUIRED)
+
+
+def _manual_render_project_roots(path: Path, project_id: str) -> tuple[Path, ...]:
+    """Find the selected show's registry roots for Only without an ImageAsset edge."""
+    from _hmb_project import resolve_routing_project
+
+    child = None
+    for parent in path.parents:
+        try:
+            identity = resolve_routing_project(parent.name, default_legacy=False)
+        except ValueError:
+            identity = {}
+        if identity.get("project_id"):
+            if identity["project_id"] != project_id:
+                return ()
+            return (parent,) if child is None else (child, parent)
+        child = parent
+    return ()
+
+
+def require_registered_render_image(value: Any, *, project_id: str, project_roots=()) -> Path:
+    """Require the original from this run's registered project or connected site."""
+    path, resolved = _registered_source_paths(value)
+    roots = tuple(Path(root) for root in project_roots)
+    direct_roots = roots or _manual_render_project_roots(resolved, project_id)
+    for root in direct_roots:
+        if not root.is_absolute():
+            continue
+        try:
+            if path.is_relative_to(root) or resolved.is_relative_to(_mapped_path(root)):
+                if not _is_reparse_point(root):
+                    physical = root.resolve(strict=True)
+                    if resolved.is_relative_to(physical) and _shared_registration_contains(physical, resolved.relative_to(physical)):
+                        return resolved
+        except (OSError, RuntimeError, ValueError):
+            pass  # A disconnected root must not hide another verified registration.
+
+    with image_execution_workspace():
+        for root in roots or (None,):
+            try:
+                if root is None:
+                    from _hmb_image_asset_sites import image_site_settings_for_project
+
+                    settings = image_site_settings_for_project(project_id)
+                else:
+                    settings = get_site_settings(root, fresh=True)
+            except (OSError, ValueError):
+                continue
+            for link in settings["links"]:
+                configured = Path(link["root"])
+                if not (path.is_relative_to(configured) or resolved.is_relative_to(_mapped_path(configured))):
+                    continue
+                try:
+                    physical = (_site_root(root, settings, link["id"]) if root is not None else
+                                verify_folder_identity(configured, None, link["id"]))
+                    if resolved.is_relative_to(physical) and _shared_registration_contains(physical, resolved.relative_to(physical)):
+                        return resolved
+                except (OSError, RuntimeError, ValueError):
+                    continue
+    raise ValueError(_REGISTERED_IMAGE_REQUIRED)
 
 
 def _manifest_for_selection(root, selected, *, catalog_root=None, wait_for_catalog=False):
     # Only rows obtained from a verified project read or a successful local Add
     # can authorize a handover. Workflow/preview metadata is never authority.
+    if wait_for_catalog:
+        registered = [row for row in selected if row.get("source_kind") == "project" and row.get("registered")]
+        if registered and all(_site_location(row.get("relative_path"))[0] != "hq" for row in registered):
+            return _read_selection_registrations(root, registered)
     key = _session_catalog_key("catalog", root)
     roster_key = _session_catalog_key("projects", catalog_root) if catalog_root else None
     with _SHARED_CATALOG_CACHE_LOCK:
@@ -9374,6 +9450,16 @@ def _shot_media_descriptors(
     ]
 
 
+def _shot_routing_metadata_sha256(snapshot: Dict[str, Any], generation: int) -> str:
+    return _sha256_canonical({
+        "channel_uuid": snapshot["channel_uuid"],
+        "generation": generation,
+        "project_id": snapshot["project_id"],
+        "shots": snapshot["shots"],
+        "ordered_assets": snapshot["ordered_assets"],
+    })
+
+
 def _build_shot_routing_snapshot(
     state: Dict[str, Any],
     media_by_uid: Dict[str, Any] | None = None,
@@ -9433,32 +9519,26 @@ def _build_shot_routing_snapshot(
             routing.get("generation") if generation is None else generation
         ),
     )
-    metadata_document = {
-        "channel_uuid": routing["channel_uuid"],
-        "generation": resolved_generation,
-        "project_id": _clean(normalized.get("project_id")),
-        "shots": shots,
-        "ordered_assets": ordered_assets,
-    }
     media_document = {
         "media_descriptors": _shot_media_descriptors(
             resolved_uids,
             media_by_source_uid,
         )
     }
-    return {
+    snapshot = {
         "schema": SHOT_ROUTING_SNAPSHOT_SCHEMA,
         "version": SHOT_ROUTING_SNAPSHOT_VERSION,
         "publisher_instance_uuid": routing["publisher_instance_uuid"],
         "channel_uuid": routing["channel_uuid"],
         "generation": resolved_generation,
-        "project_id": metadata_document["project_id"],
-        "metadata_sha256": _sha256_canonical(metadata_document),
+        "project_id": _clean(normalized.get("project_id")),
         "media_sha256": _sha256_canonical(media_document),
         "shots": shots,
         "ordered_assets": ordered_assets,
         "media_by_source_uid": media_by_source_uid,
     }
+    snapshot["metadata_sha256"] = _shot_routing_metadata_sha256(snapshot, resolved_generation)
+    return snapshot
 
 
 def _apply_shot_routing_state_facts(
@@ -11331,6 +11411,10 @@ class HMBImageAssetLibrary(DataNode):
 
         return project_from_asset_payload(self._current_state(), default_legacy=False)
 
+    def _hmb_render_project_root(self) -> str:
+        """Capture the live selected registry root without scanning the share."""
+        return _clean(self._current_state().get("project_root"))
+
     @hmb_binding_mutation
     def _cache_shot_routing_snapshot(
         self,
@@ -11390,7 +11474,7 @@ class HMBImageAssetLibrary(DataNode):
             # Readiness must never resolve a network project on the engine
             # event loop. Normal source publication refreshes this cache.
             raise _ImageAssetSelectionPreparing("ImageAsset Shot publication is still preparing.")
-        probe = _build_shot_routing_snapshot(
+        snapshot = _build_shot_routing_snapshot(
             normalized_state,
             import_media,
             resolution_cache=resolution_cache,
@@ -11398,20 +11482,13 @@ class HMBImageAssetLibrary(DataNode):
             generation=1,
             normalized=True,
         )
-        media_descriptors = _shot_media_descriptors(
-            [item["source_uid"] for item in probe["ordered_assets"]],
-            probe["media_by_source_uid"],
-        )
-        identity = _sha256_canonical(
-            {
-                "publisher_instance_uuid": probe["publisher_instance_uuid"],
-                "channel_uuid": probe["channel_uuid"],
-                "project_id": probe["project_id"],
-                "shots": probe["shots"],
-                "ordered_assets": probe["ordered_assets"],
-                "media_descriptors": media_descriptors,
-            }
-        )
+        # The probe uses a fixed generation so these hashes report content
+        # changes independently from the source-owned publication cursor.
+        identity = _sha256_canonical((
+            snapshot["publisher_instance_uuid"],
+            snapshot["metadata_sha256"],
+            snapshot["media_sha256"],
+        ))
         configured_generation = _non_negative_int(
             normalized_state["shot_routing"].get("generation")
         )
@@ -11440,13 +11517,6 @@ class HMBImageAssetLibrary(DataNode):
                     and saved_token.get("publisher_instance_uuid") == routing["publisher_instance_uuid"]
                     and saved_token.get("channel_uuid") == routing["channel_uuid"]):
                 token_generation = _non_negative_int(saved_token.get("generation"))
-                current_at_token_generation = _sha256_canonical({
-                    "channel_uuid": routing["channel_uuid"],
-                    "generation": max(1, token_generation),
-                    "project_id": _clean(normalized_state.get("project_id")),
-                    "shots": probe["shots"],
-                    "ordered_assets": probe["ordered_assets"],
-                })
                 if token_generation >= configured_generation:
                     if token_generation >= 9007199254740991:
                         raise ValueError("ImageAsset Shot generation exceeds the safe publication range.")
@@ -11454,20 +11524,17 @@ class HMBImageAssetLibrary(DataNode):
                     # when a prior publication was saved mid-sync. Never
                     # replay below its source-owned cursor.
                     configured_generation = token_generation
-                    if current_at_token_generation != saved_token.get("metadata_sha256"):
+                    if _shot_routing_metadata_sha256(snapshot, token_generation) != saved_token.get("metadata_sha256"):
                         configured_generation += 1
         if previous_identity and identity != previous_identity:
             generation = max(1, configured_generation, previous_generation + 1)
         else:
             generation = max(1, configured_generation, previous_generation)
-        snapshot = _build_shot_routing_snapshot(
-            normalized_state,
-            import_media,
-            resolution_cache=resolution_cache,
-            import_revision=import_revision,
-            generation=generation,
-            normalized=True,
-        )
+        # Generation affects only the metadata digest. Publish the already
+        # resolved assets instead of rebuilding the same snapshot a second time.
+        if generation != snapshot["generation"]:
+            snapshot["generation"] = generation
+            snapshot["metadata_sha256"] = _shot_routing_metadata_sha256(snapshot, generation)
         self._hmb_shot_routing_identity = identity
         self._hmb_shot_routing_input_identity = input_identity
         self._hmb_shot_routing_generation = generation
@@ -15871,15 +15938,21 @@ class HMBImageAssetLibrary(DataNode):
             self,
             IMAGE_IMPORT_PARAMETER,
         )
-        if refresh_requested and (requested_catalog.casefold() != current_catalog.casefold() or state.get("error")):
+        # The native FileSystemPicker can return Windows separators for the
+        # same catalog that the widget stores with forward slashes. A Shot
+        # edit in that catalog must publish its selection, not rescan the root.
+        catalog_key = requested_catalog.replace("\\", "/").rstrip("/").casefold()
+        current_catalog_key = current_catalog.replace("\\", "/").rstrip("/").casefold()
+        catalog_changed = catalog_key != current_catalog_key
+        if refresh_requested and (catalog_changed or state.get("error")):
             # Retry the native picker, even when the widget carries an older
             # catalog snapshot after an interrupted or failed folder discovery.
             return self._schedule_catalog_root_change(current_catalog)
-        if requested_catalog.casefold() != current_catalog.casefold():
+        if catalog_changed:
             self._hmb_refresh_authority = None
             state["asset_refresh_review"] = {}
             return self._schedule_catalog_scan(
-                f"catalog:{requested_catalog.casefold()}",
+                f"catalog:{catalog_key}",
                 state,
                 lambda: self._merge_captured_imports_into_scan(
                     _load_project_catalog(requested_catalog, state),

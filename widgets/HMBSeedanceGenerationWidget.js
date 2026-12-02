@@ -92,7 +92,7 @@ const PREVIEW_PHASE_ALIASES = Object.freeze({
 });
 
 const PREVIEW_PHASES = new Set([
-  "idle", "preparing", "submitting", "queued", "running", "retrieving",
+  "idle", "preparing", "source_preparing", "submitting", "queued", "running", "retrieving",
   "downloading", "verifying", "cancelled_locally", "timed_out",
   "submission_unknown", "failed", "succeeded",
 ]);
@@ -229,6 +229,8 @@ export function hmbSeedancePreviewPresentation(value, options = {}) {
   switch (generation.phase) {
     case "preparing":
       return { ...base, title: "준비 중…", detail: base.detail || "입력과 저장 위치를 확인하고 있습니다.", busy: true };
+    case "source_preparing":
+      return { ...base, title: "샷 참조 준비 중…", detail: base.detail || "이 샷의 최신 입력을 확인하고 있습니다.", busy: true };
     case "submitting":
       return { ...base, title: "작업 제출 중…", detail: base.detail || "FN AI Broker에 작업을 안전하게 전달하고 있습니다.", busy: true };
     case "queued":

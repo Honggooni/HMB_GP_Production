@@ -94,7 +94,8 @@ assert.equal(paths(picker.hmbPickerSelectOutlinerPath(head, "|N250", { shiftKey:
 // Exercise manual per-object edits with every established palette entry, then
 // apply one repeated color to all targets through the real range selection.
 const palette = picker.hmbNormalizePickerMarkerCatalog(null);
-assert.equal(palette.options.length, 19);
+assert.equal(palette.options.length, 21);
+assert.ok(palette.options.includes("Dusty Plum") && palette.options.includes("Sage"));
 const manyTargets = { ...initial, runtime_instance_id: "many-target-runtime",
   outliner_nodes: Array.from({ length: 128 }, (_, index) => root(`MaskTarget${index}`)),
   slot_assignments: [{ video_slot: 1, bindings: [] }], marker_catalog: palette };

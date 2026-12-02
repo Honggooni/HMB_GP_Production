@@ -280,6 +280,23 @@ try{
   await page.keyboard.press('Escape');await page.evaluate(()=>document.querySelector('[data-shot-add]').click());
   const reopened=await assertDialogCentered('Fresh reopen resets to viewport center');
   assert.ok(Object.keys(size.rect).every(key=>Math.abs(reopened[key]-size.rect[key])<1),'Reopening preserves the same recorded empty-dialog geometry');
+  if(size.width===1250&&size.zoom===1){
+   const header=page.locator('[data-hier-drag-handle] h2');
+   await header.click({button:'middle',position:{x:15,y:8}});
+   const centered=await page.locator('[data-shot-hierarchy-dialog]').boundingBox();
+   assert.ok(centered.x>reopened.x+5&&centered.y>reopened.y+5,'Short middle click moves the selected point toward the viewport center');
+   assert.equal(centered.width,reopened.width);
+   const start=await header.boundingBox(),x=start.x+15,y=start.y+8;
+   await page.mouse.move(x,y);await page.mouse.down({button:'middle'});
+   await page.mouse.move(x,y+75,{steps:6});await page.mouse.up({button:'middle'});
+   const scaled=await page.locator('[data-shot-hierarchy-dialog]').boundingBox();
+   assert.ok(scaled.width<centered.width-100,'A held middle button changes scale around its original pointer location');
+   const anchor=await header.boundingBox(),ratio=scaled.width/centered.width;
+   assert.ok(Math.abs(anchor.x+15*ratio-x)<2&&Math.abs(anchor.y+8*ratio-y)<2,'Zoom keeps the same point under the initial pointer');
+   const confirm=await page.locator('[data-hier-confirm]').boundingBox();
+   assert.ok(confirm.y>=0&&confirm.y+confirm.height<=size.height,'Zoom keeps confirm on screen');
+   checks+=5;
+  }
   await page.keyboard.press('Escape');checks+=13;
  }
  await page.evaluate(()=>{document.body.style.zoom='';const widget=document.getElementById('widget');widget.style.transform='';widget.style.transformOrigin='';});

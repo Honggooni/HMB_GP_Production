@@ -275,6 +275,21 @@ class ProgressiveSelectedGenerationRegression(unittest.TestCase):
         self.network.stop()
         self.patches.stop()
 
+    def test_state_read_normalizes_only_the_committed_revision(self):
+        case = Scenario("state_read_revision", roles=("mask",))
+        node = case.node
+        current = node._picker_state()
+        revision = current["state_revision"]
+        for offset in (-1, 0, 1):
+            with self.subTest(offset=offset):
+                raw = dict(current, state_revision=revision + offset, message="Widget replay")
+                with (mock.patch.object(picker, "_raw_parameter_value", return_value=json.dumps(raw)),
+                      mock.patch.object(picker, "_parse_state", wraps=picker._parse_state) as normalize):
+                    read = node._picker_state()
+                normalize.assert_called_once()
+                self.assertEqual(read["state_revision"], revision + max(offset, 0))
+                self.assertEqual(read.get("message"), raw["message"] if offset > 0 else current.get("message"))
+
     def assert_generation_log(self, state, owner, outcome):
         rows = [row for row in state["activity_log"] if row.get("generation_event")]
         self.assertEqual([row["generation_event"] for row in rows], ["start", outcome], state["activity_log"])

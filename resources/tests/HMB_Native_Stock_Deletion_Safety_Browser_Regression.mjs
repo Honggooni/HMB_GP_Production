@@ -48,6 +48,8 @@ try{
   document.querySelector('[data-inner-trash]').addEventListener('click',()=>counts.inner++);document.querySelector('[data-setting-delete]').addEventListener('click',()=>counts.setting++);window.addEventListener('keydown',()=>counts.keys++);
  },source);
  const check=async(name,fn)=>{await fn();cases.push(name);};
+ const header=fs.readFileSync(path.join(root,'resources/editor/hmb-color-lut-native-header.js'),'utf8');
+ const modal=header.slice(header.indexOf('// HMB_DELETE_CONFIRM_BEGIN'),header.indexOf('// HMB_DELETE_CONFIRM_END'));
  await check('editor_0130_link_identity_and_checked_deletion',async()=>{
   const adapter=fs.readFileSync(path.join(root,'resources/editor/hmb-rodong-editor-0130.js'),'utf8');
   const implementation=adapter.slice(adapter.indexOf('function hmb130ConnectionError('),adapter.indexOf('function Hmb130ConnectionManager('));
@@ -67,10 +69,73 @@ try{
    return {link:api.hmb130Library(node.data),blockedCalls,calls,applied,warnings:notices.length};
   },implementation);
   assert.equal(result.link,'HMB_GP_Production');
-  assert.deepEqual(result.blockedCalls,[['HMBCheckNodeDeletionRequest',{node_names:['renamed']}]]);
-  assert.deepEqual(result.calls,[['HMBCheckNodeDeletionRequest',{node_names:['renamed']}],['HMBDeleteCheckedNodeRequest',{node_name:'renamed',check_token:'fixture'}]]);
+  assert.deepEqual(result.blockedCalls,[['HMBCheckNodeDeletionRequest',{node_names:['renamed'],confirm_libraries:true}]]);
+  assert.deepEqual(result.calls,[['HMBCheckNodeDeletionRequest',{node_names:['renamed'],confirm_libraries:true}],['HMBDeleteCheckedNodeRequest',{node_name:'renamed',check_token:'fixture',confirmed:false}]]);
   assert.deepEqual(result.applied,[]);
   assert.equal(result.warnings,2);
+ });
+ await check('library_delete_confirmation_cancels_before_dispatch_and_submits_checked_native_only_on_accept',async()=>{
+  const adapter=fs.readFileSync(path.join(root,'resources/editor/hmb-rodong-editor-0130.js'),'utf8');
+  const body=adapter.slice(adapter.indexOf('function hmb130ConnectionError('),adapter.indexOf('function Hmb130ConnectionManager('));
+  const result=await page.evaluate(async({modal,body})=>{
+   const calls=[],warnings=[];
+   const reply={protection_ready:true,protection_version:2,can_delete:true,hmb_node_names:['Prompt A'],check_token:'one',
+    confirmation:{nodes:[{name:'Prompt A',kind:'prompt',shots:['Shot 3'],connections:[{source:'Prompt A',target:'Agent B',kind:'remote',shots:['Shot 3']}]}]}};
+   const yn={request:async(type,args)=>{calls.push([type,args]);return type==='HMBCheckNodeDeletionRequest'?reply:{};}};
+   const guard=Function('yn','z','$D',`let hmbNativeStudioFlowEpoch=1; ${modal}\n${body};return hmb130GuardRemovals;`)(yn,{warning:(...a)=>warnings.push(a)},()=>false);
+   const node={id:'Prompt A',data:{node_type:'HMBPromptLibrary'}},changes=[{type:'remove',id:node.id}];
+   const apply=()=>{throw Error('native graph changed before acknowledgement');};
+   const wait=()=>new Promise(resolve=>setTimeout(resolve,0));
+   guard(changes,[node],apply);await wait();
+   const text=document.querySelector('[data-hmb-delete-confirm]').textContent;
+   document.querySelector('[data-delete-cancel]').click();await wait();
+   const cancelled=calls.splice(0);
+   guard(changes,[node],apply);await wait();document.querySelector('[data-delete-accept]').click();await wait();
+   return {text,cancelled,calls,warnings,dialogs:document.querySelectorAll('[data-hmb-delete-confirm]').length};
+  },{modal,body});
+  assert.match(result.text,/Prompt A → Agent B/);assert.match(result.text,/Shot 3/);
+  assert.deepEqual(result.cancelled.map(x=>x[0]),['HMBCheckNodeDeletionRequest']);
+  assert.deepEqual(result.calls.map(x=>x[0]),['HMBCheckNodeDeletionRequest','HMBDeleteCheckedNodeRequest']);
+  assert.deepEqual(result.calls[1][1],{node_name:'Prompt A',check_token:'one',confirmed:true});
+  assert.equal(result.dialogs,0);assert.deepEqual(result.warnings,[]);
+ });
+ await check('library_delete_confirmation_stays_viewport_centered_with_global_dialog_reset',async()=>{
+  const centerPage=await browser.newPage();
+  centerPage.on('pageerror',e=>errors.push(e.message));
+  await centerPage.route('**/*',r=>{report.external_requests++;return r.abort();});
+  const centerCases=[];
+  try{
+   await centerPage.setContent('<style>dialog{position:absolute;inset:0 auto auto 0;margin:0}body{min-height:220vh}</style><main>Isolated dialog layout fixture</main>');
+   for(const [width,height,connectionCount,dismiss] of [[1920,1080,0,'click'],[900,480,30,'click'],[390,720,4,'escape']]){
+    await centerPage.setViewportSize({width,height});
+    await centerPage.evaluate(({modal,connectionCount})=>{
+     scrollTo(0,240);
+     const ask=Function(`${modal}\nreturn hmbNativeConfirmLibraryDeletion;`)();
+     const connections=Array.from({length:connectionCount},(_,index)=>({
+      source:'Prompt A',target:'Agent '+(index+1),kind:'remote',shots:['Shot 1'],
+     }));
+     window.confirmation=ask({nodes:[{name:connectionCount?'Prompt A':'Color LUT',kind:connectionCount?'prompt':'color_lut',
+      shots:['Shot 1'],connections}]});
+    },{modal,connectionCount});
+    const dialog=centerPage.locator('[data-hmb-delete-confirm]');
+    assert.equal(await dialog.count(),1);
+    const measurement=await dialog.evaluate(element=>{
+     const rect=element.getBoundingClientRect();
+     return {offset:[rect.left+rect.width/2-innerWidth/2,rect.top+rect.height/2-innerHeight/2],
+      size:[rect.width,rect.height],fullyInViewport:rect.left>=0&&rect.top>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight,
+      documentScroll:scrollY,scrollable:element.scrollHeight>element.clientHeight,modal:element.matches(':modal')};
+    });
+    assert.ok(measurement.offset.every(value=>Math.abs(value)<=0.5),JSON.stringify(measurement));
+    assert.ok(measurement.fullyInViewport&&measurement.documentScroll>0&&measurement.modal,JSON.stringify(measurement));
+    if(connectionCount===30)assert.equal(measurement.scrollable,true,'Long confirmations scroll inside the centered dialog.');
+    if(dismiss==='escape')await centerPage.keyboard.press('Escape');
+    else await dialog.locator('[data-delete-cancel]').click();
+    assert.equal(await centerPage.evaluate(()=>window.confirmation),false);
+    assert.equal(await dialog.count(),0);
+    centerCases.push({viewport:[width,height],connection_count:connectionCount,dismiss,...measurement});
+   }
+   report.delete_confirmation_centering={helper_sha256:createHash('sha256').update(modal).digest('hex'),cases:centerCases};
+  }finally{await centerPage.close();}
  });
  await check('no_permanent_status_or_layout_mutation',async()=>{assert.equal(await page.locator('[data-hmb-native-safety-status],[data-hmb-native-safety-notice]').count(),0);assert.equal(await page.locator('[data-id=HMB_A]').count(),1);});
  for(const [name,sel]of [['native_trash','[data-trash]'],['trash_svg_target','[data-trash] svg'],['batch_trash','[data-batch]']])await check(name+'_captured_before_native_callback',async()=>{await page.locator(sel).click();assert.equal(await page.evaluate(()=>counts.native),0);assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),1);const notice=await page.locator('[data-hmb-native-safety-notice]').textContent();for(const phrase of ['삭제를 중단','연결 상태','작업을 저장','다시 시작'])assert.ok(notice.includes(phrase),phrase);assert.doesNotMatch(notice,/ZIP|Install_HMB|\.ps1|적용 완료|업데이트 완료|설치 완료|연결된 노드는 계속 보호/i);await page.getByRole('button',{name:'확인',exact:true}).click();});

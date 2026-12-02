@@ -237,6 +237,54 @@ class MultishotTests(unittest.TestCase):
         self.assertEqual(node._hmb_agent_shot_result(channel_uuid="channel",shot_uuid="shot-2")["result"]["run_id"],"run-2")
         self.assertTrue(all(view.parameter_values=={} and view.parameter_output_values=={} for view in facades))
 
+    def test_cancelling_one_row_does_not_cancel_the_generators_flow(self):
+        node, prompt = manager()
+        generators = [SimpleNamespace(is_cancellation_requested=False) for _ in range(5)]
+
+        async def check():
+            entered = asyncio.Event()
+            finish = asyncio.Event()
+
+            def factory(owner, prompt_owner, document, shot, slot, generator):
+                number = shot["shot_number"]
+                text = f"Instruction {number}"
+                result = {"status": "succeeded", "run_id": f"run-{number}",
+                          "output_sha256": hashlib.sha256(text.encode()).hexdigest()}
+                view = SimpleNamespace(parameter_values={}, parameter_output_values={"output": text},
+                                       _hmb_shot_cancelled=False, _hmb_shot_policy_identity={},
+                                       _clear_hmb_runtime_policy=Mock(),
+                                       _hmb_agent_reference_observation_snapshot=lambda: {},
+                                       _hmb_execution_result_snapshot=lambda: result.copy())
+
+                async def run():
+                    if number == 1:
+                        entered.set()
+                    await finish.wait()
+                    if view._hmb_shot_cancelled:
+                        raise asyncio.CancelledError()
+
+                view._hmb_aprocess_locked = run
+                return view
+
+            with patch.object(module._HMBAgentShotExecution, "_from_owner", side_effect=factory):
+                tasks = [asyncio.create_task(node._hmb_run_agent_shot(
+                    channel_uuid="channel", shot_uuid=f"shot-{number}", prompt_owner=prompt, generator=generator))
+                    for number, generator in enumerate(generators, 1)]
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                node._hmb_handle_shot_action({"kind": "cancel_selected", "request_id": "a" * 32},
+                                             selected=subscription(1))
+                finish.set()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertIsInstance(results[0], module._HMBLocalShotCancellation)
+            self.assertFalse(tasks[0].cancelled())
+            self.assertEqual([result["text"] for result in results[1:]],
+                             [f"Instruction {number}" for number in range(2, 6)])
+            self.assertEqual(node._hmb_shot_run_status["channel\x1fshot-1"], "cancelled")
+            self.assertFalse(node._hmb_shot_workers)
+            self.assertNotIn("channel\x1fshot-1", node._hmb_shot_results)
+
+        asyncio.run(check())
+
     def test_same_shot_two_generators_keep_independent_request_tickets(self):
         node,prompt=manager();one=SimpleNamespace(is_cancellation_requested=False);two=SimpleNamespace(is_cancellation_requested=False)
         counter=[]

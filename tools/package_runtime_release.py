@@ -18,8 +18,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.15"
-RELEASE_VERSION = "1.0.15"
+RELEASE_LABEL = "v1.0.21"
+RELEASE_VERSION = "1.0.21"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -128,6 +128,15 @@ RUNTIME_INSTALL_FILES = (
     "_hmb_web_rerender.py",
     "_hmb_shot_routing.py",
     "_hmb_shot_basket.py",
+    "_hmb_flow_map.py",
+    "_hmb_flow_window.py",
+    "resources/editor/hmb-flow-map.html",
+    "resources/editor/flow-window/HmbFlowWindow.cs",
+    "resources/editor/flow-window/Start-HmbFlowWindow.ps1",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.Core.dll",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.WinForms.dll",
+    "resources/editor/flow-window/WebView2Loader.dll",
+    "resources/editor/flow-window/LICENSE.txt",
     "_hmb_cgt.py",
     "_hmb_mp4_verify.py",
     "_hmb_common.py",
@@ -187,14 +196,15 @@ DISTRIBUTION_ONLY_FILES = (
 SOURCE_FILES = (*RUNTIME_INSTALL_FILES, *DISTRIBUTION_ONLY_FILES)
 CANONICAL_CRLF_SOURCE_FILES = {
     PurePosixPath("Install_HMB_GP_Production.ps1"),
+    PurePosixPath("resources/editor/flow-window/Start-HmbFlowWindow.ps1"),
 }
 CANONICAL_LF_SOURCE_FILES = {
     PurePosixPath(relative)
     for relative in SOURCE_FILES
-    if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh"}
+    if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 113 or len(DISTRIBUTION_ONLY_FILES) != 22:
+if len(RUNTIME_INSTALL_FILES) != 122 or len(DISTRIBUTION_ONLY_FILES) != 22:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
@@ -270,6 +280,12 @@ PILLOW_DECLARATION_COMMENT = (
     "Declared editor dependency: Pillow>=12.3.0,<14. No Pillow distribution "
     "is bundled; a compatible host-installed version is reused."
 )
+WEBVIEW2_SDK_SHA256 = {
+    "resources/editor/flow-window/Microsoft.Web.WebView2.Core.dll": "88a3b62f45225a811cdb85df6dfd95c2bff9a0e43e3b04f813b125eaca56cc9f",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.WinForms.dll": "29fc954c3fde1749817d158f3dd5ebe9efd3b3ce9708d86092fb1e9f023a1cb0",
+    "resources/editor/flow-window/WebView2Loader.dll": "462b36fd1be6ca9f7563466a89e57c41ef4a4def3e0a84fa885d203aea4a3aaf",
+    "resources/editor/flow-window/LICENSE.txt": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55",
+}
 
 
 def digest(data: bytes) -> str:
@@ -325,6 +341,18 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
     }:
         raise RuntimeError("Native editor previous candidate is not the reviewed patch.")
     reviewed_previous = [
+        {
+            "bundle_sha256": "ce9d79b8b16c6f7027126de77ac0684d2620614b36438bed39d0beffa32a018a",
+            "helper_sha256": "46f068af7ac050025bc3209e27029c6a08e3d820d9442a63421b9c80c2b005f1",
+        },
+        {
+            "bundle_sha256": "4f380025a84f3f3420e071d3ba3537ea037a2b0412966dbeb81eefde11ef4703",
+            "helper_sha256": "9137f61f823747d2bc8b3a9077e3f93129db6c85c761f8ba6f9c635d526a5253",
+        },
+        {
+            "bundle_sha256": "945a0de8241f15fc134fe9d1686d7da8b544e5bcc2f93cb6099fabcf0c862188",
+            "helper_sha256": "67612a63afe072a654c2b2ce7c0ae98ffdce10f580799595c5542560c1c942bf",
+        },
         {
             "bundle_sha256": "dd88eb46ec485a38078eb7f14b06a0ca980f6b0335e230dba3ac9b8b1ba2985d",
             "helper_sha256": "7233a7233759051e381563d3c76ec5a1df9703934264897f9815b64314ae1bd1",
@@ -398,7 +426,7 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
             if module_string_constant(patcher, constant) != payload["previous_candidate"][key]:
                 raise RuntimeError("Native editor patcher and previous candidate differ.")
     if "previous_candidates" in payload:
-        prefixes = ("SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
+        prefixes = ("SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
                     "SUPPORTED_CURRENT", "SUPPORTED_PREVIOUS")
         prefixes = prefixes[len(prefixes) - len(payload["previous_candidates"]):]
         for row, prefix in zip(payload["previous_candidates"], prefixes, strict=True):
@@ -430,7 +458,7 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
         if source_hash in seen or candidate_hash in seen or source_hash == candidate_hash:
             raise RuntimeError("Native editor adapter profile hash is duplicated.")
         previous = profile.get("previous_candidate_sha256", [])
-        if (not isinstance(previous, list) or len(previous) > 16
+        if (not isinstance(previous, list) or len(previous) > 20
                 or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in previous)
                 or len(set(previous)) != len(previous)
                 or any(value in seen or value in (source_hash, candidate_hash) for value in previous)):
@@ -1058,6 +1086,8 @@ def validate_sources() -> tuple[str, list[dict[str, Any]]]:
             raise RuntimeError(f"Missing or linked runtime release member: {relative}")
         data = canonical_release_source_data(member, path.read_bytes())
         verify_review_media_component(relative, data)
+        if relative in WEBVIEW2_SDK_SHA256 and digest(data) != WEBVIEW2_SDK_SHA256[relative]:
+            raise RuntimeError(f"WebView2 SDK component checksum mismatch: {relative}")
         if member in BUNDLED_PROJECT_POLICIES:
             verified = verify_signed_agent_policy_bytes(data, BUNDLED_PROJECT_POLICIES[member])
             if member == BUNDLED_AGENT_POLICY_MEMBER and verified != policy_identity:

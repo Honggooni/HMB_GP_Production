@@ -14,6 +14,10 @@ const patch3 = editorSourceHash === 'b0c4f9d4c8d78243b5f1d505187d1c5e49119854912
 const editor132 = editorSourceHash === '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4';
 assert.ok(editor132 || patch3 || patch2 || editorSourceHash === '841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const candidate = candidateBytes.toString('utf8');
+const basketStart = candidate.indexOf('(() => {\n  // Full approved card bounds');
+const basketEnd = candidate.indexOf('\n})();',basketStart);
+assert.ok(basketStart>=0&&basketEnd>basketStart,'Missing bundled HMB Flow controller');
+const basketSource = candidate.slice(basketStart,basketEnd+'\n})();'.length);
 if (editor132) {
   assert.ok(stockBytes.toString('utf8').includes('T.showNodeDocsButton!==!1&&(0,Z.jsx)(yOe,'));
   assert.ok(!candidate.includes('(0,Z.jsx)(yOe,'), 'Node header still mounts Open docs');
@@ -44,7 +48,7 @@ if (editor132) {
     assert.deepEqual(calls, workflowName ? [['HMBPrepareWorkflowTransitionRequest',{}]] : [['empty-stock-clear']]);
   }
 }
-const helperStart = candidate.indexOf('function hmbNativeOpenConnections(');
+const helperStart = candidate.indexOf('function hmbNativeOpenFlowMap(');
 const helperEnd = candidate.indexOf(editor132 ? 'function DBn(){' : patch3 ? 'function EFn(){' : patch2 ? 'function CFn(){' : 'function hFn(){', helperStart);
 assert.ok(helperStart > 0 && helperEnd > helperStart);
 const engineFile = editor132 ? 'EngineContext-D-bkzERZ.js' : patch3 ? 'EngineContext-Dn3QR2Uz.js' : 'EngineContext-B0JaCG1N.js';
@@ -75,6 +79,7 @@ const fixture = `
 ${resetFactory}
 let hmbNativeStudioFlowEpoch=0;
 window.requests=[]; const nodes=new Map();
+window.flowRequests=[]; window.flowReady=false; window.closedFixtureView=null;
 window.soundSession='fixture-session'; window.soundReads=[]; window.soundScope=null;
 function hmb130SessionId(){return window.soundSession;}
 function hmb130SoundScope(){return window.soundScope;}
@@ -127,8 +132,24 @@ function Header({type,name=type,library,collapsed}){
 }
 function App(){
   const [folded,setFolded]=Y.useState(false),[generation,setGeneration]=Y.useState(0);
+  const basketHost=Y.useRef(null);
+  Y.useLayoutEffect(()=>{
+    const context={ready:true,empty:false,flowName:'fixture-flow',workflowName:'fixture-workflow',epoch:1};
+    let activeContext=context;
+    const controller=window.__hmbMountShotBasket({host:basketHost.current,context,request:async (action,payload)=>{
+      const response=payload.native_view==='poll'&&payload.view_id===closedFixtureView?'closed':flowReady?'ready':'starting';
+      const {flowName,workflowName}=activeContext;
+      flowRequests.push({action,payload,flowName,workflowName,response});
+      return {native_view:response};
+    }});
+    window.setFixtureFlow=value=>{
+      controller.setContext(activeContext={...context,...value});
+    };
+    window.destroyFixtureFlow=()=>controller.destroy();
+    return window.destroyFixtureFlow;
+  },[]);
   window.setFolded=setFolded;window.remount=()=>setGeneration(value=>value+1);
-  return h(Y.Fragment,null,hmbUseNativeConnectionManager(),...types.map(type=>
+  return h(Y.Fragment,null,h('div',{ref:basketHost}),...types.map(type=>
     h('div',{key:type,className:'react-flow__node','data-id':type==='HMBImageBash'?'reset':type},h(Header,{type,name:type==='HMBImageBash'?'reset':type,library:'HMB_GP_Production',collapsed:folded}),
       h(Widget,{type,kind:'measurement'}),!folded&&h('div',{key:generation,'data-visible-wrapper':'',
         style:type==='HMBPromptLibrary'&&generation===0?{opacity:0}:{}},h(Widget,{type,kind:'visible'})))),
@@ -137,24 +158,24 @@ function App(){
 w.createRoot(document.querySelector('#app')).render(h(App));
 `;
 
-const module = [runtime, '(()=>{', candidate.slice(helperStart, helperEnd), fixture, '})();'].join('\n');
+const module = [runtime, basketSource, '(()=>{', candidate.slice(helperStart, helperEnd), fixture, '})();'].join('\n');
 const browser = await nativeTestPlaywright().chromium.launch({headless:true, executablePath:nativeTestBrowserPath()});
 try {
-  const page = await browser.newPage();
+  const page = await browser.newPage({userAgent:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron/43.0.0'});
   const errors=[];
   page.on('pageerror', error=>{ errors.push(error.message); console.error(error.stack); });
   page.on('console', message=>{ if (message.type()==='error') console.error(message.text()); });
   page.on('requestfailed', request=>console.error(request.failure()?.errorText,request.url()));
   await page.route('**/*', route => {
     const url=new URL(route.request().url());
-    if(url.origin!=='http://hmb-header.test') return route.abort();
+    if(url.origin!=='http://localhost') return route.abort();
     const dependency=dependencies.get(url.pathname.slice(1));
     if(dependency) return route.fulfill({contentType:'text/javascript',body:dependency});
     return url.pathname==='/fixture.js'
       ? route.fulfill({contentType:'text/javascript',body:module})
       : route.fulfill({contentType:'text/html',body:'<!doctype html><div id="app"></div><script type="module" src="/fixture.js"></script>'});
   });
-  await page.goto('http://hmb-header.test/');
+  await page.goto('http://localhost/');
   await page.waitForFunction(()=>document.querySelectorAll('[data-hmb-0130-integrated-header]').length===10);
   const delayed = page.locator('[data-id="HMBPromptLibrary"]');
   assert.equal(await delayed.locator('[data-stock-header]:visible').count(),1);
@@ -165,7 +186,8 @@ try {
     console.error(await page.locator('#app').evaluate(node=>node.innerHTML.slice(0,3000)));
     throw error;
   }
-  assert.equal(await page.locator('[data-kind="measurement"] [data-hmb-connection-manager-button]').count(),0);
+  const flowIcons = '[data-hmb-flow-map-button]';
+  assert.equal(await page.locator(`[data-kind="measurement"] ${flowIcons}`).count(),0);
   assert.equal(await page.locator('[data-stock-header]:visible').count(),1);
   // The Editor can recycle the slot elements in place. The header must
   // return to the native surface while the slot contract is incomplete.
@@ -173,21 +195,93 @@ try {
   await promptIdentity.evaluate(slot=>slot.removeAttribute('data-hmb-native-identity'));
   await delayed.locator('[data-stock-header]:visible').waitFor({timeout:2500});
   await delayed.locator('[data-kind="visible"] header > span').first().evaluate(slot=>slot.setAttribute('data-hmb-native-identity',''));
-  await delayed.locator('[data-kind="visible"] [data-hmb-connection-manager-button]').waitFor();
+  await delayed.locator('[data-kind="visible"]').locator(flowIcons).waitFor();
   assert.equal(await delayed.locator('[data-stock-header]:visible').count(),0);
   const agent=page.locator('[data-id="HMBAgentLibrary"]');
-  await agent.locator('[data-kind="visible"] [data-hmb-connection-manager-button]').click();
-  const dialog=page.getByRole('dialog');
-  await dialog.getByText('Fixture video',{exact:true}).waitFor();
-  await dialog.getByRole('button',{name:'연결 해제',exact:true}).click();
-  await dialog.getByText('연결 해제됨 · 샷과 결과 보존').waitFor();
-  await dialog.getByRole('button',{name:'다시 연결',exact:true}).click();
-  await dialog.getByText('현재 연결 상태').waitFor();
-  await dialog.getByRole('button',{name:'연결 관리 닫기',exact:true}).click();
+  const flowIcon = node => node.getByRole('button',{name:'HMB Flow 연결 지도 열기',exact:true});
+  const opens = () => page.evaluate(()=>flowRequests.filter(row=>row.payload.native_view==='open'));
+  const headerIcons=page.locator('[data-kind="visible"]').getByRole('button',{name:'HMB Flow 연결 지도 열기',exact:true});
+  assert.equal(await headerIcons.count(),11);
+  assert.equal(await page.getByRole('button',{name:'HMB Flow',exact:true}).count(),0);
+  assert.equal(await page.locator('[data-id="Standard"]').locator(flowIcons).count(),0);
+  assert.deepEqual(await page.evaluate(()=>flowRequests),[],'Headers do not poll the map before opening it');
+  const icon=await flowIcon(agent).evaluate(button=>{
+    const {width,height}=button.getBoundingClientRect();
+    const paths=[...button.querySelectorAll('svg path')].map(path=>path.getAttribute('d'));
+    return {width,height,paths};
+  });
+  assert.deepEqual({width:icon.width,height:icon.height},{width:24,height:24},'The previous compact header slot is reused');
+  assert.deepEqual(icon.paths,[
+    'M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7',
+    'M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7',
+  ],'The chain glyph keeps both original paths');
+  await flowIcon(agent).click();
+  await page.waitForFunction(()=>flowRequests.some(row=>row.payload.native_view==='open'));
+  const [firstOpen] = await opens();
+  assert.equal(firstOpen.action,'flow_map');
+  assert.match(firstOpen.payload.view_id,/^[0-9a-f-]{36}$/i);
+  await flowIcon(delayed).press('Enter');
+  await page.waitForFunction(()=>flowRequests.some(row=>row.payload.native_view==='poll'));
+  assert.equal((await opens()).length,1,'A second node reuses the active Flow');
+  assert.equal(await page.locator('[data-hmb-connection-manager]').count(),0);
+  assert.equal(await page.getByRole('button',{name:'연결 해제',exact:true}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'다시 연결',exact:true}).count(),0);
+  assert.deepEqual(await page.evaluate(()=>requests),[],'The Flow icon only reads Flow state');
+  await page.evaluate(()=>{flowReady=true;setFixtureFlow({flowName:'other-flow',ready:false,epoch:2});});
+  await page.waitForFunction(id=>flowRequests.some(row=>row.payload.native_view==='close'&&row.payload.view_id===id),firstOpen.payload.view_id);
+  await flowIcon(agent).click();
+  assert.equal((await opens()).length,1,'An inactive workflow cannot open a viewer');
+  await page.evaluate(()=>setFixtureFlow({flowName:'other-flow',epoch:2}));
+  await flowIcon(agent).click();
+  await page.waitForFunction(()=>flowRequests.filter(row=>row.payload.native_view==='open').length===2);
+  const [, secondOpen] = await opens();
+  assert.notEqual(secondOpen.payload.view_id,firstOpen.payload.view_id);
+  const acknowledgeClosed = async id=>{
+    await page.evaluate(viewId=>{closedFixtureView=viewId;},id);
+    await page.waitForFunction(viewId=>flowRequests.some(row=>row.payload.view_id===viewId&&row.response==='closed'),id);
+  };
+  await acknowledgeClosed(secondOpen.payload.view_id);
+
+  const nodeTypes=await headerIcons.evaluateAll(buttons=>buttons.map(button=>({
+    type:button.closest('[data-hmb-native-node-type]').dataset.hmbNativeNodeType,
+    nodeName:button.dataset.hmbFlowMapButton,
+  })));
+  const perLibrary=[];
+  const openedViews=new Set([firstOpen.payload.view_id,secondOpen.payload.view_id]);
+  for (const {type,nodeName} of nodeTypes) {
+    const header=page.locator(`[data-kind="visible"][data-hmb-native-node-type="${type}"]`);
+    const button=flowIcon(header);
+    const label=await button.getAttribute('aria-label');
+    assert.equal(label,'HMB Flow 연결 지도 열기');
+    const before=(await opens()).length;
+    await button.click();
+    await page.waitForFunction(count=>flowRequests.filter(row=>row.payload.native_view==='open').length===count,before+1);
+    const opened=(await opens()).at(-1);
+    assert.equal(opened.action,'flow_map');
+    assert.deepEqual([opened.workflowName,opened.flowName],['fixture-workflow','other-flow']);
+    const view=opened.payload.view_id;
+    assert.ok(!openedViews.has(view),'Independent click opens a new view after the previous one closes');
+    openedViews.add(view);
+    assert.equal(await page.locator('[data-hmb-connection-manager]').count(),0);
+    assert.equal(await page.getByRole('button',{name:'연결 해제',exact:true}).count(),0);
+    assert.equal(await page.getByRole('button',{name:'다시 연결',exact:true}).count(),0);
+    await acknowledgeClosed(view);
+    perLibrary.push({type,node_name:nodeName,accessible_label:label,workflow_name:opened.workflowName,
+      flow_name:opened.flowName,request:opened.action,viewer_id:view,closed_before_next:true,legacy_modal:0});
+  }
+  assert.equal(new Set(perLibrary.map(row=>row.type)).size,11);
+  assert.deepEqual(await page.evaluate(()=>requests),[],'Each icon opens a view without querying or changing the old link panel');
+  await flowIcon(agent).click();
+  const lastOpen=(await opens()).at(-1);
+  assert.equal((await opens()).length,14);
+  await page.evaluate(()=>destroyFixtureFlow());
+  await page.waitForFunction(id=>flowRequests.some(row=>row.payload.native_view==='close'&&row.payload.view_id===id),lastOpen.payload.view_id);
+  await flowIcon(agent).click();
+  assert.equal((await opens()).length,14,'A destroyed canvas cannot open another viewer');
   await agent.getByRole('button',{name:'reset',exact:true}).click();
   await page.waitForFunction(()=>requests.some(row=>row.payload.operation==='refresh'));
   const ops=await page.evaluate(()=>requests.filter(row=>row.type==='HMBManageNodeConnectionsRequest').map(row=>row.payload.operation));
-  assert.deepEqual(ops,['disconnect','reconnect','refresh']);
+  assert.deepEqual(ops,['refresh']);
   assert.equal(await page.evaluate(()=>requests.find(row=>row.payload.operation==='refresh').payload.node_name),'HMBAgentLibrary');
   await page.evaluate(()=>{
     for(const id of ['HMBPromptLibrary','reset']){
@@ -242,7 +336,7 @@ try {
   assert.equal(await page.evaluate(()=>soundReplies),1,'Retired session cannot restore Sound UI');
   assert.equal(await page.locator('[data-id="HMBImageAssetLibrary"]').getByRole('button',{name:'run',exact:true}).count(),0);
   await page.evaluate(()=>remount());
-  await page.waitForFunction(()=>document.querySelectorAll('[data-kind="visible"][data-mode="integrated"] [data-hmb-connection-manager-button]').length===11);
+  await page.waitForFunction(selector=>document.querySelectorAll(`[data-kind="visible"][data-mode="integrated"] ${selector}`).length===11,flowIcons);
   await page.evaluate(()=>setFolded(true));
   await page.waitForFunction(()=>!document.querySelector('[data-hmb-0130-integrated-header]'));
   assert.equal(await page.locator('[data-stock-header]:visible').count(),12);
@@ -252,8 +346,10 @@ try {
   if (process.env.HMB_LIFECYCLE_REPORT_DIR) {
     fs.writeFileSync(path.join(process.env.HMB_LIFECYCLE_REPORT_DIR,'header-0130.json'), JSON.stringify({
       passed:true, editor_source_sha256:editorSourceHash, header_sha256:sha(candidateBytes),
-      integrated_headers:await page.locator('[data-hmb-0130-integrated-header]').count(),
+      integrated_headers:await page.locator('[data-hmb-0130-integrated-header]').count(),flow_entry:'existing node-header chain icon',
+      native_flow_open_requests:(await opens()).length,flow_icon:icon,
+      independently_clicked_libraries:perLibrary,
     }, null, 2)+'\n');
   }
-  console.log('11 HMB headers, delayed visibility, remount/fold, link dialog, reconnect and safe refresh: PASS');
+  console.log('11 HMB headers, delayed visibility, remount/fold, Flow icon, native-view lifecycle and safe refresh: PASS');
 } finally { await browser.close(); }

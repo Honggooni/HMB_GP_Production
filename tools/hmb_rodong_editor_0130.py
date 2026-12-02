@@ -22,21 +22,20 @@ def replace_once(source: str, old: str, new: str) -> str:
     return source.replace(old, new, 1)
 
 
-def connection_ui() -> str:
-    """Reuse the connection dialog and header icon with the 0.130 SDK."""
-    source = (EDITOR / "hmb-color-lut-native-header.js").read_text(encoding="utf-8")
-    open_action = source[source.index("function hmbNativeOpenConnections("):source.index("function hmbNativeOpenBlockedConnections(")]
-    icon = source[source.index("function hmbNativeConnectionActions("):source.index("function hmbNativeConnectionMenu(")]
+def connection_ui(helper: str | None = None) -> str:
+    """Reuse the chain icon and refresh contract with the scoped editor."""
+    source = helper if helper is not None else (EDITOR / "hmb-color-lut-native-header.js").read_text(encoding="utf-8")
+    open_action = source[source.index("function hmbNativeOpenFlowMap("):source.index("function hmbNativeConnectionDeletionNotice(")]
+    icon = source[source.index("function hmbNativeConnectionActions("):source.index("function hmbNativeConnectionSnapshot(")]
     icon = icon.replace("hmbNativeConnectionActions(nodeName, library, actions, className, style)", "hmb130ConnectionIcon(nodeName, library)")
     icon = icon.replace("if (!hmbNativeConnectionManaged(library) || !actions) return actions;", 'if (library !== "HMB_GP_Production") return null;')
     icon = icon.replace('${className || ""} nodrag', "nodrag hover:bg-white/10 rounded")
     icon = icon.replace("...style, width:", "width:")
     icon = replace_once(icon, "return (0, S.cloneElement)(actions, { children: [button, actions.props.children] });", "return button;")
-    dialog = source[source.index("function hmbNativeConnectionSnapshot("):source.index("let hmbNativeDeletionHostCount")]
-    dialog = replace_once(dialog, 'if (typeof kq !== "undefined") kq.getState().setDirty(true);',
+    refresh = source[source.index("function hmbNativeConnectionSnapshot("):source.index("// HMB_DELETE_CONFIRM_END")]
+    refresh = replace_once(refresh, 'if (typeof kq !== "undefined") kq.getState().setDirty(true);',
                           "fO.getState().setIsSaved(false);")
-    dialog = replace_once(dialog, 'el("header", { style:', 'el("header", { ref: header => { if (header) window.__hmbStylePopupHeader?.(header, header.parentElement); }, style:')
-    return "\n".join((open_action, icon, dialog)).replace(
+    return "\n".join((open_action, icon, refresh)).replace(
         "(0, R.", "(0, Z.").replace("(0, S.", "(0, Y.").replace(
         "(0, T.createPortal)", "(0, Cm.createPortal)").replace(
         "Xd.request(", "hmb130ConnectionRequest(").replace("vg(", "hmb130ConnectionError(")
@@ -91,7 +90,7 @@ def editor_patch_fragment(fragment, bindings):
     return re.sub(pattern, lambda match: bindings[match.group()], fragment)
 
 
-def build(stock: bytes, *, header_source: Path = HEADER_SOURCE) -> bytes:
+def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | None = None) -> bytes:
     digest = sha256(stock).hexdigest()
     if digest not in (STOCK_SHA256, EDITOR_1302_STOCK, EDITOR_1303.stock_digest, EDITOR_1320.stock_digest):
         raise ValueError("Unsupported stock Editor bundle")
@@ -125,7 +124,7 @@ def build(stock: bytes, *, header_source: Path = HEADER_SOURCE) -> bytes:
 
     entry = bindings.get("hFn", "hFn")
     opening = f"function {entry}(){{"
-    components = "\n".join((adapter, connection_ui(), header_source.read_text(encoding="utf-8")))
+    components = "\n".join((adapter, connection_ui(helper), header_source.read_text(encoding="utf-8")))
     if digest == EDITOR_1320.stock_digest:
         return build_0132(source, components, basket).encode("utf-8")
     if bindings:

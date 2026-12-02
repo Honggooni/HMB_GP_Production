@@ -7610,53 +7610,87 @@ function concealNativeProjectRootPicker(container) {
 }
 
 function hmbInstallShotHierarchyDragging(dialog, doc) {
+  const view = doc.defaultView;
   let drag = null;
   let moved = false;
+  let scale = 1;
+  const geometry = () => {
+    const rect = dialog.getBoundingClientRect();
+    return {
+      rect,
+      baseWidth: rect.width / scale,
+      baseHeight: rect.height / scale,
+      sx: rect.width / (scale * dialog.offsetWidth) || 1,
+      sy: rect.height / (scale * dialog.offsetHeight) || 1,
+    };
+  };
+  const place = (left, top, g) => {
+    const x = Math.max(0, Math.min(view.innerWidth - g.rect.width, left));
+    const y = Math.max(0, Math.min(view.innerHeight - g.rect.height, top));
+    Object.assign(dialog.style, { margin: "0", right: "auto", bottom: "auto", left: `${x / g.sx}px`, top: `${y / g.sy}px` });
+  };
+  const fitScale = (requested, g) => {
+    const maximum = Math.min(1.8, view.innerWidth / g.baseWidth, view.innerHeight / g.baseHeight);
+    scale = Math.max(Math.min(0.65, maximum), Math.min(maximum, requested));
+    dialog.style.transformOrigin = "0 0";
+    dialog.style.transform = scale === 1 ? "" : `scale(${scale})`;
+  };
   const clampPosition = () => {
     if (!dialog.open) return;
-    const view = doc.defaultView;
     let ancestorZoom = 1;
     for (let ancestor = dialog.parentElement; ancestor; ancestor = ancestor.parentElement) {
       const raw = String(view.getComputedStyle(ancestor).zoom || "1");
       const zoom = Number.parseFloat(raw) / (raw.endsWith("%") ? 100 : 1);
       if (Number.isFinite(zoom) && zoom > 0) ancestorZoom *= zoom;
     }
-    // Chromium's top layer cancels ancestor zoom visually but can retain it in
-    // hit testing. Counteract it explicitly so buttons and drag targets agree.
+    // Chromium's top layer needs inverse ancestor zoom for accurate hit testing.
     dialog.style.zoom = String(1 / ancestorZoom);
-    const rect = dialog.getBoundingClientRect();
-    const sx = rect.width / dialog.offsetWidth || 1, sy = rect.height / dialog.offsetHeight || 1;
-    const left = moved ? Math.min(Math.max(0, view.innerWidth - rect.width), rect.left) : (view.innerWidth - rect.width) / 2;
-    const top = moved ? Math.min(Math.max(0, view.innerHeight - rect.height), rect.top) : (view.innerHeight - rect.height) / 2;
-    // Native dialog auto margins use a zoomed body viewport in Chromium.
-    // Position from the actual top-layer bounds so graph/body zoom cannot offset it.
-    Object.assign(dialog.style, { margin: "0", right: "auto", bottom: "auto", left: `${Math.max(0, left) / sx}px`, top: `${Math.max(0, top) / sy}px` });
+    fitScale(scale, geometry());
+    const g = geometry();
+    place(moved ? g.rect.left : (view.innerWidth - g.rect.width) / 2,
+      moved ? g.rect.top : (view.innerHeight - g.rect.height) / 2, g);
   };
-  const stop = event => { if (!drag || (event && event.pointerId !== drag.id)) return; drag = null; };
+  const editable = target => target?.closest?.("button,input,textarea,select,option,a,[contenteditable='true']");
   dialog.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || !event.target.closest?.("[data-hier-drag-handle]")
-        || event.target.closest?.("button,input,select,a")) return;
-    const rect = dialog.getBoundingClientRect();
-    const sx = rect.width / dialog.offsetWidth || 1, sy = rect.height / dialog.offsetHeight || 1;
+    if (drag || editable(event.target)) return;
+    const middle = event.button === 1;
+    if (!middle && (event.button !== 0 || !event.target.closest?.("[data-hier-drag-handle]"))) return;
+    const g = geometry();
+    drag = { id: event.pointerId, middle, start: event.timeStamp, x: event.clientX, y: event.clientY,
+      left: g.rect.left, top: g.rect.top, scale, g, travelled: false };
     moved = true;
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, width: rect.width, height: rect.height, sx, sy };
-    Object.assign(dialog.style, { position: "fixed", margin: "0", right: "auto", bottom: "auto", left: `${rect.left / sx}px`, top: `${rect.top / sy}px` });
     dialog.setPointerCapture?.(event.pointerId);
     event.preventDefault(); event.stopPropagation();
   });
   dialog.addEventListener("pointermove", event => {
     if (!drag || drag.id !== event.pointerId) return;
-    const view = doc.defaultView;
-    const left = Math.max(0, Math.min(Math.max(0, view.innerWidth - drag.width), drag.left + event.clientX - drag.x));
-    const top = Math.max(0, Math.min(Math.max(0, view.innerHeight - drag.height), drag.top + event.clientY - drag.y));
-    dialog.style.left = `${left / drag.sx}px`; dialog.style.top = `${top / drag.sy}px`;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (drag.middle) {
+      if (!drag.travelled && Math.hypot(dx, dy) < 5) return;
+      drag.travelled = true;
+      fitScale(drag.scale * Math.exp(-dy / 260), drag.g);
+      const g = geometry(), ratio = scale / drag.scale;
+      place(drag.x - (drag.x - drag.left) * ratio, drag.y - (drag.y - drag.top) * ratio, g);
+    } else {
+      place(drag.left + dx, drag.top + dy, drag.g);
+    }
     event.preventDefault(); event.stopPropagation();
   });
+  const stop = event => {
+    if (!drag || event.pointerId !== drag.id) return;
+    if (event.type === "pointerup" && drag.middle && !drag.travelled && event.timeStamp - drag.start < 500) {
+      place(drag.left + view.innerWidth / 2 - drag.x, drag.top + view.innerHeight / 2 - drag.y, drag.g);
+    }
+    drag = null;
+  };
   dialog.addEventListener("pointerup", stop);
   dialog.addEventListener("pointercancel", stop);
   dialog.addEventListener("lostpointercapture", stop);
-  doc.defaultView?.addEventListener("resize", clampPosition);
-  const dispose = () => doc.defaultView?.removeEventListener("resize", clampPosition);
+  dialog.addEventListener("auxclick", event => {
+    if (event.button === 1 && !editable(event.target)) event.preventDefault();
+  });
+  view.addEventListener("resize", clampPosition);
+  const dispose = () => view.removeEventListener("resize", clampPosition);
   dispose.reposition = clampPosition;
   return dispose;
 }
@@ -7930,7 +7964,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
       .shot-hierarchy-dialog .hier-cgt-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}.shot-hierarchy-dialog .hier-cgt-heading>span{flex:0 0 auto}.shot-hierarchy-dialog .hier-cgt-heading>[data-hier-cgt-account]{min-width:0;margin-left:auto;font-size:10px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
       .shot-hierarchy-dialog .hier-split{height:100%;grid-template-rows:minmax(0,1fr)}.shot-hierarchy-dialog [data-hier-source-pane]{height:100%;min-height:0;display:flex;flex-direction:column}.shot-hierarchy-dialog [data-hier-cgt]{flex:1;min-height:0;display:flex;flex-direction:column}.shot-hierarchy-dialog [data-hier-source-pane] .hier-cgt-scroll{flex:1;min-height:0;max-height:none}.shot-hierarchy-dialog [data-hier-source-pane] .hier-tools,.shot-hierarchy-dialog [data-hier-source-pane] .hier-offline{flex-shrink:0}.shot-hierarchy-dialog .hier-table td:last-child{white-space:nowrap}.shot-hierarchy-dialog [data-hier-cgt-add]{min-width:68px;white-space:nowrap}
       @media(max-width:700px){.shot-hierarchy-dialog .hier-split{height:auto;grid-template-rows:none}.shot-hierarchy-dialog [data-hier-source-pane]{height:min(546px,calc(100dvh - 160px))}}
-    </style><header data-hier-drag-handle data-hmb-popup-header title="제목 표시줄을 드래그하여 창 이동"><div><h2 id="hmb-hierarchy-title">CGT 샷 선택 · 묶음 구성</h2></div><button type="button" data-hier-cancel aria-label="취소하고 닫기">×</button></header>
+    </style><header data-hier-drag-handle data-hmb-popup-header title="제목을 드래그해 이동 · 휠 클릭으로 중심 이동 · 휠 버튼을 누른 채 위아래 드래그해 확대·축소"><div><h2 id="hmb-hierarchy-title">CGT 샷 선택 · 묶음 구성</h2></div><button type="button" data-hier-cancel aria-label="취소하고 닫기">×</button></header>
     <div class="hier-body"><p data-hier-message role="status" aria-live="polite"></p><div class="hier-split">
     <section class="hier-pane" data-hier-source-pane><h3 class="hier-cgt-heading"><span>CGT 본인 작업 목록</span><small data-hier-cgt-account hidden></small></h3><div data-hier-cgt></div></section>
     <section class="hier-pane" data-hier-selected-pane><h3>선택한 샷 · 대표 / 하위 (${draft.members.length}/5)</h3><div class="hier-name-preview" data-hier-name-preview></div><div class="hier-selection-list" data-hier-selected-scroll>${ordered.map(row => {

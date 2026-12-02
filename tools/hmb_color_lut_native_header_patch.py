@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
@@ -50,6 +51,12 @@ SUPPORTED_REBIND_PREVIOUS_CANDIDATE_SHA256 = "44b61f6d65543a34bcf94a0ed702f84ae5
 SUPPORTED_REBIND_PREVIOUS_HELPER_SHA256 = "fd8523a5bf575cb26fe275da97dde0481829ec024ba5a97820f5eecd897f90bb"
 SUPPORTED_SOUND_READ_PREVIOUS_CANDIDATE_SHA256 = "dd88eb46ec485a38078eb7f14b06a0ca980f6b0335e230dba3ac9b8b1ba2985d"
 SUPPORTED_SOUND_READ_PREVIOUS_HELPER_SHA256 = "7233a7233759051e381563d3c76ec5a1df9703934264897f9815b64314ae1bd1"
+SUPPORTED_PRE_CONFIRM_CANDIDATE_SHA256 = "945a0de8241f15fc134fe9d1686d7da8b544e5bcc2f93cb6099fabcf0c862188"
+SUPPORTED_PRE_CONFIRM_HELPER_SHA256 = "67612a63afe072a654c2b2ce7c0ae98ffdce10f580799595c5542560c1c942bf"
+SUPPORTED_LINK_MODAL_CANDIDATE_SHA256 = "4f380025a84f3f3420e071d3ba3537ea037a2b0412966dbeb81eefde11ef4703"
+SUPPORTED_LINK_MODAL_HELPER_SHA256 = "9137f61f823747d2bc8b3a9077e3f93129db6c85c761f8ba6f9c635d526a5253"
+SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256 = "ce9d79b8b16c6f7027126de77ac0684d2620614b36438bed39d0beffa32a018a"
+SUPPORTED_FLOW_ENTRY_HELPER_SHA256 = "46f068af7ac050025bc3209e27029c6a08e3d820d9442a63421b9c80c2b005f1"
 HELPER = REPO / "resources/editor/hmb-color-lut-native-header.js"
 DEFAULT_SOURCE = Path(os.environ.get("LOCALAPPDATA", "")) / (
     "ai.griptape.nodes.desktop/current/resources/editor-bundle/assets/" + EXPECTED_BUNDLE_NAME
@@ -102,6 +109,55 @@ def _capsule_motion_bridge(source: str) -> str:
         'E,(e,t,r)=>m({w:t,h:r}),d?f:void 0,d),Xd.request(`SetNodeMetadataRequest`',
         'E,(e,t,r)=>m({w:t,h:r}),d?f:hmbNativeStudioCapsuleDuration(_,s),d),Xd.request(`SetNodeMetadataRequest`',
         'hmb_capsule_native_duration', {})
+
+
+def _remove_previous_connection_mount(source: str) -> str:
+    for old, new, anchor in (
+        ("let hmbConnectionManager=hmbUseNativeConnectionManager();", "", "remove_legacy_connection_mount"),
+        ("children:[hmbConnectionManager,(0,R.jsx)(N0r,", "children:[(0,R.jsx)(N0r,", "remove_legacy_connection_child"),
+        ("hmbNativeConnectionMenu(e,ve)}var rzr=", "ve}var rzr=", "remove_legacy_connection_context_menu"),
+        ("hmbConnectionNode:d||E[0]?.node,hmbClose:()=>c(!1),", "", "remove_legacy_connection_context_scope"),
+    ):
+        source = _replace_once(source, old, new, anchor, {})
+    return source
+
+
+def _install_flow_entry(source: str) -> str:
+    basket = (HELPER.parent / "hmb-shot-basket.js").read_text(encoding="utf-8")
+    for filename, token in (
+        ("hmb-rodong-mart-launcher.webp", "__HMB_RODONG_MART_ARTWORK__"),
+        ("hmb-rodong-mart-launcher-extra.webp", "__HMB_RODONG_MART_EXTRA_ARTWORK__"),
+        ("hmb-rodong-mart-header.webp", "__HMB_RODONG_MART_HEADER_ARTWORK__"),
+    ):
+        image = base64.b64encode((HELPER.parent / filename).read_bytes()).decode("ascii")
+        basket = _replace_once(basket, token, "data:image/webp;base64," + image, filename, {})
+    scoped_view = """function HmbLegacyFlowView({ready, flowName}) {
+  const host = (0,S.useRef)(null);
+  const workflowName = cJ(state => state.workflowName);
+  (0,S.useLayoutEffect)(() => {
+    if (!host.current || !ready || !flowName || !workflowName) return;
+    const current = () => dJ.getState().flowName === flowName && cJ.getState().workflowName === workflowName;
+    const controller = window.__hmbMountShotBasket({
+      host: host.current, context: {ready, flowName, workflowName, empty: false},
+      request: async (action, payload) => {
+        if (action !== "flow_map" || !current()) throw Error("작업공간이 변경되었습니다.");
+        const result = await Xd.request("HMBShotBasketRequest", {
+          action, payload: {...payload, flow_name: flowName, workflow_name: workflowName},
+        }, {timeoutMs: 30000});
+        if (!current() || !result?.data) throw Error("HMB Flow 연결을 확인할 수 없습니다.");
+        return result.data;
+      },
+    });
+    return () => controller.destroy();
+  }, [ready, flowName, workflowName]);
+  return (0,R.jsx)("div", {ref: host, hidden: true});
+}
+"""
+    canvas = "function g2r(){hmbUseNativeDeletionGuardHost();"
+    source = _replace_once(source, canvas, basket + "\n" + scoped_view + canvas, "hmb_flow_legacy_controller", {})
+    return _replace_once(source, "children:[(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,",
+                         "children:[(0,R.jsx)(HmbLegacyFlowView,{ready:e&&!ae,flowName:y}),(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,",
+                         "hmb_flow_legacy_workflow_scope", {})
 
 
 def patch_editor_source(source: str) -> tuple[str, dict]:
@@ -263,20 +319,8 @@ def patch_editor_source(source: str) -> tuple[str, dict]:
         "hmb_delete_all_entry_points_preflight", counts)
     source = _replace_once(source,
         "function g2r(){let e=_Wt()",
-        "function g2r(){hmbUseNativeDeletionGuardHost();let hmbConnectionManager=hmbUseNativeConnectionManager();let e=_Wt()",
+        "function g2r(){hmbUseNativeDeletionGuardHost();let e=_Wt()",
         "hmb_delete_public_host_marker", counts)
-    source = _replace_once(source,
-        "children:[(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,stepName:t,currentStep:r,totalSteps:i,currentItem:a,error:o,errorTitle:s,onRetry:Dn})",
-        "children:[hmbConnectionManager,(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,stepName:t,currentStep:r,totalSteps:i,currentItem:a,error:o,errorTitle:s,onRetry:Dn})",
-        "hmb_connection_single_canvas_modal", counts)
-    source = _replace_once(source,
-        "t[73]=M,t[74]=ve):ve=t[74],ve}var rzr=",
-        "t[73]=M,t[74]=ve):ve=t[74],hmbNativeConnectionMenu(e,ve)}var rzr=",
-        "hmb_connection_preserve_native_context_items", counts)
-    source = _replace_once(source,
-        "(0,R.jsx)(nzr,{addParameterDisabled:Se,configureParameterDisabled:Ae,",
-        "(0,R.jsx)(nzr,{hmbConnectionNode:d||E[0]?.node,hmbClose:()=>c(!1),addParameterDisabled:Se,configureParameterDisabled:Ae,",
-        "hmb_connection_context_library_identity", counts)
     source = _replace_once(source,
         "},[C,b,x,yn,on,Zt,A,N.showHelperLines,Ve,Ue,Et,Dt,ze,ut]),xn=",
         "}),[C,b,x,yn,on,Zt,A,N.showHelperLines,Ve,Ue,Et,Dt,ze,ut]),xn=",
@@ -328,12 +372,10 @@ def patch_editor_source(source: str) -> tuple[str, dict]:
             "standard_node_cleanup": "original optimistic behavior after successful preflight",
             "safe_ui_transition_request": "HMBPrepareWorkflowTransitionRequest",
         },
-        "hmb_connection_management": {
+        "hmb_flow_map": {
             "identity": "metadata.library == HMB_GP_Production; no fixed node type allowlist",
-            "list_request": "HMBGetNodeConnectionsRequest", "manage_request": "HMBManageNodeConnectionsRequest",
-            "snapshot_fence": "expected_state_token", "host": "one modal per canvas; queries only while opened",
+            "dispatcher": "__hmbOpenFlowMap",
             "header_chain_button": "before original native lock/reset/run actions",
-            "collapsed_context_menu": True, "blocked_delete_notification_action": True,
         },
         "native_callbacks_reused": ["Ce", "we", "Ae", "OQ", "EQ", "Ge", "Ye", "et", "ve", "ye", "FEr", "sie"],
         "native_handle_ids_unchanged": True,
@@ -349,7 +391,7 @@ def patch_editor_source(source: str) -> tuple[str, dict]:
         "native_initial_geometry": {"width": 1225, "height": 1057,
             "scope": "explicit fresh prototype-editor placement only", "authored_metadata_unchanged": True},
     }
-    source = _capsule_motion_bridge(source)
+    source = _install_flow_entry(_capsule_motion_bridge(source))
     evidence["candidate_sha256"] = sha256(source)
     return source, evidence
 
@@ -480,7 +522,7 @@ def _additional_profiles(descriptor: dict) -> list[dict]:
         if profile["source_sha256"] in seen or profile["candidate_sha256"] in seen or profile["source_sha256"] == profile["candidate_sha256"]:
             raise ValueError("Duplicate native editor adapter hash.")
         previous = profile.get("previous_candidate_sha256", [])
-        if (not isinstance(previous, list) or len(previous) > 16
+        if (not isinstance(previous, list) or len(previous) > 20
                 or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in previous)
                 or len(set(previous)) != len(previous)
                 or any(item in seen or item in (profile["source_sha256"], profile["candidate_sha256"]) for item in previous)):
@@ -547,7 +589,13 @@ def _release_previous_candidates(descriptor: dict) -> list[dict]:
                            "helper_sha256": SUPPORTED_SOUND_READ_PREVIOUS_HELPER_SHA256}
     if "previous_candidates" in descriptor:
         candidates = descriptor["previous_candidates"]
-        reviewed = [sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
+        pre_confirm = {"bundle_sha256": SUPPORTED_PRE_CONFIRM_CANDIDATE_SHA256,
+                       "helper_sha256": SUPPORTED_PRE_CONFIRM_HELPER_SHA256}
+        link_modal = {"bundle_sha256": SUPPORTED_LINK_MODAL_CANDIDATE_SHA256,
+                      "helper_sha256": SUPPORTED_LINK_MODAL_HELPER_SHA256}
+        flow_entry = {"bundle_sha256": SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256,
+                      "helper_sha256": SUPPORTED_FLOW_ENTRY_HELPER_SHA256}
+        reviewed = [flow_entry, link_modal, pre_confirm, sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
         if "previous_candidate" in descriptor or not any(candidates == reviewed[start:] for start in range(len(reviewed) - 1)):
             raise ValueError("Unsupported previous native editor candidates.")
         return list(candidates)
@@ -590,7 +638,14 @@ def _upgrade_previous_helper(original: bytes, descriptor: dict) -> bytes:
     # Match the pristine transformer, which normalizes the helper to UTF-8 LF.
     replacement = HELPER.read_text(encoding="utf-8").encode("utf-8")
     candidate = original[:start] + replacement + original[end:]
-    if original_sha == SUPPORTED_SOUND_READ_PREVIOUS_CANDIDATE_SHA256:
+    if original_sha == SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256:
+        if sha256(candidate) != descriptor["candidate_sha256"]:
+            raise ValueError("Upgraded native editor candidate differs from the verified release.")
+        return candidate
+    candidate = _remove_previous_connection_mount(candidate.decode("utf-8")).encode("utf-8")
+    if original_sha in {SUPPORTED_LINK_MODAL_CANDIDATE_SHA256, SUPPORTED_PRE_CONFIRM_CANDIDATE_SHA256,
+                       SUPPORTED_SOUND_READ_PREVIOUS_CANDIDATE_SHA256}:
+        candidate = _install_flow_entry(candidate.decode("utf-8")).encode("utf-8")
         if sha256(candidate) != descriptor["candidate_sha256"]:
             raise ValueError("Upgraded native editor candidate differs from the verified release.")
         return candidate
@@ -603,7 +658,7 @@ def _upgrade_previous_helper(original: bytes, descriptor: dict) -> bytes:
         "let e=hmbNativeHeaderItems(t,hmbLibrary,w.nodeHeaderItems);return kQ.filter", "hmb_header_actions", {})
     upgraded = _replace_once(upgraded, "[w.nodeHeaderItems,se,t,hmbNativeHeader.active]),ke=",
         "[w.nodeHeaderItems,se,t,hmbLibrary]),ke=", "hmb_header_dependencies", {})
-    candidate = _connection_action_bridge(upgraded, {}).encode("utf-8")
+    candidate = _install_flow_entry(_connection_action_bridge(upgraded, {})).encode("utf-8")
     if sha256(candidate) != descriptor["candidate_sha256"]:
         raise ValueError("Upgraded native editor candidate differs from the verified release.")
     return candidate
@@ -1196,11 +1251,11 @@ def _git_override_apply_active_unlocked() -> dict:
 
 EDITOR_0130_OVERLAY_INPUTS = {
     "tools/hmb_editor_0130_header.py": "75e6bec05306df685a3bb9457dcba1f6d5a1d6ab5503cba4e4853b69bfe63cee",
-    "tools/restore_rodong_local_editor.py": "c1daad3191de72374286351a841b35dc16e0546a7f4647a1548fa19b3edc16f7",
-    "tools/hmb_rodong_editor_0130.py": "5c36fe9ce091ee87e7da871adab4c091f980bd069fcbfd0f1f9d5d1dfa38bac0",
+    "tools/restore_rodong_local_editor.py": "2ffc67bd839d4795e4981092c0cb3f855ac93849b828ba3ac7a0178cba8f713b",
+    "tools/hmb_rodong_editor_0130.py": "75a62bcb0f4c81cc475187fee60777d910aa2c0baaaa75e3c504a76d8526cda0",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
-    "resources/editor/hmb-header-0130.js": "e9dd5bf7135aa7788e4f22f13dc7fa18f8a829a1a7c7cfe3aa1ca92ab6f61981",
-    "resources/editor/hmb-rodong-editor-0130.js": "87a8b9b8deeb6410c43198c48c24bb69e08285a3c0efce858545bbf492d07354",
+    "resources/editor/hmb-header-0130.js": "98d0286e3bd1fd7a8a291c77d0a0815aaf29f6a2f1fe90e3c562430e9ec1f1be",
+    "resources/editor/hmb-rodong-editor-0130.js": "726ac1bdd8459ff67a404ea2356e6cf8902888414e064ef5641389e031551b10",
     "resources/editor/hmb-continue-work-art.js": "419ba13a410851923241a8ec8bafa5f17c0d4cbf22162ca5b21216f05514c411",
     "resources/editor/hmb-continue-work-01-10.webp": "2b0f9df9cb56c9efda1e972010e5ea68ef9130f7791c2ee4301de084d03626d5",
     "resources/editor/hmb-continue-work-11-20.webp": "a5af41524cf68eeff7dab757b766964f2d75608763ecf532f66af2dd7304fd9d",

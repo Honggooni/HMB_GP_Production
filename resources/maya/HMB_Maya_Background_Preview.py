@@ -227,6 +227,7 @@ def _validate_job_write_paths(job_path, job):
 _ADDITIVE_MARKER_CATALOGS = {
     5: ((4,), "1662a64f8bcbdc227cf36cdd9e482d552cb00a4ad6504f93253708b85e1ec9d0"),
     6: ((4, 5), "e082360224b0a9c8175e7dcdbfc72db2285cd6d0cd48890e0bd770e26da97aa5"),
+    7: ((4, 5, 6), "deec5a761bcf7c928578e6b3262be6b409028837134452503077aa2b3f2babec"),
 }
 
 
@@ -283,8 +284,8 @@ def _load_marker_catalog(job):
     actor_count = len(character_rows)
     object_count = len(background_rows)
     names = [_clean(item.get("name")) for item in rows]
-    # Older jobs may carry either of the two previous palette layouts.
-    if (actor_count, object_count) not in ((7, 7), (8, 8), (10, 9)) or len(names) != len(set(names)) or any(not name for name in names):
+    # Older jobs may carry a previous palette layout in their frozen snapshot.
+    if (actor_count, object_count) not in ((7, 7), (8, 8), (10, 9), (10, 11)) or len(names) != len(set(names)) or any(not name for name in names):
         raise RuntimeError("Invalid HMB Actor/Object palette size or duplicate or empty marker name.")
     colors = {}
     patterns = {}

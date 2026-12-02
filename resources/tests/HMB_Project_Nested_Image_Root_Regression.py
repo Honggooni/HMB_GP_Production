@@ -23,6 +23,12 @@ class NestedImageRootIdentity(unittest.TestCase):
             project_from_asset_payload({"project_id":"superwings12","project_root":"P:/projects/Katuri8/Ai_Ct_image"},default_legacy=False)
         with self.assertRaisesRegex(ValueError,"project_unknown"):
             resolve_project("unknown", default_legacy=False)
+    def test_regional_collection_uses_its_known_show_identity(self):
+        root = r"P:\projects\superwings12\Ai_Ct_image_Gwangju"
+        self.assertEqual(project_from_asset_payload({"project_id": "superwings12", "project_root": root},
+                                                     default_legacy=False)["project_id"], "superwings12")
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            project_from_asset_payload({"project_id": "katuri8", "project_root": root}, default_legacy=False)
     def test_nested_wire_project_inherits_and_rejects_conflicting_identity(self):
         wire={"image_asset":{"project_id":"katuri8","project_root":"P:/projects/Katuri8/Ai_Ct_image"}}
         self.assertEqual(resolve_project(wire, default_legacy=False)["project_id"],"katuri8")

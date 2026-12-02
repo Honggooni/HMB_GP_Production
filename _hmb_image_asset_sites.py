@@ -117,6 +117,10 @@ def _profile_filename(project_root, media):
     project = root.parent.name if root.name.casefold() in ("ai_ct_image", "ai_ct_audio") else root.name
     if not project:
         raise ValueError("프로젝트 이름을 확인하세요.")
+    return _project_profile_filename(project, media)
+
+
+def _project_profile_filename(project, media):
     key = hashlib.sha256(unicodedata.normalize("NFC", project).casefold().encode("utf-8")).hexdigest()
     return key + "." + media + ".json"
 
@@ -187,7 +191,19 @@ def site_profiles(projects, media):
 def get_site_settings(project_root, media="image", *, fresh=False):
     if not project_root:
         return _default()
-    path = settings_path(project_root, media)
+    return _load_profile(settings_path(project_root, media), fresh=fresh)
+
+
+def image_site_settings_for_project(project_id):
+    """Read the same workstation profile for an explicit Only project."""
+    from _hmb_project import resolve_routing_project
+
+    project = resolve_routing_project(project_id, default_legacy=False)["project_id"]
+    path = _workspace() / ".json" / "hmb_image_asset_sites" / _station() / _project_profile_filename(project, "image")
+    return _load_profile(path, fresh=True)
+
+
+def _load_profile(path, *, fresh):
     with _CACHE_LOCK:
         if fresh or path not in _CACHE:
             _CACHE[path] = _read(path)
@@ -232,9 +248,11 @@ def _external_folder(project, value, *, check_headquarters=True):
     except OSError as error:
         raise ValueError("접근할 수 있는 외주 프로젝트 폴더를 선택하세요.") from error
     resolved = external.resolve(strict=True)
-    headquarters = Path(project).resolve(strict=True) if check_headquarters else _mapped_path(Path(project))
+    headquarters = None
+    if project is not None:
+        headquarters = Path(project).resolve(strict=True) if check_headquarters else _mapped_path(Path(project))
     if (not resolved.name or any(part.casefold() == ".json" for part in resolved.parts)
-            or resolved.is_relative_to(headquarters) or headquarters.is_relative_to(resolved)):
+            or (headquarters is not None and (resolved.is_relative_to(headquarters) or headquarters.is_relative_to(resolved)))):
         raise ValueError("본사 폴더와 겹치지 않는 별도의 외주 프로젝트 폴더를 선택하세요.")
     # Keep the user's drive spelling, including P:, instead of persisting resolved UNC.
     return external.as_posix(), resolved
@@ -260,7 +278,9 @@ def _folder_identity(resolved):
 
 def verify_folder_identity(root, project, site_id):
     """Resolve a stored route before I/O so a remapped drive cannot change its owner."""
-    _, resolved = _external_folder(project, str(root))
+    # The approved site has its own registry. Compare the HQ address without
+    # opening that folder when the artist can reach only this site.
+    _, resolved = _external_folder(project, str(root), check_headquarters=False)
     if _folder_identity(resolved) != site_id:
         raise ValueError("공유 폴더의 연결 대상이 변경됐습니다. 프로젝트 Add에서 경로를 확인하세요.")
     return resolved
@@ -283,7 +303,7 @@ def _settings_lock(path):
 
 
 def _links_for_save(project_root, current, links, write_site_id):
-    if not isinstance(links, list) or len(links) > 128 or not isinstance(write_site_id, str):
+    if not isinstance(links, list) or not isinstance(write_site_id, str):
         raise ValueError("등록 폴더 목록과 Add 대상을 확인하세요.")
     old = {item["id"]: item for item in current["links"]}
     ids = {"hq": "hq"}
@@ -376,8 +396,6 @@ def add_site_folder(project_root, selected, media):
         profile = _read(path)
         links = list(profile["links"])
         if not any(item["id"] == site_id for item in links):
-            if len(links) >= 128:
-                raise ValueError("연결 가능한 폴더 수를 초과했습니다.")
             for item in links:
                 other = _mapped_path(Path(item["root"]))
                 if physical.is_relative_to(other) or other.is_relative_to(physical):

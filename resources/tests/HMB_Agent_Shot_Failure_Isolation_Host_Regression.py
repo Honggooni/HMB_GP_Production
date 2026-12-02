@@ -162,20 +162,18 @@ async def exercise_host(engine, agent_module, seedance_module) -> None:
         ))
         for number in range(1, 6):
             agent = agent_module.HMBAgentLibrary(name=f"offline_shot_{number}_agent")
-            # Retained pre-manager native execution fixture: exercise the full
-            # protected native pipeline and host failure scheduling here. The
-            # singleton manager/requested-Shot DAG has its own host regression.
+            # Exercise Native Only in the SDK DAG. The singleton Shot manager
+            # and its requested-Shot tickets have a separate host regression.
             agent._hmb_shot_manager_mode = False
-            # Native workers keep phase UI on their manager, not a second
-            # retained editor. Avoid normalizing this deliberately legacy
-            # fixture's header back into a manager during protected execution.
-            agent._set_agent_execution_phase = lambda _phase: None
             stack.enter_context(mock.patch.object(agent._model_access, "raise_if_selection_denied", lambda: None))
             generator = seedance_module.HMBSeedanceGeneration(name=f"offline_shot_{number}_generator")
             for node in (agent, generator):
                 node._regression_shot_number = number
                 from _hmb_fixture_sdk import register_fixture_node
                 register_fixture_node(engine, flow, node)
+            widget = agent.get_parameter_value(agent_module._AGENT_WIDGET_PARAMETER)
+            agent.set_parameter_value(agent_module._AGENT_WIDGET_PARAMETER, {**widget, "execution_mode": "only"})
+            assert agent._hmb_native_only_enabled()
             agent.set_parameter_value("prompt", f"Author shot {number}.")
             # Prove a previous good value cannot leak from the failed branch.
             agent.set_parameter_value("output", "STALE_SUCCESS_MUST_NOT_RENDER")
@@ -223,6 +221,9 @@ async def exercise_host(engine, agent_module, seedance_module) -> None:
         snapshot = agents[0]._hmb_execution_result_snapshot()
         assert snapshot["status"] == "failed", snapshot
         assert snapshot["code"] == "MODEL_TIMEOUT", snapshot
+        assert snapshot["execution_mode"] == "only"
+        assert agents[0]._hmb_native_only_execution_result_snapshot() == snapshot
+        assert all(not agent._hmb_native_only_execution_result_snapshot() for agent in agents[1:])
         assert "PRIVATE_PROVIDER_PAYLOAD" not in str(snapshot)
         assert generators[0].parameter_output_values.get("was_successful") is False
         details = str(generators[0].parameter_output_values.get("result_details") or "")
@@ -280,9 +281,11 @@ async def exercise_host(engine, agent_module, seedance_module) -> None:
                 raise seedance_module._BrokerError("Offline fixture", status_code=503)
         stack.enter_context(mock.patch.object(existing, "_ensure_broker_connected",
                                               new=mock.AsyncMock(return_value=OfflineBroker())))
+        stack.enter_context(mock.patch.object(existing, "_sleep", new=mock.AsyncMock()))
         await resolve_only(existing)
         assert not events, events
-        assert lookup_ids == ["offline-existing-task"]
+        # A transient 503 permits one bounded read retry of the identical ID.
+        assert lookup_ids == ["offline-existing-task"] * 2, lookup_ids
         assert existing._generation_recovery_state() == checkpoint
         assert existing.parameter_output_values["generation_id"] == "offline-existing-task"
         assert existing.parameter_output_values["generation_status"] == "running"
