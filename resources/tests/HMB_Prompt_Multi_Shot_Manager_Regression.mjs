@@ -497,10 +497,10 @@ try {
       }
       window.controller.cleanup();return result;
     },{storedWidth,storedHeight,scale,manager});
-    const expectedWidth=storedWidth>0?storedWidth:1470,expectedHeight=storedHeight>0?storedHeight:1560;
+    const expectedWidth=storedWidth>0?storedWidth:1250,expectedHeight=storedHeight>0?storedHeight:1325;
     assert.equal(initialSize.width,expectedWidth);assert.equal(initialSize.height,expectedHeight);
     if(manager)assert.equal(initialSize.minimum,240);
-    else assert.equal(initialSize.minimum,Math.min(expectedHeight,1273));
+    else assert.equal(initialSize.minimum,Math.min(expectedHeight,1088));
     assert.equal(initialSize.cssWidth,expectedWidth);assert.equal(initialSize.cssHeight,expectedHeight);
     assert.ok(Math.abs(initialSize.visualWidth-expectedWidth*scale)<1,JSON.stringify(initialSize));
     assert.ok(Math.abs(initialSize.visualHeight-expectedHeight*scale)<1,JSON.stringify(initialSize));
@@ -511,8 +511,8 @@ try {
     assert.equal(initialSize.publications,0,'Startup geometry and zoom cause no property/engine publication.');
     if (!storedHeight) {
       assert.deepEqual(initialSize.initialCardHeights, [
-        ["imageSources", 490], ["videoSources", 180], ["soundSources", 222],
-        ["imageText", 210], ["videoText", 210],
+        ["imageSources", 347], ["videoSources", 170], ["soundSources", 222],
+        ["imageText", 169], ["videoText", 169],
       ], "A fresh empty Prompt retains the capture's five card heights.");
       assert.equal(initialSize.initialEditorOverflow,0,'All five cards fit at the captured size and native header inset.');
       assert.deepEqual(initialSize.initialSourceOverflow,[0,0],'Fresh video and sound cards show their full initial controls.');

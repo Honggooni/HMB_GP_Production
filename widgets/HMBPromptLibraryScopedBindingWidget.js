@@ -28,21 +28,21 @@ let OBJECT_COLOR_PICK_CHOICES = [...DEFAULT_OBJECT_COLOR_PICK_CHOICES];
 let COLOR_PICK_CHOICES = [
   ...new Set([...ACTOR_COLOR_PICK_CHOICES, ...OBJECT_COLOR_PICK_CHOICES]),
 ];
-const HMB_DEFAULT_NODE_WIDTH = 1470;
+const HMB_DEFAULT_NODE_WIDTH = 1250;
 const HMB_MIN_NODE_WIDTH = 760;
 const HMB_HEADER_LAYOUT_VERSION = 2;
 const HMB_LEGACY_IMAGE_SOURCES_DEFAULT_HEIGHT = 542;
 const HMB_GROUP_START_HEIGHTS = Object.freeze({
-  imageSources: 490,
-  imageText: 210,
-  videoSources: 180,
+  imageSources: 347,
+  imageText: 169,
+  videoSources: 170,
   soundSources: 222,
-  videoText: 210,
+  videoText: 169,
 });
 const HMB_GROUP_MIN_HEIGHTS = Object.freeze({
   // The new minimum applies to fresh nodes; saved shells may remain smaller.
-  imageSources: 490,
-  imageText: 200,
+  imageSources: 347,
+  imageText: 158,
   videoSources: 150,
   soundSources: 150,
   videoText: 150,

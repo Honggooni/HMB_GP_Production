@@ -199,15 +199,15 @@ UI_RESIZE_MODE = "stacked_outer_1000"
 UI_HEADER_LAYOUT_VERSION = 2
 LEGACY_IMAGE_SOURCES_DEFAULT_HEIGHT = 542
 GROUP_START_HEIGHTS = {
-    "imageSources": 490,
-    "imageText": 210,
-    "videoSources": 180,
+    "imageSources": 347,
+    "imageText": 169,
+    "videoSources": 170,
     "soundSources": 222,
-    "videoText": 210,
+    "videoText": 169,
 }
 GROUP_MIN_HEIGHTS = {
-    "imageSources": 490,
-    "imageText": 200,
+    "imageSources": 347,
+    "imageText": 158,
     "videoSources": 150,
     "soundSources": 150,
     "videoText": 150,
@@ -219,7 +219,7 @@ PROMPT_DASHBOARD_FIXED_HEIGHT = 133
 PROMPT_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0
 # Fresh nodes include the Sound card; positive saved shell dimensions and
 # authored inner group heights remain independent of the new defaults.
-PROMPT_START_WIDTH = 1470
+PROMPT_START_WIDTH = 1250
 # Initial room for the native header, Shot tabs and shell padding.
 PROMPT_START_SHELL_EXTRA_HEIGHT = 115
 PROMPT_START_HEIGHT = GROUP_START_TOTAL_HEIGHT + PROMPT_DASHBOARD_FIXED_HEIGHT + PROMPT_START_SHELL_EXTRA_HEIGHT
