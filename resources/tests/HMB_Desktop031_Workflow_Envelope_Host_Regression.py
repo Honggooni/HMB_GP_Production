@@ -217,10 +217,14 @@ async def check_closing_connected_tab(engine, send, first, second):
         assert lookup.succeeded(), lookup.result_details
         relations = {(row["kind"], row["peer_name"]) for row in lookup.connections}
         assert {("wire", prompt.name), ("remote", picker.name)} <= relations, relations
-        for request in (DeleteFlowRequest(flow_name=flow.name), DeleteNodeRequest(node_name=picker.name),
-                        ResetNodeToDefaultsRequest(node_name=prompt.name)):
+        guarded_actions = (
+            (DeleteFlowRequest(flow_name=flow.name), "HMB_LIBRARY_CONFIRM_REQUIRED"),
+            (DeleteNodeRequest(node_name=picker.name), "HMB_LIBRARY_REFRESH_ONLY"),
+            (ResetNodeToDefaultsRequest(node_name=prompt.name), "HMB_DELETE_CONNECTED"),
+        )
+        for request, expected_code in guarded_actions:
             denied = await send(request, runtime.workflow_id)
-            assert denied.failed() and "HMB_DELETE_CONNECTED" in str(denied.result_details), denied.result_details
+            assert denied.failed() and f"[{expected_code}]" in str(denied.result_details), denied.result_details
         for node in (image, picker, prompt):
             assert engine.node_manager.get_node_by_name_in(runtime, node.name) is node
 
@@ -528,7 +532,7 @@ async def exercise(engine, patches):
         view = await send(connections.HMBGetNodeConnectionsRequest(node_name=generator.name), a)
         assert view.succeeded() and view.connections, view.result_details
         deletion = await send(DeleteNodeRequest(node_name=generator.name), a)
-        assert not deletion.succeeded() and "HMB_DELETE_CONNECTED" in str(deletion.result_details)
+        assert deletion.failed() and "[HMB_LIBRARY_CONFIRM_REQUIRED]" in str(deletion.result_details), deletion.result_details
     assert engine.node_manager.get_node_by_name_in(engine.open_workflows.get(a), generator.name) is generator
     print(json.dumps({"created_nodes": list(nodes), "executed_offline": list(run_names),
                       "same_names_isolated": True, "offline_draft_final_posts": 1, "offline_bound_shot_posts": 1,

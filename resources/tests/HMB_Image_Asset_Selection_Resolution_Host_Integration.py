@@ -295,7 +295,9 @@ async def check_wired_image_with_existing_shot(workspace):
                 source_node_name=library.name, source_parameter_name="SHOT_ASSET_OUT",
                 target_node_name=generator.name, target_parameter_name="SHOT_ASSET_IN", initial_setup=True))
             assert wire.succeeded(), wire.result_details
-            params = generator._resolve_exact_shot_generation_inputs({**generator._get_parameters(), "model_id": seedance.SEEDANCE_2_5_MODEL_ID,
+            params = generator._resolve_exact_shot_generation_inputs({
+                **generator._get_parameters(), "model_id": seedance.SEEDANCE_2_5_MODEL_ID,
+                "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_GRIPTAPE,
                 "duration": 4, "resolution": "480p", "prompt": "Use @image1 and @image2"})
             class RecordingCloud:
                 def __init__(self):
@@ -463,6 +465,7 @@ async def check_repeated_wired_selection(library, downstream, anchor, imported, 
     import HMBSeedanceGeneration as seedance
     params = generator._resolve_exact_shot_generation_inputs({
         **generator._get_parameters(), "model_id": seedance.SEEDANCE_2_5_MODEL_ID,
+        "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_GRIPTAPE,
         "duration": 4, "resolution": "480p", "prompt": "Use @image1, @image2 and @image3",
     })
     prepared = generator._prepare_video_references_for_run(params, cloud_driver=cloud)
@@ -499,6 +502,7 @@ async def check_repeated_wired_selection(library, downstream, anchor, imported, 
             assert f"@image{number} = {Path(source_paths[uid]).stem}" in visible, (number, visible)
         images = generator._resolve_exact_shot_generation_inputs({
             **generator._get_parameters(), "model_id": seedance.SEEDANCE_2_5_MODEL_ID,
+            "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_GRIPTAPE,
             "resolution":"480p", "duration":4, "prompt":"Use all three references.",
         })
         payload = generator._build_broker_payload(generator._prepare_video_references_for_run(images, cloud_driver=cloud))

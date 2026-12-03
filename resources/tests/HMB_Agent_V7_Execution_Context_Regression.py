@@ -7,7 +7,6 @@ No private policy plaintext is loaded or reproduced by these fixtures.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -120,7 +119,7 @@ class ExecutionContextTests(unittest.TestCase):
         quoted = 'The screen reads "Maintain the existing established lighting setup."'
         self.assertEqual(finish(quoted, {"SCENE_CONTEXT": scene}), quoted)
 
-    def test_draft_parent_mode_reaches_agent_instead_of_being_silently_dropped(self):
+    def test_draft_parent_mode_matches_frozen_generator_context(self):
         for draft, expected in ((True, generator.DRAFT_ACTION_PREVIEW), (False, generator.DRAFT_ACTION_OFF)):
             with self.subTest(draft=draft):
                 frozen = frozen_parent(draft=draft)
@@ -157,83 +156,70 @@ class ExecutionContextTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 agent_module._web_rerender_snapshots(media_snapshot(), {"draft_action": invalid}, PROMPT)
 
-    def test_selected_roles_targets_blank_scene_scope_and_disjoint_ranges_remain_data(self):
+    def test_web_rerender_leaves_original_media_with_its_owner(self):
         original = media_snapshot()
         before = copy.deepcopy(original)
         captured, settings = agent_module._web_rerender_snapshots(original, {}, PROMPT)
-        expected = copy.deepcopy(original)
-        expected["machine_sha256"] = hashlib.sha256(PROMPT.encode()).hexdigest()
-        self.assertEqual(captured, expected)
+        self.assertEqual(captured, {})
         self.assertEqual(settings, {})
-        captured["images"][0]["frame_ranges"][0]["segments"][0]["start_frame"] = 999
-        captured["videos"][0]["target_id"] = "changed"
         self.assertEqual(original, before)
 
-    def test_actual_web_facade_native_seam_gets_effective_draft_and_literal_prompt_once(self):
+    def test_web_facade_preserves_frozen_draft_settings_and_calls_native_once_with_literal_prompt(self):
         retained = owner()
         before = copy.deepcopy((retained.parameter_values, retained.parameter_output_values))
         _, context = generator._web_rerender_parent_execution_settings(frozen_parent())
         selected, context = agent_module._web_rerender_snapshots(media_snapshot(), context, PROMPT)
         facade = agent_module._HMBWebRerenderExecution._from_owner(retained, PROMPT, selected, context)
         calls = []
-        observations = []
-
         def native(_node, target, prompt):
             calls.append(prompt)
             return target
 
-        def optional_pixels(prompt, snapshot, _target, **_kwargs):
-            observations.append(copy.deepcopy(snapshot))
-            return prompt
-
         with patch.object(agent_module._BaseAgent, "_process", native, create=True), \
              patch.object(agent_module, "_run_native_with_literal_hmb_input",
                 side_effect=lambda processor, target, value: processor(target, value)), \
-             patch.object(media_module, "augment_prompt", optional_pixels), \
+             patch.object(media_module, "augment_prompt", side_effect=AssertionError("web media decoding forbidden")) as augment, \
              patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")), \
              patch.object(agent_module._hmb, "_load_agent_rule_payload", side_effect=AssertionError("web policy reload forbidden")):
             target = SimpleNamespace(tasks=[])
             self.assertIs(facade._process(target, PROMPT), target)
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0].startswith(PROMPT + "\n\n"))
-        self.assertIn("HMB RECORDED PARENT GENERATOR SETTINGS (READ-ONLY DATA)", calls[0])
-        self.assertIn('"draft_action":"Draft 480p"', calls[0])
-        self.assertIn('"generate_audio":false', calls[0])
-        self.assertIn('"priority":0', calls[0])
-        self.assertEqual(observations, [selected])
+        self.assertEqual(calls, [PROMPT])
+        augment.assert_not_called()
+        source = facade._hmb_verified_prompt_source_node
+        self.assertEqual(source._hmb_agent_reference_media(PROMPT), {})
+        frozen = source._hmb_agent_generation_context(PROMPT)
+        self.assertEqual(frozen, context)
+        self.assertEqual(frozen["draft_action"], generator.DRAFT_ACTION_PREVIEW)
+        self.assertIs(frozen["generate_audio"], False)
+        self.assertIs(type(frozen["priority"]), int)
+        self.assertEqual(frozen["priority"], 0)
         self.assertEqual((retained.parameter_values, retained.parameter_output_values), before)
         self.assertEqual(facade.parameter_values["model"], "unchanged-native-model")
         self.assertFalse(facade._hmb_rules_active)
 
-    def test_optional_context_and_pixel_failures_continue_existing_native_input(self):
-        for fail_settings in (False, True):
-            with self.subTest(fail_settings=fail_settings):
-                node = owner()
-                node._hmb_rules_active = True
-                node._hmb_runtime_prompt = PROMPT
-                def settings(_expected):
-                    if fail_settings:
-                        raise RuntimeError("optional context unavailable")
-                    return {"common": {"generate_audio": False, "output_format": "mov"}}
-                node._hmb_verified_prompt_source_node = SimpleNamespace(
-                    _hmb_agent_generation_context=settings,
-                    _hmb_agent_reference_media=lambda _expected: {
-                        "machine_sha256": hashlib.sha256(PROMPT.encode()).hexdigest()})
-                calls = []
-                with patch.object(agent_module._BaseAgent, "_process",
-                        lambda _node, _target, value: calls.append(value) or value, create=True), \
-                     patch.object(agent_module, "_run_native_with_literal_hmb_input",
-                        side_effect=lambda processor, target, value: processor(target, value)), \
-                     patch.object(media_module, "augment_prompt", side_effect=RuntimeError("optional decode unavailable")), \
-                     patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
-                    result = node._process(SimpleNamespace(tasks=[]), PROMPT)
-                self.assertEqual(len(calls), 1)
-                self.assertTrue(result.startswith(PROMPT))
-                self.assertIn("{{SIGN}}", result)
-                self.assertIn('{% include "literal" %}', result)
-                self.assertIn("안녕 0 OFF", result)
-                self.assertNotIn("optional decode unavailable", result)
-                self.assertEqual(node.parameter_values["model"], "unchanged-native-model")
+    def test_direct_native_input_does_not_read_generator_settings_or_media(self):
+        node = owner()
+        node._hmb_rules_active = True
+        node._hmb_runtime_prompt = PROMPT
+        source = SimpleNamespace(_hmb_agent_generation_context=lambda _expected: {},
+                                 _hmb_agent_reference_media=lambda _expected: {})
+        node._hmb_verified_prompt_source_node = source
+        calls = []
+        with patch.object(agent_module._BaseAgent, "_process",
+                lambda _node, _target, value: calls.append(value) or value, create=True), \
+             patch.object(agent_module, "_run_native_with_literal_hmb_input",
+                side_effect=lambda processor, target, value: processor(target, value)), \
+             patch.object(source, "_hmb_agent_generation_context", side_effect=AssertionError("Generator context read")) as settings, \
+             patch.object(source, "_hmb_agent_reference_media", side_effect=AssertionError("Generator media read")) as media, \
+             patch.object(media_module, "augment_prompt", side_effect=AssertionError("media decoded")) as augment, \
+             patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
+            result = node._process(SimpleNamespace(tasks=[]), PROMPT)
+        self.assertEqual(calls, [PROMPT])
+        self.assertEqual(result, PROMPT)
+        settings.assert_not_called()
+        media.assert_not_called()
+        augment.assert_not_called()
+        self.assertEqual(node.parameter_values["model"], "unchanged-native-model")
 
     def test_text_only_driver_continuation_does_not_decode_or_drop_typed_sources(self):
         selected = media_snapshot()
@@ -264,14 +250,17 @@ class ExecutionContextTests(unittest.TestCase):
                     self.assertEqual(record, before)
 
     def test_stale_web_source_snapshot_is_rejected_without_guessing_replacement(self):
-        selected, context = agent_module._web_rerender_snapshots(media_snapshot(), {}, PROMPT)
+        selected, context = agent_module._web_rerender_snapshots(media_snapshot(), {"priority": 0}, PROMPT)
         source = agent_module._HMBWebRerenderSource(PROMPT, selected, context)
         for getter in (source._hmb_agent_reference_media, source._hmb_agent_generation_context):
             with self.subTest(getter=getter.__name__), self.assertRaises(RuntimeError):
                 getter("different-parent")
-        returned = source._hmb_agent_reference_media(PROMPT)
-        returned["images"].clear()
-        self.assertEqual(len(source._hmb_agent_reference_media(PROMPT)["images"]), 2)
+        returned_media = source._hmb_agent_reference_media(PROMPT)
+        returned_settings = source._hmb_agent_generation_context(PROMPT)
+        returned_media["images"] = ["unverified-image"]
+        returned_settings["priority"] = 99
+        self.assertEqual(source._hmb_agent_reference_media(PROMPT), {})
+        self.assertEqual(source._hmb_agent_generation_context(PROMPT), {"priority": 0})
 
 
 if __name__ == "__main__":

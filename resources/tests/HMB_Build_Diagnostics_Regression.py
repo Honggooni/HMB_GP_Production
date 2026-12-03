@@ -25,6 +25,12 @@ packager_spec.loader.exec_module(packager)
 # Building it from diag.RUNTIME_FILE_PATHS concealed an omitted runtime member.
 runtime_paths = tuple(packager.RUNTIME_INSTALL_FILES)
 assert set(runtime_paths) == set(diag.RUNTIME_FILE_PATHS)
+pre_reference_preview_paths = tuple(name for name in runtime_paths if name != "_review_reference_thumbnail.py")
+pre_flow_window_paths = tuple(
+    name for name in pre_reference_preview_paths
+    if name not in {"_hmb_flow_map.py", "_hmb_flow_window.py", "resources/editor/hmb-flow-map.html"}
+    and not name.startswith("resources/editor/flow-window/")
+)
 
 with tempfile.TemporaryDirectory(prefix="hmb-build-diag-") as directory:
     root = Path(directory)
@@ -50,6 +56,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-diag-") as directory:
     assert "_hmb_deletion_guard.py" in result["runtime"]["file_sha256"]
     assert "_hmb_workflow_serialization_compat.py" in result["runtime"]["file_sha256"]
     assert "_hmb_seedance_stock_request.py" in result["runtime"]["file_sha256"]
+    assert "_review_reference_thumbnail.py" in result["runtime"]["file_sha256"]
+    assert "resources/editor/flow-window/WebView2Loader.dll" in result["runtime"]["file_sha256"]
     assert result["channel"] == "local_even"
     assert result["policy"]["signature_status"] == "not_checked"
     assert result["policy"]["source_status"] == "not_inspected"
@@ -127,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-override-") as directory:
     manifest_path.write_text(json.dumps({"metadata":{"library_version":"0.8.9"}}), encoding="utf-8")
     rows = [{"path":name,"bytes":(root/name).stat().st_size,
              "sha256":hashlib.sha256((root/name).read_bytes()).hexdigest()}
-            for name in runtime_paths if name not in {
+            for name in pre_flow_window_paths if name not in {
                 "_hmb_shot_basket.py", "_hmb_client_review_media.py", "_hmb_seedance_stock_request.py",
             }
             and not name.startswith(("resources/media-tools/", "_hmb_native_agent/"))]
@@ -153,7 +161,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-override-") as directory:
     assert diag.get_build_diagnostics(root, verify_policy=False)["install"]["receipt_status"] == "historical_record"
     pre_stock_rows = [{"path": name, "bytes": (root / name).stat().st_size,
                        "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
-                      for name in runtime_paths if name != "_hmb_seedance_stock_request.py"]
+                      for name in pre_flow_window_paths if name != "_hmb_seedance_stock_request.py"]
     pre_stock = dict(old_receipt, runtime_files=pre_stock_rows,
                      runtime_fingerprint_sha256=diag.inventory_fingerprint(pre_stock_rows))
     receipt_path.write_text(json.dumps(pre_stock), encoding="utf-8")
@@ -165,6 +173,20 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-override-") as directory:
     old_receipt["release_version"] = "0.8.13"
     receipt_path.write_text(json.dumps(old_receipt), encoding="utf-8")
     assert diag.get_build_diagnostics(root, verify_policy=False)["install"]["receipt_status"] == "invalid"
+    manifest_path.write_text(json.dumps({"metadata":{"library_version":"1.0.25"}}), encoding="utf-8")
+    for recorded_version, historical_paths in (("1.0.15", pre_flow_window_paths), ("1.0.24", pre_reference_preview_paths)):
+        historical_rows = [{"path":name,"bytes":(root / name).stat().st_size,
+                            "sha256":hashlib.sha256((root / name).read_bytes()).hexdigest()}
+                           for name in historical_paths]
+        recent = dict(old_receipt, release_version=recorded_version, runtime_files=historical_rows,
+                      runtime_fingerprint_sha256=diag.inventory_fingerprint(historical_rows))
+        receipt_path.write_text(json.dumps(recent), encoding="utf-8")
+        observed = diag.get_build_diagnostics(root, verify_policy=False)
+        assert observed["install"]["receipt_status"] == "historical_record"
+        assert observed["install"]["recorded_library_version"] == recorded_version
+        recent["release_version"] = "1.0.25"
+        receipt_path.write_text(json.dumps(recent), encoding="utf-8")
+        assert diag.get_build_diagnostics(root, verify_policy=False)["install"]["receipt_status"] == "invalid"
 
 # Real production signed DAT verification is read-only and does not synchronize
 # the external Manager. An invalid signature must never become "verified".

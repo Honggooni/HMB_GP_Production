@@ -49,8 +49,7 @@ GLOBALS = {
     '_prompt_text_sha256': lambda text: hashlib.sha256(text.encode('utf-8')).hexdigest(),
     'NativeBoundary': NativeBoundary,
 }
-FUNCTIONS = [method('_run_native_with_literal_hmb_input'), method('_hmb_native_failure_code'),
-             method('_hmb_required_registered_images')]
+FUNCTIONS = [method('_run_native_with_literal_hmb_input'), method('_hmb_native_failure_code')]
 ERROR_CLASSES = [deepcopy(next(
     n for n in TREE.body
     if isinstance(n, ast.ClassDef) and n.name == name

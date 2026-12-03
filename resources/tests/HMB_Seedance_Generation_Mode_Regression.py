@@ -95,7 +95,7 @@ class GenerationModeTests(unittest.TestCase):
                     graph = fixture.Graph(node)
                     node.select("katuri8")
                     node.transport.transform = advertise
-                    with graph.context(), fixture.run_boundaries(node):
+                    with graph.context(), fixture.run_boundaries(node, project_id="katuri8"):
                         asyncio.run(node._process_generation_impl())
                     self.assertEqual(len(node.transport.posts), 1)
                     body = node.transport.posts[0]["body"]

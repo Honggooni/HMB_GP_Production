@@ -66,7 +66,7 @@ for label in ("Dinoster4", "Katuri7", "Katuri8", "KaturiSP", "superwings10", "su
     row = module._normalize_project_catalog([{"project_id": raw_id, "name": "이전 이름",
         "path": f"P:/projects/{raw_id}/Ai_Ct_image", "project_uid": "unchanged"}])[0]
     assert row == {"project_id": raw_id, "name": label,
-                   "path": f"{new}/{raw_id}/Ai_Ct_image", "project_uid": "unchanged"}
+                   "path": f"{mapped}/{raw_id}/Ai_Ct_image", "project_uid": "unchanged"}
 
 # A saved CGT v2 forest owns independent native slots. Replacing only its
 # retired address must not detach that forest, reissue IDs, or edit authority.
@@ -100,7 +100,7 @@ hierarchy_cases = 0
 for previous_root in (old + "/superwings12", new + "/Ai_Ct_image/superwings12",
                       "P:/projects/Ai_Ct_image/superwings12", new + "/superwings12/Ai_Ct_image/superwings12",
                       new + "/Ai_Ct_image/Katuri8"):
-    canonical_root = module._relocate_image_project_path(previous_root)
+    canonical_root = module._relocate_image_project_path(previous_root, preserve_mapped_drive=True)
     expected = cgt_fixture(canonical_root)
     expected_identity = routing.hierarchy_project_key(expected)
     for saved_root in (previous_root, canonical_root):  # Widget may canonicalize the root first.
@@ -114,7 +114,10 @@ for previous_root in (old + "/superwings12", new + "/Ai_Ct_image/superwings12",
                 stack.enter_context(patch.object(Path, method, side_effect=AssertionError("Hierarchy migration performed IO")))
             stack.enter_context(patch.object(os, "scandir", side_effect=AssertionError("Hierarchy migration scanned storage")))
             restored = module._normalize_state(json.dumps(saved))
-            assert restored["shot_hierarchy"] == expected["shot_hierarchy"]
+            assert restored["shot_hierarchy"] == expected["shot_hierarchy"], (
+                f"Restoring {saved_root!r} retained hierarchy project "
+                f"{restored['shot_hierarchy'].get('project_identity')!r}; expected {expected_identity!r}."
+            )
             assert restored["shot_routing"] == expected["shot_routing"]
             assert restored["project_cache_uid"] == expected["project_cache_uid"]
             assert restored["project_uid"] == expected["project_uid"]

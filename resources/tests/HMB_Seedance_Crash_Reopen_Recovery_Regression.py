@@ -1141,11 +1141,11 @@ assert new_destination_checkpoint["output_file"] != "previous-task.mov"
 class MissingTaskBridge:
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
-        self.refresh_calls: list[str] = []
+        self.refresh_calls: list[tuple[str, float]] = []
+        self.generate_seedance = mock.Mock(side_effect=AssertionError("Recovery submitted a new render"))
 
     def refresh_job(self, job_id: str, *, timeout: float = 60):
-        del timeout
-        self.refresh_calls.append(job_id)
+        self.refresh_calls.append((job_id, timeout))
         raise target._BrokerError(
             "synthetic Broker lookup failure",
             status_code=self.status_code,
@@ -1209,7 +1209,12 @@ async def verify_missing_client_request_is_not_proof_of_rejection() -> None:
         checkpoint = target._seedance_recovery_value(
             node.get_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER)
         )
-        assert bridge.refresh_calls == [task_id]
+        expected_lookups = [(task_id, 300)]
+        if status_code == 503:
+            # A transient unavailable reply permits one short lookup of the same task ID.
+            expected_lookups.append((task_id, 6))
+        assert bridge.refresh_calls == expected_lookups
+        bridge.generate_seedance.assert_not_called()
         assert checkpoint["task_id"] == task_id
         assert node.parameter_output_values["generation_id"] == task_id
         assert node._generation_recovery_blocks_new_submission() is True

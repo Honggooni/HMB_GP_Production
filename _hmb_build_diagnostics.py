@@ -29,6 +29,16 @@ _REVIEW_MEDIA_FILES = (
     "resources/media-tools/README.txt",
     "resources/media-tools/rebuild-review-tools.sh",
 )
+_FLOW_WINDOW_FILES = (
+    "_hmb_flow_map.py", "_hmb_flow_window.py",
+    "resources/editor/hmb-flow-map.html",
+    "resources/editor/flow-window/HmbFlowWindow.cs",
+    "resources/editor/flow-window/Start-HmbFlowWindow.ps1",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.Core.dll",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.WinForms.dll",
+    "resources/editor/flow-window/WebView2Loader.dll",
+    "resources/editor/flow-window/LICENSE.txt",
+)
 RUNTIME_FILE_PATHS = (
     "_hmb_native_agent/LICENSE",
     "_hmb_native_agent/UPSTREAM.json",
@@ -70,6 +80,7 @@ RUNTIME_FILE_PATHS = (
     "_hmb_seedance_stock_request.py",
     "_hmb_color_lut.py", "_hmb_client_review_media.py", "_hmb_color_lut_usage.py", "_hmb_screen_space.py", "_hmb_video_tools.py",
     "_hmb_cgt.py", "_hmb_shot_basket.py",
+    *_FLOW_WINDOW_FILES, "_review_reference_thumbnail.py",
     "_hmb_image_bash_compat.py", "_hmb_image_bash_render.py", "_hmb_image_bash_state.py",
     "widgets/HMBAgentLibraryWidget.js", "widgets/HMBAnalysisAgentWidget.js", "widgets/HMBColorLUTLibraryWidget.js",
     "widgets/HMBFinishLookLibraryWidget.js", "widgets/HMBImageAssetLibraryWidget.js",
@@ -152,11 +163,14 @@ def _expected_records(value: Any, *, historical: bool = False) -> list[dict[str,
         seen.add(name)
         rows.append({"path": name, "bytes": row["bytes"], "sha256": _sha(row["sha256"])})
     current_paths = set(RUNTIME_FILE_PATHS)
-    before_stock_request = current_paths - {"_hmb_seedance_stock_request.py"}
+    before_reference_preview = current_paths - {"_review_reference_thumbnail.py"}
+    before_flow_window = before_reference_preview.difference(_FLOW_WINDOW_FILES)
+    before_stock_request = before_flow_window - {"_hmb_seedance_stock_request.py"}
     before_private_agent = {name for name in before_stock_request if not name.startswith("_hmb_native_agent/")}
     before_review_media = before_private_agent.difference(_REVIEW_MEDIA_FILES, {"_hmb_client_review_media.py"})
     if seen != current_paths and not (
         historical and seen in (
+            before_reference_preview, before_flow_window,
             before_stock_request, before_private_agent, before_review_media,
             before_review_media - {"_hmb_shot_basket.py"},
         )

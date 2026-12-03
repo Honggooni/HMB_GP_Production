@@ -17,7 +17,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 import wave
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(Path(__file__).parent)]
@@ -372,19 +372,18 @@ class NativeSoundIntent(unittest.TestCase):
         case = transport.NativeTransport()
         case.setUp()
         try:
-            case.node._hmb_runtime_prompt += "\nAUTHORED SOUND: 안녕 {{KEEP}} 0 OFF"
-            case.source._hmb_agent_sound_snapshot = lambda _machine: {"tracks": [{"transcript": "안녕 {{KEEP}} 0 OFF"}]}
-            case.source._hmb_agent_reference_media = lambda _machine: {}
+            authored_intent = "AUTHORED SOUND: 안녕 {{KEEP}} 0 OFF"
+            case.node._hmb_runtime_prompt += "\n" + authored_intent
+            case.source._hmb_agent_sound_snapshot = Mock(side_effect=AssertionError("Agent read a Generator sound source"))
+            case.source._hmb_agent_reference_media = Mock(side_effect=AssertionError("Agent read a Generator media source"))
             result = case.run_native()
             self.assertEqual(result.output, transport.FINAL)
+            case.source._hmb_agent_sound_snapshot.assert_not_called()
+            case.source._hmb_agent_reference_media.assert_not_called()
             request = str(case.captured)
             # Keep failed checks from echoing the private bundled policy and
             # authored media text in the captured native request.
-            self.assertTrue("AUTHORED SOUND" in request, "Authored sound contract missing")
-            self.assertTrue(
-                "This authored sound snapshot alone does not verify speech, phonemes or waveforms." in request,
-                "Authored sound must not claim speech, phoneme or waveform verification",
-            )
+            self.assertTrue(authored_intent in request, "Authored sound intent was lost or rewritten")
             self.assertTrue("input_audio" not in request, "Intent-only fixture must not attach audio")
             self.assertTrue("execution_stage" not in request, "Execution stage must remain local")
             self.assertTrue("stages_seconds" not in request, "Timing diagnostics must remain local")

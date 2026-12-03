@@ -10,6 +10,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_RESOURCES = {
+    "resources/editor/hmb-flow-map.html",
+    "resources/editor/flow-window/HmbFlowWindow.cs",
+    "resources/editor/flow-window/Start-HmbFlowWindow.ps1",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.Core.dll",
+    "resources/editor/flow-window/Microsoft.Web.WebView2.WinForms.dll",
+    "resources/editor/flow-window/WebView2Loader.dll",
+    "resources/editor/flow-window/LICENSE.txt",
     "resources/image_bash/compatibility.json",
     "resources/cgt/server-trust.json",
     "resources/maya/HMB_Maya_Background_Preview.py",
@@ -82,13 +89,13 @@ diagnostics = importlib.util.module_from_spec(diagnostics_spec)
 diagnostics_spec.loader.exec_module(diagnostics)
 # The diagnostic receipt reader must recognize the same independently packaged
 # members. A valid installer receipt must not be rejected as an extra-file list.
-assert len(diagnostics.RUNTIME_FILE_PATHS) == len(set(diagnostics.RUNTIME_FILE_PATHS)) == 113
+assert len(diagnostics.RUNTIME_FILE_PATHS) == len(set(diagnostics.RUNTIME_FILE_PATHS)) == 123
 assert set(diagnostics.RUNTIME_FILE_PATHS) == set(runtime_install_files)
 distribution_only_files = tuple(packager.DISTRIBUTION_ONLY_FILES)
-assert len(runtime_install_files) == 113
+assert len(runtime_install_files) == 123
 assert distribution_only_files == DISTRIBUTION_ONLY_FILES
 assert source_files == (*runtime_install_files, *distribution_only_files)
-assert len(source_files) == 135
+assert len(source_files) == 145
 assert not EXCLUDED_PACKAGE_FILES.intersection(source_files)
 assert not set(runtime_install_files).intersection(distribution_only_files)
 assert {
@@ -190,12 +197,22 @@ assert "_hmb_workflow_serialization_compat.py" in runtime_install_files
 assert "_hmb_image_limits.py" in runtime_install_files
 assert "_hmb_image_asset_sites.py" in runtime_install_files
 assert "_hmb_review.py" in runtime_install_files
+assert "_review_reference_thumbnail.py" in runtime_install_files
 assert "_hmb_web_rerender.py" in runtime_install_files
 assert "_hmb_color_lut_usage.py" in runtime_install_files
 assert "hmb-install-receipt" in installer
 assert "runtime_fingerprint_sha256" in installer
 assert "foreach ($relative in $relocatedUserMembers)" in installer
-assert "Remove-Item" not in installer
+assert installer.count("Remove-Item") == 1
+launcher_registration = installer.split("function Register-HmbLocalLauncherRelease {", 1)[1].split(
+    "function Invoke-HmbNativeEditorPatch {", 1
+)[0]
+assert "$pending = Join-Path $approvals ('.approve-' + [guid]::NewGuid().ToString('N'))" in launcher_registration
+assert (
+    "if (Test-Path -LiteralPath $pending -PathType Leaf) {\n"
+    "                Remove-Item -LiteralPath $pending\n"
+    "            }"
+) in launcher_registration
 # Recovery journals are preserved user state, never shipped runtime members.
 # Their directory name must not weaken the explicit archive allowlist.
 assert "'.hmb-environment-backups'" in installer

@@ -137,7 +137,7 @@ def make_generator(source, number: int = 1):
     node._set_status_results = lambda **value: setattr(node, "result", value)
     node._publish_generation_preview = lambda phase, **value: node.previews.append({"phase": phase, **value})
     node._begin_generation_preview = lambda: None
-    node._generation_recovery_state = lambda: copy.deepcopy(node.checkpoint)
+    node._generation_recovery_state = lambda: seedance_module._seedance_recovery_value(node.checkpoint)
     node._generation_recovery_blocks_new_submission = lambda: bool(node.checkpoint.get("task_id"))
 
     def assert_new_submission_safe(*, explicit_run: bool = False):

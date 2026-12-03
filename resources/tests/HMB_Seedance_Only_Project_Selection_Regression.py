@@ -191,9 +191,9 @@ def values_for(task):
     return values
 
 
-def run_boundaries(node):
+def run_boundaries(node, *, project_id):
     stack = project.ExitStack()
-    images = RegisteredTestImages(Path(node.base.name) / "catalog")
+    images = RegisteredTestImages(Path(node.base.name) / "catalog", project=project_id)
     stack.enter_context(images.active())
     stack.enter_context(mock.patch.object(node, "values", deepcopy(node.values)))
     stack.enter_context(mock.patch.object(node, "uploaded_images", {}))
@@ -255,7 +255,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                     authored = values_for(task)
                     before = deepcopy(authored)
                     node = Node(authored); graph = Graph(node); node.select(project_id)
-                    with graph.context(), run_boundaries(node):
+                    with graph.context(), run_boundaries(node, project_id=project_id):
                         resolved = node._resolve_exact_shot_generation_inputs(authored)
                         asyncio.run(node._process_generation_impl())
                     self.assertEqual(len(node.bridge.posts), 1)
@@ -295,7 +295,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                     node = Node(authored); graph = Graph(node); node.select("superwings12")
                     node.transport.project_transform = lambda doc, occurrence: {
                         **doc, "page_size": size, "review_page_sizes": [15, 30]}
-                    with graph.context(), run_boundaries(node):
+                    with graph.context(), run_boundaries(node, project_id="superwings12"):
                         asyncio.run(node._process_generation_impl())
                     self.assertEqual(len(node.bridge.posts), 1)  # Synthetic wire only.
                     self.assertEqual(node.upload_calls, 1)
@@ -321,7 +321,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                     before = deepcopy(values)
                     node = Node(values); graph = Graph(node); node.select("katuri8")
                     node._ensure_broker_connected = mock.AsyncMock(side_effect=AssertionError("Invalid inputs accessed Broker"))
-                    with graph.context(), run_boundaries(node), self.assertRaisesRegex(ValueError, expected):
+                    with graph.context(), run_boundaries(node, project_id="katuri8"), self.assertRaisesRegex(ValueError, expected):
                         asyncio.run(node._process_generation_impl())
                     node._ensure_broker_connected.assert_not_awaited()
                     self.assertEqual(node.transport.calls, [])
@@ -339,7 +339,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                     reference_images=["https://media.invalid/draft-image.png"],
                     video_references=["https://media.invalid/draft-source.mp4"], video_reference_slots=[])
                 node = Node(values); graph = Graph(node); node.select("katuri8")
-                with graph.context(), run_boundaries(node):
+                with graph.context(), run_boundaries(node, project_id="katuri8"):
                     asyncio.run(node._process_generation_impl())
                 self.assertEqual(len(node.bridge.posts), 1)
                 wire = node.bridge.posts[0]
@@ -479,7 +479,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
             node.select("superwings12")
             return result
         node._prepare_video_references_for_run = changed
-        with graph.context(), run_boundaries(node), self.assertRaises(t._ProjectSelectionChanged):
+        with graph.context(), run_boundaries(node, project_id="katuri8"), self.assertRaises(t._ProjectSelectionChanged):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(node.upload_calls, 1)
         self.assertEqual(node.bridge.posts, [])
@@ -535,7 +535,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
             with self.subTest(fixture=index):
                 node = Node(values_for(t.TASK_VIDEO_EDITING)); graph = Graph(node); node.select("katuri8")
                 node.transport.project_transform = transform
-                with graph.context(), run_boundaries(node), self.assertRaises(t._BrokerError):
+                with graph.context(), run_boundaries(node, project_id="katuri8"), self.assertRaises(t._BrokerError):
                     asyncio.run(node._process_generation_impl())
                 self.assertEqual(node.upload_calls, 0)
                 self.assertEqual(node.bridge.posts, [])
@@ -551,7 +551,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                 document["project_routing"]["generation_project_selection_schemas"] = [t.PROJECT_SELECTION_SCHEMA]
             return document
         node.transport.project_transform = changed
-        with graph.context(), run_boundaries(node), self.assertRaises(t._BrokerProtocolError):
+        with graph.context(), run_boundaries(node, project_id="katuri8"), self.assertRaises(t._BrokerProtocolError):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(node.upload_calls, 1)
         self.assertEqual(node.bridge.posts, [])
@@ -563,7 +563,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
         node = Node(values_for(t.TASK_VIDEO_EXTENSION)); graph = Graph(node)
         graph.direct(project="katuri8")
         node.transport.project_transform = lambda *_: AssertionError("ImageAsset required new Only capability")
-        with graph.context(), run_boundaries(node):
+        with graph.context(), run_boundaries(node, project_id="katuri8"):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(len(node.bridge.posts), 1)
         self.assertEqual(node.bridge.posts[0]["project_selection_schema"], t.PROJECT_SELECTION_SCHEMA)
@@ -599,7 +599,7 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                         task_identity="broker_task", status="pending", params=checkpoint)
                     node.values["resume_generation_id"] = base.JOB
                     node.parameter_values["resume_generation_id"] = base.JOB
-                with graph.context(), run_boundaries(node):
+                with graph.context(), run_boundaries(node, project_id=base.PROJECT["project_id"]):
                     asyncio.run(node._process_generation_impl())
                 self.assertEqual(node.transport.project_capability_calls, 0)
                 self.assertEqual(len(node.saved), 1)

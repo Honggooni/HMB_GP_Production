@@ -201,7 +201,8 @@ def non_billable_model_step(self, agent, prompt, *native_args):
         rulesets = list(agent.rulesets or [])
         runtime_prompt = str(prompt)
         captured["prompt_exact"] = runtime_prompt == (
-            self._hmb_runtime_prompt + "\nCALLER_CONTEXT_MUST_RUN\n\n" + module._AGENT_ENGLISH_OUTPUT_CONTRACT)
+            self._hmb_runtime_prompt + "\nCALLER_CONTEXT_MUST_RUN"
+        )
         captured["paired_snapshot_exact"] = self._hmb_runtime_prompt == machine_prompt
         captured["caller_context_present"] = "CALLER_CONTEXT_MUST_RUN" in runtime_prompt
         captured["english_output_contract_count"] = runtime_prompt.count(module._AGENT_ENGLISH_OUTPUT_CONTRACT)
@@ -222,8 +223,7 @@ def non_billable_model_step(self, agent, prompt, *native_args):
     runtime_prompt = str(prompt_value)
     captured["prompt_exact"] = runtime_prompt == (
         self._hmb_runtime_prompt
-        + "\nCALLER_CONTEXT_MUST_RUN\n\n"
-        + module._AGENT_ENGLISH_OUTPUT_CONTRACT
+        + "\nCALLER_CONTEXT_MUST_RUN"
     )
     captured["paired_snapshot_exact"] = self._hmb_runtime_prompt == machine_prompt
     captured["caller_context_present"] = "CALLER_CONTEXT_MUST_RUN" in runtime_prompt
@@ -256,8 +256,8 @@ try:
     standard_module.require_model_invocation_sync = lambda *args, **kwargs: None
     if original_try_throw_error is not None:
         standard_module.try_throw_error = lambda *args, **kwargs: None
-    # Patch only the Standard Agent's billable processor so the HMB override
-    # still appends its private English-output contract before delegating the call.
+    # Keep the real native process and observe the exact authored prompt plus
+    # caller context at the billable boundary, including the old footer's absence.
     base_agent._process = non_billable_model_step
 
     generator = real_node.process()
@@ -285,7 +285,7 @@ finally:
 assert captured["prompt_exact"] is True
 assert captured["paired_snapshot_exact"] is True
 assert captured["caller_context_present"] is True
-assert captured["english_output_contract_count"] == 1
+assert captured["english_output_contract_count"] == 0
 assert captured["rule_counts"] == [1, 4, 4], ("native rule counts", captured["rule_counts"])
 assert captured["caller_rule_present_during_native_call"] is True
 assert captured["ruleset_names"][0] == "behavior_1"

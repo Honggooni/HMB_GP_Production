@@ -156,7 +156,7 @@ class AnalysisNodeRegression(unittest.TestCase):
             other._run_command({"action": "set_role", "role": "after", "revision": other._revision})
         self.assertEqual(other._role, "before")
 
-    def test_after_analysis_check_requires_agent_to_receive_current_context_and_originals(self):
+    def test_after_analysis_check_requires_current_text_and_rejects_originals(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
         self.command("delivery", send_agent=True, categories=["camera"], results_only=False)
@@ -166,10 +166,14 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.prompt._hmb_connected_shot_agents = lambda: [agent]
         context, originals, receipt = delivery.read_analysis_for_agent(self.prompt, **scope)
         self.assertTrue(context)
+        self.assertEqual(originals, [])
+        generator_originals = self.prompt._hmb_analysis_originals_for(**scope)
+        self.assertTrue(generator_originals)
         self.assertIsNotNone(receipt)
         request = dict(scope, agent=agent, analysis=context, originals=originals, receipt=receipt)
         self.assertFalse(self.node._hmb_analysis_shot_received("after","channel","shot-1"))
-        for wrong in ({"agent": object()}, {"shot_uuid": "shot-2"}, {"originals": []}, {"analysis": {}}):
+        for wrong in ({"agent": object()}, {"shot_uuid": "shot-2"},
+                      {"originals": generator_originals}, {"analysis": {}}):
             self.assertFalse(delivery.acknowledge_analysis_for_agent(self.prompt, **{**request, **wrong}))
         self.assertTrue(delivery.acknowledge_analysis_for_agent(self.prompt, **request))
         before = self.node._publish.call_count

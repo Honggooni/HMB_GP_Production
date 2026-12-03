@@ -13,7 +13,6 @@ from pathlib import Path
 import socket
 import sys
 from types import SimpleNamespace
-import copy
 import unittest
 from unittest.mock import Mock, patch
 import urllib.request
@@ -326,34 +325,22 @@ class AgentCreatedState(unittest.TestCase):
         self.assertEqual((node.native_calls, node.model_calls), (0, 0))
         self.assertEqual(result["policy_status"], "not_applied")
 
-    def test_missing_policy_preserves_verified_prompt_settings_and_reference_inputs(self):
-        node = make_agent(1, prompt="Authored literal {{SIGN}} {% literal %}", canonical=True, pending=True)
+    def test_missing_policy_preserves_literal_verified_prompt_without_reading_media(self):
+        node = make_agent(1, prompt="Authored literal {{SIGN}} {% literal %}; keep @image2 and @video1.",
+                          canonical=True, pending=True)
         machine = node.parameter_values["SHOT_PROMPT_IN"]
         node.parameter_values["prompt"] = "Visible HMB_GP_Production placeholder"
-        settings = {"resolution": "480p", "duration": 4, "generate_audio": False, "priority": 0}
-        media = {"schema": "hmb-agent-reference-media", "version": 1,
-                 "machine_sha256": hashlib.sha256(machine.encode()).hexdigest(),
-                 "images": [{"token": "@image2", "source": "unchanged-image-source"}],
-                 "videos": [{"token": "@video1", "source": "unchanged-video-source"}]}
-        expected = copy.deepcopy(media)
-        node.fixture_source._hmb_agent_generation_context = Mock(return_value=settings)
-        node.fixture_source._hmb_agent_reference_media = Mock(return_value=media)
-        received = []
-        def augment(prompt, snapshot, _agent, **_kwargs):
-            received.append(copy.deepcopy(snapshot))
-            return prompt
-        import _hmb_agent_media
-        with patch.object(_hmb_agent_media, "augment_prompt", augment):
+        node.fixture_source._hmb_agent_generation_context = Mock(side_effect=forbidden)
+        node.fixture_source._hmb_agent_reference_media = Mock(side_effect=forbidden)
+        with patch("_hmb_agent_media.augment_prompt", side_effect=forbidden) as augment:
             self.run_nodes([node])
-        self.assertEqual(node._hmb_execution_result_snapshot()["code"], "NO_PROJECT_POLICY")
-        self.assertEqual(received, [expected])
-        self.assertEqual(media, expected)
-        node.fixture_source._hmb_agent_generation_context.assert_called_once_with(machine)
-        node.fixture_source._hmb_agent_reference_media.assert_called_once_with(machine)
-        self.assertIn(machine, node.received_prompts[0])
-        self.assertIn('"generate_audio":false', node.received_prompts[0])
-        self.assertIn('"priority":0', node.received_prompts[0])
-        self.assertNotIn("Visible HMB_GP_Production placeholder", node.received_prompts[0])
+        result = node._hmb_execution_result_snapshot()
+        self.assertEqual((result["status"], result["code"]), ("succeeded", "NO_PROJECT_POLICY"))
+        self.assertEqual(node.received_prompts, [machine])
+        self.assertEqual(node.parameter_values["SHOT_PROMPT_IN"], machine)
+        node.fixture_source._hmb_agent_generation_context.assert_not_called()
+        node.fixture_source._hmb_agent_reference_media.assert_not_called()
+        augment.assert_not_called()
         self.assertEqual(node.parameter_values["prompt"], "Visible HMB_GP_Production placeholder")
 
 

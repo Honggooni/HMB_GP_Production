@@ -47,6 +47,7 @@ def send(engine, request):
 
 def exercise(engine, folder):
     import HMBAgentLibrary as hmb
+    from _hmb_native_agent.utils import cloud_legacy_models
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -55,7 +56,7 @@ def exercise(engine, folder):
     from griptape_nodes.traits.options import Options
 
     native = sys.modules[hmb._BuiltinAgent.__module__]
-    legacy_table = deepcopy(native.CLOUD_LEGACY_MODEL_VALUES)
+    legacy_table = deepcopy(cloud_legacy_models.CLOUD_LEGACY_MODEL_VALUES)
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_text("utf-8-sig"))
     library = LibraryRegistry.generate_new_library(schema)
     definition = next(x for x in schema.nodes if x.class_name == "HMBAgentLibrary")
@@ -95,7 +96,7 @@ def exercise(engine, folder):
         set_value(node, "model", old)
         check(selection(node) == {"model_provider": "griptape_cloud", "model": old}, "initial saved model preserved exactly")
         check(old not in node._model_access.model_choices, "preserved model is not admitted to supported models")
-        check(native.CLOUD_LEGACY_MODEL_VALUES == legacy_table and legacy_table[old] != old, "native global retirement table untouched")
+        check(cloud_legacy_models.CLOUD_LEGACY_MODEL_VALUES == legacy_table and legacy_table[old] != old, "native global retirement table untouched")
         node._model_access.reinstall_options()
         node._provider.update_model_choices_for_provider("griptape_cloud")
         check(node.parameter_values["model"] == old, "native model refresh retains original selection")
@@ -202,7 +203,7 @@ def exercise(engine, folder):
             except StopIteration:
                 pass
             check(calls == [supported], "explicit supported selection reaches exact fake driver once")
-        check(native.CLOUD_LEGACY_MODEL_VALUES == legacy_table, "other native Agents retain untouched model configuration")
+        check(cloud_legacy_models.CLOUD_LEGACY_MODEL_VALUES == legacy_table, "other native Agents retain untouched model configuration")
         for cls in (hmb._HMBAgentShotExecution, hmb._HMBWebRerenderExecution):
             facade = object.__new__(cls)
             facade.__dict__.update(reopened.__dict__)

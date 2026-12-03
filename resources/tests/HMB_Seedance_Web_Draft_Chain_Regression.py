@@ -130,6 +130,7 @@ class Response(io.BytesIO):
 class SyntheticOpener:
     def __init__(self):
         self.posts, self.capability_reads = [], []
+        self.reference_probes = []
         self.response_lost = False
 
     def open(self, request, *, timeout):
@@ -147,6 +148,11 @@ class SyntheticOpener:
                     'draft_final_resolution': '1080p', 'draft_source_reference': 'broker_job_id',
                     'draft_source_ttl_seconds': 604800, 'draft_output_formats': ['mp4', 'mov']}}},
                 request.full_url)
+        if request.get_method() == 'POST' and path == g.CLOUD_REFERENCE_PREFLIGHT_PATH:
+            assert request.get_header('Authorization') == 'Bearer offline-boundary-token'
+            assert json.loads(request.data) == {}
+            self.reference_probes.append(request.full_url)
+            return Response({'provider_submitted': False, 'files': []}, request.full_url)
         if request.get_method() != 'POST' or path != '/api/v1/generate/video':
             raise AssertionError('Unexpected synthetic transport route')
         body = json.loads(request.data)
@@ -334,6 +340,7 @@ class WebDraftChainTests(unittest.TestCase):
                 row = self.record(request)
                 self.assertEqual(row['state'], 'completed', row)
                 self.assertEqual(len(self.opener.posts), cycle + 1)
+                self.assertEqual(len(self.opener.reference_probes), cycle + 1)
                 self.assertEqual(len(self.agent.calls), cycle + 1)
                 post = self.opener.posts[-1]
                 body, child = post['body'], post['task_id']
@@ -363,6 +370,7 @@ class WebDraftChainTests(unittest.TestCase):
                 restarted = web.EngineWorker(self.engine, web.OperationJournal(self.journal.root))
                 await restarted.execute(self.node, self.agent, snapshot, self.protocol, request)
                 self.assertEqual(len(self.opener.posts), cycle + 1)
+                self.assertEqual(len(self.opener.reference_probes), cycle + 1)
                 self.assertEqual(len(self.agent.calls), cycle + 1)
                 self.assertFalse(self.worker.leases)
                 commands.append(request)

@@ -106,11 +106,31 @@ class NativeEditorInstall(unittest.TestCase):
              b'await LBt(t.id,t.data?.metadata?.library)'),
         )
         prefix = b"\nvar D$t=({node_name:e,node_type:t,unchanged editor suffix\n"
+        connection_anchors = (
+            (b"function g2r(){hmbUseNativeDeletionGuardHost();let hmbConnectionManager=hmbUseNativeConnectionManager();",
+             b"function g2r(){hmbUseNativeDeletionGuardHost();"),
+            (b"children:[hmbConnectionManager,(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,",
+             b"children:[(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,"),
+            (b"hmbNativeConnectionMenu(e,ve)}var rzr=", b"ve}var rzr="),
+            (b"hmbConnectionNode:d||E[0]?.node,hmbClose:()=>c(!1),anchor", b"anchor"),
+        )
+        fixtures = self.m.HELPER.parent
+        (fixtures / "hmb-shot-basket.js").write_text(
+            'const fixtureArtwork=["__HMB_RODONG_MART_ARTWORK__",'
+            '"__HMB_RODONG_MART_EXTRA_ARTWORK__","__HMB_RODONG_MART_HEADER_ARTWORK__"];',
+            encoding="utf-8",
+        )
+        for kind in ("launcher", "launcher-extra", "header"):
+            (fixtures / f"hmb-rodong-mart-{kind}.webp").write_bytes(b"fixture artwork")
         # Selection and context menus contain distinct calls with identical syntax.
-        suffix = prefix + b"\n".join(before for before, _ in (*actions, actions[-1])) + b"\n" + old_motion + b"\n"
-        upgraded = prefix + b"\n".join(after for _, after in (*actions, actions[-1])) + b"\n" + new_motion + b"\n"
+        transformations = (*actions, actions[-1], *connection_anchors)
+        suffix = prefix + b"\n".join(before for before, _ in transformations) + b"\n" + old_motion + b"\n"
+        upgraded = prefix + b"\n".join(after for _, after in transformations) + b"\n" + new_motion + b"\n"
         previous = b"unchanged editor prefix\n" + old_helper + suffix
-        self.candidate = b"unchanged editor prefix\n" + new_helper + upgraded
+        # The actual Flow composer is shared by the pristine and upgrade paths.
+        # Keep the expected legacy anchor migration independent for the transaction tests.
+        clean = b"unchanged editor prefix\n" + new_helper + upgraded
+        self.candidate = self.m._install_flow_entry(clean.decode("utf-8")).encode("utf-8")
         self.m.HELPER.write_bytes(new_helper)
         self.m.SUPPORTED_PREVIOUS_CANDIDATE_SHA256 = self.m.sha256(previous)
         self.m.SUPPORTED_PREVIOUS_HELPER_SHA256 = self.m.sha256(old_helper)

@@ -479,7 +479,10 @@ with TemporaryDirectory(prefix="hmb-regional-project-root-") as directory:
     site = Path(directory) / "projects" / "superwings12" / "Ai_Ct_image_Gwangju"
     (site / "BG").mkdir(parents=True)
     catalog = asset_library._discover_project_catalog(site)
-    assert [(row["project_id"], Path(row["path"])) for row in catalog["projects"]] == [("superwings12", site)]
+    # Windows runners can expose their temporary root through a short alias.
+    assert [(row["project_id"], Path(row["path"])) for row in catalog["projects"]] == [
+        ("superwings12", site.resolve(strict=True))
+    ]
 
 
 print(

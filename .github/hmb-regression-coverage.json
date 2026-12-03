@@ -2391,8 +2391,9 @@
     {
       "name": "HMB_VideoPicker_Async_Execution_Regression.py",
       "mode": "ci",
-      "coverage": "python_contract",
-      "required": true
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "desktop_031"
     },
     {
       "name": "HMB_VideoPicker_Blender_Cross_Shot_Mask_Regression.py",

@@ -1,6 +1,6 @@
 """Off-loop Picker media verification, retained snapshots and stale-result guards.
 
-Runs with the lightweight core or installed SDK, in a private flow/configuration.
+Uses the installed SDK's parameter-set lifecycle in a private flow/configuration.
 All slow/UNC probes are controlled fixtures; no real shared drive or DCC calls.
 """
 from __future__ import annotations
@@ -21,45 +21,50 @@ sys.path.insert(0, str(ROOT))
 
 
 def main():
+    def local_connections_only(method):
+        def guarded(sock, address):
+            if isinstance(address, tuple) and address[0] not in {"127.0.0.1", "::1"}:
+                raise AssertionError("External network forbidden")
+            return method(sock, address)
+        return guarded
+
     with tempfile.TemporaryDirectory(prefix="hmb-picker-async-") as temporary:
         root = Path(temporary)
         env = {key: str(root / key) for key in (
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA",
         )}
-        with patch.dict(os.environ, env), patch.object(socket, "create_connection", side_effect=AssertionError("Network forbidden")):
+        with (patch.dict(os.environ, env),
+              patch.object(socket, "create_connection", side_effect=AssertionError("Network forbidden")),
+              patch.object(socket.socket, "connect", new=local_connections_only(socket.socket.connect)),
+              patch.object(socket.socket, "connect_ex", new=local_connections_only(socket.socket.connect_ex))):
             import HMBVideoPickerLibrary as picker
-            try:
-                from griptape_nodes.retained_mode.engine import current_engine
-                from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes as G
-                from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
-                from griptape_nodes.retained_mode.events.flow_events import CreateFlowRequest
-            except ImportError:
-                G = None
+            from griptape_nodes.retained_mode.engine import current_engine
+            from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes as G
+            from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+            from griptape_nodes.retained_mode.events.flow_events import CreateFlowRequest
+            from hmb_host_workflow import scoped_fixture_workflow
             counts = []
             metrics = {}
 
             async def scenario():
                 owner = threading.get_ident()
-                if G is not None:
-                    G.EventManager().initialize_queue()
+                G.EventManager().initialize_queue()
                 sequence = 0
 
                 def node(path="//isolated.invalid/share/slow.mp4"):
                     nonlocal sequence
                     sequence += 1
-                    if G is not None:
-                        engine = current_engine()
-                        ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name=f"PickerAsyncRegressionFlow{sequence}"))
-                        assert ensured.succeeded(), ensured.result_details
-                        workflow = engine.open_workflows.get(ensured.workflow_id)
-                        created = engine.handle_request(CreateFlowRequest(parent_flow_name=None, flow_name=f"AsyncCase{sequence}"))
-                        assert created.succeeded(), created.result_details
-                        flow = engine.flow_manager.get_flow_by_name_in(workflow, created.flow_name)
+                    engine = current_engine()
+                    ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name=f"PickerAsyncRegressionFlow{sequence}"))
+                    assert ensured.succeeded(), ensured.result_details
+                    workflow = engine.open_workflows.get(ensured.workflow_id)
+                    created = engine.handle_request(CreateFlowRequest(parent_flow_name=None, flow_name=f"AsyncCase{sequence}"))
+                    assert created.succeeded(), created.result_details
+                    flow = engine.flow_manager.get_flow_by_name_in(workflow, created.flow_name)
                     result = picker.HMBVideoPickerLibrary(name=f"PickerAsync{sequence}")
-                    if G is not None:
-                        flow.add_node(result)
-                        engine.object_manager.add_object_by_name_in(workflow, result.name, result)
-                        workflow.nodes.name_to_parent_flow_name[result.name] = flow.name
+                    flow.add_node(result)
+                    engine.object_manager.add_object_by_name_in(workflow, result.name, result)
+                    workflow.nodes.name_to_parent_flow_name[result.name] = flow.name
                     state = picker._append_video_asset(result._picker_state(), {
                         "video_uid": f"asset-{sequence}", "video_path": path,
                         "video_url": "http://127.0.0.1:8123/external/stale-preview.mp4",
@@ -116,7 +121,7 @@ def main():
                     assert outputs["VIDEO_OUT"] == expected
                     assert json.loads(outputs["PICKER_OUT"])["videos"][0]["video_path"] == expected[0]
                 counts.extend(["nonblocking_sdk_aprocess", "owner_loop_coherent_publication", "cached_snapshot_no_probe"])
-                metrics.update(max_heartbeat_gap_seconds=gap, probe_count=len(probes), sdk=G is not None)
+                metrics.update(max_heartbeat_gap_seconds=gap, probe_count=len(probes), sdk=True)
 
                 # Fresh Run must notice external deletion even with a prepared snapshot cache.
                 local = root / "real.mp4"
@@ -427,10 +432,7 @@ def main():
                             if mutation == "task_cancel":
                                 task.cancel()
                             elif mutation == "sdk_cancel":
-                                if G is not None:
-                                    n.request_cancellation()
-                                else:
-                                    n.is_cancellation_requested = True
+                                n.request_cancellation()
                             elif mutation == "project":
                                 n._hmb_shot_catalog_snapshot = {"project_id": "katuri8"}
                             elif mutation == "lifecycle":
@@ -471,12 +473,8 @@ def main():
                 assert state == original and payload["media_blocked"] and media == []
                 counts.append("detached_prepare_nonmutating_strict_media")
 
-            if G is None:
+            with scoped_fixture_workflow(current_engine(), "VideoPickerAsyncRoot"):
                 asyncio.run(scenario())
-            else:
-                from hmb_host_workflow import scoped_fixture_workflow
-                with scoped_fixture_workflow(current_engine(), "VideoPickerAsyncRoot"):
-                    asyncio.run(scenario())
             print("Picker async execution: PASS " + json.dumps({"count": len(counts), "cases": counts, **metrics}, sort_keys=True))
 
 

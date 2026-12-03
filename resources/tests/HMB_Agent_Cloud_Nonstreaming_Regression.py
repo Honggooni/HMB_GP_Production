@@ -60,11 +60,12 @@ def native_process(self, native_agent, native_prompt):
 
 
 setattr(base_agent, "_process", native_process)
+literal_prompt = "Korean 안녕 {{SIGN}} {% raw %}\nKeep @video1 exactly."
 try:
     for rules_active in (False, True):
         node._hmb_rules_active = rules_active
         fake_agent = FakeAgent()
-        result = node._process(fake_agent, "native prompt")
+        result = node._process(fake_agent, literal_prompt)
         assert result is fake_agent
         assert fake_agent.tasks[0].prompt_driver.stream is True
         assert fake_agent.run_calls == []
@@ -73,10 +74,7 @@ finally:
         setattr(base_agent, "_process", original_base_process)
     else:
         delattr(base_agent, "_process")
-assert [prompt for _native_agent, prompt in native_calls] == [
-    "native prompt",
-    "native prompt\n\n" + agent._AGENT_ENGLISH_OUTPUT_CONTRACT,
-]
+assert [prompt for _native_agent, prompt in native_calls] == [literal_prompt, literal_prompt]
 
 # Protected HMB execution now has Standard Agent input parity: only the exact
 # authenticated prompt bytes are substituted, while ordinary scalar/list
