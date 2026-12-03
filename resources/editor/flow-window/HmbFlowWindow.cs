@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -19,9 +20,12 @@ public sealed class HmbFlowViewer : Form
     private readonly string mapFile;
     private readonly IntPtr editor;
     private readonly object inbox = new object();
-    private readonly Dictionary<string,Rectangle> manualBounds = new Dictionary<string,Rectangle>(StringComparer.OrdinalIgnoreCase);
-    private string latest, preferredDisplay = "";
-    private string lastTarget = "", manualDisplay = "";
+    private readonly string dataDirectory, placementPath;
+    private readonly PlacementMemory placement;
+    private string latest, lastTarget = "", placedDisplay = "";
+    private Rectangle placedBounds;
+    private Rectangle? temporaryBounds;
+    private bool placedOnce, temporaryDisplay, placing;
     private bool drainQueued, ready, ending, repositionWhenRestored, sizing, displayChangedWhileSizing;
 
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -33,9 +37,12 @@ public sealed class HmbFlowViewer : Form
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint horizontal, out uint vertical);
     [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point, uint flags);
 
-    private HmbFlowViewer(string map, int editorPid)
+    private HmbFlowViewer(string map, int editorPid, string userDirectory)
     {
         mapFile = map;
+        dataDirectory = userDirectory;
+        placementPath = Path.Combine(dataDirectory,"flow-window-placement.json");
+        placement = PlacementMemory.Load(placementPath);
         editor = FindEditor(editorPid);
         Text = "HMB Flow";
         StartPosition = FormStartPosition.Manual;
@@ -159,6 +166,80 @@ public sealed class HmbFlowViewer : Form
         return new Rectangle(area.Left+x,area.Top+y,width,height);
     }
 
+    internal sealed class PlacementMemory
+    {
+        public string PreferredDisplay = "", ManualDisplay = "", ManualContext = "", MaximizedDisplay = "";
+        public readonly Dictionary<string,Rectangle> Bounds = new Dictionary<string,Rectangle>(StringComparer.OrdinalIgnoreCase);
+
+        private sealed class Document
+        {
+            public int Version { get; set; }
+            public string PreferredDisplay { get; set; }
+            public string ManualDisplay { get; set; }
+            public string ManualContext { get; set; }
+            public string MaximizedDisplay { get; set; }
+            public Dictionary<string,int[]> Bounds { get; set; }
+        }
+
+        private static string ValidId(string id)
+        {
+            return id != null && id.Length <= 512 ? id : "";
+        }
+
+        internal static PlacementMemory Load(string path)
+        {
+            try {
+                using (var input = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read | FileShare.Delete)) {
+                    if (input.Length > 65536) return new PlacementMemory();
+                    using (var reader = new StreamReader(input,Encoding.UTF8)) {
+                        var doc = new JavaScriptSerializer().Deserialize<Document>(reader.ReadToEnd());
+                        if (doc == null || doc.Version != 1 || doc.Bounds == null || doc.Bounds.Count > 64)
+                            return new PlacementMemory();
+                        var saved = new PlacementMemory {
+                            PreferredDisplay=ValidId(doc.PreferredDisplay), ManualDisplay=ValidId(doc.ManualDisplay),
+                            ManualContext=ValidId(doc.ManualContext), MaximizedDisplay=ValidId(doc.MaximizedDisplay)
+                        };
+                        foreach (var item in doc.Bounds) {
+                            int[] r = item.Value;
+                            if (ValidId(item.Key).Length == 0 || r == null || r.Length != 4 ||
+                                r.Any(n=>n < -131072 || n > 131072) || r[2] <= 0 || r[3] <= 0) continue;
+                            saved.Bounds[item.Key]=new Rectangle(r[0],r[1],r[2],r[3]);
+                        }
+                        return saved;
+                    }
+                }
+            } catch (Exception) { return new PlacementMemory(); } // Optional settings may be absent, unreadable or stale.
+        }
+
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+        private static extern bool MoveFileEx(string source,string destination,uint flags);
+
+        internal void Save(string path)
+        {
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                var doc = new Document {
+                    Version=1, PreferredDisplay=PreferredDisplay, ManualDisplay=ManualDisplay,
+                    ManualContext=ManualContext, MaximizedDisplay=MaximizedDisplay,
+                    Bounds=Bounds.ToDictionary(p=>p.Key,p=>new[]{p.Value.X,p.Value.Y,p.Value.Width,p.Value.Height})
+                };
+                File.WriteAllText(temporary,new JavaScriptSerializer().Serialize(doc),new UTF8Encoding(false));
+                MoveFileEx(temporary,path,9); // REPLACE_EXISTING | WRITE_THROUGH; readers see a complete file.
+            } catch (Exception) { /* A read-only profile must not prevent the Flow window from closing. */ }
+            finally { try { File.Delete(temporary); } catch (IOException) {} catch (UnauthorizedAccessException) {} }
+        }
+
+        internal int Resolve(string[] ids,int owner,int primary,out int automaticTarget)
+        {
+            automaticTarget=SelectDisplay(ids,owner,primary,ref PreferredDisplay);
+            if (automaticTarget < 0 || !String.Equals(ids[automaticTarget],ManualContext,StringComparison.OrdinalIgnoreCase))
+                return automaticTarget;
+            int manual=Array.FindIndex(ids,id=>String.Equals(id,ManualDisplay,StringComparison.OrdinalIgnoreCase));
+            return manual >= 0 ? manual : automaticTarget;
+        }
+    }
+
     private static string DisplayId(Screen display, Dictionary<string,string> keys)
     {
         string id;
@@ -176,15 +257,25 @@ public sealed class HmbFlowViewer : Form
         base.OnResizeEnd(e);
         sizing=false;
         if (!ready || WindowState!=FormWindowState.Normal) return;
-        var display=Screen.FromHandle(Handle);
-        manualDisplay=DisplayId(display,DisplayIdentities.Read());
-        var relative=Bounds;
-        relative.Offset(-display.WorkingArea.Left,-display.WorkingArea.Top);
-        manualBounds[manualDisplay]=relative;
+        RememberManualBounds(Screen.FromHandle(Handle),Bounds);
         if(displayChangedWhileSizing) {
             displayChangedWhileSizing=false;
             displayTimer.Stop(); displayTimer.Start();
         }
+    }
+
+    private void RememberManualBounds(Screen display,Rectangle bounds)
+    {
+        var id=DisplayId(display,DisplayIdentities.Read());
+        bounds.Offset(-display.WorkingArea.Left,-display.WorkingArea.Top);
+        if (temporaryDisplay) {
+            temporaryBounds=bounds;
+        } else {
+            placement.Bounds[id]=bounds;
+            placement.ManualDisplay=id;
+            placement.ManualContext=lastTarget;
+        }
+        placedDisplay=id;
     }
 
     private void Place()
@@ -201,11 +292,11 @@ public sealed class HmbFlowViewer : Form
         int primary=Array.FindIndex(all,s=>s.Primary);
         if(primary<0) primary=0;
         int ownerIndex=owner==null ? primary : Array.FindIndex(all,s=>s.DeviceName==owner.DeviceName);
-        int target=SelectDisplay(ids,ownerIndex<0?primary:ownerIndex,primary,ref preferredDisplay);
-        if(ids[target]!=lastTarget) manualDisplay="";
+        int target;
+        int index=placement.Resolve(ids,ownerIndex<0?primary:ownerIndex,primary,out target);
+        bool changed=placedOnce && placedDisplay!=ids[index];
         lastTarget=ids[target];
-        int manualIndex=Array.IndexOf(ids,manualDisplay);
-        int index=manualIndex>=0 ? manualIndex : target;
+        temporaryDisplay=placement.PreferredDisplay.Length!=0 && !ids.Contains(placement.PreferredDisplay,StringComparer.OrdinalIgnoreCase);
         var display=all[index];
         var area=display.WorkingArea;
         uint dx,dy;
@@ -213,16 +304,31 @@ public sealed class HmbFlowViewer : Form
         if(monitor==IntPtr.Zero || GetDpiForMonitor(monitor,0,out dx,out dy)!=0) dx=dy=96;
         MinimumSize=new Size(Math.Min(area.Width,(int)(420*dx/96)),Math.Min(area.Height,(int)(260*dy/96)));
         Rectangle relative;
-        var desired=(manualIndex>=0 || ids[index]==preferredDisplay) && manualBounds.TryGetValue(ids[index],out relative)
-            ? FitRememberedBounds(area,relative) : CenteredBounds(area,dx,dy);
-        if(WindowState==FormWindowState.Maximized && Screen.FromHandle(Handle).DeviceName==display.DeviceName) return;
-        if(WindowState==FormWindowState.Maximized) WindowState=FormWindowState.Normal;
-        if(Bounds!=desired) SetWindowPos(Handle,IntPtr.Zero,desired.X,desired.Y,desired.Width,desired.Height,0x14); // NOZORDER | NOACTIVATE
+        if (changed) temporaryBounds=null;
+        var desired=CenteredBounds(area,dx,dy);
+        if (temporaryDisplay && temporaryBounds.HasValue) desired=FitRememberedBounds(area,temporaryBounds.Value);
+        else if (!temporaryDisplay && placement.Bounds.TryGetValue(ids[index],out relative)) desired=FitRememberedBounds(area,relative);
+        bool maximize=(!placedOnce || changed) && !temporaryDisplay &&
+            String.Equals(ids[index],placement.MaximizedDisplay,StringComparison.OrdinalIgnoreCase);
+        placedDisplay=ids[index];
+        placedBounds=desired;
+        placedOnce=true;
+        if(WindowState==FormWindowState.Maximized && !changed && Screen.FromHandle(Handle).DeviceName==display.DeviceName) return;
+        placing=true;
+        try {
+            if(WindowState==FormWindowState.Maximized) WindowState=FormWindowState.Normal;
+            if(Bounds!=desired) SetWindowPos(Handle,IntPtr.Zero,desired.X,desired.Y,desired.Width,desired.Height,0x14); // NOZORDER | NOACTIVATE
+            if(maximize) WindowState=FormWindowState.Maximized;
+        } finally { placing=false; }
     }
 
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
+        if (m.Msg==0x0005 && ready && placedOnce && !placing && !temporaryDisplay) {
+            if (m.WParam.ToInt64()==2) placement.MaximizedDisplay=placedDisplay;
+            else if (m.WParam==IntPtr.Zero && placement.MaximizedDisplay==placedDisplay) placement.MaximizedDisplay="";
+        }
         bool restored=m.Msg==0x0005 && m.WParam==IntPtr.Zero && repositionWhenRestored;
         if((restored || m.Msg==0x007e || m.Msg==0x02e0 || m.Msg==0x001a) && displayTimer!=null && !ending) {
             displayTimer.Stop(); displayTimer.Start();
@@ -277,7 +383,7 @@ public sealed class HmbFlowViewer : Form
     private async void Initialize()
     {
         try {
-            var profile=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"HMB_GP_Production","flow-webview");
+            var profile=Path.Combine(dataDirectory,"flow-webview");
             var env=await CoreWebView2Environment.CreateAsync(null,profile,null);
             if(ending) return;
             await browser.EnsureCoreWebView2Async(env);
@@ -327,6 +433,23 @@ public sealed class HmbFlowViewer : Form
         }
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (!e.Cancel && ready && placedOnce) {
+            var bounds=WindowState==FormWindowState.Normal ? Bounds : RestoreBounds;
+            var display=Screen.FromRectangle(bounds);
+            var id=DisplayId(display,DisplayIdentities.Read());
+            if (!temporaryDisplay && String.Equals(id,placedDisplay,StringComparison.OrdinalIgnoreCase)) {
+                if (bounds.Width>0 && bounds.Height>0 && (bounds!=placedBounds || !placement.Bounds.ContainsKey(id)))
+                    RememberManualBounds(display,bounds);
+                if (WindowState==FormWindowState.Maximized) placement.MaximizedDisplay=id;
+                else if (WindowState==FormWindowState.Normal) placement.MaximizedDisplay="";
+            }
+            placement.Save(placementPath);
+        }
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         ending=true;
@@ -338,11 +461,16 @@ public sealed class HmbFlowViewer : Form
 
     public static void Run(string sdkFolder,string map,int editorPid)
     {
+        RunWithProfile(sdkFolder,map,editorPid,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"HMB_GP_Production"));
+    }
+
+    internal static void RunWithProfile(string sdkFolder,string map,int editorPid,string dataDirectory)
+    {
         SetProcessDpiAwarenessContext(new IntPtr(-4)); // Per-monitor aware, including negative desktop origins.
         SetThreadDpiAwarenessContext(new IntPtr(-4));
         CoreWebView2Environment.SetLoaderDllFolderPath(sdkFolder);
         Application.EnableVisualStyles();
-        using(var form=new HmbFlowViewer(map,editorPid)) {
+        using(var form=new HmbFlowViewer(map,editorPid,dataDirectory)) {
             IntPtr formHandle=form.Handle, browserHandle=form.browser.Handle;
             form.Place();
             var reader=new Thread(form.ReadPipe); reader.IsBackground=true; reader.Start();
