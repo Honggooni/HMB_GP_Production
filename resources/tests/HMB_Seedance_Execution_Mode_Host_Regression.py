@@ -248,16 +248,40 @@ async def check_production_shot_codes(engine, t, node, source, images):
 
 
 async def check_production_code_before_submission(engine, t, node):
+    from griptape_nodes.retained_mode.events.parameter_events import AlterElementEvent
+
     for key, value in dict(model_id=t.MODEL_NAME_SEEDANCE_2_5, task=t.TASK_TEXT_ONLY,
                            prompt="Disposable prompt without an upstream Agent", resolution="480p",
                            duration=4, only_project=t.project_display_name("superwings12")).items():
         node.set_parameter_value(key, value, initial_setup=True)
     select(engine, t, node)
-    with mock.patch.object(node, "_process_generation", new_callable=mock.AsyncMock) as boundary:
+    token_key = "production_shot_code_run_error"
+    with (mock.patch.object(node, "_process_generation", new_callable=mock.AsyncMock) as boundary,
+          mock.patch.object(engine.event_manager, "aput_event", wraps=engine.event_manager.aput_event) as events):
+        def notice_tokens():
+            tokens = []
+            for call in events.await_args_list:
+                payload = getattr(getattr(call.args[0], "wrapped_event", None), "payload", None)
+                if not isinstance(payload, AlterElementEvent):
+                    continue
+                element = payload.element_details
+                value = element.get("value")
+                if (element.get("node_name") == node.name
+                        and element.get("parameter_name") == t.SEEDANCE_SHOT_WIDGET_PARAMETER
+                        and isinstance(value, dict) and token_key in value):
+                    tokens.append(value[token_key])
+            return tokens
+
         await node.aprocess()
         boundary.assert_not_awaited()
-        assert node.parameter_output_values["result_details"] == t.PRODUCTION_SHOT_CODE_REQUIRED
+        assert node.parameter_output_values["result_details"] == "샷번호 입력을 눌러 샷번호를 입력하세요"
         assert node.parameter_output_values["was_successful"] is False
+        await node.aprocess()
+        boundary.assert_not_awaited()
+        tokens = notice_tokens()
+        assert len(tokens) == len(set(tokens)) == 2
+        assert token_key not in node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)
+        assert token_key not in (node.parameter_output_values.get(t.SEEDANCE_SHOT_WIDGET_PARAMETER) or {})
         assert set_production_code(engine, t, node, production_code_request(t, node, "e202_s079")) == "e202_s079"
         await node.aprocess()
         boundary.assert_awaited_once()
@@ -265,8 +289,10 @@ async def check_production_code_before_submission(engine, t, node):
         node.set_parameter_value("resume_generation_id", "job-" + "7" * 32, initial_setup=True)
         await node.aprocess()
         assert boundary.await_count == 2, node.parameter_output_values.get("result_details")
+        assert notice_tokens() == tokens
     record("native_new_render_requires_code_and_resume_does_not", guarded_before_submission=True,
-        valid_new_boundary_calls=1, existing_resume_boundary_calls=1, provider_calls=0)
+        unique_transient_only_run_notices=2, valid_new_boundary_calls=1,
+        existing_resume_boundary_calls=1, provider_calls=0)
 
 
 def register(engine, modules):
@@ -278,6 +304,143 @@ def register(engine, modules):
             cls = getattr(modules[definition.class_name], definition.class_name)
             library.register_lazy_node_type(definition.class_name, definition.metadata, lambda cls=cls: cls)
     return schema
+
+
+def check_registered_only_workspace_image(engine, t, images, node, out):
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes_library.image.load_image import LoadImage
+
+    schema = LibrarySchema.model_validate_json((STANDARD / "griptape_nodes_library.json").read_bytes())
+    library = LibraryRegistry.get_library(schema.name)
+    definition = next(row for row in schema.nodes if row.class_name == "LoadImage")
+    library.register_lazy_node_type("LoadImage", definition.metadata, lambda: LoadImage)
+    result = send(engine, CreateNodeRequest(node_type="LoadImage", specific_library_name=schema.name,
+        node_name="Disposable direct Image source", initial_setup=True, create_error_proxy_on_failure=False))
+    loader = engine.node_manager.get_node_by_name(result.node_name)
+    projects = out / "registered-load-image"
+    project = projects / "superwings12" / "Ai_Ct_image"
+    project.mkdir(parents=True, exist_ok=True)
+    registered = project / "Studio character guide.png"
+    current = out / registered.name
+    original = b"Disposable selected project image bytes"
+    registered.write_bytes(original)
+    images._write_asset_manifest_record(project, {"path": registered.name, "asset_id": "fixture-guide",
+        "image_name": "Fixture guide", "image_main_type": "Character", "image_sub_type": "Full Appearance"})
+    source = "{project_dir}/staticfiles/" + registered.name
+    artifact = ImageUrlArtifact(value=source)
+    field = node.get_parameter_by_name("reference_images").add_child_parameter().name
+    edge = dict(source_node_name=loader.name, source_parameter_name="image",
+                target_node_name=node.name, target_parameter_name=field)
+    send(engine, CreateConnectionRequest(**edge))
+    loader.parameter_output_values["image"] = artifact
+    node.set_parameter_value(field, artifact, initial_setup=True)
+    digest_key = next(iter(node._local_reference_paths(source)))
+    expected = hashlib.sha256(original).hexdigest()
+    node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {digest_key:expected}, initial_setup=True)
+    params = {"_hmb_generation_mode":"only", "task":t.TASK_VIDEO_EDITING,
+              "project_id":"superwings12", "reference_images":[artifact]}
+
+    def reject(parameters):
+        try:
+            node._registered_image_inputs(parameters)
+        except ValueError as error:
+            assert "참조 이미지 1" in str(error), str(error)
+        else:
+            raise AssertionError("An unverified image was substituted for the selected input")
+
+    with (mock.patch.object(images, "DEFAULT_PROJECTS_ROOT", str(projects)),
+          mock.patch.object(t, "_generation_file", return_value=mock.Mock(resolve=lambda: str(current)))):
+        fixed = node._registered_image_inputs(params)
+        assert fixed["reference_images"] == [str(registered.resolve())]
+        assert fixed["_hmb_only_restored_image_digests"] == {str(registered.resolve()):expected}
+        loader.parameter_output_values["image"] = ImageUrlArtifact(value=str(registered.resolve()))
+        assert node._registered_image_inputs(params)["reference_images"] == fixed["reference_images"]
+        loader.parameter_output_values["image"] = artifact
+        for task in (t.TASK_REFERENCE_TO_VIDEO, t.TASK_VIDEO_EXTENSION):
+            assert node._registered_image_inputs({**params, "task":task})["reference_images"] == fixed["reference_images"]
+        reject({**params, "project_id":"katuri8"})
+        reject({**params, "_hmb_generation_mode":"shot"})
+        current.write_bytes(original)
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {}, initial_setup=True)
+        assert node._registered_image_inputs(params)["reference_images"] == fixed["reference_images"]
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {digest_key:expected}, initial_setup=True)
+        current.write_bytes(b"New locally authored bytes with no registered original")
+        reject(params)
+        current.unlink()
+        other = out / "ambiguous-file.png"
+        other.write_bytes(original)
+        with mock.patch.object(images, "registered_render_image_candidates", return_value=(registered, other)):
+            reject(params)
+        moved = ImageUrlArtifact(value=str(out / "old-workspace" / registered.name))
+        loader.parameter_output_values["image"] = moved
+        node.set_parameter_value(field, moved, initial_setup=True)
+        moved_key = next(iter(node._local_reference_paths(moved)))
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {moved_key:expected}, initial_setup=True)
+        assert node._registered_image_inputs({**params, "reference_images":[moved]})["reference_images"] == fixed["reference_images"]
+        if os.name == "nt":
+            remote = rf"\\unavailable-workstation.invalid\project\{registered.name}"
+            remote_artifact = ImageUrlArtifact(value=remote)
+            loader.parameter_output_values["image"] = remote_artifact
+            node.set_parameter_value(field, remote_artifact, initial_setup=True)
+            remote_key = next(iter(node._local_reference_paths(remote)))
+            node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {remote_key:expected}, initial_setup=True)
+            with mock.patch.object(t, "_local_reference_file_identity", wraps=t._local_reference_file_identity) as reads:
+                assert node._only_registered_workspace_image(params, 1, remote, "superwings12") == (
+                    str(registered.resolve()), expected)
+            assert [call.args[0] for call in reads.call_args_list] == [str(registered.resolve())]
+        send(engine, DeleteConnectionRequest(**edge))
+        node.set_parameter_value(field, artifact, initial_setup=True)
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {digest_key:expected}, initial_setup=True)
+        reject(params)
+    record("only_workspace_image_uses_current_or_saved_sha_and_project_registration",
+        direct_native_source=True, alternative_project_rejected=True, ambiguous_sha_rejected=True,
+        removed_connection_rejected=True, changed_workspace_bytes_rejected=True,
+        portable_absolute_source=True, missing_unc_not_reprobed=os.name == "nt", provider_calls=0)
+
+
+async def check_restored_loader_preview(engine, t, images, node, out):
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from PIL import Image
+
+    projects = out / "preview-catalog"
+    root = projects / "superwings12" / "Ai_Ct_image"
+    root.mkdir(parents=True, exist_ok=True)
+    original = root / "PreviewGuide.png"
+    Image.new("RGB", (22, 16), "#d1824f").save(original)
+    images._write_asset_manifest_record(root, {"path": original.name, "asset_id": "preview-guide",
+        "image_name": "Preview guide", "image_main_type": "Character", "image_sub_type": "Full Appearance"})
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    old_path = str(out / "other-workstation" / original.name)
+    macro = "{project_dir}/staticfiles/" + original.name
+    result = send(engine, CreateNodeRequest(node_type="LoadImage", specific_library_name="Griptape Nodes Library",
+        node_name="Portable image preview", initial_setup=True, create_error_proxy_on_failure=False))
+    loader = engine.node_manager.get_node_by_name(result.node_name)
+    loader.set_parameter_value("image", ImageUrlArtifact(old_path), initial_setup=True)
+    loader.set_parameter_value("path", macro, initial_setup=True)
+    loader.parameter_output_values.update(image=ImageUrlArtifact(macro), path=old_path)
+    child = node.get_parameter_by_name("reference_images").add_child_parameter()
+    send(engine, CreateConnectionRequest(source_node_name=loader.name, source_parameter_name="image",
+        target_node_name=node.name, target_parameter_name=child.name, initial_setup=True))
+    node.set_parameter_value("task", t.TASK_VIDEO_EDITING, initial_setup=True)
+    node.set_parameter_value(t.ONLY_PROJECT_PARAMETER, "superwings12", initial_setup=True)
+    node.set_parameter_value(child.name, ImageUrlArtifact(macro), initial_setup=True)
+    key, = node._local_reference_paths(macro)
+    with mock.patch.object(images, "DEFAULT_PROJECTS_ROOT", projects):
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {key: digest}, initial_setup=True)
+        async with asyncio.timeout(8):
+            while loader.get_parameter_value("image").value != str(original):
+                await asyncio.sleep(0.03)
+    assert loader.get_parameter_value("path") == loader.parameter_output_values["path"] == str(original)
+    assert loader.parameter_output_values["image"].value == node.get_parameter_value(child.name).value == str(original)
+    loader._verify_image_loadable(loader.get_parameter_value("image"))
+    alias, = node._local_reference_paths(str(original))
+    assert node.get_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER)[alias] == digest
+    record("saved_loader_preview_restored_before_play", image_width=22, image_height=16, provider_calls=0)
 
 
 def check_connected_only_agent(engine, t, agents, generator):
@@ -637,6 +800,8 @@ async def exercise(engine, phase, out):
         record("native_standard_and_ordinary_prompt_inputs_allowed_without_execution")
         check_connected_only_agent(engine, t, agents, gen)
         await check_production_code_before_submission(engine, t, create("Production Code Admission"))
+        check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
+        await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
 
 
 def run_phase(phase, out, *, workspace=None, exercise_flow=None, use_standard=True, expected_cases=()):

@@ -11,6 +11,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const argument = name => { const i = process.argv.indexOf(name); return i < 0 ? "" : process.argv[i + 1] || ""; };
+const screenshotDirectory = argument("--screenshot-dir");
+if (screenshotDirectory) fs.mkdirSync(screenshotDirectory,{recursive:true});
 const root = path.resolve(argument("--library-root") || fileURLToPath(new URL("../..", import.meta.url)));
 const widgetPath = path.join(root, "widgets/HMBSeedanceGenerationWidget.js");
 const source = fs.readFileSync(widgetPath, "utf8");
@@ -91,8 +93,7 @@ try {
     window.codeSnapshot = (mode, shot, revision, stateRevision, code = "", editable = true, name) => {
       const value = state(mode, shot, revision, stateRevision,
         { production_shot_code:code, production_shot_code_editable:editable, production_shot_code_notice:
-          mode === "shot" ? "ImageAsset Library에서 이 샷의 이름을 수정하세요. 영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다." :
-            mode === "waiting" ? "ImageAsset Library의 샷 연결이 확인된 후 생성할 수 있습니다." : "" });
+          "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다." });
       if (name) {
         value.shot.name = value.pending_shot.name = name;
         value.shot_catalog.shots[shot - 1].name = name;
@@ -105,12 +106,50 @@ try {
   const codeHeader = page.locator("[data-code-fixture]");
   const codeEditor = page.getByRole("dialog",{name:"샷 번호 입력"});
   const codeInput = codeEditor.getByRole("textbox",{name:"제작 샷 이름"});
+  const editCode = codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true});
   const saveCode = () => codeEditor.getByRole("button",{name:"저장",exact:true}).click();
   const codeWrites = () => page.evaluate(() => codeFixture.writes);
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").textContent(),shotCodeNotice);
+  const modalCenter = dialog => dialog.evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    const { clientWidth, clientHeight } = node.ownerDocument.documentElement;
+    return {
+      width: rect.width, height: rect.height,
+      xError: Math.abs(rect.x + rect.width / 2 - clientWidth / 2),
+      yError: Math.abs(rect.y + rect.height / 2 - clientHeight / 2),
+      within: rect.left >= 0 && rect.top >= 0 && rect.right <= clientWidth && rect.bottom <= clientHeight,
+    };
+  });
+  const assertModalCenter = async dialog => {
+    const metrics = await modalCenter(dialog);
+    assert.ok(metrics.xError <= 1 && metrics.yError <= 1 && metrics.within, JSON.stringify(metrics));
+    return metrics;
+  };
+  const editorReset = await page.addStyleTag({content:
+    "dialog { margin: 0; } .react-flow__node:has([data-code-fixture]) { transform: translate(79px,31px) scale(.78); transform-origin: top left; }"});
+  assert.equal(await codeHeader.getByText(shotCodeNotice,{exact:true}).count(),0);
+  assert.equal(await editCode.getAttribute("title"),"샷 번호 입력");
+  const buttonSize = await editCode.evaluate(node => ({width:node.offsetWidth,height:node.offsetHeight,
+    textSize:parseFloat(getComputedStyle(node).fontSize)}));
+  assert.ok(buttonSize.width >= 116 && buttonSize.height >= 34 && buttonSize.textSize === 14,
+    JSON.stringify(buttonSize));
   assert.equal(await codeHeader.locator("[data-seedance-shot-number]").textContent(),"Only");
-  await codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true}).click();
-  assert.equal(await codeEditor.locator("form > p").first().textContent(),shotCodeNotice);
+  await editCode.click();
+  const wide = await assertModalCenter(codeEditor);
+  assert.equal(wide.width,520);
+  await page.setViewportSize({width:390,height:285});
+  const narrow = await assertModalCenter(codeEditor);
+  assert.equal(narrow.width,362);
+  assert.ok(await codeInput.evaluate(node => node === node.ownerDocument.activeElement));
+  await page.setViewportSize({width:1100,height:800});
+  await assertModalCenter(codeEditor);
+  const inputSize = await codeInput.evaluate(node => ({width:node.offsetWidth,height:node.offsetHeight,
+    textSize:parseFloat(getComputedStyle(node).fontSize)}));
+  assert.ok(inputSize.width >= 470 && inputSize.height === 48 && inputSize.textSize === 18,
+    JSON.stringify(inputSize));
+  report.shot_code_geometry={button:buttonSize,input:inputSize,wide,narrow};
+  assert.equal(await codeEditor.getByText(shotCodeNotice,{exact:true}).count(),0);
+  assert.equal(await codeEditor.getByRole("alert").isVisible(),false);
+  if (screenshotDirectory) await page.screenshot({path:path.join(screenshotDirectory,"only-shot-code-centered.png")});
   assert.equal(await codeInput.getAttribute("placeholder"),"e000_s000");
   for (const invalid of ["", "Shot 1", "e202s079", "e202_s0790", "e202_s079/경로"]) {
     await codeInput.fill(invalid);
@@ -118,7 +157,11 @@ try {
     assert.equal(await codeEditor.getByRole("alert").textContent(),shotCodeNotice);
     assert.equal((await codeWrites()).length,0);
   }
-  await codeInput.fill("E202_S079 배경");
+  await codeInput.fill("");
+  await codeInput.pressSequentially("E202_S079");
+  await page.keyboard.insertText(" 배경");
+  assert.equal(await codeInput.inputValue(),"E202_S079 배경");
+  assert.equal(await codeEditor.getByRole("alert").isVisible(),false);
   await saveCode();
   const [codeWrite] = await codeWrites();
   assert.deepEqual(codeWrite.production_shot_code_request,{code:"e202_s079 배경",expected_instance:"a".repeat(32),
@@ -129,10 +172,17 @@ try {
   assert.equal(await codeEditor.isVisible(),true,"Editor waits for the canonical engine echo");
   await page.evaluate(() => codeFixture.update(codeSnapshot("only",0,6,21,"e202_s079 배경")));
   await codeEditor.waitFor({state:"detached"});
+  assert.ok(await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true})
+    .evaluate(node => node === node.ownerDocument.activeElement));
   assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-label]").textContent(),"e202_s079 배경");
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").isVisible(),false);
+  assert.equal(await codeHeader.getByText(shotCodeNotice,{exact:true}).count(),0);
   await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true}).click();
   await codeInput.fill("e202_s080 취소 대상");
+  await codeEditor.getByRole("button",{name:"취소",exact:true}).click();
+  await codeEditor.waitFor({state:"detached"});
+  assert.ok(await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true})
+    .evaluate(node => node === node.ownerDocument.activeElement));
+  await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true}).click();
   await page.keyboard.press("Escape");
   await codeEditor.waitFor({state:"detached"});
   assert.equal((await codeWrites()).length,1,"Cancel leaves the current code unchanged");
@@ -142,30 +192,71 @@ try {
     {code:"",expected_instance:"a".repeat(32),expected_revision:21,channel_uuid:"",shot_uuid:""});
   await page.evaluate(() => codeFixture.update(codeSnapshot("only",0,6,22)));
   await codeEditor.waitFor({state:"detached"});
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").isVisible(),true);
+  assert.equal(await editCode.isVisible(),true);
+  assert.equal(await codeHeader.getByText(shotCodeNotice,{exact:true}).count(),0);
+  await editorReset.evaluate(node => node.remove());
+  report.cases.push("production_shot_code_viewport_centered_during_resize_under_host_reset_and_canvas_zoom");
   report.cases.push("production_shot_code_only_validation_save_ack_clear_cancel_preserves_existing_result");
 
   await codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true}).click();
   await page.evaluate(() => codeFixture.update(codeSnapshot("shot",1,7,23,"",true,"Shot 1")));
   await codeEditor.waitFor({state:"detached"});
   assert.equal(await codeHeader.locator("[data-seedance-shot-number]").textContent(),"01");
-  assert.equal(await codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true}).count(),0);
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").textContent(),
-    "ImageAsset Library에서 이 샷의 이름을 수정하세요. " + shotCodeNotice);
+  const codeGroup = codeHeader.locator("[data-hmb-production-shot-code]");
+  const assertNoCodeGroup = async () => {
+    assert.equal(await codeGroup.isVisible(),false);
+    assert.equal(await codeGroup.boundingBox(),null,"No empty production code space");
+    assert.equal(await codeHeader.getByRole("button",{name:/샷 번호 (입력|변경)/}).count(),0);
+  };
+  await assertNoCodeGroup();
 
   await page.evaluate(() => codeFixture.update(codeSnapshot("shot",1,7,24,"e202_s079c001-s080c003__",false,"e202s079c001-s080c003__")));
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-label]").textContent(),"e202_s079c001-s080c003__");
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").isVisible(),false);
-  assert.equal(await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true}).count(),0);
+  await assertNoCodeGroup();
+  assert.match(await codeHeader.getByRole("combobox",{name:"Shot",exact:true}).locator(":checked").textContent(),/e202s079c001-s080c003__/);
   await page.evaluate(() => codeFixture.update(codeSnapshot("shot",2,8,25,"e202_s080",false,"e202_s080")));
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-label]").textContent(),"e202_s080");
+  await assertNoCodeGroup();
   assert.equal(await codeHeader.locator("[data-seedance-shot-number]").textContent(),"02");
+  if (screenshotDirectory) await codeHeader.locator(".hmb-seedance-shot")
+    .screenshot({path:path.join(screenshotDirectory,"bound-shot-header.png")});
   await page.evaluate(() => codeFixture.update(codeSnapshot("waiting",2,8,26,"e202_s080",false,"e202_s080")));
-  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-label]").isVisible(),false,"Do not show a stale restored code");
-  assert.match(await codeHeader.locator("[data-hmb-production-shot-code-notice]").textContent(),/샷 연결이 확인/);
+  await assertNoCodeGroup();
+  await page.evaluate(() => codeFixture.update(codeSnapshot("auto",0,8,27,"e202_s080",true)));
+  await assertNoCodeGroup();
   assert.equal((await codeWrites()).length,2,"Bound and waiting snapshots never write Generator code");
   await page.evaluate(() => codeFixture.cleanup());
-  report.cases.push("production_shot_code_bound_live_source_readonly_and_waiting_hides_stale_code");
+  report.cases.push("production_shot_code_header_only_bound_waiting_auto_have_no_extra_group");
+
+  const runNotice = page.getByRole("alertdialog",{name:"샷 번호 입력 안내"});
+  await page.evaluate(() => {
+    window.runSnapshot = (token, code = "") => ({...codeSnapshot("only",0,6,22,code),
+      production_shot_code_run_error: token});
+    window.runFixture = makeFixture(runSnapshot("1".repeat(32)));
+    window.hiddenMirror = makeFixture(runSnapshot(""));
+    hiddenMirror.node.style.visibility = "hidden";
+  });
+  assert.equal(await runNotice.count(),0,"Restoring a cached failure must not open a notice.");
+  await page.evaluate(() => {
+    runFixture.update({...runSnapshot(""),result_details:"Cached error"});
+    hiddenMirror.update(runSnapshot("2".repeat(32)));
+  });
+  assert.equal(await runNotice.count(),0,"A hidden SDK sizing mirror must not open a notice.");
+  await page.evaluate(() => runFixture.update(runSnapshot("2".repeat(32))));
+  await runNotice.getByText("샷번호 입력을 눌러 샷번호를 입력하세요",{exact:true}).waitFor();
+  await assertModalCenter(runNotice);
+  if (screenshotDirectory) await page.screenshot({path:path.join(screenshotDirectory,"only-missing-shot-run-notice.png")});
+  await runNotice.getByRole("button",{name:"확인",exact:true}).click();
+  await runNotice.waitFor({state:"detached"});
+  await page.evaluate(() => runFixture.update(runSnapshot("2".repeat(32))));
+  assert.equal(await runNotice.count(),0,"A repeated publication must not reopen a dismissed notice.");
+  await page.evaluate(() => runFixture.update(runSnapshot("3".repeat(32))));
+  await runNotice.waitFor();
+  await page.keyboard.press("Escape");
+  await runNotice.waitFor({state:"detached"});
+  await page.evaluate(() => runFixture.update(runSnapshot("4".repeat(32),"e202_s079")));
+  assert.equal(await runNotice.count(),0,"A valid code must not show the missing-code notice.");
+  assert.deepEqual(await page.evaluate(() => [runFixture.writes.length, hiddenMirror.writes.length]), [0, 0]);
+  await page.evaluate(() => { runFixture.cleanup(); hiddenMirror.cleanup(); });
+  report.cases.push("only_native_run_error_opens_immediately_centered_once_per_runtime_event_without_changing_inputs");
 
   const runStyles = await page.evaluate(() => {
     const value = state(), fixture = makeFixture(value);

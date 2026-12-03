@@ -692,6 +692,7 @@ SHOT_AUTOCLAIM_ENABLED_PARAMETER = "HMB_SHOT_AUTOCLAIM_ENABLED"
 SEEDANCE_EXECUTION_MODE_METADATA = "hmb_seedance_execution_mode"
 PRODUCTION_SHOT_CODES_METADATA = "hmb_production_shot_codes"
 PRODUCTION_SHOT_CODE_REQUIRED = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
+PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED = "샷번호 입력을 눌러 샷번호를 입력하세요"
 PRODUCTION_BOUND_SHOT_CODE_REQUIRED = "ImageAsset Library에서 이 샷의 이름을 수정하세요. " + PRODUCTION_SHOT_CODE_REQUIRED
 PRODUCTION_SHOT_CATALOG_WAITING = "ImageAsset Library의 샷 연결이 확인된 후 생성할 수 있습니다."
 SEEDANCE_EXECUTION_MODE_SCHEMA = "hmb-seedance-execution-mode"
@@ -3356,6 +3357,10 @@ class _UnsupportedOriginalVideoError(LocalReferenceVideoError):
 
 class _MediaDownloadSizeLimitError(RuntimeError):
     """A media response exceeded the configured download byte limit."""
+
+
+class _RestoredImageChanged(ValueError):
+    """A registered replacement changed after matching its original bytes."""
 
 
 class _AgentResultUnavailable(RuntimeError):
@@ -6959,10 +6964,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return PRODUCTION_BOUND_SHOT_CODE_REQUIRED
         return PRODUCTION_SHOT_CATALOG_WAITING
 
-    def _require_production_shot_code(self) -> str:
+    def _require_production_shot_code(self, *, from_play: bool = False) -> str:
         code = self._production_shot_code(self._shot_identity())
         if not code:
-            raise ValueError(self._production_shot_code_notice(self._hmb_seedance_production_code_mode()))
+            mode = self._hmb_seedance_production_code_mode()
+            if from_play and mode == "only":
+                raise ValueError(PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED)
+            raise ValueError(self._production_shot_code_notice(mode))
         return code
 
     def _accept_production_shot_code(self, request: Any, fields: Mapping[str, Any]) -> None:
@@ -7205,6 +7213,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 self._hmb_release_finish_receipt()
         elif target_name == SHOT_SOUND_INPUT_PARAMETER:
             self._hmb_refresh_prompt_sound_audio()
+        elif getattr(target_parameter, "parent_container_name", None) == "reference_images":
+            self._schedule_saved_loader_previews()
         return result
 
     def after_incoming_connection_removed(self, source_node: Any, source_parameter: Any, target_parameter: Any) -> None:
@@ -7675,6 +7685,92 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self.parameter_values[SEEDANCE_RECOVERY_PARAMETER] = {**saved, "model_id": retired}
         self._restore_generation_recovery_preview()
         self._hmb_refresh_prompt_sound_audio()
+        self._schedule_saved_loader_previews()
+
+    def _schedule_saved_loader_previews(self) -> None:
+        """Coalesce restored wires and saved values on the workflow's event loop."""
+        if not self.get_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER):
+            return
+        try:
+            loop = GriptapeNodes.EventManager().event_loop
+            if loop is None or not loop.is_running():
+                return
+        except (AttributeError, RuntimeError):
+            return
+        def schedule():
+            pending = getattr(self, "_hmb_loader_preview_task", None)
+            if pending is not None and not pending.done():
+                self._hmb_loader_previews_pending = True
+                return
+            self._hmb_loader_preview_task = loop.create_task(self._refresh_saved_loader_previews())
+        loop.call_soon_threadsafe(schedule)
+
+    async def _refresh_saved_loader_previews(self) -> None:
+        # The SDK can send parameter replay and connection events in either order.
+        while not getattr(self, "_hmb_node_deleted", False):
+            self._hmb_loader_previews_pending = False
+            try:
+                await self._restore_saved_loader_previews()
+            except (AttributeError, FileLoadError, KeyError, OSError, RuntimeError, ValueError):
+                logger.debug("Could not restore saved Load Image previews", exc_info=True)
+            if not self._hmb_loader_previews_pending:
+                break
+
+    async def _restore_saved_loader_previews(self) -> None:
+        """Restore the standard loader's displayed *and* executable image before Play."""
+        if self._hmb_seedance_execution_mode() != "only":
+            return
+        project_id = self._selected_only_project().get("project_id")
+        task = self.get_parameter_value(TASK_PARAMETER)
+        if not project_id or TASK_INPUT_MODES.get(task) != INPUT_MODE_MULTIMODAL_REFERENCES:
+            return
+        params = {"_hmb_generation_mode": "only", TASK_PARAMETER: task}
+        children = self.get_parameter_by_name("reference_images").get_child_parameters()
+        names = [child.name for child in children if self._has_reference_value(self.get_parameter_value(child.name))]
+        for slot, name in enumerate(names, 1):
+            try:
+                source = str(self._coerce_reference_value(self.get_parameter_value(name)))
+                loader = self._exact_incoming_source(name, "image", required=False)
+                if loader is None:
+                    continue
+                def loader_values():
+                    return tuple(str(self._coerce_reference_value(v)) if v is not None else "" for v in (
+                        loader.get_parameter_value("image"), loader.get_parameter_value("path"),
+                        loader.parameter_output_values.get("image"), loader.parameter_output_values.get("path")))
+                before = loader_values()
+                # The input/output spellings can be different on an old save, but a new
+                # selection of a different file or an upstream-driven loader wins.
+                basename = Path(source.replace("\\", "/")).name.casefold()
+                if any(Path(v.replace("\\", "/")).name.casefold() != basename for v in before if v):
+                    continue
+                resolved = await asyncio.to_thread(self._only_registered_workspace_image, params, slot, source, project_id)
+                if not resolved:
+                    continue
+                path, digest = resolved
+                if all(v == path for v in before) and source == path:
+                    continue
+                if (getattr(self, "_hmb_node_deleted", False) or loader_values() != before
+                        or self._hmb_seedance_execution_mode() != "only" or task != self.get_parameter_value(TASK_PARAMETER)
+                        or self._selected_only_project().get("project_id") != project_id
+                        or self._exact_incoming_source(name, "image", required=False) is not loader
+                        or str(self._coerce_reference_value(self.get_parameter_value(name))) != source):
+                    continue
+                from griptape_nodes.retained_mode.retained_mode import RetainedMode
+                if any(RetainedMode.get_connections_for_parameter(field, loader.name).incoming_connections
+                       for field in ("image", "path")):
+                    continue
+                image = ImageUrlArtifact(path)
+                # Use the SDK's restore setters to keep input and output in agreement without
+                # executing the loader (which could generate a mask) or retrieving a provider job.
+                for field, value in (("image", image), ("path", path)):
+                    loader.set_parameter_value(field, value, initial_setup=True)
+                    loader.publish_update_to_parameter(field, value)
+                self.set_parameter_value(name, image, initial_setup=True)
+                saved = dict(self.get_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER) or {})
+                saved.update(dict.fromkeys(self._local_reference_paths(path), digest))
+                self.set_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER, saved, emit_change=False)
+            except (AttributeError, FileLoadError, KeyError, OSError, RuntimeError, ValueError):
+                logger.debug("Could not restore Load Image in reference slot %d", slot, exc_info=True)
 
     @hmb_binding_mutation
     def set_parameter_value(
@@ -8073,6 +8169,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             SEEDANCE_RECOVERY_PARAMETER,
         }:
             self._schedule_post_hydration_shot_reconcile()
+        if initial_setup and (param_name == ONLY_REFERENCE_DIGESTS_PARAMETER
+                              or param_name.startswith("reference_images_")):
+            self._schedule_saved_loader_previews()
 
     def _schedule_post_hydration_shot_reconcile(self) -> bool:
         """Supersede constructor work after one authoritative Shot value loads."""
@@ -12037,6 +12136,93 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             raise ValueError("Finalize Draft requires a completed LOCAL Broker Draft job ID (job-...).")
         return action
 
+    def _only_registered_workspace_image(
+        self, params: dict[str, Any], slot: int, source: str, project_id: str,
+    ) -> tuple[str, str] | None:
+        """Recover a direct workspace image only from uniquely matching registered bytes."""
+        if (params.get("_hmb_generation_mode") != "only"
+                or TASK_INPUT_MODES.get(params.get(TASK_PARAMETER)) != INPUT_MODE_MULTIMODAL_REFERENCES
+                or not project_id or getattr(self, "_web_owner", None) is not None):
+            return None
+        workspace = re.fullmatch(r"\{project_dir\}/staticfiles/([^/:]+)", source.replace("\\", "/"))
+        source_path = Path(source)
+        filename = workspace[1] if workspace else source_path.name
+        if (not workspace and not source_path.is_absolute()) or not filename or ":" in filename:
+            return None
+        from HMBImageAssetLibrary import HMBImageAssetLibrary, registered_render_image_candidates
+        from _hmb_image_asset_sites import _mapped_path
+        from griptape_nodes.node_library.library_registry import LibraryRegistry
+
+        try:
+            image_list = self.get_parameter_by_name("reference_images")
+            populated = [child.name for child in image_list.get_child_parameters()
+                         if self._has_reference_value(self.get_parameter_value(child.name))]
+            child_name = populated[slot - 1]
+            if str(self._coerce_reference_value(self.get_parameter_value(child_name))) != source:
+                return None
+            loader = self._exact_incoming_source(child_name, "image", required=False)
+            native_loader = LibraryRegistry.get_library("Griptape Nodes Library").get_node_class("LoadImage")
+            flow_name, nodes = _shot_routing._same_flow_nodes(self)
+            if not flow_name or loader is None or loader not in nodes or type(loader) is not native_loader:
+                return None
+            current = loader.parameter_output_values.get("image") or loader.get_parameter_value("image")
+            current_path = str(self._coerce_reference_value(current))
+            key = next(iter(self._local_reference_paths(source)), "")
+            saved = self.get_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER)
+            expected = saved.get(key) if isinstance(saved, dict) else ""
+            is_remote = bool(not workspace and os.name == "nt" and
+                (source_path.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(source_path.anchor) == 4))
+            if not is_remote:
+                workflow = getattr(self, "workflow", None)
+                local = _generation_file(source, workflow).resolve() if workspace else source_path
+                try:
+                    expected = _local_reference_file_identity(str(local))["content_sha256"]
+                except (FileNotFoundError, PermissionError):
+                    pass  # Retain only the exact saved digest for the same slot path.
+        except (AttributeError, FileLoadError, IndexError, KeyError, OSError, RuntimeError, ValueError):
+            return None
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            return None
+
+        selection = params.get("_hmb_imageasset_project_selection") or {}
+        roots = set(selection.get("image_roots", ()))
+        for library in nodes:
+            if type(library) is not HMBImageAssetLibrary:
+                continue
+            try:
+                if library._hmb_project_identity().get("project_id") != project_id:
+                    continue
+                root = library._hmb_render_project_root()
+                if root:
+                    roots.add(root)
+            except (OSError, RuntimeError, ValueError):
+                continue
+
+        try:
+            candidates = registered_render_image_candidates(filename, project_id=project_id, project_roots=tuple(sorted(roots)))
+        except (OSError, RuntimeError, ValueError):
+            return None
+        matches = set()
+        remote_identity = _mapped_path(source_path) if is_remote else None
+        for candidate in candidates:
+            try:
+                registered = str(candidate)
+                digest = _local_reference_file_identity(registered)["content_sha256"]
+                if is_remote and _mapped_path(Path(registered)) == remote_identity and digest != expected:
+                    return None  # An approved current destination now contains different bytes.
+                if digest == expected:
+                    matches.add(registered)
+            except (FileLoadError, OSError, RuntimeError, ValueError):
+                continue
+        if len(matches) != 1:
+            return None
+        registered = next(iter(matches))
+        if current_path != source:
+            current_identity = Path(current_path)
+            if not current_identity.is_absolute() or _mapped_path(current_identity) != _mapped_path(Path(registered)):
+                return None
+        return registered, expected
+
     def _registered_image_inputs(self, params: dict[str, Any]) -> dict[str, Any]:
         from HMBImageAssetLibrary import require_registered_render_image, resolve_render_import
 
@@ -12052,6 +12238,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             and row["metadata"].get("binding_mode") == "external_image"
             and row["metadata"].get("source_uid") == row["source_uid"]
         }
+        restored_digests = {}
 
         def checked(field, index, value, *, token=None):
             try:
@@ -12060,7 +12247,14 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     return source  # The negotiated transport validates these before use.
                 if token in imports and imports[token] == source:
                     return resolve_render_import(source, workflow=getattr(self, "workflow", None))
-                return str(require_registered_render_image(source, project_id=project_id, project_roots=project_roots))
+                try:
+                    return str(require_registered_render_image(source, project_id=project_id, project_roots=project_roots))
+                except ValueError:
+                    if token and (registered := self._only_registered_workspace_image(params, index, source, project_id)):
+                        path, digest = registered
+                        restored_digests[path] = digest
+                        return path
+                    raise
             except ValueError as exc:
                 name = self._reference_display_filename(value)
                 raise ValueError(f"{field} {index} ({name}) · {exc}") from exc
@@ -12071,6 +12265,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 result[field] = checked(field, 1, params[field])
         result["reference_images"] = [checked("참조 이미지", index, value, token=f"@image{index}")
                                       for index, value in enumerate(params["reference_images"], 1)]
+        if restored_digests:
+            result["_hmb_only_restored_image_digests"] = restored_digests
         return result
 
     def _validate_parameters(self, params: dict[str, Any]) -> None:
@@ -13567,6 +13763,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     @staticmethod
     def _reference_intake_guidance(kind: str, exc: Exception) -> str:
+        if isinstance(exc, _RestoredImageChanged):
+            return "복원한 등록 이미지의 원본이 변경됐습니다. 원본 이미지를 다시 선택하세요."
         code = getattr(exc, "code", "")
         if code == "SEEDANCE_IMAGE_PIXEL_LIMIT":
             d = exc.details
@@ -13602,6 +13800,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self._assert_operation_project_selection()
         params = params.copy()
         display = params.pop("_hmb_intake_display_sources", None)
+        restored_digests = params.pop("_hmb_only_restored_image_digests", {})
         use_managed_tos = params.pop("_hmb_managed_tos_upload", False) is True
         cloud_proof_v1 = params.get("_hmb_cloud_reference_proof_v1") is True
         mixed_references = params.get("_hmb_stock_mixed_references") is True
@@ -13682,6 +13881,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     source = scratch.enter_context(self._cloud_reference_source(kind, value))
                     if kind == "image":
                         content, mime, name = self._read_image_for_cloud_upload(source, reference_ordinal=index + 1)
+                        expected_digest = restored_digests.get(str(value))
+                        if expected_digest and hashlib.sha256(content).hexdigest() != expected_digest:
+                            raise _RestoredImageChanged()
                     else:
                         content, name = self._read_cloud_reference_audio(source)
                         mime = None
@@ -16350,7 +16552,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if (not matching_resume or recovery_before_run.get("status") in TERMINAL_FAILURE_STATUSES) and self._retry_uses_existing_generation(recovery_before_run):
             await self._refresh_async(from_active_run=True)
             return
-        shot_code = "" if requested_resume_id else self._require_production_shot_code()
+        shot_code = "" if requested_resume_id else self._require_production_shot_code(from_play=True)
         if not requested_resume_id and (not self._draft_final_requested() or self._manual_reference_unverified()):
             await self._await_manual_reference_content()
         if not requested_resume_id or (
@@ -17453,6 +17655,19 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     or run.parameter_output_values.get("video_url")),
                 "agent_run_id": agent_result["run_id"]}
 
+    async def _notify_missing_only_shot_code(self) -> None:
+        from griptape_nodes.retained_mode.events.parameter_events import AlterElementEvent
+
+        parameter = self.get_parameter_by_name(SEEDANCE_SHOT_WIDGET_PARAMETER)
+        value = self.get_parameter_value(SEEDANCE_SHOT_WIDGET_PARAMETER)
+        if parameter is None or not isinstance(value, dict):
+            return
+        # This is a runtime-only update. Keep the value and the failure token out of the saved workflow.
+        details = parameter.to_event(self)
+        details["value"] = {**value, "production_shot_code_run_error": uuid4().hex}
+        details["modification_type"] = "set"
+        await self.engine.event_manager.aput_event(self.execution_event(AlterElementEvent(element_details=details)))
+
     async def aprocess(self) -> None:
         if not self._runtime_node_is_live(require_registered=True):
             return
@@ -17535,9 +17750,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if (not str(self.get_parameter_value("resume_generation_id") or "").strip()
                     and self._hmb_seedance_production_code_mode() in {"only", "shot"}):
                 try:
-                    self._require_production_shot_code()
+                    self._require_production_shot_code(from_play=True)
                 except ValueError as exc:
-                    self._set_status_results(was_successful=False, result_details=str(exc))
+                    details = str(exc)
+                    self._set_status_results(was_successful=False, result_details=details)
+                    if details == PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED:
+                        await self._notify_missing_only_shot_code()
                     return
             self._clear_execution_status()
             self._hmb_local_preflight_failure = ""

@@ -4022,6 +4022,67 @@ def require_registered_render_image(value: Any, *, project_id: str, project_root
     raise ValueError(_REGISTERED_IMAGE_REQUIRED)
 
 
+def registered_render_image_candidates(filename: str, *, project_id: str, project_roots=()) -> tuple[Path, ...]:
+    """Look up regular, registered originals by filename within the selected project's registries."""
+    from _hmb_image_asset_sites import image_site_settings_for_project
+    from _hmb_project import resolve_routing_project
+
+    if (not isinstance(filename, str) or not filename or Path(filename).suffix.casefold() not in IMAGE_EXTENSIONS
+            or any(char in filename for char in ("/", "\\", ":", "\0"))):
+        return ()
+    try:
+        project = resolve_routing_project(project_id, default_legacy=False)
+    except ValueError:
+        return ()
+
+    roots = set()
+    for hint in project_roots:
+        root = Path(hint)
+        if root.is_absolute() and _project_identity_key(_project_id(root)) == project["project_id"]:
+            roots.add(root)
+    # Include this project's catalog even when the open workflow points at a partner site.
+    base = Path(_project_root_text(DEFAULT_PROJECTS_ROOT))
+    try:
+        show = base
+        if _project_identity_key(_project_id(base)) != project["project_id"]:
+            show = _image_project_child(base, project["project_folder"])
+        if show is not None:
+            roots.add(_nested_image_project_root(show) or show)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+    with image_execution_workspace():
+        try:
+            links = image_site_settings_for_project(project["project_id"])["links"]
+        except (OSError, ValueError):
+            links = ()
+        for link in links:
+            try:
+                roots.add(verify_folder_identity(Path(link["root"]), None, link["id"]))
+            except (OSError, RuntimeError, ValueError):
+                continue
+
+    paths = set()
+    for root in roots:
+        try:
+            if _is_reparse_point(root):
+                continue
+            physical = root.resolve(strict=True)
+            records = _read_asset_manifest(physical)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        for relative, record in records.items():
+            if Path(relative).name != filename.casefold():
+                continue
+            original = _manifest_asset_relative_path(physical, record)
+            try:
+                paths.add(require_registered_render_image(physical / original, project_id=project["project_id"],
+                                                         project_roots=(physical,)))
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return tuple(sorted(paths))
+
+
 def _manifest_for_selection(root, selected, *, catalog_root=None, wait_for_catalog=False):
     # Only rows obtained from a verified project read or a successful local Add
     # can authorize a handover. Workflow/preview metadata is never authority.

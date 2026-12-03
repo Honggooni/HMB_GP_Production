@@ -6739,11 +6739,12 @@ function hmbInstallPromptExpandedEditors(container, context, flush) {
     const used = new Set(Array.from(panels.values(), panel => panel.slot));
     let slot = 0;
     while (used.has(slot)) slot++;
+    const offset = Math.ceil(slot / 2) * (slot % 2 === 0 ? -1 : 1);
     return {
       slot,
       bounds:fitBounds({
-        x:desktop.x + (desktop.width - width) / 2 + (slot - 2) * stepX,
-        y:desktop.y + (desktop.height - vertical) / 2 + (slot - 2) * stepY,
+        x:desktop.x + (desktop.width - width) / 2 + offset * stepX,
+        y:desktop.y + (desktop.height - vertical) / 2 + offset * stepY,
         width, height:vertical,
       }, desktop),
     };

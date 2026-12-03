@@ -150,11 +150,11 @@ try {
     const viewport = document.querySelector(".react-flow__viewport");
     let controller, hiddenController, lastOptions;
     window.layoutWrites = [];
-    window.openImageLayout = ({ count, height, zoom, laterRow = 0 }) => {
+    window.openImageLayout = ({ count, height, zoom, laterRow = 0, refresh = false }) => {
       hiddenController?.cleanup();
       controller?.cleanup();
-      lastOptions = { count, height, zoom, laterRow };
-      viewport.style.transform = `scale(${zoom})`;
+      lastOptions = { count, height, zoom, laterRow, refresh };
+      viewport.style.transform = refresh ? `translate(180px, 97px) scale(${zoom})` : `scale(${zoom})`;
       viewport.innerHTML = `<article class="react-flow__node" data-id="ImageAsset Geometry" style="height:${height}px">
         <header class="node-header">Flow In</header><section class="node-content"><div class="node-body relative flex flex-col h-full px-3 pt-2 bg-card">
           <div class="native-input flex-shrink-0" data-parameter-name="IMAGE_IMPORT_IN">IMAGE_IMPORT_IN</div>
@@ -175,6 +175,9 @@ try {
         </div></section></article>`;
       const raw = product.hmbNormalizeImageAssetState({ project_id: "layout", project_uid: "layout-project",
         project_root: "C:/fixture/layout", project_cache_uid: "layout-cache", language: "en" });
+      if (refresh) raw.asset_refresh_review = {request_id:"layout-review", project_id:raw.project_id,
+        project_root:raw.project_root, status:"review", file_count:8, registered_count:7, missing_count:0,
+        unregistered_count:1, missing_paths:[], unregistered_paths:["Background/new.png"]};
       const first = raw.shot_routing.shots[0];
       raw.shot_routing.shots = Array.from({ length: count }, (_, index) => index === 0 ? first : {
         ...first, number: index + 1, name: `Layout Shot ${index + 1}`,
@@ -266,6 +269,19 @@ try {
     assert.ok(item.resized.widgetHeight > item.open.widgetHeight && item.shortened.widgetHeight < item.open.widgetHeight,
       `${item.name}: library follows native resize in both directions`);
   }
+  await page.setViewportSize({ width: 820, height: 610 });
+  await page.evaluate(() => window.openImageLayout({ count:1, height:1200, zoom:0.58, refresh:true }));
+  const review = page.locator("#image-widget [data-refresh-review-backdrop]:popover-open");
+  const report = review.locator(".asset-passport");
+  await report.waitFor();
+  assert.equal(await page.locator("[data-refresh-review-backdrop]:popover-open").count(), 1,
+    "The hidden SDK measurement copy must not open a second window.");
+  const reviewBounds = await report.boundingBox();
+  assert.ok(Math.abs(reviewBounds.x + reviewBounds.width / 2 - 410) <= 1);
+  assert.ok(Math.abs(reviewBounds.y + reviewBounds.height / 2 - 305) <= 1);
+  if (reportDir) await page.screenshot({path:path.join(reportDir, "refresh-review-centered.png")});
+  await review.locator("header [data-refresh-review-cancel]").click();
+  assert.equal(await review.count(), 0);
   assert.deepEqual(pageErrors, []);
   assert.equal(externalRequests, 0);
   console.log(`PASS ImageAsset expanded native-style layout ${JSON.stringify(geometry)}`);

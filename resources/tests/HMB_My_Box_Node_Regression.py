@@ -1240,13 +1240,13 @@ class MyBoxNodeTests(unittest.TestCase):
             self.run_node()
         self.node._ensure_broker_connected.assert_not_awaited()
         self.assertEqual(self.backend.created, [])
-        self.assertIn(target.PRODUCTION_SHOT_CODE_REQUIRED, self.node.parameter_output_values["result_details"])
+        self.assertIn("샷번호 입력을 눌러 샷번호를 입력하세요", self.node.parameter_output_values["result_details"])
 
     def test_existing_completed_final_child_is_adopted_even_when_new_generation_is_blocked(self):
         self.backend.enable_final(); self.run_node(); original=self.assert_success(); source=self.checkpoint()['job_id']
         self.node.metadata.pop(target.PRODUCTION_SHOT_CODES_METADATA)
         self.run_node(final=True)
-        self.assertIn(target.PRODUCTION_SHOT_CODE_REQUIRED, self.node.parameter_output_values["result_details"])
+        self.assertIn("샷번호 입력을 눌러 샷번호를 입력하세요", self.node.parameter_output_values["result_details"])
         self.assertEqual(len(self.backend.created), 1)
         child='job-mybox-'+'f'*32; key='mbx-final-v1-'+source.removeprefix('job-mybox-')
         payload=dict(provider='volcengine_ark',model=target.SEEDANCE_2_5_MODEL_ID,client_request_id=key,hmb_generation_task=target.TASK_TEXT_ONLY)

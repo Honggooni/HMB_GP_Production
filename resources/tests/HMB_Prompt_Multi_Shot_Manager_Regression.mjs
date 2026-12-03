@@ -640,6 +640,10 @@ try {
   assert.ok(initialEditorHeight >= Math.min(sourceHeight * 5, screen.height - 150) - 2,
     `The default expanded editor should target five inline heights. Inline=${sourceHeight}, expanded=${initialEditorHeight}`);
   const firstGeometry = await panel(firstKey).boundingBox();
+  assert.ok(Math.abs(firstGeometry.x + firstGeometry.width / 2 - screen.width / 2) <= 1,
+    "The first expanded editor opens at the viewport's horizontal center.");
+  assert.ok(Math.abs(firstGeometry.y + firstGeometry.height / 2 - screen.height / 2) <= 1,
+    "The first expanded editor opens at the viewport's vertical center.");
   const peers = expandedKeys.slice(1);
   for (const key of peers) await pencil(key).press("Enter");
   assert.equal(await allPanels.count(), 5);

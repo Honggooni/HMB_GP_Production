@@ -473,13 +473,17 @@ function hmbSeedanceSelectionRequest(source, mode) {
       expected_revision: request.expected_revision, expected_instance: request.expected_instance } : null;
 }
 
-export function hmbSeedanceShotState(props) {
+function hmbSeedanceShotSource(props) {
   const candidate = props?.value ?? props?.parameterValue ?? props?.defaultValue;
   let raw = candidate;
   if (typeof candidate === "string") {
     try { raw = JSON.parse(candidate); } catch { raw = {}; }
   }
-  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+
+export function hmbSeedanceShotState(props) {
+  const source = hmbSeedanceShotSource(props);
   const catalog = hmbSeedanceShotCatalog(source.shot_catalog);
   const requested = source.shot && typeof source.shot === "object" ? source.shot : {};
   const requestedChannel = uuid(requested.channel_uuid);
@@ -527,9 +531,6 @@ export function hmbSeedanceShotState(props) {
   if (typeof source.production_shot_code === "string") state.production_shot_code = source.production_shot_code;
   if (typeof source.production_shot_code_editable === "boolean") {
     state.production_shot_code_editable = source.production_shot_code_editable;
-  }
-  if (typeof source.production_shot_code_notice === "string") {
-    state.production_shot_code_notice = source.production_shot_code_notice;
   }
   return state;
 }
@@ -703,6 +704,13 @@ function hmbSeedanceSetStatus(container, message = "", detail = "") {
 }
 
 const HMB_SEEDANCE_SHOT_CODE_NOTICE = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다.";
+const HMB_SEEDANCE_SHOT_CODE_RUN_ERROR = "샷번호 입력을 눌러 샷번호를 입력하세요";
+const HMB_SEEDANCE_SHOT_CODE_RUN_NOTICES = new WeakMap();
+
+function hmbSeedanceProductionShotRunToken(props) {
+  const token = hmbSeedanceShotSource(props).production_shot_code_run_error;
+  return typeof token === "string" && /^[0-9a-f]{32}$/.test(token) ? token : "";
+}
 
 function hmbSeedanceNormalizeProductionShotCode(value) {
   const code = value.trim();
@@ -724,29 +732,72 @@ function hmbSeedanceCanEditProductionShotCode(state, props) {
 function hmbSeedanceSyncProductionShotCode(container, state, props) {
   const group = container.querySelector?.("[data-hmb-production-shot-code]");
   if (!group) return;
-  const code = hmbSeedanceShotWaiting(state) ? "" : state.production_shot_code || "";
-  const editable = state.execution_mode === "only" && state.production_shot_code_editable === true;
-  const noticeText = state.selection_request ? "" :
-    state.production_shot_code_notice || (editable ? HMB_SEEDANCE_SHOT_CODE_NOTICE : "");
+  const only = state.execution_mode === "only" && !hmbSeedanceShotWaiting(state);
+  const code = only ? state.production_shot_code || "" : "";
+  const editable = only && state.production_shot_code_editable === true;
   const button = group.querySelector("[data-hmb-edit-production-shot-code]");
   const label = group.querySelector("[data-hmb-production-shot-code-label]");
-  const notice = group.querySelector("[data-hmb-production-shot-code-notice]");
   const editor = container.__hmbSeedanceProductionShotEditor;
-  group.toggleAttribute("hidden", !code && !editable && !noticeText);
+  group.toggleAttribute("hidden", !code && !editable);
   button.toggleAttribute("hidden", !editable);
   button.toggleAttribute("disabled", !hmbSeedanceCanEditProductionShotCode(state, props));
   const action = code ? "샷 번호 변경" : "샷 번호 입력";
-  const hint = code ? `${action} · ${code}` : HMB_SEEDANCE_SHOT_CODE_NOTICE;
+  const hint = code ? `${action} · ${code}` : action;
   setElementText(button, action);
   if (button.title !== hint) button.title = hint;
   label.toggleAttribute("hidden", !code);
   setElementText(label, code);
   if (label.title !== code) label.title = code;
-  notice.toggleAttribute("hidden", Boolean(code) || !noticeText);
-  setElementText(notice, noticeText);
-  if (notice.title !== noticeText) notice.title = noticeText;
   if (editor && (editor.scope !== hmbSeedanceProductionShotScope(state) || button.disabled || button.hidden
       || editor.requested === code)) editor.close();
+}
+
+function hmbSeedanceSyncProductionShotRunError(container, state, props) {
+  const scope = hmbSeedanceProductionShotScope(state);
+  const missingCode = state.execution_mode === "only" && !state.production_shot_code;
+  const active = container.__hmbSeedanceProductionShotRunNotice;
+  if (active && (!missingCode || active.scope !== scope)) active.close();
+  const token = hmbSeedanceProductionShotRunToken(props);
+  if (!token || token === container.__hmbSeedanceProductionShotRunToken) return;
+  container.__hmbSeedanceProductionShotRunToken = token;
+  if (!missingCode || !state.execution_mode_instance || !container.isConnected
+      || container.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false) return;
+
+  const doc = container.ownerDocument;
+  let seen = HMB_SEEDANCE_SHOT_CODE_RUN_NOTICES.get(doc);
+  if (!seen) HMB_SEEDANCE_SHOT_CODE_RUN_NOTICES.set(doc, seen = new Set());
+  if (seen.has(token)) return;
+  seen.add(token);
+  if (seen.size > 32) seen.delete(seen.values().next().value);
+  if (container.__hmbSeedanceProductionShotRunNotice) return;
+
+  const dialog = doc.createElement("dialog");
+  dialog.className = "hmb-seedance-shot-code-dialog hmb-seedance-shot-run-notice nodrag nopan";
+  dialog.setAttribute("role", "alertdialog");
+  dialog.setAttribute("aria-label", "샷 번호 입력 안내");
+  const message = doc.createElement("p");
+  message.textContent = HMB_SEEDANCE_SHOT_CODE_RUN_ERROR;
+  const actions = doc.createElement("footer");
+  const confirm = doc.createElement("button");
+  confirm.type = "button";
+  confirm.textContent = "확인";
+  confirm.autofocus = true;
+  actions.append(confirm);
+  dialog.append(message, actions);
+  const notice = {scope, close() {
+    delete container.__hmbSeedanceProductionShotRunNotice;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  }};
+  container.__hmbSeedanceProductionShotRunNotice = notice;
+  confirm.onclick = notice.close;
+  dialog.addEventListener("cancel", event => { event.preventDefault(); notice.close(); });
+  dialog.addEventListener("close", () => {
+    if (container.__hmbSeedanceProductionShotRunNotice === notice) notice.close();
+  }, {once:true});
+  for (const type of ["keydown", "pointerdown", "click"]) dialog.addEventListener(type, event => event.stopPropagation());
+  doc.body.append(dialog);
+  dialog.showModal();
 }
 
 function hmbSeedanceOpenProductionShotCode(container, button) {
@@ -758,7 +809,7 @@ function hmbSeedanceOpenProductionShotCode(container, button) {
   dialog.className = "hmb-seedance-shot-code-dialog nodrag nopan";
   dialog.setAttribute("aria-label", "샷 번호 입력");
   dialog.innerHTML = `<form novalidate>
-    <h2>샷 번호 입력</h2><p>${HMB_SEEDANCE_SHOT_CODE_NOTICE}</p>
+    <h2>샷 번호 입력</h2>
     <label>제작 샷 이름<input type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="e000_s000" autofocus></label>
     <p data-hmb-shot-code-error role="alert"></p>
     <footer><button type="button" data-hmb-clear-shot-code>지우기</button><button type="button" data-hmb-cancel-shot-code>취소</button><button type="submit">저장</button></footer>
@@ -867,16 +918,16 @@ function render(state) {
       }
       /* HMB_FINAL_RESOLUTION_INLINE_END */
       /* HMB_PRODUCTION_SHOT_CODE_BEGIN */
-      .hmb-seedance-shot__code{display:flex;flex:0 1 240px;flex-direction:column;align-items:flex-start;gap:2px;min-width:80px!important}
+      .hmb-seedance-shot__code{display:flex;flex:0 1 240px;flex-direction:column;align-items:flex-start;gap:2px;min-width:116px!important}
       .hmb-seedance-shot__code[hidden],.hmb-seedance-shot__code>[hidden]{display:none}
-      .hmb-seedance-shot__code button{padding:2px 6px;border:1px solid var(--shot-accent);border-radius:5px;background:#1c2636;color:#f8fafc;cursor:pointer;font-size:11px;white-space:nowrap}
+      .hmb-seedance-shot__code button{min-width:116px;min-height:34px;padding:0 10px;border:1px solid var(--shot-accent);border-radius:7px;background:#1c2636;color:#f8fafc;cursor:pointer;font-size:14px;font-weight:750;white-space:nowrap}
       .hmb-seedance-shot__code span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dbe8f8;font-size:11px}
-      .hmb-seedance-shot__code [data-hmb-production-shot-code-notice]{color:#f7d99a}
-      .hmb-seedance-shot-code-dialog{width:min(440px,calc(100vw - 28px));box-sizing:border-box;border:1px solid #526487;border-radius:10px;padding:16px;background:#101827;color:#e6edf7;font:14px system-ui;color-scheme:dark}
-      .hmb-seedance-shot-code-dialog::backdrop{background:#030712a0}.hmb-seedance-shot-code-dialog h2{margin:0;font-size:17px}
-      .hmb-seedance-shot-code-dialog label{display:grid;gap:5px}.hmb-seedance-shot-code-dialog input{box-sizing:border-box;width:100%;padding:8px;border:1px solid #526487;border-radius:5px;background:#0b1220;color:inherit;font:inherit}
+      .hmb-seedance-shot-code-dialog{position:fixed;inset:50% auto auto 50%;margin:0;transform:translate(-50%,-50%);width:520px;max-width:calc(100vw - 28px);max-height:calc(100dvh - 28px);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;border:1px solid #526487;border-radius:10px;padding:22px;background:#101827;color:#e6edf7;font:14px system-ui;color-scheme:dark}
+      .hmb-seedance-shot-code-dialog::backdrop{background:#030712a0}.hmb-seedance-shot-code-dialog h2{margin:0;font-size:21px}
+      .hmb-seedance-shot-code-dialog label{display:grid;gap:7px;margin-top:16px;font-weight:650}.hmb-seedance-shot-code-dialog input{box-sizing:border-box;width:100%;height:48px;padding:0 12px;border:1px solid #526487;border-radius:7px;background:#0b1220;color:inherit;font-family:inherit;font-size:18px}
       .hmb-seedance-shot-code-dialog [role=alert]{color:#fda4af}.hmb-seedance-shot-code-dialog [role=alert]:empty{display:none}
       .hmb-seedance-shot-code-dialog footer{display:flex;justify-content:flex-end;gap:7px;margin-top:14px}.hmb-seedance-shot-code-dialog button{padding:5px 11px;border:1px solid #526487;border-radius:5px;background:#1b293d;color:inherit;cursor:pointer}.hmb-seedance-shot-code-dialog button[type=submit]{background:#285479}.hmb-seedance-shot-code-dialog button:disabled{opacity:.55;cursor:wait}
+      .hmb-seedance-shot-run-notice{width:420px}.hmb-seedance-shot-run-notice p{font-size:16px;line-height:1.5;margin:0}
       /* HMB_PRODUCTION_SHOT_CODE_END */
       .hmb-seedance-preview-overlay{position:absolute;inset:0;z-index:24;display:flex;align-items:center;justify-content:center;padding:18px;pointer-events:none;color:#f8fafc;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif}
       .hmb-seedance-preview-overlay[data-mode="center"]{background:radial-gradient(circle at 50% 42%,rgba(30,41,59,.34),rgba(0,0,0,.76) 74%)}
@@ -923,7 +974,6 @@ function render(state) {
         <div class="hmb-seedance-shot__code" data-hmb-production-shot-code hidden>
           <span data-hmb-production-shot-code-label hidden></span>
           <button type="button" class="nodrag" data-hmb-edit-production-shot-code aria-haspopup="dialog" hidden>샷 번호 입력</button>
-          <span data-hmb-production-shot-code-notice title="${HMB_SEEDANCE_SHOT_CODE_NOTICE}">${HMB_SEEDANCE_SHOT_CODE_NOTICE}</span>
         </div>
         <span class="hmb-seedance-shot__number" data-seedance-shot-number data-hmb-shot-check="${hmbSeedanceShotComplete(state)}" title="${hmbSeedanceShotComplete(state) ? "렌더 완료" : ""}">${hmbSeedanceShotBadge(state)}</span>
         <span class="hmb-seedance-shot__progress" role="status" aria-live="polite">${hmbSeedanceShotProgress(state)}</span>
@@ -2743,6 +2793,7 @@ function refresh(container, props) {
   const select = root.querySelector?.(".hmb-seedance-shot__select");
   if (select) hmbSeedanceSyncShotSelect(select, state);
   hmbSeedanceSyncProductionShotCode(container, state, props);
+  hmbSeedanceSyncProductionShotRunError(container, state, props);
   const numberBadge = root.querySelector?.("[data-seedance-shot-number]");
   if (numberBadge) {
     setElementText(numberBadge, hmbSeedanceShotBadge(state));
@@ -3041,6 +3092,7 @@ function hmbNativeUiImplementation(container, props) {
   }
   compactHost(container);
   const initialState = hmbSeedanceShotState(resolved.props);
+  container.__hmbSeedanceProductionShotRunToken = hmbSeedanceProductionShotRunToken(resolved.props);
   container.innerHTML = render(initialState);
   syncLockedParameterRows(container, initialState);
   hmbSeedanceSyncProductionShotCode(container, initialState, resolved.props);
@@ -3221,6 +3273,8 @@ function hmbNativeUiImplementation(container, props) {
   container.addEventListener?.("pointerdown", stopInteriorSelection);
   const cleanup = () => {
     container.__hmbSeedanceProductionShotEditor?.close();
+    container.__hmbSeedanceProductionShotRunNotice?.close();
+    delete container.__hmbSeedanceProductionShotRunToken;
     editProductionShotCode?.removeEventListener("click", onProductionShotCode);
     nativeHeader.cleanup();
     syncLockedParameterRows(container, null);

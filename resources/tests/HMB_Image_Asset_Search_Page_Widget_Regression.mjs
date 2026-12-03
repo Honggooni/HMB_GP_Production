@@ -322,8 +322,25 @@ try{
   await answerView('owned');
   await editor.locator(`[data-asset-key="${linkedOwner.asset_library_id}"] [data-asset-edit]`).click();
   await editor.getByRole('dialog',{name:'Edit registration'}).waitFor();
+  await editor.evaluate(() => {
+    window.root.style.transformOrigin = "0 0";
+    window.root.style.transform = "translate(190px, 130px) scale(0.62)";
+    window.root.style.overflow = "hidden";
+  });
+  const passport = editor.locator("[data-registration-backdrop]:popover-open .asset-passport");
+  assert.equal(await passport.count(), 1, "The registration window uses the viewport top layer.");
+  const registration = await passport.boundingBox();
+  const screen = editor.viewportSize();
+  assert.ok(registration && Math.abs(registration.x + registration.width / 2 - screen.width / 2) <= 1);
+  assert.ok(Math.abs(registration.y + registration.height / 2 - screen.height / 2) <= 1);
   assert.match(await editor.locator('.passport-file').innerText(),/Partner Uploads\/add\/owned-link\.png/);
   await editor.getByRole('button',{name:'Cancel',exact:true}).click();
+  assert.equal(await passport.count(), 0);
+  await editor.evaluate(() => {
+    window.root.style.removeProperty("transform-origin");
+    window.root.style.removeProperty("transform");
+    window.root.style.removeProperty("overflow");
+  });
   await editor.locator(`[data-asset-key="${ownerRow.asset_library_id}"] [data-asset-edit]`).click();
   await editor.getByRole('dialog',{name:'Edit registration'}).waitFor();
   const remove = editor.locator('[data-registration-delete]');

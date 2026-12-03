@@ -941,7 +941,7 @@ class MyBoxController:
             shot_code_error = None
             if not refresh and not resume:
                 try:
-                    self.node._require_production_shot_code()
+                    self.node._require_production_shot_code(from_play=True)
                 except ValueError as exc:
                     # The journal or Final projection may still identify an existing job.
                     shot_code_error = exc
