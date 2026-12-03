@@ -161,14 +161,18 @@ def reopened(station_name, directory):
     # Opening a portable workflow can happen without an ImageAsset node. Resolve against
     # this workstation's catalog and verified site links, even when headquarters is offline.
     lookup = lib.registered_render_image_candidates
+    # Spawned Windows runners can retain an 8.3 TEMP spelling while lookup
+    # returns physical paths for the approved registrations.
+    hq_anchor = (hq / "CH" / "anchor.png").resolve(strict=True)
+    busan_anchor = (busan / "CH" / "anchor.png").resolve(strict=True)
     with patch.object(lib, "DEFAULT_PROJECTS_ROOT", catalog):
-        assert set(lookup("AnChOr.PNG", project_id="superwings12")) == {
-            hq / "CH" / "anchor.png", busan / "CH" / "anchor.png"}
+        observed = set(lookup("AnChOr.PNG", project_id="superwings12"))
+        assert observed == {hq_anchor, busan_anchor}, observed
         assert not lookup("anchor.png", project_id="katuri8", project_roots=(hq,))
         assert not lookup("../anchor.png", project_id="superwings12")
         assert not lookup("unregistered.png", project_id="superwings12")
     with patch.object(lib, "DEFAULT_PROJECTS_ROOT", root / "unmounted"):
-        assert lookup("anchor.png", project_id="superwings12") == (busan / "CH" / "anchor.png",)
+        assert lookup("anchor.png", project_id="superwings12") == (busan_anchor,)
     # Retain the saved Shot through unlink, reopen without the link, and relink.
     if station_name != "hq":
         return
