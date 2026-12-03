@@ -40,7 +40,7 @@ async def exercise(engine, phase, out):
     modules = {}
     names = {"HMBImageAssetLibrary", "HMBSoundLibrary", "HMBPromptLibrary", "HMBAgentLibrary", "HMBSeedanceGeneration", "HMBColorLUTLibrary"}
     engine.event_manager.initialize_queue()
-    with ExitStack() as guards:
+    with ExitStack() as guards, ExitStack() as flow_context:
         guards.enter_context(mock.patch.object(bootstrap, "_hmb_coordinate_environment_repair", return_value={"status": "test_guard"}))
         guards.enter_context(mock.patch.object(bootstrap, "_hmb_coordinate_native_editor_update", return_value={"status": "test_guard"}))
         guards.enter_context(mock.patch.object(bootstrap._Registration, "start_web_worker", lambda _self: None))
@@ -74,6 +74,11 @@ async def exercise(engine, phase, out):
                     raise AssertionError(description)
                 await asyncio.sleep(.025)
 
+        def select_subflow(name):
+            flow_context.close()
+            created = harness.send(engine, CreateFlowRequest(flow_name=name, parent_flow_name="Automatic Sound order 1"))
+            flow_context.enter_context(engine.context_manager.flow(created.flow_name))
+
         projects = out / "local-projects"
         expected_audio_roots = []
         flows = []
@@ -88,18 +93,13 @@ async def exercise(engine, phase, out):
                 stream.setnchannels(1); stream.setsampwidth(2); stream.setframerate(8000)
                 stream.writeframes(b"\x00\x08" * 2000)
             expected_audio_roots.append(str(audio_root.resolve()))
-            if hasattr(engine.context_manager, "pop_flow"):
-                while engine.context_manager.has_current_flow():
-                    engine.context_manager.pop_flow()
             flow_name = f"Automatic Sound order {index}"
             if index == 1:
                 ensured = harness.send(engine, EnsureWorkflowAndFlowRequest(flow_name=flow_name))
-                if getattr(ensured, "open_workflow", None) is not None:
+                if getattr(ensured, "workflow_id", None) and hasattr(engine, "bind_workflow"):
                     guards.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
             else:
-                created = harness.send(engine, CreateFlowRequest(flow_name=flow_name, parent_flow_name="Automatic Sound order 1", set_as_new_context=True))
-                if hasattr(engine, "bind_workflow"):
-                    guards.enter_context(engine.context_manager.flow(created.flow_name))
+                select_subflow(flow_name)
             nodes = {}
             order = ("HMBSoundLibrary", "HMBColorLUTLibrary", "HMBSeedanceGeneration", "HMBAgentLibrary", "HMBPromptLibrary", "HMBImageAssetLibrary") if sound_first else (
                 "HMBImageAssetLibrary", "HMBPromptLibrary", "HMBAgentLibrary", "HMBSeedanceGeneration", "HMBColorLUTLibrary", "HMBSoundLibrary")
@@ -186,12 +186,43 @@ async def exercise(engine, phase, out):
         assert flows[1]["HMBSoundLibrary"]._state_sound["project_root"] == expected_audio_roots[1]
         assert expected_audio_roots[0] != expected_audio_roots[1]
         harness.record("same_uuids_other_flow_keeps_independent_sound_project_catalog_and_tracks", provider_calls=0)
-        if hasattr(engine.context_manager, "pop_flow"):
-            while engine.context_manager.has_current_flow():
-                engine.context_manager.pop_flow()
-        created = harness.send(engine, CreateFlowRequest(flow_name="Cancelled Sound registration", parent_flow_name="Automatic Sound order 1", set_as_new_context=True))
-        if hasattr(engine, "bind_workflow"):
-            guards.enter_context(engine.context_manager.flow(created.flow_name))
+        select_subflow("Registration lifetime")
+        from griptape_nodes.retained_mode.engine import NO_WORKFLOW
+        from griptape_nodes.retained_mode.events import context_events
+        host_view = engine.current_workflow()
+        label = "Registration lifetime Sound"
+        def open_fixture_view(flow_name):
+            with engine.bind_workflow(NO_WORKFLOW):
+                result = harness.send(engine, EnsureWorkflowAndFlowRequest(flow_name=flow_name))
+            return engine.open_workflows.get(result.workflow_id)
+
+        multi_view = hasattr(context_events, "CloseWorkflowRequest")
+        retiring_view = open_fixture_view("Retiring Sound") if multi_view else host_view
+        with engine.bind_workflow(retiring_view):
+            retired = create("HMBSoundLibrary", label)
+            routing.schedule_post_registration_reconcile(retired)
+            routing.schedule_post_registration_reconcile(retired)
+            denied = engine.handle_request(DeleteNodeRequest(node_name=label, broadcast_result=False))
+            assert not denied.succeeded() and "[HMB_LIBRARY_REFRESH_ONLY]" in str(denied.result_details)
+            assert engine.node_manager.get_node_by_name(label) is retired and not retired._hmb_node_deleted
+            assert retired in routing._POST_REGISTRATION_PENDING
+        if multi_view:
+            # The same named registrations coexist until only the retiring tab closes.
+            assert retiring_view is not host_view
+            replacement = create("HMBSoundLibrary", label)
+            await harness.asend(engine, context_events.CloseWorkflowRequest(workflow_id=retiring_view.workflow_id))
+            assert engine.open_workflows.get(host_view.workflow_id) is host_view
+        else:
+            # The previous SDK has one active workflow and its editor uses HMB's workflow transition.
+            from _hmb_deletion_guard import HMBPrepareWorkflowTransitionRequest
+            flow_context.close()
+            await harness.asend(engine, HMBPrepareWorkflowTransitionRequest())
+            replacement_view = open_fixture_view("Replacement Sound")
+            guards.enter_context(engine.bind_workflow(replacement_view))
+            assert replacement_view.workflow_id != retiring_view.workflow_id
+            replacement = create("HMBSoundLibrary", label)
+        assert engine.open_workflows.find(retiring_view.workflow_id) is None
+        assert replacement.name == retired.name == label
         temp_image = create("HMBImageAssetLibrary", "Registration lifetime Image")
         image_module = modules["HMBImageAssetLibrary"]
         saved_image = image_module._load_project_catalog(projects, image_module._default_state(), use_shared_cache=False)
@@ -200,12 +231,6 @@ async def exercise(engine, phase, out):
             generation=1, shots=deepcopy(SHOTS[:2]), active_shot_uuid=SHOTS[0]["shot_uuid"])
         harness.send(engine, SetParameterValueRequest(node_name=temp_image.name, parameter_name=image_module.WIDGET_STATE_PARAMETER,
             value=json.dumps(saved_image, ensure_ascii=False), initial_setup=True))
-        retired = create("HMBSoundLibrary", "Registration lifetime Sound")
-        routing.schedule_post_registration_reconcile(retired)
-        routing.schedule_post_registration_reconcile(retired)
-        # No event-loop yield occurs between construction and deletion.
-        harness.send(engine, DeleteNodeRequest(node_name=retired.name))
-        replacement = create("HMBSoundLibrary", "Registration lifetime Sound")
         await settled(lambda: replacement._state_sound.get("project_root") == expected_audio_roots[0]
             and not replacement._state_sound.get("busy") and bool(replacement._state_sound.get("assets")),
             "The replacement Sound did not retain its own registered context")
@@ -214,7 +239,7 @@ async def exercise(engine, phase, out):
         assert retired not in routing._POST_REGISTRATION_PENDING and retired._worker is None
         assert retired._state_sound["tracks"] == [] and replacement._state_sound["tracks"] == []
         assert flows[0]["HMBSoundLibrary"]._state_sound["tracks"]
-        harness.record("duplicate_registration_and_deleted_same_name_sound_keep_exact_lifetime", provider_calls=0)
+        harness.record("protected_sound_and_closed_same_name_registration_keep_exact_lifetime", provider_calls=0)
         advanced.before_library_unregistered(schema, library)
 
 
@@ -226,7 +251,8 @@ def main():
     harness.exercise = exercise
     harness.PRODUCTS = ("HMBSoundLibrary.py", "HMBImageAssetLibrary.py", "HMBPromptLibrary.py", "HMBAgentLibrary.py",
         "HMBSeedanceGeneration.py", "HMBColorLUTLibrary.py", "_hmb_sound.py", "_hmb_shot_routing.py")
-    harness.run_phase("automatic", args.out.resolve(), expected_cases=("advanced_alias_automatic_sound_chain_without_save",))
+    harness.run_phase("automatic", args.out.resolve(), expected_cases=("advanced_alias_automatic_sound_chain_without_save",
+        "protected_sound_and_closed_same_name_registration_keep_exact_lifetime"))
     result = json.loads((args.out / "automatic-result.json").read_text("utf-8"))
     assert result["passed"]
     print("HMB Sound automatic advanced-library chain: PASS (both source orders; no Save, models, provider, or live graph)")
