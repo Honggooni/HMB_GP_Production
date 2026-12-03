@@ -66,6 +66,8 @@ class LocalPreflightTests(unittest.TestCase):
         active = ('channel', 'shot-3')
         images = {active: ('project:one', 'import:saved', 'project:two')}
         value._shot_identity = lambda: dict(channel_uuid=active[0], shot_uuid=active[1], shot_name='e001_s003')
+        value._hmb_shot_catalog_snapshot = {"channel_uuid": active[0],
+                                            "shots": [{"shot_uuid": active[1], "name": "e001_s003"}]}
         source = SimpleNamespace(_hmb_render_selected_image_uids=lambda channel, shot: images[(channel, shot)])
         edge = SimpleNamespace(target_node=value, source_node=source, source_parameter=SimpleNamespace(name='SHOT_ASSET_OUT'))
         dag = {}
@@ -229,6 +231,9 @@ class LocalPreflightTests(unittest.TestCase):
         value._hmb_requested_edit_shot = scope
         value._hmb_running_edit_shot = None
         value._shot_identity = lambda: dict(scope)
+        value._hmb_shot_catalog_snapshot = {"channel_uuid": scope["channel_uuid"],
+                                            "shots": [{"shot_uuid": "A", "name": "e001_s001"},
+                                                      {"shot_uuid": "B", "name": "e001_s002"}]}
         events = []
         async def finish_edit():
             self.assertIsNone(value._hmb_running_edit_shot)

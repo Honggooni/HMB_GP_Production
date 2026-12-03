@@ -18,6 +18,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
@@ -51,6 +52,7 @@ async def exercise(engine, directory):
     import HMBImageGeneration as target
     import _hmb_image_generation as protocol
     from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
+    from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
     from griptape_nodes.exe_types.core_types import ParameterMode
     from griptape_nodes.exe_types.node_types import SuccessFailureNode
     from griptape_nodes.files.file import File
@@ -60,7 +62,9 @@ async def exercise(engine, directory):
     from griptape_nodes.retained_mode.events.flow_events import (
         DeleteFlowRequest, DeserializeFlowFromCommandsRequest, SerializeFlowToCommandsRequest,
     )
-    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest, GetAllNodeInfoRequest
+    from griptape_nodes.retained_mode.events.node_events import (
+        CreateNodeRequest, GetAllNodeInfoRequest, SendNodeMessageRequest,
+    )
     from griptape_nodes.retained_mode.events.parameter_events import GetNodeElementDetailsRequest, SetParameterValueRequest
 
     buffer = io.BytesIO()
@@ -98,6 +102,8 @@ async def exercise(engine, directory):
             'max_reference_bytes': model['max_reference_bytes'], 'max_result_images': 32}
     caps = protocol.parse_capabilities(raw_capabilities)
     records, creates, refreshes, downloads = {}, [], [], []
+    create_started, release_create = Event(), Event()
+    generation_button_elements = {}
 
     class FixtureBroker:
         def __init__(self, node, *, server_url):
@@ -111,6 +117,9 @@ async def exercise(engine, directory):
 
         def create(self, invocation, *, is_alive):
             assert is_alive()
+            if not creates:
+                create_started.set()
+                assert release_create.wait(10), "Timed out waiting for the in-flight button check"
             checkpoint = self.node._checkpoint()
             assert checkpoint["client_request_id"] == invocation.client_request_id
             assert checkpoint["status"] == "submitting", "Request identity must be saved before create"
@@ -162,6 +171,33 @@ async def exercise(engine, directory):
     def attach(node):
         node._broker_factory = lambda **kwargs: FixtureBroker(node, **kwargs)
 
+    def check_generate_button(node, stage):
+        button = node.get_parameter_by_name("generate_image")
+        assert isinstance(button, ParameterButton) and not button.serializable
+        doc = send(engine, GetNodeElementDetailsRequest(node_name=node.name)).element_details
+        children = doc["children"]
+        names = [item.get("name") for item in children]
+        assert names.count("generate_image") == 1
+        assert names.index("generate_image") == names.index("prompt") + 1
+        actual = children[names.index("generate_image")]
+        assert actual["element_id"] == button.element_id and actual["type"] == "button"
+        assert actual["mode_allowed_property"] and actual["settable"]
+        opts = actual["ui_options"]
+        assert opts["button_label"] == "이미지 생성" and opts["state"] == "normal"
+        assert not opts.get("hide") and not opts.get("hide_property")
+        generation_button_elements[stage] = actual
+
+    def click_generate(node):
+        result = send(engine, SendNodeMessageRequest(node_name=node.name,
+            optional_element_name="generate_image", message_type="on_click", message=None))
+        assert result.response.label == "이미지 생성"
+        return str(result.result_details)
+
+    async def settle_click(node):
+        handles = tuple(node._button_futures)
+        assert len(handles) == 1, "The SDK must schedule only one background action"
+        await asyncio.wait_for(asyncio.wrap_future(handles[0]), timeout=12)
+
     def option(node, key, value=None, *, write=False):
         name = node._active_option_parameters[key]
         if write:
@@ -200,6 +236,7 @@ async def exercise(engine, directory):
                 node_name=f"Personal Image {slot}", specific_library_name=schema.name, initial_setup=True))
             node = engine.node_manager.get_node_by_name(created.node_name)
             if slot == 1:
+                check_generate_button(node, "new_blank")
                 saved_port = "model_option__ef0464c2349976ded3615dc4"
                 assert all(parameter.name != saved_port for parameter in node.parameters)
                 send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=saved_port,
@@ -210,6 +247,10 @@ async def exercise(engine, directory):
             assert not any("project" in name.lower() or "shot" in name.lower()
                            for name in node.parameter_values)
             attach(node)
+            if slot == 1:
+                assert "scheduled" in click_generate(node)
+                await settle_click(node)
+                assert not creates and not downloads and not node._checkpoint()
             await node._execute("connect")
             node.set_parameter_value("prompt", f"개별 이미지 입력 {slot}", initial_setup=True)
             node.set_parameter_value("output_file", str(directory / f"personal-{slot}.png"), initial_setup=True)
@@ -225,7 +266,18 @@ async def exercise(engine, directory):
             option(node, "use_google_image_search", slot % 2 == 0, write=True)
             if slot % 2:
                 node.set_parameter_value("model_id", "google/gemini-3-pro-image")
-            await node.aprocess()
+            if slot == 1:
+                check_generate_button(node, "new_ready")
+                assert "scheduled" in click_generate(node)
+                assert "no duplicate" in click_generate(node)
+                try:
+                    assert await asyncio.to_thread(create_started.wait, 6), "The ready click did not reach the synthetic Broker"
+                    assert "no duplicate" in click_generate(node)
+                finally:
+                    release_create.set()
+                await settle_click(node)
+            else:
+                await node.aprocess()
             assert len(creates) == slot, node.parameter_output_values.get("result_details")
             checkpoint = node._checkpoint()
             path = Path(checkpoint["saved_path"])
@@ -257,6 +309,7 @@ async def exercise(engine, directory):
         assert len({item["client_request_id"] for item in creates}) == 5
         assert len(set(item["prompt"] for item in creates)) == 5
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=ensured.flow_name))
+        assert "generate_image" not in repr(serialized.serialized_flow_commands), "The button must hydrate from the constructor"
         send(engine, DeleteFlowRequest(flow_name=None))
         before_counts = len(creates), len(refreshes), len(downloads)
         restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized.serialized_flow_commands))
@@ -298,20 +351,36 @@ async def exercise(engine, directory):
             assert assert_output(node, Path(path), task_id) == original
         assert len(creates) == len(downloads) == 5
         # A locked or deleted node must not perform a create, lookup or save.
-        node = next(iter(flow.nodes.values()))
+        node = flow.nodes[first_name]
+        check_generate_button(node, "reopened")
+        original_path, original_task, _checkpoint, original_file, *_ = expected[first_name]
         before_counts = len(creates), len(refreshes), len(downloads)
         node.lock = True
-        await node.aprocess()
+        assert "no duplicate" in click_generate(node)
+        assert not node._button_futures
+        assert before_counts == (len(creates), len(refreshes), len(downloads))
         node.lock = False
+        node.set_parameter_value("output_file", str(directory / "reopened-click.png"), initial_setup=True)
+        assert "scheduled" in click_generate(node)
+        await settle_click(node)
+        assert len(creates) == len(downloads) == 6
+        assert node._checkpoint()["task_id"] != original_task
+        assert identity(Path(original_path)) == original_file
+        before_counts = len(creates), len(refreshes), len(downloads)
         node.after_node_deleted()
-        await node.aprocess()
+        assert "no duplicate" in click_generate(node)
+        assert not node._button_futures
         assert before_counts == (len(creates), len(refreshes), len(downloads))
         assert not ATTEMPTS
+        if evidence_path := os.environ.get("HMB_IMAGE_GENERATION_BUTTON_EVIDENCE"):
+            Path(evidence_path).write_text(json.dumps(generation_button_elements, ensure_ascii=False), encoding="utf-8")
         print(json.dumps({"status": "PASS", "native_image_nodes": 5,
             "synthetic_creates": len(creates), "native_serialize_reopen": True,
             "same_task_retrievals": len(refreshes), "local_saves": len(downloads),
             "legacy_alias_and_canonical_edges_restored": len(preserved_edges),
             "per_model_options_resolution_and_native_structure_restored": True,
+            "generate_button": {"native_element": True, "below_prompt": True, "empty_prompt_creates": 0,
+                "ready_and_reopened_creates": 2, "duplicate_scheduled_and_inflight": 0, "locked_or_deleted": 0},
             "network_requests": 0, "paid_generation": False, "user_workflow_changes": 0}, sort_keys=True))
     finally:
         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)

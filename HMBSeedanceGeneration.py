@@ -692,6 +692,8 @@ SHOT_AUTOCLAIM_ENABLED_PARAMETER = "HMB_SHOT_AUTOCLAIM_ENABLED"
 SEEDANCE_EXECUTION_MODE_METADATA = "hmb_seedance_execution_mode"
 PRODUCTION_SHOT_CODES_METADATA = "hmb_production_shot_codes"
 PRODUCTION_SHOT_CODE_REQUIRED = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
+PRODUCTION_BOUND_SHOT_CODE_REQUIRED = "ImageAsset Library에서 이 샷의 이름을 수정하세요. " + PRODUCTION_SHOT_CODE_REQUIRED
+PRODUCTION_SHOT_CATALOG_WAITING = "ImageAsset Library의 샷 연결이 확인된 후 생성할 수 있습니다."
 SEEDANCE_EXECUTION_MODE_SCHEMA = "hmb-seedance-execution-mode"
 SEEDANCE_MODE_SELECTION_SCHEMA = "hmb-seedance-mode-selection"
 SHOT_SELECTOR_PARAMETER = "shot_selector"
@@ -952,11 +954,12 @@ def _pending_render_shot(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
     return _generated_video_origin(checkpoint.get("generation_origin"))
 
 
-def _production_shot_name(value: Any) -> str:
+def _production_shot_name(value: Any, *, allow_compact: bool = False) -> str:
     if not isinstance(value, str):
         return ""
     name = value.strip()
-    match = re.match(r"^[eE]([0-9]{3})_[sS]([0-9]{3})(?![0-9])", name)
+    separator = "_?" if allow_compact else "_"
+    match = re.match(rf"^[eE]([0-9]{{3}}){separator}[sS]([0-9]{{3}})(?![0-9])", name)
     if not match or re.search(r'[<>:"|*\x7f-\x9f\ud800-\udfff]|\.$', name) or _review._public_shot_name(name) != name:
         return ""
     return f"e{match[1]}_s{match[2]}" + name[match.end():]
@@ -6865,6 +6868,16 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         identity = self._shot_identity()
         return identity if identity.get("channel_uuid") and identity.get("shot_uuid") else {}
 
+    @staticmethod
+    def _hmb_seedance_catalog_shot(catalog: Any, channel: str, shot: str) -> Mapping[str, Any] | None:
+        if not channel or not shot or not isinstance(catalog, dict) or catalog.get("channel_uuid") != channel:
+            return None
+        rows = catalog.get("shots")
+        if not isinstance(rows, list):
+            return None
+        matches = [row for row in rows if isinstance(row, dict) and row.get("shot_uuid") == shot]
+        return matches[0] if len(matches) == 1 and isinstance(matches[0].get("name"), str) else None
+
     def _hmb_seedance_execution_mode(self) -> str:
         intent = self._hmb_seedance_mode_intent()
         if intent.get("mode") == "only":
@@ -6874,9 +6887,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         identity = self._shot_identity()
         if intent.get("mode") == "shot":
             catalog = getattr(self, "_hmb_shot_catalog_snapshot", None)
-            matched = (isinstance(catalog, dict) and catalog.get("channel_uuid") == intent["channel_uuid"]
-                       and any(isinstance(row, dict) and row.get("shot_uuid") == intent["shot_uuid"]
-                               for row in catalog.get("shots", [])))
+            matched = self._hmb_seedance_catalog_shot(catalog, intent["channel_uuid"], intent["shot_uuid"]) is not None
             return "shot" if (matched and all(identity.get(key) == intent[key] for key in ("channel_uuid", "shot_uuid"))) else "waiting"
         if identity.get("channel_uuid") and identity.get("shot_uuid"):
             return "shot"
@@ -6916,17 +6927,42 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if controller is not None:
             controller.invalidate()
 
-    def _production_shot_code(self, identity: Mapping[str, Any]) -> str:
-        attached = _production_shot_name(identity.get("shot_name"))
-        if attached:
-            return attached
+    def _production_shot_code(self, identity: Mapping[str, Any], *, catalog: dict[str, Any] | None = None) -> str:
+        mode = self._hmb_seedance_execution_mode()
+        channel, shot = identity.get("channel_uuid"), identity.get("shot_uuid")
+        if channel and shot and mode == "shot":
+            selected = self._shot_identity()
+            if channel != selected["channel_uuid"] or shot != selected["shot_uuid"]:
+                return ""
+            catalog = getattr(self, "_hmb_shot_catalog_snapshot", None) if catalog is None else catalog
+            row = self._hmb_seedance_catalog_shot(catalog, channel, shot)
+            return _production_shot_name(row["name"], allow_compact=True) if row else ""
+        if mode != "only" or channel or shot:
+            return ""
         codes = (getattr(self, "metadata", None) or {}).get(PRODUCTION_SHOT_CODES_METADATA)
         return _production_shot_name(codes.get(_production_shot_scope(identity))) if isinstance(codes, dict) else ""
+
+    def _hmb_seedance_production_code_mode(self) -> str:
+        mode = self._hmb_seedance_execution_mode()
+        if mode == "shot":
+            identity = self._shot_identity()
+            catalog = getattr(self, "_hmb_shot_catalog_snapshot", None)
+            if self._hmb_seedance_catalog_shot(catalog, identity["channel_uuid"], identity["shot_uuid"]) is None:
+                return "waiting"
+        return mode
+
+    @staticmethod
+    def _production_shot_code_notice(mode: str) -> str:
+        if mode == "only":
+            return PRODUCTION_SHOT_CODE_REQUIRED
+        if mode == "shot":
+            return PRODUCTION_BOUND_SHOT_CODE_REQUIRED
+        return PRODUCTION_SHOT_CATALOG_WAITING
 
     def _require_production_shot_code(self) -> str:
         code = self._production_shot_code(self._shot_identity())
         if not code:
-            raise ValueError(PRODUCTION_SHOT_CODE_REQUIRED)
+            raise ValueError(self._production_shot_code_notice(self._hmb_seedance_production_code_mode()))
         return code
 
     def _accept_production_shot_code(self, request: Any, fields: Mapping[str, Any]) -> None:
@@ -6936,6 +6972,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 or type(request["expected_revision"]) is not int
                 or request["expected_revision"] != fields["execution_mode_state_revision"]
                 or request["expected_instance"] != fields["execution_mode_instance"]
+                or fields["execution_mode"] != "only"
                 or not fields["production_shot_code_editable"]
                 or any(request[key] != identity[key] for key in ("channel_uuid", "shot_uuid"))
                 or self._generation_run_active.is_set()):
@@ -6943,8 +6980,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         code = _production_shot_name(request["code"])
         if not code and request["code"] != "":
             return
-        if identity["shot_uuid"]:
-            _shot_routing.assert_shot_editable(self, identity["channel_uuid"], identity["shot_uuid"])
         metadata = dict(self.metadata or {})
         previous = metadata.get(PRODUCTION_SHOT_CODES_METADATA)
         codes = dict(previous) if isinstance(previous, dict) else {}
@@ -6957,15 +6992,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     def _hmb_seedance_mode_widget_fields(self) -> dict[str, Any]:
         intent = self._hmb_seedance_mode_intent()
-        mode = self._hmb_seedance_execution_mode()
+        mode = self._hmb_seedance_production_code_mode()
         pending = self._hmb_seedance_requested_shot_identity()
-        # A legacy bound UUID absent from the UI catalog is a pending Shot,
-        # never evidence that the user explicitly chose independent Only.
-        catalog = getattr(self, "_hmb_shot_catalog_snapshot", None)
-        if mode == "shot" and (not isinstance(catalog, dict)
-                or catalog.get("channel_uuid") != pending.get("channel_uuid")
-                or not any(row.get("shot_uuid") == pending.get("shot_uuid") for row in catalog.get("shots", []) if isinstance(row, dict))):
-            mode = "waiting"
         requested = ("shot" if intent.get("mode") == "invalid" else intent.get("mode")) or ("shot" if pending else "only" if mode == "only" else "auto")
         fields = {"execution_mode": mode, "requested_mode": requested,
                   "execution_mode_revision": intent.get("revision", 0),
@@ -6974,7 +7002,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                                    "number": pending.get("shot_number", 1), "name": str(pending.get("shot_name") or "")[:128]}}
         identity = self._shot_identity()
         fields["production_shot_code"] = "" if mode == "waiting" else self._production_shot_code(identity)
-        fields["production_shot_code_editable"] = mode != "waiting" and not _production_shot_name(identity["shot_name"])
+        fields["production_shot_code_editable"] = mode == "only"
+        fields["production_shot_code_notice"] = self._production_shot_code_notice(mode)
         key = json.dumps(fields, sort_keys=True, ensure_ascii=False)
         if key != getattr(self, "_hmb_mode_state_key", None):
             self._hmb_mode_state_key = key
@@ -10707,7 +10736,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return True
 
     def _hmb_preflight_row(self, expected: dict[str, Any], *, nodes: dict[str, Any], source: Any = None,
-            source_snapshot: Any = None, source_issue: str = "") -> dict[str, Any]:
+            source_snapshot: Any = None, source_issue: str = "", source_catalog: dict[str, Any] | None = None) -> dict[str, Any]:
         self._hmb_flow_media_reads = {}
         direct_media_reads = {}
         bound = bool(expected.get("shot_uuid"))
@@ -10719,8 +10748,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         params = self._hmb_preflight_parameters(bound=bound)
         analysis_cache_unavailable = False
         sparse = bool(params["resume_generation_id"] or params["draft_action"] == DRAFT_ACTION_FINAL)
-        if not params["resume_generation_id"] and not self._production_shot_code(expected):
-            issue("production_shot_code", PRODUCTION_SHOT_CODE_REQUIRED)
+        if not params["resume_generation_id"] and not self._production_shot_code(expected, catalog=source_catalog):
+            issue("production_shot_code", self._production_shot_code_notice(self._hmb_seedance_production_code_mode()))
         row.update(model=MODEL_DISPLAY_NAME_BY_ID.get(params["model_id"], "알 수 없는 모델"),
             task="기존 Task 조회" if params["resume_generation_id"] else "Draft Final" if sparse else params["task"] if params["task"] in TASK_STORAGE_CHOICES else "알 수 없는 작업",
             resolution=params["resolution"] if params["resolution"] in {item for values in MODEL_RESOLUTIONS.values() for item in values} else "확인 필요")
@@ -10947,7 +10976,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     continue
                 node = matches[0]
                 try:
-                    row = node._hmb_preflight_row(expected, nodes=nodes, source=source, source_snapshot=snapshot, source_issue=source_issue)
+                    row = node._hmb_preflight_row(expected, nodes=nodes, source=source, source_snapshot=snapshot,
+                                                  source_issue=source_issue, source_catalog=catalog)
                 except Exception:
                     row = {"number": shot["number"], "name": shot["name"], "generator": str(node.name)[:128], "status": "error",
                         "media": {}, "connections": {}, "issues": [self._hmb_preflight_issue("row_unavailable", "이 Shot의 현재 입력을 읽지 못했습니다. 다른 Shot은 계속 점검했습니다.")]}
@@ -17502,7 +17532,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 else:
                     await self._refresh_async(from_active_run=True)
                 return
-            if not str(self.get_parameter_value("resume_generation_id") or "").strip():
+            if (not str(self.get_parameter_value("resume_generation_id") or "").strip()
+                    and self._hmb_seedance_production_code_mode() in {"only", "shot"}):
                 try:
                     self._require_production_shot_code()
                 except ValueError as exc:

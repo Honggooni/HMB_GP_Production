@@ -65,7 +65,7 @@ _MODEL_SETTINGS_SCHEMA = "hmb-image-model-settings-v1"
 _CORE_SETTINGS = ("task", "ratio", "image_size", "output_format")
 _BUILTIN_PROFILES = {item.provider + "/" + item.model_id: item for item in BUILTIN_IMAGE_MODEL_PROFILES}
 _NANO_BANANA_21_KEY = "google/" + NANO_BANANA_21_ID
-_NANO_BANANA_21_LABEL = "나노바나나 2.1"
+_NANO_BANANA_21_LABEL = "nanobanana 2.1"
 _FIXED_MODEL_LABELS = {key: item.display_name for key, item in _BUILTIN_PROFILES.items()}
 _FIXED_MODEL_LABELS[_NANO_BANANA_21_KEY] = _NANO_BANANA_21_LABEL
 
@@ -120,6 +120,8 @@ class HMBImageGeneration(SuccessFailureNode):
         self.add_parameter(ParameterString(name="prompt", default_value="", multiline=True,
             placeholder_text="Describe the image, or the changes to your reference images...",
             allowed_modes=_PARAM_MODES, ui_options={"display_name": "Prompt"}))
+        self.add_parameter(ParameterButton(name="generate_image", label="이미지 생성",
+            icon="image", serializable=False, on_click=self._on_generate))
         self.add_parameter(ParameterList(name="reference_images", type="ImageUrlArtifact",
             input_types=["ImageUrlArtifact", "ImageArtifact", "str", "list", "list[ImageArtifact]", "list[ImageUrlArtifact]"],
             default_value=[], allowed_modes={ParameterMode.INPUT},
@@ -363,13 +365,14 @@ class HMBImageGeneration(SuccessFailureNode):
             active = next((model for model in capabilities.models
                 if model.provider == "google" and model.model_id == NANO_BANANA_21_ID), None) if capabilities else None
             if active is None or not capabilities.enabled or not active.enabled or not active.credential_ready:
-                self._publish("broker_status", "나노바나나 2.1 · Broker 모델 활성화 및 API 키 확인 필요")
+                self._publish("broker_status", f"{_NANO_BANANA_21_LABEL} · Broker 모델 활성화 및 API 키 확인 필요")
                 return
         if capabilities is None:
             self._publish("broker_status", "Server image adapter / API key registration pending")
             return
         ready = [model for model in capabilities.models if model.enabled and model.credential_ready]
-        names = ", ".join(model.display_name for model in ready)
+        names = ", ".join(_NANO_BANANA_21_LABEL if model.provider == "google" and model.model_id == NANO_BANANA_21_ID
+                          else model.display_name for model in ready)
         self._publish("broker_status", f"Ready: {names}" if capabilities.enabled and ready else
             "Maintenance queue: acceptance only; generation will be revalidated after reopening"
             if getattr(capabilities, "_queue_admission", None) is not None else
@@ -778,6 +781,9 @@ class HMBImageGeneration(SuccessFailureNode):
     def _on_connect(self, _button: Any, details: Any) -> NodeMessageResult:
         return self._schedule("connect", details)
 
+    def _on_generate(self, _button: Any, details: Any) -> NodeMessageResult:
+        return self._schedule("run", details)
+
     def _on_retrieve(self, _button: Any, details: Any) -> NodeMessageResult:
         return self._schedule("retrieve", details)
 
@@ -857,12 +863,12 @@ class HMBImageGeneration(SuccessFailureNode):
             if item.provider == inputs["provider"] and item.model_id == inputs["model_id"]]
         if inputs["provider"] == "google" and inputs["model_id"] == NANO_BANANA_21_ID:
             if not models:
-                raise ImageGenerationError("나노바나나 2.1 모델이 현재 Broker에 등록되지 않았습니다.", code="IMAGE_MODEL_REQUIRED")
+                raise ImageGenerationError(f"{_NANO_BANANA_21_LABEL} 모델이 현재 Broker에 등록되지 않았습니다.", code="IMAGE_MODEL_REQUIRED")
             model = models[0]
             if not capabilities.enabled or not model.enabled:
-                raise ImageGenerationError("나노바나나 2.1 모델이 현재 Broker에서 비활성화되어 있습니다.", code="IMAGE_MODEL_DISABLED")
+                raise ImageGenerationError(f"{_NANO_BANANA_21_LABEL} 모델이 현재 Broker에서 비활성화되어 있습니다.", code="IMAGE_MODEL_DISABLED")
             if not model.credential_ready:
-                raise ImageGenerationError("나노바나나 2.1 모델의 Broker API 키가 준비되지 않았습니다.", code="IMAGE_CREDENTIAL_NOT_READY")
+                raise ImageGenerationError(f"{_NANO_BANANA_21_LABEL} 모델의 Broker API 키가 준비되지 않았습니다.", code="IMAGE_CREDENTIAL_NOT_READY")
             if model.provider_request_contract == GOOGLE_NATIVE_CONTRACT:
                 inputs.update(task="image-to-image" if has_references else "text-to-image",
                     output_format="native", provider_request_contract=GOOGLE_NATIVE_CONTRACT)

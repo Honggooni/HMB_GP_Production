@@ -399,7 +399,7 @@ class PersonalImageNodeTests(unittest.TestCase):
 
     def test_model_display_names_keep_exact_saved_and_wire_ids(self):
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
-        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2", "나노바나나 2.1"])
+        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2", "nanobanana 2.1"])
         canonical = self.node.get_parameter_by_name("model_id")
         self.assertTrue(canonical.hide)
         self.assertTrue(canonical.hide_property)
@@ -425,7 +425,7 @@ class PersonalImageNodeTests(unittest.TestCase):
 
     def test_nano_banana_21_retains_exact_choice_and_requires_live_readiness(self):
         model_id = "gemini-nano-banana-2.1"
-        label = "나노바나나 2.1"
+        label = "nanobanana 2.1"
         self.node.set_parameter_value("image_model", label)
         self.authored()
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
@@ -433,7 +433,8 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.node = self.reopen_options_node(self.node)
         self.assertEqual(self.node.get_parameter_value("image_model"), label)
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
-        self.assertIn("활성화 및 API 키 확인 필요", self.node.parameter_output_values["broker_status"])
+        self.assertIn(f"{label} · Broker 모델 활성화 및 API 키 확인 필요",
+            self.node.parameter_output_values["broker_status"])
 
         raw = deepcopy(LEGACY_RAW_CAPABILITIES)
         model = dict(raw["models"][0], model_id=model_id, display_name="Broker-provided model name")
@@ -446,7 +447,10 @@ class PersonalImageNodeTests(unittest.TestCase):
                     self.run_node()
                     prepare.assert_not_called()
                 self.assertFalse(self.backend.created)
-                self.assertIn(expected, self.node.get_parameter_value("result_details"))
+                details = self.node.get_parameter_value("result_details")
+                self.assertIn(expected, details)
+                self.assertIn(label, details)
+                self.assertNotIn(model["display_name"], details)
                 self.assertIn(label, self.node._choices["image_model"].choices)
                 self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
 
@@ -457,7 +461,8 @@ class PersonalImageNodeTests(unittest.TestCase):
                 self.backend.capabilities = protocol.parse_capabilities(native_contract(advertised) if native else advertised)
                 self.run_node(action="connect")
                 self.assertEqual(self.node.get_parameter_value("image_model"), label)
-                self.assertIn("Ready:", self.node.parameter_output_values["broker_status"])
+                self.assertEqual(self.node.parameter_output_values["broker_status"], f"Ready: {label}")
+                self.assertNotIn(model["display_name"], self.node._choices["image_model"].choices)
                 self.run_node()
                 self.assert_success()
                 payload = self.backend.created[-1].payload()
@@ -496,6 +501,9 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana 2")
         self.node.set_parameter_value("model_id", "google/gemini-3-pro-image", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
+        self.node.set_parameter_value("model_id", "google/gemini-nano-banana-2.1", initial_setup=True)
+        self.assertEqual(self.node.get_parameter_value("image_model"), "nanobanana 2.1")
+        self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-nano-banana-2.1")
         self.node.set_parameter_value("model_id", "future-provider/not-advertised", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("image_model"), "future-provider/not-advertised")
         self.assertFalse(self.backend.created)

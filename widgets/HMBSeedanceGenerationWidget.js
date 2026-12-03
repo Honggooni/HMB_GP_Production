@@ -528,6 +528,9 @@ export function hmbSeedanceShotState(props) {
   if (typeof source.production_shot_code_editable === "boolean") {
     state.production_shot_code_editable = source.production_shot_code_editable;
   }
+  if (typeof source.production_shot_code_notice === "string") {
+    state.production_shot_code_notice = source.production_shot_code_notice;
+  }
   return state;
 }
 
@@ -714,20 +717,22 @@ function hmbSeedanceProductionShotScope(state) {
 }
 
 function hmbSeedanceCanEditProductionShotCode(state, props) {
-  return state.production_shot_code_editable === true && Boolean(state.execution_mode_instance)
+  return state.execution_mode === "only" && state.production_shot_code_editable === true && Boolean(state.execution_mode_instance)
     && !props?.disabled && !hmbSeedanceShotWaiting(state) && !hmbSeedanceShotLocked(state);
 }
 
 function hmbSeedanceSyncProductionShotCode(container, state, props) {
   const group = container.querySelector?.("[data-hmb-production-shot-code]");
   if (!group) return;
-  const code = state.production_shot_code || "";
-  const editable = state.production_shot_code_editable === true;
+  const code = hmbSeedanceShotWaiting(state) ? "" : state.production_shot_code || "";
+  const editable = state.execution_mode === "only" && state.production_shot_code_editable === true;
+  const noticeText = state.selection_request ? "" :
+    state.production_shot_code_notice || (editable ? HMB_SEEDANCE_SHOT_CODE_NOTICE : "");
   const button = group.querySelector("[data-hmb-edit-production-shot-code]");
   const label = group.querySelector("[data-hmb-production-shot-code-label]");
   const notice = group.querySelector("[data-hmb-production-shot-code-notice]");
   const editor = container.__hmbSeedanceProductionShotEditor;
-  group.toggleAttribute("hidden", !code && !editable);
+  group.toggleAttribute("hidden", !code && !editable && !noticeText);
   button.toggleAttribute("hidden", !editable);
   button.toggleAttribute("disabled", !hmbSeedanceCanEditProductionShotCode(state, props));
   const action = code ? "샷 번호 변경" : "샷 번호 입력";
@@ -737,7 +742,9 @@ function hmbSeedanceSyncProductionShotCode(container, state, props) {
   label.toggleAttribute("hidden", !code);
   setElementText(label, code);
   if (label.title !== code) label.title = code;
-  notice.toggleAttribute("hidden", Boolean(code));
+  notice.toggleAttribute("hidden", Boolean(code) || !noticeText);
+  setElementText(notice, noticeText);
+  if (notice.title !== noticeText) notice.title = noticeText;
   if (editor && (editor.scope !== hmbSeedanceProductionShotScope(state) || button.disabled || button.hidden
       || editor.requested === code)) editor.close();
 }
@@ -772,9 +779,7 @@ function hmbSeedanceOpenProductionShotCode(container, button) {
   } };
   container.__hmbSeedanceProductionShotEditor = editor;
   clear.hidden = !state.production_shot_code;
-  const compact = /^e([0-9]{3})s([0-9]{3})(?![0-9])/i;
-  input.value = state.production_shot_code || (compact.test(state.shot.name)
-    ? hmbSeedanceNormalizeProductionShotCode(state.shot.name.replace(compact, "e$1_s$2")) : "");
+  input.value = state.production_shot_code || "";
   const reportFailure = () => {
     if (container.__hmbSeedanceProductionShotEditor !== editor) return;
     clearTimeout(watchdog);

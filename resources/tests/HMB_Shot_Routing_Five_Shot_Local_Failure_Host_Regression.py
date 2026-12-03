@@ -59,6 +59,8 @@ async def exercise(engine, phase, out):
         native_agent_module = importlib.import_module(agents._BaseAgent.__module__)
         guard.enter_context(mock.patch.object(native_agent_module, "resolve_cloud_api_key", return_value="offline-fixture-not-a-credential"))
         state = base.create_project(images, out / "fixture-media")
+        for shot in state["shot_routing"]["shots"]:
+            shot["name"] = f"e001_s{shot['number']:03d}"
         ensured = host.send(engine, EnsureWorkflowAndFlowRequest(flow_name="FiveShotAdmissionIsolation"))
         if getattr(ensured, "open_workflow", None) is not None:
             guard.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
@@ -117,7 +119,6 @@ async def exercise(engine, phase, out):
                     draft_action=t.DRAFT_ACTION_OFF, resume_generation_id="").items():
                 node.set_parameter_value(key, value, initial_setup=True)
             node._hmb_commit_seedance_mode(shot["shot_uuid"])
-            set_test_shot_code(node, t, f"e001_s{shot['number']:03d}")
         original_intents = [deepcopy(node.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]) for node in generators]
         exact_sources = {shot["shot_uuid"]: list(shot["selected_source_uids"]) for shot in shots}
         trace = []

@@ -76,8 +76,8 @@ class Node(base.Node):
         self._hmb_shot_catalog_snapshot = {'schema': 'hmb-shot-routing-catalog', 'version': 1,
             'publisher_instance_uuid': PUBLISHER, 'channel_uuid': CHANNEL,
             'generation': 1, 'metadata_sha256': 'a'*64,
-            'shots': [{'shot_uuid': SHOT_A, 'number': 1, 'name': 'Shot 1', 'revision': 1},
-                      {'shot_uuid': SHOT_B, 'number': 2, 'name': 'Shot 2', 'revision': 1}]}
+            'shots': [{'shot_uuid': SHOT_A, 'number': 1, 'name': 'e001_s001', 'revision': 1},
+                      {'shot_uuid': SHOT_B, 'number': 2, 'name': 'e001_s002', 'revision': 1}]}
         self.bind(shot_uuid=SHOT_A if shot else '')
 
     def bind(self, *, channel=CHANNEL, shot_uuid=SHOT_A, number=1, name=None):
@@ -85,10 +85,11 @@ class Node(base.Node):
         self.parameter_values.update({t.SHOT_CHANNEL_UUID_PARAMETER: channel if enabled else '',
             t.SHOT_UUID_PARAMETER: shot_uuid if enabled else '',
             t.SHOT_NUMBER_PARAMETER: number if enabled else 0,
-            t.SHOT_NAME_PARAMETER: name or (f'Shot {number}' if enabled else t.SHOT_ONLY_LABEL),
+            t.SHOT_NAME_PARAMETER: name or (f'e001_s{number:03d}' if enabled else t.SHOT_ONLY_LABEL),
             t.SHOT_SELECTOR_PARAMETER: f'Shot {number}' if enabled else t.SHOT_ONLY_LABEL})
-        from _hmb_seedance_shot_code_fixture import set_test_shot_code
-        set_test_shot_code(self, t, f"e001_s{number:03d}")
+        if not enabled:
+            from _hmb_seedance_shot_code_fixture import set_test_shot_code
+            set_test_shot_code(self, t, f"e001_s{number:03d}")
 
     def _runtime_node_is_live(self, *, require_registered=False):
         return self.live and not getattr(self, '_hmb_node_deleted', False)
@@ -171,7 +172,7 @@ class DraftShotTests(unittest.TestCase):
         node = Node()
         origin = node._capture_generated_video_origin()
         self.assertEqual(origin, {'channel_uuid': CHANNEL, 'shot_uuid': SHOT_A,
-            'source_node_instance_id': SOURCE_INSTANCE, 'number': 1, 'name': 'Shot 1'})
+            'source_node_instance_id': SOURCE_INSTANCE, 'number': 1, 'name': 'e001_s001'})
         node.bind(shot_uuid=SHOT_B, number=2)
         self.assertEqual(node._capture_generated_video_origin()['shot_uuid'], SHOT_B)
         node.bind(shot_uuid='')

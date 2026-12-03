@@ -51,7 +51,12 @@ def graph():
         node=object.__new__(t.HMBSeedanceGeneration);node.name=f"Generator opaque {9-n}";node.metadata={"node_type":"HMBSeedanceGeneration"}
         node.metadata[t.PRODUCTION_SHOT_CODES_METADATA] = {t._production_shot_scope({}): "e101_s009"}
         node.values={"model_id":t.MODEL_NAME_SEEDANCE_2_5,"prompt":"PRIVATE AUTHORED PROMPT MUST NEVER APPEAR", "resolution":"480p","duration":4,"ratio":"16:9","output_format":"mov","output_file":f"opaque_result_{n}.mov"}
-        node.subscription=subscription(n);node.get_parameter_value=lambda name,node=node:node.values.get(name)
+        node.subscription=subscription(n)
+        node._hmb_shot_catalog_snapshot=deepcopy(catalog)
+        shot_parameters={t.SHOT_CHANNEL_UUID_PARAMETER:"channel_uuid",t.SHOT_UUID_PARAMETER:"shot_uuid",
+                         t.SHOT_NUMBER_PARAMETER:"shot_number",t.SHOT_NAME_PARAMETER:"shot_name"}
+        node.get_parameter_value=lambda name,node=node: (node.subscription.get(shot_parameters[name])
+            if name in shot_parameters else node.values.get(name))
         node._hmb_shot_channel_subscription=lambda node=node:deepcopy(node.subscription)
         node._get_list_input=lambda name,node=node:list(node.values.get(name,[]))
         node._list_input_is_authoritative=lambda name:True

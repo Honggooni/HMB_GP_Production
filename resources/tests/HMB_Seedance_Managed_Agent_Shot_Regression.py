@@ -61,11 +61,12 @@ class Manager:
 class Node(fixture.Node):
     _assert_agent_result_available = t.HMBSeedanceGeneration._assert_agent_result_available
 
-    def __init__(self, manager, channel, shot):
-        super().__init__()
+    def __init__(self, manager, catalog, shot):
+        super().__init__({**fixture.params(),
+            t.SHOT_CHANNEL_UUID_PARAMETER: catalog["channel_uuid"], t.SHOT_UUID_PARAMETER: shot["shot_uuid"],
+            t.SHOT_NUMBER_PARAMETER: shot["number"], t.SHOT_NAME_PARAMETER: shot["name"]})
+        self._hmb_shot_catalog_snapshot = self._validate_shot_catalog_snapshot(catalog)
         self.manager = manager
-        self.subscription = {"enabled": True, "channel_uuid": channel, "shot_uuid": shot,
-                             "shot_number": 1, "shot_name": "Authored name"}
         self.values["prompt"] = "AUTHOR TEXT MUST STAY"
         self.values["resolution"] = "480p"
         self._hmb_managed_agent_request = None
@@ -79,8 +80,9 @@ class Node(fixture.Node):
     def _reconcile_shared_shot_routing(self, **_kwargs):
         return {"ok": True}
 
-    def _hmb_shot_channel_subscription(self):
-        return deepcopy(self.subscription)
+    @property
+    def subscription(self):
+        return self._hmb_shot_channel_subscription()
 
     def _resolve_exact_shot_generation_inputs(self, params):
         if self.invalid_project:
@@ -104,7 +106,12 @@ class ManagedShotTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.channel = str(uuid4())
         self.manager = Manager()
-        self.nodes = [Node(self.manager, self.channel, str(uuid4())) for _ in range(5)]
+        shots = [{"shot_uuid": str(uuid4()), "number": number, "name": f"e202_s{number:03d}", "revision": 1}
+                 for number in range(1, 6)]
+        metadata = {"channel_uuid": self.channel, "generation": 1, "shots": shots}
+        self.catalog = {**metadata, "schema": "hmb-shot-routing-catalog", "version": 1,
+                        "publisher_instance_uuid": str(uuid4()), "metadata_sha256": Node._canonical_sha256(metadata)}
+        self.nodes = [Node(self.manager, self.catalog, shot) for shot in shots]
 
     async def asyncTearDown(self):
         while fixture.TEMPORARIES:
@@ -194,8 +201,8 @@ class ManagedShotTests(unittest.IsolatedAsyncioTestCase):
             node._assert_agent_result_available(record["text"], allow_resume=False)
 
     async def test_two_generators_same_shot_keep_their_own_request_tickets(self):
-        first, second = self.nodes[:2]
-        second.subscription = deepcopy(first.subscription)
+        first = self.nodes[0]
+        second = Node(self.manager, self.catalog, self.catalog["shots"][0])
         await first._prepare_managed_agent_shot()
         first._assert_agent_result_available()
         first_token = first._hmb_expected_agent_result
