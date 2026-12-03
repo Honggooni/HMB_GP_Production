@@ -93,7 +93,7 @@ class Tw:
     account = types.SimpleNamespace(get=lambda ids, fields: read('account', 'get', {}, [{'account.id': account, 'account.entity': 'fixture-login', 'account.name': 'Synthetic Artist'}]))
     project = types.SimpleNamespace(
         get_id=lambda filters: read('project', 'get_id', {'sign_filter_array': filters}, [row['project.id'] for row in visible_projects()]),
-        get=lambda ids, fields: read('project', 'get', {}, [row for row in visible_projects() if row['project.id'] in ids]))
+        get=lambda ids, fields: read('project', 'get', {'ids': ids}, [row for row in visible_projects() if row['project.id'] in ids]))
     class task:
         @staticmethod
         def fields_and_str(db, module):
@@ -119,7 +119,7 @@ class Adapter:
     def __init__(self, *args, **kwargs): pass
     def init_poolmanager(self, *args, **kwargs): pass
 
-def query(binding=None, project_key='superwings12', cgt_project_id=None):
+def query(binding=None, project_key='superwings12', cgt_project_id=None, *, restore_path=False, after_read=None):
     global session
     session = Session()
     sdk = types.SimpleNamespace(tw=Tw, G_tw_http_ip='192.168.200.18:8383', G_cgtw_session=session)
@@ -128,8 +128,11 @@ def query(binding=None, project_key='superwings12', cgt_project_id=None):
     with tempfile.TemporaryDirectory(prefix='hmb-cgt-synthetic-') as directory:
         (Path(directory)/'cgtw2.py').write_text('# synthetic SDK marker', 'utf-8')
         with mock.patch.dict(os.environ, {'HMB_CGT_SDK_PATH': directory}), mock.patch.dict(sys.modules, modules):
-            return cgt._read_own({'project_id': project_key, 'binding': binding, 'cgt_project_id': cgt_project_id,
-                                  'project_db': 'untrusted-ui-database'})
+            request = {'project_id': project_key, 'binding': binding, 'cgt_project_id': cgt_project_id,
+                       'project_db': 'untrusted-ui-database'}
+            if restore_path:
+                request['restore_path'] = restore_path
+            return cgt._read_own(request, _after_read=after_read)
 
 snapshot = query()
 assert snapshot['status'] == 'ready' and len(snapshot['tasks']) == 5
@@ -284,6 +287,98 @@ assert query()['status'] == 'OWNERSHIP_CHANGED'
 source_changes.clear()
 checks += 2
 
+# Restore proves the current visible project's own identities independently of
+# the saved GUID. Renamed labels and status drift do not rewrite saved data.
+legacy = deepcopy(binding)
+legacy['project_identity'] = 'p:/projects/ai_ct_image/superwings12'
+legacy['members'][0]['status'] = 'Wait'
+unchanged_legacy = deepcopy(legacy)
+project_rows = visible_projects()
+project_rows[0]['project.full_name'] = '같은 프로젝트의 새 표시 이름'
+
+
+def restore_with_projects(value, rows):
+    with mock.patch.dict(globals(), {'visible_projects': lambda: rows}):
+        return query(value, restore_path=True)
+
+
+restore_start = len(calls)
+with mock.patch.object(Tw.account, 'get', side_effect=lambda *_args: read('account', 'get', {}, [
+        {'account.id': account, 'account.entity': 'same-account-new-label', 'account.name': '새 표시 이름'}])):
+    restored = restore_with_projects(legacy, project_rows)
+assert restored['status'] == 'ready' and restored['tls_verified'] and restored['hostname_verified']
+assert restored['project']['id'] == project_id and restored['account_id'] == account
+assert [(row['controller'], row['method']) for row in calls[restore_start:]] == [
+    ('account', 'get'), ('project', 'get_id'), ('project', 'get'), ('task', 'get_id'), ('task', 'get')]
+assert calls[restore_start + 2]['ids'] == [project_id, other_project_id]
+assert calls[restore_start + 3]['sign_filter_array'][-1] == [
+    'task.id', 'in', [row['cgt_task_id'] for row in legacy['members']]]
+assert any(row['status'] == 'Work' and row['task_id'] == legacy['members'][0]['cgt_task_id'] for row in restored['tasks'])
+assert legacy == unchanged_legacy
+checks += 7
+
+
+def rejected_restore(expected_status, value=legacy):
+    start = len(calls)
+    denied = query(value, restore_path=True)
+    assert denied['status'] == expected_status and denied['tasks'] == []
+    assert not any(row['controller'] == 'task' for row in calls[start:])
+
+
+changed = deepcopy(legacy)
+changed['cgt_account_id'] = changed['cgt_scope']['account_id'] = guid()
+rejected_restore('SOURCE_CHANGED', changed)
+for key, value in (('project_id', other_project_id), ('project_db', 'proj_fixture_other'),
+                   ('origin', 'https://other-verified-origin.example')):
+    changed = deepcopy(legacy)
+    changed['cgt_scope'][key] = value
+    rejected_restore('SOURCE_CHANGED', changed)
+for key in ('account_id', 'project_id', 'pipeline_id', 'project_db', 'origin'):
+    incomplete = deepcopy(legacy)
+    incomplete['cgt_scope'].pop(key)
+    rejected_restore('INVALID_BINDING', incomplete)
+with mock.patch.object(Tw.login, 'is_login', return_value=False):
+    rejected_restore('LOGIN_REQUIRED')
+with mock.patch.object(Tw.account, 'get', return_value=[{'account.id': guid()}]):
+    rejected_restore('LOGIN_REQUIRED')
+ambiguous = visible_projects()
+ambiguous[1]['project.entity'] = 'SUPErwings12'
+with mock.patch.dict(globals(), {'visible_projects': lambda: ambiguous}):
+    rejected_restore('PROJECT_UNAVAILABLE')
+label_only = visible_projects()
+label_only[0].update({'project.entity': 'foreign_entity', 'project.full_name': 'superwings12'})
+with mock.patch.dict(globals(), {'visible_projects': lambda: label_only}):
+    rejected_restore('PROJECT_UNAVAILABLE')
+with mock.patch.object(Tw.project, 'get', return_value=visible_projects()[:1]):
+    rejected_restore('SOURCE_SCHEMA')
+duplicate_task = deepcopy(legacy)
+duplicate_task['members'][1]['cgt_task_id'] = duplicate_task['members'][0]['cgt_task_id']
+rejected_restore('INVALID_BINDING', duplicate_task)
+with mock.patch.object(Tw.task, 'get_id', return_value=[guid()]), mock.patch.object(Tw.task, 'get') as task_read:
+    assert query(legacy, restore_path=True)['status'] == 'SOURCE_CHANGED'
+    task_read.assert_not_called()
+after_read = mock.Mock(side_effect=AssertionError('Restore must never allow a CGT write callback'))
+start = len(calls)
+assert query(legacy, restore_path=True, after_read=after_read)['status'] == 'INVALID_BINDING'
+assert query(legacy, restore_path=True, cgt_project_id=project_id)['status'] == 'INVALID_BINDING'
+assert query(restore_path=True)['status'] == 'INVALID_BINDING'
+after_read.assert_not_called()
+assert len(calls) == start
+with mock.patch.object(Tw.project, 'get', side_effect=lambda *_args: read('task', 'get', {}, [])):
+    try:
+        query(legacy, restore_path=True)
+    except ValueError as exc:
+        assert str(exc) == 'READ_SCOPE_REJECTED'
+    else:
+        raise AssertionError('Project discovery touched tasks before restore ownership proof')
+assert not any(row['controller'] == 'task' for row in calls[start:])
+with mock.patch.dict(source_changes, {'task.account_id': guid()}):
+    assert query(legacy, restore_path=True)['status'] == 'OWNERSHIP_CHANGED'
+with mock.patch.dict(source_changes, {'shot.id': guid()}):
+    rejected(lambda: query(legacy, restore_path=True))
+assert legacy == unchanged_legacy
+checks += 23
+
 # Child request never forwards provider/Broker secrets or reuses a login token.
 with mock.patch.dict(os.environ, {'GT_CLOUD_API_KEY': 'fixture-secret', 'NO_PROXY': 'unsafe.example'}):
     with mock.patch.object(cgt.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0, stdout=json.dumps(snapshot).encode())) as run:
@@ -291,7 +386,16 @@ with mock.patch.dict(os.environ, {'GT_CLOUD_API_KEY': 'fixture-secret', 'NO_PROX
         args = run.call_args.kwargs
         assert 'GT_CLOUD_API_KEY' not in args['env'] and args['env']['NO_PROXY'] == '127.0.0.1,localhost,::1'
         assert '-I' in run.call_args.args[0] and args['stderr'] == subprocess.DEVNULL
-        assert 'token' not in json.loads(args['input'])
+        assert json.loads(args['input']) == {'project_id': 'superwings12', 'cgt_project_id': None, 'binding': None}
+        run.reset_mock()
+        assert cgt.catalog('superwings12', binding=legacy, restore_path=True)['status'] == 'ready'
+        assert json.loads(run.call_args.kwargs['input']) == {
+            'project_id': 'superwings12', 'cgt_project_id': None, 'binding': legacy, 'restore_path': True}
+        run.reset_mock()
+        assert cgt.catalog('superwings12', restore_path=True)['status'] == 'INVALID_BINDING'
+        assert cgt.catalog('superwings12', binding=legacy, cgt_project_id=project_id, restore_path=True)['status'] == 'INVALID_BINDING'
+        assert cgt.catalog('superwings12', binding=legacy, restore_path='true')['status'] == 'INVALID_BINDING'
+        run.assert_not_called()
     with mock.patch.object(cgt.subprocess, 'run', side_effect=subprocess.TimeoutExpired('fixture', 40)) as run:
         assert cgt.catalog('superwings12')['status'] == 'TIMEOUT' and run.call_count == 1
 checks += 5

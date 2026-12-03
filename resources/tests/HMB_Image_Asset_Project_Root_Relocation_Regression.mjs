@@ -55,8 +55,8 @@ assert.equal(widget.hmbNormalizeImageAssetState({}).catalog_root,next);
 assert.match(source,/const nativePath = hmbRelocateImageProjectPath\(nativeProjectRootValue\(container\)\)/);
 console.log('ImageAsset UI share relocation, saved state and native-root echo: PASS');
 
-// Preserve the complete authenticated CGT forest while replacing only a
-// retired address of the same project. The root may already be canonical.
+// Preserve the CGT forest's durable scope even when its catalog address
+// changes. A live host marker allows local dialog validation only.
 const cgtFixture = (root) => {
   let state = widget.hmbNormalizeImageAssetState({ ...structuredClone(raw), project_root: root });
   const account = crypto.randomUUID(), pipeline = crypto.randomUUID();
@@ -89,16 +89,31 @@ for (const previousRoot of [old + '/superwings12', share + '/Ai_Ct_image/superwi
     saved.project_root = savedRoot;
     saved.shot_hierarchy.project_identity = previousRoot.toLowerCase();
     const untouched = JSON.stringify(saved), restored = widget.hmbNormalizeImageAssetState(JSON.parse(untouched));
-    assert.deepEqual(restored.shot_hierarchy, expected.shot_hierarchy);
+    assert.deepEqual(restored.shot_hierarchy, saved.shot_hierarchy);
     assert.deepEqual(restored.shot_routing, expected.shot_routing);
+    assert.deepEqual(restored.assets, expected.assets);
     assert.equal(restored.project_uid, expected.project_uid);
     assert.equal(restored.project_cache_uid, expected.project_cache_uid);
     assert.deepEqual(widget.hmbNormalizeImageAssetState(JSON.parse(JSON.stringify(restored))), restored);
-    assert.deepEqual(widget.hmbValidateHierarchyRouting(restored.shot_hierarchy, restored.shot_routing), expected.shot_hierarchy);
-    const reconfirm = structuredClone(restored.shot_hierarchy); reconfirm.revision += 1;
-    assert.deepEqual(widget.hmbApplyShotHierarchyEdit(restored, { schema: 'hmb-shot-hierarchy-edit', version: 1,
+    assert.deepEqual(widget.hmbValidateHierarchyRouting(restored.shot_hierarchy, restored.shot_routing), saved.shot_hierarchy);
+    const identity = canonicalRoot.toLowerCase();
+    const reconfirm = { ...structuredClone(restored.shot_hierarchy), project_identity: identity,
+      revision: restored.shot_hierarchy.revision + 1 };
+    const request = { schema: 'hmb-shot-hierarchy-edit', version: 1,
       expected_generation: restored.shot_routing.generation, expected_binding_revision: restored.shot_hierarchy.revision,
-      removed_member_ids: [], binding: reconfirm }), restored);
+      removed_member_ids: [], binding: reconfirm };
+    assert.throws(() => widget.hmbApplyShotHierarchyEdit(restored, request));
+    const wrongMarker = widget.hmbNormalizeImageAssetState({ ...restored, cgt_restored_project_identity: identity + '_foreign' });
+    assert.equal(Object.hasOwn(wrongMarker, 'cgt_restored_project_identity'), false);
+    assert.throws(() => widget.hmbApplyShotHierarchyEdit(wrongMarker, request));
+    const verified = widget.hmbNormalizeImageAssetState({ ...restored, cgt_restored_project_identity: identity });
+    assert.equal(verified.cgt_restored_project_identity, identity);
+    assert.deepEqual(verified.shot_hierarchy, saved.shot_hierarchy);
+    assert.equal(widget.hmbShotHierarchyEditStructure(restored).binding.project_identity, saved.shot_hierarchy.project_identity);
+    const expectedStructure = widget.hmbShotHierarchyEditStructure(verified);
+    assert.equal(expectedStructure.binding.project_identity, identity,
+      'The browser command must agree with the live host projection when comparing edit structure.');
+    assert.deepEqual(widget.hmbApplyShotHierarchyEdit(verified, { ...request, expected_structure: expectedStructure }), verified);
     assert.equal(JSON.stringify(saved), untouched);
     hierarchyCases += 1;
   }
@@ -115,7 +130,22 @@ for (const previousRoot of [old + '/superwings12', share + '/Ai_Ct_image/superwi
     hierarchyCases += 1;
   }
 }
-console.log(`ImageAsset UI CGT v2 hierarchy relocation/5-slot identity/reopen/foreign scope: PASS (${hierarchyCases} cases)`);
+const manual = cgtFixture(show);
+const manualBinding = manual.shot_hierarchy;
+const manualIds = new Map(manualBinding.members.map((row) => [row.member_id, 'manual:' + row.manual_uuid]));
+Object.assign(manualBinding, { version: 1, cgt_account_id: null, project_identity: (old + '/superwings12').toLowerCase() });
+delete manualBinding.cgt_scope;
+for (const row of manualBinding.members) {
+  Object.assign(row, { member_id: manualIds.get(row.member_id), origin: 'manual',
+    parent_id: manualIds.get(row.parent_id) ?? null, cgt_task_id: null, artist: null, status: null });
+  delete row.cgt_identity;
+}
+const movedManual = widget.hmbNormalizeImageAssetState({ ...manual, cgt_restored_project_identity: show.toLowerCase() });
+assert.deepEqual(movedManual.shot_hierarchy, { ...manualBinding, project_identity: show.toLowerCase() });
+assert.deepEqual(movedManual.shot_routing, manual.shot_routing);
+assert.equal(Object.hasOwn(movedManual, 'cgt_restored_project_identity'), false);
+hierarchyCases += 1;
+console.log(`ImageAsset UI CGT v2 durable five-slot scope, live dialog marker and local manual relocation: PASS (${hierarchyCases} cases)`);
 
 // A scan deliberately clears project_id/UID/cache until the backend resolves
 // authority. Its catalog name is display evidence only, never a replacement ID.

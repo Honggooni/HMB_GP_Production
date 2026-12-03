@@ -4,6 +4,8 @@ Synthetic private graph only. Reuses the existing native lifecycle fixture so
 the Prompt, Standard Agent adapter and Generator boundaries stay identical.
 """
 from __future__ import annotations
+import asyncio
+from contextlib import ExitStack
 from copy import deepcopy
 import json
 import os
@@ -146,13 +148,56 @@ async def exercise(engine):
             serialized_node_commands=deepcopy(serialized.serialized_node_commands)))
         assert recreated.succeeded(), recreated.result_details
         restored_node = engine.node_manager.get_node_by_name(recreated.node_name)
-        restored = engine.handle_request(SetParameterValueRequest(node_name=restored_node.name,
-            parameter_name=image.WIDGET_STATE_PARAMETER, value=saved, initial_setup=True))
-        assert restored.succeeded(), restored.result_details
-        loaded = image._normalize_state(restored_node.get_parameter_value(image.WIDGET_STATE_PARAMETER))
-        assert loaded['shot_hierarchy'] == reopened['shot_hierarchy']
-        assert [row['shot_uuid'] for row in loaded['shot_routing']['shots']] == [row['shot_uuid'] for row in native.SHOTS]
-        assert loaded['shot_routing']['channel_uuid'] == native.CHANNEL
+        expected = deepcopy(reopened)
+        with ExitStack() as restore_fixtures:
+            if is_cgt_fixture:
+                import _hmb_cgt as cgt
+
+                old_root = 'P:/projects/Ai_Ct_image/superwings12'
+                new_root = 'P:/projects/superwings12/Ai_Ct_image'
+                expected.update(project_id='superwings12', project_root=old_root)
+                expected['shot_hierarchy']['project_identity'] = old_root.casefold()
+                scope = expected['shot_hierarchy']['cgt_scope']
+                read = restore_fixtures.enter_context(mock.patch.object(cgt, 'catalog', return_value={
+                    'schema': cgt.SCHEMA, 'version': 1, 'status': 'ready', 'account_id': cgt_account,
+                    'origin': scope['origin'], 'tls_verified': True, 'hostname_verified': True, 'can_bind': True,
+                    'project': {'id': cgt_project, 'database': scope['project_db'], 'entity': 'superwings12'},
+                    'tasks': [{'task_id': row['cgt_task_id'], 'identity': row['cgt_identity'],
+                               'source_name': row['source_name'], 'artist': row['artist'],
+                               'pipeline_id': cgt_pipeline, 'status': 'Wait'} for row in members],
+                }))
+                write = restore_fixtures.enter_context(mock.patch.object(cgt, 'start_own_wait_after_commit',
+                    side_effect=AssertionError('Cold restore must never change a CGT task')))
+            restored = engine.handle_request(SetParameterValueRequest(node_name=restored_node.name,
+                parameter_name=image.WIDGET_STATE_PARAMETER, value=json.dumps(expected), initial_setup=True))
+            assert restored.succeeded(), restored.result_details
+            loaded = image._normalize_state(restored_node.get_parameter_value(image.WIDGET_STATE_PARAMETER))
+            assert loaded['shot_hierarchy'] == expected['shot_hierarchy']
+            assert [row['shot_uuid'] for row in loaded['shot_routing']['shots']] == [row['shot_uuid'] for row in native.SHOTS]
+            assert loaded['shot_routing']['channel_uuid'] == native.CHANNEL
+            if is_cgt_fixture:
+                assert loaded['project_root'] == new_root
+                assert not read.called
+                assert restored_node._hmb_shot_hierarchy_snapshot(native.CHANNEL, native.SHOTS[0]['shot_uuid']) == {}
+                projected = {**loaded['shot_hierarchy'], 'project_identity': new_root.casefold()}
+                for _ in range(150):
+                    if restored_node._hmb_shot_hierarchy_snapshot(native.CHANNEL, native.SHOTS[0]['shot_uuid']) == projected:
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    raise AssertionError(f'Restored CGT binding did not become active; reads={read.call_count}')
+                assert read.call_count == 1 and read.call_args.args == ('superwings12',)
+                assert read.call_args.kwargs['binding'] == expected['shot_hierarchy']
+                assert read.call_args.kwargs['restore_path'] is True
+                write.assert_not_called()
+                for shot in native.SHOTS:
+                    assert restored_node._hmb_shot_hierarchy_snapshot(native.CHANNEL, shot['shot_uuid']) == projected
+                after = restored_node._current_state()
+                assert after['shot_hierarchy'] == expected['shot_hierarchy']
+                assert after['shot_routing'] == loaded['shot_routing']
+                assert after['cgt_work_start_notice'] == loaded['cgt_work_start_notice']
+                assert restored_node._catalog_page_projection(after)['cgt_restored_project_identity'] == new_root.casefold()
+                print('PASS native cold reopen asynchronously verifies the CGT path; five slots and stored status unchanged')
     assert json.dumps(receipts, sort_keys=True) == before
     # The same SDK property setter used by the desktop +Shot dialog must
     # admit another shot while the first Generator owns its render lock.

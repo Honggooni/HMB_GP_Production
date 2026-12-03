@@ -43,7 +43,7 @@ from _hmb_image_asset_sites import (
     site_profiles, verify_folder_identity, image_execution_workspace,
 )
 from _hmb_node_controls import add_project_folder_parameter, add_site_folder_parameter
-from _hmb_project import project_display_name
+from _hmb_project import project_display_name, project_from_asset_payload
 
 
 def _load_hmb_common():
@@ -5139,6 +5139,34 @@ def _default_state() -> Dict[str, Any]:
     return state
 
 
+def _cgt_path_restore_candidate(state: Dict[str, Any]) -> tuple[str, str, Dict[str, Any]] | None:
+    """Find a recognized path move. Saved catalog data supplies no authority."""
+    current = _hmb_shot_routing.hierarchy_project_key(state)
+    project_root = _clean(state.get("project_root"))
+    authored_project = _clean(state.get("project_id"))
+    if not project_root or not authored_project:
+        return None
+    try:
+        binding = _hmb_shot_routing.validate_shot_hierarchy_routing(
+            state.get("shot_hierarchy"), state["shot_routing"],
+        )
+        if (not binding.get("cgt_scope") or not binding.get("cgt_account_id")
+                or binding["project_identity"] == current):
+            return None
+        moved_root = _relocate_image_project_path(binding["project_identity"])
+        selected_root = _relocate_image_project_path(project_root)
+        if (_hmb_shot_routing.hierarchy_project_key({"project_root": moved_root})
+                != _hmb_shot_routing.hierarchy_project_key({"project_root": selected_root})):
+            return None
+        project_id = project_from_asset_payload({"project_id": authored_project,
+            "project_root": project_root}, default_legacy=False)["project_id"]
+        if authored_project.casefold() != project_id:
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return current, project_id, binding
+
+
 def _normalize_state(value: Any) -> Dict[str, Any]:
     source = _parse_mapping(value)
     state = _default_state()
@@ -5342,7 +5370,17 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
     state["image_bash_active"] = source.get("image_bash_active") is True
     state["image_bash_workspace_request"] = _normalize_image_bash_workspace_request(source.get("image_bash_workspace_request"))
     binding = state["shot_hierarchy"]
-    if binding and binding["project_identity"]:
+    if binding.get("cgt_account_id"):
+        saved_root = source.get("project_root")
+        current = _hmb_shot_routing.hierarchy_project_key(state)
+        if isinstance(saved_root, str) and saved_root and binding["project_identity"] == current:
+            saved_key = _hmb_shot_routing.hierarchy_project_key({"project_root": saved_root})
+            if saved_key != current and _hmb_shot_routing.hierarchy_project_key({
+                    "project_root": _project_root_text(saved_root)}) == current:
+                # Older widgets could relabel the binding before the saved
+                # catalog path moved. Retain that remaining migration evidence.
+                binding["project_identity"] = saved_key
+    if binding and binding["project_identity"] and not binding.get("cgt_account_id"):
         previous_identity = binding["project_identity"]
         previous_key = _hmb_shot_routing.hierarchy_project_key({"project_root": previous_identity})
         canonical_identity = _relocate_image_project_path(previous_identity).replace("\\", "/").rstrip("/").lower()
@@ -11159,6 +11197,7 @@ class HMBImageAssetLibrary(DataNode):
         }:
             self._hmb_fresh_registration_scan_key = ""
         if initial_setup and param_name == WIDGET_STATE_PARAMETER:
+            self._forget_cgt_path_restore()
             self._hmb_publication_cursor_restore_pending = True
             self._accept_widget_state_baseline(value)
         if (
@@ -11208,6 +11247,7 @@ class HMBImageAssetLibrary(DataNode):
             self._current_state()
         )
         self._reconcile_hmb_shot_routing(identity)
+        self._schedule_cgt_path_restore()
         return bool(
             identity
             and (
@@ -11903,11 +11943,91 @@ class HMBImageAssetLibrary(DataNode):
         binding = _hmb_shot_routing.validate_shot_hierarchy_routing(
             state.get("shot_hierarchy"), state["shot_routing"]
         )
+        binding = HMBImageAssetLibrary._cgt_binding_for_active_path(self, state, binding)
         if (not binding or binding["channel_uuid"] != channel_uuid
                 or binding["project_identity"] != _hmb_shot_routing.hierarchy_project_key(state)
                 or not any(row["gp_shot_uuid"] == shot_uuid for row in binding["members"])):
             return {}
         return copy.deepcopy(binding)
+
+    def _cgt_binding_for_active_path(self, state: Dict[str, Any], binding: Dict[str, Any]) -> Dict[str, Any]:
+        proof = getattr(self, "_hmb_cgt_restore_authority", None)
+        if not proof or not binding:
+            return binding
+        candidate = _cgt_path_restore_candidate(state)
+        if candidate is not None and candidate == proof and candidate[2] == binding:
+            return {**binding, "project_identity": candidate[0]}
+        return binding
+
+    def _with_verified_cgt_path(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        # The view grants no permission to persist the move. Explicit CGT
+        # edits still follow the existing fresh confirmation transaction.
+        binding = state.get("shot_hierarchy", {})
+        projected = self._cgt_binding_for_active_path(state, binding)
+        return {**state, "shot_hierarchy": projected} if projected is not binding else state
+
+    def _forget_cgt_path_restore(self) -> None:
+        self._hmb_cgt_restore_epoch = getattr(self, "_hmb_cgt_restore_epoch", 0) + 1
+        self._hmb_cgt_restore_attempt = None
+        self._hmb_cgt_restore_authority = None
+
+    def _schedule_cgt_path_restore(self) -> None:
+        state = self._current_state()
+        candidate = _cgt_path_restore_candidate(state)
+        if candidate is None:
+            return
+        epoch = getattr(self, "_hmb_cgt_restore_epoch", 0)
+        attempt = (epoch, self._thumbnail_runtime_id(state), candidate)
+        if attempt == getattr(self, "_hmb_cgt_restore_attempt", None):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                from griptape_nodes.retained_mode.engine import has_current_engine
+                from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+                loop = GriptapeNodes.EventManager().event_loop if has_current_engine() else None
+            except (ImportError, AttributeError):
+                loop = None
+        if loop is None or not loop.is_running():
+            return
+        self._hmb_cgt_restore_attempt = attempt
+        owner_ref = weakref.ref(self)
+
+        def start() -> None:
+            owner = owner_ref()
+            if owner is None or getattr(owner, "_hmb_cgt_restore_attempt", None) != attempt:
+                return
+            if not owner._scan_owner_is_current():
+                owner._hmb_cgt_restore_attempt = None
+                return
+            request_id = str(uuid.uuid4())
+            owner._request_cgt_read({"operation": "cgt_path_restore", "session_id": request_id,
+                "request_id": request_id, "runtime_instance_id": attempt[1], "project_identity": candidate[0]},
+                path_restore=(epoch, candidate))
+
+        loop.call_soon_threadsafe(start)
+
+    def _accept_cgt_path_restore(self, state: Dict[str, Any], candidate: tuple[str, str, Dict[str, Any]],
+                                 result: Dict[str, Any]) -> bool:
+        import _hmb_cgt
+
+        if not candidate or candidate != _cgt_path_restore_candidate(state):
+            return False
+        self._hmb_cgt_restore_authority = None
+        if (not isinstance(result, dict) or result.get("schema") != _hmb_cgt.SCHEMA
+                or type(result.get("version")) is not int or result["version"] != 1
+                or result.get("tls_verified") is not True or result.get("hostname_verified") is not True
+                or result.get("can_bind") is not True):
+            return False
+        try:
+            _hmb_cgt.verify_binding(candidate[2], candidate[1], result, refresh_status=True)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+        # Keep the original path in the workflow so another account or a new
+        # session must establish ownership independently on its next open.
+        self._hmb_cgt_restore_authority = copy.deepcopy(candidate)
+        return True
 
     @staticmethod
     def _hmb_shot_subscription_value(routing: Dict[str, Any]) -> Dict[str, Any]:
@@ -12190,12 +12310,15 @@ class HMBImageAssetLibrary(DataNode):
             # retained callback also handles pending results and cache hits;
             # none of those routes may revisit a project path or write a file.
         try:
-            return self._publish_state(normalized_state, normalized=True)
+            published = self._publish_state(normalized_state, normalized=True)
         except TypeError as exc:
             # Compatibility for legacy monkey-patched publication stubs.
             if "normalized" not in str(exc):
                 raise
-            return self._publish_state(normalized_state)
+            published = self._publish_state(normalized_state)
+        if _cgt_path_restore_candidate(normalized_state) is not None:
+            self._schedule_cgt_path_restore()
+        return published
 
     @staticmethod
     def _widget_revision_pair(value: Any) -> tuple[int, int] | None:
@@ -12250,6 +12373,13 @@ class HMBImageAssetLibrary(DataNode):
             raw = self._canonical_workspace_edit(raw, None if privileged else raw.get(IMAGE_BASH_WORKSPACE_EDIT_KEY))
         if raw.get("schema") == STATE_SCHEMA and raw.get("shot_hierarchy_request"):
             return self._prepare_shot_hierarchy_edit(raw, raw["shot_hierarchy_request"])
+        if raw.get("schema") == STATE_SCHEMA and not privileged:
+            base = _parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", ""))
+            retained = base.get("shot_hierarchy") or {}
+            if (retained.get("cgt_account_id") and raw.get("shot_hierarchy") != retained
+                    and any(retained.get("project_identity") != _hmb_shot_routing.hierarchy_project_key(snapshot)
+                            for snapshot in (base, raw))):
+                raise ValueError("CGT 연결은 현재 계정과 프로젝트 확인 없이 변경할 수 없습니다.")
         if raw.get("schema") == STATE_SCHEMA and isinstance(raw.get("catalog_page"), dict):
             # The page contains every selected row and a window of browse rows.
             # Merge its selection intent before restoring the full catalog.
@@ -12487,6 +12617,8 @@ class HMBImageAssetLibrary(DataNode):
                         tuple((row["shot_uuid"], row["number"], row["name"]) for row in shots))
         image_order = tuple(tuple(row["selected_source_uids"]) for row in shots)
         previous = getattr(self, "_hmb_sound_edit_projection", None)
+        if previous is not None and any(previous[0][i] != sound_roster[i] for i in (0, 2, 4, 5)):
+            self._forget_cgt_path_restore()
         if previous != (sound_roster, image_order):
             self._hmb_sound_unchanged_image_request_id = None
             if previous is not None and previous[0] == sound_roster and not (
@@ -13650,6 +13782,10 @@ class HMBImageAssetLibrary(DataNode):
         # The retained tree repeats every asset ID. The widget derives its
         # folder tree from folders/counts, so never copy that full export here.
         dto = {key: value for key, value in state.items() if key not in {"assets", "catalog_page", "tree"}}
+        binding = state.get("shot_hierarchy", {})
+        projected = self._cgt_binding_for_active_path(state, binding)
+        if projected is not binding:
+            dto["cgt_restored_project_identity"] = projected["project_identity"]
         dto.update(shot_status if shot_status is not None else _hmb_shot_routing.source_shot_status_fields(self, state, require_render=True))
         cached = page.get("cached_thumbnails", {})
         dto["assets"] = [
@@ -16141,12 +16277,18 @@ class HMBImageAssetLibrary(DataNode):
                 current["cgt_work_start_notice"] = notice
             self._publish_state(current, preserve_outputs=True)
 
-    def _request_cgt_read(self, request: Dict[str, Any]) -> None:
+    def _request_cgt_read(self, request: Dict[str, Any], *, path_restore: tuple | None = None) -> None:
         """One bounded worker, newest pending intent, host-loop-only publication."""
         current = self._current_state()
         if (request.get("runtime_instance_id") != self._thumbnail_runtime_id(current)
                 or request.get("project_identity") != _hmb_shot_routing.hierarchy_project_key(current)
                 or not request.get("session_id") or not request.get("request_id")):
+            return
+        if request.get("operation") == "cgt_path_restore":
+            if (path_restore is None or not path_restore[1]
+                    or path_restore != (getattr(self, "_hmb_cgt_restore_epoch", 0), _cgt_path_restore_candidate(current))):
+                return
+        elif path_restore is not None:
             return
         if not hasattr(self, "_hmb_cgt_lock"):
             self._hmb_cgt_lock = threading.RLock()
@@ -16157,6 +16299,10 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_cgt_session = None
             self._hmb_cgt_cancel = threading.Event()
         with self._hmb_cgt_lock:
+            if path_restore is not None and self._hmb_cgt_session is not None:
+                # Never replace a user's open CGT chooser with a background read.
+                self._hmb_cgt_restore_attempt = None
+                return
             if request["operation"] == "cgt_cancel":
                 if request["session_id"] != self._hmb_cgt_session:
                     return
@@ -16165,9 +16311,15 @@ class HMBImageAssetLibrary(DataNode):
                 self._hmb_cgt_session = None
                 self._hmb_cgt_pending = None
                 self._hmb_cgt_ready = None
+                self._schedule_cgt_path_restore()
                 return
+            if (path_restore is None and self._hmb_cgt_session is not None
+                    and self._hmb_cgt_session == getattr(self, "_hmb_cgt_restore_session", None)):
+                self._hmb_cgt_restore_session = None
+                self._hmb_cgt_restore_attempt = None
             command = request.get("hierarchy_request")
             if request["operation"] == "cgt_confirm":
+                current = self._with_verified_cgt_path(current)
                 failure = "EDIT_LOCKED"
                 try:
                     if bool(getattr(self, "lock", False)) or str(getattr(self, "state", "")).casefold() == "resolving":
@@ -16210,6 +16362,9 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_cgt_generation += 1
             self._hmb_cgt_session = request["session_id"]
             request = dict(request, _deadline=time.monotonic() + 27)
+            if path_restore is not None:
+                self._hmb_cgt_restore_session = request["session_id"]
+                request["_path_restore"] = path_restore
             if request["operation"] == "cgt_catalog" and not request.get("cgt_project_id"):
                 try:
                     from _hmb_shot_basket import prepared_cgt_reader
@@ -16252,9 +16407,15 @@ class HMBImageAssetLibrary(DataNode):
                     binding = command.get("binding") if intent["operation"] == "cgt_confirm" else None
                     try:
                         prepared_reader = intent.get("_prepared_reader")
-                        result = (prepared_reader(cancel) if callable(prepared_reader) and binding is None
-                            else _hmb_cgt.catalog(project_id, binding=binding,
-                                cgt_project_id=intent.get("cgt_project_id") or None, cancel=cancel))
+                        restore = intent.get("_path_restore")
+                        if restore is not None:
+                            result = _hmb_cgt.catalog(restore[1][1], binding=restore[1][2],
+                                cancel=cancel, restore_path=True)
+                        elif callable(prepared_reader) and binding is None:
+                            result = prepared_reader(cancel)
+                        else:
+                            result = _hmb_cgt.catalog(project_id, binding=binding,
+                                cgt_project_id=intent.get("cgt_project_id") or None, cancel=cancel)
                     except Exception:
                         result = {"status": "SDK_UNAVAILABLE", "tasks": [], "projects": []}
                     with owner._hmb_cgt_lock:
@@ -16284,8 +16445,37 @@ class HMBImageAssetLibrary(DataNode):
             result = {"status": "SOURCE_CHANGED", "tasks": [], "projects": []}
         elif time.monotonic() >= request["_deadline"]:
             result = {"status": "TIMEOUT", "tasks": [], "projects": []}
+        if request["operation"] == "cgt_path_restore":
+            with lock:
+                if serial != self._hmb_cgt_generation:
+                    return
+                self._hmb_cgt_session = None
+                self._hmb_cgt_restore_session = None
+            epoch, candidate = request["_path_restore"]
+            if not self._scan_owner_is_current():
+                return
+            if epoch != getattr(self, "_hmb_cgt_restore_epoch", 0) or candidate != _cgt_path_restore_candidate(current):
+                self._schedule_cgt_path_restore()
+                return
+            if self._accept_cgt_path_restore(current, candidate, result):
+                try:
+                    self._publish_widget_authority_view(current)
+                except Exception as exc:
+                    _diagnostic_exception("CGT path restore view publication failed", exc)
+            return
+        restored = getattr(self, "_hmb_cgt_restore_authority", None)
+        if restored:
+            signed_in_account = result.get("account_id")
+            if ((signed_in_account and signed_in_account != restored[2]["cgt_account_id"])
+                    or result.get("status") in {"LOGIN_REQUIRED", "ACCESS_DENIED"}):
+                self._forget_cgt_path_restore()
+                try:
+                    self._publish_widget_authority_view(current)
+                except Exception as exc:
+                    _diagnostic_exception("CGT path restore view invalidation failed", exc)
         outcome = "ready" if result.get("status") == "ready" else "rejected"
         if request["operation"] == "cgt_confirm" and outcome == "ready":
+            current = self._with_verified_cgt_path(current)
             failure = "SHOT_STRUCTURE_CHANGED"
             try:
                 import _hmb_cgt
@@ -16802,6 +16992,7 @@ class HMBImageAssetLibrary(DataNode):
         return result
 
     def after_deserialize(self, *args: Any, **kwargs: Any) -> Any:
+        self._forget_cgt_path_restore()
         self._hmb_publication_cursor_restore_pending = True
         self._hmb_refresh_authority = None
         removal_state = getattr(self, "_hmb_import_child_removal_state", None)

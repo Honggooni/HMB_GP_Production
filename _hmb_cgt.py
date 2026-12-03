@@ -29,6 +29,7 @@ WORK_START_PLAN_SCHEMA = "hmb-cgt-work-start-plan-v1"
 WORK_START_RESULT_SCHEMA = "hmb-cgt-work-start-result-v1"
 TRUST_ROOT_SHA256 = "1576e52257f9880faf65020926bcd6f77d57dbaed3dd88243e9dd3987fc006b1"
 MAX_TASKS = 2000
+CGT_PROJECT_ID_PAGE_LIMIT = 5000  # Vendor project.get_id default bound.
 CATALOG_TIMEOUT_SECONDS = 24
 CATALOG_PREPARED_TTL_SECONDS = 15
 _GUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
@@ -164,8 +165,12 @@ def _run_catalog_child(args: list[str], payload: bytes, env: dict[str, str],
 
 
 def catalog(project_id: str = "", *, binding: dict[str, Any] | None = None,
-            cgt_project_id: str | None = None, cancel: Event | None = None) -> dict[str, Any]:
+            cgt_project_id: str | None = None, cancel: Event | None = None,
+            restore_path: bool = False) -> dict[str, Any]:
     """Finite child process; never import the vendor SDK into the engine."""
+    if type(restore_path) is not bool or (restore_path and (
+            not isinstance(binding, dict) or not binding or cgt_project_id is not None)):
+        return _failure("INVALID_BINDING")
     if (not isinstance(project_id, str) or (project_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id))
             or (binding is not None and not project_id)):
         return _failure("SELECT_GP_PROJECT")
@@ -182,7 +187,10 @@ def catalog(project_id: str = "", *, binding: dict[str, Any] | None = None,
         options["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
         args = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--read-own"]
-        payload = json.dumps({"project_id": project_id, "cgt_project_id": cgt_project_id, "binding": binding}).encode("utf-8")
+        request = {"project_id": project_id, "cgt_project_id": cgt_project_id, "binding": binding}
+        if restore_path:
+            request["restore_path"] = True
+        payload = json.dumps(request).encode("utf-8")
         result = _run_catalog_child(args, payload, env, options, cancel)
         if result.returncode or len(result.stdout) > 2 * 1024 * 1024:
             return _failure("SDK_UNAVAILABLE")
@@ -196,19 +204,26 @@ def catalog(project_id: str = "", *, binding: dict[str, Any] | None = None,
         return _failure("SDK_UNAVAILABLE")
 
 
+def _binding_matches_account_and_project(binding: dict[str, Any], project_id: str, snapshot: dict[str, Any]) -> bool:
+    scope = binding.get("cgt_scope") or {}
+    project = snapshot.get("project")
+    return (isinstance(project, dict)
+            and binding.get("cgt_account_id") == snapshot.get("account_id")
+            and scope.get("project_id") == project.get("id")
+            and scope.get("project_db") == project.get("database")
+            and scope.get("origin") == snapshot.get("origin")
+            and scope.get("account_id") == snapshot.get("account_id")
+            and str(project.get("entity", "")).lower() == project_id.lower())
+
+
 def verify_binding(binding: dict[str, Any], project_id: str, snapshot: dict[str, Any],
                    *, refresh_status: bool = False) -> None:
     """Compare saved source identities with a newly authenticated own-task read."""
     if snapshot.get("status") != "ready":
         raise ValueError("CGT 본인 작업을 다시 확인할 수 없습니다. 새로고침 후 확정하세요.")
-    scope = binding.get("cgt_scope") or {}
-    if (binding.get("cgt_account_id") != snapshot.get("account_id")
-            or scope.get("project_id") != snapshot.get("project", {}).get("id")
-            or scope.get("project_db") != snapshot.get("project", {}).get("database")
-            or scope.get("origin") != snapshot.get("origin")
-            or scope.get("account_id") != snapshot.get("account_id")
-            or str(snapshot.get("project", {}).get("entity", "")).lower() != project_id.lower()):
+    if not _binding_matches_account_and_project(binding, project_id, snapshot):
         raise ValueError("CGT 계정 또는 프로젝트가 변경되었습니다. 창을 닫고 다시 선택하세요.")
+    scope = binding.get("cgt_scope") or {}
     tasks = {row["task_id"]: row for row in snapshot.get("tasks", [])}
     for member in binding.get("members", []):
         if member.get("origin") != "cgt":
@@ -570,11 +585,24 @@ def _read_own(request: dict[str, Any], *, _after_read=None) -> dict[str, Any]:
     project_key = request.get("project_id", "")
     binding = request.get("binding")
     selected_project_id = request.get("cgt_project_id")
+    restore_path = request.get("restore_path", False)
+    if type(restore_path) is not bool or (restore_path and (
+            not isinstance(binding, dict) or not binding or selected_project_id is not None or _after_read is not None)):
+        return _failure("INVALID_BINDING")
     if (not isinstance(project_key, str) or (project_key and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_key))
             or (binding is not None and not project_key)):
         return _failure("SELECT_GP_PROJECT")
     if selected_project_id is not None and (not isinstance(selected_project_id, str) or not _GUID.fullmatch(selected_project_id)):
         return _failure("PROJECT_UNAVAILABLE")
+    if restore_path:
+        scope = binding.get("cgt_scope")
+        if (not isinstance(scope, dict) or scope.get("module") != "shot" or scope.get("module_type") != "task"
+                or not all(isinstance(scope.get(key), str) and _GUID.fullmatch(scope[key])
+                           for key in ("project_id", "account_id", "pipeline_id"))
+                or binding.get("cgt_account_id") != scope["account_id"]
+                or not isinstance(scope.get("project_db"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", scope["project_db"]) or not scope.get("origin")):
+            return _failure("INVALID_BINDING")
     sdk = Path(os.environ.get("HMB_CGT_SDK_PATH") or "C:/CgTeamWork_v7/bin/base")
     if not (sdk / "cgtw2.py").is_file():
         return _failure("SDK_UNAVAILABLE")
@@ -615,11 +643,14 @@ def _read_own(request: dict[str, Any], *, _after_read=None) -> dict[str, Any]:
     allowed = {("account", "get"), ("project", "get_id"), ("project", "get"),
                ("task", "fields_and_str"), ("task", "get_id"), ("task", "get")}
     active_write = None
+    task_reads_allowed = not restore_path
 
     def verified_post(url, *args, **kwargs):
         if url != origin + "/api.php":
             raise ValueError("INVALID_ORIGIN")
         operation = json.loads(kwargs.get("data", {}).get("data", "{}"))
+        if operation.get("controller") == "task" and not task_reads_allowed:
+            raise ValueError("READ_SCOPE_REJECTED")
         if (operation.get("controller"), operation.get("method")) not in allowed:
             if not (active_write and not active_write.get("used") and operation.get("controller") == "task"
                     and operation.get("method") == "update_task_status"
@@ -648,18 +679,27 @@ def _read_own(request: dict[str, Any], *, _after_read=None) -> dict[str, Any]:
     # Return the signed-in client's actual visible projects. A GP token only
     # chooses the initial default; a separate immutable CGT ID chooses a
     # browsing source. Database names always come from this authenticated read.
-    scoped_project = (binding.get("cgt_scope") or {}).get("project_id") if binding is not None else None
+    scoped_project = ((binding.get("cgt_scope") or {}).get("project_id")
+                      if binding is not None and not restore_path else None)
     if scoped_project is not None:
         scoped_project = _id(scoped_project)
         if selected_project_id and selected_project_id.lower() != scoped_project.lower():
             return _failure("SOURCE_CHANGED")
         selected_project_id = scoped_project
     ids = [scoped_project] if scoped_project else tw.project.get_id([])
+    visible_ids = None
+    if restore_path:
+        if not isinstance(ids, list) or len(ids) >= CGT_PROJECT_ID_PAGE_LIMIT:
+            return _failure("SOURCE_SCHEMA")
+        visible_ids = {_id(item).lower() for item in ids}
+        if len(visible_ids) != len(ids):
+            return _failure("SOURCE_SCHEMA")
     sources = tw.project.get(ids, ["project.id", "project.entity", "project.full_name", "project.database", "project.status"]) if ids else []
     projects = [{"id": _id(source["project.id"]), "entity": _text(source["project.entity"]),
                  "name": _text(source["project.full_name"]), "database": _text(source["project.database"]),
                  "status": _text(str(source.get("project.status") or ""))} for source in sources]
-    if len({row["id"].lower() for row in projects}) != len(projects):
+    project_ids = {row["id"].lower() for row in projects}
+    if len(project_ids) != len(projects) or (visible_ids is not None and project_ids != visible_ids):
         return _failure("SOURCE_SCHEMA")
     candidates = [row for row in projects if (
         row["id"].lower() == selected_project_id.lower() if selected_project_id is not None
@@ -678,6 +718,9 @@ def _read_own(request: dict[str, Any], *, _after_read=None) -> dict[str, Any]:
             or (binding.get("cgt_scope") or {}).get("project_id") != project["id"]):
         result.update(status="SOURCE_CHANGED", can_bind=False)
         return result
+    if restore_path and not _binding_matches_account_and_project(binding, project_key, result):
+        result.update(status="SOURCE_CHANGED", can_bind=False)
+        return result
     def task_failure(code: str) -> dict[str, Any]:
         # Keep the authenticated project picker usable when a browsed
         # project's Shot schema or own-task read is unavailable.
@@ -693,16 +736,26 @@ def _read_own(request: dict[str, Any], *, _after_read=None) -> dict[str, Any]:
     # assignment field. Equality on this multi-account field returns no rows.
     query = [["task.account_id", "has", account], "and", ["pipeline.entity", "=", "AI_Shot"]]
     selected = [row.get("cgt_task_id") for row in (binding or {}).get("members", []) if row.get("origin") == "cgt"]
+    restored_task_ids = None
     if binding is not None:
         if not selected or len(selected) > 5:
             return task_failure("INVALID_BINDING")
-        query += ["and", ["task.id", "in", [_id(item) for item in selected]]]
+        selected_ids = [_id(item) for item in selected]
+        if restore_path:
+            restored_task_ids = {item.lower() for item in selected_ids}
+            if len(restored_task_ids) != len(selected_ids):
+                return task_failure("INVALID_BINDING")
+        query += ["and", ["task.id", "in", selected_ids]]
+    task_reads_allowed = True
     tasks = []
     truncated = False
     for offset in range(0, MAX_TASKS + 1, 200):
         page = tw.task.get_id(db, "shot", query, limit="200", start_num=str(offset))
         if not isinstance(page, list) or len(page) > 200:
             return task_failure("SOURCE_SCHEMA")
+        if restored_task_ids is not None and (
+                len(page) != len(restored_task_ids) or {_id(item).lower() for item in page} != restored_task_ids):
+            return task_failure("SOURCE_CHANGED")
         if offset >= MAX_TASKS:
             truncated = bool(page)
             break
@@ -723,6 +776,8 @@ def _read_own(request: dict[str, Any], *, _after_read=None) -> dict[str, Any]:
         if len(page) < 200:
             break
     if len({row["task_id"] for row in tasks}) != len(tasks):
+        return task_failure("SOURCE_CHANGED")
+    if restored_task_ids is not None and {row["task_id"].lower() for row in tasks} != restored_task_ids:
         return task_failure("SOURCE_CHANGED")
     tasks.sort(key=lambda row: (row["episode"], row["source_name"], row["task_id"]))
     result.update(tasks=tasks, truncated=truncated)

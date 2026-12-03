@@ -1274,13 +1274,22 @@ export function hmbValidateHierarchyRouting(binding, routing) {
 
 export function hmbShotHierarchyEditStructure(state) {
   const routing = state.shot_routing || {};
-  const binding = hmbValidateHierarchyRouting(state.shot_hierarchy, routing);
+  const binding = hmbShotHierarchyForDialog(state);
   delete binding.revision;
   for (const member of binding.members || []) delete member.status;
   return {project_identity:hierarchyProjectKey(state),channel_uuid:routing.channel_uuid,
     publisher_instance_uuid:routing.publisher_instance_uuid,
     shots:(routing.shots || []).map(row => Object.fromEntries(
       ["shot_uuid","number","name","name_is_custom"].map(key => [key,row[key] ?? null]))),binding};
+}
+
+function hmbShotHierarchyForDialog(state) {
+  const binding = hmbValidateHierarchyRouting(state.shot_hierarchy, state.shot_routing);
+  const selected = hierarchyProjectKey(state);
+  // This is a host-view hint for local validation. Authenticated confirmation
+  // still rechecks the exact account, project and tasks on the Python side.
+  return selected && binding.cgt_account_id && state.cgt_restored_project_identity === selected
+    ? { ...binding, project_identity: selected } : binding;
 }
 
 export function hmbRebaseShotHierarchyEdit(state, request) {
@@ -1306,7 +1315,7 @@ export function hmbRebaseShotHierarchyEdit(state, request) {
 export function hmbApplyShotHierarchyEdit(state, request) {
   request = hmbRebaseShotHierarchyEdit(state, request);
   const routing = state.shot_routing;
-  const prior = hmbValidateHierarchyRouting(state.shot_hierarchy, routing);
+  const prior = hmbShotHierarchyForDialog(state);
   if (!Number.isSafeInteger(request.expected_generation) || request.expected_generation !== routing.generation
       || !Number.isSafeInteger(request.expected_binding_revision) || request.expected_binding_revision !== (prior.revision || 0)) throw new Error("샷이 변경되었습니다. 창을 닫고 다시 열어 주세요.");
   const binding = hmbNormalizeShotHierarchy(request.binding);
@@ -2016,12 +2025,12 @@ function normalizeState(value) {
   const shotRouting = normalizeImageAssetShotRouting(input.shot_routing, assets);
   const shotHierarchy = hmbValidateHierarchyRouting(input.shot_hierarchy, shotRouting);
   const selectedProjectKey = hierarchyProjectKey({ project_root: projectRoot, project_uid: input.project_uid });
-  if (shotHierarchy.schema && shotHierarchy.project_identity) {
+  if (shotHierarchy.schema && shotHierarchy.project_identity && !shotHierarchy.cgt_account_id) {
     const previousIdentity = shotHierarchy.project_identity;
     const previousKey = hierarchyProjectKey({ project_root: previousIdentity });
     const canonicalIdentity = hierarchyProjectKey({ project_root: hmbRelocateImageProjectPath(previousIdentity) });
     if (canonicalIdentity !== previousKey && canonicalIdentity === selectedProjectKey) {
-      // Address migration retains the same binding, revision and CGT authority.
+      // Local manual groups carry no CGT authority.
       shotHierarchy.project_identity = canonicalIdentity;
     }
   }
@@ -2061,6 +2070,9 @@ function normalizeState(value) {
     shot_edit_locks: Array.isArray(input.shot_edit_locks) ? input.shot_edit_locks : [],
     verified_shots: Array.isArray(input.verified_shots) ? input.verified_shots : [],
     shot_hierarchy: shotHierarchy,
+    ...(shotHierarchy.cgt_account_id && selectedProjectKey
+      && input.cgt_restored_project_identity === selectedProjectKey
+      ? {cgt_restored_project_identity: selectedProjectKey} : {}),
     shot_hierarchy_request: input.shot_hierarchy_request || {},
     image_bash_workspace: hmbNormalizeImageBashWorkspace(input.image_bash_workspace),
     image_bash_active: Boolean(input.image_bash_active && imageAssetUuid(input.image_bash_workspace?.workspace_id)),
@@ -7700,7 +7712,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   const doc = container.ownerDocument;
   if (!root || !doc?.createElement || container.__hmbHierarchyDialog) return false;
   const basketBinding = options.bindOnly === true;
-  const prior = hmbValidateHierarchyRouting(state.shot_hierarchy, state.shot_routing);
+  const prior = hmbShotHierarchyForDialog(state);
   const draft = prior.schema ? hmbNormalizeShotHierarchy(prior) : {
     schema: SHOT_HIERARCHY_SCHEMA, version: 1, binding_id: newImageAssetUuid(), revision: 1,
     project_identity: hierarchyProjectKey(state), channel_uuid: state.shot_routing.channel_uuid,
