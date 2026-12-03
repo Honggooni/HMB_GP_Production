@@ -316,23 +316,32 @@ async def check_only_cgt_cut(engine, t, node):
     rows = [{"task_id":f"ABCDEF01-2345-F789-0123-{i:012X}", "episode":"e201", "artist":"QA",
              "source_name":f"e201s{i:03}c002__", "status":status}
             for i, status in enumerate(("Wait", "Work", "Approve"), start=2)]
+    launcher_projects = [{"project_id":"Katuri8","name":"Katuri8"}, {"project_id":"superwings12","name":"superwings12"}]
     def catalog(project, *, cancel):
+        tasks = rows if project == "superwings12" else [dict(row, episode="e008", source_name=row["source_name"].replace("e201", "e008")) for row in rows]
         return {"status":"ready", "project":{"entity": project} if project else None,
-                "projects":[{"entity":"Archive9"}, {"entity":"superwings12"}], "tasks":rows if project else []}
-    with (mock.patch.object(cgt, "catalog", side_effect=catalog) as cgt_read,
+                "projects":[{"entity":"Archive9"}, {"entity":"superwings12"}], "tasks":tasks if project else []}
+    with (mock.patch("_hmb_shot_basket._project_options", return_value=(launcher_projects, False, "")),
+          mock.patch.object(cgt, "catalog", side_effect=catalog) as cgt_read,
           mock.patch.object(cgt, "start_own_wait_after_commit") as cgt_write):
         prepared = await _handle_only_shot_request(engine,target(action="only_shot_prepare"),workflow=True)
         assert prepared == {"prepared":True}
-        await _handle_only_shot_request(engine,target(action="only_shot_catalog"),workflow=True)
-        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="superwings12"),workflow=True)
-        assert sorted(call.args[0] for call in cgt_read.call_args_list) == ["", "superwings12"]
+        menu = await _handle_only_shot_request(engine,target(action="only_shot_catalog"),workflow=True)
+        assert menu["projects"] == [{"id":p["project_id"], "label":p["name"]} for p in launcher_projects]
+        hidden = await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9"),workflow=True)
+        assert hidden["project_id"] == "" and not hidden["tasks"]
+        wings = await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="superwings12"),workflow=True)
+        assert {row["episode"] for row in wings["tasks"]} == {"e201"}
+        assert sorted(call.args[0] for call in cgt_read.call_args_list) == ["superwings12"]
         # Desktop's registered class can come from a different module alias.
         with mock.patch.object(t, "HMBSeedanceGeneration", type("DifferentImport", (), {})):
-            browse = await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9"),workflow=True)
-        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9"),workflow=True)
-        assert [call.args[0] for call in cgt_read.call_args_list].count("archive9") == 1
-        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9",refresh=True),workflow=True)
-        assert [call.args[0] for call in cgt_read.call_args_list].count("archive9") == 2
+            browse = await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="katuri8"),workflow=True)
+        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Katuri8"),workflow=True)
+        assert [call.args[0] for call in cgt_read.call_args_list].count("katuri8") == 1
+        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Katuri8",refresh=True),workflow=True)
+        assert [call.args[0] for call in cgt_read.call_args_list].count("katuri8") == 2
+        assert {row["episode"] for row in browse["tasks"]} == {"e008"}
+        assert browse["project_id"] == "Katuri8" and browse["projects"] == menu["projects"]
         assert [row["status"] for row in browse["tasks"]] == ["Wait","Work","Approve"]
         assert all("task_id" not in row for row in browse["tasks"])
         assert node._selected_only_project() == destination and not node._only_browsed_shot_name()
