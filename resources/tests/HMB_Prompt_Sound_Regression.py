@@ -235,6 +235,29 @@ class PromptSoundRegression(unittest.TestCase):
         restored["sound_sources"][1]["purpose"] = "mix"
         self.assertNotIn("speaker_reference", audios(restored)[1])
 
+    def test_all_selected_sheet_types_are_available_to_common_and_range_targets(self):
+        state = self.speaker_reference_state()
+        seed = state["images"][0]
+        types = ["Character", "Prop", "Environment", "Look Reference", ""]
+        sheets = [dict(seed, asset_source_uid=f"sheet-{index}", label="Same sheet.png",
+                       image_main_type=types[index % len(types)], image_sub_type="")
+                  for index in range(prompt.MAX_IMAGES)]
+        state["images"] = sheets
+        ids = [sheet["asset_source_uid"] for sheet in sheets]
+        state["image_asset"]["ordered_source_uids"] = ids
+        normalized = prompt._normalize_state(state)
+        options = [s for s in normalized["speaker_sources"] if s["kind"] == "image"]
+        self.assertEqual([s["source_id"] for s in options], ids)
+        self.assertEqual([s["reference"] for s in options], [f"@image{i}" for i in range(1, len(ids) + 1)])
+        lookup = prompt._sound_speaker_lookup(normalized)
+        binding = {"kind": "image", "source_id": ids[-1], "color": ""}
+        track = {"instance_id": "track-1", "purpose": "both", "ranges": [{"speaker_bindings": [binding]}]}
+        overlay = {"range_enabled": False, "speaker_bindings": [binding]}
+        normalized["sound_overlays"]["track-1"] = overlay
+        self.assertEqual(prompt._resolved_sound_speakers(normalized, track, lookup), ([{"source": "@image50"}], []))
+        overlay["range_enabled"] = True
+        self.assertEqual(prompt._resolved_sound_speakers(normalized, track, lookup), ([], [[{"source": "@image50"}]]))
+
     def test_multiple_clip_speakers_are_scoped_ordered_and_private_until_resolved(self):
         state = self.speaker_reference_state()
         state["videos"][1]["video_sub_type"] = "Mask"

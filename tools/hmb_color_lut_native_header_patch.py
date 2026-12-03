@@ -57,6 +57,8 @@ SUPPORTED_LINK_MODAL_CANDIDATE_SHA256 = "4f380025a84f3f3420e071d3ba3537ea037a2b0
 SUPPORTED_LINK_MODAL_HELPER_SHA256 = "9137f61f823747d2bc8b3a9077e3f93129db6c85c761f8ba6f9c635d526a5253"
 SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256 = "ce9d79b8b16c6f7027126de77ac0684d2620614b36438bed39d0beffa32a018a"
 SUPPORTED_FLOW_ENTRY_HELPER_SHA256 = "46f068af7ac050025bc3209e27029c6a08e3d820d9442a63421b9c80c2b005f1"
+SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256 = "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa"
+SUPPORTED_FLOW_WINDOW_HELPER_SHA256 = "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb"
 HELPER = REPO / "resources/editor/hmb-color-lut-native-header.js"
 DEFAULT_SOURCE = Path(os.environ.get("LOCALAPPDATA", "")) / (
     "ai.griptape.nodes.desktop/current/resources/editor-bundle/assets/" + EXPECTED_BUNDLE_NAME
@@ -122,7 +124,7 @@ def _remove_previous_connection_mount(source: str) -> str:
     return source
 
 
-def _install_flow_entry(source: str) -> str:
+def _legacy_flow_script() -> str:
     basket = (HELPER.parent / "hmb-shot-basket.js").read_text(encoding="utf-8")
     for filename, token in (
         ("hmb-rodong-mart-launcher.webp", "__HMB_RODONG_MART_ARTWORK__"),
@@ -133,12 +135,13 @@ def _install_flow_entry(source: str) -> str:
         basket = _replace_once(basket, token, "data:image/webp;base64," + image, filename, {})
     scoped_view = """function HmbLegacyFlowView({ready, flowName}) {
   const host = (0,S.useRef)(null);
+  const controller = (0,S.useRef)(null);
   const workflowName = cJ(state => state.workflowName);
   (0,S.useLayoutEffect)(() => {
-    if (!host.current || !ready || !flowName || !workflowName) return;
+    if (!host.current || !flowName || !workflowName) return;
     const current = () => dJ.getState().flowName === flowName && cJ.getState().workflowName === workflowName;
-    const controller = window.__hmbMountShotBasket({
-      host: host.current, context: {ready, flowName, workflowName, empty: false},
+    const mounted = window.__hmbMountShotBasket({
+      host: host.current, context: {ready: false, flowName, workflowName, empty: false},
       request: async (action, payload) => {
         if (action !== "flow_map" || !current()) throw Error("작업공간이 변경되었습니다.");
         const result = await Xd.request("HMBShotBasketRequest", {
@@ -148,13 +151,21 @@ def _install_flow_entry(source: str) -> str:
         return result.data;
       },
     });
-    return () => controller.destroy();
+    controller.current = mounted;
+    return () => { controller.current = null; mounted.destroy(); };
+  }, [flowName, workflowName]);
+  (0,S.useLayoutEffect)(() => {
+    controller.current?.setContext({ready, flowName, workflowName, empty: false});
   }, [ready, flowName, workflowName]);
   return (0,R.jsx)("div", {ref: host, hidden: true});
 }
 """
+    return basket + "\n" + scoped_view
+
+
+def _install_flow_entry(source: str) -> str:
     canvas = "function g2r(){hmbUseNativeDeletionGuardHost();"
-    source = _replace_once(source, canvas, basket + "\n" + scoped_view + canvas, "hmb_flow_legacy_controller", {})
+    source = _replace_once(source, canvas, _legacy_flow_script() + canvas, "hmb_flow_legacy_controller", {})
     return _replace_once(source, "children:[(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,",
                          "children:[(0,R.jsx)(HmbLegacyFlowView,{ready:e&&!ae,flowName:y}),(0,R.jsx)(N0r,{isLoading:ae||!e,workflowReady:e,",
                          "hmb_flow_legacy_workflow_scope", {})
@@ -522,7 +533,7 @@ def _additional_profiles(descriptor: dict) -> list[dict]:
         if profile["source_sha256"] in seen or profile["candidate_sha256"] in seen or profile["source_sha256"] == profile["candidate_sha256"]:
             raise ValueError("Duplicate native editor adapter hash.")
         previous = profile.get("previous_candidate_sha256", [])
-        if (not isinstance(previous, list) or len(previous) > 20
+        if (not isinstance(previous, list) or len(previous) > 64
                 or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in previous)
                 or len(set(previous)) != len(previous)
                 or any(item in seen or item in (profile["source_sha256"], profile["candidate_sha256"]) for item in previous)):
@@ -595,7 +606,9 @@ def _release_previous_candidates(descriptor: dict) -> list[dict]:
                       "helper_sha256": SUPPORTED_LINK_MODAL_HELPER_SHA256}
         flow_entry = {"bundle_sha256": SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256,
                       "helper_sha256": SUPPORTED_FLOW_ENTRY_HELPER_SHA256}
-        reviewed = [flow_entry, link_modal, pre_confirm, sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
+        flow_window = {"bundle_sha256": SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256,
+                       "helper_sha256": SUPPORTED_FLOW_WINDOW_HELPER_SHA256}
+        reviewed = [flow_window, flow_entry, link_modal, pre_confirm, sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
         if "previous_candidate" in descriptor or not any(candidates == reviewed[start:] for start in range(len(reviewed) - 1)):
             raise ValueError("Unsupported previous native editor candidates.")
         return list(candidates)
@@ -638,7 +651,13 @@ def _upgrade_previous_helper(original: bytes, descriptor: dict) -> bytes:
     # Match the pristine transformer, which normalizes the helper to UTF-8 LF.
     replacement = HELPER.read_text(encoding="utf-8").encode("utf-8")
     candidate = original[:start] + replacement + original[end:]
-    if original_sha == SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256:
+    if original_sha in {SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256, SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256}:
+        source = candidate.decode("utf-8")
+        begin = "(() => {\n  // Full approved card bounds in sheet pixels,"
+        end = "function g2r(){hmbUseNativeDeletionGuardHost();"
+        if source.count(begin) != 1 or source.count(end) != 1 or source.index(begin) >= source.index(end):
+            raise ValueError("Previous scoped Flow controller could not be located.")
+        candidate = (source[:source.index(begin)] + _legacy_flow_script() + source[source.index(end):]).encode("utf-8")
         if sha256(candidate) != descriptor["candidate_sha256"]:
             raise ValueError("Upgraded native editor candidate differs from the verified release.")
         return candidate
@@ -1251,7 +1270,7 @@ def _git_override_apply_active_unlocked() -> dict:
 
 EDITOR_0130_OVERLAY_INPUTS = {
     "tools/hmb_editor_0130_header.py": "75e6bec05306df685a3bb9457dcba1f6d5a1d6ab5503cba4e4853b69bfe63cee",
-    "tools/restore_rodong_local_editor.py": "2ffc67bd839d4795e4981092c0cb3f855ac93849b828ba3ac7a0178cba8f713b",
+    "tools/restore_rodong_local_editor.py": "4fd6404318aae90f45861b5752b05c27369293d9470b6bd802d4ef1a7a38a34a",
     "tools/hmb_rodong_editor_0130.py": "75a62bcb0f4c81cc475187fee60777d910aa2c0baaaa75e3c504a76d8526cda0",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
     "resources/editor/hmb-header-0130.js": "98d0286e3bd1fd7a8a291c77d0a0815aaf29f6a2f1fe90e3c562430e9ec1f1be",

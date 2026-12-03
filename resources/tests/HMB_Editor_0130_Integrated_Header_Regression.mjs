@@ -199,7 +199,10 @@ try {
   assert.equal(await delayed.locator('[data-stock-header]:visible').count(),0);
   const agent=page.locator('[data-id="HMBAgentLibrary"]');
   const flowIcon = node => node.getByRole('button',{name:'HMB Flow 연결 지도 열기',exact:true});
-  const opens = () => page.evaluate(()=>flowRequests.filter(row=>row.payload.native_view==='open'));
+  const opens=()=>page.evaluate(()=>flowRequests.filter((row,index,rows)=>row.payload.native_view==='open'
+    && rows.findIndex(prior=>prior.payload.native_view==='open'&&prior.payload.view_id===row.payload.view_id)===index));
+  const openCalls=id=>page.evaluate(viewId=>flowRequests.filter(row=>row.payload.native_view==='open'
+    && row.payload.view_id===viewId).length,id);
   const headerIcons=page.locator('[data-kind="visible"]').getByRole('button',{name:'HMB Flow 연결 지도 열기',exact:true});
   assert.equal(await headerIcons.count(),11);
   assert.equal(await page.getByRole('button',{name:'HMB Flow',exact:true}).count(),0);
@@ -215,27 +218,117 @@ try {
     'M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7',
     'M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7',
   ],'The chain glyph keeps both original paths');
-  await flowIcon(agent).click();
+  await page.evaluate(()=>{
+    window.flowButtonPulses=[];
+    window.flowButtonDispatches=0;
+    const originalOpen=window.__hmbOpenFlowMap;
+    window.__hmbOpenFlowMap=(...args)=>{
+      window.flowButtonDispatches+=1;
+      return originalOpen(...args);
+    };
+    const originalAnimate=Element.prototype.animate;
+    Element.prototype.animate=function(...args){
+      const animation=originalAnimate.apply(this,args);
+      if(this.matches('[data-hmb-flow-map-button]')) flowButtonPulses.push({button:this,animation});
+      return animation;
+    };
+  });
+  const feedbackId='hmb-flow-button-feedback';
+  const feedbackCount=button=>button.evaluate(node=>flowButtonPulses.filter(row=>row.button===node).length);
+  const dispatchCount=()=>page.evaluate(()=>flowButtonDispatches);
+  const feedback=async (button,activate)=>{
+    const [before,dispatches]=await Promise.all([feedbackCount(button),dispatchCount()]);
+    await activate();
+    assert.equal(await dispatchCount(),dispatches+1,'One physical activation dispatches Flow once');
+    const pulse=await button.evaluate(node=>{
+      const {animation}=flowButtonPulses.findLast(row=>row.button===node)??{};
+      return animation && {
+        id:animation.id, duration:animation.effect.getTiming().duration,
+        visualFrames:animation.effect.getKeyframes().map(frame=>[frame.backgroundColor,frame.boxShadow]),
+      };
+    });
+    assert.equal(await feedbackCount(button),before+1,'Each activation starts one feedback pulse');
+    assert.equal(pulse?.id,feedbackId);
+    assert.ok(pulse.duration>=120 && pulse.duration<=300,'Quick feedback remains perceptible and short');
+    assert.ok(new Set(pulse.visualFrames.map(frame=>JSON.stringify(frame))).size>1,'The pulse changes the visual styling');
+    return pulse.duration;
+  };
+  const background=button=>button.evaluate(node=>getComputedStyle(node).backgroundColor);
+  const waitForFeedbackEnd=async button=>{
+    await page.waitForFunction(({node,id})=>!node.getAnimations().some(animation=>animation.id===id),
+      {node:await button.elementHandle(),id:feedbackId},{timeout:1500});
+    assert.equal(await button.getAttribute('data-hmb-flow-key-pressed'),null);
+  };
+  const pointerIcon=flowIcon(agent), keyboardIcon=flowIcon(delayed);
+  await pointerIcon.hover();
+  const hoverBackground=await background(pointerIcon);
+  await page.mouse.down();
+  await page.waitForFunction(({node,previous})=>node.matches(':active') && getComputedStyle(node).backgroundColor!==previous,
+    {node:await pointerIcon.elementHandle(),previous:hoverBackground},{timeout:1500});
+  assert.equal(await dispatchCount(),0,'Pointer down paints now and never launches a viewer');
+  assert.equal((await opens()).length,0);
+  const pulseDuration=await feedback(pointerIcon,()=>page.mouse.up());
   await page.waitForFunction(()=>flowRequests.some(row=>row.payload.native_view==='open'));
   const [firstOpen] = await opens();
   assert.equal(firstOpen.action,'flow_map');
   assert.match(firstOpen.payload.view_id,/^[0-9a-f-]{36}$/i);
-  await flowIcon(delayed).press('Enter');
-  await page.waitForFunction(()=>flowRequests.some(row=>row.payload.native_view==='poll'));
+  await waitForFeedbackEnd(pointerIcon);
+  assert.equal(await background(pointerIcon),hoverBackground,'The pointer styling restores after the pulse');
+  await keyboardIcon.focus();
+  await feedback(keyboardIcon,()=>page.keyboard.down('Enter'));
+  const firstEnter=await dispatchCount();
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  assert.equal(await dispatchCount(),firstEnter,'Holding Enter cannot dispatch repeated opens');
+  assert.equal((await opens()).length,1,'Another header reuses the starting viewer');
+  await waitForFeedbackEnd(keyboardIcon);
+  await keyboardIcon.focus();
+  const restingBackground=await background(keyboardIcon);
+  const beforeSpace=await dispatchCount();
+  await page.keyboard.down('Space');
+  assert.notEqual(await keyboardIcon.getAttribute('data-hmb-flow-key-pressed'),null);
+  await page.waitForFunction(({node,previous})=>getComputedStyle(node).backgroundColor!==previous,
+    {node:await keyboardIcon.elementHandle(),previous:restingBackground},{timeout:1500});
+  assert.equal(await dispatchCount(),beforeSpace,'Space press shows feedback before activating on release');
+  await feedback(keyboardIcon,()=>page.keyboard.up('Space'));
+  await waitForFeedbackEnd(keyboardIcon);
+  await page.keyboard.down('Space');
+  await pointerIcon.focus();
+  assert.equal(await keyboardIcon.getAttribute('data-hmb-flow-key-pressed'),null,'Blur clears a held keyboard press');
+  await page.keyboard.up('Space');
+  assert.equal(await dispatchCount(),beforeSpace+1,'A blurred hold does not launch Flow');
+  await page.evaluate(()=>{flowReady=true;});
+  await page.waitForFunction(id=>flowRequests.some(row=>row.payload.view_id===id&&row.response==='ready'),firstOpen.payload.view_id);
+  const beforeReveal=await openCalls(firstOpen.payload.view_id);
+  await feedback(pointerIcon,()=>pointerIcon.click());
+  assert.equal(await openCalls(firstOpen.payload.view_id),beforeReveal+1,'Revealing the ready window uses its existing ID');
+  await waitForFeedbackEnd(pointerIcon);
+  await page.waitForFunction(id=>flowRequests.some(row=>row.payload.native_view==='poll'&&row.payload.view_id===id),firstOpen.payload.view_id);
   assert.equal((await opens()).length,1,'A second node reuses the active Flow');
   assert.equal(await page.locator('[data-hmb-connection-manager]').count(),0);
   assert.equal(await page.getByRole('button',{name:'연결 해제',exact:true}).count(),0);
   assert.equal(await page.getByRole('button',{name:'다시 연결',exact:true}).count(),0);
   assert.deepEqual(await page.evaluate(()=>requests),[],'The Flow icon only reads Flow state');
-  await page.evaluate(()=>{flowReady=true;setFixtureFlow({flowName:'other-flow',ready:false,epoch:2});});
+  await page.evaluate(()=>setFixtureFlow({flowName:'abandoned-flow',ready:false,epoch:2}));
   await page.waitForFunction(id=>flowRequests.some(row=>row.payload.native_view==='close'&&row.payload.view_id===id),firstOpen.payload.view_id);
-  await flowIcon(agent).click();
-  assert.equal((await opens()).length,1,'An inactive workflow cannot open a viewer');
-  await page.evaluate(()=>setFixtureFlow({flowName:'other-flow',epoch:2}));
-  await flowIcon(agent).click();
-  await page.waitForFunction(()=>flowRequests.filter(row=>row.payload.native_view==='open').length===2);
+  await feedback(pointerIcon,()=>pointerIcon.click());
+  await page.evaluate(()=>setFixtureFlow({flowName:'unrelated-flow',epoch:3}));
+  assert.equal((await opens()).length,1,'A queued open is discarded when another workflow becomes active');
+  // Both clicks occur before the restored saved workflow is ready. The one
+  // pending intent should be fulfilled as soon as the same scope is ready.
+  await page.evaluate(()=>setFixtureFlow({flowName:'other-flow',ready:false,epoch:4}));
+  await feedback(pointerIcon,()=>pointerIcon.click());
+  await feedback(keyboardIcon,()=>keyboardIcon.click());
+  assert.equal((await opens()).length,1,'During restore only a pending open is recorded');
+  await page.evaluate(()=>setFixtureFlow({flowName:'other-flow',epoch:4}));
+  await page.waitForFunction(()=>flowRequests.some(row=>row.flowName==='other-flow'&&row.payload.native_view==='open'));
   const [, secondOpen] = await opens();
   assert.notEqual(secondOpen.payload.view_id,firstOpen.payload.view_id);
+  assert.deepEqual([secondOpen.workflowName,secondOpen.flowName],['fixture-workflow','other-flow']);
+  assert.equal(await openCalls(secondOpen.payload.view_id),1,'Ready opens the queued viewer exactly once');
+  await feedback(keyboardIcon,()=>keyboardIcon.click());
+  assert.equal(await openCalls(secondOpen.payload.view_id),2,'The next click explicitly reveals the same ready viewer');
+  assert.equal((await opens()).length,2,'A reopened saved workflow reuses the new viewer');
   const acknowledgeClosed = async id=>{
     await page.evaluate(viewId=>{closedFixtureView=viewId;},id);
     await page.waitForFunction(viewId=>flowRequests.some(row=>row.payload.view_id===viewId&&row.response==='closed'),id);
@@ -254,8 +347,8 @@ try {
     const label=await button.getAttribute('aria-label');
     assert.equal(label,'HMB Flow 연결 지도 열기');
     const before=(await opens()).length;
-    await button.click();
-    await page.waitForFunction(count=>flowRequests.filter(row=>row.payload.native_view==='open').length===count,before+1);
+    await feedback(button,()=>button.click());
+    assert.equal((await opens()).length,before+1);
     const opened=(await opens()).at(-1);
     assert.equal(opened.action,'flow_map');
     assert.deepEqual([opened.workflowName,opened.flowName],['fixture-workflow','other-flow']);
@@ -267,7 +360,7 @@ try {
     assert.equal(await page.getByRole('button',{name:'다시 연결',exact:true}).count(),0);
     await acknowledgeClosed(view);
     perLibrary.push({type,node_name:nodeName,accessible_label:label,workflow_name:opened.workflowName,
-      flow_name:opened.flowName,request:opened.action,viewer_id:view,closed_before_next:true,legacy_modal:0});
+      flow_name:opened.flowName,request:opened.action,viewer_id:view,closed_before_next:true,legacy_modal:0,feedback:true});
   }
   assert.equal(new Set(perLibrary.map(row=>row.type)).size,11);
   assert.deepEqual(await page.evaluate(()=>requests),[],'Each icon opens a view without querying or changing the old link panel');
@@ -342,12 +435,18 @@ try {
   assert.equal(await page.locator('[data-stock-header]:visible').count(),12);
   await page.evaluate(()=>setFolded(false));
   await page.waitForFunction(()=>document.querySelectorAll('[data-hmb-0130-integrated-header]').length===11);
+  assert.equal(await page.locator(`${flowIcons}[data-hmb-flow-key-pressed]`).count(),0);
+  assert.ok(await headerIcons.evaluateAll(buttons=>buttons.every(button=>
+    button.offsetWidth===24&&button.offsetHeight===24&&!button.getAnimations().some(animation=>animation.id==='hmb-flow-button-feedback'))));
   assert.deepEqual(errors,[]);
   if (process.env.HMB_LIFECYCLE_REPORT_DIR) {
     fs.writeFileSync(path.join(process.env.HMB_LIFECYCLE_REPORT_DIR,'header-0130.json'), JSON.stringify({
       passed:true, editor_source_sha256:editorSourceHash, header_sha256:sha(candidateBytes),
       integrated_headers:await page.locator('[data-hmb-0130-integrated-header]').count(),flow_entry:'existing node-header chain icon',
       native_flow_open_requests:(await opens()).length,flow_icon:icon,
+      flow_button_feedback:{pulse_ms:pulseDuration,pointer_hold:true,quick_click:true,enter_space:true,blur_cancel:true,
+        enter_auto_repeat_blocked:true,single_dispatch:true,returns_to_idle:true,reveals_existing_ready_view:true,
+        queued_open_coalesces_on_saved_restore:true,queued_open_drops_on_workflow_switch:true},
       independently_clicked_libraries:perLibrary,
     }, null, 2)+'\n');
   }

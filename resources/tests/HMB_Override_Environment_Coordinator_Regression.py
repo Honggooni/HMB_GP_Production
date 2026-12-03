@@ -346,7 +346,7 @@ class NativeEditorCoordinator(unittest.TestCase):
         return json.loads(self.descriptor.read_bytes())
     def test_library_load_hook_launches_real_release_patcher_in_disposable_desktop(self):
         release=self.copy_release_support()
-        self.assertEqual(len(release['additional_profiles'][0]['previous_candidate_sha256']),20)
+        self.assertEqual(len(release['additional_profiles'][0]['previous_candidate_sha256']),21)
         self.child_function()
         library=next(n for n in TREE.body if isinstance(n,ast.ClassDef) and n.name=='HMBProductionLibrary')
         hook=next(n for n in library.body if isinstance(n,ast.FunctionDef) and n.name=='before_library_nodes_loaded')
@@ -369,7 +369,8 @@ class NativeEditorCoordinator(unittest.TestCase):
         release=self.copy_release_support()
         profile=release['additional_profiles'][0]
         original=profile['previous_candidate_sha256']
-        for invalid in (original+['f'*64],original[:-1]+[original[0]],original[:-1]+['g'*64],
+        oversized = original + [f'{index:064x}' for index in range(65-len(original))]
+        for invalid in (oversized,original[:-1]+[original[0]],original[:-1]+['g'*64],
                 original[:-1]+[profile['source_sha256']],original[:-1]+[profile['candidate_sha256']]):
             with self.subTest(rejected=invalid[-1],count=len(invalid)):
                 self.descriptor.write_text(json.dumps(dict(release,additional_profiles=[
@@ -387,10 +388,10 @@ class NativeEditorCoordinator(unittest.TestCase):
         adapter=runpy.run_path(str(ROOT/'tools/restore_rodong_local_editor.py'))
         # SHA-256 of each official wheel's entry after entry_for_overlay.
         expected={
-            'EDITOR_1300':'b34023599ebf1226811c429480882e4870c9abd24e681950dcca7319ed1b8ccf',
-            'EDITOR_1302':'c09a7f8a40b67861aa559d1ec7514e8f906c6ccb614984e9abea25707a568717',
-            'EDITOR_1303':'a2a4b2ec0cf5d385ce593bed7b7da1878d8ce4e502ce5f0a53de9985e524adb5',
-            'EDITOR_1320':'9f2c3d13cf3bf484614931f1c14428f14a726e9242486cc462370d5b59663b5e'}
+            'EDITOR_1300':'ea692328ec043b856ff7143841b7d2a542c7193598241cb14faffa319379633f',
+            'EDITOR_1302':'c003551451071bdd092b86d2463a907cb2e70d6a079d5b4a2b6cd1da8bc4d397',
+            'EDITOR_1303':'d19c7c8a995c68fcd7b5a9e7ff42a2f262cc84e0baf786d8c05f5a7fa8c4f099',
+            'EDITOR_1320':'f92cd72f5997b6fa1d6d743dcd6e4d986879304f870ed5be8002c363aeaf81d3'}
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
             {(entry,adapter[name].overlay_digest) for name,entry in expected.items()})
         child=self.child_function()

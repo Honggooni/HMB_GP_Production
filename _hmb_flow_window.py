@@ -28,6 +28,7 @@ class FlowWindow:
         self._condition = Condition()
         self._state = "starting"
         self._pending = None
+        self._show_requested = False
         self._touched = monotonic()
         Thread(target=self._run, name="HMB-Flow-window", daemon=True).start()
 
@@ -41,6 +42,12 @@ class FlowWindow:
             if self._state in {"starting", "ready"}:
                 self._pending = graph
                 self.revision = revision
+                self._condition.notify_all()
+
+    def show(self):
+        with self._condition:
+            if self._state == "ready":
+                self._show_requested = True
                 self._condition.notify_all()
 
     def close(self):
@@ -83,12 +90,16 @@ class FlowWindow:
                         self._state = "closed"
                         break
                     graph, self._pending = self._pending, None
-                    if graph is None:
+                    show, self._show_requested = self._show_requested, False
+                    if graph is None and not show:
                         self._condition.wait(timeout=2)
                         continue
                 # A slow or minimized WebView never holds the SDK's session lock.
-                child.stdin.write(json.dumps({"snapshot": graph}, ensure_ascii=False,
-                                             separators=(",", ":")).encode("utf8") + b"\n")
+                if show:
+                    child.stdin.write(b'{"show":true}\n')
+                if graph is not None:
+                    child.stdin.write(json.dumps({"snapshot": graph}, ensure_ascii=False,
+                                                 separators=(",", ":")).encode("utf8") + b"\n")
                 child.stdin.flush()
         except (OSError, ValueError, KeyError):
             with self._condition:
@@ -122,11 +133,13 @@ def native_view_response(flow, session, request, key, scope):
     if os.name != "nt":
         return {**response, "native_view": "unavailable"}
     if operation == "open":
-        if window and (window.key != key or window.scope != scope):
+        if window and (window.key != key or window.scope != scope or window.state() in {"closed", "unavailable"}):
             window.close()
             window = None
         if window is None:
             window = session.flow_window = FlowWindow(key, scope)
+        else:
+            window.show()
     if window is None or window.key != key or window.scope != scope:
         return response
     state = window.state()

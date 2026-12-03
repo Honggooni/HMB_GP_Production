@@ -19,8 +19,10 @@ public sealed class HmbFlowViewer : Form
     private readonly string mapFile;
     private readonly IntPtr editor;
     private readonly object inbox = new object();
+    private readonly Dictionary<string,Rectangle> manualBounds = new Dictionary<string,Rectangle>(StringComparer.OrdinalIgnoreCase);
     private string latest, preferredDisplay = "";
-    private bool drainQueued, ready, ending, repositionWhenRestored;
+    private string lastTarget = "", manualDisplay = "";
+    private bool drainQueued, ready, ending, repositionWhenRestored, sizing, displayChangedWhileSizing;
 
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -45,6 +47,15 @@ public sealed class HmbFlowViewer : Form
         Controls.Add(browser);
         displayTimer.Interval = 250;
         displayTimer.Tick += delegate { displayTimer.Stop(); Place(); };
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get {
+            var style = base.CreateParams;
+            style.Style |= 0x00040000; // WS_THICKFRAME: native resize borders without a second title bar.
+            return style;
+        }
     }
 
     private static IntPtr FindEditor(int requestedPid)
@@ -140,25 +151,72 @@ public sealed class HmbFlowViewer : Form
         return new Rectangle(area.Left+(area.Width-width)/2,area.Top+(area.Height-height)/2,width,height);
     }
 
+    internal static Rectangle FitRememberedBounds(Rectangle area, Rectangle relative)
+    {
+        int width=Math.Min(area.Width,relative.Width), height=Math.Min(area.Height,relative.Height);
+        int x=Math.Max(0,Math.Min(relative.X,area.Width-width));
+        int y=Math.Max(0,Math.Min(relative.Y,area.Height-height));
+        return new Rectangle(area.Left+x,area.Top+y,width,height);
+    }
+
+    private static string DisplayId(Screen display, Dictionary<string,string> keys)
+    {
+        string id;
+        return keys.TryGetValue(display.DeviceName,out id) ? id : display.DeviceName;
+    }
+
+    protected override void OnResizeBegin(EventArgs e)
+    {
+        sizing=true;
+        base.OnResizeBegin(e);
+    }
+
+    protected override void OnResizeEnd(EventArgs e)
+    {
+        base.OnResizeEnd(e);
+        sizing=false;
+        if (!ready || WindowState!=FormWindowState.Normal) return;
+        var display=Screen.FromHandle(Handle);
+        manualDisplay=DisplayId(display,DisplayIdentities.Read());
+        var relative=Bounds;
+        relative.Offset(-display.WorkingArea.Left,-display.WorkingArea.Top);
+        manualBounds[manualDisplay]=relative;
+        if(displayChangedWhileSizing) {
+            displayChangedWhileSizing=false;
+            displayTimer.Stop(); displayTimer.Start();
+        }
+    }
+
     private void Place()
     {
         if(ending) return;
+        if(sizing) { displayChangedWhileSizing=true; return; }
         if(WindowState==FormWindowState.Minimized) { repositionWhenRestored=true; return; }
         repositionWhenRestored=false;
         var all=Screen.AllScreens;
         if(all.Length==0) return;
         var owner=IsWindow(editor)?Screen.FromHandle(editor):Screen.PrimaryScreen;
         var keys=DisplayIdentities.Read();
-        string[] ids=all.Select(s=>keys.ContainsKey(s.DeviceName)?keys[s.DeviceName]:s.DeviceName).ToArray();
+        string[] ids=all.Select(s=>DisplayId(s,keys)).ToArray();
         int primary=Array.FindIndex(all,s=>s.Primary);
         if(primary<0) primary=0;
         int ownerIndex=owner==null ? primary : Array.FindIndex(all,s=>s.DeviceName==owner.DeviceName);
-        var display=all[SelectDisplay(ids,ownerIndex<0?primary:ownerIndex,primary,ref preferredDisplay)];
+        int target=SelectDisplay(ids,ownerIndex<0?primary:ownerIndex,primary,ref preferredDisplay);
+        if(ids[target]!=lastTarget) manualDisplay="";
+        lastTarget=ids[target];
+        int manualIndex=Array.IndexOf(ids,manualDisplay);
+        int index=manualIndex>=0 ? manualIndex : target;
+        var display=all[index];
         var area=display.WorkingArea;
         uint dx,dy;
         var monitor=MonitorFromPoint(new Point(area.Left+area.Width/2,area.Top+area.Height/2),2);
         if(monitor==IntPtr.Zero || GetDpiForMonitor(monitor,0,out dx,out dy)!=0) dx=dy=96;
-        var desired=CenteredBounds(area,dx,dy);
+        MinimumSize=new Size(Math.Min(area.Width,(int)(420*dx/96)),Math.Min(area.Height,(int)(260*dy/96)));
+        Rectangle relative;
+        var desired=(manualIndex>=0 || ids[index]==preferredDisplay) && manualBounds.TryGetValue(ids[index],out relative)
+            ? FitRememberedBounds(area,relative) : CenteredBounds(area,dx,dy);
+        if(WindowState==FormWindowState.Maximized && Screen.FromHandle(Handle).DeviceName==display.DeviceName) return;
+        if(WindowState==FormWindowState.Maximized) WindowState=FormWindowState.Normal;
         if(Bounds!=desired) SetWindowPos(Handle,IntPtr.Zero,desired.X,desired.Y,desired.Width,desired.Height,0x14); // NOZORDER | NOACTIVATE
     }
 
@@ -184,6 +242,14 @@ public sealed class HmbFlowViewer : Form
                 string line;
                 while((line=reader.ReadLine())!=null) {
                     if(line.Length==0 || line.Length>16000000) break;
+                    if(line=="{\"show\":true}") {
+                        Schedule(delegate {
+                            if(!ready || ending) return;
+                            if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
+                            Place(); Show(); BringToFront(); Activate();
+                        });
+                        continue;
+                    }
                     lock(inbox) {
                         latest=line;
                         if(drainQueued) continue;
@@ -223,6 +289,7 @@ public sealed class HmbFlowViewer : Form
             core.Settings.AreHostObjectsAllowed=false;
             core.Settings.IsStatusBarEnabled=false;
             core.Settings.IsWebMessageEnabled=true;
+            core.Settings.IsNonClientRegionSupportEnabled=true;
             core.NewWindowRequested+=delegate(object s,CoreWebView2NewWindowRequestedEventArgs e){ e.Handled=true; };
             core.DownloadStarting+=delegate(object s,CoreWebView2DownloadStartingEventArgs e){ e.Cancel=true; };
             core.PermissionRequested+=delegate(object s,CoreWebView2PermissionRequestedEventArgs e){ e.State=CoreWebView2PermissionState.Deny; };

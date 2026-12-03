@@ -207,7 +207,7 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
             if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
                 raise ValueError("native_support_profile_hash_invalid")
         previous = profile.get("previous_candidate_sha256", [])
-        if (not isinstance(previous, list) or len(previous) > 20
+        if (not isinstance(previous, list) or len(previous) > 64
                 or any(not isinstance(value, str) or len(value) != 64
                        or any(c not in "0123456789abcdef" for c in value) for value in previous)
                 or len(set(previous)) != len(previous)
@@ -232,14 +232,14 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs emitted by the four reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
-    ("b34023599ebf1226811c429480882e4870c9abd24e681950dcca7319ed1b8ccf",
-     "4db9a8667a20331fc83506e0da3d4d155327840b945690fd8d1702a1617c88bc"),  # 0.130.0
-    ("c09a7f8a40b67861aa559d1ec7514e8f906c6ccb614984e9abea25707a568717",
-     "dd0e6caaf6c8ba2a131a162f68c22342398d78417289511e70889885d594f8c1"),  # 0.130.2
-    ("a2a4b2ec0cf5d385ce593bed7b7da1878d8ce4e502ce5f0a53de9985e524adb5",
-     "57605ad8fcf6f66e46fb88026aadb4aec6933f0b65b56f57de8b074167c3a42f"),  # 0.130.3
-    ("9f2c3d13cf3bf484614931f1c14428f14a726e9242486cc462370d5b59663b5e",
-     "dc78193103c07c940c0831ed53d7b237e8f5f7151f4b394a4f8b119fd95f5724"),  # 0.132.0
+    ("ea692328ec043b856ff7143841b7d2a542c7193598241cb14faffa319379633f",
+     "03188f46994943b9f59eb6b8c148f6dc9b24e7fc1a1bcea3c400c655a58e23d5"),  # 0.130.0
+    ("c003551451071bdd092b86d2463a907cb2e70d6a079d5b4a2b6cd1da8bc4d397",
+     "d0358ae0adf48c1e187513c5a64dae98fee2bddd1e5a515b5ca2c37afc0f0a5a"),  # 0.130.2
+    ("d19c7c8a995c68fcd7b5a9e7ff42a2f262cc84e0baf786d8c05f5a7fa8c4f099",
+     "3ea8a24881e664ee10bd6740f9ef9a4a481947e731653349fafc9a95bfcda787"),  # 0.130.3
+    ("f92cd72f5997b6fa1d6d743dcd6e4d986879304f870ed5be8002c363aeaf81d3",
+     "4f16b1e92c478bb7bf1d56b51e082972b961c8ec88caad0b3b0fc06e5d374d2f"),  # 0.132.0
 }
 
 

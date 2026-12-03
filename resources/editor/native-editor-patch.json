@@ -4,12 +4,16 @@
   "source_profile": "reviewed-stock",
   "bundle_name": "index-DEZU41rc.js",
   "source_sha256": "1a0429b88c6b8dd1c7e6e053836d03f734a4d6453f8886e0693527c7498909e2",
-  "candidate_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",
+  "candidate_sha256": "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb",
   "helper_path": "resources/editor/hmb-color-lut-native-header.js",
-  "helper_sha256": "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb",
+  "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
   "patcher_path": "tools/hmb_color_lut_native_header_patch.py",
-  "patcher_sha256": "929fbdb1ef2f223bb56ddd1fcc86e3ae1074fae21243e30cfc003272330f7535",
+  "patcher_sha256": "cea02d4682236aae09215e6368af5d986d7f0f5e50aad32dbcef06857c0ac16c",
   "previous_candidates": [
+    {
+      "bundle_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",
+      "helper_sha256": "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb"
+    },
     {
       "bundle_sha256": "ce9d79b8b16c6f7027126de77ac0684d2620614b36438bed39d0beffa32a018a",
       "helper_sha256": "46f068af7ac050025bc3209e27029c6a08e3d820d9442a63421b9c80c2b005f1"
@@ -58,11 +62,12 @@
   "additional_profiles": [
     {
       "source_sha256": "157e06c446d68d77bab30cba4578f5a71289da74d62c44c95b0b6ddd046edde6",
-      "candidate_sha256": "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070",
+      "candidate_sha256": "e7dee48c1c85689d5e4b84cd2537018f81fa252d8efc21d0a1a3612fc70a9e8e",
       "adapter_path": "tools/hmb_native_semantic_adapter.py",
-      "adapter_sha256": "083f83ba748880cc828d194e638663f26acc390b7e7011f6192711e740026d91",
+      "adapter_sha256": "3f49a5180dba224877a15f0d1fab3ec6409e8a41572c85e360aec631a633066d",
       "structural_fallback": false,
       "previous_candidate_sha256": [
+        "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070",
         "d8f61ecdde5ccc28a5be1f2f39411eaff5d9b40003b150b83ca8a020e9a9806e",
         "de85dfc51e27336fab6279a8246c8d1ceffb5dce28943b6fabe92954468b406d",
         "2a089ab65d679ff187f2d1f0940d43b89bc37af6242ff0884b3758ad198adb54",

@@ -343,6 +343,10 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
         raise RuntimeError("Native editor previous candidate is not the reviewed patch.")
     reviewed_previous = [
         {
+            "bundle_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",
+            "helper_sha256": "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb",
+        },
+        {
             "bundle_sha256": "ce9d79b8b16c6f7027126de77ac0684d2620614b36438bed39d0beffa32a018a",
             "helper_sha256": "46f068af7ac050025bc3209e27029c6a08e3d820d9442a63421b9c80c2b005f1",
         },
@@ -427,7 +431,7 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
             if module_string_constant(patcher, constant) != payload["previous_candidate"][key]:
                 raise RuntimeError("Native editor patcher and previous candidate differ.")
     if "previous_candidates" in payload:
-        prefixes = ("SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
+        prefixes = ("SUPPORTED_FLOW_WINDOW", "SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
                     "SUPPORTED_CURRENT", "SUPPORTED_PREVIOUS")
         prefixes = prefixes[len(prefixes) - len(payload["previous_candidates"]):]
         for row, prefix in zip(payload["previous_candidates"], prefixes, strict=True):
@@ -459,7 +463,7 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
         if source_hash in seen or candidate_hash in seen or source_hash == candidate_hash:
             raise RuntimeError("Native editor adapter profile hash is duplicated.")
         previous = profile.get("previous_candidate_sha256", [])
-        if (not isinstance(previous, list) or len(previous) > 20
+        if (not isinstance(previous, list) or len(previous) > 64
                 or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in previous)
                 or len(set(previous)) != len(previous)
                 or any(value in seen or value in (source_hash, candidate_hash) for value in previous)):

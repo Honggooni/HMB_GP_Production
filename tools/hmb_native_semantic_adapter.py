@@ -179,14 +179,15 @@ _SHOT_BASKET_FLICKER_PREVIOUS_CANDIDATE = "21e6bac07d06895989328cb7bfd22fe4ea29a
 _SHOT_BASKET_HEADER_FADE_PREVIOUS_CANDIDATE = "3faf55400109cc2f7ce8fadae0533c188399d67b7e20f47365d7e15175d041c7"
 # Payload integrity only. The reviewed candidate hash below remains an
 # independent admission gate; changing UI bytes never approves a new editor.
-_SHOT_BASKET_UI_SHA256 = "0ced9cf37569ed0c607c08459ee6d9f5692b2435831d7b298f9e79fc483039d0"
+_SHOT_BASKET_UI_SHA256 = "ebd11c47dde46763a325106f330a5918860f6daa659929f96a5bb841cba22c93"
 _SHOT_BASKET_ARTWORK_SHA256 = "e152f842096b8abdf976c9d843197fdc90e0189bc96ca712f16738601ceb6cfa"
 _SHOT_BASKET_EXTRA_ARTWORK_SHA256 = "2a17375f028dfdeb019ed2a39ca61dac5bf4b247de9618da77e370d9895b128e"
 _SHOT_BASKET_HEADER_ARTWORK_SHA256 = "d41540bd6b75b4c7d73962948f223ff1aacc0cf41f88a6ef00b6c443ae9f7b9c"
 _SHOT_BASKET_EMBEDDED_FLOW = "2a089ab65d679ff187f2d1f0940d43b89bc37af6242ff0884b3758ad198adb54"
 _SHOT_BASKET_PREVIOUS_FLOW = "de85dfc51e27336fab6279a8246c8d1ceffb5dce28943b6fabe92954468b406d"
 _SHOT_BASKET_PREVIOUS_FLOW_ENTRY = "d8f61ecdde5ccc28a5be1f2f39411eaff5d9b40003b150b83ca8a020e9a9806e"
-_SHOT_BASKET_CANDIDATE = "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070"
+_SHOT_BASKET_PREVIOUS_FLOW_WINDOW = "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070"
+_SHOT_BASKET_CANDIDATE = "e7dee48c1c85689d5e4b84cd2537018f81fa252d8efc21d0a1a3612fc70a9e8e"
 _REVIEWED_PREVIOUS_CANDIDATES = (
     _SOUND_READ_PREVIOUS_CANDIDATE,
     "47950ae47b76152c2923597fb47a6b514e3ce87dcfe4bf9291270512fa92e2df",
@@ -1013,21 +1014,25 @@ def build_candidate(source: str, helper: str) -> str:
     previous = (_SHOT_BASKET_PREVIOUS_CANDIDATE, *previous_headers)
     reviewed = approval_evidence()
     embedded_flow_revisions = (_SHOT_BASKET_EMBEDDED_FLOW, _SHOT_BASKET_PREVIOUS_FLOW)
-    if digest not in (reviewed["source_sha256"], _SHOT_BASKET_CANDIDATE, _SHOT_BASKET_PREVIOUS_FLOW_ENTRY,
+    if digest not in (reviewed["source_sha256"], _SHOT_BASKET_CANDIDATE, _SHOT_BASKET_PREVIOUS_FLOW_ENTRY, _SHOT_BASKET_PREVIOUS_FLOW_WINDOW,
                       *embedded_flow_revisions,
                       _SHOT_BASKET_BASE, _PRE_CONFIRM_BASE, *_PRE_CONFIRM_FINALS, *previous,
                       *_REVIEWED_PREVIOUS_CANDIDATES):
         raise ValueError("HMB Shot Basket requires the reviewed modern canvas.")
     if hashlib.sha256(helper.encode("utf-8")).hexdigest() != reviewed["helper_sha256"]:
         raise ValueError("HMB Shot Basket requires the reviewed native helper.")
+    previous_flow = digest in (_SHOT_BASKET_PREVIOUS_FLOW_ENTRY, _SHOT_BASKET_PREVIOUS_FLOW_WINDOW)
+    if previous_flow:
+        compiled = _compiled_helper(helper)
+        start, end = 'function hmbNativeOpenFlowMap(', 'function hmbNativeConnectionSnapshot('
+        source = one(source, source[source.index(start):source.index(end)], compiled[compiled.index(start):compiled.index(end)])
     if digest == _SHOT_BASKET_PREVIOUS_FLOW_ENTRY:
         before, after = "// HMB_DELETE_CONFIRM_BEGIN\n", "\n// HMB_DELETE_CONFIRM_END"
         start, end = source.index(before), source.index(after)
-        refreshed = _compiled_helper(helper)
-        return source[:start] + refreshed[refreshed.index(before):refreshed.index(after)] + source[end:]
-    if digest == _SHOT_BASKET_CANDIDATE and digest not in embedded_flow_revisions:
+        source = source[:start] + compiled[compiled.index(before):compiled.index(after)] + source[end:]
+    if digest == _SHOT_BASKET_CANDIDATE and not previous_flow:
         return source
-    if digest in embedded_flow_revisions:
+    if digest in embedded_flow_revisions or previous_flow:
         base = source
     elif digest in (*current_art_revisions, *_PRE_CONFIRM_FINALS, _PRE_CONFIRM_BASE, _SHOT_BASKET_BASE):
         base = _install_confirmation_in_previous(source, helper)
@@ -1088,6 +1093,10 @@ def build_candidate(source: str, helper: str) -> str:
         if script_start < 0:
             raise ValueError("Reviewed Shot Basket script could not be located.")
         return _flow_header_entry(base[:script_start] + script + '\n' + base[component:], helper)
+    if previous_flow:
+        start = base.index('(() => {\n  // Full approved card bounds in sheet pixels,')
+        end = base.index('\nfunction hmbUseRodongMartHeaderArtwork(', start)
+        return base[:start] + script + '\n' + base[end:]
     if digest in current_art_revisions:
         source = base
         # This exact revision has the current startup/read-ahead integration.
@@ -1125,7 +1134,7 @@ def approval_evidence() -> dict:
                        'The Local overlay requires separate launcher, request, and saved-workflow verification.',
      'source_sha256': '157e06c446d68d77bab30cba4578f5a71289da74d62c44c95b0b6ddd046edde6',
      'candidate_sha256': _SHOT_BASKET_CANDIDATE,
-     'helper_sha256': '84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb',
+     'helper_sha256': '6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4',
      'verification_sha256': {
          'reports/sound-readonly-sync-local862-20261105/native/BUILD.json': 'a112f931f5449726b15d52b448cbe5defaf66d4761078c1ee53693bae571e747',
          'reports/sound-readonly-sync-local862-20261105/widget/browser-current-v2.log': '422cba7e4f06ad3189fd6d2bb1281fe844f0d57bc8600b895da03866812993b6',
@@ -1146,7 +1155,7 @@ def patch_editor_source(source: str, helper: str) -> tuple[str, dict]:
                 _SHOT_BASKET_HEADER_PREVIOUS_CANDIDATE, _SHOT_BASKET_SPRITE_PREVIOUS_CANDIDATE,
                 _SHOT_BASKET_COMPACT_PREVIOUS_CANDIDATE, _SHOT_BASKET_STARTUP_PREVIOUS_CANDIDATE,
                 _SHOT_BASKET_FLICKER_PREVIOUS_CANDIDATE, _SHOT_BASKET_HEADER_FADE_PREVIOUS_CANDIDATE,
-                _SHOT_BASKET_EMBEDDED_FLOW, _SHOT_BASKET_PREVIOUS_FLOW, _SHOT_BASKET_PREVIOUS_FLOW_ENTRY)
+                _SHOT_BASKET_EMBEDDED_FLOW, _SHOT_BASKET_PREVIOUS_FLOW, _SHOT_BASKET_PREVIOUS_FLOW_ENTRY, _SHOT_BASKET_PREVIOUS_FLOW_WINDOW)
     if observed != reviewed and not (observed[0] in (*previous, reviewed[1]) and observed[1:] == reviewed[1:]):
         evidence = {"status":"unvalidated", "structural_anchors":"matched", "live_renderer_verified":False, "deletion_verified":False}
     return result, evidence

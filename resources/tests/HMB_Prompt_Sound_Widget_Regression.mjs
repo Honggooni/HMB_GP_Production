@@ -71,9 +71,13 @@ const commonFive = [repeatedSheet, friendSheet, repeatedSheet, redMask,
 const capRanges = [{start_seconds:0, in_seconds:0, out_seconds:1, speaker_bindings:[repeatedSheet]},
   {start_seconds:2, in_seconds:1, out_seconds:2, speaker_bindings:[repeatedSheet]}];
 const legacyTargets = Array.from({length:10}, () => repeatedSheet);
+const selectedSheets = Array.from({length:50}, (_, i) => ({
+  kind:"image", source_id:`sheet-${i+1}`, label:`@image${i+1} · ${i<2 ? "Titan_ASheet_bugfly_" : "Sheet "+(i+1)}`
+}));
 const timedRange = (start, end, speaker_bindings = [null]) => ({start_seconds:start, in_seconds:0,
   out_seconds:Number((end - start).toFixed(3)), speaker_bindings});
 const targetCases = {
+  "/target-selected-sheets": {sources:selectedSheets},
   "/target-normal-only": {sources: [realVideo, maskWithoutTargets], binding: savedMissing},
   "/target-mask-only": {sources: [realMask, maskWithoutTargets], binding: savedUnlistedColor,
     ranges: [{start_seconds: 0, in_seconds: 0, out_seconds: 1},
@@ -152,7 +156,7 @@ try {
     .evaluateAll(options => options.filter(option => !option.disabled).map(option => option.value));
   const speakerGroups = (instance, range = null) => speaker(instance, "source", range).locator("optgroup")
     .evaluateAll(groups => groups.map(group => group.label));
-  assert.deepEqual(await speakerGroups("track-1"), ["캐릭터 시트", "일반 영상", "마스크 영상"]);
+  assert.deepEqual(await speakerGroups("track-1"), ["이미지 시트", "일반 영상", "마스크 영상"]);
   assert.deepEqual(await speakerValues("track-1", "source"), ["", "image:sheet-hero", "image:sheet-friend", "video:shot-playblast", "video:shot-mask"]);
   await speaker("track-1", "source").selectOption("image:sheet-hero");
   assert.equal(await speaker("track-1", "source").locator("option:checked").textContent(), "Hero sheet");
@@ -579,7 +583,7 @@ try {
   assert.equal(await field("track-3", "prompt").inputValue(), "Independent Shot 2\n\nShot 2 exact");
   assert.equal(await page.locator('[data-sound-range-index]').count(), 0);
   assert.equal(await output("track-3", "reference").isChecked(), true);
-  assert.deepEqual(await speakerGroups("track-3"), ["캐릭터 시트"]);
+  assert.deepEqual(await speakerGroups("track-3"), ["이미지 시트"]);
   assert.deepEqual(await speakerValues("track-3", "source"), ["", "image:shot-2-sheet"]);
   await page.locator(`[data-prompt-shot="${shots[0].shot_uuid}"]`).click();
   await page.waitForFunction(uuid => window.latest.shot.shot_uuid === uuid, shots[0].shot_uuid);
@@ -851,6 +855,16 @@ try {
     await page.waitForFunction(() => window.ready);
   };
   const commonSource = speaker("track-1", "source");
+  await openTargetCase("selected-sheets");
+  const sheetKeys = selectedSheets.map(item => "image:" + item.source_id);
+  assert.deepEqual(await speakerValues("track-1", "source"), ["", ...sheetKeys]);
+  assert.equal(await commonSource.locator('option[value="image:sheet-2"]').textContent(), "@image2 · Titan_ASheet_bugfly_");
+  await commonSource.selectOption(sheetKeys.at(-1));
+  await ranges.check();
+  assert.deepEqual(await speakerValues("track-1", "source", 0), ["", ...sheetKeys]);
+  await speaker("track-1", "source", 0).selectOption(sheetKeys[1]);
+  await ranges.uncheck();
+  assert.equal(await commonSource.inputValue(), sheetKeys.at(-1));
   await openTargetCase("normal-only");
   assert.deepEqual(await speakerGroups("track-1"), ["일반 영상"]);
   assert.deepEqual(await speakerValues("track-1", "source"), ["", "video:shot-playblast"]);

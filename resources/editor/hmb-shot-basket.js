@@ -127,9 +127,12 @@
 .hmb-shot-basket{--hmb-mart-width:min(545px,calc(100vw - 40px),72vh);position:absolute;top:16px;left:16px;z-index:10;pointer-events:none;color:#e9edf5;font:13px/1.45 system-ui,sans-serif}
 .hmb-shot-basket *{box-sizing:border-box}
 .hmb-shot-basket [hidden]{display:none!important}
-.hmb-flow-fallback{position:fixed;inset:0;margin:auto;z-index:101;width:min(82vw,1420px);height:min(72vh,870px);padding:0;border:1px solid #506069;background:#171b1e;color:white}
+.hmb-flow-fallback{position:fixed;inset:0;margin:auto;z-index:101;box-sizing:border-box;width:min(82vw,1420px);height:min(72vh,870px);max-width:none;max-height:none;padding:0;overflow:hidden;border:1px solid #506069;background:#171b1e;color:white}
 .hmb-flow-fallback iframe{display:block;border:0;width:100%;height:100%}
 .hmb-flow-pending-close{position:absolute;right:8px;top:6px;z-index:1}
+.hmb-flow-resize{position:absolute;right:0;bottom:0;z-index:2;width:23px;height:23px;padding:4px;border:0;border-radius:4px 0 0;background:#20292d;color:#a7efce;cursor:nwse-resize;touch-action:none}
+.hmb-flow-resize::after{content:"";display:block;margin:3px 0 0 3px;width:10px;height:10px;border-right:2px solid;border-bottom:2px solid}
+.hmb-flow-resize:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
 .hmb-shot-basket[data-empty-canvas=true]{top:50%;left:50%;transform:translate(-50%,-50%)}
 .hmb-shot-basket-launcher,.hmb-shot-basket dialog{pointer-events:auto;background:#151a25;border:1px solid #42465c;border-radius:14px;color:inherit}
 .hmb-shot-basket-launcher{display:flex;align-items:center;gap:14px;padding:9px 10px 9px 14px;box-shadow:0 5px 20px #05081188}
@@ -305,6 +308,7 @@
     let imagePickerTimer;
     let imagePickerRetries = 0;
     let mapLink;
+    let openWhenReady = null;
 
     function closeFlowMap() {
       const link=mapLink;
@@ -316,50 +320,130 @@
         return;
       }
       link.displays?.removeEventListener("screenschange",link.place);
+      link.detachDialogGeometry?.();
       if(link.dialog)link.dialog.remove();
       else if(link.win&&!link.win.closed)link.win.close();
     }
 
-    function openFlowMap() {
-      if (destroyed || !root.isConnected || context.ready !== true || !context.flowName || !context.workflowName) return;
-      if(mapLink?.nativeId)return;
-      if(mapLink?.win&&!mapLink.win.closed){mapLink.win.focus();return}
+    function openFlowMap(button) {
+      if (destroyed || !root.isConnected || !context.flowName || !context.workflowName) return false;
+      if (context.ready !== true) {
+        const node=button?.closest?.(".react-flow__node");
+        openWhenReady={button,node,nodeId:node?.getAttribute("data-id")};
+        return "queued";
+      }
+      doc.getElementById("hmb-flow-opening-notice")?.remove();
+      if(mapLink?.nativeId){mapLink.reveal();return true;}
+      if(mapLink?.win&&!mapLink.win.closed){mapLink.win.focus();return true;}
       closeFlowMap();
       const parent=doc.defaultView;
       const onWindows=/Windows/i.test(parent.navigator.userAgent);
       if(onWindows && /Electron\/|griptape.nodes.desktop/i.test(parent.navigator.userAgent)){
         openNativeFlowMap();
-        return;
-      }
-      openBrowserFlowMap(true,onWindows);
+      }else openBrowserFlowMap(true,onWindows);
+      return true;
     }
 
     function openNativeFlowMap() {
       const nativeId=doc.defaultView.crypto?.randomUUID?.();
       if(!nativeId){openBrowserFlowMap(false,false);return}
-      const link={nativeId};
+      const link={nativeId,state:"pending",revealPending:false,inFlight:false,reveal};
       mapLink=link;
-      async function sync(first){
+      function reveal(){
+        if(mapLink!==link||link.state!=="ready"||link.revealPending||link.revealing)return;
+        link.revealPending=true;
+        void sync();
+      }
+      async function sync(){
+        if(mapLink!==link||destroyed||link.inFlight)return;
+        clearTimeout(link.timer);
+        const revealing=link.revealPending;
+        const operation=link.state==="pending"||revealing?"open":"poll";
+        link.revealPending=false;
+        link.revealing=revealing;
+        link.inFlight=true;
         try{
-          const response=await request("flow_map",{native_view:first?"open":"poll",view_id:nativeId});
+          const response=await request("flow_map",{native_view:operation,view_id:nativeId});
           if(mapLink!==link||destroyed){
-            if(first)void request("flow_map",{native_view:"close",view_id:nativeId}).catch(()=>{});
+            if(operation==="open")void request("flow_map",{native_view:"close",view_id:nativeId}).catch(()=>{});
             return;
           }
           if(response?.native_view==="closed"){
             mapLink=null;
+            if(link.revealPending)openNativeFlowMap();
+            else if(revealing)openBrowserFlowMap(false,false);
             return;
           }
           if(response?.native_view!=="starting"&&response?.native_view!=="ready")throw Error();
-          // One outstanding local read while this window is open. Unchanged revisions send no graph.
-          link.timer=setTimeout(()=>sync(false),500);
+          link.state=response.native_view;
         }catch{
           if(mapLink!==link||destroyed)return;
           closeFlowMap();
           openBrowserFlowMap(false,false);
+        }finally{
+          link.inFlight=false;
+          link.revealing=false;
+          if(mapLink===link&&!destroyed){
+            // Polls and an explicit reveal share one request in flight.
+            if(link.revealPending)void sync();
+            else link.timer=setTimeout(sync,500);
+          }
         }
       }
-      void sync(true);
+      void sync();
+    }
+
+    function enableFlowDialogGeometry(link, grip) {
+      const dialog=link.dialog, parent=doc.defaultView;
+      const clamp=(value,min,max)=>Math.min(max,Math.max(min,value));
+      function apply(left,top,width,height){
+        const viewport=doc.documentElement;
+        width=Math.round(clamp(width,Math.min(360,viewport.clientWidth),viewport.clientWidth));
+        height=Math.round(clamp(height,Math.min(240,viewport.clientHeight),viewport.clientHeight));
+        left=Math.round(clamp(left,0,viewport.clientWidth-width));
+        top=Math.round(clamp(top,0,viewport.clientHeight-height));
+        Object.assign(dialog.style,{inset:"auto",margin:"0",left:`${left}px`,top:`${top}px`,width:`${width}px`,height:`${height}px`});
+      }
+      function size(rect,dx,dy){
+        const viewport=doc.documentElement;
+        apply(rect.left,rect.top,Math.min(rect.width+dx,viewport.clientWidth-rect.left),
+          Math.min(rect.height+dy,viewport.clientHeight-rect.top));
+      }
+      function bindPointer(control, move, allow){
+        let drag;
+        control.addEventListener("pointerdown",event=>{
+          if(event.button!==0||event.isPrimary===false||!allow(event))return;
+          event.preventDefault();
+          control.setPointerCapture(event.pointerId);
+          drag={id:event.pointerId,x:event.screenX,y:event.screenY,rect:dialog.getBoundingClientRect()};
+        });
+        control.addEventListener("pointermove",event=>{
+          if(drag?.id===event.pointerId)move(drag.rect,event.screenX-drag.x,event.screenY-drag.y);
+        });
+        const finish=event=>{if(drag?.id===event.pointerId)drag=null;};
+        for(const name of ["pointerup","pointercancel","lostpointercapture"])control.addEventListener(name,finish);
+      }
+      bindPointer(grip,size,()=>true);
+      grip.addEventListener("keydown",event=>{
+        const direction={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+        if(!direction)return;
+        event.preventDefault();
+        const step=event.shiftKey?40:10;
+        size(dialog.getBoundingClientRect(),direction[0]*step,direction[1]*step);
+      });
+      const fit=()=>{
+        if(!dialog.style.width)return;
+        const {left,top,width,height}=dialog.getBoundingClientRect();
+        apply(left,top,width,height);
+      };
+      parent.addEventListener("resize",fit);
+      link.detachDialogGeometry=()=>parent.removeEventListener("resize",fit);
+      link.attachDialogHeader=header=>{
+        if(!header)return;
+        Object.assign(header.style,{cursor:"move",touchAction:"none"});
+        bindPointer(header,(rect,dx,dy)=>apply(rect.left+dx,rect.top+dy,rect.width,rect.height),
+          event=>!event.target.closest?.("button,input,select,textarea,a,[role=button]"));
+      };
     }
 
     function openBrowserFlowMap(allowPopup,tryNative) {
@@ -378,9 +462,11 @@
       if(!link.win){
         const frame=element("iframe",{title:"HMB Flow"});
         link.pendingClose=button("닫기",closeFlowMap,{class:"hmb-flow-pending-close"});
-        link.dialog=element("dialog",{class:"hmb-flow-fallback","aria-label":"HMB Flow"},[frame,link.pendingClose]);
+        const grip=element("button",{type:"button",class:"hmb-flow-resize","aria-label":"HMB Flow 창 크기 조정",title:"창 크기 조정 · 방향키"});
+        link.dialog=element("dialog",{class:"hmb-flow-fallback","aria-label":"HMB Flow"},[frame,link.pendingClose,grip]);
         doc.body.append(link.dialog);link.dialog.show();link.win=frame.contentWindow;
         link.dialog.addEventListener("close",()=>{if(mapLink===link)closeFlowMap()});
+        enableFlowDialogGeometry(link,grip);
       }
       mapLink=link;
       const win=link.win;
@@ -421,6 +507,7 @@
             if(link.dialog){
               win.close=()=>{if(mapLink===link)closeFlowMap()};
               link.pendingClose.remove();
+              link.attachDialogHeader(d.querySelector(".picBar"));
             }
           }
           if(r.snapshot&&!win.HMBFlowPreview?.connectLive(r.snapshot))throw Error("플로우 연결 정보를 확인하세요.");
@@ -525,7 +612,9 @@
 
     function setContext(next) {
       if (destroyed) return;
-      const switched = context.flowName !== next.flowName || context.workflowName !== next.workflowName || context.epoch !== next.epoch;
+      const changedScope = context.flowName !== next.flowName || context.workflowName !== next.workflowName;
+      if (changedScope) openWhenReady = null;
+      const switched = changedScope || context.epoch !== next.epoch;
       if (switched) {
         closeFlowMap();
         const createInNewFlow = ["create", "prepare"].includes(pending?.action) && !pending.flowName && !!next.flowName
@@ -543,11 +632,17 @@
       context = { ...next };
       root.dataset.emptyCanvas = String(Boolean(next.empty));
       syncEntry();
+      if (context.ready === true && openWhenReady) {
+        const {button,node,nodeId}=openWhenReady;
+        openWhenReady = null;
+        if (!button || (button.isConnected && button.closest(".react-flow__node") === node
+            && node?.getAttribute("data-id") === nodeId)) openFlowMap(button);
+      }
     }
 
     function syncEntry() {
       entry.hidden = context.ready !== true || context.empty !== true;
-      if (context.ready === true && context.flowName && context.workflowName) openActiveFlow = openFlowMap;
+      if (context.flowName && context.workflowName) openActiveFlow = openFlowMap;
       else if (openActiveFlow === openFlowMap) openActiveFlow = undefined;
     }
 
@@ -695,7 +790,7 @@
   }
 
   if (typeof window !== "undefined") {
-    window.__hmbOpenFlowMap = () => openActiveFlow?.();
+    window.__hmbOpenFlowMap = button => openActiveFlow?.(button) ?? false;
     window.__hmbMountShotBasket = mount;
     window.__hmbMountRodongMartStartup = mountStartup;
     window.__hmbStylePopupHeader = stylePopupHeader;

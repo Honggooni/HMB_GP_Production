@@ -108,7 +108,64 @@ async function hmbNativeRefreshConnections(nodeName) {
 function hmbNativeOpenFlowMap(event) {
   event.preventDefault();
   event.stopPropagation();
-  window.__hmbOpenFlowMap?.();
+  const button = event.currentTarget;
+  if (typeof button?.animate === "function") {
+    const id = "hmb-flow-button-feedback";
+    button.getAnimations().find(animation => animation.id === id)?.cancel();
+    button.animate([
+      { backgroundColor: "#285d4d", boxShadow: "inset 0 0 0 1px #a7efce", color: "#e9fff3", offset: 0 },
+      { backgroundColor: "#285d4d", boxShadow: "inset 0 0 0 1px #a7efce", color: "#e9fff3", offset: 0.45 },
+      {},
+    ], { id, duration: 210, easing: "ease-out" });
+  }
+  const state = window.__hmbOpenFlowMap?.(button);
+  if (state !== true && button?.ownerDocument) {
+    hmbNativeFlowOpeningNotice(button.ownerDocument, state === "queued"
+      ? "작업공간이 준비되면 HMB Flow가 열립니다."
+      : "작업공간을 불러오는 중입니다. 샷이 열린 뒤 HMB Flow를 다시 눌러 주세요.");
+  }
+}
+function hmbNativeFlowOpeningNotice(doc, message) {
+  const id = "hmb-flow-opening-notice";
+  let notice = doc.getElementById(id);
+  if (!notice) {
+    notice = doc.createElement("div");
+    notice.id = id;
+    notice.setAttribute("role", "status");
+    doc.body.appendChild(notice);
+  }
+  notice.textContent = message;
+  const view = doc.defaultView;
+  view.clearTimeout(notice.hmbHideTimer);
+  notice.hmbHideTimer = view.setTimeout(() => notice.remove(), 3200);
+}
+function hmbNativePrepareFlowButton(button) {
+  const doc = button?.ownerDocument;
+  const id = "hmb-flow-button-feedback-style";
+  if (!doc?.head || doc.getElementById(id)) return;
+  const style = doc.createElement("style");
+  style.id = id;
+  style.textContent = `
+    #hmb-flow-opening-notice{position:fixed;z-index:10000;top:72px;left:50%;translate:-50% 0;max-width:calc(100vw - 24px);box-sizing:border-box;padding:8px 12px;border:1px solid #52756d;border-radius:6px;background:#20292d;color:#e9fff3;font:13px/1.4 system-ui,sans-serif;pointer-events:none}
+    [data-hmb-flow-map-button]:focus-visible{outline:2px solid #a7efce;outline-offset:2px}
+    [data-hmb-flow-map-button]:active,[data-hmb-flow-map-button][data-hmb-flow-key-pressed]{
+      background-color:#285d4d;color:#e9fff3;box-shadow:inset 0 0 0 1px #a7efce;transform:translateY(1px) scale(.92)
+    }
+    @media(prefers-reduced-motion:reduce){
+      [data-hmb-flow-map-button]:active,[data-hmb-flow-map-button][data-hmb-flow-key-pressed]{transform:none}
+    }
+  `;
+  doc.head.appendChild(style);
+}
+function hmbNativeFlowKey(event) {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  event.stopPropagation();
+  if (event.type === "keyup") hmbNativeClearFlowKey(event);
+  else if (event.repeat) event.preventDefault();
+  else event.currentTarget.setAttribute("data-hmb-flow-key-pressed", "");
+}
+function hmbNativeClearFlowKey(event) {
+  event.currentTarget.removeAttribute("data-hmb-flow-key-pressed");
 }
 function hmbNativeConnectionDeletionNotice(request, message) {
   if (typeof message !== "string" || !message.includes("HMB_DELETE_CONNECTED")) return false;
@@ -129,6 +186,7 @@ function hmbNativeConnectionActions(nodeName, library, actions, className, style
   const stop = event => event.stopPropagation();
   const button = (0, R.jsx)("button", { type: "button", "data-hmb-flow-map-button": nodeName,
     className: `${className || ""} nodrag`, title: "HMB Flow 연결 지도 열기", "aria-label": "HMB Flow 연결 지도 열기",
+    ref: hmbNativePrepareFlowButton, onKeyDown: hmbNativeFlowKey, onKeyUp: hmbNativeFlowKey, onBlur: hmbNativeClearFlowKey,
     onPointerDown: stop, onDoubleClick: stop,
     onClick: hmbNativeOpenFlowMap,
     style: { ...style, width: 24, height: 24, padding: 3, display: "inline-flex", alignItems: "center",

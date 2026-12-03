@@ -48,9 +48,12 @@ def run(work):
         children.append((child, capture))
         return child
 
-    def received(index):
+    def packets(index):
         path = children[index][1]
-        return [json.loads(line)["snapshot"] for line in path.read_bytes().splitlines()] if path.exists() else []
+        return [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+
+    def received(index):
+        return [packet["snapshot"] for packet in packets(index) if "snapshot" in packet]
 
     first, second = str(uuid4()), str(uuid4())
     scope = ("episode", "shot flow")
@@ -71,6 +74,10 @@ def run(work):
             assert call(first, "poll", ("other", scope[1])) == "closed"
             for _ in range(10):
                 assert call(first, "poll") == "ready"
+            prior_shows = packets(0).count({"show": True})
+            assert call(first, "open") == "ready"
+            until(lambda: packets(0).count({"show": True}) == prior_shows + 1)
+            assert len(children) == 1 and received(0) == [graph]
             revision[0] = "changed"
             graph["shots"] = [{"uuid": first, "label": "샷 01", "busy": True}]
             call(first, "poll")
@@ -82,6 +89,12 @@ def run(work):
             assert call(first, "poll") == "closed"
             until(lambda: len(received(1)) == 1)
             assert received(1)[0] == graph
+            # A user's next click can arrive before the poll which notices the closed window.
+            session.flow_window.close()
+            assert call(second, "open") in ("starting","ready")
+            until(lambda: call(second, "poll") == "ready")
+            until(lambda: len(received(2)) == 1)
+            assert len(children) == 3 and received(2)[0] == graph
             assert call(second, "close") == "closed"
             until(lambda: all(child.poll() == 0 for child, _ in children))
             assert session.flow_window is None

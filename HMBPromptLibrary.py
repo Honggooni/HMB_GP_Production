@@ -4846,7 +4846,7 @@ def _sound_speaker_sources(state: Dict[str, Any]) -> List[Dict[str, Any]]:
     sources = []
     for image in images:
         uid = _image_asset_row_uid(image)
-        if uid not in image_uids or image["image_main_type"] != "Character":
+        if uid not in image_uids:
             continue
         token = image["token"]
         label = _public_path_basename(image["label"], token, strip_extension=True)

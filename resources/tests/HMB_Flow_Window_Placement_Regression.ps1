@@ -44,4 +44,16 @@ Assert-Rectangle @(0,0,3840,2080) 192 192 @(500,170,2840,1740)
 Assert-Rectangle @(-1920,0,1920,1040) 96 96 @(-1670,85,1420,870)
 Assert-Rectangle @(0,-1200,1600,1160) 120 120 @(0,-1164,1600,1088)
 Assert-Rectangle @(-1280,-1024,1280,984) 144 144 @(-1280,-1024,1280,984)
+$fit = [HmbFlowViewer].GetMethod('FitRememberedBounds',$static)
+foreach ($case in @(
+    @{Area=@(3840,0,3840,2160);Relative=@(140,250,1350,900);Expected=@(3980,250,1350,900)},
+    @{Area=@(-1280,-900,1280,860);Relative=@(880,790,1000,660);Expected=@(-1000,-700,1000,660)},
+    @{Area=@(0,40,800,560);Relative=@(-42,-12,1460,870);Expected=@(0,40,800,560)}
+)) {
+    $rects=@(foreach($dims in @($case.Area,$case.Relative,$case.Expected)) {
+        [Drawing.Rectangle]::new($dims[0],$dims[1],$dims[2],$dims[3])
+    })
+    if(!$fit.Invoke($null,[object[]]@($rects[0],$rects[1])).Equals($rects[2])) { throw 'Manual Flow bounds were not restored inside the monitor work area.' }
+    $script:passed++
+}
 [pscustomobject]@{passed=$script:passed;scope='production placement methods with modeled display topologies'} | ConvertTo-Json -Compress

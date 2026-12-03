@@ -7456,14 +7456,21 @@ export function hmbRenderPromptSoundSources(state) {
   const speakerSources = hmbNormalizeSoundSpeakerSources(state.speaker_sources).filter(hmbSoundSpeakerSourceAvailable);
   const speakerByKey = new Map(speakerSources.map(source => [hmbSoundSpeakerSourceKey(source), source]));
   const speakerGroups = [
-    [korean ? "캐릭터 시트" : "Character sheets", speakerSources.filter(source => source.kind === "image")],
+    [korean ? "이미지 시트" : "Image sheets", speakerSources.filter(source => source.kind === "image")],
     [korean ? "일반 영상" : "Videos", speakerSources.filter(source => source.kind === "video" && !source.is_mask)],
     [korean ? "마스크 영상" : "Mask videos", speakerSources.filter(source => source.is_mask)],
   ].filter(([, candidates]) => candidates.length);
+  const shortLabel = source => source.label.replace(/^@(?:image|video)\d+\s*·\s*/i, "");
+  const labelCounts = new Map();
+  for (const source of speakerSources) {
+    const name = shortLabel(source);
+    labelCounts.set(name, (labelCounts.get(name) || 0) + 1);
+  }
   const speakerOptions = speakerKey => speakerGroups.map(([label, candidates]) => {
     const options = candidates.map(candidate => {
       const key = hmbSoundSpeakerSourceKey(candidate);
-      const displayName = candidate.label.replace(/^@(?:image|video)\d+\s*·\s*/i, "");
+      const name = shortLabel(candidate);
+      const displayName = labelCounts.get(name) > 1 ? candidate.label : name;
       return `<option value="${escapeHtml(key)}"${key === speakerKey ? " selected" : ""}>${escapeHtml(displayName || label)}</option>`;
     }).join("");
     return `<optgroup label="${label}">${options}</optgroup>`;
