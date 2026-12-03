@@ -266,6 +266,9 @@ sync_node = SimpleNamespace(
 # This publication-only fixture has no output artifact or local preview. Bind
 # the real display helper so the production sync path retains its full seam.
 sync_node._local_original_generation_preview = lambda: {}
+sync_node._sync_only_shot_picker = MethodType(
+    target.HMBSeedanceGeneration._sync_only_shot_picker, sync_node
+)
 sync_node._generation_preview_for_widget = MethodType(
     target.HMBSeedanceGeneration._generation_preview_for_widget, sync_node
 )

@@ -204,12 +204,12 @@ with mock.patch.object(
 ):
     node._sync_seedance_shot_widget(emit_change=True)
 
-assert len(set_calls) == 1
-assert set_calls[0][0] == target.SEEDANCE_SHOT_WIDGET_PARAMETER
-assert set_calls[0][2] is False
-assert len(publish_calls) == 1
-assert publish_calls[0][0] == target.SEEDANCE_SHOT_WIDGET_PARAMETER
-assert publish_calls[0][1] == set_calls[0][1]
+preview = target.SEEDANCE_SHOT_WIDGET_PARAMETER
+picker = target.SEEDANCE_ONLY_SHOT_PARAMETER
+assert [name for name, _, _ in set_calls] == [picker, preview]
+assert all(not emit_change for _, _, emit_change in set_calls)
+assert [name for name, _ in publish_calls] in ([preview], [picker, preview])
+assert publish_calls[-1] == set_calls[-1][:2]
 
 print(
     "HMB Seedance refresh-command regression: PASS "

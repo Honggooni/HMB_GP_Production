@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+from contextvars import ContextVar
 import sys
 import threading
 import types
@@ -88,6 +89,27 @@ def install_clean_ci_griptape_stubs() -> None:
         def set_badge(self, *args: Any, **kwargs: Any) -> None:
             del args, kwargs
 
+    active_group = ContextVar("hmb_test_parameter_group", default=None)
+
+    class StubParameter(StubValue):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.settable = kwargs.get("settable", True)
+            self.hide_property = self.ui_options.get("hide_property", False)
+            self.hide = kwargs.get("hide", False)
+            self.display_name = kwargs.get("display_name")
+            group = active_group.get()
+            if group is not None:
+                group.add_child(self)
+
+    class StubParameterGroup(StubParameter):
+        def __enter__(self):
+            self._group_token = active_group.set(self)
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            active_group.reset(self._group_token)
+
     class StubParameterMode:
         INPUT = "INPUT"
         OUTPUT = "OUTPUT"
@@ -115,9 +137,16 @@ def install_clean_ci_griptape_stubs() -> None:
             name = getattr(element, "name", "")
             if name:
                 self.parameters[name] = element
+            if isinstance(element, StubParameterGroup):
+                for child in element._children:
+                    self.add_node_element(child)
 
         def get_parameter_by_name(self, name: str) -> Any:
             return self.parameters.get(name)
+
+        def publish_update_to_parameter(self, name: str, value: Any) -> None:
+            # The host broadcasts this notification to its UI subscribers.
+            pass
 
         def get_parameter_value(self, name: str) -> Any:
             if name in self.parameter_values:
@@ -155,9 +184,7 @@ def install_clean_ci_griptape_stubs() -> None:
             del emit_change
             parameter = self.get_parameter_by_name(name)
             if parameter is None:
-                # Parameters declared inside a real ParameterGroup context are
-                # registered by the host. The lightweight stub materializes
-                # them lazily when constructor synchronization first writes.
+                # Some host-created parameters are supplied by a later write.
                 parameter = StubValue(name=name, default_value=value)
                 self.add_parameter(parameter)
             final_value = value
@@ -283,9 +310,9 @@ def install_clean_ci_griptape_stubs() -> None:
         "griptape_nodes.exe_types.core_types",
         NodeMessagePayload=StubValue,
         NodeMessageResult=StubValue,
-        Parameter=StubValue,
-        ParameterGroup=StubValue,
-        ParameterList=StubValue,
+        Parameter=StubParameter,
+        ParameterGroup=StubParameterGroup,
+        ParameterList=StubParameter,
         ParameterMode=StubParameterMode,
     )
     module(
@@ -308,7 +335,7 @@ def install_clean_ci_griptape_stubs() -> None:
     ):
         module(
             f"griptape_nodes.exe_types.param_types.{parameter_module}",
-            **{parameter_name: StubValue},
+            **{parameter_name: StubParameter},
         )
     module(
         "griptape_nodes.files.file",

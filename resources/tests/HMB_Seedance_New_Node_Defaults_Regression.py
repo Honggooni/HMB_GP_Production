@@ -67,6 +67,7 @@ with (
 
 assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
 assert grouped_defaults == {
+    target.ONLY_PROJECT_PARAMETER: target.ONLY_PROJECT_UNSELECTED,
     "resolution": "480p",
     "draft_action": target.DRAFT_ACTION_PREVIEW,
     "ratio": "16:9",

@@ -140,8 +140,7 @@ class Node(t.HMBSeedanceGeneration):
         super().__init__(name="Draft Offline")
         from _hmb_seedance_shot_code_fixture import set_test_shot_code
         set_test_shot_code(self, t)
-        # Clean CI does not emulate ParameterGroup child registration. Match
-        # the native constructor's generated private owner for this fixture.
+        # Match the native constructor's private owner when the fixture has none.
         if not self.get_parameter_value(t.DRAFT_OWNER_PARAMETER):
             self.parameter_values[t.DRAFT_OWNER_PARAMETER] = str(uuid4())
         self.saved = []

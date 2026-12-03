@@ -71,9 +71,10 @@ class ConnectionFenceRegression(unittest.IsolatedAsyncioTestCase):
             ready = self.node._hmb_web_rerender_readiness()
             self.assertFalse(ready["ready"])
             self.assertEqual(ready["reason"], fixture.target.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED)
-            with self.assertRaisesRegex(ValueError, "e000_s000"):
+            with self.assertRaises(ValueError) as raised:
                 async with self.node._hmb_web_rerender_claim(snapshot):
                     self.fail("Claim admitted after shot code was removed")
+            self.assertEqual(str(raised.exception), ready["reason"])
             agent_lookup.assert_not_called()
             broker.assert_not_called()
         self.assertFalse(self.node._generation_run_active.is_set())

@@ -21,7 +21,7 @@ HOST = next(node for node in TREE.body if isinstance(node, ast.ClassDef) and nod
 NAMESPACE = dict(Any=Any, Parameter=Any, re=re, ipaddress=ipaddress, urlparse=urlparse, Path=Path, deepcopy=deepcopy,
     _TASK_ID_PATTERN=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,255}'),
     SEEDANCE_SHOT_WIDGET_PARAMETER='shot_widget', SHOT_SELECTOR_PARAMETER='shot_selector')
-for name in ('SEEDANCE_PREFLIGHT_PARAMETER', 'SEEDANCE_RECOVERY_PARAMETER',
+for name in ('SEEDANCE_PREFLIGHT_PARAMETER', 'SEEDANCE_RECOVERY_PARAMETER', 'SEEDANCE_ONLY_SHOT_PARAMETER',
              'BROKER_SERVER_URL_PARAMETER', 'SEEDANCE_REFRESH_COMMAND_PARAMETER'):
     NAMESPACE[name] = name
 NAMESPACE['GENERATED_VIDEO_SOURCE_PARAMETER'] = 'saved_source'
@@ -35,7 +35,7 @@ definitions = [node for node in TREE.body if isinstance(node, ast.FunctionDef)
     and node.name in {'_seedance_local_preview_value', '_seedance_generation_preview_value'}]
 methods = [node for node in HOST.body if isinstance(node, ast.FunctionDef)
     and node.name in {'_local_original_generation_preview', '_generation_preview_for_widget',
-                     '_sync_seedance_shot_widget', 'before_value_set', '_shot_uuid',
+                     '_sync_seedance_shot_widget', '_sync_only_shot_picker', 'before_value_set', '_shot_uuid',
                      '_restore_saved_generation_media_revision'}]
 definitions.append(ast.ClassDef(name='PreviewHost', bases=[], keywords=[], decorator_list=[], body=methods))
 exec(compile(ast.fix_missing_locations(ast.Module(body=definitions, type_ignores=[])), '<exact-original-preview-code>', 'exec'), NAMESPACE)
