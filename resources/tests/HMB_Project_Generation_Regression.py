@@ -173,7 +173,7 @@ class ProjectRegression(unittest.TestCase):
             for model in generator.BROKER_SUPPORTED_MODEL_IDS:
                 with self.subTest(project=project, model=model):
                     params = {**node._get_parameters(), **public(project), "model_id": model,
-                              "resolution": generator.MODEL_DEFAULT_RESOLUTIONS[model], "duration": 5,
+                              "resolution": "1080p", "draft_action": generator.DRAFT_ACTION_OFF, "duration": 5,
                               "task": generator.TASK_TEXT_ONLY, "input_mode": generator.INPUT_MODE_TEXT_ONLY,
                               "reference_images": [], "video_references": [], "reference_audio": []}
                     original = deepcopy(params)

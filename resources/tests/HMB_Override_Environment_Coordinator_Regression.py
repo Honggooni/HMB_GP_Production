@@ -388,10 +388,10 @@ class NativeEditorCoordinator(unittest.TestCase):
         adapter=runpy.run_path(str(ROOT/'tools/restore_rodong_local_editor.py'))
         # SHA-256 of each official wheel's entry after entry_for_overlay.
         expected={
-            'EDITOR_1300':'ea692328ec043b856ff7143841b7d2a542c7193598241cb14faffa319379633f',
-            'EDITOR_1302':'c003551451071bdd092b86d2463a907cb2e70d6a079d5b4a2b6cd1da8bc4d397',
-            'EDITOR_1303':'d19c7c8a995c68fcd7b5a9e7ff42a2f262cc84e0baf786d8c05f5a7fa8c4f099',
-            'EDITOR_1320':'f92cd72f5997b6fa1d6d743dcd6e4d986879304f870ed5be8002c363aeaf81d3'}
+            'EDITOR_1300':'4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7',
+            'EDITOR_1302':'40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3',
+            'EDITOR_1303':'d56c71b816614e15afbc93f3b8a0adad728858c04020b270647dd0ddcf4c13ab',
+            'EDITOR_1320':'bac213ed9a19d91cc5858e6c73ae6e99d4dbfdc7f20356dc894c59460ab6d92d'}
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
             {(entry,adapter[name].overlay_digest) for name,entry in expected.items()})
         child=self.child_function()
