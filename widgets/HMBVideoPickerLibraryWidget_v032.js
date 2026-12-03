@@ -589,6 +589,19 @@ const HMB_PICKER_SCENE_FIELDS = [
   "original_metadata", "original_preview_enabled", "snapshot_frame", "snapshot_request_video_uid",
   "static_frame_range_valid", "static_camera_metadata_valid", "static_metadata_complete",
 ];
+const HMB_PICKER_SCENE_PATH_FIELDS = ["scene_path", "scene_request_path", "scene_draft_path"];
+
+function hmbPickerHasScenePath(scene) {
+  return HMB_PICKER_SCENE_PATH_FIELDS.some((key) => hmbNormalizeMayaScenePath(scene?.[key]));
+}
+
+function hmbPickerHasActiveScene(state) {
+  const workspace = hmbUuid(hmbActivePickerWorkspace(state)?.workspace_uuid)
+    || hmbUuid(state?.active_picker_shot_uuid);
+  const owner = hmbUuid(state?.picker_scene_owner_uuid);
+  return hmbPickerHasScenePath(state?.picker_scene_states?.[workspace])
+    || ((!owner || owner === workspace) && hmbPickerHasScenePath(state));
+}
 
 function hmbPickerUsesShotScenes(state) {
   return !!hmbUuid(state?.picker_scene_owner_uuid)
@@ -610,6 +623,21 @@ function hmbCapturePickerScene(state, owner) {
     if (Object.hasOwn(state, key)) record[key] = state[key];
   }
   state.picker_scene_states = { ...state.picker_scene_states, [owner]: record };
+}
+
+function hmbRestoreSavedPickerSceneProjection(state) {
+  const owner = hmbUuid(state.picker_scene_owner_uuid);
+  const saved = owner && state.picker_scene_states?.[owner];
+  if (!saved || HMB_PICKER_SCENE_PATH_FIELDS.some((key) => clean(state[key]))
+    || !hmbPickerHasScenePath(saved)) return;
+  // Hydration can supply the authoritative Shot record with an empty flat
+  // view. Recover that record before capturing the view over it.
+  for (const key of HMB_PICKER_SCENE_FIELDS) {
+    if (Object.hasOwn(saved, key)) state[key] = saved[key];
+  }
+  if (state.native_read_ready && ["READY", "EMPTY"].includes(state.status)) {
+    state.status = state.scene_stage === "VIDEO_READY" ? "VIDEO_READY" : "OUTLINER_READY";
+  }
 }
 
 function hmbProjectPickerScene(state, destination, current = destination) {
@@ -4742,6 +4770,7 @@ function normalize(value) {
     try { source = JSON.parse(value); } catch (_error) {}
   }
   const state = { ...defaultState(), ...(source && typeof source === "object" ? source : {}) };
+  hmbRestoreSavedPickerSceneProjection(state);
   const activeSceneWorkspace = hmbUuid(hmbActivePickerWorkspace(state)?.workspace_uuid)
     || hmbUuid(state.active_picker_shot_uuid) || HMB_PICKER_DEFAULT_WORKSPACE_UUID;
   hmbProjectPickerScene(state, activeSceneWorkspace);
@@ -5056,7 +5085,7 @@ function hmbPickerStateFromProps(props) {
 // Media edits and Maya progress do not carry leases. Keep the latest
 // same-runtime status through those updates and read retained Python UI
 // options when a compact widget mounts after the status event.
-function hmbPickerShotStatusProps(container, props) {
+function hmbPickerShotStatusProps(container, props, latestBackendRevision = 0) {
   let value = hmbPickerStateFromProps(props);
   if (typeof value === "string") {
     try { value = JSON.parse(value); } catch (_error) { return props; }
@@ -5067,16 +5096,24 @@ function hmbPickerShotStatusProps(container, props) {
   let current = container.__hmbPickerShotStatus;
   if (current?.runtime_instance_id !== runtime || current.channel_uuid !== channel) current = null;
   const options = props.ui_options?.picker_shot_status;
+  const stateRevision = Number(value.state_revision || 0);
+  const staleUnversionedStatus = runtime === clean(container.__hmbVideoPickerRuntimeInstanceId)
+    && value.state_writer === "python" && stateRevision > 0 && stateRevision < latestBackendRevision
+    && !(Number(value.picker_shot_status_revision || 0) > 0);
   for (const packet of [value, options]) {
     if (!Array.isArray(packet?.shot_edit_locks) || !Array.isArray(packet.verified_shots)) continue;
     if (packet === options && (packet.runtime_instance_id !== runtime || packet.channel_uuid !== channel)) continue;
     const revision = Number(packet.picker_shot_status_revision || 0);
-    if (packet === value && !revision && value.state_writer === "widget") continue;
+    if (packet === value && (staleUnversionedStatus || (!revision && value.state_writer === "widget"))) continue;
     if (current && (revision < current.revision || (packet === value && revision > 0 && revision === current.revision))) continue;
     current = {runtime_instance_id:runtime, channel_uuid:channel, revision,
       shot_edit_locks:packet.shot_edit_locks, verified_shots:packet.verified_shots};
   }
   container.__hmbPickerShotStatus = current;
+  if (staleUnversionedStatus && !current && Array.isArray(value.shot_edit_locks)) {
+    const { shot_edit_locks, verified_shots, ...receipt } = value;
+    return { ...props, value: receipt };
+  }
   return current ? {...props, value:{...value, shot_edit_locks:current.shot_edit_locks,
     verified_shots:current.verified_shots, picker_shot_status_revision:current.revision}} : props;
 }
@@ -12863,6 +12900,7 @@ function hmbNativeUiImplementation(container, props) {
     pendingState = null;
   }
   const engineRevision = Number(engineState.state_revision || 0);
+  let latestPickerBackendRevision = engineState.state_writer === "python" ? engineRevision : 0;
   const pendingRevision = Number(pendingState?.state_revision || 0);
   const enginePublished = Number(engineState.state_published_at_ms || 0);
   const pendingPublished = Number(pendingState?.state_published_at_ms || 0);
@@ -16887,7 +16925,7 @@ function hmbNativeUiImplementation(container, props) {
   });
   schedulePickerFit(true);
   container.__hmbVideoPickerControllerUpdate = (nextProps) => {
-    nextProps = hmbPickerShotStatusProps(container, nextProps || {});
+    nextProps = hmbPickerShotStatusProps(container, nextProps || {}, latestPickerBackendRevision);
     // An ACK belongs to the raw backend receipt, not the protected media
     // projection below (which may keep state_writer="widget" for a newer
     // selection in another Shot). Consume only this runtime's receipt.
@@ -16908,6 +16946,19 @@ function hmbNativeUiImplementation(container, props) {
         }
       }
       hmbReconcilePickerCommandAcknowledgements(container, receipt);
+    }
+    // Backend publishes monotonically inside each runtime. Keep crossed
+    // progress live, but discard an older empty snapshot that erases a scene.
+    if (receiptRuntime && receiptRuntime === clean(state.runtime_instance_id) && receipt.state_writer === "python") {
+      const revision = Number(receipt.state_revision || 0);
+      if (Number.isFinite(revision) && revision > 0) {
+        const blankScene = !receipt.native_read_ready && ["", "EMPTY"].includes(clean(receipt.scene_stage))
+          && ["", "READY", "EMPTY"].includes(clean(receipt.status)) && !clean(receipt.operation_kind)
+          && !hmbPickerHasActiveScene(receipt);
+        if (revision < latestPickerBackendRevision && blankScene
+          && hmbPickerHasActiveScene(currentWidgetState(false))) return;
+        latestPickerBackendRevision = Math.max(latestPickerBackendRevision, revision);
+      }
     }
     nextProps = { ...(nextProps || {}), value: hmbApplyOptimisticPickerSnapshotDeletions(container,
       hmbApplyOptimisticPickerVideoDeletions(container, hmbPickerStateFromProps(nextProps || {})),

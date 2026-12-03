@@ -5032,8 +5032,9 @@ def _picker_workspace_uuid_for_bound_shot(shot_uuid: Any) -> str:
 
 
 
+_PICKER_SCENE_PATH_FIELDS = ("scene_path", "scene_request_path", "scene_draft_path")
 _PICKER_SCENE_FIELDS = (
-    "scene_stage", "scene_path", "scene_request_path", "scene_draft_path",
+    "scene_stage", *_PICKER_SCENE_PATH_FIELDS,
     "scene_engine", "mode", "native_read_ready", "native_read_mode",
     "native_source_version", "native_metadata", "camera", "selected_camera",
     "cameras", "start_frame", "end_frame", "current_frame", "source_fps",
@@ -5055,20 +5056,33 @@ def _is_picker_binary_scene(path: Any) -> bool:
     return _maya_scene_path_text(path).lower().endswith(".mb")
 
 
-def _project_picker_scene(state: Dict[str, Any], workspace_uuid: Any) -> None:
+def _project_picker_scene(
+    state: Dict[str, Any], workspace_uuid: Any, *, recover_saved_owner: bool = False,
+) -> Optional[Dict[str, Any]]:
     owner = _uuid_text(state.get("picker_scene_owner_uuid"))
     states = state.get("picker_scene_states")
     if not (owner or (isinstance(states, dict) and any(_uuid_text(key) for key in states)) or any(
         _is_picker_binary_scene(state.get(key))
-        for key in ("scene_path", "scene_draft_path", "scene_request_path")
+        for key in _PICKER_SCENE_PATH_FIELDS
     )):
-        return
+        return None
     target = _uuid_text(workspace_uuid) or PICKER_DEFAULT_WORKSPACE_UUID
     if not owner:
         owner = _uuid_text(state.get("active_picker_shot_uuid")) or target
     states = dict(states) if isinstance(states, dict) else {}
-    states[owner] = {key: state[key] for key in _PICKER_SCENE_FIELDS if key in state}
-    if owner != target:
+    saved_owner = states.get(owner)
+    recover_owner = (
+        recover_saved_owner
+        and isinstance(saved_owner, dict)
+        and not any(_scene_path_text(state.get(key)) for key in _PICKER_SCENE_PATH_FIELDS)
+        and any(_maya_scene_path_text(saved_owner.get(key)) for key in _PICKER_SCENE_PATH_FIELDS)
+    )
+    # A saved shot can still own its READ metadata when the compatibility
+    # projection is blank. Intentional native clears update the owned record.
+    if not recover_owner:
+        states[owner] = {key: state[key] for key in _PICKER_SCENE_FIELDS if key in state}
+    saved = None
+    if owner != target or recover_owner:
         saved = states.get(target)
         saved = saved if isinstance(saved, dict) else {}
         defaults = _default_widget_state()
@@ -5079,6 +5093,7 @@ def _project_picker_scene(state: Dict[str, Any], workspace_uuid: Any) -> None:
                 state.pop(key, None)
     state["picker_scene_owner_uuid"] = target
     state["picker_scene_states"] = states
+    return saved
 
 
 def _reset_picker_binary_scene_work(state: Dict[str, Any], scene_path: Any) -> Dict[str, Any]:
@@ -9268,7 +9283,9 @@ def _parse_state(value: Any) -> Dict[str, Any]:
     # The bridge extracts this before normalization. Never serialize or echo a
     # one-shot action back into another host value-set callback.
     state.pop(WIDGET_STATE_EMBEDDED_COMMAND_FIELD, None)
-    _project_picker_scene(state, state.get("active_picker_shot_uuid"))
+    saved_scene = _project_picker_scene(
+        state, state.get("active_picker_shot_uuid"), recover_saved_owner=True,
+    )
     _normalize_shot_selection_fields(state)
     _normalize_shot_catalog_watermark_fields(state)
     recovery_diagnostics: List[str] = []
@@ -9298,7 +9315,7 @@ def _parse_state(value: Any) -> Dict[str, Any]:
     state["scene_stage"] = _clean(state.get("scene_stage"))
     raw_scene_fields = {
         key: state.get(key)
-        for key in ("scene_path", "scene_draft_path", "scene_request_path")
+        for key in _PICKER_SCENE_PATH_FIELDS
     }
     strict_scene_fields = {
         key: _maya_scene_path_text(raw_value)
@@ -9602,7 +9619,7 @@ def _parse_state(value: Any) -> Dict[str, Any]:
     state["video_library_version"] = 1
     state["markers"] = _normalize_markers(state.get("markers"), state["selected_video_slot"])
     legacy_assignment_videos = []
-    if isinstance(source, dict) and "slot_assignments" not in source:
+    if "slot_assignments" not in source and "slot_assignments" not in (saved_scene or {}):
         # Migrate genuinely older saves before defaults hide the absent field.
         # Only the selected primary video can seed the one Maya authoring row;
         # an explicitly empty field/row always means the user cleared it.
@@ -18470,6 +18487,7 @@ class HMBVideoPickerLibrary(DataNode):
                 "status": "READY",
                 "message": "Select a Maya .mb/.ma or Blender .blend scene.",
             })
+            _project_picker_scene(state, state.get("active_picker_shot_uuid"))
             return _parse_state(state)
         try:
             scene_path = _norm_path(scene_text)
@@ -20645,6 +20663,7 @@ class HMBVideoPickerLibrary(DataNode):
                 "status": "READY",
                 "message": "Select a Maya .mb or .ma scene.",
             })
+            _project_picker_scene(state, state.get("active_picker_shot_uuid"))
             self._store_initial_parameter_value("MAYA_SCENE", "")
             _append_activity_log(
                 state,

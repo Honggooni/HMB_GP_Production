@@ -136,12 +136,37 @@ def run() -> None:
         node._sync_outputs_from_state = lambda _state: None
         with patch.object(picker, "_request_parameter_value", return_value=False):
             node._store_initial_parameter_value("MAYA_SCENE", replacement.as_posix())
-            install_test_state(node, state)
+            scoped_only = copy.deepcopy(state)
+            for field in picker._PICKER_SCENE_FIELDS:
+                scoped_only.pop(field, None)
+            scoped_only.update(
+                scene_path="", scene_draft_path="", scene_request_path="",
+                scene_stage="EMPTY", native_read_ready=False, outliner_nodes=[],
+            )
+            install_test_state(node, scoped_only)
             restored = node._picker_state()
-            assert authored_scene(restored) == expected_b
+            restored_scene = authored_scene(restored)
+            assert restored_scene == expected_b, {
+                key: (restored_scene[key], expected) for key, expected in expected_b.items()
+                if restored_scene[key] != expected
+            }
             assert authored_scene(switch(restored, SHOTS[0])) == expected_a
             assert not switch(restored, SHOTS[2])["scene_path"]
             assert rendered_media(restored) == expected_media
+
+            older_blank = copy.deepcopy(scoped_only)
+            older_blank["state_revision"] = restored["state_revision"] - 1
+            older_blank["picker_scene_states"].pop(SHOTS[1])
+            assert authored_scene(node._merge_widget_state(restored, older_blank)) == expected_b
+
+            node._schedule_scene_selection("", "explicit scene clear regression", SHOTS[1])
+            cleared = node._picker_state()
+            assert not cleared["scene_path"] and not cleared["native_read_ready"]
+            assert not cleared["outliner_nodes"]
+            assert not switch(switch(cleared, SHOTS[0]), SHOTS[1])["scene_path"]
+            assert authored_scene(switch(cleared, SHOTS[0])) == expected_a
+            assert rendered_media(cleared) == expected_media
+            install_test_state(node, state)
 
             # Use the normal READ command and operation reservation. Substitute
             # only the Maya scan so the test needs neither Maya nor media codecs.

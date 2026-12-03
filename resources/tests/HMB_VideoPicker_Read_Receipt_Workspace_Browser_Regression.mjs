@@ -15,8 +15,10 @@ const widget=await import(`data:text/javascript;base64,${Buffer.from(source).toS
 const receiptStart=source.indexOf('container.__hmbVideoPickerControllerUpdate = (nextProps) => {',source.indexOf('  schedulePickerFit(true);'));
 assert.ok(receiptStart>=0);
 const bodyStart=source.indexOf('    let receipt =',receiptStart);
-const bodyEnd=source.indexOf('    nextProps = {',bodyStart);
-assert.ok(bodyEnd>bodyStart);
+const ackStart=source.indexOf('hmbReconcilePickerCommandAcknowledgements(container, receipt);',bodyStart);
+const ackScopeEnd=source.indexOf('    }',ackStart);
+assert.ok(bodyStart>receiptStart && ackStart>bodyStart && ackScopeEnd>ackStart);
+const bodyEnd=ackScopeEnd+'    }'.length;
 const acceptReceipt=new Function('container','state','nextProps','hmbPickerStateFromProps','clean','hmbReconcilePickerCommandAcknowledgements',source.slice(bodyStart,bodyEnd));
 for(const [name,patch,expected] of [
   ['matching',{runtime_instance_id:'live',state_writer:'python',backend_ack_action_id:'read-current'},false],
@@ -186,7 +188,113 @@ try{
   await page.locator('#read-scene').click();
   const reload=await page.evaluate(()=>{const publication=publications.findLast(p=>p.__hmb_picker_command__);return {ready:publication.native_read_ready,roots:publication.outliner_nodes.length,scene:publication.__hmb_picker_command__.payload.scene_path};});
   assert.deepEqual(reload,{ready:true,roots:1,scene:'C:/shots/second.mb'});
+
+  const sceneFirst='11111111-1111-4111-8111-000000000001';
+  const sceneSecond='11111111-1111-4111-8111-000000000002';
+  const sceneSnapshot=()=>page.evaluate(()=>({
+    input:document.querySelector('#maya-scene-path')?.value,
+    scene:(document.getElementById('widget').__hmbPickerPaintFirstState||live()).scene_path,
+    rows:inspect().rows,
+    frames:inspect().frames,
+  }));
+  await page.evaluate(()=>{
+    const saved={...initialPickerState,runtime_instance_id:'scene-receipt-runtime'};
+    window.sceneFixture=saved;
+    window.emptySceneProjection={...saved,scene_path:'',scene_request_path:'',scene_draft_path:'',
+      selected_camera:'',cameras:[],outliner_nodes:[],native_read_ready:false,status:'READY',scene_stage:'EMPTY'};
+    controller.update(props(saved));
+  });
+  if(await page.locator('.hmbvp').getAttribute('data-picker-view')!=='expanded')await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
+  await page.waitForSelector('#maya-scene-path');
+  const firstScene={input:'C:/shots/first.mb',scene:'C:/shots/first.mb',rows:1,frames:['101','150']};
+  const blankScene={input:'',scene:'',rows:0,frames:['—','—']};
+  assert.deepEqual(await sceneSnapshot(),firstScene);
+
+  for (const serialized of [false,true]) {
+    await page.evaluate(serialized=>{
+      const state={...emptySceneProjection,state_revision:sceneFixture.state_revision-1};
+      controller.update(props(serialized?JSON.stringify(state):state));
+    },serialized);
+    assert.deepEqual(await sceneSnapshot(),firstScene,'An older backend packet must not erase a loaded scene');
+  }
+  await page.evaluate(()=>{
+    window.neighborSceneRecord={
+      [sceneFixture.picker_shots[1].workspace_uuid]:{
+        scene_path:'C:/shots/neighbor.mb',scene_request_path:'C:/shots/neighbor.mb',scene_draft_path:'C:/shots/neighbor.mb',
+        scene_stage:'OUTLINER_READY',native_read_ready:true,
+        outliner_nodes:[{name:'NeighborRoot',full_path:'|NeighborRoot',maya_uuid:'neighbor-root'}],
+      },
+    };
+    controller.update(props({...emptySceneProjection,state_revision:sceneFixture.state_revision-1,picker_scene_states:neighborSceneRecord}));
+  });
+  assert.deepEqual(await sceneSnapshot(),firstScene,'A different Shot’s saved scene does not make a stale blank projection current');
+  await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
+  await page.locator('.hmbvp[data-picker-view="compact"]').waitFor();
+  await page.evaluate(()=>{
+    controller.update(props({...sceneFixture,shot_edit_locks:[],verified_shots:[]}));
+    window.oldSceneWithLegacyLock={...emptySceneProjection,state_revision:sceneFixture.state_revision-1,
+      shot_edit_locks:[firstScope],verified_shots:[firstScope]};
+    controller.update(props(oldSceneWithLegacyLock));
+  });
+  const compactSceneShot=page.locator(`[data-picker-shot-layout="compact"][data-picker-shot-row="${sceneFirst}"]`);
+  assert.equal(await compactSceneShot.locator('.picker-shot-lock').count(),0,'An old unversioned inline lock must not relock the Shot');
+  await page.evaluate(()=>{
+    controller.update({...props(oldSceneWithLegacyLock),ui_options:{picker_shot_status:{
+      ...firstScope,runtime_instance_id:sceneFixture.runtime_instance_id,picker_shot_status_revision:10,
+      shot_edit_locks:[firstScope],verified_shots:[firstScope]}}});
+  });
+  assert.equal(await compactSceneShot.locator('.picker-shot-lock').count(),1,'An independent newer lease must still reach the compact picker');
+  await page.evaluate(()=>{
+    controller.update(props({...sceneFixture,picker_shot_status_revision:11,shot_edit_locks:[],verified_shots:[]}));
+  });
+  await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
+  await page.waitForSelector('#maya-scene-path');
+  assert.deepEqual(await sceneSnapshot(),firstScene,'Compact updates must preserve the scene across re-expansion');
+
+  await page.evaluate(()=>{
+    const owner=sceneFixture.picker_scene_owner_uuid;
+    const saved={...sceneFixture,slot_assignments:[{video_slot:1,bindings:[
+      {full_dag_path:'|OldRoot',maya_uuid:'old-root',color:'Green'},
+    ]}]};
+    delete saved.picker_scene_states;
+    window.savedPickerScene={...emptySceneProjection,state_revision:sceneFixture.state_revision+1,picker_scene_states:{[owner]:saved}};
+    controller.update(props(savedPickerScene));
+  });
+  assert.deepEqual(await sceneSnapshot(),firstScene,'A persisted owner record must restore its empty flat projection without Browse');
+  assert.equal(await page.evaluate(()=>live().slot_assignments[0].bindings[0]?.maya_uuid),'old-root','A saved scene also restores its binding');
+  await page.locator(`[data-picker-shot-activate="${sceneSecond}"]`).first().click();
+  assert.deepEqual(await sceneSnapshot(),blankScene,'A different unconfigured Shot must stay blank');
+  await page.locator(`[data-picker-shot-activate="${sceneFirst}"]`).first().click();
+  assert.deepEqual(await sceneSnapshot(),firstScene);
+
+  await page.locator('#maya-scene-path').fill('C:/shots/changed.mb');
+  await page.locator('#maya-scene-path').dispatchEvent('change');
+  assert.equal((await sceneSnapshot()).input,'C:/shots/changed.mb','A typed scene draft remains editable');
+  await page.locator('#maya-scene-path').blur();
+  await page.evaluate(()=>{
+    controller.update(props({...emptySceneProjection,state_revision:100,picker_scene_states:neighborSceneRecord}));
+  });
+  assert.deepEqual(await sceneSnapshot(),blankScene,'A new authoritative reset of the record must clear the scene');
+  await page.locator(`[data-picker-shot-activate="${sceneSecond}"]`).first().click();
+  assert.equal((await sceneSnapshot()).input,'C:/shots/neighbor.mb','The reset must preserve the other Shot’s own scene');
+  assert.equal((await sceneSnapshot()).rows,1);
+  await page.locator(`[data-picker-shot-activate="${sceneFirst}"]`).first().click();
+  assert.deepEqual(await sceneSnapshot(),blankScene,'The cleared Shot must not borrow the other Shot’s scene');
+
+  await page.waitForFunction(()=>!document.getElementById('widget').__hmbPickerPaintFirstState);
+  await page.evaluate(()=>{
+    controller.update(props({...sceneFixture,state_revision:live().state_revision+1,frontend_seen_revision:live().state_revision}));
+  });
+  assert.deepEqual(await sceneSnapshot(),firstScene);
+  await page.evaluate(()=>{
+    controller.update(props({...emptySceneProjection,runtime_instance_id:'different-runtime',state_revision:1,picker_scene_states:{}}));
+  });
+  if(await page.locator('.hmbvp').getAttribute('data-picker-view')!=='expanded')await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
+  await page.waitForSelector('#maya-scene-path');
+  assert.deepEqual(await sceneSnapshot(),blankScene,'A new workflow runtime must not hydrate a previous workflow scene');
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({passed:true,rawReceiptCases:5,coldCompactLock:true,staleRelockRejected:true,
-    nativeHeaderStatuses:true,newCatalogShotEditable:true,actualReadClick:true,staleAckRejected:true,mediaOrderPreserved:true,completedReload:true,updateMs:terminal.updateMs}));
+    nativeHeaderStatuses:true,newCatalogShotEditable:true,actualReadClick:true,staleAckRejected:true,mediaOrderPreserved:true,completedReload:true,
+    staleSceneReceiptRejected:true,compactSceneRetained:true,independentLeasePreserved:true,scopedSceneRestored:true,
+    scopedBindingRestored:true,explicitSceneReset:true,workflowIsolation:true,updateMs:terminal.updateMs}));
 }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}
