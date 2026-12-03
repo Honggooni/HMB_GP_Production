@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import runpy
 import stat
 import subprocess
 import sys
@@ -262,7 +263,7 @@ class NativeEditorCoordinator(unittest.TestCase):
             patcher_path='tools/hmb_color_lut_native_header_patch.py',candidate_sha256='a'*64)
         self.update_descriptor()
         constants={'_HMB_NATIVE_EDITOR_STATE_MODULE','_HMB_NATIVE_EDITOR_RESPONSE_LIMIT','_HMB_NATIVE_EDITOR_TIMEOUT_SECONDS',
-            '_HMB_EDITOR_0130_OVERLAY_SHA256','_HMB_EDITOR_0130_ENTRY_SHA256','_HMB_EDITOR_0130_OUTPUTS'}
+            '_HMB_EDITOR_0130_OUTPUTS'}
         nodes=[n for n in TREE.body if isinstance(n,ast.FunctionDef) and
             (n.name.startswith('_hmb_native_editor_') or n.name in {'_hmb_coordinate_native_editor_update', '_hmb_private_desktop_resources'}) or
             isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
@@ -338,6 +339,100 @@ class NativeEditorCoordinator(unittest.TestCase):
         adapter.write_text('# changed untrusted adapter\n','utf-8')
         self.assertEqual(self.run_coordinator()['status'],'error')
         self.assertEqual(len(self.calls),1)
+    def copy_release_support(self):
+        adapter=self.root/'tools/hmb_native_semantic_adapter.py'
+        for path in (self.patcher,self.helper,self.descriptor,self.file,self.manifest,adapter):
+            path.write_bytes((ROOT/path.relative_to(self.root)).read_bytes())
+        return json.loads(self.descriptor.read_bytes())
+    def test_library_load_hook_launches_real_release_patcher_in_disposable_desktop(self):
+        release=self.copy_release_support()
+        self.assertEqual(len(release['additional_profiles'][0]['previous_candidate_sha256']),20)
+        self.child_function()
+        library=next(n for n in TREE.body if isinstance(n,ast.ClassDef) and n.name=='HMBProductionLibrary')
+        hook=next(n for n in library.body if isinstance(n,ast.FunctionDef) and n.name=='before_library_nodes_loaded')
+        exec(compile(ast.Module([hook],[]),str(SOURCE),'exec'),self.ns)
+        self.engine.event_manager=object()
+        # Stop at the separate deletion guard boundary after the actual update hook.
+        self.ns.update(current_engine=lambda:self.engine,_REGISTRY_LOCK=threading.RLock(),
+            _DeletionProtectionError=RuntimeError,
+            _install_deletion_lifetime_gate=mock.Mock(side_effect=RuntimeError('fixture deletion guard')))
+        with mock.patch.object(subprocess,'Popen',wraps=subprocess.Popen) as launch:
+            with self.assertRaisesRegex(RuntimeError,'fixture deletion guard'):
+                self.ns['before_library_nodes_loaded'](self.owner,self.data,object())
+            result=self.settled()
+        self.assertEqual(result['status'],'unsupported')
+        self.assertEqual(result['reason_code'],'preflight_rejected')
+        self.assertIn('entry HTML is missing',result['reason'])
+        self.assertEqual(launch.call_args.args[0][-2:],[str(self.patcher),'--apply-git-override'])
+        self.assertEqual(launch.call_args.kwargs['cwd'],str(self.root))
+    def test_release_previous_candidate_count_uniqueness_and_integrity(self):
+        release=self.copy_release_support()
+        profile=release['additional_profiles'][0]
+        original=profile['previous_candidate_sha256']
+        for invalid in (original+['f'*64],original[:-1]+[original[0]],original[:-1]+['g'*64],
+                original[:-1]+[profile['source_sha256']],original[:-1]+[profile['candidate_sha256']]):
+            with self.subTest(rejected=invalid[-1],count=len(invalid)):
+                self.descriptor.write_text(json.dumps(dict(release,additional_profiles=[
+                    dict(profile,previous_candidate_sha256=invalid),*release['additional_profiles'][1:]])),'utf-8')
+                with self.assertRaisesRegex(ValueError,'native_support_previous_profile_hash_invalid'):
+                    self.ns['_hmb_native_editor_sources'](self.engine,self.data)
+                self.assertEqual(self.run_coordinator()['status'],'error')
+        self.descriptor.write_bytes((ROOT/'resources/editor/native-editor-patch.json').read_bytes())
+        (self.root/'tools/hmb_native_semantic_adapter.py').write_bytes(b'# modified adapter')
+        with self.assertRaisesRegex(ValueError,'native_support_adapter_hash_changed'):
+            self.ns['_hmb_native_editor_sources'](self.engine,self.data)
+        self.assertEqual(self.calls,[])
+    def test_embedded_release_pairs_are_current_only_after_matching_cli_and_disk_readback(self):
+        release=self.copy_release_support()
+        adapter=runpy.run_path(str(ROOT/'tools/restore_rodong_local_editor.py'))
+        # SHA-256 of each official wheel's entry after entry_for_overlay.
+        expected={
+            'EDITOR_1300':'b34023599ebf1226811c429480882e4870c9abd24e681950dcca7319ed1b8ccf',
+            'EDITOR_1302':'c09a7f8a40b67861aa559d1ec7514e8f906c6ccb614984e9abea25707a568717',
+            'EDITOR_1303':'a2a4b2ec0cf5d385ce593bed7b7da1878d8ce4e502ce5f0a53de9985e524adb5',
+            'EDITOR_1320':'9f2c3d13cf3bf484614931f1c14428f14a726e9242486cc462370d5b59663b5e'}
+        self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
+            {(entry,adapter[name].overlay_digest) for name,entry in expected.items()})
+        child=self.child_function()
+        process=mock.Mock(returncode=0)
+        process.poll.return_value=0
+        assets=self.root/'griptape_nodes_editor_dist/editor/assets'
+        with mock.patch.object(subprocess,'Popen',return_value=process):
+            for name,entry in expected.items():
+                profile=adapter[name]
+                target=str(assets/profile.overlay)
+                disk=(target,entry,profile.overlay_digest)
+                for status in ('applied','current'):
+                    with self.subTest(profile=name,status=status):
+                        self.ns['_hmb_native_editor_state']().jobs.clear()
+                        self.runtime=(str(assets/profile.bundle),profile.entry_digest,profile.stock_digest) if status=='applied' else disk
+                        reply=dict(self.reply(status),target=target,entry_candidate_sha256=entry,
+                            candidate_sha256=profile.overlay_digest,source_profile='reviewed-adapter')
+                        def receive(*,timeout):
+                            self.runtime=disk
+                            return json.dumps(reply).encode(),None
+                        process.communicate.side_effect=receive
+                        self.run_coordinator()
+                        self.assertEqual(self.settled()['status'],status)
+                self.ns['_hmb_native_editor_state']().jobs.clear()
+                self.runtime=(target,'0'*64,profile.overlay_digest)
+                process.communicate.side_effect=None
+                process.communicate.return_value=json.dumps(reply).encode(),None
+                self.run_coordinator()
+                self.assertEqual(self.settled()['reason'],'native_editor_changed_during_update')
+                with mock.patch.dict(self.ns,{'_hmb_private_desktop_resources':lambda:self.root}):
+                    self.assertEqual(self.run_coordinator()['status'],'unsupported')
+                    self.runtime=disk
+                    self.assertEqual(self.run_coordinator()['status'],'current')
+            old_pair=('2fa27383826cec99c81d4784643aa658d5ab797821cd7410ab84406540c7a586',
+                '6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f')
+            for html,js in (old_pair,(old_pair[0],profile.overlay_digest),(entry,old_pair[1])):
+                self.runtime=(target,html,js)
+                process.communicate.return_value=json.dumps(dict(reply,entry_candidate_sha256=html,candidate_sha256=js)).encode(),None
+                with self.assertRaisesRegex(ValueError,'native_update_success_unverified'):
+                    child(self.root,Path(sys.executable),release)
+                with mock.patch.dict(self.ns,{'_hmb_private_desktop_resources':lambda:self.root}):
+                    self.assertEqual(self.run_coordinator()['status'],'unsupported')
     def test_all_support_sources_required_and_integrity_checked(self):
         for path in (self.patcher,self.helper,self.descriptor):
             before=path.read_bytes();path.unlink()
@@ -514,7 +609,7 @@ from uuid import UUID
 source,folder,documents=map(Path,sys.argv[1:])
 tree=ast.parse(source.read_text('utf-8'))
 names={'_HMB_NATIVE_EDITOR_STATE_MODULE','_HMB_NATIVE_EDITOR_RESPONSE_LIMIT','_HMB_NATIVE_EDITOR_TIMEOUT_SECONDS',
-    '_HMB_EDITOR_0130_OVERLAY_SHA256','_HMB_EDITOR_0130_ENTRY_SHA256','_HMB_EDITOR_0130_OUTPUTS'}
+    '_HMB_EDITOR_0130_OUTPUTS'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and (n.name.startswith('_hmb_native_editor_') or n.name in {'_hmb_coordinate_native_editor_update', '_hmb_private_desktop_resources'}) or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in names for t in n.targets)]
 scope=dict(Path=Path,Any=object,sys=sys,os=os,hashlib=hashlib,json=json,threading=threading,logging=logging,types=types,weakref=weakref,UUID=UUID,__file__=str(folder/'_hmb_library_bootstrap.py'),__name__='private_process_fixture',_LIBRARY_NAME='HMB_GP_Production')
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),scope)

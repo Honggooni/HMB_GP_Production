@@ -207,7 +207,7 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
             if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
                 raise ValueError("native_support_profile_hash_invalid")
         previous = profile.get("previous_candidate_sha256", [])
-        if (not isinstance(previous, list) or len(previous) > 16
+        if (not isinstance(previous, list) or len(previous) > 20
                 or any(not isinstance(value, str) or len(value) != 64
                        or any(c not in "0123456789abcdef" for c in value) for value in previous)
                 or len(set(previous)) != len(previous)
@@ -229,28 +229,17 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
     return root, python, hashes, descriptor
 
 
-_HMB_EDITOR_0130_OVERLAY_SHA256 = "6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f"
-_HMB_EDITOR_0130_ENTRY_SHA256 = "2fa27383826cec99c81d4784643aa658d5ab797821cd7410ab84406540c7a586"
-
-
+# Active HTML and JavaScript pairs emitted by the four reviewed wheel adapters.
+# Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
-    ("a12e2180ba51172957ccdb3da97388dc3c5fae1e955ab5a6d263d443653dd87b",
-     "b8f6c9b6dfddfda8b2dcf8ce98e730d697e47cb5ab4923eb7a8db2929226158b"),
-    ("23cdf9247a9a5124833835a5fb5c5f5e0176e28ed9652f1f3fa61f8866b5f49e",
-     "aca8b7a3768a79632b84e2cc3a59249f06c99701778618090d21457a2e3655d9"),
-    ("3db77b43a06965b6e73fa1d034772cfdeac5dd8ef6d28f52929999bb3a5064bc",
-     "f8584e60977a731365a428d2a320871b1449e8c6cdba944f3f2e46ab9074441f"),
-    ("f45254dc0aac1741e5ceeb9888171cdcf8483a567ebc580d34ad60d6ee0ca2d5",
-     "a96dd863a5268ef9f3d423ed96b563e3071c77ba89188aba150c9bc07f65f6bf"),
-    (_HMB_EDITOR_0130_ENTRY_SHA256, _HMB_EDITOR_0130_OVERLAY_SHA256),
-    ("a0d9a43c9201edaa942befa3b7d5efcb2751f49b5c13b08cfabe3b75e5db102f",
-     "119a6916510e365c08e56ecd90da9807a7d8b3808d79c3b70b9f1f3e75cc245c"),
-    ("5ee4187030752f343ec9851f157bed84d31cd5c0d49dd4da36ad4011dfb09dbd",
-     "a66b4418781b1f850b93011cd2868a0cb5bb0cb5329546d9016f31b9542c255a"),
-    ("e1805f017291eac8139569f6f79cba33b1e0189cf00babd6e19788d065c5a88d",
-     "19ffa1631d33cc31ab62724563b25355202a99924461be936fec9fd44a5f372b"),
-    ("1bc878adb8206168a9eadc5d461c107cdc2a2e73959b697fae49cb728d72f8e3",
-     "cd8e6758c89ead317a6067d9d0846b9e335496443283041bcdb889ddfe0c338d"),
+    ("b34023599ebf1226811c429480882e4870c9abd24e681950dcca7319ed1b8ccf",
+     "4db9a8667a20331fc83506e0da3d4d155327840b945690fd8d1702a1617c88bc"),  # 0.130.0
+    ("c09a7f8a40b67861aa559d1ec7514e8f906c6ccb614984e9abea25707a568717",
+     "dd0e6caaf6c8ba2a131a162f68c22342398d78417289511e70889885d594f8c1"),  # 0.130.2
+    ("a2a4b2ec0cf5d385ce593bed7b7da1878d8ce4e502ce5f0a53de9985e524adb5",
+     "57605ad8fcf6f66e46fb88026aadb4aec6933f0b65b56f57de8b074167c3a42f"),  # 0.130.3
+    ("9f2c3d13cf3bf484614931f1c14428f14a726e9242486cc462370d5b59663b5e",
+     "dc78193103c07c940c0831ed53d7b237e8f5f7151f4b394a4f8b119fd95f5724"),  # 0.132.0
 }
 
 
@@ -356,11 +345,14 @@ def _hmb_native_editor_child(root: Path, python: Path, descriptor: dict[str, Any
             raise ValueError("native_update_response_invalid")
         success = value["status"] in {"current", "applied"}
         candidates = {descriptor["candidate_sha256"]}
-        candidates.update(overlay for _, overlay in _HMB_EDITOR_0130_OUTPUTS)
         candidates.update(p["candidate_sha256"] for p in descriptor.get("additional_profiles", []))
         candidate = value.get("candidate_sha256")
+        if "entry_candidate_sha256" in value:
+            candidate_reviewed = (value["entry_candidate_sha256"], candidate) in _HMB_EDITOR_0130_OUTPUTS
+        else:
+            candidate_reviewed = candidate in candidates
         if success and (process.returncode != 0 or value["disk_ready"] is not True
-                or candidate not in candidates
+                or not candidate_reviewed
                 or value.get("source_profile") not in {"reviewed-stock", "reviewed-adapter"}
                 or "editor_version" in value
                 or value["status"] == "applied" and value["restart_required"] is not True):
@@ -437,18 +429,19 @@ def _hmb_coordinate_native_editor_update(owner: Any, engine: Any, library_data: 
         try:
             result = _hmb_native_editor_child(root, python, descriptor)
             final_runtime = _hmb_native_editor_runtime_fingerprint()
-            activated_embedded_overlay = (
-                result.get("status") == "applied"
+            success = result.get("status") in {"applied", "current"}
+            embedded_overlay = success and "entry_candidate_sha256" in result
+            matched_overlay = (
+                embedded_overlay
                 and final_runtime[0] == result.get("target")
                 and "griptape_nodes_editor_dist" in Path(final_runtime[0]).parts
                 and final_runtime[1:] in _HMB_EDITOR_0130_OUTPUTS
-                and final_runtime[1] == result.get("entry_candidate_sha256")
+                and final_runtime[1] == result["entry_candidate_sha256"]
             )
-            if ((final_runtime[:2] != runtime[:2] and not activated_embedded_overlay)
-                    or (result.get("status") in {"current", "applied"}
-                        and final_runtime[2] != result.get("candidate_sha256"))
-                    or (result.get("status") not in {"current", "applied"}
-                        and final_runtime[2] != runtime[2])):
+            if ((embedded_overlay and not matched_overlay)
+                    or (final_runtime[:2] != runtime[:2] and not (matched_overlay and result["status"] == "applied"))
+                    or (success and final_runtime[2] != result.get("candidate_sha256"))
+                    or (not success and final_runtime[2] != runtime[2])):
                 result = _hmb_native_editor_summary("pending", "native_editor_changed_during_update", restart_required=True)
         except subprocess.TimeoutExpired:
             result = _hmb_native_editor_summary("pending", "native_update_timeout", restart_required=True)

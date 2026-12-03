@@ -9,6 +9,7 @@ let playwright;
 try { playwright = require("playwright"); }
 catch { playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright")); }
 const widget = fs.readFileSync(new URL("../../widgets/HMBPromptLibraryScopedBindingWidget.js", import.meta.url));
+const { normalizeState } = await import(`data:text/javascript;base64,${widget.toString("base64")}`);
 const channel = "11111111-1111-4111-8111-111111111111";
 const shots = [1, 2].map(number => ({channel_uuid: channel,
   shot_uuid: `22222222-2222-4222-8222-${String(number).padStart(12, "0")}`, number, name: `Shot ${number}`,
@@ -31,6 +32,9 @@ const state = {
     publisher_instance_uuid: channel, channel_uuid: channel, generation: 1, metadata_sha256: "a".repeat(64),
   }},
 };
+const savedAnalysisAudio = normalizeState(state).sound_sources.find(row => row.instance_id === "audio-3");
+assert.equal(savedAnalysisAudio.audio_sub_type, "Analysis", "Previously saved analysis rows still load unchanged.");
+assert.equal(savedAnalysisAudio.enabled, false);
 const html = `<!doctype html><meta charset="utf-8"><div class="react-flow__node" style="width:1750px;height:1600px"><div id="host" style="width:1700px;height:1500px"></div></div><script type="module">
 import mount from '/widget.js';
 window.fixture = ${JSON.stringify(state)};
@@ -62,29 +66,43 @@ try {
   assert.equal(await retiredControls.count(), 0);
   const imageMode = page.locator('select[data-field="image_sub_type"]');
   const videoMode = page.locator('select[data-field="video_sub_type"]');
-  const audioMode = instance => page.locator(`[data-sound-instance="${instance}"][data-sound-field="audio_sub_type"]`);
+  const soundRow = instance => page.locator(`[data-sound-row="${instance}"]`);
+  const output = (instance, target) => soundRow(instance).locator(`[data-sound-output="${target}"]`);
   assert.equal(await imageMode.nth(1).inputValue(), "Analysis");
   assert.equal(await videoMode.nth(0).inputValue(), "Analysis");
-  assert.deepEqual(await audioMode("audio-1").locator("option").allTextContents(), ["적용", "미적용", "분석"]);
-  assert.equal(await audioMode("audio-3").inputValue(), "Analysis");
+  assert.equal(await page.locator('[data-sound-field="audio_sub_type"], [data-sound-field="purpose"]').count(), 0);
+  assert.equal(await soundRow("audio-1").getByRole("checkbox", { name: "제네레이터 사용", exact: true }).count(), 1);
+  assert.equal(await soundRow("audio-1").getByRole("checkbox", { name: "Color LUT 사용", exact: true }).count(), 1);
+  assert.equal(await output("audio-1", "reference").isChecked(), false);
+  assert.equal(await output("audio-1", "mix").isChecked(), true);
+  assert.equal(await output("audio-1", "mix").isDisabled(), true, "The remaining active output cannot be turned off.");
+  for (const instance of ["audio-2", "audio-3"]) {
+    assert.equal(await output(instance, "reference").isChecked(), false);
+    assert.equal(await output(instance, "mix").isChecked(), false);
+  }
 
   await imageMode.nth(0).selectOption("Analysis");
   await videoMode.nth(1).selectOption("Analysis");
-  await audioMode("audio-1").selectOption("Analysis");
-  const purpose = page.locator('[data-sound-instance="audio-1"][data-sound-field="purpose"]');
-  assert.equal(await purpose.isDisabled(), true);
-  assert.equal(await purpose.inputValue(), "mix");
+  await output("audio-1", "reference").check();
   await page.waitForFunction(() => window.requests.some(request =>
     request.images?.[0]?.image_sub_type === "Analysis" &&
     request.videos?.[1]?.video_sub_type === "Analysis" &&
-    request.sound_overlays?.["audio-1"]?.audio_sub_type === "Analysis"));
+    request.sound_overlays?.["audio-1"]?.purpose === "both" &&
+    request.sound_overlays?.["audio-1"]?.audio_sub_type === "Apply"));
+  assert.equal(await output("audio-1", "mix").isEnabled(), true);
+  await output("audio-1", "reference").uncheck();
+  await page.waitForFunction(() => window.requests.at(-1)?.sound_overlays?.["audio-1"]?.purpose === "mix");
+  assert.equal(await output("audio-1", "mix").isDisabled(), true);
+  assert.equal(await page.evaluate(() => window.requests.every(request => {
+    const untouched = request.sound_overlays?.["audio-3"];
+    return untouched?.audio_sub_type === undefined || untouched.audio_sub_type === "Analysis";
+  })), true, "Editing other media must not enable saved audio analysis entries.");
+  assert.equal(await retiredControls.count(), 0);
+  await page.evaluate(() => window.controller.update(window.props(window.fixture, true)));
+  assert.equal(await output("audio-1", "reference").isDisabled(), true);
+  assert.equal(await output("audio-1", "mix").isDisabled(), true);
   assert.equal(await retiredControls.count(), 0);
   assert.equal(await page.evaluate(() => window.requests.some(request => request.schema === "hmb-prompt-analysis-pick")), false);
-  await audioMode("audio-1").selectOption("Apply");
-  assert.equal(await purpose.isEnabled(), true);
-  assert.equal(await purpose.inputValue(), "mix");
-  await page.evaluate(() => window.controller.update(window.props(window.fixture, true)));
-  assert.equal(await retiredControls.count(), 0);
   assert.deepEqual(errors, []);
-  console.log("Prompt analysis subtype: PASS (image, video and audio edit normally, with no Prompt analysis controls or dispatch)");
+  console.log("Prompt analysis subtype: PASS (image/video edits, Generator and Color LUT outputs, saved audio analysis, no Prompt analysis dispatch)");
 } finally { await browser.close(); }
