@@ -7321,6 +7321,37 @@ export function hmbApplyPromptShotRunState(container, channel, options = {}) {
   }
 }
 
+function hmbSoundTimelineLayout(clips, ko) {
+  const stamp = time => Number(time.toFixed(9));
+  const format = time => Number(time.toFixed(3));
+  const unit = ko ? "초" : "s";
+  const bars = clips.map((clip, index) => {
+    const start = stamp(clip.start_seconds);
+    const end = stamp(clip.start_seconds + (clip.out_seconds - clip.in_seconds));
+    const label = `${index + 1}${ko ? "번" : ""} · ${format(start)}–${format(end)}${unit}`;
+    return {index, start, end, label};
+  });
+  const overlaps = [];
+  // Adjacent start/end pairs partition the timeline into spans with a constant
+  // set of clips. Touching endpoints have zero duration and stay unmarked.
+  const times = [...new Set(bars.flatMap(bar => [bar.start, bar.end]))].sort((a, b) => a - b);
+  for (let i = 1; i < times.length; i++) {
+    const start = times[i - 1], end = times[i];
+    const active = bars.filter(bar => bar.start <= start && bar.end >= end);
+    if (active.length < 2) continue;
+    const title = `${ko ? "겹침" : "Overlap"} ${format(start)}–${format(end)}${unit}`;
+    overlaps.push({start, end, title, bars:active});
+  }
+  return {bars, overlaps};
+}
+
+function hmbSoundOverlapMarkup(overlaps, span) {
+  return overlaps.map(({start, end, title, bars}) => {
+    const description = [title, ...bars.map(bar => bar.label)].join("\n");
+    return `<button type="button" class="sound-clip-overlap" data-overlap-start="${start}" data-overlap-end="${end}" data-overlap-clips="${bars.map(bar => bar.index).join(",")}" title="${description}" aria-label="${description}" aria-haspopup="dialog" style="left:${100 * start / span}%;width:${100 * (end - start) / span}%"><span aria-hidden="true">${bars.map(bar => bar.index + 1).join("·")}</span></button>`;
+  }).join("");
+}
+
 function hmbSoundTimeline(row, ko) {
   const enabled = hmbSoundRangeEnabled(row);
   const clips = hmbSoundClips(row);
@@ -7328,12 +7359,39 @@ function hmbSoundTimeline(row, ko) {
   const format = value => Number(value.toFixed(3));
   const end = clip => clip.start_seconds + clip.out_seconds - clip.in_seconds;
   const span = Math.max(.01, row.duration_seconds || 0, ...clips.map(end));
-  const buttons = enabled ? clips.map((clip, index) => {
-    const text = `${index + 1}${ko ? "번" : ""} · ${format(clip.start_seconds)}–${format(end(clip))}${seconds}`;
-    return `<button type="button" class="clip" data-sound-clip="${index}" title="${text}" style="left:${100 * clip.start_seconds / span}%;width:${100 * (clip.out_seconds - clip.in_seconds) / span}%">${text}</button>`;
-  }).join("") : "";
+  const layout = hmbSoundTimelineLayout(enabled ? clips : [], ko);
+  const buttons = layout.bars.map(bar =>
+    `<button type="button" class="clip" data-sound-clip="${bar.index}" title="${bar.label}" style="left:${100 * bar.start / span}%;width:${100 * (bar.end - bar.start) / span}%">${bar.label}</button>`
+  ).join("");
   return `<label class="range-check"><input type="checkbox" data-sound-range-toggle ${enabled ? "checked" : ""} ${row.duration_seconds > 0 ? "" : "disabled"}>${ko ? "샷 구간" : "Shot range"}</label>
-    <div class="shot-time"><span class="time-mark">0${seconds}</span><div class="ruler" data-span="${span}" data-editable="${enabled}" title="${ko ? "빈 곳을 드래그해 구간 추가 · 구간을 더블클릭해 수정" : "Drag empty space to add a range. Double-click a range to edit it."}">${buttons}</div><span class="time-mark">${format(span)}${seconds}</span></div>`;
+    <div class="shot-time"><span class="time-mark">0${seconds}</span><div class="ruler" data-span="${span}" data-editable="${enabled}" title="${ko ? "빈 곳을 드래그해 구간 추가 · 구간을 더블클릭해 수정" : "Drag empty space to add a range. Double-click a range to edit it."}">${buttons}<span data-sound-overlaps>${hmbSoundOverlapMarkup(layout.overlaps, span)}</span></div><span class="time-mark">${format(span)}${seconds}</span></div>`;
+}
+
+function hmbChooseOverlappingSoundClip(host, opener, row, ko, save) {
+  const dialog = host.ownerDocument.createElement("dialog");
+  dialog.className = "sound-range-editor sound-range-picker";
+  const labels = opener.title.split("\n");
+  const indexes = opener.dataset.overlapClips.split(",").map(Number);
+  const closeLabel = ko ? "닫기" : "Close";
+  dialog.setAttribute("aria-label", labels[0]);
+  dialog.innerHTML = `<header><b>${escapeHtml(labels[0])}</b><button type="button" data-cancel aria-label="${closeLabel}">×</button></header>`
+    + indexes.map((index, i) => `<button type="button" data-overlap-option="${index}">${escapeHtml(labels[i + 1])}</button>`).join("");
+  host.append(dialog);
+  dialog.addEventListener("close", () => {
+    if (!dialog.isConnected) return;
+    dialog.remove();
+    if (opener.isConnected) opener.focus({preventScroll:true});
+  }, {once:true});
+  dialog.querySelector("[data-cancel]").onclick = () => dialog.close();
+  dialog.querySelectorAll("[data-overlap-option]").forEach(choice => {
+    choice.onclick = () => {
+      dialog.close();
+      dialog.remove();
+      hmbEditSoundClip(host, opener, row, Number(choice.dataset.overlapOption), ko, save);
+    };
+  });
+  dialog.showModal();
+  dialog.querySelector("[data-overlap-option]").focus({preventScroll:true});
 }
 
 function hmbEditSoundClip(host, opener, row, index, ko, commit) {
@@ -7566,6 +7624,9 @@ function render(state, includeStyle = true) {
       .sound-card .ruler{position:relative;height:29px;flex:1;border:1px solid #245969;border-radius:5px;background:repeating-linear-gradient(90deg,#0b131e 0 calc(12.5% - 1px),#203441 calc(12.5% - 1px) 12.5%);overflow:hidden}
       .sound-card .clip{position:absolute;top:3px;height:21px;background:linear-gradient(#147483,#125366);border:1px solid #39a6b4;border-radius:5px;color:#f0fdff;font-size:10px;font-weight:650}
       .sound-card .clip[aria-pressed=true]{border-color:#8fe3e9;box-shadow:inset 0 0 0 1px #68b8c3}
+      .sound-card .sound-clip-overlap{position:absolute;top:3px;height:21px;z-index:1;min-width:0;padding:0;border:0;border-radius:3px;background:#f5b9a4;box-shadow:inset 0 0 0 1px #dda08a;cursor:pointer;container-type:inline-size;overflow:hidden;white-space:nowrap;font-size:10px;font-weight:700;color:#482e27}
+      @container (max-width:23px){.sound-clip-overlap span{visibility:hidden}}
+      .sound-card .ruler button:focus-visible{outline:2px solid white;outline-offset:0}
       .sound-card .clip:before,.sound-card .clip:after{content:"";position:absolute;top:4px;bottom:4px;width:2px;background:#8bd2d9}.sound-card .clip:before{left:4px}.sound-card .clip:after{right:4px}
       .sound-card .time-mark{color:#acbfce;font:10px monospace}
       .sound-card .ruler[data-editable=true]{cursor:crosshair;touch-action:none}
@@ -7578,6 +7639,8 @@ function render(state, includeStyle = true) {
       .sound-range-editor header{display:flex;align-items:center;justify-content:space-between;gap:10px}
       .sound-range-editor [data-cancel]{display:grid;place-items:center;width:28px;height:28px;padding:0;font-size:19px;line-height:1}
       .sound-range-editor footer{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+      .sound-range-picker[open]{display:grid;gap:6px}
+      .sound-range-picker [data-overlap-option]{text-align:left;padding:7px 10px;border:1px solid #7e625e;border-radius:5px;background:#242028;color:#f6dfd7;cursor:pointer}
       .sound-range-editor::backdrop{background:#07102077}
       @container (max-width:850px){
         .sound-card .sound-binding-main{grid-template-areas:"name name" "type output";grid-template-columns:minmax(92px,.7fr) minmax(max-content,1.45fr);gap:3px 6px}
@@ -10538,6 +10601,8 @@ function hmbNativeUiImplementation(container, props) {
       listeners.push([toggle, "change", toggleRange]);
       const clips = hmbSoundClips(row);
       const ruler = card.querySelector(".ruler");
+      const overlapLayer = ruler.querySelector("[data-sound-overlaps]");
+      const ko = uiLanguage(state) === "ko";
       const save = (updated, consumeDraft = false) => {
         if (!hmbSetPromptSoundField(state, instance, "ranges", updated)) return;
         if (consumeDraft) hmbSetPromptSoundField(state, instance, "pending_range_speaker_bindings", []);
@@ -10545,8 +10610,17 @@ function hmbNativeUiImplementation(container, props) {
         hmbCommitLocalPromptStructure(container, props, state, remount);
       };
       let dragged = false;
+      const choose = event => {
+        const overlap = event.target.closest(".sound-clip-overlap");
+        if (!overlap || state.disabled || !toggle.checked) return;
+        event.stopPropagation();
+        hmbChooseOverlappingSoundClip(card, overlap, row, ko, save);
+      };
+      ruler.addEventListener("click", choose);
+      listeners.push([ruler, "click", choose]);
       const beginDrag = event => {
         if (state.disabled || !toggle.checked || event.button !== 0 || !event.isPrimary) return;
+        if (event.target.closest(".sound-clip-overlap")) {event.stopPropagation(); return;}
         const button = event.target.closest("[data-sound-clip]");
         const creating = !button;
         if (creating && clips.length >= HMB_SOUND_MAX_NEW_RANGES) return;
@@ -10558,12 +10632,30 @@ function hmbNativeUiImplementation(container, props) {
         const timeAt = pixel => Math.max(0, Math.min(span, Math.round((pixel - trackBox.left) / trackBox.width * span * 100) / 100));
         const anchor = timeAt(x);
         const bounds = button?.getBoundingClientRect();
-        const initialBar = button && {left:button.style.left, width:button.style.width, label:button.textContent};
         const edge = bounds ? Math.min(8, bounds.width / 4) : 0;
         const left = bounds && x - bounds.left <= edge;
         const right = bounds && bounds.right - x <= edge;
         const capture = button || ruler;
-        let preview = null, nextClip = null;
+        const buttons = Array.from(ruler.querySelectorAll("[data-sound-clip]"));
+        let overlapMarkup = hmbSoundOverlapMarkup(hmbSoundTimelineLayout(clips, ko).overlaps, span);
+        let preview = null, nextClip = null, previousTime;
+        const paint = values => {
+          const layout = hmbSoundTimelineLayout(values, ko);
+          for (const bar of layout.bars) {
+            const element = buttons[bar.index] || preview;
+            element.style.left = (100 * bar.start / span) + "%";
+            element.style.width = (100 * (bar.end - bar.start) / span) + "%";
+            if (element.title !== bar.label) {
+              element.title = bar.label;
+              element.textContent = bar.label;
+            }
+          }
+          const nextMarkup = hmbSoundOverlapMarkup(layout.overlaps, span);
+          if (nextMarkup !== overlapMarkup) {
+            overlapLayer.innerHTML = nextMarkup;
+            overlapMarkup = nextMarkup;
+          }
+        };
         dragged = false;
         event.stopPropagation();
         capture.setPointerCapture(event.pointerId);
@@ -10571,6 +10663,8 @@ function hmbNativeUiImplementation(container, props) {
           if (next.pointerId !== event.pointerId || (!dragged && Math.abs(next.clientX - x) < 3)) return;
           dragged = true;
           const time = timeAt(next.clientX);
+          if (time === previousTime) return;
+          previousTime = time;
           if (creating) {
             let start = Math.min(anchor, time), end = Math.max(anchor, time);
             // Stop at an occupied interval when drawing through it.
@@ -10580,7 +10674,7 @@ function hmbNativeUiImplementation(container, props) {
               if (existing.start_seconds >= anchor) end = Math.min(end, existing.start_seconds);
             }
             const length = Math.min(end - start, row.duration_seconds);
-            if (length <= 0) {nextClip = null; preview?.remove(); preview = null; return;}
+            if (length <= 0) {nextClip = null; preview?.remove(); preview = null; paint(clips); return;}
             const sourceIn = Math.min(start, row.duration_seconds - length);
             nextClip = {start_seconds:start, in_seconds:sourceIn, out_seconds:sourceIn + length};
             if (!preview) {
@@ -10601,11 +10695,9 @@ function hmbNativeUiImplementation(container, props) {
               nextClip.out_seconds = Math.min(row.duration_seconds, Math.max(original.in_seconds + step, original.out_seconds + delta));
             } else nextClip.start_seconds = Math.max(0, Math.min(86400, original.start_seconds + delta));
           }
-          const bar = preview || button;
-          const length = nextClip.out_seconds - nextClip.in_seconds;
-          bar.style.left = (nextClip.start_seconds / span * 100) + "%";
-          bar.style.width = (length / span * 100) + "%";
-          bar.textContent = (index + 1) + " · " + Number(nextClip.start_seconds.toFixed(3)) + "–" + Number((nextClip.start_seconds + length).toFixed(3));
+          const proposed = clips.slice();
+          proposed[index] = nextClip;
+          paint(proposed);
         };
         const finish = next => {
           if (next.pointerId !== event.pointerId) return;
@@ -10620,11 +10712,7 @@ function hmbNativeUiImplementation(container, props) {
             const draft = first ? hmbNormalizeSoundSpeakerBindings(row.pending_range_speaker_bindings) : [];
             updated[index] = creating ? {...nextClip, speaker_bindings: draft.length ? draft : [null]} : nextClip;
             save(updated, first);
-          } else if (dragged && initialBar) {
-            button.style.left = initialBar.left;
-            button.style.width = initialBar.width;
-            button.textContent = initialBar.label;
-          }
+          } else if (dragged) paint(clips);
         };
         capture.addEventListener("pointermove", move);
         capture.addEventListener("pointerup", finish);

@@ -6509,6 +6509,22 @@ export function hmbSyncImageAssetCompactEntryState(container, state) {
   return true;
 }
 
+// The native allocator gives unused space to a spacer after its parameter rows.
+// Let the visible ImageAsset row take that space while retaining sibling rows and
+// the user's native node size. The offscreen measurement tree has no such row.
+const imageAssetExpandedRoot = '.hmb-image-assets[data-library-compact="false"]';
+const imageAssetNativeSpacer = '.min-h-0.grow.shrink-0.basis-0[aria-hidden="true"]';
+const imageAssetNativeMeasurer = '.absolute.left-0.right-0.pointer-events-none[style*="hidden"]';
+const imageAssetExpandedRow = '.react-flow__node .relative.flex.flex-col.h-full > .flex-shrink-0.overflow-hidden'
+  + `:has([data-parameter-name="HMB_IMAGE_ASSET_STATE"] ${imageAssetExpandedRoot})`
+  + `:has(~ ${imageAssetNativeSpacer} + ${imageAssetNativeMeasurer})`;
+const imageAssetNativeAllocationCss = `
+  ${imageAssetExpandedRow}{flex:1 1 auto!important;min-height:0}
+  ${imageAssetExpandedRow} ~ ${imageAssetNativeSpacer}{flex:0 0 0!important}
+  ${imageAssetExpandedRow} div:has(${imageAssetExpandedRoot}){height:100%!important;min-height:0;box-sizing:border-box}
+  ${imageAssetExpandedRow} ${imageAssetExpandedRoot},${imageAssetExpandedRow} .library-expanded{min-height:0}
+`;
+
 function render(
   state,
   registrationDraft = null,
@@ -6633,6 +6649,7 @@ function render(
       </div>
       ${hmbRenderImageAssetCompactSummary(state)}
       ${registrationDraft ? "" : hmbRenderImageAssetRefreshReview(state, refreshReview)}
+      <style data-hmb-image-asset-native-allocation>${imageAssetNativeAllocationCss}</style>
     </div>
   `;
 }

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
+import { nativeTestBrowserPath, nativeTestPlaywright } from "./_hmb_native_editor_fixture.mjs";
 
-const source = fs.readFileSync(new URL("../../widgets/HMBImageAssetLibraryWidget.js", import.meta.url), "utf8");
-const widget = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+const source = fs.readFileSync(process.env.HMB_IMAGE_ASSET_LAYOUT_WIDGET_SOURCE
+  || new URL("../../widgets/HMBImageAssetLibraryWidget.js", import.meta.url), "utf8");
+const widgetUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+const widget = await import(widgetUrl);
 
 function fixture(zoom = 1) {
   let serial = 0;
@@ -115,3 +119,156 @@ for (const zoom of [0.25, 0.5, 1, 1.5, 2]) {
   assert.equal(replacement.style.getPropertyValue("height"), "740px");
 }
 console.log("PASS ImageAsset compact input layout: 5 zoom levels, 100 open/close cycles, five Shot rows, wrapper replacement, no update loop, exact cleanup.");
+
+// The SDK editor supplies a retained outer node height separately from the
+// explicit ui_options height of its custom Widget renderer. Start with that
+// mismatch, as a saved workflow can reopen with an older, taller node frame.
+const reportDir = process.env.HMB_IMAGE_ASSET_LAYOUT_REPORT_DIR;
+if (reportDir) fs.mkdirSync(reportDir, { recursive: true });
+const browser = await nativeTestPlaywright().chromium.launch({ executablePath: nativeTestBrowserPath(), headless: true });
+try {
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1740 } });
+  let externalRequests = 0;
+  const pageErrors = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  await page.route("**/*", route => { externalRequests += 1; return route.abort(); });
+  await page.setContent(`<!doctype html><style>
+    body{margin:12px;background:#181c25;color:#b8c6d9;font:14px system-ui}
+    .react-flow__viewport{transform-origin:0 0}
+    .react-flow__node{position:relative;isolation:isolate;box-sizing:border-box;width:1468px;background:#08090b;border:1px solid #81929c;border-radius:10px;overflow:hidden}
+    .node-header{height:45px;padding:8px;box-sizing:border-box}
+    .node-content{height:calc(100% - 45px)}
+    .node-body{position:relative;padding:0 10px 10px;box-sizing:border-box}
+    .legacy-parameter{display:flex;flex-direction:column;width:100%;min-height:0}
+    .native-input{box-sizing:border-box;height:32px;padding:4px;border-top:1px solid #384456}
+    .flex{display:flex}.flex-col{flex-direction:column}.w-full{width:100%}.h-full{height:100%}.min-h-0{min-height:0}
+    .flex-shrink-0,.shrink-0{flex-shrink:0}.grow{flex-grow:1}.basis-0{flex-basis:0}.overflow-hidden{overflow:hidden}
+    .absolute{position:absolute}.left-0{left:0}.right-0{right:0}.pointer-events-none{pointer-events:none}
+  </style><div class="react-flow"><div class="react-flow__viewport"></div></div>`);
+  await page.evaluate(async url => {
+    const product = await import(url);
+    const viewport = document.querySelector(".react-flow__viewport");
+    let controller, hiddenController, lastOptions;
+    window.layoutWrites = [];
+    window.openImageLayout = ({ count, height, zoom, laterRow = 0 }) => {
+      hiddenController?.cleanup();
+      controller?.cleanup();
+      lastOptions = { count, height, zoom, laterRow };
+      viewport.style.transform = `scale(${zoom})`;
+      viewport.innerHTML = `<article class="react-flow__node" data-id="ImageAsset Geometry" style="height:${height}px">
+        <header class="node-header">Flow In</header><section class="node-content"><div class="node-body relative flex flex-col h-full px-3 pt-2 bg-card">
+          <div class="native-input flex-shrink-0" data-parameter-name="IMAGE_IMPORT_IN">IMAGE_IMPORT_IN</div>
+          <div id="visible-row" class="flex-shrink-0 overflow-hidden" style="height:1200px;margin-bottom:${laterRow ? 6 : 0}px">
+            <div class="legacy-parameter" data-parameter-name="HMB_IMAGE_ASSET_STATE">
+              <div class="flex flex-col w-full h-full min-h-0">
+                <div id="image-widget" class="widget-container flex flex-col w-full h-full min-h-0 nodrag nowheel" style="height:1200px"></div>
+              </div>
+            </div>
+          </div>
+          ${laterRow ? `<div id="native-output-row" class="flex-shrink-0 overflow-hidden" style="height:${laterRow}px;margin-bottom:0px">Other native parameter</div>` : ""}
+          <div id="native-spacer" aria-hidden="true" class="min-h-0 grow shrink-0 basis-0"></div>
+          <div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden">
+            <div style="height:1px;overflow:hidden">
+              <div id="measurement-widget" class="widget-container flex flex-col w-full h-full min-h-0 nodrag nowheel"></div>
+            </div>
+          </div>
+        </div></section></article>`;
+      const raw = product.hmbNormalizeImageAssetState({ project_id: "layout", project_uid: "layout-project",
+        project_root: "C:/fixture/layout", project_cache_uid: "layout-cache", language: "en" });
+      const first = raw.shot_routing.shots[0];
+      raw.shot_routing.shots = Array.from({ length: count }, (_, index) => index === 0 ? first : {
+        ...first, number: index + 1, name: `Layout Shot ${index + 1}`,
+        shot_uuid: `8c7bcaf0-6960-4b10-a000-${String(90 + index).padStart(12, "0")}`,
+      });
+      const state = product.hmbNormalizeImageAssetState(raw);
+      const props = { value: JSON.stringify(state), nodeName: "ImageAsset Geometry",
+        parameterName: "HMB_IMAGE_ASSET_STATE", onChange: value => window.layoutWrites.push(value) };
+      hiddenController = product.default(document.querySelector("#measurement-widget"), props);
+      controller = product.default(document.querySelector("#image-widget"), props);
+    };
+    window.reopenImageLayout = () => window.openImageLayout(lastOptions);
+    window.setCompactLayout = enabled => product.hmbSetImageAssetLibraryCompact(document.querySelector("#image-widget"), enabled);
+    window.resizeImageLayout = height => { document.querySelector(".react-flow__node").style.height = `${height}px`; };
+    window.measureImageLayout = () => {
+      const node = document.querySelector(".react-flow__node");
+      const widget = node.querySelector("#image-widget .hmb-image-assets");
+      const nodeRect = node.getBoundingClientRect(), widgetRect = widget.getBoundingClientRect();
+      const stack = widget.querySelector(".shot-stack");
+      const deskZoom = nodeRect.width / node.offsetWidth;
+      const laterRow = node.querySelector("#native-output-row");
+      return {
+        count: stack ? stack.querySelectorAll(".shot-panel").length : 0,
+        width: node.offsetWidth, nodeHeight: node.offsetHeight, widgetHeight: widget.offsetHeight,
+        gap: Math.round((nodeRect.bottom - (laterRow?.getBoundingClientRect().bottom ?? widgetRect.bottom)) / deskZoom),
+        laterRowHeight: laterRow?.offsetHeight ?? 0,
+        laterRowSpacing: laterRow ? Math.round((laterRow.getBoundingClientRect().top - widgetRect.bottom) / deskZoom) : null,
+        spacerHeight: node.querySelector("#native-spacer").offsetHeight,
+        measurableCloneHeight: node.querySelector("#measurement-widget").offsetHeight,
+        measurableCloneVisibility: getComputedStyle(node.querySelector("#measurement-widget")).visibility,
+        importRowHeight: node.querySelector(".native-input").offsetHeight,
+        compactRows: widget.querySelectorAll("[data-compact-shot-row]").length,
+        finalPanelVisible: Boolean(stack?.lastElementChild?.offsetHeight),
+        compact: widget.dataset.libraryCompact, writes: window.layoutWrites.length,
+      };
+    };
+  }, widgetUrl);
+  const afterLayout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+    resolve(window.measureImageLayout());
+  }))));
+  const geometry = [];
+  for (const scenario of [
+    { name: "saved-one", count: 1, height: 1468, zoom: 1 },
+    { name: "saved-five", count: 5, height: 1468, zoom: 0.7, laterRow: 38 },
+  ]) {
+    await page.evaluate(options => window.openImageLayout(options), scenario);
+    await page.locator("#image-widget .shot-stack .shot-panel").last().waitFor();
+    const open = await afterLayout();
+    if (reportDir) await page.locator(".react-flow__node").screenshot({ path: path.join(reportDir, `${scenario.name}.png`) });
+    await page.evaluate(() => window.setCompactLayout(true));
+    const collapsed = await afterLayout();
+    await page.evaluate(() => window.setCompactLayout(false));
+    const expandedAgain = await afterLayout();
+    const resizedHeight = scenario.height + 127;
+    await page.evaluate(height => window.resizeImageLayout(height), resizedHeight);
+    const resized = await afterLayout();
+    const shortenedHeight = 1200;
+    await page.evaluate(height => window.resizeImageLayout(height), shortenedHeight);
+    const shortened = await afterLayout();
+    await page.evaluate(() => window.reopenImageLayout());
+    await page.locator("#image-widget .shot-stack .shot-panel").last().waitFor();
+    geometry.push({ ...scenario, open, collapsed, expandedAgain, resizedHeight, resized, shortenedHeight, shortened,
+      reopened: await afterLayout() });
+  }
+  if (reportDir) fs.writeFileSync(path.join(reportDir, "expanded-imageasset-geometry.json"), `${JSON.stringify(geometry, null, 2)}\n`);
+  for (const item of geometry) {
+    const expectedHeights = { open: item.height, expandedAgain: item.height, resized: item.resizedHeight,
+      shortened: item.shortenedHeight, reopened: item.height };
+    for (const [phase, height] of Object.entries(expectedHeights)) {
+      const measure = item[phase];
+      assert.equal(measure.count, item.count, `${item.name} ${phase}: preserve all Shot panels`);
+      assert.equal(measure.compact, "false", `${item.name} ${phase}: keep expanded mode`);
+      assert.equal(measure.width, 1468, `${item.name} ${phase}: preserve the saved node width`);
+      assert.equal(measure.nodeHeight, height, `${item.name} ${phase}: size the library inside the retained native node`);
+      assert.equal(measure.importRowHeight, 32, `${item.name} ${phase}: native import input stays the same size`);
+      assert.equal(measure.laterRowHeight, item.laterRow || 0, `${item.name} ${phase}: preserve the later SDK row`);
+      if (item.laterRow) assert.equal(measure.laterRowSpacing, 6, `${item.name} ${phase}: stop before the next SDK row`);
+      assert.equal(measure.measurableCloneHeight, 1, `${item.name} ${phase}: hidden SDK measuring clone retains its original allocation`);
+      assert.equal(measure.measurableCloneVisibility, "hidden");
+      assert.ok(measure.widgetHeight >= 680 && measure.finalPanelVisible, `${item.name} ${phase}: keep a working library and last Shot panel`);
+      assert.ok(measure.gap >= 0 && measure.gap <= 16, `${item.name} ${phase}: only footer padding, got ${measure.gap}px`);
+      assert.equal(measure.spacerHeight, 0, `${item.name} ${phase}: the unused allocator spacer no longer takes space`);
+    }
+    assert.equal(item.collapsed.compact, "true");
+    assert.equal(item.collapsed.compactRows, item.count);
+    assert.ok(item.collapsed.nodeHeight < item.height, `${item.name}: preserve existing compact behavior`);
+    assert.equal(item.resized.writes, item.expandedAgain.writes, `${item.name}: native resize must not submit a Widget state edit`);
+    assert.equal(item.shortened.writes, item.resized.writes, `${item.name}: shortening must not submit a Widget state edit`);
+    assert.ok(item.resized.widgetHeight > item.open.widgetHeight && item.shortened.widgetHeight < item.open.widgetHeight,
+      `${item.name}: library follows native resize in both directions`);
+  }
+  assert.deepEqual(pageErrors, []);
+  assert.equal(externalRequests, 0);
+  console.log(`PASS ImageAsset expanded native-style layout ${JSON.stringify(geometry)}`);
+} finally {
+  await browser.close();
+}

@@ -71,6 +71,8 @@ const commonFive = [repeatedSheet, friendSheet, repeatedSheet, redMask,
 const capRanges = [{start_seconds:0, in_seconds:0, out_seconds:1, speaker_bindings:[repeatedSheet]},
   {start_seconds:2, in_seconds:1, out_seconds:2, speaker_bindings:[repeatedSheet]}];
 const legacyTargets = Array.from({length:10}, () => repeatedSheet);
+const timedRange = (start, end, speaker_bindings = [null]) => ({start_seconds:start, in_seconds:0,
+  out_seconds:Number((end - start).toFixed(3)), speaker_bindings});
 const targetCases = {
   "/target-normal-only": {sources: [realVideo, maskWithoutTargets], binding: savedMissing},
   "/target-mask-only": {sources: [realMask, maskWithoutTargets], binding: savedUnlistedColor,
@@ -83,6 +85,12 @@ const targetCases = {
     ranges: capRanges.map(({speaker_bindings, ...clip}) => clip)},
   "/target-legacy-cap": {sources: freshState.speaker_sources, bindings: legacyTargets,
     ranges: [{...capRanges[0], speaker_bindings:legacyTargets}, capRanges[1]]},
+  "/target-overlap": {sources:freshState.speaker_sources, bindings:commonFive, durationSeconds:4,
+    ranges:[timedRange(.21,.78,[repeatedSheet,friendSheet]), timedRange(.69,1.54,[blueMask])]},
+  "/target-overlap-complex": {sources:freshState.speaker_sources, durationSeconds:4,
+    ranges:[timedRange(.21,2.4),timedRange(.69,1.54),timedRange(.69,1.54),timedRange(1.2,1.88),timedRange(2.4,2.68)]},
+  "/target-overlap-nine": {sources:freshState.speaker_sources, durationSeconds:4,
+    ranges:Array.from({length:9},()=>timedRange(.25,1.5))},
 };
 const html = (initialState, size = "") => `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#111827}</style><div id="shell" class="react-flow__node" style="position:relative;${size}"><div id="host" style="width:100%;height:100%"></div></div><script type="module">
 import mount,* as api from '/widget.js';window.api=api;window.latest=${JSON.stringify(initialState)};window.writes=[];
@@ -102,6 +110,7 @@ try {
   const errors = [];
   let savedNine = null;
   let savedIsolation = null;
+  let savedOverlap = null;
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
@@ -109,8 +118,13 @@ try {
     if (url.origin === origin && url.pathname === "/fresh") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(freshState)});
     if (url.origin === origin && url.pathname === "/empty") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(emptyState)});
     if (url.origin === origin && targetCases[url.pathname]) {
-      const {sources, binding, bindings, ranges = []} = targetCases[url.pathname];
-      const initial = url.pathname === "/target-isolation" && savedIsolation || {...freshState,
+      const {sources, binding, bindings, durationSeconds, ranges = []} = targetCases[url.pathname];
+      const saved = url.pathname === "/target-isolation" ? savedIsolation : url.pathname === "/target-overlap" ? savedOverlap : null;
+      const initial = saved || {...freshState,
+        ...(durationSeconds ? {
+          sound_sources:freshState.sound_sources.map(row=>({...row,duration_seconds:durationSeconds})),
+          ui:{...freshState.ui, group_heights:{...freshState.ui.group_heights,soundSources:300}},
+        } : {}),
         speaker_sources:sources, sound_overlays:{"track-1":{speaker_binding:binding, speaker_bindings:bindings, range_enabled:false, ranges}},
       };
       return route.fulfill({contentType:"text/html; charset=utf-8", body:html(initial)});
@@ -1042,6 +1056,162 @@ try {
   await ranges.check();
   assert.equal(await rangeTarget(0,9).inputValue(), "image:sheet-hero");
   assert.equal(await action(rangeTarget(0), "add").isDisabled(), true);
+
+  const overlapLayout = () => ruler.evaluate(timeline => {
+    const rulerRect = timeline.getBoundingClientRect();
+    const span = Number(timeline.dataset.span);
+    const bars = [...timeline.querySelectorAll('.clip[data-sound-clip]')].map(button => {
+      const box = button.getBoundingClientRect();
+      const colors = [...getComputedStyle(button).backgroundImage.matchAll(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/g)]
+        .map(match=>match.slice(1).map(Number));
+      return {top:box.top,bottom:box.bottom,left:box.left,right:box.right,tooltip:button.title,
+        blueGreen:colors.length>0 && colors.every(([r,g,b])=>g>r && b>r)};
+    });
+    const marks = [...timeline.querySelectorAll('button.sound-clip-overlap')].map(mark => {
+      const box = mark.getBoundingClientRect();
+      const style = getComputedStyle(mark);
+      return {start:Number(mark.dataset.overlapStart),end:Number(mark.dataset.overlapEnd),
+        indexes:mark.dataset.overlapClips.split(',').map(Number),left:box.left,right:box.right,top:box.top,bottom:box.bottom,
+        color:style.backgroundColor,pointer:style.pointerEvents,tooltip:mark.title,access:mark.getAttribute('aria-label')};
+    });
+    return {left:rulerRect.left,width:rulerRect.width,top:rulerRect.top,bottom:rulerRect.bottom,
+      height:getComputedStyle(timeline).height,span,bars,marks};
+  });
+  const assertOverlap = async (clipCount,expected) => {
+    const layout = await overlapLayout();
+    assert.equal(layout.height,'29px','Timeline height stays 29px with every clip count');
+    assert.equal(layout.bars.length,clipCount);
+    assert.equal(new Set(layout.bars.map(bar=>bar.top)).size,clipCount ? 1 : 0,'Original clips share one row');
+    assert.deepEqual(layout.marks.map(mark=>[mark.start,mark.end,mark.indexes]),expected);
+    for (const bar of layout.bars) {
+      assert.ok(bar.blueGreen && bar.top>=layout.top && bar.bottom<=layout.bottom,'Base clips remain teal within the ruler');
+    }
+    for (const mark of layout.marks) {
+      assert.equal(mark.color,'rgb(245, 185, 164)');
+      assert.notEqual(mark.pointer,'none');
+      assert.equal(mark.access,mark.tooltip);
+      assert.deepEqual(mark.tooltip.split('\n').slice(1),mark.indexes.map(index=>layout.bars[index].tooltip));
+      const x = time => layout.left+layout.width*time/layout.span;
+      assert.ok(Math.abs(mark.left-x(mark.start))<=3 && Math.abs(mark.right-x(mark.end))<=3,
+        `Peach is limited to the projected intersection: ${JSON.stringify(mark)}`);
+      assert.ok(mark.top>=layout.top && mark.bottom<=layout.bottom);
+    }
+    return layout;
+  };
+  const overlapButton = (start,end) => ruler.locator(`.sound-clip-overlap[data-overlap-start="${start}"][data-overlap-end="${end}"]`);
+  const picker = page.locator('dialog.sound-range-picker[open]');
+  const openOverlapPicker = async (start,end,action='click') => {
+    const button = overlapButton(start,end);
+    if (action==='click') await button.click();
+    else await button.press(action);
+    await picker.waitFor();
+    const choices = picker.locator('[data-overlap-option]');
+    const label = await button.getAttribute('title');
+    const [intersection,...fullLabels] = label.split('\n');
+    assert.deepEqual(await choices.allTextContents(),fullLabels);
+    assert.equal(await picker.getAttribute('aria-label'),intersection);
+    assert.ok(await picker.evaluate(node=>{
+      const box = node.getBoundingClientRect();
+      return Math.abs((box.left+box.right)/2-innerWidth/2)<=2
+        && Math.abs((box.top+box.bottom)/2-innerHeight/2)<=2 && node.matches(':modal');
+    }),'Overlap chooser opens as a viewport-centered modal');
+    return button;
+  };
+  const chooseOverlap = async index => {
+    await picker.locator(`[data-overlap-option="${index}"]`).click();
+    await picker.waitFor({state:'detached'});
+    await dialog.waitFor();
+    assert.equal(await dialog.getAttribute('aria-label'),`샷 구간 ${index+1}`);
+  };
+  const openUncoveredClip = async (index, time) => {
+    const {left,width,span,bars} = await overlapLayout();
+    const x = left+width*time/span;
+    const y = (bars[index].top+bars[index].bottom)/2;
+    await page.mouse.move(x,y);
+    assert.ok(await ruler.locator(`[data-sound-clip="${index}"]`).evaluate(node=>node.matches(':hover')));
+    await page.mouse.dblclick(x,y);
+    await dialog.waitFor();
+    assert.equal(await dialog.getAttribute('aria-label'),`샷 구간 ${index+1}`);
+  };
+  const closeClip = async () => {
+    await dialog.getByRole('button',{name:'닫기',exact:true}).click();
+    await dialog.waitFor({state:'detached'});
+  };
+  const saveClipTime = async (index,name,value) => {
+    await dialog.locator(`[name="${name}"]`).fill(String(value));
+    await dialog.getByRole('button',{name:'수정',exact:true}).click();
+    await page.waitForFunction(({index,name,value})=>window.latest.sound_overlays['track-1'].ranges[index][name]===value,
+      {index,name,value});
+    await dialog.waitFor({state:'detached'});
+  };
+  await openTargetCase('overlap');
+  await assertOverlap(0,[]);
+  await ranges.check();
+  await ruler.scrollIntoViewIfNeeded();
+  const simpleMarks = [[.69,.78,[0,1]]];
+  const pair = await assertOverlap(2,simpleMarks);
+  assert.equal(pair.span,4);
+  assert.equal(pair.marks[0].tooltip,'겹침 0.69–0.78초\n1번 · 0.21–0.78초\n2번 · 0.69–1.54초');
+  if (targetScreenshots) await card.screenshot({path:path.join(targetScreenshots,'sound-range-overlap.png')});
+  const initialWrites = await page.evaluate(()=>window.writes.length);
+  const firstOverlap = await openOverlapPicker(.69,.78);
+  if (targetScreenshots) await picker.screenshot({path:path.join(targetScreenshots,'sound-range-overlap-chooser.png')});
+  await picker.getByRole('button',{name:'닫기',exact:true}).click();
+  await picker.waitFor({state:'detached'});
+  assert.ok(await firstOverlap.evaluate(node=>node===node.ownerDocument.activeElement));
+  await openOverlapPicker(.69,.78,'Enter');
+  await page.keyboard.press('Escape');
+  await picker.waitFor({state:'detached'});
+  assert.ok(await firstOverlap.evaluate(node=>node===node.ownerDocument.activeElement));
+  assert.equal(await page.evaluate(()=>window.writes.length),initialWrites,'Closing the chooser leaves ranges untouched');
+  await openOverlapPicker(.69,.78,'Space');
+  await chooseOverlap(0);
+  await saveClipTime(0,'out_seconds',.48);
+  await assertOverlap(2,[]);
+  await openUncoveredClip(0,.36);
+  await saveClipTime(0,'out_seconds',.57);
+  await assertOverlap(2,simpleMarks);
+  await openOverlapPicker(.69,.78);
+  await chooseOverlap(1);
+  await saveClipTime(1,'start_seconds',.78);
+  const separated = await assertOverlap(2,[]);
+  const secondBar = separated.bars[1];
+  const x = (secondBar.left+secondBar.right)/2, y = (secondBar.top+secondBar.bottom)/2;
+  await page.mouse.move(x,y);
+  await page.mouse.down();
+  await page.mouse.move(x-separated.width*.2/separated.span,y,{steps:5});
+  const preview = await overlapLayout();
+  assert.equal(preview.height,'29px');
+  assert.equal(preview.marks.length,1,'Peach intersection appears while the drag is in progress');
+  assert.equal(preview.marks[0].end,.78);
+  await page.mouse.up();
+  await page.waitForFunction(()=>window.latest.sound_overlays['track-1'].ranges[1].start_seconds<.78);
+  await openUncoveredClip(1,1);
+  await saveClipTime(1,'start_seconds',.69);
+  savedOverlap = await page.evaluate(()=>window.latest);
+  await page.reload();
+  await page.waitForFunction(()=>window.ready);
+  await assertOverlap(2,simpleMarks);
+  assert.deepEqual(await visibleTargetValues(),paintTargetValues([repeatedSheet,friendSheet,blueMask]));
+  assert.equal(await speaker('track-1','color',1).inputValue(),'Blue');
+
+  await openTargetCase('overlap-complex');
+  await ranges.check();
+  await ruler.scrollIntoViewIfNeeded();
+  await assertOverlap(5,[[.69,1.2,[0,1,2]],[1.2,1.54,[0,1,2,3]],[1.54,1.88,[0,3]]]);
+  for (const index of [0,1,2,3]) {
+    await openOverlapPicker(1.2,1.54);
+    if (index===0 && targetScreenshots) await picker.screenshot({path:path.join(targetScreenshots,'sound-range-overlap-nested.png')});
+    await chooseOverlap(index);
+    await closeClip();
+  }
+  await openTargetCase('overlap-nine');
+  await ranges.check();
+  await assertOverlap(9,[[.25,1.5,[0,1,2,3,4,5,6,7,8]]]);
+  await openOverlapPicker(.25,1.5);
+  assert.equal(await picker.locator('[data-overlap-option]').count(),9);
+  await chooseOverlap(8);
+  await closeClip();
   assert.deepEqual(errors, []);
   assert.equal(externalRequests, 0);
   console.log(JSON.stringify({ status: "PASS", scope: "isolated Chromium: nine range targets in rows of five and four, tenth gesture rejected, repeated image targets and guarded video targets, per-range OFF/ON reload, isolated Prompt editors",
@@ -1052,6 +1222,10 @@ try {
     target_layout_and_limit: {commonRows:[5,4], commonNumbered:true, oneAddEightRemoves:true, rangeTargets:9, capPerScope:9, legacyTenRetained:true},
     target_scope_isolation: {commonOnEntry:5, blankTargetsPerNewRange:1, draftMovesOnlyToFirstRange:true,
       independentDuplicateImages:true, savedReloadModes:["off","on"]},
+    timeline_overlap: {pastelPeachOnIntersectionOnly:true, singleRowHeightPx:29, clickEnterSpaceChooser:true,
+      independentRangeEdits:true, directDoubleClickOutsideOverlap:true, centeredPickerAndCancel:true,
+      noHighlightWhenTouching:true, liveDragPreview:true, persistedReload:true,multiSpeakerTargetsPreserved:true,
+      testedSimultaneousRanges:9, identicalAndNested:true},
     external_requests: externalRequests, screenshot }));
 } finally {
   await browser?.close();
