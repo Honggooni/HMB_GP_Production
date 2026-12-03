@@ -20,6 +20,7 @@ import _hmb_reference_analysis as analysis
 
 ORIGIN = 'https://app.funnyflux.kr/GripTapeServer'
 REQUEST_ID = 'analysis-' + 'a'*32
+ADDED_GEMINI_MODELS = ('gemini-4-neon', 'gemini-4-hydrogen')
 
 
 def result(model='gemini-4-argon', kind='image', status='completed'):
@@ -38,6 +39,7 @@ class FakeBridge:
     error=None
     after_post=None
     get_error=None
+    advertised_models=None
     def __init__(self, *, server_url, opener=None):
         self.server_url=server_url
         self.opener=opener
@@ -51,8 +53,11 @@ class FakeBridge:
         if method=='GET' and type(self).get_error: raise type(self).get_error
         if path=='/api/me': return {'id':123}
         if path.endswith('/capabilities'):
+            models = type(self).advertised_models
+            if models is None:
+                models = [dict(model_id=m, enabled=self.enabled, kinds=['image', 'video', 'audio']) for m in broker.MODELS]
             return dict(schema='hmb-analysis-capabilities-v1', enabled=self.enabled,automatic_retries=0,
-                models=[dict(model_id=m,enabled=self.enabled,kinds=['image','video','audio']) for m in broker.MODELS])
+                models=deepcopy(models))
         if type(self).error: raise type(self).error
         if method=='POST' and type(self).after_post: type(self).after_post()
         return deepcopy(type(self).reply)
@@ -63,6 +68,7 @@ class Contract(unittest.TestCase):
         FakeBridge.instances=[];FakeBridge.enabled=True;FakeBridge.principal='owner-a'
         FakeBridge.reply=result();FakeBridge.error=None;FakeBridge.after_post=None
         FakeBridge.get_error=None
+        FakeBridge.advertised_models=None
         self.module=patch.dict(sys.modules,{'_hmb_broker_transport':SimpleNamespace(_HMBAIBrokerBridge=FakeBridge)})
         self.module.start();self.addCleanup(self.module.stop)
         self.blob=b'\x89PNG\r\n\x1a\n' + b'fixture'
@@ -98,7 +104,7 @@ class Contract(unittest.TestCase):
         self.assertNotIn('다시 제출', str(exc.exception))
         self.assertEqual([(m, p) for m, p, _ in FakeBridge.instances[-1].calls], [('GET', '/api/me')])
 
-    def test_both_models_preserve_exact_body_and_receipt(self):
+    def test_explicit_models_preserve_exact_body_and_receipt(self):
         for model in broker.MODELS:
             FakeBridge.reply=result(model)
             client=self.client(model)
@@ -114,6 +120,36 @@ class Contract(unittest.TestCase):
             self.assertEqual(opts['payload']['output_schema'],analysis._output_schema('image'))
             self.assertEqual(opts['payload']['context']['shot_uuid'],'shot')
             self.assertEqual(sum(m=='POST' for m,_,_ in client.bridge.calls),1)
+
+    def test_new_models_submit_exact_video_id_only_when_advertised(self):
+        for model in ADDED_GEMINI_MODELS:
+            for kind in ('video', 'image', 'audio'):
+                with self.subTest(model=model, kind=kind):
+                    FakeBridge.advertised_models = [dict(model_id=model, enabled=True, kinds=[kind])]
+                    FakeBridge.reply = result(model, kind)
+                    client = self.client(model, kind)
+                    reply = self.submit(client)
+                    self.assertEqual((reply['model'], reply['kind']), (model, kind))
+                    self.assertEqual([(method, path) for method, path, _ in client.bridge.calls], [
+                        ('GET', '/api/me'), ('GET', '/api/v1/analysis/capabilities'), ('POST', '/api/v1/analysis'),
+                    ])
+                    payload = client.bridge.calls[-1][2]['payload']
+                    self.assertEqual((payload['model'], payload['kind']), (model, kind))
+                    self.assertEqual(payload['output_schema'], analysis._output_schema(kind))
+
+    def test_new_unavailable_video_models_fail_before_reading_source_or_submitting(self):
+        for model in ADDED_GEMINI_MODELS:
+            for advertised in ([], [dict(model_id=model, enabled=False, kinds=['video'])],
+                               [dict(model_id=model, enabled=True, kinds=['image', 'audio'])]):
+                with self.subTest(model=model, advertised=advertised):
+                    FakeBridge.advertised_models = advertised
+                    with patch.object(analysis, '_source_suffix', side_effect=AssertionError('must not stage video')):
+                        with self.assertRaises(analysis.AnalysisError) as exc:
+                            analysis.analyze_reference(None, source='unused.mp4', kind='video', model=model)
+                    self.assertEqual(exc.exception.code, 'ANALYSIS_MODEL_UNAVAILABLE')
+                    self.assertEqual([(method, path) for method, path, _ in FakeBridge.instances[-1].calls], [
+                        ('GET', '/api/me'), ('GET', '/api/v1/analysis/capabilities'),
+                    ])
     def test_same_payload_reuses_exact_idempotency_key(self):
         client=self.client();self.submit(client);first=client.bridge.calls[-1][2]['idempotency_key']
         self.submit(client);self.assertEqual(client.bridge.calls[-1][2]['idempotency_key'],first)

@@ -179,7 +179,7 @@ _SHOT_BASKET_FLICKER_PREVIOUS_CANDIDATE = "21e6bac07d06895989328cb7bfd22fe4ea29a
 _SHOT_BASKET_HEADER_FADE_PREVIOUS_CANDIDATE = "3faf55400109cc2f7ce8fadae0533c188399d67b7e20f47365d7e15175d041c7"
 # Payload integrity only. The reviewed candidate hash below remains an
 # independent admission gate; changing UI bytes never approves a new editor.
-_SHOT_BASKET_UI_SHA256 = "ebd11c47dde46763a325106f330a5918860f6daa659929f96a5bb841cba22c93"
+_SHOT_BASKET_UI_SHA256 = "71f5ed112f7dfc396326c8a769a7ff228c3d2391d0a01695da9a74cdef727353"
 _SHOT_BASKET_ARTWORK_SHA256 = "e152f842096b8abdf976c9d843197fdc90e0189bc96ca712f16738601ceb6cfa"
 _SHOT_BASKET_EXTRA_ARTWORK_SHA256 = "2a17375f028dfdeb019ed2a39ca61dac5bf4b247de9618da77e370d9895b128e"
 _SHOT_BASKET_HEADER_ARTWORK_SHA256 = "d41540bd6b75b4c7d73962948f223ff1aacc0cf41f88a6ef00b6c443ae9f7b9c"
@@ -1072,7 +1072,9 @@ def build_candidate(source: str, helper: str) -> str:
     ui = ui_path.read_bytes()
     if hashlib.sha256(ui).hexdigest() != _SHOT_BASKET_UI_SHA256:
         raise ValueError("HMB Shot Basket UI differs from the reviewed local build.")
-    script = ui.decode("utf-8")
+    # This older editor has no workflow-qualified request bridge for Only cuts.
+    script = re.sub(r"^[ \t]*// HMB_ONLY_CGT_CUT_BEGIN\n[\s\S]*?^[ \t]*// HMB_ONLY_CGT_CUT_END\n",
+                    "", ui.decode("utf-8"), flags=re.MULTILINE)
     for filename, artwork_digest, placeholder in (
         ("hmb-rodong-mart-launcher.webp", _SHOT_BASKET_ARTWORK_SHA256, "__HMB_RODONG_MART_ARTWORK__"),
         ("hmb-rodong-mart-launcher-extra.webp", _SHOT_BASKET_EXTRA_ARTWORK_SHA256, "__HMB_RODONG_MART_EXTRA_ARTWORK__"),

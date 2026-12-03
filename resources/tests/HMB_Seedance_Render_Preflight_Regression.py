@@ -280,7 +280,7 @@ class PreflightTests(unittest.TestCase):
         node.values.update(draft_action=t.DRAFT_ACTION_OFF, resume_generation_id="")
         report = node._hmb_render_preflight_report()
         issues = [i for i in report["rows"][0]["issues"] if i["code"] == "production_shot_code"]
-        self.assertEqual([i["message"] for i in issues], [t.PRODUCTION_SHOT_CODE_REQUIRED])
+        self.assertEqual([i["message"] for i in issues], [t.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED])
         node.values["resume_generation_id"] = "job-" + "a" * 32
         self.assertNotIn("production_shot_code", [i["code"] for i in node._hmb_render_preflight_report()["rows"][0]["issues"]])
     def test_preview_effective_copy_does_not_promote_authored_resolution(self):

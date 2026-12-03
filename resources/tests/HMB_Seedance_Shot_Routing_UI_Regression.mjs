@@ -268,8 +268,8 @@ for (const [number, accent] of Object.entries({
 })) {
   assert.equal(widget.HMB_SEEDANCE_JEWEL_NIGHT_PALETTE[number], accent);
 }
-assert.match(widgetSource, /data-seedance-shot-number/);
-assert.match(widgetSource, /String\(state\.shot\.number\)\.padStart\(2, "0"\)/);
+assert.doesNotMatch(widgetSource, /data-seedance-shot-number/);
+assert.match(widgetSource, /String\(item\.number\)\.padStart\(2, "0"\)/);
 assert.match(widgetSource, /height:64px/);
 assert.match(widgetSource, /HMBSeedanceGeneration/);
 assert.doesNotMatch(widgetSource, /addEventListener\([^\n]*hmb-shot-routing-catalog-v1/);

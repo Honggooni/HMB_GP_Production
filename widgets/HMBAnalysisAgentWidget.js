@@ -1,5 +1,11 @@
 const shotColors = ["#f18bbd", "#8bb6ff", "#75e0bc", "#bf9bf9", "#edca81"];
 const kindLabels = {image: "이미지", video: "동영상", audio: "오디오"};
+const brokerModelLabels = {
+  "gemini-4-carbon": "Gemini 4 Carbon",
+  "gemini-4-argon": "Gemini 4 Argon",
+  "gemini-4-neon": "Gemini 4 Neon",
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+};
 const categoryLabels = {
   camera: "카메라", motion: "동작", cut_timing: "컷 타이밍",
   effect_shape: "이펙트 형태", effect_timing: "이펙트 타이밍",
@@ -345,8 +351,8 @@ function render(state, view, locked, pending, notice) {
     const selected = slot.origin === "prompt" && slot.source_id === row.source_id;
     return `<option value="${escape(row.source_id)}"${selected ? " selected" : ""}>${escape(row.name)}</option>`;
   }).join("");
-  const argonSelected = slot.model === "gemini-4-argon";
-  const carbonSelected = slot.model === "gemini-4-carbon";
+  const models = Object.entries(brokerModelLabels).map(([id, label]) =>
+    `<option value="${id}" title="운영 Broker 분석 모델"${slot.model === id ? " selected" : ""}>${label}</option>`).join("");
   const spec = intervalSpec(kind, source);
   const intervals = normalizeIntervals(intervalDraft ? intervalDraft.ranges :
     kind === "video" ? slot.frame_ranges : slot.time_ranges, spec);
@@ -432,7 +438,7 @@ ${escape(fieldText)}</textarea></label>
       </div>
       <div data-ha-key="range">${range}</div>
       <div class="ha-row ha-model-route" data-ha-key="settings">
-        <label>분석 모델 <select data-model${disabled(editDisabled || !usable)}><option value="">${escape(state.default_model || "None")}</option><option value="gemini-4-carbon" title="운영 Broker 분석 모델"${carbonSelected ? " selected" : ""}>Gemini 4 Carbon</option><option value="gemini-4-argon" title="운영 Broker 분석 모델"${argonSelected ? " selected" : ""}>Gemini 4 Argon</option></select></label>
+        <label>분석 모델 <select data-model${disabled(editDisabled || !usable)}><option value="">${escape(state.default_model || "None")}</option>${models}</select></label>
         ${role === "after" ? `<div class="ha-delivery" role="group" aria-label="전달 방식">
           <label class="ha-results-toggle-wrap" title="체크하면 Generator에 분석용 원본을 보내지 않습니다. Agent에는 분석 텍스트를 전달합니다."><input type="checkbox" data-results-only aria-label="Generator에서 분석 원본 제외"${checked(resultsOnly)}${disabled(editDisabled)}><span class="ha-results-toggle-ui"><b>Generator에서 분석 원본 제외</b><em>${resultsOnly ? "ON" : "OFF"}</em></span></label>
         </div>` : ""}

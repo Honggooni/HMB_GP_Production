@@ -1,10 +1,10 @@
 {
-  "canonical_source_sha256": "e9e6ac44d8b70093118f3debb7def4d1eeb4cf583c3ea9b1daf292dd7aa33b02",
+  "canonical_source_sha256": "5ce675c9538eb86012c1133ed0024704d95372a3e234b615de737260dbec37a3",
   "schema": "hmb-release-pair-parity",
-  "target_odd_release_label": "v1.0.27",
-  "target_odd_version": "1.0.27",
-  "tested_even_archive_sha256": "29b16cfdf91c0a33af14adbc1f06c75cf99841a3131f31dd227c4fc809f8caae",
-  "tested_even_release_label": "v1.0.26",
-  "tested_even_version": "1.0.26",
+  "target_odd_release_label": "v1.0.31",
+  "target_odd_version": "1.0.31",
+  "tested_even_archive_sha256": "d886d1421031f4813910d2c096847061bbbf443048623a7806dab4ba228af99f",
+  "tested_even_release_label": "v1.0.30",
+  "tested_even_version": "1.0.30",
   "version": 1
 }

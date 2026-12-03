@@ -114,7 +114,7 @@ try {
         fixture.container.querySelector(".hmb-seedance-shot__progress").textContent,
         fixture.container.querySelector(".hmb-seedance-shot__select").disabled,
         fixture.node.querySelector('[data-parameter-name="resolution"]').inert,
-        fixture.container.querySelector("[data-seedance-shot-number]").dataset.hmbShotCheck,
+        fixture.container.querySelector(".hmb-seedance-shot__select").title,
       ];
       const initial = [observe(a), observe(b)];
       const replacement = document.createElement("input");
@@ -127,8 +127,8 @@ try {
       a.update({...one, draft: {...one.draft, run_locked:true}});
       return {initial, replaced, complete, verifying:observe(a)};
     });
-    assert.deepEqual(states, {initial:[["로동중... 수정불가",true,true,"false"],["",false,false,"false"]],replaced:true,
-      complete:["",false,false,"true"],verifying:["",false,false,"false"]});
+    assert.deepEqual(states, {initial:[["로동중... 수정불가",true,true,""],["",false,false,""]],replaced:true,
+      complete:["",false,false,"렌더 완료"],verifying:["",false,false,""]});
   });
   await check("legacy-state-without-additive-fields-retains-final-available-and-busy-compatibility", async () => {
     const result = await page.evaluate(() => {

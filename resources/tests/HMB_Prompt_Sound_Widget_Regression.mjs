@@ -149,7 +149,7 @@ try {
   assert.deepEqual(await page.evaluate(() => ({ width: document.getElementById("shell").style.width, height: document.getElementById("shell").style.height })),
     { width: "1700px", height: "1250px" });
   assert.deepEqual(await page.locator("[data-group-id]").evaluateAll(nodes => nodes.map(node => node.dataset.groupId)),
-    ["imageSources", "imageText", "videoSources", "soundSources", "videoText"]);
+    ["imageSources", "videoSources", "soundSources", "imageText", "videoText"]);
   const field = (instance, key) => page.locator(`[data-sound-instance="${instance}"][data-sound-field="${key}"]`);
   const speaker = (instance, kind, range = null, target = 0) => page.locator(
     `[data-sound-instance="${instance}"][data-sound-speaker="${kind}"][data-sound-target-index="${target}"]${range === null ? ':not([data-sound-range-index])' : `[data-sound-range-index="${range}"]`}`);

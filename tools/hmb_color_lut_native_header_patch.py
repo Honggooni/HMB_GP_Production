@@ -126,6 +126,8 @@ def _remove_previous_connection_mount(source: str) -> str:
 
 def _legacy_flow_script() -> str:
     basket = (HELPER.parent / "hmb-shot-basket.js").read_text(encoding="utf-8")
+    basket = re.sub(r"^[ \t]*// HMB_ONLY_CGT_CUT_BEGIN\n[\s\S]*?^[ \t]*// HMB_ONLY_CGT_CUT_END\n",
+                    "", basket, flags=re.MULTILINE)
     for filename, token in (
         ("hmb-rodong-mart-launcher.webp", "__HMB_RODONG_MART_ARTWORK__"),
         ("hmb-rodong-mart-launcher-extra.webp", "__HMB_RODONG_MART_EXTRA_ARTWORK__"),
@@ -1270,7 +1272,7 @@ def _git_override_apply_active_unlocked() -> dict:
 
 EDITOR_0130_OVERLAY_INPUTS = {
     "tools/hmb_editor_0130_header.py": "75e6bec05306df685a3bb9457dcba1f6d5a1d6ab5503cba4e4853b69bfe63cee",
-    "tools/restore_rodong_local_editor.py": "4fd6404318aae90f45861b5752b05c27369293d9470b6bd802d4ef1a7a38a34a",
+    "tools/restore_rodong_local_editor.py": "b62f534ff94a2185a1385aec36c5e12ef718293c5139e6877fafb61676d4debb",
     "tools/hmb_rodong_editor_0130.py": "75a62bcb0f4c81cc475187fee60777d910aa2c0baaaa75e3c504a76d8526cda0",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
     "resources/editor/hmb-header-0130.js": "98d0286e3bd1fd7a8a291c77d0a0815aaf29f6a2f1fe90e3c562430e9ec1f1be",

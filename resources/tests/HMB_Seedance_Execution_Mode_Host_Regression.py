@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 from unittest import mock
+from uuid import uuid4
 
 ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 STANDARD = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH",
@@ -119,6 +120,7 @@ def select(engine, t, node, shot="", *, channel=CHANNEL):
     assert final["draft"] == node._draft_ui_state(), (node.name, "Draft controls lost during normalization")
     assert final["execution_mode"] == ("shot" if shot else "only"), final
     assert node.get_parameter_by_name("only_project").hide is bool(shot)
+    assert node.get_parameter_by_name(t.SEEDANCE_ONLY_SHOT_PARAMETER).hide is bool(shot)
     record("one_selection_publishes_complete_final_state", node=node.name,
            mode=final["execution_mode"], publications=len(snapshots), controls_visible_immediately=True)
     return value
@@ -167,7 +169,7 @@ async def check_production_shot_codes(engine, t, node, source, images):
         else:
             raise AssertionError("Missing or invalid new production code was accepted")
 
-    notice = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
+    notice = t.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED
     before = authored(t, node)
     assert node._shot_identity()["shot_name"] == t.SHOT_ONLY_LABEL
     for invalid in ("", "Shot 1", "e202s079c001__", "e202_s0790", "e202_s079/folder"):
@@ -190,7 +192,7 @@ async def check_production_shot_codes(engine, t, node, source, images):
     select(engine, t, node, first)
     widget = node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)
     assert widget["production_shot_code"] == "" and not widget["production_shot_code_editable"]
-    assert "ImageAsset Library" in widget["production_shot_code_notice"] and notice in widget["production_shot_code_notice"]
+    assert widget["production_shot_code_notice"] == t.PRODUCTION_BOUND_SHOT_CODE_REQUIRED
     blocked(t.PRODUCTION_BOUND_SHOT_CODE_REQUIRED)
     assert set_production_code(engine, t, node, production_code_request(t, node, "e202_s097")) == ""
     with mock.patch.object(node, "_process_generation", new_callable=mock.AsyncMock) as boundary:
@@ -274,7 +276,7 @@ async def check_production_code_before_submission(engine, t, node):
 
         await node.aprocess()
         boundary.assert_not_awaited()
-        assert node.parameter_output_values["result_details"] == "샷번호 입력을 눌러 샷번호를 입력하세요"
+        assert node.parameter_output_values["result_details"] == "프로젝트 · 샷 선택을 눌러 CGT 샷을 선택하세요."
         assert node.parameter_output_values["was_successful"] is False
         await node.aprocess()
         boundary.assert_not_awaited()
@@ -293,6 +295,73 @@ async def check_production_code_before_submission(engine, t, node):
     record("native_new_render_requires_code_and_resume_does_not", guarded_before_submission=True,
         unique_transient_only_run_notices=2, valid_new_boundary_calls=1,
         existing_resume_boundary_calls=1, provider_calls=0)
+
+
+async def check_only_cgt_cut(engine, t, node):
+    import _hmb_cgt as cgt
+    from _hmb_shot_basket import BasketError, _handle_only_shot_request
+
+    select(engine, t, node)
+    node.set_parameter_value(t.ONLY_PROJECT_PARAMETER, t.project_display_name("katuri8"))
+    context = engine.context_manager
+    destination = node._selected_only_project()
+    peers = {name: deepcopy(peer.metadata) for name, peer in context.get_current_flow().nodes.items() if peer is not node}
+
+    def target(**fields):
+        current = node._hmb_seedance_mode_widget_fields()
+        return {"node_name":node.name, "workflow_name":context.get_current_workflow_name(),
+                "flow_name":context.get_current_flow().name, "instance":current["execution_mode_instance"],
+                "revision":current["execution_mode_state_revision"], **fields}
+
+    rows = [{"task_id":f"ABCDEF01-2345-F789-0123-{i:012X}", "episode":"e201", "artist":"QA",
+             "source_name":f"e201s{i:03}c002__", "status":status}
+            for i, status in enumerate(("Wait", "Work", "Approve"), start=2)]
+    def catalog(project, *, cancel):
+        return {"status":"ready", "project":{"entity": project} if project else None,
+                "projects":[{"entity":"Archive9"}, {"entity":"superwings12"}], "tasks":rows if project else []}
+    with (mock.patch.object(cgt, "catalog", side_effect=catalog) as cgt_read,
+          mock.patch.object(cgt, "start_own_wait_after_commit") as cgt_write):
+        prepared = await _handle_only_shot_request(engine,target(action="only_shot_prepare"),workflow=True)
+        assert prepared == {"prepared":True}
+        await _handle_only_shot_request(engine,target(action="only_shot_catalog"),workflow=True)
+        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="superwings12"),workflow=True)
+        assert sorted(call.args[0] for call in cgt_read.call_args_list) == ["", "superwings12"]
+        # Desktop's registered class can come from a different module alias.
+        with mock.patch.object(t, "HMBSeedanceGeneration", type("DifferentImport", (), {})):
+            browse = await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9"),workflow=True)
+        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9"),workflow=True)
+        assert [call.args[0] for call in cgt_read.call_args_list].count("archive9") == 1
+        await _handle_only_shot_request(engine,target(action="only_shot_catalog",project_id="Archive9",refresh=True),workflow=True)
+        assert [call.args[0] for call in cgt_read.call_args_list].count("archive9") == 2
+        assert [row["status"] for row in browse["tasks"]] == ["Wait","Work","Approve"]
+        assert all("task_id" not in row for row in browse["tasks"])
+        assert node._selected_only_project() == destination and not node._only_browsed_shot_name()
+        cgt_read.reset_mock(side_effect=True)
+        cgt_read.side_effect = AssertionError("Confirm must succeed with no CGT connection")
+        expected = "e201_s002c002-s003c002-s004c002__"
+        first = target(action="only_shot_select",name=expected)
+        await _handle_only_shot_request(engine,first,workflow=True)
+        assert node._production_shot_code(node._shot_identity()) == expected
+        assert node.get_parameter_value(t.SEEDANCE_ONLY_SHOT_PARAMETER)["production_shot_code"] == expected
+        assert node._selected_only_project() == destination
+        assert node.metadata[t.ONLY_SHOT_NAME_METADATA] == expected and t.ONLY_CGT_CUT_METADATA not in node.metadata
+        with mock.patch.object(node._output_file,"build_file",return_value=mock.Mock(resolve=lambda:"volcengine_seedance_video.mov")):
+            assert Path(node._build_generation_output_destination().resolve()).stem == expected
+        for invalid in (first, target(action="only_shot_select",name="e201_s002/unsafe")):
+            try:
+                await _handle_only_shot_request(engine,invalid,workflow=True)
+            except BasketError:
+                pass
+            else:
+                raise AssertionError("A stale or unsafe name was accepted")
+        replacement = "e202s055c001__"
+        await _handle_only_shot_request(engine,target(action="only_shot_select",name=replacement),workflow=True)
+        assert node._production_shot_code(node._shot_identity()) == replacement
+        cgt_read.assert_not_called()
+        cgt_write.assert_not_called()
+    assert {name: peer.metadata for name, peer in context.get_current_flow().nodes.items() if peer is not node} == peers
+    record("only_project_shot_prepares_and_reuses_catalog_but_confirms_local_text_without_cgt_reads",
+           catalog_statuses=3, stored_cgt_ids=0, provider_calls=0)
 
 
 def register(engine, modules):
@@ -800,6 +869,7 @@ async def exercise(engine, phase, out):
         record("native_standard_and_ordinary_prompt_inputs_allowed_without_execution")
         check_connected_only_agent(engine, t, agents, gen)
         await check_production_code_before_submission(engine, t, create("Production Code Admission"))
+        await check_only_cgt_cut(engine, t, create("Only CGT Cut"))
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
 

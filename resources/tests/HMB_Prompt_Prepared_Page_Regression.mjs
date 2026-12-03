@@ -143,7 +143,7 @@ try {
       if (originalView.text.value !== expected.get(shot.shot_uuid)) throw Error('Cross-shot literal text changed');
       const groupIds = [...host.querySelectorAll('[data-group-id]')].map(group => group.dataset.groupId);
       if (host.querySelectorAll('.center').length !== 1
-        || JSON.stringify(groupIds) !== JSON.stringify(['imageSources', 'imageText', 'videoSources', 'soundSources', 'videoText'])) {
+        || JSON.stringify(groupIds) !== JSON.stringify(['imageSources', 'videoSources', 'soundSources', 'imageText', 'videoText'])) {
         throw Error(`Visible editor structure changed or duplicated: ${JSON.stringify(groupIds)}`);
       }
     }

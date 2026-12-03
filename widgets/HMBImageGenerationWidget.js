@@ -50,8 +50,9 @@ function hmbInstallNativeHeaderBridge(container, nodeType, selector) {
   refresh(); announce("ready"); return bridge;
 }
 
-/** Static HMB header. Native SDK parameters own all image controls and state. */
+/** Native SDK parameters own generation and its enabled state. */
 const mountedHeaders = new WeakMap();
+const generateParameter = '[data-parameter-name="generate_image"][data-param-node]';
 const headerHostStyles = [
   ["height", "64px"], ["min-height", "64px"], ["max-height", "64px"],
   ["flex-grow", "0"], ["flex-shrink", "0"], ["flex-basis", "64px"], ["box-sizing", "border-box"],
@@ -72,6 +73,7 @@ function hmbNativeStockSafetyImplementation(element, _context) {
   if (current?.active && current.header.parentNode === element) {
     compactHeaderHost(element);
     current.nativeHeader.refresh();
+    current.syncGenerate();
     return current.handle;
   }
   current?.handle.cleanup();
@@ -120,23 +122,62 @@ function hmbNativeStockSafetyImplementation(element, _context) {
       .hmb-image-generation-header[data-hmb-native-header=active] .hmb-image-generation-header__native-identity{display:flex;align-items:center;flex:1 1 auto}
       .hmb-image-generation-header[data-hmb-native-header=active] .hmb-image-generation-header__native-actions{display:flex;align-items:center;flex:0 0 auto}
       .hmb-image-generation-header__native-identity>div{min-width:0;max-width:100%}
+      .hmb-image-generation-header__actions{display:flex;flex:none;align-items:center;gap:.25rem}
+      .hmb-image-generation-header [data-hmb-image-generate]{display:grid;place-items:center;flex:none;width:2rem;height:2rem;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:#e6edf7;cursor:pointer;pointer-events:auto}
+      .hmb-image-generation-header [data-hmb-image-generate][hidden]{display:none}
+      .hmb-image-generation-header [data-hmb-image-generate]:hover:not(:disabled){background:#ffffff16}
+      .hmb-image-generation-header [data-hmb-image-generate]:active:not(:disabled){transform:translateY(1px);background:#ffffff25}
+      .hmb-image-generation-header [data-hmb-image-generate]:focus-visible{outline:2px solid #f472b6;outline-offset:-2px}
+      .hmb-image-generation-header [data-hmb-image-generate]:disabled{opacity:.4;cursor:not-allowed}
+      .react-flow__node:has(.hmb-image-generation-header [data-hmb-image-generate]:not([hidden])) ${generateParameter}{display:none}
     </style>
     <div class="hmb-image-generation-header__row group">
       <span class="hmb-image-generation-header__badge" aria-hidden="true">IG</span>
       <span class="hmb-image-generation-header__title">HMBImageGeneration</span>
       <div class="hmb-image-generation-header__native-identity" data-hmb-native-identity></div>
-      <div class="hmb-image-generation-header__native-actions nodrag" data-hmb-native-actions></div>
+      <div class="hmb-image-generation-header__actions">
+        <div class="hmb-image-generation-header__native-actions nodrag" data-hmb-native-actions></div>
+        <button type="button" class="nodrag" data-hmb-image-generate aria-label="이미지 생성" title="이미지 생성" hidden>
+          <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="m10 8 6 4-6 4z"/></svg>
+        </button>
+      </div>
     </div>`;
   element.appendChild(header);
 
   const nativeHeader = hmbInstallNativeHeaderBridge(element, "HMBImageGeneration", ".hmb-image-generation-header");
-  const state = { active: true, header, nativeHeader, handle: null };
+  const generate = header.querySelector("[data-hmb-image-generate]");
+  let node = null;
+  const nativeGenerate = () => {
+    const row = node?.querySelector(generateParameter);
+    return row?.closest(".react-flow__node") === node ? row.querySelector("button") : null;
+  };
+  const observer = element.ownerDocument.defaultView?.MutationObserver;
+  const generationState = observer ? new observer(() => syncGenerate()) : null;
+  function syncGenerate() {
+    const next = element.closest(".react-flow__node[data-id]");
+    if (node !== next) {
+      generationState?.disconnect();
+      node = next;
+      if (node) generationState?.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    }
+    const original = nativeGenerate();
+    if (generate.hidden !== !original) generate.hidden = !original;
+    const disabled = !original || original.disabled;
+    if (generate.disabled !== disabled) generate.disabled = disabled;
+  }
+  generate.addEventListener("click", event => {
+    event.stopPropagation();
+    const original = nativeGenerate();
+    if (original && !original.disabled) original.click();
+  });
+  syncGenerate();
+  const state = { active: true, header, nativeHeader, syncGenerate, handle: null };
   const handle = {
-    // The header is deliberately independent of task/provider/lock changes.
-    update() { if (state.active) { compactHeaderHost(element); nativeHeader.refresh(); } },
+    update() { if (state.active) { compactHeaderHost(element); nativeHeader.refresh(); syncGenerate(); } },
     cleanup() {
       if (!state.active) return;
       state.active = false;
+      generationState?.disconnect();
       nativeHeader.cleanup();
       if (header.parentNode === element) header.remove();
       if (mountedHeaders.get(element) === state) {

@@ -310,14 +310,23 @@ try {
   assert.equal(await numberBadge.getAttribute("data-hmb-shot-check"), "false");
   assert.equal(await page.locator("[data-guidance]").isEnabled(), true);
   const modelPicker = page.locator("[data-model]");
-  assert.deepEqual(await modelPicker.locator("option").allTextContents(), ["None", "Gemini 4 Carbon", "Gemini 4 Argon"]);
+  const modelLabels = ["Gemini 4 Carbon", "Gemini 4 Argon", "Gemini 4 Neon", "Gemini 4 Hydrogen"];
+  assert.deepEqual(await modelPicker.locator("option").allTextContents(), ["None", ...modelLabels]);
   await modelPicker.selectOption("gemini-4-argon");
   await page.evaluate(() => {
     window.state = {...window.state, default_model: "Claude Sonnet 5.5"};
     window.controller.update(window.props());
   });
-  assert.deepEqual(await modelPicker.locator("option").allTextContents(), ["Claude Sonnet 5.5", "Gemini 4 Carbon", "Gemini 4 Argon"]);
+  assert.deepEqual(await modelPicker.locator("option").allTextContents(), ["Claude Sonnet 5.5", ...modelLabels]);
   assert.equal(await modelPicker.inputValue(), "gemini-4-argon");
+  for (const [model, defaultModel] of [["gemini-4-neon", "Default Neon check"], ["gemini-4-hydrogen", "Claude Sonnet 5.5"]]) {
+    await modelPicker.selectOption(model);
+    await page.evaluate(label => {
+      window.state = {...window.state, default_model: label};
+      window.controller.update(window.props());
+    }, defaultModel);
+    assert.equal(await modelPicker.inputValue(), model, "A default-model update preserves the explicit Gemini choice");
+  }
   await modelPicker.selectOption("");
   assert.equal(await page.getByRole("tab").count(), 5);
   assert.equal(await page.getByRole("tab", {name: /01 Shot 1/}).getAttribute("aria-selected"), "true");
@@ -431,10 +440,12 @@ try {
     window.controller.update(window.props());
   });
   await page.locator("[data-guidance]").fill("Look at the effect shape");
+  await modelPicker.selectOption("gemini-4-neon");
   assert.equal(await analyze.textContent(), "To Agent 재분석");
   await page.locator("[data-action=analyze]").click();
   const run = await page.evaluate(() => window.commands.at(-1));
   assert.equal(run.action, "analyze");
+  assert.equal(run.model, "gemini-4-neon");
   assert.equal(run.confirmed_paid, true);
   assert.equal(run.reanalyze, true);
   assert.equal(run.guidance, "Look at the effect shape");
@@ -622,9 +633,11 @@ try {
   await page.mouse.move(audioTrack.x + audioTrack.width * .7, audioTrack.y + audioTrack.height / 2, {steps: 4});
   await page.mouse.up();
   assert.equal(await page.locator("[data-interval-index]").count(), 2, "Disjoint audio intervals remain separate");
+  await modelPicker.selectOption("gemini-4-hydrogen");
   await page.locator("[data-action=analyze]").click();
   const audioRun = await page.evaluate(() => window.commands.at(-1));
   assert.equal(audioRun.action, "analyze");
+  assert.equal(audioRun.model, "gemini-4-hydrogen");
   assert.equal(audioRun.time_ranges.length, 2);
   await page.evaluate(() => {
     window.state = {...window.state, revision: window.state.revision + 1, ack: window.commands.at(-1).id,

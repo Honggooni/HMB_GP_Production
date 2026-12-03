@@ -20,6 +20,10 @@
   let previousLauncherCard = -1;
   let previousHeaderCard = -1;
   let openActiveFlow;
+  // HMB_ONLY_CGT_CUT_BEGIN
+  let openOnlyProjectShot;
+  let prepareOnlyProjectShot;
+  // HMB_ONLY_CGT_CUT_END
   const popupHeaders = new WeakMap();
   function nextArtwork(previous) {
     const draw = Math.floor(Math.random() * (launcherCards.length - Number(previous >= 0)));
@@ -309,6 +313,187 @@
     let imagePickerRetries = 0;
     let mapLink;
     let openWhenReady = null;
+    // HMB_ONLY_CGT_CUT_BEGIN
+    let onlyProjectShotPicker;
+
+    function prepareForOnlyProjectShot(target) {
+      if (!context.ready || !context.workflowName || !context.flowName || destroyed) return false;
+      void request("only_shot_prepare", target).catch(() => {});
+      return true;
+    }
+
+    function openForOnlyProjectShot(source) {
+      if (!context.ready || !context.workflowName || !context.flowName || dialog.open || pending || destroyed) return false;
+      const {button: trigger, isCurrent, ...target} = source;
+      if (!isCurrent()) return false;
+      const picker = {trigger, committing:false};
+      onlyProjectShotPicker = picker;
+      const title = "CGT 샷 선택 · 묶음 구성";
+      setText(heading, title);
+      dialog.setAttribute("aria-label", title);
+      close.setAttribute("aria-label", "취소하고 닫기");
+      setText(error, "");
+      const projects = element("select", {"aria-label":"프로젝트"});
+      const episode = element("select", {"aria-label":"에피소드"});
+      const account = element("small");
+      const rows = element("tbody");
+      const status = element("p", {role:"status", class:"hmb-basket-help"});
+      const name = element("output", {"data-hmb-cgt-exact-name":"", "aria-live":"polite"});
+      const selectedHeading = element("h3");
+      const selectedRows = element("div", {class:"hmb-cgt-selected-rows"});
+      const count = element("span");
+      const table = element("table", {}, [element("thead", {}, [element("tr", {}, [
+        ...["Shot", "Artist", "Task status", "선택"].map(label => element("th", {scope:"col"}, [label])),
+      ])]), rows]);
+      const maxShots = 5;
+      let tasks = [], selected = [], loading = false, serial = 0, projectId = "";
+      const active = () => onlyProjectShotPicker === picker && dialog.open && isCurrent();
+      const refresh = button("새로고침", () => void load(projectId, selected, true));
+      function outputName() {
+        const names = selected.map(shot => shot.source_name);
+        const codes = names.map(name => /^(e[0-9]{3,})(s[0-9]{3,}c[0-9]{3,})__$/.exec(name));
+        if (codes.length > 1 && codes[0] && codes.every(code => code?.[1] === codes[0][1])) {
+          return `${codes[0][1]}_${codes.map(code => code[2]).join("-")}__`;
+        }
+        return names.join("+");
+      }
+      const confirm = button("확인", async () => {
+        if (!active() || loading || confirm.disabled || picker.committing) return;
+        const name = outputName();
+        picker.committing = true;
+        render();
+        setText(error, "");
+        try {
+          const result = await request("only_shot_select", {...target, name});
+          if (!result.changed) throw Error("샷 선택을 적용하지 못했습니다.");
+          if (onlyProjectShotPicker === picker) dialog.close();
+        } catch (reason) {
+          if (onlyProjectShotPicker === picker) setText(error, reason.message || "샷 선택을 적용하지 못했습니다.");
+        } finally {
+          if (onlyProjectShotPicker === picker) {
+            picker.committing = false;
+            render();
+          }
+        }
+      }, {class:"hmb-basket-primary"});
+      const refreshRows = () => {
+        rows.replaceChildren(...tasks.filter(shot => shot.episode === episode.value).map(shot => {
+          const picked = selected.some(item => item.source_name === shot.source_name);
+          const choose = button(picked ? "선택됨" : "선택 추가", () => {
+            if (picked || selected.length >= maxShots) return;
+            selected = [...selected, shot];
+            render();
+            selectedRows.lastElementChild?.querySelector("button")?.focus({preventScroll:true});
+          }, {"aria-label":`${shot.source_name} ${picked ? "선택됨" : "선택 추가"}`, "aria-pressed":String(picked)});
+          choose.disabled = picker.committing || picked || selected.length >= maxShots;
+          return element("tr", {"data-selected":String(picked)}, [
+            element("td", {}, [shot.source_name]), element("td", {}, [shot.artist]),
+            element("td", {}, [shot.status]), element("td", {}, [choose]),
+          ]);
+        }));
+      };
+      const render = () => {
+        const busy = picker.committing || loading;
+        const preview = outputName();
+        projects.disabled = busy;
+        episode.disabled = busy || !tasks.length;
+        refresh.disabled = busy;
+        close.disabled = picker.committing;
+        confirm.disabled = busy || !selected.length || preview.length > 128;
+        setText(selectedHeading, `선택한 샷 · 대표 / 하위 (${selected.length}/${maxShots})`);
+        setText(name, preview || "샷을 선택하면 예상 실행명이 표시됩니다.");
+        setText(count, `${selected.length ? 1 : 0}개 대표 · ${Math.max(0, selected.length - 1)}개 하위`);
+        selectedRows.replaceChildren(...selected.map((shot, index) => {
+          const remove = button("선택 해제", () => {
+            selected = selected.filter(item => item.source_name !== shot.source_name);
+            render();
+          }, {"aria-label":`${shot.source_name} 선택 해제`});
+          remove.disabled = busy || index === 0 && selected.length > 1;
+          if (index === 0 && selected.length > 1) remove.title = "하위 샷을 먼저 선택 해제하세요.";
+          return element("article", {class:"hmb-cgt-selected-shot", "data-child":String(index > 0)}, [
+            element("div", {}, [element("strong", {}, [`${String(index+1).padStart(2,"0")} · ${index ? "하위" : "대표"}`]),
+              element("div", {}, [shot.source_name])]), remove,
+          ]);
+        }));
+        refreshRows();
+      };
+      async function load(requestedProject, previous = [], refresh = false) {
+        const sequence = ++serial;
+        const previousEpisode = episode.value;
+        loading = true;
+        tasks = [];
+        selected = [];
+        setText(error, "");
+        setText(status, "CGT에서 본인에게 배정된 샷을 불러오는 중입니다.");
+        render();
+        try {
+          const data = await request("only_shot_catalog", {...target, project_id:requestedProject, refresh});
+          if (!active() || sequence !== serial) return;
+          projectId = data.project_id;
+          syncOptions(projects, [["", "프로젝트 선택"], ...data.projects.map(project => [project.id, project.label])], projectId);
+          tasks = data.tasks;
+          const byName = new Map(tasks.map(shot => [shot.source_name, shot]));
+          selected = previous.map(prior => byName.get(prior.source_name)).filter(Boolean);
+          const episodes = [...new Set(tasks.map(shot => shot.episode))];
+          syncOptions(episode, episodes.length ? episodes.map(value => [value, value]) : [["", "에피소드 선택"]],
+            (episodes.includes(previousEpisode) ? previousEpisode : selected[0]?.episode || episodes[0] || ""));
+          setText(account, data.account ? `${data.account} · AI_Shot · ${tasks.length}건` : "");
+          setText(status, !data.available ? "CGT 프로젝트 또는 로그인 상태를 확인해 주세요." : !projectId
+            ? "프로젝트를 선택하세요." : !tasks.length ? "이 프로젝트에 본인 배정 샷이 없습니다."
+            : data.truncated ? "조회된 배정 샷이 일부만 표시됩니다." : "선택한 에피소드의 본인 배정 작업이 표시됩니다.");
+        } catch (reason) {
+          if (active() && sequence === serial) setText(status, reason.message || "CGT 목록을 불러오지 못했습니다.");
+        } finally {
+          if (active() && sequence === serial) {
+            loading = false;
+            render();
+          }
+        }
+      }
+      projects.addEventListener("change", () => { projectId = projects.value; void load(projectId); });
+      episode.addEventListener("change", refreshRows);
+      showView("only-project-shot", [
+        element("style", {}, [`
+          .hmb-shot-basket dialog[data-basket-view="only-project-shot"]{display:flex;flex-direction:column;width:min(1000px,94vw);height:min(682px,calc(100dvh - 24px));border-color:#9f4a79;background:#0b1020}
+          .hmb-shot-basket dialog[data-basket-view="only-project-shot"]:not([open]){display:none}
+          [data-basket-view="only-project-shot"] .hmb-basket-main{display:flex;flex:1;min-height:0;flex-direction:column;gap:14px;padding:14px 18px 0}
+          [data-basket-view="only-project-shot"] .hmb-basket-header{flex:none}
+          .hmb-cgt-shot-columns{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px;flex:1;min-height:0}
+          .hmb-cgt-shot-pane{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;padding:12px;background:#0e1525;border:1px solid #354058;border-radius:8px}
+          .hmb-cgt-shot-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+          .hmb-cgt-shot-pane h3{font-size:15px;margin:0}.hmb-cgt-shot-pane small{color:#9fb0c8}
+          .hmb-cgt-shot-tools{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) auto;gap:6px;align-items:end}
+          .hmb-cgt-shot-tools label{display:grid;gap:4px;min-width:0}.hmb-cgt-shot-tools select{width:100%;min-width:0;background:#090e1a}
+          .hmb-cgt-shot-table{overflow:auto;overscroll-behavior:contain;flex:1}
+          .hmb-cgt-shot-table table{width:100%;border-collapse:collapse}.hmb-cgt-shot-table thead{position:sticky;top:0;background:#0e1525}
+          .hmb-cgt-shot-table :is(td,th){text-align:left;padding:6px;overflow-wrap:anywhere}.hmb-cgt-shot-table th{border-bottom:1px solid #354058}
+          .hmb-cgt-shot-table td:last-child{white-space:nowrap}.hmb-cgt-shot-table tr[data-selected=true]{background:#402039}
+          .hmb-cgt-shot-name{display:flex;gap:10px;padding:8px 10px;background:#0b1020;border:1px solid #354058;border-radius:7px}
+          .hmb-cgt-shot-name strong{flex:none}.hmb-cgt-shot-name output{min-width:0;overflow-wrap:anywhere;color:#e6edf7}
+          .hmb-cgt-selected-rows{display:grid;gap:8px;overflow:auto;overscroll-behavior:contain}
+          .hmb-cgt-selected-shot{display:flex;align-items:center;justify-content:space-between;gap:10px;overflow-wrap:anywhere;padding:8px 10px;background:#141a2b;border:1px solid #354058;border-radius:7px}
+          .hmb-cgt-selected-shot[data-child=true]{margin-left:14px}.hmb-cgt-selected-shot button{flex:none}
+          .hmb-cgt-shot-actions{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:0 -18px;padding:14px 18px;background:linear-gradient(100deg,#402039,#101626 70%)}
+          .hmb-cgt-shot-actions button{flex:none;min-width:92px}
+          @media(max-width:700px){.hmb-cgt-shot-columns{grid-template-columns:1fr;overflow:auto}.hmb-cgt-shot-table{min-height:130px;max-height:40vh}}
+        `]),
+        element("div", {class:"hmb-cgt-shot-columns"}, [
+          element("section", {class:"hmb-cgt-shot-pane"}, [
+            element("div", {class:"hmb-cgt-shot-heading"}, [element("h3", {}, ["CGT 본인 작업 목록"]), account]),
+            element("div", {class:"hmb-cgt-shot-tools"}, [element("label", {}, ["프로젝트", projects]),
+              element("label", {}, ["에피소드", episode]), refresh]), element("div", {class:"hmb-cgt-shot-table"}, [table]), status,
+          ]),
+          element("section", {class:"hmb-cgt-shot-pane"}, [selectedHeading,
+            element("div", {class:"hmb-cgt-shot-name"}, [element("strong", {}, ["예상 네이밍"]), name]), selectedRows]),
+        ]),
+        element("footer", {class:"hmb-cgt-shot-actions"}, [count, confirm]),
+      ]);
+      stylePopupHeader(dialog.querySelector(".hmb-basket-header"), dialog);
+      dialog.showModal();
+      void load(projectId);
+      return true;
+    }
+    // HMB_ONLY_CGT_CUT_END
 
     function closeFlowMap() {
       const link=mapLink;
@@ -644,6 +829,12 @@
       entry.hidden = context.ready !== true || context.empty !== true;
       if (context.flowName && context.workflowName) openActiveFlow = openFlowMap;
       else if (openActiveFlow === openFlowMap) openActiveFlow = undefined;
+      // HMB_ONLY_CGT_CUT_BEGIN
+      if (context.ready && context.flowName && context.workflowName) openOnlyProjectShot = openForOnlyProjectShot;
+      else if (openOnlyProjectShot === openForOnlyProjectShot) openOnlyProjectShot = undefined;
+      if (context.ready && context.flowName && context.workflowName) prepareOnlyProjectShot = prepareForOnlyProjectShot;
+      else if (prepareOnlyProjectShot === prepareForOnlyProjectShot) prepareOnlyProjectShot = undefined;
+      // HMB_ONLY_CGT_CUT_END
     }
 
     function retryStatusWhenReady() {
@@ -764,8 +955,24 @@
       }
     }
 
+    // HMB_ONLY_CGT_CUT_BEGIN
+    dialog.addEventListener("cancel", event => { if (onlyProjectShotPicker?.committing) event.preventDefault(); });
+    // HMB_ONLY_CGT_CUT_END
     dialog.addEventListener("close", () => {
       if (dialog.open) return;
+      // HMB_ONLY_CGT_CUT_BEGIN
+      if (onlyProjectShotPicker) {
+        const trigger = onlyProjectShotPicker.trigger;
+        onlyProjectShotPicker = undefined;
+        close.disabled = false;
+        close.setAttribute("aria-label", "샷 바구니 닫기");
+        setText(heading, "샷 바구니");
+        dialog.setAttribute("aria-label", "샷 바구니");
+        setText(error, "");
+        visibleView = undefined;
+        if (trigger?.isConnected) trigger.focus({preventScroll:true});
+      }
+      // HMB_ONLY_CGT_CUT_END
       syncEntry();
       clearTimeout(statusTimer);
       statusTimer = undefined;
@@ -782,6 +989,10 @@
       destroy() {
         destroyed = true;
         if (openActiveFlow === openFlowMap) openActiveFlow = undefined;
+        // HMB_ONLY_CGT_CUT_BEGIN
+        if (openOnlyProjectShot === openForOnlyProjectShot) openOnlyProjectShot = undefined;
+        if (prepareOnlyProjectShot === prepareForOnlyProjectShot) prepareOnlyProjectShot = undefined;
+        // HMB_ONLY_CGT_CUT_END
         closeFlowMap();
         resetView();
         root.remove();
@@ -791,6 +1002,10 @@
 
   if (typeof window !== "undefined") {
     window.__hmbOpenFlowMap = button => openActiveFlow?.(button) ?? false;
+    // HMB_ONLY_CGT_CUT_BEGIN
+    window.__hmbOpenOnlyProjectShot = source => openOnlyProjectShot?.(source) ?? false;
+    window.__hmbPrepareOnlyProjectShot = target => prepareOnlyProjectShot?.(target) ?? false;
+    // HMB_ONLY_CGT_CUT_END
     window.__hmbMountShotBasket = mount;
     window.__hmbMountRodongMartStartup = mountStartup;
     window.__hmbStylePopupHeader = stylePopupHeader;

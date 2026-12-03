@@ -255,7 +255,7 @@ try{
    .filter(key=>key.includes('11111111-1111-4111-8111-111111111111'))),[]);
  // All semantic updates retain one body and one instance of each section.
  assert.equal(await page.locator('.center').count(),1);
- assert.deepEqual(await page.locator('[data-group-id]').evaluateAll(groups=>groups.map(group=>group.dataset.groupId)),['imageSources','imageText','videoSources','soundSources','videoText']);
+ assert.deepEqual(await page.locator('[data-group-id]').evaluateAll(groups=>groups.map(group=>group.dataset.groupId)),['imageSources','videoSources','soundSources','imageText','videoText']);
  for (const multiShot of [false,true]) {
   await page.evaluate(multi=>{
    const next=structuredClone(window.replacementWrites.at(-1));

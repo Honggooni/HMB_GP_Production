@@ -1085,7 +1085,7 @@ assert "hmbSeedanceShotOptions" in seedance_widget
 assert 'class="hmb-seedance-shot__select' in seedance_widget
 assert "shot_catalog" in seedance_widget
 assert "Remote waiting" not in seedance_widget
-assert "data-seedance-shot-number" in seedance_widget
+assert "data-seedance-shot-number" not in seedance_widget
 assert 'name: "Only"' in seedance_widget
 
 finish_widget = widget_paths["HMBFinishLookLibraryWidget"].read_text(

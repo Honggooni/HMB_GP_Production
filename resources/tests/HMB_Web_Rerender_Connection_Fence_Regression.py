@@ -70,7 +70,7 @@ class ConnectionFenceRegression(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(fixture.target._HMBAIBrokerBridge, "_request_json") as broker:
             ready = self.node._hmb_web_rerender_readiness()
             self.assertFalse(ready["ready"])
-            self.assertEqual(ready["reason"], fixture.target.PRODUCTION_SHOT_CODE_REQUIRED)
+            self.assertEqual(ready["reason"], fixture.target.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED)
             with self.assertRaisesRegex(ValueError, "e000_s000"):
                 async with self.node._hmb_web_rerender_claim(snapshot):
                     self.fail("Claim admitted after shot code was removed")

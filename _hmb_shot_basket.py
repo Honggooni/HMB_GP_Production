@@ -1,11 +1,13 @@
 """Retained-mode launcher and shot selection for HMB 로동마트."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 import os
 from pathlib import Path
-from threading import RLock, Thread
+from threading import Event, RLock, Thread
 from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
@@ -51,6 +53,9 @@ class _Session:
     prewarmed_types: set[str] = field(default_factory=set)
     cgt_preparation: Any = None
     cgt_scope: tuple = ()
+    only_cgt_scope: tuple = ()
+    only_cgt_preparations: dict[str, Any] = field(default_factory=dict)
+    only_cgt_recent_project: str = ""
     receipts: dict[tuple, tuple[list[dict], dict]] = field(default_factory=dict)
     staged_videos: dict[tuple, dict[str, dict]] = field(default_factory=dict)
     browsing: set[tuple] = field(default_factory=set)
@@ -86,6 +91,42 @@ def _prepare_cgt(engine, session, project_id=""):
         session.cgt_preparation = CatalogPreparation()
         session.cgt_scope = scope
     session.cgt_preparation.prepare(project_id)
+
+
+def _only_cgt_preparation(engine, project="", *, refresh=False, warm=False):
+    """A short-lived browsing cache, separate from ImageAsset selection and writes."""
+    from _hmb_cgt import CatalogPreparation
+    from _hmb_project import DEFAULT_PROJECT_ID
+
+    session = _session(engine)
+    scope = _cgt_scope(engine)
+    with session.lock:
+        preparations = session.only_cgt_preparations
+        if session.only_cgt_scope != scope:
+            for previous in preparations.values():
+                previous.cancel()
+            preparations.clear()
+            session.only_cgt_scope = scope
+            session.only_cgt_recent_project = ""
+        if warm:
+            projects = ("", session.only_cgt_recent_project or DEFAULT_PROJECT_ID)
+        else:
+            project = project.casefold()
+            projects = (project,)
+            if project:
+                session.only_cgt_recent_project = project
+        for key in projects:
+            preparation = preparations.pop(key, None)
+            if refresh and preparation is not None:
+                preparation.cancel()
+                preparation = None
+            if preparation is None:
+                preparation = CatalogPreparation()
+            preparations[key] = preparation
+            preparation.prepare(key)
+        while len(preparations) > 4:
+            preparations.pop(next(iter(preparations))).cancel()
+        return None if warm else preparations[project].reader(project, reuse=True)
 
 
 def _text(value: Any, limit: int = 256) -> str:
@@ -874,18 +915,21 @@ def _browse_video(node: Any, shot_uuid: str, channel_uuid: str, session: _Sessio
         raise
 
 
-def _handle_scoped_request(engine: Any, payload: dict, workflow=None) -> dict:
+@contextmanager
+def _basket_scope(engine: Any, payload: dict, workflow=None):
     # The 0.106 SDK binds the workflow named by the editor envelope. Validate
     # the supplied workflow/flow names there, even if another open tab matches.
     if workflow is not None:
-        return handle_workspace_request(engine, payload)
+        yield
+        return
     # Older editors send the names without an envelope. Require a unique
     # match as before when no workflow was supplied by the SDK.
     bind = getattr(engine, "bind_workflow", None)
     workflow_name = _text(payload.get("workflow_name", ""), 512)
     flow_name = _text(payload.get("flow_name", ""), 512)
     if not callable(bind) or not (workflow_name or flow_name):
-        return handle_workspace_request(engine, payload)
+        yield
+        return
     matches = []
     for runtime in engine.open_workflows.all_open():
         if workflow_name and engine.workflow_registry.get(runtime.workflow_id).name != workflow_name:
@@ -897,7 +941,74 @@ def _handle_scoped_request(engine: Any, payload: dict, workflow=None) -> dict:
     if len(matches) != 1:
         raise BasketError("현재 작업공간의 연결을 확인할 수 없습니다.")
     with bind(matches[0]):
+        yield
+
+
+def _handle_scoped_request(engine: Any, payload: dict, workflow=None) -> dict:
+    with _basket_scope(engine, payload, workflow):
         return handle_workspace_request(engine, payload)
+
+
+def _only_shot_target(engine, payload):
+    from griptape_nodes.node_library.library_registry import LibraryRegistry
+
+    workflow = _text(payload.get("workflow_name", ""), 512)
+    flow_name = _text(payload.get("flow_name", ""), 512)
+    context = engine.context_manager
+    if not workflow or not flow_name or not context.has_current_workflow() or context.get_current_workflow_name() != workflow:
+        raise BasketError("작업공간이 바뀌었습니다. 로동마트를 다시 여세요.")
+    flow = _active_flow(engine, flow_name, exact=True)
+    candidate = _nodes(engine, flow).get(_text(payload.get("node_name", ""), 512))
+    node_type = _NODES["generator"][0]
+    library = LibraryRegistry.get_library_for_node_type(node_type, _LIBRARY)
+    if not isinstance(candidate, library.get_node_class(node_type)):
+        raise BasketError("현재 작업공간에서 제네레이터를 찾을 수 없습니다.")
+    fields = candidate._hmb_seedance_mode_widget_fields()
+    revision = payload.get("revision")
+    if (fields["execution_mode"] != "only"
+            or fields["execution_mode_instance"] != payload.get("instance")
+            or type(revision) is not int or fields["execution_mode_state_revision"] != revision
+            or candidate._generation_run_active.is_set()):
+        raise BasketError("제네레이터 상태가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
+    return candidate
+
+
+async def _handle_only_shot_request(engine, payload, workflow=None):
+    from HMBSeedanceGeneration import _only_shot_output_name
+
+    with _basket_scope(engine, payload, workflow):
+        node = _only_shot_target(engine, payload)
+        if payload["action"] == "only_shot_select":
+            # Confirmation is a local text edit, independent of the CGT catalog.
+            name = _only_shot_output_name(payload.get("name"))
+            if not name:
+                raise BasketError("선택한 네이밍을 확인하세요.")
+            node._commit_only_shot_name(name)
+            return {"changed": True, "name": name}
+        if payload["action"] == "only_shot_prepare":
+            _only_cgt_preparation(engine, warm=True)
+            return {"prepared": True}
+
+        from _hmb_cgt import catalog
+        project = _text(payload.get("project_id", ""), 128)
+        reader = _only_cgt_preparation(engine, project, refresh=payload.get("refresh") is True)
+        snapshot = await asyncio.to_thread(reader, Event()) if reader else await asyncio.to_thread(catalog, project)
+        if _only_shot_target(engine, payload) is not node:
+            raise BasketError("제네레이터가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
+        available = {row["entity"].casefold(): row["entity"] for row in snapshot.get("projects", [])}
+        projects = [{"id": entity, "label": entity} for entity in available.values()]
+        matches = (snapshot.get("project") or {}).get("entity", "").casefold() == project.casefold()
+        project_ready = bool(project) and snapshot.get("status") == "ready" and matches
+        tasks = {}
+        if project_ready:
+            for row in snapshot.get("tasks", []):
+                episode, name = row.get("episode"), row.get("source_name")
+                if episode and _only_shot_output_name(name):
+                    tasks.setdefault((episode, name), {key: row.get(key, "") for key in ("episode", "source_name", "artist", "status")})
+        return {"project_id": available.get(project.casefold(), ""), "projects": projects,
+                "tasks": list(tasks.values()), "account": snapshot.get("account_name", ""),
+                "available": project_ready or not project and snapshot.get("status") == "ready",
+                "truncated": bool(snapshot.get("truncated"))}
 
 
 def handle_workspace_request(engine: Any, request: dict) -> dict:
@@ -1064,16 +1175,21 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
             engine_ref = ref(engine)
 
             @handles(globals()["HMBShotBasketRequest"])
-            def request(self, request, workflow=None):
+            async def request(self, request, workflow=None):
                 owner, current = self.owner_ref(), self.engine_ref()
                 try:
                     if owner is None or not owner.active or current is None:
                         raise BasketError("HMB 라이브러리를 새로고침한 뒤 로동마트를 다시 여세요.")
                     if not isinstance(request.payload, dict):
                         raise BasketError("로동마트 요청 형식을 확인하세요.")
-                    data = _handle_scoped_request(current, {**request.payload, "action": request.action}, workflow)
+                    payload = {**request.payload, "action": request.action}
+                    if request.action in {"only_shot_catalog", "only_shot_select", "only_shot_prepare"}:
+                        data = await _handle_only_shot_request(current, payload, workflow)
+                    else:
+                        data = _handle_scoped_request(current, payload, workflow)
                     return globals()["HMBShotBasketResultSuccess"](
-                        data=data, result_details="HMB shot basket request completed.")
+                        data=data, result_details="HMB shot basket request completed.",
+                        altered_workflow_state=request.action == "only_shot_select" and bool(data.get("changed")))
                 except Exception as exc:
                     _LOG.debug("HMB shot basket request failed", exc_info=True)
                     detail = str(exc) if isinstance(exc, BasketError) else "로동마트 요청을 완료하지 못했습니다. 현재 작업공간을 확인하세요."

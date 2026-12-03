@@ -48,13 +48,13 @@ try{
    const scope={channel_uuid:"channel",shot_uuid:"uuid-1"};
    const setup={...initial,shot_manager:false,shot_edit_locks:[scope],verified_shots:[scope]};
    const c=widget.default(host,{value:setup,onChange(){}});
-   const read=()=>[host.querySelector("[data-finish-selected-number]").dataset.hmbShotCheck,
+   const read=()=>[Boolean(host.querySelector("[data-finish-selected-number]")),
      host.querySelector('[data-enable="beauty"]').disabled,host.querySelector('[data-finish-step="beauty.brightness"]').disabled];
    const first=read();
    c.update({value:{...setup,shot:{channel_uuid:"channel",...catalog.shots[1]}},onChange(){}});
    const next=read();c.cleanup();host.remove();return [first,next];
  });
- assert.deepEqual(legacy,[["true",true,true],["false",false,false]]);
+ assert.deepEqual(legacy,[[false,true,true],[false,false,false]]);
  await page.evaluate(()=>controller.update(props));
  receipt.cases.push("render lock changes only its shot; a check appears only after a verified result");
  receipt.cases.push('five named top tabs and one original Beauty body; eleven controls and sixty-two stops retained');

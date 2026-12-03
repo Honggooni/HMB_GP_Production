@@ -8,7 +8,7 @@ import re
 from typing import Any, Callable
 
 _APPROVED_PRODUCTION_ORIGIN = "https://app.funnyflux.kr/GripTapeServer"
-MODELS = ("gemini-4-carbon", "gemini-4-argon")
+MODELS = ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen")
 MAX_BODY_BYTES = 12 * 1024 * 1024
 MAX_MEDIA_BYTES = 8 * 1024 * 1024
 MIME_TYPES = frozenset(("image/png", "image/jpeg", "image/webp", "video/mp4", "video/quicktime",

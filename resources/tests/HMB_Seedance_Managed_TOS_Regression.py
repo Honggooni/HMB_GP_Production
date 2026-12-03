@@ -184,6 +184,34 @@ class ManagedTOSContract(unittest.TestCase):
         self.assertEqual(len(self.puts), 1)
         self.assertEqual(self.bridge._request_json.call_count, 2)
 
+    def test_transient_put_replays_the_same_object_and_proves_uncertain_write(self):
+        def storage(request):
+            if len(self.puts) == 1:
+                return httpx.Response(408)
+            if len(self.puts) == 2:
+                raise httpx.ReadTimeout("uncertain response", request=request)
+            return httpx.Response(409)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(tos, "sleep") as delay:
+            source = Path(folder, "source.mov")
+            source.write_bytes(b"video media")
+            results = self.stage(
+                [("video_urls", "video/quicktime", source)],
+                planner=lambda rows: [offered(rows[0], suffix="mov")],
+                storage=storage, conflict=lambda _: conflict_proof(self.requested[0]),
+            )
+        self.assertEqual(results, [self.offers[0]["reference_url"]])
+        self.assertEqual([call.args[0] for call in delay.call_args_list], [1.0, 2.0])
+        self.assertEqual(len(self.puts), 3)
+        self.assertEqual(len({(request.url, request.content) for request in self.puts}), 1)
+        self.assertEqual(self.bridge._request_json.call_count, 2)
+
+    def test_transient_put_stops_after_the_bounded_attempts(self):
+        with patch.object(tos, "sleep"), self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+            self.stage([("image_urls", "image/png", b"same")], storage=lambda _: httpx.Response(503))
+        self.assertEqual(len(self.puts), 3)
+        self.bridge._request_json.assert_called_once()
+
     def test_malformed_409_proof_and_other_failure_never_return_reference(self):
         def wrong_digest(_):
             evidence = conflict_proof(self.requested[0])
@@ -223,8 +251,9 @@ class ManagedTOSContract(unittest.TestCase):
         def fail(request):
             raise httpx.ConnectError(str(request.url), request=request)
 
-        with self.assertRaisesRegex(RuntimeError, "통신 오류") as error:
+        with patch.object(tos, "sleep"), self.assertRaisesRegex(RuntimeError, "통신 오류") as error:
             self.stage([("image_urls", "image/png", b"same")], storage=fail)
+        self.assertEqual(len(self.puts), 3)
         self.assertNotIn(HOST, str(error.exception))
         self.assertTrue(error.exception.__suppress_context__)
 

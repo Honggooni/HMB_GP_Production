@@ -691,14 +691,18 @@ SHOT_PICKER_LEGACY_JSON_MAX_BYTES = 1024 * 1024
 SHOT_AUTOCLAIM_ENABLED_PARAMETER = "HMB_SHOT_AUTOCLAIM_ENABLED"
 SEEDANCE_EXECUTION_MODE_METADATA = "hmb_seedance_execution_mode"
 PRODUCTION_SHOT_CODES_METADATA = "hmb_production_shot_codes"
+ONLY_CGT_CUT_METADATA = "hmb_only_cgt_cut"
+ONLY_SHOT_NAME_METADATA = "hmb_only_shot_name"
 PRODUCTION_SHOT_CODE_REQUIRED = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
-PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED = "샷번호 입력을 눌러 샷번호를 입력하세요"
+PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED = "프로젝트 · 샷 선택을 눌러 CGT 샷을 선택하세요."
 PRODUCTION_BOUND_SHOT_CODE_REQUIRED = "ImageAsset Library에서 이 샷의 이름을 수정하세요. " + PRODUCTION_SHOT_CODE_REQUIRED
 PRODUCTION_SHOT_CATALOG_WAITING = "ImageAsset Library의 샷 연결이 확인된 후 생성할 수 있습니다."
 SEEDANCE_EXECUTION_MODE_SCHEMA = "hmb-seedance-execution-mode"
 SEEDANCE_MODE_SELECTION_SCHEMA = "hmb-seedance-mode-selection"
 SHOT_SELECTOR_PARAMETER = "shot_selector"
 SEEDANCE_SHOT_WIDGET_PARAMETER = "HMB_SEEDANCE_SHOT_UI"
+SEEDANCE_ONLY_SHOT_PARAMETER = "HMB_SEEDANCE_ONLY_SHOT_UI"
+SEEDANCE_ONLY_SHOT_SCHEMA = "hmb-seedance-only-shot-ui"
 SEEDANCE_SHOT_WIDGET_NAME = "HMBSeedanceGenerationWidget"
 SEEDANCE_SHOT_WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 SEEDANCE_SHOT_WIDGET_HEIGHT = 64
@@ -966,6 +970,14 @@ def _production_shot_name(value: Any, *, allow_compact: bool = False) -> str:
     return f"e{match[1]}_s{match[2]}" + name[match.end():]
 
 
+def _only_shot_output_name(value: Any) -> str:
+    if not _production_shot_name(value, allow_compact=True):
+        return ""
+    with suppress(ValueError):
+        return _shot_routing.hierarchy_shot_name(value)
+    return ""
+
+
 def _production_shot_scope(identity: Mapping[str, Any]) -> str:
     return json.dumps([identity.get("channel_uuid", ""), identity.get("shot_uuid", "")], separators=(",", ":"))
 
@@ -1228,14 +1240,17 @@ class _SeedanceDraftOutputDestination:
 class _SeedanceResolvedOutputDestination:
     """Freeze the effective save path while retaining the SDK file policy."""
 
-    def __init__(self, destination: Any, location: str) -> None:
+    def __init__(self, destination: Any, location: str, *, use_resolved_name: bool = False) -> None:
         self._destination = destination
         self.location = location
+        self._use_resolved_name = use_resolved_name
 
     def resolve(self) -> str:
         return self.location
 
     def __getattr__(self, name: str) -> Any:
+        if name == "_file" and self._use_resolved_name:
+            return None
         return getattr(self._destination, name)
 
 
@@ -3913,21 +3928,20 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 },
             )
         )
-        self.add_parameter(
-            ParameterString(
-                name=ONLY_PROJECT_PARAMETER,
-                default_value=ONLY_PROJECT_UNSELECTED,
-                tooltip=(
-                    "Project for manual Only-mode renders. Select explicitly when no "
-                    "ImageAsset project is connected. A connected ImageAsset remains "
-                    "authoritative; a different manual selection is rejected."
-                ),
-                allowed_modes={ParameterMode.PROPERTY},
-                # The dropdown lists submission destinations. It must not coerce
-                # a saved label to its first choice when an old Scene is opened.
-                ui_options={"display_name": "Project (Only)", "simple_dropdown": list(ONLY_PROJECT_CHOICES)},
-            )
+        shot_picker = Parameter(
+            name=SEEDANCE_ONLY_SHOT_PARAMETER,
+            type="dict",
+            default_value={"schema": SEEDANCE_ONLY_SHOT_SCHEMA},
+            allowed_modes={ParameterMode.PROPERTY},
+            serializable=False,
+            hide_label=True,
+            ui_options={"display_name": "프로젝트 · 샷 선택", "hide_label": True, "hide_handles": True,
+                        "is_full_width": True, "height": 38, "min_height": 38, "max_height": 38,
+                        "widget_height": 38, "expandable": False, "resizable": False},
         )
+        if Widget is not None:
+            shot_picker.add_trait(Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
+        self.add_parameter(shot_picker)
         # Keep private Only controls beside its explicit selection. The native
         # status/Broker/recovery footer must remain the final UI children.
         _my_box_node.install_parameters(self)
@@ -4164,6 +4178,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         )
 
         with ParameterGroup(name="Generation Settings") as generation_settings:
+            ParameterString(
+                name=ONLY_PROJECT_PARAMETER,
+                default_value=ONLY_PROJECT_UNSELECTED,
+                tooltip="Only render destination when an ImageAsset project is not connected.",
+                allowed_modes={ParameterMode.PROPERTY},
+                ui_options={"display_name": "출력 프로젝트 (Only)", "simple_dropdown": list(ONLY_PROJECT_CHOICES)},
+            )
             ParameterString(
                 name="resolution",
                 default_value=MODEL_DEFAULT_RESOLUTIONS[SEEDANCE_2_5_MODEL_ID],
@@ -6710,6 +6731,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if callable(mode_fields):
             next_value.update(mode_fields())
         next_value.update(self._shot_edit_widget_fields(identity))
+        self._sync_only_shot_picker(next_value, emit_change=emit_change)
         try:
             current = self.get_parameter_value(SEEDANCE_SHOT_WIDGET_PARAMETER)
         except Exception:
@@ -6757,6 +6779,21 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     )
         finally:
             self._hmb_shot_syncing = False
+
+    def _sync_only_shot_picker(self, state: Mapping[str, Any], *, emit_change: bool) -> None:
+        parameter = self.get_parameter_by_name(SEEDANCE_ONLY_SHOT_PARAMETER)
+        if parameter is None:
+            return
+        value = {"schema": SEEDANCE_ONLY_SHOT_SCHEMA, **{key: state[key] for key in (
+            "execution_mode", "execution_mode_instance", "execution_mode_state_revision",
+            "production_shot_code",
+        )}}
+        if parameter.default_value != value:
+            parameter.default_value = deepcopy(value)
+        self._set_shot_value(SEEDANCE_ONLY_SHOT_PARAMETER, value)
+        if emit_change and getattr(self, "_hmb_last_published_only_shot_picker", None) != value:
+            self.publish_update_to_parameter(SEEDANCE_ONLY_SHOT_PARAMETER, value)
+            self._hmb_last_published_only_shot_picker = deepcopy(value)
 
     def _apply_seedance_shot_selection(
         self,
@@ -6944,8 +6981,27 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return _production_shot_name(row["name"], allow_compact=True) if row else ""
         if mode != "only" or channel or shot:
             return ""
-        codes = (getattr(self, "metadata", None) or {}).get(PRODUCTION_SHOT_CODES_METADATA)
+        metadata = getattr(self, "metadata", None) or {}
+        name = self._only_browsed_shot_name()
+        if name:
+            return name
+        # Saved workflows can keep rendering with their previously authored name.
+        codes = metadata.get(PRODUCTION_SHOT_CODES_METADATA)
         return _production_shot_name(codes.get(_production_shot_scope(identity))) if isinstance(codes, dict) else ""
+
+    def _only_browsed_shot_name(self) -> str:
+        metadata = getattr(self, "metadata", None) or {}
+        if ONLY_SHOT_NAME_METADATA in metadata:
+            return _only_shot_output_name(metadata[ONLY_SHOT_NAME_METADATA])
+        legacy = metadata.get(ONLY_CGT_CUT_METADATA)
+        return _only_shot_output_name(legacy.get("output_name") or legacy.get("source_name")) if isinstance(legacy, dict) else ""
+
+    def _commit_only_shot_name(self, name: str) -> None:
+        metadata = dict(self.metadata or {})
+        metadata.pop(ONLY_CGT_CUT_METADATA, None)
+        metadata[ONLY_SHOT_NAME_METADATA] = name
+        self.metadata = metadata
+        self._sync_seedance_shot_widget(emit_change=True)
 
     def _hmb_seedance_production_code_mode(self) -> str:
         mode = self._hmb_seedance_execution_mode()
@@ -6959,7 +7015,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     @staticmethod
     def _production_shot_code_notice(mode: str) -> str:
         if mode == "only":
-            return PRODUCTION_SHOT_CODE_REQUIRED
+            return PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED
         if mode == "shot":
             return PRODUCTION_BOUND_SHOT_CODE_REQUIRED
         return PRODUCTION_SHOT_CATALOG_WAITING
@@ -9074,10 +9130,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         )
         manual_output_controls = seedance_25_active and not draft_output_fixed
         self._refresh_only_project_choices()
+        only_parameters = [ONLY_PROJECT_PARAMETER, SEEDANCE_ONLY_SHOT_PARAMETER]
         if self._draft_only_mode():
-            self.show_parameter_by_name(ONLY_PROJECT_PARAMETER)
+            self.show_parameter_by_name(only_parameters)
         else:
-            self.hide_parameter_by_name(ONLY_PROJECT_PARAMETER)
+            self.hide_parameter_by_name(only_parameters)
         for name in (_my_box_node.TITLE_PARAMETER,):
             if self.get_parameter_by_name(name) is not None:
                 (self.show_parameter_by_name if _my_box_node.is_selected(self) else self.hide_parameter_by_name)(name)
@@ -15195,7 +15252,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         # Draft adds its immutable task suffix before publication. Seed the
         # SDK's required save_node_output index before resolving that base;
         # ProjectFileParameter still preserves any connected destination policy.
-        return build(_index=1) if draft and accepts_index else build()
+        destination = build(_index=1) if draft and accepts_index else build()
+        name = self._only_browsed_shot_name() if self._hmb_seedance_execution_mode() == "only" else ""
+        if name and _AUTO_VIDEO_OUTPUT_NAME_PATTERN.fullmatch(Path(str(self.get_parameter_value("output_file") or "")).name):
+            path = Path(destination.resolve())
+            return _SeedanceResolvedOutputDestination(destination, str(path.with_name(name + path.suffix)),
+                                                      use_resolved_name=True)
+        return destination
 
     @classmethod
     def _output_destination_candidate_records(

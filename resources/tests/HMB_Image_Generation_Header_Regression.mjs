@@ -1,4 +1,4 @@
-/** Actual Chrome DOM; static image header cannot change native controls/state. */
+/** Chrome regression for the image header and its native generation action. */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -7,8 +7,10 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
+const libraryArg = process.argv.indexOf("--library-root");
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const widgetPath = path.join(root, "widgets/HMBImageGenerationWidget.js");
+const libraryRoot = libraryArg < 0 ? root : path.resolve(process.argv[libraryArg + 1]);
+const widgetPath = path.join(libraryRoot, "widgets/HMBImageGenerationWidget.js");
 const source = fs.readFileSync(widgetPath, "utf8");
 const require = createRequire(import.meta.url);
 let playwright;
@@ -22,10 +24,9 @@ const report = {
   source_sha256: crypto.createHash("sha256").update(source).digest("hex"),
   screenshot_kind: "synthetic fixture of the actual widget in isolated Chrome; no live Griptape claim",
 };
-// The static image header stays observer-free. The separately tested common
-// stock-editor deletion lease owns one document observer for every HMB widget.
+// The header observes its own native generate parameter and uses no transport.
 const headerSource = source.split("// HMB_NATIVE_STOCK_SAFETY_V1_BEGIN", 1)[0];
-assert.doesNotMatch(headerSource, /\b(?:MutationObserver|ResizeObserver)\b/);
+assert.doesNotMatch(headerSource, /\bResizeObserver\b/);
 assert.doesNotMatch(headerSource, /\b(?:fetch|XMLHttpRequest|WebSocket|setInterval|setTimeout)\b/);
 assert.doesNotMatch(source, /\b(?:fetch|XMLHttpRequest|WebSocket)\b/);
 assert.doesNotMatch(source, /\b(?:onChange|onCommand)\b/);
@@ -65,7 +66,7 @@ try {
   }, moduleUrl);
   assert.equal(await page.locator(".hmb-image-generation-header__badge").textContent(), "IG");
   assert.equal(await page.locator(".hmb-image-generation-header__title").textContent(), "HMBImageGeneration");
-  assert.equal(await page.locator(".hmb-image-generation-header button,.hmb-image-generation-header input,.hmb-image-generation-header select").count(), 0);
+  assert.equal(await page.locator("[data-hmb-image-generate]").isVisible(), false);
   assert.equal(await page.locator(".hmb-image-generation-header").evaluate(node => getComputedStyle(node).backgroundImage.includes("linear-gradient")), true);
   assert.equal(await page.locator(".hmb-image-generation-header__badge").evaluate(node => getComputedStyle(node).color), "rgb(244, 114, 182)");
   report.cases.push("64px HMB jewel-pink gradient, IG badge and exact title; no controls or context access");
@@ -96,7 +97,7 @@ try {
   // Frontend d8/YTr mounts into a 40px carrier for render(-1). Jkr measures
   // its wrapper; qkr allocates visible row height independently. This reproduces
   // that DOM boundary, not a supposed SDK hardcoded 300px minimum.
-  const nodeSource = fs.readFileSync(path.join(root, "HMBImageGeneration.py"), "utf8");
+  const nodeSource = fs.readFileSync(path.join(libraryRoot, "HMBImageGeneration.py"), "utf8");
   const metadata = nodeSource.match(/name="HMB_IMAGE_GENERATION_UI"[\s\S]*?ui_options=\{([\s\S]*?)\}\)\)/)?.[1] || "";
   for (const key of ["expandable", "resizable"]) assert.match(metadata, new RegExp(`"${key}": False`));
   for (const key of ["height", "min_height", "max_height", "widget_height"]) assert.match(metadata, new RegExp(`"${key}": 64`));
@@ -164,6 +165,64 @@ try {
   await page.locator("#native-action").click();
   assert.equal(await page.evaluate(() => nativeClicks), 1);
   report.cases.push("1000 update/remount calls, disabled/lock/task changes preserve header identity, native focus/value and native action; CSS is scoped");
+
+  await page.evaluate(() => {
+    const host = document.querySelector("#host");
+    host.className = "react-flow__node";
+    host.dataset.id = "HMB Image Generation";
+    window.nativeGenerationClicks = 0;
+    window.attachNativeGenerate = () => {
+      const row = document.createElement("div");
+      row.dataset.parameterName = "generate_image";
+      row.dataset.paramNode = host.dataset.id;
+      row.innerHTML = '<button type="button">이미지 생성</button>';
+      row.firstElementChild.addEventListener("click", () => nativeGenerationClicks++);
+      host.append(row);
+      return row.firstElementChild;
+    };
+    window.nativeGenerate = attachNativeGenerate();
+    handle.update(forbiddenContext);
+  });
+  const headerGenerate = page.getByRole("button", { name: "이미지 생성", exact: true });
+  assert.equal(await headerGenerate.count(), 1);
+  const spacing = await headerGenerate.evaluate(generate => {
+    const slot = document.querySelector("[data-hmb-native-actions]");
+    const group = document.createElement("div");
+    group.style.cssText = "display:flex;align-items:center;gap:.25rem";
+    for (const label of ["잠금", "초기화"]) {
+      const button = document.createElement("button");
+      button.ariaLabel = label;
+      button.style.cssText = "width:2rem;height:2rem";
+      group.append(button);
+    }
+    slot.append(group);
+    document.querySelector("#carrier").dispatchEvent(new CustomEvent("hmb-color-lut-header-state", {detail:{active:true}}));
+    const [lock, reset, play] = [...group.children, generate].map(el => el.getBoundingClientRect());
+    return {gaps:[reset.left-lock.right, play.left-reset.right], tops:[lock.top, reset.top, play.top],
+      heights:[lock.height, reset.height, play.height]};
+  });
+  assert.deepEqual(spacing.gaps, [4, 4]);
+  assert.equal(new Set(spacing.tops).size, 1);
+  assert.deepEqual(spacing.heights, [32, 32, 32]);
+  report.action_spacing = spacing;
+  await headerGenerate.click();
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 1);
+  await page.evaluate(() => { nativeGenerate.disabled = true; });
+  await page.waitForFunction(() => document.querySelector("[data-hmb-image-generate]").disabled);
+  await page.evaluate(() => document.querySelector("[data-hmb-image-generate]").click());
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 1);
+  await page.evaluate(() => {
+    nativeGenerate.parentElement.remove();
+    window.nativeGenerate = attachNativeGenerate();
+  });
+  await page.waitForFunction(() => !document.querySelector("[data-hmb-image-generate]").disabled);
+  await headerGenerate.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 2);
+  await page.locator("#host").screenshot({ path: path.join(out, "header-generate.png") });
+  await page.evaluate(() => { nativeGenerate.parentElement.remove(); });
+  await page.waitForFunction(() => document.querySelector("[data-hmb-image-generate]").hidden);
+  report.cases.push("one header generation action, native disabled and remount state, pointer and keyboard dispatch");
 
   assert.equal(await page.evaluate(() => {
     const carrier = document.querySelector("#carrier");

@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable
 
 from _hmb_agent_media import _PNG_BUDGET_DECODER, _binaries, _decode, _run, _video_info
+from _hmb_analysis_broker import MODELS as BROKER_ANALYSIS_MODELS
 from _hmb_video_tools import VideoToolError, _find_ffmpeg, _find_ffprobe
 
 
@@ -47,7 +48,6 @@ _CACHE_SECONDS = 30 * 24 * 3600
 _REQUEST_HOLD_SECONDS = 24 * 3600
 _MODEL_SECONDS = 90
 ARGON_MODEL_ID = "gemini-4-argon"
-CARBON_MODEL_ID = "gemini-4-carbon"
 _IMAGE_DATA = re.compile(r"data:image/(png|jpeg|webp|bmp|tiff);base64,", re.IGNORECASE)
 
 
@@ -58,7 +58,7 @@ class AnalysisError(ValueError):
 
 
 def analysis_model_choices(kind: str = "image") -> tuple[str, ...]:
-    return (CARBON_MODEL_ID, ARGON_MODEL_ID) if kind in ANALYSIS_CATEGORIES else ()
+    return BROKER_ANALYSIS_MODELS if kind in ANALYSIS_CATEGORIES else ()
 
 
 def analysis_model_settings_digest(config: Any) -> str:
@@ -922,7 +922,7 @@ def analyze_reference(node: Any, *, source: str, kind: str, start: Any = None, e
     guidance = str(guidance or "").strip()[:_MAX_GUIDANCE_CHARS]
     _live(is_live)
     broker_client = None
-    if invoke is None and model_config is None and model in (CARBON_MODEL_ID, ARGON_MODEL_ID):
+    if invoke is None and model_config is None:
         from _hmb_analysis_broker import AnalysisClient, AnalysisBrokerError
         try:
             broker_client = AnalysisClient(model, kind, is_live=is_live)

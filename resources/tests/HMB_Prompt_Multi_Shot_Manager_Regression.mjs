@@ -69,7 +69,7 @@ let externalRequests = 0;
 const failures = [];
 
 async function checkSectionResizing(page) {
-  const groupIds = ["imageSources", "imageText", "videoSources", "soundSources", "videoText"];
+  const groupIds = ["imageSources", "videoSources", "soundSources", "imageText", "videoText"];
   const viewport = page.viewportSize();
   const evidence = [];
   const report = process.env.HMB_PROMPT_SECTION_RESIZE_REPORT;
@@ -511,8 +511,8 @@ try {
     assert.equal(initialSize.publications,0,'Startup geometry and zoom cause no property/engine publication.');
     if (!storedHeight) {
       assert.deepEqual(initialSize.initialCardHeights, [
-        ["imageSources", 490], ["imageText", 210], ["videoSources", 180],
-        ["soundSources", 222], ["videoText", 210],
+        ["imageSources", 490], ["videoSources", 180], ["soundSources", 222],
+        ["imageText", 210], ["videoText", 210],
       ], "A fresh empty Prompt retains the capture's five card heights.");
       assert.equal(initialSize.initialEditorOverflow,0,'All five cards fit at the captured size and native header inset.');
       assert.deepEqual(initialSize.initialSourceOverflow,[0,0],'Fresh video and sound cards show their full initial controls.');

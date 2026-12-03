@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import sleep
 from typing import Any, BinaryIO
 from urllib.parse import parse_qsl, urlsplit
 
@@ -24,6 +25,8 @@ _PUT_TTL = 900
 _GET_TTL = 172800
 _MAX_URL_BYTES = 16384
 _CHUNK_BYTES = 1024 * 1024
+_PUT_RETRY_DELAYS = (1.0, 2.0)
+_PUT_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _HOST = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.tos-(?P<region>[a-z0-9]+(?:-[a-z0-9]+)+)\.volces\.com")
 _OBJECT_KEY = re.compile(r"griptape-references/[0-9a-f]{32}\.(?P<extension>[a-z0-9]{1,12})")
 _SIG_KEYS = frozenset({"X-Tos-Algorithm", "X-Tos-Credential", "X-Tos-Date", "X-Tos-Expires", "X-Tos-SignedHeaders", "X-Tos-Signature"})
@@ -41,6 +44,10 @@ _FIELD_EXTENSIONS = {
 
 class _ManagedTOSProtocolError(RuntimeError):
     """Invalid storage evidence. The signed URL is intentionally omitted."""
+
+
+class _TOSUploadTransportError(RuntimeError):
+    """Retryable communication error while writing the same object."""
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,8 @@ def _put(transport: httpx.BaseTransport, plan: _ReferencePlan, content: bytes | 
             return response.status_code
         finally:
             response.close()
+    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+        raise _TOSUploadTransportError("TOS 참조 파일 전송 중 통신 오류가 발생했습니다.") from None
     except (OSError, httpx.HTTPError, ValueError):
         raise RuntimeError("TOS 참조 파일 전송 중 통신 오류가 발생했습니다.") from None
 
@@ -219,6 +228,25 @@ def _put_reference(transport: httpx.BaseTransport, plan: _ReferencePlan, source:
         return status
 
 
+def _put_with_transient_retry(transport: httpx.BaseTransport, plan: _ReferencePlan, source: bytes | Path,
+                              expected: dict[str, Any], check_live: Callable[[], None]) -> int:
+    # The signed request forbids overwrite. Repeat only that PUT;
+    # a 409 after an uncertain write still requires Broker proof.
+    for delay in _PUT_RETRY_DELAYS:
+        check_live()
+        try:
+            status = _put_reference(transport, plan, source, expected, check_live)
+        except _TOSUploadTransportError:
+            pass
+        else:
+            if status not in _PUT_RETRY_STATUSES:
+                return status
+        check_live()
+        sleep(delay)
+    check_live()
+    return _put_reference(transport, plan, source, expected, check_live)
+
+
 def stage_references(bridge: Any, *, host: str, expected_auth_digest: str,
                      entries: Sequence[tuple[str, str, bytes | Path]], check_live: Callable[[], None]) -> list[str]:
     """Validate one entire Broker plan, then upload only objects needing bytes."""
@@ -254,8 +282,7 @@ def stage_references(bridge: Any, *, host: str, expected_auth_digest: str,
     if uploads:
         with httpx.HTTPTransport(trust_env=False, retries=0) as transport:
             for plan, expected, source in uploads.values():
-                check_live()
-                status = _put_reference(transport, plan, source, expected, check_live)
+                status = _put_with_transient_retry(transport, plan, source, expected, check_live)
                 check_live()
                 if status == 409:
                     _confirm_conflict(bridge, plan, expected, expected_auth_digest)

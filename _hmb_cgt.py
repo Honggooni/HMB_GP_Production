@@ -87,16 +87,15 @@ class CatalogPreparation:
             return monotonic() < job["deadline"]
         return monotonic() - job["completed"] < CATALOG_PREPARED_TTL_SECONDS
 
-    def reader(self, project_id):
+    def reader(self, project_id, *, reuse=False):
         with self.lock:
             job = self.job
             if (not job or job["project"] != project_id or job["cancel"].is_set()
                     or not self._fresh(job)):
                 return None
-            # Pending readers share the existing operation and its deadline.
-            # Once completed, keep the one-use display cache: a deliberate
-            # refresh still performs a new authenticated read.
-            if job["done"].is_set() and job.get("taken"):
+            # Pending readers share the deadline. ImageAsset consumes a fresh
+            # result once; Only's display can reuse it until its short TTL.
+            if not reuse and job["done"].is_set() and job.get("taken"):
                 return None
             job["taken"] = True
 

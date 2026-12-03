@@ -97,6 +97,16 @@ try {
       },{code,value,options});
       assert.equal(await page.locator("#sibling").evaluate(el => getComputedStyle(el,"::before").content),
         "none", "mounting this library changed the check style of a sibling node");
+      if (name === "Generator" || name === "Color LUT") {
+        assert.equal(checked.length, 0, "duplicate completion badge beside the shot selector");
+        const selector = page.locator(name === "Generator" ? ".hmb-seedance-shot__select" : "[data-shot-selector]");
+        assert.ok(await selector.isVisible());
+        assert.match(await selector.locator("option:checked").innerText(), /^01\s*·\s*Check shot$/);
+        assert.match(await selector.getAttribute("title"), name === "Generator" ? /^렌더 완료$/ : /^(웹 게시 완료|Published to web)$/);
+        if (evidenceDir) captures.push({name, bytes:await selector.screenshot()});
+        console.log("PASS "+name+" single shot selector with completion description");
+        continue;
+      }
       assert.ok(checked.length,"missing visible verified shot number");
       for(const {title,clip,box,...badge} of checked){
         assert.ok(title,"checked number has no accessible completion description");
@@ -132,9 +142,12 @@ try {
         rows.push({name,host,node,props,handle:mount(host,props)});
       }
       await settle();
-      const badges = () => rows.filter(({host}) =>
-        Array.from(host.querySelectorAll('[data-hmb-shot-check="true"]')).some(el =>
-          getComputedStyle(el,"::before").content === '"✓"')).map(row => row.name);
+      const badges = () => rows.filter(({host,name}) => {
+        if (name === "Generator") return host.querySelector(".hmb-seedance-shot__select")?.title === "렌더 완료";
+        if (name === "Color LUT") return /^(웹 게시 완료|Published to web)$/.test(host.querySelector("[data-shot-selector]")?.title);
+        return Array.from(host.querySelectorAll('[data-hmb-shot-check="true"]')).some(el =>
+          getComputedStyle(el,"::before").content === '"✓"');
+      }).map(row => row.name);
       const mounted = badges();
       const agent = rows.find(row => row.name === "Agent");
       agent.handle.update({...agent.props,value:{...agent.props.value,stage_completed:false}});
