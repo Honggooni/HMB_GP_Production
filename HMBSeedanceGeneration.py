@@ -5851,6 +5851,15 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if not live():
                 return
             if record:
+                historical = (capabilities.get("casecard_reference_thumbnail_jpeg_v1") is True and
+                              not record.get("reference_display_sources") and
+                              "reference_displays" not in record and
+                              any(row.get("path") for row in (record.get("inputs") or {}).get("references") or []))
+                recover_names = historical and bridge.get_task_casecard(task_id) is None
+                record = _review.freeze_reference_displays(task_id, record, capabilities,
+                                                           recover_saved_names=recover_names)
+                if not live():
+                    return
                 evidence = _review.public_evidence(record)
                 digest = _review._digest(evidence)
                 synced = record.get("server_sync", {})
@@ -5877,6 +5886,16 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                             elif existing != _review.public_evidence(evidence):
                                 raise _BrokerProtocolError("The immutable casecard differs from the saved Task inputs.")
                             binding_confirmed = True
+                if not binding_confirmed and (synced.get("status") != "synced" or synced.get("evidence_sha256") != digest):
+                    if (capabilities.get("casecard_reference_thumbnail_jpeg_v1") is not True and
+                            any("thumbnail_jpeg" in row for row in evidence["references"])):
+                        # The original PUT may have succeeded before an interrupted ACK. Read
+                        # its immutable card, without transmitting JPEG to a downgraded host.
+                        if bridge.get_task_casecard(task_id) != _review.public_evidence(evidence):
+                            raise _BrokerProtocolError("Original casecard thumbnails are not supported by this Broker.")
+                        if not live():
+                            return
+                        binding_confirmed = True
                 if not binding_confirmed and (synced.get("status") != "synced" or synced.get("evidence_sha256") != digest):
                     result = bridge.put_task_casecard(task_id, evidence)
                     if result.get("task_id", task_id) != task_id:
@@ -5939,7 +5958,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 with lock:
                     self._hmb_review_sync_jobs.discard(key)
         try:
-            threading.Thread(target=worker, name=f"{self.name}-review-sync", daemon=True).start()
+            from contextvars import copy_context
+            context = copy_context()
+            threading.Thread(target=lambda: context.run(worker), name=f"{self.name}-review-sync", daemon=True).start()
             return True
         except Exception:
             with lock:
@@ -15403,6 +15424,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if not video_download_url:
             raise RuntimeError("FN AI Broker task succeeded but the video URL was missing.")
         self._publish_generation_preview("downloading", generation_id=generation_id)
+        # The broker already completed this task. Publish its captured references
+        # even if saving the movie locally fails or is interrupted.
+        with suppress(Exception):
+            self._schedule_review_sync(generation_id)
         video_bytes = await self._download_broker_video(video_download_url)
         if not self._runtime_node_is_live(require_registered=True):
             return
@@ -15667,6 +15692,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self.parameter_output_values["provider_response"] = response
         self._submission_outcome_unknown = False
         self._publish_generation_preview("succeeded", generation_id=generation_id, action="none")
+        with suppress(Exception):
+            self._schedule_review_sync(generation_id)
         self._set_status_results(
             was_successful=True,
             result_details=(f"SUCCESS: FN AI Broker task {generation_id} succeeded.\n"

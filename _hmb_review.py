@@ -28,6 +28,23 @@ SETTINGS = ("model_id", "task", "input_mode", "resolution", "ratio", "duration",
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _SYNC_STATES = {"pending", "synced", "failed", "unsupported", "login_required"}
+_VISUAL_ROLES = {"image", "first_frame", "last_frame", "video"}
+_PRIVATE_NAME = re.compile(
+    r"authorization|bearer|api.?key|access.?token|session|password|secret|credential|"
+    r"private.?source|https?|file:|data:|sk-|AIza|eyJ[A-Za-z0-9_-]{12}", re.I
+)
+
+
+def _review_filename(value: Any) -> str:
+    if (not isinstance(value, str) or not 1 <= len(value) <= 255 or value != value.strip()
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xd800 <= ord(c) <= 0xdfff or
+                   0x200b <= ord(c) <= 0x200f or 0x202a <= ord(c) <= 0x202e or
+                   0x2066 <= ord(c) <= 0x2069 for c in value)
+            or any(c in value for c in '/\\:?#<>"|') or ".." in value or _PRIVATE_NAME.search(value)
+            or not re.search(r"\.(?:png|jpe?g|webp|gif|bmp|tiff?|exr|heic|"
+                             r"mp4|mov|mkv|webm|avi|m4v|wav|mp3|m4a|aac|flac|ogg)$", value, re.I)):
+        return ""
+    return value
 
 
 def _public_id(value: Any) -> str:
@@ -72,7 +89,8 @@ def public_evidence(record: dict[str, Any]) -> dict[str, Any]:
     This projection never carries a local path, source URL, credential, prompt
     text, arbitrary diagnostics key or current-node settings into an old Task.
     """
-    if "inputs" not in record and "client_prompt_sha256" in record:
+    flat_record = "inputs" not in record and "client_prompt_sha256" in record
+    if flat_record:
         flat = record.get("build") if isinstance(record.get("build"), dict) else {}
         record = {**record, "prompt_sha256": record.get("client_prompt_sha256"),
                   "inputs": {"settings": record.get("settings"), "references": record.get("references"),
@@ -90,7 +108,8 @@ def public_evidence(record: dict[str, Any]) -> dict[str, Any]:
     build = record.get("build") if isinstance(record.get("build"), dict) else {}
     references = []
     raw_references = inputs.get("references")
-    for row in (raw_references if isinstance(raw_references, list) else [])[:96]:
+    frozen = record.get("reference_displays") or []
+    for position, row in enumerate((raw_references if isinstance(raw_references, list) else [])[:96]):
         if not isinstance(row, dict):
             continue
         reference = {key: _public_text(row.get(key)) for key in ("role", "kind", "content_status")}
@@ -99,6 +118,19 @@ def public_evidence(record: dict[str, Any]) -> dict[str, Any]:
             value = _public_number(row.get(key))
             if value is not None:
                 reference[key] = value
+        display = row if flat_record else {}
+        if not flat_record and position < len(frozen):
+            display = frozen[position]
+        if isinstance(display, dict) and all(display.get(key) == row.get(key) for key in
+                                            ("role", "index", "source_identity_sha256", "content_sha256")):
+            name = _review_filename(display.get("file_name"))
+            if name:
+                reference["file_name"] = name
+            jpeg = display.get("thumbnail_jpeg")
+            if jpeg and row.get("role") in _VISUAL_ROLES:
+                from _review_reference_thumbnail import valid_review_thumbnail_jpeg
+                if valid_review_thumbnail_jpeg(jpeg):
+                    reference["thumbnail_jpeg"] = jpeg
         references.append(reference)
     settings = {}
     for key in SETTINGS:
@@ -348,10 +380,15 @@ def _read(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def describe_reference(value: Any, *, role: str, index: int) -> dict[str, Any]:
+def describe_reference(value: Any, *, role: str, index: int, display: dict | None = None,
+                       image_metadata: dict | None = None) -> dict[str, Any]:
     """Fingerprint the authored source, before uploads replace its identity."""
     raw = value
     if isinstance(raw, dict):
+        if display is not None:
+            explicit = _review_filename(raw.get("file_name") or raw.get("filename"))
+            if explicit:
+                display["file_name"] = explicit
         raw = raw.get("value") or raw.get("url") or raw.get("path") or ""
     elif not isinstance(raw, (str, Path)):
         raw = getattr(raw, "value", "")
@@ -372,13 +409,44 @@ def describe_reference(value: Any, *, role: str, index: int) -> dict[str, Any]:
             stat = path.stat()
             result.update(kind="local", path=str(path.resolve()), bytes=stat.st_size,
                           mtime_ns=stat.st_mtime_ns, content_status="size_limit")
+            if display is not None and (leaf := _review_filename(path.name)):
+                display["file_name"] = leaf
             if stat.st_size <= MAX_HASH_FILE_BYTES:
                 digest = hashlib.sha256()
+                image = display is not None and role in {"image", "first_frame", "last_frame"}
+                video = display is not None and role == "video"
+                probe = hashlib.sha256(str(stat.st_size).encode("ascii")) if image else None
+                sample_size = 65536
+                head = tail = b""
                 with path.open("rb") as stream:
                     for block in iter(lambda: stream.read(1024 * 1024), b""):
                         digest.update(block)
+                        if probe is not None:
+                            probe.update(block)
+                        if video:
+                            if not head:
+                                head = block[:sample_size * 2]
+                            tail = (tail + block[-sample_size:])[-sample_size:]
                 if path.stat().st_mtime_ns == stat.st_mtime_ns and path.stat().st_size == stat.st_size:
                     result.update(content_sha256=digest.hexdigest(), content_status="full_sha256")
+                    # Reproduce library cache identities from this same bounded original read.
+                    # Registration and playblast hashes use different identities and algorithms.
+                    if image and probe is not None:
+                        metadata = image_metadata or {}
+                        identity = os.path.normcase(result["path"]).replace(chr(92), "/")
+                        project, relative = metadata.get("asset_project_uid"), metadata.get("relative_path")
+                        if isinstance(project, str) and project and isinstance(relative, str) and relative:
+                            identity = "project|" + project + "|" + relative.replace(chr(92), "/").strip("/").casefold()
+                        signature = hashlib.sha256("|".join((identity, str(stat.st_size),
+                            str(stat.st_mtime_ns), probe.hexdigest())).encode()).hexdigest()
+                        if not metadata.get("media_signature") or metadata["media_signature"] == signature:
+                            display["cache_key"] = signature
+                    elif video:
+                        sample = (b"full|" + head if stat.st_size <= 2 * sample_size
+                                  else b"head-tail|" + head[:sample_size] + tail)
+                        identity = result["path"].replace(chr(92), "/").casefold()
+                        display["cache_key"] = hashlib.sha256("|".join((identity, str(stat.st_size),
+                            str(stat.st_mtime_ns), hashlib.sha256(sample).hexdigest())).encode()).hexdigest()[:24]
                 else:
                     result["content_status"] = "changed_while_reading"
             return result
@@ -391,16 +459,32 @@ def describe_reference(value: Any, *, role: str, index: int) -> dict[str, Any]:
 def capture_inputs(params: dict[str, Any]) -> dict[str, Any]:
     project = resolve_project(params)
     references = []
+    displays = []
+    bound_images = {source.get("provider_reference"): source for source in
+                    params.get("_hmb_shot_image_sources", ()) if isinstance(source, dict)}
     for role, field in (("image", "reference_images"), ("video", "video_references"),
                         ("audio", "reference_audio"), ("first_frame", "first_frame"),
                         ("last_frame", "last_frame")):
         raw = params.get(field)
         values = raw if isinstance(raw, (list, tuple)) else [raw] if raw else []
-        references.extend(describe_reference(value, role=role, index=index)
-                          for index, value in enumerate(values[:32]))
+        for index, value in enumerate(values[:32]):
+            display = {}
+            binding = bound_images.get(f"@image{index + 1}", {}) if role == "image" else {}
+            metadata = binding.get("metadata")
+            # A registered P: path can legitimately resolve to its UNC alias. Accept that
+            # mapping only if the snapshot supplied a signature we will rederive from the
+            # captured bytes, timestamp, size and portable image identity.
+            if binding.get("source") != value and not (isinstance(metadata, dict) and
+                    isinstance(metadata.get("media_signature"), str) and _HASH.fullmatch(metadata["media_signature"])):
+                metadata = None
+            reference = describe_reference(value, role=role, index=index, display=display,
+                                           image_metadata=metadata if isinstance(metadata, dict) else None)
+            references.append(reference)
+            displays.append({**display, **{key: reference[key] for key in
+                            ("role", "index", "source_identity_sha256", "content_sha256") if key in reference}})
     settings = {name: params[name] for name in SETTINGS
                 if name in params and isinstance(params[name], (str, bool, int, float, type(None)))}
-    return {"settings": settings, "references": references,
+    return {"settings": settings, "references": references, "_review_displays": displays,
             "project_id": project["project_id"], "project_name": project["project_name"],
             "generation_origin": deepcopy(params.get("_hmb_generation_origin") or {})}
 
@@ -418,6 +502,8 @@ def start_case(client_request_id: str, inputs: dict[str, Any], submitted_prompt:
         if previous is not None:
             return case_id  # Recovery cannot replace the original evidence.
         prompt = str(submitted_prompt)
+        inputs = dict(inputs)
+        displays = inputs.pop("_review_displays", None)
         record = {"schema": SCHEMA, "version": VERSION, "case_id": case_id,
                   "client_request_id": client_request_id, "task_id": "",
                   "created_at": _now(), "updated_at": _now(), "status": "prepared",
@@ -428,10 +514,102 @@ def start_case(client_request_id: str, inputs: dict[str, Any], submitted_prompt:
                   "stage_elapsed_seconds": {}, "reviews": []}
         record["input_evidence_sha256"] = _digest({key: record[key] for key in
             ("inputs", "prompt_sha256", "build", "agent_observation")})
+        if displays:
+            record["reference_display_sources"] = displays
+            if len(json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8")) > MAX_RECORD_BYTES - 8192:
+                record.pop("reference_display_sources")
         _write(path, record)
         _write(base / "tasks" / (hashlib.sha256(client_request_id.encode()).hexdigest() + ".json"),
                {"task_id": client_request_id, "case_id": case_id})
     return case_id
+
+
+def _cached_reference_artwork(role: str, signature: str) -> str | None:
+    """Use bounded local cache bytes; never call publication, poster generation or a URL."""
+    from _review_reference_thumbnail import MAX_CACHED_BYTES, review_thumbnail_jpeg
+    if role == "video" and re.fullmatch(r"[a-f0-9]{24}", signature):
+        import HMBVideoPickerLibrary as picker
+        path = picker._video_media_cache_path(signature, "poster")
+    elif role in {"image", "first_frame", "last_frame"} and _HASH.fullmatch(signature):
+        import HMBImageAssetLibrary as images
+        metadata, _ = images._thumbnail_cache_paths(signature)
+        if images._is_reparse_point(metadata) or not 0 < metadata.stat().st_size <= 16384:
+            return None
+        with metadata.open("rb") as stream:
+            info = json.loads(stream.read(16385))
+        if (not isinstance(info, dict) or info.get("signature") != signature
+                or info.get("extension") not in ("webp", "png")):
+            return None
+        _, path = images._thumbnail_cache_paths(signature, info["extension"])
+        if info.get("bytes", path.stat().st_size) != path.stat().st_size:
+            return None
+    else:
+        return None
+    if path is None or path.is_symlink() or not path.is_file():
+        return None
+    stat = path.stat(follow_symlinks=False)
+    if getattr(stat, "st_file_attributes", 0) & 0x400 or not 0 < stat.st_size <= MAX_CACHED_BYTES:
+        return None
+    with path.open("rb") as stream:
+        data = stream.read(MAX_CACHED_BYTES + 1)
+    if len(data) != stat.st_size:
+        return None
+    return review_thumbnail_jpeg(data)
+
+
+def freeze_reference_displays(task_id: str, record: dict, capabilities: dict, *,
+                              recover_saved_names: bool = False,
+                              root: Path | str | None = None) -> dict:
+    """Freeze presentation once after generation, before the optional casecard PUT."""
+    sources = record.get("reference_display_sources")
+    if not sources and recover_saved_names:
+        # Historical local records retain the exact original paths. Only
+        # publish their basenames; a current graph or directory is not evidence.
+        sources = []
+        for row in (record.get("inputs") or {}).get("references") or ():
+            display = {k: row[k] for k in ("role", "index", "source_identity_sha256", "content_sha256") if k in row}
+            if row.get("kind") == "local" and isinstance(row.get("path"), str):
+                name = _review_filename(Path(row["path"]).name)
+                if name:
+                    display["file_name"] = name
+            sources.append(display)
+    if not sources or "reference_displays" in record:
+        return record
+    allowed = capabilities.get("casecard_reference_thumbnail_jpeg_v1") is True
+    presentations = []
+    local_size = len(json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8"))
+    wire_size = len(json.dumps(public_evidence(record), ensure_ascii=True).encode("utf-8"))
+    for source in sources:
+        display = {k: v for k, v in source.items() if k != "cache_key"}
+        if allowed and source.get("content_sha256") and source.get("cache_key"):
+            try:
+                jpeg = _cached_reference_artwork(source["role"], source["cache_key"])
+            except (OSError, ImportError, TypeError, ValueError):
+                jpeg = None
+            if jpeg:
+                display["thumbnail_jpeg"] = jpeg
+        presentations.append(display)
+        display_length = len(json.dumps(display, ensure_ascii=True).encode("utf-8")) + 128
+        local_size += display_length
+        wire_size += display_length
+    # The shipped review bridge serializes JSON with at most this escaped size.
+    # Charge conservatively for all display fields and trim trailing posters first.
+    for display in reversed(presentations):
+        if wire_size < 1024 * 1024 - 1024 and local_size < MAX_RECORD_BYTES - 8192:
+            break
+        removed = display.pop("thumbnail_jpeg", "")
+        wire_size -= len(removed)
+        local_size -= len(removed)
+    with _LOCK:
+        base = review_root(root)
+        current = read_case(task_id, root=base)
+        if not current or current.get("case_id") != record["case_id"]:
+            raise ValueError("The local review task binding changed.")
+        if "reference_displays" in current:
+            return current
+        current["reference_displays"] = presentations if local_size < MAX_RECORD_BYTES - 8192 else []
+        _write(base / "cases" / (record["case_id"] + ".json"), current)
+        return current
 
 
 def read_case(task_id: str, *, root: Path | str | None = None) -> dict[str, Any] | None:

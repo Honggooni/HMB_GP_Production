@@ -42,7 +42,11 @@ def main() -> None:
         assert review.read_case("client-A", root=base)["inputs"]["generation_origin"]["name"] == "컷 01 · 점프 🎬"
         checks += 3
         assert review.update_case("broker-A", case_id=case_id, status="running", root=base)
-        assert review.read_case("broker-A", root=base)["inputs"] == inputs
+        linked = review.read_case("broker-A", root=base)
+        assert linked["inputs"] == {key: value for key, value in inputs.items() if key != "_review_displays"}
+        assert linked["reference_display_sources"] == inputs["_review_displays"]
+        casecard = review.public_evidence(linked)
+        assert all("cache_key" not in row and "path" not in row for row in casecard["references"])
         assert review.update_case("broker-B", case_id=case_id, status="running", root=base) is None
         assert review.update_case("historical-task", status="running", root=base) is None
         checks += 4

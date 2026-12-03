@@ -96,6 +96,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "_hmb_queue_admission.py",
     "_hmb_project.py",
     "_hmb_review.py",
+    "_review_reference_thumbnail.py",
     "_hmb_web_rerender.py",
     "_hmb_shot_routing.py",
     "_hmb_shot_basket.py",
