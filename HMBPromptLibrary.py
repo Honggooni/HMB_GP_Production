@@ -4894,21 +4894,25 @@ def _authored_sound_bindings(record: Dict[str, Any]) -> list[Dict[str, str] | No
     return [record["speaker_binding"]] if "speaker_binding" in record else []
 
 
+def _sound_range_mode(overlay, audio) -> bool:
+    if "range_enabled" in overlay:
+        return overlay["range_enabled"]
+    # Older documents used their timeline or a single trim to enable ranges.
+    return bool(audio.get("ranges") or audio.get("start_seconds") or audio.get("in_seconds")
+                or audio.get("out_seconds") is not None)
+
+
 def _resolved_sound_speakers(state, audio, sources) -> tuple[list[Dict[str, str]], list[list[Dict[str, str]]]]:
     if audio.get("purpose") not in ("reference", "both"):
         return [], []
-    fallback = _authored_sound_bindings(state["sound_overlays"].get(audio["instance_id"], {}))
-    clips = audio.get("ranges", [])
-    overrides = ["speaker_bindings" in clip or "speaker_binding" in clip for clip in clips]
+    def resolve(record):
+        return [result for binding in _authored_sound_bindings(record)
+                if (result := _resolve_sound_speaker(sources, binding)) is not None]
 
-    def resolve(bindings):
-        return [result for binding in bindings if (result := _resolve_sound_speaker(sources, binding)) is not None]
-
-    inherited = resolve(fallback)
-    if any(overrides):
-        return [], [resolve(_authored_sound_bindings(clip)) if explicit else inherited
-                    for clip, explicit in zip(clips, overrides)]
-    return inherited, []
+    overlay = state["sound_overlays"].get(audio["instance_id"], {})
+    if _sound_range_mode(overlay, audio):
+        return [], [resolve(clip) for clip in audio.get("ranges", [])]
+    return resolve(overlay), []
 
 
 def _sound_speaker_fields(speakers: list[Dict[str, str]], *, range_target: bool = False) -> Dict[str, Any]:
@@ -4950,6 +4954,9 @@ def _normalize_sound_overlays(value: Any) -> Dict[str, Any]:
         row = {}
         if type(raw.get("range_enabled")) is bool:
             row["range_enabled"] = raw["range_enabled"]
+        if "pending_range_speaker_bindings" in raw:
+            row["pending_range_speaker_bindings"] = _hmb_sound.normalize_sound_speaker_bindings(
+                raw["pending_range_speaker_bindings"])
         for field in _PROMPT_SOUND_FIELDS:
             if field not in raw:
                 continue
@@ -10225,9 +10232,12 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
                       ("audio", "name", *_PROMPT_SOUND_FIELDS) if key in row and key != "ranges"}
             if "prompt" in record:
                 record.pop("transcript", None)  # A free-form instruction is not verbatim dialogue.
+            range_mode = _sound_range_mode(state["sound_overlays"].get(row["instance_id"], {}), row)
+            if range_mode:
+                record["target"] = ""
             speakers, clip_speakers = _resolved_sound_speakers(state, row, speaker_sources)
             record.update(_sound_speaker_fields(speakers))
-            if "ranges" in row:
+            if range_mode and row.get("ranges"):
                 record["ranges"] = _hmb_sound.public_sound_ranges(row["ranges"])
                 for clip, targets in zip(record["ranges"], clip_speakers):
                     clip.update(_sound_speaker_fields(targets, range_target=True))
@@ -11296,7 +11306,10 @@ class HMBPromptLibrary(DataNode):
         selected_tracks = []
         for row in snapshot["tracks"]:
             if row["channel_uuid"] == shot["channel_uuid"] and row["shot_uuid"] == shot["shot_uuid"]:
-                row.update(copy.deepcopy(overlays.get(row["instance_id"], {})))
+                overlay = overlays.get(row["instance_id"], {})
+                row.update(copy.deepcopy(overlay))
+                if _sound_range_mode(overlay, row):
+                    row["target"] = ""  # A saved track-level speaker applies only outside range mode.
                 if row.pop("range_enabled", None) is False or row.get("ranges") == []:
                     row.pop("ranges", None)
                     row.update(start_seconds=0, in_seconds=0, out_seconds=None)

@@ -990,9 +990,10 @@ const HMB_SOUND_MAX_TARGETS = 9;
 const HMB_SOUND_SAVED_MAX_TARGETS = 64;
 const HMB_SOUND_MAX_NEW_RANGES = 9;
 const HMB_SOUND_PROMPT_CHARS = 20000;
-const HMB_SOUND_FIELDS = ["role", "purpose", "audio_sub_type", "transcript", "prompt", "target", "in_seconds", "out_seconds", "start_seconds", "gain_db", "enabled", "loop", "lipsync", "speaker_binding", "speaker_bindings", "ranges", "range_enabled"];
+const HMB_SOUND_FIELDS = ["role", "purpose", "audio_sub_type", "transcript", "prompt", "target", "in_seconds", "out_seconds", "start_seconds", "gain_db", "enabled", "loop", "lipsync", "speaker_binding", "speaker_bindings", "pending_range_speaker_bindings", "ranges", "range_enabled"];
 const HMB_SOUND_NUMBERS = new Set(["in_seconds", "out_seconds", "start_seconds", "gain_db"]);
 const HMB_SOUND_BOOLEANS = new Set(["enabled", "loop", "lipsync", "range_enabled"]);
+const HMB_SOUND_BINDING_LISTS = new Set(["speaker_bindings", "pending_range_speaker_bindings"]);
 
 function hmbSoundClips(row) {
   if (Array.isArray(row.ranges)) return row.ranges.filter(clip => clip && typeof clip === "object").map(clip => {
@@ -1030,7 +1031,7 @@ function hmbNormalizeSoundSpeakerBindings(value) {
 }
 
 function hmbSoundSpeakerBindingsForScope(row, clip) {
-  const source = clip && (Object.hasOwn(clip, "speaker_bindings") || Object.hasOwn(clip, "speaker_binding")) ? clip : row;
+  const source = clip ?? row;
   if (Object.hasOwn(source, "speaker_bindings")) return hmbNormalizeSoundSpeakerBindings(source.speaker_bindings);
   const binding = hmbNormalizeSoundSpeakerBinding(source.speaker_binding);
   return binding ? [binding] : [];
@@ -1109,7 +1110,7 @@ export function hmbNormalizePromptSoundOverlays(value) {
         const binding = hmbNormalizeSoundSpeakerBinding(item);
         if (item === null || binding) row[field] = binding;
       }
-      else if (field === "speaker_bindings") row[field] = hmbNormalizeSoundSpeakerBindings(item);
+      else if (HMB_SOUND_BINDING_LISTS.has(field)) row[field] = hmbNormalizeSoundSpeakerBindings(item);
       else if (HMB_SOUND_BOOLEANS.has(field)) { if (typeof item === "boolean") row[field] = item; }
       else if (HMB_SOUND_NUMBERS.has(field)) {
         if (field === "out_seconds" && item === null) row[field] = null;
@@ -1127,7 +1128,7 @@ function normalizePromptSoundSources(value) {
     .map(row => ({
       ...Object.fromEntries(allowed.filter(key => Object.prototype.hasOwnProperty.call(row, key))
         .map(key => [key, key === "speaker_binding" ? hmbNormalizeSoundSpeakerBinding(row[key])
-          : key === "speaker_bindings" ? hmbNormalizeSoundSpeakerBindings(row[key])
+          : HMB_SOUND_BINDING_LISTS.has(key) ? hmbNormalizeSoundSpeakerBindings(row[key])
           : key === "ranges" ? hmbSoundClips(row) : row[key]])),
       role: HMB_SOUND_ROLES.includes(row.role) ? row.role : "Dialogue",
       audio_sub_type: hmbPromptAudioSubtype(row),
@@ -1149,7 +1150,7 @@ export function hmbSetPromptSoundField(state, instance, field, value, allowDorma
   } else if (field === "speaker_binding") {
     item = hmbNormalizeSoundSpeakerBinding(value);
     if (value !== null && !item) return false;
-  } else if (field === "speaker_bindings") {
+  } else if (HMB_SOUND_BINDING_LISTS.has(field)) {
     if (!Array.isArray(value)) return false;
     item = hmbNormalizeSoundSpeakerBindings(value);
   } else if (HMB_SOUND_BOOLEANS.has(field)) item = value === true;
@@ -7332,7 +7333,7 @@ function hmbSoundTimeline(row, ko) {
     return `<button type="button" class="clip" data-sound-clip="${index}" title="${text}" style="left:${100 * clip.start_seconds / span}%;width:${100 * (clip.out_seconds - clip.in_seconds) / span}%">${text}</button>`;
   }).join("") : "";
   return `<label class="range-check"><input type="checkbox" data-sound-range-toggle ${enabled ? "checked" : ""} ${row.duration_seconds > 0 ? "" : "disabled"}>${ko ? "샷 구간" : "Shot range"}</label>
-    <div class="shot-time"><span class="time-mark">0${seconds}</span><div class="ruler" data-span="${span}" data-editable="${enabled}" title="${ko ? "빈 곳을 드래그해 구간 추가 · 구간 클릭으로 시간 편집" : "Drag empty space to add a range. Click a range to edit its timing."}">${buttons}</div><span class="time-mark">${format(span)}${seconds}</span></div>`;
+    <div class="shot-time"><span class="time-mark">0${seconds}</span><div class="ruler" data-span="${span}" data-editable="${enabled}" title="${ko ? "빈 곳을 드래그해 구간 추가 · 구간을 더블클릭해 수정" : "Drag empty space to add a range. Double-click a range to edit it."}">${buttons}</div><span class="time-mark">${format(span)}${seconds}</span></div>`;
 }
 
 function hmbEditSoundClip(host, opener, row, index, ko, commit) {
@@ -7345,12 +7346,13 @@ function hmbEditSoundClip(host, opener, row, index, ko, commit) {
   const title = `${ko ? "샷 구간" : "Shot range"} ${index + 1}`;
   dialog.setAttribute("aria-label", title);
   const input = (key, label, max) => `<label>${label}<input name="${key}" type="number" required min="0" max="${max}" step="any" value="${initial[key]}"${key === "start_seconds" ? " autofocus" : ""}></label>`;
-  dialog.innerHTML = `<form><b>${title}</b>
+  const closeLabel = ko ? "닫기" : "Close";
+  dialog.innerHTML = `<form><header><b>${title}</b><button type="button" data-cancel title="${closeLabel}" aria-label="${closeLabel}">×</button></header>
     ${input("start_seconds", ko ? "샷에서 시작할 위치 (초)" : "Start in shot (s)", 86400)}
     ${input("in_seconds", ko ? "원본 시작 (초)" : "Source in (s)", duration)}
     ${input("out_seconds", ko ? "원본 끝 (초)" : "Source out (s)", duration)}
     <footer><button type="button" data-remove>${ko ? "구간 삭제" : "Delete range"}</button>
-    <button type="button" data-cancel>${ko ? "취소" : "Cancel"}</button><button type="submit">${ko ? "적용" : "Apply"}</button></footer></form>`;
+    <button type="submit">${ko ? "수정" : "Save changes"}</button></footer></form>`;
   host.append(dialog);
   const form = dialog.querySelector("form");
   const restoreFocus = () => {
@@ -7429,7 +7431,8 @@ export function hmbRenderPromptSoundSources(state) {
       const baseLabel = rangeIndex === null ? (korean ? "대상" : "Target")
         : (korean ? `${rangeIndex + 1}번 구간 대상` : `Range ${rangeIndex + 1} target`);
       const targetLabel = targetIndex === 0 ? baseLabel : `${baseLabel} ${targetIndex + 1}`;
-      const visibleLabel = rangeIndex === null ? baseLabel : (korean ? `${rangeIndex + 1}번` : `No. ${rangeIndex + 1}`);
+      const number = (rangeIndex ?? targetIndex) + 1;
+      const visibleLabel = korean ? `${number}번` : `No. ${number}`;
       const action = targetIndex === 0 ? "add" : "remove";
       const actionLabel = action === "add" ? (korean ? `${baseLabel} 추가` : `Add ${baseLabel}`)
         : (korean ? `${targetLabel} 삭제` : `Remove ${targetLabel}`);
@@ -7445,7 +7448,7 @@ export function hmbRenderPromptSoundSources(state) {
         ? (korean ? "컬러 다시 선택" : "Reselect color")
         : (korean ? "컬러 선택" : "Select color");
       return `<div class="sound-target-choice"><div class="sound-target-line">
-        <label>${targetIndex === 0 ? `<span class="sound-target-caption">${visibleLabel}</span>` : ""}<select aria-label="${escapeHtml(targetLabel)}" ${speakerAttrs("source", !speakerSources.length && !binding)}>
+        <label>${rangeIndex === null || targetIndex === 0 ? `<span class="sound-target-caption">${visibleLabel}</span>` : ""}<select aria-label="${escapeHtml(targetLabel)}" ${speakerAttrs("source", !speakerSources.length && !binding)}>
           <option value="">${speakerPlaceholder}</option>
           ${binding && !speakerSource ? `<option value="unavailable" selected disabled>${korean ? "참조 다시 선택" : "Reselect missing reference"}</option>` : ""}
           ${speakerOptions(speakerKey)}
@@ -7457,14 +7460,17 @@ export function hmbRenderPromptSoundSources(state) {
         </select></label>` : ""}
       </div>`;
     };
-    const speakerScope = (targets, rangeIndex) => {
+    const speakerScope = (targets, rangeIndex, draft = false) => {
       const fields = (targets.length ? targets : [null]).map((binding, targetIndex) =>
         speakerFields(binding, rangeIndex, targetIndex, targets.length));
       if (rangeIndex === null) {
         return fields.map(target => `<div class="sound-range-speaker sound-speaker-reference">${target}</div>`).join("");
       }
-      return `<div class="sound-range-speaker">${fields.join("")}</div>`;
+      return `<div class="sound-range-speaker"${draft ? " data-sound-range-draft" : ""}>${fields.join("")}</div>`;
     };
+    const targetMarkup = !rangeEnabled ? speakerScope(commonTargets, null) : targetClips.length
+      ? targetClips.map((clip, index) => speakerScope(hmbSoundSpeakerBindingsForScope(row, clip), index)).join("")
+      : speakerScope(hmbNormalizeSoundSpeakerBindings(row.pending_range_speaker_bindings), 0, true);
     return `<div class="sound-binding-row" data-sound-row="${escapeHtml(row.instance_id)}">
       <div class="sound-header-scroll"><div class="sound-binding-main">
         <b>${String(index + 1).padStart(2, "0")} · <span data-sound-token>${escapeHtml(applies && row.audio || "OFF")}</span> ${escapeHtml(row.name || "")}</b>
@@ -7481,9 +7487,7 @@ export function hmbRenderPromptSoundSources(state) {
       </div></div>
       <div class="sound-binding-detail">
         <div class="range-line">${hmbSoundTimeline(row, korean)}<div class="gain">${numeric("gain_db", "dB", -60, 12)}</div>${toggle("loop", korean ? "반복" : "Loop")}</div>
-        ${!rangeEnabled || targetClips.length ? `<div class="sound-range-targets" style="--target-columns:${targetColumns}">${rangeEnabled
-          ? targetClips.map((clip, index) => speakerScope(hmbSoundSpeakerBindingsForScope(row, clip), index)).join("")
-          : speakerScope(commonTargets, null)}</div>` : ""}
+        <div class="sound-range-targets" style="--target-columns:${targetColumns}">${targetMarkup}</div>
         ${promptControl(row, index)}
 
       </div>
@@ -7537,8 +7541,6 @@ function render(state, includeStyle = true) {
       .sound-card .sound-target-line label{display:grid;grid-template-columns:3.1em minmax(0,1fr);align-items:center;flex:1;min-width:0}
       .sound-target-caption{white-space:nowrap}
       .sound-target-line select{grid-column:2}
-      .sound-card .sound-speaker-reference:not(:first-child) .sound-target-line label{grid-template-columns:minmax(0,1fr)}
-      .sound-speaker-reference:not(:first-child) .sound-target-line select{grid-column:1}
       .sound-target-line button{flex:0 0 27px;height:30px;border:1px solid #3f5b79;border-radius:5px;background:#10203a;color:#c3dbf7;font-size:15px;cursor:pointer}
       .sound-target-line button:disabled{opacity:.45;cursor:default}
       .sound-card label{display:flex;flex-direction:column;gap:3px;font-size:10px;line-height:16px;color:#a8b8cf}
@@ -7573,6 +7575,8 @@ function render(state, includeStyle = true) {
       .sound-range-editor{position:fixed;inset:12px;margin:auto;width:300px;max-width:calc(100% - 24px);height:fit-content;max-height:calc(100% - 24px);
         overflow:auto;overscroll-behavior:contain;box-sizing:border-box;background:#101827;color:#e2e8f0;border:1px solid #377080;border-radius:8px;padding:14px}
       .sound-range-editor form{display:grid;gap:10px}
+      .sound-range-editor header{display:flex;align-items:center;justify-content:space-between;gap:10px}
+      .sound-range-editor [data-cancel]{display:grid;place-items:center;width:28px;height:28px;padding:0;font-size:19px;line-height:1}
       .sound-range-editor footer{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
       .sound-range-editor::backdrop{background:#07102077}
       @container (max-width:850px){
@@ -10534,8 +10538,9 @@ function hmbNativeUiImplementation(container, props) {
       listeners.push([toggle, "change", toggleRange]);
       const clips = hmbSoundClips(row);
       const ruler = card.querySelector(".ruler");
-      const save = updated => {
+      const save = (updated, consumeDraft = false) => {
         if (!hmbSetPromptSoundField(state, instance, "ranges", updated)) return;
+        if (consumeDraft) hmbSetPromptSoundField(state, instance, "pending_range_speaker_bindings", []);
         hmbSetPromptSoundField(state, instance, "range_enabled", true);
         hmbCommitLocalPromptStructure(container, props, state, remount);
       };
@@ -10611,8 +10616,10 @@ function hmbNativeUiImplementation(container, props) {
           preview?.remove();
           if (next.type === "pointerup" && dragged && nextClip) {
             const updated = clips.slice();
-            updated[index] = nextClip;
-            save(updated);
+            const first = creating && !clips.length;
+            const draft = first ? hmbNormalizeSoundSpeakerBindings(row.pending_range_speaker_bindings) : [];
+            updated[index] = creating ? {...nextClip, speaker_bindings: draft.length ? draft : [null]} : nextClip;
+            save(updated, first);
           } else if (dragged && initialBar) {
             button.style.left = initialBar.left;
             button.style.width = initialBar.width;
@@ -10631,8 +10638,10 @@ function hmbNativeUiImplementation(container, props) {
           if (state.disabled || dragged) { dragged = false; return; }
           hmbEditSoundClip(card, button, row, Number(button.dataset.soundClip), uiLanguage(state) === "ko", save);
         };
-        button.addEventListener("click", edit);
-        listeners.push([button, "click", edit]);
+        const keyboardActivate = event => { if (event.detail === 0) edit(); };
+        button.addEventListener("dblclick", edit);
+        button.addEventListener("click", keyboardActivate);
+        listeners.push([button, "dblclick", edit], [button, "click", keyboardActivate]);
       });
     });
 
@@ -10701,6 +10710,7 @@ function hmbNativeUiImplementation(container, props) {
       const instance = field.dataset.soundInstance;
       const targetIndex = Number(field.dataset.soundTargetIndex);
       const rangeIndex = field.hasAttribute("data-sound-range-index") ? Number(field.dataset.soundRangeIndex) : null;
+      const draft = Boolean(field.closest("[data-sound-range-draft]"));
       const handler = () => {
         if (state.disabled || field.disabled) return;
         const sourceTrack = state.sound_sources.find(row => row.instance_id === instance);
@@ -10708,8 +10718,10 @@ function hmbNativeUiImplementation(container, props) {
         const track = {...sourceTrack, ...state.sound_overlays?.[instance]};
         const clips = hmbSoundClips(track);
         const clip = rangeIndex === null ? undefined : clips[rangeIndex];
-        if (rangeIndex !== null && (!clip || !hmbSoundRangeEnabled(track))) return;
-        const targets = hmbSoundSpeakerBindingsForScope(track, clip);
+        if (hmbSoundRangeEnabled(track) !== (rangeIndex !== null)
+            || (rangeIndex !== null && (draft ? clips.length || rangeIndex !== 0 : !clip))) return;
+        const targets = draft ? hmbNormalizeSoundSpeakerBindings(track.pending_range_speaker_bindings)
+          : hmbSoundSpeakerBindingsForScope(track, clip);
         if (!targets.length) targets.push(null);
         if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= targets.length) return;
         if (action === "add") {
@@ -10738,7 +10750,8 @@ function hmbNativeUiImplementation(container, props) {
           targets[targetIndex] = binding;
         }
         if (clip) clips[rangeIndex] = {...clip, speaker_bindings: targets};
-        if (!hmbSetPromptSoundField(state, instance, clip ? "ranges" : "speaker_bindings", clip ? clips : targets)) return;
+        const targetField = draft ? "pending_range_speaker_bindings" : clip ? "ranges" : "speaker_bindings";
+        if (!hmbSetPromptSoundField(state, instance, targetField, clip ? clips : targets)) return;
         hmbCommitLocalPromptStructure(container, props, state, remount);
       };
       const event = action ? "click" : "change";

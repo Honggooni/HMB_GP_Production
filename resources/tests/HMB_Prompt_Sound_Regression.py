@@ -158,7 +158,8 @@ class PromptSoundRegression(unittest.TestCase):
                 self.assertNotIn("ranges", snapshot["tracks"][2])
                 job = json.loads(prompt._build_data_only_prompt_package(projected).split(prompt.PUBLIC_JOB_CONTRACT_HEADER + "\n")[1].splitlines()[0])
                 self.assertEqual(len(job["audios"]), 1)
-                self.assertEqual(job["audios"][0]["ranges"][1], dict(clips[1], range_number=2, start_seconds=1.7))
+                self.assertEqual(job["audios"][0]["ranges"][1],
+                                 dict(clips[1], range_number=2, start_seconds=1.7, speaker_reference=None))
             self.state["sound_overlays"]["track-1"]["range_enabled"] = False
             snapshot = self.node._sound_snapshot_for_state(self.state)
             self.assertNotIn("ranges", snapshot["tracks"][0])
@@ -206,6 +207,7 @@ class PromptSoundRegression(unittest.TestCase):
 
     def test_speaker_reference_uses_exact_sources_and_colors_after_reordering(self):
         state = self.speaker_reference_state()
+        state["sound_overlays"]["track-2"]["range_enabled"] = False
         with patch.object(self.node, "_registered_sound_source", return_value=self.source):
             state = self.node._apply_sound_source(prompt._normalize_state(state))
         self.assertEqual([(r["kind"], r["is_mask"], r["colors"]) for r in state["speaker_sources"]],
@@ -278,8 +280,7 @@ class PromptSoundRegression(unittest.TestCase):
                 {"source": "@video2", "mask_color": "Yellow"},
                 {"source": "@image1"},
             ])
-            self.assertEqual(row["ranges"][1]["speaker_references"],
-                             [{"source": "@image1"}, {"source": "@video1"}, {"source": "@image1"}])
+            self.assertIsNone(row["ranges"][1]["speaker_reference"])
             self.assertIsNone(row["ranges"][2]["speaker_reference"])
             self.assertIsNone(row["ranges"][3]["speaker_reference"])
             self.assertEqual(row["ranges"][4]["speaker_reference"], {"source": "@video2", "mask_color": "Yellow"})
@@ -309,6 +310,55 @@ class PromptSoundRegression(unittest.TestCase):
             self.assertEqual(without_clips["speaker_references"],
                              [{"source": "@image1"}, {"source": "@video2"}, {"source": "@image1"}])
         self.assertEqual(self.snapshot, original)
+
+    def test_five_common_targets_and_draft_first_range_never_leak_across_modes(self):
+        state = self.speaker_reference_state()
+        sheet = {"kind": "image", "source_id": "sheet-id", "color": ""}
+        red = {"kind": "video", "source_id": "mask-id", "color": "Red"}
+        state["sound_overlays"] = {"track-1": {"range_enabled": False, "speaker_bindings": [sheet] * 5,
+                                              "target": "common-only"}, "track-2": {"enabled": False}}
+
+        def projection():
+            saved = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+            projected = self.node._apply_sound_source(saved)
+            return saved["sound_overlays"]["track-1"], self.job_data(projected)["audios"][0], self.node._hmb_current_sound_snapshot["tracks"][0]
+
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            author = state["sound_overlays"]["track-1"]
+            _, audio, _ = projection()
+            self.assertEqual(audio["speaker_references"], [{"source": "@image1"}] * 5)
+            self.assertEqual(audio["target"], "common-only")
+            author.update(range_enabled=True, ranges=[])
+            for pending in ([], [red]):
+                author["pending_range_speaker_bindings"] = pending
+                saved, audio, snapshot = projection()
+                self.assertEqual(saved["pending_range_speaker_bindings"], pending)
+                self.assertEqual(saved["speaker_bindings"], [sheet] * 5)
+                self.assertNotIn("ranges", audio)
+                self.assertNotIn("speaker_reference", audio)
+                self.assertNotIn("speaker_references", audio)
+                self.assertNotIn("pending_range_speaker_bindings", snapshot)
+                self.assertEqual((audio["target"], snapshot["target"]), ("", ""))
+            clip = dict(start_seconds=0, in_seconds=0, out_seconds=1)
+            author["ranges"] = [clip]
+            _, audio, _ = projection()
+            self.assertIsNone(audio["ranges"][0]["speaker_reference"])
+            author["ranges"] = [dict(clip, speaker_bindings=author.pop("pending_range_speaker_bindings"))]
+            _, audio, snapshot = projection()
+            self.assertEqual(audio["ranges"][0]["speaker_reference"], {"source": "@video2", "mask_color": "Red"})
+            self.assertEqual(snapshot["ranges"][0]["speaker_bindings"], [red])
+            author["range_enabled"] = False
+            saved, audio, snapshot = projection()
+            self.assertEqual(saved["ranges"], author["ranges"])
+            self.assertNotIn("ranges", snapshot)
+            self.assertNotIn("ranges", audio)
+            self.assertEqual(audio["speaker_references"], [{"source": "@image1"}] * 5)
+            self.assertEqual(snapshot["target"], "common-only")
+            # Previously serialized ranges have no explicit mode flag.
+            del author["range_enabled"]
+            _, audio, _ = projection()
+            self.assertNotIn("speaker_references", audio)
+            self.assertEqual(audio["ranges"][0]["speaker_reference"], {"source": "@video2", "mask_color": "Red"})
 
     def test_merged_sound_prompts_keep_literals_separate_and_preserve_explicit_clears(self):
         state = deepcopy(self.state)

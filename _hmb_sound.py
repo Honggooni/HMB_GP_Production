@@ -508,8 +508,8 @@ def normalize_sound_ranges(value: Any, duration: float = 86400) -> list[dict[str
         clip = {key: _number(item[key]) for key in _SOUND_RANGE_TIMES}
         if not clip["in_seconds"] < clip["out_seconds"] <= duration + 1e-6:
             raise SoundError("SOUND_INVALID_TIMING", "음원 구간의 시작과 끝이 원본 길이 안에 있어야 합니다.")
-        # Missing means inherit the track selection. An explicit invalid or
-        # cleared selection cannot silently redirect the clip to that fallback.
+        # Keep authored range targets, including an explicit empty selection.
+        # A missing target belongs to this range and stays unassigned.
         if "speaker_bindings" in item:
             clip["speaker_bindings"] = normalize_sound_speaker_bindings(item["speaker_bindings"])
         elif "speaker_binding" in item:
