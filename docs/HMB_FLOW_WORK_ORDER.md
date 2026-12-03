@@ -9,7 +9,7 @@ HMB Flow의 연결은 샷의 작업 순서를 정한다. 이후 각 라이브러
 | 이미지 준비 | Image Bash에서 만든 이미지나 Image Gen의 출력은 ImageAsset의 연결된 가져오기 포트로 들어간다. 그중 샷에서 실제 선택한 이미지가 그 샷의 입력이 된다. |
 | Prompt 입력 | 같은 샷의 ImageAsset, VideoPicker, Sound가 Prompt에 입력된다. 전단 분석기가 있으면 그 샷에서 선택한 소스를 분석해 Prompt로 전달한다. |
 | Agent 입력 | Agent는 같은 샷의 최신 Prompt와 연결된 후단 분석 결과를 받는다. 한 샷의 분석기 선택 변경은 그 샷의 해당 경로에 적용한다. |
-| Generator 입력 | Agent가 만든 텍스트와 그 샷의 실제 이미지·영상·오디오가 Generator에 모인다. 매체 공급선의 금색 흐름은 Generator가 현재 유효한 소스를 읽었을 때 표시한다. |
+| Generator 입력 | Agent가 만든 텍스트와 그 샷의 실제 이미지·영상·오디오가 Generator에 모인다. Generator가 유효한 소스를 읽으면 백금색 공급선은 긴 선과 점 두 개를 반복해 표시하고, 움직이는 흰 점으로 수신을 알린다. |
 | 후처리 | 연결된 Color LUT는 Generator의 출력 영상을 받는다. Sound가 LUT에 직접 연결된 경우에는 그 오디오 입력도 함께 표시한다. |
 
 **Finish Look의 현재 수신자는 Generator다.** Local v1.0.18에서 샷 1의 Finish Look 밝기만 바꾸었을 때 Agent는 기존 결과를 재사용했고, Generator가 제출을 준비한 최종 문구가 바뀌었다. 실시간 지도에는 SDK에서 확인된 Finish Look → Generator 선이 전체 보기에서 다섯 개, 샷별 보기에서 각각 한 개 표시된다. 이전 시안의 Finish Look → Agent 점선은 시안 화면에만 나타난다. [실시간 화면 검증 기록](../reports/flow-round1-20261202/HMB-Flow-검증-기록.md)

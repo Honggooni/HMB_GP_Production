@@ -23,6 +23,7 @@ LICENSE text eol=lf
 *.webp binary
 *.zip binary
 *.mp4 binary
+resources/editor/hmb-flow-map.html text eol=lf
 resources/editor/flow-window/*.dll binary
 resources/editor/flow-window/*.cs text eol=lf
 resources/media-tools/win64/*.exe binary

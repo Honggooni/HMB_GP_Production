@@ -19,7 +19,8 @@ import mount,* as api from '/widget.js';window.api=api;window.root=document.getE
 const load=HTMLMediaElement.prototype.load;HTMLMediaElement.prototype.load=function(){window.loads.set(this,(window.loads.get(this)||0)+1);return load.call(this);};
 window.consoleErrors=0;const error=console.error.bind(console);console.error=(...args)=>{window.consoleErrors++;error(...args);};
 window.events=[];for(const name of ['loadstart','error','play','playing','pause','loadeddata','canplay'])document.addEventListener(name,e=>{if(e.target.tagName==='VIDEO')window.events.push({name,uid:e.target.getAttribute('data-video-uid'),error:e.target.error?.code||null,paused:e.target.paused,time:e.target.currentTime,intent:window.root.__hmbVideoPickerPlaybackIntent?.uid||''});},true);
-window.mountState=value=>window.controller=mount(window.root,{value,onChange:v=>window.publications.push(structuredClone(v))});window.ready=true;
+window.props=value=>({value,onChange:v=>window.publications.push(structuredClone(v))});
+window.mountState=value=>window.controller=mount(window.root,window.props(value));window.ready=true;
 </script>`;
 let fixtureBytes=Buffer.alloc(0),allowA=false;const mediaRequests=[];
 const server=http.createServer((request,response)=>{
@@ -126,7 +127,66 @@ try {
   }
   await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
   await page.evaluate(()=>window.controller.cleanup());
-  console.log('Picker compact playback error: PASS (native media-error feedback, same-source retry, exact owner, source/selection switch, cleanup/remount; memory-only fixture)');
+
+  // Saved cards with no playable browser source must still use the host's
+  // restored posters, including rows whose local selection is ahead of the
+  // host receipt. No Play interaction is used in this entire scenario.
+  const shots = [shot, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'];
+  const rows = shots.map((workspace_uuid, index) => {
+    const uids = [1, 2, 3].map(card => `saved-${index + 1}-${card}`);
+    return { workspace_uuid, bound_shot_uuid: workspace_uuid, name: `Saved Shot ${index + 1}`, number: index + 1, revision: 10,
+      video_asset_uids: uids, selected_video_uids: [uids[2], uids[0]], preview_video_uid: uids[2] };
+  });
+  const restored = { ...value, runtime_instance_id: 'restored-workflow', state_writer: 'widget', state_revision: 9,
+    shot_publisher_instance_uuid: '11111111-1111-4111-8111-111111111111', channel_uuid: '22222222-2222-4222-8222-222222222222',
+    shot_selections: rows.map(({workspace_uuid, number, name}) => ({shot_uuid: workspace_uuid, number, name, revision: 1})),
+    selected_video_uid: rows[0].preview_video_uid, preview_video_uid: rows[0].preview_video_uid, picker_shots: rows,
+    videos: rows.flatMap(row => row.video_asset_uids.map(uid => ({video_uid: uid, source_uid: uid,
+      video_path: `C:/fixture/${uid}.webm`, picker_shot_uuid: row.workspace_uuid,
+      label: uid, video_url: `${origin}/b.webm?source=${uid}`}))) };
+  const posterUrls = await page.evaluate(() => Array.from({length: 9}, (_, index) => {
+    const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 90;
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = `hsl(${40 * index} 55% 42%)`;
+    ctx.fillRect(0, 0, 160, 90); ctx.fillStyle = '#e1eaf4'; ctx.fillRect(index * 12, 20, 38, 50);
+    return canvas.toDataURL('image/png');
+  }));
+  await page.evaluate(value => {
+    const next = document.createElement('div'); next.id = 'root'; window.root.replaceWith(next); window.root = next;
+    window.events = []; window.mountState(value);
+    window.restoredCards = [...next.querySelectorAll('[data-compact-asset-key]')];
+  }, restored);
+  const savedCards = page.locator('[data-compact-asset-key]');
+  assert.equal(await savedCards.count(),9);
+  const before = await savedCards.evaluateAll(cards => cards.map(card => card.getAttribute('data-video-uid')));
+  const secondShot = savedCards.filter({ has: page.locator('[data-play-video-uid^="saved-2-"]') });
+  const painted = page.locator('.compact-video-poster:not([hidden])');
+  const receipt = {...restored, state_revision:10,state_writer:'python',
+    picker_shots: rows.map((row,index) => index === 1 ? { ...row,revision:9,
+      selected_video_uids:[row.video_asset_uids[1]],preview_video_uid:row.video_asset_uids[1] } : row),
+    videos: restored.videos.map((item,index) => ({...item,thumbnail_url:posterUrls[index],
+      thumbnail_runtime_id:'restore-engine',thumbnail_source_signature:`source-${index}`})) };
+  const deliver = state => page.evaluate(value => window.controller.update(window.props(value)), state);
+  const postedUrls = () => secondShot.locator('img.compact-video-poster').evaluateAll(images => images.map(img => img.getAttribute('src')));
+  await deliver({...receipt,state_revision:8});
+  assert.deepEqual(await postedUrls(),[null,null,null],'Older global state cannot seed protected Shot posters.');
+  await deliver({...receipt,videos:receipt.videos.map(item => item.picker_shot_uuid === shots[1]
+    ? {...item,video_path:item.video_path.replace('.webm','-other.webm')} : item)});
+  assert.deepEqual(await postedUrls(),[null,null,null],'A changed source with the same UID cannot seed a poster.');
+  await deliver({...receipt,state_revision:11});
+  await page.waitForFunction(() => window.restoredCards.every(card => {
+    const image = card.querySelector('img.compact-video-poster');
+    return card.isConnected && image && !image.hidden && image.naturalWidth === 160;
+  }));
+  assert.equal(await painted.count(),9);
+  assert.deepEqual(await savedCards.evaluateAll(cards => cards.map(card => card.getAttribute('data-video-uid'))),before,
+    'Host thumbnail hydration preserves the local Shot order and reuses the mounted cards.');
+  const accepted = await postedUrls();
+  await deliver({...receipt,state_revision:12,videos:receipt.videos.map((item,index) => ({...item,thumbnail_url:posterUrls[8 - index]}))});
+  assert.deepEqual(await postedUrls(),accepted,'An older Shot receipt cannot replace an already visible poster.');
+  assert.equal(await page.evaluate(()=>window.events.some(e => e.name === 'play') || !!window.root.__hmbCompactSharedVideoPlayer),false);
+  assert.deepEqual(errors,[]); assert.deepEqual(external,[]);
+  await page.evaluate(()=>window.controller.cleanup());
+  console.log('Picker compact playback error: PASS (native media-error feedback, same-source retry, exact owner, source/selection switch, cleanup/remount, 3 restored Shots/9 posters without Play; memory-only fixture)');
 } catch(error) {
   console.error(JSON.stringify({mediaRequests,diagnostic:await page?.evaluate(()=>{const v=window.root.__hmbCompactSharedVideoPlayer;return {stage:'failure',media:v?{time:v.currentTime,paused:v.paused,ready:v.readyState,error:v.error?.code||null,source:v.getAttribute('src'),loads:window.loads.get(v)}:null,events:window.events?.slice(-20),status:window.root.querySelector('[data-compact-preview-load-status]')?.textContent||''};}).catch(()=>null)}));
   throw error;

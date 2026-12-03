@@ -5369,6 +5369,10 @@ export function hmbProtectVideoPickerWorkspaceFromStaleEcho(incomingValue, local
     hmbVideoAssetUid(item, index),
     item,
   ]));
+  const staleGlobalRevision = Number(incoming.state_revision || 0)
+    < Number(local.state_revision || 0);
+  const canRestorePoster = !staleGlobalRevision && incoming.state_writer === "python"
+    && !!incomingRuntime && incomingRuntime === localRuntime;
   const incomingVideoUids = new Set();
   const projectSelection = (item, uid) => {
     if (!protectedAssetUids.has(uid)) return item;
@@ -5385,17 +5389,24 @@ export function hmbProtectVideoPickerWorkspaceFromStaleEcho(incomingValue, local
     const uid = hmbVideoAssetUid(item, index);
     if (staleRemovedAssetUids.has(uid) && !authoritativeAssetUids.has(uid)) return;
     incomingVideoUids.add(uid);
-    const authoritativeItem = strictLowerAssetUids.has(uid)
-      ? (localVideos.get(uid) || item)
-      : item;
+    const retained = strictLowerAssetUids.has(uid) ? localVideos.get(uid) : null;
+    let authoritativeItem = retained || item;
+    // A pending Shot edit owns order and selection. A current host receipt
+    // may still backfill a missing poster for the exact same retained source.
+    if (retained && canRestorePoster && !hmbVideoAssetThumbnailUrl(retained)
+      && item.thumbnail_url && clean(retained.picker_shot_uuid) && hmbVideoAssetPath(retained)
+      && ["picker_shot_uuid", "video_url", "project_video_path", "video_path", "import_source_path"]
+        .every((field) => clean(retained[field]) === clean(item[field]))) {
+      authoritativeItem = { ...retained, thumbnail_url: item.thumbnail_url,
+        thumbnail_runtime_id: item.thumbnail_runtime_id,
+        thumbnail_source_signature: item.thumbnail_source_signature };
+    }
     protectedVideos.push(projectSelection(authoritativeItem, uid));
   });
   for (const [uid, localItem] of localVideos.entries()) {
     if (!strictLowerAssetUids.has(uid) || incomingVideoUids.has(uid)) continue;
     protectedVideos.push(projectSelection(localItem, uid));
   }
-  const staleGlobalRevision = Number(incoming.state_revision || 0)
-    < Number(local.state_revision || 0);
   const activeWorkspaceUuid = staleGlobalRevision
     ? clean(local.active_picker_shot_uuid)
     : clean(incoming.active_picker_shot_uuid);
