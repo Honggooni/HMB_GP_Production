@@ -28,16 +28,16 @@ let OBJECT_COLOR_PICK_CHOICES = [...DEFAULT_OBJECT_COLOR_PICK_CHOICES];
 let COLOR_PICK_CHOICES = [
   ...new Set([...ACTOR_COLOR_PICK_CHOICES, ...OBJECT_COLOR_PICK_CHOICES]),
 ];
-const HMB_DEFAULT_NODE_WIDTH = 1250;
+const HMB_DEFAULT_NODE_WIDTH = 1400;
 const HMB_MIN_NODE_WIDTH = 760;
 const HMB_HEADER_LAYOUT_VERSION = 2;
 const HMB_LEGACY_IMAGE_SOURCES_DEFAULT_HEIGHT = 542;
 const HMB_GROUP_START_HEIGHTS = Object.freeze({
-  imageSources: 347,
-  imageText: 169,
-  videoSources: 170,
-  soundSources: 222,
-  videoText: 169,
+  imageSources: 482,
+  imageText: 208,
+  videoSources: 184,
+  soundSources: 238,
+  videoText: 181,
 });
 const HMB_GROUP_MIN_HEIGHTS = Object.freeze({
   // The new minimum applies to fresh nodes; saved shells may remain smaller.
@@ -59,7 +59,7 @@ const HMB_MIN_NODE_HEIGHT =
   Object.values(HMB_GROUP_MIN_HEIGHTS).reduce((total, height) => total + height, 0) +
   HMB_START_LAYOUT_CHROME_HEIGHT + HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;
 // Initial room for the native header, Shot tabs and shell padding.
-const HMB_START_SHELL_EXTRA_HEIGHT = 115;
+const HMB_START_SHELL_EXTRA_HEIGHT = 134;
 const HMB_MANAGER_DEFAULT_NODE_HEIGHT = HMB_DEFAULT_NODE_HEIGHT + HMB_START_SHELL_EXTRA_HEIGHT;
 const HMB_RESIZE_MODE = "stacked_outer_1000";
 const HMB_GROUP_MAX_HEIGHT = 6000;

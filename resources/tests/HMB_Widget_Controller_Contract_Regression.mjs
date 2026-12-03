@@ -152,7 +152,7 @@ for (const [name, source] of [
 assert.match(promptSource, /class="title-mark" aria-hidden="true">PL<\/span>/, "Prompt must use the rounded PL monogram.");
 assert.match(
   promptSource,
-  /imageSources: 347,[\s\S]*?imageText: 169,[\s\S]*?videoSources: 170,[\s\S]*?soundSources: 222,[\s\S]*?videoText: 169,[\s\S]*?const HMB_START_LAYOUT_CHROME_HEIGHT = 133;[\s\S]*?const HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0;[\s\S]*?HMB_START_LAYOUT_CHROME_HEIGHT \+[\s\S]*?HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;/,
+  /imageSources: 482,[\s\S]*?imageText: 208,[\s\S]*?videoSources: 184,[\s\S]*?soundSources: 238,[\s\S]*?videoText: 181,[\s\S]*?const HMB_START_LAYOUT_CHROME_HEIGHT = 133;[\s\S]*?const HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0;[\s\S]*?HMB_START_LAYOUT_CHROME_HEIGHT \+[\s\S]*?HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;/,
   "Prompt opens with the reference image, video, audio and text card proportions and no native input-row overhead.",
 );
 assert.match(promptSource, /\.topbar\{height:58px;flex:0 0 58px;padding:8px 13px/);

@@ -822,7 +822,7 @@ try {
   await page.goto(`${origin}/empty`);
   await page.waitForFunction(() => window.ready);
   const empty = await measureSound();
-  assert.ok(fresh.shellWidth === 1250 && fresh.shellHeight === 1325 && fresh.cardHeight === 222
+  assert.ok(fresh.shellWidth === 1400 && fresh.shellHeight === 1560 && fresh.cardHeight === 238
     && fresh.rows === 1 && fresh.customHeight === null && fresh.soundInPanel && fresh.bodyVisible,
   `Show the populated sound row and merged Prompt at the fresh node's starting size: ${JSON.stringify(fresh)}`);
   assert.deepEqual(empty, { ...fresh, rows: 0 }, "Keep the same Prompt and Sound geometry before sound is connected");

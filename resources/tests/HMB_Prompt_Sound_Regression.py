@@ -555,9 +555,9 @@ class PromptSoundRegression(unittest.TestCase):
         self.assertIs(merged["sound_overlays"]["track-1"]["lipsync"], False)
 
     def test_new_default_height_and_saved_user_geometry(self):
-        self.assertEqual(prompt.GROUP_START_HEIGHTS["soundSources"], 222)
-        self.assertEqual(prompt.PROMPT_START_HEIGHT, 1325)
-        self.assertEqual(prompt._prompt_start_metadata({})["size"], {"width": 1250, "height": 1325})
+        self.assertEqual(prompt.GROUP_START_HEIGHTS["soundSources"], 238)
+        self.assertEqual(prompt.PROMPT_START_HEIGHT, 1560)
+        self.assertEqual(prompt._prompt_start_metadata({})["size"], {"width": 1400, "height": 1560})
         saved = {"size": {"width": 1234, "height": 987}, "position": {"x": 0, "y": 1}}
         self.assertEqual(prompt._prompt_start_metadata(saved), saved)
 

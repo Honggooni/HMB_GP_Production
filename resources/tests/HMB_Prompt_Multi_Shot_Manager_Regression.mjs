@@ -497,7 +497,7 @@ try {
       }
       window.controller.cleanup();return result;
     },{storedWidth,storedHeight,scale,manager});
-    const expectedWidth=storedWidth>0?storedWidth:1250,expectedHeight=storedHeight>0?storedHeight:1325;
+    const expectedWidth=storedWidth>0?storedWidth:1400,expectedHeight=storedHeight>0?storedHeight:1560;
     assert.equal(initialSize.width,expectedWidth);assert.equal(initialSize.height,expectedHeight);
     if(manager)assert.equal(initialSize.minimum,240);
     else assert.equal(initialSize.minimum,Math.min(expectedHeight,1088));
@@ -511,8 +511,8 @@ try {
     assert.equal(initialSize.publications,0,'Startup geometry and zoom cause no property/engine publication.');
     if (!storedHeight) {
       assert.deepEqual(initialSize.initialCardHeights, [
-        ["imageSources", 347], ["videoSources", 170], ["soundSources", 222],
-        ["imageText", 169], ["videoText", 169],
+        ["imageSources", 482], ["videoSources", 184], ["soundSources", 238],
+        ["imageText", 208], ["videoText", 181],
       ], "A fresh empty Prompt retains the capture's five card heights.");
       assert.equal(initialSize.initialEditorOverflow,0,'All five cards fit at the captured size and native header inset.');
       assert.deepEqual(initialSize.initialSourceOverflow,[0,0],'Fresh video and sound cards show their full initial controls.');
