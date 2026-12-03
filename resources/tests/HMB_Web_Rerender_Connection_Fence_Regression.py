@@ -46,7 +46,6 @@ class ConnectionFenceRegression(unittest.IsolatedAsyncioTestCase):
             lambda: SimpleNamespace(get_node_parent_flow_by_name=lambda name: "offline-flow"), create=True))
         self.stack.enter_context(mock.patch.object(fixture.agent, "metadata", {}, create=True))
         self.node = fixture.new_node()
-        self.node.metadata = {}
         self.before = deepcopy((self.node.parameter_values,
             fixture.target._web_rerender_plain(dict(self.node.parameter_output_values))))
 
@@ -59,9 +58,25 @@ class ConnectionFenceRegression(unittest.IsolatedAsyncioTestCase):
 
     async def test_attached_snapshot_still_preserves_order_and_values(self):
         snapshot = self.node._hmb_web_rerender_capture_inputs()
+        self.assertEqual(snapshot["params"]["_hmb_production_shot_code"], "e001_s001")
         self.assertEqual(snapshot["params"]["reference_images"], self.node.parameter_values["reference_images"])
         self.assertIs(snapshot["generation_settings"]["generate_audio"], False)
         self.assertEqual(snapshot["generation_settings"]["priority"], 0)
+
+    async def test_missing_shot_code_blocks_new_claim_before_agent_or_broker(self):
+        snapshot = self.node._hmb_web_rerender_capture_inputs()
+        self.node.metadata.pop(fixture.target.PRODUCTION_SHOT_CODES_METADATA)
+        with mock.patch.object(self.node, "_manual_agent_prompt_source") as agent_lookup, \
+             mock.patch.object(fixture.target._HMBAIBrokerBridge, "_request_json") as broker:
+            ready = self.node._hmb_web_rerender_readiness()
+            self.assertFalse(ready["ready"])
+            self.assertEqual(ready["reason"], fixture.target.PRODUCTION_SHOT_CODE_REQUIRED)
+            with self.assertRaisesRegex(ValueError, "e000_s000"):
+                async with self.node._hmb_web_rerender_claim(snapshot):
+                    self.fail("Claim admitted after shot code was removed")
+            agent_lookup.assert_not_called()
+            broker.assert_not_called()
+        self.assertFalse(self.node._generation_run_active.is_set())
 
     async def test_detached_generator_is_not_ready(self):
         self.node.metadata[connections.STATE] = {"version": 1, "detached": True}
@@ -89,7 +104,7 @@ class ConnectionFenceRegression(unittest.IsolatedAsyncioTestCase):
             self.node._hmb_web_rerender_capture_inputs()
 
     async def test_outgoing_fence_does_not_block_unrelated_source_execution(self):
-        self.node.metadata = {connections.IDENTITY: str(uuid4())}
+        self.node.metadata[connections.IDENTITY] = str(uuid4())
         self.node.metadata[connections.FENCES] = [{"source_id": self.node.metadata[connections.IDENTITY],
             "target_id": str(uuid4()), "source_kind": "seedance"}]
         self.node._hmb_web_rerender_capture_inputs()

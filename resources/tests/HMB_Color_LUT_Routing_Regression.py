@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hmb_seedance_clean_ci_stubs import install_clean_ci_griptape_stubs
+from _hmb_seedance_shot_code_fixture import set_test_shot_code
 
 install_clean_ci_griptape_stubs()
 
@@ -197,6 +198,7 @@ async def provenance_tests():
 
     # Capture occurs before the cleanup await; a changed selection aborts safely.
     early = make_generator()
+    set_test_shot_code(early, target)
     early._assert_new_submission_is_safe = mock.Mock()
     early._set_safe_defaults = mock.Mock()
     early._begin_generation_preview = mock.Mock()
