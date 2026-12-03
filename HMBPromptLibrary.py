@@ -4846,7 +4846,7 @@ def _sound_speaker_sources(state: Dict[str, Any]) -> List[Dict[str, Any]]:
     sources = []
     for image in images:
         uid = _image_asset_row_uid(image)
-        if uid not in image_uids:
+        if uid not in image_uids or image["image_main_type"] == "Look Reference":
             continue
         token = image["token"]
         label = _public_path_basename(image["label"], token, strip_extension=True)
@@ -4854,7 +4854,7 @@ def _sound_speaker_sources(state: Dict[str, Any]) -> List[Dict[str, Any]]:
                         "label": f"{token} · {label}", "is_mask": False, "colors": []})
     for video in videos:
         uid = _picker_video_uid(video)
-        if uid not in video_uids:
+        if uid not in video_uids or video["source_type"] == "Lighting / Look Reference":
             continue
         token = video["token"]
         label = _public_path_basename(video["label"], token, strip_extension=True)

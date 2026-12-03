@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from unittest import mock
+from _hmb_seedance_shot_code_fixture import set_test_shot_code
 from hmb_host_workflow import run_in_fixture_workflow
 
 
@@ -182,6 +183,7 @@ async def exercise_host(engine, agent_module, seedance_module) -> None:
             # Current Only execution requires an explicit project even when
             # the billable generation boundary is replaced by this fixture.
             generator._hmb_commit_seedance_mode()
+            set_test_shot_code(generator, seedance_module, f"e001_s{number:03d}")
             generator.set_parameter_value("only_project", "Katuri8")
             generator.set_parameter_value(seedance_module.TASK_PARAMETER, seedance_module.TASK_TEXT_ONLY)
             assert generator._selected_only_project()["project_id"] == "katuri8"

@@ -375,6 +375,8 @@ class ErrorDetailTests(unittest.TestCase):
             fresh = target.HMBSeedanceGeneration(name="New library after failure")
             self.assertFalse(fresh._generation_recovery_state()["task_id"])
             self.assertFalse(fresh.parameter_output_values.get("provider_response"))
+            from _hmb_seedance_shot_code_fixture import set_test_shot_code
+            set_test_shot_code(node, target)
             node._matching_completed_render = mock.Mock(return_value=False)
             node._await_manual_reference_content = mock.AsyncMock()
             node._await_local_render_preflight = mock.AsyncMock(side_effect=ValueError("current missing input"))
@@ -403,6 +405,8 @@ class ErrorDetailTests(unittest.TestCase):
 
     async def _check_project_run_shows_original_name(self, titan):
         node = self.node()
+        from _hmb_seedance_shot_code_fixture import set_test_shot_code
+        set_test_shot_code(node, target)
         node._clear_execution_status = mock.Mock()
         node._clear_generation_recovery_checkpoint()
         node._submission_start_is_authorized = lambda **kwargs: True

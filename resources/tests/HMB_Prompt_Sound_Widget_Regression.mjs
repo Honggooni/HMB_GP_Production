@@ -59,7 +59,8 @@ const freshState = api.normalizeState({ multi_shot_enabled: true, shot: state.sh
 const emptyState = api.normalizeState({ ...freshState, sound_sources: [], sound_overlays: {}, sound_connection: {},
   sound_direction: "Legacy no-track direction" });
 const [realMask, realVideo] = state.speaker_sources.filter(source => source.kind === "video");
-const maskWithoutTargets = { ...realMask, source_id: "no-valid-mask-target", label: "No selected object", colors: [""] };
+const pendingMask = { ...realMask, source_id: "mask-pending-colors", label: "Pending mask", colors: [""] };
+const savedPendingMask = { kind: "video", source_id: pendingMask.source_id, color: "Green" };
 const savedMissing = { kind: "video", source_id: "removed-video", color: "" };
 const savedUnlistedColor = { kind: "video", source_id: realMask.source_id, color: "Green" };
 const repeatedSheet = {kind:"image", source_id:"sheet-hero", color:""};
@@ -78,11 +79,13 @@ const timedRange = (start, end, speaker_bindings = [null]) => ({start_seconds:st
   out_seconds:Number((end - start).toFixed(3)), speaker_bindings});
 const targetCases = {
   "/target-selected-sheets": {sources:selectedSheets},
-  "/target-normal-only": {sources: [realVideo, maskWithoutTargets], binding: savedMissing},
-  "/target-mask-only": {sources: [realMask, maskWithoutTargets], binding: savedUnlistedColor,
+  "/target-normal-only": {sources: [realVideo], binding: savedMissing},
+  "/target-mask-only": {sources: [realMask], binding: savedUnlistedColor,
     ranges: [{start_seconds: 0, in_seconds: 0, out_seconds: 1},
       {start_seconds: 2, in_seconds: 1, out_seconds: 2, speaker_binding: {...savedUnlistedColor, color:"Red"}}]},
-  "/target-none": {sources: [maskWithoutTargets], binding: {...savedUnlistedColor, source_id:maskWithoutTargets.source_id}},
+  "/target-mask-pending": {sources: [realVideo, pendingMask], binding: savedPendingMask,
+    ranges: [timedRange(0, 1)]},
+  "/target-none": {sources: [], binding: savedMissing},
   "/target-cap": {sources: freshState.speaker_sources, binding: repeatedSheet, ranges: capRanges},
   "/target-draft": {sources: freshState.speaker_sources, bindings: commonFive},
   "/target-isolation": {sources: freshState.speaker_sources, bindings: commonFive,
@@ -894,12 +897,54 @@ try {
   await ranges.uncheck();
   assert.equal(await speaker("track-1", "color").inputValue(), "Blue");
 
+  await openTargetCase("mask-pending");
+  const pendingKey = "video:" + pendingMask.source_id;
+  const pendingOptions = ["", "video:shot-playblast", pendingKey];
+  const checkPendingColor = async (index = null) => {
+    const colorField = speaker("track-1", "color", index);
+    assert.equal(await colorField.isDisabled(), true);
+    assert.equal(await colorField.locator("option:checked").textContent(), "선택 가능한 마스크 컬러 없음");
+    assert.deepEqual(await speakerValues("track-1", "color", index), [""]);
+  };
+  assert.deepEqual(await speakerGroups("track-1"), ["일반 영상", "마스크 영상"]);
+  assert.deepEqual(await speakerValues("track-1", "source"), pendingOptions);
+  assert.equal(await commonSource.inputValue(), pendingKey);
+  assert.equal(await commonSource.locator("option:checked").textContent(), pendingMask.label);
+  await checkPendingColor();
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding), savedPendingMask);
+  await ranges.check();
+  assert.deepEqual(await speakerValues("track-1", "source", 0), pendingOptions);
+  await rangeTarget(0).selectOption(pendingKey);
+  await checkPendingColor(0);
+  await page.waitForFunction(id => {
+    const target = window.latest.sound_overlays["track-1"].ranges[0].speaker_bindings[0];
+    return target?.source_id === id && target.color === "";
+  }, pendingMask.source_id);
+  await page.evaluate(id => {
+    const next = {...window.latest, source_sync_revision: window.latest.source_sync_revision + 1,
+      speaker_sources: window.latest.speaker_sources.map(source =>
+        source.source_id === id ? {...source, colors:["Red", "Green"]} : source)};
+    window.latest = next;
+    window.controller.update(window.props(next));
+  }, pendingMask.source_id);
+  await page.waitForFunction(() => {
+    const select = document.querySelector('[data-sound-instance="track-1"][data-sound-speaker="color"][data-sound-range-index="0"]');
+    return select && !select.disabled;
+  });
+  assert.equal(await speaker("track-1", "color", 0).inputValue(), "");
+  await speaker("track-1", "color", 0).selectOption("Red");
+  await ranges.uncheck();
+  assert.equal(await commonSource.inputValue(), pendingKey);
+  assert.equal(await speaker("track-1", "color").inputValue(), "Green");
+  await ranges.check();
+  assert.equal(await speaker("track-1", "color", 0).inputValue(), "Red");
+
   await openTargetCase("none");
   assert.deepEqual(await speakerGroups("track-1"), []);
   assert.deepEqual(await speakerValues("track-1", "source"), [""]);
   assert.equal(await commonSource.locator("option:checked").textContent(), "참조 다시 선택");
   assert.equal(await speaker("track-1", "color").count(), 0);
-  assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding.source_id), maskWithoutTargets.source_id);
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding), savedMissing);
   await commonSource.selectOption("");
   assert.equal(await commonSource.isDisabled(), true);
   await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[0] === null);
@@ -1232,7 +1277,7 @@ try {
     layout_widths: layoutWidths, five_column_widths:fiveColumnWidths, first_target_on:onFrame[0], first_target_off:offFrame[0], fresh, empty,
     sound_range_dialog: {normal:normalRangeDialog, panned:pannedRangeDialog, small:smallRangeDialog,
       mouseDoubleClickAndKeyboard:true, topRightCloseAndFooterActions:true, focusRestoredOnCancelAndEscape:true},
-    target_filters: ["image-only", "normal-video-only", "mask-only", "empty", "common-and-range", "retired-bindings"],
+    target_filters: ["image-only", "normal-video-only", "mask-only", "pending-mask-no-colors", "empty", "common-and-range", "retired-bindings"],
     target_layout_and_limit: {commonRows:[5,4], commonNumbered:true, oneAddEightRemoves:true, rangeTargets:9, capPerScope:9, legacyTenRetained:true},
     target_scope_isolation: {commonOnEntry:5, blankTargetsPerNewRange:1, draftMovesOnlyToFirstRange:true,
       independentDuplicateImages:true, savedReloadModes:["off","on"]},

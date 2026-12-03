@@ -46,6 +46,8 @@ worker_spec.loader.exec_module(worker)
 
 def new_node(images=("https://example.com/first.png", "https://example.com/second.png")):
     node = Base(name="Web Rerender Test")
+    from _hmb_seedance_shot_code_fixture import set_test_shot_code
+    set_test_shot_code(node, target)
     # Imported fixtures must freeze the same synthetic origin as their
     # submission bridge, regardless of the workstation's saved Broker.
     node._selected_broker_server_url = lambda: Broker.server_url

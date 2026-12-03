@@ -254,6 +254,11 @@ def assert_fake_broker_authentication_boundary() -> None:
 
 
 class RuntimeRegisteredSeedance(target.HMBSeedanceGeneration):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from _hmb_seedance_shot_code_fixture import set_test_shot_code
+        set_test_shot_code(self, target)
+
     def _capture_imageasset_project_selection(self) -> dict:
         # These standalone SDK fixtures have no retained graph. The dedicated
         # Project_Source_Routing suite exercises registered sources and guards.
@@ -1818,10 +1823,23 @@ def bind_created_workflow(engine, ensured):
     binding = ExitStack()
     binding.enter_context(engine.bind_workflow(runtime))
 
+    async def close_through_editor():
+        from griptape_nodes.retained_mode.events import context_events
+        if hasattr(context_events, "CloseWorkflowRequest"):
+            request = context_events.CloseWorkflowRequest(workflow_id=runtime.workflow_id)
+        else:
+            from _hmb_deletion_guard import HMBPrepareWorkflowTransitionRequest
+            assert list(engine.open_workflows.all_open()) == [runtime], "Expected one isolated test workflow"
+            request = HMBPrepareWorkflowTransitionRequest()
+        with engine.bind_workflow(runtime):
+            result = await GriptapeNodes.ahandle_request(request)
+        assert result.succeeded(), result.result_details
+        assert engine.open_workflows.find(runtime.workflow_id) is None
+
     def close():
         # Reset the context in the caller, including prior to asyncio.run().
         binding.close()
-        return engine.aclose_workflow(runtime)
+        return close_through_editor()
 
     return close
 

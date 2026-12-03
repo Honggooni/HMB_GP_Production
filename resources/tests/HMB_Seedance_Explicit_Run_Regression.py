@@ -17,6 +17,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hmb_seedance_clean_ci_stubs import install_clean_ci_griptape_stubs
+from _hmb_seedance_shot_code_fixture import set_test_shot_code
 
 install_clean_ci_griptape_stubs()
 spec = importlib.util.spec_from_file_location("seedance_explicit_run", ROOT / "HMBSeedanceGeneration.py")
@@ -35,7 +36,7 @@ class ExplicitRunSeedance(target.HMBSeedanceGeneration):
         return self._cancellation_requested.is_set()
 
 
-def make_node(shot=1):
+def make_node(shot=1, *, new_submission=False):
     node = ExplicitRunSeedance(name=f"Explicit Run Shot {shot}")
     if hasattr(node, "_cancellation_requested"):
         node._cancellation_requested.clear()
@@ -81,6 +82,8 @@ def make_node(shot=1):
     )
     node._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
     node.bridge = bridge
+    if new_submission:
+        set_test_shot_code(node, target, f"e001_s{shot:03d}")
     return node
 
 
@@ -125,7 +128,7 @@ async def matrix():
 
 
 async def unknown_then_run():
-    node = make_node()
+    node = make_node(new_submission=True)
     node.bridge.generate_seedance.side_effect = target._BrokerError(
         "Synthetic HTTP 502", status_code=502, submission_outcome_unknown=True)
     await node.aprocess()
@@ -186,13 +189,14 @@ async def reopened_legacy_receipts():
         await reopened._refresh_async()
         reopened.bridge.generate_seedance.assert_not_called()
         reopened.set_parameter_value("prompt", "An intentional edit after confirmed terminal status")
+        set_test_shot_code(reopened, target)
         await reopened.aprocess()
         reopened.bridge.generate_seedance.assert_called_once()
 
 
 async def preparation_failures():
     for step in ("_validate_parameters", "_preflight_output_destination", "_ensure_broker_connected"):
-        node = make_node()
+        node = make_node(new_submission=True)
         before = copy.deepcopy(node._generation_recovery_state())
         getattr(node, step).side_effect = ValueError("Synthetic preparation/authentication rejection")
         await node.aprocess()
@@ -204,13 +208,13 @@ async def preparation_failures():
         await node.aprocess()
         node.bridge.generate_seedance.assert_called_once()
     # Agent failure is not submitted as prompt text, even in fresh-Run mode.
-    node = make_node()
+    node = make_node(new_submission=True)
     node.set_parameter_value("prompt", "[HMB EXECUTION FAILED] synthetic")
     await node.aprocess()
     node.bridge.generate_seedance.assert_not_called()
     # A required recovery write and native Stop/delete remain pre-POST gates.
     for gate in ("journal", "stop", "deleted"):
-        node = make_node()
+        node = make_node(new_submission=True)
         if gate == "journal":
             node._force_save_generation_recovery_checkpoint.side_effect = OSError("synthetic write failure")
         elif gate == "stop":
@@ -229,7 +233,7 @@ async def preparation_failures():
 
 
 async def active_lock_and_shots():
-    nodes = [make_node(shot) for shot in range(1, 6)]
+    nodes = [make_node(shot, new_submission=True) for shot in range(1, 6)]
     started, release = threading.Event(), threading.Event()
     def slow_create(payload, **kw):
         started.set()

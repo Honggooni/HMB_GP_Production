@@ -27,6 +27,7 @@ if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
 from _hmb_seedance_clean_ci_stubs import install_clean_ci_griptape_stubs
+from _hmb_seedance_shot_code_fixture import set_test_shot_code
 
 
 install_clean_ci_griptape_stubs()
@@ -230,6 +231,7 @@ class FullLifecycleNode(target.HMBSeedanceGeneration):
         output_root: Path,
     ) -> None:
         super().__init__(name=f"HMB Seedance Generation {node_number}")
+        set_test_shot_code(self, target, f"e001_s{node_number:03d}")
         self.node_number = node_number
         self.bridge = FakeLifecycleBroker(node_number, coordinator)
         self.destination = LocalDestination(

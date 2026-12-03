@@ -19,7 +19,7 @@ install_clean_ci_griptape_stubs()
 spec=importlib.util.spec_from_file_location("preflight_seedance_target",ROOT/"HMBSeedanceGeneration.py")
 t=importlib.util.module_from_spec(spec);sys.modules[spec.name]=t;spec.loader.exec_module(t)
 CHANNEL="11111111-1111-4111-8111-111111111111"
-SHOTS=[{"shot_uuid":f"33333333-3333-4333-8333-{n:012d}","number":n,"name":f"Authored asset {n}","revision":n} for n in range(1,6)]
+SHOTS=[{"shot_uuid":f"33333333-3333-4333-8333-{n:012d}","number":n,"name":f"e101_s{n:03d} Authored asset","revision":n} for n in range(1,6)]
 PROJECT={"project_id":"katuri8","project_name":"까투리8"}
 
 def digest(value):return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
@@ -49,6 +49,7 @@ def graph():
     nodes=[source];edges={};gens=[]
     for n in range(1,6):
         node=object.__new__(t.HMBSeedanceGeneration);node.name=f"Generator opaque {9-n}";node.metadata={"node_type":"HMBSeedanceGeneration"}
+        node.metadata[t.PRODUCTION_SHOT_CODES_METADATA] = {t._production_shot_scope({}): "e101_s009"}
         node.values={"model_id":t.MODEL_NAME_SEEDANCE_2_5,"prompt":"PRIVATE AUTHORED PROMPT MUST NEVER APPEAR", "resolution":"480p","duration":4,"ratio":"16:9","output_format":"mov","output_file":f"opaque_result_{n}.mov"}
         node.subscription=subscription(n);node.get_parameter_value=lambda name,node=node:node.values.get(name)
         node._hmb_shot_channel_subscription=lambda node=node:deepcopy(node.subscription)
@@ -206,6 +207,8 @@ class PreflightTests(unittest.TestCase):
         node.parameter_values.update(deepcopy(node.values))
         node.parameter_values[fixture.t.VIDEO_REFERENCES_PARAMETER]=deepcopy(node.values["video_references"])
         node.parameter_values["output_file"]="only-project-required-preflight.mp4"
+        node.metadata = {**(getattr(node, "metadata", None) or {}),
+                         fixture.t.PRODUCTION_SHOT_CODES_METADATA: {fixture.t._production_shot_scope({}): "e101_s009"}}
         return node
     def test_only_real_capture_requires_project_and_keeps_manual_inputs(self):
         fixture=self._real_only_project_fixture()
@@ -262,6 +265,19 @@ class PreflightTests(unittest.TestCase):
         before=deepcopy(node.values);self.assertTrue(node._hmb_render_preflight_report()["ok"]);self.assertEqual(before,node.values)
         node.values.update(resume_generation_id="",model_id=t.MODEL_NAME_SEEDANCE_2_5,draft_action=t.DRAFT_ACTION_FINAL,draft_job_id="job-"+"b"*32)
         before=deepcopy(node.values);report=node._hmb_render_preflight_report();self.assertTrue(report["ok"],report);self.assertEqual(before,node.values)
+
+    def test_new_only_render_requires_production_name_but_resume_does_not(self):
+        node = self.gens[0]
+        self.nodes[:] = [node]
+        self.edges.clear()
+        node.subscription.update(enabled=False, channel_uuid="", shot_uuid="", shot_name="Only")
+        node.metadata.pop(t.PRODUCTION_SHOT_CODES_METADATA)
+        node.values.update(draft_action=t.DRAFT_ACTION_OFF, resume_generation_id="")
+        report = node._hmb_render_preflight_report()
+        issues = [i for i in report["rows"][0]["issues"] if i["code"] == "production_shot_code"]
+        self.assertEqual([i["message"] for i in issues], [t.PRODUCTION_SHOT_CODE_REQUIRED])
+        node.values["resume_generation_id"] = "job-" + "a" * 32
+        self.assertNotIn("production_shot_code", [i["code"] for i in node._hmb_render_preflight_report()["rows"][0]["issues"]])
     def test_preview_effective_copy_does_not_promote_authored_resolution(self):
         self.gens[0].values.update(draft_action=t.DRAFT_ACTION_PREVIEW,resolution="720p")
         report=self.gens[0]._hmb_render_preflight_report();self.assertEqual(report["rows"][0]["resolution"],"480p")

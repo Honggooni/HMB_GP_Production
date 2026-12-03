@@ -690,6 +690,8 @@ FINISH_LOOK_SHOT_SNAPSHOT_VERSION = 2
 SHOT_PICKER_LEGACY_JSON_MAX_BYTES = 1024 * 1024
 SHOT_AUTOCLAIM_ENABLED_PARAMETER = "HMB_SHOT_AUTOCLAIM_ENABLED"
 SEEDANCE_EXECUTION_MODE_METADATA = "hmb_seedance_execution_mode"
+PRODUCTION_SHOT_CODES_METADATA = "hmb_production_shot_codes"
+PRODUCTION_SHOT_CODE_REQUIRED = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
 SEEDANCE_EXECUTION_MODE_SCHEMA = "hmb-seedance-execution-mode"
 SEEDANCE_MODE_SELECTION_SCHEMA = "hmb-seedance-mode-selection"
 SHOT_SELECTOR_PARAMETER = "shot_selector"
@@ -950,7 +952,21 @@ def _pending_render_shot(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
     return _generated_video_origin(checkpoint.get("generation_origin"))
 
 
-def _generation_submission_shot(value: Any) -> dict[str, Any]:
+def _production_shot_name(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    name = value.strip()
+    match = re.match(r"^[eE]([0-9]{3})_[sS]([0-9]{3})(?![0-9])", name)
+    if not match or re.search(r'[<>:"|*\x7f-\x9f\ud800-\udfff]|\.$', name) or _review._public_shot_name(name) != name:
+        return ""
+    return f"e{match[1]}_s{match[2]}" + name[match.end():]
+
+
+def _production_shot_scope(identity: Mapping[str, Any]) -> str:
+    return json.dumps([identity.get("channel_uuid", ""), identity.get("shot_uuid", "")], separators=(",", ":"))
+
+
+def _generation_submission_shot(value: Any, *, production_shot_code: str = "") -> dict[str, Any]:
     """Project only the frozen creation identity, never a live selector or path.
 
     Titles remain optional Broker display metadata. Keep the existing public
@@ -967,7 +983,7 @@ def _generation_submission_shot(value: Any) -> dict[str, Any]:
                 for key in fields - {"number", "name"})
             or not isinstance(value.get("name"), str)):
         return {}
-    name = _review._public_shot_name(value["name"])
+    name = _production_shot_name(production_shot_code) or _review._public_shot_name(value["name"])
     if not name or any(0xD800 <= ord(character) <= 0xDFFF for character in name):
         name = f"Shot {value['number']}"
     return {key: (name if key == "name" else value[key]) for key in fields}
@@ -6900,6 +6916,45 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if controller is not None:
             controller.invalidate()
 
+    def _production_shot_code(self, identity: Mapping[str, Any]) -> str:
+        attached = _production_shot_name(identity.get("shot_name"))
+        if attached:
+            return attached
+        codes = (getattr(self, "metadata", None) or {}).get(PRODUCTION_SHOT_CODES_METADATA)
+        return _production_shot_name(codes.get(_production_shot_scope(identity))) if isinstance(codes, dict) else ""
+
+    def _require_production_shot_code(self) -> str:
+        code = self._production_shot_code(self._shot_identity())
+        if not code:
+            raise ValueError(PRODUCTION_SHOT_CODE_REQUIRED)
+        return code
+
+    def _accept_production_shot_code(self, request: Any, fields: Mapping[str, Any]) -> None:
+        identity = self._shot_identity()
+        if (not isinstance(request, dict)
+                or set(request) != {"code", "expected_instance", "expected_revision", "channel_uuid", "shot_uuid"}
+                or type(request["expected_revision"]) is not int
+                or request["expected_revision"] != fields["execution_mode_state_revision"]
+                or request["expected_instance"] != fields["execution_mode_instance"]
+                or not fields["production_shot_code_editable"]
+                or any(request[key] != identity[key] for key in ("channel_uuid", "shot_uuid"))
+                or self._generation_run_active.is_set()):
+            return
+        code = _production_shot_name(request["code"])
+        if not code and request["code"] != "":
+            return
+        if identity["shot_uuid"]:
+            _shot_routing.assert_shot_editable(self, identity["channel_uuid"], identity["shot_uuid"])
+        metadata = dict(self.metadata or {})
+        previous = metadata.get(PRODUCTION_SHOT_CODES_METADATA)
+        codes = dict(previous) if isinstance(previous, dict) else {}
+        key = _production_shot_scope(identity)
+        if code:
+            codes[key] = code
+        else:
+            codes.pop(key, None)
+        self.metadata = {**metadata, PRODUCTION_SHOT_CODES_METADATA: codes}
+
     def _hmb_seedance_mode_widget_fields(self) -> dict[str, Any]:
         intent = self._hmb_seedance_mode_intent()
         mode = self._hmb_seedance_execution_mode()
@@ -6917,6 +6972,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                   "pending_shot": {"channel_uuid": str(pending.get("channel_uuid") or ""),
                                    "shot_uuid": str(pending.get("shot_uuid") or ""),
                                    "number": pending.get("shot_number", 1), "name": str(pending.get("shot_name") or "")[:128]}}
+        identity = self._shot_identity()
+        fields["production_shot_code"] = "" if mode == "waiting" else self._production_shot_code(identity)
+        fields["production_shot_code_editable"] = mode != "waiting" and not _production_shot_name(identity["shot_name"])
         key = json.dumps(fields, sort_keys=True, ensure_ascii=False)
         if key != getattr(self, "_hmb_mode_state_key", None):
             self._hmb_mode_state_key = key
@@ -8087,6 +8145,15 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self._hmb_generation_action_only_update = False
             selection_request = value.get("selection_request") if isinstance(value, dict) else None
             current_mode = getattr(self, "_hmb_seedance_mode_widget_fields", None)
+            if not self._hmb_shot_syncing and isinstance(value, dict) and "production_shot_code_request" in value:
+                self._hmb_generation_action_only_update = True
+                self._accept_production_shot_code(value["production_shot_code_request"], current_mode())
+                canonical = _seedance_widget_value(
+                    self._shot_identity(), self._hmb_available_seedance_shot_catalog(self._hmb_shot_catalog_snapshot),
+                    self._generation_preview_for_widget(), getattr(self, "_hmb_remote_prompt_route", None), self._draft_ui_state())
+                canonical.update(current_mode())
+                canonical.update(self._shot_edit_widget_fields(self._shot_identity()))
+                return canonical
             if (not self._hmb_shot_syncing and callable(current_mode)
                     and isinstance(value, dict)
                     and (selection_request is not None or "execution_mode" in value)):
@@ -10652,6 +10719,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         params = self._hmb_preflight_parameters(bound=bound)
         analysis_cache_unavailable = False
         sparse = bool(params["resume_generation_id"] or params["draft_action"] == DRAFT_ACTION_FINAL)
+        if not params["resume_generation_id"] and not self._production_shot_code(expected):
+            issue("production_shot_code", PRODUCTION_SHOT_CODE_REQUIRED)
         row.update(model=MODEL_DISPLAY_NAME_BY_ID.get(params["model_id"], "알 수 없는 모델"),
             task="기존 Task 조회" if params["resume_generation_id"] else "Draft Final" if sparse else params["task"] if params["task"] in TASK_STORAGE_CHOICES else "알 수 없는 작업",
             resolution=params["resolution"] if params["resolution"] in {item for values in MODEL_RESOLUTIONS.values() for item in values} else "확인 필요")
@@ -12279,6 +12348,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 native._submitted_draft_generation_id = generation_id
             checkpoint = {**state, "generation_id": generation_id, "settings": settings, "status": "result_failed"}
         else:
+            self._require_production_shot_code()
             params = self._get_parameters()
             if not self._draft_final_requested():
                 params = await self._await_render_source_read(
@@ -14034,6 +14104,19 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                   "Preserve existing manually authored @audioN references and all original wording.")
         return submitted_prompt
 
+    def _public_creation_shot(self, params: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(self, _HMBWebRerenderExecution) or params.get("_hmb_generation_mode") != "shot":
+            return {}
+        return _generation_submission_shot(params.get("_hmb_generation_origin"),
+            production_shot_code=params.get("_hmb_production_shot_code", ""))
+
+    def _capture_creation_review_inputs(self, params: dict[str, Any]) -> dict[str, Any]:
+        # Review and the reservation use the same title. The local routing origin
+        # and hierarchy remain the original catalog snapshot.
+        if shot := self._public_creation_shot(params):
+            params = {**params, "_hmb_generation_origin": shot}
+        return _review.capture_inputs(params)
+
     def _build_broker_payload(self, params: dict[str, Any]) -> dict[str, Any]:
         """Map the HMB media contract to the FN AI Broker Seedance schema."""
         self._assert_operation_project_selection()
@@ -14074,10 +14157,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if type(captured_mode) is str and captured_mode in {"only", "shot"}:
                 payload[GENERATION_MODE_METADATA_FIELD] = captured_mode
                 payload[GENERATION_TASK_METADATA_FIELD] = task
-                if captured_mode == "shot":
-                    captured_shot = _generation_submission_shot(params.get("_hmb_generation_origin"))
-                    if captured_shot:
-                        payload[GENERATION_SHOT_METADATA_FIELD] = captured_shot
+                if captured_shot := self._public_creation_shot(params):
+                    payload[GENERATION_SHOT_METADATA_FIELD] = captured_shot
         project = resolve_project(params)
         payload.update({key: project[key] for key in ("project_id", "project_name")})
         selection = params.get("_hmb_imageasset_project_selection")
@@ -16239,6 +16320,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if (not matching_resume or recovery_before_run.get("status") in TERMINAL_FAILURE_STATUSES) and self._retry_uses_existing_generation(recovery_before_run):
             await self._refresh_async(from_active_run=True)
             return
+        shot_code = "" if requested_resume_id else self._require_production_shot_code()
         if not requested_resume_id and (not self._draft_final_requested() or self._manual_reference_unverified()):
             await self._await_manual_reference_content()
         if not requested_resume_id or (
@@ -16288,6 +16370,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 if recovery_before_run.get("task_id") == params["resume_generation_id"] else None
             )
             params["_hmb_shot_hierarchy"] = deepcopy(recovery_before_run.get("shot_hierarchy", {}))
+        if shot_code:
+            params["_hmb_production_shot_code"] = shot_code
         self._validate_parameters(params)
         resume_generation_id = params["resume_generation_id"]
         self._hmb_pending_sound = {"snapshot": deepcopy(params.get("_hmb_sound_snapshot") or {}),
@@ -16564,7 +16648,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 params = await self._run_blocking_generation_stage(self._registered_image_inputs, params)
                 try:
                     self._hmb_review_inputs = await self._run_blocking_generation_stage(
-                        _review.capture_inputs, params,
+                        self._capture_creation_review_inputs, params,
                     )
                 except (OSError, ValueError, TypeError):
                     self._hmb_review_inputs = {"status": "capture_unavailable"}
@@ -17066,6 +17150,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         """
         if not self._runtime_node_is_live(require_registered=True):
             raise RuntimeError("The connected Generator is no longer available.")
+        shot_code = self._require_production_shot_code()
         from _hmb_connection_management import target_has_suspended_role
         if target_has_suspended_role(self):
             raise RuntimeError("[HMB_CONNECTION_DETACHED] Restore the Generator connections before requesting a web rerender.")
@@ -17079,6 +17164,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         params["resume_generation_id"] = ""
         params = view._resolve_exact_shot_generation_inputs(params)
         params.pop("prompt", None)
+        params["_hmb_production_shot_code"] = shot_code
         params["_hmb_generation_origin"] = deepcopy(self._capture_generated_video_origin())
         origin = params["_hmb_generation_origin"]
         params["_hmb_shot_hierarchy"] = _shot_routing.capture_shot_hierarchy(
@@ -17416,6 +17502,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 else:
                     await self._refresh_async(from_active_run=True)
                 return
+            if not str(self.get_parameter_value("resume_generation_id") or "").strip():
+                try:
+                    self._require_production_shot_code()
+                except ValueError as exc:
+                    self._set_status_results(was_successful=False, result_details=str(exc))
+                    return
             self._clear_execution_status()
             self._hmb_local_preflight_failure = ""
             if recovery["status"] in TERMINAL_FAILURE_STATUSES and not self.get_parameter_value("resume_generation_id"):

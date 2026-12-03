@@ -1061,10 +1061,6 @@ function hmbSoundSpeakerSourceKey(source) {
   return source ? `${source.kind}:${source.source_id}` : "";
 }
 
-function hmbSoundSpeakerSourceAvailable(source) {
-  return source && (!source.is_mask || source.colors.length > 0);
-}
-
 function hmbNormalizeSoundSpeakerSources(value) {
   if (!Array.isArray(value)) return [];
   const sources = [];
@@ -7453,7 +7449,7 @@ export function hmbRenderPromptSoundSources(state) {
     return `<div class="sound-prompt-control"><div class="sound-prompt-heading"><span>${title}</span>${hmbPromptPencilMarkup(key, label, state)}</div>
       <textarea rows="2" maxlength="${HMB_SOUND_PROMPT_CHARS}" data-sound-field="${instance ? "prompt" : "sound_prompt"}" data-sound-instance="${escapeHtml(instance)}" data-prompt-sound-editor="${escapeHtml(key)}" aria-label="${escapeHtml(label)}">${escapeHtml(hmbSoundPromptText(state, instance, legacyOwner))}</textarea></div>`;
   };
-  const speakerSources = hmbNormalizeSoundSpeakerSources(state.speaker_sources).filter(hmbSoundSpeakerSourceAvailable);
+  const speakerSources = hmbNormalizeSoundSpeakerSources(state.speaker_sources);
   const speakerByKey = new Map(speakerSources.map(source => [hmbSoundSpeakerSourceKey(source), source]));
   const speakerGroups = [
     [korean ? "이미지 시트" : "Image sheets", speakerSources.filter(source => source.kind === "image")],
@@ -7509,7 +7505,9 @@ export function hmbRenderPromptSoundSources(state) {
       const colors = speakerSource?.colors || [];
       const color = binding?.color || "";
       const missingColor = Boolean(color && !colors.includes(color));
-      const colorPlaceholder = missingColor
+      const colorPlaceholder = !colors.length
+        ? (korean ? "선택 가능한 마스크 컬러 없음" : "No mask colors available")
+        : missingColor
         ? (korean ? "컬러 다시 선택" : "Reselect color")
         : (korean ? "컬러 선택" : "Select color");
       return `<div class="sound-target-choice"><div class="sound-target-line">
@@ -7520,7 +7518,7 @@ export function hmbRenderPromptSoundSources(state) {
         </select></label>
         <button type="button" ${scope} data-sound-speaker-action="${action}" aria-label="${escapeHtml(actionLabel)}" title="${escapeHtml(actionLabel)}"${atLimit ? " data-speaker-unavailable" : ""}${actionDisabled ? " disabled" : ""}>${action === "add" ? "+" : "×"}</button>
       </div>
-        ${speakerSource?.is_mask ? `<label class="sound-target-color">${targetIndex === 0 ? (korean ? "마스크 컬러" : "Mask color") : ""}<select aria-label="${escapeHtml(targetLabel)} ${korean ? "마스크 컬러" : "Mask color"}" ${speakerAttrs("color", false)}>
+        ${speakerSource?.is_mask ? `<label class="sound-target-color">${targetIndex === 0 ? (korean ? "마스크 컬러" : "Mask color") : ""}<select aria-label="${escapeHtml(targetLabel)} ${korean ? "마스크 컬러" : "Mask color"}" ${speakerAttrs("color", !colors.length)}>
           <option value=""${!color || missingColor ? " selected" : ""}>${colorPlaceholder}</option>${optionList(colors, color)}
         </select></label>` : ""}
       </div>`;
@@ -10832,7 +10830,7 @@ function hmbNativeUiImplementation(container, props) {
           const source = state.speaker_sources.find(row => hmbSoundSpeakerSourceKey(row) === key);
           let binding = null;
           if (key) {
-            if (!hmbSoundSpeakerSourceAvailable(source) || (control === "color" && !source.is_mask)) return;
+            if (!source || (control === "color" && (!source.is_mask || !source.colors.length))) return;
             const color = control === "color" ? field.value : key === previousKey ? previous?.color || "" : "";
             if (color && !source.colors.includes(color)) return;
             binding = {kind: source.kind, source_id: source.source_id, color};

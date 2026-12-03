@@ -87,6 +87,8 @@ class Node(base.Node):
             t.SHOT_NUMBER_PARAMETER: number if enabled else 0,
             t.SHOT_NAME_PARAMETER: name or (f'Shot {number}' if enabled else t.SHOT_ONLY_LABEL),
             t.SHOT_SELECTOR_PARAMETER: f'Shot {number}' if enabled else t.SHOT_ONLY_LABEL})
+        from _hmb_seedance_shot_code_fixture import set_test_shot_code
+        set_test_shot_code(self, t, f"e001_s{number:03d}")
 
     def _runtime_node_is_live(self, *, require_registered=False):
         return self.live and not getattr(self, '_hmb_node_deleted', False)

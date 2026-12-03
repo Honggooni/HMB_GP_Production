@@ -975,6 +975,8 @@ class NoPostBridge:
 
 def bind_recovery_fixture_project(node) -> None:
     """Keep recovery/Stop gates reachable without inventing a retained graph."""
+    from _hmb_seedance_shot_code_fixture import set_test_shot_code
+    set_test_shot_code(node, target)
     selection = {"schema": target.PROJECT_SELECTION_SCHEMA,
                  "project": {"project_id": "superwings12", "project_name": "슈퍼윙즈12"}}
     node._capture_imageasset_project_selection = lambda: deepcopy(selection)

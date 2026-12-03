@@ -298,7 +298,11 @@ async def replay_observed(engine, modules, folder, artifact, expected, original_
         base.send(engine, SetLockNodeStateRequest(node_name=generator.name, lock=False))
         after = capabilities(engine, nodes)
         assert_idle(after)
-        assert common.authoring(nodes) == expected and common.edges(engine) == original_edges
+        assert not after["generator"]["locked"]
+        # Cold replay can publish a new Picker receipt independently of the unlock.
+        # Validate that receipt while still comparing all saved authoring and task IDs.
+        common.assert_reopened_authoring(expected, common.authoring(nodes), nodes, artifact["picker_publisher_uuid"])
+        assert common.edges(engine) == original_edges
         record("cold_saved_native_lock_is_retained_and_explicit_unlock_restores_controls", initial=view, after=after)
     elif scenario == "duplicate":
         assert view["prompt"]["can_disconnect"]
@@ -307,7 +311,8 @@ async def replay_observed(engine, modules, folder, artifact, expected, original_
         refused = await engine.ahandle_request(api.HMBManageNodeConnectionsRequest(node_name=agent.name,
             operation="disconnect", expected_state_token=current.state_token, broadcast_result=False))
         assert not refused.succeeded()
-        assert common.authoring(nodes) == expected and common.edges(engine) == original_edges
+        common.assert_reopened_authoring(expected, common.authoring(nodes), nodes, artifact["picker_publisher_uuid"])
+        assert common.edges(engine) == original_edges
         record("cold_saved_duplicate_identity_is_refused_without_mutation", capability=view)
     elif scenario == "detached":
         assert view["agent"]["detached"] and view["agent"]["can_reconnect"]

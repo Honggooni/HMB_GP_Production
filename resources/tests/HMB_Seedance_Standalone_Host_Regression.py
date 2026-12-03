@@ -85,6 +85,8 @@ async def exercise(engine, work, view):
                   only_project="superwings12", prompt="Standalone Seedance fixture", resolution="720p",
                   duration=4, output_format="mp4", output_file=str(work / "fixture.mp4"))
     original._hmb_commit_seedance_mode()
+    from _hmb_seedance_shot_code_fixture import set_test_shot_code
+    set_test_shot_code(original, generator, "e202_s079")
     for key, value in values.items():
         original.set_parameter_value(key, value, initial_setup=True)
     assert original._try_create_gt_cloud_storage_driver() is None
@@ -103,6 +105,7 @@ async def exercise(engine, work, view):
     for port in ("prompt", "reference_images", "first_frame", "last_frame", "VIDEO_OUT", "generation_id"):
         assert node.get_parameter_by_name(port) is not None, port
     assert node._hmb_seedance_execution_mode() == "only"
+    assert node._require_production_shot_code() == "e202_s079"
     bridge = generator._HMBAIBrokerBridge(server_url="https://broker.example.invalid")
     posts = []
     def request_json(method, path, *, payload, **options):

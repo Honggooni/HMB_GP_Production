@@ -22,6 +22,7 @@ const css = source.match(/function render\(state\) \{[\s\S]*?<style>([\s\S]*?)<\
 const legacyCss = css.replace(/^[ \t]*\/\* HMB_NATIVE_HEADER_SLOTS_BEGIN \*\/[\s\S]*?\/\* HMB_NATIVE_HEADER_SLOTS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_SHOT_PROGRESS_BEGIN \*\/[\s\S]*?\/\* HMB_SHOT_PROGRESS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_FINAL_RESOLUTION_INLINE_BEGIN \*\/[\s\S]*?\/\* HMB_FINAL_RESOLUTION_INLINE_END \*\/\r?\n/m, "")
+  .replace(/^[ \t]*\/\* HMB_PRODUCTION_SHOT_CODE_BEGIN \*\/[\s\S]*?\/\* HMB_PRODUCTION_SHOT_CODE_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*button\[data-hmb-completed-render\]\{opacity:\.45!important;cursor:default!important;pointer-events:none!important\}\r?\n/m, "")
   .replaceAll(":not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *))", "");
 assert.equal(hash(legacyCss), originalCss, "Native header integration must preserve existing layout, colours and player CSS.");
@@ -84,6 +85,81 @@ try {
       return f;
     };
   }, source);
+
+  const shotCodeNotice = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다.";
+  await page.evaluate(() => {
+    window.codeSnapshot = (mode, shot, revision, stateRevision, code = "", editable = true, name) => {
+      const value = state(mode, shot, revision, stateRevision,
+        { production_shot_code:code, production_shot_code_editable:editable });
+      if (name) {
+        value.shot.name = value.pending_shot.name = name;
+        value.shot_catalog.shots[shot - 1].name = name;
+      }
+      return value;
+    };
+    window.codeFixture = makeFixture(codeSnapshot("only", 0, 6, 20));
+    codeFixture.header.dataset.codeFixture="";
+  });
+  const codeHeader = page.locator("[data-code-fixture]");
+  const codeEditor = page.getByRole("dialog",{name:"샷 번호 입력"});
+  const codeInput = codeEditor.getByRole("textbox",{name:"제작 샷 이름"});
+  const saveCode = () => codeEditor.getByRole("button",{name:"저장",exact:true}).click();
+  const codeWrites = () => page.evaluate(() => codeFixture.writes);
+  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").textContent(),shotCodeNotice);
+  assert.equal(await codeHeader.locator("[data-seedance-shot-number]").textContent(),"Only");
+  await codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true}).click();
+  assert.equal(await codeEditor.locator("form > p").first().textContent(),shotCodeNotice);
+  assert.equal(await codeInput.getAttribute("placeholder"),"e000_s000");
+  for (const invalid of ["", "Shot 1", "e202s079", "e202_s0790", "e202_s079/경로"]) {
+    await codeInput.fill(invalid);
+    await saveCode();
+    assert.equal(await codeEditor.getByRole("alert").textContent(),shotCodeNotice);
+    assert.equal((await codeWrites()).length,0);
+  }
+  await codeInput.fill("E202_S079 배경");
+  await saveCode();
+  const [codeWrite] = await codeWrites();
+  assert.deepEqual(codeWrite.production_shot_code_request,{code:"e202_s079 배경",expected_instance:"a".repeat(32),
+    expected_revision:20,channel_uuid:"",shot_uuid:""});
+  assert.equal(codeWrite.selection_request,undefined);
+  assert.equal(codeWrite.request,undefined);
+  assert.equal(codeWrite.generation.job_id,"job-"+"3".repeat(32));
+  assert.equal(await codeEditor.isVisible(),true,"Editor waits for the canonical engine echo");
+  await page.evaluate(() => codeFixture.update(codeSnapshot("only",0,6,21,"e202_s079 배경")));
+  await codeEditor.waitFor({state:"detached"});
+  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-label]").textContent(),"e202_s079 배경");
+  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").isVisible(),false);
+  await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true}).click();
+  await codeInput.fill("e202_s080 취소 대상");
+  await page.keyboard.press("Escape");
+  await codeEditor.waitFor({state:"detached"});
+  assert.equal((await codeWrites()).length,1,"Cancel leaves the current code unchanged");
+  await codeHeader.getByRole("button",{name:"샷 번호 변경",exact:true}).click();
+  await codeEditor.getByRole("button",{name:"지우기",exact:true}).click();
+  assert.deepEqual((await codeWrites()).at(-1).production_shot_code_request,
+    {code:"",expected_instance:"a".repeat(32),expected_revision:21,channel_uuid:"",shot_uuid:""});
+  await page.evaluate(() => codeFixture.update(codeSnapshot("only",0,6,22)));
+  await codeEditor.waitFor({state:"detached"});
+  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-notice]").isVisible(),true);
+  report.cases.push("production_shot_code_only_validation_save_ack_clear_cancel_preserves_existing_result");
+
+  await page.evaluate(() => codeFixture.update(codeSnapshot("shot",1,7,23,"",true,"e202s079c001-s080c003__")));
+  assert.equal(await codeHeader.locator("[data-seedance-shot-number]").textContent(),"01");
+  await codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true}).click();
+  assert.equal(await codeInput.inputValue(),"e202_s079c001-s080c003__");
+  assert.equal((await codeWrites()).length,2,"A compact legacy suggestion requires confirmation");
+  await saveCode();
+  const scopedWrite = (await codeWrites()).at(-1);
+  assert.deepEqual(scopedWrite.production_shot_code_request,{code:"e202_s079c001-s080c003__",expected_instance:"a".repeat(32),
+    expected_revision:23,channel_uuid:"10000000-0000-4000-8000-000000000002",shot_uuid:"10000000-0000-4000-8000-000000000003"});
+  assert.equal(scopedWrite.shot.name,"e202s079c001-s080c003__","The saved catalog/CGT identity is untouched");
+  await page.evaluate(() => codeFixture.update(codeSnapshot("shot",2,8,24,"e202_s080",false,"e202_s080")));
+  await codeEditor.waitFor({state:"detached"});
+  assert.equal(await codeHeader.getByRole("button",{name:"샷 번호 입력",exact:true}).count(),0);
+  assert.equal(await codeHeader.locator("[data-hmb-production-shot-code-label]").textContent(),"e202_s080");
+  assert.equal(await codeHeader.locator("[data-seedance-shot-number]").textContent(),"02");
+  await page.evaluate(() => codeFixture.cleanup());
+  report.cases.push("production_shot_code_legacy_suggestion_requires_save_exact_scope_and_valid_cgt_is_readonly");
 
   const runStyles = await page.evaluate(() => {
     const value = state(), fixture = makeFixture(value);

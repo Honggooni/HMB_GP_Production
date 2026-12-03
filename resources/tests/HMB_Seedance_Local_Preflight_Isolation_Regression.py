@@ -26,6 +26,8 @@ def node(error=None, *, existing=False):
     value.name = 'Preflight isolated shot'
     value.parameter_values = {}
     value.get_parameter_value = value.parameter_values.get
+    from _hmb_seedance_shot_code_fixture import set_test_shot_code
+    set_test_shot_code(value, t)
     value.parameter_output_values = {'generation_id': 'job-existing', 'generation_status': 'succeeded',
                                     'video_url': 'original.mov', 'VIDEO_OUT': 'original.mov'} if existing else {}
     value._runtime_node_is_live = lambda **kwargs: True
@@ -63,7 +65,7 @@ class LocalPreflightTests(unittest.TestCase):
         value = node()
         active = ('channel', 'shot-3')
         images = {active: ('project:one', 'import:saved', 'project:two')}
-        value._shot_identity = lambda: dict(channel_uuid=active[0], shot_uuid=active[1])
+        value._shot_identity = lambda: dict(channel_uuid=active[0], shot_uuid=active[1], shot_name='e001_s003')
         source = SimpleNamespace(_hmb_render_selected_image_uids=lambda channel, shot: images[(channel, shot)])
         edge = SimpleNamespace(target_node=value, source_node=source, source_parameter=SimpleNamespace(name='SHOT_ASSET_OUT'))
         dag = {}
@@ -223,7 +225,7 @@ class LocalPreflightTests(unittest.TestCase):
 
     def test_accepted_edit_finishes_before_its_shot_locks_for_inference(self):
         value = node()
-        scope = {"channel_uuid": "channel", "shot_uuid": "A"}
+        scope = {"channel_uuid": "channel", "shot_uuid": "A", "shot_name": "e001_s001"}
         value._hmb_requested_edit_shot = scope
         value._hmb_running_edit_shot = None
         value._shot_identity = lambda: dict(scope)

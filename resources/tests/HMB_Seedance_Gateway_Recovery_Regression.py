@@ -130,6 +130,8 @@ class TimedOutCreateBridge(ResponseBridge):
 
 async def run_timed_out_create(bridge):
     node = node_with_checkpoint(task_id="")
+    from _hmb_seedance_shot_code_fixture import set_test_shot_code
+    set_test_shot_code(node, target)
     node._manual_agent_prompt_source = lambda: None  # Text-only fixture has no upstream Agent.
     node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
     node.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)

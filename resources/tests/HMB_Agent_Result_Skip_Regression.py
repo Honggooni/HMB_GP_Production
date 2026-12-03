@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hmb_seedance_clean_ci_stubs import install_clean_ci_griptape_stubs
+from _hmb_seedance_shot_code_fixture import set_test_shot_code
 
 install_clean_ci_griptape_stubs()
 
@@ -200,6 +201,7 @@ def make_generator(source, number: int = 1):
     node._await_submission_result = submit
     node._save_completed_task = save_completed
     node._monotonic = time.monotonic
+    set_test_shot_code(node, seedance_module, f"e001_s{number:03d}")
     return node
 
 

@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "resources/tests")]
 import HMB_Library_Lifecycle_Order_Host_Regression as base
 import HMB_Seedance_Execution_Mode_Host_Regression as host
+from _hmb_seedance_shot_code_fixture import set_test_shot_code
 
 PRODUCTS = ("HMBAgentLibrary.py", "HMBPromptLibrary.py", "HMBSeedanceGeneration.py", "_hmb_shot_routing.py")
 SELECTED_CASES = "all"
@@ -116,6 +117,7 @@ async def exercise(engine, phase, out):
                     draft_action=t.DRAFT_ACTION_OFF, resume_generation_id="").items():
                 node.set_parameter_value(key, value, initial_setup=True)
             node._hmb_commit_seedance_mode(shot["shot_uuid"])
+            set_test_shot_code(node, t, f"e001_s{shot['number']:03d}")
         original_intents = [deepcopy(node.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]) for node in generators]
         exact_sources = {shot["shot_uuid"]: list(shot["selected_source_uids"]) for shot in shots}
         trace = []
@@ -272,6 +274,7 @@ async def exercise(engine, phase, out):
             await run_case("repaired_original_uuid_revalidates_five")
             first._hmb_commit_seedance_mode()
             first._apply_seedance_shot_selection("", fallback_to_available=False)
+            set_test_shot_code(first, t)
             first.set_parameter_value("only_project", "", initial_setup=True)
             first.set_parameter_value("prompt", "Offline direct independent prompt", initial_setup=True)
             routing.reconcile_shot_routing(first)

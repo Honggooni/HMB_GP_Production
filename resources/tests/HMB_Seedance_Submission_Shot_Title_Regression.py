@@ -147,6 +147,23 @@ class SubmissionShotTitleTests(unittest.TestCase):
                 self.assertEqual(opener.capability_paths, [transport.CAP_PATH])
                 self.assertFalse(any("casecard" in call["path"] for call in opener.calls))
 
+    def test_new_casecard_and_submission_share_frozen_code_and_keep_original_catalog(self):
+        node = base.Node()
+        _, params = build(task=t.TASK_TEXT_ONLY)
+        original = deepcopy(params["_hmb_generation_origin"])
+        params["_hmb_production_shot_code"] = "e201_s120c001__"
+        params["_hmb_shot_hierarchy"] = {"channel_uuid": CHANNEL}
+        before = deepcopy(params)
+        with mock.patch.object(node, "get_parameter_value", side_effect=AssertionError("Mutable UI read")):
+            payload = node._build_broker_payload(params)
+            inputs = node._capture_creation_review_inputs(params)
+        card = t._review.public_evidence({"inputs":inputs})
+        expected = {**original, "name":"e201_s120c001__"}
+        self.assertEqual(payload[FIELD], expected)
+        self.assertEqual(card["shot"], expected)
+        self.assertEqual(params["_hmb_generation_origin"], before["_hmb_generation_origin"])
+        self.assertEqual(params["_hmb_shot_hierarchy"], before["_hmb_shot_hierarchy"])
+
     def test_five_concurrent_out_of_order_responses_keep_exact_shot_and_key(self):
         opener = TitleOpener()
         opener.post_barrier = threading.Barrier(5)

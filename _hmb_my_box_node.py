@@ -934,6 +934,18 @@ class MyBoxController:
                 raise ValueError("Select Only and My Box to retrieve this private Task; no production request was sent.")
             cp = self.checkpoint()
             historical_unresolved = bool(cp and cp["stage"] not in {"local_succeeded", "failed", "not_submitted"})
+            if historical_unresolved:
+                # An existing-task click remains retrieval even if its journal settles during lookup.
+                refresh = True
+            resume = str(self.node.get_parameter_value("resume_generation_id") or "").strip()
+            shot_code_error = None
+            if not refresh and not resume:
+                try:
+                    self.node._require_production_shot_code()
+                except ValueError as exc:
+                    # The journal or Final projection may still identify an existing job.
+                    shot_code_error = exc
+            prepare_new = not refresh and not resume and shot_code_error is None
             # Capture every authored input before the first network/disk await.
             # Capability/queue waits must not turn a click into a later edit.
             frozen_params = deepcopy(self._snapshot())
@@ -943,17 +955,16 @@ class MyBoxController:
             # Recovery uses the durable checkpoint/Task, not this legacy value.
             frozen_source = ""
             frozen_action = self.node.get_parameter_value("draft_action")
-            frozen_digest = "" if refresh else self.node._render_authoring_digest()
-            manual_paths = {} if refresh else self.node._selected_manual_reference_paths()
+            frozen_digest = self.node._render_authoring_digest() if prepare_new else ""
+            manual_paths = self.node._selected_manual_reference_paths() if prepare_new else {}
             manual_revision = getattr(self.node, "_hmb_manual_reference_revision", 0)
             if manual_paths:
                 frozen_authoring = self.node._read_render_authoring_digest(draft_action=None)
             if frozen_params["model_id"] != _host(self.node).SEEDANCE_2_5_MODEL_ID:
                 frozen_action = _host(self.node).DRAFT_ACTION_OFF
-            resume = str(self.node.get_parameter_value("resume_generation_id") or "").strip()
             frozen_destination = None
             destination_error = None
-            if not refresh and not resume:
+            if prepare_new:
                 try:
                     frozen_destination = self.node._build_generation_output_destination(draft=True).resolve()
                 except Exception as exc:
@@ -962,6 +973,8 @@ class MyBoxController:
             if not final and self.node._retired_model_recovery_only(cp):
                 refresh = True
             may_create = not refresh and not resume and (not cp or cp.get("stage") in {"local_succeeded", "not_submitted", "failed"})
+            if may_create and not final and shot_code_error is not None:
+                raise shot_code_error
             if may_create and final and frozen_params["model_id"] != _host(self.node).SEEDANCE_2_5_MODEL_ID:
                 raise ValueError("Private Draft final requires Seedance 2.5.")
             if (manual_paths and may_create and
@@ -970,7 +983,7 @@ class MyBoxController:
                     raise ValueError("The selected references changed during verification. Run with the current selection.")
                 await self.node._await_manual_reference_content()
                 frozen_digest = self.node._include_manual_reference_content(frozen_authoring, manual_paths)
-            if may_create and cp.get("render_input_sha256"):
+            if may_create and prepare_new and cp.get("render_input_sha256"):
                 if final and frozen_digest != cp["render_input_sha256"]:
                     raise ValueError("Restore the completed private Draft's original inputs and settings before finalizing.")
             if expected_source_task_id and (not final or _preview_task_id(cp) != expected_source_task_id):
@@ -1057,6 +1070,8 @@ class MyBoxController:
                           or type(projection.get("expires_at")) is not int or time.time() >= projection["expires_at"]):
                         raise ValueError("This private Draft Final is unavailable, expired or already reserved.")
                 if not final or not projection.get("child_task_id"):
+                    if shot_code_error is not None:
+                        raise shot_code_error
                     self._capabilities.require_submission("draft_final" if final else "only")
                     params = frozen_params
                     if destination_error is not None:

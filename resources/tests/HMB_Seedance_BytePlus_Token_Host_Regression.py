@@ -69,6 +69,8 @@ async def exercise(engine):
         assert owner.get_parameter_value(route) == "Griptape Cloud"
         owner.set_parameter_value(route, BYTEPLUS_USE_TOKEN)
         owner._hmb_commit_seedance_mode("")
+        from _hmb_seedance_shot_code_fixture import set_test_shot_code
+        set_test_shot_code(owner, hmb)
         for name, value in (
             ("mode", "Draft"), ("task", "Reference to Video"), ("prompt", "Animate @image1 with @video1."),
             ("ratio", "16:9"), ("duration", 4), ("output_format", "mov"), ("return_last_frame", True),

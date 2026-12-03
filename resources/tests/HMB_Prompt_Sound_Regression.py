@@ -238,7 +238,7 @@ class PromptSoundRegression(unittest.TestCase):
     def test_all_selected_sheet_types_are_available_to_common_and_range_targets(self):
         state = self.speaker_reference_state()
         seed = state["images"][0]
-        types = ["Character", "Prop", "Environment", "Look Reference", ""]
+        types = ["Character", "Character Prop", "Background Prop", "Environment / Background", "Custom / Context", ""]
         sheets = [dict(seed, asset_source_uid=f"sheet-{index}", label="Same sheet.png",
                        image_main_type=types[index % len(types)], image_sub_type="")
                   for index in range(prompt.MAX_IMAGES)]
@@ -257,6 +257,22 @@ class PromptSoundRegression(unittest.TestCase):
         self.assertEqual(prompt._resolved_sound_speakers(normalized, track, lookup), ([{"source": "@image50"}], []))
         overlay["range_enabled"] = True
         self.assertEqual(prompt._resolved_sound_speakers(normalized, track, lookup), ([], [[{"source": "@image50"}]]))
+
+        # Changing a row's purpose must update both menus without renumbering the other slots.
+        sheets[0].update(image_main_type="Look Reference", image_sub_type="Render Style")
+        sheets[1]["image_sub_type"] = "Analysis"
+        state["videos"].extend([
+            {"video_uid": "lighting", "label": "Lighting.mov", "video_main_type": "Scene / Look Reference",
+             "video_sub_type": "Lighting / Look"},
+            {"video_uid": "analysis", "label": "Analysis.mov", "video_sub_type": "Analysis"},
+            {"video_uid": "camera", "label": "Layout.mov", "video_main_type": "Scene / Look Reference",
+             "video_sub_type": "Camera / Layout"},
+        ])
+        state["picker"]["ordered_video_uids"].extend(["lighting", "analysis", "camera"])
+        restored = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+        self.assertEqual([(s["source_id"], s["reference"]) for s in restored["speaker_sources"]],
+                         [(ids[i], f"@image{i+1}") for i in range(2, len(ids))]
+                         + [("preview-id", "@video1"), ("mask-id", "@video2"), ("camera", "@video5")])
 
     def test_multiple_clip_speakers_are_scoped_ordered_and_private_until_resolved(self):
         state = self.speaker_reference_state()

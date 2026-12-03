@@ -269,6 +269,8 @@ class MyBoxNodeTests(unittest.TestCase):
         result=self.send(CreateNodeRequest(node_type='HMBSeedanceGeneration',specific_library_name=self.schema.name,
             node_name=name,metadata={target.SEEDANCE_EXECUTION_MODE_METADATA:intent},create_error_proxy_on_failure=False))
         node=self.configure(self.engine.node_manager.get_node_by_name(result.node_name))
+        from _hmb_seedance_shot_code_fixture import set_test_shot_code
+        set_test_shot_code(node, target)
         values=dict(model_id=target.MODEL_NAME_SEEDANCE_2_5,task=target.TASK_TEXT_ONLY,
             prompt='Private exact {literal} 0 OFF 한국어',resolution='480p',duration=4,output_format='mov',
             generate_audio=False,draft_action=target.DRAFT_ACTION_PREVIEW,only_project=protocol.MY_BOX_LABEL,
@@ -1232,8 +1234,20 @@ class MyBoxNodeTests(unittest.TestCase):
         self.assertEqual(self.checkpoint()['job_id'], cp['job_id'])
         self.assertTrue(self.controller().draft_ui_state()['run_locked'])
         self.assertTrue(self.controller().draft_ui_state()['final_available'])
+    def test_missing_shot_code_blocks_new_private_upload_and_create(self):
+        self.node.metadata.pop(target.PRODUCTION_SHOT_CODES_METADATA)
+        with mock.patch.object(self.node, "_await_manual_reference_content", side_effect=forbidden):
+            self.run_node()
+        self.node._ensure_broker_connected.assert_not_awaited()
+        self.assertEqual(self.backend.created, [])
+        self.assertIn(target.PRODUCTION_SHOT_CODE_REQUIRED, self.node.parameter_output_values["result_details"])
+
     def test_existing_completed_final_child_is_adopted_even_when_new_generation_is_blocked(self):
         self.backend.enable_final(); self.run_node(); original=self.assert_success(); source=self.checkpoint()['job_id']
+        self.node.metadata.pop(target.PRODUCTION_SHOT_CODES_METADATA)
+        self.run_node(final=True)
+        self.assertIn(target.PRODUCTION_SHOT_CODE_REQUIRED, self.node.parameter_output_values["result_details"])
+        self.assertEqual(len(self.backend.created), 1)
         child='job-mybox-'+'f'*32; key='mbx-final-v1-'+source.removeprefix('job-mybox-')
         payload=dict(provider='volcengine_ark',model=target.SEEDANCE_2_5_MODEL_ID,client_request_id=key,hmb_generation_task=target.TASK_TEXT_ONLY)
         self.backend.jobs[child]=dict(self.backend.job(payload,15),task_id=child,job_id=child,

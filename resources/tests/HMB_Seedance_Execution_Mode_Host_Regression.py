@@ -124,6 +124,110 @@ def select(engine, t, node, shot="", *, channel=CHANNEL):
     return value
 
 
+def production_code_request(t, node, code):
+    widget = node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)
+    identity = node._shot_identity()
+    return dict(code=code, expected_instance=widget["execution_mode_instance"],
+                expected_revision=widget["execution_mode_state_revision"],
+                channel_uuid=identity["channel_uuid"], shot_uuid=identity["shot_uuid"])
+
+
+def set_production_code(engine, t, node, request):
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+
+    send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=t.SEEDANCE_SHOT_WIDGET_PARAMETER,
+        value={"production_shot_code_request": request}, initial_setup=False))
+    final = node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)
+    assert "production_shot_code_request" not in final
+    assert final["production_shot_code"] == node._production_shot_code(node._shot_identity())
+    return final["production_shot_code"]
+
+
+def check_production_shot_codes(engine, t, node):
+    notice = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
+    before = authored(t, node)
+    assert node._shot_identity()["shot_name"] == t.SHOT_ONLY_LABEL
+    for invalid in ("", "Shot 1", "e202s079c001__", "e202_s0790", "e202_s079/folder"):
+        assert set_production_code(engine, t, node, production_code_request(t, node, invalid)) == ""
+        try:
+            node._require_production_shot_code()
+        except ValueError as error:
+            assert str(error) == notice
+        else:
+            raise AssertionError(f"Missing or invalid new production code was accepted: {invalid!r}")
+    old_only = production_code_request(t, node, "e202_s079")
+    assert set_production_code(engine, t, node, old_only) == node._require_production_shot_code() == "e202_s079"
+    assert set_production_code(engine, t, node, {**old_only, "code": "e202_s090"}) == "e202_s079"
+    wrong_instance = {**production_code_request(t, node, "e202_s091"), "expected_instance": "stale-editor"}
+    assert set_production_code(engine, t, node, wrong_instance) == "e202_s079"
+
+    cgt_name = "e202_s082c001__"
+    legacy_cgt_name = "e201s071c001__"
+    shots = [*SHOTS[:2], dict(SHOTS[2], name=cgt_name), dict(SHOTS[3], name=legacy_cgt_name), SHOTS[4]]
+    node._hmb_reconcile_shot_routing(catalog(t, shots=shots))
+    first, second, cgt, legacy_cgt = [shot["shot_uuid"] for shot in shots[:4]]
+    select(engine, t, node, first)
+    assert node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)["production_shot_code"] == ""
+    first_request = production_code_request(t, node, "e202_s079c003__")
+    assert set_production_code(engine, t, node, first_request) == "e202_s079c003__"
+    assert node._shot_identity()["shot_name"] == SHOTS[0]["name"]
+    select(engine, t, node, second)
+    assert node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)["production_shot_code"] == ""
+    fresh = production_code_request(t, node, "E202_S080c001-s081c002__")
+    assert set_production_code(engine, t, node, {**fresh, "shot_uuid": first}) == ""
+    assert set_production_code(engine, t, node, fresh) == "e202_s080c001-s081c002__"
+    select(engine, t, node, first)
+    assert node._require_production_shot_code() == "e202_s079c003__"
+    select(engine, t, node, cgt)
+    assert node._shot_identity()["shot_name"] == cgt_name
+    assert not node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)["production_shot_code_editable"]
+    codes_before = deepcopy(node.metadata[t.PRODUCTION_SHOT_CODES_METADATA])
+    assert set_production_code(engine, t, node, production_code_request(t, node, "e202_s099")) == cgt_name
+    assert node._shot_identity()["shot_name"] == cgt_name and node._require_production_shot_code() == cgt_name
+    assert node.metadata[t.PRODUCTION_SHOT_CODES_METADATA] == codes_before == {
+        '["",""]': "e202_s079",
+        json.dumps([CHANNEL, first], separators=(",", ":")): "e202_s079c003__",
+        json.dumps([CHANNEL, second], separators=(",", ":")): "e202_s080c001-s081c002__",
+    }
+    select(engine, t, node, legacy_cgt)
+    legacy_identity = deepcopy(node._shot_identity())
+    assert legacy_identity["shot_name"] == legacy_cgt_name
+    fields = node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)
+    assert fields["production_shot_code_editable"] and fields["production_shot_code"] == ""
+    assert set_production_code(engine, t, node, production_code_request(t, node, legacy_cgt_name)) == ""
+    assert set_production_code(engine, t, node, production_code_request(t, node, "e201_s071c001__")) == "e201_s071c001__"
+    assert node._shot_identity() == legacy_identity
+    assert node._require_production_shot_code() == "e201_s071c001__"
+    select(engine, t, node)
+    assert node._require_production_shot_code() == "e202_s079" and authored(t, node) == before
+    node._hmb_clear_shot_routing_catalog()
+    record("production_shot_code_native_authoring_scopes_and_stale_rejection",
+        editable_scopes=4, canonical_attached_shot_unchanged=True, legacy_cgt_owner_unchanged=True,
+        exact_notice=notice, provider_calls=0)
+
+
+async def check_production_code_before_submission(engine, t, node):
+    for key, value in dict(model_id=t.MODEL_NAME_SEEDANCE_2_5, task=t.TASK_TEXT_ONLY,
+                           prompt="Disposable prompt without an upstream Agent", resolution="480p",
+                           duration=4, only_project=t.project_display_name("superwings12")).items():
+        node.set_parameter_value(key, value, initial_setup=True)
+    select(engine, t, node)
+    with mock.patch.object(node, "_process_generation", new_callable=mock.AsyncMock) as boundary:
+        await node.aprocess()
+        boundary.assert_not_awaited()
+        assert node.parameter_output_values["result_details"] == t.PRODUCTION_SHOT_CODE_REQUIRED
+        assert node.parameter_output_values["was_successful"] is False
+        assert set_production_code(engine, t, node, production_code_request(t, node, "e202_s079")) == "e202_s079"
+        await node.aprocess()
+        boundary.assert_awaited_once()
+        assert set_production_code(engine, t, node, production_code_request(t, node, "")) == ""
+        node.set_parameter_value("resume_generation_id", "job-" + "7" * 32, initial_setup=True)
+        await node.aprocess()
+        assert boundary.await_count == 2, node.parameter_output_values.get("result_details")
+    record("native_new_render_requires_code_and_resume_does_not", guarded_before_submission=True,
+        valid_new_boundary_calls=1, existing_resume_boundary_calls=1, provider_calls=0)
+
+
 def register(engine, modules):
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_text("utf-8-sig"))
@@ -225,6 +329,7 @@ async def exercise(engine, phase, out):
                 assert isinstance(node, t.HMBSeedanceGeneration), name
                 assert node.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] == wanted["intent"]
                 assert node.metadata["preserved_literal"] == wanted["literal"]
+                assert node.metadata.get(t.PRODUCTION_SHOT_CODES_METADATA, {}) == wanted["production_codes"]
                 assert authored(t, node) == wanted["authored"], (name, authored(t, node), wanted["authored"])
                 if wanted["authored"]["values"]["duration"] == -1:
                     assert node.get_parameter_by_name("duration").ui_options["simple_dropdown"] == list(t.DURATION_STORAGE_CHOICES)
@@ -243,6 +348,10 @@ async def exercise(engine, phase, out):
                     stream.write(json.dumps(observation, ensure_ascii=False) + "\n")
                 if wanted["intent"]["mode"] == "only":
                     assert first["execution_mode"] == actual == "only", observation
+                    if wanted["production_codes"]:
+                        assert first["production_shot_code"] == node._require_production_shot_code() == "e202_s079"
+                        assert len(wanted["production_codes"]) == 4
+                        record("native_cold_restore_retains_per_scope_production_shot_codes", scopes=4)
                 else:
                     # Actual native source discovery can advance its private
                     # catalog between two reads. Both first snapshots must keep
@@ -307,6 +416,7 @@ async def exercise(engine, phase, out):
             only.set_parameter_value(key, value, initial_setup=True)
         assert only._hmb_seedance_execution_mode() == "only" and not only._hmb_shot_channel_subscription()["enabled"]
         record("metadata_before_late_quartet_keeps_only")
+        check_production_shot_codes(engine, t, only)
         generators = []
         for number, shot in enumerate(SHOTS, 1):
             node = create(f"Mode Shot {number}", "shot", shot)
@@ -387,7 +497,8 @@ async def exercise(engine, phase, out):
         record("project_only_keeps_saved_auto_and_validates_audio_only", providers=0)
         all_nodes = [only, *generators, target, legacy, automatic]
         expected = {n.name: dict(intent=deepcopy(n.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]),
-            literal=deepcopy(n.metadata["preserved_literal"]), authored=authored(t, n)) for n in all_nodes}
+            literal=deepcopy(n.metadata["preserved_literal"]), authored=authored(t, n),
+            production_codes=deepcopy(n.metadata.get(t.PRODUCTION_SHOT_CODES_METADATA, {}))) for n in all_nodes}
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
         await asend(engine, SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=serialized,
             file_name=saved.stem, file_path=str(saved), display_name="Offline explicit-mode fixture"))
@@ -411,6 +522,8 @@ async def exercise(engine, phase, out):
         gen = create("Blocked Only")
         for key, value in dict(model_id=t.MODEL_NAME_SEEDANCE_2_5, task=t.TASK_TEXT_ONLY, prompt="", only_project="까투리8", resolution="480p").items():
             gen.set_parameter_value(key, value, initial_setup=True)
+        select(engine, t, gen)
+        assert set_production_code(engine, t, gen, production_code_request(t, gen, "e202_s084")) == "e202_s084"
         manager_result = send(engine, CreateNodeRequest(node_type="HMBAgentLibrary", specific_library_name=schema.name,
             node_name="Shared HMB Manager", initial_setup=True, create_error_proxy_on_failure=False))
         manager = engine.node_manager.get_node_by_name(manager_result.node_name)
@@ -482,6 +595,7 @@ async def exercise(engine, phase, out):
             send(engine, DeleteConnectionRequest(**edge))
         record("native_standard_and_ordinary_prompt_inputs_allowed_without_execution")
         check_connected_only_agent(engine, t, agents, gen)
+        await check_production_code_before_submission(engine, t, create("Production Code Admission"))
 
 
 def run_phase(phase, out, *, workspace=None, exercise_flow=None, use_standard=True, expected_cases=()):

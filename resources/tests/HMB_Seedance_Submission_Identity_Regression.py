@@ -133,6 +133,8 @@ def _run_regression(isolated_root):
 
     async def verify_bad_create(response):
         item = node()
+        from _hmb_seedance_shot_code_fixture import set_test_shot_code
+        set_test_shot_code(item, target)
         item._submission_start_is_authorized = lambda **kwargs: True
         item._output_file = SimpleNamespace(build_file=lambda: object(), _default_filename="output.mp4")
         item._get_parameters = lambda: {"resume_generation_id": "", "model_id": target.SEEDANCE_2_5_MODEL_ID, target.TASK_PARAMETER: target.TASK_TEXT_ONLY,
