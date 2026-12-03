@@ -87,6 +87,15 @@ async def exercise(engine):
         assert native._get_parameters()["reference_images"][1].value.endswith("/b.png")
         assert native._get_parameters()["reference_videos"] == ["https://media.example.net/clip.mp4?k=example"]
         assert native._get_parameters()["reference_audio"][0].value.endswith("/sound.wav")
+        assert values["prompt"] == params["prompt"]
+        override = "Keep the face matte during the reaction. Retain the sign text {{SIGN}}."
+        finish = "Apply glow to the character's face."
+        shot = {**params, "prompt": override, "_hmb_generation_mode": "shot", "_hmb_finish_look_out": finish}
+        shot_values = owner._managed_stock_values(shot)
+        shot_wire = await stock_node(owner, shot_values)._build_payload()
+        assert shot_wire["content"][0]["text"] == shot_values["prompt"]
+        assert shot_values["prompt"].count(override) == shot_values["prompt"].count(finish) == 1
+        assert "follow that Prompt direction for the affected subject, property and interval" in shot_values["prompt"]
         for task, prompt, duration, roles, operation in (
             ("Text Only", "Animate a tree.", 4, [], None),
             ("First/Last Frame", "Animate a transition.", 4, ["first_frame", "last_frame"], None),

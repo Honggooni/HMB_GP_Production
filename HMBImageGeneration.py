@@ -53,7 +53,7 @@ from _hmb_image_generation import (
     JOB_PENDING_STATUSES, MAX_IMAGE_BYTES, prepare_invocation, validate_image_bytes,
     BUILTIN_IMAGE_MODEL_PROFILES, CAPABILITIES_SCHEMA, model_defaults, parse_capabilities,
     serialize_option_schema, serialize_option_spec,
-    GOOGLE_NATIVE_CONTRACT, image_job_failure_message,
+    GOOGLE_NATIVE_CONTRACT, NANO_BANANA_21_ID, image_job_failure_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,10 @@ _PARAM_MODES = {ParameterMode.INPUT, ParameterMode.PROPERTY}
 _MODEL_SETTINGS_SCHEMA = "hmb-image-model-settings-v1"
 _CORE_SETTINGS = ("task", "ratio", "image_size", "output_format")
 _BUILTIN_PROFILES = {item.provider + "/" + item.model_id: item for item in BUILTIN_IMAGE_MODEL_PROFILES}
+_NANO_BANANA_21_KEY = "google/" + NANO_BANANA_21_ID
+_NANO_BANANA_21_LABEL = "나노바나나 2.1"
+_FIXED_MODEL_LABELS = {key: item.display_name for key, item in _BUILTIN_PROFILES.items()}
+_FIXED_MODEL_LABELS[_NANO_BANANA_21_KEY] = _NANO_BANANA_21_LABEL
 
 
 class HMBImageGeneration(SuccessFailureNode):
@@ -108,10 +112,9 @@ class HMBImageGeneration(SuccessFailureNode):
         # Native Options has no separate value/label mapping. Keep the original
         # serializable model_id for saved workflows, input edges and transport;
         # this property-only view displays names without changing that identity.
-        self._add_choice("image_model", "Nano Banana Pro",
-            [item.display_name for item in BUILTIN_IMAGE_MODEL_PROFILES], "Image Model",
+        self._add_choice("image_model", "Nano Banana Pro", list(_FIXED_MODEL_LABELS.values()), "Image Model",
             allowed_modes={ParameterMode.PROPERTY}, serializable=False)
-        self._add_choice("model_id", "google/gemini-3-pro-image", list(_BUILTIN_PROFILES), "Model ID",
+        self._add_choice("model_id", "google/gemini-3-pro-image", list(_FIXED_MODEL_LABELS), "Model ID",
             hide=True, hide_property=True)
         self._add_choice("task", "text-to-image", ["text-to-image", "image-to-image"], "Task")
         self.add_parameter(ParameterString(name="prompt", default_value="", multiline=True,
@@ -352,17 +355,35 @@ class HMBImageGeneration(SuccessFailureNode):
         for model in capabilities.models:
             self._cached_profiles[model.provider + "/" + model.model_id] = model
         self._update_model_choices()
+        self._select_model_ui(str(self.get_parameter_value("model_id")))
+
+    def _publish_selected_model_status(self, key: str) -> None:
+        capabilities = self._capabilities
+        if key == _NANO_BANANA_21_KEY:
+            active = next((model for model in capabilities.models
+                if model.provider == "google" and model.model_id == NANO_BANANA_21_ID), None) if capabilities else None
+            if active is None or not capabilities.enabled or not active.enabled or not active.credential_ready:
+                self._publish("broker_status", "나노바나나 2.1 · Broker 모델 활성화 및 API 키 확인 필요")
+                return
+        if capabilities is None:
+            self._publish("broker_status", "Server image adapter / API key registration pending")
+            return
         ready = [model for model in capabilities.models if model.enabled and model.credential_ready]
         names = ", ".join(model.display_name for model in ready)
         self._publish("broker_status", f"Ready: {names}" if capabilities.enabled and ready else
             "Maintenance queue: acceptance only; generation will be revalidated after reopening"
             if getattr(capabilities, "_queue_admission", None) is not None else
             "Image generation not ready: server adapter or provider key registration pending")
-        self._select_model_ui(str(self.get_parameter_value("model_id")))
+
+    def _catalogue_model_keys(self) -> list[str]:
+        models = self._capabilities.models if self._capabilities is not None else BUILTIN_IMAGE_MODEL_PROFILES
+        keys = [item.provider + "/" + item.model_id for item in models]
+        if _NANO_BANANA_21_KEY not in keys:
+            keys.append(_NANO_BANANA_21_KEY)
+        return keys
 
     def _update_model_choices(self) -> None:
-        models = self._capabilities.models if self._capabilities is not None else BUILTIN_IMAGE_MODEL_PROFILES
-        self._set_choices("model_id", [item.provider + "/" + item.model_id for item in models])
+        self._set_choices("model_id", self._catalogue_model_keys())
         self._sync_model_label()
 
     def _sync_model_label(self) -> None:
@@ -372,18 +393,17 @@ class HMBImageGeneration(SuccessFailureNode):
             # Legacy saved node-element metadata may restore its former visible
             # ID dropdown. Keep those input edges and values, show one selector.
             canonical.update_ui_options({"hide": True, "hide_property": True})
-        models = self._capabilities.models if self._capabilities is not None else BUILTIN_IMAGE_MODEL_PROFILES
         selected = str(self.get_parameter_value("model_id"))
-        keys = [item.provider + "/" + item.model_id for item in models]
+        keys = self._catalogue_model_keys()
         if selected not in keys:
             keys.append(selected)  # Preserve offline/future saved selections.
         names = {}
         for key in keys:
-            profile = _BUILTIN_PROFILES.get(key) or self._model_profile(key)
-            names[key] = profile.display_name if profile is not None else key
+            profile = self._model_profile(key)
+            names[key] = _FIXED_MODEL_LABELS.get(key, profile.display_name if profile is not None else key)
         # Provider-supplied duplicate names must not select the wrong model.
-        # Reserve the two built-in names for their exact provider/model IDs.
-        reserved = {item.display_name: key for key, item in _BUILTIN_PROFILES.items()}
+        # Reserve the curated names for their exact provider/model IDs.
+        reserved = {name: key for key, name in _FIXED_MODEL_LABELS.items()}
         labels = {}
         for key, name in names.items():
             label = name
@@ -605,8 +625,11 @@ class HMBImageGeneration(SuccessFailureNode):
             self._active_option_parameters = active
             self._selected_model = key
             self._sync_model_label()
+            self._publish_selected_model_status(key)
+            native_ui = key in _BUILTIN_PROFILES or (key == _NANO_BANANA_21_KEY and profile is not None
+                and profile.provider_request_contract == GOOGLE_NATIVE_CONTRACT)
             for parameter_name in ("task", "output_format"):
-                (self.hide_parameter_by_name if key in _BUILTIN_PROFILES else self.show_parameter_by_name)(parameter_name)
+                (self.hide_parameter_by_name if native_ui else self.show_parameter_by_name)(parameter_name)
             # Reuse other models' controls, but discard superseded descriptors
             # of this model after hiding them. Schema refreshes stay bounded.
             for name, binding in tuple(self._option_bindings.items()):
@@ -822,7 +845,7 @@ class HMBImageGeneration(SuccessFailureNode):
         return inputs, refs, output
 
     @staticmethod
-    def _options_for_capabilities(capabilities: Any, inputs: dict[str, Any]) -> dict[str, Any]:
+    def _options_for_capabilities(capabilities: Any, inputs: dict[str, Any], *, has_references: bool) -> dict[str, Any]:
         """Preserve the old request shape for unchanged native Google defaults.
 
         An old Broker cannot implement new controls. Explicit non-defaults and
@@ -832,6 +855,17 @@ class HMBImageGeneration(SuccessFailureNode):
         inputs = deepcopy(inputs)
         models = [item for item in capabilities.models
             if item.provider == inputs["provider"] and item.model_id == inputs["model_id"]]
+        if inputs["provider"] == "google" and inputs["model_id"] == NANO_BANANA_21_ID:
+            if not models:
+                raise ImageGenerationError("나노바나나 2.1 모델이 현재 Broker에 등록되지 않았습니다.", code="IMAGE_MODEL_REQUIRED")
+            model = models[0]
+            if not capabilities.enabled or not model.enabled:
+                raise ImageGenerationError("나노바나나 2.1 모델이 현재 Broker에서 비활성화되어 있습니다.", code="IMAGE_MODEL_DISABLED")
+            if not model.credential_ready:
+                raise ImageGenerationError("나노바나나 2.1 모델의 Broker API 키가 준비되지 않았습니다.", code="IMAGE_CREDENTIAL_NOT_READY")
+            if model.provider_request_contract == GOOGLE_NATIVE_CONTRACT:
+                inputs.update(task="image-to-image" if has_references else "text-to-image",
+                    output_format="native", provider_request_contract=GOOGLE_NATIVE_CONTRACT)
         if len(models) == 1 and not models[0].option_schema_revision:
             profile = _BUILTIN_PROFILES.get(inputs["provider"] + "/" + inputs["model_id"])
             defaults = {spec.name: spec.default for spec in profile.options} if profile else {}
@@ -986,7 +1020,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 if not self._is_live(token):
                     return
                 self._apply_capabilities(caps, origin)
-                frozen_inputs = self._options_for_capabilities(caps, inputs)
+                frozen_inputs = self._options_for_capabilities(caps, inputs, has_references=bool(refs))
                 # Check native support before resolving any remote reference.
                 if frozen_inputs.get("provider_request_contract") and not any(
                         model.provider == inputs["provider"] and model.model_id == inputs["model_id"]

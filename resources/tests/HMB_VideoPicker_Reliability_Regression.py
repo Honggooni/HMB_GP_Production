@@ -728,7 +728,7 @@ assert next(
 picker_manifest = next(item for item in manifest["nodes"] if item["class_name"] == "HMBVideoPickerLibrary")
 prompt_manifest = next(item for item in manifest["nodes"] if item["class_name"] == "HMBPromptLibrary")
 assert picker_manifest["metadata"]["width"] == 1400
-assert prompt_manifest["metadata"]["width"] == 1490
+assert prompt_manifest["metadata"]["width"] == prompt.PROMPT_START_WIDTH
 assert picker_manifest["metadata"]["height"] == 360
 # Both palette metadata and the constructed node must supply the same geometry.
 prompt_metadata = prompt_manifest["metadata"]

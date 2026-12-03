@@ -350,7 +350,8 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.capability_calls, 1)
         self.node.set_parameter_value("model_id", "future-provider/future-model")
         self.assertEqual(self.backend.capability_calls, 1, "Selecting a cached model repeated network discovery")
-        self.assertEqual(self.node._choices["model_id"].choices, ["google/gemini-3-pro-image", "future-provider/future-model"])
+        self.assertEqual(self.node._choices["model_id"].choices, ["google/gemini-3-pro-image",
+            "future-provider/future-model", "google/gemini-nano-banana-2.1"])
         self.run_node()
         self.assert_success()
         payload = self.backend.created[0].payload()
@@ -398,7 +399,7 @@ class PersonalImageNodeTests(unittest.TestCase):
 
     def test_model_display_names_keep_exact_saved_and_wire_ids(self):
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
-        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2"])
+        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2", "나노바나나 2.1"])
         canonical = self.node.get_parameter_by_name("model_id")
         self.assertTrue(canonical.hide)
         self.assertTrue(canonical.hide_property)
@@ -421,6 +422,49 @@ class PersonalImageNodeTests(unittest.TestCase):
             self.assertEqual(self.backend.created[-1].payload()["model"], model)
             self.assertEqual(self.backend.created[-1].payload()["provider"], "google")
             calls = self.backend.capability_calls
+
+    def test_nano_banana_21_retains_exact_choice_and_requires_live_readiness(self):
+        model_id = "gemini-nano-banana-2.1"
+        label = "나노바나나 2.1"
+        self.node.set_parameter_value("image_model", label)
+        self.authored()
+        self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
+        self.assertEqual(self.backend.capability_calls, 0)
+        self.node = self.reopen_options_node(self.node)
+        self.assertEqual(self.node.get_parameter_value("image_model"), label)
+        self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
+        self.assertIn("활성화 및 API 키 확인 필요", self.node.parameter_output_values["broker_status"])
+
+        raw = deepcopy(LEGACY_RAW_CAPABILITIES)
+        model = dict(raw["models"][0], model_id=model_id, display_name="Broker-provided model name")
+        for candidate, expected in ((None, "등록되지 않았습니다"), (dict(model, enabled=False), "비활성화"),
+                (dict(model, credential_ready=False), "API 키가 준비되지 않았습니다")):
+            with self.subTest(candidate=candidate):
+                self.backend.capabilities = protocol.parse_capabilities(raw if candidate is None else
+                    dict(raw, models=[*raw["models"], candidate]))
+                with mock.patch.object(self.node, "_prepare_references", side_effect=AssertionError("Model is unavailable")) as prepare:
+                    self.run_node()
+                    prepare.assert_not_called()
+                self.assertFalse(self.backend.created)
+                self.assertIn(expected, self.node.get_parameter_value("result_details"))
+                self.assertIn(label, self.node._choices["image_model"].choices)
+                self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
+
+        for native in (False, True):
+            with self.subTest(native=native):
+                advertised = dict(raw, models=[dict(model, option_schema={"schema": protocol.OPTION_SCHEMA,
+                    "revision": "fixture-nano-banana-21", "properties": {}})])
+                self.backend.capabilities = protocol.parse_capabilities(native_contract(advertised) if native else advertised)
+                self.run_node(action="connect")
+                self.assertEqual(self.node.get_parameter_value("image_model"), label)
+                self.assertIn("Ready:", self.node.parameter_output_values["broker_status"])
+                self.run_node()
+                self.assert_success()
+                payload = self.backend.created[-1].payload()
+                self.assertEqual((payload["provider"], payload["model"]), ("google", model_id))
+                self.assertEqual(payload.get("provider_request_contract"), protocol.GOOGLE_NATIVE_CONTRACT if native else None)
+                self.assertEqual(payload["output_format"], "native" if native else "png")
+        self.assertEqual(len(self.backend.created), 2)
 
     def test_model_labels_preserve_per_model_options_and_saved_reopen(self):
         self.backend.capabilities = option_capabilities()

@@ -25,10 +25,12 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 SCHEMA = "hmb-sound-library-snapshot"
 VERSION = 1
 ROLES = ("Dialogue", "SFX", "Ambience", "Music")
+DEFAULT_ROLE = "Dialogue"
 PURPOSES = ("reference", "mix", "both")
 EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".aac", ".aif", ".aiff", ".ogg"})
 REFERENCE_EXTENSIONS = frozenset({".wav", ".mp3"})
 MAX_TRACKS = 64
+MAX_SPEAKER_BINDINGS = 64
 MAX_CATALOG_FILES = 20000
 MAX_SOURCE_BYTES = 1024 * 1024 * 1024
 DEFAULT_PROJECTS_ROOT = os.environ.get("HMB_IMAGE_PROJECTS_ROOT") or "P:/projects"
@@ -457,27 +459,69 @@ def make_sound_track(root: str | Path, relative: str, *, channel_uuid: str = "",
     path = _source_path(root, relative)
     identity = media_signature(path)
     info = _prepared_sound_info(path, identity)
-    role = next((r for r in ROLES if r.casefold() in [p.casefold() for p in Path(relative).parts[:-1]]), "SFX")
     return {"instance_id": str(uuid5(NAMESPACE_URL, source_uid(root, relative) + "\n" + channel_uuid + "\n" + shot_uuid)),
         "source_uid": source_uid(root, relative), "relative_path": relative, "path": str(path), "media_signature": identity,
-        "name": path.stem, "role": role, "purpose": "both" if path.suffix.casefold() in REFERENCE_EXTENSIONS else "mix",
+        "name": path.stem, "role": DEFAULT_ROLE, "purpose": "both" if path.suffix.casefold() in REFERENCE_EXTENSIONS else "mix",
         "transcript": "", "target": "", "in_seconds": 0.0, "out_seconds": None, "start_seconds": 0.0,
         "gain_db": 0.0, "enabled": True, "loop": False, "lipsync": False, **info,
         "channel_uuid": channel_uuid, "shot_uuid": shot_uuid}
 
 
-def normalize_sound_ranges(value: Any, duration: float = 86400) -> list[dict[str, float]]:
+_SOUND_RANGE_TIMES = ("start_seconds", "in_seconds", "out_seconds")
+
+
+def normalize_sound_speaker_binding(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict) or value.get("kind") not in ("image", "video"):
+        return None
+    kind = value["kind"]
+    source = value.get("source_id")
+    source = source.strip() if isinstance(source, str) else ""
+    if not source or len(source) > 512:
+        return None
+    color = value.get("color")
+    return {"kind": kind, "source_id": source,
+            "color": color.strip()[:64] if kind == "video" and isinstance(color, str) else ""}
+
+
+def normalize_sound_speaker_bindings(value: Any) -> list[dict[str, str] | None]:
+    """Keep authored target slots, including repeated sheets and explicit blanks."""
+    bindings = []
+    seen_videos = set()
+    for raw in (value if isinstance(value, list) else [])[:MAX_SPEAKER_BINDINGS]:
+        binding = normalize_sound_speaker_binding(raw)
+        if binding and binding["kind"] == "video":
+            key = (binding["source_id"], binding["color"])
+            if key in seen_videos:
+                continue
+            seen_videos.add(key)
+        bindings.append(binding)
+    return bindings
+
+
+def normalize_sound_ranges(value: Any, duration: float = 86400) -> list[dict[str, Any]]:
     if not isinstance(value, list) or not 1 <= len(value) <= 64:
         raise SoundError("SOUND_INVALID_TIMING", "음원 한 개에 1~64개 구간을 지정하세요.")
     result = []
     for item in value:
-        if not isinstance(item, dict) or any(key not in item or item[key] is None for key in ("start_seconds", "in_seconds", "out_seconds")):
+        if not isinstance(item, dict) or any(key not in item or item[key] is None for key in _SOUND_RANGE_TIMES):
             raise SoundError("SOUND_INVALID_TIMING", "샷 시작과 원본 시작·끝을 입력하세요.")
-        clip = {key: _number(item[key]) for key in ("start_seconds", "in_seconds", "out_seconds")}
+        clip = {key: _number(item[key]) for key in _SOUND_RANGE_TIMES}
         if not clip["in_seconds"] < clip["out_seconds"] <= duration + 1e-6:
             raise SoundError("SOUND_INVALID_TIMING", "음원 구간의 시작과 끝이 원본 길이 안에 있어야 합니다.")
+        # Missing means inherit the track selection. An explicit invalid or
+        # cleared selection cannot silently redirect the clip to that fallback.
+        if "speaker_bindings" in item:
+            clip["speaker_bindings"] = normalize_sound_speaker_bindings(item["speaker_bindings"])
+        elif "speaker_binding" in item:
+            clip["speaker_binding"] = normalize_sound_speaker_binding(item["speaker_binding"])
         result.append(clip)
     return result
+
+
+def public_sound_ranges(clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project timing and order without exposing saved visual source identifiers."""
+    return [{"range_number": i, **{key: clip[key] for key in _SOUND_RANGE_TIMES}}
+            for i, clip in enumerate(clips, 1)]
 
 
 def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
@@ -539,7 +583,7 @@ def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
             raise SoundError("SOUND_SHOT_MISMATCH", "사운드의 프로젝트·샷 연결이 일치하지 않습니다.")
         if not site and _text(row.get("path")) and absolute_path(row["path"]) != path:
             raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "사운드 원본 경로가 프로젝트와 일치하지 않습니다.")
-        role, purpose = row.get("role", "SFX"), row.get("purpose", "both")
+        role, purpose = row.get("role", DEFAULT_ROLE), row.get("purpose", "both")
         if role not in ROLES or purpose not in PURPOSES:
             raise SoundError("SOUND_ROLE_INVALID", "사운드 역할·사용 용도를 확인하세요.")
         duration = _number(row.get("duration_seconds"), low=0.000001)
@@ -555,6 +599,8 @@ def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
             "gain_db": _number(row.get("gain_db"), low=-60, high=12), "enabled": _boolean(row.get("enabled"), True),
             "loop": _boolean(row.get("loop"), False), "lipsync": _boolean(row.get("lipsync"), False), "duration_seconds": duration,
             "channel_uuid": row_channel, "shot_uuid": shot})
+        if "prompt" in row:
+            output[-1]["prompt"] = _text(row["prompt"], 20000, literal=True)
         if "ranges" in row:
             output[-1]["ranges"] = normalize_sound_ranges(row["ranges"], duration)
     preparation_error = value.get("preparation_error", "")
@@ -608,8 +654,10 @@ def public_sound_directions(snapshot: Any, *, channel_uuid: str = "", shot_uuid:
             mix_index += 1
             token = "@mix" + str(mix_index)
         result.append({"audio": token, **{key: row[key] for key in ("name", "role", "purpose", "transcript", "target", "in_seconds", "out_seconds", "start_seconds", "gain_db", "loop", "lipsync")}})
+        if "prompt" in row:
+            result[-1]["prompt"] = row["prompt"]
         if "ranges" in row:
-            result[-1]["ranges"] = [dict(range_number=i, **clip) for i, clip in enumerate(row["ranges"], 1)]
+            result[-1]["ranges"] = public_sound_ranges(row["ranges"])
     return result
 
 

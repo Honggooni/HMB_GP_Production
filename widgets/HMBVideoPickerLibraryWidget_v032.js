@@ -3436,8 +3436,8 @@ function normalizeVideo(item, catalogIndex = 0) {
     delete normalized.selection_order;
   }
   normalized.created_at_ms = Math.max(0, Math.floor(Number(item.created_at_ms || item.created_at || 0)));
-  normalized.source_fps = Math.max(0, Number(item.source_fps || 0));
-  normalized.output_fps = Math.max(0, Number(item.output_fps || 0));
+  normalized.source_fps = hmbPositiveVideoValue(item.source_fps);
+  normalized.output_fps = hmbPositiveVideoValue(item.output_fps);
   normalized.source_frame_count = Math.max(0, Math.round(Number(item.source_frame_count || 0)));
   normalized.output_frame_count = Math.max(0, Math.round(Number(item.output_frame_count || 0)));
   normalized.decoded_frame_count = Math.max(0, Math.round(Number(item.decoded_frame_count || item.output_frame_count || item.source_frame_count || 0)));
@@ -3465,7 +3465,7 @@ function normalizeVideoFrameMetadata(value, fallbackSlot = 1) {
     : {};
   const slotMatch = clean(raw.video_slot).match(/(\d+)/);
   const slot = clamp(slotMatch ? Number(slotMatch[1]) : fallbackSlot, 1, HMB_PICKER_MAX_SELECTED_VIDEOS);
-  const fps = Math.max(0, Number(raw.fps || raw.source_fps || raw.output_fps || 0));
+  const fps = hmbPositiveVideoValue(raw.fps, raw.source_fps, raw.output_fps);
   const frameCount = Math.max(0, Math.round(Number(
     raw.frame_count
     || raw.decoded_frame_count
@@ -3951,23 +3951,24 @@ export function hmbPickerToolsSourceAssets(state) {
 }
 const hmbPickerToolsAssets = hmbPickerToolsSourceAssets;
 
+function hmbPositiveVideoValue(...values) {
+  for (const value of values) {
+    const parts = typeof value === "string" ? value.split("/") : [];
+    const number = parts.length === 2 ? Number(parts[0]) / Number(parts[1]) : Number(value);
+    if (Number.isFinite(number) && number > 0) return number;
+  }
+  return 0;
+}
+
 // Display-only: use each input's own metadata, never the last Maya scene's
 // timing or the duration of a different video retained in the shared player.
 function hmbPickerVideoLength(asset) {
-  const positive = (...values) => {
-    for (const value of values) {
-      const parts = typeof value === "string" ? value.split("/") : [];
-      const number = parts.length === 2 ? Number(parts[0]) / Number(parts[1]) : Number(value);
-      if (Number.isFinite(number) && number > 0) return number;
-    }
-    return 0;
-  };
   const item = asset || {}, frame = item.frame_metadata || {}, player = item.video_metadata || {};
-  const fps = positive(item.output_fps, frame.fps, item.source_fps, item.frame_rate, item.fps, player.frame_rate);
-  const frames = positive(item.decoded_frame_count, item.output_frame_count, frame.frame_count,
+  const fps = hmbPositiveVideoValue(item.output_fps, frame.fps, item.source_fps, item.frame_rate, item.fps, player.frame_rate);
+  const frames = hmbPositiveVideoValue(item.decoded_frame_count, item.output_frame_count, frame.frame_count,
     item.source_frame_count, item.frame_count, player.frame_count, player.nb_frames);
-  const seconds = positive(item.output_duration_seconds, frame.duration_seconds,
-    item.source_duration_seconds, item.duration_seconds, item.duration, player.duration_seconds,
+  const seconds = hmbPositiveVideoValue(item.output_duration_seconds, frame.duration_seconds,
+    item.source_duration_seconds, item.duration_seconds, item.duration, player.duration_seconds, player.duration,
     fps && frames ? frames / fps : 0);
   return { fps, frames: frames ? Math.round(frames) : null, seconds: seconds || null };
 }
@@ -9574,12 +9575,10 @@ function hmbVideoAssetTitle(item, catalogIndex) {
 }
 
 function hmbVideoAssetDetails(item) {
-  const fps = Math.max(0, Number(item?.output_fps || item?.source_fps || item?.frame_metadata?.fps || 0));
-  const frames = Math.max(0, Number(item?.output_frame_count || item?.source_frame_count || item?.frame_metadata?.frame_count || 0));
-  const seconds = Math.max(0, Number(item?.output_duration_seconds || item?.source_duration_seconds || item?.frame_metadata?.duration_seconds || (fps > 0 ? frames / fps : 0)));
-  const minutes = Math.floor(seconds / 60);
-  const remainder = Math.floor(seconds % 60);
-  const duration = seconds > 0 ? `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : "--:--";
+  const { seconds } = hmbPickerVideoLength(item);
+  const hundredths = Math.round(seconds * 100);
+  const duration = seconds === null ? "--:--" :
+    `${String(Math.floor(hundredths / 100)).padStart(2, "0")}:${String(hundredths % 100).padStart(2, "0")}`;
   const width = Math.max(0, Number(item?.output_width || item?.frame_metadata?.width || item?.frame_metadata?.resolution?.width || 0));
   const height = Math.max(0, Number(item?.output_height || item?.frame_metadata?.height || item?.frame_metadata?.resolution?.height || 0));
   return `${duration}${width && height ? ` · ${width}×${height}` : ""}`;
@@ -9617,7 +9616,7 @@ function hmbVideoAssetCardHtml(item, catalogIndex, order, selectionFull, tr, loc
     <button type="button" class="video-asset-delete" data-delete-video-uid="${escapeHtml(uid)}" aria-label="${escapeHtml(`${title}: ${tr.deleteVideoAsset}`)}" ${locked ? "disabled" : ""}>×</button>
     <div class="video-asset-copy" data-toggle-video-uid="${escapeHtml(uid)}" role="button" tabindex="${blocked || locked ? "-1" : "0"}" aria-disabled="${blocked || locked ? "true" : "false"}" aria-label="${escapeHtml(`${title}: ${selectionLabel}`)}">
       <b class="video-asset-title" title="${escapeHtml(title)}">${escapeHtml(title)}</b>
-      <div class="video-asset-details">${escapeHtml(hmbVideoAssetDetails(item))}</div>
+      <div class="video-asset-details" title="${tr === TEXT.ko ? "영상 길이 (초:1/100초)" : "Duration (seconds:hundredths)"}">${escapeHtml(hmbVideoAssetDetails(item))}</div>
     </div>
   </article>`;
 }

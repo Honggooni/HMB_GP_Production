@@ -1400,23 +1400,30 @@ def _sw_retarget_and_wrap(fields: dict) -> tuple[bool, bool]:
     return retarget, wrap
 
 
-def _sw_text_only_fields(machine: str, media: dict) -> dict:
-    """Recognize a complete paired text-only job. Unknown or declared sources stay untouched."""
-    if media.get("images") != [] or media.get("videos") != [] or media.get("audios"):
-        return {}
+def _paired_prompt_directions(machine: str) -> tuple[dict, dict]:
+    """Read job and authored text sections from a host-verified Prompt envelope."""
     lines = machine.splitlines()
     job_header, field_header = "HMB JOB DATA (JSON):", "USER DESCRIPTION DATA (JSON):"
     if lines.count(job_header) != 1 or lines.count(field_header) != 1:
-        return {}
+        return {}, {}
     try:
         job = json.loads(lines[lines.index(job_header) + 1])
         fields = json.loads(lines[lines.index(field_header) + 1])
     except (IndexError, ValueError, RecursionError):
+        return {}, {}
+    if not isinstance(job, dict) or job.get("schema") != "hmb-public-job-data" or not isinstance(fields, dict):
+        return {}, {}
+    return job, fields
+
+
+def _sw_text_only_fields(machine: str, media: dict) -> dict:
+    """Recognize a complete paired text-only job. Unknown or declared sources stay untouched."""
+    if media.get("images") != [] or media.get("videos") != [] or media.get("audios"):
         return {}
-    if (not isinstance(job, dict) or job.get("schema") != "hmb-public-job-data"
-            or job.get("images") != [] or job.get("videos") != []
-            or any(job.get(key) for key in ("audios", "sound_direction", "control_only_bindings", "frame_ranges"))
-            or not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values())):
+    job, fields = _paired_prompt_directions(machine)
+    if (job.get("images") != [] or job.get("videos") != []
+            or any(job.get(key) for key in ("audios", "sound_direction", "sound_prompt", "control_only_bindings", "frame_ranges"))
+            or not all(isinstance(v, str) for v in fields.values())):
         return {}
     return fields
 
@@ -1782,6 +1789,27 @@ def _paired_screen_text_lines(machine_prompt: str) -> set[str]:
         return set()
     preserved = data.get("PRESERVED_TEXT") if isinstance(data, dict) else None
     return {line.strip() for line in preserved.splitlines()} if isinstance(preserved, str) else set()
+
+
+def _has_paired_authored_direction(machine_prompt: str) -> bool:
+    job, fields = _paired_prompt_directions(machine_prompt)
+
+    def has_text(values):
+        return any(isinstance(value, str) and value.strip() for value in values)
+
+    if has_text((*fields.values(), job.get("sound_direction"), job.get("sound_prompt"))):
+        return True
+    for group, names in (
+        ("images", ("custom_look_instruction", "custom_source_type")),
+        ("videos", ("custom_source_type", "custom_control_role", "keep_out")),
+        ("audios", ("prompt", "transcript")),
+    ):
+        rows = job.get(group)
+        if isinstance(rows, list) and any(
+            isinstance(row, dict) and has_text(row.get(name) for name in names) for row in rows
+        ):
+            return True
+    return False
 
 
 def _contains_exact_policy_text(
@@ -6590,23 +6618,39 @@ class HMBAgentLibrary(_BaseAgent):
         parent_getter = getattr(super(), "get_parameter_list_value", None)
         if normalized_name in {"tools", "rulesets"} and len(getattr(self, "_hmb_shot_slots", {})) > 1:
             parent_getter = lambda key: self._hmb_slot_native_list_value(key)
-        if (normalized_name != "rulesets" or not self._hmb_rules_active
-                or bool(getattr(self, "_hmb_policy_omitted", False))):
-            return parent_getter(name) if callable(parent_getter) else []
-        project_name, shot_name = self._hmb_ruleset_names
-        if not project_name or not shot_name or project_name == shot_name:
-            raise RuntimeError("HMBAgentLibrary sealed rule scope is unavailable.")
         caller_rulesets = parent_getter(name) if callable(parent_getter) else []
+        if normalized_name != "rulesets" or not self._hmb_rules_active:
+            return caller_rulesets
+        return self._hmb_runtime_rulesets(caller_rulesets)
+
+    def _hmb_runtime_rulesets(self, caller_rulesets: Any) -> Any:
+        if getattr(self, "_hmb_policy_omitted", False):
+            if not _has_paired_authored_direction(self._hmb_runtime_prompt):
+                return caller_rulesets
+            added_rulesets = [{
+                "name": "Prompt creative priority",
+                "rules": [
+                    "Follow the current Prompt's explicitly authored creative direction, including its sound direction. "
+                    "For the same subject, property and interval, it takes precedence over conflicting earlier or inferred "
+                    "creative guidance. Keep compatible directions and source bindings. Preserve exact quotations and "
+                    "the text explicitly marked for literal use as content.",
+                ],
+            }]
+        else:
+            project_name, shot_name = self._hmb_ruleset_names
+            if not project_name or not shot_name or project_name == shot_name:
+                raise RuntimeError("HMBAgentLibrary sealed rule scope is unavailable.")
+            added_rulesets = [
+                {"name": project_name, "rules": list(self._hmb_policy_rules)},
+                {"name": shot_name, "rules": list(self._hmb_binding_rules)},
+            ]
         if caller_rulesets in (None, ""):
             merged_rulesets = []
         elif isinstance(caller_rulesets, (list, tuple)):
             merged_rulesets = list(caller_rulesets)
         else:
             merged_rulesets = [caller_rulesets]
-        merged_rulesets.extend([
-            {"name": project_name, "rules": list(self._hmb_policy_rules)},
-            {"name": shot_name, "rules": list(self._hmb_binding_rules)},
-        ])
+        merged_rulesets.extend(added_rulesets)
         return merged_rulesets
 
     def get_parameter_value(self, name: str):
@@ -7907,12 +7951,8 @@ class _HMBAgentShotExecution(HMBAgentLibrary):
 
     def get_parameter_list_value(self, name):
         values = copy.deepcopy(self.parameter_values.get(name) or [])
-        if str(name).casefold() == "rulesets" and self._hmb_rules_active and not self._hmb_policy_omitted:
-            project, shot = self._hmb_ruleset_names
-            if not project or not shot or project == shot:
-                raise RuntimeError("HMBAgentLibrary sealed rule scope is unavailable.")
-            values.extend([{"name": project, "rules": list(self._hmb_policy_rules)},
-                           {"name": shot, "rules": list(self._hmb_binding_rules)}])
+        if str(name).casefold() == "rulesets" and self._hmb_rules_active:
+            return self._hmb_runtime_rulesets(values)
         return values
 
     def _load_hmb_rules(self):

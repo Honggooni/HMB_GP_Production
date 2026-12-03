@@ -9742,8 +9742,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "HMB FINISH LOOK — APPLY AFTER THE RESOLVED GLOBAL LOOK (VERBATIM)\n"
             f"{finish}\n\n"
             "HMB FINAL RENDER RULES\n"
-            "Apply the verbatim Finish Look block after the resolved Global Look and before "
-            "final rendering. It may affect only Character Beauty. "
+            "Apply compatible Finish Look values after the resolved Global Look and before "
+            "final rendering. Where a Finish Look value conflicts with an explicit creative "
+            "direction from the current Prompt in the resolved shot instruction, follow that "
+            "Prompt direction for the affected subject, property and interval. Finish Look "
+            "may affect only Character Beauty. "
             "Apply Character Beauty exclusively to character-owned surfaces, including the "
             "face, body, hair, costume, and character materials; never apply it to the "
             "background, environment, sky, ground, set dressing, independent props, FX, or "
@@ -9753,7 +9756,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "composition. Preserve the resolved character's facial structure, feature "
             "placement, proportions, silhouette, material boundaries, markings, and "
             "asymmetries through authored expressions, deformation, perspective, and "
-            "occlusion. Apply the user's stated brightness, saturation, glow, diffusion, "
+            "occlusion. Apply the compatible brightness, saturation, glow, diffusion, "
             "and other Beauty values inside that scope while retaining those design "
             "features. Character-surface soft focus affects optical treatment only; "
             "continue the resolved subject and camera motion and source timing."
@@ -14015,6 +14018,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 + json.dumps(params["_hmb_analysis_video_references"], ensure_ascii=False, separators=(",", ":"))
                 + "\nThese attached videos supply reference evidence for the Agent's Shot direction. "
                   "Their origin in VideoPicker or analysis does not assign approved-playblast or primary shot-control authority. "
+                  "Follow current Prompt directions wherever reference evidence suggests a conflicting creative choice. "
                   "Preserve explicitly authored source roles, targets and timing. Analysis observations are incorporated "
                   "in the Agent's direction only when supplied; attachment alone does not imply completed analysis.")
         bindings = params.get("_hmb_sound_reference_bindings") or []

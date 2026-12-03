@@ -161,6 +161,8 @@ image_sub_type_choices_for_main_type = _hmb.image_sub_type_choices_for_main_type
 image_taxonomy_wire_pair = _hmb.image_taxonomy_wire_pair
 image_taxonomy_payload = _hmb.image_taxonomy_payload
 WIDGET_PARAMETER_NAME = "HMB_UI_STATE"
+_PROMPT_NODE_RESIZE_COMMAND = "__hmb_prompt_node_resize__"
+_PROMPT_NODE_MAX_RESIZE = 6000
 _ANALYSIS_SUB_TYPE = "Analysis"
 PICKER_INPUT_PARAMETER_NAME = "PICKER_IN"
 IMAGE_ASSET_INPUT_PARAMETER_NAME = "IMAGE_ASSET_IN"
@@ -200,8 +202,8 @@ GROUP_START_HEIGHTS = {
     "imageSources": 490,
     "imageText": 210,
     "videoSources": 180,
-    "soundSources": 180,
-    "videoText": 190,
+    "soundSources": 222,
+    "videoText": 210,
 }
 GROUP_MIN_HEIGHTS = {
     "imageSources": 490,
@@ -217,10 +219,10 @@ PROMPT_DASHBOARD_FIXED_HEIGHT = 133
 PROMPT_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0
 # Fresh nodes include the Sound card; positive saved shell dimensions and
 # authored inner group heights remain independent of the new defaults.
-PROMPT_START_WIDTH = 1490
-PROMPT_MANAGER_HEADER_TABS_HEIGHT = 68 + 44 + 24
-PROMPT_START_BOTTOM_PADDING = 25
-PROMPT_START_HEIGHT = GROUP_START_TOTAL_HEIGHT + PROMPT_DASHBOARD_FIXED_HEIGHT + PROMPT_MANAGER_HEADER_TABS_HEIGHT + PROMPT_START_BOTTOM_PADDING
+PROMPT_START_WIDTH = 1470
+# Initial room for the native header, Shot tabs and shell padding.
+PROMPT_START_SHELL_EXTRA_HEIGHT = 115
+PROMPT_START_HEIGHT = GROUP_START_TOTAL_HEIGHT + PROMPT_DASHBOARD_FIXED_HEIGHT + PROMPT_START_SHELL_EXTRA_HEIGHT
 PROMPT_MIN_HEIGHT = sum(GROUP_MIN_HEIGHTS.values()) + PROMPT_DASHBOARD_FIXED_HEIGHT
 GROUP_MAX_HEIGHT = 6000
 KEEP_OUT_TEXTAREA_MIN_HEIGHT = 34
@@ -4761,6 +4763,8 @@ def _normalize_state(state: Dict[str, Any]) -> Dict[str, Any]:
         "sound_sources": _normalize_prompt_sound_sources(state.get("sound_sources")),
         "sound_overlays": _normalize_sound_overlays(state.get("sound_overlays")),
         "sound_direction": _verbatim_text(state.get("sound_direction"))[:20000],
+        **({"sound_prompt": _verbatim_text(state["sound_prompt"])[:20000]}
+           if isinstance(state.get("sound_prompt"), str) else {}),
         "sound_connection": {key: copy.deepcopy(value) for key, value in
             (state.get("sound_connection") if isinstance(state.get("sound_connection"), dict) else {}).items()
             if key in {"enabled", "project_id", "revision", "error"}},
@@ -4781,7 +4785,7 @@ def _normalize_state(state: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-_PROMPT_SOUND_FIELDS = ("role", "purpose", "transcript", "target", "in_seconds", "out_seconds",
+_PROMPT_SOUND_FIELDS = ("role", "purpose", "transcript", "prompt", "target", "in_seconds", "out_seconds",
                        "start_seconds", "gain_db", "enabled", "loop", "lipsync", "ranges")
 _PROMPT_AUDIO_SUB_TYPES = ("Apply", "Ignore", "Analysis")
 
@@ -4795,19 +4799,22 @@ _SOUND_RANGE_CUE = re.compile(
 )
 
 
-def _apply_sound_range_cues(snapshot, shot, direction):
-    if not direction or not any(row.get("ranges") for row in snapshot["tracks"]):
+def _apply_sound_range_cues(snapshot, shot, selected_tracks, common_prompt):
+    tracks = [row for row in selected_tracks if row["enabled"]]
+    if not any(row.get("ranges") for row in tracks):
         return
-    tracks = [row for row in snapshot["tracks"] if row["enabled"] and
-              (row["channel_uuid"], row["shot_uuid"]) == (shot["channel_uuid"], shot["shot_uuid"])]
+    directions = [(None, common_prompt), *((row, row.get("prompt", "")) for row in tracks)]
+    cues = [(owner, match) for owner, direction in directions for line in direction.splitlines()
+            if (match := _SOUND_RANGE_CUE.fullmatch(line.strip())) is not None]
+    if not cues:
+        return
     tokens = _hmb_sound.public_sound_directions(snapshot, channel_uuid=shot["channel_uuid"], shot_uuid=shot["shot_uuid"])
     by_token = {token["audio"]: row for token, row in zip(tokens, tracks)}
-    for line in direction.splitlines():
-        match = _SOUND_RANGE_CUE.fullmatch(line.strip())
-        if not match:
-            continue
+    for owner, match in cues:
         token, number, word, seconds, shift = match.groups()
-        row = by_token.get(token.lower()) if token else (tracks[0] if len(tracks) == 1 else None)
+        row = by_token.get(token.lower()) if token else (owner or (tracks[0] if len(tracks) == 1 else None))
+        if owner is not None and row is not owner:
+            raise _hmb_sound.SoundError("SOUND_RANGE_TARGET", "이 지시는 같은 음원의 구간만 변경할 수 있습니다.")
         if row is None:
             raise _hmb_sound.SoundError("SOUND_RANGE_TARGET", "구간 지시 앞에 현재 샷의 음원 번호를 입력하세요. 예: @audio1 2번 구간을 0.5초 늦게 시작")
         if not row.get("ranges"):
@@ -4820,19 +4827,6 @@ def _apply_sound_range_cues(snapshot, shot, direction):
         if not 0 <= start <= 86400:
             raise _hmb_sound.SoundError("SOUND_INVALID_TIMING", "지시를 적용한 구간 시작 위치가 샷 타이밍 범위를 벗어났습니다.")
         clip["start_seconds"] = round(start, 9)
-
-
-def _normalize_sound_speaker_binding(value: Any) -> Dict[str, str] | None:
-    if not isinstance(value, dict) or value.get("kind") not in ("image", "video"):
-        return None
-    kind = value["kind"]
-    source = value.get("source_id")
-    source = source.strip() if isinstance(source, str) else ""
-    if not source or len(source) > 512:
-        return None
-    color = value.get("color")
-    return {"kind": kind, "source_id": source,
-            "color": color.strip()[:64] if kind == "video" and isinstance(color, str) else ""}
 
 
 def _sound_speaker_sources(state: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -4874,21 +4868,68 @@ def _sound_speaker_sources(state: Dict[str, Any]) -> List[Dict[str, Any]]:
     return sources
 
 
-def _resolved_sound_speaker(state: Dict[str, Any], audio: Dict[str, Any]) -> Dict[str, str]:
-    if audio.get("purpose") not in ("reference", "both"):
-        return {}
-    binding = state["sound_overlays"].get(audio["instance_id"], {}).get("speaker_binding")
+def _sound_speaker_lookup(state: Dict[str, Any]) -> Dict[tuple[str, str], Dict[str, Any] | None]:
+    sources = {}
+    for source in state["speaker_sources"]:
+        key = (source["kind"], source["source_id"])
+        sources[key] = None if key in sources else source
+    return sources
+
+
+def _resolve_sound_speaker(sources, binding: Dict[str, str] | None) -> Dict[str, str] | None:
     if not binding:
-        return {}
-    matches = [source for source in state["speaker_sources"]
-               if (source["kind"], source["source_id"]) == (binding["kind"], binding["source_id"])]
-    if len(matches) != 1:
-        return {}
-    source = matches[0]
+        return None
+    source = sources.get((binding["kind"], binding["source_id"]))
+    if source is None:
+        return None
     color = binding["color"]
     if source["is_mask"]:
-        return {"source": source["reference"], "mask_color": color} if color in source["colors"] else {}
-    return {"source": source["reference"]} if not color else {}
+        return {"source": source["reference"], "mask_color": color} if color in source["colors"] else None
+    return {"source": source["reference"]} if not color else None
+
+
+def _authored_sound_bindings(record: Dict[str, Any]) -> list[Dict[str, str] | None]:
+    if "speaker_bindings" in record:
+        return record["speaker_bindings"]
+    return [record["speaker_binding"]] if "speaker_binding" in record else []
+
+
+def _resolved_sound_speakers(state, audio, sources) -> tuple[list[Dict[str, str]], list[list[Dict[str, str]]]]:
+    if audio.get("purpose") not in ("reference", "both"):
+        return [], []
+    fallback = _authored_sound_bindings(state["sound_overlays"].get(audio["instance_id"], {}))
+    clips = audio.get("ranges", [])
+    overrides = ["speaker_bindings" in clip or "speaker_binding" in clip for clip in clips]
+
+    def resolve(bindings):
+        return [result for binding in bindings if (result := _resolve_sound_speaker(sources, binding)) is not None]
+
+    inherited = resolve(fallback)
+    if any(overrides):
+        return [], [resolve(_authored_sound_bindings(clip)) if explicit else inherited
+                    for clip, explicit in zip(clips, overrides)]
+    return inherited, []
+
+
+def _sound_speaker_fields(speakers: list[Dict[str, str]], *, range_target: bool = False) -> Dict[str, Any]:
+    if len(speakers) > 1:
+        return {"speaker_references": speakers}
+    if speakers or range_target:
+        return {"speaker_reference": speakers[0] if speakers else None}
+    return {}
+
+
+def _common_sound_prompt(state: Dict[str, Any], rows: list[Dict[str, Any]]) -> tuple[str, str]:
+    # The shared direction is shown only in the lowest stable track ID.
+    # Editing or clearing that row's replacement suppresses the shared text.
+    owner = min(rows, key=lambda row: row["instance_id"], default={})
+    if "prompt" in owner:
+        return "", ""
+    if "sound_prompt" in state:
+        return "sound_prompt", state["sound_prompt"]
+    if state.get("sound_direction"):
+        return "sound_direction", state["sound_direction"]
+    return "", ""
 
 
 def _prompt_audio_sub_type(row: Dict[str, Any]) -> str:
@@ -4924,13 +4965,15 @@ def _normalize_sound_overlays(value: Any) -> Dict[str, Any]:
                 elif type(item) in {int, float} and math.isfinite(item):
                     row[field] = item
             elif isinstance(item, str):
-                row[field] = item[:20000 if field == "transcript" else 512]
+                row[field] = item[:20000 if field in {"transcript", "prompt"} else 512]
         subtype = raw.get("audio_sub_type")
         if subtype in _PROMPT_AUDIO_SUB_TYPES:
             row["audio_sub_type"] = subtype
             row.pop("enabled", None)
-        if "speaker_binding" in raw:
-            binding = _normalize_sound_speaker_binding(raw["speaker_binding"])
+        if "speaker_bindings" in raw:
+            row["speaker_bindings"] = _hmb_sound.normalize_sound_speaker_bindings(raw["speaker_bindings"])
+        elif "speaker_binding" in raw:
+            binding = _hmb_sound.normalize_sound_speaker_binding(raw["speaker_binding"])
             if raw["speaker_binding"] is None or binding:
                 row["speaker_binding"] = binding
         if row:
@@ -4940,12 +4983,24 @@ def _normalize_sound_overlays(value: Any) -> Dict[str, Any]:
 
 def _normalize_prompt_sound_sources(value: Any) -> List[Dict[str, Any]]:
     allowed = ("instance_id", "source_uid", "name", "audio", "duration_seconds", *_PROMPT_SOUND_FIELDS)
-    return [
-        {**{key: copy.deepcopy(row[key]) for key in allowed if key in row},
-         "audio_sub_type": _prompt_audio_sub_type(row)}
-        for row in (value if isinstance(value, list) else [])[:_hmb_sound.MAX_TRACKS]
-        if isinstance(row, dict) and isinstance(row.get("instance_id"), str)
-    ]
+    sources = []
+    for row in (value if isinstance(value, list) else [])[:_hmb_sound.MAX_TRACKS]:
+        if not isinstance(row, dict) or not isinstance(row.get("instance_id"), str):
+            continue
+        source = {key: copy.deepcopy(row[key]) for key in allowed if key in row and key != "ranges"}
+        source.setdefault("role", _hmb_sound.DEFAULT_ROLE)
+        source["audio_sub_type"] = _prompt_audio_sub_type(row)
+        if "ranges" in row:
+            try:
+                clips = [] if row["ranges"] == [] else _hmb_sound.normalize_sound_ranges(row["ranges"])
+            except _hmb_sound.SoundError:
+                # This is an editor preview cache. Execution obtains timing
+                # anew from the connected Sound snapshot and authored overlay.
+                pass
+            else:
+                source["ranges"] = [dict(range_number=i, **clip) for i, clip in enumerate(clips, 1)]
+        sources.append(source)
+    return sources
 
 
 def _prompt_document_key(shot: Any) -> str:
@@ -4990,7 +5045,7 @@ def _prompt_authoring_sync_fingerprint(value: Any) -> str:
 def _prompt_document_intent_fingerprint(value: Any) -> str:
     state = _normalize_state(value if isinstance(value, dict) else _parse_state(value))
     return _canonical_sha256({"document": _prompt_document_key(state.get("shot")),
-        **{key: state.get(key) for key in ("images", "videos", "text", "sound_overlays", "sound_direction", _SOURCE_INTENT_FALLBACKS_KEY)}})
+        **{key: state.get(key) for key in ("images", "videos", "text", "sound_overlays", "sound_direction", "sound_prompt", _SOURCE_INTENT_FALLBACKS_KEY)}})
 
 
 def _prompt_same_authoring_write(previous: Any, incoming: Any) -> bool:
@@ -5434,6 +5489,10 @@ def _merge_prompt_revision_axes(
         source["analysis_generated_text"] = copy.deepcopy(authored_ui["analysis_generated_text"])
     source["sound_overlays"] = copy.deepcopy(authored_ui.get("sound_overlays", {}))
     source["sound_direction"] = authored_ui.get("sound_direction", "")
+    if "sound_prompt" in authored_ui:
+        source["sound_prompt"] = authored_ui["sound_prompt"]
+    else:
+        source.pop("sound_prompt", None)
     # These fields are also authored only by the Prompt dashboard. In
     # particular, carrying the selected Shot from the newer UI axis prevents a
     # fast Shot 1 -> Shot 2 choice from being repainted by an overlapping Shot
@@ -10111,9 +10170,10 @@ def _add_selected_mask_targets(state: dict, job: dict) -> None:
         selections.extend((row["marker_color"], row["target_id"], "", "")
                           for row in job["control_only_bindings"] if row["video"] == token)
         for audio in job.get("audios", []):
-            speaker = audio.get("speaker_reference", {})
-            if speaker.get("source") == token:
-                selections.append((speaker.get("mask_color", ""), "", "", audio["audio"]))
+            for item in (audio, *audio.get("ranges", [])):
+                for speaker in item.get("speaker_references", [item.get("speaker_reference")]):
+                    if speaker and speaker.get("source") == token:
+                        selections.append((speaker.get("mask_color", ""), "", "", audio["audio"]))
 
         targets = []
         for color, target, asset, reference in selections:
@@ -10153,20 +10213,29 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
         state, active_images, active_videos, control_only_bindings,
         excluded_video_slots,
     )
-    sound_rows = [row for row in state.get("sound_sources", [])
+    sound_sources = state.get("sound_sources", [])
+    sound_rows = [row for row in sound_sources
                   if row.get("enabled") is True and row["audio_sub_type"] == "Apply"]
     if sound_rows:
         # These are authored directions, never a claim that audio was heard.
         job_data["audios"] = []
+        speaker_sources = _sound_speaker_lookup(state)
         for row in sound_rows:
             record = {key: copy.deepcopy(row[key]) for key in
-                      ("audio", "name", *_PROMPT_SOUND_FIELDS) if key in row}
-            if speaker := _resolved_sound_speaker(state, row):
-                record["speaker_reference"] = speaker
+                      ("audio", "name", *_PROMPT_SOUND_FIELDS) if key in row and key != "ranges"}
+            if "prompt" in record:
+                record.pop("transcript", None)  # A free-form instruction is not verbatim dialogue.
+            speakers, clip_speakers = _resolved_sound_speakers(state, row, speaker_sources)
+            record.update(_sound_speaker_fields(speakers))
+            if "ranges" in row:
+                record["ranges"] = _hmb_sound.public_sound_ranges(row["ranges"])
+                for clip, targets in zip(record["ranges"], clip_speakers):
+                    clip.update(_sound_speaker_fields(targets, range_target=True))
             job_data["audios"].append(record)
         job_data["connections"]["sound"] = True
-    if state.get("sound_direction"):
-        job_data["sound_direction"] = state["sound_direction"]
+    common_field, common_prompt = _common_sound_prompt(state, sound_sources)
+    if common_field:
+        job_data[common_field] = common_prompt
     _add_selected_mask_targets(state, job_data)
     fx_timing_contract = _build_fx_timing_source_contract(
         state,
@@ -10281,13 +10350,20 @@ def _build_user_readable_prompt_package(state: Dict[str, Any]) -> str:
                   if row.get("enabled") is True and row["audio_sub_type"] == "Apply"]
     if sound_rows:
         lines.append("SOUND SOURCE:")
+        speaker_sources = _sound_speaker_lookup(state)
         for row in sound_rows:
             summary = [_public_single_line(row.get("audio")),
                        _public_single_line(row.get("name")), _public_single_line(row.get("role"))]
-            if speaker := _resolved_sound_speaker(state, row):
+            speakers, clip_speakers = _resolved_sound_speakers(state, row, speaker_sources)
+            for speaker in speakers:
                 summary.append("Speaker reference: " + speaker["source"])
                 if color := speaker.get("mask_color"):
                     summary.append("Mask color: " + color)
+            for index, targets in enumerate(clip_speakers, 1):
+                for speaker in targets:
+                    summary.append(f"Range {index} speaker: {speaker['source']}")
+                    if color := speaker.get("mask_color"):
+                        summary.append("Mask color: " + color)
             lines.append(" / ".join(summary))
         lines.append("")
     return _compile_prompt_with_budget(lines)
@@ -11217,6 +11293,7 @@ class HMBPromptLibrary(DataNode):
         if snapshot["channel_uuid"] != shot["channel_uuid"]:
             raise _hmb_sound.SoundError("SOUND_SHOT_MISMATCH", "사운드 라이브러리와 Prompt의 샷 채널을 확인하세요.")
         overlays = _normalize_sound_overlays(state.get("sound_overlays"))
+        selected_tracks = []
         for row in snapshot["tracks"]:
             if row["channel_uuid"] == shot["channel_uuid"] and row["shot_uuid"] == shot["shot_uuid"]:
                 row.update(copy.deepcopy(overlays.get(row["instance_id"], {})))
@@ -11224,7 +11301,9 @@ class HMBPromptLibrary(DataNode):
                     row.pop("ranges", None)
                     row.update(start_seconds=0, in_seconds=0, out_seconds=None)
                 row["enabled"] = _prompt_audio_sub_type(row) == "Apply"
-        _apply_sound_range_cues(snapshot, shot, state.get("sound_direction"))
+                selected_tracks.append(row)
+        _, common_prompt = _common_sound_prompt(state, selected_tracks)
+        _apply_sound_range_cues(snapshot, shot, selected_tracks, common_prompt)
         return _hmb_sound.normalize_sound_snapshot(snapshot)
 
     def _apply_sound_source(self, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -11248,6 +11327,10 @@ class HMBPromptLibrary(DataNode):
                     preview = dict(snapshot, tracks=[dict(row, enabled=True)])
                     direction = _hmb_sound.public_sound_directions(preview, channel_uuid=shot["channel_uuid"], shot_uuid=shot["shot_uuid"])[0]
                     direction["audio"] = ""  # Disabled cards never claim a model slot.
+                for view_clip, saved_clip in zip(direction.get("ranges", []), row.get("ranges", [])):
+                    for key in ("speaker_bindings", "speaker_binding"):
+                        if key in saved_clip:
+                            view_clip[key] = copy.deepcopy(saved_clip[key])
                 direction.update(instance_id=row["instance_id"],
                     source_uid=row["source_uid"], enabled=row["enabled"], duration_seconds=row["duration_seconds"],
                     audio_sub_type=_prompt_audio_sub_type({**row, **overlays.get(row["instance_id"], {})}))
@@ -12119,7 +12202,7 @@ class HMBPromptLibrary(DataNode):
     @staticmethod
     def _hmb_manual_rebind_authored(state: Dict[str, Any]) -> Dict[str, Any]:
         authored = {key: copy.deepcopy(state.get(key)) for key in
-            ("images", "videos", "text", "sound_overlays", "sound_direction", "shot_documents", _SOURCE_INTENT_FALLBACKS_KEY)}
+            ("images", "videos", "text", "sound_overlays", "sound_direction", "sound_prompt", "shot_documents", _SOURCE_INTENT_FALLBACKS_KEY)}
         # ``present`` is derived again when a formerly independent row gains
         # a Shot scope. It is not a user-authored value or rebind authority.
         for field in ("images", "videos"):
@@ -12329,7 +12412,7 @@ class HMBPromptLibrary(DataNode):
         # all those proofs again through _hmb_prompt_shot_document.
         shot = state.get("shot") or {}
         payload = {key: state.get(key) for key in (
-            "images", "videos", "text", "sound_sources", "sound_overlays", "sound_direction", _SOURCE_INTENT_FALLBACKS_KEY)}
+            "images", "videos", "text", "sound_sources", "sound_overlays", "sound_direction", "sound_prompt", _SOURCE_INTENT_FALLBACKS_KEY)}
         # Renaming/re-numbering a catalog entry changes no authored model input.
         payload["shot"] = {key: shot.get(key) for key in ("channel_uuid", "shot_uuid", "selected_source_uids")}
         return _canonical_sha256(payload)
@@ -13670,6 +13753,37 @@ class HMBPromptLibrary(DataNode):
         except Exception:
             return False
 
+    def _hmb_apply_prompt_section_resize(self, command: dict[str, Any]) -> None:
+        """Persist the section drag through the current canvas's native metadata."""
+        height = command.get("height")
+        if type(height) is not int or not 0 < height <= _PROMPT_NODE_MAX_RESIZE:
+            return
+        try:
+            from griptape_nodes.retained_mode.events.node_events import SetNodeMetadataRequest
+            from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+            engine = GriptapeNodes.get_instance()
+            workflow = engine.current_workflow_or_none()
+            if workflow is None or engine.node_manager.get_node_by_name_in(workflow, self.name) is not self:
+                return
+            recorded = self.metadata.get("size")
+            size = dict(recorded) if isinstance(recorded, dict) else {}
+            if size.get("height") == height:
+                return
+            width = size.get("width")
+            if type(width) not in {int, float} or not math.isfinite(width) or width <= 0:
+                measured_width = command.get("width")
+                size["width"] = (
+                    measured_width if type(measured_width) is int and 0 < measured_width <= _PROMPT_NODE_MAX_RESIZE
+                    else PROMPT_START_WIDTH
+                )
+            size["height"] = height
+            result = workflow.handle_request(SetNodeMetadataRequest(node_name=self.name, metadata={"size": size}))
+            if not result.succeeded():
+                _LOGGER.warning("HMB Prompt section resize could not update native node metadata")
+        except Exception as exc:
+            _diagnostic_exception("HMB Prompt native section resize failed", exc)
+
     @hmb_binding_mutation
     def set_parameter_value(
         self,
@@ -13710,6 +13824,26 @@ class HMBPromptLibrary(DataNode):
                 return
         if is_widget_write and _is_retired_analysis_pick(value):
             return
+        resize_request = None
+        resize_shot_key = None
+        if is_widget_write and (
+            (isinstance(value, dict) and _PROMPT_NODE_RESIZE_COMMAND in value)
+            or (isinstance(value, str) and _PROMPT_NODE_RESIZE_COMMAND in value)
+        ):
+            incoming = _parse_state(value)
+            if _PROMPT_NODE_RESIZE_COMMAND in incoming:
+                incoming = dict(incoming)
+                command = incoming.pop(_PROMPT_NODE_RESIZE_COMMAND)
+                value = incoming if isinstance(value, dict) else _json_dumps(incoming)
+                revisions = self._widget_revision_pair(incoming)
+                if (
+                    not initial_setup
+                    and isinstance(command, dict)
+                    and revisions
+                    and revisions[1] > self._hmb_last_accepted_widget_revisions[1]
+                ):
+                    resize_request = command
+                    resize_shot_key = _prompt_document_key(incoming.get("shot"))
         if (is_widget_write and not initial_setup and not getattr(self, "_hmb_ui_syncing", False)
                 and not getattr(self, "_hmb_compact_route_syncing", False)
                 and self._hmb_apply_manual_rebind(value)):
@@ -13756,6 +13890,12 @@ class HMBPromptLibrary(DataNode):
             value = self._hmb_filter_prompt_widget_write(value)
             self._hmb_check_locked_prompt_documents(value)
             before = _parse_state(getattr(self, "_hmb_last_accepted_widget_state", "")) or self._current_state()
+            if resize_request is not None and (
+                _prompt_document_key(before.get("shot")) != resize_shot_key
+                or _prompt_document_key(_parse_state(value).get("shot")) != resize_shot_key
+            ):
+                self._restore_accepted_widget_state()
+                return
             if before.get("image_link_notices"):
                 after = _normalize_state(value if isinstance(value, dict) else _parse_state(value))
                 if _prompt_document_key(before["shot"]) == _prompt_document_key(after["shot"]):
@@ -13817,6 +13957,8 @@ class HMBPromptLibrary(DataNode):
             if is_widget_write:
                 self._hmb_widget_write_in_progress = False
             self._hmb_ui_only_widget_write = previous_ui_only_write
+        if guarded_widget_write and emit_change and resize_request is not None:
+            self._hmb_apply_prompt_section_resize(resize_request)
         if (
             not initial_setup
             or param_name

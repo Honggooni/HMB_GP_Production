@@ -317,14 +317,14 @@ def valid_params(*, prompt: str = "") -> dict[str, Any]:
 
 
 # Finish Look is an optional sixth same-Shot sidecar. Resolution keeps the
-# Agent/user prompt opaque and carries canonical Beauty bytes separately. The
-# Broker payload alone wraps them after the resolved Shot instruction and
-# before one fixed final-render guard, so no Agent/LLM can rewrite the finish.
+# Agent/user prompt opaque and carries canonical Beauty bytes separately. Both
+# request routes place those values after resolved direction, inside a guard
+# that gives explicit Prompt directions priority on overlapping scope.
 finish_value = finish_snapshot()
 finish_instruction = finish_value["finish_look_out"]
 finish = FinishSource(finish_value)
 finish_node = generator(image, picker, finish=finish)
-authored_prompt = "  Exact Agent instruction\nKeep authored Kodak 2383 film grain. 새벽의 차가운 응답.\n "
+authored_prompt = '  Exact Agent instruction\nKeep authored Kodak 2383 film grain. No glow on the face. "새벽의 차가운 응답."\n '
 finish_resolved = finish_node._resolve_exact_shot_generation_inputs(
     valid_params(prompt=authored_prompt)
 )
@@ -354,6 +354,7 @@ assert submitted_prompt.startswith("HMB RESOLVED SHOT INSTRUCTION\n" + authored_
 assert submitted_prompt.count(authored_prompt) == 1
 assert "Apply Character Beauty exclusively to character-owned surfaces" in submitted_prompt
 assert "never apply it to the background, environment" in submitted_prompt
+assert "follow that Prompt direction for the affected subject, property and interval" in submitted_prompt
 for retired_filter_effect in (
     "Filter Application",
     "film-stock color and tonal response",
@@ -1980,6 +1981,7 @@ assert all_media["_hmb_analysis_video_references"] == [
     {"shot_reference": "@video1", "provider_reference": "@video1", "usage": "analysis_reference"}]
 assert "HMB ANALYSIS VIDEO REFERENCES" in mixed_payload["prompt"]
 assert '"usage":"analysis_reference"' in mixed_payload["prompt"]
+assert "Follow current Prompt directions wherever reference evidence suggests a conflicting creative choice." in mixed_payload["prompt"]
 assert mixed_payload["prompt"].startswith(mixed_params["prompt"])
 assert "@analysis_original_audio_4" in mixed_payload["prompt"]
 

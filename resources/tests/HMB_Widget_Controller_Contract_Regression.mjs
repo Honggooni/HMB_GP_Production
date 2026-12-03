@@ -152,8 +152,8 @@ for (const [name, source] of [
 assert.match(promptSource, /class="title-mark" aria-hidden="true">PL<\/span>/, "Prompt must use the rounded PL monogram.");
 assert.match(
   promptSource,
-  /imageSources: 490,[\s\S]*?imageText: 210,[\s\S]*?videoSources: 180,[\s\S]*?soundSources: 180,[\s\S]*?videoText: 190,[\s\S]*?const HMB_START_LAYOUT_CHROME_HEIGHT = 133;[\s\S]*?const HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0;[\s\S]*?HMB_START_LAYOUT_CHROME_HEIGHT \+[\s\S]*?HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;/,
-  "Prompt must retain the approved 1490×1544px startup group's heights, including Sound, without native input-row overhead.",
+  /imageSources: 490,[\s\S]*?imageText: 210,[\s\S]*?videoSources: 180,[\s\S]*?soundSources: 222,[\s\S]*?videoText: 210,[\s\S]*?const HMB_START_LAYOUT_CHROME_HEIGHT = 133;[\s\S]*?const HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0;[\s\S]*?HMB_START_LAYOUT_CHROME_HEIGHT \+[\s\S]*?HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;/,
+  "Prompt opens with the reference image, video, audio and text card proportions and no native input-row overhead.",
 );
 assert.match(promptSource, /\.topbar\{height:58px;flex:0 0 58px;padding:8px 13px/);
 assert.match(promptSource, /\.title-mark\{flex:0 0 35px;width:35px;height:35px/);

@@ -11241,6 +11241,41 @@ def _resolved_video_asset_path(value: Any) -> Optional[Path]:
     return None
 
 
+def _video_asset_has_duration(item: Dict[str, Any]) -> bool:
+    frame = item.get("frame_metadata")
+    player = item.get("video_metadata")
+    frame = frame if isinstance(frame, dict) else {}
+    player = player if isinstance(player, dict) else {}
+    if any(_finite_float(value) > 0 for value in (
+        item.get("output_duration_seconds"),
+        item.get("source_duration_seconds"),
+        item.get("duration_seconds"),
+        item.get("duration"),
+        frame.get("duration_seconds"),
+        player.get("duration_seconds"),
+        player.get("duration"),
+    )):
+        return True
+    if not any(_finite_float(value) > 0 for value in (
+        item.get("decoded_frame_count"), item.get("output_frame_count"),
+        frame.get("frame_count"), item.get("source_frame_count"),
+        item.get("frame_count"), player.get("frame_count"), player.get("nb_frames"),
+    )):
+        return False
+    for rate in (
+        item.get("output_fps"), frame.get("fps"), item.get("source_fps"),
+        item.get("frame_rate"), item.get("fps"), player.get("frame_rate"),
+    ):
+        try:
+            if isinstance(rate, str) and "/" in rate:
+                rate = float(Fraction(rate))
+        except (ValueError, ZeroDivisionError, OverflowError):
+            continue
+        if _finite_float(rate) > 0:
+            return True
+    return False
+
+
 def _video_thumbnail_signature(path: Path) -> str:
     """Hash path/stat plus bounded content; no local path is persisted.
 
@@ -11330,7 +11365,7 @@ def _read_video_media_cache(signature: str, kind: str) -> Any:
                 and payload.get("source_signature") == signature
                 and isinstance(payload.get("metadata"), dict)):
             metadata = payload["metadata"]
-            # Persist only ffprobe facts, never URL/path or caller-authored data.
+            # Persist only probed facts, never URL/path or caller-authored data.
             allowed = {"width", "height", "codec", "color_space", "frame_rate",
                        "duration_seconds", "file_size", "format"}
             if metadata and set(metadata) <= allowed:
@@ -11873,19 +11908,20 @@ def _local_video_player_metadata(path: Path) -> Dict[str, Any]:
     if not signature:
         return _probe_local_video_player_metadata(path)
     cached = _read_video_media_cache(signature, "metadata")
-    if isinstance(cached, dict):
+    if cached and cached.get("duration_seconds"):
         return dict(cached)
     with _VIDEO_MEDIA_CACHE_LOCK:
         source_lock = _VIDEO_METADATA_SOURCE_LOCKS.setdefault(signature, threading.Lock())
     with source_lock:
         cached = _read_video_media_cache(signature, "metadata")
-        if isinstance(cached, dict):
+        if cached and cached.get("duration_seconds"):
             return dict(cached)
         with _VIDEO_METADATA_PROBE_SLOTS:
             metadata = _probe_local_video_player_metadata(path)
         if _video_thumbnail_signature(path) != signature:
             return {}
-        if metadata:
+        metadata = {**(cached or {}), **metadata}
+        if metadata and metadata != cached:
             _write_video_media_cache(signature, "metadata", metadata)
         # Bound lock bookkeeping. Waiters keep their own strong reference.
         with _VIDEO_MEDIA_CACHE_LOCK:
@@ -11896,6 +11932,25 @@ def _local_video_player_metadata(path: Path) -> Dict[str, Any]:
         return dict(metadata)
 
 
+def _ffmpeg_video_player_duration(ffmpeg: Path, path: Path) -> float:
+    """Read the input header when the packaged FFmpeg has no ffprobe companion."""
+    # No output is specified, so FFmpeg exits after reporting input metadata.
+    completed = subprocess.run([
+        str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "info",
+        "-protocol_whitelist", "file", "-i", str(path),
+    ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        timeout=VIDEO_IMPORT_METADATA_TIMEOUT_SECONDS, check=False,
+        creationflags=_creation_flags())
+    report = completed.stderr
+    if not re.search(rb"(?m)^\s+Stream #0:[^\r\n]+: Video:", report):
+        return 0.0
+    duration = re.search(rb"(?m)^\s+Duration: (\d+):(\d{2}):(\d{2}(?:\.\d+)?),", report)
+    if duration is None:
+        return 0.0
+    hours, minutes, seconds = duration.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
 def _probe_local_video_player_metadata(path: Path) -> Dict[str, Any]:
     """Read optional player facts with installed tools and a bounded probe.
 
@@ -11904,9 +11959,11 @@ def _probe_local_video_player_metadata(path: Path) -> Dict[str, Any]:
     or invents frame rates/durations to compensate for an unavailable probe.
     """
     try:
-        ffprobe = _find_ffprobe(_video_thumbnail_ffmpeg())
+        ffmpeg = _video_thumbnail_ffmpeg()
+        ffprobe = _find_ffprobe(ffmpeg)
         if ffprobe is None:
-            return {}
+            duration = _ffmpeg_video_player_duration(ffmpeg, path) if ffmpeg is not None else 0.0
+            return {"duration_seconds": duration} if duration > 0 else {}
         completed = subprocess.run([
             str(ffprobe), "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=width,height,codec_name,color_space,avg_frame_rate,r_frame_rate,duration:format=duration,size,format_name",
@@ -11936,14 +11993,14 @@ def _probe_local_video_player_metadata(path: Path) -> Dict[str, Any]:
                     break
             except (ValueError, TypeError, ZeroDivisionError, OverflowError):
                 continue
-        for value, field in ((fmt.get("duration") or stream.get("duration"), "duration_seconds"),
-                             (fmt.get("size"), "file_size")):
-            try:
-                numeric = float(value)
-                if math.isfinite(numeric) and numeric > 0:
-                    metadata[field] = int(numeric) if field == "file_size" else numeric
-            except (TypeError, ValueError, OverflowError):
-                continue
+        duration = next((duration for duration in (
+            _finite_float(fmt.get("duration")), _finite_float(stream.get("duration")),
+        ) if duration > 0), 0.0)
+        if duration:
+            metadata["duration_seconds"] = duration
+        file_size = _positive_int(fmt.get("size"))
+        if file_size:
+            metadata["file_size"] = file_size
         if _clean(fmt.get("format_name")):
             metadata["format"] = _clean(fmt["format_name"]).split(",")[0]
         return metadata
@@ -21317,9 +21374,11 @@ class HMBVideoPickerLibrary(DataNode):
         self,
         owner_generation: int,
     ) -> None:
-        """Backfill restored card posters and publish one UID-scoped merge."""
+        """Backfill restored card posters/durations in one UID-scoped merge."""
 
-        published: Dict[str, tuple[str, str]] = {}
+        published: Dict[str, tuple[str, str, float]] = {}
+        durations: Dict[str, float] = {}
+        identity_fields = ("picker_shot_uuid", "project_video_path", "video_path", "import_source_path")
         try:
             if (
                 getattr(self, "_hmb_node_deleted", False)
@@ -21339,11 +21398,13 @@ class HMBVideoPickerLibrary(DataNode):
                     return
                 if not isinstance(raw_item, dict):
                     continue
-                if (
+                needs_thumbnail = not (
                     _clean(raw_item.get("thumbnail_url"))
                     and _clean(raw_item.get("thumbnail_runtime_id"))
                     == _VIDEO_THUMBNAIL_RUNTIME_ID
-                ):
+                )
+                needs_duration = not _video_asset_has_duration(raw_item)
+                if not (needs_thumbnail or needs_duration):
                     continue
                 uid = _clean(
                     raw_item.get("video_uid") or raw_item.get("source_uid")
@@ -21353,9 +21414,19 @@ class HMBVideoPickerLibrary(DataNode):
                 local_video = _resolved_video_asset_path(raw_item)
                 if local_video is None:
                     continue
-                url, signature = _video_asset_thumbnail_url(local_video, uid)
-                if url and signature:
-                    published[uid] = (url, signature)
+                url, signature = (
+                    _video_asset_thumbnail_url(local_video, uid)
+                    if needs_thumbnail
+                    else ("", _video_thumbnail_signature(local_video))
+                )
+                if not signature:
+                    continue
+                if needs_duration and signature not in durations:
+                    facts = _local_video_player_metadata(local_video)
+                    durations[signature] = _finite_float(facts.get("duration_seconds"))
+                duration = durations.get(signature, 0.0) if needs_duration else 0.0
+                if url or duration > 0:
+                    published[uid] = (url, signature, duration)
             if not published:
                 return
 
@@ -21363,7 +21434,6 @@ class HMBVideoPickerLibrary(DataNode):
             # before the commit lock, then compare only captured source fields
             # against the latest card while merging.
             verified = {}
-            identity_fields = ("picker_shot_uuid", "project_video_path", "video_path", "import_source_path")
             for item in self._picker_state().get("videos", []):
                 uid = _clean(item.get("video_uid") or item.get("source_uid"))
                 result = published.get(uid)
@@ -21396,22 +21466,28 @@ class HMBVideoPickerLibrary(DataNode):
                     checked = verified.get(uid)
                     if checked is None:
                         continue
-                    if (
+                    result, identity = checked
+                    if tuple(_clean(item.get(field)) for field in identity_fields) != identity:
+                        continue
+                    url, source_signature, duration = result
+                    if url and not (
                         _clean(item.get("thumbnail_url"))
                         and _clean(item.get("thumbnail_runtime_id"))
                         == _VIDEO_THUMBNAIL_RUNTIME_ID
                     ):
-                        continue
-                    result, identity = checked
-                    if tuple(_clean(item.get(field)) for field in identity_fields) != identity:
-                        continue
-                    url, source_signature = result
-                    item.update({
-                        "thumbnail_url": url,
-                        "thumbnail_runtime_id": _VIDEO_THUMBNAIL_RUNTIME_ID,
-                        "thumbnail_source_signature": source_signature,
-                    })
-                    changed = True
+                        item.update({
+                            "thumbnail_url": url,
+                            "thumbnail_runtime_id": _VIDEO_THUMBNAIL_RUNTIME_ID,
+                            "thumbnail_source_signature": source_signature,
+                        })
+                        changed = True
+                    if duration > 0 and not _video_asset_has_duration(item):
+                        previous = item.get("video_metadata")
+                        item["video_metadata"] = {
+                            **(previous if isinstance(previous, dict) else {}),
+                            "duration_seconds": duration,
+                        }
+                        changed = True
                 if changed:
                     latest["videos"] = videos
                     # _write_state normalizes against the newest catalog and
@@ -21430,7 +21506,7 @@ class HMBVideoPickerLibrary(DataNode):
                         self._hmb_thumbnail_worker = None
 
     def _schedule_missing_video_thumbnail_recovery(self) -> bool:
-        """Start at most one daemon backfill for this node lifecycle."""
+        """Start one daemon to restore missing card facts in this lifecycle."""
 
         worker_lock = getattr(self, "_hmb_thumbnail_worker_lock", None)
         if worker_lock is None or getattr(self, "_hmb_node_deleted", False):
@@ -21438,12 +21514,15 @@ class HMBVideoPickerLibrary(DataNode):
         current = getattr(self, "_hmb_authoritative_state", None)
         if not isinstance(current, dict):
             return False
-        has_missing_thumbnail = any(
+        has_missing_media = any(
             isinstance(item, dict)
-            and not (
-                _clean(item.get("thumbnail_url"))
-                and _clean(item.get("thumbnail_runtime_id"))
-                == _VIDEO_THUMBNAIL_RUNTIME_ID
+            and (
+                not _video_asset_has_duration(item)
+                or not (
+                    _clean(item.get("thumbnail_url"))
+                    and _clean(item.get("thumbnail_runtime_id"))
+                    == _VIDEO_THUMBNAIL_RUNTIME_ID
+                )
             )
             and any(
                 _clean(item.get(field))
@@ -21455,7 +21534,7 @@ class HMBVideoPickerLibrary(DataNode):
             )
             for item in current.get("videos", [])
         )
-        if not has_missing_thumbnail:
+        if not has_missing_media:
             # Do not consume this lifecycle's one backfill when an early host
             # hook fires before the serialized media catalog is installed.
             return False

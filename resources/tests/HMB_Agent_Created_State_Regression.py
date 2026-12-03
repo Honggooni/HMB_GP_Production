@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import socket
 import sys
@@ -222,6 +223,50 @@ class AgentCreatedState(unittest.TestCase):
             self.assertEqual((node.native_calls, node.model_calls), (1, 1))
             self.assertTrue(result["inference_started"])
             self.assertTrue(result["policy_applied"])
+
+    def test_current_paired_direction_has_priority_without_replacing_signed_policy(self):
+        def machine(fields=None, **job_fields):
+            job = {"schema": "hmb-public-job-data", "images": [], "videos": [], **job_fields}
+            return "\n".join(("HMB_GP_Production", "HMB JOB DATA (JSON):", json.dumps(job, ensure_ascii=False),
+                "HMB FX TIMING SOURCE CONTRACT (JSON):", "{}",
+                "USER DESCRIPTION DATA (JSON):", json.dumps(fields or {}, ensure_ascii=False), ""))
+
+        explicit_directions = [
+            machine({name: '새 지시 {{KEEP}} "그대로"'})
+            for name in ("PROJECT_STYLE_LOOK", "SCENE_CONTEXT", "EMOTION_INTENT", "VIDEO_VFX", "PRESERVED_TEXT")
+        ] + [
+            machine(sound_direction="Use the shorter take"),
+            machine(sound_prompt="Keep the actor silent during the reaction"),
+            machine(audios=[{"audio": "@audio1", "prompt": "Begin the line after the door closes"}]),
+            machine(images=[{"image": "@image1", "custom_look_instruction": "Keep silver hardware"}]),
+            machine(videos=[{"video": "@video1", "keep_out": "Omit the diagnostic overlay"}]),
+        ]
+        empty_body = machine({"SCENE_CONTEXT": "  "}, videos=[{"video": "@video1", "label": "Preview"}])
+        authored_rules = [{"name": "older preferences", "rules": ["Always use the broad warm glow"]}]
+        nodes = [make_agent(i, prompt=value, canonical=True, pending=True)
+                 for i, value in enumerate([*explicit_directions, empty_body])]
+        sealed = make_agent(1, prompt=explicit_directions[0], canonical=True, project="superwings12")
+        sealed._load_hmb_rules.return_value = ("policy", "binding", ["signed project rule"], ["signed shot rule"])
+        for node in [*nodes, sealed]:
+            node.parameter_values["rulesets"] = authored_rules
+        for node in [*nodes, sealed]:
+            self.run_nodes([node])
+        for node, exact in zip(nodes, [*explicit_directions, empty_body]):
+            self.assertIn(exact, node.received_prompts[0])
+            self.assertEqual(node.native_rulesets[:1], authored_rules)
+            self.assertFalse(node._hmb_execution_result_snapshot()["policy_applied"])
+            if exact == empty_body:
+                self.assertEqual(node.native_rulesets, authored_rules)
+            else:
+                self.assertEqual(len(node.native_rulesets), 2)
+                rule = node.native_rulesets[1]["rules"][0]
+                self.assertIn("current Prompt's explicitly authored creative direction", rule)
+                self.assertIn("takes precedence over conflicting earlier or inferred", rule)
+                self.assertIn("Preserve exact quotations", rule)
+        self.assertEqual([entry["rules"] for entry in sealed.native_rulesets],
+            [authored_rules[0]["rules"], ["signed project rule"], ["signed shot rule"]])
+        self.assertEqual(target._sw_text_only_fields(machine({"SCENE_CONTEXT": "Test"}, sound_prompt="New sound"),
+            {"images": [], "videos": []}), {})
 
     def assert_waiting_for_shot(self, node):
         result = node._hmb_execution_result_snapshot()

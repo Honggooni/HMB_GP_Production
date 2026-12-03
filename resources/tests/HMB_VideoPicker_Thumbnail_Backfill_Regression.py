@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 import uuid
 
 
@@ -34,6 +35,7 @@ saved_modules = {name: sys.modules.get(name) for name in module_names}
 saved_run = picker.subprocess.run
 saved_find_ffmpeg = picker._find_ffmpeg
 saved_external_media_url = picker._external_media_url
+saved_player_metadata = picker._local_video_player_metadata
 
 published_static_files: list[tuple[bytes, str]] = []
 
@@ -259,6 +261,12 @@ try:
         worker_started = threading.Event()
         worker_release = threading.Event()
         worker_calls: list[list[str]] = []
+        probes: list[Path] = []
+
+        def metadata_probe(path):
+            assert not node._hmb_catalog_commit_lock._is_owned()
+            probes.append(path)
+            return {"duration_seconds": 4.25}
 
         def blocking_run(command, **_kwargs):
             worker_calls.append([str(value) for value in command])
@@ -271,6 +279,7 @@ try:
             )
 
         picker.subprocess.run = blocking_run
+        picker._local_video_player_metadata = metadata_probe
         store = {"value": copy.deepcopy(restored)}
         writes: list[dict] = []
         node = fake_node(store, writes)
@@ -283,6 +292,7 @@ try:
         assert worker_started.wait(timeout=5.0)
         assert not store["value"]["videos"][0]["thumbnail_url"]
         store["value"]["videos"][0]["label"] = "newest-label"
+        store["value"]["videos"][0]["video_metadata"] = {"duration_seconds": 5.5}
         store["value"]["picker_shots"][0]["selected_video_uids"] = [
             store["value"]["picker_shots"][0]["video_asset_uids"][1]
         ]
@@ -290,6 +300,7 @@ try:
         worker.join(timeout=10.0)
         assert worker.is_alive() is False
         assert len(worker_calls) == 1
+        assert probes == [media_path]
         assert len(published_static_files) == 1
         assert len(writes) == 1
         assert store["value"]["videos"][0]["label"] == "newest-label"
@@ -302,6 +313,47 @@ try:
             == picker._VIDEO_THUMBNAIL_RUNTIME_ID
             for item in store["value"]["videos"]
         )
+        assert [item["video_metadata"]["duration_seconds"] for item in store["value"]["videos"]] == [5.5] + [4.25] * 49
+
+        # A current thumbnail does not disqualify a legacy card from missing
+        # duration recovery. An already-known generated duration needs no probe.
+        duration_only = copy.deepcopy(store["value"])
+        catalog = duration_only["videos"]
+        catalog[0].pop("video_metadata")
+        catalog[0]["frame_metadata"] = {"duration_seconds": 6.0}
+        catalog[1]["video_metadata"] = {"width": 1920}
+        duration_store = {"value": duration_only}
+        duration_writes: list[dict] = []
+        duration_node = fake_node(duration_store, duration_writes)
+        probes.clear()
+        assert duration_node._schedule_missing_video_thumbnail_recovery() is True
+        duration_worker = duration_node._hmb_thumbnail_worker
+        if duration_worker is not None:
+            duration_worker.join(timeout=5.0)
+            assert not duration_worker.is_alive()
+        assert probes == [media_path]
+        assert len(worker_calls) == 1 and len(duration_writes) == 1
+        current_videos = duration_store["value"]["videos"]
+        assert "video_metadata" not in current_videos[0]
+        assert current_videos[1]["video_metadata"] == {"width": 1920, "duration_seconds": 4.25}
+        assert current_videos[1]["thumbnail_url"] == catalog[1]["thumbnail_url"]
+
+        known = copy.deepcopy(duration_store["value"])
+        known["videos"][0]["frame_metadata"] = {}
+        known["videos"][0]["video_metadata"] = {"duration": "4.25"}
+        known["videos"][1]["video_metadata"] = {"nb_frames": "102", "frame_rate": "24000/1001"}
+        known["videos"][2].pop("video_metadata")
+        known["videos"][2]["frame_metadata"] = {"frame_count": 85, "fps": 20}
+        known["videos"][3].pop("video_metadata")
+        known["videos"][3].update({"output_frame_count": 85, "output_fps": 20})
+        known_writes: list[dict] = []
+        known_node = fake_node({"value": known}, known_writes)
+        with patch.object(picker, "_resolved_video_asset_path") as media_reads:
+            assert not known_node._schedule_missing_video_thumbnail_recovery()
+            known_node._recover_missing_video_thumbnails(1)
+            media_reads.assert_not_called()
+        assert known_writes == []
+        assert not picker._video_asset_has_duration({"video_metadata": {"nb_frames": 102, "frame_rate": "1/0"}})
 
         # A deleted/replaced lifecycle may finish FFmpeg, but it may never write
         # its result into the retired node state.
@@ -357,6 +409,7 @@ finally:
     picker.subprocess.run = saved_run
     picker._find_ffmpeg = saved_find_ffmpeg
     picker._external_media_url = saved_external_media_url
+    picker._local_video_player_metadata = saved_player_metadata
     for name, saved in saved_modules.items():
         if saved is None:
             sys.modules.pop(name, None)

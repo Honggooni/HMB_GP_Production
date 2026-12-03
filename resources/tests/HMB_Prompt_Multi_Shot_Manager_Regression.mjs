@@ -10,7 +10,9 @@ const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require("playwright"); }
 catch { playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright")); }
-const source = fs.readFileSync(new URL("../../widgets/HMBPromptLibraryScopedBindingWidget.js", import.meta.url), "utf8");
+const source = fs.readFileSync(process.env.HMB_PROMPT_TEST_ROOT
+  ? path.join(process.env.HMB_PROMPT_TEST_ROOT, "widgets/HMBPromptLibraryScopedBindingWidget.js")
+  : new URL("../../widgets/HMBPromptLibraryScopedBindingWidget.js", import.meta.url), "utf8");
 const channel = "11111111-1111-4111-8111-111111111111";
 const shots = Array.from({ length: 5 }, (_, index) => ({
   channel_uuid: channel, shot_uuid: `22222222-2222-4222-8222-${String(index + 1).padStart(12, "0")}`,
@@ -33,6 +35,7 @@ window.ResizeObserver = class extends NativeResizeObserver {
 window.widget = widget;
 window.latest = ${JSON.stringify(fixture)};
 window.changes = 0;
+window.nodeResizeRequests = [];
 window.start = (raw) => {
   window.controller?.cleanup();
   const node = document.createElement('div'); node.id = 'host'; node.style.width = '100%';
@@ -40,7 +43,13 @@ window.start = (raw) => {
   window.host = node;
   window.latest = structuredClone(raw);
   window.props = (value) => ({ value: JSON.stringify(value), disabled: false, onChange(next) {
-    window.latest = JSON.parse(next); window.changes += 1;
+    const nextState = JSON.parse(next);
+    const resize = nextState.__hmb_prompt_node_resize__;
+    if (resize) {
+      window.nodeResizeRequests.push(resize);
+      delete nextState.__hmb_prompt_node_resize__;
+    }
+    window.latest = nextState; window.changes += 1;
     window.controller.update(window.props(window.latest));
   } });
   window.controller = mount(node, window.props(window.latest));
@@ -58,6 +67,148 @@ const browser = await playwright.chromium.launch({
 });
 let externalRequests = 0;
 const failures = [];
+
+async function checkSectionResizing(page) {
+  const groupIds = ["imageSources", "imageText", "videoSources", "soundSources", "videoText"];
+  const viewport = page.viewportSize();
+  const evidence = [];
+  const report = process.env.HMB_PROMPT_SECTION_RESIZE_REPORT;
+  const screenshot = process.env.HMB_PROMPT_SECTION_RESIZE_SCREENSHOT;
+  await page.setViewportSize({ width: 2750, height: 3450 });
+  const mountShell = async (raw, height, scale) => page.evaluate(async ({ raw, height, scale }) => {
+    window.controller?.cleanup();
+    const original = document.getElementById("shell");
+    window.beforeSectionResizeShell ||= original;
+    const shell = document.createElement("div");
+    shell.id = "shell";
+    shell.dataset.id = "prompt-section-resize";
+    shell.className = "react-flow__node";
+    shell.style.cssText = `width:1700px;height:${height}px;overflow:hidden;position:relative`;
+    shell.innerHTML = '<div style="height:96px">Native node header</div><div id="legacy-parameter" style="height:1193px;min-height:1193px;max-height:1193px;overflow:hidden"><div id="host"></div></div>';
+    original.replaceWith(shell);
+    document.getElementById("zoom").style.transform = `scale(${scale})`;
+    window.scrollTo(0, 0);
+    window.start(raw);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }, { raw, height, scale });
+  const measure = () => page.evaluate(() => {
+    const shell = document.getElementById("shell");
+    const native = shell.getBoundingClientRect();
+    const group = shell.querySelector('[data-group-id="videoText"]');
+    const vfx = group.getBoundingClientRect();
+    const handle = group.querySelector("[data-resize-group]");
+    const bar = handle.getBoundingClientRect();
+    const middleX = bar.x + bar.width / 2;
+    const middleY = bar.y + bar.height / 2;
+    const scale = native.height / shell.offsetHeight;
+    const heights = Object.fromEntries(Array.from(shell.querySelectorAll("[data-group-id]"),
+      (card) => [card.dataset.groupId, card.offsetHeight]));
+    return {
+      height: shell.offsetHeight, width: shell.offsetWidth, top: native.top,
+      padding: (native.bottom - vfx.bottom) / scale,
+      vfxVisible: document.elementFromPoint(middleX, middleY) === handle && vfx.bottom <= native.bottom + .5,
+      heights, publications: window.changes, nativeCommits: window.nodeResizeRequests.length,
+      lastNativeCommit: window.nodeResizeRequests.at(-1) ?? null,
+    };
+  });
+  const drag = async (key, cssDelta, scale, returnToOrigin = false) => {
+    const handle = page.locator(`[data-resize-group="${key}"]`);
+    const box = await handle.boundingBox();
+    assert.ok(box && box.height > 0, key + " has a visible resize handle");
+    const x = box.x + box.width / 2;
+    const y = Math.round(box.y + box.height / 2);
+    assert.equal(await page.evaluate(({ x, y, key }) => document.elementFromPoint(x, y)?.getAttribute("data-resize-group") === key,
+      { x, y, key }), true, key + " is hit-testable at the drag origin");
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y + cssDelta * scale, { steps: 4 });
+    const preview = await measure();
+    if (returnToOrigin) await page.mouse.move(x, y, { steps: 4 });
+    await page.mouse.up();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    return { preview, released: await measure() };
+  };
+
+  try {
+    const problems = [];
+    const resizeFixture = await page.evaluate((raw) => {
+      const state = window.widget.normalizeState(raw);
+      // Begin above all five existing section minimums, so both directions
+      // are reachable even when the first gesture is a shrink.
+      state.ui.group_heights = { imageSources: 530, imageText: 250, videoSources: 220, soundSources: 262, videoText: 250 };
+      return state;
+    }, fixture);
+    for (const scale of [.5, 1, 1.5]) {
+      await mountShell(resizeFixture, 2100, scale);
+      const original = await measure();
+      assert.ok(original.padding > 100, "The fixture opens from a saved node with real spare space");
+      if (screenshot && scale === 1) await page.locator("#shell").screenshot({ path: `${screenshot}-before.png` });
+      const untouched = await drag("imageSources", 0, scale);
+      if (untouched.released.height !== original.height || untouched.released.nativeCommits !== original.nativeCommits ||
+          untouched.released.publications !== original.publications) problems.push(`${scale}x: a press without movement changed geometry/state`);
+      const beforeReturn = await measure();
+      const returned = await drag("imageSources", 32, scale, true);
+      evidence.push({ label: `${scale}x return to origin`, beforeReturn, ...returned });
+      if (Math.abs(returned.preview.heights.imageSources - beforeReturn.heights.imageSources - 32) > 1 ||
+          returned.released.height !== beforeReturn.height || returned.released.padding !== beforeReturn.padding ||
+          returned.released.heights.imageSources !== beforeReturn.heights.imageSources ||
+          returned.released.publications !== beforeReturn.publications || returned.released.nativeCommits !== beforeReturn.nativeCommits) {
+        problems.push(`${scale}x: returning to the start must restore the original geometry without a commit`);
+      }
+      for (const key of groupIds) {
+        // The first gesture must fit even when the user's first move is up.
+        const deltas = scale === 1 ? [-32, 32] : [32, -32];
+        for (const cssDelta of deltas) {
+          const before = await measure();
+          const { preview, released } = await drag(key, cssDelta, scale);
+          const label = `${scale}x ${key} ${cssDelta > 0 ? "grow" : "shrink"}`;
+          evidence.push({ label, before, preview, released });
+          for (const [phase, after] of Object.entries({ preview, released })) {
+            if (Math.abs(after.heights[key] - before.heights[key] - cssDelta) > 1 ||
+                groupIds.some((other) => other !== key && after.heights[other] !== before.heights[other])) {
+              problems.push(`${label} ${phase}: wrong target or sibling height`);
+            }
+            if (Math.abs(after.top - before.top) > .5 || after.width !== before.width) problems.push(`${label} ${phase}: node top/width moved`);
+            if (after.padding < 4 || after.padding > 64 || !after.vfxVisible) problems.push(`${label} ${phase}: ${after.padding}px footer or clipped VFX`);
+            if (before.padding <= 64 && Math.abs(after.height - before.height - cssDelta) > 1) problems.push(`${label} ${phase}: node bottom did not follow the section`);
+          }
+          if (preview.publications !== before.publications || released.publications !== before.publications + 1) {
+            problems.push(`${label}: widget state must publish once at pointerup`);
+          }
+          if (preview.nativeCommits !== before.nativeCommits || released.nativeCommits !== before.nativeCommits + 1 ||
+              released.lastNativeCommit?.height !== released.height || released.lastNativeCommit?.width !== released.width) {
+            problems.push(`${label}: native size request must match the released geometry and arrive only at pointerup`);
+          }
+        }
+      }
+      // Leave a non-default size in the saved widget state to catch a restore
+      // that accidentally applies the previous gesture delta a second time.
+      const { released } = await drag("videoText", 32, scale);
+      if (screenshot && scale === 1) await page.locator("#shell").screenshot({ path: `${screenshot}-after.png` });
+      const saved = await page.evaluate(() => JSON.parse(JSON.stringify(window.latest)));
+      assert.equal(Object.hasOwn(saved, "__hmb_prompt_node_resize__"), false);
+      await mountShell(saved, released.lastNativeCommit?.height ?? released.height, scale);
+      const reopened = await measure();
+      evidence.push({ label: `${scale}x saved/remount`, released, reopened });
+      if (Math.abs(reopened.height - released.height) > 1 ||
+          Math.abs(reopened.padding - released.padding) > 1 ||
+          groupIds.some((key) => reopened.heights[key] !== released.heights[key]) ||
+          !reopened.vfxVisible || reopened.publications !== released.publications || reopened.nativeCommits !== released.nativeCommits) {
+        problems.push(`${scale}x saved/remount: persisted height, footer or section geometry changed`);
+      }
+    }
+    if (report) fs.writeFileSync(report, JSON.stringify({ evidence, problems, externalRequests }, null, 2) + "\n");
+    assert.deepEqual(problems, [], "All five section handles track the native shell while dragging and after release");
+  } finally {
+    await page.evaluate(() => {
+      window.controller?.cleanup();
+      document.getElementById("shell").replaceWith(window.beforeSectionResizeShell);
+      delete window.beforeSectionResizeShell;
+    });
+    await page.setViewportSize(viewport);
+  }
+}
+
 try {
   const page = await browser.newPage({ viewport: { width: 1800, height: 1700 }, hasTouch: true });
   page.setDefaultTimeout(8000);
@@ -211,8 +362,13 @@ try {
   await page.mouse.move(handleBox.x+handleBox.width/2,handleBox.y+handleBox.height/2);
   await page.mouse.down();await page.mouse.move(handleBox.x+handleBox.width/2,handleBox.y+handleBox.height/2+30,{steps:3});await page.mouse.up();
   await page.waitForFunction(before=>window.changes>before,beforeGroupResize);
-  assert.equal(await page.locator('#shell').evaluate(node=>parseFloat(node.style.height)),1250,
-    "Resizing an inner group must not restore the old outer minimum height.");
+  const lowerEdge = await page.locator("#shell").evaluate((shell) => {
+    const bounds = shell.getBoundingClientRect();
+    const footer = shell.querySelector('[data-group-id="videoText"]').getBoundingClientRect();
+    return { height: bounds.height, padding: bounds.bottom - footer.bottom };
+  });
+  assert.ok(lowerEdge.height > 1250 && lowerEdge.padding >= 4 && lowerEdge.padding <= 64,
+    `Resizing VFX in an undersized shell fits its visible footer: ${JSON.stringify(lowerEdge)}`);
   await page.locator(`[data-text-key="${textKey}"]`).focus();
   await page.locator(`[data-text-key="${textKey}"]`).evaluate((input) => {
     input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "한" }));
@@ -291,7 +447,10 @@ try {
       window.controller?.cleanup();
       const previousShell=document.querySelector('#shell'),shell=document.createElement('div');
       shell.id='shell';shell.className='react-flow__node';shell.style.position='relative';
-      shell.innerHTML='<div style="height:96px">Native node header</div><div id="legacy-parameter"><div id="host"></div></div>';
+      // Fresh nodes use the captured native header inset. Restored nodes can
+      // carry taller stock headers and legacy parameter wrappers.
+      const headerHeight = storedHeight ? 96 : 44;
+      shell.innerHTML=`<div style="height:${headerHeight}px">Native node header</div><div id="legacy-parameter"><div id="host"></div></div>`;
       previousShell.replaceWith(shell);
       shell.style.minWidth='0px';shell.style.minHeight='0px';shell.style.width=storedWidth+'px';shell.style.height=storedHeight+'px';
       document.querySelector('#zoom').style.transform='scale('+scale+')';
@@ -312,6 +471,10 @@ try {
         storedGroupsPreserved:JSON.stringify(window.latest.ui.group_heights)===JSON.stringify(raw.ui.group_heights),
         publications:window.changes-before};
       if (!storedHeight) {
+        result.initialEditorOverflow = center.scrollHeight - center.clientHeight;
+        result.initialCardHeights = Array.from(center.querySelectorAll("[data-group-id]"), card => [
+          card.dataset.groupId, card.offsetHeight,
+        ]);
         result.initialSourceOverflow = ['videoSources','soundSources'].map(key => {
           const body = document.querySelector(`[data-group-id="${key}"] .group-body`);
           return body.scrollHeight - body.clientHeight;
@@ -334,7 +497,7 @@ try {
       }
       window.controller.cleanup();return result;
     },{storedWidth,storedHeight,scale,manager});
-    const expectedWidth=storedWidth>0?storedWidth:1490,expectedHeight=storedHeight>0?storedHeight:1544;
+    const expectedWidth=storedWidth>0?storedWidth:1470,expectedHeight=storedHeight>0?storedHeight:1560;
     assert.equal(initialSize.width,expectedWidth);assert.equal(initialSize.height,expectedHeight);
     if(manager)assert.equal(initialSize.minimum,240);
     else assert.equal(initialSize.minimum,Math.min(expectedHeight,1273));
@@ -347,6 +510,11 @@ try {
     assert.equal(initialSize.storedGroupsPreserved,true,'Large stored group heights remain authored state and scroll internally.');
     assert.equal(initialSize.publications,0,'Startup geometry and zoom cause no property/engine publication.');
     if (!storedHeight) {
+      assert.deepEqual(initialSize.initialCardHeights, [
+        ["imageSources", 490], ["imageText", 210], ["videoSources", 180],
+        ["soundSources", 222], ["videoText", 210],
+      ], "A fresh empty Prompt retains the capture's five card heights.");
+      assert.equal(initialSize.initialEditorOverflow,0,'All five cards fit at the captured size and native header inset.');
       assert.deepEqual(initialSize.initialSourceOverflow,[0,0],'Fresh video and sound cards show their full initial controls.');
       assert.equal(initialSize.wheelReachedCanvas,true,'Fresh Prompt background must pass the wheel to the canvas.');
     }
@@ -355,6 +523,7 @@ try {
       assert.deepEqual(initialSize.hydratedUserResize,{width:1120,height:780},'Hydrated legacy nodes retain subsequent user resizing.');
     }
   }
+  await checkSectionResizing(page);
   // Team v0.8.61 hid the whole editor while a reopened Prompt waited for
   // the verified ImageAsset catalog. Preserve the same control on recovery.
   await page.evaluate(({ fixture, textKey }) => {
@@ -457,7 +626,7 @@ try {
     }
   };
 
-  const pencils = await page.locator("[data-prompt-expand-text]").evaluateAll(buttons =>
+  const pencils = await page.locator("[data-prompt-expand-text]:not([data-prompt-expand-text^='sound:'])").evaluateAll(buttons =>
     buttons.map(button => [button.dataset.promptExpandText, button.offsetWidth, button.offsetHeight]));
   assert.deepEqual(pencils, expandedKeys.map(key => [key, 24, 24]));
   await pencil(firstKey).press("Enter");

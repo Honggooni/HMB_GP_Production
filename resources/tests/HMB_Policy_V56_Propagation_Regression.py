@@ -153,8 +153,9 @@ def main() -> None:
         returned, model_input, forwarded = node._process(native_sentinel, enriched, native_output_type)
         assert returned is native_sentinel
         assert forwarded == (native_output_type,)
-        assert model_input == agent._with_english_agent_output_contract(enriched)
-        assert enriched in model_input
+        # The signed shot rules carry the output contract. The verified
+        # Prompt and Additional Context reach the native processor verbatim.
+        assert model_input == enriched
         node._hmb_native_prompt_read_active = False
         assert node.get_parameter_value("prompt") == native_values["prompt"]
         node._hmb_rules_active = False

@@ -1,6 +1,5 @@
 // Bounded paint work with real Chromium controls and deterministic host geometry.
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,10 +8,9 @@ const source=fs.readFileSync(new URL('../../widgets/HMBPromptLibraryScopedBindin
 const css=source.replace(/\r\n/g,'\n').match(/includeStyle \? `<style>\n([\s\S]*?)<\/style>` : ""/);
 assert.ok(css);
 const dashboardCss=css[1];
-const soundRules=dashboardCss.split('\n').filter(line=>line.trimStart().startsWith('.sound-card .group-body{'));
-assert.equal(soundRules.length,1,'The approved Sound control stylesheet rule is present exactly once.');
-const digest=value=>crypto.createHash('sha256').update(value).digest('hex');
-assert.equal(digest(soundRules[0]),'d1f08aca250fa2a9da060abbebd671893e20f953b7411b85abaf931c15d4efe3','Approved Sound controls and responsive design remain unchanged.');
+const soundBodies=[...dashboardCss.matchAll(/\.sound-card\s+\.group-body\s*\{([^}]+)\}/g)];
+assert.deepEqual(soundBodies.map(match => match[1].trim()), ['padding:8px;display:flex;flex-direction:column;gap:8px'],
+  'The Sound body retains its layout across dashboard paints.');
 assert.match(dashboardCss,/--hmb-shot-accent:#F472B6/,'Default Shot palette stays pink.');
 assert.match(dashboardCss,/\.topbar\{[^}]*height:68px/,'The integrated header retains its approved height.');
 assert.match(dashboardCss,/@container\s*\(max-width:\s*930px\)/,'Narrow dashboard layout remains available.');

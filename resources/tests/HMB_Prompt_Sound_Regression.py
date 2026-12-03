@@ -177,7 +177,7 @@ class PromptSoundRegression(unittest.TestCase):
         self.assertNotIn("media_signature", machine)
         self.assertNotIn(str(self.root), machine)
 
-    def test_speaker_reference_uses_exact_sources_and_colors_after_reordering(self):
+    def speaker_reference_state(self):
         state = deepcopy(self.state)
         sheet = {"label": "Hero sheet.png", "asset_source_uid": "sheet-id",
                  "asset_managed": True, "image_main_type": "Character", "image_sub_type": "Full Appearance"}
@@ -188,6 +188,7 @@ class PromptSoundRegression(unittest.TestCase):
         state["image_asset"].update(enabled=True, ordered_source_uids=["sheet-id"])
         state["picker"].update(enabled=True, ordered_video_uids=["preview-id", "mask-id"], markers=[
             {"video_uid": "mask-id", "color": "Red", "asset_id": "Hero"},
+            {"video_uid": "mask-id", "color": "Yellow", "asset_id": "Villain"},
             {"video_uid": "mask-id", "color": "Green", "asset_id": "Hero"},
             {"video_uid": "mask-id", "color": "Green", "asset_id": "Villain"},
             {"video_uid": "different-mask", "color": "Blue", "asset_id": "Hero"},
@@ -196,20 +197,28 @@ class PromptSoundRegression(unittest.TestCase):
             "track-1": {"speaker_binding": {"kind": "image", "source_id": "sheet-id", "color": ""}},
             "track-2": {"speaker_binding": {"kind": "video", "source_id": "mask-id", "color": "Red"}},
         }
+        return state
+
+    @staticmethod
+    def job_data(state):
+        lines = prompt._build_data_only_prompt_package(state).splitlines()
+        return json.loads(lines[lines.index(prompt.PUBLIC_JOB_CONTRACT_HEADER) + 1])
+
+    def test_speaker_reference_uses_exact_sources_and_colors_after_reordering(self):
+        state = self.speaker_reference_state()
         with patch.object(self.node, "_registered_sound_source", return_value=self.source):
             state = self.node._apply_sound_source(prompt._normalize_state(state))
         self.assertEqual([(r["kind"], r["is_mask"], r["colors"]) for r in state["speaker_sources"]],
-                         [("image", False, []), ("video", False, []), ("video", True, ["Red"])])
+                         [("image", False, []), ("video", False, []), ("video", True, ["Red", "Yellow"])])
 
         def audios(widget):
-            machine = prompt._build_data_only_prompt_package(widget).splitlines()
-            return json.loads(machine[machine.index(prompt.PUBLIC_JOB_CONTRACT_HEADER) + 1])["audios"]
+            return self.job_data(widget)["audios"]
 
         self.assertEqual([row["speaker_reference"] for row in audios(state)],
                          [{"source": "@image1"}, {"source": "@video2", "mask_color": "Red"}])
         self.assertIn("Speaker reference: @video2 / Mask color: Red", prompt._build_prompt_package(state))
         self.assertNotIn("speaker_binding", self.node._hmb_current_sound_snapshot["tracks"][0])
-        state["videos"] = [mask, preview]
+        state["videos"].reverse()
         self.assertEqual(audios(state)[1]["speaker_reference"], {"source": "@video1", "mask_color": "Red"})
 
         restored = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
@@ -223,6 +232,170 @@ class PromptSoundRegression(unittest.TestCase):
         restored["videos"][1]["video_sub_type"] = ""
         restored["sound_sources"][1]["purpose"] = "mix"
         self.assertNotIn("speaker_reference", audios(restored)[1])
+
+    def test_multiple_clip_speakers_are_scoped_ordered_and_private_until_resolved(self):
+        state = self.speaker_reference_state()
+        state["videos"][1]["video_sub_type"] = "Mask"
+        sheet = {"kind": "image", "source_id": "sheet-id", "color": ""}
+        preview = {"kind": "video", "source_id": "preview-id", "color": ""}
+        red = {"kind": "video", "source_id": "mask-id", "color": "Red"}
+        yellow = dict(red, color="Yellow")
+        ambiguous = dict(red, color="Green")
+        off_shot = dict(sheet, source_id="other-shot")
+        clips = [dict(start_seconds=index, in_seconds=index, out_seconds=index + 1)
+                 for index in range(5)]
+        clips[0]["speaker_bindings"] = [red, None, sheet, yellow, sheet, red, off_shot, ambiguous]
+        clips[2]["speaker_bindings"] = []
+        clips[3]["speaker_binding"] = None
+        clips[4]["speaker_binding"] = yellow
+        state["sound_overlays"]["track-1"].update(
+            range_enabled=True, ranges=clips, speaker_bindings=[sheet, preview, sheet])
+        state["sound_overlays"]["track-2"]["enabled"] = False
+        state = prompt._normalize_state(state)
+        persisted = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+        self.assertEqual(persisted["sound_overlays"]["track-1"]["speaker_bindings"], [sheet, preview, sheet])
+        original = deepcopy(self.snapshot)
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            projected = self.node._apply_sound_source(persisted)
+            for_agent = self.node._hmb_current_sound_snapshot
+            self.assertEqual(for_agent["tracks"][0]["ranges"][0]["speaker_bindings"],
+                             [red, None, sheet, yellow, sheet, off_shot, ambiguous])
+            self.assertNotIn("ranges", for_agent["tracks"][2])
+            self.assertEqual(len(sound.resolve_sound_tracks(
+                for_agent, channel_uuid=CHANNEL, shot_uuid=SHOTS[0]["shot_uuid"])), 1)
+
+            job = self.job_data(projected)
+            self.assertEqual(len(job["audios"]), 1)
+            self.assertEqual([image["image"] for image in job["images"]].count("@image1"), 1)
+            row = job["audios"][0]
+            self.assertEqual(row["audio"], "@audio1")
+            self.assertNotIn("speaker_reference", row)
+            self.assertNotIn("speaker_references", row)
+            self.assertEqual([item["range_number"] for item in row["ranges"]], [1, 2, 3, 4, 5])
+            self.assertEqual(row["ranges"][0]["speaker_references"], [
+                {"source": "@video2", "mask_color": "Red"},
+                {"source": "@image1"},
+                {"source": "@video2", "mask_color": "Yellow"},
+                {"source": "@image1"},
+            ])
+            self.assertEqual(row["ranges"][1]["speaker_references"],
+                             [{"source": "@image1"}, {"source": "@video1"}, {"source": "@image1"}])
+            self.assertIsNone(row["ranges"][2]["speaker_reference"])
+            self.assertIsNone(row["ranges"][3]["speaker_reference"])
+            self.assertEqual(row["ranges"][4]["speaker_reference"], {"source": "@video2", "mask_color": "Yellow"})
+            mask_targets = job["videos"][1]["selected_mask_targets"]
+            self.assertEqual([(target["marker_color"], target["reference"]) for target in mask_targets],
+                             [("Red", "@audio1"), ("Yellow", "@audio1")])
+            encoded = json.dumps(row)
+            self.assertNotIn("speaker_binding", encoded)
+            for source_id in ("sheet-id", "preview-id", "mask-id", "other-shot", "Green"):
+                self.assertNotIn(source_id, encoded)
+            self.assertIn("Range 1 speaker: @video2 / Mask color: Red", prompt._build_prompt_package(projected))
+
+            overlay = persisted["sound_overlays"]["track-1"]
+            moved = overlay["ranges"].pop(4)
+            overlay["ranges"].insert(0, moved)
+            overlay["ranges"][0]["start_seconds"] = 6.25
+            overlay["ranges"].pop()  # Deleting a clip preserves the other occupants.
+            persisted["videos"].reverse()
+            reordered = self.job_data(self.node._apply_sound_source(deepcopy(persisted)))["audios"][0]
+            self.assertEqual(reordered["ranges"][0]["speaker_reference"], {"source": "@video1", "mask_color": "Yellow"})
+            self.assertEqual(reordered["ranges"][0]["start_seconds"], 6.25)
+            self.assertEqual(reordered["ranges"][1]["speaker_references"][0], {"source": "@video1", "mask_color": "Red"})
+
+            overlay["range_enabled"] = False
+            without_clips = self.job_data(self.node._apply_sound_source(deepcopy(persisted)))["audios"][0]
+            self.assertNotIn("ranges", without_clips)
+            self.assertEqual(without_clips["speaker_references"],
+                             [{"source": "@image1"}, {"source": "@video2"}, {"source": "@image1"}])
+        self.assertEqual(self.snapshot, original)
+
+    def test_merged_sound_prompts_keep_literals_separate_and_preserve_explicit_clears(self):
+        state = deepcopy(self.state)
+        state["sound_direction"] = "  old timing and delivery  "
+        state["sound_overlays"] = {"track-2": {"prompt": "  second track direction\nOFF  "}}
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            model = self.job_data(self.node._apply_sound_source(deepcopy(state)))
+            self.assertEqual(model["sound_direction"], state["sound_direction"])
+            self.assertEqual(model["audios"][0]["transcript"], self.snapshot["tracks"][0]["transcript"])
+            self.assertNotIn("prompt", model["audios"][0])
+            self.assertEqual(model["audios"][1]["prompt"], "  second track direction\nOFF  ")
+            self.assertNotIn("transcript", model["audios"][1])
+
+            self.snapshot["tracks"].reverse()
+            state["sound_overlays"]["track-1"] = {"prompt": ""}
+            model = self.job_data(self.node._apply_sound_source(deepcopy(state)))
+            self.assertNotIn("sound_direction", model)
+            self.assertEqual(model["audios"][1]["prompt"], "")
+            self.assertNotIn("transcript", model["audios"][1])
+
+            state["sound_prompt"] = "  Shot direction {0}\n"
+            state["sound_overlays"].pop("track-1")
+            model = self.job_data(self.node._apply_sound_source(deepcopy(state)))
+            self.assertEqual(model["sound_prompt"], state["sound_prompt"])
+            self.assertNotIn("sound_direction", model)
+            self.assertEqual(model["audios"][1]["transcript"], self.snapshot["tracks"][2]["transcript"])
+
+            state["sound_overlays"]["track-1"] = {"prompt": "  Replaces shared instruction  "}
+            model = self.job_data(self.node._apply_sound_source(deepcopy(state)))
+            self.assertNotIn("sound_prompt", model)
+            self.assertNotIn("sound_direction", model)
+            self.assertEqual(model["audios"][1]["prompt"], "  Replaces shared instruction  ")
+            self.assertEqual(state["sound_prompt"], "  Shot direction {0}\n")
+            state["sound_overlays"]["track-1"]["prompt"] = ""
+            model = self.job_data(self.node._apply_sound_source(deepcopy(state)))
+            self.assertNotIn("sound_prompt", model)
+            self.assertEqual(model["audios"][1]["prompt"], "")
+
+            state["sound_overlays"].pop("track-1")
+            state["sound_prompt"] = ""
+            saved = prompt._normalize_state(json.loads(prompt._json_dumps(prompt._store_prompt_shot_document(state))))
+            other = prompt._select_prompt_shot_document(saved, SHOTS[1])
+            self.assertNotIn("sound_prompt", other)
+            reopened = prompt._select_prompt_shot_document(other, SHOTS[0])
+            self.assertIn("sound_prompt", reopened)
+            self.assertEqual(reopened["sound_prompt"], "")
+            self.assertEqual(reopened["sound_direction"], "  old timing and delivery  ")
+            clear_model = self.job_data(self.node._apply_sound_source(reopened))
+            self.assertEqual(clear_model["sound_prompt"], "")
+            self.assertNotIn("sound_direction", clear_model)
+
+    def test_track_prompt_range_cue_is_limited_to_its_own_clip(self):
+        state = deepcopy(self.state)
+        clips = [dict(start_seconds=0, in_seconds=0, out_seconds=1),
+                 dict(start_seconds=1, in_seconds=1, out_seconds=2,
+                      speaker_binding={"kind": "image", "source_id": "track-own"})]
+        state["sound_direction"] = "@audio2 1번 구간을 0.5초 늦게 시작"
+        state["sound_overlays"] = {
+            "track-1": {"range_enabled": True, "ranges": clips, "prompt": "2번 구간을 0.5초 늦게 시작"},
+            "track-2": {"range_enabled": True, "ranges": clips},
+        }
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            for _ in range(2):
+                self.node._apply_sound_source(deepcopy(state))
+                first, second = self.node._hmb_current_sound_snapshot["tracks"][:2]
+                self.assertEqual(first["ranges"][1], dict(clips[1], start_seconds=1.5,
+                    speaker_binding={"kind": "image", "source_id": "track-own", "color": ""}))
+                self.assertEqual(second["ranges"][0]["start_seconds"], 0)
+            state["sound_overlays"]["track-1"]["prompt"] = "@audio2 2번 구간을 0.5초 늦게 시작"
+            with self.assertRaisesRegex(sound.SoundError, "같은 음원"):
+                self.node._apply_sound_source(deepcopy(state))
+
+    def test_missing_or_new_sound_type_starts_as_dialogue(self):
+        effects_folder = self.root / "SFX"
+        effects_folder.mkdir()
+        (effects_folder / "impact.wav").write_bytes(b"synthetic media")
+        with patch.object(sound, "_prepared_sound_info", return_value={"duration_seconds": 4}):
+            self.assertEqual(sound.make_sound_track(self.root, "SFX/impact.wav")["role"], "Dialogue")
+        self.snapshot["tracks"][0].pop("role")
+        self.snapshot["tracks"][1]["role"] = "Music"
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            state = self.node._apply_sound_source(deepcopy(self.state))
+            self.snapshot["tracks"][1]["role"] = "SFX"
+            saved_effect = self.node._apply_sound_source(deepcopy(self.state))
+        self.assertEqual([row["role"] for row in state["sound_sources"]], ["Dialogue", "Music"])
+        self.assertEqual([row["role"] for row in self.job_data(state)["audios"]], ["Dialogue", "Music"])
+        self.assertEqual(self.job_data(saved_effect)["audios"][1]["role"], "SFX")
 
     def test_audio_subtypes_keep_only_apply_in_normal_sound_and_only_analysis_in_picker(self):
         self.snapshot["tracks"].append(dict(self.snapshot["tracks"][0], instance_id="track-4", enabled=False))
@@ -293,8 +466,9 @@ class PromptSoundRegression(unittest.TestCase):
         self.assertIs(merged["sound_overlays"]["track-1"]["lipsync"], False)
 
     def test_new_default_height_and_saved_user_geometry(self):
-        self.assertEqual(prompt.PROMPT_START_HEIGHT, 1544)
-        self.assertEqual(prompt._prompt_start_metadata({})["size"], {"width": 1490, "height": 1544})
+        self.assertEqual(prompt.GROUP_START_HEIGHTS["soundSources"], 222)
+        self.assertEqual(prompt.PROMPT_START_HEIGHT, 1560)
+        self.assertEqual(prompt._prompt_start_metadata({})["size"], {"width": 1470, "height": 1560})
         saved = {"size": {"width": 1234, "height": 987}, "position": {"x": 0, "y": 1}}
         self.assertEqual(prompt._prompt_start_metadata(saved), saved)
 

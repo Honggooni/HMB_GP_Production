@@ -3,22 +3,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import * as api from "../../widgets/HMBPromptLibraryScopedBindingWidget.js";
+import { pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require("playwright"); }
 catch { playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright")); }
-const source = fs.readFileSync(new URL("../../widgets/HMBPromptLibraryScopedBindingWidget.js", import.meta.url), "utf8");
+const widgetUrl = process.env.HMB_PROMPT_SOUND_WIDGET_SOURCE
+  ? pathToFileURL(path.resolve(process.env.HMB_PROMPT_SOUND_WIDGET_SOURCE))
+  : new URL("../../widgets/HMBPromptLibraryScopedBindingWidget.js", import.meta.url);
+const api = await import(widgetUrl.href);
+const source = fs.readFileSync(widgetUrl, "utf8");
 const channel = "11111111-1111-4111-8111-111111111111";
 const shots = [1, 2].map(number => ({ channel_uuid: channel, shot_uuid: `22222222-2222-4222-8222-${String(number).padStart(12, "0")}`,
   number, name: `Sound Shot ${number}`, selected_source_uids: [] }));
 const row = (instance, transcript) => ({ instance_id: instance, source_uid: "sound:same-original", audio: "@audio1", name: "Hero dialogue",
-  role: "Dialogue", purpose: "both", transcript, target: "Hero", start_seconds: 0, in_seconds: 0, out_seconds: null,
+  purpose: "both", transcript, target: "Hero", start_seconds: 0, in_seconds: 0, out_seconds: null,
   gain_db: 0, enabled: true, loop: false, lipsync: false, duration_seconds: 8, path: "C:/private/hidden.wav", media_signature: "private-hash" });
 const state = api.normalizeState({ multi_shot_enabled: true, shot: shots[0],
   text: { EMOTION_INTENT: "Keep performance 0 OFF", VIDEO_VFX: "Keep VFX {literal}" },
-  sound_sources: [row("track-1", "Original 1"), row("track-2", "Original duplicate")],
+  sound_sources: [row("track-1", "Original 1"), {...row("track-2", "Original duplicate"), role:"SFX"}],
+  sound_overlays: { "track-1": { target: "  Legacy speaker target  " } },
+  sound_direction: "  대상 Hero\n0 OFF  ",
   speaker_sources: [
     {kind: "image", source_id: "sheet-hero", label: "@image1 · Hero sheet"},
     {kind: "image", source_id: "sheet-friend", label: "Friend sheet"},
@@ -46,22 +52,61 @@ state.speaker_sources = [{kind: "image", source_id: "shot-2-sheet", label: "Shot
 state.sound_direction = "Shot 2 exact";
 api.hmbStorePromptShotDocument(state);
 api.hmbSwitchPromptShot(state, shots[0].shot_uuid);
-const html = `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#111827}</style><div id="shell" class="react-flow__node" style="position:relative;width:1700px;height:1250px"><div id="host" style="width:100%;height:100%"></div></div><script type="module">
-import mount,* as api from '/widget.js';window.api=api;window.latest=${JSON.stringify(state)};window.writes=[];
+const freshState = api.normalizeState({ multi_shot_enabled: true, shot: state.shot,
+  sound_sources: state.sound_sources.slice(0, 1), speaker_sources: state.speaker_sources,
+  sound_overlays: { "track-1": { speaker_binding: {kind:"image", source_id:"sheet-hero", color:""} } },
+  sound_connection: state.sound_connection, image_asset: state.image_asset });
+const emptyState = api.normalizeState({ ...freshState, sound_sources: [], sound_overlays: {}, sound_connection: {},
+  sound_direction: "Legacy no-track direction" });
+const [realMask, realVideo] = state.speaker_sources.filter(source => source.kind === "video");
+const maskWithoutTargets = { ...realMask, source_id: "no-valid-mask-target", label: "No selected object", colors: [""] };
+const savedMissing = { kind: "video", source_id: "removed-video", color: "" };
+const savedUnlistedColor = { kind: "video", source_id: realMask.source_id, color: "Green" };
+const repeatedSheet = {kind:"image", source_id:"sheet-hero", color:""};
+const capRanges = [{start_seconds:0, in_seconds:0, out_seconds:1, speaker_bindings:[repeatedSheet]},
+  {start_seconds:2, in_seconds:1, out_seconds:2, speaker_bindings:[repeatedSheet]}];
+const legacyTargets = Array.from({length:10}, () => repeatedSheet);
+const targetCases = {
+  "/target-normal-only": {sources: [realVideo, maskWithoutTargets], binding: savedMissing},
+  "/target-mask-only": {sources: [realMask, maskWithoutTargets], binding: savedUnlistedColor,
+    ranges: [{start_seconds: 0, in_seconds: 0, out_seconds: 1},
+      {start_seconds: 2, in_seconds: 1, out_seconds: 2, speaker_binding: {...savedUnlistedColor, color:"Red"}}]},
+  "/target-none": {sources: [maskWithoutTargets], binding: {...savedUnlistedColor, source_id:maskWithoutTargets.source_id}},
+  "/target-cap": {sources: freshState.speaker_sources, binding: repeatedSheet, ranges: capRanges},
+  "/target-legacy-cap": {sources: freshState.speaker_sources, bindings: legacyTargets,
+    ranges: [{...capRanges[0], speaker_bindings:legacyTargets}, capRanges[1]]},
+};
+const html = (initialState, size = "") => `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#111827}</style><div id="shell" class="react-flow__node" style="position:relative;${size}"><div id="host" style="width:100%;height:100%"></div></div><script type="module">
+import mount,* as api from '/widget.js';window.api=api;window.latest=${JSON.stringify(initialState)};window.writes=[];
 window.props=value=>({value:JSON.stringify(value),onChange:next=>{window.latest=JSON.parse(next);window.writes.push(window.latest);window.controller.update(window.props(window.latest));}});
 window.host=document.getElementById('host');window.controller=mount(window.host,window.props(window.latest));window.ready=true;
 </script>`;
 const origin = "http://127.0.0.1:55000";
 let browser;
 let externalRequests = 0;
+const screenshots = process.env.HMB_PROMPT_SOUND_SCREENSHOTS;
+if (screenshots) fs.mkdirSync(screenshots, { recursive: true });
 try {
   browser = await playwright.chromium.launch({ executablePath: process.env.HMB_PROMPT_TEST_BROWSER || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", headless: true });
   const page = await browser.newPage({ viewport: { width: 1800, height: 1500 } });
   const errors = [];
+  let savedNine = null;
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
-    if (url.origin === origin && url.pathname === "/") return route.fulfill({contentType:"text/html; charset=utf-8", body:html});
+    if (url.origin === origin && url.pathname === "/") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(state, "width:1700px;height:1250px")});
+    if (url.origin === origin && url.pathname === "/fresh") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(freshState)});
+    if (url.origin === origin && url.pathname === "/empty") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(emptyState)});
+    if (url.origin === origin && targetCases[url.pathname]) {
+      const {sources, binding, bindings, ranges = []} = targetCases[url.pathname];
+      return route.fulfill({contentType:"text/html; charset=utf-8", body:html({...freshState,
+        speaker_sources:sources, sound_overlays:{"track-1":{speaker_binding:binding, speaker_bindings:bindings, range_enabled:false, ranges}},
+      })});
+    }
+    if (url.origin === origin && url.pathname === "/nine") {
+      const initial = savedNine || {...freshState, ui:{...freshState.ui, group_heights:{soundSources:380}}};
+      return route.fulfill({contentType:"text/html; charset=utf-8", body:html(initial, "width:1700px;height:1600px")});
+    }
     if (url.origin === origin && url.pathname === "/widget.js") return route.fulfill({contentType:"text/javascript; charset=utf-8", body:source});
     externalRequests++;
     return route.abort();
@@ -73,31 +118,212 @@ try {
   assert.deepEqual(await page.locator("[data-group-id]").evaluateAll(nodes => nodes.map(node => node.dataset.groupId)),
     ["imageSources", "imageText", "videoSources", "soundSources", "videoText"]);
   const field = (instance, key) => page.locator(`[data-sound-instance="${instance}"][data-sound-field="${key}"]`);
-  const speaker = (instance, kind) => page.locator(`[data-sound-instance="${instance}"][data-sound-speaker="${kind}"]`);
-  const speakerValues = (instance, kind) => speaker(instance, kind).locator("option").evaluateAll(options => options.filter(option => !option.disabled).map(option => option.value));
-  const speakerGroups = instance => speaker(instance, "source").locator("optgroup").evaluateAll(groups => groups.map(group => group.label));
+  const speaker = (instance, kind, range = null, target = 0) => page.locator(
+    `[data-sound-instance="${instance}"][data-sound-speaker="${kind}"][data-sound-target-index="${target}"]${range === null ? ':not([data-sound-range-index])' : `[data-sound-range-index="${range}"]`}`);
+  const action = (target, kind) => target.locator('xpath=ancestor::div[contains(@class,"sound-target-line")]')
+    .locator(`[data-sound-speaker-action="${kind}"]`);
+  const speakerValues = (instance, kind, range = null) => speaker(instance, kind, range).locator("option")
+    .evaluateAll(options => options.filter(option => !option.disabled).map(option => option.value));
+  const speakerGroups = (instance, range = null) => speaker(instance, "source", range).locator("optgroup")
+    .evaluateAll(groups => groups.map(group => group.label));
   assert.deepEqual(await speakerGroups("track-1"), ["캐릭터 시트", "일반 영상", "마스크 영상"]);
   assert.deepEqual(await speakerValues("track-1", "source"), ["", "image:sheet-hero", "image:sheet-friend", "video:shot-playblast", "video:shot-mask"]);
   await speaker("track-1", "source").selectOption("image:sheet-hero");
   assert.equal(await speaker("track-1", "source").locator("option:checked").textContent(), "Hero sheet");
-  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.speaker_binding?.source_id === "sheet-hero");
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.speaker_bindings?.[0]?.source_id === "sheet-hero");
   assert.equal(await speaker("track-1", "color").count(), 0);
+  const headerPositions = () => field("track-1", "role").evaluate(select => {
+    const header = select.closest(".sound-binding-main");
+    const row = header.getBoundingClientRect();
+    const binding = select.closest("[data-sound-row]");
+    return [select, binding.querySelector('[data-sound-speaker="source"]'), header.querySelector("[data-sound-output]")].map(el => {
+      const rect = el.getBoundingClientRect();
+      return [rect.left - row.left, rect.top - row.top];
+    });
+  });
+  const firstPositions = await headerPositions();
+  await action(speaker("track-1", "source"), "add").click();
+  assert.deepEqual(await headerPositions(), firstPositions, "Adding a target must not displace the first target, type or output");
+  const commonTargetPlacement = await speaker("track-1", "source", null, 1).evaluate(select => {
+    const first = select.closest("[data-sound-row]").querySelector('[data-sound-speaker="source"]');
+    const firstBox = first.getBoundingClientRect(), extraBox = select.getBoundingClientRect();
+    return {sameRow: Math.abs(extraBox.top - firstBox.top) <= 1, toTheRight: extraBox.left > firstBox.right};
+  });
+  assert.deepEqual(commonTargetPlacement, {sameRow:true, toTheRight:true});
+  assert.equal(await speaker("track-1", "source", null, 1).inputValue(), "");
+  await speaker("track-1", "source", null, 1).selectOption("image:sheet-friend");
+  if (screenshots) await page.locator('[data-sound-row="track-1"]').screenshot({
+    path: path.join(screenshots, "sound-targets-stacked.png"),
+  });
+  assert.equal(await speaker("track-1", "source").inputValue(), "image:sheet-hero");
+  await action(speaker("track-1", "source", null, 1), "remove").click();
+  assert.equal(await speaker("track-1", "source", null, 1).count(), 0);
   await speaker("track-1", "source").selectOption("video:shot-mask");
   assert.deepEqual(await speakerValues("track-1", "color"), ["", "Red", "Blue"]);
   assert.equal(await speaker("track-1", "color").inputValue(), "");
   await speaker("track-1", "color").selectOption("Red");
-  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.speaker_binding?.color === "Red");
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.speaker_bindings?.[0]?.color === "Red");
   await speaker("track-2", "source").selectOption("video:shot-playblast");
   assert.equal(await speaker("track-2", "source").locator("option:checked").textContent(), "Playblast");
-  await page.waitForFunction(() => window.latest.sound_overlays?.["track-2"]?.speaker_binding?.source_id === "shot-playblast");
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-2"]?.speaker_bindings?.[0]?.source_id === "shot-playblast");
   assert.equal(await speaker("track-2", "color").count(), 0);
   await speaker("track-2", "source").selectOption("");
-  await page.waitForFunction(() => window.latest.sound_overlays?.["track-2"]?.speaker_binding === null);
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-2"]?.speaker_bindings?.[0] === null);
   const literal = "  안녕 {0}\nOFF 정확한 대사  ";
-  await field("track-1", "transcript").fill(literal);
+  const pencil = instance => page.locator(`[data-prompt-expand-text="sound:track:${instance}"]`);
+  const panel = instance => page.locator(`[data-prompt-expanded-editor="sound:track:${instance}"]`);
+  assert.equal(await field("track-1", "role").inputValue(), "Dialogue");
+  assert.equal(await field("track-2", "role").inputValue(), "SFX");
+  assert.equal(await field("track-1", "prompt").inputValue(), "Original 1\n\n  대상 Hero\n0 OFF  ");
+  assert.equal(await field("track-2", "prompt").inputValue(), "Original duplicate");
+  assert.equal(await page.locator('[data-sound-field="transcript"],[data-sound-field="sound_direction"]').count(), 0);
+  await pencil("track-1").click();
+  assert.ok((await panel("track-1").locator("textarea").boundingBox()).height > (await field("track-1", "prompt").boundingBox()).height * 3);
+  const initialWidth = (await panel("track-1").boundingBox()).width;
+  await panel("track-1").locator("[data-prompt-expanded-resize]").press("ArrowRight");
+  assert.ok((await panel("track-1").boundingBox()).width > initialWidth);
+  if (screenshots) await panel("track-1").screenshot({path: path.join(screenshots, "sound-prompt-window.png")});
+  await panel("track-1").locator("[data-prompt-expanded-close]").click();
+  assert.equal(await page.evaluate(() => window.latest.sound_overlays?.["track-1"]?.prompt), undefined);
+  await pencil("track-1").click();
+  await panel("track-1").locator("textarea").dispatchEvent("input");
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.prompt === "Original 1\n\n  대상 Hero\n0 OFF  ");
+  await pencil("track-2").click();
+  assert.equal(await page.locator('[data-prompt-expanded-editor^="sound:"]').count(), 2);
+  await panel("track-1").locator("textarea").fill("");
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.prompt === "");
+  assert.equal(await field("track-1", "prompt").inputValue(), "");
+  assert.equal(await field("track-2", "prompt").inputValue(), "Original duplicate");
+  await panel("track-1").locator("textarea").fill(literal);
+  assert.equal(await field("track-1", "prompt").inputValue(), literal);
+  await panel("track-1").locator("[data-prompt-expanded-close]").click();
+  await panel("track-2").locator("[data-prompt-expanded-close]").click();
+  assert.equal(await field("track-1", "prompt").inputValue(), literal);
   await field("track-1", "lipsync").check();
   const card = page.locator('[data-sound-row="track-1"]');
-  assert.equal(await field("track-1", "purpose").locator("option:checked").innerText(), "생성 참고 + 최종 소리");
+  const output = (track, target) => page.locator(`[data-sound-row="${track}"] [data-sound-output="${target}"]`);
+  assert.equal(await card.locator(".sound-output-caption").innerText(), "출력");
+  assert.equal(await field("track-1", "purpose").count(), 0);
+  assert.equal(await field("track-1", "audio_sub_type").count(), 0);
+  assert.equal(await field("track-1", "target").count(), 0);
+  assert.equal(await card.getByRole("combobox", { name: "대상", exact: true }).count(), 1);
+  assert.equal(await output("track-1", "reference").isChecked(), true);
+  assert.equal(await output("track-1", "mix").isChecked(), true);
+  const assertInlineCaptions = async () => {
+    const positions = await card.locator(".sound-binding-main").evaluate(main => {
+      const textBounds = (selector, text) => {
+        const walker = document.createTreeWalker(main.querySelector(selector), NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          if (walker.currentNode.textContent.trim() !== text) continue;
+          const range = document.createRange();
+          range.selectNodeContents(walker.currentNode);
+          return range.getBoundingClientRect();
+        }
+        throw new Error(`Missing visible ${text} caption`);
+      };
+      const center = rect => (rect.top + rect.bottom) / 2;
+      return [[".sound-type","유형",".sound-type select"],[".sound-output","출력","[data-sound-output]"]]
+        .map(([selector, text, control]) => {
+          const caption = textBounds(selector, text), input = main.querySelector(control).getBoundingClientRect();
+          return {text, gap:input.left-caption.right, offsetY:Math.abs(center(caption)-center(input))};
+        });
+    });
+    assert.ok(positions.every(pos => pos.gap >= 0 && pos.offsetY <= 2),
+      `Keep Type and Output labels immediately to the left of their controls: ${JSON.stringify(positions)}`);
+  };
+  const shellMinimum = await page.locator("#shell").evaluate(shell => Number.parseFloat(shell.style.minWidth));
+  const resizeShell = async width => page.evaluate(async ({ width, shellMinimum }) => {
+    const shell = document.getElementById("shell");
+    shell.style.width = `${width}px`;
+    // Previously saved shells may be narrower than the new-node drag limit.
+    shell.style.minWidth = `${Math.min(width, shellMinimum)}px`;
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  }, { width, shellMinimum });
+  const layoutWidths = [];
+  for (const width of [1700, 1470, 800, 540]) {
+    await resizeShell(width);
+    await assertInlineCaptions();
+    const layout = await card.evaluate(node => {
+      const main = node.querySelector(".sound-binding-main");
+      const row = main.getBoundingClientRect();
+      const centerY = box => (box.top + box.bottom) / 2;
+      const contains = (outer, inner) => inner.width > 0 && inner.height > 0
+        && inner.left >= outer.left - 1 && inner.right <= outer.right + 1
+        && inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1;
+      const textRects = label => {
+        const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+        const rects = [];
+        while (walker.nextNode()) {
+          const text = walker.currentNode;
+          if (!text.textContent.trim() || text.parentElement.closest("select, input")) continue;
+          const range = document.createRange();
+          range.selectNodeContents(text);
+          rects.push(...range.getClientRects());
+        }
+        return rects;
+      };
+      const canvas = document.createElement("canvas").getContext("2d");
+      const checkboxes = [...main.querySelectorAll("input[type='checkbox']")];
+      const checks = checkboxes.map(box => {
+        const label = box.closest("label");
+        const rect = label.getBoundingClientRect();
+        const boxRect = box.getBoundingClientRect();
+        const text = textRects(label);
+        return { text: label.textContent.trim(), fit: contains(row, rect) && contains(rect, boxRect)
+            && text.length === 1 && contains(rect, text[0]),
+          aligned: text.length === 1 && Math.abs(centerY(boxRect) - centerY(text[0])) <= 2 };
+      });
+      const controls = [...node.querySelectorAll(".sound-type select, [data-sound-speaker]")].map(control => {
+        const style = getComputedStyle(control);
+        const rect = control.getBoundingClientRect();
+        const label = control.closest("label");
+        const caption = textRects(label);
+        const value = control.selectedOptions?.[0]?.textContent ?? control.value;
+        canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const metrics = canvas.measureText(value);
+        // Chromium exposes native select line height as normal even when authored.
+        const lineHeight = parseFloat(style.lineHeight) || metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent;
+        const innerHeight = control.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+        const innerWidth = control.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+          - (control.tagName === "SELECT" ? 18 : 0);
+        return { data: control.dataset.soundField || control.dataset.soundSpeaker, value,
+          fit: contains(node.getBoundingClientRect(), rect) && caption.length === 1 && contains(label.getBoundingClientRect(), caption[0])
+            && metrics.width <= innerWidth + 1,
+          textRoom: innerHeight >= lineHeight + 2 && innerHeight >= parseFloat(style.fontSize) * 1.5 };
+      });
+      const output = main.querySelector(".sound-output");
+      const first = checkboxes[0].getBoundingClientRect();
+      const aligned = checkboxes.every((box, index) => {
+        const rect = box.getBoundingClientRect();
+        return output.contains(box) && Math.abs(centerY(first) - centerY(rect)) <= 1
+          && (index === 0 || rect.left > checkboxes[index - 1].getBoundingClientRect().right);
+      });
+      const bounds = selector => {
+        const rect = main.querySelector(selector).getBoundingClientRect();
+        return {x:Math.round(rect.x-row.x),y:Math.round(rect.y-row.y),width:Math.round(rect.width),height:Math.round(rect.height)};
+      };
+      const columns = [".sound-type select", "[data-sound-output]"].map(bounds);
+      return { width: Math.round(row.width), checks, controls, aligned, columns };
+    });
+    assert.ok(layout.width <= width && layout.width > width - 160, `Expected a real ${width}px layout: ${JSON.stringify(layout)}`);
+    assert.deepEqual(layout.checks.map(check => check.text), ["제네레이터 사용", "Color LUT 사용", "립싱크"]);
+    assert.ok(layout.checks.every(check => check.fit && check.aligned) && layout.aligned,
+      `Keep Lip-sync alongside both output checkboxes on the same line at ${width}px: ${JSON.stringify(layout)}`);
+    assert.deepEqual(layout.controls.map(control => control.data), ["role", "source", "color"]);
+    assert.ok(layout.controls.every(control => control.fit && control.textRoom),
+      `Keep complete labels and single-line field values visible at ${width}px: ${JSON.stringify(layout)}`);
+    const [type, out] = layout.columns;
+    const centers = layout.columns.map(col => col.y + col.height / 2);
+    assert.ok(type.x + type.width <= out.x && Math.max(...centers) - Math.min(...centers) <= 1,
+      `Type and output must share one row at ${width}px: ${JSON.stringify(layout.columns)}`);
+    layoutWidths.push(layout.width);
+    if (screenshots && width !== 800) {
+      const name = width === 1700 ? "sound-wide.png" : "sound-narrow.png";
+      await card.locator(".sound-binding-main").screenshot({ path: path.join(screenshots, name) });
+    }
+  }
+  await resizeShell(1700);
   const ranges = card.locator("[data-sound-range-toggle]");
   const ruler = card.locator(".ruler");
   const drag = async (from, to) => {
@@ -113,10 +339,74 @@ try {
   assert.equal(await ruler.locator("button").count(), 0);
   await ranges.check();
   assert.equal(await ruler.locator("button").count(), 0);
+  assert.equal(await speaker("track-1", "source").count(), 0);
   assert.equal(await card.getByRole("button", {name:"＋ 구간"}).count(), 0);
   await drag(.02, .13);
-  await card.locator('[data-sound-clip="0"]').click();
-  const dialog = page.locator("dialog[open]");
+  const firstClip = card.locator('[data-sound-clip="0"]');
+  // The Desktop editor's Tailwind base rule resets the UA dialog margins.
+  const desktopReset = await page.addStyleTag({
+    content: process.env.HMB_EDITOR_CSS ? fs.readFileSync(process.env.HMB_EDITOR_CSS, "utf8")
+      : "@layer base{*,:after,:before,::backdrop{box-sizing:border-box;border:0 solid;margin:0;padding:0}}",
+  });
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"]?.ranges?.length === 1);
+  const originalStart = await page.evaluate(() => window.latest.sound_overlays["track-1"].ranges[0].start_seconds);
+  await firstClip.click();
+  const dialog = page.locator("dialog.sound-range-editor[open]");
+  const assertCenteredDialog = async (name) => {
+    const layout = await dialog.evaluate(node => {
+      const rect = node.getBoundingClientRect(), viewport = node.ownerDocument.documentElement;
+      return { left:rect.left, top:rect.top, right:rect.right, bottom:rect.bottom,
+        width:rect.width, height:rect.height, viewportWidth:viewport.clientWidth, viewportHeight:viewport.clientHeight,
+        nativeModal:node.matches(":modal"), canScroll:node.scrollHeight > node.clientHeight + 1,
+        firstInputFocused:node.ownerDocument.activeElement === node.querySelector('[name="start_seconds"]') };
+    });
+    if (screenshots) {
+      fs.writeFileSync(path.join(screenshots, `${name}.json`), JSON.stringify(layout, null, 2) + "\n");
+      await page.screenshot({path:path.join(screenshots, `${name}.png`)});
+    }
+    assert.ok(layout.nativeModal && layout.firstInputFocused, JSON.stringify(layout));
+    assert.ok(Math.abs((layout.left + layout.right) / 2 - layout.viewportWidth / 2) <= 1.5 &&
+      Math.abs((layout.top + layout.bottom) / 2 - layout.viewportHeight / 2) <= 1.5,
+      `Shot-range dialog must be centered in the Desktop viewport. ${JSON.stringify(layout)}`);
+    assert.ok(layout.left >= 10 && layout.top >= 10 &&
+      layout.right <= layout.viewportWidth - 10 && layout.bottom <= layout.viewportHeight - 10, JSON.stringify(layout));
+    return layout;
+  };
+  const normalRangeDialog = await assertCenteredDialog("sound-range-centered");
+  await page.evaluate(() => {
+    const shell = document.querySelector("#shell");
+    shell.style.transformOrigin = "0 0";
+    shell.style.transform = "translate(390px, 530px) scale(.68)";
+    const sidebar = document.createElement("aside");
+    sidebar.id = "desktop-test-sidebar";
+    sidebar.style.cssText = "position:fixed;inset:0 auto 0 0;width:360px;background:#09121e";
+    document.body.append(sidebar);
+    document.body.style.minHeight = "2000px";
+    window.scrollTo(0, 370);
+  });
+  const pannedRangeDialog = await assertCenteredDialog("sound-range-panned");
+  await page.setViewportSize({width:310, height:216});
+  const smallRangeDialog = await assertCenteredDialog("sound-range-small");
+  assert.equal(smallRangeDialog.canScroll, true);
+  await dialog.locator('[name="start_seconds"]').fill("7");
+  await dialog.locator("[data-cancel]").click();
+  await dialog.waitFor({state:"detached"});
+  assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].ranges[0].start_seconds), originalStart);
+  assert.equal(await firstClip.evaluate(node => node === node.ownerDocument.activeElement), true);
+  await page.setViewportSize({width:1800, height:1500});
+  await page.evaluate(reset => {
+    reset.remove();
+    document.querySelector("#shell").style.transform = "";
+    document.querySelector("#shell").style.transformOrigin = "";
+    document.querySelector("#desktop-test-sidebar").remove();
+    document.body.style.minHeight = "";
+    window.scrollTo(0, 0);
+  }, desktopReset);
+  await firstClip.click();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({state:"detached"});
+  assert.equal(await firstClip.evaluate(node => node === node.ownerDocument.activeElement), true);
+  await firstClip.click();
   await dialog.locator('[name="start_seconds"]').fill("0");
   await dialog.locator('[name="in_seconds"]').fill("0");
   await dialog.locator('[name="out_seconds"]').fill("1.2");
@@ -128,6 +418,47 @@ try {
   await dialog.locator('[name="out_seconds"]').fill("3.4");
   await dialog.locator('[type="submit"]').click();
   assert.match(await card.locator('[data-sound-clip="1"]').innerText(), /1\.7–3\.9/);
+  await drag(.55, .62);
+  await drag(.80, .90);
+  const targets = card.locator('.sound-range-targets');
+  assert.equal(await targets.locator('[data-sound-speaker="source"]').count(), 4);
+  assert.equal(await speaker("track-1", "source").count(), 0);
+  const rangeTarget = (range, target = 0) => speaker("track-1", "source", range, target);
+  await rangeTarget(0).selectOption("image:sheet-hero");
+  await action(rangeTarget(0), "add").click();
+  await rangeTarget(0, 1).selectOption("image:sheet-friend");
+  await speaker("track-1", "color", 1).selectOption("Blue");
+  await rangeTarget(2).selectOption("video:shot-playblast");
+  await rangeTarget(3).selectOption("");
+  assert.equal(await targets.locator('[data-sound-speaker="source"]').count(), 5);
+  assert.deepEqual(await targets.locator('[data-sound-speaker="source"]').evaluateAll(fields => fields.map(field => field.value)),
+    ["image:sheet-hero", "image:sheet-friend", "video:shot-mask", "video:shot-playblast", ""]);
+  assert.equal(await speaker("track-1", "color", 1).inputValue(), "Blue");
+  await page.waitForFunction(() => {
+    const saved = window.latest.sound_overlays["track-1"]?.ranges?.[3]?.speaker_bindings;
+    return saved?.length === 1 && saved[0] === null;
+  });
+  for (const select of await targets.locator('[data-sound-speaker="source"]').all()) {
+    await select.scrollIntoViewIfNeeded();
+    assert.ok(await select.evaluate(field => {
+      const bounds = field.getBoundingClientRect(), body = field.closest('[data-scroll-id="soundSources"]').getBoundingClientRect();
+      return bounds.top >= body.top && bounds.bottom <= body.bottom + 1;
+    }));
+  }
+  if (screenshots) await targets.screenshot({ path: path.join(screenshots, "sound-four-ranges.png") });
+  await action(rangeTarget(1), "add").click();
+  await rangeTarget(1, 1).selectOption("video:shot-mask");
+  await speaker("track-1", "color", 1, 1).selectOption("Red");
+  assert.equal(await speaker("track-1", "color", 1).inputValue(), "Blue");
+  assert.equal(await speaker("track-1", "color", 1, 1).inputValue(), "Red");
+  await speaker("track-1", "color", 1, 1).selectOption("Blue");
+  assert.equal(await speaker("track-1", "color", 1, 1).inputValue(), "Red", "Same video and mask color still designate a single target");
+  await action(rangeTarget(1, 1), "remove").click();
+  assert.equal(await speaker("track-1", "color", 1, 1).count(), 0);
+  await card.locator('[data-sound-clip="1"]').click();
+  await dialog.locator('[name="start_seconds"]').fill("1.7");
+  await dialog.locator('[type="submit"]').click();
+  assert.equal(await speaker("track-1", "color", 1).inputValue(), "Blue");
   const second = card.locator('[data-sound-clip="1"]');
   await second.scrollIntoViewIfNeeded();
   const initialBar = await second.evaluate(button => {
@@ -143,52 +474,72 @@ try {
   await second.evaluate(button => button.dispatchEvent(new PointerEvent("pointercancel", {pointerId:window.soundPointer, bubbles:true})));
   await page.mouse.up();
   assert.deepEqual(await second.evaluate(button => [button === window.savedSoundButton, button.style.left, button.style.width, button.textContent]), [true, ...initialBar]);
+  await drag(.585, .61);
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges[2].start_seconds > 4.4);
+  assert.equal(await rangeTarget(2).inputValue(), "video:shot-playblast");
+  await card.locator('[data-sound-clip="3"]').click();
+  await dialog.locator('[data-remove]').click();
+  assert.equal(await rangeTarget(3).count(), 0);
   const dims = await card.evaluate(node => {
     const box = selector => node.querySelector(selector).getBoundingClientRect();
-    return {role:box('[data-sound-field="role"]').top, speaker:box('[data-sound-speaker="source"]').top,
-      timelineBottom:box('.range-line').bottom, transcriptTop:box('textarea').top,
+    return {targetsTop:box('.sound-range-targets').top, targetsBottom:box('.sound-range-targets').bottom,
+      timelineBottom:box('.range-line').bottom, promptTop:box('textarea').top,
       width:node.clientWidth, transcriptWidth:box('textarea').width};
   });
-  assert.ok(Math.abs(dims.role - dims.speaker) < 1 && dims.transcriptTop >= dims.timelineBottom && dims.transcriptWidth >= dims.width * .95);
+  assert.ok(dims.targetsTop >= dims.timelineBottom && dims.promptTop >= dims.targetsBottom && dims.transcriptWidth >= dims.width * .95);
   await ranges.uncheck();
   assert.equal(await card.locator('[data-sound-clip="1"]').count(), 0);
+  assert.equal(await targets.locator('[data-sound-speaker="source"]').count(), 1);
+  assert.equal(await speaker("track-1", "source").inputValue(), "video:shot-mask");
+  assert.equal(await speaker("track-1", "color").inputValue(), "Red");
   await ranges.check();
+  assert.equal(await targets.locator('[data-sound-speaker="source"]').count(), 4);
+  assert.equal(await speaker("track-1", "color", 1).inputValue(), "Blue");
   await field("track-1", "gain_db").fill("0");
-  await page.locator('[data-sound-field="sound_direction"]').fill("  대상 Hero\n0 OFF  ");
   await page.locator('[data-group-id="soundSources"] h3').click();
-  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.transcript?.includes("정확한 대사"));
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.prompt?.includes("정확한 대사"));
   const edited = await page.evaluate(() => window.latest);
-  assert.equal(edited.sound_overlays["track-1"].transcript, literal);
+  assert.equal(edited.sound_overlays["track-1"].prompt, literal);
+  assert.equal(edited.sound_sources[0].transcript, "Original 1");
   assert.equal(edited.sound_overlays["track-1"].lipsync, true);
-  assert.deepEqual(edited.sound_overlays["track-1"].ranges, [
-    {start_seconds:0, in_seconds:0, out_seconds:1.2}, {start_seconds:1.7, in_seconds:1.2, out_seconds:3.4}]);
+  assert.deepEqual(edited.sound_overlays["track-1"].ranges.slice(0, 2), [
+    {start_seconds:0, in_seconds:0, out_seconds:1.2, speaker_bindings:[{kind:"image", source_id:"sheet-hero", color:""}, {kind:"image", source_id:"sheet-friend", color:""}]},
+    {start_seconds:1.7, in_seconds:1.2, out_seconds:3.4, speaker_bindings:[{kind:"video", source_id:"shot-mask", color:"Blue"}]}]);
   assert.equal(edited.sound_overlays["track-1"].gain_db, 0);
-  assert.deepEqual(edited.sound_overlays["track-1"].speaker_binding, {kind: "video", source_id: "shot-mask", color: "Red"});
-  assert.equal(await field("track-1", "target").inputValue(), "Hero");
+  assert.deepEqual(edited.sound_overlays["track-1"].speaker_bindings, [{kind: "video", source_id: "shot-mask", color: "Red"}]);
+  assert.equal(edited.sound_sources[0].target, "Hero");
+  assert.equal(edited.sound_overlays["track-1"].target, "  Legacy speaker target  ");
   assert.equal(edited.sound_direction, "  대상 Hero\n0 OFF  ");
   assert.equal(edited.text.EMOTION_INTENT, "Keep performance 0 OFF");
   assert.equal(edited.text.VIDEO_VFX, "Keep VFX {literal}");
   assert.equal(edited.sound_sources[1].transcript, "Original duplicate");
-  await field("track-1", "purpose").selectOption("mix");
-  await field("track-1", "audio_sub_type").selectOption("Analysis");
-  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.audio_sub_type === "Analysis");
-  assert.equal(await field("track-1", "purpose").isDisabled(), true);
-  assert.equal(await field("track-1", "purpose").inputValue(), "mix");
-  assert.equal(await field("track-2", "audio_sub_type").inputValue(), "Apply");
+  await output("track-1", "mix").uncheck();
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.purpose === "reference");
+  assert.equal(await output("track-1", "reference").isDisabled(), true);
+  await output("track-1", "mix").check();
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.purpose === "both");
+  await output("track-1", "reference").uncheck();
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.purpose === "mix");
+  assert.equal(await output("track-1", "mix").isDisabled(), true);
+  assert.equal(await card.locator("[data-sound-token]").textContent(), "@mix1");
+  assert.equal(await output("track-2", "reference").isChecked(), true);
+  assert.equal(await output("track-2", "mix").isChecked(), true);
   await page.locator(`[data-prompt-shot="${shots[1].shot_uuid}"]`).click();
   await page.waitForFunction(uuid => window.latest.shot.shot_uuid === uuid, shots[1].shot_uuid);
-  assert.equal(await field("track-3", "transcript").inputValue(), "Independent Shot 2");
-  assert.equal(await field("track-3", "audio_sub_type").inputValue(), "Apply");
-  assert.deepEqual(await speakerGroups("track-3"), ["캐릭터 시트", "일반 영상", "마스크 영상"]);
+  assert.equal(await field("track-3", "prompt").inputValue(), "Independent Shot 2\n\nShot 2 exact");
+  assert.equal(await page.locator('[data-sound-range-index]').count(), 0);
+  assert.equal(await output("track-3", "reference").isChecked(), true);
+  assert.deepEqual(await speakerGroups("track-3"), ["캐릭터 시트"]);
   assert.deepEqual(await speakerValues("track-3", "source"), ["", "image:shot-2-sheet"]);
   await page.locator(`[data-prompt-shot="${shots[0].shot_uuid}"]`).click();
   await page.waitForFunction(uuid => window.latest.shot.shot_uuid === uuid, shots[0].shot_uuid);
-  assert.equal(await field("track-1", "transcript").inputValue(), literal);
+  assert.equal(await field("track-1", "prompt").inputValue(), literal);
   assert.equal(await field("track-1", "lipsync").isChecked(), true);
-  assert.equal(await field("track-1", "audio_sub_type").inputValue(), "Analysis");
-  assert.equal(await field("track-1", "purpose").inputValue(), "mix");
-  assert.equal(await speaker("track-1", "source").inputValue(), "video:shot-mask");
-  assert.equal(await speaker("track-1", "color").inputValue(), "Red");
+  assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].target), "  Legacy speaker target  ");
+  assert.equal(await output("track-1", "reference").isChecked(), false);
+  assert.equal(await output("track-1", "mix").isChecked(), true);
+  assert.equal(await rangeTarget(1).inputValue(), "video:shot-mask");
+  assert.equal(await speaker("track-1", "color", 1).inputValue(), "Blue");
   assert.match(await card.locator('[data-sound-clip="1"]').innerText(), /1\.7–3\.9/);
   assert.deepEqual(await page.locator('[data-group-id="soundSources"]').evaluate(node => ({ minHeight: node.style.minHeight, flexBasis: node.style.flexBasis })),
     { minHeight: "150px", flexBasis: "200px" });
@@ -201,21 +552,380 @@ try {
     window.controller.update(window.props(next));
   });
   await page.waitForFunction(() => {
-    const select = document.querySelector('[data-sound-instance="track-1"][data-sound-speaker="source"]');
+    const select = document.querySelector('[data-sound-instance="track-1"][data-sound-speaker="source"][data-sound-range-index="1"]');
     return select?.selectedOptions[0]?.disabled === true;
   });
-  assert.equal(await speaker("track-1", "color").count(), 0);
-  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding),
-    {kind: "video", source_id: "shot-mask", color: "Red"});
-  assert.deepEqual(errors, []);
-  assert.equal(externalRequests, 0);
+  assert.equal(await speaker("track-1", "color", 1).count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].ranges[1].speaker_bindings),
+    [{kind: "video", source_id: "shot-mask", color: "Blue"}]);
   const screenshot = process.env.HMB_PROMPT_SOUND_TEST_SCREENSHOT;
   if (screenshot) {
     fs.mkdirSync(path.dirname(screenshot), { recursive: true });
     await page.locator('[data-scroll-id="soundSources"]').evaluate(node => { node.scrollTop = 0; });
     await page.locator('[data-group-id="soundSources"]').screenshot({ path: screenshot });
   }
-  console.log(JSON.stringify({ status: "PASS", scope: "isolated Chrome widget, all three speaker reference types, mask-only color, stale source and exact Shot isolation; audio subtype, purpose, exact text/zero/off", external_requests: externalRequests, screenshot }));
+  await page.setViewportSize({ width: 1800, height: 2000 });
+  await page.goto(`${origin}/fresh`);
+  await page.waitForFunction(() => window.ready);
+  const soundCard = page.locator('[data-group-id="soundSources"]');
+  const measureSound = () => soundCard.evaluate(card => {
+    const bounds = element => element.getBoundingClientRect();
+    const shell = document.getElementById("shell");
+    const sound = bounds(card);
+    const panel = bounds(card.closest(".center"));
+    const body = card.querySelector('[data-scroll-id="soundSources"]');
+    const rows = [...body.querySelectorAll(".sound-binding-row")];
+    const visible = bounds(body);
+    const fitted = element => bounds(element).top >= visible.top && bounds(element).bottom <= visible.bottom + 1;
+    const empty = body.querySelector(".sound-binding-empty");
+    return { shellWidth: shell.getBoundingClientRect().width, shellHeight: shell.getBoundingClientRect().height,
+      cardHeight: sound.height, cardTop: sound.top - shell.getBoundingClientRect().top, rows: rows.length,
+      customHeight: window.latest.ui.group_heights.soundSources ?? null,
+      soundInPanel: sound.top >= panel.top && sound.bottom <= panel.bottom + 1,
+      bodyVisible: body.scrollTop === 0 && rows.every(fitted) && (!empty || fitted(empty))
+        && fitted(body.querySelector(".sound-prompt-control")),
+      ...(rows.some(row => !fitted(row)) ? {clippedRowPx:Math.max(...rows.map(row => bounds(row).bottom-visible.bottom)),
+        clippedPromptPx:bounds(body.querySelector(".sound-prompt-control")).bottom-visible.bottom} : {})
+    };
+  });
+  const fresh = await measureSound();
+  if (screenshots) {
+    await soundCard.screenshot({ path: path.join(screenshots, "sound-startup.png") });
+    await page.locator("#shell").screenshot({ path: path.join(screenshots, "prompt-startup.png") });
+  }
+  await page.goto(`${origin}/nine`);
+  await page.waitForFunction(() => window.ready);
+  await ranges.check();
+  for (let index = 0; index < 9; index++) {
+    const start = .02 + index * .10;
+    await drag(start, start + .045);
+    await targets.locator(".sound-range-speaker").nth(index).waitFor();
+  }
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"]?.ranges?.length === 9);
+  const readNine = () => page.evaluate(() => window.latest.sound_overlays["track-1"].ranges);
+  const originalNine = await readNine();
+  await drag(.93,.98);
+  assert.equal(await ruler.locator("[data-sound-clip]").count(), 9);
+  assert.deepEqual(await readNine(), originalNine, "Tenth gesture preserves all nine authored intervals");
+  await rangeTarget(0).selectOption("image:sheet-friend");
+  await action(rangeTarget(0), "add").click();
+  await rangeTarget(0, 1).selectOption("video:shot-playblast");
+  const fiveColumnWidths = [];
+  for (const width of [1700, 1470, 800, 540]) {
+    await resizeShell(width);
+    await assertInlineCaptions();
+    const columns = await targets.locator(".sound-range-speaker").evaluateAll(cells => cells.map(cell => {
+      const caption = cell.querySelector(".sound-target-caption");
+      const label = caption.getBoundingClientRect();
+      const first = cell.querySelector('[data-sound-speaker="source"]').getBoundingClientRect();
+      const rect = cell.getBoundingClientRect();
+      return {label:caption.textContent.trim(),x:rect.left,y:rect.top,width:rect.width,
+        labelGap:first.left-label.right,labelOffsetY:Math.abs((first.top+first.bottom-label.top-label.bottom)/2)};
+    }));
+    assert.deepEqual(columns.map(column => column.label), ["1번","2번","3번","4번","5번","6번","7번","8번","9번"]);
+    assert.ok(columns[5].y > columns[0].y && columns.every((column, i) => {
+      const firstIndex = i < 5 ? 0 : 5;
+      return Math.abs(column.y-columns[firstIndex].y) <= 1
+        && (i === firstIndex || column.x >= columns[i-1].x+columns[i-1].width-1)
+        && (i < 5 || Math.abs(column.x-columns[i-5].x) <= 1);
+    }), `Arrange ranges in rows of five and four at ${width}px: ${JSON.stringify(columns)}`);
+    assert.ok(columns.every(column => column.labelGap >= 0 && column.labelOffsetY <= 1),
+      `Range numbers must be immediately left of the select and vertically centered: ${JSON.stringify(columns)}`);
+    if (width === 1470) {
+      assert.ok(await targets.evaluate(strip => strip.scrollWidth <= strip.clientWidth + 1),
+        "Five targets per row must fit the default node width");
+    }
+    assert.equal(await speaker("track-1","source").count(), 0);
+    fiveColumnWidths.push(width);
+  }
+  const rangeScroll = () => rangeTarget(8).evaluate(select => {
+    let node = select.parentElement;
+    while (node && !(node.scrollWidth > node.clientWidth && /auto|scroll/.test(getComputedStyle(node).overflowX))) node = node.parentElement;
+    return node && {left:node.scrollLeft,right:node.getBoundingClientRect().right,inputRight:select.getBoundingClientRect().right};
+  });
+  await rangeTarget(8).scrollIntoViewIfNeeded();
+  const beforeNinth = await rangeScroll();
+  assert.ok(beforeNinth?.left > 0 && beforeNinth.inputRight <= beforeNinth.right + 1, JSON.stringify(beforeNinth));
+  await rangeTarget(8).selectOption("image:sheet-friend");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges[8]?.speaker_bindings?.[0]?.source_id === "sheet-friend");
+  const afterNinth = await rangeScroll();
+  assert.ok(afterNinth?.left > 0 && afterNinth.inputRight <= afterNinth.right + 1,
+    `Ninth target must stay in view after editing: ${JSON.stringify({beforeNinth,afterNinth})}`);
+  await resizeShell(1700);
+  await rangeTarget(0).scrollIntoViewIfNeeded();
+  const editedNine = await readNine();
+  const relativeSelectorFrame = select => select.evaluate(input => {
+    const card = input.closest("[data-sound-row]");
+    const bounds = card.getBoundingClientRect();
+    const relative = el => {
+      const rect = el.getBoundingClientRect();
+      return {x:rect.x-bounds.x,y:rect.y-bounds.y,width:rect.width};
+    };
+    const timeline = card.querySelector(".range-line");
+    if (input.getBoundingClientRect().top < timeline.getBoundingClientRect().bottom - 1) {
+      throw new Error("The target selector must stay below the timeline");
+    }
+    return [input, card.querySelector(".sound-type select"), card.querySelector("[data-sound-output]")].map(relative);
+  });
+  const onFrame = await relativeSelectorFrame(rangeTarget(0));
+  await ranges.uncheck();
+  assert.equal(await targets.locator('[data-sound-speaker="source"]').count(), 1);
+  assert.equal(await targets.locator(".sound-target-caption").innerText(), "대상");
+  const offFrame = await relativeSelectorFrame(speaker("track-1","source"));
+  assert.ok(onFrame.every((bounds, index) => Object.keys(bounds).every(key => Math.abs(bounds[key]-offFrame[index][key]) <= 1)),
+    `Switching modes must leave the first target, type and output anchored: ${JSON.stringify({onFrame,offFrame})}`);
+  assert.equal(await card.getByRole("combobox",{name:"대상",exact:true}).count(), 1);
+  assert.equal(await speaker("track-1","source").inputValue(), "image:sheet-hero");
+  await assertInlineCaptions();
+  if (screenshots) await card.screenshot({path:path.join(screenshots,"sound-off-one.png")});
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].range_enabled === false);
+  savedNine = await page.evaluate(() => window.latest);
+  await page.reload();
+  await page.waitForFunction(() => window.ready);
+  assert.equal(await ranges.isChecked(), false);
+  await ranges.check();
+  assert.deepEqual(await readNine(), editedNine, "All nine range positions and targets survive OFF, reload and ON");
+  assert.equal(await rangeTarget(0).inputValue(), "image:sheet-friend");
+  assert.equal(await rangeTarget(0,1).inputValue(), "video:shot-playblast");
+  assert.equal(await rangeTarget(1).inputValue(), "image:sheet-hero");
+  assert.equal(await rangeTarget(8).inputValue(), "image:sheet-friend");
+  // Old saved shots allowed more than nine. The new draw limit must not discard their authored data.
+  savedNine = await page.evaluate(() => {
+    const state = structuredClone(window.latest);
+    state.sound_overlays["track-1"].ranges.push({start_seconds:7.4, in_seconds:7.4, out_seconds:7.52,
+      speaker_bindings:[{kind:"image",source_id:"sheet-friend",color:""}]});
+    window.api.hmbStorePromptShotDocument(state);
+    return state;
+  });
+  await page.reload();
+  await page.waitForFunction(() => window.ready);
+  const oldTen = await readNine();
+  assert.equal(oldTen.length, 10);
+  assert.equal(await rangeTarget(9).inputValue(), "image:sheet-friend");
+  const legacyRows = await targets.locator(".sound-range-speaker").evaluateAll(cells => cells.map(cell => cell.offsetTop));
+  assert.ok(legacyRows[5] > legacyRows[0] && legacyRows.every((top, i) => top === legacyRows[i < 5 ? 0 : 5]),
+    `Ten legacy intervals should form two rows of five: ${JSON.stringify(legacyRows)}`);
+  await drag(.96,.99);
+  assert.deepEqual(await readNine(), oldTen);
+  await ranges.uncheck();
+  assert.equal(await targets.locator('[data-sound-speaker="source"]').count(), 1);
+  await ranges.check();
+  assert.deepEqual(await readNine(), oldTen);
+  await rangeTarget(9).selectOption("video:shot-playblast");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges[9]?.speaker_bindings?.[0]?.source_id === "shot-playblast");
+  await ruler.locator('[data-sound-clip="9"]').click();
+  await dialog.locator("[data-remove]").click();
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges.length === 9);
+  assert.deepEqual(await readNine(), editedNine);
+  // Keep intentional repeated image targets and their order on two ranges and the common target.
+  const common = index => speaker("track-1","source",null,index);
+  const addTarget = async (first, extra, value) => {
+    await action(first, "add").click();
+    await extra.selectOption(value);
+    assert.equal(await extra.inputValue(), value);
+  };
+  await addTarget(rangeTarget(0), rangeTarget(0,2), "image:sheet-friend");
+  await addTarget(rangeTarget(8), rangeTarget(8,1), "image:sheet-friend");
+  await action(rangeTarget(0), "add").click();
+  await rangeTarget(0,3).selectOption("video:shot-playblast");
+  assert.equal(await rangeTarget(0,3).inputValue(), "", "An ordinary video cannot be doubled in one scope");
+  await action(rangeTarget(0,3), "remove").click();
+  await ranges.uncheck();
+  await addTarget(common(0), common(1), "image:sheet-friend");
+  await addTarget(common(0), common(2), "image:sheet-hero");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[2]?.source_id === "sheet-hero");
+  savedNine = await page.evaluate(() => window.latest);
+  const repeatedIds = bindings => bindings.map(item => item?.source_id);
+  assert.deepEqual(repeatedIds(savedNine.sound_overlays["track-1"].speaker_bindings), ["sheet-hero","sheet-friend","sheet-hero"]);
+  assert.deepEqual(repeatedIds(savedNine.sound_overlays["track-1"].ranges[0].speaker_bindings), ["sheet-friend","shot-playblast","sheet-friend"]);
+  assert.deepEqual(repeatedIds(savedNine.sound_overlays["track-1"].ranges[8].speaker_bindings), ["sheet-friend","sheet-friend"]);
+  await page.reload();
+  await page.waitForFunction(() => window.ready);
+  assert.equal(await ranges.isChecked(), false);
+  assert.deepEqual(await Promise.all([0,1,2].map(index => common(index).inputValue())), ["image:sheet-hero","image:sheet-friend","image:sheet-hero"]);
+  if (screenshots) await card.screenshot({path:path.join(screenshots,"sound-common-repeated-sheet.png")});
+  await action(common(2), "remove").click();
+  assert.equal(await common(0).inputValue(), "image:sheet-hero");
+  assert.equal(await common(1).inputValue(), "image:sheet-friend");
+  assert.equal(await common(2).count(), 0);
+  await ranges.check();
+  assert.deepEqual(await Promise.all([0,1,2].map(index => rangeTarget(0,index).inputValue())),
+    ["image:sheet-friend","video:shot-playblast","image:sheet-friend"]);
+  assert.deepEqual(await Promise.all([0,1].map(index => rangeTarget(8,index).inputValue())), ["image:sheet-friend","image:sheet-friend"]);
+  await action(rangeTarget(0,2), "remove").click();
+  assert.equal(await rangeTarget(0).inputValue(), "image:sheet-friend");
+  assert.equal(await rangeTarget(0,1).inputValue(), "video:shot-playblast");
+  assert.equal(await rangeTarget(0,2).count(), 0);
+  assert.equal(await rangeTarget(8,1).inputValue(), "image:sheet-friend");
+  await rangeTarget(0,1).selectOption("image:sheet-friend");
+  await rangeTarget(1).selectOption("image:sheet-friend");
+  assert.deepEqual(await Promise.all([rangeTarget(0),rangeTarget(0,1),rangeTarget(1)].map(select => select.inputValue())),
+    ["image:sheet-friend","image:sheet-friend","image:sheet-friend"]);
+  if (screenshots) await card.screenshot({path:path.join(screenshots,"sound-on-nine.png")});
+  await page.goto(`${origin}/empty`);
+  await page.waitForFunction(() => window.ready);
+  const empty = await measureSound();
+  assert.ok(fresh.shellWidth === 1470 && fresh.shellHeight === 1560 && fresh.cardHeight === 222
+    && fresh.rows === 1 && fresh.customHeight === null && fresh.soundInPanel && fresh.bodyVisible,
+  `Show the populated sound row and merged Prompt at the fresh node's starting size: ${JSON.stringify(fresh)}`);
+  assert.deepEqual(empty, { ...fresh, rows: 0 }, "Keep the same Prompt and Sound geometry before sound is connected");
+  assert.ok(await soundCard.locator(".sound-binding-empty").isVisible());
+  assert.equal(await field("", "sound_prompt").inputValue(), "Legacy no-track direction");
+  await field("", "sound_prompt").fill("");
+  await page.waitForFunction(() => window.latest.sound_prompt === "");
+  assert.equal(await field("", "sound_prompt").inputValue(), "");
+  if (screenshots) {
+    await soundCard.screenshot({ path: path.join(screenshots, "sound-empty.png") });
+    await page.locator("#shell").screenshot({ path: path.join(screenshots, "prompt-empty.png") });
+  }
+  const commonLiteral = "  사용자 사운드 지시 {0}\nOFF  ";
+  const commonPanel = page.locator('[data-prompt-expanded-editor="sound:shot"]');
+  await page.locator('[data-prompt-expand-text="sound:shot"]').click();
+  await commonPanel.locator("textarea").fill(commonLiteral);
+  await commonPanel.locator("[data-prompt-expanded-close]").click();
+  await page.waitForFunction(value => window.latest.sound_prompt === value, commonLiteral);
+  await page.evaluate(track => {
+    const next = {...window.latest, source_sync_revision: window.latest.source_sync_revision + 1, sound_sources:[track]};
+    window.latest = next;
+    window.controller.update(window.props(next));
+  }, row("track-new", "New exact dialogue"));
+  assert.equal(await soundCard.locator('[data-prompt-sound-editor]').count(), 1, "Adding the first sound must retain a single editor");
+  assert.equal(await field("track-new", "prompt").inputValue(), `New exact dialogue\n\n${commonLiteral}`);
+  assert.equal(await page.evaluate(() => window.latest.sound_prompt), commonLiteral);
+  await field("track-new", "prompt").fill("");
+  await page.waitForFunction(() => window.latest.sound_overlays?.["track-new"]?.prompt === "");
+  assert.equal(await field("track-new", "prompt").inputValue(), "");
+  assert.equal(await page.evaluate(() => window.latest.sound_prompt), commonLiteral, "Do not destroy older saved shot text when an explicit track edit supersedes it");
+  const openTargetCase = async name => {
+    await page.goto(`${origin}/target-${name}`);
+    await page.waitForFunction(() => window.ready);
+  };
+  const commonSource = speaker("track-1", "source");
+  await openTargetCase("normal-only");
+  assert.deepEqual(await speakerGroups("track-1"), ["일반 영상"]);
+  assert.deepEqual(await speakerValues("track-1", "source"), ["", "video:shot-playblast"]);
+  assert.equal(await commonSource.locator("option:checked").textContent(), "참조 다시 선택");
+  assert.equal(await commonSource.locator('option[value="video:removed-video"]').count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding), savedMissing);
+  await commonSource.selectOption("video:shot-playblast");
+  assert.equal(await commonSource.inputValue(), "video:shot-playblast");
+  assert.equal(await speaker("track-1", "color").count(), 0);
+
+  await openTargetCase("mask-only");
+  assert.deepEqual(await speakerGroups("track-1"), ["마스크 영상"]);
+  assert.deepEqual(await speakerValues("track-1", "source"), ["", "video:shot-mask"]);
+  assert.equal(await speaker("track-1", "color").locator("option:checked").textContent(), "컬러 다시 선택");
+  assert.deepEqual(await speakerValues("track-1", "color"), ["", "Red", "Blue"]);
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding), savedUnlistedColor);
+  await speaker("track-1", "color").selectOption("Blue");
+  await ranges.check();
+  assert.equal(await commonSource.count(), 0);
+  for (const index of [0, 1]) {
+    assert.deepEqual(await speakerGroups("track-1", index), ["마스크 영상"]);
+    assert.deepEqual(await speakerValues("track-1", "color", index), ["", "Red", "Blue"]);
+  }
+  assert.equal(await speaker("track-1", "color", 0).inputValue(), "Blue", "A range without an override inherits the common target");
+  assert.equal(await speaker("track-1", "color", 1).inputValue(), "Red");
+  await ranges.uncheck();
+  assert.equal(await speaker("track-1", "color").inputValue(), "Blue");
+
+  await openTargetCase("none");
+  assert.deepEqual(await speakerGroups("track-1"), []);
+  assert.deepEqual(await speakerValues("track-1", "source"), [""]);
+  assert.equal(await commonSource.locator("option:checked").textContent(), "참조 다시 선택");
+  assert.equal(await speaker("track-1", "color").count(), 0);
+  assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding.source_id), maskWithoutTargets.source_id);
+  await commonSource.selectOption("");
+  assert.equal(await commonSource.isDisabled(), true);
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[0] === null);
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_bindings), [null]);
+
+  await openTargetCase("cap");
+  await resizeShell(1470);
+  const commonFrame = await relativeSelectorFrame(common(0));
+  const exhaustTargetAdds = async (first, selectAt) => {
+    const add = action(first, "add");
+    await add.press("Enter");
+    await selectAt(1).waitFor();
+    for (let index = 2; index < 9; index++) {
+      await add.click();
+      await selectAt(index).waitFor();
+    }
+    assert.equal(await add.isDisabled(), true);
+    const rangeIndex = await first.getAttribute("data-sound-range-index");
+    await page.waitForFunction(index => {
+      const track = window.latest.sound_overlays["track-1"];
+      const scope = index === null ? track : track.ranges[index];
+      return scope.speaker_bindings?.length === 9;
+    }, rangeIndex);
+    const writes = await page.evaluate(() => window.writes.length);
+    // Even events delivered before the rendered disabled state takes effect hit the mutation cap.
+    await add.evaluate(button => {
+      button.disabled = false;
+      for (let attempt = 0; attempt < 5; attempt++) button.click();
+      button.disabled = true;
+    });
+    assert.equal(await page.evaluate(() => window.writes.length), writes);
+    assert.equal(await selectAt(9).count(), 0);
+  };
+  await exhaustTargetAdds(common(0), common);
+  const commonCells = () => targets.locator(".sound-speaker-reference").evaluateAll(cells => cells.map(cell =>
+    ({x:cell.offsetLeft, y:cell.offsetTop, width:cell.offsetWidth})));
+  const offCells = await commonCells();
+  assert.equal(offCells.length, 9);
+  assert.ok(offCells[5].y > offCells[0].y && offCells.every((cell,index) => {
+    const rowStart = index < 5 ? 0 : 5;
+    return cell.y === offCells[rowStart].y && (index < 5 || cell.x === offCells[index-5].x)
+      && (index === rowStart || cell.x >= offCells[index-1].x + offCells[index-1].width);
+  }), `Common targets form a horizontal five-plus-four grid: ${JSON.stringify(offCells)}`);
+  assert.equal(await card.getByRole("combobox", {name:"대상 9", exact:true}).count(), 1);
+  await common(4).selectOption("image:sheet-hero");
+  await common(5).selectOption("image:sheet-hero");
+  await action(common(3), "remove").click();
+  assert.equal(await action(common(0), "add").isEnabled(), true);
+  assert.deepEqual(await Promise.all([common(3), common(4)].map(select => select.inputValue())),
+    ["image:sheet-hero","image:sheet-hero"], "Removal compacts the next independent common targets");
+  assert.equal((await commonCells()).length, 8);
+
+  await ranges.check();
+  const rangeFrame = await relativeSelectorFrame(rangeTarget(0));
+  assert.ok(commonFrame.every((box, i) => Object.keys(box).every(key => Math.abs(box[key]-rangeFrame[i][key]) <= 1)),
+    `With only two ranges the first target, type and output stay aligned: ${JSON.stringify({commonFrame,rangeFrame})}`);
+  await exhaustTargetAdds(rangeTarget(0), index => rangeTarget(0,index));
+  const rangeBoxes = await targets.locator('[data-sound-speaker="source"][data-sound-range-index="0"]').evaluateAll(fields =>
+    fields.map(field => {const box=field.getBoundingClientRect();return {left:box.left,top:box.top,bottom:box.bottom};}));
+  assert.equal(rangeBoxes.length, 9);
+  assert.ok(rangeBoxes.every((box, index) => !index ||
+    (Math.abs(box.left-rangeBoxes[0].left) <= 1 && box.top >= rangeBoxes[index-1].bottom
+      && box.top-rangeBoxes[index-1].bottom <= 4)), "Range additions stack directly below their own first target");
+  assert.equal(await rangeTarget(1).inputValue(), "image:sheet-hero");
+  assert.equal(await rangeTarget(1,1).count(), 0);
+  await action(rangeTarget(0,4), "remove").click();
+  assert.equal(await action(rangeTarget(0), "add").isEnabled(), true);
+  await ranges.uncheck();
+  assert.equal((await commonCells()).length, 8);
+
+  await openTargetCase("legacy-cap");
+  assert.equal((await commonCells()).length, 10);
+  assert.equal(await action(common(0), "add").isDisabled(), true);
+  await common(9).selectOption("image:sheet-friend");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[9]?.source_id === "sheet-friend");
+  assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_bindings.length), 10);
+  await action(common(9), "remove").click();
+  assert.equal(await action(common(0), "add").isDisabled(), true);
+  await action(common(8), "remove").click();
+  assert.equal(await action(common(0), "add").isEnabled(), true);
+  await ranges.check();
+  assert.equal(await rangeTarget(0,9).inputValue(), "image:sheet-hero");
+  assert.equal(await action(rangeTarget(0), "add").isDisabled(), true);
+  assert.deepEqual(errors, []);
+  assert.equal(externalRequests, 0);
+  console.log(JSON.stringify({ status: "PASS", scope: "isolated Chromium: nine range targets in rows of five and four, tenth gesture rejected, repeated image targets and guarded video targets, per-range OFF/ON reload, isolated Prompt editors",
+    layout_widths: layoutWidths, five_column_widths:fiveColumnWidths, first_target_on:onFrame[0], first_target_off:offFrame[0], fresh, empty,
+    sound_range_dialog: {normal:normalRangeDialog, panned:pannedRangeDialog, small:smallRangeDialog, focusRestoredOnCancelAndEscape:true},
+    target_filters: ["image-only", "normal-video-only", "mask-only", "empty", "common-and-range", "retired-bindings"],
+    target_layout_and_limit: {commonRows:[5,4], rangeTargets:9, capPerScope:9, legacyTenRetained:true},
+    external_requests: externalRequests, screenshot }));
 } finally {
   await browser?.close();
 }

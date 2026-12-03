@@ -63,10 +63,10 @@ assert output_kwargs["ui_options"]["hide_handles"] is True
 
 
 node = prompt.HMBPromptLibrary(name="prompt_output_coalescing")
-assert node.width == 1490
+assert node.width == prompt.PROMPT_START_WIDTH
 assert node.height == prompt.PROMPT_START_HEIGHT
 assert node.ui_options["node_size"] == {
-    "width": 1490,
+    "width": prompt.PROMPT_START_WIDTH,
     "height": prompt.PROMPT_START_HEIGHT,
 }
 assert node.ui_options["min_width"] == 760

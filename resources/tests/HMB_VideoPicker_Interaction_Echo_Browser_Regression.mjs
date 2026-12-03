@@ -174,6 +174,50 @@ try {
       assert.equal(change.value||'',expected||'',`${label}: transient ${change.name} changed to ${change.value}`);
     }
   };
+  const activeShot = shots[2];
+  const durationCard = (video_uid, metadata) => ({ video_uid, source_uid: video_uid,
+    video_path: `C:/fixture/${video_uid}.mp4`, label: video_uid, picker_shot_uuid: activeShot, ...metadata });
+  const durationVideos = [
+    durationCard('Native import', { video_metadata: { duration_seconds: 64.25 } }),
+    durationCard('Generated', { output_frame_count: 100, output_fps: 24, output_width: 1920, output_height: 1080 }),
+    durationCard('Rounded boundary', { video_metadata: { duration_seconds: 59.999 } }),
+    durationCard('Native duration alias', { video_metadata: { duration: 7.03 } }),
+    durationCard('Fractional FPS', { frame_metadata: { fps: '24000/1001', frame_count: 100 } }),
+    durationCard('Metadata arriving', { output_duration_seconds: 0, video_metadata: { duration_seconds: 'unknown' } }),
+    durationCard('Unreadable', { frame_metadata: { duration_seconds: -1 }, video_metadata: { duration_seconds: 0 } }),
+  ];
+  const durationValue = { ...fixture(), source_fps: 60, start_frame: 1001, end_frame: 2000, videos: durationVideos };
+  durationValue.picker_shots[2].video_asset_uids = durationVideos.map(item => item.video_uid);
+  await check('Expanded output cards show only their own duration and update when metadata arrives', async () => {
+    const read = name => page.locator(`.video-asset-grid [data-video-uid="${name}"] .video-asset-details`);
+    const initial = ['64:25', '04:17 · 1920×1080', '60:00', '07:03', '04:17', '--:--', '--:--'];
+    for (const [index, item] of durationVideos.entries()) {
+      assert.equal(await read(item.video_uid).textContent(), initial[index]);
+      assert.equal(await read(item.video_uid).getAttribute('title'), '영상 길이 (초:1/100초)');
+    }
+    await page.evaluate(() => {
+      window.outputCardClicks = 0;
+      window.host.addEventListener('click', () => { window.outputCardClicks++; });
+      window.stableOutputCard = window.host.querySelector('.video-asset-grid [data-video-uid="Generated"]');
+      const next = structuredClone(window.baseline);
+      next.state_revision++;
+      next.state_writer = 'python';
+      next.videos.find(item => item.video_uid === 'Metadata arriving').video_metadata = { duration_seconds: 2.349 };
+      window.controller.update(window.props(next));
+    });
+    await page.waitForFunction(() => window.host.querySelector('.video-asset-grid [data-video-uid="Metadata arriving"] .video-asset-details')?.textContent === '02:35');
+    assert.equal(await read('Unreadable').textContent(), '--:--');
+    assert.equal(await page.locator('.hmbvp').getAttribute('data-picker-view'), 'expanded');
+    assert.equal(await page.evaluate(() => window.active()), activeShot);
+    assert.deepEqual(await page.evaluate(() => ({ clicks: window.outputCardClicks, writes: window.publications.length,
+      siblingRetained: window.stableOutputCard === window.host.querySelector('.video-asset-grid [data-video-uid="Generated"]') })),
+    { clicks: 0, writes: 0, siblingRetained: true });
+    if (process.env.HMB_PICKER_OUTPUT_DURATION_SCREENSHOT) {
+      const screenshot = process.env.HMB_PICKER_OUTPUT_DURATION_SCREENSHOT;
+      fs.mkdirSync(path.dirname(screenshot), { recursive: true });
+      await page.locator('.video-assets-section').screenshot({ path: screenshot });
+    }
+  }, durationValue);
   await check('Picker selection preview precedes a held transport and ignores superseded replies',async()=>{
     const timings = await page.evaluate(() => {
       window.hold = true;

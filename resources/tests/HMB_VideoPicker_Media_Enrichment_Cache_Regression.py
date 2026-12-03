@@ -39,6 +39,12 @@ with tempfile.TemporaryDirectory(prefix='hmb_video_media_cache_') as temporary:
         cache_file = picker._video_media_cache_path(signature, 'metadata')
         assert cache_file is not None
         assert 'source.mp4' not in cache_file.read_text() and 'http' not in cache_file.read_text()
+        old_facts = {'width': 1920, 'frame_rate': 29.97}
+        picker._write_video_media_cache(signature, 'metadata', old_facts)
+        with patch.object(picker, '_probe_local_video_player_metadata', return_value={'duration_seconds': 4.25}) as probe:
+            recovered = {**old_facts, 'duration_seconds': 4.25}
+            assert picker._local_video_player_metadata(source) == recovered
+            assert picker._local_video_player_metadata(source) == recovered and probe.call_count == 1
         cache_file.write_text('{corrupt', encoding='utf-8')
         with patch.object(picker, '_probe_local_video_player_metadata', return_value=facts) as probe:
             assert picker._local_video_player_metadata(source) == facts and probe.call_count == 1

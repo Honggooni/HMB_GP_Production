@@ -238,6 +238,7 @@ class NativeTransport(unittest.TestCase):
         self.assertEqual(analysis["items"][0]["observation"], observation)
         self.assertEqual(analysis["items"][0]["start_source_seconds"], 0)
         self.assertEqual(analysis["source_reference"], "@video2")
+        self.assertIn("follow the Prompt direction", text)
         self.assertNotIn("\ufffd", text)
         self.assertEqual(result.output, self.final_text)
         self.assertEqual(self.node.parameter_output_values["output"], self.final_text)

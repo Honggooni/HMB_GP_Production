@@ -264,6 +264,27 @@ class GeneratorSoundBoundary(unittest.TestCase):
         self.assertEqual(captured["tracks"][0]["purpose"], "mix")
         self.assertEqual(captured["tracks"][0]["start_seconds"], .75)
 
+    def test_prompt_clip_targets_keep_one_original_and_preserve_finishing_timing(self):
+        effective = deepcopy(self.snapshot)
+        clips = [
+            {"start_seconds": 0, "in_seconds": 0, "out_seconds": .75, "speaker_bindings": [
+                {"kind": "image", "source_id": "actor-image", "color": ""},
+                {"kind": "video", "source_id": "actor-mask", "color": "Red"},
+                {"kind": "image", "source_id": "actor-image", "color": ""},
+            ]},
+            {"start_seconds": 1.5, "in_seconds": .75, "out_seconds": 2, "speaker_bindings": []},
+        ]
+        effective["tracks"][0].update(ranges=clips, prompt="  Direction, not quoted dialogue\n0 OFF  ")
+        self.install_prompt_authority(effective)
+        value = self.resolve()
+        self.assertEqual(value["reference_audio"], [str(self.path.resolve())])
+        selected, = value["_hmb_sound_tracks"]
+        self.assertEqual(selected["ranges"], clips)
+        self.assertEqual(selected["prompt"], "  Direction, not quoted dialogue\n0 OFF  ")
+        self.assertEqual(value["_hmb_sound_provenance"]["kind"], "exact_prompt_document")
+        self.assertNotIn("ranges", self.snapshot["tracks"][0])
+        self.assertNotIn("prompt", self.snapshot["tracks"][0])
+
     def test_raw_managed_record_cannot_replace_generator_owned_agent_ticket(self):
         effective = deepcopy(self.snapshot)
         agent = self.install_prompt_authority(effective)

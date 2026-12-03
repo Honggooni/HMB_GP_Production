@@ -53,6 +53,16 @@ with patch.object(picker, "_video_thumbnail_ffmpeg", return_value=None), \
         patch.object(picker, "_find_ffprobe", return_value=None), \
         patch.object(picker.subprocess, "run", side_effect=AssertionError("Probe with no installed tool")):
     assert picker._local_video_player_metadata(Path("C:/source.mp4")) == {}
+ffmpeg_header = (b"  Duration: 00:00:04.25, start: 0.000000, bitrate: 256 kb/s\r\n"
+                 b"  Stream #0:0[0x1](und): Video: h264, yuv420p, 320x180, 20 fps\r\n")
+with patch.object(picker, "_video_thumbnail_ffmpeg", return_value=Path("C:/installed/ffmpeg.exe")), \
+        patch.object(picker, "_find_ffprobe", return_value=None), \
+        patch.object(picker.subprocess, "run", return_value=SimpleNamespace(returncode=1, stderr=ffmpeg_header)) as run:
+    assert picker._local_video_player_metadata(Path("C:/source.mp4")) == {"duration_seconds": 4.25}
+    assert run.call_args.args[0][-2:] == ["-i", str(Path("C:/source.mp4"))]
+    assert run.call_args.kwargs["timeout"] == 3.0
+    run.return_value.stderr = ffmpeg_header.replace(b"Video:", b"Audio:")
+    assert picker._local_video_player_metadata(Path("C:/source.mp4")) == {}
 metadata_json = json.dumps({"streams": [{"width": 1920, "height": 1080, "codec_name": "h264",
     "avg_frame_rate": "30000/1001", "r_frame_rate": "30/1"}],
     "format": {"duration": "5.005", "size": "1048576", "format_name": "mov,mp4"}}).encode()
