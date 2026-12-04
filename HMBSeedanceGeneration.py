@@ -7860,7 +7860,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if not self._hmb_loader_previews_pending:
                 break
 
-    async def _restore_saved_loader_previews(self) -> None:
+    async def _restore_saved_loader_previews(self, *, path_wires_only: bool = False) -> None:
         """Restore the standard loader's displayed *and* executable image before Play."""
         if self._hmb_seedance_execution_mode() != "only":
             return
@@ -7874,8 +7874,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         for slot, name in enumerate(names, 1):
             try:
                 source = str(self._coerce_reference_value(self.get_parameter_value(name)))
-                loader = self._exact_incoming_source(name, "image", required=False)
-                if loader is None:
+                binding = self._only_reference_image_loader(params, slot, source)
+                if binding is None:
+                    continue
+                _, port, loader, _ = binding
+                if path_wires_only and port != "path":
                     continue
                 def loader_values():
                     return tuple(str(self._coerce_reference_value(v)) if v is not None else "" for v in (
@@ -7887,16 +7890,38 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 basename = Path(source.replace("\\", "/")).name.casefold()
                 if any(Path(v.replace("\\", "/")).name.casefold() != basename for v in before if v):
                     continue
-                resolved = await asyncio.to_thread(self._only_registered_workspace_image, params, slot, source, project_id)
+                resolved = None
+                workspace_reference = False
+                if port == "path":
+                    resolved = await asyncio.to_thread(self._only_load_image_path,
+                        params, slot, source, recover_missing=True)
+                    workspace_reference = resolved is not None
+                    if not workspace_reference:
+                        # A live Path selection owns its original. Registered
+                        # preview recovery is reserved for an unavailable file.
+                        try:
+                            await asyncio.to_thread(self._only_resolved_loader_image, source)
+                        except (OSError, RuntimeError, ValueError, FileLoadError):
+                            pass
+                        else:
+                            continue
+                if not resolved:
+                    resolved = await asyncio.to_thread(self._only_registered_workspace_image, params, slot, source, project_id)
                 if not resolved:
                     continue
                 path, digest = resolved
+                if workspace_reference:
+                    original = Path(path)
+                    portable = f"{{project_dir}}/{original.parent.name}/{original.name}"
+                    with suppress(OSError, RuntimeError, ValueError, FileLoadError):
+                        if await asyncio.to_thread(self._only_resolved_loader_image, portable) == original:
+                            path = portable
                 if all(v == path for v in before) and source == path:
                     continue
                 if (getattr(self, "_hmb_node_deleted", False) or loader_values() != before
                         or self._hmb_seedance_execution_mode() != "only" or task != self.get_parameter_value(TASK_PARAMETER)
                         or self._selected_only_project().get("project_id") != project_id
-                        or self._exact_incoming_source(name, "image", required=False) is not loader
+                        or self._exact_incoming_source(name, port, required=False) is not loader
                         or str(self._coerce_reference_value(self.get_parameter_value(name))) != source):
                     continue
                 from griptape_nodes.retained_mode.retained_mode import RetainedMode
@@ -7909,7 +7934,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 for field, value in (("image", image), ("path", path)):
                     loader.set_parameter_value(field, value, initial_setup=True)
                     loader.publish_update_to_parameter(field, value)
-                self.set_parameter_value(name, image, initial_setup=True)
+                self.set_parameter_value(name, path if port == "path" else image, initial_setup=True)
                 saved = dict(self.get_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER) or {})
                 saved.update(dict.fromkeys(self._local_reference_paths(path), digest))
                 self.set_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER, saved, emit_change=False)
@@ -11645,6 +11670,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return bool((dirty or failures) and self._selected_manual_reference_paths().keys() & (dirty.keys() | failures.keys()))
 
     async def _await_manual_reference_content(self) -> None:
+        if self.get_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER):
+            # Play may arrive before the background cold-open preview repaired
+            # a verified Path wire. Resolve it before collecting authored digests.
+            await self._restore_saved_loader_previews(path_wires_only=True)
         selected = self._selected_manual_reference_paths()
         if not selected:
             return
@@ -12304,21 +12333,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             raise ValueError("Finalize Draft requires a completed LOCAL Broker Draft job ID (job-...).")
         return action
 
-    def _only_registered_workspace_image(
-        self, params: dict[str, Any], slot: int, source: str, project_id: str,
-    ) -> tuple[str, str] | None:
-        """Recover a direct workspace image only from uniquely matching registered bytes."""
+    def _only_reference_image_loader(self, params: dict[str, Any], slot: int, source: str,
+                                    ports: tuple[str, ...] = ("image", "path")) -> tuple | None:
+        """Prove the exact same-Flow Standard Load Image edge for a populated slot."""
         if (params.get("_hmb_generation_mode") != "only"
                 or TASK_INPUT_MODES.get(params.get(TASK_PARAMETER)) != INPUT_MODE_MULTIMODAL_REFERENCES
-                or not project_id or getattr(self, "_web_owner", None) is not None):
+                or getattr(self, "_web_owner", None) is not None):
             return None
-        workspace = re.fullmatch(r"\{project_dir\}/staticfiles/([^/:]+)", source.replace("\\", "/"))
-        source_path = Path(source)
-        filename = workspace[1] if workspace else source_path.name
-        if (not workspace and not source_path.is_absolute()) or not filename or ":" in filename:
-            return None
-        from HMBImageAssetLibrary import HMBImageAssetLibrary, registered_render_image_candidates
-        from _hmb_image_asset_sites import _mapped_path
         from griptape_nodes.node_library.library_registry import LibraryRegistry
 
         try:
@@ -12328,11 +12349,159 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             child_name = populated[slot - 1]
             if str(self._coerce_reference_value(self.get_parameter_value(child_name))) != source:
                 return None
-            loader = self._exact_incoming_source(child_name, "image", required=False)
             native_loader = LibraryRegistry.get_library("Griptape Nodes Library").get_node_class("LoadImage")
             flow_name, nodes = _shot_routing._same_flow_nodes(self)
-            if not flow_name or loader is None or loader not in nodes or type(loader) is not native_loader:
+            for port in ports:
+                try:
+                    loader = self._exact_incoming_source(child_name, port, required=False)
+                except RuntimeError:
+                    continue
+                if flow_name and loader in nodes and type(loader) is native_loader:
+                    return child_name, port, loader, nodes
+                break
+        except (AttributeError, IndexError, KeyError, OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    def _only_resolved_loader_image(self, reference: str) -> Path:
+        from HMBImageAssetLibrary import resolve_render_import
+
+        filename = Path(resolve_render_import(reference, workflow=getattr(self, "workflow", None)))
+        if not filename.is_absolute():
+            raise ValueError("Load Image must point to a readable image file.")
+        return filename.resolve(strict=True)
+
+    def _only_saved_workflow_source_folder(self) -> Path | None:
+        """Use the file registered for this node's workflow, never the selected tab."""
+        workflow = getattr(self, "workflow", None)
+        if workflow is None:
+            return None
+        try:
+            saved = workflow.engine.workflow_registry.get(workflow.workflow_id).absolute_path
+            if saved is not None and saved.is_absolute() and saved.suffix.lower() == ".py" and saved.is_file():
+                return saved.parent.resolve(strict=True) / "source"
+        except (AttributeError, KeyError, OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    def _only_saved_loader_source(self, authored: str, references: set[str]) -> tuple[Path, str] | None:
+        """Resolve a saved workspace selection without searching outside its exact source name."""
+        matched = re.fullmatch(r"\{project_dir\}/staticfiles/([^/:]+)", authored.replace("\\", "/"))
+        if not matched or Path(matched[1]).suffix.lower() not in IMAGE_MIME_BY_SUFFIX:
+            return None
+        workflow = getattr(self, "workflow", None)
+        selected = Path(_generation_file(authored, workflow).resolve())
+        if not selected.is_absolute() or selected.parent.name.casefold() != "staticfiles":
+            return None
+        directory = selected.parent.parent.resolve()
+        sibling = directory / "source" / selected.name
+        stale_paths = set()
+        for reference in references - {authored}:
+            alias = Path(_generation_file(reference, workflow).resolve())
+            if alias in (selected, sibling):
+                continue
+            if (not alias.is_absolute() or alias.parent.name.casefold() != "staticfiles"
+                    or alias.name.casefold() != selected.name.casefold()):
                 return None
+            stale_paths.add(alias)
+
+        saved = self.get_parameter_value(ONLY_REFERENCE_DIGESTS_PARAMETER)
+        keys = self._local_reference_paths(tuple(references | {authored}))
+        digests = [saved[key] for key in keys if key in saved] if isinstance(saved, dict) else []
+        if not digests or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                              or digest != digests[0] for digest in digests):
+            return None
+        expected = digests[0]
+
+        def matches(path: Path) -> bool:
+            self._check_reference_image_size(path.stat().st_size)
+            return _local_reference_file_identity(str(path))["content_sha256"] == expected
+
+        for stale in stale_paths:
+            try:
+                if not matches(stale):
+                    return None
+            except FileNotFoundError:
+                pass  # The missing cached absolute name is not a new authored selection.
+
+        try:
+            selected.stat()
+        except FileNotFoundError:
+            with suppress(OSError, RuntimeError, ValueError, FileLoadError):
+                original = self._only_resolved_loader_image(f"{{project_dir}}/source/{matched[1]}")
+                if original == sibling and matches(original):
+                    return original, expected
+
+            # A standalone saved .py can be opened with a different configured
+            # project directory. Prefer its exact source sibling in that case.
+            folder = self._only_saved_workflow_source_folder()
+            if folder is None:
+                return None
+            candidate = folder / matched[1]
+            original = self._only_resolved_loader_image(str(candidate))
+            return (original, expected) if original == candidate and matches(original) else None
+
+        original = self._only_resolved_loader_image(authored)
+        return (original, expected) if original == directory / selected.parent.name / selected.name and matches(original) else None
+
+    def _only_load_image_path(self, params: dict[str, Any], slot: int, source: str, *,
+                              recover_missing: bool = False) -> tuple[str, str] | None:
+        """Read the actual tethered file on an explicitly wired Only Path input."""
+        binding = self._only_reference_image_loader(params, slot, source, ports=("path",))
+        if binding is None:
+            return None
+        child_name, port, loader, _ = binding
+
+        def loader_references(field: str) -> tuple[str, ...]:
+            return tuple(str(self._coerce_reference_value(value)) for value in (
+                loader.get_parameter_value(field), loader.parameter_output_values.get(field),
+            ) if self._has_reference_value(value))
+
+        try:
+            path_values, image_values = loader_references("path"), loader_references("image")
+            if not path_values or not image_values:
+                return None
+            aliases = set(path_values + image_values) - {source}
+            if recover_missing:
+                # The saved output can contain an old workstation's absolute
+                # path. The loader's authored macro owns the portable lookup.
+                authored = loader.get_parameter_value("path")
+                if not isinstance(authored, str):
+                    return None
+                saved = self._only_saved_loader_source(authored, aliases | {source})
+                if saved is None:
+                    return None
+                path, digest = saved
+            else:
+                path = self._only_resolved_loader_image(source)
+                if any(self._only_resolved_loader_image(value) != path for value in aliases):
+                    return None
+                self._check_reference_image_size(path.stat().st_size)
+                digest = _local_reference_file_identity(str(path))["content_sha256"]
+            if (str(self._coerce_reference_value(self.get_parameter_value(child_name))) != source
+                    or self._exact_incoming_source(child_name, port, required=False) is not loader
+                    or loader_references("path") != path_values or loader_references("image") != image_values):
+                return None
+        except (AttributeError, FileLoadError, KeyError, OSError, RuntimeError, ValueError):
+            return None
+        return str(path), digest
+
+    def _only_registered_workspace_image(
+        self, params: dict[str, Any], slot: int, source: str, project_id: str,
+    ) -> tuple[str, str] | None:
+        """Recover a direct workspace image only from uniquely matching registered bytes."""
+        if not project_id or (binding := self._only_reference_image_loader(params, slot, source)) is None:
+            return None
+        _, _, loader, nodes = binding
+        workspace = re.fullmatch(r"\{project_dir\}/staticfiles/([^/:]+)", source.replace("\\", "/"))
+        source_path = Path(source)
+        filename = workspace[1] if workspace else source_path.name
+        if (not workspace and not source_path.is_absolute()) or not filename or ":" in filename:
+            return None
+        from HMBImageAssetLibrary import HMBImageAssetLibrary, registered_render_image_candidates
+        from _hmb_image_asset_sites import _mapped_path
+
+        try:
             current = loader.parameter_output_values.get("image") or loader.get_parameter_value("image")
             current_path = str(self._coerce_reference_value(current))
             key = next(iter(self._local_reference_paths(source)), "")
@@ -12415,6 +12584,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     return source  # The negotiated transport validates these before use.
                 if token in imports and imports[token] == source:
                     return resolve_render_import(source, workflow=getattr(self, "workflow", None))
+                if token and (direct := (self._only_load_image_path(params, index, source)
+                        or self._only_load_image_path(params, index, source, recover_missing=True))):
+                    path, digest = direct
+                    restored_digests[path] = digest
+                    return path
                 try:
                     return str(require_registered_render_image(source, project_id=project_id, project_roots=project_roots))
                 except ValueError:
@@ -13932,7 +14106,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     @staticmethod
     def _reference_intake_guidance(kind: str, exc: Exception) -> str:
         if isinstance(exc, _RestoredImageChanged):
-            return "복원한 등록 이미지의 원본이 변경됐습니다. 원본 이미지를 다시 선택하세요."
+            return "검증 후 참조 이미지 원본이 변경됐습니다. 원본 이미지를 다시 선택하세요."
         code = getattr(exc, "code", "")
         if code == "SEEDANCE_IMAGE_PIXEL_LIMIT":
             d = exc.details

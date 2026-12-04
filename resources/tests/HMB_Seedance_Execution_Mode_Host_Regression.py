@@ -582,6 +582,135 @@ async def check_restored_loader_preview(engine, t, images, node, out):
     record("saved_loader_preview_restored_before_play", image_width=22, image_height=16, provider_calls=0)
 
 
+async def check_only_load_image_path(engine, t, images, node, out):
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from PIL import Image
+
+    fixture = out / "portable-path-image"
+    original = fixture / "source" / "CloseUp.png"
+    original.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (320, 320), "#d1824f").save(original)
+    content = original.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    cached = fixture / "old-workstation" / "staticfiles" / original.name
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    missing = "{project_dir}/staticfiles/" + original.name
+    portable = "{project_dir}/source/" + original.name
+    result = send(engine, CreateNodeRequest(node_type="LoadImage", specific_library_name="Griptape Nodes Library",
+        node_name="Portable image Path wire", initial_setup=True, create_error_proxy_on_failure=False))
+    loader = engine.node_manager.get_node_by_name(result.node_name)
+    child = node.get_parameter_by_name("reference_images").add_child_parameter().name
+    edge = dict(source_node_name=loader.name, source_parameter_name="path",
+                target_node_name=node.name, target_parameter_name=child)
+    send(engine, CreateConnectionRequest(**edge, initial_setup=True))
+    node.set_parameter_value("task", t.TASK_REFERENCE_TO_VIDEO, initial_setup=True)
+    node.set_parameter_value(t.ONLY_PROJECT_PARAMETER, "superwings12", initial_setup=True)
+
+    def retained(authored, displayed=None, output=None):
+        loader.set_parameter_value("path", authored, initial_setup=True)
+        loader.set_parameter_value("image", ImageUrlArtifact(displayed or authored), initial_setup=True)
+        loader.parameter_output_values.update(path=output, image=ImageUrlArtifact(output) if output else None)
+        node.set_parameter_value(child, output or authored, initial_setup=True)
+
+    def checked(mode="only"):
+        return node._registered_image_inputs({"_hmb_generation_mode": mode, "task": t.TASK_REFERENCE_TO_VIDEO,
+            "project_id": "superwings12", "reference_images": [node.get_parameter_value(child)]})
+
+    def rejected(mode="only"):
+        try:
+            checked(mode)
+        except ValueError as exc:
+            assert "참조 이미지 1" in str(exc), str(exc)
+        else:
+            raise AssertionError("Only accepted an unauthorised or changed Path source")
+
+    def fixture_path(value):
+        prefix = "{project_dir}/"
+        return str(fixture / value.removeprefix(prefix)) if value.startswith(prefix) else value
+
+    render_import = images.resolve_render_import
+    with (mock.patch.object(images, "DEFAULT_PROJECTS_ROOT", str(fixture / "empty-registry")),
+          mock.patch.object(node, "_schedule_saved_loader_previews"),
+          mock.patch.object(t, "_generation_file", side_effect=lambda value, workflow: mock.Mock(resolve=lambda: fixture_path(value))),
+          mock.patch.object(images, "resolve_render_import", side_effect=lambda value, **kwargs: render_import(fixture_path(value), **kwargs)),
+          mock.patch.object(node, "_upload_cloud_reference_bytes", return_value="https://offline.invalid/CloseUp.png") as upload):
+        retained(str(original))  # No runtime output is required on a cold open.
+        prepared = checked()
+        assert prepared["reference_images"] == [str(original)]
+        assert prepared["_hmb_only_restored_image_digests"] == {str(original): digest}
+        node._prepare_video_references_for_run(prepared, cloud_driver=object())
+        assert upload.call_args.args[1:3] == (content, original.name)
+        rejected("shot")
+
+        original.write_bytes(b"corrupt data pretending to be a PNG")
+        before = upload.call_count
+        try:
+            node._prepare_video_references_for_run(checked(), cloud_driver=object())
+        except ValueError:
+            assert upload.call_count == before
+        else:
+            raise AssertionError("Invalid image reached cloud upload")
+        original.write_bytes(content)
+
+        retained(missing, output=str(cached))
+        rejected()
+        key, = node._local_reference_paths(str(cached))
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {key: digest}, initial_setup=True)
+        assert checked()["reference_images"] == [str(original)]
+        macro_key, = node._local_reference_paths(missing)
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {key: digest, macro_key: "f" * 64}, initial_setup=True)
+        rejected()
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {key: digest}, initial_setup=True)
+        cached.write_bytes(content)
+        assert checked()["reference_images"] == [str(original)]
+        cached.write_bytes(b"another image at the old absolute path")
+        rejected()
+        cached.unlink()
+        original.write_bytes(b"changed workspace sibling")
+        rejected()
+        original.write_bytes(content)
+
+        await node._await_manual_reference_content()
+        assert node.get_parameter_value(child) == loader.get_parameter_value("path") == portable
+        assert loader.get_parameter_value("image").value == portable
+        assert not (fixture / "staticfiles" / original.name).exists()
+        assert checked()["reference_images"] == [str(original)]
+
+        static = fixture / "staticfiles" / original.name
+        static.parent.mkdir()
+        static.write_bytes(content)
+        retained(missing, output=str(cached))
+        assert checked()["reference_images"] == [str(static)]
+        await node._await_manual_reference_content()
+        assert node.get_parameter_value(child) == loader.get_parameter_value("path") == missing
+        assert checked()["reference_images"] == [str(static)]
+
+        static.unlink()
+        original.write_bytes(b"unrelated original in the configured project directory")
+        standalone = fixture / "standalone" / "saved.py"
+        standalone.parent.mkdir()
+        standalone.write_text("# SDK fixture registered outside its configured project directory\n", encoding="utf-8")
+        standalone_original = standalone.parent / "source" / original.name
+        standalone_original.parent.mkdir()
+        registry = node.workflow.engine.workflow_registry
+        registry.set_file_path(registry.get(node.workflow.workflow_id), standalone)
+        retained(missing, output=str(cached))
+        rejected()
+        standalone_original.write_bytes(content)
+        assert checked()["reference_images"] == [str(standalone_original)]
+        await node._await_manual_reference_content()
+        assert node.get_parameter_value(child) == loader.get_parameter_value("path") == str(standalone_original)
+        assert loader.get_parameter_value("image").value == str(standalone_original)
+        assert checked()["reference_images"] == [str(standalone_original)]
+
+        send(engine, DeleteConnectionRequest(**edge))
+        retained(str(original))
+        rejected()
+    record("only_load_image_path_exact_source_and_cold_workspace_sibling", provider_calls=0)
+
+
 def check_connected_only_agent(engine, t, agents, generator):
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
@@ -943,6 +1072,7 @@ async def exercise(engine, phase, out):
         await check_only_shot_stock_parameter(engine, t, create("Only CGT Stock Parameter"))
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
+        await check_only_load_image_path(engine, t, images, create("Direct Load Image Path"), out)
 
 
 def run_phase(phase, out, *, workspace=None, exercise_flow=None, use_standard=True, expected_cases=()):
