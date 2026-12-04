@@ -3751,11 +3751,18 @@ function imageAssetFocusDescriptor(container) {
   };
 }
 
-function captureImageAssetUi(container, state) {
+function captureImageAssetUi(container, state, nextState = null) {
   if (!container?.querySelector) return null;
   const scroll = {};
   IMAGE_ASSET_SCROLL_SELECTORS.forEach((selector) => {
     const element = container.querySelector(selector);
+    // An expanded paint keeps these scrollers in place. Reading their offsets
+    // here forces layout for every catalog update even when nothing scrolled.
+    if (nextState && element?.closest?.("[data-library-expanded]")) {
+      if (selector === ".tree" || selector === ".asset-scroll" || selector === ".shot-stack") return;
+      if (selector === ".tray-scroll" && !nextState.image_bash_active
+        && element.getAttribute("data-shot-tray") === nextState.shot_routing?.active_shot_uuid) return;
+    }
     if (element) scroll[selector] = {
       top: Number(element.scrollTop) || 0,
       left: Number(element.scrollLeft) || 0,
@@ -3792,7 +3799,9 @@ function restoreImageAssetUi(container, state, memory) {
     target = controls[focus.index] || null;
   }
   if (!target || target.disabled || target.hidden) return;
-  try { target.focus({ preventScroll: true }); } catch (_error) { try { target.focus(); } catch (__error) {} }
+  if (target.ownerDocument?.activeElement !== target) {
+    try { target.focus({ preventScroll: true }); } catch (_error) { try { target.focus(); } catch (__error) {} }
+  }
   if (
     Number.isFinite(focus.start)
     && Number.isFinite(focus.end)
@@ -3893,6 +3902,17 @@ export function hmbPatchImageAssetElement(current, desired) {
   // synchronized, the browser can compare unchanged descendants at once.
   if (desired.hasAttribute?.("data-asset-key") && current.isEqualNode?.(desired)) return true;
 
+  hmbPatchImageAssetChildren(current, Array.from(desired.childNodes || []));
+  // Option nodes are retained by position. Updating their values/selected
+  // attributes (or removing an earlier option) can clear or move selection.
+  // Apply the desired value only after the final option list is in place.
+  if (current.tagName === "SELECT" && current.value !== desired.value) {
+    current.value = desired.value;
+  }
+  return true;
+}
+
+function hmbPatchImageAssetChildren(current, desiredChildren) {
   const original = Array.from(current.childNodes || []);
   const keyed = new Map();
   original.forEach((child) => {
@@ -3900,14 +3920,14 @@ export function hmbPatchImageAssetElement(current, desired) {
     if (key) keyed.set(key, child);
   });
   if (current.classList?.contains("asset-grid")) {
-    const visibleKeys = new Set(Array.from(desired.children || [], imageAssetDomKey));
+    const visibleKeys = new Set(desiredChildren.map(imageAssetDomKey));
     for (const [key, child] of keyed) {
       if (!visibleKeys.has(key)) child.remove?.();
     }
   }
   const retained = new Set();
   let cursor = current.firstChild || null;
-  Array.from(desired.childNodes || []).forEach((desiredChild) => {
+  desiredChildren.forEach((desiredChild) => {
     let candidate = null;
     let preserveInlineRename = false;
     const key = imageAssetDomKey(desiredChild);
@@ -3937,13 +3957,6 @@ export function hmbPatchImageAssetElement(current, desired) {
   original.forEach((child) => {
     if (!retained.has(child) && child.parentNode === current) child.remove?.();
   });
-  // Option nodes are retained by position. Updating their values/selected
-  // attributes (or removing an earlier option) can clear or move selection.
-  // Apply the desired value only after the final option list is in place.
-  if (current.tagName === "SELECT" && current.value !== desired.value) {
-    current.value = desired.value;
-  }
-  return true;
 }
 
 export function hmbPatchImageAssetMarkup(container, markup) {
@@ -4957,19 +4970,24 @@ function imageAssetGridVisible(container, state) {
     || container?.__hmbImageAssetBrowseKey === imageAssetBrowseKey(state));
 }
 
-export function hmbRenderImageAssetGrid(
+function hmbImageAssetGridContents(
   state,
   limit = IMAGE_ASSET_RENDER_WINDOW,
   offset = 0,
   visible = true,
 ) {
-  if (!visible) return { markup: `<div class="asset-grid"><div class="empty" data-folder-prompt>${escapeHtml(imageAssetText(state, "choose_folder"))}</div></div>`, matches: [], rendered: [], offset: 0, limit };
+  if (!visible) return {
+    cards: [],
+    footer: `<div class="empty" data-folder-prompt>${escapeHtml(imageAssetText(state, "choose_folder"))}</div>`,
+    matches: [], rendered: [], offset: 0, limit,
+  };
   const windowed = hmbImageAssetCatalogWindow(state, limit, offset);
   const shot = activeImageAssetShot(state);
   const selectedCount = imageAssetShotAssets(state, shot).length;
-  const cards = windowed.rendered
-    .map((asset) => renderAssetCard(asset, selectedCount, state.catalog_page?.query ?? state.search, state, shot).trim())
-    .join("");
+  const cards = windowed.rendered.map((asset) => ({
+    key: asset.asset_library_id,
+    markup: renderAssetCard(asset, selectedCount, state.catalog_page?.query ?? state.search, state, shot).trim(),
+  }));
   const empty = windowed.matches.length
     ? ""
     : `<div class="empty" data-search-empty>${escapeHtml(imageAssetText(state,
@@ -4985,7 +5003,33 @@ export function hmbRenderImageAssetGrid(
   const navigation = previous || more
     ? `<nav class="asset-window-nav" aria-label="Image pages">${previous}${more}</nav>`
     : "";
-  return { markup: `<div class="asset-grid">${cards}${empty}${navigation}</div>`, ...windowed };
+  return { cards, footer: empty + navigation, ...windowed };
+}
+
+export function hmbRenderImageAssetGrid(state, limit, offset, visible) {
+  const { cards, footer, ...windowed } = hmbImageAssetGridContents(state, limit, offset, visible);
+  return { markup: `<div class="asset-grid">${cards.map((card) => card.markup).join("")}${footer}</div>`, ...windowed };
+}
+
+const imageAssetGridCardTemplates = new WeakMap();
+
+function hmbPatchImageAssetGrid(grid, ownerDocument, contents) {
+  // The detached templates are only syntax caches. Compare current DOM
+  // against them even when the markup matches, as selection and thumbnails
+  // can also update a mounted card independently.
+  const previous = imageAssetGridCardTemplates.get(grid);
+  const changed = contents.cards.filter((card) => previous?.get(card.key)?.markup !== card.markup);
+  const template = ownerDocument.createElement("template");
+  template.innerHTML = changed.map((card) => card.markup).join("") + contents.footer;
+  const parsed = Array.from(template.content.childNodes);
+  template.content.replaceChildren();
+  const updates = new Map(changed.map((card, index) => [card.key, { markup: card.markup, element: parsed[index] }]));
+  const visible = new Map(contents.cards.map((card) => [card.key, updates.get(card.key) || previous?.get(card.key)]));
+  hmbPatchImageAssetChildren(grid, [
+    ...contents.cards.map((card) => visible.get(card.key).element),
+    ...parsed.slice(changed.length),
+  ]);
+  imageAssetGridCardTemplates.set(grid, visible);
 }
 
 export function hmbReconcileImageAssetCatalog(container, state, options = {}) {
@@ -5006,13 +5050,15 @@ export function hmbReconcileImageAssetCatalog(container, state, options = {}) {
     Math.floor(Number(options.offset ?? container.__hmbImageAssetRenderOffset) || 0),
   );
   container.__hmbImageAssetRenderLimit = limit;
-  const rendered = hmbRenderImageAssetGrid(state, limit, offset, imageAssetGridVisible(container, state));
+  const rendered = hmbImageAssetGridContents(state, limit, offset, imageAssetGridVisible(container, state));
   container.__hmbImageAssetRenderOffset = rendered.offset;
-  const template = ownerDocument.createElement("template");
-  template.innerHTML = rendered.markup;
-  const desired = template.content?.firstElementChild;
-  if (desired) hmbPatchImageAssetElement(grid, desired);
-  hmbRebuildImageAssetIndexes(container, state);
+  hmbPatchImageAssetGrid(grid, ownerDocument, rendered);
+  if (options.browseOnly && container.__hmbImageAssetIndexedState === state
+    && container.__hmbImageAssetIndexedAssets === state.assets) {
+    container.__hmbImageAssetCardByLibraryId = hmbIndexImageAssetGrid(grid);
+  } else {
+    hmbRebuildImageAssetIndexes(container, state);
+  }
   const cardMap = container.__hmbImageAssetCardByLibraryId || new Map();
   return {
     total: rendered.matches.length,
@@ -6275,6 +6321,15 @@ function hmbPatchImageAssetThumbnailFragment(current, markup) {
   return Boolean(desired && hmbPatchImageAssetElement(current, desired));
 }
 
+function hmbIndexImageAssetGrid(root) {
+  const cards = new Map();
+  root.querySelectorAll?.("[data-asset-key]").forEach((card) => {
+    const key = clean(card.getAttribute?.("data-asset-key"));
+    if (key) cards.set(key, card);
+  });
+  return cards;
+}
+
 function hmbRebuildImageAssetIndexes(container, state) {
   if (!container || !state) return false;
   const assetsById = new Map();
@@ -6287,14 +6342,9 @@ function hmbRebuildImageAssetIndexes(container, state) {
     if (sourceUid) assetsBySourceUid.set(sourceUid, asset);
     if (asset.selected) selected.push(asset);
   });
-  const cardById = new Map();
   const selectedById = new Map();
   const compactById = new Map();
   const bashById = new Map();
-  container.querySelectorAll?.("[data-asset-key]").forEach((card) => {
-    const key = clean(card.getAttribute?.("data-asset-key"));
-    if (key) cardById.set(key, card);
-  });
   container.querySelectorAll?.("[data-selected-key]").forEach((card) => {
     const key = clean(card.getAttribute?.("data-selected-key"));
     if (key) selectedById.set(key, card);
@@ -6332,7 +6382,9 @@ function hmbRebuildImageAssetIndexes(container, state) {
     if (assets.every(Boolean)) publishShotPreview(container, routing, shot, assets, "shot", rejected);
   }
   publishDirectPreview(container, state, selected.sort((left, right) => left.selection_order - right.selection_order), incomplete);
-  container.__hmbImageAssetCardByLibraryId = cardById;
+  container.__hmbImageAssetIndexedState = state;
+  container.__hmbImageAssetIndexedAssets = state.assets;
+  container.__hmbImageAssetCardByLibraryId = hmbIndexImageAssetGrid(container);
   container.__hmbImageAssetSelectedCardByLibraryId = selectedById;
   container.__hmbImageAssetCompactCardsByLibraryId = compactById;
   container.__hmbImageAssetBashCardsByLibraryId = bashById;
@@ -6590,6 +6642,7 @@ function render(
   const viewToggleLabel = imageAssetText(state, detailView ? "image_only_view" : "details_view");
   return `
     <style>
+      .hmb-image-assets :is(.tree,.asset-scroll,.shot-stack,[data-shot-tray]){overflow-anchor:none}
       .hmb-image-assets :is(button,input,select,textarea):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){font-family:inherit}
       .hmb-image-assets .compact-shot-asset[draggable="true"]{cursor:grab;user-select:none}
       .hmb-image-assets .compact-shot-asset.dragging{cursor:grabbing;opacity:.6}
@@ -8879,7 +8932,7 @@ function installEvents(container, state, props, remount, listeners) {
     }
     delete container.__hmbImageAssetSearchTimer;
     state = container.__hmbImageAssetLatestState || state;
-    hmbReconcileImageAssetCatalog(container, state);
+    hmbReconcileImageAssetCatalog(container, state, { browseOnly: true });
     hmbScheduleImageAssetThumbnailRequest(container, state, props, {
       includeWindow: true,
     });
@@ -8917,6 +8970,7 @@ function installEvents(container, state, props, remount, listeners) {
     if (!control || !container.contains?.(control)) return;
     event.preventDefault();
     event.stopPropagation();
+    state = container.__hmbImageAssetLatestState || state;
     const direction = more ? 1 : -1;
     container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
     container.__hmbImageAssetRenderOffset = Math.max(
@@ -8924,7 +8978,7 @@ function installEvents(container, state, props, remount, listeners) {
       (Number(container.__hmbImageAssetRenderOffset) || 0)
         + direction * IMAGE_ASSET_RENDER_WINDOW,
     );
-    hmbReconcileImageAssetCatalog(container, state);
+    hmbReconcileImageAssetCatalog(container, state, { browseOnly: true });
     hmbScheduleImageAssetThumbnailRequest(container, state, props, {
       includeWindow: true,
     });
@@ -9547,7 +9601,7 @@ function hmbNativeUiImplementation(container, props) {
       return state;
     }
     const uiMemory = container.__hmbImageAssetCompactUiMemory
-      || captureImageAssetUi(container, state);
+      || captureImageAssetUi(container, state, nextState);
     const reusableImages = collectReusableImageAssets(container);
     const hierarchyDialog = container.__hmbHierarchyDialog;
     if (hierarchyDialog?.isConnected && container.contains(hierarchyDialog)) { hierarchyDialog.close?.(); hierarchyDialog.remove(); }
@@ -10228,6 +10282,8 @@ function hmbNativeUiImplementation(container, props) {
     delete container.__hmbImageAssetCardByLibraryId;
     delete container.__hmbImageAssetByLibraryId;
     delete container.__hmbImageAssetBySourceUid;
+    delete container.__hmbImageAssetIndexedState;
+    delete container.__hmbImageAssetIndexedAssets;
     delete container.__hmbImageAssetSelectedCardByLibraryId;
     delete container.__hmbImageAssetCompactCardsByLibraryId;
     delete container.__hmbImageAssetBashCardsByLibraryId;

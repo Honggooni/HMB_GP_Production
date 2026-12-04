@@ -76,7 +76,13 @@ try {
     const host = document.querySelector('#host');
     let controller;
     let publications = 0;
-    const props = value => ({value: JSON.stringify(value), disabled: false, onChange(next) { latest = JSON.parse(next); publications++; controller.update(props(latest)); }});
+    let transportOverride;
+    const props = value => ({value: JSON.stringify(value), disabled: false, onChange(next) {
+      publications++;
+      if (transportOverride) return transportOverride(next);
+      latest = JSON.parse(next);
+      controller.update(props(latest));
+    }});
     const frames = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const select = async index => {
       host.querySelector(`[data-prompt-shot="${shots[index].shot_uuid}"]`).click();
@@ -115,6 +121,12 @@ try {
     globalThis.__pageStacks = [];
     const layoutReads = {scrollTop: 0, textareaHeight: 0};
     let inClick = false;
+    let fullSnapshotsDuringClick = 0;
+    const stringify = JSON.stringify;
+    JSON.stringify = function(value, ...args) {
+      if (inClick && value?.multi_shot_enabled && value?.shot_documents) fullSnapshotsDuringClick++;
+      return stringify.call(JSON, value, ...args);
+    };
     const installLayoutProbe = (prototype, property, counter, selector) => {
       const original = Object.getOwnPropertyDescriptor(prototype, property);
       Object.defineProperty(prototype, property, {...original, get() {
@@ -154,6 +166,10 @@ try {
       await frames(); await frames();
     }
     stopLayoutProbes.forEach(stop => stop());
+    JSON.stringify = stringify;
+    if (!baseline && fullSnapshotsDuringClick) {
+      throw Error(`Cached navigation serialized all Shot documents ${fullSnapshotsDuringClick} times inside clicks`);
+    }
     if (!baseline && Object.values(layoutReads).some(Boolean)) {
       throw Error(`Cached shot navigation measured live layout: ${JSON.stringify(layoutReads)}`);
     }
@@ -303,8 +319,62 @@ try {
       await select(index);
       if(Math.abs(host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop-expectedScroll.get(shots[index].shot_uuid))>1)throw Error('Reconstructed zero/nonzero page scroll leaked');
     }
+    const active = () => host.querySelector('[data-prompt-shot][aria-selected="true"]')?.dataset.promptShot;
+    const waitFor = async predicate => {
+      const deadline = performance.now() + 3000;
+      while (!predicate()) {
+        if (performance.now() > deadline) throw Error('Timed out awaiting test publication');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    };
+    let failOlder;
+    transportOverride = () => {
+      transportOverride = null;
+      return new Promise((_resolve, reject) => { failOlder = reject; });
+    };
+    await select(3);
+    await waitFor(() => Boolean(failOlder));
+    await select(4);
+    failOlder(new Error('Superseded transport'));
+    await frames(); await frames();
+    if (active() !== shots[4].shot_uuid || latest.shot.shot_uuid !== shots[4].shot_uuid) throw Error('Old failure rolled back the newer selection');
+    if (host.__hmbPromptLibraryTransportRetryTimer != null) throw Error('Superseded failure scheduled a retry');
+
+    // Constrain both the current and rebuilt editors so this scroll remains
+    // physically possible in the four-row variant after rollback remounts it.
+    const rollbackViewport = document.createElement('style');
+    rollbackViewport.textContent = '#host .group-card[data-group-id="imageSources"] .source-scrollbox {height:120px!important;min-height:120px!important;max-height:120px!important;overflow-y:auto!important;flex:0 0 120px!important}';
+    document.head.append(rollbackViewport);
+    await frames();
+    const goodScroll = host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop;
+    if (goodScroll <= 0) throw Error('Rollback fixture did not retain a nonzero scroll');
+    const goodField = host.querySelector(`[data-text-key="${key}"]`);
+    goodField.focus({preventScroll: true});
+    goodField.setSelectionRange(2, 7);
+    const failed = [];
+    transportOverride = next => { failed.push(next); return Promise.reject(new Error('Retained test transport failed')); };
+    host.querySelector(`[data-prompt-shot="${shots[0].shot_uuid}"]`).dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, button: 0}));
+    for (const index of [0, 1, 3, 2]) host.querySelector(`[data-prompt-shot="${shots[index].shot_uuid}"]`).click();
+    await waitFor(() => failed.length >= 2 && active() === shots[4].shot_uuid);
+    if (failed.length !== 2 || failed[0] !== failed[1] || JSON.parse(failed[0]).shot.shot_uuid !== shots[2].shot_uuid) throw Error('Burst rollback lost exact ownership');
+    await frames(); await frames();
+    const rolledBackScroll = host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop;
+    if (Math.abs(rolledBackScroll - goodScroll) > 1) throw Error(`Rollback lost exact scroll ${rolledBackScroll},${goodScroll}`);
+    const rolledBackField = host.querySelector(`[data-text-key="${key}"]`);
+    if (rolledBackField.value !== expected.get(shots[4].shot_uuid)) throw Error('Rollback lost exact authored field');
+    if (document.activeElement !== rolledBackField || rolledBackField.selectionStart !== 2 || rolledBackField.selectionEnd !== 7) throw Error('Rollback lost exact focus or caret');
+    rollbackViewport.remove();
+    transportOverride = null;
+    await select(1);
+    if (active() !== shots[1].shot_uuid || latest.text[key] !== expected.get(shots[1].shot_uuid)) throw Error('Recovery publication lost the selected page');
+    for (const shot of shots) {
+      const doc = JSON.parse(latest.shot_documents[`${channel}/${shot.shot_uuid}`]);
+      if (doc.text[key] !== expected.get(shot.shot_uuid) || doc.images[0].owner !== `Target ${shot.number} {literal}`) {
+        throw Error(`Recovery publication changed archived fields for ${shot.shot_uuid}`);
+      }
+    }
     const max = Math.max(...durations);
-    host.querySelector(`[data-prompt-shot="${shots[1].shot_uuid}"]`).click();
+    host.querySelector(`[data-prompt-shot="${shots[2].shot_uuid}"]`).click();
     controller.cleanup();
     const cleanupPublications=publications;
     await frames();await frames();
@@ -312,7 +382,7 @@ try {
     if (host.children.length || host.__hmbPromptLibraryApplyProps || host.__hmbPromptLibraryLifecycle) throw Error('Cleanup left a cached page or lifecycle behind');
     const sorted = [...durations].sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
-    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, median_click_ms: median, max_click_ms: max, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
+    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
   }, {imageRows, baseline});
   assert.deepEqual(errors, []);
   assert.equal(receipt.external_requests, 0);

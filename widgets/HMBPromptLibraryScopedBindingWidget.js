@@ -5177,7 +5177,7 @@ function hmbPromptRevisionDisposition(container, nextProps, incomingState) {
       // A serialized snapshot is already canonical after parseValue. Only a
       // live pending draft still needs normalization; do not walk all five
       // archived Shot documents twice for the same revision comparison.
-      const currentState = pending && !pending.cancelled ? normalizeState(pending.state) : parseValue(
+      const currentState = pending && !pending.cancelled ? normalizeState(pending.state) : hmbReadPromptPaintedValue(
         container.__hmbPromptLatestLocalStateValue || container.__hmbPromptLastPaintedValue,
       );
       currentValue = JSON.stringify(currentState);
@@ -5493,6 +5493,15 @@ export function hmbEmitLocalPromptState(container, props, state, onFinalFailure 
   );
 }
 
+function hmbReadPromptPaintedValue(value) {
+  if (value && typeof value.body === "string") {
+    try {
+      return parseValue({ ...JSON.parse(value.body), shot_documents: value.documents });
+    } catch (_error) {}
+  }
+  return parseValue(value);
+}
+
 // Structural source edits must repaint from their own local state. Griptape
 // does not guarantee an immediate props echo when PromptLibrary is used by
 // itself, so waiting for a Picker/Asset update makes added rows appear queued.
@@ -5503,9 +5512,8 @@ export function hmbCommitLocalPromptStructure(container, props, state, remount, 
   if (!container?.__hmbPromptShotSwitchInProgress) delete container?.__hmbPromptNavigationOnlyState;
   hmbClearImmediateStateCommit(container);
   if (!container?.__hmbPromptShotSwitchInProgress) hmbCaptureUiBeforeStateEmit(container, state);
-  const rollbackValue = typeof container?.__hmbPromptLastPaintedValue === "string"
-    ? container.__hmbPromptLastPaintedValue
-    : "";
+  const rollbackValue = container?.__hmbPromptLastPaintedValue;
+  const navigationOnly = container?.__hmbPromptNavigationOnlyState === state;
   const rollbackRevisionState = {
     currentUiEditRevision: container?.__hmbPromptCurrentUiEditRevision,
     latestLocalUiEditRevision: container?.__hmbPromptLatestLocalUiEditRevision,
@@ -5514,13 +5522,21 @@ export function hmbCommitLocalPromptStructure(container, props, state, remount, 
   };
   let committedState = state;
   if (typeof paint === "function") {
-    paint(state);
-    try { container.__hmbPromptLastPaintedValue = JSON.stringify(state); } catch (_e) {}
+    const activatedPreparedView = paint(state) === true;
+    try {
+      if (activatedPreparedView && navigationOnly) {
+        // The inactive documents are already immutable strings. Keep the
+        // rollback checkpoint independent of later edits without escaping
+        // every archived document again on each navigation click.
+        const { shot_documents: documents, ...body } = state;
+        container.__hmbPromptLastPaintedValue = { body: JSON.stringify(body), documents: { ...documents } };
+      } else container.__hmbPromptLastPaintedValue = JSON.stringify(state);
+    } catch (_e) {}
   } else if (typeof remount === "function") committedState = remount() || state;
   else hmbRestoreSourceScroll(container);
   hmbSchedulePromptInteractionCommit(container, props, committedState, () => {
     if (!rollbackValue) return;
-    const rollbackState = normalizeState(parseValue(rollbackValue));
+    const rollbackState = normalizeState(hmbReadPromptPaintedValue(rollbackValue));
     // The failed publication never became host authority. Restore the exact
     // pre-edit revision watermarks as well as the visible state; otherwise a
     // legitimate backend echo at the old revision is misclassified as stale
@@ -5529,7 +5545,12 @@ export function hmbCommitLocalPromptStructure(container, props, state, remount, 
       rollbackRevisionState.currentUiEditRevision
         ?? rollbackState[UI_EDIT_REVISION_KEY],
     );
-    if (typeof remount === "function") remount(rollbackState);
+    if (typeof remount === "function") {
+      if (navigationOnly) {
+        hmbRestorePromptShotInteraction(container, rollbackState);
+        remount(rollbackState, false, true);
+      } else remount(rollbackState);
+    }
     hmbSetPromptPublicationStatus(
       container,
       "Save failed · previous state restored",
@@ -5600,7 +5621,7 @@ export function hmbConsumePendingPromptStateEcho(container, nextProps, currentSt
       : null;
     if (!current) {
       const pending = container.__hmbPromptLibraryInteractionCommit;
-      current = pending && !pending.cancelled ? pending.state : parseValue(
+      current = pending && !pending.cancelled ? pending.state : hmbReadPromptPaintedValue(
         container.__hmbPromptLatestLocalStateValue
           || container.__hmbPromptLastPaintedValue,
       );
@@ -8359,6 +8380,16 @@ function hmbPreserveManualGroupHeights(container, state) {
   });
 }
 
+function hmbRestorePromptShotInteraction(container, state) {
+  const memory = container.__hmbPromptShotInteractionStates?.get(hmbPromptDocumentKey(state.shot));
+  container.__hmbPromptLibraryTextFocus = memory?.text || null;
+  container.__hmbPromptLibraryControlFocus = null;
+  container.__hmbPromptLibraryScrollMemory = Object.fromEntries(
+    HMB_SOURCE_SCROLL_KEYS.map((key) => [key, memory?.scroll?.[key] ?? 0]),
+  );
+  HMB_GROUP_KEYS.forEach((key) => hmbStoreGroupHeight(container, key, state.ui?.group_heights?.[key] || HMB_GROUP_START_HEIGHTS[key]));
+}
+
 function hmbApplyExactGroupFlex(card, height) {
   if (!card || !card.style) return;
   const groupId = card.getAttribute ? (card.getAttribute("data-group-id") || "") : "";
@@ -9972,8 +10003,9 @@ function hmbNativeUiImplementation(container, props) {
     for (const tab of container.querySelectorAll('[data-prompt-shot]')) {
       const active = tab.getAttribute('data-prompt-shot') === key;
       tab.classList.toggle('active', active);
-      tab.setAttribute('aria-expanded', String(active));
-      tab.setAttribute('aria-selected', String(active));
+      const selected = String(active);
+      if (tab.getAttribute('aria-expanded') !== selected) tab.setAttribute('aria-expanded', selected);
+      if (tab.getAttribute('aria-selected') !== selected) tab.setAttribute('aria-selected', selected);
     }
     container.querySelector('.hmb-dashboard')?.setAttribute('data-shot-number', String(hmbPromptPaletteShotNumber(state)));
     applyShotRunState();
@@ -10611,20 +10643,14 @@ function hmbNativeUiImplementation(container, props) {
         hmbClearImmediateStateCommit(container);
         hmbReleasePromptCompositionLatch(container);
         hmbClearPromptDirtyText(container);
-        const memory = memories.get(hmbPromptDocumentKey(state.shot));
-        container.__hmbPromptLibraryTextFocus = memory?.text || null;
-        container.__hmbPromptLibraryControlFocus = null;
-        container.__hmbPromptLibraryScrollMemory = Object.fromEntries(
-          HMB_SOURCE_SCROLL_KEYS.map((key) => [key, memory?.scroll?.[key] ?? 0]),
-        );
-        HMB_GROUP_KEYS.forEach((key) => hmbStoreGroupHeight(container, key, state.ui?.group_heights?.[key] || HMB_GROUP_START_HEIGHTS[key]));
+        hmbRestorePromptShotInteraction(container, state);
         container.__hmbPromptShotSwitchInProgress = true;
         try {
           hmbCommitLocalPromptStructure(container, props, state, remount, () => {
-            if (!showPreparedView()) {
-              preparingViews = true;
-              try { remount(null, true); } finally { preparingViews = false; }
-            }
+            if (showPreparedView()) return true;
+            preparingViews = true;
+            try { remount(null, true); } finally { preparingViews = false; }
+            return false;
           });
         }
         finally { container.__hmbPromptShotSwitchInProgress = false; }

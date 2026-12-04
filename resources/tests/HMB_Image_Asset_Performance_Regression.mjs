@@ -2541,7 +2541,7 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const base = main.hmbNormalizeImageAssetState({
         project_root: "C:/fixture/Project", project_uid: "catalog-project", project_cache_uid: "catalog-cache",
         search: "Hero", manifest_signature: "catalog-manifest", scan_revision: 1, ui_edit_revision: 1,
-        assets: Array.from({ length: 100 }, (_, index) => {
+        assets: Array.from({ length: 646 }, (_, index) => {
           const id = String(index).padStart(3, "0");
           return { asset_library_id: `card-${id}`, asset_id: `Hero ${id}`, image_name: `Hero ${id}`,
             relative_path: `Hero ${id}.png`, source_kind: "project", registered: true, source_uid: `source-${id}`,
@@ -2566,6 +2566,9 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const original = readCard("012");
       const originalImage = original.querySelector("img");
       const assetScroll = container.querySelector(".asset-scroll");
+      const scrollReads = [];
+      const scrollProperties = ["scrollTop", "scrollLeft"];
+      const mountedScrollers = container.querySelectorAll(".tree,.asset-scroll,.shot-stack,[data-shot-tray]");
       assetScroll.scrollTop = 105;
       const beforeScroll = assetScroll.scrollTop;
       search().focus({ preventScroll: true });
@@ -2575,7 +2578,19 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const metadata = structuredClone(base);
       metadata.ui_edit_revision += 1;
       metadata.assets[5].image_name = "Hero 005 updated";
+      mountedScrollers.forEach((element) => scrollProperties.forEach((property) => {
+        const native = Object.getOwnPropertyDescriptor(Element.prototype, property);
+        Object.defineProperty(element, property, {
+          configurable: true,
+          get() {
+            scrollReads.push([element.className, property]);
+            return native.get.call(element);
+          },
+          set(value) { native.set.call(element, value); },
+        });
+      }));
       ui.update(props(metadata));
+      mountedScrollers.forEach((element) => scrollProperties.forEach((property) => delete element[property]));
       const removedRetainedImage = observer.takeRecords().some(
         record => Array.from(record.removedNodes).includes(originalImage),
       );
@@ -2586,10 +2601,37 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
         && beforeScroll > 0 && assetScroll.scrollTop === beforeScroll
         && readCard("005").querySelector(".asset-source-name").textContent === "Hero 005 updated";
 
+      changeQuery("Hero 01");
+      await delay(100);
+      const nativeFindAll = container.querySelectorAll;
+      const nativeInnerHtml = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+      const unrelatedScans = [];
+      const reparsedCards = [];
+      container.querySelectorAll = function (selector) {
+        if (/data-(?:selected-key|compact-asset-key|image-bash-asset-key)/.test(selector)) unrelatedScans.push(selector);
+        return nativeFindAll.call(this, selector);
+      };
+      Object.defineProperty(Element.prototype, "innerHTML", {
+        ...nativeInnerHtml,
+        set(markup) {
+          if (this.tagName === "TEMPLATE") reparsedCards.push(...String(markup).matchAll(/data-asset-key=/g));
+          nativeInnerHtml.set.call(this, markup);
+        },
+      });
       changeQuery("Hero 012");
       await delay(100);
+      Object.defineProperty(Element.prototype, "innerHTML", nativeInnerHtml);
+      delete container.querySelectorAll;
       const overlap = original === readCard("012") && originalImage === original.querySelector("img")
         && view().length === 1;
+      changeQuery("Hero");
+      await delay(100);
+      container.querySelector("[data-assets-more]").click();
+      const next = view();
+      container.querySelector("[data-assets-previous]").click();
+      const pageRoundtrip = next.length === 80 && next[0] === "card-080"
+        && view().length === 80 && view()[0] === "card-000"
+        && document.activeElement === container.querySelector("[data-assets-more]");
       changeQuery("Hero 093");
       await delay(100);
       readCard("093").dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -2628,13 +2670,15 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const returnedQueryRequested = originalRequest.query === "Hero 020" && retriedRequest.query === "Hero 020"
         && retriedRequest.request_id !== originalRequest.request_id;
       ui.cleanup();
-      return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested };
+      return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested,
+        pageRoundtrip, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
     }, {
       mainUri: "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"),
       bridgeUri: "data:text/javascript;base64," + Buffer.from(fs.readFileSync(THUMBNAIL_BRIDGE_WIDGET_PATH, "utf8")).toString("base64"),
     });
     assert.deepEqual(catalogEvidence, {
       preserved: true, overlap: true, newCardSelectedOnce: true, lateErrorIgnored: true, returnedQueryRequested: true,
+      pageRoundtrip: true, scrollReads: [], unrelatedScans: [], reparsedCards: 0,
     });
     await searchPage.close();
     console.log("ImageAsset retained grid Chrome: PASS (unchanged thumbnail, focus and scroll, new-card selection, delayed search failure)");

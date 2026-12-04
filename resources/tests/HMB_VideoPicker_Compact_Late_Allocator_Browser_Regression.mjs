@@ -205,8 +205,108 @@ try {
     await page.evaluate(() => window.controller.cleanup());
     assert.equal(await page.evaluate(() => document.getElementById("layout-row").style.minHeight), "19px", "Cleanup preserves a newer host-authored minimum, including after protection refresh.");
   }
+
+  const state = stateFor(5, 10);
+  const viewport = await mount(state);
+  const originalShellHeight = (await measure()).shellHeight;
+  await page.evaluate(() => {
+    const shell = document.getElementById("shell"), host = document.getElementById("widget");
+    const box = document.querySelector(".hmbvp-clip"), root = document.querySelector(".hmbvp");
+    const row = document.getElementById("layout-row"), spacer = document.getElementById("spacer");
+    const reads = [], writes = [];
+    const {get: readOffsetHeight} = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    for (const element of [shell, host]) {
+      const readRect = element.getBoundingClientRect.bind(element);
+      element.getBoundingClientRect = () => { reads.push(`${element.id}.bounds`); return readRect(); };
+      Object.defineProperty(element, "offsetHeight", {
+        get() { reads.push(`${element.id}.height`); return readOffsetHeight.call(element); },
+      });
+    }
+    for (const element of [shell, host, box, root, row, spacer]) {
+      const style = element.style, write = style.setProperty.bind(style);
+      style.setProperty = (property, value, priority) => {
+        if (["height", "min-height", "max-height", "width", "min-width", "max-width", "flex"].includes(property)) {
+          writes.push(`${element.id || element.className}.${property}`);
+        }
+        return write(property, value, priority);
+      };
+    }
+    window.geometryActivity = {reads, writes};
+    const shots = Array.from(root.querySelectorAll("[data-picker-shot-activate]"));
+    for (const index of [1, 2, 3, 4, 1]) shots[index].click();
+    // A same-size host echo reaches the regional update path before the last
+    // publication settles. It must not make the compact box measure again.
+    window.controller.update({value:{...window.current, state_revision:2}, onChange:(next)=>window.publications.push(next)});
+  });
+  await settle();
+  const activity = await page.evaluate(() => window.geometryActivity);
+  assert.deepEqual({reads:activity.reads.length, writes:activity.writes.length}, {reads:0, writes:0},
+    "A same-height Shot activation, stale echo, or settled pass touched fixed geometry.");
+  assert.equal(await page.locator('[data-picker-shot-activate][aria-pressed="true"]').getAttribute("data-picker-shot-activate"),
+    state.picker_shots[1].workspace_uuid, "Fast Shot changes must preserve the last local selection.");
+  assert.equal((await measure()).shellHeight, originalShellHeight);
+  assert.deepEqual(await page.evaluate(() => window.viewport()), viewport);
+
+  // Same-height updates still repair changes to the host allocator or chrome.
+  const repaired = await page.evaluate(() => {
+    const row = document.getElementById("layout-row");
+    const host = document.getElementById("widget"), clip = document.querySelector(".hmbvp-clip");
+    const root = document.querySelector(".hmbvp"), chrome = document.getElementById("chrome");
+    const latest = window.publications.at(-1) || window.current;
+    const regionUpdate = (revision) => window.controller.update({
+      value:{...latest,state_revision:revision,project_name:`Host rewrite ${revision}`},
+      onChange:(next)=>window.publications.push(next),
+    });
+    row.style.setProperty("min-height", "19px");
+    regionUpdate(99);
+    const minimum = row.style.minHeight;
+    host.style.setProperty("overflow", "hidden");
+    clip.style.setProperty("overflow", "visible");
+    root.style.setProperty("box-sizing", "content-box");
+    regionUpdate(100);
+    const hostOverflow = host.style.overflow, clipOverflow = clip.style.overflow, rootBoxSizing = root.style.boxSizing;
+    chrome.style.setProperty("height", "93px");
+    chrome.textContent = "A taller native header";
+    regionUpdate(101);
+    const shellHeight = window.measure().shellHeight;
+    const label = document.createElement("div");
+    label.style.cssText = "width:60px;line-height:20px";
+    label.textContent = "Shot";
+    chrome.style.height = "auto";
+    chrome.replaceChildren(label);
+    regionUpdate(102);
+    const shortLabelHeight = window.measure().shellHeight;
+    label.textContent = "A longer native label";
+    regionUpdate(103);
+    const labelGrowth = window.measure().shellHeight - shortLabelHeight;
+    return {minimum,hostOverflow,clipOverflow,rootBoxSizing,shellHeight,labelGrowth};
+  });
+  const {shellHeight:repairedShellHeight, labelGrowth, ...repairedStyles} = repaired;
+  assert.deepEqual(repairedStyles,{minimum:`${expectedHeight(5)}px`,hostOverflow:"visible",clipOverflow:"hidden",
+    rootBoxSizing:"border-box"});
+  assert.ok(Math.abs(repairedShellHeight - originalShellHeight - 21) <= 1,
+    "The shell must accommodate a taller native header at the current canvas scale.");
+  assert.ok(labelGrowth >= 19, "New wrapping native label text must remeasure the chrome without changing allocator identity.");
+  await settle();
+  checkVisible(await measure(), 5, "Same-height regional update after host rewrite");
+  await page.evaluate(() => window.controller.cleanup());
+  assert.equal(await page.evaluate(() => document.getElementById("layout-row").style.minHeight), "19px");
+
+  const changingViewport = await mount(stateFor(4, 10));
+  for (const [shotCount, revision] of [[5, 2], [3, 3]]) {
+    const incoming = {...stateFor(shotCount, 10), state_revision:revision, state_writer:"python"};
+    const immediate = await page.evaluate((value) => {
+      window.controller.update({value, onChange:(next)=>window.publications.push(next)});
+      return window.measure();
+    }, incoming);
+    checkVisible(immediate, shotCount, "Shot count changed before paint");
+    await settle();
+    checkVisible(await measure(), shotCount, "Shot count changed after allocator settled");
+  }
+  assert.deepEqual(await page.evaluate(() => window.viewport()), changingViewport);
+  await page.evaluate(() => window.controller.cleanup());
   assert.deepEqual(failures, [], "Complete widget mounts and view transitions must not produce browser errors.");
-  console.log(`Picker compact late allocator browser regression: PASS (${matrixCases} cold mount cases, 1-5 Shots x 0/1/2/10 videos, early/late allocator writes, expanded/compact, save/reload, minimum restoration, no host feedback or viewport changes).`);
+  console.log(`Picker compact late allocator browser regression: PASS (${matrixCases} cold mount cases, zero same-height geometry reads/writes, allocator drift repair, 1-5 Shots x 0/1/2/10 videos, early/late allocator writes, expanded/compact, save/reload, minimum restoration, no host feedback or viewport changes).`);
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));

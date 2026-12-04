@@ -8030,12 +8030,35 @@ function hmbVideoPickerCompactShellTopInset(container, shell) {
 }
 
 const HMB_VIDEO_PICKER_COMPACT_TAIL_ROW_PROPERTIES = Object.freeze(["height", "min-height"]);
-const HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_PROPERTIES = Object.freeze([
-  "height",
-  "min-height",
-  "max-height",
-  "flex",
-]);
+const HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_STYLE = Object.freeze({
+  height: "0px",
+  "min-height": "0px",
+  "max-height": "0px",
+  flex: "0 0 0px",
+});
+const HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_PROPERTIES = Object.keys(HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_STYLE);
+
+function hmbVideoPickerInlineStyleMatches(element, property, value, priority = "") {
+  return element?.style?.getPropertyValue?.(property) === value
+    && element.style.getPropertyPriority?.(property) === priority;
+}
+
+function hmbVideoPickerCompactChromeSignature(container, shell) {
+  const signature = [shell.getAttribute?.("class"), container.ownerDocument?.fonts?.status];
+  for (let element = container; element && element !== shell; element = element.parentElement) {
+    // The inset depends on the native ancestors and the chrome before this
+    // widget. The Picker's own cards, titles and selection are below it.
+    if (element !== container) {
+      signature.push(element, element.getAttribute?.("class"), element.getAttribute?.("style"), element.hidden);
+    }
+    for (let sibling = element.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+      if (["SCRIPT", "STYLE", "TEMPLATE"].includes(sibling.tagName)) continue;
+      signature.push(sibling, sibling.getAttribute?.("class"), sibling.getAttribute?.("style"), sibling.hidden,
+        sibling.childElementCount, sibling.textContent);
+    }
+  }
+  return signature;
+}
 
 function hmbVideoPickerCompactTailStyleSnapshot(element, properties) {
   return Object.fromEntries(properties.map((property) => [
@@ -8539,15 +8562,9 @@ export function hmbApplyVideoPickerCompactTailReclaim(
         record.rowSnapshot[property] = currentRow;
       }
     }
-    const appliedSpacerValues = {
-      height: "0px",
-      "min-height": "0px",
-      "max-height": "0px",
-      flex: "0 0 0px",
-    };
     for (const property of HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_PROPERTIES) {
       const current = hmbVideoPickerHybridStyleValue(record.trailingSpacer, property);
-      if (current.value !== appliedSpacerValues[property] || current.priority !== "important") {
+      if (current.value !== HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_STYLE[property] || current.priority !== "important") {
         record.spacerSnapshot[property] = current;
       }
     }
@@ -8560,14 +8577,14 @@ export function hmbApplyVideoPickerCompactTailReclaim(
       || Number(record.layoutRow.getBoundingClientRect?.()?.height || 0),
   );
   const pixels = `${contentHeight}px`;
-  record.layoutRow.style.setProperty?.("height", pixels, "important");
   // React can replace the allocator's inline height after our settled pass.
   // Keep the complete Shot content visible without an observer feedback loop.
-  record.layoutRow.style.setProperty?.("min-height", pixels, "important");
-  record.trailingSpacer.style.setProperty?.("height", "0px", "important");
-  record.trailingSpacer.style.setProperty?.("min-height", "0px", "important");
-  record.trailingSpacer.style.setProperty?.("max-height", "0px", "important");
-  record.trailingSpacer.style.setProperty?.("flex", "0 0 0px", "important");
+  for (const property of HMB_VIDEO_PICKER_COMPACT_TAIL_ROW_PROPERTIES) {
+    hmbSetPickerStyleIfChanged(record.layoutRow, property, pixels, "important");
+  }
+  for (const property of HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_PROPERTIES) {
+    hmbSetPickerStyleIfChanged(record.trailingSpacer, property, HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_STYLE[property], "important");
+  }
   record.appliedContentHeight = contentHeight;
   return Math.max(0, Math.ceil(contentHeight - allocatedHeight));
 }
@@ -8606,7 +8623,11 @@ export function hmbApplyVideoPickerCompactGeometry(
     "max-height": pixels,
   };
   for (const [property, value] of Object.entries(compactProperties)) {
-    shell.style.setProperty?.(property, value, "important");
+    hmbSetPickerStyleIfChanged(shell, property, value, "important");
+  }
+  const sizing = hmbVideoPickerCompactContainerMinimums.get(container);
+  if (sizing) {
+    sizing.geometry = {shell, contentHeight, compactProperties, chrome: hmbVideoPickerCompactChromeSignature(container, shell)};
   }
   return compactShellHeight;
 }
@@ -8957,32 +8978,25 @@ export function hmbApplyVideoPickerCompactHostSizing(container, stateValue = und
   } else if (currentMinimum.value !== minimumRecord.applied || currentMinimum.priority !== "important") {
     minimumRecord.saved = currentMinimum;
   }
-  const resetCompactBox = (element) => {
-    if (!element?.style) return;
-    hmbSetPickerStyleIfChanged(element, "height", "auto");
-    hmbSetPickerStyleIfChanged(element, "min-height", "0px");
-    hmbSetPickerStyleIfChanged(element, "max-height", "none");
-    hmbSetPickerStyleIfChanged(element, "overflow", "visible");
-    hmbSetPickerStyleIfChanged(element, "box-sizing", "border-box");
-  };
-  // The authored row may size only its own container. Mutating adaptive host
-  // ancestors made Editor DOM variants resize the whole workspace.
-  resetCompactBox(container);
-  resetCompactBox(clip);
-  resetCompactBox(picker);
-  if (clip?.style) hmbSetPickerStyleIfChanged(clip, "overflow", "hidden");
-  if (picker?.style) {
-    hmbSetPickerStyleIfChanged(picker, "overflow-x", "hidden");
-    hmbSetPickerStyleIfChanged(picker, "overflow-y", "visible");
-  }
-  // Shot count alone owns compact height. Importing/deleting media keeps every
-  // existing row at 180px, while adding a Shot grows by one 186px row+gap.
-  // Prefer that authoritative model; DOM measurement is compatibility-only.
+  // A live widget's shot count owns compact height. Only legacy callers with
+  // no state must reset the inline heights to measure the rendered content.
   const modelHeight = stateValue && typeof stateValue === "object"
     ? hmbVideoPickerCompactMeasurementHeightFromNormalizedState(stateValue)
     : 0;
-  // State is authoritative for live widget updates. Avoid forced layout reads
-  // in that hot path; DOM measurement remains a legacy/fallback-only branch.
+  for (const element of modelHeight > 0 ? [container] : [container, clip, picker]) {
+    hmbSetPickerStyleIfChanged(element, "height", "auto");
+    if (!modelHeight) hmbSetPickerStyleIfChanged(element, "min-height", "0px");
+    hmbSetPickerStyleIfChanged(element, "max-height", "none");
+  }
+  for (const element of [container, clip, picker]) {
+    hmbSetPickerStyleIfChanged(element, "box-sizing", "border-box");
+  }
+  // The authored row may size only its own container. Mutating adaptive host
+  // ancestors made Editor DOM variants resize the whole workspace.
+  hmbSetPickerStyleIfChanged(container, "overflow", "visible");
+  hmbSetPickerStyleIfChanged(clip, "overflow", "hidden");
+  hmbSetPickerStyleIfChanged(picker, "overflow-x", "hidden");
+  hmbSetPickerStyleIfChanged(picker, "overflow-y", "visible");
   const layoutHeight = modelHeight > 0 ? 0 : Math.max(
     Number(picker?.offsetHeight || 0),
     Number(picker?.scrollHeight || 0),
@@ -9003,6 +9017,8 @@ export function hmbApplyVideoPickerCompactHostSizing(container, stateValue = und
   // height from clipping the authored frame on expanded -> compact switches.
   hmbSetPickerStyleIfChanged(container, "min-height", measuredPixels, "important");
   minimumRecord.applied = measuredPixels;
+  minimumRecord.root = picker;
+  minimumRecord.clip = clip;
   // Keep the exact Shot-derived height inside the authored widget. The hybrid
   // transition separately sizes only its exact React Flow node.
   for (const element of [clip, picker]) {
@@ -9011,11 +9027,59 @@ export function hmbApplyVideoPickerCompactHostSizing(container, stateValue = und
     hmbSetPickerStyleIfChanged(element, "min-height", measuredPixels);
     hmbSetPickerStyleIfChanged(element, "max-height", measuredPixels);
   }
-  container.dataset && (container.dataset.hmbVideoPickerCompactContentHeight = String(measured));
+  if (container.dataset && container.dataset.hmbVideoPickerCompactContentHeight !== String(measured)) {
+    container.dataset.hmbVideoPickerCompactContentHeight = String(measured);
+  }
   // Repair only a v0.6.36 158px shell. Stable native node geometry (current
   // expanded 1200px or the native compact contract) remains authoritative and
   // is never released by the live compact widget.
   return measured;
+}
+
+function hmbVideoPickerCompactGeometryIsCurrent(container, state) {
+  if (!state || typeof state !== "object") return false;
+  const sizing = hmbVideoPickerCompactContainerMinimums.get(container);
+  const geometry = sizing?.geometry;
+  if (!geometry || geometry.contentHeight !== hmbVideoPickerCompactMeasurementHeightFromNormalizedState(state)
+    || geometry.shell !== hmbVideoPickerExactReactFlowNode(container)
+    || sizing.root !== container.querySelector?.(".hmbvp") || sizing.clip !== container.querySelector?.(".hmbvp-clip")) return false;
+  const pixels = `${geometry.contentHeight}px`;
+  if (!hmbVideoPickerInlineStyleMatches(container, "min-height", pixels, "important")
+    || !hmbVideoPickerInlineStyleMatches(container, "height", "auto")
+    || !hmbVideoPickerInlineStyleMatches(container, "max-height", "none")
+    || !hmbVideoPickerInlineStyleMatches(container, "overflow", "visible")
+    || !hmbVideoPickerInlineStyleMatches(sizing.clip, "overflow", "hidden")
+    || !hmbVideoPickerInlineStyleMatches(sizing.root, "overflow-x", "hidden")
+    || !hmbVideoPickerInlineStyleMatches(sizing.root, "overflow-y", "visible")
+    || ![container, sizing.clip, sizing.root].every(element => hmbVideoPickerInlineStyleMatches(element, "box-sizing", "border-box"))
+    || ![sizing.clip, sizing.root].every(element => ["height", "min-height", "max-height"].every(
+      property => hmbVideoPickerInlineStyleMatches(element, property, pixels),
+    ))
+    || !Object.entries(geometry.compactProperties).every(([property, value]) => (
+      hmbVideoPickerInlineStyleMatches(geometry.shell, property, value, "important")
+    ))) return false;
+  const chrome = hmbVideoPickerCompactChromeSignature(container, geometry.shell);
+  if (chrome.length !== geometry.chrome.length || chrome.some((value, index) => value !== geometry.chrome[index])) return false;
+  const targets = hmbVideoPickerCompactTailTargets(container);
+  const applied = hmbVideoPickerCompactTailReclaims.get(container);
+  if (!targets) return !applied;
+  return applied?.layoutRow === targets.layoutRow && applied.trailingSpacer === targets.trailingSpacer
+    && HMB_VIDEO_PICKER_COMPACT_TAIL_ROW_PROPERTIES.every(property => (
+      hmbVideoPickerInlineStyleMatches(targets.layoutRow, property, pixels, "important")
+    ))
+    && HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_PROPERTIES.every(property => (
+      hmbVideoPickerInlineStyleMatches(targets.trailingSpacer, property, HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_STYLE[property], "important")
+    ));
+}
+
+function hmbReconcileVideoPickerCompactGeometry(container, state) {
+  // Changing the active Shot or its videos keeps the fixed Shot rows intact.
+  // Check our inline ownership without measuring rendered positions, so a
+  // change to the real allocator still takes the same repair path.
+  if (hmbVideoPickerCompactGeometryIsCurrent(container, state)) return false;
+  const height = hmbApplyVideoPickerCompactHostSizing(container, state);
+  hmbApplyVideoPickerCompactGeometry(container, height);
+  return true;
 }
 
 export function hmbInstallVideoPickerCompactHostSizing(
@@ -14485,14 +14549,10 @@ function hmbNativeUiImplementation(container, props) {
     }
     mediaController?.refresh?.(nextState);
     container.__hmbPickerToolsController?.refresh?.(nextState);
-    if (!liveExpanded) {
-      // Apply Shot-count height in the same transaction; media import/delete
-      // keeps the row, clip, and shell byte-identical.
-      const compactContentHeight = hmbApplyVideoPickerCompactHostSizing(container, nextState);
-      hmbApplyVideoPickerCompactGeometry(container, compactContentHeight);
-      container.__hmbScheduleVideoPickerCompactHostSizing?.(nextState);
-    } else {
+    if (liveExpanded) {
       schedulePickerFit(false);
+    } else if (hmbReconcileVideoPickerCompactGeometry(container, nextState)) {
+      container.__hmbScheduleVideoPickerCompactHostSizing?.(nextState);
     }
     return nextState;
   };
@@ -14930,9 +14990,7 @@ function hmbNativeUiImplementation(container, props) {
         depthRange.disabled = !!nextLocked;
       }
       hmbApplyPickerPaletteSelectionToDom(container, visibleState, immediateMediaLocked);
-    } else {
-      const compactContentHeight = hmbApplyVideoPickerCompactHostSizing(container, visibleState);
-      hmbApplyVideoPickerCompactGeometry(container, compactContentHeight);
+    } else if (hmbReconcileVideoPickerCompactGeometry(container, visibleState)) {
       container.__hmbScheduleVideoPickerCompactHostSizing?.(visibleState);
     }
     if (liveExpanded) schedulePickerFit(false);

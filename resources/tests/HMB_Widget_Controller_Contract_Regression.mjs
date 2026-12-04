@@ -386,7 +386,7 @@ assert.match(
   "Registered Sub Type must share the automatic-field visual treatment.",
 );
 assert.match(assetSource, /if \(!hmbImageAssetCanSelect\(asset\)\) return;/, "Unregistered project cards must not enter generator selection.");
-assert.match(assetSource, /IMAGE_ASSET_SEARCH_DEBOUNCE_MS[\s\S]*?hmbReconcileImageAssetCatalog\(container, state\)/, "Search must debounce and reconcile a bounded catalog window without remounting on every character.");
+assert.match(assetSource, /IMAGE_ASSET_SEARCH_DEBOUNCE_MS[\s\S]*?hmbReconcileImageAssetCatalog\(container, state, \{ browseOnly: true \}\)/, "Search must debounce and reconcile a bounded catalog window without remounting on every character.");
 assert.match(assetSource, /class="hmb-image-assets nodrag"/, "Asset interior gestures must not drag the node.");
 assert.doesNotMatch(assetSource, /class="hmb-image-assets nodrag nowheel"/, "Asset must not broadly disable Griptape wheel zoom.");
 assert.match(assetSource, /const strip = event\.target\?\.closest\?\.\("\.tray-scroll,\[data-compact-shot-assets\]"\);\s*if \(!strip \|\|/, "Asset horizontal scrolling is limited to card strips.");
@@ -1335,6 +1335,11 @@ assert.match(
   promptSource,
   /export function hmbCommitLocalPromptStructure[\s\S]*?rollbackValue[\s\S]*?committedState = remount\(\) \|\| state[\s\S]*?hmbSchedulePromptInteractionCommit\(container, props, committedState,[\s\S]*?remount\(rollbackState\)/,
   "Prompt structural source edits must repaint before publishing without waiting for a Picker props event.",
+);
+assert.match(
+  promptSource,
+  /hmbRestorePromptShotInteraction\(container, rollbackState\);\s*remount\(rollbackState, false, true\);/,
+  "A failed prepared Shot switch must restore the prior Shot's interaction state and editor.",
 );
 assert.match(
   promptSource,
