@@ -105,9 +105,9 @@ try {
     window.codeFixture = makeFixture(codeSnapshot("shot",1,6,20));
     codeFixture.project.parentElement.hidden = true;
     const holder = document.createElement("div");
-    holder.dataset.paramNode = "Fixture Seedance";
+    codeFixture.node.dataset.id = ids[0];
     codeFixture.project.parentElement.after(holder);
-    const cutProps = value => ({value:{...value,schema:"hmb-seedance-only-shot-ui"}});
+    const cutProps = value => ({value:JSON.stringify({...value,schema:"hmb-seedance-only-shot-ui",node_name:"Fixture Seedance"})});
     const only = codeSnapshot("only",0,7,21);
     const control = widget.default(holder,cutProps(only));
     const hidden = document.createElement("div");
@@ -127,7 +127,8 @@ try {
         artist:"Fixture",status:"Work"})),
       katuri8:[{episode:"e202",source_name:"e202s055c001__",artist:"Fixture",status:"Approve"}],
     };
-    window.rodong = __hmbMountShotBasket({host, context:{ready:true,empty:false,flowName:"Main",workflowName:"Only test"},
+    window.rodongContext = {ready:false,empty:false,flowName:"Main",workflowName:"Reopened Only test"};
+    window.rodong = __hmbMountShotBasket({host, context:rodongContext,
       request:async (action, payload) => {
         cgtRequests.push([action,payload]);
         if (action === "only_shot_prepare") return {prepared:true};
@@ -156,8 +157,13 @@ try {
   assert.equal(await page.locator("[data-hmb-only-cut]").count(),0);
   assert.equal(await cutButton.count(),1);
   assert.equal((await page.evaluate(() => codeFixture.view())).pending,false);
-  await page.waitForFunction(() => cgtRequests.some(([action]) => action === "only_shot_prepare"));
   await cutButton.click();
+  await cutButton.getByRole("status").getByText("CGT 창 연결 중…",{exact:true}).waitFor();
+  assert.equal(await picker.isVisible(),false);
+  await page.evaluate(() => rodong.setContext({...rodongContext, ready:true}));
+  await picker.waitFor();
+  await page.waitForFunction(() => cgtRequests.some(([action]) => action === "only_shot_prepare"));
+  report.cases.push("one_click_opens_only_picker_after_reopened_workflow_bridge_becomes_ready");
   await picker.getByRole("combobox",{name:"프로젝트"}).selectOption("superwings12");
   await picker.getByRole("button",{name:"e201s004c002__ 선택 추가",exact:true}).waitFor();
   await picker.getByRole("button",{name:"새로고침",exact:true}).click();
@@ -186,16 +192,32 @@ try {
   await picker.waitFor({state:"hidden"});
   await cutButton.getByText("e202s055c001__",{exact:true}).waitFor();
   const cgtRequests = await page.evaluate(() => window.cgtRequests);
-  assert.equal(cgtRequests[0][0],"only_shot_prepare");
   assert.equal(cgtRequests.filter(([action])=>action==="only_shot_prepare").length,1);
+  assert.ok(cgtRequests.every(([,payload]) => payload.node_name === "Fixture Seedance"));
   assert.equal(cgtRequests.filter(([action,payload])=>action==="only_shot_catalog" && payload.refresh).length,1);
   assert.deepEqual(cgtRequests.filter(([action])=>action==="only_shot_select").map(([,payload])=>
     [payload.node_name,payload.name,Object.keys(payload).sort()]),
   [["Fixture Seedance",expectedGroup,["instance","name","node_name","revision"]],
     ["Fixture Seedance","e202s055c001__",["instance","name","node_name","revision"]]]);
   assert.equal((await page.evaluate(() => codeFixture.view())).job,"job-"+"3".repeat(32));
+  await page.evaluate(() => {
+    window.savedPicker = __hmbOpenOnlyProjectShot;
+    window.__hmbOpenOnlyProjectShot = () => { throw new Error("Native dialog is unavailable"); };
+  });
+  await cutButton.click();
+  const unavailable = cutButton.getByRole("status").getByText("CGT 창을 열 수 없습니다. 작업공간 연결을 확인하세요.",{exact:true});
+  await unavailable.waitFor();
+  await page.evaluate(() => { window.__hmbOpenOnlyProjectShot = savedPicker; });
+  await page.evaluate(() => rodong.setContext(rodongContext));
+  await cutButton.click();
+  await unavailable.waitFor();
+  assert.equal(await picker.isVisible(),false);
+  await cutButton.click();
   await page.evaluate(() => bindFixture());
+  await page.evaluate(() => rodong.setContext({...rodongContext, ready:true}));
   assert.equal(await cutButton.isVisible(),false);
+  assert.equal(await picker.isVisible(),false);
+  report.cases.push("missing_bridge_has_visible_feedback_and_switching_to_bound_shot_cancels_pending_open");
   assert.match((await page.evaluate(() => codeFixture.view())).label,/e202s079c001-s080c003__/);
   await page.evaluate(() => closeFixture());
   report.cases.push("only_project_shot_button_sends_only_text_from_one_representative_and_four_children");

@@ -308,8 +308,9 @@ async def check_only_cgt_cut(engine, t, node):
     peers = {name: deepcopy(peer.metadata) for name, peer in context.get_current_flow().nodes.items() if peer is not node}
 
     def target(**fields):
-        current = node._hmb_seedance_mode_widget_fields()
-        return {"node_name":node.name, "workflow_name":context.get_current_workflow_name(),
+        current = node.get_parameter_value(t.SEEDANCE_ONLY_SHOT_PARAMETER)
+        assert current["node_name"] == node.name
+        return {"node_name":current["node_name"], "workflow_name":context.get_current_workflow_name(),
                 "flow_name":context.get_current_flow().name, "instance":current["execution_mode_instance"],
                 "revision":current["execution_mode_state_revision"], **fields}
 

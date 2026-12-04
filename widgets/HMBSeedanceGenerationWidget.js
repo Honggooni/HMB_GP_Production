@@ -724,10 +724,8 @@ function hmbSeedanceProductionShotScope(state) {
 }
 
 const HMB_SEEDANCE_ONLY_SHOT_SCHEMA = "hmb-seedance-only-shot-ui";
-
-function hmbSeedanceOnlyShotValue(props) {
-  return props?.value ?? props?.parameterValue ?? props?.defaultValue;
-}
+const HMB_SEEDANCE_ONLY_SHOT_WAIT = "CGT 창 연결 중…";
+const HMB_SEEDANCE_ONLY_SHOT_ERROR = "CGT 창을 열 수 없습니다. 작업공간 연결을 확인하세요.";
 
 function hmbSeedanceOnlyShotWidget(container, initialProps) {
   container.innerHTML = `<style>
@@ -735,34 +733,55 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
     .hmb-seedance-project-shot:hover:not(:disabled){background:#6a4b75}
     .hmb-seedance-project-shot:disabled{opacity:.5;cursor:default}
     .hmb-seedance-project-shot span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  </style><button type="button" class="hmb-seedance-project-shot nodrag nopan" data-hmb-project-shot aria-haspopup="dialog"><span></span></button>`;
+    .hmb-seedance-project-shot [data-hmb-project-shot-status]{color:#ffcbad}
+    .hmb-seedance-project-shot [data-hmb-project-shot-status]:empty{display:none}
+  </style><button type="button" class="hmb-seedance-project-shot nodrag nopan" data-hmb-project-shot aria-haspopup="dialog"><span></span><span data-hmb-project-shot-status role="status"></span></button>`;
   const button = container.querySelector("[data-hmb-project-shot]");
   const label = button.querySelector("span");
+  const status = button.querySelector("[data-hmb-project-shot-status]");
   let props = initialProps;
   let warmTimer;
   let warmScope = "";
+  let openTimer;
+  let openTarget;
+  const showStatus = message => {
+    setElementText(status, message);
+    label.hidden = Boolean(message);
+    button.title = message || label.textContent;
+  };
+  const stopOpening = () => {
+    clearTimeout(openTimer);
+    openTarget = null;
+    showStatus("");
+  };
   const targetFor = state => {
-    const host = hmbSeedanceNodeRoot(container);
-    const nodeName = hmbSeedanceNodeName(container.closest?.("[data-param-node]")?.getAttribute("data-param-node")
-      || host?.getAttribute("data-id"));
+    const nodeName = hmbSeedanceNodeName(state.node_name)
+      || hmbSeedanceNodeName(container.closest?.("[data-param-node]")?.getAttribute("data-param-node"))
+      || hmbSeedanceNodeName(hmbSeedanceNodeRoot(container)?.getAttribute("data-id"));
     return nodeName ? {node_name:nodeName, instance:state.execution_mode_instance,
       revision:state.execution_mode_state_revision} : null;
   };
   const warm = (remaining = 6) => {
-    const state = hmbSeedanceOnlyShotValue(props) || {};
+    const state = hmbSeedanceShotSource(props);
     if (!button.isConnected || state.execution_mode !== "only" || !state.execution_mode_instance) return;
     const target = targetFor(state);
     const prepare = container.ownerDocument.defaultView?.__hmbPrepareOnlyProjectShot;
     if (target && prepare?.(target)) return;
     if (remaining) warmTimer = setTimeout(() => warm(remaining - 1), 200);
   };
+  const isCurrent = target => {
+    if (!button.isConnected || button.disabled) return false;
+    const latest = targetFor(hmbSeedanceShotSource(props));
+    return latest?.node_name === target.node_name && latest.instance === target.instance && latest.revision === target.revision;
+  };
   const update = next => {
     props = next;
-    const state = hmbSeedanceOnlyShotValue(props) || {};
+    const state = hmbSeedanceShotSource(props);
     const name = state.production_shot_code || "CGT 샷 선택";
     setElementText(label, name);
-    button.title = name;
     button.disabled = state.execution_mode !== "only" || !state.execution_mode_instance || Boolean(props?.disabled);
+    if (openTarget && !isCurrent(openTarget)) stopOpening();
+    if (button.disabled || !status.textContent) showStatus("");
     const scope = !button.disabled ? state.execution_mode_instance : "";
     if (scope !== warmScope) {
       clearTimeout(warmTimer);
@@ -771,22 +790,44 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
     }
   };
   const open = () => {
-    if (button.disabled) return;
-    const state = hmbSeedanceOnlyShotValue(props);
-    const target = targetFor(state);
-    const picker = container.ownerDocument.defaultView?.__hmbOpenOnlyProjectShot;
-    if (!target || !picker?.({button, ...target,
-      isCurrent() {
-        const latest = hmbSeedanceOnlyShotValue(props);
-        return button.isConnected && !button.disabled && latest?.execution_mode_instance === state.execution_mode_instance
-          && latest.execution_mode_state_revision === state.execution_mode_state_revision;
-      },
-    })) button.title = "CGT 창을 열 수 없습니다. 작업공간 연결을 확인하세요.";
+    if (button.disabled || openTarget) return;
+    const target = targetFor(hmbSeedanceShotSource(props));
+    if (!target) {
+      showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+      return;
+    }
+    openTarget = target;
+    const tryOpen = remaining => {
+      if (!isCurrent(target)) {
+        stopOpening();
+        return;
+      }
+      const picker = container.ownerDocument.defaultView?.__hmbOpenOnlyProjectShot;
+      let opened;
+      try {
+        opened = picker?.({button, ...target, isCurrent: () => isCurrent(target)});
+      } catch {
+        stopOpening();
+        showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+        return;
+      }
+      if (opened) {
+        stopOpening();
+      } else if (remaining) {
+        showStatus(HMB_SEEDANCE_ONLY_SHOT_WAIT);
+        openTimer = setTimeout(() => tryOpen(remaining - 1), 200);
+      } else {
+        stopOpening();
+        showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+      }
+    };
+    tryOpen(12);
   };
   button.addEventListener("click", open);
   update(initialProps);
   return {update, cleanup() {
     clearTimeout(warmTimer);
+    clearTimeout(openTimer);
     button.removeEventListener("click", open);
     container.replaceChildren();
   }};
@@ -2993,7 +3034,7 @@ function hmbSeedancePreflightWidget(container,initialProps) {
 
 function hmbNativeUiImplementation(container, props) {
   if (!container) return { cleanup() {}, update() {} };
-  if (hmbSeedanceOnlyShotValue(props)?.schema === HMB_SEEDANCE_ONLY_SHOT_SCHEMA) {
+  if (hmbSeedanceShotSource(props).schema === HMB_SEEDANCE_ONLY_SHOT_SCHEMA) {
     return hmbSeedanceOnlyShotWidget(container, props);
   }
   if(hmbSeedancePreflightContainer(container,props))return hmbSeedancePreflightWidget(container,props);

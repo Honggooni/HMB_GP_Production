@@ -484,16 +484,16 @@ def normalize_sound_speaker_binding(value: Any) -> dict[str, str] | None:
 
 
 def normalize_sound_speaker_bindings(value: Any) -> list[dict[str, str] | None]:
-    """Keep authored target slots, including repeated sheets and explicit blanks."""
+    """Keep each authored target once per scope, preserving order and explicit blanks."""
     bindings = []
-    seen_videos = set()
+    seen = set()
     for raw in (value if isinstance(value, list) else [])[:MAX_SPEAKER_BINDINGS]:
         binding = normalize_sound_speaker_binding(raw)
-        if binding and binding["kind"] == "video":
-            key = (binding["source_id"], binding["color"])
-            if key in seen_videos:
+        if binding:
+            key = (binding["kind"], binding["source_id"], binding["color"])
+            if key in seen:
                 continue
-            seen_videos.add(key)
+            seen.add(key)
         bindings.append(binding)
     return bindings
 

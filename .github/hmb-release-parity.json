@@ -1,9 +1,9 @@
 {
-  "canonical_source_sha256": "c33931703fe567d43d8b72dd9cf158ba62769f18af388205dbcd04610a6788a4",
+  "canonical_source_sha256": "b5ea54c428158e7979fb2f65d928a2d3a775ef76e2f8dad548fdc4acc0d52de1",
   "schema": "hmb-release-pair-parity",
   "target_odd_release_label": "v1.0.31",
   "target_odd_version": "1.0.31",
-  "tested_even_archive_sha256": "eabe1a631f2ee0fd858c0292397a525995abfed910925a9b14bc16e28c03384a",
+  "tested_even_archive_sha256": "3dbf534b155922c3db5aa014c0e64f9539ace6d63999c5f14cd9f89015c99951",
   "tested_even_release_label": "v1.0.30",
   "tested_even_version": "1.0.30",
   "version": 1

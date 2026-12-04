@@ -6784,7 +6784,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         parameter = self.get_parameter_by_name(SEEDANCE_ONLY_SHOT_PARAMETER)
         if parameter is None:
             return
-        value = {"schema": SEEDANCE_ONLY_SHOT_SCHEMA, **{key: state[key] for key in (
+        value = {"schema": SEEDANCE_ONLY_SHOT_SCHEMA, "node_name": str(self.name), **{key: state[key] for key in (
             "execution_mode", "execution_mode_instance", "execution_mode_state_revision",
             "production_shot_code",
         )}}

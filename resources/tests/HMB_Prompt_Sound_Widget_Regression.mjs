@@ -65,16 +65,21 @@ const savedMissing = { kind: "video", source_id: "removed-video", color: "" };
 const savedUnlistedColor = { kind: "video", source_id: realMask.source_id, color: "Green" };
 const repeatedSheet = {kind:"image", source_id:"sheet-hero", color:""};
 const friendSheet = {kind:"image", source_id:"sheet-friend", color:""};
+const thirdSheet = {kind:"image", source_id:"sheet-third", color:""};
+const thirdSheetSource = {...thirdSheet, label:"Third sheet"};
 const redMask = {kind:"video", source_id:realMask.source_id, color:"Red"};
 const blueMask = {...redMask, color:"Blue"};
-const commonFive = [repeatedSheet, friendSheet, repeatedSheet, redMask,
+const commonFive = [repeatedSheet, friendSheet, blueMask, redMask,
   {kind:"video", source_id:realVideo.source_id, color:""}];
 const capRanges = [{start_seconds:0, in_seconds:0, out_seconds:1, speaker_bindings:[repeatedSheet]},
   {start_seconds:2, in_seconds:1, out_seconds:2, speaker_bindings:[repeatedSheet]}];
-const legacyTargets = Array.from({length:10}, () => repeatedSheet);
+const legacyTargets = [repeatedSheet, repeatedSheet, friendSheet, repeatedSheet, null, null, null, null, null, null];
 const selectedSheets = Array.from({length:50}, (_, i) => ({
   kind:"image", source_id:`sheet-${i+1}`, label:`@image${i+1} · ${i<2 ? "Titan_ASheet_bugfly_" : "Sheet "+(i+1)}`
 }));
+const capSources = [freshState.speaker_sources[0], ...selectedSheets.slice(0, 10)];
+const legacyTenDistinct = capSources.slice(0, 10).map(({kind, source_id}) => ({kind, source_id, color:""}));
+const threeSpeakerSources = [freshState.speaker_sources[0], freshState.speaker_sources[1], thirdSheetSource];
 const timedRange = (start, end, speaker_bindings = [null]) => ({start_seconds:start, in_seconds:0,
   out_seconds:Number((end - start).toFixed(3)), speaker_bindings});
 const targetCases = {
@@ -86,12 +91,19 @@ const targetCases = {
   "/target-mask-pending": {sources: [realVideo, pendingMask], binding: savedPendingMask,
     ranges: [timedRange(0, 1)]},
   "/target-none": {sources: [], binding: savedMissing},
-  "/target-cap": {sources: freshState.speaker_sources, binding: repeatedSheet, ranges: capRanges},
+  "/target-cap": {sources: capSources, binding: repeatedSheet, ranges: capRanges},
+  "/target-three": {sources: threeSpeakerSources, images: threeSpeakerSources.map(source => ({
+    label:source.label, present:true, asset_managed:true, asset_source_uid:source.source_id,
+  })),
+    binding: repeatedSheet, ranges: capRanges},
   "/target-draft": {sources: freshState.speaker_sources, bindings: commonFive},
-  "/target-isolation": {sources: freshState.speaker_sources, bindings: commonFive,
+  "/target-isolation": {sources: [...freshState.speaker_sources, thirdSheetSource], bindings: commonFive,
     ranges: capRanges.map(({speaker_bindings, ...clip}) => clip)},
-  "/target-legacy-cap": {sources: freshState.speaker_sources, bindings: legacyTargets,
+  "/target-legacy-cap": {sources: threeSpeakerSources,
+    bindings: legacyTargets,
     ranges: [{...capRanges[0], speaker_bindings:legacyTargets}, capRanges[1]]},
+  "/target-legacy-distinct": {sources: capSources, bindings: legacyTenDistinct,
+    ranges: [{...capRanges[0], speaker_bindings:legacyTenDistinct}, capRanges[1]]},
   "/target-overlap": {sources:freshState.speaker_sources, bindings:commonFive, durationSeconds:4,
     ranges:[timedRange(.21,.78,[repeatedSheet,friendSheet]), timedRange(.69,1.54,[blueMask])]},
   "/target-overlap-complex": {sources:freshState.speaker_sources, durationSeconds:4,
@@ -125,13 +137,14 @@ try {
     if (url.origin === origin && url.pathname === "/fresh") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(freshState)});
     if (url.origin === origin && url.pathname === "/empty") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(emptyState)});
     if (url.origin === origin && targetCases[url.pathname]) {
-      const {sources, binding, bindings, durationSeconds, ranges = []} = targetCases[url.pathname];
+      const {sources, images, binding, bindings, durationSeconds, ranges = []} = targetCases[url.pathname];
       const saved = url.pathname === "/target-isolation" ? savedIsolation : url.pathname === "/target-overlap" ? savedOverlap : null;
       const initial = saved || {...freshState,
         ...(durationSeconds ? {
           sound_sources:freshState.sound_sources.map(row=>({...row,duration_seconds:durationSeconds})),
           ui:{...freshState.ui, group_heights:{...freshState.ui.group_heights,soundSources:300}},
         } : {}),
+        ...(images ? {images} : {}),
         speaker_sources:sources, sound_overlays:{"track-1":{speaker_binding:binding, speaker_bindings:bindings, range_enabled:false, ranges}},
       };
       return route.fulfill({contentType:"text/html; charset=utf-8", body:html(initial)});
@@ -155,10 +168,23 @@ try {
     `[data-sound-instance="${instance}"][data-sound-speaker="${kind}"][data-sound-target-index="${target}"]${range === null ? ':not([data-sound-range-index])' : `[data-sound-range-index="${range}"]`}`);
   const action = (target, kind) => target.locator('xpath=ancestor::div[contains(@class,"sound-target-line")]')
     .locator(`[data-sound-speaker-action="${kind}"]`);
-  const speakerValues = (instance, kind, range = null) => speaker(instance, kind, range).locator("option")
+  const speakerValues = (instance, kind, range = null, target = 0) => speaker(instance, kind, range, target).locator("option")
     .evaluateAll(options => options.filter(option => !option.disabled).map(option => option.value));
   const speakerGroups = (instance, range = null) => speaker(instance, "source", range).locator("optgroup")
     .evaluateAll(groups => groups.map(group => group.label));
+  const rejectUnavailableChoice = async (field, value) => {
+    const prior = await field.inputValue();
+    assert.equal(await field.locator(`option[value="${value}"]`).evaluate(option => option.disabled), true,
+      "An already used target is unavailable to the other slots in this scope");
+    await field.evaluate((select, attempted) => {
+      const option = [...select.options].find(item => item.value === attempted);
+      option.disabled = false;
+      select.value = attempted;
+      select.dispatchEvent(new Event("change", {bubbles:true}));
+      option.disabled = true;
+    }, value);
+    assert.equal(await field.inputValue(), prior, "The edit handler must reject a stale or forced choice too");
+  };
   assert.deepEqual(await speakerGroups("track-1"), ["이미지 시트", "일반 영상", "마스크 영상"]);
   assert.deepEqual(await speakerValues("track-1", "source"), ["", "image:sheet-hero", "image:sheet-friend", "video:shot-playblast", "video:shot-mask"]);
   await speaker("track-1", "source").selectOption("image:sheet-hero");
@@ -184,6 +210,7 @@ try {
   });
   assert.deepEqual(commonTargetPlacement, {sameRow:true, toTheRight:true});
   assert.equal(await speaker("track-1", "source", null, 1).inputValue(), "");
+  await rejectUnavailableChoice(speaker("track-1", "source", null, 1), "image:sheet-hero");
   await speaker("track-1", "source", null, 1).selectOption("image:sheet-friend");
   if (screenshots) await page.locator('[data-sound-row="track-1"]').screenshot({
     path: path.join(screenshots, "sound-targets-stacked.png"),
@@ -508,7 +535,7 @@ try {
   await speaker("track-1", "color", 1, 1).selectOption("Red");
   assert.equal(await speaker("track-1", "color", 1).inputValue(), "Blue");
   assert.equal(await speaker("track-1", "color", 1, 1).inputValue(), "Red");
-  await speaker("track-1", "color", 1, 1).selectOption("Blue");
+  await rejectUnavailableChoice(speaker("track-1", "color", 1, 1), "Blue");
   assert.equal(await speaker("track-1", "color", 1, 1).inputValue(), "Red", "Same video and mask color still designate a single target");
   await action(rangeTarget(1, 1), "remove").click();
   assert.equal(await speaker("track-1", "color", 1, 1).count(), 0);
@@ -774,50 +801,50 @@ try {
   await dialog.locator("[data-remove]").click();
   await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges.length === 9);
   assert.deepEqual(await readNine(), editedNine);
-  // Keep intentional repeated image targets and their order on two ranges and the common target.
+  // Preserve distinct targets and their order within each range and common scope.
   const common = index => speaker("track-1","source",null,index);
   const addTarget = async (first, extra, value) => {
     await action(first, "add").click();
     await extra.selectOption(value);
     assert.equal(await extra.inputValue(), value);
   };
-  await addTarget(rangeTarget(0), rangeTarget(0,2), "image:sheet-friend");
-  await addTarget(rangeTarget(8), rangeTarget(8,1), "image:sheet-friend");
   await action(rangeTarget(0), "add").click();
-  await rangeTarget(0,3).selectOption("video:shot-playblast");
-  assert.equal(await rangeTarget(0,3).inputValue(), "", "An ordinary video cannot be doubled in one scope");
-  await action(rangeTarget(0,3), "remove").click();
+  await rejectUnavailableChoice(rangeTarget(0,2), "image:sheet-friend");
+  await rejectUnavailableChoice(rangeTarget(0,2), "video:shot-playblast");
+  await rangeTarget(0,2).selectOption("image:sheet-hero");
+  await addTarget(rangeTarget(8), rangeTarget(8,1), "image:sheet-hero");
   await ranges.uncheck();
   await addTarget(common(0), common(1), "image:sheet-friend");
-  await addTarget(common(0), common(2), "image:sheet-hero");
-  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[2]?.source_id === "sheet-hero");
+  await addTarget(common(0), common(2), "video:shot-playblast");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[2]?.source_id === "shot-playblast");
   savedNine = await page.evaluate(() => window.latest);
-  const repeatedIds = bindings => bindings.map(item => item?.source_id);
-  assert.deepEqual(repeatedIds(savedNine.sound_overlays["track-1"].speaker_bindings), ["sheet-hero","sheet-friend","sheet-hero"]);
-  assert.deepEqual(repeatedIds(savedNine.sound_overlays["track-1"].ranges[0].speaker_bindings), ["sheet-friend","shot-playblast","sheet-friend"]);
-  assert.deepEqual(repeatedIds(savedNine.sound_overlays["track-1"].ranges[8].speaker_bindings), ["sheet-friend","sheet-friend"]);
+  const bindingIds = bindings => bindings.map(item => item?.source_id);
+  assert.deepEqual(bindingIds(savedNine.sound_overlays["track-1"].speaker_bindings), ["sheet-hero","sheet-friend","shot-playblast"]);
+  assert.deepEqual(bindingIds(savedNine.sound_overlays["track-1"].ranges[0].speaker_bindings), ["sheet-friend","shot-playblast","sheet-hero"]);
+  assert.deepEqual(bindingIds(savedNine.sound_overlays["track-1"].ranges[8].speaker_bindings), ["sheet-friend","sheet-hero"]);
   await page.reload();
   await page.waitForFunction(() => window.ready);
   assert.equal(await ranges.isChecked(), false);
-  assert.deepEqual(await Promise.all([0,1,2].map(index => common(index).inputValue())), ["image:sheet-hero","image:sheet-friend","image:sheet-hero"]);
-  if (screenshots) await card.screenshot({path:path.join(screenshots,"sound-common-repeated-sheet.png")});
+  assert.deepEqual(await Promise.all([0,1,2].map(index => common(index).inputValue())), ["image:sheet-hero","image:sheet-friend","video:shot-playblast"]);
+  if (screenshots) await card.screenshot({path:path.join(screenshots,"sound-common-distinct-targets.png")});
   await action(common(2), "remove").click();
   assert.equal(await common(0).inputValue(), "image:sheet-hero");
   assert.equal(await common(1).inputValue(), "image:sheet-friend");
   assert.equal(await common(2).count(), 0);
   await ranges.check();
   assert.deepEqual(await Promise.all([0,1,2].map(index => rangeTarget(0,index).inputValue())),
-    ["image:sheet-friend","video:shot-playblast","image:sheet-friend"]);
-  assert.deepEqual(await Promise.all([0,1].map(index => rangeTarget(8,index).inputValue())), ["image:sheet-friend","image:sheet-friend"]);
+    ["image:sheet-friend","video:shot-playblast","image:sheet-hero"]);
+  assert.deepEqual(await Promise.all([0,1].map(index => rangeTarget(8,index).inputValue())), ["image:sheet-friend","image:sheet-hero"]);
   await action(rangeTarget(0,2), "remove").click();
   assert.equal(await rangeTarget(0).inputValue(), "image:sheet-friend");
   assert.equal(await rangeTarget(0,1).inputValue(), "video:shot-playblast");
   assert.equal(await rangeTarget(0,2).count(), 0);
-  assert.equal(await rangeTarget(8,1).inputValue(), "image:sheet-friend");
-  await rangeTarget(0,1).selectOption("image:sheet-friend");
+  assert.equal(await rangeTarget(8,1).inputValue(), "image:sheet-hero");
+  await rejectUnavailableChoice(rangeTarget(0,1), "image:sheet-friend");
   await rangeTarget(1).selectOption("image:sheet-friend");
   assert.deepEqual(await Promise.all([rangeTarget(0),rangeTarget(0,1),rangeTarget(1)].map(select => select.inputValue())),
-    ["image:sheet-friend","image:sheet-friend","image:sheet-friend"]);
+    ["image:sheet-friend","video:shot-playblast","image:sheet-friend"],
+    "The same image remains available in separate ranges");
   if (screenshots) await card.screenshot({path:path.join(screenshots,"sound-on-nine.png")});
   await page.goto(`${origin}/empty`);
   await page.waitForFunction(() => window.ready);
@@ -942,6 +969,7 @@ try {
   await openTargetCase("none");
   assert.deepEqual(await speakerGroups("track-1"), []);
   assert.deepEqual(await speakerValues("track-1", "source"), [""]);
+  assert.equal(await action(commonSource, "add").isDisabled(), true);
   assert.equal(await commonSource.locator("option:checked").textContent(), "참조 다시 선택");
   assert.equal(await speaker("track-1", "color").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_binding), savedMissing);
@@ -991,25 +1019,25 @@ try {
   assert.deepEqual(await visibleTargetValues(), ["", "", ""], "A range drawn while ON starts with one blank target too");
 
   await rangeTarget(0).selectOption("image:sheet-friend");
-  await addTarget(rangeTarget(0), rangeTarget(0,1), "image:sheet-friend");
+  await addTarget(rangeTarget(0), rangeTarget(0,1), "image:sheet-hero");
   await rangeTarget(1).selectOption("video:shot-mask");
   await speaker("track-1", "color", 1).selectOption("Blue");
-  assert.deepEqual(await visibleTargetValues(), paintTargetValues([friendSheet, friendSheet, blueMask, null]));
+  assert.deepEqual(await visibleTargetValues(), paintTargetValues([friendSheet, repeatedSheet, blueMask, null]));
   assert.equal(await rangeTarget(1,1).count(), 0, "Adding a target in one range leaves its sibling's count unchanged");
   assert.equal(await rangeTarget(2,1).count(), 0);
   await ranges.uncheck();
   assert.deepEqual(await visibleTargetValues(), paintTargetValues(commonFive));
-  await common(4).selectOption("image:sheet-friend");
-  const updatedCommon = commonFive.with(4, friendSheet);
+  await common(4).selectOption("image:sheet-third");
+  const updatedCommon = commonFive.with(4, thirdSheet);
   await page.waitForFunction(() => {
     const track = window.latest.sound_overlays["track-1"];
-    return track.range_enabled === false && track.speaker_bindings[4]?.source_id === "sheet-friend";
+    return track.range_enabled === false && track.speaker_bindings[4]?.source_id === "sheet-third";
   });
   savedIsolation = await page.evaluate(() => window.latest);
   const verifyIsolationSave = saved => {
     const track = saved.sound_overlays["track-1"];
     assert.deepEqual(track.speaker_bindings, updatedCommon);
-    assert.deepEqual(track.ranges[0].speaker_bindings, [friendSheet, friendSheet]);
+    assert.deepEqual(track.ranges[0].speaker_bindings, [friendSheet, repeatedSheet]);
     assert.deepEqual(track.ranges[1].speaker_bindings, [blueMask]);
     assert.ok(!track.ranges[2].speaker_binding && (track.ranges[2].speaker_bindings || []).every(value => value === null));
   };
@@ -1019,7 +1047,7 @@ try {
   assert.equal(await ranges.isChecked(), false);
   assert.deepEqual(await visibleTargetValues(), paintTargetValues(updatedCommon));
   await ranges.check();
-  assert.deepEqual(await visibleTargetValues(), paintTargetValues([friendSheet, friendSheet, blueMask, null]));
+  assert.deepEqual(await visibleTargetValues(), paintTargetValues([friendSheet, repeatedSheet, blueMask, null]));
   assert.equal(await speaker("track-1","color",1).inputValue(), "Blue");
   await page.waitForFunction(() => window.latest.sound_overlays["track-1"].range_enabled === true);
   savedIsolation = await page.evaluate(() => window.latest);
@@ -1027,28 +1055,22 @@ try {
   await page.reload();
   await page.waitForFunction(() => window.ready);
   assert.equal(await ranges.isChecked(), true);
-  assert.deepEqual(await visibleTargetValues(), paintTargetValues([friendSheet, friendSheet, blueMask, null]));
+  assert.deepEqual(await visibleTargetValues(), paintTargetValues([friendSheet, repeatedSheet, blueMask, null]));
   await ranges.uncheck();
   assert.deepEqual(await visibleTargetValues(), paintTargetValues(updatedCommon));
 
   await openTargetCase("cap");
   await resizeShell(1470);
   const commonFrame = await relativeSelectorFrame(common(0));
-  const exhaustTargetAdds = async (first, selectAt) => {
+  const assertAddsBlocked = async (first, selectAt, limit) => {
     const add = action(first, "add");
-    await add.press("Enter");
-    await selectAt(1).waitFor();
-    for (let index = 2; index < 9; index++) {
-      await add.click();
-      await selectAt(index).waitFor();
-    }
     assert.equal(await add.isDisabled(), true);
     const rangeIndex = await first.getAttribute("data-sound-range-index");
-    await page.waitForFunction(index => {
+    await page.waitForFunction(({index, limit}) => {
       const track = window.latest.sound_overlays["track-1"];
       const scope = index === null ? track : track.ranges[index];
-      return scope.speaker_bindings?.length === 9;
-    }, rangeIndex);
+      return scope.speaker_bindings?.length === limit;
+    }, {index:rangeIndex, limit});
     const writes = await page.evaluate(() => window.writes.length);
     // Even events delivered before the rendered disabled state takes effect hit the mutation cap.
     await add.evaluate(button => {
@@ -1057,7 +1079,17 @@ try {
       button.disabled = true;
     });
     assert.equal(await page.evaluate(() => window.writes.length), writes);
-    assert.equal(await selectAt(9).count(), 0);
+    assert.equal(await selectAt(limit).count(), 0);
+  };
+  const exhaustTargetAdds = async (first, selectAt, limit = 9) => {
+    const add = action(first, "add");
+    await add.press("Enter");
+    await selectAt(1).waitFor();
+    for (let index = 2; index < limit; index++) {
+      await add.click();
+      await selectAt(index).waitFor();
+    }
+    await assertAddsBlocked(first, selectAt, limit);
   };
   await exhaustTargetAdds(common(0), common);
   const commonCells = () => targets.locator(".sound-speaker-reference").evaluateAll(cells => cells.map(cell =>
@@ -1075,13 +1107,13 @@ try {
     [button.dataset.soundSpeakerAction, button.textContent.trim(), Number(button.dataset.soundTargetIndex)])),
     Array.from({length:9}, (_,i) => i === 0 ? ["add","+",0] : ["remove","×",i]));
   assert.equal(await card.getByRole("combobox", {name:"대상 9", exact:true}).count(), 1);
-  await common(4).selectOption("image:sheet-hero");
-  await common(5).selectOption("image:sheet-hero");
+  await common(4).selectOption("image:sheet-4");
+  await common(5).selectOption("image:sheet-5");
   if (targetScreenshots) await card.screenshot({path:path.join(targetScreenshots,"sound-targets-off-nine.png")});
   await action(common(3), "remove").click();
   assert.equal(await action(common(0), "add").isEnabled(), true);
   assert.deepEqual(await Promise.all([common(3), common(4)].map(select => select.inputValue())),
-    ["image:sheet-hero","image:sheet-hero"], "Removal compacts the next independent common targets");
+    ["image:sheet-4","image:sheet-5"], "Removal compacts the next independent common targets");
   assert.equal((await commonCells()).length, 8);
 
   await ranges.check();
@@ -1102,18 +1134,55 @@ try {
   await ranges.uncheck();
   assert.equal((await commonCells()).length, 8);
 
+  await openTargetCase("three");
+  assert.equal(await page.locator('[data-group-id="imageSources"] .source-row.image[data-index]').count(), 3);
+  assert.deepEqual(await speakerValues("track-1", "source"),
+    ["", "image:sheet-hero", "image:sheet-friend", "image:sheet-third"]);
+  await exhaustTargetAdds(common(0), common, 3);
+  await rejectUnavailableChoice(common(1), "image:sheet-hero");
+  await common(1).selectOption("image:sheet-friend");
+  await rejectUnavailableChoice(common(2), "image:sheet-friend");
+  await common(2).selectOption("image:sheet-third");
+  assert.deepEqual(await visibleTargetValues(), paintTargetValues([repeatedSheet, friendSheet, thirdSheet]));
+  await action(common(1), "remove").click();
+  assert.equal(await action(common(0), "add").isEnabled(), true);
+  await action(common(0), "add").click();
+  assert.ok((await speakerValues("track-1", "source", null, 2)).includes("image:sheet-friend"));
+  await ranges.check();
+  await exhaustTargetAdds(rangeTarget(0), index => rangeTarget(0,index), 3);
+  await rejectUnavailableChoice(rangeTarget(0,1), "image:sheet-hero");
+  await rangeTarget(0,1).selectOption("image:sheet-friend");
+  await rangeTarget(0,2).selectOption("image:sheet-third");
+  assert.deepEqual(await visibleTargetValues(), paintTargetValues([repeatedSheet, friendSheet, thirdSheet, repeatedSheet]));
+  assert.equal(await action(rangeTarget(1), "add").isEnabled(), true,
+    "Filling one range must not use another range's target capacity");
+  await action(rangeTarget(0,2), "remove").click();
+  assert.equal(await action(rangeTarget(0), "add").isEnabled(), true);
+
   await openTargetCase("legacy-cap");
+  assert.deepEqual((await visibleTargetValues()).filter(Boolean), ["image:sheet-hero","image:sheet-friend"]);
+  assert.ok((await commonCells()).length <= 3, "Legacy duplicate and empty target rows are reduced to the available capacity");
+  if (await common(2).count() === 0) await action(common(0), "add").click();
+  await common(2).selectOption("image:sheet-third");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.length === 3);
+  assert.deepEqual(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_bindings),
+    [repeatedSheet, friendSheet, thirdSheet]);
+  await ranges.check();
+  assert.deepEqual((await visibleTargetValues()).filter(Boolean), ["image:sheet-hero","image:sheet-friend","image:sheet-hero"]);
+  assert.equal(await rangeTarget(0,3).count(), 0);
+
+  await openTargetCase("legacy-distinct");
   assert.equal((await commonCells()).length, 10);
   assert.equal(await action(common(0), "add").isDisabled(), true);
-  await common(9).selectOption("image:sheet-friend");
-  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[9]?.source_id === "sheet-friend");
+  await common(9).selectOption("image:sheet-10");
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].speaker_bindings?.[9]?.source_id === "sheet-10");
   assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].speaker_bindings.length), 10);
   await action(common(9), "remove").click();
   assert.equal(await action(common(0), "add").isDisabled(), true);
   await action(common(8), "remove").click();
   assert.equal(await action(common(0), "add").isEnabled(), true);
   await ranges.check();
-  assert.equal(await rangeTarget(0,9).inputValue(), "image:sheet-hero");
+  assert.equal(await rangeTarget(0,9).inputValue(), "image:sheet-9");
   assert.equal(await action(rangeTarget(0), "add").isDisabled(), true);
 
   const overlapLayout = () => ruler.evaluate(timeline => {
@@ -1273,14 +1342,15 @@ try {
   await closeClip();
   assert.deepEqual(errors, []);
   assert.equal(externalRequests, 0);
-  console.log(JSON.stringify({ status: "PASS", scope: "isolated Chromium: nine range targets in rows of five and four, tenth gesture rejected, repeated image targets and guarded video targets, per-range OFF/ON reload, isolated Prompt editors",
+  console.log(JSON.stringify({ status: "PASS", scope: "isolated Chromium: distinct speaker targets per scope, available-source cap, nine targets laid out five and four, per-range OFF/ON reload, isolated Prompt editors",
     layout_widths: layoutWidths, five_column_widths:fiveColumnWidths, first_target_on:onFrame[0], first_target_off:offFrame[0], fresh, empty,
     sound_range_dialog: {normal:normalRangeDialog, panned:pannedRangeDialog, small:smallRangeDialog,
       mouseDoubleClickAndKeyboard:true, topRightCloseAndFooterActions:true, focusRestoredOnCancelAndEscape:true},
     target_filters: ["image-only", "normal-video-only", "mask-only", "pending-mask-no-colors", "empty", "common-and-range", "retired-bindings"],
-    target_layout_and_limit: {commonRows:[5,4], commonNumbered:true, oneAddEightRemoves:true, rangeTargets:9, capPerScope:9, legacyTenRetained:true},
+    target_layout_and_limit: {commonRows:[5,4], commonNumbered:true, oneAddEightRemoves:true, rangeTargets:9,
+      threeAvailableSheetsCapEachScopeAtThree:true, legacyDuplicatesCollapsed:true, legacyDistinctTenRetained:true},
     target_scope_isolation: {commonOnEntry:5, blankTargetsPerNewRange:1, draftMovesOnlyToFirstRange:true,
-      independentDuplicateImages:true, savedReloadModes:["off","on"]},
+      duplicateTargetsRejectedWithinScope:true, sameSheetReusableAcrossRanges:true, savedReloadModes:["off","on"]},
     timeline_overlap: {pastelPeachOnIntersectionOnly:true, singleRowHeightPx:29, clickEnterSpaceChooser:true,
       independentRangeEdits:true, directDoubleClickOutsideOverlap:true, centeredPickerAndCancel:true,
       noHighlightWhenTouching:true, liveDragPreview:true, persistedReload:true,multiSpeakerTargetsPreserved:true,
