@@ -400,7 +400,7 @@ assert.match(
   /if \(hmbDeferImageAssetPropsDuringRegistration\(container, props\)\) return;/,
   "Host props must not remount the Asset registration dialog while its text fields are being edited.",
 );
-assert.match(assetSource, /detachReusableImageAssets\(container\)[\s\S]*?restoreReusableImageAssets\(container, reusableImages\)/, "Asset remounts must reuse loaded thumbnail elements.");
+assert.match(assetSource, /collectReusableImageAssets\(container\)[\s\S]*?restoreReusableImageAssets\(container, reusableImages\)/, "Asset updates must retain loaded thumbnail elements.");
 assert.match(assetSource, /on\(window, "hmb-shot-routing-discover-v1", publishShotRouting\)/, "Asset must answer late Shot-routing discovery without polling the manifest.");
 assert.match(assetSource, /dispatchEvent\(new EventConstructor\("hmb-shot-routing-catalog-v1"/, "Asset must publish its current Shot catalog to newly mounted consumers.");
 assert.match(assetSource, /\.asset-scroll\{[^}]*scrollbar-gutter:stable/, "Asset scrollbars must reserve stable layout space.");
@@ -481,10 +481,10 @@ assert.match(
   /on\(container, "keydown", \(event\) => \{[\s\S]*?\["Enter", " "\]\.includes\(event\.key\)[\s\S]*?toggleDelegatedAsset\(card, asset, event\);\s*\}\);/,
   "Virtualized image cards must retain keyboard selection through root delegation.",
 );
-assert.match(
+assert.doesNotMatch(
   assetSource,
-  /event\.__hmbImageAssetCardHandled = true;[\s\S]*?if \(event\.__hmbImageAssetCardHandled\) return;/,
-  "Retained cards may keep their local listeners only while the handled-event guard prevents a duplicate delegated toggle.",
+  /on\(card, "(click|keydown)"/,
+  "Visible and newly paged asset cards must share the delegated selection handlers.",
 );
 assert.doesNotMatch(assetSource, /data-asset-selected|type="checkbox" data-asset-selected/, "Asset selection must use the card outline, not per-card checkboxes.");
 assert.doesNotMatch(assetSource, /candidate-list|writing-mode/, "Removed color chips and rotated slot text must not return.");

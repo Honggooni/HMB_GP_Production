@@ -3559,6 +3559,12 @@ function hmbCatalogPageContext(state) {
 
 function hmbCatalogPageContextKey(state) {return JSON.stringify(hmbCatalogPageContext(state));}
 
+function hmbImageAssetPageMatchesBrowse(state, request) {
+  return String(state.search || "").slice(0, 256).trim() === request.query
+    && imageAssetCatalogFolder(state) === request.folder
+    && imageAssetCatalogView(state) === request.source_view;
+}
+
 function hmbImageAssetLocalPageProjection(value,current,container) {
   const control=container?.__hmbImageAssetPageControl;
   if(control && Array.isArray(value?.assets) && hmbImageAssetRevisionDisposition(container,value)!=="stale") {
@@ -3591,11 +3597,12 @@ export function hmbRequestImageAssetCatalogPage(container,state,offset=0) {
   if(!control.pending && page && page.session_id===control.session && page.query===request.query && page.folder===request.folder
     && page.source_view===request.source_view && page.offset===request.offset && control.acceptedContext===hmbCatalogPageContextKey(state))return false;
   control.sequence+=1;request.sequence=control.sequence;request.request_id=`page-${control.session}-${control.sequence}`;
-  control.key=key;control.pending=request;
+  control.key=key;control.pending=request;control.pendingContext=hmbCatalogPageContextKey(state);
   clearTimeout(control.timer);
-  control.timer=setTimeout(()=>{if(control.pending===request)control.fallback();},15000);
-  try{const result=entry.dispatch(request);if(result?.catch)result.catch(()=>{if(control.pending===request)control.fallback();});}
-  catch(_error){control.fallback();return true;}
+  const fallback = () => control.fallback(request);
+  control.timer=setTimeout(fallback,15000);
+  try{const result=entry.dispatch(request);if(result?.catch)result.catch(fallback);}
+  catch(_error){fallback();return true;}
   return true;
 }
 
@@ -3603,10 +3610,17 @@ function hmbInstallImageAssetCatalogPages(container,getState,accept,acceptFallba
   const control={session:`${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}`,sequence:0,pending:null,key:"",runtime:"",timer:0,
     fingerprint:hmbImageAssetCatalogFingerprint(getState()?.assets),fullState:{...getState()}};
   container.__hmbImageAssetPageControl=control;
-  control.fallback=()=>{
-    if(container.__hmbImageAssetPageControl!==control)return;
+  const retire=request=>{
+    if(container.__hmbImageAssetPageControl!==control || control.pending!==request)return false;
     clearTimeout(control.timer);control.pending=null;control.key="";
-    const current=getState();control.disabledContext=hmbCatalogPageContextKey(current);
+    return true;
+  };
+  control.fallback=request=>{
+    if(!retire(request))return;
+    const current=getState();
+    if(!hmbImageAssetPageMatchesBrowse(current,request)
+      || control.pendingContext!==hmbCatalogPageContextKey(current))return;
+    control.disabledContext=control.pendingContext;
     if(hmbCatalogPageContextKey(control.fullState)!==hmbCatalogPageContextKey(current))return;
     acceptFallback(control.fullState);
   };
@@ -3632,13 +3646,15 @@ function hmbInstallImageAssetCatalogPages(container,getState,accept,acceptFallba
     const request=control.pending,state=getState();
     if(!request || result?.operation!=="catalog_page" || result.phase!=="result"
       || result.session_id!==control.session || result.request_id!==request.request_id || result.sequence!==request.sequence)return false;
-    if(result.outcome!=="ready"){control.fallback();return false;}
+    if(!hmbImageAssetPageMatchesBrowse(state,request) || control.pendingContext!==hmbCatalogPageContextKey(state)){
+      retire(request);
+      return false;
+    }
+    if(result.outcome!=="ready"){control.fallback(request);return false;}
     if(JSON.stringify(hmbCatalogPageContext(result.state))!==JSON.stringify(hmbCatalogPageContext(state)))return false;
     const page=hmbCatalogPage(result.state?.catalog_page);if(!page || page.session_id!==control.session || page.sequence!==request.sequence)return false;
     if(page.query!==request.query || page.folder!==request.folder || page.source_view!==request.source_view)return false;
-    if(String(state.search||"").slice(0,256).trim()!==request.query || imageAssetCatalogFolder(state)!==request.folder
-      || imageAssetCatalogView(state)!==request.source_view)return false;
-    clearTimeout(control.timer);control.pending=null;control.key="";control.acceptedContext=hmbCatalogPageContextKey(state);
+    retire(request);control.acceptedContext=hmbCatalogPageContextKey(state);
     accept(result.state);return true;
   };
   return {wake,cleanup(){clearTimeout(control.timer);control.pending=null;const entry=imageAssetThumbnailBridgeRegistry()?.get(control.runtime);
@@ -3834,8 +3850,8 @@ function hmbSyncImageAssetAttributes(current, desired) {
       current.setAttribute?.(item.name, item.value);
     }
   });
-  if ("disabled" in current) current.disabled = Boolean(desired.disabled);
-  if ("checked" in current) current.checked = Boolean(desired.checked);
+  if ("disabled" in current && current.disabled !== desired.disabled) current.disabled = Boolean(desired.disabled);
+  if ("checked" in current && current.checked !== desired.checked) current.checked = Boolean(desired.checked);
   if (
     "value" in current
     && current.tagName !== "SELECT"
@@ -3873,6 +3889,9 @@ export function hmbPatchImageAssetElement(current, desired) {
   const hierarchyPanel = "[data-hier-cgt],[data-hier-name-preview]";
   if (current.matches?.(hierarchyPanel) && desired.matches?.(hierarchyPanel) && !desired.firstChild) return true;
   hmbSyncImageAssetAttributes(current, desired);
+  // Cards have no live input values. Once the selection attributes are
+  // synchronized, the browser can compare unchanged descendants at once.
+  if (desired.hasAttribute?.("data-asset-key") && current.isEqualNode?.(desired)) return true;
 
   const original = Array.from(current.childNodes || []);
   const keyed = new Map();
@@ -3880,6 +3899,12 @@ export function hmbPatchImageAssetElement(current, desired) {
     const key = imageAssetDomKey(child);
     if (key) keyed.set(key, child);
   });
+  if (current.classList?.contains("asset-grid")) {
+    const visibleKeys = new Set(Array.from(desired.children || [], imageAssetDomKey));
+    for (const [key, child] of keyed) {
+      if (!visibleKeys.has(key)) child.remove?.();
+    }
+  }
   const retained = new Set();
   let cursor = current.firstChild || null;
   Array.from(desired.childNodes || []).forEach((desiredChild) => {
@@ -3899,10 +3924,11 @@ export function hmbPatchImageAssetElement(current, desired) {
         && !imageAssetDomKey(cursor);
       if (sameText || sameElement) candidate = cursor;
     }
+    const reused = Boolean(candidate);
     if (!candidate) candidate = desiredChild.cloneNode?.(true) || null;
     if (!candidate) return;
     if (candidate !== cursor) current.insertBefore?.(candidate, cursor);
-    if (candidate !== desiredChild && !preserveInlineRename) {
+    if (reused && !preserveInlineRename) {
       hmbPatchImageAssetElement(candidate, desiredChild);
     }
     retained.add(candidate);
@@ -3942,31 +3968,39 @@ export function hmbPatchImageAssetMarkup(container, markup) {
   return true;
 }
 
-function detachReusableImageAssets(container) {
-  const imagesBySource = new Map();
+function collectReusableImageAssets(container) {
+  const images = new Map();
   container?.querySelectorAll?.("img[src]").forEach((image) => {
     const source = image.getAttribute("src") || "";
     if (!source) return;
-    const queue = imagesBySource.get(source) || [];
-    queue.push({
-      image,
+    images.set(image, {
+      source,
       fallback: Boolean(image.closest?.(".asset-thumb,.selected-thumb,.passport-photo")?.classList?.contains("fallback")),
     });
-    imagesBySource.set(source, queue);
-    image.remove?.();
   });
-  return imagesBySource;
+  return images;
 }
 
-function restoreReusableImageAssets(container, imagesBySource) {
-  if (!imagesBySource?.size) return;
+function restoreReusableImageAssets(container, images) {
+  if (!images?.size) return;
+  const displacedBySource = new Map();
+  for (const [image, previous] of images) {
+    if (container.contains(image)) continue;
+    const queue = displacedBySource.get(previous.source) || [];
+    queue.push({ image, fallback: previous.fallback });
+    displacedBySource.set(previous.source, queue);
+  }
   container?.querySelectorAll?.("img[src]").forEach((placeholder) => {
-    const queue = imagesBySource.get(placeholder.getAttribute("src") || "");
-    const reusable = queue?.shift?.();
+    const source = placeholder.getAttribute("src") || "";
+    const previous = images.get(placeholder);
+    const reusable = previous?.source === source ? { image: placeholder, fallback: previous.fallback }
+      : displacedBySource.get(source)?.shift();
     if (!reusable?.image) return;
     if (reusable.fallback) {
       placeholder.closest?.(".asset-thumb,.selected-thumb,.passport-photo")?.classList?.add("fallback");
     }
+    if (reusable.image === placeholder) return;
+    hmbSyncImageAssetAttributes(reusable.image, placeholder);
     placeholder.replaceWith(reusable.image);
   });
 }
@@ -4934,7 +4968,7 @@ export function hmbRenderImageAssetGrid(
   const shot = activeImageAssetShot(state);
   const selectedCount = imageAssetShotAssets(state, shot).length;
   const cards = windowed.rendered
-    .map((asset) => renderAssetCard(asset, selectedCount, state.catalog_page?.query ?? state.search, state, shot))
+    .map((asset) => renderAssetCard(asset, selectedCount, state.catalog_page?.query ?? state.search, state, shot).trim())
     .join("");
   const empty = windowed.matches.length
     ? ""
@@ -8844,12 +8878,14 @@ function installEvents(container, state, props, remount, listeners) {
       clearTimeout(container.__hmbImageAssetSearchTimer);
     }
     delete container.__hmbImageAssetSearchTimer;
+    state = container.__hmbImageAssetLatestState || state;
     hmbReconcileImageAssetCatalog(container, state);
     hmbScheduleImageAssetThumbnailRequest(container, state, props, {
       includeWindow: true,
     });
   };
   on(search, "input", () => {
+    state = container.__hmbImageAssetLatestState || state;
     state.search = String(search.value || "").slice(0, 256);
     container.__hmbImageAssetSearchDraft = state.search;
     container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
@@ -8867,6 +8903,7 @@ function installEvents(container, state, props, remount, listeners) {
     }
   });
   const commitSearch = () => {
+    state = container.__hmbImageAssetLatestState || state;
     state.search = String(search?.value || "").slice(0, 256);
     flushSearch();
     state = emit(props, state, container);
@@ -8899,138 +8936,10 @@ function installEvents(container, state, props, remount, listeners) {
     nextFocus?.focus?.({ preventScroll: true });
   });
 
-  container.querySelectorAll("[data-asset-key]").forEach((card) => {
-    const key = clean(card.getAttribute("data-asset-key"));
-    const asset = assetsByLibraryId.get(key);
-    if (!asset) return;
-    on(card.querySelector("[data-asset-add], [data-asset-edit]"), "click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!asset.registration_revision && !hmbImageAssetCanRegister(asset)) return;
-      container.__hmbImageAssetRegistrationReturnFocus = {
-        descriptor: imageAssetFocusDescriptor(container),
-        assetKey: asset.asset_library_id,
-      };
-      container.__hmbImageAssetRegistrationDraft = hmbCreateImageAssetRegistrationDraft(
-        asset,
-        state.taxonomy,
-        state,
-      );
-      remount(state);
-      Promise.resolve().then(() => {
-        container.querySelector?.('[data-registration-field="image_name"]')?.focus?.();
-      });
-    });
-    const toggle = (event = null) => {
-      const asset = container.__hmbImageAssetByLibraryId?.get(key) || assetsByLibraryId.get(key);
-      if (!asset) return;
-      if (!hmbImageAssetCanSelect(asset)) return;
-      if (state.image_bash_active) {
-        commitImageBashMutation(candidate => hmbAddImageBashSource(candidate, asset.source_uid),false,null,event); return;
-      }
-      const activeShot = activeImageAssetShot(state);
-      if (!activeShot) return;
-      const selected = imageAssetShotAssets(state, activeShot);
-      // A visible newer click owns transport recovery immediately, even before
-      // its two-frame publication. An older Promise rejection cannot roll it back.
-      hmbInvalidateImageAssetPublication(container);
-      if (!container.__hmbImageAssetSelectionCommitPending) {
-        container.__hmbImageAssetSelectionBase = hmbImageAssetSelectionSnapshot(state);
-        container.__hmbImageAssetSelectionBaseAuthority = imageAssetAuthorityStamp(state);
-        container.__hmbImageAssetSelectionBasePropValue = props?.value;
-        container.__hmbImageAssetShotRoutingBase = cloneImageAssetShotRouting(state.shot_routing);
-        container.__hmbImageAssetSelectionBaseCurrentScanRevision =
-          container.__hmbImageAssetCurrentScanRevision;
-        container.__hmbImageAssetSelectionBaseCurrentUiEditRevision =
-          container.__hmbImageAssetCurrentUiEditRevision;
-        container.__hmbImageAssetSelectionBaseLatestLocalUiEditRevision =
-          container.__hmbImageAssetLatestLocalUiEditRevision;
-      }
-      if (!hmbToggleImageAssetShotAsset(state, activeShot.shot_uuid, asset.source_uid, asset)) return;
-      container.__hmbImageAssetLatestState = state;
-      const nextActiveShot = activeImageAssetShot(state);
-      const nextSelected = imageAssetShotAssets(state, nextActiveShot);
-      hmbApplyImageAssetSelectionFeedback(container, state, {
-        assetsByLibraryId,
-        changedAsset: asset,
-        changedCard: card,
-        previousSelectedCount: selected.length,
-        selectedAssets: nextSelected,
-        activeShot: nextActiveShot,
-      });
-      hmbScheduleImageAssetSelectionCommit(container, () => {
-        const pending = container.__hmbImageAssetPendingAuthoritativeProps;
-        const baseSelection = container.__hmbImageAssetSelectionBase || [];
-        const baseAuthority = Number(container.__hmbImageAssetSelectionBaseAuthority) || 0;
-        const baseShotRouting = container.__hmbImageAssetShotRoutingBase;
-        const baseCurrentScanRevision =
-          container.__hmbImageAssetSelectionBaseCurrentScanRevision;
-        const baseCurrentUiEditRevision =
-          container.__hmbImageAssetSelectionBaseCurrentUiEditRevision;
-        const baseLatestLocalUiEditRevision =
-          container.__hmbImageAssetSelectionBaseLatestLocalUiEditRevision;
-        delete container.__hmbImageAssetPendingAuthoritativeProps;
-        delete container.__hmbImageAssetSelectionBase;
-        delete container.__hmbImageAssetSelectionBaseAuthority;
-        delete container.__hmbImageAssetSelectionBasePropValue;
-        delete container.__hmbImageAssetShotRoutingBase;
-        delete container.__hmbImageAssetSelectionBaseCurrentScanRevision;
-        delete container.__hmbImageAssetSelectionBaseCurrentUiEditRevision;
-        delete container.__hmbImageAssetSelectionBaseLatestLocalUiEditRevision;
-        let publishedState = state;
-        let rollbackState = null;
-        if (pending) {
-          const merged = hmbMergeImageAssetSelectionDelta(
-            pending.state,
-            baseSelection,
-            state,
-          );
-          if (JSON.stringify(merged) !== JSON.stringify(state)) remount(merged);
-          publishedState = merged;
-          rollbackState = pending.state;
-        }
-        emit(props, publishedState, container, () => {
-          if (rollbackState) {
-            state = remount(rollbackState);
-            container.__hmbImageAssetLatestLocalUiEditRevision =
-              hmbNormalizeImageAssetRevision(
-                state?.[IMAGE_ASSET_UI_EDIT_REVISION_KEY],
-              );
-          } else if (imageAssetAuthorityStamp(state) === baseAuthority) {
-            hmbRestoreImageAssetSelectionSnapshot(state, baseSelection);
-            if (baseShotRouting) state.shot_routing = baseShotRouting;
-            state[IMAGE_ASSET_UI_EDIT_REVISION_KEY] = hmbNormalizeImageAssetRevision(
-              baseCurrentUiEditRevision
-                ?? state[IMAGE_ASSET_UI_EDIT_REVISION_KEY],
-            );
-            state = remount(state);
-            container.__hmbImageAssetCurrentScanRevision = baseCurrentScanRevision;
-            container.__hmbImageAssetCurrentUiEditRevision = baseCurrentUiEditRevision;
-            container.__hmbImageAssetLatestLocalUiEditRevision =
-              baseLatestLocalUiEditRevision;
-          }
-        }, { suppressMatchingEcho: true });
-      });
-    };
-    on(card, "click", (event) => {
-      if (event.target?.closest?.("input,button,select,textarea,a")) return;
-      event.__hmbImageAssetCardHandled = true;
-      toggle(event);
-    });
-    on(card, "keydown", (event) => {
-      if (!["Enter", " "].includes(event.key) || event.target !== card) return;
-      event.preventDefault();
-      event.__hmbImageAssetCardHandled = true;
-      toggle(event);
-    });
-  });
-
-  // Cards outside the first render window are inserted later by the keyed
-  // catalog reconciler, so card interaction is also delegated from the stable
-  // widget root. Existing directly-bound cards mark handled events to avoid a
-  // duplicate action during the transition to retained windows.
+  // Keep one handler on the widget root for both retained and newly paged cards.
   const toggleDelegatedAsset = (card, asset, event = null) => {
     if (!hmbImageAssetCanSelect(asset)) return;
+    state = container.__hmbImageAssetLatestState || state;
     if (state.image_bash_active) {
       commitImageBashMutation(candidate => hmbAddImageBashSource(candidate, asset.source_uid),false,null,event); return;
     }
@@ -9105,7 +9014,6 @@ function installEvents(container, state, props, remount, listeners) {
     });
   };
   on(container, "click", (event) => {
-    if (event.__hmbImageAssetCardHandled) return;
     const card = event.target?.closest?.("[data-asset-key]");
     if (!card || !container.contains?.(card)) return;
     const key = clean(card.getAttribute("data-asset-key"));
@@ -9116,6 +9024,7 @@ function installEvents(container, state, props, remount, listeners) {
       event.preventDefault();
       event.stopPropagation();
       if (!asset.registration_revision && !hmbImageAssetCanRegister(asset)) return;
+      state = container.__hmbImageAssetLatestState || state;
       container.__hmbImageAssetRegistrationReturnFocus = {
         descriptor: imageAssetFocusDescriptor(container),
         assetKey: asset.asset_library_id,
@@ -9131,7 +9040,7 @@ function installEvents(container, state, props, remount, listeners) {
     toggleDelegatedAsset(card, asset, event);
   });
   on(container, "keydown", (event) => {
-    if (event.__hmbImageAssetCardHandled || !["Enter", " "].includes(event.key)) return;
+    if (!["Enter", " "].includes(event.key)) return;
     const card = event.target?.closest?.("[data-asset-key]");
     if (!card || event.target !== card || !container.contains?.(card)) return;
     const key = clean(card.getAttribute("data-asset-key"));
@@ -9639,7 +9548,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     const uiMemory = container.__hmbImageAssetCompactUiMemory
       || captureImageAssetUi(container, state);
-    const reusableImages = detachReusableImageAssets(container);
+    const reusableImages = collectReusableImageAssets(container);
     const hierarchyDialog = container.__hmbHierarchyDialog;
     if (hierarchyDialog?.isConnected && container.contains(hierarchyDialog)) { hierarchyDialog.close?.(); hierarchyDialog.remove(); }
     clearListeners();
@@ -9727,7 +9636,15 @@ function hmbNativeUiImplementation(container, props) {
 
   const applyProps = (nextProps = {}, forceAuthority = false) => {
     rememberNodeInternalsUpdater(nextProps);
-    const canonicalCandidate=parseValue(nextProps?.value);
+    const previousPropValue = props?.value;
+    const sameValue = !forceAuthority && nextProps?.value === previousPropValue;
+    const incomingPresentation = nextProps?.thumbnailPresentationPatch || nextProps?.presentationPatch;
+    if (sameValue && !incomingPresentation && !container.__hmbImageAssetPendingPublications?.size
+      && !container.__hmbImageAssetAuthorityWait) {
+      props = hmbUpdateImageAssetPropsReference(props, nextProps);
+      return;
+    }
+    const canonicalCandidate = parseValue(nextProps?.value);
     if (canonicalCandidate?.schema === "hmb-image-asset-library-state" && imageAssetHasWorkspaceCommand(canonicalCandidate)) {
       // Native onChange updates React optimistically before its send guard can
       // throw. The full command echo is a request, just like a compact edit;
@@ -9756,7 +9673,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     const presentationPatch = hmbApplyImageAssetThumbnailPresentationPatch(
       container.__hmbImageAssetLatestState || state,
-      nextProps?.thumbnailPresentationPatch || nextProps?.presentationPatch,
+      incomingPresentation,
     );
     if (presentationPatch) {
       props = hmbUpdateImageAssetPropsReference(props, nextProps);
@@ -9774,15 +9691,13 @@ function hmbNativeUiImplementation(container, props) {
       });
       return;
     }
-    const previousPropValue = props?.value;
-    if (!forceAuthority && nextProps?.value === previousPropValue) {
-      // A callback-only host update does not change catalog authority. Keep
-      // the new callbacks, but avoid normalizing/stringifying the same O(N)
-      // state again.
+    if (sameValue) {
+      // A pending acknowledgement or a presentation patch can share this value.
+      // After handling it, there is no new catalog snapshot to normalize.
       props = hmbUpdateImageAssetPropsReference(props, nextProps);
       return;
     }
-    const rawIncoming = parseValue(nextProps?.value);
+    const rawIncoming = canonicalCandidate;
     if (rawIncoming?.schema === "hmb-image-shot-status") {
       if (hmbImageAssetWidgetLease(rawIncoming) === hmbImageAssetWidgetLease(state)
           && rawIncoming.channel_uuid === state.shot_routing.channel_uuid

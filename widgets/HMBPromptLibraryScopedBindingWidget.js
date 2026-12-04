@@ -741,8 +741,23 @@ function hmbPromptReconcileSourceRows(previousRows, nextRows, kind) {
   const previous = Array.isArray(previousRows) ? previousRows : [];
   const next = Array.isArray(nextRows) ? nextRows : [];
   const unused = new Set(previous.map((_item, index) => index));
+  const manualRows = previous.map((item) => !hmbPromptNaturalSourceIdentity(item, kind));
+  // Reconciliation can test 50 previous rows against each incoming row.
+  // Compute each serialized identity at most once for this comparison. The
+  // rows themselves can be edited in place, so the cache ends with this call.
+  const exactFingerprints = new Map();
+  const coarseFingerprints = new Map();
+  const previousFingerprint = (index, coarse) => {
+    const fingerprints = coarse ? coarseFingerprints : exactFingerprints;
+    if (!fingerprints.has(index)) {
+      fingerprints.set(index, hmbPromptManualSourceFingerprint(previous[index], kind, coarse));
+    }
+    return fingerprints.get(index);
+  };
   let reconciled = 0;
-  const candidates = (predicate) => Array.from(unused).filter((index) => predicate(previous[index]));
+  const candidates = (predicate) => Array.from(unused).filter((index) => (
+    manualRows[index] && predicate(index)
+  ));
   const choose = (matches, nextItem, nextIndex) => {
     if (!matches.length) return -1;
     const sameSlot = matches.find((index) => Number(previous[index]?.slot) === Number(nextItem?.slot));
@@ -757,21 +772,14 @@ function hmbPromptReconcileSourceRows(previousRows, nextRows, kind) {
     // after deserialization and must never borrow a manual row's identity.
     if (hmbPromptNaturalSourceIdentity(nextItem, kind)) return;
     const exact = hmbPromptManualSourceFingerprint(nextItem, kind, false);
-    let match = choose(candidates((item) => (
-      !hmbPromptNaturalSourceIdentity(item, kind)
-      && hmbPromptManualSourceFingerprint(item, kind, false) === exact
-    )), nextItem, nextIndex);
+    let match = choose(candidates((index) => previousFingerprint(index, false) === exact), nextItem, nextIndex);
     if (match < 0) {
       const coarse = hmbPromptManualSourceFingerprint(nextItem, kind, true);
-      match = choose(candidates((item) => (
-        !hmbPromptNaturalSourceIdentity(item, kind)
-        && hmbPromptManualSourceFingerprint(item, kind, true) === coarse
-      )), nextItem, nextIndex);
+      match = choose(candidates((index) => previousFingerprint(index, true) === coarse), nextItem, nextIndex);
     }
     if (match < 0) {
-      match = choose(candidates((item) => (
-        !hmbPromptNaturalSourceIdentity(item, kind)
-        && Number(item?.slot) === Number(nextItem?.slot)
+      match = choose(candidates((index) => (
+        Number(previous[index]?.slot) === Number(nextItem?.slot)
       )), nextItem, nextIndex);
     }
     if (match < 0 && unused.has(nextIndex)) match = nextIndex;
@@ -9126,6 +9134,60 @@ function hmbPromptRowPatchKey(row) {
   return `utility:${row?.getAttribute?.("data-kind") || ""}`;
 }
 
+function hmbPromptSourceCellMatches(current, desired) {
+  if (current.isEqualNode(desired)) return true;
+  if (current.nodeType !== 1 || desired.nodeType !== 1 || current.nodeName !== desired.nodeName
+    || current.childNodes.length !== desired.childNodes.length) return false;
+  // The live widget decorates controls for canvas gestures and temporary
+  // disabling. Compare the underlying template, including its real disabled
+  // state, instead of rebuilding every cell because of the decoration.
+  for (const name of current.getAttributeNames()) {
+    if (name === "class") {
+      if (Array.from(current.classList).some((token) => !desired.classList.contains(token)
+        && token !== "nodrag" && token !== "nopan" && token !== "nowheel")) return false;
+    } else if (name === "data-hmb-base-disabled") {
+      if (current.getAttribute(name) !== (desired.disabled ? "1" : "0")) return false;
+    } else if (!desired.hasAttribute(name)) return false;
+  }
+  for (const { name, value } of desired.attributes) {
+    if (name === "class") {
+      if (Array.from(desired.classList).some((token) => !current.classList.contains(token))) return false;
+    } else if (current.getAttribute(name) !== value) return false;
+  }
+  return Array.from(current.childNodes).every((node, index) => (
+    hmbPromptSourceCellMatches(node, desired.childNodes[index])
+  ));
+}
+
+function hmbPromptSourceCellValuesMatch(current, desired) {
+  const fields = "input, select, textarea";
+  const currentFields = current.matches(fields) ? [current] : current.querySelectorAll(fields);
+  const desiredFields = desired.matches(fields) ? [desired] : desired.querySelectorAll(fields);
+  for (let index = 0; index < currentFields.length; index += 1) {
+    const live = currentFields[index];
+    const next = desiredFields[index];
+    // Dirty DOM properties are not represented in the markup, including a
+    // value edited to another option while waiting on an authoritative update.
+    if (live.value !== next.value || live.checked !== next.checked) return false;
+  }
+  return true;
+}
+
+function hmbPatchPromptSourceRowChildren(row, desired) {
+  const currentCells = Array.from(row.childNodes);
+  const desiredCells = Array.from(desired.childNodes);
+  if (currentCells.length !== desiredCells.length
+    || currentCells.some((node, index) => node.nodeName !== desiredCells[index].nodeName)) {
+    row.replaceChildren(...desiredCells);
+    return;
+  }
+  currentCells.forEach((cell, index) => {
+    const next = desiredCells[index];
+    if (!hmbPromptSourceCellMatches(cell, next)
+      || (cell.nodeType === 1 && !hmbPromptSourceCellValuesMatch(cell, next))) cell.replaceWith(next);
+  });
+}
+
 export function hmbPatchPromptSourceSection(currentSection, nextSection) {
   if (!currentSection || !nextSection) return false;
   hmbCopyPromptElementAttributes(currentSection, nextSection);
@@ -9166,9 +9228,7 @@ export function hmbPatchPromptSourceSection(currentSection, nextSection) {
         if (preserveActiveEditor) {
           hmbPatchPromptElementTree(row, nextRow, row.ownerDocument.activeElement);
         } else if (typeof row.replaceChildren === "function") {
-          // Staging already parsed these exact children. Move them once into
-          // the retained row instead of serializing and parsing them again.
-          row.replaceChildren(...Array.from(nextRow.childNodes));
+          hmbPatchPromptSourceRowChildren(row, nextRow);
         } else row.innerHTML = nextRow.innerHTML;
       }
     }
@@ -11104,12 +11164,6 @@ function hmbNativeUiImplementation(container, props) {
     const { disabled: _nextDisabled, ...canonicalNextState } = normalizedNextState;
     const nextValue = JSON.stringify(canonicalNextState);
     const disabledChanged = Boolean(state.disabled) !== Boolean(nextState.disabled);
-    const shotRegionOnly = Boolean(
-      !publisherChanged && !disabledChanged
-      && (!state.multi_shot_enabled || hmbPromptDocumentKey(state.shot) === hmbPromptDocumentKey(nextState.shot))
-      && hmbPromptNonShotNormalizedFingerprint(normalizedCurrentState)
-        === hmbPromptNonShotNormalizedFingerprint(normalizedNextState)
-    );
     props = nextProps || {};
     if (currentValue === nextValue && !disabledChanged) {
       if (dirtyText.length || shouldRepublishRevisionMerge) {
@@ -11123,6 +11177,12 @@ function hmbNativeUiImplementation(container, props) {
       }
       return;
     }
+    const shotRegionOnly = Boolean(
+      !publisherChanged && !disabledChanged
+      && (!state.multi_shot_enabled || hmbPromptDocumentKey(state.shot) === hmbPromptDocumentKey(nextState.shot))
+      && hmbPromptNonShotNormalizedFingerprint(normalizedCurrentState)
+        === hmbPromptNonShotNormalizedFingerprint(normalizedNextState)
+    );
     // Only authoritative document/content changes invalidate their prepared
     // controls. A metadata rename or an acknowledgement keeps all five pages.
     invalidateChangedPreparedViews(normalizedNextState);

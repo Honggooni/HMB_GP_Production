@@ -1159,9 +1159,9 @@ assert.match(
   /thumbnail-failed[\s\S]*?hmb-image-thumbnail-unavailable/,
   "Terminal failures must render a static marker instead of an animated leaf loader.",
 );
-assert.ok(
-  applyPropsSource.indexOf("if (nextProps?.value === previousPropValue)")
-    < applyPropsSource.indexOf("const rawIncoming = parseValue(nextProps?.value)"),
+assert.match(
+  applyPropsSource,
+  /if \(sameValue && !incomingPresentation[\s\S]*?return;\s*\}[\s\S]*?const canonicalCandidate = parseValue\(nextProps\?\.value\)/,
   "A callback-only same-value update must return before parsing or normalizing the catalog.",
 );
 assert.match(applyPropsSource, /const incomingState = normalizeState\(hmbImageAssetLocalPageProjection\(rawIncoming,state,container\)\)/,
@@ -2339,9 +2339,9 @@ const installEventsSource = assetSource.match(
   /function installEvents\([\s\S]*?\n\}\n\n(?:export default function HMBImageAssetLibraryWidget|function hmbNativeUiImplementation)/,
 )?.[0] || "";
 const toggleSource = installEventsSource.match(
-  /const toggle = \(event = null\) => \{[\s\S]*?\n    \};/,
+  /const toggleDelegatedAsset = \(card, asset, event = null\) => \{[\s\S]*?\n  \};/,
 )?.[0] || "";
-assert.equal(installEventsSource.split("const toggle = (event = null) => {").length - 1, 1,
+assert.equal(installEventsSource.split("const toggleDelegatedAsset = (card, asset, event = null) => {").length - 1, 1,
   "Inspect the actual card-toggle boundary with its event argument.");
 const ordinaryToggleSource = toggleSource.slice(
   0,
@@ -2530,6 +2530,115 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
   const pageErrors = [];
   let remoteRequests = 0;
   try {
+    const searchPage = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+    searchPage.on("pageerror", (error) => pageErrors.push(String(error)));
+    await searchPage.route("**/*", (route) => { remoteRequests++; return route.abort(); });
+    await searchPage.setContent('<style>.react-flow__node{width:1200px;height:830px}#assets{height:800px}</style><div class="react-flow__node" data-id="SearchFixture"><div id="assets"></div></div>');
+    const catalogEvidence = await searchPage.evaluate(async ({ mainUri, bridgeUri }) => {
+      const main = await import(mainUri), bridge = await import(bridgeUri);
+      const container = document.querySelector("#assets");
+      const pixel = document.createElement("canvas").toDataURL("image/png");
+      const base = main.hmbNormalizeImageAssetState({
+        project_root: "C:/fixture/Project", project_uid: "catalog-project", project_cache_uid: "catalog-cache",
+        search: "Hero", manifest_signature: "catalog-manifest", scan_revision: 1, ui_edit_revision: 1,
+        assets: Array.from({ length: 100 }, (_, index) => {
+          const id = String(index).padStart(3, "0");
+          return { asset_library_id: `card-${id}`, asset_id: `Hero ${id}`, image_name: `Hero ${id}`,
+            relative_path: `Hero ${id}.png`, source_kind: "project", registered: true, source_uid: `source-${id}`,
+            media_signature: `media-${id}`, thumbnail_url: pixel };
+        }),
+      });
+      const registry = bridge.hmbImageAssetThumbnailPatchBridgeRegistry();
+      const runtime = base.shot_routing.publisher_instance_uuid;
+      const readCard = (id) => container.querySelector(`[data-asset-key="card-${id}"]`);
+      const search = container.querySelector.bind(container, "[data-search]");
+      const grid = () => container.querySelector(".asset-grid");
+      const view = () => [...grid().querySelectorAll("[data-asset-key]")].map((card) => card.dataset.assetKey);
+      const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+      const changeQuery = (query) => {
+        const field = search();
+        field.value = query;
+        field.dispatchEvent(new InputEvent("input", { bubbles: true, data: query }));
+      };
+      let writes = 0;
+      const props = (state) => ({ value: JSON.stringify(state), onChange() { writes++; } });
+      const ui = main.default(container, props(base));
+      const original = readCard("012");
+      const originalImage = original.querySelector("img");
+      const assetScroll = container.querySelector(".asset-scroll");
+      assetScroll.scrollTop = 105;
+      const beforeScroll = assetScroll.scrollTop;
+      search().focus({ preventScroll: true });
+      search().setSelectionRange(1, 2);
+      const observer = new MutationObserver(() => {});
+      observer.observe(grid(), { childList: true, subtree: true });
+      const metadata = structuredClone(base);
+      metadata.ui_edit_revision += 1;
+      metadata.assets[5].image_name = "Hero 005 updated";
+      ui.update(props(metadata));
+      const removedRetainedImage = observer.takeRecords().some(
+        record => Array.from(record.removedNodes).includes(originalImage),
+      );
+      observer.disconnect();
+      const preserved = original === readCard("012") && originalImage === original.querySelector("img")
+        && !removedRetainedImage && document.activeElement === search()
+        && search().selectionStart === 1 && search().selectionEnd === 2
+        && beforeScroll > 0 && assetScroll.scrollTop === beforeScroll
+        && readCard("005").querySelector(".asset-source-name").textContent === "Hero 005 updated";
+
+      changeQuery("Hero 012");
+      await delay(100);
+      const overlap = original === readCard("012") && originalImage === original.querySelector("img")
+        && view().length === 1;
+      changeQuery("Hero 093");
+      await delay(100);
+      readCard("093").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await delay(100);
+      const newCardSelectedOnce = readCard("093").getAttribute("aria-pressed") === "true" && writes === 1;
+
+      const entry = registry.get(runtime);
+      const requests = [];
+      registry.set(runtime, { ...entry, catalogPageVersion: 1, dispatch(request) {
+        if (request.operation === "catalog_page") requests.push(request);
+      } });
+      changeQuery("Hero 011");
+      await delay(100);
+      const outdated = requests.at(-1);
+      changeQuery("Hero 015");
+      const pageConsumer = registry.get(runtime).pageConsumers.values().next().value.consumer;
+      pageConsumer({ ...outdated, phase: "result", outcome: "failed" });
+      await delay(100);
+      const current = requests.at(-1);
+      const currentAccepted = pageConsumer({ ...current, phase: "result", outcome: "ready", state: {
+        ...metadata, catalog_page: { version: 1, asset_library_ids: ["card-015"], total: 1, offset: 0, limit: 80,
+          session_id: current.session_id, sequence: current.sequence, query: current.query,
+          folder: current.folder, source_view: current.source_view },
+      } });
+      const lateErrorIgnored = outdated.query === "Hero 011" && current.query === "Hero 015"
+        && outdated.request_id !== current.request_id && currentAccepted && view().join() === "card-015"
+        && search().value === "Hero 015";
+      changeQuery("Hero 020");
+      await delay(100);
+      const originalRequest = requests.at(-1);
+      changeQuery("Hero 021");
+      pageConsumer({ ...originalRequest, phase: "result", outcome: "failed" });
+      changeQuery("Hero 020");
+      await delay(100);
+      const retriedRequest = requests.at(-1);
+      const returnedQueryRequested = originalRequest.query === "Hero 020" && retriedRequest.query === "Hero 020"
+        && retriedRequest.request_id !== originalRequest.request_id;
+      ui.cleanup();
+      return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested };
+    }, {
+      mainUri: "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"),
+      bridgeUri: "data:text/javascript;base64," + Buffer.from(fs.readFileSync(THUMBNAIL_BRIDGE_WIDGET_PATH, "utf8")).toString("base64"),
+    });
+    assert.deepEqual(catalogEvidence, {
+      preserved: true, overlap: true, newCardSelectedOnce: true, lateErrorIgnored: true, returnedQueryRequested: true,
+    });
+    await searchPage.close();
+    console.log("ImageAsset retained grid Chrome: PASS (unchanged thumbnail, focus and scroll, new-card selection, delayed search failure)");
+
     for (const mode of ["visible-first", "visible-last", "hidden-cleanup", "visible-cleanup", "default-measurement"]) {
       const page = await browser.newPage({ viewport: { width: 1200, height: 850 } });
       page.setDefaultTimeout(5000);
