@@ -181,13 +181,28 @@ node._hmb_generation_preview_state = target._seedance_generation_preview_value(
         "action": "none",
     }
 )
+preview = target.SEEDANCE_SHOT_WIDGET_PARAMETER
+picker = target.SEEDANCE_ONLY_SHOT_PARAMETER
+node.parameter_values[picker] = {"schema": target.SEEDANCE_ONLY_SHOT_SCHEMA, "node_name": "Previous node"}
 set_calls: list[tuple[str, object, bool]] = []
 publish_calls: list[tuple[str, object]] = []
+native_set = target.SuccessFailureNode.set_parameter_value
+
+
+def observe_picker_storage(owner, name, value, **kwargs):
+    if owner is node and name == picker:
+        assert kwargs.get("initial_setup") is True
+        set_calls.append((name, deepcopy(value), kwargs.get("emit_change", True)))
+    return native_set(owner, name, value, **kwargs)
 
 with mock.patch.object(
     node,
     "_hmb_available_seedance_shot_catalog",
     return_value={},
+), mock.patch.object(
+    target.SuccessFailureNode,
+    "set_parameter_value",
+    new=observe_picker_storage,
 ), mock.patch.object(
     node,
     "_set_shot_value",
@@ -204,10 +219,10 @@ with mock.patch.object(
 ):
     node._sync_seedance_shot_widget(emit_change=True)
 
-preview = target.SEEDANCE_SHOT_WIDGET_PARAMETER
-picker = target.SEEDANCE_ONLY_SHOT_PARAMETER
 assert [name for name, _, _ in set_calls] == [picker, preview]
 assert all(not emit_change for _, _, emit_change in set_calls)
+assert node.get_parameter_value(picker) == set_calls[0][1]
+assert node.get_parameter_value(picker)["node_name"] == node.name
 assert [name for name, _ in publish_calls] in ([preview], [picker, preview])
 assert publish_calls[-1] == set_calls[-1][:2]
 
