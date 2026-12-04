@@ -14,6 +14,7 @@ import logging
 import mimetypes
 import os
 import re
+import unicodedata
 import shutil
 import socket
 import subprocess
@@ -977,6 +978,17 @@ def _only_shot_output_name(value: Any) -> str:
     with suppress(ValueError):
         return _shot_routing.hierarchy_shot_name(value)
     return ""
+
+
+def _only_review_shot(value: Any) -> dict[str, str]:
+    if not isinstance(value, str) or len(value) > 128 or value.endswith("."):
+        return {}
+    if not re.fullmatch(r'e(?!000)[0-9]{3}_?s[0-9]{3}(?![0-9])[^/\\<>:"|*?]{0,120}', value,
+                        re.IGNORECASE | re.ASCII):
+        return {}
+    if _review._public_shot_name(value) != value or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs"} for ch in value):
+        return {}
+    return {"kind": "only", "name": value}
 
 
 def _production_shot_scope(identity: Mapping[str, Any]) -> str:
@@ -2399,6 +2411,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         self._stock_normal_scope_checked_at: float | None = None
         self._generation_mode_metadata_capability: dict[str, frozenset[str]] = {}
         self._generation_shot_metadata_supported = False
+        self._only_named_metadata_supported = False
         self._generation_mode_metadata_checked_at: float | None = None
 
     @staticmethod
@@ -2576,6 +2589,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         self._generation_mode_metadata_checked_at = time.monotonic()
         self._generation_mode_metadata_capability = {}
         self._generation_shot_metadata_supported = False
+        self._only_named_metadata_supported = False
         if (not isinstance(response, dict)
                 or response.get("schema") != BROKER_SEEDANCE_CAPABILITIES_SCHEMA
                 or type(response.get("version")) is not int
@@ -2619,6 +2633,8 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             and shot.get("field") == GENERATION_SHOT_METADATA_FIELD
             and shot.get("enabled") is True
         )
+        self._only_named_metadata_supported = (self._generation_shot_metadata_supported
+            and shot.get("only_named_edit_extend") is True)
 
     def _apply_generation_mode_metadata(self, payload: dict[str, Any], *,
                                         task: str, timeout: float) -> None:
@@ -2630,7 +2646,11 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         """
         mode = payload.pop(GENERATION_MODE_METADATA_FIELD, None)
         captured_task = payload.pop(GENERATION_TASK_METADATA_FIELD, None)
-        captured_shot = _generation_submission_shot(payload.pop(GENERATION_SHOT_METADATA_FIELD, None))
+        raw_shot = payload.pop(GENERATION_SHOT_METADATA_FIELD, None)
+        captured_shot = _generation_submission_shot(raw_shot)
+        only_shot = (_only_review_shot(raw_shot.get("name"))
+                     if isinstance(raw_shot, dict) and set(raw_shot) == {"kind", "name"}
+                     and raw_shot["kind"] == "only" else {})
         if type(mode) is not str or mode not in {"only", "shot"}:
             mode = None
         if (type(captured_task) is not str or captured_task not in TASK_STORAGE_CHOICES
@@ -2661,6 +2681,10 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         if (mode == "shot" and mode in capability.get("modes", ())
                 and self._generation_shot_metadata_supported and captured_shot):
             payload[GENERATION_SHOT_METADATA_FIELD] = captured_shot
+        if (mode == "only" and mode in capability.get("modes", ()) and self._only_named_metadata_supported
+                and captured_task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}
+                and captured_task in capability.get("tasks", ()) and only_shot):
+            payload[GENERATION_SHOT_METADATA_FIELD] = only_shot
 
     def require_seedance_features(
         self,
@@ -14731,7 +14755,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if type(captured_mode) is str and captured_mode in {"only", "shot"}:
                 payload[GENERATION_MODE_METADATA_FIELD] = captured_mode
                 payload[GENERATION_TASK_METADATA_FIELD] = task
-                if captured_shot := self._public_creation_shot(params):
+                captured_shot = self._public_creation_shot(params)
+                if captured_mode == "only" and task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}:
+                    captured_shot = _only_review_shot(params.get("_hmb_production_shot_code"))
+                if captured_shot:
                     payload[GENERATION_SHOT_METADATA_FIELD] = captured_shot
         project = resolve_project(params)
         payload.update({key: project[key] for key in ("project_id", "project_name")})
