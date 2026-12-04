@@ -279,7 +279,11 @@ class GeneratorSoundBoundary(unittest.TestCase):
         value = self.resolve()
         self.assertEqual(value["reference_audio"], [str(self.path.resolve())])
         selected, = value["_hmb_sound_tracks"]
-        self.assertEqual(selected["ranges"], clips)
+        expected_ranges = [
+            {**clips[0], "speaker_bindings": clips[0]["speaker_bindings"][:2]},
+            clips[1],
+        ]
+        self.assertEqual(selected["ranges"], expected_ranges)
         self.assertEqual(selected["prompt"], "  Direction, not quoted dialogue\n0 OFF  ")
         self.assertEqual(value["_hmb_sound_provenance"]["kind"], "exact_prompt_document")
         self.assertNotIn("ranges", self.snapshot["tracks"][0])
