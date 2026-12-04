@@ -703,6 +703,7 @@ SHOT_SELECTOR_PARAMETER = "shot_selector"
 SEEDANCE_SHOT_WIDGET_PARAMETER = "HMB_SEEDANCE_SHOT_UI"
 SEEDANCE_ONLY_SHOT_PARAMETER = "HMB_SEEDANCE_ONLY_SHOT_UI"
 SEEDANCE_ONLY_SHOT_SCHEMA = "hmb-seedance-only-shot-ui"
+SEEDANCE_ONLY_SHOT_ACTION_SCHEMA = "hmb-seedance-only-shot-action"
 SEEDANCE_SHOT_WIDGET_NAME = "HMBSeedanceGenerationWidget"
 SEEDANCE_SHOT_WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 SEEDANCE_SHOT_WIDGET_HEIGHT = 64
@@ -3467,6 +3468,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self._hmb_preflight_client_sequences = {}
         self._hmb_preflight_active_client_session = ""
         self._hmb_preflight_publishing = False
+        self._hmb_only_shot_requests: dict[str, None] = {}
+        self._hmb_only_shot_catalog_task: asyncio.Task | None = None
         self._hmb_delete_parent_called = False
         self._hmb_model_migration_active = False
         self._hmb_retired_model_migration_pending = False
@@ -3931,6 +3934,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         shot_picker = Parameter(
             name=SEEDANCE_ONLY_SHOT_PARAMETER,
             type="dict",
+            input_types=["dict"],
             default_value={"schema": SEEDANCE_ONLY_SHOT_SCHEMA},
             allowed_modes={ParameterMode.PROPERTY},
             serializable=False,
@@ -6780,20 +6784,104 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         finally:
             self._hmb_shot_syncing = False
 
-    def _sync_only_shot_picker(self, state: Mapping[str, Any], *, emit_change: bool) -> None:
+    def _sync_only_shot_picker(self, state: Mapping[str, Any], *, emit_change: bool,
+                               action_result: dict[str, Any] | None = None, finalize_action: bool = False) -> None:
         parameter = self.get_parameter_by_name(SEEDANCE_ONLY_SHOT_PARAMETER)
         if parameter is None:
             return
-        value = {"schema": SEEDANCE_ONLY_SHOT_SCHEMA, "node_name": str(self.name), **{key: state[key] for key in (
+        value = {"schema": SEEDANCE_ONLY_SHOT_SCHEMA, "action_protocol": 1,
+                 "node_name": str(self.name), **{key: state[key] for key in (
             "execution_mode", "execution_mode_instance", "execution_mode_state_revision",
             "production_shot_code",
         )}}
         if parameter.default_value != value:
             parameter.default_value = deepcopy(value)
-        self._set_shot_value(SEEDANCE_ONLY_SHOT_PARAMETER, value)
-        if emit_change and getattr(self, "_hmb_last_published_only_shot_picker", None) != value:
-            self.publish_update_to_parameter(SEEDANCE_ONLY_SHOT_PARAMETER, value)
+        outgoing = {**value, "action_result": action_result} if action_result is not None else value
+        # A synchronous selection is also read back by the SDK as its finalized
+        # property value. Give both delivery paths the same receipt. Browsing
+        # responses carry task data only in the update event.
+        stored = outgoing if finalize_action else value
+        if self.get_parameter_value(SEEDANCE_ONLY_SHOT_PARAMETER) != stored:
+            super().set_parameter_value(SEEDANCE_ONLY_SHOT_PARAMETER, stored, initial_setup=True, emit_change=False)
+        if emit_change and (action_result is not None or getattr(self, "_hmb_last_published_only_shot_picker", None) != value):
+            self.publish_update_to_parameter(SEEDANCE_ONLY_SHOT_PARAMETER, outgoing)
             self._hmb_last_published_only_shot_picker = deepcopy(value)
+
+    def _handle_only_shot_widget_action(self, command: dict[str, Any]) -> None:
+        """Use the SDK-selected property owner to browse CGT or store a local name."""
+        from _hmb_shot_basket import BasketError, prepare_only_shot_catalog, read_only_shot_catalog
+
+        request_id = command["request_id"]
+        seen = self._hmb_only_shot_requests
+        if request_id in seen:
+            return
+        seen[request_id] = None
+        if len(seen) > 64:
+            del seen[next(iter(seen))]
+
+        def current() -> bool:
+            return self._runtime_node_is_live(require_registered=True)
+
+        def ensure_current() -> None:
+            fields = self._hmb_seedance_mode_widget_fields()
+            if (not current() or self.lock or self._generation_run_active.is_set()
+                    or fields["execution_mode"] != "only"
+                    or fields["execution_mode_instance"] != command["instance"]
+                    or fields["execution_mode_state_revision"] != command["revision"]):
+                raise BasketError("제네레이터 상태가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
+
+        action = command["action"]
+
+        def publish(*, data: dict[str, Any] | None = None, message: str = "") -> None:
+            if not current():
+                return
+            result = {"request_id": request_id, "ok": data is not None}
+            if data is not None:
+                result["data"] = data
+            else:
+                result["message"] = message
+            self._sync_only_shot_picker(self._hmb_seedance_mode_widget_fields(), emit_change=True,
+                                        action_result=result, finalize_action=action == "select")
+
+        try:
+            ensure_current()
+            if action == "prepare":
+                prepare_only_shot_catalog(self.engine)
+                return
+            if action == "select":
+                name = _only_shot_output_name(command.get("name"))
+                if not name:
+                    raise BasketError("선택한 네이밍을 확인하세요.")
+            else:
+                loop = asyncio.get_running_loop()
+        except Exception as exc:
+            if action != "prepare":
+                publish(message=str(exc) if isinstance(exc, BasketError) else "엔진이 준비된 후 다시 시도하세요.")
+            return
+
+        previous = self._hmb_only_shot_catalog_task
+        if previous is not None and not previous.done():
+            previous.cancel()
+        if action == "select":
+            self._commit_only_shot_name(name)
+            publish(data={"changed": True, "name": name})
+            return
+
+        async def load_catalog() -> None:
+            try:
+                ensure_current()
+                data = await read_only_shot_catalog(self.engine, command["project_id"],
+                    refresh=command["refresh"], ensure_current=ensure_current)
+                publish(data=data)
+            except BasketError as exc:
+                publish(message=str(exc))
+            except Exception:
+                publish(message="CGT 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요.")
+            finally:
+                if self._hmb_only_shot_catalog_task is asyncio.current_task():
+                    self._hmb_only_shot_catalog_task = None
+
+        self._hmb_only_shot_catalog_task = loop.create_task(load_catalog())
 
     def _apply_seedance_shot_selection(
         self,
@@ -8246,6 +8334,24 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 and not self._hmb_autoclaim_in_progress):
             selected = self._hmb_shot_selector_map.get(str(value or "")) or {}
             self._assert_shot_reassignment_editable(selected.get("shot_uuid", ""))
+        if parameter.name == SEEDANCE_ONLY_SHOT_PARAMETER:
+            if isinstance(value, dict) and value.get("schema") == SEEDANCE_ONLY_SHOT_ACTION_SCHEMA:
+                action, revision = value.get("action"), value.get("revision")
+                request_id, instance = value.get("request_id"), value.get("instance")
+                if (action in ("prepare", "catalog", "select") and type(revision) is int
+                        and 0 < revision <= 9007199254740991
+                        and isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id)
+                        and isinstance(instance, str) and re.fullmatch(r"[0-9a-f]{32}", instance)):
+                    command = {"schema": SEEDANCE_ONLY_SHOT_ACTION_SCHEMA, "action": action,
+                               "revision": revision, "request_id": request_id, "instance": instance}
+                    if action == "catalog":
+                        project = value.get("project_id", "")
+                        command.update(project_id=project if isinstance(project, str) and len(project) <= 128 else "",
+                                       refresh=value.get("refresh") is True)
+                    if action == "select":
+                        command["name"] = _only_shot_output_name(value.get("name"))
+                    return command
+            return self.get_parameter_value(SEEDANCE_ONLY_SHOT_PARAMETER)
         if parameter.name == SEEDANCE_PREFLIGHT_PARAMETER:
             current = self.get_parameter_value(SEEDANCE_PREFLIGHT_PARAMETER)
             if not isinstance(value, dict) or value.get("schema") != SEEDANCE_PREFLIGHT_SCHEMA or value.get("version") != 1:
@@ -8448,6 +8554,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if parameter.name == _my_box_node.CHECKPOINT_PARAMETER:
             if _my_box_node.is_selected(self):
                 self._hmb_my_box_controller().schedule_local_restore()
+            return None
+        if parameter.name == SEEDANCE_ONLY_SHOT_PARAMETER:
+            if isinstance(value, dict) and value.get("schema") == SEEDANCE_ONLY_SHOT_ACTION_SCHEMA:
+                self._sync_only_shot_picker(self._hmb_seedance_mode_widget_fields(), emit_change=False)
+                self._handle_only_shot_widget_action(value)
             return None
         if parameter.name == SEEDANCE_PREFLIGHT_PARAMETER:
             if not getattr(self, "_hmb_preflight_publishing", False):
@@ -16540,6 +16651,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             controller.invalidate(deleted=True)
         if not bool(getattr(self, "_hmb_node_deleted", False)):
             self._hmb_node_deleted = True
+            if self._hmb_only_shot_catalog_task is not None:
+                self._hmb_only_shot_catalog_task.cancel()
             _shot_routing.set_shot_edit_lock(self, None)
             draft_status_future = getattr(self, "_hmb_draft_final_status_future", None)
             if draft_status_future is not None:

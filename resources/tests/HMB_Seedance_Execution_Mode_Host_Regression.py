@@ -30,7 +30,7 @@ PUBLISHER = "22222222-2222-4222-8222-222222222222"
 SHOTS = [dict(shot_uuid=f"33333333-3333-4333-8333-{n:012d}", number=n,
               name=f"Mode authored asset {n}", revision=1)
          for n in range(1, 6)]
-PRODUCTS = ("HMBSeedanceGeneration.py", "_hmb_shot_routing.py", "widgets/HMBSeedanceGenerationWidget.js")
+PRODUCTS = ("HMBSeedanceGeneration.py", "_hmb_shot_basket.py", "_hmb_shot_routing.py", "widgets/HMBSeedanceGenerationWidget.js")
 ATTEMPTS = []
 RESULTS = []
 REQUESTS = 0
@@ -372,6 +372,66 @@ async def check_only_cgt_cut(engine, t, node):
     assert {name: peer.metadata for name, peer in context.get_current_flow().nodes.items() if peer is not node} == peers
     record("only_project_shot_prepares_and_reuses_catalog_but_confirms_local_text_without_cgt_reads",
            catalog_statuses=3, stored_cgt_ids=0, provider_calls=0)
+
+
+async def check_only_shot_stock_parameter(engine, t, node):
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+    from _hmb_shot_basket import read_only_shot_catalog
+
+    select(engine, t, node)
+    prop = t.SEEDANCE_ONLY_SHOT_PARAMETER
+    read_started, read_release = asyncio.Event(), asyncio.Event()
+    fixture = {"project_id": "superwings12", "projects": [{"id": "superwings12", "label": "superwings12"}],
+               "tasks": [{"episode": "e201", "source_name": "e201s002c002__", "artist": "QA", "status": "Wait"}]}
+
+    async def read_catalog(actual_engine, project_id, *, refresh, ensure_current):
+        assert actual_engine is engine and project_id == "superwings12" and refresh is False
+        read_started.set()
+        await read_release.wait()
+        ensure_current()
+        return fixture
+
+    def action(action, **fields):
+        widget = node.get_parameter_value(prop)
+        assert widget["action_protocol"] == 1
+        payload = {"schema": t.SEEDANCE_ONLY_SHOT_ACTION_SCHEMA, "action": action, "request_id": uuid4().hex,
+                   "instance": widget["execution_mode_instance"], "revision": widget["execution_mode_state_revision"], **fields}
+        result = send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=prop, value=payload, initial_setup=False))
+        assert "action" not in node.get_parameter_value(prop)
+        if action == "select":
+            receipt = node.get_parameter_value(prop)["action_result"]
+            assert receipt["request_id"] == payload["request_id"]
+            assert result.finalized_value["action_result"] == receipt
+        else:
+            assert "action_result" not in node.get_parameter_value(prop)
+        return payload["request_id"]
+
+    def response(published, request_id):
+        return next(call.args[1]["action_result"] for call in reversed(published.call_args_list)
+                    if call.args[0] == prop and call.args[1].get("action_result", {}).get("request_id") == request_id)
+
+    with (mock.patch("_hmb_shot_basket.prepare_only_shot_catalog") as prepare,
+          mock.patch("_hmb_shot_basket.read_only_shot_catalog", wraps=read_only_shot_catalog, side_effect=read_catalog) as read,
+          mock.patch.object(node, "publish_update_to_parameter", wraps=node.publish_update_to_parameter) as published):
+        action("prepare")
+        prepare.assert_called_once_with(engine)
+        req = action("catalog", project_id="superwings12")
+        await asyncio.wait_for(read_started.wait(), timeout=1)
+        read_release.set()
+        await asyncio.wait_for(node._hmb_only_shot_catalog_task, timeout=1)
+        assert response(published, req) == {"request_id": req, "ok": True, "data": fixture}
+        assert "action_result" not in node.get_parameter_value(prop)
+        stale = action("select", name="e201s002c002__", instance="f" * 32)
+        assert not response(published, stale)["ok"] and not node._only_browsed_shot_name()
+        chosen = action("select", name="e201s002c002__", node_name="Other Seedance", flow_name="Other Flow")
+        assert response(published, chosen) == {"request_id": chosen, "ok": True,
+            "data": {"changed": True, "name": "e201s002c002__"}}
+        assert node._only_browsed_shot_name() == "e201s002c002__"
+        same = action("select", name="e201s002c002__")
+        assert response(published, same)["ok"]
+        read.assert_awaited_once()
+        assert t.ONLY_CGT_CUT_METADATA not in node.metadata
+    record("stock_only_shot_parameter_uses_sdk_node_owner_and_local_name", provider_calls=0)
 
 
 def register(engine, modules):
@@ -880,6 +940,7 @@ async def exercise(engine, phase, out):
         check_connected_only_agent(engine, t, agents, gen)
         await check_production_code_before_submission(engine, t, create("Production Code Admission"))
         await check_only_cgt_cut(engine, t, create("Only CGT Cut"))
+        await check_only_shot_stock_parameter(engine, t, create("Only CGT Stock Parameter"))
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
 

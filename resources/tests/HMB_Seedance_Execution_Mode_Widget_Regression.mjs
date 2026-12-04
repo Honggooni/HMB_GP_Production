@@ -107,7 +107,11 @@ try {
     const holder = document.createElement("div");
     codeFixture.node.dataset.id = ids[0];
     codeFixture.project.parentElement.after(holder);
-    const cutProps = value => ({value:JSON.stringify({...value,schema:"hmb-seedance-only-shot-ui",node_name:"Fixture Seedance"})});
+    window.unadvertisedOnlyWrites = [];
+    const cutProps = value => ({
+      value:JSON.stringify({...value,schema:"hmb-seedance-only-shot-ui",node_name:"Fixture Seedance"}),
+      onChange(command) { unadvertisedOnlyWrites.push(command); return Promise.resolve(); },
+    });
     const only = codeSnapshot("only",0,7,21);
     const control = widget.default(holder,cutProps(only));
     const hidden = document.createElement("div");
@@ -127,6 +131,7 @@ try {
         artist:"Fixture",status:"Work"})),
       katuri8:[{episode:"e202",source_name:"e202s055c001__",artist:"Fixture",status:"Approve"}],
     };
+    window.cgtCatalog = { projects, tasks };
     window.rodongContext = {ready:false,empty:false,flowName:"Main",workflowName:"Reopened Only test"};
     window.rodong = __hmbMountShotBasket({host, context:rodongContext,
       request:async (action, payload) => {
@@ -217,6 +222,7 @@ try {
   await page.evaluate(() => rodong.setContext({...rodongContext, ready:true}));
   assert.equal(await cutButton.isVisible(),false);
   assert.equal(await picker.isVisible(),false);
+  assert.deepEqual(await page.evaluate(() => unadvertisedOnlyWrites),[],"A legacy SDK snapshot cannot accept the new name commands.");
   report.cases.push("missing_bridge_has_visible_feedback_and_switching_to_bound_shot_cancels_pending_open");
   assert.match((await page.evaluate(() => codeFixture.view())).label,/e202s079c001-s080c003__/);
   await page.evaluate(() => closeFixture());
@@ -237,6 +243,118 @@ try {
     assert.ok(metrics.xError <= 1 && metrics.yError <= 1 && metrics.within, JSON.stringify(metrics));
     return metrics;
   };
+
+  await page.evaluate(() => {
+    // The stock Team Editor does not load either Rodong hook. Only the
+    // normal custom widget parameter transport is available in this fixture.
+    for (const key of ["__hmbOpenOnlyProjectShot","__hmbPrepareOnlyProjectShot","__hmbOpenFlowMap",
+      "__hmbMountShotBasket","__hmbMountRodongMartStartup","__hmbStylePopupHeader","__hmbRodongMartHeaderArt"]) {
+      delete window[key];
+    }
+    document.getElementById("hmb-mart-header-art-style")?.remove();
+    const host = document.createElement("div");
+    document.querySelector("main").append(host);
+    const requests = [];
+    let snapshot = {
+      schema:"hmb-seedance-only-shot-ui", action_protocol:1, node_name:"Stock Editor Seedance",
+      execution_mode:"only", execution_mode_instance:instanceA,
+      execution_mode_state_revision:41, production_shot_code:"",
+    };
+    const props = () => ({
+      value:JSON.stringify(snapshot),
+      onChange(value) {
+        const request = clone(typeof value === "string" ? JSON.parse(value) : value);
+        requests.push(request);
+        queueMicrotask(() => controller.update({...props(), value:JSON.stringify(request)}));
+        return Promise.resolve();
+      },
+    });
+    const controller = widget.default(host,props());
+    const {projects,tasks} = cgtCatalog;
+    window.stockOnly = {requests, reply(request, patch = {}) {
+      const action = request.action;
+      const projectId = request.project_id || "";
+      const data = action === "catalog"
+        ? {projects,project_id:projectId,tasks:tasks[projectId] || [],account:"Fixture",available:true,truncated:false}
+        : {changed:true,name:request.name};
+      if (action === "select") {
+        snapshot.production_shot_code = request.name;
+        snapshot.execution_mode_state_revision++;
+      }
+      snapshot = {...snapshot, action_result:{request_id:request.request_id,ok:true,data:{...data,...patch}}};
+      controller.update(props());
+    }, bind() {
+      snapshot = {...snapshot, execution_mode:"shot", execution_mode_state_revision:51};
+      delete snapshot.action_result;
+      controller.update(props());
+    }, cleanup() { controller.cleanup(); host.remove(); }};
+  });
+  const stockButton = page.locator("[data-hmb-project-shot]:visible");
+  const stockPicker = page.getByRole("dialog",{name:"CGT 샷 선택 · 묶음 구성"});
+  const stockRequests = action => page.evaluate(action => stockOnly.requests.filter(item => item.action === action),action);
+  const waitForStockRequest = async (action, count) => {
+    await page.waitForFunction(({action,count}) => stockOnly.requests.filter(item => item.action === action).length >= count,
+      {action,count});
+    return (await stockRequests(action))[count - 1];
+  };
+  const stockReply = (request, patch) => page.evaluate(({request,patch}) => stockOnly.reply(request,patch),{request,patch});
+
+  await stockButton.click();
+  await stockPicker.waitFor({timeout:6000});
+  await assertModalCenter(stockPicker);
+  const initialCatalog = await waitForStockRequest("catalog",1);
+  await stockReply(initialCatalog);
+  const stockProjects = stockPicker.getByRole("combobox",{name:"프로젝트"});
+  await stockProjects.getByRole("option",{name:"Katuri8"}).waitFor({state:"attached"});
+  assert.deepEqual(await stockProjects.getByRole("option").allTextContents(),["프로젝트 선택","superwings12","Katuri8"]);
+  await stockProjects.selectOption("superwings12");
+  await stockReply(await waitForStockRequest("catalog",2));
+  for (const shot of [4,2,3,5,6]) {
+    await stockPicker.getByRole("button",{name:`e201s00${shot}c002__ 선택 추가`,exact:true}).click();
+  }
+  assert.equal(await stockPicker.locator("article[data-child=true]").count(),4);
+  assert.match(await stockPicker.locator("article[data-child=false]").textContent(),/대표.*e201s004c002__/s);
+  assert.equal(await stockPicker.getByRole("button",{name:"e201s007c002__ 선택 추가"}).isDisabled(),true);
+  assert.equal(await stockPicker.locator("[data-hmb-cgt-exact-name]").textContent(),expectedGroup);
+  assert.deepEqual(await stockRequests("select"),[],"Reading or choosing a Shot must not write any name before confirmation.");
+  if (screenshotDirectory) await stockPicker.screenshot({path:path.join(screenshotDirectory,"only-project-shot-stock-editor.png")});
+  await stockPicker.getByRole("button",{name:"확인",exact:true}).click();
+  const stockName = await waitForStockRequest("select",1);
+  assert.equal(stockName.name,expectedGroup);
+  assert.equal(stockName.schema,"hmb-seedance-only-shot-action");
+  assert.equal(stockName.instance,"a".repeat(32));
+  assert.equal(stockName.revision,41);
+  assert.match(stockName.request_id,/^[a-f0-9]{32}$/);
+  assert.deepEqual(Object.keys(stockName).sort(),["action","instance","name","request_id","revision","schema"]);
+  await stockReply(stockName);
+  await stockPicker.waitFor({state:"hidden"});
+  await stockButton.getByText(expectedGroup,{exact:true}).waitFor();
+  report.cases.push("stock_editor_only_picker_opens_centered_and_commits_only_one_representative_group_name");
+
+  await page.evaluate(() => { window.__hmbOpenOnlyProjectShot = () => false; });
+  await stockButton.click();
+  const closedCatalog = await waitForStockRequest("catalog",3);
+  await stockPicker.waitFor();
+  await page.keyboard.press("Escape");
+  await stockPicker.waitFor({state:"hidden"});
+  await page.evaluate(() => { delete window.__hmbOpenOnlyProjectShot; });
+  await stockButton.click();
+  const reopenedCatalog = await waitForStockRequest("catalog",4);
+  assert.notEqual(reopenedCatalog.request_id,closedCatalog.request_id);
+  await stockReply(closedCatalog,{projects:[{id:"stale-project",label:"Stale project"}],project_id:"stale-project"});
+  assert.equal(await stockProjects.getByRole("option",{name:"Stale project"}).count(),0);
+  await stockReply(reopenedCatalog);
+  await stockProjects.selectOption("katuri8");
+  const boundCatalog = await waitForStockRequest("catalog",5);
+  await page.evaluate(() => stockOnly.bind());
+  await stockPicker.waitFor({state:"hidden"});
+  await stockReply(boundCatalog);
+  assert.equal(await stockPicker.isVisible(),false,"A response from the prior Only mode must not reopen the picker.");
+  assert.ok(await stockButton.count() === 0 || !(await stockButton.isEnabled()));
+  assert.deepEqual((await stockRequests("select")).map(request => request.name),[expectedGroup]);
+  await page.evaluate(() => stockOnly.cleanup());
+  report.cases.push("stock_editor_picker_ignores_closed_dialog_and_previous_mode_catalog_responses");
+
   const runNotice = page.getByRole("alertdialog",{name:"샷 번호 입력 안내"});
   await page.evaluate(() => {
     window.runSnapshot = (token, code = "") => ({...codeSnapshot("only",0,6,22,code),

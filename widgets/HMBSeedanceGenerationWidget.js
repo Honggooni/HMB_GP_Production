@@ -724,8 +724,176 @@ function hmbSeedanceProductionShotScope(state) {
 }
 
 const HMB_SEEDANCE_ONLY_SHOT_SCHEMA = "hmb-seedance-only-shot-ui";
+const HMB_SEEDANCE_ONLY_SHOT_ACTION = "hmb-seedance-only-shot-action";
 const HMB_SEEDANCE_ONLY_SHOT_WAIT = "CGT 창 연결 중…";
 const HMB_SEEDANCE_ONLY_SHOT_ERROR = "CGT 창을 열 수 없습니다. 작업공간 연결을 확인하세요.";
+
+function hmbSeedanceOnlyShotDialog(trigger, request, current) {
+  const doc = trigger.ownerDocument;
+  const dialog = doc.createElement("dialog");
+  dialog.className = "hmb-seedance-cgt-dialog nodrag nopan nowheel";
+  dialog.setAttribute("aria-label", "CGT 샷 선택 · 묶음 구성");
+  dialog.innerHTML = `<style>
+    .hmb-seedance-cgt-dialog{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(1000px,94vw);height:min(682px,calc(100dvh - 24px));max-width:none;max-height:none;padding:0;border:1px solid #9f4a79;border-radius:14px;background:#0b1020;color:#edf1f9;font:13px/1.45 system-ui,sans-serif;color-scheme:dark}
+    .hmb-seedance-cgt-dialog[open]{display:flex;flex-direction:column}.hmb-seedance-cgt-dialog::backdrop{background:#090b13ad}
+    .hmb-seedance-cgt-dialog :is(header,footer){display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;background:#1c2232}
+    .hmb-seedance-cgt-dialog header{border-bottom:1px solid #45516c}.hmb-seedance-cgt-dialog footer{background:linear-gradient(100deg,#402039,#101626 70%)}
+    .hmb-seedance-cgt-dialog h2,.hmb-seedance-cgt-dialog h3,.hmb-seedance-cgt-dialog p{margin:0}
+    .hmb-seedance-cgt-dialog h2{font-size:17px}.hmb-seedance-cgt-dialog h3{font-size:15px}
+    .hmb-seedance-cgt-dialog :is(button,select){font:inherit;color:inherit;border:1px solid #46516a;border-radius:7px;background:#212838;padding:7px 10px}
+    .hmb-seedance-cgt-dialog button{cursor:pointer}.hmb-seedance-cgt-dialog button:hover:not(:disabled){background:#313d53}.hmb-seedance-cgt-dialog button:disabled{opacity:.55;cursor:default}
+    .hmb-seedance-cgt-dialog :is(button,select):focus-visible{outline:2px solid #d9a5e8;outline-offset:2px}
+    .hmb-seedance-cgt-dialog [data-confirm]{min-width:92px;background:#493453;border-color:#9968a2}
+    .hmb-seedance-cgt-dialog .cgt-columns{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px;flex:1;min-height:0;padding:14px 16px}
+    .hmb-seedance-cgt-dialog section{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;padding:12px;background:#0e1525;border:1px solid #354058;border-radius:8px}
+    .hmb-seedance-cgt-dialog .cgt-heading{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}.hmb-seedance-cgt-dialog small{color:#9fb0c8}
+    .hmb-seedance-cgt-dialog .cgt-tools{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) auto;gap:6px;align-items:end}
+    .hmb-seedance-cgt-dialog label{display:grid;gap:4px;min-width:0}.hmb-seedance-cgt-dialog select{width:100%;min-width:0;background:#090e1a}
+    .hmb-seedance-cgt-dialog .cgt-scroll{flex:1;overflow:auto;overscroll-behavior:contain}.hmb-seedance-cgt-dialog table{width:100%;border-collapse:collapse}
+    .hmb-seedance-cgt-dialog thead{position:sticky;top:0;background:#0e1525}.hmb-seedance-cgt-dialog :is(td,th){text-align:left;padding:6px;overflow-wrap:anywhere}
+    .hmb-seedance-cgt-dialog th{border-bottom:1px solid #354058}.hmb-seedance-cgt-dialog td:last-child{white-space:nowrap}
+    .hmb-seedance-cgt-dialog tr[aria-selected=true]{background:#402039}.hmb-seedance-cgt-dialog output{min-width:0;overflow-wrap:anywhere;color:#e6edf7}
+    .hmb-seedance-cgt-dialog .cgt-name strong{flex:none;white-space:nowrap}
+    .hmb-seedance-cgt-dialog [data-selected] article,.hmb-seedance-cgt-dialog .cgt-name{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px;background:#141a2b;border:1px solid #354058;border-radius:7px;overflow-wrap:anywhere}
+    .hmb-seedance-cgt-dialog [data-selected] article{margin-bottom:6px}.hmb-seedance-cgt-dialog article[data-child=true]{margin-left:14px}
+    .hmb-seedance-cgt-dialog [role=alert]{padding-inline:16px;color:#ffb9c0}.hmb-seedance-cgt-dialog [role=alert]:empty{display:none}
+    @media(max-width:700px){.hmb-seedance-cgt-dialog .cgt-columns{grid-template-columns:1fr;overflow:auto}.hmb-seedance-cgt-dialog .cgt-scroll{min-height:120px;max-height:35vh}}
+  </style><header><h2>CGT 샷 선택 · 묶음 구성</h2><button type="button" data-close aria-label="취소하고 닫기">닫기</button></header>
+    <div class="cgt-columns"><section><div class="cgt-heading"><h3>CGT 본인 작업 목록</h3><small data-account></small></div>
+      <div class="cgt-tools"><label>프로젝트<select data-project aria-label="프로젝트"></select></label><label>에피소드<select data-episode aria-label="에피소드"></select></label><button type="button" data-refresh>새로고침</button></div>
+      <div class="cgt-scroll"><table><thead><tr><th scope="col">Shot</th><th scope="col">Artist</th><th scope="col">Task status</th><th scope="col">선택</th></tr></thead><tbody></tbody></table></div>
+      <p role="status"></p></section><section><h3 data-selected-heading></h3><p class="cgt-name"><strong>예상 네이밍</strong><output data-hmb-cgt-exact-name aria-live="polite"></output></p><div class="cgt-scroll" data-selected></div></section></div>
+    <p role="alert"></p><footer><span data-count></span><button type="button" data-confirm>확인</button></footer>`;
+  const find = selector => dialog.querySelector(selector);
+  const project = find("[data-project]"), episode = find("[data-episode]"), rows = find("tbody");
+  const close = find("[data-close]"), refresh = find("[data-refresh]"), confirm = find("[data-confirm]");
+  const status = find("[role=status]"), error = find("[role=alert]"), selectedRows = find("[data-selected]");
+  const element = (tag, text) => { const node = doc.createElement(tag); node.textContent = text; return node; };
+  const button = (text, label, disabled, action) => {
+    const node = element("button", text);
+    node.type = "button";
+    node.setAttribute("aria-label", label);
+    node.disabled = disabled;
+    node.addEventListener("click", action);
+    return node;
+  };
+  const setOptions = (select, choices, selected) => {
+    select.replaceChildren(...choices.map(([value, label]) => {
+      const option = element("option", label);
+      option.value = value;
+      return option;
+    }));
+    if (choices.some(([value]) => value === selected)) select.value = selected;
+  };
+  let tasks = [], shots = [], busy = false, committing = false;
+  const active = () => dialog.open && current();
+  const naming = () => {
+    const names = shots.map(shot => shot.source_name);
+    const codes = names.map(name => /^(e[0-9]{3,})(s[0-9]{3,}c[0-9]{3,})__$/.exec(name));
+    return codes.length > 1 && codes[0] && codes.every(code => code?.[1] === codes[0][1])
+      ? `${codes[0][1]}_${codes.map(code => code[2]).join("-")}__` : names.join("+");
+  };
+  function render() {
+    const name = naming();
+    project.disabled = refresh.disabled = busy;
+    episode.disabled = busy || !tasks.length;
+    confirm.disabled = busy || !shots.length || name.length > 128;
+    close.disabled = committing;
+    setElementText(find("[data-selected-heading]"), `선택한 샷 · 대표 / 하위 (${shots.length}/5)`);
+    setElementText(find("output"), name || "샷을 선택하면 예상 실행명이 표시됩니다.");
+    setElementText(find("[data-count]"), `${shots.length ? 1 : 0}개 대표 · ${Math.max(0, shots.length - 1)}개 하위`);
+    rows.replaceChildren(...tasks.filter(shot => shot.episode === episode.value).map(shot => {
+      const selected = shots.some(item => item.source_name === shot.source_name);
+      const row = doc.createElement("tr");
+      row.setAttribute("aria-selected", String(selected));
+      const action = doc.createElement("td");
+      const caption = selected ? "선택됨" : "선택 추가";
+      action.append(button(caption, `${shot.source_name} ${caption}`, busy || selected || shots.length >= 5, () => {
+        if (!active() || busy || shots.length >= 5 || shots.some(item => item.source_name === shot.source_name)) return;
+        shots.push(shot);
+        render();
+        selectedRows.lastElementChild?.querySelector("button")?.focus({preventScroll:true});
+      }));
+      row.append(element("td", shot.source_name), element("td", shot.artist), element("td", shot.status), action);
+      return row;
+    }));
+    selectedRows.replaceChildren(...shots.map((shot, index) => {
+      const row = element("article", `${index ? "하위" : "대표"} · ${shot.source_name}`);
+      row.className = "hmb-cgt-selected-shot";
+      row.dataset.child = String(index > 0);
+      row.append(button("선택 해제", `${shot.source_name} 선택 해제`, busy || (index === 0 && shots.length > 1), () => {
+        if (!active() || busy || (index === 0 && shots.length > 1)) return;
+        shots.splice(index, 1);
+        render();
+      }));
+      return row;
+    }));
+  }
+  async function load(projectId = "", keep = false) {
+    if (!active() || busy) return;
+    const previous = keep ? shots : [];
+    const previousEpisode = episode.value;
+    busy = true;
+    setElementText(error, "");
+    setElementText(status, "CGT에서 본인에게 배정된 샷을 불러오는 중입니다.");
+    render();
+    try {
+      const data = await request("catalog", {project_id:projectId, refresh:keep});
+      if (!active()) return;
+      if (!Array.isArray(data?.projects) || !Array.isArray(data?.tasks)) throw Error("CGT 샷 목록을 확인할 수 없습니다.");
+      setOptions(project, [["", "프로젝트 선택"], ...data.projects.map(item => [item.id, item.label])], data.project_id);
+      tasks = data.tasks;
+      const byName = new Map(tasks.map(shot => [shot.source_name, shot]));
+      shots = previous.map(shot => byName.get(shot.source_name)).filter(Boolean);
+      const episodes = [...new Set(tasks.map(shot => shot.episode))];
+      setOptions(episode, episodes.length ? episodes.map(value => [value, value]) : [["", "에피소드 선택"]], previousEpisode);
+      setElementText(find("[data-account]"), data.account ? `${data.account} · AI_Shot · ${tasks.length}건` : "");
+      setElementText(status, !data.available ? "CGT 프로젝트 또는 로그인 상태를 확인해 주세요." : !data.project_id
+        ? "프로젝트를 선택하세요." : !tasks.length ? "이 프로젝트에 본인 배정 샷이 없습니다."
+        : data.truncated ? "조회된 배정 샷이 일부만 표시됩니다." : "선택한 에피소드의 본인 배정 작업이 표시됩니다.");
+    } catch (failure) {
+      if (active()) {
+        if (!keep) { tasks = []; shots = []; }
+        setElementText(status, "");
+        setElementText(error, failure.message || "CGT 목록을 불러오지 못했습니다.");
+      }
+    } finally {
+      if (active()) { busy = false; render(); }
+    }
+  }
+  confirm.addEventListener("click", async () => {
+    if (!active() || confirm.disabled) return;
+    busy = committing = true;
+    setElementText(error, "");
+    render();
+    try {
+      const data = await request("select", {name:naming()});
+      if (data?.changed !== true) throw Error("샷 선택을 적용하지 못했습니다.");
+      if (dialog.open) dialog.close();
+    } catch (failure) {
+      if (active()) setElementText(error, failure.message || "샷 선택을 적용하지 못했습니다.");
+    } finally {
+      if (active()) { busy = committing = false; render(); }
+    }
+  });
+  project.addEventListener("change", () => void load(project.value));
+  episode.addEventListener("change", render);
+  refresh.addEventListener("click", () => void load(project.value, true));
+  close.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("cancel", event => { if (committing) event.preventDefault(); });
+  for (const name of ["pointerdown", "click", "dblclick", "wheel", "keydown", "keyup"]) {
+    dialog.addEventListener(name, event => event.stopPropagation());
+  }
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (trigger.isConnected) trigger.focus({preventScroll:true});
+  }, {once:true});
+  doc.body.append(dialog);
+  try { dialog.showModal(); }
+  catch (failure) { dialog.remove(); throw failure; }
+  void load();
+  return dialog;
+}
 
 function hmbSeedanceOnlyShotWidget(container, initialProps) {
   container.innerHTML = `<style>
@@ -744,6 +912,32 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
   let warmScope = "";
   let openTimer;
   let openTarget;
+  let fallbackDialog;
+  let pendingAction;
+  const acceptsActions = state => state.action_protocol === 1 && typeof props?.onChange === "function";
+  const actionId = () => Array.from(container.ownerDocument.defaultView.crypto.getRandomValues(new Uint8Array(16)),
+    value => value.toString(16).padStart(2, "0")).join("");
+  const actionPayload = (state, action, fields) => ({schema:HMB_SEEDANCE_ONLY_SHOT_ACTION, action,
+    request_id:actionId(), instance:state.execution_mode_instance, revision:state.execution_mode_state_revision, ...fields});
+  const clearAction = () => {
+    const ticket = pendingAction;
+    pendingAction = null;
+    clearTimeout(ticket?.timer);
+    return ticket;
+  };
+  const abortAction = () => clearAction()?.reject(Error("샷 선택 창이 닫혔습니다."));
+  const fallbackRequest = (state, action, fields) => new Promise((resolve, reject) => {
+    if (pendingAction || !acceptsActions(state)) { reject(Error(HMB_SEEDANCE_ONLY_SHOT_ERROR)); return; }
+    const payload = actionPayload(state, action, fields);
+    const ticket = {id:payload.request_id, resolve, reject};
+    pendingAction = ticket;
+    const fail = reason => {
+      if (pendingAction === ticket) clearAction().reject(new Error(reason?.message || "CGT 응답을 받지 못했습니다. 다시 시도하세요."));
+    };
+    ticket.timer = setTimeout(fail, 30000);
+    try { Promise.resolve(props.onChange(payload)).catch(fail); }
+    catch (failure) { fail(failure); }
+  });
   const showStatus = message => {
     setElementText(status, message);
     label.hidden = Boolean(message);
@@ -766,7 +960,13 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
     if (!button.isConnected || state.execution_mode !== "only" || !state.execution_mode_instance) return;
     const target = targetFor(state);
     const prepare = container.ownerDocument.defaultView?.__hmbPrepareOnlyProjectShot;
-    if (target && prepare?.(target)) return;
+    try { if (target && prepare?.(target)) return; }
+    catch { /* Use the Generator's own transport when the editor cannot prepare. */ }
+    if (acceptsActions(state)) {
+      try { Promise.resolve(props.onChange(actionPayload(state, "prepare"))).catch(() => {}); }
+      catch { /* Preparation is optional and a later click can still query CGT. */ }
+      return;
+    }
     if (remaining) warmTimer = setTimeout(() => warm(remaining - 1), 200);
   };
   const isCurrent = target => {
@@ -775,11 +975,25 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
     return latest?.node_name === target.node_name && latest.instance === target.instance && latest.revision === target.revision;
   };
   const update = next => {
+    const state = hmbSeedanceShotSource(next);
+    if (state.schema === HMB_SEEDANCE_ONLY_SHOT_ACTION) return;
     props = next;
-    const state = hmbSeedanceShotSource(props);
     const name = state.production_shot_code || "CGT 샷 선택";
     setElementText(label, name);
     button.disabled = state.execution_mode !== "only" || !state.execution_mode_instance || Boolean(props?.disabled);
+    const result = state.action_result;
+    if (pendingAction && result?.request_id === pendingAction.id) {
+      const ticket = clearAction();
+      if (result.ok === true) ticket.resolve(result.data);
+      else ticket.reject(Error(result.message || "CGT 샷 요청을 완료하지 못했습니다."));
+    }
+    const modal = fallbackDialog;
+    if (modal && (button.disabled || modal.instance !== state.execution_mode_instance
+        || modal.revision !== state.execution_mode_state_revision)) {
+      fallbackDialog = null;
+      abortAction();
+      modal.dialog.close();
+    }
     if (openTarget && !isCurrent(openTarget)) stopOpening();
     if (button.disabled || !status.textContent) showStatus("");
     const scope = !button.disabled ? state.execution_mode_instance : "";
@@ -789,26 +1003,51 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
       if (scope) warmTimer = setTimeout(() => warm(), 0);
     }
   };
+  const openFallback = state => {
+    if (!acceptsActions(state)) return false;
+    stopOpening();
+    const instance = state.execution_mode_instance, revision = state.execution_mode_state_revision;
+    const current = () => {
+      const latest = hmbSeedanceShotSource(props);
+      return button.isConnected && !button.disabled && latest.execution_mode_instance === instance
+        && latest.execution_mode_state_revision === revision;
+    };
+    try {
+      const dialog = hmbSeedanceOnlyShotDialog(button, (action, fields) => fallbackRequest(state, action, fields), current);
+      const modal = {dialog, instance, revision};
+      fallbackDialog = modal;
+      dialog.addEventListener("close", () => {
+        if (fallbackDialog !== modal) return;
+        fallbackDialog = null;
+        abortAction();
+      }, {once:true});
+      return true;
+    } catch { return false; }
+  };
   const open = () => {
-    if (button.disabled || openTarget) return;
-    const target = targetFor(hmbSeedanceShotSource(props));
+    if (button.disabled || openTarget || fallbackDialog?.dialog.open) return;
+    if (fallbackDialog) { abortAction(); fallbackDialog = null; }
+    const state = hmbSeedanceShotSource(props);
+    const target = targetFor(state);
+    const nativePicker = () => container.ownerDocument.defaultView?.__hmbOpenOnlyProjectShot;
     if (!target) {
-      showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+      if (!openFallback(state)) showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
       return;
     }
+    if (!nativePicker() && openFallback(state)) return;
     openTarget = target;
     const tryOpen = remaining => {
       if (!isCurrent(target)) {
         stopOpening();
         return;
       }
-      const picker = container.ownerDocument.defaultView?.__hmbOpenOnlyProjectShot;
       let opened;
       try {
+        const picker = nativePicker();
         opened = picker?.({button, ...target, isCurrent: () => isCurrent(target)});
       } catch {
         stopOpening();
-        showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+        if (!openFallback(state)) showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
         return;
       }
       if (opened) {
@@ -818,7 +1057,7 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
         openTimer = setTimeout(() => tryOpen(remaining - 1), 200);
       } else {
         stopOpening();
-        showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+        if (!openFallback(state)) showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
       }
     };
     tryOpen(12);
@@ -828,6 +1067,9 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
   return {update, cleanup() {
     clearTimeout(warmTimer);
     clearTimeout(openTimer);
+    abortAction();
+    fallbackDialog?.dialog.close();
+    fallbackDialog = null;
     button.removeEventListener("click", open);
     container.replaceChildren();
   }};

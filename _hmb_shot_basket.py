@@ -976,6 +976,45 @@ def _only_shot_target(engine, payload):
     return candidate
 
 
+def prepare_only_shot_catalog(engine) -> None:
+    _project_options(_session(engine))
+    _only_cgt_preparation(engine, warm=True)
+
+
+async def read_only_shot_catalog(engine, project_id, *, refresh, ensure_current):
+    from HMBSeedanceGeneration import _only_shot_output_name
+    from _hmb_cgt import catalog
+
+    project = _text(project_id, 128)
+    session = _session(engine)
+    rows, busy, notice = _project_options(session, foreground_status=True)
+    if busy and not rows:
+        await asyncio.to_thread(session.discovery_done.wait, 15)
+        with session.discovery_lock:
+            rows, notice = list(session.projects), session.discovery_notice
+    ensure_current()
+    if not rows:
+        raise BasketError(notice or "프로젝트 목록을 불러오는 중입니다. 잠시 후 새로고침하세요.")
+    projects = [{"id": row["project_id"], "label": row.get("name") or row["project_id"]} for row in rows]
+    project = next((item["id"] for item in projects if item["id"].casefold() == project.casefold()), "")
+    if not project:
+        return {"project_id": "", "projects": projects, "tasks": [], "account": "", "available": True, "truncated": False}
+    reader = _only_cgt_preparation(engine, project, refresh=refresh)
+    snapshot = await asyncio.to_thread(reader, Event()) if reader else await asyncio.to_thread(catalog, project)
+    ensure_current()
+    matches = (snapshot.get("project") or {}).get("entity", "").casefold() == project.casefold()
+    project_ready = snapshot.get("status") == "ready" and matches
+    tasks = {}
+    if project_ready:
+        for row in snapshot.get("tasks", []):
+            episode, name = row.get("episode"), row.get("source_name")
+            if episode and _only_shot_output_name(name):
+                tasks.setdefault((episode, name), {key: row.get(key, "") for key in ("episode", "source_name", "artist", "status")})
+    return {"project_id": project, "projects": projects,
+            "tasks": list(tasks.values()), "account": snapshot.get("account_name", ""),
+            "available": project_ready, "truncated": bool(snapshot.get("truncated"))}
+
+
 async def _handle_only_shot_request(engine, payload, workflow=None):
     from HMBSeedanceGeneration import _only_shot_output_name
 
@@ -989,42 +1028,15 @@ async def _handle_only_shot_request(engine, payload, workflow=None):
             node._commit_only_shot_name(name)
             return {"changed": True, "name": name}
         if payload["action"] == "only_shot_prepare":
-            _project_options(_session(engine))
-            _only_cgt_preparation(engine, warm=True)
+            prepare_only_shot_catalog(engine)
             return {"prepared": True}
 
-        from _hmb_cgt import catalog
-        project = _text(payload.get("project_id", ""), 128)
-        session = _session(engine)
-        rows, busy, notice = _project_options(session, foreground_status=True)
-        if busy and not rows:
-            await asyncio.to_thread(session.discovery_done.wait, 15)
-            with session.discovery_lock:
-                rows, notice = list(session.projects), session.discovery_notice
-        if _only_shot_target(engine, payload) is not node:
-            raise BasketError("제네레이터가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
-        if not rows:
-            raise BasketError(notice or "프로젝트 목록을 불러오는 중입니다. 잠시 후 새로고침하세요.")
-        projects = [{"id": row["project_id"], "label": row.get("name") or row["project_id"]} for row in rows]
-        project = next((item["id"] for item in projects if item["id"].casefold() == project.casefold()), "")
-        if not project:
-            return {"project_id": "", "projects": projects, "tasks": [], "account": "", "available": True, "truncated": False}
-        reader = _only_cgt_preparation(engine, project, refresh=payload.get("refresh") is True)
-        snapshot = await asyncio.to_thread(reader, Event()) if reader else await asyncio.to_thread(catalog, project)
-        if _only_shot_target(engine, payload) is not node:
-            raise BasketError("제네레이터가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
-        matches = (snapshot.get("project") or {}).get("entity", "").casefold() == project.casefold()
-        project_ready = snapshot.get("status") == "ready" and matches
-        tasks = {}
-        if project_ready:
-            for row in snapshot.get("tasks", []):
-                episode, name = row.get("episode"), row.get("source_name")
-                if episode and _only_shot_output_name(name):
-                    tasks.setdefault((episode, name), {key: row.get(key, "") for key in ("episode", "source_name", "artist", "status")})
-        return {"project_id": project, "projects": projects,
-                "tasks": list(tasks.values()), "account": snapshot.get("account_name", ""),
-                "available": project_ready,
-                "truncated": bool(snapshot.get("truncated"))}
+        def ensure_current() -> None:
+            if _only_shot_target(engine, payload) is not node:
+                raise BasketError("제네레이터가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
+
+        return await read_only_shot_catalog(engine, payload.get("project_id", ""),
+                                            refresh=payload.get("refresh") is True, ensure_current=ensure_current)
 
 
 def handle_workspace_request(engine: Any, request: dict) -> dict:
