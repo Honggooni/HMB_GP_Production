@@ -15,6 +15,36 @@ const editor132 = editorSourceHash === '547cd4cc14430531d96b865d2d45f1263f32b260
 const editor133 = editorSourceHash === 'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9';
 assert.ok(editor133 || editor132 || patch3 || patch2 || editorSourceHash === '841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const candidate = candidateBytes.toString('utf8');
+// Exercise the actual native label formatter from each supported overlay.
+const labelOpening = candidate.match(/function (\w+)\([^)]*\)\{if\(hmbImageReferenceList\(t\)\)return `Image Reference \$\{\w+\+1\}`;/);
+assert.ok(labelOpening, 'Missing HMB reference list label hook');
+const formatterStart = labelOpening.index;
+const formatterEnd = candidate.indexOf('}function ', formatterStart) + 1;
+const sourceFormatterEnd = formatterStart;
+const sourceFormatterStart = candidate.lastIndexOf('function ', sourceFormatterEnd - 1);
+const referenceFlag = candidate.match(/function hmbImageReferenceList\(element\) \{[^}]+\}/)[0];
+const formatReference = new Function(referenceFlag + candidate.slice(sourceFormatterStart, formatterEnd)
+  + `;return ${labelOpening[1]}`)();
+const hmbList = {name:'reference_images',ui_options:{hmb_image_reference_ports:true,display_name:'Input Images'}};
+const stockList = {name:'reference_images',ui_options:{display_name:'Input Images'}};
+const savedRows = [
+  [{name:'reference_images_9'}, {sourceNodeId:'Renamed Loader',sourceHandle:'IMAGE_OUT'}],
+  [{name:'legacy custom socket'}, {sourceNodeId:'Generation 7',sourceHandle:'IMAGE_OUT'}],
+  [{name:'reference_images_25',display_name:'Old authored text'}, undefined],
+];
+assert.deepEqual(savedRows.map(([row,source],i)=>formatReference(row,hmbList,i,source)),
+  ['Image Reference 1','Image Reference 2','Image Reference 3']);
+const reordered = JSON.parse(JSON.stringify([savedRows[1],savedRows[2],savedRows[0]]));
+assert.deepEqual(reordered.map(([row,source],i)=>[row.name,formatReference(row,hmbList,i,source)]),
+  [['legacy custom socket','Image Reference 1'],['reference_images_25','Image Reference 2'],['reference_images_9','Image Reference 3']]);
+assert.equal(formatReference(savedRows[0][0],stockList,0,savedRows[0][1]),'Renamed Loader · IMAGE_OUT');
+assert.equal(formatReference(savedRows[2][0],stockList,2),'Old authored text');
+assert.equal(formatReference(savedRows[0][0],{...hmbList,name:'different'},0,savedRows[0][1]),'Renamed Loader · IMAGE_OUT');
+const markNativeReference = new Function('e', `return ${candidate.match(/"data-hmb-image-reference-port":([^,]+),onClick:/)[1]}`);
+assert.equal(markNativeReference({ui_options:{list_entry:true,hmb_image_reference_ports:true}}),'');
+assert.equal(markNativeReference({ui_options:{hmb_image_reference_ports:true,list_header:true}}),undefined);
+assert.equal(markNativeReference({ui_options:{list_entry:true}}),undefined);
+
 const basketStart = candidate.indexOf('(() => {\n  // Full approved card bounds');
 const basketEnd = candidate.indexOf('\n})();',basketStart);
 assert.ok(basketStart>=0&&basketEnd>basketStart,'Missing bundled HMB Flow controller');
@@ -460,6 +490,7 @@ try {
         enter_auto_repeat_blocked:true,single_dispatch:true,returns_to_idle:true,reveals_existing_ready_view:true,
         queued_open_coalesces_on_saved_restore:true,queued_open_drops_on_workflow_switch:true},
       independently_clicked_libraries:perLibrary,
+      image_reference_rows:{ordered_labels:true,legacy_ids_preserved:true,stock_labels_preserved:true},
     }, null, 2)+'\n');
   }
   console.log('11 HMB headers, delayed visibility, remount/fold, Flow icon, native-view lifecycle and safe refresh: PASS');

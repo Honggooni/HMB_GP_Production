@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import threading
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from griptape.artifacts import ImageUrlArtifact
@@ -43,6 +43,7 @@ from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
 from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.files.file import File
+from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
 from griptape_nodes.traits.options import Options
 try:
     from griptape_nodes.traits.widget import Widget
@@ -83,6 +84,13 @@ class _QueuedImageGeneration:
     id: str
     timeout: Any
     inputs: tuple[dict[str, Any], tuple[Any, ...], str] | None
+
+
+@dataclass(frozen=True)
+class _ImageReference:
+    value: Any
+    connected_original: bool = False
+    stock_original: bool = False
 
 
 class HMBImageGeneration(SuccessFailureNode):
@@ -146,8 +154,9 @@ class HMBImageGeneration(SuccessFailureNode):
         self.add_parameter(ParameterList(name="reference_images", type="ImageUrlArtifact",
             input_types=["ImageUrlArtifact", "ImageArtifact", "str", "list", "list[ImageArtifact]", "list[ImageUrlArtifact]"],
             default_value=[], allowed_modes={ParameterMode.INPUT},
-            tooltip="Ordered image references. Local image files and connected image artifacts are supported.",
-            ui_options={"display_name": "Input Images", "expander": True, "hide_property": True}))
+            tooltip="이미지 출력 또는 원본 경로·URL을 연결합니다. 입력 순서대로 참조합니다.",
+            ui_options={"display_name": "Input Images", "expander": True, "hide_property": True,
+                "hmb_image_reference_ports": True}))
         self._add_choice("ratio", "16:9", list(BUILTIN_IMAGE_MODEL_PROFILES[0].aspect_ratios), "Aspect Ratio")
         self._add_choice("image_size", "1K", ["1K", "2K", "4K"], "Resolution / 해상도")
         self._add_choice("output_format", "png", ["png"], "Output Format")
@@ -261,6 +270,32 @@ class HMBImageGeneration(SuccessFailureNode):
             logger.warning("%s image output retained; editor notification failed", self.name)
         with suppress(Exception):
             self.publish_update_to_parameter(name, value)
+        if name in {"IMAGE_OUT", "image_url"}:
+            self._propagate_image_output(name, value)
+
+    def _propagate_image_output(self, name: str, value: ImageUrlArtifact) -> None:
+        """Update existing native wires after a personal run or a gallery selection."""
+        from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+
+        with suppress(AttributeError, KeyError, RuntimeError):
+            workflow = getattr(self, "workflow", None)
+            if workflow is None:
+                from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+                connections = GriptapeNodes.FlowManager().get_connections()
+                send = self.engine.handle_request
+            else:
+                if workflow.closed or workflow.objects.get(self.name) is not self:
+                    return
+                connections = workflow.flows.connections
+                send = workflow.handle_request
+            for edge in connections.get_all_outgoing_connections(self):
+                target = edge.target_node
+                if edge.source_node is self and edge.source_parameter.name == name and not target.lock:
+                    with suppress(Exception):
+                        send(SetParameterValueRequest(node_name=target.name, parameter_name=edge.target_parameter.name,
+                            value=value, data_type=edge.source_parameter.output_type,
+                            incoming_connection_source_node_name=self.name, incoming_connection_source_parameter_name=name))
 
     def _local_image_display_artifact(self, artifact: Any) -> Any:
         """Read an existing original through the native local file server.
@@ -278,8 +313,6 @@ class HMBImageGeneration(SuccessFailureNode):
             return artifact
         try:
             from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-            from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
-
             driver = self.engine.static_files_manager.storage_driver
             if not isinstance(driver, LocalStorageDriver):
                 return artifact  # Never publish personal media to a cloud driver.
@@ -989,23 +1022,150 @@ class HMBImageGeneration(SuccessFailureNode):
             return value
         if not isinstance(value, (str, Path)):
             raise ImageGenerationError("Connect a supported input image artifact or file.")
-        if isinstance(value, str) and not value.startswith("data:"):
-            resolved = File(value).resolve()
-            if urlsplit(resolved).scheme in {"http", "https"}:
-                # Read selected URL artifacts through the same native File
-                # loader as Standard. No Broker bearer is passed to this host.
-                return resolved
-            if urlsplit(resolved).scheme == "file":
-                raise ImageGenerationError("Use a local file path or an input image artifact.")
-            return Path(resolved)
+        if not str(value).startswith("data:"):
+            workflow = getattr(self, "workflow", None)
+            source = relocate_production_projects_path(str(value))
+            if source.startswith(("http://", "https://")):
+                return self._local_reference_url_paths(source) or source
+            file = File(source, workflow=workflow) if workflow is not None else File(source)
+            resolved = relocate_production_projects_path(strip_windows_long_path_prefix(file.resolve()))
+            if Path(resolved).is_absolute():
+                return Path(resolved)
+            return resolved
         return value
 
-    @staticmethod
-    async def _prepare_references(references: tuple[Any, ...]) -> tuple[Any, ...]:
-        from HMBImageAssetLibrary import require_registered_shared_image
+    def _local_reference_url_paths(self, url: str) -> tuple[Path, ...]:
+        """Recognize only this engine's local static routes, with no HTTP request."""
+        from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
+
+        driver = self.engine.static_files_manager.storage_driver
+        if not isinstance(driver, LocalStorageDriver):
+            return ()
+        loopback = {"localhost", "127.0.0.1", "::1"}
+        try:
+            address, base = urlsplit(url, allow_fragments=False), urlsplit(driver.base_url)
+            if (address.scheme != base.scheme or address.hostname not in loopback or base.hostname not in loopback
+                    or address.port != base.port or address.username or address.password):
+                return ()
+        except ValueError:
+            return ()
+        workspace_route = base.path.rstrip("/") + "/"
+        external_route = workspace_route.rsplit("/workspace/", 1)[0] + "/external/"
+        paths = []
+        for url_path in dict.fromkeys((address.path, unquote(address.path))):
+            if url_path.startswith(workspace_route):
+                relative = Path(url_path[len(workspace_route):])
+                if relative.anchor:
+                    continue
+                path = driver.workspace_directory / relative
+            elif url_path.startswith(external_route):
+                target = url_path[len(external_route):]
+                path = Path(target if re.match(r"^[A-Za-z]:/", target) else "/" + target)
+            else:
+                continue
+            if path.is_absolute() and ".." not in path.parts and "\x00" not in str(path):
+                paths.append(Path(relocate_production_projects_path(path)))
+        return tuple(dict.fromkeys(paths))
+
+    def _connected_reference_sources(self, parameter: ParameterList) -> tuple[dict[str, _ImageReference], bool]:
+        """Capture the selected original from each supported native input edge."""
+        from griptape_nodes.node_library.library_registry import LibraryRegistry
+
+        workflow = getattr(self, "workflow", None)
+        if workflow is None:
+            from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+            connections = GriptapeNodes.FlowManager().get_connections()
+        else:
+            if workflow.closed or workflow.objects.get(self.name) is not self:
+                return {}, False
+            connections = workflow.flows.connections
+
+        def registered(library: str, name: str) -> type | None:
+            with suppress(AttributeError, KeyError, RuntimeError, ValueError):
+                return LibraryRegistry.get_library(library).get_node_class(name)
+            return None
+
+        kinds = {"HMBImageLoader": "HMB_GP_Production", "HMBImageGeneration": "HMB_GP_Production",
+            "LoadImage": "Griptape Nodes Library"}
+        registered_types = {}
+        sources = {}
+        parent_connected = False
+        for slot in (parameter, *parameter.get_child_parameters()):
+            for edge in connections.get_incoming_connections_to_parameter(self, slot):
+                node, port = edge.source_node, edge.source_parameter.name
+                if edge.target_node is not self:
+                    continue
+                parent_connected |= slot is parameter
+                if workflow is not None and workflow.objects.get(node.name) is not node:
+                    continue
+                kind = type(node).__name__
+                if kind not in kinds:
+                    continue
+                if kind not in registered_types:
+                    registered_types[kind] = registered(kinds[kind], kind)
+                if type(node) is not registered_types[kind]:
+                    continue
+                if kind == "LoadImage" and port in {"path", "image"}:
+                    # The native path property is already authored before its
+                    # output and the target slot have replayed on cold open.
+                    value = node.get_parameter_value("path")
+                    selected = self._resolve_reference(value) if value else None
+                    loaded = node.get_parameter_value("image")
+                    if port == "image" and loaded:
+                        original = self._resolve_reference(loaded)
+                        if selected is None:
+                            selected = original
+                        elif original != selected:
+                            paths = tuple(item for item in (original if isinstance(original, tuple) else (original,))
+                                if item in (selected if isinstance(selected, tuple) else (selected,)))
+                            if not paths:
+                                raise ImageGenerationError("Load Image의 원본 경로와 연결된 이미지가 다릅니다. 이미지를 다시 선택하세요.",
+                                    code="INVALID_REFERENCE")
+                            selected = paths
+                    if selected is None:
+                        raise ImageGenerationError("연결한 Load Image에서 원본 이미지를 선택하세요.", code="INVALID_REFERENCE")
+                    sources[slot.name] = _ImageReference(selected, stock_original=bool(value))
+                elif (kind == "HMBImageLoader" and port in {"IMAGE_OUT", "path"}
+                        or kind == "HMBImageGeneration" and port in {"IMAGE_OUT", "image_url"}):
+                    output = node.parameter_output_values.get(port)
+                    if not output or (kind == "HMBImageLoader"
+                            and node.canvas_source_state()[1] not in {"ready", "preview_unavailable"}):
+                        raise ImageGenerationError("연결한 노드의 원본 이미지를 불러온 뒤 다시 시도하세요.",
+                            code="INVALID_REFERENCE")
+                    sources[slot.name] = _ImageReference(self._resolve_reference(output), connected_original=True)
+        return sources, parent_connected
+
+    async def _prepare_references(self, references: tuple[_ImageReference, ...]) -> tuple[Path, ...]:
+        from HMBImageAssetLibrary import PRODUCTION_PROJECTS_ROOT, _registered_source_paths, require_registered_shared_image
+
+        workspace = Path(self.engine.config_manager.workspace_path)
+        shared = Path(PRODUCTION_PROJECTS_ROOT)
+
+        def prepare_path(value: Any, reference: _ImageReference) -> Path:
+            if isinstance(value, Path) and value.is_absolute() and not value.drive.startswith("\\\\"):
+                in_workspace = value.is_relative_to(workspace)
+                in_shared = value.is_relative_to(shared)
+                if reference.stock_original or (not in_shared and (reference.connected_original or in_workspace)):
+                    _, original = _registered_source_paths(value)
+                    if not original.drive.startswith("\\\\") and original.is_relative_to(shared) == in_shared:
+                        if reference.stock_original or reference.connected_original or original.is_relative_to(workspace.resolve(strict=True)):
+                            return original
+            return require_registered_shared_image(value)
+
+        def prepare(reference: _ImageReference) -> Path:
+            if not isinstance(reference.value, tuple):
+                return prepare_path(reference.value, reference)
+            originals = set()
+            for candidate in reference.value:
+                with suppress(ValueError):
+                    originals.add(prepare_path(candidate, reference))
+            if len(originals) != 1:
+                raise ValueError("원본 주소가 없거나 여러 파일을 가리킵니다. 원본 이미지 경로를 다시 선택하세요.")
+            return originals.pop()
 
         try:
-            return await asyncio.to_thread(lambda: tuple(require_registered_shared_image(value) for value in references))
+            return await asyncio.to_thread(lambda: tuple(prepare(reference) for reference in references))
         except ValueError as exc:
             raise ImageGenerationError(str(exc), code="INVALID_REFERENCE") from exc
 
@@ -1022,16 +1182,21 @@ class HMBImageGeneration(SuccessFailureNode):
         inputs["model_options"] = deepcopy(self._model_views.get(selected, {}).get("options", {}))
         inputs["auto_image_resize"] = self.get_parameter_value("auto_image_resize")
         inputs["provider"], inputs["model_id"] = selected.split("/", 1)
-        refs = deepcopy(self.get_parameter_value("reference_images") or [])
-        if not isinstance(refs, (list, tuple)):
-            refs = [refs]
+        reference_list = self.get_parameter_by_name("reference_images")
+        connected, parent_connected = self._connected_reference_sources(reference_list)
+        if connected:
+            refs = [connected.get(reference_list.name, self.parameter_values.get(reference_list.name)) if parent_connected else None]
+            refs.extend(connected.get(row.name, self.get_parameter_value(row.name)) for row in reference_list.get_child_parameters())
+        else:
+            refs = self.get_parameter_value(reference_list.name)
         def flatten(values: Any, depth: int = 0) -> list[Any]:
             if depth > 16:
                 raise ImageGenerationError("Image reference nesting exceeds the supported depth.")
             if isinstance(values, (list, tuple)):
                 return [item for value in values for item in flatten(value, depth + 1)]
             return [] if values is None or isinstance(values, str) and not values else [values]
-        refs = tuple(self._resolve_reference(item) for item in flatten(refs))
+        refs = tuple(item if isinstance(item, _ImageReference) else _ImageReference(self._resolve_reference(item))
+            for item in deepcopy(flatten(refs)))
         if selected in _BUILTIN_PROFILES:
             # Native Google infers text/image mode from the connected images;
             # legacy authored controls remain serialized, never hidden inputs.

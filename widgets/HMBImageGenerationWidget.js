@@ -118,6 +118,9 @@ function hmbNativeStockSafetyImplementation(element, props) {
         font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;
         user-select:none;pointer-events:none;
       }
+      [data-hmb-image-reference-port] .react-flow__handle.target{border-color:#58aaff!important}
+      [data-hmb-image-reference-port] .react-flow__handle.target svg circle{stroke:#58aaff!important}
+      [data-hmb-image-reference-port] .react-flow__handle.target svg circle:not([fill=transparent]):not([fill=none]){fill:#58aaff!important}
       .hmb-image-generation-header__row{
         box-sizing:border-box;height:100%;min-width:0;display:flex;
         align-items:center;gap:11px;padding:8px 13px;

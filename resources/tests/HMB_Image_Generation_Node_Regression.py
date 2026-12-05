@@ -1123,6 +1123,131 @@ class PersonalImageNodeTests(unittest.TestCase):
         import base64
         self.assertEqual(base64.b64decode(references[0].split(",", 1)[1]), PNG)
 
+    def test_native_loader_and_gallery_outputs_submit_ordered_personal_originals(self):
+        import base64
+        from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+        from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+        from HMBImageLoader import HMBImageLoader, IMAGE_LOADER_SOURCE
+
+        loader_definition = next(item for item in self.schema.nodes if item.class_name == "HMBImageLoader")
+        self.library.register_lazy_node_type("HMBImageLoader", loader_definition.metadata, lambda: HMBImageLoader)
+        generator = self.create("Image already generated")
+        generator.set_parameter_value("prompt", "Fixture generated source")
+        generator._output_file.build_file = lambda **kwargs: SimpleNamespace(resolve=lambda: str(self.folder / "source-generated.png"))
+        self.run_node(generator)
+        self.assertTrue(generator._execution_succeeded)
+        source_path = Path(generator.parameter_output_values["IMAGE_OUT"].value)
+        files_before_display = set(self.folder.iterdir())
+        projected = generator.get_display_value_for_output("IMAGE_OUT", generator.parameter_output_values["IMAGE_OUT"])
+        self.assertTrue(projected.value.startswith(("http://127.0.0.1:", "http://localhost:")))
+        self.assertEqual(set(self.folder.iterdir()), files_before_display)
+
+        manual_path = self.folder / "source-loader.png"
+        with Image.new("RGB", (19, 11), (155, 28, 62)) as image:
+            image.save(manual_path)
+        created = self.send(CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=self.schema.name,
+            node_name="Image dragged out", create_error_proxy_on_failure=False))
+        loader = self.engine.node_manager.get_node_by_name(created.node_name)
+        self.send(SetParameterValueRequest(node_name=loader.name, parameter_name=IMAGE_LOADER_SOURCE,
+            value=str(manual_path)))
+
+        self.authored()
+        parent = self.node.get_parameter_by_name("reference_images")
+        self.assertIs(parent.ui_options["hmb_image_reference_ports"], True)
+        parent.ensure_length(2)
+        for producer, slot in zip((loader, generator), parent.get_child_parameters(), strict=True):
+            self.send(CreateConnectionRequest(source_node_name=producer.name, source_parameter_name="IMAGE_OUT",
+                target_node_name=self.node.name, target_parameter_name=slot.name))
+        self.run_node()
+        self.assert_success()
+        payload = self.backend.created[-1].payload()
+        self.assertEqual(payload["task"], "image-to-image")
+        self.assertEqual([base64.b64decode(ref.split(",", 1)[1]) for ref in payload["reference_images"]],
+            [manual_path.read_bytes(), source_path.read_bytes()])
+        with io.BytesIO() as buffer, Image.new("RGB", (19, 11), (7, 161, 201)) as image:
+            image.save(buffer, "PNG")
+            self.backend.result_bytes[0] = buffer.getvalue()
+        self.run_node(generator)
+        newest = generator.parameter_output_values["IMAGE_OUT"]
+        self.assertNotEqual(newest.value, str(source_path))
+        self.assertEqual(self.node.get_parameter_value(parent.get_child_parameters()[1].name).value, newest.value)
+
+    def test_workspace_reference_resolves_engine_url_but_unregistered_share_is_rejected(self):
+        import base64
+        from _hmb_project import local_original_preview_url
+        import HMBImageAssetLibrary as assets
+
+        workspace = self.folder / "workspace"
+        project = workspace / "staticfiles"
+        project.mkdir(parents=True)
+        original = project / "selected file.png"
+        original.write_bytes(PNG)
+        driver = self.engine.static_files_manager.storage_driver
+        with mock.patch.object(type(self.engine.config_manager), "workspace_path", new_callable=mock.PropertyMock,
+                return_value=workspace):
+            url = local_original_preview_url(driver, original, original.stat())
+            self.assertTrue(url.startswith(("http://127.0.0.1:", "http://localhost:")))
+            self.authored()
+            self.references([ImageUrlArtifact(value=url)])
+            self.run_node()
+            self.assert_success()
+            reference = self.backend.created[0].payload()["reference_images"][0]
+            self.assertEqual(base64.b64decode(reference.split(",", 1)[1]), PNG)
+
+            other_node = self.create("Unapproved shared source")
+            other_node.set_parameter_value("prompt", "Fixture source must stay registered")
+            shared = workspace / "projects"
+            unregistered = shared / "superwings12" / "Ai_Ct_image" / "unregistered.png"
+            unregistered.parent.mkdir(parents=True)
+            unregistered.write_bytes(PNG)
+            parent = other_node.get_parameter_by_name("reference_images")
+            parent.ensure_length(1)
+            child = parent.get_child_parameters()[0]
+            other_node.set_parameter_value(child.name, ImageUrlArtifact(value=str(unregistered)))
+            with mock.patch.object(assets, "PRODUCTION_PROJECTS_ROOT", shared.as_posix()):
+                self.run_node(other_node)
+            self.assertFalse(other_node._execution_succeeded)
+            self.assertEqual(len(self.backend.created), 1)
+
+    def test_stock_load_image_uses_actual_selected_source_on_both_native_ports(self):
+        import base64
+        from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+        from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+        import HMBImageAssetLibrary as assets
+
+        standard = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH") or
+            Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard")
+        self.assertTrue((standard / "griptape_nodes_library.json").is_file(), "Set HMB_GRIPTAPE_STANDARD_LIBRARY_PATH.")
+        with mock.patch.object(sys, "path", [str(standard), *sys.path]):
+            from griptape_nodes_library.image.load_image import LoadImage
+        schema = LibrarySchema.model_validate_json((standard / "griptape_nodes_library.json").read_bytes())
+        library = LibraryRegistry.generate_new_library(schema)
+        self.addCleanup(LibraryRegistry.unregister_library, schema.name, event_manager=self.engine.event_manager)
+        definition = next(item for item in schema.nodes if item.class_name == "LoadImage")
+        library.register_lazy_node_type("LoadImage", definition.metadata, lambda: LoadImage)
+        made = self.send(CreateNodeRequest(node_type="LoadImage", specific_library_name=schema.name,
+            node_name="Stock Image", create_error_proxy_on_failure=False))
+        loader = self.engine.node_manager.get_node_by_name(made.node_name)
+        self.authored()
+        parent = self.node.get_parameter_by_name("reference_images")
+        parent.ensure_length(2)
+        for port, child in zip(("path", "image"), parent.get_child_parameters(), strict=True):
+            self.send(CreateConnectionRequest(source_node_name=loader.name, source_parameter_name=port,
+                target_node_name=self.node.name, target_parameter_name=child.name))
+        self.run_node()
+        self.assertFalse(self.backend.created, "An empty explicit loader must not run a text-only generation")
+
+        shared = self.folder / "projects"
+        unregistered = shared / "superwings12" / "Ai_Ct_image" / "selected.png"
+        unregistered.parent.mkdir(parents=True)
+        unregistered.write_bytes(PNG)
+        self.send(SetParameterValueRequest(node_name=loader.name, parameter_name="path", value=str(unregistered)))
+        with mock.patch.object(assets, "PRODUCTION_PROJECTS_ROOT", shared.as_posix()):
+            self.run_node()
+        self.assert_success()
+        refs = self.backend.created[-1].payload()["reference_images"]
+        self.assertEqual([base64.b64decode(value.split(",", 1)[1]) for value in refs], [PNG, PNG])
+
     def test_custom_saved_model_is_not_replaced_before_server_refresh(self):
         self.node.set_parameter_value("model_id", "new-provider/model-not-yet-advertised", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("model_id"), "new-provider/model-not-yet-advertised")

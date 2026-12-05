@@ -149,6 +149,10 @@ function hmbSelectImageCanvasDrop(ticket, name, selectExactly, setEdges) {
 """
 
 IMAGE_OUTPUT_COLOR = """
+function hmbImageReferenceList(element) {
+  return element?.name === "reference_images" && element.ui_options?.hmb_image_reference_ports === true;
+}
+
 function hmbImageWireColor(elements, port) {
   if (port !== "IMAGE_OUT" || !Array.isArray(elements)) return "";
   return elements.some(element => element.name === port && element.ui_options?.hmb_blue_image_output === true)
@@ -160,6 +164,39 @@ function hmbImageDragWireColor(handle, getNode) {
   return hmbImageWireColor(getNode(handle.nodeId)?.data?.elements, handle.id);
 }
 """
+
+
+def integrate_image_reference_ports(source: str, digest: str) -> str:
+    """Let only the opted-in HMB list number and style its native child inputs."""
+    name = {
+        STOCK_SHA256: "PZ", EDITOR_1302_STOCK: "FY", EDITOR_1303.stock_digest: "FY",
+        EDITOR_1320.stock_digest: "WX", EDITOR_1330.stock_digest: "SX",
+    }[digest]
+    modern = digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest)
+    args, position = ("e,t,n,r", "n") if modern else ("e,t,r,i", "r")
+    label = f"function {name}({args}){{"
+    source = replace_once(source, label, label + (
+        'if(hmbImageReferenceList(t))return `Image Reference ${' + position + '+1}`;'
+    ))
+
+    # Use the authoritative list's option even on an older saved child or a
+    # legacy child name. Native row identity and connection types stay intact.
+    if modern:
+        row = "ui_options:M,settable:N,badge:P,display_name:F"
+        selected_list, options, ghost = "r", "M", "T"
+    else:
+        row = "ui_options:N,settable:P,badge:F,display_name:I"
+        selected_list, options, ghost = "i", "N", "E"
+    marked = f"hmbImageReferenceList({selected_list})?{{...{options},hmb_image_reference_ports:!0}}:{options}"
+    source = replace_once(source, row, row.replace(f"ui_options:{options}", f"ui_options:{marked}"))
+    grid = "ui_options:{...t.ui_options,list_entry:!0,..."
+    source = replace_once(source, grid, grid.replace("list_entry:!0,", (
+        "list_entry:!0,...hmbImageReferenceList(e)&&{hmb_image_reference_ports:!0},"
+    )))
+    parameter = f'"data-parameter-name":{ghost}?void 0:e.parameter_name,onClick:'
+    return replace_once(source, parameter, parameter.replace("onClick:", (
+        '"data-hmb-image-reference-port":e.ui_options?.list_entry&&e.ui_options.hmb_image_reference_ports===true?``:void 0,onClick:'
+    )))
 
 
 def integrate_image_output_color(source: str, digest: str) -> str:
@@ -220,6 +257,7 @@ def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | No
         + 'if(e===`HMB_GP_Production`&&t===`HMBImageLoader`)return;' + metadata)
     source = integrate_image_canvas_drop(source, digest)
     source = integrate_image_output_color(source, digest)
+    source = integrate_image_reference_ports(source, digest)
     basket = (EDITOR / "hmb-shot-basket.js").read_text(encoding="utf-8")
     basket = replace_once(basket, 'close.textContent = "로동 작업 계속";',
                           'close.textContent = "로동 작업 계속"; window.__hmbDecorateContinueWork(close);')

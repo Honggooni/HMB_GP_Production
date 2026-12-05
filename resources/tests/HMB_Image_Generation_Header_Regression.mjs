@@ -267,6 +267,19 @@ try {
     other.id = "other-canvas-node";
     other.append(makePort("other-image-out")); viewport.append(other);
     host.append(makePort("expected-image-out"));
+    function appendReference(parent, id, fill, marked) {
+      const row = document.createElement("div");
+      if (marked) row.setAttribute("data-hmb-image-reference-port", "");
+      const port = makePort(id);
+      port.className = "react-flow__handle target";
+      port.dataset.handleid = "legacy reference socket";
+      port.querySelector("circle").setAttribute("fill", fill);
+      row.append(port);
+      parent.append(row);
+    }
+    appendReference(host, "image-reference-connected", "#dd4477", true);
+    appendReference(host, "image-reference-empty", "transparent", true);
+    appendReference(other, "stock-image-reference", "#dd4477", false);
     const carrier = document.createElement("div");
     carrier.id = "gallery-carrier";
     carrier.style.cssText = "height:40px;width:440px";
@@ -362,6 +375,15 @@ try {
   assert.equal(await firstSelect.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(88, 170, 255)");
   assert.equal(await page.locator("#expected-image-out circle").evaluate(circle => getComputedStyle(circle).stroke), "rgb(88, 170, 255)");
   assert.equal(await page.locator("#other-image-out circle").evaluate(circle => getComputedStyle(circle).stroke), "rgb(221, 68, 119)");
+  const paintedReference = selector => page.locator(`${selector} circle`).evaluate(circle => {
+    const style = getComputedStyle(circle);
+    return {stroke:style.stroke,fill:style.fill};
+  });
+  assert.deepEqual(await paintedReference("#image-reference-connected"),{stroke:"rgb(88, 170, 255)",fill:"rgb(88, 170, 255)"});
+  assert.deepEqual(await paintedReference("#image-reference-empty"),{stroke:"rgb(88, 170, 255)",fill:"rgba(0, 0, 0, 0)"});
+  assert.deepEqual(await paintedReference("#stock-image-reference"),{stroke:"rgb(221, 68, 119)",fill:"rgb(221, 68, 119)"});
+  assert.equal(await page.locator("#image-reference-connected").getAttribute("data-handleid"),"legacy reference socket");
+  report.cases.push("Opted-in Image Generation list handles fill blue when connected, remain hollow when empty, and preserve native identity and stock colors");
   await page.evaluate(() => window.gallery.update(galleryValue([second, first, unavailable])));
   assert.deepEqual(await gallery.locator(".hmb-image-generation-gallery__item").evaluateAll(items => items.map(item => item.title)),
     ["두 번째 이미지", "첫 번째 이미지", "이동된 이미지"]);
