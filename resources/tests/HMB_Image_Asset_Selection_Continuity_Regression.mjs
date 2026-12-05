@@ -210,18 +210,24 @@ try {
     await page.evaluate(async () => {
       const f = selectionFixture, prompt = document.querySelector("#prompt");
       const shotIds = f.state.shot_routing.shots.map(shot => shot.shot_uuid);
-      const switchTo = id => {
+      const switchTo = async id => {
         const tab = prompt.querySelector('[data-prompt-shot="' + id + '"]');
         if (!tab) throw Error("The bound Shot tab is missing.");
         tab.click();
+        // Shot navigation schedules the tab and editor update together in rAF.
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (prompt.querySelector('.prompt-shot-row[aria-expanded="true"]')?.getAttribute("data-prompt-shot") !== id
+            || prompt.querySelector(".prompt-shot-content")?.getAttribute("data-shot-editor") !== id) {
+          throw Error("The requested Shot and its editor did not activate in the next frame.");
+        }
       };
       const selectedRow = () => prompt.querySelector('[data-hmb-image-selection-pending="source-2"]');
       if (!selectedRow()) throw Error("The original Shot should show its selected slot.");
-      switchTo(shotIds[1]);
+      await switchTo(shotIds[1]);
       if (selectedRow()) throw Error("Another Shot is displaying this Shot’s selected slot.");
       f.cards[2].click();
       await new Promise(resolve => setTimeout(resolve, 100));
-      switchTo(shotIds[0]);
+      await switchTo(shotIds[0]);
       if (selectedRow()) throw Error("A retained editor restored a stale selection after its source changed.");
     });
     await page.evaluate(() => {

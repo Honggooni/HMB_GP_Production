@@ -26,9 +26,10 @@ const root = process.env.HMB_PICKER_WIDGET_ROOT || fileURLToPath(new URL("../../
 const source = fs.readFileSync(path.join(root, "widgets/HMBVideoPickerLibraryWidget_v032.js"));
 const html = `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#111}#widget{width:1600px;min-height:1200px}</style><div id="widget"></div><script type="module">
 import mount, * as widget from '/widget.js';
-window.widget=widget;window.mountPicker=(value)=>{
+window.widget=widget;window.mountPicker=(value,expanded=false)=>{
   window.controller?.cleanup();
   const old=document.getElementById('widget'), el=document.createElement('div');el.id='widget';old.replaceWith(el);
+  if(expanded)el.__hmbVideoPickerExpanded=true;
   window.publications=[];window.current=value;
   window.props=(next)=>({value:next,onChange:(state)=>window.publications.push(state)});
   window.controller=mount(el,window.props(value));
@@ -137,6 +138,36 @@ try {
   await page.waitForTimeout(600);
   assert.equal(await page.evaluate(() => window.widget.hmbNativeMayaBrowseSessionActive(document.getElementById("widget"))), false,
     "Focus return with no selected path must retire only its native browse session.");
+  const expandedFitReads = await page.evaluate(async (value) => {
+    const layoutReads = [];
+    const nativeFrame = window.requestAnimationFrame;
+    const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    let currentFrame = null;
+    window.requestAnimationFrame = (callback) => nativeFrame.call(window, (time) => {
+      currentFrame = time;
+      try { callback(time); } finally { currentFrame = null; }
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { ...offsetHeight, get() {
+      if (this.matches("#widget .app-header") && new Error().stack?.includes("hmbPickerInnerRequiredHeight")) {
+        layoutReads.push(currentFrame);
+      }
+      return offsetHeight.get.call(this);
+    } });
+    try {
+      window.mountPicker(value, true);
+      for (let i = 0; i < 6; i++) await new Promise(resolve => nativeFrame.call(window, resolve));
+      return layoutReads;
+    } finally {
+      window.requestAnimationFrame = nativeFrame;
+      Object.defineProperty(HTMLElement.prototype, "offsetHeight", offsetHeight);
+    }
+  }, bound);
+  assert.equal(expandedFitReads.filter(frame => frame === null).length, 1,
+    "Expanded remount must size the first paint once after applying the shell floor.");
+  const expandedFitFrames = expandedFitReads.filter(frame => frame !== null);
+  assert.ok(expandedFitFrames.length > 0, "The late allocator must still get a settled reconciliation.");
+  assert.equal(new Set(expandedFitFrames).size, expandedFitFrames.length,
+    "Expanded allocator reconciliation and the shared fit scheduler must not measure twice in one frame.");
   await page.evaluate(() => window.controller.cleanup());
   assert.equal(await page.evaluate(() => window.focusListeners.size), 0, "Teardown must remove all window-focus handlers.");
   await page.evaluate(() => { for (let n = 0; n < 5; n++) window.dispatchEvent(new Event("focus")); });

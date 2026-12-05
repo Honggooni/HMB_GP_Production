@@ -950,6 +950,108 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(gallery()["selected_image_id"], original_card)
         self.assertEqual(Path(self.node.parameter_output_values["IMAGE_OUT"].value).read_bytes(), PNG)
 
+    def test_gallery_admission_keeps_five_slots_across_native_requests_and_recovery(self):
+        gallery_name = "HMB_IMAGE_GENERATION_GALLERY"
+        labels = [f"Overlapping image {index}" for index in range(6)]
+        ids = [f"{index + 1:032x}" for index in range(9)]
+        for label in labels:
+            self.backend.create_barriers[label] = (threading.Event(), threading.Event())
+        self.backend.create_errors[labels[0]] = protocol.ImageGenerationError(
+            "Mock response lost after submit", submission_outcome_unknown=True)
+
+        def gallery():
+            return json.loads(self.node.get_parameter_value(gallery_name))
+
+        def generate(job_id):
+            return self.send(SetParameterValueRequest(node_name=self.node.name, parameter_name=gallery_name,
+                value=json.dumps({"schema": "hmb-image-gallery-action-v1", "action": "generate", "job_id": job_id})))
+
+        def button(name):
+            return SendNodeMessageRequest(node_name=self.node.name, optional_element_name=name,
+                message_type="on_click", message=None, broadcast_result=False)
+
+        def card(job_id):
+            return next((item for item in gallery()["jobs"] if item["id"] == job_id), {})
+
+        async def until(predicate):
+            async with asyncio.timeout(8):
+                while not predicate():
+                    await asyncio.sleep(0.01)
+
+        async def run_burst():
+            with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()):
+                try:
+                    initial = gallery()
+                    self.assertEqual(initial["generation_limit"], 5)
+                    self.assertEqual(initial["active_job_count"], 0)
+                    self.assertEqual(initial["gallery_runtime_id"], "")
+                    for index, label in enumerate(labels[:5]):
+                        self.node.set_parameter_value("prompt", label)
+                        if index == 4:
+                            self.send(button("generate_image"))
+                        else:
+                            generate(ids[index])
+                            self.assertEqual(card(ids[index])["state"], "generating")
+                    full = gallery()
+                    self.assertEqual(full["active_job_count"], 5)
+                    self.assertRegex(full["gallery_runtime_id"], r"^[a-f0-9]{32}$")
+                    self.assertGreater(full["gallery_revision"], initial["gallery_revision"])
+                    await until(lambda: all(self.backend.create_barriers[label][0].is_set() for label in labels[:5]))
+                    generate(ids[0])
+                    generate(ids[5])
+                    self.assertEqual(card(ids[5])["state"], "failed")
+                    self.assertIn("최대 5개", card(ids[5])["message"])
+                    denied = self.engine.handle_request(button("generate_image"))
+                    self.assertFalse(denied.succeeded())
+                    await self.node.aprocess()
+                    self.assertEqual(len(self.backend.created), 5)
+
+                    self.backend.create_barriers[labels[0]][1].set()
+                    await until(lambda: card(ids[0]).get("state") == "failed")
+                    self.assertEqual(gallery()["active_job_count"], 5)
+                    generate(ids[6])
+                    self.assertEqual(card(ids[6])["state"], "failed")
+                    self.assertEqual(len(self.backend.created), 5)
+
+                    self.backend.create_barriers[labels[1]][1].set()
+                    await until(lambda: ids[1] in gallery()["completed_job_ids"])
+                    self.assertEqual(gallery()["active_job_count"], 4)
+                    generate(ids[1])
+                    self.node.set_parameter_value("prompt", labels[5])
+                    generate(ids[7])
+                    self.assertEqual(gallery()["active_job_count"], 5)
+                    await until(self.backend.create_barriers[labels[5]][0].is_set)
+                    self.assertEqual(len(self.backend.created), 6)
+                finally:
+                    for _, release in self.backend.create_barriers.values():
+                        release.set()
+                    futures = [asyncio.wrap_future(future) for future in tuple(self.node._button_futures)]
+                    if futures:
+                        await asyncio.wait_for(asyncio.gather(*futures), 8)
+
+        asyncio.run(run_burst())
+        self.assertEqual(gallery()["active_job_count"], 1)
+        old_runtime_id = gallery()["gallery_runtime_id"]
+        self.node = self.reopen_options_node(self.node)
+        self.assertNotEqual(gallery()["gallery_runtime_id"], old_runtime_id)
+        self.assertEqual(json.loads(self.node.get_parameter_by_name(gallery_name).default_value)["gallery_runtime_id"], "")
+        self.assertEqual(gallery()["active_job_count"], 1)
+        self.assertEqual(card(ids[0])["state"], "interrupted")
+
+        async def recover():
+            with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()):
+                generate(ids[8])
+                self.assertEqual(card(ids[8])["state"], "generating")
+                self.assertFalse(card(ids[0]))
+                self.assertEqual(gallery()["active_job_count"], 1)
+                await until(lambda: ids[8] in gallery()["completed_job_ids"])
+
+        asyncio.run(recover())
+        self.assertEqual(gallery()["active_job_count"], 0)
+        self.assertEqual(self.backend.refreshed[-1], (ids[0], ids[0]))
+        self.assertEqual(len(self.backend.created), 6)
+        self.assertEqual(len(gallery()["images"]), 6)
+
     def test_completed_request_cannot_return_to_recovery_while_next_click_prepares(self):
         first_prompt = "Finish before the next submission"
         second_prompt = "Wait in capability lookup"
@@ -1086,7 +1188,9 @@ class PersonalImageNodeTests(unittest.TestCase):
         stopped_gallery = json.loads(after.pop(gallery))
         previous_jobs = {job["id"]: job for job in previous_gallery.pop("jobs")}
         stopped_jobs = {job["id"]: job for job in stopped_gallery.pop("jobs")}
-        self.assertEqual(stopped_gallery, {**previous_gallery, "busy": False})
+        self.assertEqual(stopped_gallery, {
+            **previous_gallery, "busy": False, "gallery_revision": previous_gallery["gallery_revision"] + 1,
+        })
         self.assertEqual(set(stopped_jobs), set(previous_jobs))
         for job_id, job in previous_jobs.items():
             if job["state"] == "generating":

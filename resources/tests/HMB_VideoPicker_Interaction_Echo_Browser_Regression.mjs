@@ -9,6 +9,15 @@ import { createRequire } from 'node:module';
 const source = fs.readFileSync(process.env.HMB_PICKER_TEST_ROOT
   ? path.join(process.env.HMB_PICKER_TEST_ROOT,'widgets/HMBVideoPickerLibraryWidget_v032.js')
   : new URL('../../widgets/HMBVideoPickerLibraryWidget_v032.js', import.meta.url), 'utf8');
+const instrumentedSource = source.replace('function normalize(value) {', `function normalize(value) {
+  if (window.previewNormalizationProbe) {
+    const calls = String(new Error().stack).split('\\n').slice(1, 5);
+    if (calls[1]?.includes('hmbVideoPickerPreviewDescriptor') && (
+      calls[2]?.includes('at descriptor ') || (calls[2]?.includes('hmbPatchVideoPickerPreviewDom') &&
+        /patchMountedPicker|patchPickerWorkspaceExperience/.test(calls[3] || ''))
+    )) window.previewNormalizationProbe.repeated++;
+  }`);
+assert.notEqual(instrumentedSource,source);
 const promptSource = fs.readFileSync(process.env.HMB_PROMPT_TEST_ROOT || process.env.HMB_PICKER_TEST_ROOT
   ? path.join(process.env.HMB_PROMPT_TEST_ROOT || process.env.HMB_PICKER_TEST_ROOT,'widgets/HMBPromptLibraryScopedBindingWidget.js')
   : new URL('../../widgets/HMBPromptLibraryScopedBindingWidget.js', import.meta.url), 'utf8');
@@ -73,7 +82,7 @@ window.observeViewport=()=>{
 window.ready=true;
 </script>`;
 const server = http.createServer((req,res)=>{
-  const js = req.url === '/widget.js' ? source : req.url === '/prompt.js' ? promptSource : '';
+  const js = req.url === '/widget.js' ? instrumentedSource : req.url === '/prompt.js' ? promptSource : '';
   res.setHeader('Content-Type',js?'text/javascript; charset=utf-8':'text/html; charset=utf-8');res.end(js || html);
 });
 await listenBrowserSafeLoopback(server);
@@ -955,6 +964,50 @@ try {
     await page.waitForFunction(()=>window.host.querySelector('.hmbvp')?.dataset.pickerView==='expanded');
     assert.equal(await page.locator('.hmbvp').getAttribute('data-picker-view'),'expanded');
   },true);
+  await check('Regional preview and controller reuse prepared state with five fully populated Shots',async()=>{
+    const result = await page.evaluate(async allShots => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const probe = window.previewNormalizationProbe = {repeated:0};
+      try {
+        const seen = [];
+        for (let index=0;index<allShots.length;index++) {
+          const shot = allShots[index];
+          const click = window.host.querySelector(`[data-picker-shot-activate="${shot}"]`);
+          click.click();
+          await frame(); await frame(); await frame();
+          const draft = structuredClone(window.live());
+          const authoritative = {...draft,state_writer:'python',message:`Fresh progress ${index}`,
+            state_revision:draft.state_revision+1};
+          window.controller.update(window.props(JSON.stringify(authoritative)));
+          const media = window.host.querySelector('#picker-video');
+          media?.dispatchEvent(new Event('timeupdate'));
+          const last = window.publications.at(-1);
+          seen.push({shot:window.active(),preview:window.viewportSnapshot(),
+            activeShotPublication:last?.active_picker_shot_uuid,mediaCount:last?.videos?.length});
+        }
+        return {repeated:probe.repeated,seen};
+      } finally {
+        delete window.previewNormalizationProbe;
+      }
+    },shots);
+    assert.equal(result.repeated,0,'Prepared states must not run the full workspace pass through the preview');
+    assert.deepEqual(result.seen.map(state=>state.shot),shots);
+    assert.deepEqual(result.seen.map(state=>state.activeShotPublication),shots);
+    assert.deepEqual(result.seen.map(state=>state.preview.uid),shots.map((_,index)=>`s${index+1}-a`));
+    assert.ok(result.seen.every(state=>state.mediaCount===50));
+  },(() => {
+    const value = fixture(true);
+    const originals = [...value.videos];
+    for (const [index,row] of value.picker_shots.entries()) {
+      const asset = originals[index*2];
+      for (const letter of 'cdefghij') {
+        const uid = `s${index+1}-${letter}`;
+        value.videos.push({...asset,video_uid:uid,source_uid:uid,video_path:`C:/fixture/${uid}.mp4`});
+        row.video_asset_uids.push(uid);
+      }
+    }
+    return value;
+  })());
   await check('Generate captures every selected Shot and current Maya file before state ACK',async()=>{
     for(const replaceFile of [false,true])for(const [index,shot] of shots.entries()) {
       const sceneFor=(i)=>replaceFile?`C:/replacement-${i+1}.mb`:`C:/loaded-on-shot-${i+1}.mb`;

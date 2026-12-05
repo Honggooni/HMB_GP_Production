@@ -983,6 +983,13 @@ try {
   const paintTargetValues = bindings => bindings.map(binding => binding ? `${binding.kind}:${binding.source_id}` : "");
   await openTargetCase("draft");
   assert.deepEqual(await visibleTargetValues(), paintTargetValues(commonFive));
+  const maskOptionState = index => common(index).locator('option[value="video:shot-mask"]').evaluate(option => ({
+    selected:option.selected, disabled:option.disabled,
+  }));
+  assert.deepEqual(await maskOptionState(0), {selected:false, disabled:true},
+    "A mask with every color already assigned is unavailable to a different target in the same scope");
+  assert.deepEqual(await maskOptionState(2), {selected:true, disabled:false});
+  assert.deepEqual(await maskOptionState(3), {selected:true, disabled:false});
   if (targetScreenshots) await card.screenshot({path:path.join(targetScreenshots,"sound-target-isolation-off-five.png")});
   await ranges.check();
   assert.equal(await ruler.locator("[data-sound-clip]").count(), 0);
@@ -1011,6 +1018,11 @@ try {
   assert.deepEqual(await visibleTargetValues(), paintTargetValues(commonFive));
   await ranges.check();
   assert.deepEqual(await visibleTargetValues(), ["", ""], "Five common targets create no selections or extra slots in either range");
+  const unselectedRangeOptions = range => rangeTarget(range).locator("option").evaluateAll(options =>
+    options.map(option => [option.value, option.textContent, option.selected, option.disabled]));
+  assert.deepEqual(await unselectedRangeOptions(0), await unselectedRangeOptions(1));
+  assert.ok((await unselectedRangeOptions(0)).some(([value, , selected, disabled]) =>
+    value === "video:shot-mask" && !selected && !disabled), "An untouched range can select the whole mask again");
   assert.equal(await rangeTarget(0,1).count(), 0);
   assert.equal(await rangeTarget(1,1).count(), 0);
   assert.equal(await speaker("track-1", "color", 0).count(), 0);

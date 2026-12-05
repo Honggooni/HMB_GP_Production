@@ -53,6 +53,99 @@ try{
   page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
   await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
+  const morph = await page.evaluate(() => {
+    const container = document.createElement('div');
+    container.innerHTML = `<div class="hmb-image-assets"><div class="asset-grid"><button id="discard" data-folder-key="repeat">Discard</button><button id="winner" data-folder-key="repeat">Winner</button><div id="old-id" data-folder-key="draft"><input data-search value="Saved"><input type="checkbox" checked></div></div></div>`;
+    const grid = container.querySelector('.asset-grid');
+    const [discard, winner, draft] = grid.children;
+    const search = draft.querySelector('[data-search]');
+    search.value = 'Unsaved';
+    window.api.hmbPatchImageAssetMarkup(container, `<div class="hmb-image-assets"><div class="asset-grid"><button>Plain</button><div data-folder-key="draft" id="new-id"><input data-search value="Updated"><input type="checkbox"></div><button data-folder-key="repeat" id="moved">Moved</button></div></div>`);
+    return {
+      unkeyedReplacement: grid.children[0] !== discard && !discard.parentNode && grid.children[0].textContent === 'Plain',
+      keyPrecedence: grid.children[1] === draft && draft.id === 'new-id',
+      lastDuplicateRetained: grid.children[2] === winner && winner.textContent === 'Moved',
+      currentInputRetained: draft.querySelector('[data-search]') === search && search.value === 'Unsaved',
+      checkboxUpdated: !draft.querySelector('[type="checkbox"]').checked,
+    };
+  });
+  assert.deepEqual(morph, {unkeyedReplacement:true,keyPrecedence:true,lastDuplicateRetained:true,currentInputRetained:true,checkboxUpdated:true});
+  const searchEchoPage = await browser.newPage({viewport:{width:1280,height:1080}});
+  searchEchoPage.on('pageerror',e=>errors.push(e.message));
+  await searchEchoPage.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
+  await searchEchoPage.goto(`http://127.0.0.1:${server.address().port}`);
+  await searchEchoPage.waitForFunction(()=>window.ready);
+  const searchEcho = await searchEchoPage.evaluate(full => {
+    window.boot(full,0);
+    const root = window.root;
+    const input = root.querySelector('[data-search]');
+    const deliver = (value,onChange) => window.wc.update({value,onChange});
+    const initialState = root.__hmbImageAssetLatestState;
+    input.focus();
+    input.value = 'ID-403';
+    input.setSelectionRange(3,3);
+    input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:'ID-403'}));
+    const descriptor = Object.getOwnPropertyDescriptor(Element.prototype,'innerHTML');
+    let wholePaints = 0;
+    Object.defineProperty(Element.prototype,'innerHTML',{...descriptor,set(markup) {
+      if (this.tagName === 'TEMPLATE' && markup.includes('<style') && markup.includes('data-hmb-library="image-asset"')) ++wholePaints;
+      descriptor.set.call(this,markup);
+    }});
+    let equivalent;
+    let stale;
+    let changed;
+    let writes = 0;
+    let committed = '';
+    let hostSearch = '';
+    let busy;
+    const hostSnapshot = structuredClone(full);
+    const latestCallback = value => {
+      ++writes;
+      const message = typeof value === 'string' ? JSON.parse(value) : value;
+      committed = (message.edits || message).search || '';
+    };
+    try {
+      for (let i = 0; i < 6; i++) deliver(structuredClone(hostSnapshot),latestCallback);
+      equivalent = {wholePaints,sameState:root.__hmbImageAssetLatestState === initialState,
+        sameInput:root.querySelector('[data-search]') === input,focused:document.activeElement === input,
+        draft:input.value,caret:input.selectionStart};
+      const older = structuredClone(hostSnapshot);
+      older.scan_revision -= 1;
+      older.assets[403].image_name = 'Stale title';
+      deliver(older,() => { throw Error('Stale host callback replaced the current callback'); });
+      stale = {wholePaints,sameState:root.__hmbImageAssetLatestState === initialState,
+        untouched:root.__hmbImageAssetLatestState.assets[403].image_name !== 'Stale title'};
+      const updated = structuredClone(hostSnapshot);
+      updated.assets[403].image_name = 'Updated title';
+      deliver(updated,latestCallback);
+      changed = {wholePaints,newState:root.__hmbImageAssetLatestState !== initialState,
+        title:root.__hmbImageAssetLatestState.assets[403].image_name,draft:input.value,hostDraftUntouched:updated.search === ''};
+      input.dispatchEvent(new Event('change',{bubbles:true}));
+      input.blur();
+      const canonical = {...updated,search:'ID-405',ui_edit_revision:root.__hmbImageAssetLatestState.ui_edit_revision + 1};
+      deliver(canonical,latestCallback);
+      hostSearch = root.__hmbImageAssetLatestState.search;
+      input.value = 'ID-406';
+      input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:'ID-406'}));
+      window.api.hmbSetImageAssetBusy(root,true,'Refreshing');
+      const beforeBusy = wholePaints;
+      deliver(structuredClone(canonical),latestCallback);
+      busy = {wholePaints:wholePaints-beforeBusy,cleared:root.__hmbImageAssetBusy === false,draft:input.value};
+    } finally {
+      Object.defineProperty(Element.prototype,'innerHTML',descriptor);
+      window.wc.cleanup();
+      window.bc.cleanup();
+    }
+    return {equivalent,stale,changed,writes,committed,hostSearch,busy};
+  },{...state,assets:state.assets.slice(0,666)});
+  await searchEchoPage.close();
+  assert.deepEqual(searchEcho,{
+    equivalent:{wholePaints:0,sameState:true,sameInput:true,focused:true,draft:'ID-403',caret:3},
+    stale:{wholePaints:0,sameState:true,untouched:true},
+    changed:{wholePaints:1,newState:true,title:'Updated title',draft:'ID-403',hostDraftUntouched:true},
+    writes:1,committed:'ID-403',hostSearch:'ID-405',
+    busy:{wholePaints:1,cleared:true,draft:'ID-406'},
+  });
   await page.evaluate(state=>window.boot(state),state);
   assert.equal(await page.locator('[data-asset-key]').count(),0);
   assert.equal(await page.locator('[data-folder-prompt]').count(),1);
@@ -64,6 +157,50 @@ try{
   await page.evaluate(()=>window.answer(window.requests[0]));
   await page.waitForFunction(()=>window.root.__hmbImageAssetLatestState.catalog_page);
   assert.ok(await page.evaluate(()=>window.root.__hmbImageAssetLatestState.assets.length<=82));
+  assert.equal(await page.evaluate(()=>{
+    const original=window.root.__hmbImageAssetLatestState;
+    const view=structuredClone(original);
+    view.selected_folder_path='BG';
+    const probe=document.createElement('div');
+    probe.innerHTML='<div class="asset-grid"></div>';
+    probe.__hmbImageAssetIndexedState=view;
+    probe.__hmbImageAssetIndexedAssets=view.assets;
+    const paint=()=>window.api.hmbReconcileImageAssetCatalog(probe,view,{paintOnly:true,browseOnly:true});
+    paint();
+    const card=probe.querySelector('[data-asset-key]');
+    if(!card) return false;
+    const key=card.dataset.assetKey;
+    const asset=view.assets.find(row=>row.asset_library_id===key);
+    const failure=Object.getOwnPropertySymbols(original.assets.find(row=>row.asset_library_id===key))
+      .find(symbol=>symbol.description==='hmbImageAssetThumbnailFailed');
+    if(!asset || !failure) return false;
+    const matchesFreshRender=()=>{
+      paint();
+      const template=document.createElement('template');
+      template.innerHTML=window.api.hmbRenderImageAssetGrid(view,80,0,true).markup;
+      const updated=probe.querySelector(`[data-asset-key="${key}"]`);
+      const expected=template.content.querySelector(`[data-asset-key="${key}"]`);
+      return updated===card && updated.isEqualNode(expected);
+    };
+    asset.thumbnail_url='';
+    asset[failure]=true;
+    if(!matchesFreshRender() || !card.querySelector('[data-thumbnail-failed="true"]')) return false;
+    asset.thumbnail_url='data:image/png;base64,updated';
+    asset[failure]=false;
+    if(!matchesFreshRender() || !card.querySelector('img[src="data:image/png;base64,updated"]')) return false;
+    view.language='ko';
+    view.taxonomy={...view.taxonomy,labels:{ko:{[asset.image_main_type]:'Updated type label'}}};
+    const site='site-'+ 'a'.repeat(32);
+    asset.relative_path=`site:${site}/BG/image.png`;
+    view.site_settings={links:[{id:site,label:'Initial site label'}]};
+    if(!matchesFreshRender() || !card.textContent.includes('Initial site label')) return false;
+    view.site_settings.links[0].label='Updated site label';
+    if(!matchesFreshRender() || !card.textContent.includes('Updated site label')) return false;
+    view.catalog_page.query='new search metadata';
+    if(!matchesFreshRender() || !card.hidden) return false;
+    asset.image_name='New search metadata';
+    return matchesFreshRender() && !card.hidden && card.dataset.searchText.includes('new search metadata');
+  }),true,'Reused cards match a fresh render after thumbnail, language, location, and search metadata changes');
   const clickSelection=async(id,selected)=>{
     const writes=await page.evaluate(()=>window.writes.length);
     await page.locator(`[data-asset-key="${id}"]`).click();

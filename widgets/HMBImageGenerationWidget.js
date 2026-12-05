@@ -59,9 +59,13 @@ function readImageGenerationUI(props) {
   return value && typeof value === "object" ? value : null;
 }
 
-/** Native SDK parameters own generation and its enabled state. */
 const mountedHeaders = new WeakMap();
 const generateParameter = '[data-parameter-name="generate_image"][data-param-node]';
+const galleryParameter = '[data-parameter-name="HMB_IMAGE_GENERATION_GALLERY"][data-param-node]';
+const imageGenerationNode = ".react-flow__node[data-id]";
+const imageGenerationControl = Symbol.for("hmb.image-generation.control");
+const imageGenerationCapacityEvent = "hmb-image-generation-capacity";
+const imageGenerationAcknowledgementMs = 30_000;
 
 function reserveWidgetHeight(element, height) {
   const size = `${height}px`;
@@ -173,24 +177,35 @@ function hmbNativeStockSafetyImplementation(element, props) {
     const row = node?.querySelector(generateParameter);
     return row?.closest(".react-flow__node") === node ? row.querySelector("button") : null;
   };
+  const awaitingGallery = controller => !controller
+    && node?.querySelector(galleryParameter)?.closest(".react-flow__node") === node;
   const observer = win?.MutationObserver;
   const generationState = observer ? new observer(() => syncGenerate()) : null;
   function syncGenerate() {
-    const next = element.closest(".react-flow__node[data-id]");
+    const next = element.closest(imageGenerationNode);
     if (node !== next) {
       generationState?.disconnect();
+      node?.removeEventListener(imageGenerationCapacityEvent, syncGenerate);
       node = next;
+      node?.addEventListener(imageGenerationCapacityEvent, syncGenerate);
       if (node) generationState?.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
     }
     const original = nativeGenerate();
+    const controller = node?.[imageGenerationControl];
     if (generate.hidden !== !original) generate.hidden = !original;
-    const disabled = !original || original.disabled;
+    const disabled = !original || original.disabled || controller?.disabled === true || awaitingGallery(controller);
     if (generate.disabled !== disabled) generate.disabled = disabled;
+    const title = controller?.full ? `동시 생성은 최대 ${controller.limit}개입니다.` : "이미지 생성";
+    if (generate.title !== title) generate.title = title;
   }
   generate.addEventListener("click", event => {
     event.stopPropagation();
     const original = nativeGenerate();
-    if (original && !original.disabled) original.click();
+    if (!original || original.disabled) return;
+    const controller = node?.[imageGenerationControl];
+    if (controller?.disabled || awaitingGallery(controller)) return;
+    if (controller?.managed) controller.start();
+    else original.click();
   });
   syncGenerate();
   const state = { active: true, header, handle: null };
@@ -205,6 +220,7 @@ function hmbNativeStockSafetyImplementation(element, props) {
       if (!state.active) return;
       state.active = false;
       generationState?.disconnect();
+      node?.removeEventListener(imageGenerationCapacityEvent, syncGenerate);
       nativeHeader.cleanup();
       if (header.parentNode === element) header.remove();
       if (mountedHeaders.get(element) === state) {
@@ -436,10 +452,96 @@ function mountImageGenerationGallery(element, props) {
   let lastValue;
   let currentProps = props;
   let latestAction = 0;
+  let snapshot;
+  let runtimeId = "";
+  const retiredRuntimes = new Set();
+  const localJobs = new Map();
+  let ownerNode = null;
+  let lastCapacity = "";
+  const win = doc.defaultView;
+
+  const generation = {
+    get limit() {
+      const limit = snapshot?.generation_limit;
+      return Number.isInteger(limit) && limit > 0 ? Math.min(limit, 5) : 0;
+    },
+    get managed() { return this.limit !== 0; },
+    get full() {
+      if (!this.managed) return false;
+      const jobs = Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
+      const confirmed = Number.isInteger(snapshot.active_job_count) ? Math.max(0, snapshot.active_job_count)
+        : jobs.filter(job => job?.state === "generating" || job?.state === "queued").length;
+      const pending = [...localJobs.values()].filter(job => job.state === "generating").length;
+      return confirmed + pending >= this.limit;
+    },
+    get disabled() {
+      return !snapshot || this.managed && (this.full || currentProps?.disabled === true
+        || currentProps?.locked === true || typeof currentProps?.onChange !== "function");
+    },
+    start: startGeneration,
+  };
+
+  function notifyCapacity(node) {
+    node?.dispatchEvent(new win.Event(imageGenerationCapacityEvent));
+  }
+
+  function detachGeneration() {
+    if (ownerNode?.[imageGenerationControl] === generation) {
+      delete ownerNode[imageGenerationControl];
+      notifyCapacity(ownerNode);
+    }
+    ownerNode = null;
+    lastCapacity = "";
+  }
+
+  function syncGeneration() {
+    const node = element.closest(imageGenerationNode);
+    if (node !== ownerNode) {
+      detachGeneration();
+      ownerNode = node;
+      if (node) node[imageGenerationControl] = generation;
+    }
+    const capacity = `${generation.limit}:${generation.full}:${generation.disabled}`;
+    if (capacity !== lastCapacity) {
+      lastCapacity = capacity;
+      notifyCapacity(ownerNode);
+    }
+  }
+
+  function clearLocalJob(id) {
+    win.clearTimeout(localJobs.get(id)?.timer);
+    localJobs.delete(id);
+  }
+
+  function failLocalJob(id, state, message) {
+    const job = localJobs.get(id);
+    if (!active || job?.state !== "generating") return;
+    win.clearTimeout(job.timer);
+    localJobs.set(id, {id, state, message});
+    const terminal = [...localJobs.values()].filter(entry => entry.state !== "generating");
+    for (const entry of terminal.slice(0, -16)) clearLocalJob(entry.id);
+    paintLocalJobs();
+  }
+
+  function startGeneration() {
+    if (!active || !generation.managed || generation.disabled) return;
+    const id = Array.from(win.crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+    const timer = win.setTimeout(() => failLocalJob(id, "interrupted", "생성 요청 확인이 지연됐습니다."), imageGenerationAcknowledgementMs);
+    localJobs.set(id, {id, state: "generating", timer});
+    paintLocalJobs();
+    const fail = () => failLocalJob(id, "failed", "이미지 생성 요청을 보내지 못했습니다.");
+    try {
+      const result = sendGalleryCommand({schema: "hmb-image-gallery-action-v1", action: "generate", job_id: id});
+      Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
+    } catch { fail(); }
+  }
+
+  function sendGalleryCommand(payload) {
+    return currentProps.onChange(JSON.stringify(payload));
+  }
 
   function sendAction(payload, canvas) {
     const action = ++latestAction;
-    const win = doc.defaultView;
     let dropSelection;
     const fail = () => {
       if (dropSelection) win?.__hmbCancelImageCanvasDrop?.(dropSelection);
@@ -450,7 +552,7 @@ function mountImageGenerationGallery(element, props) {
     try {
       if (typeof currentProps?.onChange !== "function") return fail();
       if (canvas) dropSelection = win?.__hmbBeginImageCanvasDrop?.(canvas);
-      const result = currentProps.onChange(JSON.stringify({...payload, drop_selection: dropSelection}));
+      const result = sendGalleryCommand({...payload, drop_selection: dropSelection});
       Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
     } catch { fail(); }
   }
@@ -606,39 +708,39 @@ function mountImageGenerationGallery(element, props) {
     return {...entry, tile, select};
   }
 
-  function update(nextProps) {
-    if (!active) return;
-    currentProps = nextProps;
-    carrierHeight.apply();
-    if (nextProps?.value === lastValue) return;
-    const data = readImageGenerationUI(nextProps);
-    if (data?.kind !== "gallery" || !Array.isArray(data.images)) return;
-    lastValue = nextProps.value;
-    selectedImageId = typeof data.selected_image_id === "string" ? data.selected_image_id : "";
-    selectionExplicit = data.selection_explicit === true;
-    const retained = new Set();
-    const retainedJobs = new Set();
-    let cursor = rail.firstElementChild;
-    for (const job of Array.isArray(data.jobs) ? data.jobs : []) {
+  function paintJobCards() {
+    const visible = new Map();
+    const jobs = Array.isArray(snapshot?.jobs) ? snapshot.jobs : [];
+    for (const job of [...jobs, ...localJobs.values()]) {
       const id = job?.id;
       // Older gallery snapshots used a separate queued state for accepted jobs.
       const wasQueued = job?.state === "queued";
       const state = wasQueued ? "generating" : job?.state;
-      if (typeof id !== "string" || !id || retainedJobs.has(id) || !Object.hasOwn(imageJobLabels, state)) continue;
-      retainedJobs.add(id);
+      if (typeof id !== "string" || !id || visible.has(id) || !Object.hasOwn(imageJobLabels, state)) continue;
+      const message = !wasQueued && typeof job.message === "string" && job.message !== imageJobLabels[state] ? job.message : "";
+      visible.set(id, {state, message});
+    }
+    let cursor = rail.firstElementChild;
+    let last = null;
+    // Keep click order even when the engine acknowledges later requests first.
+    const order = generation.managed ? new Set([...jobCards.keys(), ...visible.keys()]) : visible.keys();
+    for (const id of order) {
+      const job = visible.get(id);
+      if (!job) continue;
+      const {state, message} = job;
       let record = jobCards.get(id);
       if (!record) {
         const card = doc.createElement("div");
         const label = doc.createElement("strong");
         const details = doc.createElement("span");
         card.className = "hmb-image-generation-gallery__job";
+        card.dataset.jobId = id;
         card.setAttribute("role", "status");
         details.className = "hmb-image-generation-gallery__job-details";
         card.append(label, details);
         record = {card, label, details};
         jobCards.set(id, record);
       }
-      const message = !wasQueued && typeof job.message === "string" && job.message !== imageJobLabels[state] ? job.message : "";
       if (record.card.dataset.state !== state) record.card.dataset.state = state;
       if (record.label.textContent !== imageJobLabels[state]) record.label.textContent = imageJobLabels[state];
       if (record.details.textContent !== message) record.details.textContent = message;
@@ -646,7 +748,57 @@ function mountImageGenerationGallery(element, props) {
       record.card.title = message;
       if (record.card !== cursor) rail.insertBefore(record.card, cursor);
       cursor = record.card.nextElementSibling;
+      last = record.card;
     }
+    for (const [id, record] of jobCards) {
+      if (visible.has(id)) continue;
+      record.card.remove();
+      jobCards.delete(id);
+    }
+    return last ? last.nextElementSibling : rail.firstElementChild;
+  }
+
+  function updateEmpty() {
+    rail.hidden = tiles.size + jobCards.size === 0;
+    empty.hidden = !rail.hidden;
+    empty.textContent = snapshot?.busy ? "첫 이미지를 생성 중…" : "아직 생성한 이미지가 없습니다.";
+  }
+
+  function paintLocalJobs() {
+    paintJobCards();
+    updateEmpty();
+    syncGeneration();
+  }
+
+  function update(nextProps) {
+    if (!active) return;
+    carrierHeight.apply();
+    const data = nextProps?.value === lastValue ? null : readImageGenerationUI(nextProps);
+    if (data?.kind !== "gallery" || !Array.isArray(data.images)) {
+      currentProps = nextProps;
+      syncGeneration();
+      return;
+    }
+    const nextRuntime = typeof data.gallery_runtime_id === "string" ? data.gallery_runtime_id : "";
+    if (runtimeId && !nextRuntime) return;
+    if (nextRuntime && retiredRuntimes.has(nextRuntime)) return;
+    if (nextRuntime && nextRuntime === runtimeId && data.gallery_revision < snapshot?.gallery_revision) return;
+    if (nextRuntime && nextRuntime !== runtimeId) {
+      if (runtimeId) {
+        retiredRuntimes.add(runtimeId);
+        for (const id of localJobs.keys()) clearLocalJob(id);
+      }
+      runtimeId = nextRuntime;
+    }
+    currentProps = nextProps;
+    lastValue = nextProps.value;
+    snapshot = data;
+    for (const job of Array.isArray(data.jobs) ? data.jobs : []) clearLocalJob(job?.id);
+    for (const id of Array.isArray(data.completed_job_ids) ? data.completed_job_ids : []) clearLocalJob(id);
+    selectedImageId = typeof data.selected_image_id === "string" ? data.selected_image_id : "";
+    selectionExplicit = data.selection_explicit === true;
+    const retained = new Set();
+    let cursor = paintJobCards();
     for (const image of data.images) {
       if (typeof image?.id !== "string" || !image.id || retained.has(image.id)) continue;
       const entry = {id: image.id, url: galleryImageURL(image.url), name: String(image.name || "생성 이미지")};
@@ -672,17 +824,11 @@ function mountImageGenerationGallery(element, props) {
       record.tile.remove();
       tiles.delete(id);
     }
-    for (const [id, record] of jobCards) {
-      if (retainedJobs.has(id)) continue;
-      record.card.remove();
-      jobCards.delete(id);
-    }
     orderedImageIds = [...retained];
     if (previewedImageId && !retained.has(previewedImageId)) viewer.close();
     else if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
-    rail.hidden = retained.size + retainedJobs.size === 0;
-    empty.hidden = !rail.hidden;
-    empty.textContent = data.busy ? "첫 이미지를 생성 중…" : "아직 생성한 이미지가 없습니다.";
+    updateEmpty();
+    syncGeneration();
     count.textContent = `${retained.size}장`;
   }
   const handle = {
@@ -690,6 +836,8 @@ function mountImageGenerationGallery(element, props) {
     cleanup() {
       if (!active) return;
       active = false;
+      detachGeneration();
+      for (const id of localJobs.keys()) clearLocalJob(id);
       drag.cleanup();
       if (viewer.open) viewer.close();
       gallery.remove();

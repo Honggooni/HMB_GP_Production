@@ -199,11 +199,6 @@ assert.equal(
   "function",
   "compact transition/delete must expose exact expanded host-row restoration",
 );
-assert.equal(
-  typeof picker.hmbInstallVideoPickerExpandedHostReconciliation,
-  "function",
-  "expanded mount must expose settled reconciliation for allocator rewrites and branch replacement",
-);
 
 const fixture = expandedAllocatorFixture();
 const broadSnapshots = new Map([
@@ -571,8 +566,8 @@ assert.match(
 );
 assert.match(
   widgetSource,
-  /hmbInstallVideoPickerExpandedHostReconciliation\(\s*container,\s*\(\) => \{\s*applyPickerFitNow\(true\);[\s\S]*?activeCleanup,\s*\)/,
-  "the live factory must install settled allocator reconciliation in its cleanup scope",
+  /schedulePickerFit\(true, true\);\s*container\.__hmbVideoPickerControllerUpdate/,
+  "the live factory must reconcile the late allocator through the shared settled fit frame",
 );
 
 console.log("HMB VideoPicker expanded exact host-row propagation regression: PASS");

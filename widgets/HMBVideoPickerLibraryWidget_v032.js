@@ -8483,65 +8483,6 @@ export function hmbApplyVideoPickerExpandedHostHeightPropagation(
   return rowHeight;
 }
 
-// Keep one settled post-mount reconciliation for Editor builds that finish the
-// adaptive parameter layout after the raw widget controller has mounted. Do
-// not persistently observe React Flow or allocator-owned geometry: React writes
-// those nodes during its own render, and answering every write with another HMB
-// style transaction creates the React #185 update-depth ping-pong. Subsequent
-// legitimate changes enter through widget props, view transitions, or explicit
-// pointer-resize boundaries and schedule their own bounded fit pass.
-export function hmbInstallVideoPickerExpandedHostReconciliation(
-  container,
-  reconcileHostLayout,
-  cleanupList = [],
-) {
-  if (!container || typeof reconcileHostLayout !== "function") return () => {};
-  const ownerView = container.ownerDocument?.defaultView
-    || (typeof window !== "undefined" ? window : null);
-  const requestFrame = typeof ownerView?.requestAnimationFrame === "function"
-    ? ownerView.requestAnimationFrame.bind(ownerView)
-    : (typeof requestAnimationFrame === "function"
-      ? requestAnimationFrame
-      : (callback) => setTimeout(callback, 0));
-  const cancelFrame = typeof ownerView?.cancelAnimationFrame === "function"
-    ? ownerView.cancelAnimationFrame.bind(ownerView)
-    : (typeof cancelAnimationFrame === "function"
-      ? cancelAnimationFrame
-      : (handle) => clearTimeout(handle));
-  let disposed = false;
-  let firstFrame = 0;
-  let secondFrame = 0;
-
-  const cancelPending = () => {
-    if (firstFrame) cancelFrame(firstFrame);
-    if (secondFrame) cancelFrame(secondFrame);
-    firstFrame = 0;
-    secondFrame = 0;
-  };
-  const run = () => {
-    secondFrame = 0;
-    if (
-      disposed
-      || container.__hmbVideoPickerExpanded !== true
-      || hmbVideoPickerIsHostMeasurementClone(container)
-    ) return false;
-    reconcileHostLayout();
-    return true;
-  };
-  firstFrame = requestFrame(() => {
-    firstFrame = 0;
-    if (disposed) return;
-    secondFrame = requestFrame(run);
-  });
-  const cleanup = () => {
-    if (disposed) return;
-    disposed = true;
-    cancelPending();
-  };
-  if (Array.isArray(cleanupList)) cleanupList.push(cleanup);
-  return cleanup;
-}
-
 export function hmbRestoreVideoPickerCompactTailReclaim(container) {
   const record = hmbVideoPickerCompactTailReclaims.get(container) || null;
   if (!record) return false;
@@ -10934,7 +10875,10 @@ export function hmbPatchVideoPickerShotWorkspace(
 }
 
 export function hmbVideoPickerPreviewDescriptor(stateValue, container = null) {
-  const state = normalize(stateValue);
+  return hmbVideoPickerPreviewDescriptorNormalized(normalize(stateValue), container);
+}
+
+function hmbVideoPickerPreviewDescriptorNormalized(state, container) {
   const toolPreview = hmbPickerToolsOverride(state, container);
   if (toolPreview?.empty) return { kind: "empty", uid: "", url: "", videoUid: "", tool: toolPreview.active_tool };
   if (toolPreview?.path) return { kind: "video", uid: toolPreview.uid, url: videoSourceUrl(toolPreview.path), videoUid: toolPreview.uid };
@@ -11114,11 +11058,15 @@ export function hmbStageVideoPickerSnapshotImage(container, snapshotUrl) {
   return true;
 }
 
+const HMB_PICKER_NORMALIZED_PREVIEW = Symbol();
+
 export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.en, options = {}) {
   const stage = container?.querySelector?.(".compact-preview") || container?.querySelector?.(".viewport-stage");
   const ownerDocument = stage?.ownerDocument || (typeof document !== "undefined" ? document : null);
   if (!stage || !ownerDocument?.createElement) return null;
-  const descriptor = hmbVideoPickerPreviewDescriptor(stateValue, container);
+  const descriptor = options[HMB_PICKER_NORMALIZED_PREVIEW] === true
+    ? hmbVideoPickerPreviewDescriptorNormalized(stateValue, container)
+    : hmbVideoPickerPreviewDescriptor(stateValue, container);
   const status = stage.querySelector?.("#picker-preview-load-status");
   let video = stage.querySelector?.("#picker-video");
   let snapshot = stage.querySelector?.("#picker-snapshot-image");
@@ -11283,7 +11231,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     return TEXT[liveState.language] || TEXT.ko;
   };
   const context = () => hmbVideoPickerMediaFrameContext(liveState, container);
-  const descriptor = () => hmbVideoPickerPreviewDescriptor(liveState, container);
+  const descriptor = () => hmbVideoPickerPreviewDescriptorNormalized(liveState, container);
   const currentVideo = () => container.querySelector?.("#picker-video") || null;
   const ownsExpandedMedia = (media) => (
     !disposed
@@ -13608,12 +13556,9 @@ function hmbNativeUiImplementation(container, props) {
     pickerExpanded,
     fixedTopActiveShot?.workspace_uuid || "",
   );
-  // Give the first paint a complete, top-anchored picker frame. The full node
-  // fit runs after the host has finished mounting its native parameter rows.
   concealNativeMayaPicker(container);
   if (pickerExpanded) {
     hmbSetVideoPickerNativeResizeLocked(container, false);
-    hmbApplyPickerHostSizing(container, hmbPickerInnerRequiredHeight(container));
   } else {
     // Compact mode owns one exact ImageAsset-style automatic height; the
     // native NodeResizer is hidden so manual shell geometry cannot corrupt it.
@@ -14336,11 +14281,7 @@ function hmbNativeUiImplementation(container, props) {
           }
           installCompactModeInteractions();
           patchMountedPicker(liveProps);
-          const compactContentHeight = hmbApplyVideoPickerCompactHostSizing(
-            container,
-            liveProps.value,
-          );
-          hmbApplyVideoPickerCompactGeometry(container, compactContentHeight);
+          hmbReconcileVideoPickerCompactGeometry(container, liveProps.value);
           hmbSetVideoPickerNativeResizeLocked(container, true);
           hmbSyncVideoPickerHostMeasurement(container, liveProps.value, false);
           container.__hmbScheduleVideoPickerCompactHostSizing?.(liveProps.value);
@@ -14621,7 +14562,7 @@ function hmbNativeUiImplementation(container, props) {
     );
     hmbApplyPickerShotFeedbackNormalized(container, nextState, nextTr, locked);
     hmbReconcileVideoPickerCards(container, nextState, nextTr, immediateMediaLocked);
-    hmbPatchVideoPickerPreviewDom(container, nextState, nextTr);
+    hmbPatchVideoPickerPreviewDom(container, nextState, nextTr, { [HMB_PICKER_NORMALIZED_PREVIEW]: true });
     const sceneChanged = patchSceneInput(nextState, true);
     if (liveExpanded && sceneChanged) {
       applyImmediateCommandUi(nextState);
@@ -15027,7 +14968,7 @@ function hmbNativeUiImplementation(container, props) {
     );
     hmbApplyPickerShotFeedbackNormalized(container, visibleState, nextTr, nextLocked);
     hmbReconcileVideoPickerCards(container, visibleState, nextTr, immediateMediaLocked);
-    hmbPatchVideoPickerPreviewDom(container, visibleState, nextTr);
+    hmbPatchVideoPickerPreviewDom(container, visibleState, nextTr, { [HMB_PICKER_NORMALIZED_PREVIEW]: true });
     patchSceneInput(visibleState);
     applyImmediateCommandUi(visibleState);
     const root = container.querySelector?.(".hmbvp");
@@ -16836,6 +16777,8 @@ function hmbNativeUiImplementation(container, props) {
   let nativeNodeResizeFrame = 0;
   let nativeNodeResizeFinalize = false;
   let nativeNodeResizeSession = null;
+  const nativeResizeOwnsFit = () => container.__hmbVideoPickerExpanded === true
+    && (nativeNodeResizeActive || nativeNodeResizeFinalize);
   const applyPickerFitNow = (forceHostReconcile = false) => {
     if (disposed || resizeApplying || pointerInteractionActive) return false;
     if (
@@ -16891,7 +16834,7 @@ function hmbNativeUiImplementation(container, props) {
         hmbPlaceVideoPickerCards(parent, cards, protectedCard);
       }
       pendingCardOrders.clear();
-      if (pickerFitRequested) {
+      if (pickerFitRequested && !nativeResizeOwnsFit()) {
         const force = forcePickerFit;
         pickerFitRequested = forcePickerFit = false;
         applyPickerFitNow(force);
@@ -16902,8 +16845,14 @@ function hmbNativeUiImplementation(container, props) {
     } : apply);
   };
   const schedulePickerFit = (settle = false, forceHostReconcile = false) => {
-    pickerFitRequested = true;
     forcePickerFit ||= forceHostReconcile;
+    if (nativeResizeOwnsFit()) {
+      // Native resize already measures and repairs the Picker. Keep any
+      // forced allocator reconciliation for the settled fit after release.
+      if (!nativeNodeResizeFrame) scheduleNativeNodeResizeRepair();
+      return;
+    }
+    pickerFitRequested = true;
     schedulePickerLayout(settle);
   };
   const queuePickerCardOrder = (parent, cards) => {
@@ -16994,8 +16943,8 @@ function hmbNativeUiImplementation(container, props) {
   };
 
   if (pickerExpanded) {
-    // One explicit mount boundary may establish the authored minimum. Never
-    // repeat this from ResizeObserver-driven fit passes.
+    // Size the first expanded paint after the shell's authored floor is set.
+    // ResizeObserver-driven fits must never write that floor again.
     hmbApplyVideoPickerExpandedGeometryFloor(container, { force: true });
     const measuredInnerHeight = hmbPickerInnerRequiredHeight(container);
     hmbApplyPickerHostSizing(container, measuredInnerHeight);
@@ -17021,14 +16970,6 @@ function hmbNativeUiImplementation(container, props) {
       }
     }
   } catch (_error) {}
-
-  hmbInstallVideoPickerExpandedHostReconciliation(
-    container,
-    () => {
-      applyPickerFitNow(true);
-    },
-    activeCleanup,
-  );
 
   const pauseFitDuringPointer = (event) => {
     const target = event?.target;
@@ -17103,7 +17044,9 @@ function hmbNativeUiImplementation(container, props) {
     nativeNodeResizeFrame = 0;
     nativeNodeResizeFinalize = false;
   });
-  schedulePickerFit(true);
+  // Late native rows share the settled fit with Picker updates. Observing
+  // allocator styles would cause React/HMB to repeatedly overwrite each other.
+  schedulePickerFit(true, true);
   container.__hmbVideoPickerControllerUpdate = (nextProps) => {
     nextProps = hmbPickerShotStatusProps(container, nextProps || {}, latestPickerBackendRevision);
     // An ACK belongs to the raw backend receipt, not the protected media

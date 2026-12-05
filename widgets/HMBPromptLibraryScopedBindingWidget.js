@@ -5516,12 +5516,12 @@ export function hmbCommitLocalPromptStructure(container, props, state, remount, 
   };
   let committedState = state;
   if (typeof paint === "function") {
-    const activatedPreparedView = paint(state) === true;
+    paint(state);
     try {
-      if (activatedPreparedView && navigationOnly) {
+      if (navigationOnly) {
         // The inactive documents are already immutable strings. Keep the
         // rollback checkpoint independent of later edits without escaping
-        // every archived document again on each navigation click.
+        // every archived document again, including before a first visit.
         const { shot_documents: documents, ...body } = state;
         container.__hmbPromptLastPaintedValue = { body: JSON.stringify(body), documents: { ...documents } };
       } else container.__hmbPromptLastPaintedValue = JSON.stringify(state);
@@ -7532,16 +7532,34 @@ export function hmbRenderPromptSoundSources(state) {
     const name = shortLabel(source);
     labelCounts.set(name, (labelCounts.get(name) || 0) + 1);
   }
-  const speakerOptions = (speakerKey, used) => speakerGroups.map(([label, candidates]) => {
-    const options = candidates.map(candidate => {
+  const speakerOptionGroups = speakerGroups.map(([label, candidates]) => [
+    label,
+    candidates.map(candidate => {
       const key = hmbSoundSpeakerSourceKey(candidate);
       const name = shortLabel(candidate);
       const displayName = labelCounts.get(name) > 1 ? candidate.label : name;
-      const taken = hmbSoundSpeakerSourceTaken(candidate, used);
-      return `<option value="${escapeHtml(key)}"${key === speakerKey ? " selected" : taken ? " disabled" : ""}>${escapeHtml(displayName || label)}</option>`;
+      return {
+        key,
+        uncoloredKey: hmbSoundSpeakerBindingKey(candidate),
+        colorKeys: candidate.colors.map(color => hmbSoundSpeakerBindingKey(candidate, color)),
+        prefix: `<option value="${escapeHtml(key)}"`,
+        suffix: `>${escapeHtml(displayName || label)}</option>`,
+      };
+    }),
+  ]);
+  const renderSpeakerOptions = (speakerKey, used) => speakerOptionGroups.map(([label, candidates]) => {
+    const options = candidates.map(({ key, uncoloredKey, colorKeys, prefix, suffix }) => {
+      const attribute = key === speakerKey ? " selected"
+        : used.has(uncoloredKey) || (colorKeys.length > 0 && colorKeys.every(colorKey => used.has(colorKey)))
+          ? " disabled" : "";
+      return prefix + attribute + suffix;
     }).join("");
     return `<optgroup label="${label}">${options}</optgroup>`;
   }).join("");
+  let unselectedSpeakerOptions;
+  const speakerOptions = (speakerKey, used) => !speakerKey && used.size === 0
+    ? (unselectedSpeakerOptions ??= renderSpeakerOptions("", used))
+    : renderSpeakerOptions(speakerKey, used);
   const optionList = (values, current, labels) => values.map(value => `<option value="${escapeHtml(value)}"${value === current ? " selected" : ""}>${escapeHtml(labels?.[value] || value)}</option>`).join("");
   const markup = rows.map((source, index) => {
     const row = { ...source, ...state.sound_overlays?.[source.instance_id] };
@@ -9461,10 +9479,6 @@ export function hmbPatchPromptDashboard(container, markup, replaceEditor = false
       currentPart.innerHTML = nextPart.innerHTML;
     }
   }
-  // Capture the staged sections before Shot reconciliation retains the live
-  // editor and detaches its staged counterpart. Otherwise the subsequent query
-  // sees no new groups and drops authoritative Asset/Picker row changes.
-  const nextSections = Array.from(nextRoot.querySelectorAll?.("[data-group-id]") || []);
   const currentShots = currentRoot.querySelector?.(".prompt-shot-list");
   const nextShots = nextRoot.querySelector?.(".prompt-shot-list");
   if (replaceEditor || Boolean(currentShots) !== Boolean(nextShots)) {
@@ -9475,7 +9489,17 @@ export function hmbPatchPromptDashboard(container, markup, replaceEditor = false
     if (!nextEditor) return false;
     if (currentEditor) currentEditor.replaceWith(nextEditor);
     else currentTopbar?.after?.(nextEditor);
-  } else if (currentShots && nextShots) hmbPatchPromptShotSections(currentShots, nextShots);
+    return true;
+  }
+  // A first visit detaches the old editor for reuse and installs the staged
+  // editor intact. Its group children are already current.
+  if (currentShots && nextShots && !currentShots.querySelector(".prompt-shot-content")) {
+    return hmbPatchPromptShotSections(currentShots, nextShots);
+  }
+  // Capture staged sections while the editor is still attached. Same-Shot
+  // reconciliation retains the live editor and detaches its staged counterpart.
+  const nextSections = Array.from(nextRoot.querySelectorAll?.("[data-group-id]") || []);
+  if (currentShots && nextShots) hmbPatchPromptShotSections(currentShots, nextShots);
 
   const currentSections = new Map(
     Array.from(currentRoot.querySelectorAll?.("[data-group-id]") || []).map((section) => (
@@ -10071,10 +10095,9 @@ function hmbNativeUiImplementation(container, props) {
     container.__hmbPromptShotSwitchInProgress = true;
     try {
       hmbCommitLocalPromptStructure(container, props, state, remount, () => {
-        if (showPreparedView()) return true;
+        if (showPreparedView()) return;
         preparingViews = true;
         try { remount(null, true); } finally { preparingViews = false; }
-        return false;
       });
     } finally {
       container.__hmbPromptShotSwitchInProgress = false;
@@ -11142,7 +11165,11 @@ function hmbNativeUiImplementation(container, props) {
     listeners = pageListeners;
     sharedListenersInstalled = true;
     warmCurrentTargetOptions();
-    try { container.__hmbPromptLastPaintedValue = JSON.stringify(state); } catch (_e) {}
+    // Background preparation cannot become the rollback target. An actual
+    // first visit records its checkpoint in the owning structural commit.
+    if (!preparingViews) {
+      try { container.__hmbPromptLastPaintedValue = JSON.stringify(state); } catch (_e) {}
+    }
     return state;
   };
   remount();

@@ -81,7 +81,7 @@ const transitionSource = widgetSource.match(
 assert.ok(transitionSource, "inline compact/expanded transition must remain auditable");
 assert.match(transitionSource, /hmbCaptureVideoPickerExpandedGeometry\(container\)/);
 assert.match(transitionSource, /hmbSetVideoPickerHybridView\(container, false, compactPickerMarkup\)/);
-assert.match(transitionSource, /hmbApplyVideoPickerCompactGeometry\(container, compactContentHeight\)/);
+assert.match(transitionSource, /hmbReconcileVideoPickerCompactGeometry\(container, liveProps\.value\)/);
 assert.match(transitionSource, /hmbSetVideoPickerNativeResizeLocked\(container, true\)/);
 assert.match(transitionSource, /hmbSetVideoPickerHybridView\(container, true, compactPickerMarkup\)/);
 assert.match(transitionSource, /hmbRestoreVideoPickerExpandedGeometry\(/);

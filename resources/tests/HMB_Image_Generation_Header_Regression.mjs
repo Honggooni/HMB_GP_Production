@@ -24,7 +24,7 @@ const report = {
   source_sha256: crypto.createHash("sha256").update(source).digest("hex"),
   screenshot_kind: "synthetic fixture of the actual widget in isolated Chrome; no live Griptape claim",
 };
-// Generation observes the native button. Only gallery commands use the SDK callback.
+// The stock button remains the fallback. Only the gallery calls the SDK callback.
 const headerSource = source.split("const mountedGalleries", 1)[0];
 assert.doesNotMatch(headerSource, /\bResizeObserver\b/);
 assert.doesNotMatch(headerSource, /\b(?:fetch|XMLHttpRequest|WebSocket|setInterval)\b/);
@@ -528,6 +528,95 @@ try {
   await page.evaluate(() => { window.gallery.cleanup(); document.querySelector("#gallery-carrier").remove(); });
   assert.equal(await gallery.count(), 0);
   report.cases.push("earlier thumbnails and an open preview stay available over subsequent busy, failure and success updates; unavailable files are retained");
+
+  await page.clock.install();
+  await page.evaluate(() => {
+    const host = document.querySelector("#host");
+    const carrier = document.createElement("div");
+    carrier.dataset.parameterName = "HMB_IMAGE_GENERATION_GALLERY";
+    carrier.dataset.paramNode = host.dataset.id;
+    carrier.style.width = "440px";
+    host.append(carrier);
+    const button = host.querySelector("[data-hmb-image-generate]");
+    const requests = [], replies = new Map(), mountCards = new Map();
+    const runtime = "a".repeat(32);
+    const cards = () => [...carrier.querySelectorAll("[data-job-id]")];
+    const card = id => cards().find(node => node.dataset.jobId === id);
+    const snapshot = override => ({kind:"gallery", images:[first], jobs:[], generation_limit:5,
+      active_job_count:0, gallery_revision:1, gallery_runtime_id:runtime, completed_job_ids:[], ...override});
+    const wrap = value => ({value:JSON.stringify(value), onChange:raw => {
+      const command = JSON.parse(raw);
+      const id = command.job_id;
+      requests.push({command,atDispatch:card(id)?.dataset.state,painted:cards().length});
+      mountCards.set(id,card(id));
+      return new Promise((resolve,reject) => replies.set(id,{resolve,reject}));
+    }});
+    window.managedGeneration = {carrier,button,requests,replies,mountCards,runtime,cards,card,snapshot,wrap,
+      push(data) { this.gallery.update(wrap(snapshot(data))); }};
+  });
+  await page.waitForFunction(() => managedGeneration.button.disabled);
+  assert.equal(await page.evaluate(() => { managedGeneration.button.click(); return nativeGenerationClicks; }),4,
+    "The known gallery parameter cannot dispatch a native click while its widget is mounting");
+  const initialRequests = await page.evaluate(() => {
+    const fixture = managedGeneration;
+    fixture.gallery = headerModule.default(fixture.carrier,fixture.wrap(fixture.snapshot()));
+    for (let i = 0; i < 6; ++i) fixture.button.click();
+    return {requests:fixture.requests,disabled:fixture.button.disabled,nativeClicks:nativeGenerationClicks};
+  });
+  const ids = initialRequests.requests.map(entry => entry.command.job_id);
+  assert.equal(new Set(ids).size,5);
+  ids.forEach(id => assert.match(id,/^[0-9a-f]{32}$/));
+  assert.deepEqual(initialRequests,{requests:ids.map((id,index) => ({command:{schema:"hmb-image-gallery-action-v1",
+    action:"generate",job_id:id},atDispatch:"generating",painted:index+1})),disabled:true,nativeClicks:4});
+  await page.clock.runFor(50);
+  assert.deepEqual(await page.evaluate(() => managedGeneration.cards().map(node => node.dataset.state)),Array(5).fill("generating"),
+    "Optimistic cards survive a painted frame before any server reply");
+  await page.evaluate(ids => {
+    const fixture = managedGeneration;
+    fixture.push({gallery_revision:2,active_job_count:1,jobs:[{id:ids[1],state:"generating"}]});
+  },ids);
+  assert.deepEqual(await page.evaluate(() => {
+    const fixture = managedGeneration;
+    return {order:fixture.cards().map(node => node.dataset.jobId),same:fixture.cards().every(node => node === fixture.mountCards.get(node.dataset.jobId)),
+      disabled:fixture.button.disabled};
+  }),{order:ids,same:true,disabled:true});
+  await page.evaluate(ids => {
+    const fixture = managedGeneration;
+    fixture.push({gallery_revision:3,active_job_count:1,images:[second,first],completed_job_ids:[ids[0]],jobs:[{id:ids[1],state:"generating"}]});
+    // An older engine echo may arrive after the completion frame.
+    fixture.push({gallery_revision:2,active_job_count:2,jobs:[{id:ids[0],state:"generating"},{id:ids[1],state:"generating"}]});
+    fixture.replies.get(ids[1]).resolve({success:false});
+    fixture.replies.get(ids[2]).reject(new Error("transport failure"));
+  },ids);
+  assert.deepEqual(await page.evaluate(ids => {
+    const fixture = managedGeneration;
+    return {order:fixture.cards().map(node => node.dataset.jobId),accepted:fixture.card(ids[1])?.dataset.state,
+      failed:fixture.card(ids[2])?.dataset.state,sameFailure:fixture.card(ids[2])===fixture.mountCards.get(ids[2]),
+      images:fixture.carrier.querySelectorAll(".hmb-image-generation-gallery__item").length,disabled:fixture.button.disabled};
+  },ids),{order:ids.slice(1),accepted:"generating",failed:"failed",sameFailure:true,images:2,disabled:false});
+  await page.clock.fastForward(30_000);
+  assert.deepEqual(await page.evaluate(ids => ids.slice(3).map(id => managedGeneration.card(id)?.dataset.state),ids),["interrupted","interrupted"]);
+  await page.evaluate(ids => {
+    const fixture = managedGeneration;
+    fixture.push({gallery_revision:4,active_job_count:1,completed_job_ids:[ids[0]],jobs:[{id:ids[3],state:"generating"}]});
+  },ids);
+  assert.equal(await page.evaluate(id => managedGeneration.card(id) === managedGeneration.mountCards.get(id)
+    && managedGeneration.card(id)?.dataset.state === "generating",ids[3]),true,"Late authority can recover a timed-out card in place");
+  assert.deepEqual(await page.evaluate(ids => {
+    const fixture = managedGeneration;
+    fixture.push({gallery_revision:5,completed_job_ids:[ids[0],ids[3],ids[4]],jobs:[{id:"retained-task",state:"interrupted"}]});
+    fixture.button.click();
+    const request = fixture.requests.at(-1).command.job_id;
+    const optimistic = fixture.card(request);
+    fixture.push({gallery_revision:6,active_job_count:1,completed_job_ids:[ids[0],ids[3],ids[4]],jobs:[{id:request,state:"generating"}]});
+    const recovery = Boolean(optimistic && fixture.card(request) === optimistic && !fixture.card("retained-task"));
+    fixture.push({gallery_runtime_id:"b".repeat(32),gallery_revision:0});
+    fixture.push({gallery_revision:7,active_job_count:5,jobs:[{id:request,state:"generating"}]});
+    return {recovery,onlyCurrentRuntime:fixture.cards().length===0 && !fixture.button.disabled,nativeClicks:nativeGenerationClicks};
+  },ids),{recovery:true,onlyCurrentRuntime:true,nativeClicks:4});
+  await page.evaluate(() => { managedGeneration.gallery.cleanup(); managedGeneration.carrier.remove(); });
+  report.widget_commands += 6;
+  report.cases.push("five immediate and ordered cards before acknowledgment, sixth click blocked, exact reconciliation over delayed responses, failure, timeout, recovery and runtime restart");
 
   assert.equal(await page.evaluate(() => {
     const carrier = document.querySelector("#carrier");

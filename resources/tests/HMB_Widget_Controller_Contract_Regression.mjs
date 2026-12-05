@@ -1817,7 +1817,6 @@ assert.match(
 );
 assert.match(videoSource, /export function hmbApplyVideoPickerExpandedHostHeightPropagation\(/);
 assert.match(videoSource, /export function hmbRestoreVideoPickerExpandedHostHeightPropagation\(/);
-assert.match(videoSource, /export function hmbInstallVideoPickerExpandedHostReconciliation\(/);
 const exactStateRowTargetSource = videoSource.slice(
   videoSource.indexOf("function hmbVideoPickerExactStateRowTargets"),
   videoSource.indexOf("function hmbVideoPickerCompactTailTargets"),
@@ -1857,8 +1856,8 @@ assert.match(
 );
 assert.match(
   videoSource,
-  /hmbInstallVideoPickerExpandedHostReconciliation\(\s*container,\s*\(\) => \{\s*applyPickerFitNow\(true\);[\s\S]*?activeCleanup,\s*\)/,
-  "The factory must retain one bounded settled post-mount reconciliation.",
+  /schedulePickerFit\(true, true\);\s*container\.__hmbVideoPickerControllerUpdate/,
+  "The factory must use the shared fit frame for the bounded settled post-mount reconciliation.",
 );
 assert.doesNotMatch(videoSource, /element\.style\.setProperty\("flex", `0 0 \$\{height\}px`, "important"\)/);
 assert.match(videoSource, /resizeObserver = new ResizeObserverClass\(\(\) => schedulePickerFit\(false\)\)/);

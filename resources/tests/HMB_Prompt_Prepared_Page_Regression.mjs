@@ -106,15 +106,27 @@ try {
     await frames();
     globalThis.__pageProbe = newProbe();
     const firstVisitStart = performance.now();
-    host.querySelector(`[data-prompt-shot="${shots[1].shot_uuid}"]`).click();
-    const firstVisitSyncMs = performance.now() - firstVisitStart;
-    await frames(); await frames();
+    const stringifyFirstVisit = JSON.stringify;
+    let firstVisitFullSnapshotsBeforePublish = 0;
+    let firstVisitSyncMs;
+    JSON.stringify = function(value, ...args) {
+      if (publications === 0 && value?.multi_shot_enabled && value?.shot_documents) firstVisitFullSnapshotsBeforePublish++;
+      return stringifyFirstVisit.call(JSON, value, ...args);
+    };
+    try {
+      host.querySelector(`[data-prompt-shot="${shots[1].shot_uuid}"]`).click();
+      firstVisitSyncMs = performance.now() - firstVisitStart;
+      await frames(); await frames();
+    } finally { JSON.stringify = stringifyFirstVisit; }
     const firstVisit = {...globalThis.__pageProbe};
     globalThis.__pageProbe = null;
     const firstVisitedEditor = host.querySelector('.center');
     if (firstVisit.render !== (lazy ? 1 : 0) || !firstVisitedEditor
       || host.querySelector(`[data-text-key="${key}"]`).value !== expected.get(shots[1].shot_uuid)) {
       throw Error(`Unexpected first Shot visit: ${JSON.stringify(firstVisit)}`);
+    }
+    if (!baseline && firstVisitFullSnapshotsBeforePublish !== 1) {
+      throw Error(`A first visit serialized ${firstVisitFullSnapshotsBeforePublish} complete archives before its single publication`);
     }
     const references = new Map();
     for (let index = 0; index < 5; index++) {
@@ -536,7 +548,7 @@ try {
     if (host.children.length || host.__hmbPromptLibraryApplyProps || host.__hmbPromptLibraryLifecycle) throw Error('Cleanup left a cached page or lifecycle behind');
     const sorted = [...durations].sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
-    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
+    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
   }, {imageRows, baseline});
   assert.deepEqual(errors, []);
   assert.equal(receipt.external_requests, 0);

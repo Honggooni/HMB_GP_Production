@@ -3940,13 +3940,22 @@ const IMAGE_ASSET_DOM_KEY_ATTRIBUTES = [
   "id",
 ];
 
+const IMAGE_ASSET_DOM_KEY_PRECEDENCE = new Map(IMAGE_ASSET_DOM_KEY_ATTRIBUTES.map((name, index) => [name, index]));
+
 function imageAssetDomKey(node) {
   if (!node || node.nodeType !== 1) return "";
-  for (const attribute of IMAGE_ASSET_DOM_KEY_ATTRIBUTES) {
-    if (!node.hasAttribute?.(attribute)) continue;
-    return `${node.tagName}:${attribute}:${node.getAttribute(attribute) || ""}`;
+  const attributes = node.attributes;
+  let priority = IMAGE_ASSET_DOM_KEY_ATTRIBUTES.length;
+  let key = null;
+  for (let index = 0, count = attributes.length; index < count; index += 1) {
+    const attribute = attributes[index];
+    const order = IMAGE_ASSET_DOM_KEY_PRECEDENCE.get(attribute.name);
+    if (order === undefined || order >= priority) continue;
+    key = attribute;
+    priority = order;
+    if (priority === 0) break;
   }
-  return "";
+  return key ? `${node.tagName}:${key.name}:${key.value || ""}` : "";
 }
 
 function hmbSyncImageAssetAttributes(current, desired) {
@@ -4030,22 +4039,26 @@ export function hmbPatchImageAssetElement(current, desired) {
 function hmbPatchImageAssetChildren(current, desiredChildren) {
   const original = Array.from(current.childNodes || []);
   const keyed = new Map();
-  original.forEach((child) => {
+  const keyedOriginals = new Set();
+  for (const child of original) {
     const key = imageAssetDomKey(child);
-    if (key) keyed.set(key, child);
-  });
-  if (current.classList?.contains("asset-grid")) {
-    const visibleKeys = new Set(desiredChildren.map(imageAssetDomKey));
+    if (!key) continue;
+    keyed.set(key, child);
+    keyedOriginals.add(child);
+  }
+  const desiredKeys = current.classList?.contains("asset-grid") ? desiredChildren.map(imageAssetDomKey) : null;
+  if (desiredKeys) {
+    const visibleKeys = new Set(desiredKeys);
     for (const [key, child] of keyed) {
       if (!visibleKeys.has(key)) child.remove?.();
     }
   }
   const retained = new Set();
   let cursor = current.firstChild || null;
-  desiredChildren.forEach((desiredChild) => {
+  desiredChildren.forEach((desiredChild, index) => {
     let candidate = null;
     let preserveInlineRename = false;
-    const key = imageAssetDomKey(desiredChild);
+    const key = desiredKeys ? desiredKeys[index] : imageAssetDomKey(desiredChild);
     if (key) candidate = keyed.get(key) || null;
     if (!candidate && cursor && hmbShouldPreserveImageAssetInlineRename(cursor, desiredChild)) {
       candidate = cursor;
@@ -4056,7 +4069,7 @@ function hmbPatchImageAssetChildren(current, desiredChildren) {
       const sameElement = desiredChild.nodeType === 1
         && cursor.nodeType === 1
         && desiredChild.tagName === cursor.tagName
-        && !imageAssetDomKey(cursor);
+        && !keyedOriginals.has(cursor);
       if (sameText || sameElement) candidate = cursor;
     }
     const reused = Boolean(candidate);
@@ -4231,6 +4244,21 @@ function hmbImageAssetCanDragOriginal(asset) {
   const relative = asset.relative_path.replace(/^site:site-[0-9a-f]{32}\//, "");
   return Boolean(relative) && !relative.startsWith("/") && !/[:\\]/.test(relative)
     && !relative.split("/").some(part => !part || part === "." || part === "..");
+}
+
+function imageAssetCardInputs(asset, search, state, selection) {
+  // Keep the inert card template current across normalized host snapshots and
+  // in-place thumbnail updates. Compare values that affect its presentation.
+  const selected = selection.sourceUids.has(clean(asset.source_uid));
+  return [asset.asset_id, asset.image_name, asset.source_uid, asset.source_kind,
+    asset.registered, asset.registration_revision, asset.import_index,
+    asset.extension, asset.relative_path, asset.media_ref_kind, asset.width, asset.height,
+    asset.thumbnail_url, asset.path, hmbImageAssetThumbnailFailed(asset),
+    asset.image_main_type, asset.image_sub_type,
+    imageAssetTaxonomyLabel(state, asset.image_main_type), imageAssetTaxonomyLabel(state, asset.image_sub_type),
+    imageFolderDisplayPath(state, asset.relative_path || asset.media_ref_kind), imageAssetLanguage(state),
+    selected, selection.locked, selection.full, state.image_bash_active,
+    !search || assetSearchText(asset).includes(search)];
 }
 
 function renderAssetCard(asset, search, state, selection) {
@@ -5130,7 +5158,7 @@ function hmbImageAssetGridContents(
   visible = true,
 ) {
   if (!visible) return {
-    cards: [],
+    search: "", selection: null,
     footer: `<div class="empty" data-folder-prompt>${escapeHtml(imageAssetText(state, "choose_folder"))}</div>`,
     matches: [], rendered: [], offset: 0, limit,
   };
@@ -5146,10 +5174,6 @@ function hmbImageAssetGridContents(
     full: imageAssetShotAssets(state, shot).length >= MAX_SHOT_IMAGES,
   };
   const search = String(state.catalog_page?.query ?? state.search ?? "").trim().toLowerCase();
-  const cards = windowed.rendered.map((asset) => ({
-    key: asset.asset_library_id,
-    markup: renderAssetCard(asset, search, state, selection).trim(),
-  }));
   const empty = windowed.matches.length
     ? ""
     : `<div class="empty" data-search-empty>${escapeHtml(imageAssetText(state,
@@ -5165,23 +5189,34 @@ function hmbImageAssetGridContents(
   const navigation = previous || more
     ? `<nav class="asset-window-nav" aria-label="Image pages">${previous}${more}</nav>`
     : "";
-  return { cards, footer: empty + navigation, ...windowed };
+  return { search, selection, footer: empty + navigation, ...windowed };
 }
 
 export function hmbRenderImageAssetGrid(state, limit, offset, visible) {
-  const { cards, footer, ...windowed } = hmbImageAssetGridContents(state, limit, offset, visible);
-  return { markup: `<div class="asset-grid">${cards.map((card) => card.markup).join("")}${footer}</div>`, ...windowed };
+  const { search, selection, footer, ...windowed } = hmbImageAssetGridContents(state, limit, offset, visible);
+  const cards = windowed.rendered.map((asset) => renderAssetCard(asset, search, state, selection).trim());
+  return { markup: `<div class="asset-grid">${cards.join("")}${footer}</div>`, ...windowed };
 }
 
 const imageAssetGridCardTemplates = new WeakMap();
 
-function hmbPatchImageAssetGrid(grid, ownerDocument, contents) {
+function hmbPatchImageAssetGrid(grid, ownerDocument, contents, state) {
   // The detached templates are only syntax caches. Compare current DOM
-  // against them even when the markup matches, as selection and thumbnails
+  // against them even when the inputs match, as selection and thumbnails
   // can also update a mounted card independently.
   const previous = imageAssetGridCardTemplates.get(grid);
   const templates = previous?.cards || new Map();
-  const changed = contents.cards.filter((card) => templates.get(card.key)?.markup !== card.markup);
+  const { search, selection } = contents;
+  const changed = [];
+  const entries = contents.rendered.map((asset) => {
+    const key = asset.asset_library_id;
+    const inputs = imageAssetCardInputs(asset, search, state, selection);
+    const cached = templates.get(key);
+    if (cached && inputs.every((value, index) => value === cached.inputs[index])) return cached;
+    const entry = { key, inputs };
+    changed.push({ entry, markup: renderAssetCard(asset, search, state, selection).trim() });
+    return entry;
+  });
   const footerChanged = previous?.footer !== contents.footer;
   let parsed = [];
   if (changed.length || footerChanged) {
@@ -5190,15 +5225,14 @@ function hmbPatchImageAssetGrid(grid, ownerDocument, contents) {
     parsed = Array.from(template.content.childNodes);
     template.content.replaceChildren();
   }
-  const updates = new Map(changed.map((card, index) => [card.key, { markup: card.markup, element: parsed[index] }]));
-  const desired = contents.cards.map((card) => {
-    const entry = updates.get(card.key) || templates.get(card.key);
-    templates.delete(card.key);
-    templates.set(card.key, entry);
+  changed.forEach(({ entry }, index) => { entry.element = parsed[index]; });
+  const desired = entries.map((entry) => {
+    templates.delete(entry.key);
+    templates.set(entry.key, entry);
     return entry.element;
   });
   // A search refinement can hide cards still needed by the next keystroke.
-  // Retain only two pages of inert templates and always check their markup.
+  // Retain only two pages of inert templates.
   while (templates.size > IMAGE_ASSET_RENDER_WINDOW * 2) templates.delete(templates.keys().next().value);
   const footerNodes = footerChanged ? parsed.slice(changed.length) : previous.footerNodes;
   hmbPatchImageAssetChildren(grid, [...desired, ...footerNodes]);
@@ -5222,7 +5256,7 @@ function hmbPaintImageAssetCatalog(container, state, options = {}) {
     Math.floor(Number(options.offset ?? container.__hmbImageAssetRenderOffset) || 0),
   );
   const rendered = hmbImageAssetGridContents(state, limit, offset, imageAssetGridVisible(container, state));
-  hmbPatchImageAssetGrid(grid, ownerDocument, rendered);
+  hmbPatchImageAssetGrid(grid, ownerDocument, rendered, state);
   return {grid, rendered, limit};
 }
 
@@ -10466,12 +10500,23 @@ function hmbNativeUiImplementation(container, props) {
     hmbInvalidateImageAssetPublication(container);
     const nextState = incomingState;
     hmbAcceptImageAssetThumbnailResult(container, nextState);
-    const currentValue = hmbCachedImageAssetSerialization(container, state)
-      || JSON.stringify(state);
-    const nextValue = typeof incomingSerialized === "string"
-      ? incomingSerialized
-      : JSON.stringify(nextState);
-    if (currentValue === nextValue) return;
+    // These revisions are enumerable fields in every normalized snapshot.
+    // A changed revision makes the complete JSON different already.
+    if (state.scan_revision === nextState.scan_revision
+      && state[IMAGE_ASSET_UI_EDIT_REVISION_KEY] === nextState[IMAGE_ASSET_UI_EDIT_REVISION_KEY]) {
+      const currentValue = hmbCachedImageAssetSerialization(container, state) || JSON.stringify(state);
+      // A pending search draft already owns the displayed text. Compare the
+      // view remount would paint while leaving the host snapshot unchanged.
+      const draft = container.__hmbImageAssetSearchDraft;
+      const compareSearchDraft = typeof draft === "string" && state.search === draft && nextState.search !== draft
+        && !forceAuthority && !container.__hmbImageAssetRegistrationDraft && !container.__hmbImageAssetRefreshWait
+        && !settledRefresh?.timedOut && !container.__hmbImageAssetSelectedProjectToShow
+        && !container.__hmbImageAssetBusy && !container.__hmbImageAssetSlowActionToken && !imageAssetScanLoading(nextState);
+      const incomingView = compareSearchDraft ? { ...nextState, search: draft } : nextState;
+      const nextValue = incomingView === nextState && typeof incomingSerialized === "string"
+        ? incomingSerialized : JSON.stringify(incomingView);
+      if (currentValue === nextValue) return;
+    }
     if (hmbDeferImageAssetPropsDuringRegistration(container, props)) return;
     const refreshWait = container.__hmbImageAssetRefreshWait;
     if (refreshWait && refreshWait.scope !== incomingRefreshScope) {
