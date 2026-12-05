@@ -315,6 +315,26 @@ async def exercise(engine):
 
             cases.append('readonly_authority_no_consumes_or_semantic_edit')
 
+            catalog_node = create('ImageAsset terminal catalog history')
+            catalog_state = current(catalog_node)
+            catalog_state.update(scan_revision=7, manifest_signature='catalog-one', folder_signature='folders-one')
+            setstate(catalog_node, catalog_state, initial=True)
+            visible = current(catalog_node)
+            delayed = compact(visible)
+            delayed['ui_edit_revision'] += 1
+            delayed['edits']['search'] = 'Survives two terminal catalogs'
+            with mock.patch.object(product, '_store_shared_catalog_snapshot', return_value=None):
+                for revision in (8, 9):
+                    completed = dict(current(catalog_node), scan_revision=revision, folder_signature=f'folders-{revision}')
+                    catalog_node._publish_completed_catalog_scan(completed, f'refresh:history-fixture-{revision}')
+            terminal_routing = current(catalog_node)['shot_routing']
+            setstate(catalog_node, delayed)
+            received = current(catalog_node)
+            assert received['scan_revision'] == 9 and received['folder_signature'] == 'folders-9'
+            assert received['search'] == delayed['edits']['search']
+            assert received['shot_routing'] == terminal_routing
+            cases.append('delayed_native_compact_edit_after_two_contiguous_terminal_catalogs')
+
             def check_authority_failure(request_id, error):
                 runtime = before["shot_routing"]["publisher_instance_uuid"]
                 send(SetParameterValueRequest(

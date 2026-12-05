@@ -146,6 +146,50 @@ try{
     writes:1,committed:'ID-403',hostSearch:'ID-405',
     busy:{wholePaints:1,cleared:true,draft:'ID-406'},
   });
+  const revisionPage = await browser.newPage({viewport:{width:1280,height:1080}});
+  revisionPage.on('pageerror',e=>errors.push(e.message));
+  await revisionPage.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
+  async function bootReorderedCatalog(folder) {
+    await revisionPage.goto(`http://127.0.0.1:${server.address().port}`);
+    await revisionPage.waitForFunction(()=>window.ready);
+    await revisionPage.evaluate(({full, folder})=>{
+      window.boot({...full,selected_folder_path:folder},0);
+      const base=structuredClone(window.full);
+      window.deliverReorderedCatalog=()=>{
+        for(const [revision,title] of [[9,'Newest catalog'],[8,'Late catalog']]) {
+          const snapshot=structuredClone(base);
+          snapshot.scan_revision=revision;
+          snapshot.folder_signature=`folders-${revision}`;
+          snapshot.assets[2].image_name=title;
+          window.updateFull(snapshot);
+        }
+      };
+    },{full:{...state,assets:state.assets.slice(0,100)},folder});
+  }
+  await bootReorderedCatalog('BG');
+  const selectionCatalog = await revisionPage.evaluate(()=>{
+    document.querySelector('[data-asset-key="asset-2"]').click();
+    window.deliverReorderedCatalog();
+    window.api.hmbFlushImageAssetSelectionCommit(window.root);
+    const message=window.writes.at(-1);
+    return {schema:message.schema,scan:message.catalog_identity?.scan_revision,title:window.root.__hmbImageAssetLatestState.assets[2].image_name,
+      selected:message.selected_source_uids?.includes('project:source-2'),writes:window.writes.length};
+  });
+  await bootReorderedCatalog('CH');
+  await revisionPage.locator('[data-asset-key="asset-95"] [data-asset-add]').click();
+  const draftInput = revisionPage.locator('[data-registration-field="image_name"]');
+  await draftInput.fill('Keep this registration draft');
+  await revisionPage.evaluate(()=>window.deliverReorderedCatalog());
+  assert.equal(await draftInput.inputValue(),'Keep this registration draft');
+  await revisionPage.locator('[data-registration-submit]').click();
+  const registrationCatalog=await revisionPage.evaluate(()=>{
+    const message=window.writes.at(-1);
+    return {schema:message.schema,scan:message.catalog_identity?.scan_revision,
+      draft:message.edits?.asset_registration_request?.image_name,writes:window.writes.length};
+  });
+  await revisionPage.close();
+  assert.deepEqual(selectionCatalog,{schema:'hmb-image-asset-edit-v1',scan:9,title:'Newest catalog',selected:true,writes:1});
+  assert.deepEqual(registrationCatalog,{schema:'hmb-image-asset-edit-v1',scan:9,draft:'Keep this registration draft',writes:1});
   await page.evaluate(state=>window.boot(state),state);
   assert.equal(await page.locator('[data-asset-key]').count(),0);
   assert.equal(await page.locator('[data-folder-prompt]').count(),1);
@@ -553,8 +597,42 @@ try{
   const screen = editor.viewportSize();
   assert.ok(registration && Math.abs(registration.x + registration.width / 2 - screen.width / 2) <= 1);
   assert.ok(Math.abs(registration.y + registration.height / 2 - screen.height / 2) <= 1);
+  const registrationScale = await passport.evaluate(dialog => {
+    const photo = dialog.querySelector('.passport-photo');
+    const input = dialog.querySelector('.passport-fields input');
+    const button = dialog.querySelector('.passport-actions button');
+    const title = dialog.querySelector('.passport-head h2');
+    const label = dialog.querySelector('.passport-fields label span');
+    const measure = () => ({
+      boxes: [dialog.getBoundingClientRect().width, photo.getBoundingClientRect().width,
+        input.getBoundingClientRect().height, button.getBoundingClientRect().height],
+      text: [title, label, input, button].map(item =>
+        parseFloat(getComputedStyle(item).fontSize) * parseFloat(getComputedStyle(dialog).zoom)),
+    });
+    const enlarged = measure();
+    dialog.style.zoom = '1';
+    dialog.style.setProperty('--registration-text-ratio', '1');
+    const original = measure();
+    dialog.style.removeProperty('zoom');
+    dialog.style.removeProperty('--registration-text-ratio');
+    return {enlarged, original};
+  });
+  for (const [index, original] of registrationScale.original.boxes.entries()) {
+    assert.ok(original > 0 && Math.abs(registrationScale.enlarged.boxes[index] - original * 1.3) <= 2,
+      'The dialog, preview, fields and buttons scale to 130%.');
+  }
+  for (const [index, original] of registrationScale.original.text.entries()) {
+    assert.ok(original > 0 && Math.abs(registrationScale.enlarged.text[index] - original * 1.2) <= 0.1,
+      'The registration title, labels, fields and button text scale to 120%.');
+  }
   assert.match(await editor.locator('.passport-file').innerText(),/Partner Uploads\/add\/owned-link\.png/);
+  await editor.setViewportSize({width: 350, height: 420});
+  const narrowRegistration = await passport.boundingBox();
+  assert.ok(narrowRegistration && narrowRegistration.x >= 0 && narrowRegistration.y >= 0
+    && narrowRegistration.x + narrowRegistration.width <= 350 && narrowRegistration.y + narrowRegistration.height <= 420,
+    'The enlarged registration dialog fits a narrow viewport.');
   await editor.getByRole('button',{name:'Cancel',exact:true}).click();
+  await editor.setViewportSize(screen);
   assert.equal(await passport.count(), 0);
   await editor.evaluate(() => {
     window.root.style.removeProperty("transform-origin");

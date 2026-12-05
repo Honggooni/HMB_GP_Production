@@ -777,10 +777,12 @@ assert.equal(
   "Typing Hero Beauty",
   "Deferring host props must preserve the exact in-progress Image Name draft.",
 );
+const retainedRegistrationValue = latestDeferredRegistrationProps.value;
+latestDeferredRegistrationProps.value = firstDeferredRegistrationProps.value;
 assert.equal(
-  assetModule.hmbTakeDeferredImageAssetProps(deferredRegistrationContainer),
-  latestDeferredRegistrationProps,
-  "Only the latest deferred host state should be applied after Add closes or submits.",
+  assetModule.hmbTakeDeferredImageAssetProps(deferredRegistrationContainer).value,
+  retainedRegistrationValue,
+  "The latest deferred host value remains paired with its callback when the mutable prop record is reused.",
 );
 assert.equal(
   assetModule.hmbTakeDeferredImageAssetProps(deferredRegistrationContainer),

@@ -123,8 +123,10 @@ node._current_state = lambda: json.loads(node._hmb_last_accepted_widget_state)
 node._consume_pending_catalog_probe_result = lambda: None
 
 
-def publish_catalog_first(snapshot):
-    node._accept_widget_state_baseline(copy.deepcopy(before_publication))
+def publish_catalog_first(snapshot, *, reset=True):
+    if reset:
+        node._accept_widget_state_baseline(copy.deepcopy(before_publication))
+        node._hmb_catalog_publication_history = ()
     original = node._hmb_last_accepted_widget_state
 
     def remember_publication(incoming, *, normalized=False):
@@ -135,7 +137,7 @@ def publish_catalog_first(snapshot):
     with (patch.object(node, '_publish_state', remember_publication),
           patch.object(image, '_store_shared_catalog_snapshot', return_value=None)):
         node._publish_completed_catalog_scan(copy.deepcopy(snapshot), 'refresh:catalog-first')
-    assert node._hmb_previous_catalog_publication == original
+    assert node._hmb_catalog_publication_history[-1][0] == original
 
 
 publish_catalog_first(after_publication)
@@ -163,6 +165,62 @@ old_source_edit = copy.deepcopy(queued_edit)
 old_source_edit['selected_source_uids'].append(removed_source)
 old_source_edit['edits']['shot_routing']['shots'][0]['selected_source_uids'].append(removed_source)
 rejected(old_source_edit)
+
+# A worker can finish a catalog refresh and publish fresh dependency hashes
+# before the user-authored compact write reaches the retained node. The
+# authoritative route still has the same owner, order, membership and revisions.
+facts_publication = copy.deepcopy(after_publication)
+facts_route = facts_publication['shot_routing']
+image._apply_shot_routing_state_facts(facts_publication, dict(
+    generation=facts_route['generation'] + 1,
+    channel_uuid=facts_route['channel_uuid'], shots=copy.deepcopy(facts_route['shots']),
+    ordered_assets=facts_publication['assets'],
+))
+publish_catalog_first(facts_publication)
+canonical = json.loads(node.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), queued_edit))
+assert canonical['scan_revision'] == 8
+assert canonical['shot_routing']['shots'][0]['selected_source_uids'] == [source1]
+assert canonical['shot_routing']['generation'] >= facts_route['generation']
+
+unchanged_shot_edit = copy.deepcopy(queued_edit)
+unchanged_shot_edit['selected_source_uids'] = [source1, source0]
+unchanged_shot_edit['edits']['shot_routing'] = copy.deepcopy(before_publication['shot_routing'])
+publish_catalog_first(facts_publication)
+canonical = json.loads(node.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), unchanged_shot_edit))
+assert canonical['shot_routing'] == facts_route
+
+retargeted = copy.deepcopy(facts_publication)
+retargeted['assets'][1]['path'] = 'C:/fixture/a-different-original.png'
+publish_catalog_first(retargeted)
+rejected(queued_edit)
+
+renamed = copy.deepcopy(facts_publication)
+renamed['shot_routing']['shots'][0].update(name='Actual externally authored rename', name_is_custom=True)
+publish_catalog_first(renamed)
+rejected(queued_edit)
+
+second_publication = dict(facts_publication, scan_revision=9, folder_signature='second-ready')
+publish_catalog_first(facts_publication)
+publish_catalog_first(second_publication, reset=False)
+canonical = json.loads(node.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), queued_edit))
+assert canonical['scan_revision'] == 9 and canonical['folder_signature'] == 'second-ready'
+assert canonical['shot_routing']['shots'][0]['selected_source_uids'] == [source1]
+
+for barrier in (retargeted, renamed):
+    publish_catalog_first(barrier)
+    publish_catalog_first(second_publication, reset=False)
+    rejected(queued_edit)
+
+publish_catalog_first(facts_publication)
+node._accept_widget_state_baseline(dict(facts_publication, manifest_signature='nonterminal-registration'))
+publish_catalog_first(second_publication, reset=False)
+rejected(queued_edit)
+
+publish_catalog_first(facts_publication)
+for scan in range(9, 12):
+    publish_catalog_first(dict(facts_publication, scan_revision=scan, folder_signature=f'catalog-{scan}'), reset=False)
+assert len(node._hmb_catalog_publication_history) == image.IMAGE_ASSET_EDIT_PUBLICATION_HISTORY
+rejected(queued_edit)
 
 # An older ready scan may advance the scan clock during the exact value-set
 # that selects a project. Rebase only that fresh path, never the client's old

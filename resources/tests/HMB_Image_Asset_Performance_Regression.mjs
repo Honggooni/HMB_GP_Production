@@ -1186,7 +1186,7 @@ assert.ok(
 );
 assert.match(
   applyPropsSource,
-  /const incomingSerialized = container\.__hmbImageAssetIncomingSerialized;[\s\S]*?const nextValue = typeof incomingSerialized === "string"[\s\S]*?\? incomingSerialized[\s\S]*?: JSON\.stringify\(nextState\)/,
+  /const incomingSerialized = container\.__hmbImageAssetIncomingSerialized;[\s\S]*?const nextValue = incomingView === nextState && typeof incomingSerialized === "string"[\s\S]*?\? incomingSerialized[\s\S]*?: JSON\.stringify\(incomingView\)/,
   "A non-matching echo serialization must be reused by the ordinary state comparison.",
 );
 
@@ -2393,7 +2393,7 @@ assert.match(
 );
 assert.match(
   assetSource,
-  /const remount = \(nextState = state\) => \{[\s\S]*?hmbFlushImageAssetSelectionCommit\(container\)/,
+  /const remount = \(nextState = state, alreadyNormalized = false\) => \{[\s\S]*?hmbFlushImageAssetSelectionCommit\(container\)/,
   "A remount must flush an optimistic selection instead of invalidating its callback.",
 );
 assert.match(
@@ -2726,15 +2726,17 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       ui.cleanup();
       return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested,
         pageRoundtrip, folderRoundtrip, retainedTrayUnchanged, editedUpdateParsedCards, unchangedCardAttributeReads: attributeReads.unchanged,
-        editedCardCompared: attributeReads.edited > 0, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
+        editedCardCompared: attributeReads.edited > attributeReads.unchanged, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
     }, {
       mainUri: "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"),
       bridgeUri: "data:text/javascript;base64," + Buffer.from(fs.readFileSync(THUMBNAIL_BRIDGE_WIDGET_PATH, "utf8")).toString("base64"),
     });
-    assert.deepEqual(catalogEvidence, {
+    const { unchangedCardAttributeReads, ...catalogBehavior } = catalogEvidence;
+    assert.ok(unchangedCardAttributeReads <= 1, "An unchanged card may read its key without scanning attributes again.");
+    assert.deepEqual(catalogBehavior, {
       preserved: true, overlap: true, newCardSelectedOnce: true, lateErrorIgnored: true, returnedQueryRequested: true,
       pageRoundtrip: true, folderRoundtrip: true, retainedTrayUnchanged: true, editedUpdateParsedCards: 1,
-      unchangedCardAttributeReads: 0, editedCardCompared: true,
+      editedCardCompared: true,
       scrollReads: [], unrelatedScans: [], reparsedCards: 0,
     });
     const viewportEvidence = await searchPage.evaluate(async (mainUri) => {

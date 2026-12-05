@@ -1927,7 +1927,7 @@ function hmbResetImageAssetRuntimeState(container,state) {
     for (const key of ["CurrentScanRevision", "CurrentUiEditRevision", "LatestLocalUiEditRevision", "CanonicalSerialization",
       "PendingSlowAction", "SlowActionToken", "PendingAuthoritativeProps", "SelectionBase", "SelectionBaseAuthority",
       "SelectionBasePropValue", "SelectionBaseCurrentScanRevision", "SelectionBaseCurrentUiEditRevision", "SelectionBaseLatestLocalUiEditRevision",
-      "RegistrationDraft", "DeferredProps", "RegistrationReturnFocus", "SearchDraft", "LastConsumedEchoWasStale"]) delete container[`__hmbImageAsset${key}`];
+      "RegistrationDraft", "DeferredProps", "DeferredAuthorityClock", "RegistrationReturnFocus", "SearchDraft", "LastConsumedEchoWasStale"]) delete container[`__hmbImageAsset${key}`];
 }
 
 export function hmbCreateImageBashWorkspace(state) {
@@ -2926,8 +2926,34 @@ function hmbNextImageAssetUiEditRevision(container, state) {
   );
 }
 
+function hmbImageAssetAuthorityClock(state) {
+  if (state?.schema !== "hmb-image-asset-library-state") return null;
+  return {
+    lease: hmbImageAssetWidgetLease(state),
+    runtime: imageAssetThumbnailRuntimeId(state),
+    channel: clean(state.shot_routing?.channel_uuid),
+    scan: hmbNormalizeImageAssetRevision(state.scan_revision),
+    edit: hmbNormalizeImageAssetRevision(state[IMAGE_ASSET_UI_EDIT_REVISION_KEY]),
+  };
+}
+
+function hmbImageAssetHeldAuthorityIsNewer(container, incomingState) {
+  const deferred = container.__hmbImageAssetDeferredAuthorityClock;
+  const pending = container.__hmbImageAssetPendingAuthoritativeProps?.state;
+  if (!deferred && !pending) return false;
+  const incoming = hmbImageAssetAuthorityClock(incomingState);
+  if (!incoming) return false;
+  // A scan or edit may arrive while the visible form or optimistic selection
+  // still uses its previous view. Keep the newest received clock for its owner.
+  const supersedes = (clock) => clock && clock.lease === incoming.lease
+    && clock.runtime === incoming.runtime && clock.channel === incoming.channel
+    && (clock.scan > incoming.scan || (clock.scan === incoming.scan && clock.edit > incoming.edit));
+  return Boolean(supersedes(deferred) || supersedes(hmbImageAssetAuthorityClock(pending)));
+}
+
 function hmbImageAssetRevisionDisposition(container, incomingState) {
   if (!container || !incomingState) return "unknown";
+  if (hmbImageAssetHeldAuthorityIsNewer(container, incomingState)) return "stale";
   const hasCurrentScan = Object.prototype.hasOwnProperty.call(
     container,
     "__hmbImageAssetCurrentScanRevision",
@@ -3394,7 +3420,12 @@ function hmbCachedImageAssetSerialization(container, state) {
 
 export function hmbDeferImageAssetPropsDuringRegistration(container, nextProps = {}) {
   if (!container?.__hmbImageAssetRegistrationDraft) return false;
-  container.__hmbImageAssetDeferredProps = nextProps || {};
+  const state = parseValue(nextProps?.value);
+  if (hmbImageAssetHeldAuthorityIsNewer(container, state)) return true;
+  container.__hmbImageAssetDeferredAuthorityClock = hmbImageAssetAuthorityClock(state);
+  // The current callback record is mutated on later host updates. Keep the
+  // deferred registration snapshot paired with the callback it arrived with.
+  container.__hmbImageAssetDeferredProps = { ...nextProps };
   return true;
 }
 
@@ -3402,6 +3433,7 @@ export function hmbTakeDeferredImageAssetProps(container) {
   if (!container) return null;
   const deferred = container.__hmbImageAssetDeferredProps || null;
   delete container.__hmbImageAssetDeferredProps;
+  delete container.__hmbImageAssetDeferredAuthorityClock;
   return deferred;
 }
 
@@ -6893,6 +6925,26 @@ function render(
       .shot-stack{max-height:360px;margin:0 8px 8px;display:flex;flex-direction:column;gap:5px;overflow:auto;scrollbar-gutter:stable}.shot-panel{flex:0 0 auto;overflow:hidden;border:1px solid rgba(var(--shot-rgb),.34);border-radius:10px;background:linear-gradient(180deg,rgba(var(--shot-rgb),.10),rgba(8,11,19,.96));box-shadow:0 0 16px rgba(var(--shot-rgb),.07)}.shot-panel-head{height:38px;display:flex;align-items:center;gap:6px;padding:4px 7px;min-width:0;border-bottom:1px solid transparent}.shot-panel.active .shot-panel-head{border-bottom-color:rgba(var(--shot-rgb),.20)}.shot-panel-toggle{height:29px;min-width:0;flex:1;display:grid;grid-template-columns:30px minmax(0,1fr) minmax(0,1fr) auto auto;align-items:center;gap:7px;padding:0 8px;border:1px solid rgba(var(--shot-rgb),.32);border-radius:7px;background:linear-gradient(90deg,rgba(var(--shot-rgb),.16),rgba(8,13,23,.72));color:#d9e6f3;text-align:left;cursor:pointer}.shot-panel-toggle small{color:var(--shot-accent);font-size:8px;font-weight:950}.shot-panel-toggle b{max-width:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f8fafc;font-size:10px}.shot-panel-toggle span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:rgba(var(--shot-rgb),.92);font-size:8px;font-weight:900;letter-spacing:.06em}.shot-panel-toggle em{color:var(--shot-accent);font-size:8px;font-style:normal;font-weight:900}.shot-panel-toggle i{color:#7f95a8;font-size:7px;font-style:normal;letter-spacing:.08em}.shot-panel.active{border-color:rgba(var(--shot-rgb),.68);box-shadow:0 0 18px rgba(var(--shot-rgb),.14)}.shot-panel.active .shot-panel-toggle{border-color:var(--shot-accent);box-shadow:0 0 10px rgba(var(--shot-rgb),.14)}.shot-panel .shot-delete{width:29px;height:29px;flex:0 0 29px;padding:0;border:1px solid rgba(var(--shot-rgb),.42);border-radius:7px;background:rgba(var(--shot-rgb),.10);color:var(--shot-accent);font-size:16px;line-height:1;cursor:pointer}.shot-panel .shot-delete:hover:not(:disabled),.shot-panel .shot-delete:focus-visible{border-color:var(--shot-accent);background:rgba(var(--shot-rgb),.22);outline:none;box-shadow:0 0 10px rgba(var(--shot-rgb),.18)}.shot-panel .shot-delete:disabled{opacity:.25;cursor:default}.shot-panel .shot-add{flex:0 0 auto;height:29px;padding:0 11px;border:1px solid rgba(var(--shot-rgb),.54);border-radius:7px;background:rgba(var(--shot-rgb),.14);color:var(--shot-accent);font-size:8px;font-weight:950;white-space:nowrap;cursor:pointer}.shot-panel .shot-add:disabled{opacity:.3;cursor:default}.shot-panel .tray-scroll{height:132px;display:flex;align-items:stretch;gap:8px;overflow-x:auto;overflow-y:hidden;padding:7px}.shot-panel .selected-card{border-color:rgba(var(--shot-rgb),.30);background:linear-gradient(145deg,rgba(var(--shot-rgb),.15),rgba(12,17,28,.94))}.shot-panel .selected-thumb{border-color:rgba(var(--shot-rgb),.30)}.shot-panel .slot{border-color:rgba(var(--shot-rgb),.70);background:rgba(var(--shot-rgb),.20);color:var(--shot-accent)}.shot-panel .tray-empty{border-color:rgba(var(--shot-rgb),.22);color:rgba(var(--shot-rgb),.72)}.hmb-image-assets .asset-card.selected{border-color:var(--active-shot-accent);box-shadow:inset 0 0 0 .3px rgba(var(--active-shot-rgb),.48),0 0 15px rgba(var(--active-shot-rgb),.34),0 0 4px rgba(var(--active-shot-rgb),.55)}
       .asset-registration-backdrop{position:absolute;inset:0;z-index:80;display:grid;place-items:center;padding:18px;background:rgba(1,4,10,.78);backdrop-filter:blur(5px)}.asset-passport{width:min(390px,100%);max-height:calc(100% - 12px);display:flex;flex-direction:column;overflow:auto;border:1px solid rgba(244,114,182,.62);border-radius:18px 18px 28px 28px;background:radial-gradient(circle at 50% -8%,rgba(190,24,93,.24),transparent 30%),linear-gradient(180deg,#171020,#090d17 45%,#060912);box-shadow:0 24px 70px rgba(0,0,0,.62),0 0 28px rgba(244,114,182,.2)}.passport-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px 10px;border-bottom:1px solid rgba(244,114,182,.2)}.passport-head small{display:block;color:#d8a2be;font-size:7px;font-weight:900;letter-spacing:.18em}.passport-head h2{margin:3px 0 0;color:#fff1f8;font-size:15px;letter-spacing:.08em}.passport-head button{width:28px;height:28px;border:1px solid rgba(244,114,182,.25);border-radius:50%;background:#0b0d16;color:#e7b9d1;font-size:18px;line-height:1;cursor:pointer}.passport-photo{position:relative;width:128px;aspect-ratio:3/4;display:grid;place-items:center;align-self:center;margin:14px 0 8px;overflow:hidden;border:1px solid rgba(244,114,182,.38);border-radius:8px;background:#050910;color:#84677a;font-size:10px;font-weight:900;box-shadow:0 0 18px rgba(244,114,182,.12)}.passport-photo img{width:100%;height:100%;object-fit:cover}.passport-photo>span{display:none}.passport-photo.fallback img{display:none}.passport-photo.fallback>span{display:block}.passport-file{display:flex;flex-direction:column;gap:3px;padding:0 18px 12px;text-align:center}.passport-file b,.passport-file span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.passport-file b{color:#d7e2ef;font-size:8px}.passport-file span{color:#73899d;font-size:7px}.passport-fields{display:grid;grid-template-columns:1fr 1fr;gap:9px;padding:12px 16px;border-top:1px dashed rgba(244,114,182,.24)}.passport-fields label{display:flex;flex-direction:column;gap:4px}.passport-fields label:nth-last-child(1){grid-column:1/-1}.passport-fields label span{color:#bb8fa8;font-size:7px;font-weight:900;letter-spacing:.06em}.passport-fields input,.passport-fields select{width:100%;height:32px;border:1px solid rgba(148,163,184,.27);border-radius:7px;background:#060b13;color:#eef5ff;padding:0 8px;font-size:9px;outline:none}.passport-fields input:focus,.passport-fields select:focus{border-color:var(--asset-selection);box-shadow:0 0 0 1px rgba(244,114,182,.18)}.passport-fields select:disabled{opacity:.42}.passport-actions{display:flex;justify-content:flex-end;gap:7px;padding:11px 16px 15px}.passport-actions button{height:31px;padding:0 13px;border:1px solid rgba(148,163,184,.24);border-radius:7px;background:#0a101a;color:#bac9d8;font-size:8px;font-weight:900;cursor:pointer}.passport-actions .passport-register{border-color:rgba(244,114,182,.62);background:linear-gradient(180deg,rgba(190,24,93,.55),rgba(88,28,135,.42));color:#ffe4f2;box-shadow:0 0 12px rgba(244,114,182,.18)}.passport-actions button:disabled{opacity:.32;cursor:default;box-shadow:none}
       .asset-registration-backdrop:popover-open{position:fixed;inset:0;width:auto;height:auto;max-width:none;max-height:none;margin:0;border:0;box-sizing:border-box;overflow:hidden}
+      [data-registration-backdrop]>.asset-passport{
+        zoom:1.3;
+        --registration-text-ratio:calc(1.2 / 1.3);
+        font-size:calc(1em * var(--registration-text-ratio));
+      }
+      [data-registration-backdrop] .passport-head small,
+      [data-registration-backdrop] .passport-file span,
+      [data-registration-backdrop] .passport-fields label span,
+      [data-registration-backdrop] .passport-folder>span,
+      [data-registration-backdrop] .passport-taxonomy-contract small{font-size:calc(7px * var(--registration-text-ratio))}
+      [data-registration-backdrop] .passport-file b,
+      [data-registration-backdrop] .passport-actions button,
+      [data-registration-backdrop] .passport-taxonomy-contract span{font-size:calc(8px * var(--registration-text-ratio))}
+      [data-registration-backdrop] .passport-fields input,
+      [data-registration-backdrop] .passport-fields select,
+      [data-registration-backdrop] .passport-folder-controls{font-size:calc(9px * var(--registration-text-ratio))}
+      [data-registration-backdrop] .passport-photo{font-size:calc(10px * var(--registration-text-ratio))}
+      [data-registration-backdrop] .passport-folder-nav button{font-size:calc(14px * var(--registration-text-ratio))}
+      [data-registration-backdrop] .passport-head h2{font-size:calc(15px * var(--registration-text-ratio))}
+      [data-registration-backdrop] .passport-head button{font-size:calc(18px * var(--registration-text-ratio))}
       .passport-fields .passport-folder{grid-column:1/-1;min-width:0;display:grid;gap:4px}
       .asset-edit{position:absolute;top:5px;right:5px;z-index:2;width:25px;height:25px;border:1px solid var(--asset-selection);border-radius:6px;background:#141522;color:#ffd5eb;cursor:pointer}
       .passport-actions [data-registration-delete]{color:#fda4af}
@@ -10058,7 +10110,8 @@ function hmbNativeUiImplementation(container, props) {
         && (!clean(nextProps.nodeName) || clean(nextProps.nodeName) === nodeName)) props = hmbUpdateImageAssetPropsReference(props, nextProps, true);
       return;
     }
-    if(canonicalCandidate?.schema==="hmb-image-asset-library-state" && hmbImageAssetWidgetLease(canonicalCandidate)===container.__hmbImageAssetWidgetLease){
+    if(canonicalCandidate?.schema==="hmb-image-asset-library-state" && hmbImageAssetWidgetLease(canonicalCandidate)===container.__hmbImageAssetWidgetLease
+      && !hmbImageAssetHeldAuthorityIsNewer(container, canonicalCandidate)){
       container.__hmbImageAssetAuthorityCandidate=nextProps.value;
       let acknowledged=-1;
       for(const [token,pending] of container.__hmbImageAssetPendingPublications||[]){
@@ -10242,12 +10295,13 @@ function hmbNativeUiImplementation(container, props) {
       return;
     }
     const incomingState = normalizeState(hmbImageAssetLocalPageProjection(rawIncoming,state,container));
+    const staleHeldAuthority = hmbImageAssetHeldAuthorityIsNewer(container, incomingState);
     if (!Array.isArray(rawIncoming.shot_edit_locks) && hmbImageAssetWidgetLease(incomingState) === hmbImageAssetWidgetLease(state)
         && incomingState.shot_routing.channel_uuid === state.shot_routing.channel_uuid) {
       incomingState.shot_edit_locks = state.shot_edit_locks;
       incomingState.verified_shots = state.verified_shots;
     }
-    if (Array.isArray(rawIncoming.shot_edit_locks) && hmbImageAssetWidgetLease(incomingState) === hmbImageAssetWidgetLease(state)
+    if (!staleHeldAuthority && Array.isArray(rawIncoming.shot_edit_locks) && hmbImageAssetWidgetLease(incomingState) === hmbImageAssetWidgetLease(state)
         && incomingState.shot_routing.channel_uuid === state.shot_routing.channel_uuid
         && (JSON.stringify(incomingState.shot_edit_locks) !== JSON.stringify(state.shot_edit_locks)
           || JSON.stringify(incomingState.verified_shots) !== JSON.stringify(state.verified_shots))) {
@@ -10369,7 +10423,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     hmbRememberImageAssetPresentation(incomingState);
     hmbAdoptImageAssetPresentation(incomingState);
-    if (imageAssetThumbnailOnlyTransition(
+    if (!staleHeldAuthority && imageAssetThumbnailOnlyTransition(
       state,
       incomingState,
       container.__hmbImageAssetThumbnailPendingRequestId,
@@ -10622,6 +10676,7 @@ function hmbNativeUiImplementation(container, props) {
     delete container.__hmbImageAssetRegistrationDraft;
     delete container.__hmbImageAssetRegistrationReturnFocus;
     delete container.__hmbImageAssetDeferredProps;
+    delete container.__hmbImageAssetDeferredAuthorityClock;
     delete container.__hmbImageAssetSelectionCommitPending;
     delete container.__hmbImageAssetSelectionCommitRunning;
     delete container.__hmbImageAssetSelectionCommitJob;

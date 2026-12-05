@@ -151,6 +151,7 @@ IMAGE_ASSET_EDIT_CATALOG_FIELDS = (
     "catalog_root", "project_root", "project_uid", "project_cache_uid",
     "manifest_signature", "folder_signature", "scan_revision",
 )
+IMAGE_ASSET_EDIT_PUBLICATION_HISTORY = 3
 IMAGE_ASSET_CATALOG_SEARCH_FIELDS = (
     "asset_id", "image_name", "relative_path", "image_main_type", "image_sub_type",
     "source_kind", "asset_library_id", "source_uid", "registration_revision",
@@ -12455,6 +12456,7 @@ class HMBImageAssetLibrary(DataNode):
             # retained callback also handles pending results and cache hits;
             # none of those routes may revisit a project path or write a file.
         before_completion = getattr(self, "_hmb_last_accepted_widget_state", "")
+        previous_authority = getattr(self, "_hmb_catalog_search_authority", None) or {}
         try:
             published = self._publish_state(normalized_state, normalized=True)
         except TypeError as exc:
@@ -12462,8 +12464,14 @@ class HMBImageAssetLibrary(DataNode):
             if "normalized" not in str(exc):
                 raise
             published = self._publish_state(normalized_state)
-        if before_completion != getattr(self, "_hmb_last_accepted_widget_state", ""):
-            self._hmb_previous_catalog_publication = before_completion
+        after_completion = getattr(self, "_hmb_last_accepted_widget_state", "")
+        current_authority = getattr(self, "_hmb_catalog_search_authority", None) or {}
+        if (before_completion and after_completion != before_completion
+                and any(previous_authority.get(field) != current_authority.get(field)
+                        for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS)):
+            history = getattr(self, "_hmb_catalog_publication_history", ())
+            self._hmb_catalog_publication_history = (*history, (before_completion, after_completion))[
+                -IMAGE_ASSET_EDIT_PUBLICATION_HISTORY:]
         if _cgt_path_restore_candidate(normalized_state) is not None:
             self._schedule_cgt_path_restore()
         return published
@@ -12575,9 +12583,8 @@ class HMBImageAssetLibrary(DataNode):
         identity = raw.get("catalog_identity")
         if not isinstance(identity, dict):
             raise ValueError("Image asset edit is missing its catalog identity.")
-        previous = getattr(self, "_hmb_previous_catalog_publication", "")
-        if previous and identity != {field: base.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}:
-            raw = self._rebase_compact_edit_after_catalog_completion(raw, _parse_mapping(previous), base)
+        if identity != {field: base.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}:
+            raw = self._rebase_compact_edit_after_catalog_publications(raw, base)
             identity = raw["catalog_identity"]
         for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS:
             supplied, current = identity.get(field), base.get(field)
@@ -12693,6 +12700,37 @@ class HMBImageAssetLibrary(DataNode):
                           for item in base.get("assets", [])]
         return base
 
+    def _rebase_compact_edit_after_catalog_publications(
+        self, request: Dict[str, Any], base: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Follow a bounded contiguous chain of accepted terminal catalogs."""
+        history = getattr(self, "_hmb_catalog_publication_history", ())
+        identity = request["catalog_identity"]
+        canonical = {field: base.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}
+        for index in reversed(range(len(history))):
+            origin = _parse_mapping(history[index][0])
+            if identity != {field: origin.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}:
+                continue
+            expected = identity
+            # Compare every boundary to the catalog the user actually saw.
+            # A later scan cannot hide an intervening author or source change,
+            # even if the current catalog has returned to the original values.
+            for offset, (prior_json, published_json) in enumerate(history[index:]):
+                prior = _parse_mapping(prior_json) if offset else origin
+                if expected != {field: prior.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}:
+                    return request
+                if offset and self._rebase_compact_edit_after_catalog_completion(request, origin, prior) is request:
+                    return request
+                published = _parse_mapping(published_json)
+                checked = self._rebase_compact_edit_after_catalog_completion(request, origin, published)
+                if checked is request or checked["catalog_identity"]["scan_revision"] <= expected["scan_revision"]:
+                    return request
+                expected = checked["catalog_identity"]
+            if expected == canonical:
+                return self._rebase_compact_edit_after_catalog_completion(request, origin, base)
+            return request
+        return request
+
     @staticmethod
     def _rebase_compact_edit_after_catalog_completion(
         request: Dict[str, Any], before: Dict[str, Any], after: Dict[str, Any],
@@ -12707,8 +12745,25 @@ class HMBImageAssetLibrary(DataNode):
             return request
         if any(before.get(field) != after.get(field) for field in (
             "catalog_root", "project_root", "project_id", "project_uid", "project_cache_uid",
-            UI_EDIT_REVISION_KEY, "shot_routing", "image_bash_workspace",
+            UI_EDIT_REVISION_KEY, "image_bash_workspace",
         )):
+            return request
+        previous_routing, current_routing = before.get("shot_routing"), after.get("shot_routing")
+        derived_facts = {"media_count", "metadata_sha256", "media_sha256"}
+
+        def authored_row(row: Dict[str, Any]) -> Dict[str, Any]:
+            return {key: value for key, value in row.items() if key not in derived_facts}
+
+        def authored_routing(routing: Dict[str, Any]) -> Dict[str, Any]:
+            return {**{key: value for key, value in routing.items() if key not in {"generation", "shots"}},
+                    "shots": [authored_row(row) for row in routing["shots"]]}
+
+        # A normal terminal scan can publish fresh hashes and readiness counts
+        # without changing Shot ownership, ordering, author revisions or members.
+        if (not isinstance(previous_routing, dict) or not isinstance(current_routing, dict)
+                or not all(isinstance(route.get("shots"), list) and all(isinstance(row, dict) for row in route["shots"])
+                           for route in (previous_routing, current_routing))
+                or authored_routing(previous_routing) != authored_routing(current_routing)):
             return request
         edits = request.get("edits")
         if not isinstance(edits, dict) or any(edits.get(field) for field in (
@@ -12717,13 +12772,30 @@ class HMBImageAssetLibrary(DataNode):
             IMAGE_BASH_WORKSPACE_EDIT_KEY,
         )):
             return request
-        # Only identities already known to the page's accepted catalog may be
-        # carried across the refresh. Normal admission also checks the new catalog.
         selected = request.get("selected_source_uids")
-        before_uids = {_clean(asset.get("source_uid")) for asset in before.get("assets", [])}
-        if not isinstance(selected, list) or any(not isinstance(uid, str) or uid not in before_uids for uid in selected):
+        if not isinstance(selected, list) or any(not isinstance(uid, str) or not uid for uid in selected):
             return request
-        return dict(request, catalog_identity=updates, scan_revision=updates["scan_revision"])
+        checked_uids = set(selected) | {_clean(asset.get("source_uid")) for asset in before.get("assets", []) if asset.get("selected")}
+        source_fields = ("asset_library_id", "asset_project_uid", "source_kind", "import_source_uid", "path",
+                         "media_signature", "registered", "registration_revision")
+        source_identities = [{asset["source_uid"]: tuple(asset.get(field) for field in source_fields)
+                              for asset in state.get("assets", []) if asset.get("source_uid") in checked_uids}
+                             for state in (before, after)]
+        if source_identities[0].keys() != checked_uids or source_identities[0] != source_identities[1]:
+            return request
+        proposed_routing = edits.get("shot_routing")
+        if isinstance(proposed_routing, dict) and isinstance(proposed_routing.get("shots"), list):
+            # Keep verified facts for any unchanged Shot row. Changed rows are
+            # still validated and resolved by the existing admission path.
+            live_rows = {row["shot_uuid"]: row for row in current_routing["shots"]}
+            next_rows = [dict(live) if isinstance(row, dict) and isinstance(row.get("shot_uuid"), str)
+                         and (live := live_rows.get(row["shot_uuid"])) is not None
+                         and authored_row(live) == authored_row(row) else row for row in proposed_routing["shots"]]
+            edits = dict(edits, shot_routing=dict(proposed_routing, shots=next_rows))
+            if (all(isinstance(row, dict) for row in next_rows)
+                    and authored_routing(edits["shot_routing"]) == authored_routing(current_routing)):
+                edits["shot_routing"] = copy.deepcopy(current_routing)
+        return dict(request, edits=edits, catalog_identity=updates, scan_revision=updates["scan_revision"])
 
     def _prepare_shot_hierarchy_edit(self, raw: Dict[str, Any], request: Any) -> Dict[str, Any]:
         base = dict(_parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", "")))
