@@ -348,20 +348,41 @@ try {
   assert.equal(await viewer.isVisible(), true);
   await page.keyboard.press("Escape");
   assert.equal(await viewer.isVisible(), false);
-  await page.evaluate(() => window.gallery.update(galleryValue([first], true, [
-    {id: "first-job", state: "generating", message: ""}, {id: "second-job", state: "queued", message: ""},
-  ])));
+  await page.evaluate(() => {
+    const active = [
+      {id: "first-job", state: "generating", message: ""},
+      {id: "second-job", state: "generating", message: ""},
+      {id: "legacy-job", state: "queued", message: "대기 중"},
+    ];
+    window.gallery.update(galleryValue([first], true, active));
+    window.nativeGenerate = attachNativeGenerate();
+    nativeGenerate.addEventListener("click", () => window.gallery.update(galleryValue([first], true, [
+      ...active, {id: "new-job", state: "generating", message: ""},
+    ])), {once: true});
+    window.secondJobCard = document.querySelectorAll(".hmb-image-generation-gallery__job")[1];
+  });
   const jobs = gallery.locator(".hmb-image-generation-gallery__job");
-  assert.deepEqual(await jobs.evaluateAll(cards => cards.map(card => card.textContent)), ["생성 중…", "대기 중"]);
-  assert.equal(await jobs.first().evaluate(card => getComputedStyle(card, "::before").animationName), "hmb-image-gallery-spin");
+  const visibleJobs = () => jobs.evaluateAll(cards => cards.map(card => ({
+    text: card.textContent, state: card.dataset.state, spin: getComputedStyle(card, "::before").animationName,
+  })));
+  const activeCard = {text: "생성 중…", state: "generating", spin: "hmb-image-gallery-spin"};
+  assert.deepEqual(await visibleJobs(), [activeCard, activeCard, activeCard]);
+  assert.equal(await headerGenerate.isDisabled(), false);
+  await headerGenerate.click();
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 4);
+  assert.deepEqual(await visibleJobs(), [activeCard, activeCard, activeCard, activeCard]);
+  assert.equal(await jobs.nth(1).evaluate(card => card === window.secondJobCard), true);
   assert.equal(await firstTile.isVisible(), true);
-  await page.evaluate(() => window.gallery.update(galleryValue([second, first], false, [
+  await gallery.screenshot({ path: path.join(out, "generation-gallery-concurrent.png") });
+  await page.evaluate(() => window.gallery.update(galleryValue([second, first], true, [
     {id: "second-job", state: "failed", message: "테스트 오류"},
+    {id: "legacy-job", state: "generating", message: ""},
   ])));
-  assert.deepEqual(await jobs.evaluateAll(cards => cards.map(card => card.textContent)), ["생성 실패테스트 오류"]);
+  assert.deepEqual(await visibleJobs(), [{text: "생성 실패테스트 오류", state: "failed", spin: "none"}, activeCard]);
+  assert.equal(await jobs.first().evaluate(card => card === window.secondJobCard), true);
   assert.equal(await firstTile.isVisible(), true);
   assert.equal(await gallery.getByRole("button", { name: "두 번째 이미지 크게 보기" }).isVisible(), true);
-  report.cases.push("each scheduled or generating job has its own gallery card, completed card becomes an image and failed card preserves prior results");
+  report.cases.push("concurrent and older accepted entries each spin, a new native click adds its own active card, and out-of-order completion preserves active and prior results");
   await page.evaluate(() => { window.rejectSelection = true; });
   await firstSelect.click();
   await gallery.getByText("이미지를 선택하지 못했습니다.").waitFor();

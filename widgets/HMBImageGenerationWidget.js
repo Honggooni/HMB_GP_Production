@@ -219,7 +219,7 @@ function hmbNativeStockSafetyImplementation(element, props) {
 }
 
 const mountedGalleries = new WeakMap();
-const imageJobLabels = {queued: "대기 중", generating: "생성 중…", failed: "생성 실패", interrupted: "생성 중단"};
+const imageJobLabels = {generating: "생성 중…", failed: "생성 실패", interrupted: "생성 중단"};
 
 function galleryImageURL(value) {
   if (typeof value !== "string" || !value) return "";
@@ -621,7 +621,9 @@ function mountImageGenerationGallery(element, props) {
     let cursor = rail.firstElementChild;
     for (const job of Array.isArray(data.jobs) ? data.jobs : []) {
       const id = job?.id;
-      const state = job?.state;
+      // Older gallery snapshots used a separate queued state for accepted jobs.
+      const wasQueued = job?.state === "queued";
+      const state = wasQueued ? "generating" : job?.state;
       if (typeof id !== "string" || !id || retainedJobs.has(id) || !Object.hasOwn(imageJobLabels, state)) continue;
       retainedJobs.add(id);
       let record = jobCards.get(id);
@@ -636,7 +638,7 @@ function mountImageGenerationGallery(element, props) {
         record = {card, label, details};
         jobCards.set(id, record);
       }
-      const message = typeof job.message === "string" && job.message !== imageJobLabels[state] ? job.message : "";
+      const message = !wasQueued && typeof job.message === "string" && job.message !== imageJobLabels[state] ? job.message : "";
       if (record.card.dataset.state !== state) record.card.dataset.state = state;
       if (record.label.textContent !== imageJobLabels[state]) record.label.textContent = imageJobLabels[state];
       if (record.details.textContent !== message) record.details.textContent = message;

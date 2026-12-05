@@ -75,7 +75,8 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
     def install_fixture(self, version):
         """Install a minimal local release with the official manifest/receipt layout."""
         payloads = {
-            "griptape-nodes-library.json": encoded_json({"metadata": {"library_version": version}}),
+            "griptape-nodes-library.json": encoded_json({"name": launcher.PRODUCT,
+                "metadata": {"library_version": version}, "nodes": [{"class_name": "FixtureHMBNode"}]}),
             "tools/editor_support.py": f"# support for {version}\n".encode("ascii"),
             "LICENSE": b"Distribution-only fixture",
         }
@@ -197,16 +198,49 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         (self.current / self.asset).unlink()
         checks = {"ensure_desktop_closed": mock.Mock(), "verify_protocol": mock.Mock(),
                   "ensure_no_pending_desktop_update": mock.Mock()}
+        run_path = runner.runpy.run_path
+
+        def trusted_helper(path):
+            if Path(path).name == launcher.REGISTRATION_HELPER:
+                return run_path(path)
+            return checks
+
+        profile = self.directory / "Griptape Nodes/xdg_config_home/griptape_nodes/griptape_nodes_config.json"
+        profile.parent.mkdir(parents=True)
+        original = encoded_json({"unrelated": "preserved"})
+        profile.write_bytes(original)
+        expected_path = self.library / "griptape-nodes-library.json"
         with (mock.patch.object(runner.sys, "executable", str(self.interpreter)),
-              mock.patch.object(runner.runpy, "run_path", return_value=checks),
+              mock.patch.object(runner.runpy, "run_path", side_effect=trusted_helper),
+              mock.patch.object(runner, "confirm_library_registration", side_effect=[False, True]) as confirm,
+              mock.patch.object(runner, "verify_running_hmb_library") as live,
               mock.patch.object(runner.subprocess, "Popen") as start):
+            self.assertEqual(runner.run_selected(verify_only=True), 0)
+            self.assertEqual(profile.read_bytes(), original)
+            confirm.assert_not_called()
             self.assertEqual(runner.run_selected(), 0)
+            self.assertEqual(profile.read_bytes(), original)
+            start.assert_not_called()
+            self.assertEqual(runner.run_selected(), 0)
+            self.assertEqual(confirm.call_args_list, [mock.call(profile), mock.call(profile)])
+            registered = json.loads(profile.read_bytes())
+            self.assertEqual(registered["unrelated"], "preserved")
+            self.assertEqual(registered["app_events"]["on_app_initialization_complete"]["libraries_to_register"],
+                             [str(expected_path)])
             start.assert_called_once_with([str(self.current / launcher.DESKTOP_EXE)], cwd=self.current, env=mock.ANY)
             self.assertEqual(start.call_args.kwargs["env"]["GRIPTAPE_NODES_EDITOR_DIST"],
                              str((self.gold / launcher.EDITOR).parent))
             self.assertEqual(start.call_args.kwargs["env"]["GTN_DESKTOP_DISABLE_UPDATES"], "1")
-            checks["ensure_no_pending_desktop_update"].assert_called_once_with(self.current)
+            live.assert_called_once_with(self.library, start.call_args.kwargs["env"])
+            checks["ensure_no_pending_desktop_update"].assert_called_with(self.current)
             start.reset_mock()
+            approved_helper = Path(runner.__file__).with_name(launcher.REGISTRATION_HELPER)
+            helper_bytes = approved_helper.read_bytes()
+            approved_helper.write_bytes(b"unapproved")
+            with self.assertRaises(runner.LibraryRegistrationError):
+                runner.run_selected()
+            approved_helper.write_bytes(helper_bytes)
+            start.assert_not_called()
             checks["ensure_no_pending_desktop_update"].side_effect = ValueError("A newer package is pending")
             with self.assertRaisesRegex(runner.DesktopUpgradeRequired, "newer package is pending"):
                 runner.run_selected()
@@ -221,6 +255,38 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Griptape Desktop was updated"):
                 runner.run_selected()
             start.assert_not_called()
+
+    def test_runtime_registration_requires_the_approved_source_and_all_node_types(self):
+        self.install_fixture("1.0.38")
+        manifest = self.library / "griptape-nodes-library.json"
+        expected = {"FixtureHMBNode"}
+        with mock.patch.object(launcher, "_query_running_hmb_library", return_value=(manifest, expected)) as check:
+            launcher.verify_running_hmb_library(self.library, {})
+            self.assertEqual(check.call_args.args[0], 8125)
+            for wrong in ((self.directory / manifest.name, expected), (manifest, set())):
+                with self.subTest(wrong=wrong):
+                    check.return_value = wrong
+                    with self.assertRaises(launcher.LibraryRegistrationError):
+                        launcher.verify_running_hmb_library(self.library, {})
+
+    def test_runtime_registration_waits_for_initial_library_loading(self):
+        self.install_fixture("1.0.38")
+        not_ready = launcher.LibraryRegistrationError("Library loading started after MCP")
+        with (mock.patch.object(launcher, "_query_running_hmb_library", side_effect=[not_ready,
+                    (self.library / "griptape-nodes-library.json", {"FixtureHMBNode"})]) as check,
+              mock.patch.object(launcher, "sleep")):
+            launcher.verify_running_hmb_library(self.library, {})
+            self.assertEqual(check.call_count, 2)
+
+    def test_runtime_registration_error_notifies_without_recovery_or_relaunch(self):
+        error = launcher.LibraryRegistrationError("HMB not registered")
+        with (mock.patch.object(launcher, "run_selected", side_effect=error) as start,
+              mock.patch.object(launcher, "notify_library_registration_error") as notice,
+              mock.patch.object(launcher, "recover_selected_desktop") as recover):
+            self.assertEqual(launcher.run_interactive(), 1)
+            start.assert_called_once_with(verify_only=False)
+            notice.assert_called_once_with(str(error))
+            recover.assert_not_called()
 
     def test_upgrade_dialog_includes_active_version_and_recovery(self):
         self.current.mkdir(exist_ok=True)

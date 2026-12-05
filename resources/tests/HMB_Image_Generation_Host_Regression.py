@@ -18,7 +18,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest import mock
 
@@ -114,9 +114,9 @@ async def exercise(engine, directory):
     images_by_job = {}
     create_started, release_create = Event(), Event()
     next_create_started, release_next_create = Event(), Event()
-    queue_first_started, release_queue_first = Event(), Event()
-    queue_second_started, release_queue_second = Event(), Event()
-    uncertain_create_started, release_uncertain_create = Event(), Event()
+    parallel_prompts = [f"별도 생성 요청 {index}" for index in range(1, 4)]
+    parallel_barriers = {prompt: (Event(), Event()) for prompt in parallel_prompts}
+    create_lock = Lock()
     generation_button_elements = {}
 
     class FixtureBroker:
@@ -131,36 +131,35 @@ async def exercise(engine, directory):
 
         def create(self, invocation, *, is_alive):
             assert is_alive()
-            if not creates:
+            payload = invocation.payload()
+            prompt = payload["prompt"]
+            barrier = parallel_barriers.get(prompt)
+            if barrier is None and not creates:
                 create_started.set()
                 assert release_create.wait(10), "Timed out waiting for the in-flight button check"
-            elif len(creates) == 5:
+            elif barrier is None and len(creates) == 5:
                 next_create_started.set()
                 assert release_next_create.wait(10), "Timed out waiting for the in-flight history check"
-            elif len(creates) == 6:
-                queue_first_started.set()
-                assert release_queue_first.wait(10), "Timed out holding the first queued render"
-            elif len(creates) == 7:
-                queue_second_started.set()
-                assert release_queue_second.wait(10), "Timed out holding the second queued render"
-            checkpoint = self.node._checkpoint()
+            recoveries = self.node.get_parameter_value("image_recovery_tasks") or {}
+            checkpoint = recoveries.get(invocation.client_request_id) or self.node._checkpoint()
             assert checkpoint["client_request_id"] == invocation.client_request_id
             assert checkpoint["status"] == "submitting", "Request identity must be saved before create"
-            payload = invocation.payload()
             assert payload["persistence_scope"] == "personal_local"
             assert payload["publish_to_reviews"] is False
             assert "project_id" not in payload and "shot_id" not in payload
-            creates.append(deepcopy(payload))
-            if payload["prompt"] == "제출 결과 확인이 필요한 요청":
-                uncertain_create_started.set()
-                assert release_uncertain_create.wait(10), "Timed out holding the uncertain render"
-                raise protocol.ImageGenerationError("The submission outcome is unknown.", submission_outcome_unknown=True)
-            images = additional_images if len(creates) == 6 else (original_image,)
+            with create_lock:
+                creates.append(deepcopy(payload))
+                number = len(creates)
+            if barrier is not None:
+                entered, release = barrier
+                entered.set()
+                assert release.wait(10), f"Timed out holding {prompt!r}"
+            images = additional_images if number == 6 else (original_image,)
             results = [{"url": self.server_url + "/api/assets/" + letter * 43,
                         "mime_type": "image/png", "sha256": image.sha256}
                        for letter, image in zip("AB", images)]
             job = {"schema": protocol.JOB_SCHEMA, "version": 1, "status": "succeeded",
-                   "job_id": "job-image-fixture-" + str(len(creates)), "provider": invocation.provider,
+                   "job_id": "job-image-fixture-" + str(number), "provider": invocation.provider,
                    "model": invocation.model_id, "client_request_id": invocation.client_request_id,
                    "persistence_scope": "personal_local", "publish_to_reviews": False,
                    "result": results[0], "results": results}
@@ -341,7 +340,7 @@ async def exercise(engine, directory):
                            for name in node.parameter_values)
             attach(node)
             if slot == 1:
-                assert "queued" in click_generate(node)
+                click_generate(node)
                 await settle_click(node)
                 assert not creates and not downloads and not node._checkpoint()
             await node._execute("connect")
@@ -361,7 +360,7 @@ async def exercise(engine, directory):
                 node.set_parameter_value("model_id", "google/gemini-3-pro-image")
             if slot == 1:
                 check_generate_button(node, "new_ready")
-                assert "queued" in click_generate(node)
+                click_generate(node)
                 try:
                     assert await asyncio.to_thread(create_started.wait, 6), "The ready click did not reach the synthetic Broker"
                 finally:
@@ -460,12 +459,12 @@ async def exercise(engine, directory):
         original_path, original_task, _checkpoint, original_file, *_ = expected[first_name]
         before_counts = len(creates), len(refreshes), len(downloads)
         node.lock = True
-        assert "unlocked" in click_generate(node)
+        click_generate(node)
         assert not node._button_futures
         assert before_counts == (len(creates), len(refreshes), len(downloads))
         node.lock = False
         history_before = assert_gallery(node, busy=False, paths=[original_path])
-        assert "queued" in click_generate(node)
+        click_generate(node)
         try:
             assert await asyncio.to_thread(next_create_started.wait, 6), "The second click did not reach the synthetic Broker"
             assert assert_gallery(node, busy=True, paths=[original_path]) == history_before
@@ -566,81 +565,58 @@ async def exercise(engine, directory):
         assert Path(reopened_sink.get_parameter_value("image").value).samefile(dropped_path)
         assert isinstance(engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[standard.node_name], LoadImage)
         node.set_parameter_value("prompt", "", initial_setup=True)
-        assert "queued" in click_generate(node)
+        click_generate(node)
         await settle_click(node)
         assert before_counts == (len(creates), len(refreshes), len(downloads)), "Invalid input invoked the Broker"
         assert assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id) == history
 
-        queued_paths = [directory / f"queued-{index}.png" for index in range(1, 4)]
-        queued_prompts = [f"별도 생성 요청 {index}" for index in range(1, 4)]
-        def prepare_queue_entry(index):
-            node.set_parameter_value("prompt", queued_prompts[index], initial_setup=True)
-            node.set_parameter_value("output_file", str(queued_paths[index]), initial_setup=True)
+        parallel_path = directory / "parallel.png"
+        node.set_parameter_value("output_file", str(parallel_path), initial_setup=True)
 
-        def pending_job_ids(*, busy):
-            jobs = gallery_snapshot(node, busy=busy)["jobs"]
-            return {state: [row["id"] for row in jobs if row["state"] == state]
-                    for state in ("generating", "queued")}
+        async def wait_for(predicate):
+            async with asyncio.timeout(8):
+                while not predicate():
+                    await asyncio.sleep(0.01)
 
-        prepare_queue_entry(0)
-        assert "queued" in click_generate(node)
         try:
-            assert await asyncio.to_thread(queue_first_started.wait, 6)
-            prepare_queue_entry(1)
-            assert "queued" in click_generate(node)
-            prepare_queue_entry(2)
-            assert "queued" in click_generate(node)
-            assert len(node._button_futures) == 1
-            assert len(creates) == 6 and len(downloads) == 7
+            for prompt in parallel_prompts:
+                node.set_parameter_value("prompt", prompt, initial_setup=True)
+                click_generate(node)
+            await wait_for(lambda: all(entered.is_set() for entered, _ in parallel_barriers.values()))
+            assert len(creates) == 9 and len(downloads) == 7
             assert assert_gallery(node, busy=True, paths=all_paths, selected_id=old_image_id) == history
-            jobs_before = pending_job_ids(busy=True)
-            assert len(jobs_before["generating"]) == 1 and len(jobs_before["queued"]) == 2
-            assert len(set(jobs_before["generating"] + jobs_before["queued"])) == 3
+            concurrent = {payload["prompt"]: payload["client_request_id"] for payload in creates[-3:]}
+            assert set(concurrent) == set(parallel_prompts) and len(set(concurrent.values())) == 3
+            cards = gallery_snapshot(node, busy=True)["jobs"]
+            assert {row["id"] for row in cards if row["state"] == "generating"} == set(concurrent.values())
+            assert not any(row["state"] == "queued" for row in cards)
             node.set_parameter_value("prompt", "버튼을 누른 뒤 입력한 프롬프트", initial_setup=True)
             node.set_parameter_value("output_file", str(directory / "not-submitted.png"), initial_setup=True)
-            release_queue_first.set()
-            assert await asyncio.to_thread(queue_second_started.wait, 6)
-            assert len(creates) == 7 and len(downloads) == 8
-            assert_gallery(node, busy=True, paths=[queued_paths[0], *all_paths], selected_id=old_image_id)
-            assert pending_job_ids(busy=True) == {"generating": jobs_before["queued"][:1],
-                                                  "queued": jobs_before["queued"][1:]}
+            parallel_barriers[parallel_prompts[-1]][1].set()
+            await wait_for(lambda: len(json.loads(node.get_parameter_value("HMB_IMAGE_GENERATION_GALLERY"))["images"]) == len(all_paths) + 1)
+            assert parallel_path.read_bytes() == original_image.data
+            assert_gallery(node, busy=True, paths=[parallel_path, *all_paths], selected_id=old_image_id)
+            cards = gallery_snapshot(node, busy=True)["jobs"]
+            assert {row["id"] for row in cards if row["state"] == "generating"} == {concurrent[prompt] for prompt in parallel_prompts[:2]}
         finally:
-            release_queue_first.set()
-            release_queue_second.set()
+            for _, release in parallel_barriers.values():
+                release.set()
         while node._button_futures:
             await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(future)
                 for future in tuple(node._button_futures))), 12)
         assert len(creates) == 9 and len(downloads) == 10
-        assert [payload["prompt"] for payload in creates[-3:]] == queued_prompts
-        assert all(path.read_bytes() == original_image.data for path in queued_paths)
-        assert len({payload["client_request_id"] for payload in creates[-3:]}) == 3
-        assert_gallery(node, busy=False, paths=[*reversed(queued_paths), *all_paths], selected_id=old_image_id)
-        assert pending_job_ids(busy=False) == {"generating": [], "queued": []}
-        assert_output(node, queued_paths[-1], node._checkpoint()["task_id"],
-                      selected=(Path(original_path), original_image))
+        completed = gallery_snapshot(node, busy=False)
+        assert not any(row["state"] in {"generating", "queued"} for row in completed["jobs"])
+        assert completed["selected_image_id"] == old_image_id
+        distinct_outputs = {Path(File(row["url"]).resolve()) for row in completed["images"]} - set(history)
+        assert len(distinct_outputs) == 3 and parallel_path in distinct_outputs
+        assert all(path.read_bytes() == original_image.data for path in distinct_outputs)
+        assert Path(node.parameter_output_values["IMAGE_OUT"].value).samefile(original_path)
         assert not (directory / "not-submitted.png").exists()
-
-        node.set_parameter_value("prompt", "제출 결과 확인이 필요한 요청", initial_setup=True)
-        assert "queued" in click_generate(node)
-        try:
-            assert await asyncio.to_thread(uncertain_create_started.wait, 6)
-            node.set_parameter_value("prompt", "앞선 요청이 불확실하면 생성하면 안 되는 요청", initial_setup=True)
-            assert "queued" in click_generate(node)
-            pending = pending_job_ids(busy=True)["queued"]
-            assert len(pending) == 1
-        finally:
-            release_uncertain_create.set()
-        await settle_click(node)
-        assert node._checkpoint()["status"] == "submission_unknown"
-        assert len(creates) == len(downloads) == 10
-        jobs = gallery_snapshot(node, busy=False)["jobs"]
-        assert any(job["id"] == pending[0] and job["state"] == "interrupted" for job in jobs)
-        assert pending_job_ids(busy=False) == {"generating": [], "queued": []}
-        assert_gallery(node, busy=False, paths=[*reversed(queued_paths), *all_paths], selected_id=old_image_id)
 
         before_counts = len(creates), len(refreshes), len(downloads)
         node.after_node_deleted()
-        assert "unlocked" in click_generate(node)
+        click_generate(node)
         assert not node._button_futures
         assert before_counts == (len(creates), len(refreshes), len(downloads))
         assert not ATTEMPTS
@@ -660,8 +636,8 @@ async def exercise(engine, directory):
                 "drag_creates_hmb_image_loader_with_original_bytes_after_reopen": True,
                 "renamed_loader_output_remains_connected": True},
             "generate_button": {"native_element": True, "below_prompt": True, "empty_prompt_creates": 0,
-                "ready_and_reopened_creates": 2, "fifo_click_queue": 3, "visible_queue_lifecycle": True,
-                "per_click_inputs_preserved": True, "unknown_submission_stops_pending_jobs": True,
+                "ready_and_reopened_creates": 2, "overlapping_clicks": 3, "visible_per_request_spinners": True,
+                "per_click_inputs_preserved": True, "shared_output_name_yields_distinct_originals": True,
                 "locked_or_deleted": 0},
             "network_requests": 0, "paid_generation": False, "user_workflow_changes": 0}, sort_keys=True))
     finally:

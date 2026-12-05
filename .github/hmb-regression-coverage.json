@@ -61,6 +61,12 @@
       "required": true
     },
     {
+      "name": "HMB_Library_Registration_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
       "name": "HMB_Desktop_Recovery_Regression.py",
       "mode": "ci",
       "coverage": "python_contract",

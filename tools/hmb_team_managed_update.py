@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from hashlib import file_digest, sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,7 @@ from zipfile import ZipFile
 
 import hmb_desktop_recovery as recovery
 from hmb_griptape_update_preflight import inspect_candidate, standard_identity
+from hmb_library_registration import ensure_hmb_registration
 from hmb_team_desktop_compatibility import load_team_compatibility
 from package_runtime_release import CANONICAL_CRLF_SOURCE_FILES, CANONICAL_LF_SOURCE_FILES, canonical_release_source_data
 import prepare_hmb_local_host as host
@@ -115,6 +117,18 @@ def _verify_runtime_file(name: str, stream, row: dict) -> None:
         size, digest = None, file_digest(stream, "sha256").hexdigest()
     if ((size is not None and size != expected_size) or digest != row["sha256"] or stream.read(1)):
         raise ValueError(f"Team runtime content differs from the Local approval: {name}")
+
+
+def _restore_registration(library: Path, manifest_record: dict):
+    name = manifest_record["path"]
+    manifest = library / name
+    recovery._path_info(manifest)
+    # Git's Windows checkout can use CRLF while the release hashes canonical LF.
+    # Pin the exact on-disk bytes only after this same read matches the approval.
+    with manifest.open("rb") as stream:
+        raw = stream.read(2 * manifest_record["bytes"] + 1)
+    _verify_runtime_file(name, BytesIO(raw), manifest_record)
+    return ensure_hmb_registration(library, sha256(raw).hexdigest())
 
 
 def _verify_git_runtime(library: Path, commit: str, inventory: dict) -> None:
@@ -252,6 +266,7 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
     _git(library, "merge-base", "--is-ancestor", old, commit)
     inventory = _runtime_inventory(manifest, release)
     _verify_git_runtime(library, commit, inventory)
+    manifest_record = inventory["griptape-nodes-library.json"]
     change_desktop = desktop_package is not None and before != target
     if desktop_package is not None:
         recovery._path_info(desktop_package)
@@ -275,9 +290,12 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
             pending = host.pending_desktop_updates(current)
             backup = Path(mkdtemp(prefix=".hmb-team-update-", dir=current.parent))
             record = {**proof, "held_packages": [item.name for item in pending], "backup": str(backup)}
-            with _hold_pending(current, pending, backup), _switch_hmb(library, old, commit, inventory):
+            with (_hold_pending(current, pending, backup),
+                  _switch_hmb(library, old, commit, inventory),
+                  _restore_registration(library, manifest_record) as registration):
                 if host.pending_desktop_updates(current):
                     raise ValueError("A cached Desktop update appeared before Team verification.")
+                record["hmb_registration"] = registration
                 recovery._receipt(backup / "receipt.json", record, "hmb_updated")
             return {**record, "status": "hmb_updated"}
 
@@ -291,9 +309,11 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
         _require_machine_hold(program_data)
         if _profile_at(current, profiles) != target:
             raise ValueError("The active official Desktop differs from the Local approval.")
-        with _switch_hmb(library, old, commit, inventory):
+        with (_switch_hmb(library, old, commit, inventory),
+              _restore_registration(library, manifest_record) as registration):
             if host.pending_desktop_updates(current):
                 raise ValueError("A cached Desktop update appeared before Team verification.")
+            proof["hmb_registration"] = registration
             desktop_receipt["team_pair"] = proof
             yield
 

@@ -6,6 +6,7 @@ It does not operate an open workflow or call a provider or production Broker.
 from __future__ import annotations
 
 import asyncio
+import base64
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -37,8 +38,10 @@ from griptape_nodes.node_library.library_registry import LibraryRegistry, Librar
 from griptape_nodes.retained_mode.engine import engine_scope
 from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
 from griptape_nodes.retained_mode.events.node_events import (
-    CreateNodeRequest, DeleteNodeRequest, DeserializeNodeFromCommandsRequest, SerializeNodeToCommandsRequest,
+    CreateNodeRequest, DeleteNodeRequest, DeserializeNodeFromCommandsRequest, SendNodeMessageRequest,
+    SerializeNodeToCommandsRequest,
 )
+from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
 from griptape_nodes.serialization.values import decode_value
 
 buffer = io.BytesIO()
@@ -146,14 +149,18 @@ class Backend:
         self.block_create = False
         self.started = threading.Event()
         self.release = threading.Event()
+        self.create_barriers = {}
+        self.create_errors = {}
+        self.outputs_by_prompt = {}
 
     def record(self, invocation, status="succeeded"):
         number = self.created.index(invocation) + 1
+        output = self.outputs_by_prompt.get(invocation.payload()["prompt"], PNG)
         record = dict(schema=protocol.JOB_SCHEMA, version=1, status=status, job_id=f"job-personal-{number}",
             provider=invocation.provider, model=invocation.model_id, client_request_id=invocation.client_request_id,
             persistence_scope="personal_local", publish_to_reviews=False,
             result=dict(url="https://broker.invalid/api/assets/" + "a" * 43, mime_type="image/png",
-                        sha256=hashlib.sha256(PNG).hexdigest()))
+                        sha256=hashlib.sha256(output).hexdigest()))
         if invocation.payload().get('provider_request_contract'):
             record['provider_request_contract'] = invocation.payload()['provider_request_contract']
         record.update(deepcopy(self.job_fields))
@@ -180,6 +187,14 @@ class Backend:
             def create(self, invocation, *, is_alive=None, **kwargs):
                 backend.created.append(invocation)
                 backend.started.set()
+                prompt = invocation.payload()["prompt"]
+                if prompt in backend.create_barriers:
+                    entered, release = backend.create_barriers[prompt]
+                    entered.set()
+                    if not release.wait(8):
+                        raise AssertionError(f"Fixture did not release {prompt!r}")
+                if prompt in backend.create_errors:
+                    raise backend.create_errors[prompt]
                 if backend.block_create:
                     if not backend.release.wait(8):
                         raise AssertionError("Fixture did not release the blocked image request")
@@ -198,7 +213,9 @@ class Backend:
                     raise backend.save_error
                 if result_index in backend.failed_result_indices:
                     raise protocol.ImageGenerationError("Synthetic failed image download")
-                saved = protocol.save_image_atomic(protocol.validate_image_bytes(backend.result_bytes.get(result_index, PNG)),
+                invocation = next(item for item in backend.created if item.client_request_id == job["client_request_id"])
+                default = backend.outputs_by_prompt.get(invocation.payload()["prompt"], PNG)
+                saved = protocol.save_image_atomic(protocol.validate_image_bytes(backend.result_bytes.get(result_index, default)),
                     output_path, is_alive=is_alive)
                 if backend.after_save:
                     backend.after_save()
@@ -812,6 +829,197 @@ class PersonalImageNodeTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assert_success()
 
+    def test_generate_button_starts_independent_overlapping_images(self):
+        self.authored()
+        self.run_node()
+        selected_original = Path(self.assert_success().value)
+        gallery_name = "HMB_IMAGE_GENERATION_GALLERY"
+
+        def gallery():
+            return json.loads(self.node.get_parameter_value(gallery_name))
+
+        def request(name):
+            return self.send(SendNodeMessageRequest(node_name=self.node.name,
+                optional_element_name=name, message_type="on_click", message=None))
+
+        original_card = gallery()["images"][0]["id"]
+        self.send(SetParameterValueRequest(node_name=self.node.name, parameter_name=gallery_name, value=json.dumps({
+            "schema": "hmb-image-gallery-action-v1", "action": "select", "image_id": original_card,
+        })))
+        original_gallery = gallery()["images"]
+        self.assertTrue(gallery()["selection_explicit"])
+        source, shared = self._registered_image("reference-original.png")
+        self.references([ImageUrlArtifact(value=str(source))])
+        labels = ("First independent image", "Second independent image", "Third independent image")
+        destinations = [self.folder / f"edit-{index}.png" for index in range(3)]
+        colors = ((102, 35, 12), (22, 183, 63), (115, 85, 203))
+        for label, color in zip(labels, colors, strict=True):
+            self.backend.create_barriers[label] = (threading.Event(), threading.Event())
+            with io.BytesIO() as output, Image.new("RGB", (19, 11), color) as image:
+                image.save(output, "PNG")
+                self.backend.outputs_by_prompt[label] = output.getvalue()
+        self.backend.create_errors[labels[1]] = protocol.ImageGenerationError(
+            "Synthetic transport response lost", submission_outcome_unknown=True,
+        )
+
+        def active_ids():
+            return {card["id"] for card in gallery()["jobs"] if card["state"] == "generating"}
+
+        async def wait_for(condition):
+            async with asyncio.timeout(6):
+                while not condition():
+                    await asyncio.sleep(0.01)
+
+        async def scenario():
+            with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()):
+                try:
+                    for label, destination in zip(labels, destinations, strict=True):
+                        self.node.set_parameter_value("prompt", label)
+                        self.node._output_file.build_file = lambda destination=destination, **kwargs: SimpleNamespace(
+                            resolve=lambda: str(destination))
+                        request("generate_image")
+                    self.assertTrue(gallery()["busy"])
+                    self.assertEqual(len(active_ids()), 3, gallery()["jobs"])
+                    self.assertNotIn("queued", {card["state"] for card in gallery()["jobs"]})
+                    self.assertEqual(gallery()["images"], original_gallery)
+                    self.assertEqual(gallery()["selected_image_id"], original_card)
+
+                    entered = [self.backend.create_barriers[label][0] for label in labels]
+                    await wait_for(lambda: all(event.is_set() for event in entered))
+                    invocations = {item.payload()["prompt"]: item for item in self.backend.created[1:]}
+                    self.assertEqual(set(invocations), set(labels))
+                    ids = {label: item.client_request_id for label, item in invocations.items()}
+                    self.assertEqual(active_ids(), set(ids.values()))
+                    self.assertEqual(len(set(ids.values())), 3)
+                    saved_values = {}
+                    serialized = self.send(SerializeNodeToCommandsRequest(node_name=self.node.name,
+                        unique_parameter_uuid_to_values=saved_values, serialize_all_parameter_values=True))
+                    records = {row.set_parameter_value_command.parameter_name: decode_value(saved_values[row.unique_value_uuid])
+                               for row in serialized.set_parameter_value_commands}
+                    pending = records["image_recovery_tasks"]
+                    self.assertEqual(set(ids.values()) - set(pending), set())
+                    self.assertEqual({pending[request_id]["status"] for request_id in ids.values()}, {"submitting"})
+                    for item in invocations.values():
+                        self.assertEqual([base64.b64decode(uri.split(",", 1)[1])
+                            for uri in item.payload()["reference_images"]], [PNG])
+
+                    # Make the last request finish first, and the middle ticket
+                    # fail while the oldest is still in the transport.
+                    self.backend.create_barriers[labels[2]][1].set()
+                    await wait_for(lambda: len(gallery()["images"]) == 2)
+                    self.assertEqual(active_ids(), {ids[labels[0]], ids[labels[1]]})
+                    self.assertTrue(gallery()["busy"])
+                    self.assertEqual(destinations[2].read_bytes(), self.backend.outputs_by_prompt[labels[2]])
+                    self.assertEqual(gallery()["selected_image_id"], original_card)
+
+                    self.backend.create_barriers[labels[1]][1].set()
+                    await wait_for(lambda: active_ids() == {ids[labels[0]]})
+                    self.assertTrue(gallery()["busy"])
+                    self.assertFalse(destinations[1].exists())
+                    self.assertIn(ids[labels[1]], {row["id"] for row in gallery()["jobs"] if row["state"] == "failed"})
+                    self.backend.create_barriers[labels[0]][1].set()
+                    await wait_for(lambda: not gallery()["busy"])
+                finally:
+                    for _, release in self.backend.create_barriers.values():
+                        release.set()
+                    futures = [asyncio.wrap_future(future) for future in tuple(self.node._button_futures)]
+                    if futures:
+                        await asyncio.wait_for(asyncio.gather(*futures), 8)
+                self.assertEqual(len(self.backend.created), 4)
+                self.assertFalse(active_ids())
+                self.assertEqual(len(gallery()["images"]), 3)
+                self.assertEqual(gallery()["selected_image_id"], original_card)
+                self.assertEqual(Path(self.node.parameter_output_values["IMAGE_OUT"].value), selected_original)
+                self.assertEqual(selected_original.read_bytes(), PNG)
+                self.assertEqual(destinations[0].read_bytes(), self.backend.outputs_by_prompt[labels[0]])
+                self.assertEqual(source.read_bytes(), PNG)
+                return ids[labels[1]]
+
+        with shared:
+            unknown_id = asyncio.run(scenario())
+        self.node = self.reopen_options_node(self.node)
+        self.assertFalse(gallery()["busy"])
+        self.assertEqual(gallery()["selected_image_id"], original_card)
+        self.assertEqual(len(gallery()["images"]), 3)
+        self.node.set_parameter_value("resume_task_id", unknown_id)
+        self.run_node(action="retrieve")
+        self.assertEqual(len(self.backend.created), 4)
+        self.assertEqual(self.backend.refreshed[-1], (unknown_id, unknown_id))
+        self.assertEqual(destinations[1].read_bytes(), self.backend.outputs_by_prompt[labels[1]])
+        self.assertEqual(len(gallery()["images"]), 4)
+        self.assertEqual(gallery()["selected_image_id"], original_card)
+        self.assertEqual(Path(self.node.parameter_output_values["IMAGE_OUT"].value).read_bytes(), PNG)
+
+    def test_completed_request_cannot_return_to_recovery_while_next_click_prepares(self):
+        first_prompt = "Finish before the next submission"
+        second_prompt = "Wait in capability lookup"
+        next_prompt = "Generate a fresh image after reopening"
+        first_entered, finish_first = threading.Event(), threading.Event()
+        second_entered, finish_second = threading.Event(), threading.Event()
+        self.backend.create_barriers = {
+            first_prompt: (first_entered, finish_first),
+            second_prompt: (second_entered, finish_second),
+        }
+
+        def click(prompt):
+            self.node.set_parameter_value("prompt", prompt)
+            prior = set(self.node._button_futures)
+            self.send(SendNodeMessageRequest(node_name=self.node.name, optional_element_name="generate_image",
+                message_type="on_click", message=None))
+            future, = self.node._button_futures - prior
+            return asyncio.wrap_future(future)
+
+        async def wait_for(event):
+            self.assertTrue(await asyncio.to_thread(event.wait, 5))
+
+        async def scenario():
+            first = second = None
+            with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()):
+                try:
+                    first = click(first_prompt)
+                    await wait_for(first_entered)
+                    first_id = self.backend.created[0].client_request_id
+                    self.assertEqual(self.node.get_parameter_value("image_recovery")["client_request_id"], first_id)
+                    self.assertEqual(self.node.get_parameter_value("image_recovery")["status"], "submitting")
+
+                    self.backend.capabilities_started.clear()
+                    self.backend.block_capabilities = True
+                    second = click(second_prompt)
+                    await wait_for(self.backend.capabilities_started)
+                    self.assertEqual(len(self.backend.created), 1)
+                    finish_first.set()
+                    await asyncio.wait_for(asyncio.shield(first), 5)
+                    self.assertEqual(self.backend.saved, ["job-personal-1"])
+                    self.assertNotIn(first_id, self.node.get_parameter_value("image_recovery_tasks"))
+
+                    self.backend.capabilities_release.set()
+                    await wait_for(second_entered)
+                    second_id = self.backend.created[1].client_request_id
+                    self.assertNotEqual(second_id, first_id)
+                    pending = self.node.get_parameter_value("image_recovery_tasks")
+                    self.assertEqual(set(pending), {second_id})
+                    self.assertEqual(pending[second_id]["status"], "submitting")
+                finally:
+                    finish_first.set()
+                    self.backend.capabilities_release.set()
+                    finish_second.set()
+                    for future in (first, second):
+                        if future is not None:
+                            await asyncio.wait_for(future, 8)
+
+        asyncio.run(scenario())
+        self.assertEqual(self.node.get_parameter_value("image_recovery_tasks"), {})
+        self.assertEqual(self.backend.saved, ["job-personal-1", "job-personal-2"])
+        self.node = self.reopen_options_node(self.node)
+        self.assertEqual(self.node.get_parameter_value("image_recovery_tasks"), {})
+        self.node.set_parameter_value("prompt", next_prompt)
+        self.run_node()
+        self.assertEqual([item.payload()["prompt"] for item in self.backend.created],
+            [first_prompt, second_prompt, next_prompt])
+        self.assertEqual(self.backend.saved, ["job-personal-1", "job-personal-2", "job-personal-3"])
+        self.assertEqual(self.backend.refreshed, [])
+        self.assertEqual(len(list(self.folder.glob("image*.png"))), 3)
+
     def test_deleted_late_completion_does_not_publish(self):
         self.authored()
         self.backend.block_create = True
@@ -875,7 +1083,16 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(json.loads(after.pop(header)), {
             **previous_header, "busy": False, "revision": previous_header["revision"] + 1,
         })
-        self.assertEqual(json.loads(after.pop(gallery)), {**previous_gallery, "busy": False})
+        stopped_gallery = json.loads(after.pop(gallery))
+        previous_jobs = {job["id"]: job for job in previous_gallery.pop("jobs")}
+        stopped_jobs = {job["id"]: job for job in stopped_gallery.pop("jobs")}
+        self.assertEqual(stopped_gallery, {**previous_gallery, "busy": False})
+        self.assertEqual(set(stopped_jobs), set(previous_jobs))
+        for job_id, job in previous_jobs.items():
+            if job["state"] == "generating":
+                self.assertEqual(stopped_jobs[job_id]["state"], "interrupted")
+            else:
+                self.assertEqual(stopped_jobs[job_id], job)
         self.assertEqual(after, before)
 
     def test_native_stop_interrupts_poll_wait_without_another_lookup(self):

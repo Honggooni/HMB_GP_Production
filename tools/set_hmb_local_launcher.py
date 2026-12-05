@@ -11,6 +11,8 @@ import runpy
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from time import monotonic, sleep
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -21,6 +23,7 @@ MARKER = b"@rem HMB approved Local release launcher\r\n"
 RUNNER = "verify_and_start.py"
 SPEC = "release.json"
 APPROVALS = "launcher-releases"
+REGISTRATION_HELPER = "hmb_library_registration.py"
 MANIFEST = f"{PRODUCT}/release-manifest.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RELEASE_VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -42,6 +45,10 @@ class DesktopUpgradeRequired(ValueError):
 
 class LocalDesktopReviewRequired(DesktopUpgradeRequired):
     """Preserve the new Local Desktop for compatibility review."""
+
+
+class LibraryRegistrationError(ValueError):
+    """The verified HMB library could not be registered or confirmed by the engine."""
 
 
 def desktop_version(current):
@@ -86,6 +93,27 @@ def notify_local_desktop_review(detail):
         windll.user32.MessageBoxW(None, "새 Griptape 설치를 유지합니다. 이 버전에서 HMB 편집기와 "
                                   "라이브러리의 호환성을 확인한 뒤 Local 런처에 등록합니다.\n\n" + detail,
                                   "HMB · Local 업데이트 검증 필요", 0x00010030)
+
+
+def confirm_library_registration(_config):
+    if os.name != "nt":
+        return False
+    from ctypes import windll
+
+    return windll.user32.MessageBoxW(None,
+        "Griptape 설정에서 설치된 HMB 라이브러리 등록이 빠졌습니다.\n\n"
+        "확인을 누르면 검증된 HMB 등록 항목만 복원한 뒤 Desktop을 엽니다.\n"
+        "취소하면 다음 실행 때 다시 묻습니다.",
+        "HMB · 라이브러리 등록 복구", 0x00010031) == 1
+
+
+def notify_library_registration_error(detail):
+    if os.name == "nt":
+        from ctypes import windll
+
+        windll.user32.MessageBoxW(None, f"{detail}\n\n"
+                                  "오류 노드가 열려 있다면 저장하지 말고, HMB 라이브러리가 목록에 나타난 뒤 기존 파일을 다시 여세요.",
+                                  "HMB · 라이브러리 확인 필요", 0x00010030)
 
 
 def digest(path: Path) -> str:
@@ -280,7 +308,81 @@ def verify_private_editor(binding, receipt, gold):
     return vendor / "current", (gold / EDITOR).parent
 
 
-def launch_current(current, helper, editor_dist=None, *, local_updates=False):
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _query_running_hmb_library(port, timeout):
+    client = build_opener(ProxyHandler({}), _NoRedirect())
+    endpoint = f"http://127.0.0.1:{port}/mcp/"
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+    def call(method, params, request_id=None):
+        body = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            body["id"] = request_id
+        with client.open(Request(endpoint, data=json.dumps(body).encode(), headers=headers), timeout=timeout) as response:
+            if session := response.headers.get("mcp-session-id"):
+                headers["mcp-session-id"] = session
+            if request_id is None:
+                return None
+            raw = response.read(512 * 1024 + 1).decode()
+        if len(raw) > 512 * 1024:
+            raise ValueError("Unexpected engine response size.")
+        line = next((part[5:].strip() for part in raw.splitlines() if part.startswith("data:")), raw)
+        return json.loads(line)["result"]
+
+    def lookup(name, request_id, **arguments):
+        result = call("tools/call", {"name": name, "arguments": {"broadcast_result": False, **arguments}}, request_id)
+        if result.get("isError"):
+            raise ValueError("The engine did not process the library lookup.")
+        return json.loads(result["content"][0]["text"])
+
+    call("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                        "clientInfo": {"name": "HMB Local startup", "version": "1"}}, 1)
+    call("notifications/initialized", {})
+    registered = lookup("ListRegisteredLibrariesRequest", 2)
+    if not registered.get("ok") or PRODUCT not in registered["libraries"]:
+        raise LibraryRegistrationError("Griptape가 시작됐지만 HMB 라이브러리를 등록하지 못했습니다. 엔진의 라이브러리 로딩 오류를 확인하세요.")
+    source = lookup("GetLibrarySourceInfoRequest", 3, library=PRODUCT)
+    nodes = lookup("ListNodeTypesInLibraryRequest", 4, library=PRODUCT, include_metadata=False)
+    if not source.get("ok") or not nodes.get("ok"):
+        raise LibraryRegistrationError("등록된 HMB의 소스 경로와 노드 목록을 확인하지 못했습니다.")
+    return Path(source["library_json_path"]), set(nodes["node_types"])
+
+
+def verify_running_hmb_library(library, env, *, wait_seconds=90):
+    manifest = library / "griptape-nodes-library.json"
+    expected = {node["class_name"] for node in json.loads(manifest.read_bytes())["nodes"]}
+    try:
+        port = int(env.get("GTN_MCP_SERVER_PORT", "8125"))
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise LibraryRegistrationError("Griptape 로컬 엔진의 확인 포트가 올바르지 않습니다.")
+    deadline = monotonic() + wait_seconds
+    last_registration_error = None
+    while (remaining := deadline - monotonic()) > 0:
+        try:
+            actual, nodes = _query_running_hmb_library(port, min(remaining, 5))
+        except LibraryRegistrationError as error:
+            # MCP can start responding before the engine begins loading shape and library metadata.
+            last_registration_error = error
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            pass
+        else:
+            if actual.resolve() != manifest or nodes != expected:
+                raise LibraryRegistrationError("Griptape가 승인된 HMB 경로와 노드 목록을 불러오지 않았습니다.")
+            print(f"Verified running HMB library registration ({len(nodes)} node types).")
+            return
+        sleep(min(2, max(0, deadline - monotonic())))
+    if last_registration_error is not None:
+        raise last_registration_error
+    raise LibraryRegistrationError("Griptape 로컬 엔진에서 HMB 등록을 아직 확인하지 못했습니다. Engine 상태와 Libraries 목록을 확인하세요.")
+
+
+def launch_current(current, helper, editor_dist=None, *, local_updates=False, registration=None):
     # Reuse the reviewed host helper's process and protocol checks. Velopack
     # requires the real executable inside its canonical current directory.
     checks = runpy.run_path(str(helper))
@@ -309,7 +411,19 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False):
     else:
         env["GTN_DESKTOP_DISABLE_UPDATES"] = "1"
         env["GRIPTAPE_NODES_EDITOR_DIST"] = str(editor_dist or (current / EDITOR).parent)
-    subprocess.Popen([str(current / DESKTOP_EXE)], cwd=current, env=env)
+    if registration is None:
+        subprocess.Popen([str(current / DESKTOP_EXE)], cwd=current, env=env)
+        return 0
+    library, manifest_sha, tools = registration
+    try:
+        with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
+            if status["status"] == "cancelled":
+                return 0
+            subprocess.Popen([str(current / DESKTOP_EXE)], cwd=current, env=env)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
+    if editor_dist is not None:
+        verify_running_hmb_library(library, env)
     return 0
 
 
@@ -350,6 +464,7 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
         raise ValueError("The existing Start-HMB.cmd is not owned by the HMB launcher.")
     if launchers.resolve() != launchers or stable.resolve() != stable:
         raise ValueError("The launcher path is redirected.")
+    registration_helper = None
     if all_versions:
         if private_editor:
             binding = private_editor_binding(gold, record)
@@ -361,6 +476,8 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
         selection = {"library": str(library), "gold": gold.name, "mode": "all", "canonical_host": binding}
         if private_editor:
             selection["private_editor"] = True
+            registration_helper = Path(__file__).with_name(REGISTRATION_HELPER).read_bytes()
+            selection["library_registration_sha256"] = sha256(registration_helper).hexdigest()
         if local_updates:
             selection["local_updates"] = True
     encoded = (json.dumps(selection, indent=2, ensure_ascii=False) + "\n").encode()
@@ -373,12 +490,16 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
             candidate.mkdir()
             (candidate / RUNNER).write_bytes(implementation)
             (candidate / SPEC).write_bytes(encoded)
+            if registration_helper is not None:
+                (candidate / REGISTRATION_HELPER).write_bytes(registration_helper)
             try:
                 candidate.rename(target)
             except FileExistsError:
                 pass
     if target.resolve() != target or (target / RUNNER).read_bytes() != implementation or (target / SPEC).read_bytes() != encoded:
         raise ValueError("The selected private launcher differs from its receipt.")
+    if registration_helper is not None:
+        checked_registration_helper(target, selection["library_registration_sha256"])
     batch = MARKER + (
         '@echo off\r\nsetlocal\r\n'
         f'"%~dp0hosts\\{gold.name}\\resources\\engine-bundle\\python\\python.exe" -I -B '
@@ -408,8 +529,11 @@ def reviewed_selection():
         raise ValueError("The selected launcher's release record changed.")
     if selection.get("mode") == "all":
         library = Path(selection["library"])
-        receipt = read_receipt(library)
-        version = check_all_library(library, selected.parents[1] / APPROVALS, receipt)
+        try:
+            receipt = read_receipt(library)
+            version = check_all_library(library, selected.parents[1] / APPROVALS, receipt)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise LibraryRegistrationError(f"승인된 HMB 설치 파일을 확인하지 못했습니다. 검증된 설치본을 확인하세요.\n{error}") from error
     else:
         check_library(selection)
         version = selection["release_version"]
@@ -426,6 +550,23 @@ def approved_helper(binding, gold, interpreter):
             or interpreter.resolve() != interpreter or digest(interpreter) != binding["files"][f"current/{PYTHON}"]):
         raise ValueError("The selected HMB launch helper or interpreter changed.")
     return helper
+
+
+def checked_registration_helper(directory, expected):
+    helper = directory / REGISTRATION_HELPER
+    if helper.resolve() != helper or not helper.is_file() or digest(helper) != expected:
+        raise LibraryRegistrationError("승인된 HMB 라이브러리 복구 도구를 확인하지 못했습니다.")
+    return helper
+
+
+def approved_registration(selection, receipt):
+    expected = selection.get("library_registration_sha256")
+    if expected is None:
+        return None
+    library = Path(selection["library"])
+    manifest_sha = inventory(receipt["runtime_files"])["griptape-nodes-library.json"][1]
+    helper = checked_registration_helper(Path(__file__).resolve().parent, expected)
+    return library, manifest_sha, runpy.run_path(str(helper))
 
 
 def recover_selected_desktop():
@@ -463,8 +604,16 @@ def run_selected(*, verify_only=False):
                 current, editor_dist = verify_private_editor(binding, receipt, gold)
             else:
                 current, editor_dist = verify_current_desktop(binding, receipt), None
+            registration = approved_registration(selection, receipt)
             if not verify_only:
-                return launch_current(current, helper, editor_dist, local_updates=local_updates)
+                return launch_current(current, helper, editor_dist, local_updates=local_updates, registration=registration)
+            if registration is not None:
+                library, manifest_sha, tools = registration
+                try:
+                    status = tools["get_hmb_registration_status"](library, manifest_sha)
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise LibraryRegistrationError(str(error)) from error
+                print(f"HMB library registration: {status['status']}.")
         except DesktopUpgradeRequired as error:
             if local_updates:
                 raise LocalDesktopReviewRequired(str(error)) from error
@@ -478,6 +627,11 @@ def run_selected(*, verify_only=False):
 def run_interactive(*, verify_only=False):
     try:
         return run_selected(verify_only=verify_only)
+    except LibraryRegistrationError as error:
+        if verify_only:
+            raise
+        notify_library_registration_error(str(error))
+        return 1
     except LocalDesktopReviewRequired as error:
         if verify_only:
             raise
@@ -491,6 +645,9 @@ def run_interactive(*, verify_only=False):
     try:
         recover_selected_desktop()
         return run_selected()
+    except LibraryRegistrationError as error:
+        notify_library_registration_error(str(error))
+        return 1
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         notify_repair_failure(str(error))
         raise

@@ -59,8 +59,20 @@ class Fixture:
         write_file(self.policy, b'{"disableUpdates":true,"studioSetting":17}')
         self.user_data = self.local / "user/profile.txt"
         self.shared = root / "projects/source.mov"
-        for path in (self.user_data, self.shared):
+        self.workflow = root / "projects/existing-workflow.py"
+        for path in (self.user_data, self.shared, self.workflow):
             write_file(path, b"existing use")
+        self.config = self.local / "engine-config/griptape_nodes_config.json"
+        self.other_registration = {"path": "other-library.json", "enabled": False}
+        self.config_value = {
+            "workspace_directory": str(root / "projects"),
+            "app_events": {"on_app_initialization_complete": {
+                "libraries_to_register": [self.other_registration],
+                "workflows_to_register": [str(self.workflow)],
+            }},
+        }
+        self.config_before = json.dumps(self.config_value).encode()
+        write_file(self.config, self.config_before)
         for name, data in desktop_files(installed).items():
             write_file(self.current / name, data)
         for name in (CORE[0], "Update.exe"):
@@ -78,9 +90,10 @@ class Fixture:
         self.git("config", "user.name", "HMB Team Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.autocrlf", "true")
         write_file(self.library / ".gitignore", b"cache/\n")
-        self.old_bytes = b'{"version":"old"}\n'
-        self.new_bytes = b'{"version":"new"}\n'
+        self.old_bytes = b'{"name":"HMB_GP_Production","metadata":{"library_version":"1.0.35"}}\n'
+        self.new_bytes = b'{"name":"HMB_GP_Production","metadata":{"library_version":"1.0.37"}}\n'
         write_file(self.library / NAME, self.old_bytes)
         binary_name = "runtime.bin"
         binary = b"\x00\xff\x01" * 20
@@ -142,7 +155,7 @@ class Fixture:
         return {**profile, "compiled_overlay_sha256": profile["overlay_sha256"]}
 
     def run(self, package=None):
-        with (patch.dict(os.environ, LOCALAPPDATA=str(self.local)),
+        with (patch.dict(os.environ, LOCALAPPDATA=str(self.local), GTN_ENGINE_CONFIG_DIR=str(self.config.parent)),
               patch.object(update, "inspect_candidate", side_effect=self.inspect),
               patch.object(update, "standard_identity", return_value=self.standard_proof),
               patch.object(update.host, "__file__", str(self.helper)),
@@ -161,16 +174,34 @@ class ManagedTeamUpdate(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory(prefix="hmb-team-update-", dir=scratch))
         return Fixture(Path(directory).resolve(), **kwargs)
 
+    def assert_registration_restored(self, fixture):
+        config = json.loads(fixture.config.read_bytes())
+        startup = config["app_events"]["on_app_initialization_complete"]
+        entries = startup["libraries_to_register"]
+        self.assertEqual(len(entries), 2)
+        self.assertIn(fixture.other_registration, entries)
+        hmb = next(entry for entry in entries if entry != fixture.other_registration)
+        path = hmb if isinstance(hmb, str) else hmb["path"]
+        self.assertEqual(Path(path), fixture.library / NAME)
+        if isinstance(hmb, dict):
+            self.assertTrue(hmb.get("enabled", True))
+        startup["libraries_to_register"] = [fixture.other_registration]
+        self.assertEqual(config, fixture.config_value)
+        self.assertEqual(fixture.workflow.read_bytes(), b"existing use")
+
     def test_hmb_only_keeps_baseline_editor_and_holds_future_cache(self):
         fixture = self.sandbox()
         result = fixture.run()
         self.assertEqual(result["status"], "hmb_updated")
         self.assertEqual(fixture.desktop(), OLD)
         self.assertEqual(fixture.head(), fixture.new)
+        self.assertEqual((fixture.library / NAME).read_bytes(), fixture.new_bytes.replace(b"\n", b"\r\n"))
         self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), f"stock {OLD}".encode())
         self.assertFalse(fixture.pending.exists())
         self.assertEqual(result["held_packages"], [fixture.pending.name])
         self.assertTrue((Path(result["backup"]) / fixture.pending.name).is_file())
+        self.assertEqual(result["hmb_registration"]["status"], "restored")
+        self.assert_registration_restored(fixture)
         for path in (fixture.user_data, fixture.shared, fixture.library / "cache/durable.txt", fixture.library / "private.txt"):
             self.assertTrue(path.is_file())
 
@@ -188,6 +219,8 @@ class ManagedTeamUpdate(unittest.TestCase):
         pair = json.loads(Path(recovery["receipt"]).read_bytes())["team_pair"]
         self.assertEqual(pair["approved_git_commit"], fixture.new)
         self.assertEqual(pair["team_manifest_sha256"], update.recovery._digest(fixture.manifest))
+        self.assertEqual(pair["hmb_registration"], result["hmb_registration"])
+        self.assert_registration_restored(fixture)
         self.assertEqual(fixture.policy.read_bytes(), b'{"disableUpdates":true,"studioSetting":17}')
 
     def test_already_approved_cap_updates_hmb_without_reinstall(self):
@@ -199,6 +232,29 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual(fixture.current.stat().st_ino, before)
         self.assertEqual(fixture.head(), fixture.new)
 
+    def test_already_current_team_commit_repairs_disappeared_library(self):
+        fixture = self.sandbox(installed=CAP)
+        fixture.git("switch", "--detach", fixture.new)
+        first = fixture.run()
+        self.assertEqual(first["approved_git_commit"], first["original_git_commit"])
+        self.assertEqual(first["hmb_registration"]["status"], "restored")
+        self.assert_registration_restored(fixture)
+        registered = fixture.config.read_bytes()
+        second = fixture.run()
+        self.assertEqual(second["hmb_registration"]["status"], "already_registered")
+        self.assertEqual(fixture.config.read_bytes(), registered)
+
+    def test_invalid_registration_config_rolls_back_hmb_only_update(self):
+        fixture = self.sandbox()
+        invalid = b'{"app_events":'
+        write_file(fixture.config, invalid)
+        with self.assertRaises(ValueError):
+            fixture.run()
+        self.assertEqual(fixture.head(), fixture.old)
+        self.assertEqual(fixture.desktop(), OLD)
+        self.assertTrue(fixture.pending.is_file())
+        self.assertEqual(fixture.config.read_bytes(), invalid)
+
     def test_installed_future_is_review_only_even_with_old_cap_package(self):
         fixture = self.sandbox(installed=FUTURE)
         fixture.policy.unlink()
@@ -208,6 +264,7 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual(fixture.head(), fixture.old)
         self.assertTrue(fixture.pending.is_file())
         self.assertFalse(fixture.policy.exists())
+        self.assertEqual(fixture.config.read_bytes(), fixture.config_before)
 
     def test_fresh_approval_installs_hmb_in_place_on_already_updated_desktop(self):
         fixture = self.sandbox(installed=FUTURE)
@@ -247,6 +304,7 @@ class ManagedTeamUpdate(unittest.TestCase):
             if status == "recovered":
                 self.assertEqual(fixture.head(), fixture.new)
                 self.assertEqual(fixture.desktop(), CAP)
+                self.assert_registration_restored(fixture)
                 raise OSError("fixture receipt failure")
             write(path, proof, status)
 
@@ -256,6 +314,7 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual(fixture.desktop(), OLD)
         self.assertEqual(fixture.head(), fixture.old)
         self.assertTrue(fixture.pending.is_file())
+        self.assertEqual(fixture.config.read_bytes(), fixture.config_before)
 
     def test_policy_and_dirty_checkout_fail_without_mutation(self):
         fixture = self.sandbox()
