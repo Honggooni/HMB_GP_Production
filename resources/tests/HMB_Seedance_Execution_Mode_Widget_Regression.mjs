@@ -19,13 +19,14 @@ const source = fs.readFileSync(widgetPath, "utf8");
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const originalCss = "532d112662c41885e5c80acf7d755f2a5177a013c1fe8b23ff05c50a15ee0ea8";
 const css = source.match(/function render\(state\) \{[\s\S]*?<style>([\s\S]*?)<\/style>/)?.[1];
-// The native slots, inline Final controls and the completed-Run indicator are
-// additive. The expected header CSS excludes the former duplicate shot badge.
+// Native slots, inline Final controls, completion and tracking are additive.
+// The expected header CSS excludes the former duplicate shot badge.
 const legacyCss = css.replace(/^[ \t]*\/\* HMB_NATIVE_HEADER_SLOTS_BEGIN \*\/[\s\S]*?\/\* HMB_NATIVE_HEADER_SLOTS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_SHOT_PROGRESS_BEGIN \*\/[\s\S]*?\/\* HMB_SHOT_PROGRESS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_FINAL_RESOLUTION_INLINE_BEGIN \*\/[\s\S]*?\/\* HMB_FINAL_RESOLUTION_INLINE_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_PRODUCTION_SHOT_CODE_BEGIN \*\/[\s\S]*?\/\* HMB_PRODUCTION_SHOT_CODE_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*button\[data-hmb-completed-render\]\{opacity:\.45!important;cursor:default!important;pointer-events:none!important\}\r?\n/m, "")
+  .replace(/^[ \t]*\.hmb-seedance-preview-overlay__tracking\{color:#cbd5e1;font:10px\/1\.4 ui-monospace,monospace;overflow-wrap:anywhere;user-select:text\}\r?\n/m, "")
   .replaceAll(":not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *))", "");
 assert.equal(hash(legacyCss), originalCss, "Native header integration must preserve existing layout, colours and player CSS.");
 const require = createRequire(import.meta.url);
