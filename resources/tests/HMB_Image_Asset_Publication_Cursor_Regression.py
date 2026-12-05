@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -13,11 +12,11 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 with tempfile.TemporaryDirectory(prefix="hmb_cursor_") as root:
-    os.environ["HMB_IMAGE_PROJECTS_ROOT"] = root
     spec = importlib.util.spec_from_file_location("asset_cursor_test", ROOT / "HMBImageAssetLibrary.py")
     asset = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = asset
     spec.loader.exec_module(asset)
+    asset.PRODUCTION_PROJECTS_ROOT = Path(root).as_posix()
     node = asset.HMBImageAssetLibrary(name="cursor_source")
     state = node._current_state()
     shot = state["shot_routing"]["shots"][0]

@@ -88,7 +88,7 @@ function stats(values) {
 }
 
 function targetOptionPreparation(measurement, fullOptionCount) {
-  const counts = measurement.paint_samples.map(sample => sample.first_target_options_after_handler);
+  const counts = measurement.paint_samples.map(sample => sample.first_target_options_at_activation);
   assert.ok(fullOptionCount > 1 && counts.length > 0, 'Missing cold Target menu samples');
   if (counts.every(count => count === 1)) return 'selected_value_only';
   if (counts.every(count => count === fullOptionCount)) return 'all_options';
@@ -231,16 +231,20 @@ function setupWidget(mode) {
         observer.disconnect();
       }
     };
-    const click = () => {
+    const click = async () => {
       const before = performance.now();
       startTab(target).click();
-      return { mount_epoch_ms: mountEpoch, click_epoch_ms: performance.timeOrigin + before, sync_ms: performance.now() - before,
-        rows_after_handler: rows().length,
-        first_target_options_after_handler: host.querySelector('[data-kind="image"][data-index="0"] select[data-field="owner"]')?.options.length ?? null };
+      const syncMs = performance.now() - before;
+      const targetSelect = () => host.querySelector(`[data-shot-editor="${target}"] [data-kind="image"][data-index="0"] select[data-field="owner"]`);
+      const rowsAfterHandler = rows().length;
+      await waitFor(targetSelect, 'First Target menu never joined the selected Shot');
+      return { mount_epoch_ms: mountEpoch, click_epoch_ms: performance.timeOrigin + before, sync_ms: syncMs,
+        rows_after_handler: rowsAfterHandler,
+        first_target_options_at_activation: targetSelect().options.length };
     };
     const earlyEdit = async () => {
       const edit = `Edited cold Shot 2 한글 {literal} 0 OFF`;
-      const timing = click();
+      const timing = await click();
       const possible = () => {
         const field = editControl();
         if (!field || field.readOnly || field.disabled) return false;

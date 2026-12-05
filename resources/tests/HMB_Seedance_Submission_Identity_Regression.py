@@ -131,7 +131,7 @@ def _run_regression(isolated_root):
         opener.open.assert_not_called()
 
 
-    async def verify_bad_create(response):
+    async def verify_bad_create(response, *, recover_immediately=False):
         item = node()
         from _hmb_seedance_shot_code_fixture import set_test_shot_code
         set_test_shot_code(item, target)
@@ -157,7 +157,11 @@ def _run_regression(isolated_root):
         item._prepare_video_references_for_run = prepare
         item._delete_temporary_video_uploads = mock.Mock()
         item._delete_temporary_tos_video_uploads = mock.Mock()
-        bridge = SimpleNamespace(generate_seedance=mock.Mock(return_value=response), _reference_account_fingerprint="offline-stable-principal")
+        canonical_id = "job-" + "a" * 32
+        lookup = (mock.Mock(return_value={"job_id": canonical_id, "status": "failed"}) if recover_immediately
+                  else mock.Mock(side_effect=target._BrokerProtocolError("Synthetic unreadable status")))
+        bridge = SimpleNamespace(generate_seedance=mock.Mock(return_value=response), refresh_job=lookup,
+                                 _reference_account_fingerprint="offline-stable-principal")
         item._ensure_broker_connected = mock.AsyncMock(return_value=bridge)
         timers = []
         def timer(delay, callback, args):
@@ -168,11 +172,21 @@ def _run_regression(isolated_root):
             try:
                 await item._process_generation()
             except target._BrokerProtocolError as exc:
+                assert not recover_immediately
                 assert exc.submission_outcome_unknown
                 assert not exc.definitive_submission_rejection
+            except RuntimeError as exc:
+                assert recover_immediately and canonical_id in str(exc), exc
             else:
                 raise AssertionError("Malformed create unexpectedly succeeded")
         checkpoint = item._generation_recovery_state()
+        client_key = bridge.generate_seedance.call_args.args[0]["client_request_id"]
+        lookup.assert_called_once_with(client_key, timeout=6.0)
+        if recover_immediately:
+            assert checkpoint["task_id"] == canonical_id and checkpoint["task_identity"] == "broker_task"
+            assert checkpoint["stage"] == "terminal" and not item._generation_recovery_blocks_new_submission()
+            bridge.generate_seedance.assert_called_once()
+            return
         assert checkpoint["stage"] == checkpoint["status"] == "submission_unknown"
         assert checkpoint["task_id"].startswith("hmb-") and checkpoint["task_identity"] == "client_request"
         assert item._generation_recovery_blocks_new_submission()
@@ -202,7 +216,8 @@ def _run_regression(isolated_root):
 
     lease_root = Path(os.environ["APPDATA"]) / "HMB_GP_Production" / "reference-leases"
     assert len(list(lease_root.glob("*.json"))) == 4
-    print(f"PASS: {identity_checks} stale/missing identity cases; exact terminal and local success; malformed HTTP/create; both upload services retained; reopen/refresh without duplicate create")
+    asyncio.run(verify_bad_create({"status": "queued"}, recover_immediately=True))
+    print(f"PASS: {identity_checks} stale/missing identity cases; malformed receipt recovers the existing job; lookup failure and reopen/refresh without duplicate create")
 
 
 def main():

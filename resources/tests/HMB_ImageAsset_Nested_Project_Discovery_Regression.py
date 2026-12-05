@@ -91,6 +91,17 @@ with tempfile.TemporaryDirectory(prefix="hmb-direct-image-projects-") as tempora
         with patch.object(module, "_nested_image_project_root", side_effect=inaccessible_sibling):
             assert [row["name"] for row in module._discover_project_catalog(projects)["projects"]] == ["Katuri8", "superwings12"]
         selected = module._select_catalog_project(catalog, sw)
+        foreign = base / "outside" / "OtherShow" / "Ai_Ct_image"
+        foreign.mkdir(parents=True)
+        tampered = copy.deepcopy(selected)
+        tampered["projects"].append({"path": foreign.as_posix(), "name": "OtherShow", "project_id": "OtherShow"})
+        with patch.object(module, "_read_selected_image_catalog", side_effect=AssertionError("Foreign project scan")):
+            try:
+                module._select_catalog_project(tampered, foreign)
+            except ValueError as error:
+                assert "outside the production project catalog" in str(error)
+            else:
+                raise AssertionError("Old valid selection authorized a foreign new project")
         selected["shot_routing"]["shots"] = [
             {"shot_uuid": str(uuid.uuid4()), "number": number, "name": f"e201s00{number}c001__",
              "name_is_custom": True, "selected_source_uids": [selected["assets"][0]["source_uid"]],
@@ -180,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-direct-image-projects-") as tempora
     make_project(custom / "CustomA", "3")
     assert module._discover_project_catalog(custom)["projects"][0]["path"] == (custom / "CustomA").as_posix()
 
-new_root = Path("//192.168.200.19/v/projects/superwings12/Ai_Ct_image")
+new_root = Path("P:/projects/superwings12/Ai_Ct_image")
 for prefix in ("P:/projects/Ai_Ct_image/superwings12", "//192.168.200.19/v/projects/Ai_Ct_image/superwings12",
                "//fin-rcomp1/Composite_Team/projects_AI/superwings12", "P:/projects/superwings12/Ai_Ct_image/superwings12"):
     assert module._manifest_asset_relative_path(new_root, {"path": prefix + "/CH/Hero.png"}) == "CH/Hero.png"

@@ -2543,10 +2543,52 @@ export function hmbMoveSelectedVideoAssetInWorkspace(stateValue, workspaceUuidVa
   return hmbMoveSelectedVideoAsset(workingState, uid, targetIndex);
 }
 
-function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, tr = null, locked = false) {
+function hmbPlaceVideoPickerCards(parent, cards, protectedCard = null) {
+  const protectedIndex = cards.indexOf(protectedCard);
+  if (protectedIndex < 0) {
+    cards.forEach((card, index) => {
+      const current = parent.children?.[index] || null;
+      if (current === card) return;
+      if (typeof parent.insertBefore === "function") parent.insertBefore(card, current);
+      else parent.appendChild?.(card);
+    });
+    return;
+  }
+  // Removing even the same video element from the document can pause it.
+  // Move the siblings around the retained player instead of moving its card.
+  let neighbor = protectedCard;
+  for (let index = protectedIndex - 1; index >= 0; index -= 1) {
+    const card = cards[index];
+    if (card.nextElementSibling !== neighbor) parent.insertBefore(card, neighbor);
+    neighbor = card;
+  }
+  neighbor = protectedCard;
+  for (let index = protectedIndex + 1; index < cards.length; index += 1) {
+    const card = cards[index];
+    const current = neighbor.nextElementSibling;
+    if (current !== card) parent.insertBefore(card, current);
+    neighbor = card;
+  }
+}
+
+function hmbQueueVideoPickerCardOrder(container, parent, cards) {
+  if (container?.__hmbQueueVideoPickerCardOrder) {
+    container.__hmbQueueVideoPickerCardOrder(parent, cards);
+  } else {
+    const player = container?.__hmbCompactSharedVideoPlayer;
+    const playerCard = player && cards.find(card => card.contains?.(player));
+    hmbPlaceVideoPickerCards(parent, cards, playerCard);
+  }
+}
+
+const hmbVideoPickerCardFeedbacks = new WeakMap();
+
+function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, tr = null,
+  locked = false, layoutOwner = container, orderedGridCards = null) {
   const compactRows = Array.from(container?.querySelectorAll?.(
     "[data-picker-shot-row][data-picker-shot-layout='compact']",
   ) || []);
+  const catalogByUid = compactRows.length ? hmbVideoPickerCatalogByUid(normalized) : null;
   for (const rowElement of compactRows) {
     const workspaceUuid = hmbUuid(rowElement.getAttribute?.("data-picker-shot-row"));
     const workspace = normalized.picker_shots.find(
@@ -2563,22 +2605,23 @@ function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, t
     const cards = Array.from(rowElement.querySelectorAll?.(".compact-shot-asset[data-video-uid]") || []);
     const compactAssets = rowElement.querySelector?.("[data-compact-shot-assets]");
     const cardByUid = new Map(cards.map((card) => [clean(card.getAttribute?.("data-video-uid")), card]));
-    const desiredUids = hmbVideoPickerWorkspaceVideos(normalized, workspace).map((video) => video.uid);
+    const desiredUids = hmbVideoPickerWorkspaceVideos(normalized, workspace, catalogByUid).map((video) => video.uid);
     if (compactAssets && typeof compactAssets.insertBefore === "function") {
+      hmbQueueVideoPickerCardOrder(layoutOwner, compactAssets, desiredUids.map(uid => cardByUid.get(uid)).filter(Boolean));
       desiredUids.forEach((uid, index) => {
         const card = cardByUid.get(uid) || null;
         if (!card) return;
-        const current = compactAssets.children?.[index] || null;
-        if (current !== card) compactAssets.insertBefore(card, current);
-        card.setAttribute?.("data-picker-shot-slot", String(index + 1));
+        const slotNumber = String(index + 1);
+        if (card.getAttribute?.("data-picker-shot-slot") !== slotNumber) {
+          card.setAttribute?.("data-picker-shot-slot", slotNumber);
+        }
         const slot = card.querySelector?.(".compact-slot-number");
-        if (slot) slot.textContent = String(index + 1).padStart(2, "0");
+        const slotText = slotNumber.padStart(2, "0");
+        if (slot && slot.textContent !== slotText) slot.textContent = slotText;
         const title = clean(card.getAttribute?.("title"));
-        if (title) {
-          card.setAttribute?.(
-            "aria-label",
-            `${workspace.name} video ${index + 1}: ${title}`,
-          );
+        const label = `${workspace.name} video ${slotNumber}: ${title}`;
+        if (title && card.getAttribute?.("aria-label") !== label) {
+          card.setAttribute?.("aria-label", label);
         }
       });
     }
@@ -2587,11 +2630,15 @@ function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, t
       const order = Number(selectedOrder.get(uid) || 0);
       const selectedAsset = order > 0;
       const blocked = !selectedAsset && selectionFull;
+      const draggable = selectedAsset && !rowLocked && selectedUids.length > 1;
+      const fingerprint = `${order}:${blocked}:${!!rowLocked}:${draggable}:${normalized.language}:${!!tr}`;
+      if (hmbVideoPickerCardFeedbacks.get(card) === fingerprint) continue;
+      hmbVideoPickerCardFeedbacks.set(card, fingerprint);
       card.classList?.toggle?.("selected", selectedAsset);
       card.setAttribute?.("data-selected-video-order", String(order));
       if (selectedAsset) {
         card.setAttribute?.("data-selected-video-uid", uid);
-        card.setAttribute?.("draggable", rowLocked || selectedUids.length < 2 ? "false" : "true");
+        card.setAttribute?.("draggable", String(draggable));
       } else {
         card.removeAttribute?.("data-selected-video-uid");
         card.setAttribute?.("draggable", "false");
@@ -2618,9 +2665,8 @@ function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, t
       }
     }
     const status = rowElement.querySelector?.(".compact-shot-status");
-    if (status) {
-      status.textContent = `VIDEOS ${hmbPickerWorkspaceAssetUids(workspace).length}/10 · USE ${selectedUids.length}`;
-    }
+    const statusText = `VIDEOS ${hmbPickerWorkspaceAssetUids(workspace).length}/10 · USE ${selectedUids.length}`;
+    if (status && status.textContent !== statusText) status.textContent = statusText;
   }
   const grid = container?.querySelector?.(".video-asset-grid");
   if (!grid || typeof grid.querySelectorAll !== "function" || typeof grid.appendChild !== "function") {
@@ -2640,32 +2686,31 @@ function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, t
   const cardByUid = new Map(cards.map((card) => [clean(card.getAttribute?.("data-video-uid")), card]));
   const orderedCards = [
     ...selectedUids.map((uid) => cardByUid.get(uid)).filter(Boolean),
-    ...cards.filter((card) => !selectedOrder.has(clean(card.getAttribute?.("data-video-uid")))),
+    ...(orderedGridCards || cards).filter((card) => !selectedOrder.has(clean(card.getAttribute?.("data-video-uid")))),
   ];
-  orderedCards.forEach((card, index) => {
-    const current = grid.children?.[index] || null;
-    if (current === card) return;
-    if (typeof grid.insertBefore === "function") grid.insertBefore(card, current);
-    else grid.appendChild(card);
-  });
+  hmbQueueVideoPickerCardOrder(layoutOwner, grid, orderedCards);
   for (const card of cards) {
     const uid = clean(card.getAttribute?.("data-video-uid"));
     const order = Number(selectedOrder.get(uid) || 0);
     const selectedAsset = order > 0;
     const blocked = !selectedAsset
       && selectedUids.length >= HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS;
+    const draggable = toolSourceDragEnabled || (selectedAsset && !locked && selectedUids.length > 1);
+    const fingerprint = `${order}:${blocked}:${!!locked}:${draggable}:${gridState.language}:${!!tr}`;
+    if (hmbVideoPickerCardFeedbacks.get(card) === fingerprint) continue;
+    hmbVideoPickerCardFeedbacks.set(card, fingerprint);
     card.setAttribute?.("data-selected-video-order", String(order));
     if (selectedAsset) {
       card.classList?.add?.("selected");
       card.classList?.remove?.("selection-blocked");
       card.setAttribute?.("data-selected-video-uid", uid);
-      card.setAttribute?.("draggable", toolSourceDragEnabled || (!locked && selectedUids.length > 1) ? "true" : "false");
+      card.setAttribute?.("draggable", String(draggable));
     } else {
       card.classList?.remove?.("selected");
       if (blocked) card.classList?.add?.("selection-blocked");
       else card.classList?.remove?.("selection-blocked");
       card.removeAttribute?.("data-selected-video-uid");
-      card.setAttribute?.("draggable", toolSourceDragEnabled ? "true" : "false");
+      card.setAttribute?.("draggable", String(draggable));
     }
     let badge = card.querySelector?.(".selected-video-order");
     if (selectedAsset && !badge) {
@@ -2703,7 +2748,8 @@ function hmbApplySelectedVideoAssetOrderToDomNormalized(container, normalized, t
     }
   }
   const count = container?.querySelector?.(".video-selected-count");
-  if (count) count.textContent = `${Math.min(selectedUids.length, HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS)}/${HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS}`;
+  const countText = `${Math.min(selectedUids.length, HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS)}/${HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS}`;
+  if (count && count.textContent !== countText) count.textContent = countText;
   return selectedUids;
 }
 
@@ -2720,7 +2766,7 @@ function hmbApplySelectedVideoAssetOrderToAllViewsNormalized(
   ].filter((target, index, rows) => target && rows.indexOf(target) === index);
   let selectedUids = [];
   targets.forEach((target, index) => {
-    const result = hmbApplySelectedVideoAssetOrderToDomNormalized(target, normalized, tr, locked);
+    const result = hmbApplySelectedVideoAssetOrderToDomNormalized(target, normalized, tr, locked, container);
     if (index === 0) selectedUids = result;
   });
   return selectedUids;
@@ -9841,8 +9887,9 @@ export function hmbReconcileVideoPickerCards(container, stateValue, tr = TEXT.en
   }
   grid.querySelector?.(".video-assets-empty")?.remove?.();
   const retained = new Set();
+  const orderedCards = [];
   const selectionFull = selected.length >= HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS;
-  assets.forEach(({ item, catalogIndex }, desiredIndex) => {
+  assets.forEach(({ item, catalogIndex }) => {
     const uid = hmbVideoAssetUid(item, catalogIndex);
     const fingerprint = hmbVideoAssetRowFingerprint(item, catalogIndex, state.language, locked);
     let card = existingCards.get(uid) || null;
@@ -9867,12 +9914,13 @@ export function hmbReconcileVideoPickerCards(container, stateValue, tr = TEXT.en
       container.__hmbPickerRegionalParseCount = Number(container.__hmbPickerRegionalParseCount || 0) + 1;
     }
     retained.add(uid);
-    card?.setAttribute?.("data-picker-shot-video-owner", state.active_picker_shot_uuid);
-    const atIndex = grid.children?.[desiredIndex] || null;
-    if (atIndex !== card) grid.insertBefore?.(card, atIndex);
+    if (card.getAttribute?.("data-picker-shot-video-owner") !== state.active_picker_shot_uuid) {
+      card.setAttribute?.("data-picker-shot-video-owner", state.active_picker_shot_uuid);
+    }
+    orderedCards.push(card);
   });
   existingCards.forEach((card, uid) => { if (!retained.has(uid)) card.remove?.(); });
-  hmbApplySelectedVideoAssetOrderToDomNormalized(container, authoredState, tr, locked);
+  hmbApplySelectedVideoAssetOrderToDomNormalized(container, authoredState, tr, locked, container, orderedCards);
   hmbPatchPickerImportCards(container, authoredState);
   return true;
 }
@@ -9937,12 +9985,15 @@ function hmbVideoPickerRemoteOptionsHtml(state, workspace) {
     : "";
 }
 
-function hmbVideoPickerWorkspaceVideos(state, row) {
+function hmbVideoPickerCatalogByUid(state) {
   const catalog = Array.isArray(state?.videos) ? state.videos : [];
-  const byUid = new Map(catalog.map((item, catalogIndex) => [
+  return new Map(catalog.map((item, catalogIndex) => [
     hmbVideoAssetUid(item, catalogIndex),
     { item, catalogIndex },
   ]));
+}
+
+function hmbVideoPickerWorkspaceVideos(state, row, byUid = hmbVideoPickerCatalogByUid(state)) {
   const selected = Array.from(new Set(
     (Array.isArray(row?.selected_video_uids) ? row.selected_video_uids : []).map(clean).filter(Boolean),
   )).slice(0, HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS);
@@ -10674,10 +10725,11 @@ export function hmbPatchVideoPickerShotWorkspace(
   const mode = clean(tabs?.getAttribute?.("data-picker-shot-layout")) === "expanded" ? "expanded" : "compact";
   const ownerDocument = tabs?.ownerDocument || container?.ownerDocument || (typeof document !== "undefined" ? document : null);
   if (tabs && ownerDocument?.createElement) {
+    const catalogByUid = mode === "compact" ? hmbVideoPickerCatalogByUid(state) : null;
     const existing = new Map(Array.from(tabs.querySelectorAll?.("[data-picker-shot-row]") || [])
       .map((row) => [clean(row.getAttribute?.("data-picker-shot-row")), row]));
-    const retained = new Set();
-    state.picker_shots.forEach((shot, desiredIndex) => {
+    const orderedRows = [];
+    state.picker_shots.forEach((shot) => {
       const workspaceUuid = clean(shot.workspace_uuid);
       const palette = hmbPickerShotPalette(shot.number);
       const active = workspaceUuid === (mode === "expanded" ? sourceState.active_picker_shot_uuid : state.active_picker_shot_uuid);
@@ -10692,7 +10744,8 @@ export function hmbPatchVideoPickerShotWorkspace(
         tabs.appendChild?.(row);
         container.__hmbPickerRegionalParseCount = Number(container.__hmbPickerRegionalParseCount || 0) + 1;
       }
-      retained.add(workspaceUuid);
+      existing.delete(workspaceUuid);
+      orderedRows.push(row);
       const rowLocked = !!pickerShotStatus(state, shot);
       row.setAttribute?.("data-render-locked", String(rowLocked));
       row.setAttribute?.("data-picker-shot-bound", String(!!state.channel_uuid));
@@ -10721,11 +10774,7 @@ export function hmbPatchVideoPickerShotWorkspace(
         number.setAttribute?.("aria-label", label);
         activate?.setAttribute?.("aria-label", label);
       }
-      if (mode === "expanded") {
-        const atIndex = tabs.children?.[desiredIndex] || null;
-        if (atIndex !== row) tabs.insertBefore?.(row, atIndex);
-        return;
-      }
+      if (mode === "expanded") return;
       const activeRenameInput = row.querySelector?.("[data-picker-shot-rename-input]");
       const name = row.querySelector?.("[data-picker-shot-name]");
       if (!activeRenameInput && name && name.textContent !== shot.name) name.textContent = shot.name;
@@ -10737,9 +10786,11 @@ export function hmbPatchVideoPickerShotWorkspace(
         HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS,
       );
       const status = row.querySelector?.(".compact-shot-status");
-      if (status) status.textContent = `VIDEOS ${assetCount}/10 · USE ${selectedCount}`;
+      const statusText = `VIDEOS ${assetCount}/10 · USE ${selectedCount}`;
+      if (status && status.textContent !== statusText) status.textContent = statusText;
       const count = row.querySelector?.(".picker-shot-video-count");
-      if (count) count.textContent = `${assetCount}/${HMB_PICKER_MAX_ASSETS_PER_SHOT}`;
+      const countText = `${assetCount}/${HMB_PICKER_MAX_ASSETS_PER_SHOT}`;
+      if (count && count.textContent !== countText) count.textContent = countText;
       const rename = row.querySelector?.("[data-picker-shot-rename]");
       rename?.setAttribute?.("data-picker-shot-rename", workspaceUuid);
       rename?.setAttribute?.("aria-label", `Rename ${shot.name}`);
@@ -10748,40 +10799,65 @@ export function hmbPatchVideoPickerShotWorkspace(
       remove?.setAttribute?.("data-picker-shot-delete", workspaceUuid);
       remove?.setAttribute?.("aria-label", `Delete ${shot.name}`);
       if (remove) remove.disabled = true;
-      const desiredVideos = hmbVideoPickerWorkspaceVideos(state, shot);
+      const desiredVideos = hmbVideoPickerWorkspaceVideos(state, shot, catalogByUid);
       const compactAssets = row.querySelector?.("[data-compact-shot-assets]");
       if (compactAssets && ownerDocument?.createElement) {
         const existingCards = new Map(Array.from(
           compactAssets.querySelectorAll?.("[data-compact-asset-key]") || [],
         ).map((card) => [clean(card.getAttribute?.("data-video-uid")), card]));
-        const retainedCards = new Set();
+        const orderedCards = [];
         if (desiredVideos.length) compactAssets.querySelector?.(".compact-shot-empty")?.remove?.();
         desiredVideos.forEach((video, videoIndex) => {
           const slot = videoIndex + 1;
           const desiredFingerprint = hmbVideoPickerCompactSlotFingerprint(state, video, locked || rowLocked, slot);
           let card = existingCards.get(video.uid) || null;
+          let compactThumb = card?.querySelector?.(".compact-shot-thumb") || null;
+          const source = videoSourceUrl(hmbVideoAssetPath(video.item));
+          if (card && compactThumb?.getAttribute?.("data-compact-thumbnail-source") === source
+            && card.getAttribute?.("data-compact-video-fingerprint") !== desiredFingerprint) {
+            const title = hmbVideoAssetTitle(video.item, video.catalogIndex);
+            card.setAttribute("data-compact-video-fingerprint", desiredFingerprint);
+            card.setAttribute("title", title);
+            card.setAttribute("aria-label", `${shot.name} video ${slot}: ${title}`);
+            const select = card.querySelector?.("[data-toggle-video-uid]");
+            if (select) select.textContent = title;
+            const play = card.querySelector?.("[data-play-video-uid]");
+            play?.setAttribute?.("data-video-title", title);
+            play?.setAttribute?.("aria-label", `${title}: ${play.getAttribute("aria-pressed") === "true"
+              ? (tr.pauseVideo || "Pause") : (tr.playVideo || "Play")}`);
+            card.querySelector?.("[data-delete-video-uid]")?.setAttribute?.("aria-label", `${title}: ${tr.deleteVideoAsset}`);
+            hmbVideoPickerCardFeedbacks.delete(card);
+          }
           if (!card || clean(card.getAttribute?.("data-compact-video-fingerprint")) !== desiredFingerprint) {
             const template = ownerDocument.createElement("template");
             template.innerHTML = hmbVideoPickerCompactVideoHtml(state, shot, video, tr, locked || rowLocked, slot);
             const replacement = template.content?.firstElementChild || template.firstElementChild || null;
             if (!replacement) return;
-            if (card?.parentElement === compactAssets) compactAssets.replaceChild?.(replacement, card);
+            if (card?.parentElement === compactAssets) {
+              const player = container.__hmbCompactSharedVideoPlayer;
+              if (player && card.contains(player)) hmbReleaseVideoPickerCompactSharedPlayer(container);
+              compactAssets.replaceChild?.(replacement, card);
+            }
             else compactAssets.appendChild?.(replacement);
             card = replacement;
+            compactThumb = card.querySelector?.(".compact-shot-thumb") || null;
             container.__hmbPickerRegionalParseCount = Number(container.__hmbPickerRegionalParseCount || 0) + 1;
           }
-          const compactThumb = card.querySelector?.(".compact-shot-thumb") || null;
           const serverPoster = videoSourceUrl(hmbVideoAssetThumbnailUrl(video.item));
           if (compactThumb) {
             const thumbnailController = hmbEnsureVideoPickerCompactThumbnailController(container);
             if (serverPoster) thumbnailController?.applyServerPoster?.(compactThumb, serverPoster);
             else thumbnailController?.clearServerPoster?.(compactThumb);
           }
-          retainedCards.add(video.uid);
-          const atIndex = compactAssets.children?.[videoIndex] || null;
-          if (atIndex !== card) compactAssets.insertBefore?.(card, atIndex);
+          existingCards.delete(video.uid);
+          orderedCards.push(card);
         });
-        existingCards.forEach((card, uid) => { if (!retainedCards.has(uid)) card.remove?.(); });
+        for (const card of existingCards.values()) {
+          const player = container.__hmbCompactSharedVideoPlayer;
+          if (player && card.contains(player)) hmbReleaseVideoPickerCompactSharedPlayer(container);
+          card.remove?.();
+        }
+        hmbQueueVideoPickerCardOrder(container, compactAssets, orderedCards);
         if (!desiredVideos.length && !imports.length && !compactAssets.querySelector?.(".compact-shot-empty")) {
           const empty = ownerDocument.createElement("span");
           empty.className = "compact-shot-empty";
@@ -10790,12 +10866,13 @@ export function hmbPatchVideoPickerShotWorkspace(
         }
         compactAssets.classList?.toggle?.("empty", !desiredVideos.length && !imports.length);
       }
-      const atIndex = tabs.children?.[desiredIndex] || null;
-      if (atIndex !== row) tabs.insertBefore?.(row, atIndex);
     });
-    existing.forEach((row, workspaceUuid) => {
-      if (!retained.has(workspaceUuid)) row.remove?.();
-    });
+    for (const row of existing.values()) {
+      const player = container.__hmbCompactSharedVideoPlayer;
+      if (player && row.contains(player)) hmbReleaseVideoPickerCompactSharedPlayer(container);
+      row.remove?.();
+    }
+    hmbQueueVideoPickerCardOrder(container, tabs, orderedRows);
   }
   const active = hmbActivePickerWorkspace(state);
   const editingLocked = !!pickerShotStatus(state, active);
@@ -14523,7 +14600,6 @@ function hmbNativeUiImplementation(container, props) {
   const patchPickerWorkspaceExperience = (nextStateValue) => {
     const nextState = normalize(nextStateValue);
     const liveExpanded = container.__hmbVideoPickerExpanded === true;
-    hmbSyncVideoPickerHostMeasurement(container, nextState, liveExpanded);
     const nextTr = TEXT[nextState.language] || TEXT.ko;
     const locked = pickerWorkspaceInteractionLocked(nextState);
     const immediateMediaLocked = pickerLocalInteractionLocked(nextState);
@@ -14549,10 +14625,9 @@ function hmbNativeUiImplementation(container, props) {
     }
     mediaController?.refresh?.(nextState);
     container.__hmbPickerToolsController?.refresh?.(nextState);
-    if (liveExpanded) {
-      schedulePickerFit(false);
-    } else if (hmbReconcileVideoPickerCompactGeometry(container, nextState)) {
-      container.__hmbScheduleVideoPickerCompactHostSizing?.(nextState);
+    if (liveExpanded) schedulePickerFit();
+    else if (hmbReconcileVideoPickerCompactGeometry(container, nextState)) {
+      hmbSyncVideoPickerHostMeasurement(container, nextState, false);
     }
     return nextState;
   };
@@ -14990,10 +15065,11 @@ function hmbNativeUiImplementation(container, props) {
         depthRange.disabled = !!nextLocked;
       }
       hmbApplyPickerPaletteSelectionToDom(container, visibleState, immediateMediaLocked);
-    } else if (hmbReconcileVideoPickerCompactGeometry(container, visibleState)) {
-      container.__hmbScheduleVideoPickerCompactHostSizing?.(visibleState);
     }
-    if (liveExpanded) schedulePickerFit(false);
+    if (liveExpanded) schedulePickerFit();
+    else if (hmbReconcileVideoPickerCompactGeometry(container, visibleState)) {
+      hmbSyncVideoPickerHostMeasurement(container, visibleState, false);
+    }
     container.__hmbPickerRegionalUpdateCount = Number(container.__hmbPickerRegionalUpdateCount || 0) + 1;
     return true;
   };
@@ -16742,12 +16818,18 @@ function hmbNativeUiImplementation(container, props) {
 
   let resizeFrame = 0;
   let resizeApplying = false;
+  let pickerFitRequested = false;
+  let forcePickerFit = false;
+  const pendingCardOrders = new Map();
+  const usePickerAnimationFrame = typeof requestAnimationFrame === "function";
+  const requestPickerLayoutFrame = usePickerAnimationFrame ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+  const cancelPickerLayoutFrame = usePickerAnimationFrame && typeof cancelAnimationFrame === "function"
+    ? cancelAnimationFrame : clearTimeout;
   let nativeNodeResizeActive = false;
   let nativeNodeResizeFrame = 0;
   let nativeNodeResizeFinalize = false;
   let nativeNodeResizeSession = null;
   const applyPickerFitNow = (forceHostReconcile = false) => {
-    resizeFrame = 0;
     if (disposed || resizeApplying || pointerInteractionActive) return false;
     if (
       !container.querySelector?.(".hmbvp")
@@ -16756,12 +16838,11 @@ function hmbNativeUiImplementation(container, props) {
       container.__hmbVideoPickerMountedRootGuardSchedule?.();
       return false;
     }
-    if (container.__hmbVideoPickerExpanded !== true) {
-      const fittedState = currentWidgetState();
-      const compactContentHeight = hmbApplyVideoPickerCompactHostSizing(container, fittedState);
-      hmbApplyVideoPickerCompactGeometry(container, compactContentHeight);
-      container.removeAttribute?.("data-hmb-video-picker-compact-sizing-pending");
-      return true;
+    const fittedState = currentWidgetState(false);
+    const expanded = container.__hmbVideoPickerExpanded === true;
+    hmbSyncVideoPickerHostMeasurement(container, fittedState, expanded);
+    if (!expanded) {
+      return hmbReconcileVideoPickerCompactGeometry(container, fittedState);
     }
     // Automatic fit passes own only Picker/recognized allocator geometry. The
     // React Flow shell is repaired at explicit transition/resize boundaries.
@@ -16787,15 +16868,46 @@ function hmbNativeUiImplementation(container, props) {
     }
     return true;
   };
-  const schedulePickerFit = (settle = false, forceHostReconcile = false) => {
-    if (resizeFrame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(resizeFrame);
-    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
-    const apply = () => applyPickerFitNow(forceHostReconcile);
-    resizeFrame = raf(() => {
-      if (settle) resizeFrame = raf(apply);
-      else apply();
-    });
+  const schedulePickerLayout = (settle = false) => {
+    if (resizeFrame && !settle) return;
+    if (resizeFrame) cancelPickerLayoutFrame(resizeFrame);
+    const apply = () => {
+      resizeFrame = 0;
+      if (disposed) return;
+      const player = container.__hmbCompactSharedVideoPlayer;
+      for (const [parent, order] of pendingCardOrders) {
+        if (!container.contains(parent)
+          && !container.__hmbVideoPickerCompactFragment?.contains(parent)
+          && !container.__hmbVideoPickerExpandedFragment?.contains(parent)) continue;
+        const cards = order.filter(card => card.parentElement === parent);
+        const protectedCard = player && cards.find(card => card.contains(player));
+        hmbPlaceVideoPickerCards(parent, cards, protectedCard);
+      }
+      pendingCardOrders.clear();
+      if (pickerFitRequested) {
+        const force = forcePickerFit;
+        pickerFitRequested = forcePickerFit = false;
+        applyPickerFitNow(force);
+      }
+    };
+    resizeFrame = requestPickerLayoutFrame(settle ? () => {
+      resizeFrame = requestPickerLayoutFrame(apply);
+    } : apply);
   };
+  const schedulePickerFit = (settle = false, forceHostReconcile = false) => {
+    pickerFitRequested = true;
+    forcePickerFit ||= forceHostReconcile;
+    schedulePickerLayout(settle);
+  };
+  const queuePickerCardOrder = (parent, cards) => {
+    if (cards.every((card, index) => parent.children?.[index] === card)) {
+      pendingCardOrders.delete(parent);
+      return;
+    }
+    pendingCardOrders.set(parent, cards);
+    schedulePickerLayout();
+  };
+  container.__hmbQueueVideoPickerCardOrder = queuePickerCardOrder;
 
   const scheduleNativeNodeResizeRepair = (finalize = false) => {
     nativeNodeResizeFinalize = nativeNodeResizeFinalize || finalize;
@@ -16972,7 +17084,11 @@ function hmbNativeUiImplementation(container, props) {
     document.removeEventListener?.("visibilitychange", settleAfterVisibilityLoss);
     nativeNodeResizeActive = false;
     nativeNodeResizeSession = null;
-    if (resizeFrame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(resizeFrame);
+    if (resizeFrame) cancelPickerLayoutFrame(resizeFrame);
+    pendingCardOrders.clear();
+    if (container.__hmbQueueVideoPickerCardOrder === queuePickerCardOrder) {
+      delete container.__hmbQueueVideoPickerCardOrder;
+    }
     if (nativeNodeResizeFrame && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(nativeNodeResizeFrame);
     }

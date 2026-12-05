@@ -218,10 +218,8 @@ try:
         assert "_read_catalog_index" not in refresh_branch
         assert "_read_catalog_index" not in refresh_worker
 
-        # PROJECT_ROOT remains authoritative even when a host changes it
-        # programmatically without delivering the retained widget callback.
-        # Neither an otherwise-current state nor its local index may keep the
-        # node attached to the previous catalog.
+        # Run reads the fixed catalog. A legacy native value or a stale saved
+        # catalog root cannot move an otherwise-current image selection.
         requested_process_root = str(temporary / "ReplacementProjects")
         process_current = asset_library._load_project_catalog(catalog_root, indexed_state, use_shared_cache=False)
         process_loads = []
@@ -264,19 +262,19 @@ try:
                 roster = asset_library._discover_shared_image_projects(short_root)
                 assert Path(roster["catalog_root"]) == Path(process_current["catalog_root"])
                 verified_roots.append(short_root)
-        with patch.object(asset_library, "_get_parameter_raw", side_effect=lambda _node, name:
+        with patch.object(asset_library, "PRODUCTION_PROJECTS_ROOT", catalog_root.as_posix()), \
+                patch.object(asset_library, "_get_parameter_raw", side_effect=lambda _node, name:
                 selected_root if name == asset_library.PROJECT_ROOT_PARAMETER else None), \
                 patch.object(asset_library, "_read_catalog_index", side_effect=AssertionError("Unexpected disk lookup")), \
                 patch.object(asset_library, "_read_asset_manifest", side_effect=AssertionError("Unexpected share read")):
-            for selected_root in verified_roots:
+            for selected_root in (*verified_roots, requested_process_root):
                 asset_library.HMBImageAssetLibrary.process(ProcessRootProbe())
                 assert not process_loads, "Run reloaded a verified session catalog"
-            # Async root change: the widget carries the new root but still
-            # displays the last project's data until the new load completes.
             selected_root = requested_process_root
             process_current["catalog_root"] = requested_process_root.replace("\\", "/")
+            process_current["manifest_signature"] = "stale-project-catalog"
             asset_library.HMBImageAssetLibrary.process(ProcessRootProbe())
-        assert process_loads == [requested_process_root]
+        assert process_loads == [catalog_root.as_posix()]
 
         # A failed project reload must retain the last verified outputs and
         # fail explicit Run instead of publishing them as freshly loaded data.
@@ -295,7 +293,8 @@ try:
 
         failed = FailedProjectProbe()
         retained_assets = deepcopy(failed.current["assets"])
-        with patch.object(asset_library, "_get_parameter_raw", side_effect=lambda _node, name:
+        with patch.object(asset_library, "PRODUCTION_PROJECTS_ROOT", requested_process_root), \
+                patch.object(asset_library, "_get_parameter_raw", side_effect=lambda _node, name:
                           requested_process_root if name == asset_library.PROJECT_ROOT_PARAMETER else None):
             try:
                 asset_library.HMBImageAssetLibrary.process(failed)
@@ -1496,7 +1495,7 @@ try:
     )
     asset_library._asset_thumbnail_url = lambda _path, asset_id: f"memory://{asset_id}"
     try:
-        with patch.object(asset_library, "_PREVIOUS_PROJECTS_ROOT", str(authority_root.resolve())):
+        with patch.object(asset_library, "PRODUCTION_PROJECTS_ROOT", str(authority_root.resolve())):
             added = asset_library._apply_asset_registration(
                 catalog_state,
                 request,

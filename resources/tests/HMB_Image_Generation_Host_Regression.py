@@ -25,6 +25,8 @@ from unittest import mock
 from hmb_host_workflow import run_in_fixture_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
+STANDARD = Path(os.environ.get("HMB_STANDARD_LIBRARY_ROOT",
+    Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard")).resolve()
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 ATTEMPTS = []
@@ -50,6 +52,7 @@ def identity(path):
 async def exercise(engine, directory):
     from PIL import Image
     import HMBImageGeneration as target
+    from HMBImageLoader import HMBImageLoader
     import _hmb_image_generation as protocol
     from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
     from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
@@ -65,12 +68,18 @@ async def exercise(engine, directory):
     from griptape_nodes.retained_mode.events.node_events import (
         CreateNodeRequest, GetAllNodeInfoRequest, SendNodeMessageRequest,
     )
+    from griptape_nodes.retained_mode.events.object_events import RenameObjectRequest
     from griptape_nodes.retained_mode.events.parameter_events import GetNodeElementDetailsRequest, SetParameterValueRequest
+    sys.path.insert(0, str(STANDARD))
+    from griptape_nodes_library.image.load_image import LoadImage
 
-    buffer = io.BytesIO()
-    Image.new("RGB", (17, 9), (40, 110, 180)).save(buffer, "PNG")
-    raw = buffer.getvalue()
-    verified = protocol.validate_image_bytes(raw)
+    def fixture_image(color):
+        buffer = io.BytesIO()
+        Image.new("RGB", (17, 9), color).save(buffer, "PNG")
+        return protocol.validate_image_bytes(buffer.getvalue())
+
+    original_image = fixture_image((40, 110, 180))
+    additional_images = (fixture_image((190, 70, 30)), fixture_image((20, 150, 92)))
     raw_capabilities = {
         "schema": protocol.CAPABILITIES_SCHEMA, "version": 1, "enabled": True,
         "persistence_scope": "personal_local", "client_request_lookup": True,
@@ -102,7 +111,12 @@ async def exercise(engine, directory):
             'max_reference_bytes': model['max_reference_bytes'], 'max_result_images': 32}
     caps = protocol.parse_capabilities(raw_capabilities)
     records, creates, refreshes, downloads = {}, [], [], []
+    images_by_job = {}
     create_started, release_create = Event(), Event()
+    next_create_started, release_next_create = Event(), Event()
+    queue_first_started, release_queue_first = Event(), Event()
+    queue_second_started, release_queue_second = Event(), Event()
+    uncertain_create_started, release_uncertain_create = Event(), Event()
     generation_button_elements = {}
 
     class FixtureBroker:
@@ -120,6 +134,15 @@ async def exercise(engine, directory):
             if not creates:
                 create_started.set()
                 assert release_create.wait(10), "Timed out waiting for the in-flight button check"
+            elif len(creates) == 5:
+                next_create_started.set()
+                assert release_next_create.wait(10), "Timed out waiting for the in-flight history check"
+            elif len(creates) == 6:
+                queue_first_started.set()
+                assert release_queue_first.wait(10), "Timed out holding the first queued render"
+            elif len(creates) == 7:
+                queue_second_started.set()
+                assert release_queue_second.wait(10), "Timed out holding the second queued render"
             checkpoint = self.node._checkpoint()
             assert checkpoint["client_request_id"] == invocation.client_request_id
             assert checkpoint["status"] == "submitting", "Request identity must be saved before create"
@@ -128,14 +151,22 @@ async def exercise(engine, directory):
             assert payload["publish_to_reviews"] is False
             assert "project_id" not in payload and "shot_id" not in payload
             creates.append(deepcopy(payload))
+            if payload["prompt"] == "제출 결과 확인이 필요한 요청":
+                uncertain_create_started.set()
+                assert release_uncertain_create.wait(10), "Timed out holding the uncertain render"
+                raise protocol.ImageGenerationError("The submission outcome is unknown.", submission_outcome_unknown=True)
+            images = additional_images if len(creates) == 6 else (original_image,)
+            results = [{"url": self.server_url + "/api/assets/" + letter * 43,
+                        "mime_type": "image/png", "sha256": image.sha256}
+                       for letter, image in zip("AB", images)]
             job = {"schema": protocol.JOB_SCHEMA, "version": 1, "status": "succeeded",
                    "job_id": "job-image-fixture-" + str(len(creates)), "provider": invocation.provider,
                    "model": invocation.model_id, "client_request_id": invocation.client_request_id,
                    "persistence_scope": "personal_local", "publish_to_reviews": False,
-                   "result": {"url": self.server_url + "/api/assets/" + "A" * 43,
-                              "mime_type": "image/png", "sha256": verified.sha256}}
+                   "result": results[0], "results": results}
             job["provider_request_contract"] = payload["provider_request_contract"]
             records[job["job_id"]] = deepcopy(job)
+            images_by_job[job["job_id"]] = images
             return deepcopy(job)
 
         def refresh(self, task_id, **_kwargs):
@@ -145,12 +176,15 @@ async def exercise(engine, directory):
         def save_result(self, job, output_path, *, is_alive, result_index=0):
             assert is_alive()
             downloads.append(job["job_id"])
-            return protocol.save_image_atomic(verified, output_path, is_alive=is_alive)
+            image = images_by_job[job["job_id"]][result_index]
+            return protocol.save_image_atomic(image, output_path, is_alive=is_alive)
 
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_text(encoding="utf-8-sig"))
     library = LibraryRegistry.generate_new_library(schema)
     definition = next(row for row in schema.nodes if row.class_name == "HMBImageGeneration")
     library.register_lazy_node_type(definition.class_name, definition.metadata, lambda: target.HMBImageGeneration)
+    loader_definition = next(row for row in schema.nodes if row.class_name == "HMBImageLoader")
+    library.register_lazy_node_type(loader_definition.class_name, loader_definition.metadata, lambda: HMBImageLoader)
     class FixtureImageSink(SuccessFailureNode):
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
@@ -158,6 +192,10 @@ async def exercise(engine, directory):
         async def aprocess(self):
             pass
     library.register_lazy_node_type("FixtureImageSink", definition.metadata, lambda: FixtureImageSink)
+    standard_schema = LibrarySchema.model_validate_json((STANDARD / "griptape_nodes_library.json").read_bytes())
+    stock_library = LibraryRegistry.generate_new_library(standard_schema)
+    stock_definition = next(row for row in standard_schema.nodes if row.class_name == "LoadImage")
+    stock_library.register_lazy_node_type("LoadImage", stock_definition.metadata, lambda: LoadImage)
     engine.event_manager.initialize_queue()
     expected = {}
     preserved_edges = []
@@ -204,13 +242,14 @@ async def exercise(engine, directory):
             node.set_parameter_value(name, value)
         return node.get_parameter_value(name)
 
-    def assert_output(node, path, task_id):
+    def assert_output(node, path, task_id, image=original_image, *, selected=None):
         assert isinstance(node.get_parameter_by_name("image_url"), ParameterImage)
         assert isinstance(node.get_parameter_by_name("IMAGE_OUT"), ParameterImage)
-        for key in ("image_url", "IMAGE_OUT"):
+        expected_outputs = {"image_url": (path, image), "IMAGE_OUT": selected or (path, image)}
+        for key, (artifact_path, artifact_image) in expected_outputs.items():
             artifact = node.parameter_output_values[key]
-            assert artifact.value == str(path)
-            assert File(artifact.value).read().content == raw
+            assert artifact.value == str(artifact_path)
+            assert File(artifact.value).read().content == artifact_image.data
         assert node.parameter_output_values["generation_id"] == task_id
         assert node.parameter_output_values.get("was_successful") is True, {
             "native_status_value": node.get_parameter_value("was_successful"),
@@ -220,14 +259,63 @@ async def exercise(engine, directory):
         }
         details = send(engine, GetNodeElementDetailsRequest(node_name=node.name))
         snapshot = send(engine, GetAllNodeInfoRequest(node_name=node.name))
-        for key in ("IMAGE_OUT", "image_url"):
+        for key, (artifact_path, _) in expected_outputs.items():
             element_id = node.get_parameter_by_name(key).element_id
             displayed = details.element_details["element_id_to_value"][element_id]
             assert displayed.value.startswith(("http://127.0.0.1:", "http://localhost:"))
-            assert Path(File(displayed.value).resolve()).resolve() == path.resolve()
+            assert Path(File(displayed.value).resolve()).resolve() == Path(artifact_path).resolve()
             assert snapshot.element_id_to_value[element_id].value == displayed.value
             assert snapshot.element_id_to_value[element_id].id == displayed.id
         return identity(path)
+
+    def gallery_snapshot(node, *, busy):
+        details = send(engine, GetNodeElementDetailsRequest(node_name=node.name)).element_details
+        snapshot = send(engine, GetAllNodeInfoRequest(node_name=node.name))
+        values = details["element_id_to_value"]
+        header_id = node.get_parameter_by_name("HMB_IMAGE_GENERATION_UI").element_id
+        gallery_id = node.get_parameter_by_name("HMB_IMAGE_GENERATION_GALLERY").element_id
+        assert snapshot.element_id_to_value[header_id] == values[header_id]
+        assert snapshot.element_id_to_value[gallery_id] == values[gallery_id]
+        assert json.loads(values[header_id])["busy"] is busy
+        gallery = json.loads(values[gallery_id])
+        assert gallery["kind"] == "gallery"
+        assert gallery["busy"] is busy
+        return gallery
+
+    def assert_gallery(node, *, busy, paths, selected_id=None):
+        gallery = gallery_snapshot(node, busy=busy)
+        if selected_id is not None:
+            assert gallery["selected_image_id"] == selected_id
+        images = gallery["images"]
+        assert len({item["id"] for item in images}) == len(paths)
+        shown = {}
+        for item in images:
+            assert item["url"].startswith(("http://127.0.0.1:", "http://localhost:"))
+            path = Path(File(item["url"]).resolve()).resolve()
+            shown[path] = item["id"]
+            assert item["name"] == path.name
+        assert list(shown) == [Path(path).resolve() for path in paths]
+        return shown
+
+    def gallery_action(node, image_id, action="select", **fields):
+        request = SetParameterValueRequest(node_name=node.name, parameter_name="HMB_IMAGE_GENERATION_GALLERY",
+            value=json.dumps({"schema": "hmb-image-gallery-action-v1", "action": action, "image_id": image_id, **fields}))
+        request.broadcast_result = False
+        return engine.handle_request(request)
+
+    def assert_gallery_loader(loader, image_path, image_data, *, position):
+        assert isinstance(loader, HMBImageLoader)
+        assert loader.metadata["position"] == position
+        path = Path(File(loader.get_parameter_value("path")).resolve())
+        source = loader.get_parameter_value("IMAGE_OUT")
+        assert path.samefile(image_path) and Path(File(source.value).resolve()).samefile(image_path)
+        assert File(source.value).read().content == image_data
+        preview = json.loads(loader.get_parameter_value("HMB_IMAGE_LOADER_UI"))
+        assert preview["state"] == "ready" and preview["name"] == path.name
+        assert Path(File(preview["url"]).resolve()).samefile(image_path)
+        assert loader.get_parameter_by_name("HMB_IMAGE_LOADER_SOURCE").hide
+        assert loader.get_parameter_by_name("IMAGE_OUT").hide_property
+
 
     try:
         ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="PersonalImageFixture"))
@@ -248,7 +336,7 @@ async def exercise(engine, directory):
                            for name in node.parameter_values)
             attach(node)
             if slot == 1:
-                assert "scheduled" in click_generate(node)
+                assert "queued" in click_generate(node)
                 await settle_click(node)
                 assert not creates and not downloads and not node._checkpoint()
             await node._execute("connect")
@@ -268,11 +356,9 @@ async def exercise(engine, directory):
                 node.set_parameter_value("model_id", "google/gemini-3-pro-image")
             if slot == 1:
                 check_generate_button(node, "new_ready")
-                assert "scheduled" in click_generate(node)
-                assert "no duplicate" in click_generate(node)
+                assert "queued" in click_generate(node)
                 try:
                     assert await asyncio.to_thread(create_started.wait, 6), "The ready click did not reach the synthetic Broker"
-                    assert "no duplicate" in click_generate(node)
                 finally:
                     release_create.set()
                 await settle_click(node)
@@ -283,6 +369,7 @@ async def exercise(engine, directory):
             path = Path(checkpoint["saved_path"])
             task_id = checkpoint["task_id"]
             before = assert_output(node, path, task_id)
+            assert_gallery(node, busy=False, paths=[path])
             await node._execute("retrieve")
             assert len(creates) == slot and len(downloads) == slot, "Same Task retrieve duplicated create/save"
             assert assert_output(node, path, task_id) == before
@@ -292,11 +379,13 @@ async def exercise(engine, directory):
                 node.get_parameter_value("model_id"), slot)
 
         # The former visible image_url port is now hidden but remains a valid
-        # saved-workflow connection. The canonical preview/output stays public.
+        # saved-workflow connection. The canonical output retains its socket.
         first_name = next(iter(expected))
         first_node = engine.node_manager.get_node_by_name(first_name)
         assert first_node.get_parameter_by_name("image_url").hide
-        assert not first_node.get_parameter_by_name("IMAGE_OUT").hide
+        output = first_node.get_parameter_by_name("IMAGE_OUT")
+        assert not output.hide and output.hide_property and not output.ui_options.get("hide_handles")
+        assert ParameterMode.OUTPUT in output.allowed_modes and output.type == "ImageUrlArtifact"
         for port, sink_name in (("image_url", "Legacy image alias consumer"), ("IMAGE_OUT", "Canonical image consumer")):
             created = send(engine, CreateNodeRequest(node_type="FixtureImageSink", node_name=sink_name,
                 specific_library_name=schema.name, initial_setup=True))
@@ -309,10 +398,19 @@ async def exercise(engine, directory):
         assert len({item["client_request_id"] for item in creates}) == 5
         assert len(set(item["prompt"] for item in creates)) == 5
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=ensured.flow_name))
-        assert "generate_image" not in repr(serialized.serialized_flow_commands), "The button must hydrate from the constructor"
+        commands = serialized.serialized_flow_commands
+        assert "generate_image" not in repr(commands), "The button must hydrate from the constructor"
+        # Emulate a pre-gallery save using the real SDK replay with only this
+        # node's new history field removed, leaving its saved task and files.
+        first_uuid = next(row.node_uuid for row in commands.serialized_node_commands
+                          if row.create_node_command.node_name == first_name)
+        values = commands.set_parameter_value_commands[first_uuid]
+        legacy_values = [row for row in values if row.set_parameter_value_command.parameter_name != "HMB_IMAGE_GENERATION_HISTORY"]
+        assert len(values) == len(legacy_values) + 1
+        commands.set_parameter_value_commands[first_uuid] = legacy_values
         send(engine, DeleteFlowRequest(flow_name=None))
         before_counts = len(creates), len(refreshes), len(downloads)
-        restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized.serialized_flow_commands))
+        restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=commands))
         assert before_counts == (len(creates), len(refreshes), len(downloads)), "Reopen invoked a Broker operation"
         flow = engine.flow_manager.get_flow_by_name(restored.flow_name)
         assert_preserved_edges()
@@ -334,6 +432,7 @@ async def exercise(engine, directory):
             # Check the original completed task immediately after hydration.
             # Later authoring/model edits legitimately invalidate SDK status.
             assert assert_output(node, Path(path), task_id) == original
+            assert_gallery(node, busy=False, paths=[path])
             node.set_parameter_value("model_id", "google/gemini-3-pro-image")
             assert node.get_parameter_value("image_size") == "4K"
             assert node.get_parameter_value("ratio") == "4:3"
@@ -356,19 +455,184 @@ async def exercise(engine, directory):
         original_path, original_task, _checkpoint, original_file, *_ = expected[first_name]
         before_counts = len(creates), len(refreshes), len(downloads)
         node.lock = True
-        assert "no duplicate" in click_generate(node)
+        assert "unlocked" in click_generate(node)
         assert not node._button_futures
         assert before_counts == (len(creates), len(refreshes), len(downloads))
         node.lock = False
-        node.set_parameter_value("output_file", str(directory / "reopened-click.png"), initial_setup=True)
-        assert "scheduled" in click_generate(node)
+        history_before = assert_gallery(node, busy=False, paths=[original_path])
+        assert "queued" in click_generate(node)
+        try:
+            assert await asyncio.to_thread(next_create_started.wait, 6), "The second click did not reach the synthetic Broker"
+            assert assert_gallery(node, busy=True, paths=[original_path]) == history_before
+            assert identity(Path(original_path)) == original_file
+        finally:
+            release_next_create.set()
         await settle_click(node)
-        assert len(creates) == len(downloads) == 6
-        assert node._checkpoint()["task_id"] != original_task
+        assert len(creates) == 6 and len(downloads) == 7
+        checkpoint = node._checkpoint()
+        assert checkpoint["task_id"] != original_task
+        batch_paths = [Path(item["path"]) for item in checkpoint["saved_images"]]
+        assert batch_paths[0] != Path(original_path) and batch_paths[0].parent == Path(original_path).parent
+        assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0])
+        assert [Path(item.value) for item in node.parameter_output_values["all_images"]] == batch_paths
+        assert [path.read_bytes() for path in batch_paths] == [image.data for image in additional_images]
         assert identity(Path(original_path)) == original_file
+        all_paths = [*batch_paths, original_path]
+        history = assert_gallery(node, busy=False, paths=all_paths)
+        assert history[Path(original_path).resolve()] == history_before[Path(original_path).resolve()]
+        old_image_id = history[Path(original_path).resolve()]
+        before_selection = len(creates), len(refreshes), len(downloads)
+        connected_sink_name = next(sink for _, port, sink in preserved_edges if port == "IMAGE_OUT")
+        connected_sink = engine.node_manager.get_node_by_name(connected_sink_name)
+        assert gallery_action(node, history[batch_paths[1].resolve()]).succeeded()
+        assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0],
+                      selected=(batch_paths[1], additional_images[1]))
+        assert Path(connected_sink.get_parameter_value("image").value) == batch_paths[1]
+        assert gallery_action(node, old_image_id).succeeded()
+        assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id)
+        assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0],
+                      selected=(Path(original_path), original_image))
+        assert Path(connected_sink.get_parameter_value("image").value) == Path(original_path)
+        assert not gallery_action(node, "0" * 64).succeeded()
+        assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id)
+        assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0],
+                      selected=(Path(original_path), original_image))
+        assert node.get_parameter_value("HMB_IMAGE_GENERATION_HISTORY")["selected_id"] == old_image_id
+        assert before_selection == (len(creates), len(refreshes), len(downloads))
+        assert node._checkpoint() == checkpoint
+        assert identity(Path(original_path)) == original_file
+        assert [Path(item.value) for item in node.parameter_output_values["all_images"]] == batch_paths
+        assert_preserved_edges()
+
+        dropped_path = batch_paths[1]
+        dropped_image_id = history[dropped_path.resolve()]
+        drop_position = {"x": 380, "y": -165}
+        flow_before_drop = engine.flow_manager.get_flow_by_name(restored.flow_name)
+        nodes_before_drop = set(flow_before_drop.nodes)
+        assert not gallery_action(node, "0" * 64, "load", **drop_position).succeeded()
+        assert not gallery_action(node, dropped_image_id, "load", x=float("inf"), y=165).succeeded()
+        assert set(flow_before_drop.nodes) == nodes_before_drop
+        dropped = gallery_action(node, dropped_image_id, "load", **drop_position)
+        assert dropped.succeeded(), dropped.result_details
+        loader_name, = set(flow_before_drop.nodes) - nodes_before_drop
+        assert loader_name == "HMB Image Loader"
+        assert_gallery_loader(flow_before_drop.nodes[loader_name], dropped_path, additional_images[1].data, position=drop_position)
+        renamed = send(engine, RenameObjectRequest(object_name=loader_name, requested_name="해안 원본"))
+        loader_name = renamed.final_name
+        assert loader_name == "해안 원본"
+        loader_sink = send(engine, CreateNodeRequest(node_type="FixtureImageSink", node_name="Loader image consumer",
+            specific_library_name=schema.name)).node_name
+        send(engine, CreateConnectionRequest(source_node_name=loader_name, source_parameter_name="IMAGE_OUT",
+            target_node_name=loader_sink, target_parameter_name="image"))
+        preserved_edges.append((loader_name, "IMAGE_OUT", loader_sink))
+        sink_image = flow_before_drop.nodes[loader_sink].get_parameter_value("image")
+        assert sink_image is not None and Path(sink_image.value).samefile(dropped_path)
+        standard = send(engine, CreateNodeRequest(node_type="LoadImage", specific_library_name=standard_schema.name))
+        standard_node = flow_before_drop.nodes[standard.node_name]
+        assert isinstance(standard_node, LoadImage)
+        assert standard_node.get_parameter_by_name("HMB_IMAGE_LOADER_UI") is None
+        assert assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id) == history
+        assert Path(connected_sink.get_parameter_value("image").value) == Path(original_path)
+        assert before_selection == (len(creates), len(refreshes), len(downloads))
+        await node._execute("retrieve")
+        assert len(creates) == 6 and len(downloads) == 7
+        assert assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id) == history
+        assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0],
+                      selected=(Path(original_path), original_image))
+
+        serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=restored.flow_name))
+        assert "HMB_IMAGE_GENERATION_HISTORY" in repr(serialized.serialized_flow_commands)
+        assert "HMB_IMAGE_GENERATION_GALLERY" not in repr(serialized.serialized_flow_commands)
+        send(engine, DeleteFlowRequest(flow_name=None))
+        before_counts = len(creates), len(refreshes), len(downloads)
+        restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized.serialized_flow_commands))
+        assert before_counts == (len(creates), len(refreshes), len(downloads)), "Gallery reopen invoked a Broker operation"
+        node = engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[first_name]
+        attach(node)
+        assert assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id) == history
+        assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0],
+                      selected=(Path(original_path), original_image))
+        assert_preserved_edges()
+        loader = engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[loader_name]
+        assert loader.name == "해안 원본"
+        assert_gallery_loader(loader, dropped_path, additional_images[1].data, position=drop_position)
+        assert isinstance(engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[standard.node_name], LoadImage)
+        node.set_parameter_value("prompt", "", initial_setup=True)
+        assert "queued" in click_generate(node)
+        await settle_click(node)
+        assert before_counts == (len(creates), len(refreshes), len(downloads)), "Invalid input invoked the Broker"
+        assert assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id) == history
+
+        queued_paths = [directory / f"queued-{index}.png" for index in range(1, 4)]
+        queued_prompts = [f"별도 생성 요청 {index}" for index in range(1, 4)]
+        def prepare_queue_entry(index):
+            node.set_parameter_value("prompt", queued_prompts[index], initial_setup=True)
+            node.set_parameter_value("output_file", str(queued_paths[index]), initial_setup=True)
+
+        def pending_job_ids(*, busy):
+            jobs = gallery_snapshot(node, busy=busy)["jobs"]
+            return {state: [row["id"] for row in jobs if row["state"] == state]
+                    for state in ("generating", "queued")}
+
+        prepare_queue_entry(0)
+        assert "queued" in click_generate(node)
+        try:
+            assert await asyncio.to_thread(queue_first_started.wait, 6)
+            prepare_queue_entry(1)
+            assert "queued" in click_generate(node)
+            prepare_queue_entry(2)
+            assert "queued" in click_generate(node)
+            assert len(node._button_futures) == 1
+            assert len(creates) == 6 and len(downloads) == 7
+            assert assert_gallery(node, busy=True, paths=all_paths, selected_id=old_image_id) == history
+            jobs_before = pending_job_ids(busy=True)
+            assert len(jobs_before["generating"]) == 1 and len(jobs_before["queued"]) == 2
+            assert len(set(jobs_before["generating"] + jobs_before["queued"])) == 3
+            node.set_parameter_value("prompt", "버튼을 누른 뒤 입력한 프롬프트", initial_setup=True)
+            node.set_parameter_value("output_file", str(directory / "not-submitted.png"), initial_setup=True)
+            release_queue_first.set()
+            assert await asyncio.to_thread(queue_second_started.wait, 6)
+            assert len(creates) == 7 and len(downloads) == 8
+            assert_gallery(node, busy=True, paths=[queued_paths[0], *all_paths], selected_id=old_image_id)
+            assert pending_job_ids(busy=True) == {"generating": jobs_before["queued"][:1],
+                                                  "queued": jobs_before["queued"][1:]}
+        finally:
+            release_queue_first.set()
+            release_queue_second.set()
+        while node._button_futures:
+            await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(future)
+                for future in tuple(node._button_futures))), 12)
+        assert len(creates) == 9 and len(downloads) == 10
+        assert [payload["prompt"] for payload in creates[-3:]] == queued_prompts
+        assert all(path.read_bytes() == original_image.data for path in queued_paths)
+        assert len({payload["client_request_id"] for payload in creates[-3:]}) == 3
+        assert_gallery(node, busy=False, paths=[*reversed(queued_paths), *all_paths], selected_id=old_image_id)
+        assert pending_job_ids(busy=False) == {"generating": [], "queued": []}
+        assert_output(node, queued_paths[-1], node._checkpoint()["task_id"],
+                      selected=(Path(original_path), original_image))
+        assert not (directory / "not-submitted.png").exists()
+
+        node.set_parameter_value("prompt", "제출 결과 확인이 필요한 요청", initial_setup=True)
+        assert "queued" in click_generate(node)
+        try:
+            assert await asyncio.to_thread(uncertain_create_started.wait, 6)
+            node.set_parameter_value("prompt", "앞선 요청이 불확실하면 생성하면 안 되는 요청", initial_setup=True)
+            assert "queued" in click_generate(node)
+            pending = pending_job_ids(busy=True)["queued"]
+            assert len(pending) == 1
+        finally:
+            release_uncertain_create.set()
+        await settle_click(node)
+        assert node._checkpoint()["status"] == "submission_unknown"
+        assert len(creates) == len(downloads) == 10
+        jobs = gallery_snapshot(node, busy=False)["jobs"]
+        assert any(job["id"] == pending[0] and job["state"] == "interrupted" for job in jobs)
+        assert pending_job_ids(busy=False) == {"generating": [], "queued": []}
+        assert_gallery(node, busy=False, paths=[*reversed(queued_paths), *all_paths], selected_id=old_image_id)
+
         before_counts = len(creates), len(refreshes), len(downloads)
         node.after_node_deleted()
-        assert "no duplicate" in click_generate(node)
+        assert "unlocked" in click_generate(node)
         assert not node._button_futures
         assert before_counts == (len(creates), len(refreshes), len(downloads))
         assert not ATTEMPTS
@@ -377,12 +641,23 @@ async def exercise(engine, directory):
         print(json.dumps({"status": "PASS", "native_image_nodes": 5,
             "synthetic_creates": len(creates), "native_serialize_reopen": True,
             "same_task_retrievals": len(refreshes), "local_saves": len(downloads),
-            "legacy_alias_and_canonical_edges_restored": len(preserved_edges),
+            "image_output_edges_restored": len(preserved_edges),
             "per_model_options_resolution_and_native_structure_restored": True,
+            "generation_feedback_and_gallery": {"old_image_visible_in_flight": True,
+                "images_after_second_render": len(history), "serialized_and_reopened": True,
+                "same_path_original_preserved": True, "same_task_retrieval_no_duplicate": True,
+                "history_preserved_after_invalid_request": True, "pre_gallery_save_restored": True,
+                "native_selected_image_output": True, "existing_connected_sink_updated": True,
+                "selection_persisted_after_retrieval_and_reopen": True, "unknown_selection_preserves_output": True,
+                "drag_creates_hmb_image_loader_with_original_bytes_after_reopen": True,
+                "renamed_loader_output_remains_connected": True},
             "generate_button": {"native_element": True, "below_prompt": True, "empty_prompt_creates": 0,
-                "ready_and_reopened_creates": 2, "duplicate_scheduled_and_inflight": 0, "locked_or_deleted": 0},
+                "ready_and_reopened_creates": 2, "fifo_click_queue": 3, "visible_queue_lifecycle": True,
+                "per_click_inputs_preserved": True, "unknown_submission_stops_pending_jobs": True,
+                "locked_or_deleted": 0},
             "network_requests": 0, "paid_generation": False, "user_workflow_changes": 0}, sort_keys=True))
     finally:
+        LibraryRegistry.unregister_library(standard_schema.name, event_manager=engine.event_manager)
         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)
 
 

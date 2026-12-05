@@ -11,8 +11,8 @@ const manifest = JSON.parse(fs.readFileSync(path.join(library, 'griptape-nodes-l
 const sdk = JSON.parse(fs.readFileSync(process.env.HMB_INDEPENDENT_SDK_DATA, 'utf8'));
 const widgets = new Map(manifest.widgets.map(row => [row.name, path.resolve(library, row.path)]));
 const hash = value => createHash('sha256').update(value).digest('hex');
-assert.equal(widgets.size, 13);
-assert.equal(new Set(sdk.widgets.map(row => row.name)).size, 13);
+assert.equal(widgets.size, 14);
+assert.deepEqual(new Set(sdk.widgets.map(row => row.name)), new Set(widgets.keys()));
 const stock = fs.readFileSync(process.env.HMB_STOCK_EDITOR_0130_SOURCE, 'utf8');
 assert.equal(hash(stock), '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4');
 const reactStart = stock.indexOf('var Xa=n((e=>{'), reactEnd = stock.indexOf(',$a=/^(?:', reactStart);
@@ -93,7 +93,7 @@ try {
       [...widgets].map(([name,file])=>[name,hash(fs.readFileSync(file))])),
     sibling_failure_isolated:true, uncaught_errors:errors, blocked_external_hosts:[...new Set(foreign)]};
   fs.writeFileSync(path.join(process.env.HMB_LIFECYCLE_REPORT_DIR,'widgets.json'),JSON.stringify(proof,null,2));
-  console.log('13 registered HMB widget modules mounted in the native container; sibling failure isolation passed.');
+  console.log('14 registered HMB widget modules mounted in the native container; sibling failure isolation passed.');
 } finally {
   await browser.close();
 }

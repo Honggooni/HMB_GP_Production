@@ -138,6 +138,7 @@ async def draft_final(engine, owner, other):
     assert Path(fixture.t.__file__).resolve() == ROOT / "HMBSeedanceGeneration.py"
     with engine.bind_workflow(other), ExitStack() as normal:
         shot = fixture.Node(shot=True)
+        shot.parameter_values["draft_action"] = fixture.t.DRAFT_ACTION_OFF
         normal.callback(shot.base.cleanup)
         engine.object_manager.add_object_by_name_in(other, shot.name, shot)
         project = {"schema": fixture.t.PROJECT_SELECTION_SCHEMA, "project": fixture.PROJECT}
@@ -346,7 +347,7 @@ async def check_delayed_image_restore(engine, closed_image, live_image):
         assert warning.call_count == 1 and "fixture read failed" in str(warning.call_args)
 
 
-async def check_basket_envelopes(engine, send):
+async def check_basket_envelopes(engine, send, projects):
     from griptape_nodes.retained_mode.events import context_events
     from griptape_nodes.retained_mode.events.payload_registry import PayloadRegistry
     from _hmb_cgt import CatalogPreparation
@@ -366,7 +367,7 @@ async def check_basket_envelopes(engine, send):
         return runtime, {"workflow_name": opened.open_workflow.name, "flow_name": runtime.context.get_current_flow().name}
 
     project = "katuri8"
-    (Path(os.environ["HMB_IMAGE_PROJECTS_ROOT"]) / project / "Ai_Ct_image").mkdir(parents=True)
+    (projects / project / "Ai_Ct_image").mkdir(parents=True)
     # The only external boundary in prewarm is the CGT lookup.
     with patch.object(CatalogPreparation, "prepare", return_value=None):
         startup = await basket("status", {"prewarm": True})
@@ -410,6 +411,7 @@ async def check_basket_envelopes(engine, send):
 
 
 async def exercise(engine, patches):
+    import _hmb_project
     import _hmb_library_bootstrap as bootstrap
     import _hmb_connection_management as connections
     import _hmb_shot_routing as routing
@@ -420,6 +422,9 @@ async def exercise(engine, patches):
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest, DeleteNodeRequest
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
 
+    projects = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "fixture-projects"
+    projects.mkdir(exist_ok=True)
+    patches.enter_context(patch.object(_hmb_project, "PRODUCTION_PROJECTS_ROOT", projects.as_posix()))
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_bytes())
     library = LibraryRegistry.generate_new_library(schema)
     classes = {}
@@ -428,7 +433,7 @@ async def exercise(engine, patches):
         cls = getattr(module, definition.class_name)
         classes[definition.class_name] = cls
         library.register_lazy_node_type(definition.class_name, definition.metadata, lambda cls=cls: cls)
-    assert len(classes) == 11
+    assert len(classes.keys() - {"HMBImageLoader"}) == 11
     # Local graph and provider boundary only, independent of accounts and desktop patches.
     patches.enter_context(patch.object(bootstrap._Registration, "start_web_worker", return_value=None))
     patches.enter_context(patch.object(bootstrap, "_hmb_coordinate_native_editor_update", return_value=None))
@@ -453,7 +458,7 @@ async def exercise(engine, patches):
         assert type(node) is classes[name]
         return node
 
-    await check_basket_envelopes(engine, send)
+    await check_basket_envelopes(engine, send, projects)
     patches.enter_context(patch.object(classes["HMBImageAssetLibrary"], "_schedule_catalog_scan", return_value=False))
     first = await send(EnsureWorkflowAndFlowRequest(flow_name="Editor A"))
     second = await send(EnsureWorkflowAndFlowRequest(flow_name="Editor B"))
@@ -547,7 +552,7 @@ def main():
         paths = {}
         for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
                     "XDG_CACHE_HOME", "GTN_CONFIG_WORKSPACE_DIRECTORY", "GTN_ENGINE_CONFIG_DIR",
-                    "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR", "HMB_IMAGE_PROJECTS_ROOT"):
+                    "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR"):
             (workspace / key).mkdir()
             paths[key] = str(workspace / key)
         patches.enter_context(patch.dict(os.environ, paths | {"HMB_GRIPTAPE_STANDARD_LIBRARY_PATH": str(STANDARD)}))

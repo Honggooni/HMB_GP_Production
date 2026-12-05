@@ -7,9 +7,66 @@ the historical Super Wings 12 assignment.
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 import unicodedata
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+
+PRODUCTION_PROJECTS_ROOT = "P:/projects"
+# This spelling is read from older workspaces and manifests. Catalog and
+# source I/O under this root always uses the workstation's P: mapping.
+_SAVED_PRODUCTION_PROJECTS_ROOT = "//192.168.200.19/v/projects"
+
+
+def relocate_production_projects_path(value: Any) -> str:
+    """Translate known saved addresses without touching the filesystem."""
+    text = str(value or "").strip()
+    path = text.replace("\\", "/")
+    if path.casefold().startswith("file://"):
+        try:
+            parsed = urlsplit(path)
+        except ValueError:
+            return text
+        if parsed.query or parsed.fragment:
+            return text
+        path = f"//{parsed.netloc}{unquote(parsed.path)}" if parsed.netloc else unquote(parsed.path)
+        if re.match(r"^/[A-Za-z]:/", path):
+            path = path[1:]
+    if any(part in (".", "..") for part in path.split("/")):
+        return text
+    key = path.casefold()
+    for alias in (_SAVED_PRODUCTION_PROJECTS_ROOT, PRODUCTION_PROJECTS_ROOT):
+        prefix = alias.casefold()
+        if key == prefix or key.startswith(prefix + "/"):
+            return PRODUCTION_PROJECTS_ROOT + path[len(alias):]
+    return text
+
+
+def production_project_path_identity(path: Path) -> str:
+    """Keep existing workstation sound IDs stable after drive normalization."""
+    authored = relocate_production_projects_path(path)
+    prefix = PRODUCTION_PROJECTS_ROOT
+    if authored == prefix or authored.startswith(prefix + "/"):
+        return _SAVED_PRODUCTION_PROJECTS_ROOT + authored[len(prefix):]
+    return path.as_posix()
+
+
+def resolve_project_drive_path(path: Path, *, strict: bool = False) -> Path:
+    """Resolve links while retaining the P: address for paths on that drive."""
+    path = Path(relocate_production_projects_path(path))
+    resolved = path.resolve(strict=strict)
+    if os.name == "nt" and path.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)):
+        drive = Path(path.anchor)
+        try:
+            return drive / resolved.relative_to(drive.resolve(strict=True))
+        except ValueError:
+            # A link escaped the drive. Preserve the physical destination so
+            # the caller can reject an out-of-bound path.
+            return resolved
+    return resolved
 
 
 DEFAULT_PROJECT_ID = "superwings12"

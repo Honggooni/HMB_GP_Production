@@ -1,4 +1,4 @@
-/** Chrome regression for the image header and its native generation action. */
+/** Chrome regression for native image generation, its loading state and result gallery. */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -19,17 +19,19 @@ catch { playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/code
 const out = path.join(root, "reports/image-generation-header-gap-20261021");
 fs.mkdirSync(out, { recursive: true });
 const report = {
-  passed: false, cases: [], external_page_requests: 0, widget_commands: 0,
+  passed: false, cases: [], external_page_requests: 0, local_preview_requests: 0, widget_commands: 0,
   live_editor_actions: 0, paid_calls: 0,
   source_sha256: crypto.createHash("sha256").update(source).digest("hex"),
   screenshot_kind: "synthetic fixture of the actual widget in isolated Chrome; no live Griptape claim",
 };
-// The header observes its own native generate parameter and uses no transport.
-const headerSource = source.split("// HMB_NATIVE_STOCK_SAFETY_V1_BEGIN", 1)[0];
+// Generation observes the native button. Only gallery commands use the SDK callback.
+const headerSource = source.split("const mountedGalleries", 1)[0];
 assert.doesNotMatch(headerSource, /\bResizeObserver\b/);
-assert.doesNotMatch(headerSource, /\b(?:fetch|XMLHttpRequest|WebSocket|setInterval|setTimeout)\b/);
+assert.doesNotMatch(headerSource, /\b(?:fetch|XMLHttpRequest|WebSocket|setInterval)\b/);
+assert.doesNotMatch(headerSource, /\bsetTimeout\(/);
 assert.doesNotMatch(source, /\b(?:fetch|XMLHttpRequest|WebSocket)\b/);
-assert.doesNotMatch(source, /\b(?:onChange|onCommand)\b/);
+assert.doesNotMatch(headerSource, /\b(?:onChange|onCommand)\b/);
+assert.equal([...source.matchAll(/\bcurrentProps\.onChange\(/g)].length, 1);
 // Approved DOM-only portal lifecycle; provider/engine transports remain forbidden.
 const listenedEvents = [...source.matchAll(/(?:addEventListener|removeEventListener)\?\.\("([^"]+)"/g)].map(match => match[1]);
 assert.deepEqual(listenedEvents, ["hmb-color-lut-header-state", "hmb-color-lut-header-state"]);
@@ -45,7 +47,17 @@ try {
   const page = await browser.newPage({ viewport: { width: 1320, height: 720 }, deviceScaleFactor: 1 });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  await page.route("**/*", route => { report.external_page_requests++; return route.abort(); });
+  await page.route("**/*", route => {
+    if (route.request().url().startsWith("http://127.0.0.1:8912/images/")) {
+      report.local_preview_requests++;
+      const color = route.request().url().endsWith("/one") ? "#73b6db" : "#d18d83";
+      return route.fulfill({ contentType: "image/svg+xml", body: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90">
+        <rect width="160" height="90" fill="${color}"/><path d="M0 80 46 24 92 67 116 42 160 77V90H0" fill="#27273b"/>
+      </svg>` });
+    }
+    report.external_page_requests++;
+    return route.abort();
+  });
   await page.setContent(`<!doctype html><meta charset="utf-8"><style>
     body{margin:24px;background:#080b13;color:#e6edf7;font:14px system-ui}
     #host{width:440px;min-width:0;box-sizing:border-box}
@@ -56,7 +68,9 @@ try {
   <span id="neighbor">Unrelated native content</span>`);
   await page.evaluate(async url => {
     window.headerModule = await import(url);
-    window.forbiddenContext = new Proxy({}, { get() { throw new Error("Static header accessed engine context"); } });
+    window.forbiddenContext = new Proxy({value: "HMBImageGeneration"}, {
+      get(target, key) { if (key === "value") return target.value; throw new Error("Widget accessed unexpected engine context"); },
+    });
     window.mount = () => headerModule.default(document.querySelector("#carrier"), forbiddenContext);
     window.handle = mount();
     window.originalHeader = document.querySelector(".hmb-image-generation-header");
@@ -69,7 +83,7 @@ try {
   assert.equal(await page.locator("[data-hmb-image-generate]").isVisible(), false);
   assert.equal(await page.locator(".hmb-image-generation-header").evaluate(node => getComputedStyle(node).backgroundImage.includes("linear-gradient")), true);
   assert.equal(await page.locator(".hmb-image-generation-header__badge").evaluate(node => getComputedStyle(node).color), "rgb(244, 114, 182)");
-  report.cases.push("64px HMB jewel-pink gradient, IG badge and exact title; no controls or context access");
+  report.cases.push("64px HMB jewel-pink gradient, IG badge and exact title; legacy static header value works");
 
   const geometries = [];
   for (const width of [440, 600, 800, 1200]) {
@@ -98,7 +112,7 @@ try {
   // its wrapper; qkr allocates visible row height independently. This reproduces
   // that DOM boundary, not a supposed SDK hardcoded 300px minimum.
   const nodeSource = fs.readFileSync(path.join(libraryRoot, "HMBImageGeneration.py"), "utf8");
-  const metadata = nodeSource.match(/name="HMB_IMAGE_GENERATION_UI"[\s\S]*?ui_options=\{([\s\S]*?)\}\)\)/)?.[1] || "";
+  const metadata = nodeSource.match(/name=_IMAGE_UI[\s\S]*?ui_options=\{([\s\S]*?)\}\)\)/)?.[1] || "";
   for (const key of ["expandable", "resizable"]) assert.match(metadata, new RegExp(`"${key}": False`));
   for (const key of ["height", "min_height", "max_height", "widget_height"]) assert.match(metadata, new RegExp(`"${key}": 64`));
   assert.match(metadata, /"compact": True/);
@@ -207,10 +221,15 @@ try {
   report.action_spacing = spacing;
   await headerGenerate.click();
   assert.equal(await page.evaluate(() => nativeGenerationClicks), 1);
+  await page.evaluate(() => handle.update({value: JSON.stringify({busy: true, revision: 1})}));
+  assert.equal(await headerGenerate.isDisabled(), false);
+  assert.equal(await headerGenerate.getAttribute("aria-busy"), null);
+  await headerGenerate.click();
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 2);
   await page.evaluate(() => { nativeGenerate.disabled = true; });
   await page.waitForFunction(() => document.querySelector("[data-hmb-image-generate]").disabled);
   await page.evaluate(() => document.querySelector("[data-hmb-image-generate]").click());
-  assert.equal(await page.evaluate(() => nativeGenerationClicks), 1);
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 2);
   await page.evaluate(() => {
     nativeGenerate.parentElement.remove();
     window.nativeGenerate = attachNativeGenerate();
@@ -218,11 +237,254 @@ try {
   await page.waitForFunction(() => !document.querySelector("[data-hmb-image-generate]").disabled);
   await headerGenerate.focus();
   await page.keyboard.press("Enter");
-  assert.equal(await page.evaluate(() => nativeGenerationClicks), 2);
+  assert.equal(await page.evaluate(() => nativeGenerationClicks), 3);
+  assert.equal(await headerGenerate.isDisabled(), false);
   await page.locator("#host").screenshot({ path: path.join(out, "header-generate.png") });
   await page.evaluate(() => { nativeGenerate.parentElement.remove(); });
   await page.waitForFunction(() => document.querySelector("[data-hmb-image-generate]").hidden);
-  report.cases.push("one header generation action, native disabled and remount state, pointer and keyboard dispatch");
+  report.cases.push("one native generation command per pointer or keyboard activation, including during gallery generation, and native disabled state retained");
+
+  await page.evaluate(() => {
+    const canvas = document.createElement("div");
+    canvas.className = "react-flow";
+    canvas.style.cssText = "width:1200px;height:660px;position:relative;overflow:hidden";
+    const pane = document.createElement("div"); pane.className = "react-flow__pane";
+    const viewport = document.createElement("div"); viewport.className = "react-flow__viewport";
+    viewport.style.transformOrigin = "0 0";
+    const host = document.querySelector("#host");
+    host.style.width = "440px";
+    document.body.prepend(canvas);
+    viewport.append(host); pane.append(viewport); canvas.append(pane);
+    const makePort = id => {
+      const port = document.createElement("span");
+      port.className = "react-flow__handle source";
+      port.dataset.handleid = "IMAGE_OUT";
+      port.id = id;
+      port.innerHTML = '<svg width="16" height="16"><circle cx="8" cy="8" r="6" stroke="#dd4477" fill="transparent"/></svg>';
+      return port;
+    };
+    const other = document.createElement("div"); other.className = "react-flow__node";
+    other.id = "other-canvas-node";
+    other.append(makePort("other-image-out")); viewport.append(other);
+    host.append(makePort("expected-image-out"));
+    const carrier = document.createElement("div");
+    carrier.id = "gallery-carrier";
+    carrier.style.cssText = "height:40px;width:440px";
+    document.querySelector("#host").appendChild(carrier);
+    window.first = {id: "first", url: "http://127.0.0.1:8912/images/one", name: "첫 번째 이미지"};
+    window.second = {id: "second", url: "http://127.0.0.1:8912/images/two", name: "두 번째 이미지"};
+    window.unavailable = {id: "missing", url: "https://example.invalid/missing", name: "이동된 이미지"};
+    window.galleryActions = [];
+    window.dropBegins = [];
+    window.dropCancellations = [];
+    window.canvasSelection = () => Array.from(canvas.querySelectorAll(".react-flow__node.selected"), node => node.id);
+    window.__hmbBeginImageCanvasDrop = dropCanvas => {
+      if (dropCanvas !== canvas) throw new Error("drop ticket was issued for the wrong canvas");
+      const ticket = `hmb-image-canvas-drop-${(dropBegins.length + 1).toString(16).padStart(32, "0")}`;
+      dropBegins.push({ticket, selection:canvasSelection()});
+      return ticket;
+    };
+    window.__hmbCancelImageCanvasDrop = ticket => dropCancellations.push(ticket);
+    window.completeGalleryDrop = ticket => {
+      if (!dropBegins.some(drop => drop.ticket === ticket) || dropCancellations.includes(ticket)) {
+        throw new Error("native completion received an unknown or cancelled drop ticket");
+      }
+      const loader = document.createElement("div");
+      loader.id = "new-image-loader";
+      loader.className = "react-flow__node selected";
+      for (const previous of canvas.querySelectorAll(".react-flow__node.selected")) previous.classList.remove("selected");
+      viewport.appendChild(loader);
+    };
+    window.gallerySelected = "";
+    window.galleryExplicit = false;
+    window.rejectSelection = false;
+    window.rejectLoad = false;
+    window.galleryValue = (images, busy = false, jobs = []) => ({
+      value: JSON.stringify({kind: "gallery", images, busy, jobs, selected_image_id: gallerySelected, selection_explicit: galleryExplicit}),
+      onChange: raw => {
+        const command = JSON.parse(raw);
+        galleryActions.push(command);
+        if (command.action === "load") return rejectLoad ? Promise.reject(new Error("fixture engine rejected the loader")) : undefined;
+        if (command.action !== "select") return;
+        if (rejectSelection) return Promise.reject(new Error("fixture engine rejected selection"));
+        window.gallerySelected = command.image_id;
+        window.galleryExplicit = true;
+        window.gallery.update(galleryValue(images, busy, jobs));
+      },
+    });
+    window.gallery = headerModule.default(carrier, galleryValue([first]));
+    window.firstTile = carrier.querySelector(".hmb-image-generation-gallery__item");
+  });
+  const gallery = page.getByRole("region", { name: "생성 이미지 모아보기" });
+  assert.equal(await gallery.evaluate(node => node.getBoundingClientRect().height), 200);
+  const firstTile = gallery.locator('.hmb-image-generation-gallery__item[title="첫 번째 이미지"]');
+  const firstPreview = gallery.getByRole("button", { name: "첫 번째 이미지 크게 보기" });
+  const firstSelect = gallery.getByRole("button", { name: "첫 번째 이미지 Image Out으로 선택" });
+  const viewer = gallery.getByRole("dialog");
+  assert.equal(await firstSelect.textContent(), "선택");
+  assert.equal(await firstTile.locator(".hmb-image-generation-gallery__preview").count(), 0);
+  assert.equal(await firstPreview.locator("img").count(), 1);
+  const unselectedColor = await firstSelect.evaluate(node => getComputedStyle(node).backgroundColor);
+  await firstPreview.click();
+  await viewer.waitFor();
+  assert.equal(await page.evaluate(() => galleryActions.length), 0);
+  await page.waitForFunction(() => document.querySelector(".hmb-image-generation-gallery__viewer img").naturalWidth > 0);
+  await page.evaluate(() => window.gallery.update(galleryValue([first], true)));
+  assert.equal(await viewer.isVisible(), true);
+  await page.evaluate(() => window.gallery.update(galleryValue([first])));
+  assert.equal(await viewer.isVisible(), true);
+  await page.keyboard.press("Escape");
+  assert.equal(await viewer.isVisible(), false);
+  await page.evaluate(() => window.gallery.update(galleryValue([first], true, [
+    {id: "first-job", state: "generating", message: ""}, {id: "second-job", state: "queued", message: ""},
+  ])));
+  const jobs = gallery.locator(".hmb-image-generation-gallery__job");
+  assert.deepEqual(await jobs.evaluateAll(cards => cards.map(card => card.textContent)), ["생성 중…", "대기 중"]);
+  assert.equal(await jobs.first().evaluate(card => getComputedStyle(card, "::before").animationName), "hmb-image-gallery-spin");
+  assert.equal(await firstTile.isVisible(), true);
+  await page.evaluate(() => window.gallery.update(galleryValue([second, first], false, [
+    {id: "second-job", state: "failed", message: "테스트 오류"},
+  ])));
+  assert.deepEqual(await jobs.evaluateAll(cards => cards.map(card => card.textContent)), ["생성 실패테스트 오류"]);
+  assert.equal(await firstTile.isVisible(), true);
+  assert.equal(await gallery.getByRole("button", { name: "두 번째 이미지 크게 보기" }).isVisible(), true);
+  report.cases.push("each scheduled or generating job has its own gallery card, completed card becomes an image and failed card preserves prior results");
+  await page.evaluate(() => { window.rejectSelection = true; });
+  await firstSelect.click();
+  await gallery.getByText("이미지를 선택하지 못했습니다.").waitFor();
+  assert.equal(await firstSelect.getAttribute("aria-pressed"), "false");
+  await page.evaluate(() => { window.rejectSelection = false; });
+  await firstSelect.click();
+  assert.equal(await firstSelect.getAttribute("aria-pressed"), "true");
+  assert.notEqual(await firstSelect.evaluate(node => getComputedStyle(node).backgroundColor), unselectedColor);
+  assert.equal(await firstTile.evaluate(tile => getComputedStyle(tile).boxShadow.includes("88, 170, 255")), true);
+  await page.mouse.move(1300, 700);
+  assert.equal(await firstSelect.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(88, 170, 255)");
+  assert.equal(await page.locator("#expected-image-out circle").evaluate(circle => getComputedStyle(circle).stroke), "rgb(88, 170, 255)");
+  assert.equal(await page.locator("#other-image-out circle").evaluate(circle => getComputedStyle(circle).stroke), "rgb(221, 68, 119)");
+  await page.evaluate(() => window.gallery.update(galleryValue([second, first, unavailable])));
+  assert.deepEqual(await gallery.locator(".hmb-image-generation-gallery__item").evaluateAll(items => items.map(item => item.title)),
+    ["두 번째 이미지", "첫 번째 이미지", "이동된 이미지"]);
+  assert.equal(await firstTile.evaluate(tile => tile === window.firstTile), true);
+  assert.equal(await gallery.getByRole("button", { name: "이동된 이미지 크게 보기" }).isDisabled(), true);
+  assert.equal(await firstSelect.getAttribute("aria-pressed"), "true");
+  const secondSelect = gallery.getByRole("button", {name: "두 번째 이미지 Image Out으로 선택"});
+  await page.evaluate(() => { window.gallerySelected = "second"; window.gallery.update(galleryValue([second, first, unavailable])); });
+  assert.equal(await secondSelect.getAttribute("aria-pressed"), "true");
+  assert.equal(await firstSelect.getAttribute("aria-pressed"), "false");
+  assert.equal(await firstSelect.evaluate(node => getComputedStyle(node).backgroundColor), unselectedColor);
+  await page.evaluate(() => { window.gallerySelected = "first"; window.gallery.update(galleryValue([second, first, unavailable])); });
+  await firstPreview.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await viewer.locator("strong").textContent(), "첫 번째 이미지");
+  const strip = viewer.getByRole("group", { name: "미리보기 이미지 목록" });
+  assert.deepEqual(await strip.getByRole("button").evaluateAll(items => items.map(item => item.title)), ["두 번째 이미지", "첫 번째 이미지"]);
+  await strip.getByRole("button", { name: "두 번째 이미지" }).click();
+  assert.equal(await viewer.locator("strong").textContent(), "두 번째 이미지");
+  assert.equal(await strip.getByRole("button", { name: "두 번째 이미지" }).getAttribute("aria-current"), "true");
+  await viewer.getByRole("button", { name: "다음 이미지" }).click();
+  assert.equal(await viewer.locator("strong").textContent(), "첫 번째 이미지");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await viewer.locator("strong").textContent(), "두 번째 이미지");
+  assert.equal(await viewer.getByRole("button", { name: "이전 이미지" }).isDisabled(), true);
+  await viewer.getByRole("button", { name: "닫기" }).click();
+  assert.equal(await viewer.isVisible(), false);
+  assert.equal(await firstSelect.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(await page.evaluate(() => galleryActions), [
+    {schema: "hmb-image-gallery-action-v1", action: "select", image_id: "first"},
+    {schema: "hmb-image-gallery-action-v1", action: "select", image_id: "first"},
+  ]);
+  report.cases.push("Korean toggle selection and blue native output; clickable thumbnail, keyboard, strip and arrows never change output");
+  await page.waitForFunction(() => [...document.querySelectorAll(".hmb-image-generation-gallery__media img")]
+    .every(img => img.naturalWidth > 0));
+  await gallery.screenshot({ path: path.join(out, "generation-gallery.png") });
+  await firstPreview.click();
+  await viewer.screenshot({ path: path.join(out, "generation-gallery-viewer.png") });
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    window.longGallery = [second, ...Array.from({length:20}, (_, index) => ({...first, id:`filmstrip-${index}`, name:`목록 이미지 ${index + 1}`})), first];
+    window.gallery.update(galleryValue(longGallery));
+  });
+  await firstPreview.click();
+  assert.equal(await strip.getByRole("button", { name: "첫 번째 이미지" }).getAttribute("aria-current"), "true");
+  const currentThumbVisible = await strip.evaluate(rail => {
+    const current = rail.querySelector('[aria-current="true"]').getBoundingClientRect();
+    const stripBox = rail.getBoundingClientRect();
+    return rail.scrollLeft > 0 && current.left >= stripBox.left && current.right <= stripBox.right;
+  });
+  assert.equal(currentThumbVisible, true);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.gallery.update(galleryValue([second, first, unavailable])));
+  await page.evaluate(() => {
+    document.querySelector("#host").classList.add("selected");
+    document.querySelector("#other-canvas-node").classList.add("selected");
+  });
+  const ticket = index => `hmb-image-canvas-drop-${index.toString(16).padStart(32, "0")}`;
+  const startingSelection = ["host", "other-canvas-node"];
+  const drop = await page.evaluate(() => {
+    const pane = document.querySelector(".react-flow__pane");
+    const viewport = pane.querySelector(".react-flow__viewport");
+    viewport.style.transform = "translate(50px, 20px) scale(0.5)";
+    const rect = viewport.getBoundingClientRect();
+    const dataTransfer = new DataTransfer();
+    const draggedTile = document.querySelector('.hmb-image-generation-gallery__item[title="두 번째 이미지"]');
+    const thumbnail = draggedTile.querySelector(".hmb-image-generation-gallery__media");
+    const run = (el, type, transfer = dataTransfer) => el.dispatchEvent(new DragEvent(type, {
+      bubbles: true, cancelable: true, dataTransfer: transfer, clientX: rect.left + 250, clientY: rect.top + 150,
+    }));
+    const selectBlocked = !run(draggedTile.querySelector(".hmb-image-generation-gallery__select"), "dragstart");
+    run(thumbnail, "dragstart");
+    const ownNode = run(draggedTile, "drop");
+    const accepts = !run(pane, "dragover");
+    const acceptedDrop = !run(pane, "drop");
+    const duplicateIgnored = run(pane, "drop");
+    run(thumbnail, "dragend");
+    thumbnail.dispatchEvent(new MouseEvent("click", {bubbles:true, cancelable:true, detail:1}));
+    const suppressedPreview = !document.querySelector(".hmb-image-generation-gallery__viewer").open;
+    viewport.style.removeProperty("transform");
+    return { selectBlocked, ownNode, accepts, acceptedDrop, duplicateIgnored, suppressedPreview, types: [...dataTransfer.types],
+      effect: dataTransfer.effectAllowed, commands: galleryActions.slice(2) };
+  });
+  assert.equal(drop.selectBlocked && drop.ownNode && drop.accepts && drop.acceptedDrop && drop.duplicateIgnored && drop.suppressedPreview, true);
+  assert.deepEqual(drop.types, ["application/x-hmb-generated-image"]);
+  assert.deepEqual(drop.commands, [{schema: "hmb-image-gallery-action-v1", action: "load", image_id: "second", x: 500, y: 300, drop_selection:ticket(1)}]);
+  assert.deepEqual(await page.evaluate(() => canvasSelection()), startingSelection);
+  assert.equal(await page.locator("#new-image-loader").count(), 0);
+  const physicalDrag = gallery.getByRole("button", { name: "두 번째 이미지 크게 보기" });
+  await physicalDrag.dragTo(page.locator(".react-flow__pane"), {targetPosition: {x:600, y:240}});
+  const physical = await page.evaluate(() => galleryActions.slice(3));
+  assert.deepEqual(physical, [{schema: "hmb-image-gallery-action-v1", action: "load", image_id: "second", x: 600, y: 240, drop_selection:ticket(2)}]);
+  assert.deepEqual(await page.evaluate(() => dropBegins), [
+    {ticket:ticket(1), selection:startingSelection}, {ticket:ticket(2), selection:startingSelection},
+  ]);
+  assert.deepEqual(await page.evaluate(() => canvasSelection()), startingSelection);
+  await page.evaluate(value => completeGalleryDrop(value), ticket(2));
+  assert.deepEqual(await page.evaluate(() => canvasSelection()), ["new-image-loader"]);
+  assert.equal(await viewer.isVisible(), false);
+  await physicalDrag.click();
+  assert.equal(await viewer.locator("strong").textContent(), "두 번째 이미지");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await gallery.locator(".hmb-image-generation-gallery__item").evaluateAll(items => items.map(item => item.title)),
+    ["두 번째 이미지", "첫 번째 이미지", "이동된 이미지"]);
+  assert.equal(await firstSelect.getAttribute("aria-pressed"), "true");
+  report.cases.push("thumbnail drag opens only the loader, suppresses the preview gesture, and preserves gallery order");
+  await page.evaluate(() => { window.rejectLoad = true; });
+  await physicalDrag.dragTo(page.locator(".react-flow__pane"), {targetPosition: {x:620, y:260}});
+  await gallery.getByText("HMB Image Loader를 만들지 못했습니다.").waitFor();
+  assert.deepEqual(await page.evaluate(() => dropCancellations), [ticket(3)]);
+  assert.deepEqual(await page.evaluate(() => canvasSelection()), ["new-image-loader"]);
+  assert.equal(await page.locator("#new-image-loader").count(), 1);
+  report.cases.push("void gallery transport keeps canvas selection pending, native success selects its loader and rejected transport cancels its ticket");
+  await firstSelect.click();
+  assert.equal(await page.evaluate(() => galleryActions.length), 5);
+  await page.evaluate(() => { window.galleryExplicit = false; window.gallery.update(galleryValue([second, first, unavailable])); });
+  await firstSelect.click();
+  assert.equal(await page.evaluate(() => galleryExplicit && galleryActions.length === 6), true);
+  report.widget_commands = 6;
+  report.cases.push("selecting the automatic newest output makes it explicit for subsequent generations");
+  await page.evaluate(() => { window.gallery.cleanup(); document.querySelector("#gallery-carrier").remove(); });
+  assert.equal(await gallery.count(), 0);
+  report.cases.push("earlier thumbnails and an open preview stay available over subsequent busy, failure and success updates; unavailable files are retained");
 
   assert.equal(await page.evaluate(() => {
     const carrier = document.querySelector("#carrier");
@@ -286,4 +548,4 @@ try {
   fs.writeFileSync(path.join(out, "header-regression.json"), JSON.stringify(report, null, 2) + "\n");
 }
 console.log(JSON.stringify({ passed: report.passed, cases: report.cases.length,
-  external_page_requests: report.external_page_requests, widget_commands: 0, paid_calls: 0 }));
+  external_page_requests: report.external_page_requests, widget_commands: report.widget_commands, paid_calls: 0 }));

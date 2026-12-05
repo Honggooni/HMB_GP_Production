@@ -415,6 +415,37 @@ class DraftFinalAuthoringTests(unittest.TestCase):
             self.assertTrue(node._draft_ui_state()['final_available'])
         asyncio.run(scenario())
 
+    def test_draft_final_frame_preference_preserves_completed_draft_and_targets_only_final(self):
+        async def scenario():
+            node = self.make_node()
+            node.parameter_values["return_last_frame"] = False
+            digest = node._render_authoring_digest()
+            source = fixture.completed_source(node, render_input_sha256=digest)
+            node._store_draft_source(source)
+            node._sync_seedance_shot_widget()
+            frame_name = t.DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER
+            self.assertTrue(node.get_parameter_by_name("return_last_frame").hide)
+            self.assertFalse(node.get_parameter_by_name(frame_name).hide)
+            node.set_parameter_value(frame_name, True)
+            self.assertEqual(node._render_authoring_digest(), digest)
+            self.assertEqual(node._draft_source_record(), source)
+            self.assertTrue(node._draft_ui_state()["final_available"])
+            self.assertFalse(node._get_parameters()["return_last_frame"])
+
+            async def capture_final():
+                effective = node._get_parameters()
+                self.assertEqual(effective["resolution"], "1080p")
+                self.assertTrue(effective["_hmb_draft_authored_output"]["return_last_frame"])
+                self.assertFalse(effective["return_last_frame"])
+
+            with mock.patch.object(node, "aprocess", side_effect=capture_final) as process:
+                await node._run_draft_final(source, "offline-final-frame")
+            process.assert_awaited_once()
+            self.assertEqual(node._draft_source_record(), source)
+            self.assertFalse(node.bridge.posts)
+
+        asyncio.run(scenario())
+
     def test_accepted_final_refresh_ignores_new_submission_getter_and_expired_consumed_source(self):
         for status in ('pending', 'cancelled_locally'):
             with self.subTest(status=status):

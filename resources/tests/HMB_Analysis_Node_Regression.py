@@ -728,7 +728,7 @@ class AnalysisNodeRegression(unittest.TestCase):
             runtime = SimpleNamespace(GriptapeNodes=SimpleNamespace(
                 EventManager=lambda: SimpleNamespace(event_loop=asyncio.get_running_loop())))
             with (mock.patch.dict(sys.modules, {"griptape_nodes.retained_mode.griptape_nodes": runtime}),
-                  mock.patch.object(image_assets, "_PREVIOUS_PROJECTS_ROOT", shared_registry_root),
+                  mock.patch.object(image_assets, "PRODUCTION_PROJECTS_ROOT", shared_registry_root),
                   mock.patch.object(self.prompt, "_hmb_analysis_sources_for", return_value=list(rows.values())),
                   mock.patch.object(self.prompt, "_hmb_analysis_reference_for", side_effect=lambda source_id, **_: rows.get(source_id)),
                   mock.patch("_hmb_reference_analysis.analyze_reference", return_value=result) as analyzer):

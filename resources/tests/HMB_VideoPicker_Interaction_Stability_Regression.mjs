@@ -102,7 +102,7 @@ assert.match(
 assert.doesNotMatch(compactAB, /<button[^>]*class="compact-video-select-label"/);
 assert.match(
   source,
-  /card\.setAttribute\?\.\([\s\S]*?"aria-label",[\s\S]*?workspace\.name[\s\S]*?index \+ 1/,
+  /const slotNumber = String\(index \+ 1\);[\s\S]*?const label = `\$\{workspace\.name\} video \$\{slotNumber\}: \$\{title\}`;[\s\S]*?card\.setAttribute\?\.\("aria-label", label\)/,
   "In-place compact reorder must refresh the card's accessible slot label.",
 );
 

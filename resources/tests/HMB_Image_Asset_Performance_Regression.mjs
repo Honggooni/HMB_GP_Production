@@ -832,6 +832,10 @@ assert.deepEqual(
 );
 assert.equal(thumbnailWindowIds.includes("thumbnail-window-2"), false);
 assert.equal(thumbnailWindowIds.includes("thumbnail-window-3"), false);
+assert.deepEqual(assetWidget.hmbImageAssetThumbnailRequestIds(thumbnailWindowState, 60, 0, {
+  viewportIds: new Set(["thumbnail-window-45", "thumbnail-window-46"]), batchSize: 5,
+}), ["thumbnail-window-65", "thumbnail-window-69", "thumbnail-window-45", "thumbnail-window-46", "thumbnail-window-0"],
+"Selected assets retain priority, followed by the scrolled viewport and then the rest of the page.");
 const userAssetEligibilityState = assetWidget.hmbNormalizeImageAssetState({
   project_uid: "thumbnail-window-project",
   manifest_signature: "thumbnail-window-manifest",
@@ -2540,11 +2544,11 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const pixel = document.createElement("canvas").toDataURL("image/png");
       const base = main.hmbNormalizeImageAssetState({
         project_root: "C:/fixture/Project", project_uid: "catalog-project", project_cache_uid: "catalog-cache",
-        search: "Hero", manifest_signature: "catalog-manifest", scan_revision: 1, ui_edit_revision: 1,
+        search: "Hero", manifest_signature: "catalog-manifest", scan_revision: 1, ui_edit_revision: 1, folders: ["BG", "CH"],
         assets: Array.from({ length: 646 }, (_, index) => {
           const id = String(index).padStart(3, "0");
           return { asset_library_id: `card-${id}`, asset_id: `Hero ${id}`, image_name: `Hero ${id}`,
-            relative_path: `Hero ${id}.png`, source_kind: "project", registered: true, source_uid: `source-${id}`,
+            relative_path: `${index % 2 ? "CH" : "BG"}/Hero ${id}.png`, source_kind: "project", registered: true, source_uid: `source-${id}`,
             media_signature: `media-${id}`, thumbnail_url: pixel };
         }),
       });
@@ -2565,6 +2569,19 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const ui = main.default(container, props(base));
       const original = readCard("012");
       const originalImage = original.querySelector("img");
+      const editedCard = readCard("005");
+      const originalGrid = grid();
+      const nativeInnerHtml = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+      let editedUpdateParsedCards = 0;
+      const attributeReads = { unchanged: 0, edited: 0 };
+      const nativeAttributes = Object.getOwnPropertyDescriptor(Element.prototype, "attributes");
+      const trackAttributes = (card, key) => Object.defineProperty(card, "attributes", {
+        configurable: true,
+        get() {
+          attributeReads[key]++;
+          return nativeAttributes.get.call(card);
+        },
+      });
       const assetScroll = container.querySelector(".asset-scroll");
       const scrollReads = [];
       const scrollProperties = ["scrollTop", "scrollLeft"];
@@ -2589,8 +2606,23 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
           set(value) { native.set.call(element, value); },
         });
       }));
-      ui.update(props(metadata));
-      mountedScrollers.forEach((element) => scrollProperties.forEach((property) => delete element[property]));
+      trackAttributes(original, "unchanged");
+      trackAttributes(editedCard, "edited");
+      Object.defineProperty(Element.prototype, "innerHTML", {
+        ...nativeInnerHtml,
+        set(markup) {
+          if (this.tagName === "TEMPLATE") editedUpdateParsedCards += [...String(markup).matchAll(/data-asset-key=/g)].length;
+          nativeInnerHtml.set.call(this, markup);
+        },
+      });
+      try {
+        ui.update(props(metadata));
+      } finally {
+        Object.defineProperty(Element.prototype, "innerHTML", nativeInnerHtml);
+        delete original.attributes;
+        delete editedCard.attributes;
+        mountedScrollers.forEach((element) => scrollProperties.forEach((property) => delete element[property]));
+      }
       const removedRetainedImage = observer.takeRecords().some(
         record => Array.from(record.removedNodes).includes(originalImage),
       );
@@ -2604,7 +2636,6 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       changeQuery("Hero 01");
       await delay(100);
       const nativeFindAll = container.querySelectorAll;
-      const nativeInnerHtml = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
       const unrelatedScans = [];
       const reparsedCards = [];
       container.querySelectorAll = function (selector) {
@@ -2620,12 +2651,12 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       });
       changeQuery("Hero 012");
       await delay(100);
-      Object.defineProperty(Element.prototype, "innerHTML", nativeInnerHtml);
-      delete container.querySelectorAll;
       const overlap = original === readCard("012") && originalImage === original.querySelector("img")
         && view().length === 1;
       changeQuery("Hero");
       await delay(100);
+      Object.defineProperty(Element.prototype, "innerHTML", nativeInnerHtml);
+      delete container.querySelectorAll;
       container.querySelector("[data-assets-more]").click();
       const next = view();
       container.querySelector("[data-assets-previous]").click();
@@ -2637,6 +2668,29 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       readCard("093").dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await delay(100);
       const newCardSelectedOnce = readCard("093").getAttribute("aria-pressed") === "true" && writes === 1;
+      changeQuery("Hero");
+      await delay(100);
+      const tray = container.querySelector("[data-shot-tray]");
+      const existingSelected = tray.querySelector('[data-selected-key="card-093"]');
+      const trayObserver = new MutationObserver(() => {});
+      trayObserver.observe(existingSelected, {attributes: true, childList: true, subtree: true});
+      readCard("005").click();
+      const retainedTrayUnchanged = trayObserver.takeRecords().length === 0 && existingSelected === tray.firstElementChild;
+      trayObserver.disconnect();
+      main.hmbFlushImageAssetSelectionCommit(container);
+      const folder = (name) => container.querySelector(`[data-folder-path="${name}"]`);
+      const clickFolder = (name) => folder(name).click();
+      clickFolder("CH");
+      const firstFolder = view();
+      const selectedInFolder = readCard("093").getAttribute("aria-pressed") === "true";
+      clickFolder("BG");
+      const secondFolder = view();
+      clickFolder("CH");
+      const folderRoundtrip = grid() === originalGrid && firstFolder.length === 80 && secondFolder.length === 80
+        && firstFolder[0] === "card-001" && secondFolder[0] === "card-000" && view().join() === firstFolder.join()
+        && readCard("093").getAttribute("aria-pressed") === "true" && selectedInFolder
+        && [...tray.querySelectorAll("[data-selected-key]")].map(card => card.dataset.selectedKey).join() === "card-093,card-005";
+      clickFolder("");
 
       const entry = registry.get(runtime);
       const requests = [];
@@ -2671,17 +2725,69 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
         && retriedRequest.request_id !== originalRequest.request_id;
       ui.cleanup();
       return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested,
-        pageRoundtrip, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
+        pageRoundtrip, folderRoundtrip, retainedTrayUnchanged, editedUpdateParsedCards, unchangedCardAttributeReads: attributeReads.unchanged,
+        editedCardCompared: attributeReads.edited > 0, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
     }, {
       mainUri: "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"),
       bridgeUri: "data:text/javascript;base64," + Buffer.from(fs.readFileSync(THUMBNAIL_BRIDGE_WIDGET_PATH, "utf8")).toString("base64"),
     });
     assert.deepEqual(catalogEvidence, {
       preserved: true, overlap: true, newCardSelectedOnce: true, lateErrorIgnored: true, returnedQueryRequested: true,
-      pageRoundtrip: true, scrollReads: [], unrelatedScans: [], reparsedCards: 0,
+      pageRoundtrip: true, folderRoundtrip: true, retainedTrayUnchanged: true, editedUpdateParsedCards: 1,
+      unchangedCardAttributeReads: 0, editedCardCompared: true,
+      scrollReads: [], unrelatedScans: [], reparsedCards: 0,
     });
+    const viewportEvidence = await searchPage.evaluate(async (mainUri) => {
+      const main = await import(mainUri);
+      const host = document.createElement("div");
+      host.style.height = "800px";
+      document.querySelector(".react-flow__node").replaceChildren(host);
+      const requests = [];
+      let visibleFirst;
+      const state = main.hmbNormalizeImageAssetState({
+        project_root: "C:/fixture/Viewport", project_uid: "viewport-project", manifest_signature: "viewport-manifest",
+        search: "Sheet", assets: Array.from({length: 82}, (_, index) => ({
+          asset_library_id: `viewport-${index}`, asset_id: `Sheet ${index}`, image_name: `Sheet ${index}`,
+          relative_path: `Sheet ${index}.png`, source_kind: "project", registered: true, source_uid: `viewport-src-${index}`,
+          selected: index === 81, selection_order: index === 81 ? 1 : 0,
+        })),
+      });
+      const props = {value: JSON.stringify(state), onChange(value) {
+        const request = JSON.parse(value).thumbnail_request;
+        if (!request?.asset_library_ids?.length) return;
+        const viewport = scroll.getBoundingClientRect();
+        visibleFirst = cards.find(card => {
+          const rect = Element.prototype.getBoundingClientRect.call(card);
+          return rect.bottom > viewport.top && rect.top < viewport.bottom;
+        })?.dataset.assetKey;
+        requests.push(request.asset_library_ids);
+      }};
+      const ui = main.default(host, props);
+      const scroll = host.querySelector("[data-asset-scroll]");
+      scroll.style.flex = "none";
+      scroll.style.height = "310px";
+      const cards = [...scroll.querySelectorAll("[data-asset-key]")];
+      scroll.scrollTop = 420;
+      scroll.scrollTop = 960;
+      let geometryReads = 0;
+      for (const card of cards) card.getBoundingClientRect = function () {
+        geometryReads++;
+        return Element.prototype.getBoundingClientRect.call(this);
+      };
+      ui.update(props);
+      const equalRefreshReads = geometryReads;
+      const deadline = performance.now() + 1000;
+      while (!requests.length && performance.now() < deadline) await new Promise(resolve => requestAnimationFrame(resolve));
+      ui.cleanup();
+      return {equalRefreshReads, geometryReads, visibleFirst, requested: requests[0] || [], cardCount: cards.length};
+    }, "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"));
+    assert.equal(viewportEvidence.equalRefreshReads, 0);
+    assert.equal(viewportEvidence.cardCount, 80);
+    assert.ok(viewportEvidence.geometryReads > 0 && viewportEvidence.geometryReads <= 14, JSON.stringify(viewportEvidence));
+    assert.notEqual(viewportEvidence.visibleFirst, "viewport-0");
+    assert.deepEqual(viewportEvidence.requested.slice(0, 2), ["viewport-81", viewportEvidence.visibleFirst]);
     await searchPage.close();
-    console.log("ImageAsset retained grid Chrome: PASS (unchanged thumbnail, focus and scroll, new-card selection, delayed search failure)");
+    console.log("ImageAsset retained grid Chrome: PASS (one template reparsed, folders and selection retained, delayed search/page continuity, viewport-first hydration)");
 
     for (const mode of ["visible-first", "visible-last", "hidden-cleanup", "visible-cleanup", "default-measurement"]) {
       const page = await browser.newPage({ viewport: { width: 1200, height: 850 } });

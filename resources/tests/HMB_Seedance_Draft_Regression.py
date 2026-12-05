@@ -667,17 +667,25 @@ class DraftTests(unittest.TestCase):
 
     def test_real_parameter_snapshot_phase_overrides_are_explicit(self):
         node = Node()
-        # The explicit Final selection now resolves its completed source before
-        # exposing a runnable parameter snapshot. Keep the legacy Only source.
         node.parameter_values[t.DRAFT_SOURCE_PARAMETER] = deepcopy(SOURCE)
         node._hmb_generation_project = mock.Mock(side_effect=t._ProjectSelectionRequired("legacy Only has no project selection"))
-        for action, expected in ((t.DRAFT_ACTION_PREVIEW, "480p"), (t.DRAFT_ACTION_FINAL, "1080p")):
-            node.parameter_values.update(draft_action=action, resolution="720p", output_format="mov", return_last_frame=True)
-            value = t.HMBSeedanceGeneration._get_parameters(node)
-            self.assertEqual((value["resolution"], value["output_format"], value["return_last_frame"]), (expected, "mov", False))
+        node.parameter_values.update(draft_action=t.DRAFT_ACTION_PREVIEW, resolution="720p",
+                                     output_format="mov", return_last_frame=True)
+        value = t.HMBSeedanceGeneration._get_parameters(node)
+        self.assertEqual((value["resolution"], value["output_format"], value["return_last_frame"]), ("480p", "mov", False))
+        node.parameter_values["draft_action"] = t.DRAFT_ACTION_FINAL
+        with self.assertRaisesRegex(ValueError, "Only 모드"):
+            t.HMBSeedanceGeneration._get_parameters(node)
+        node.parameter_values["resume_generation_id"] = JOB
+        self.assertEqual(t.HMBSeedanceGeneration._get_parameters(node)["resume_generation_id"], JOB)
+        node.parameter_values["resume_generation_id"] = ""
         node.parameter_values["draft_action"] = t.DRAFT_ACTION_OFF
         value = t.HMBSeedanceGeneration._get_parameters(node)
-        self.assertEqual((value["resolution"], value["output_format"], value["return_last_frame"]), ("720p", "mov", True))
+        self.assertEqual((value["resolution"], value["output_format"], value["return_last_frame"]), ("720p", "mov", False))
+        node.parameter_values["resume_generation_id"] = JOB
+        self.assertTrue(t.HMBSeedanceGeneration._get_parameters(node)["return_last_frame"])
+        node.parameter_values.update(resume_generation_id="", resolution="1080p")
+        self.assertTrue(t.HMBSeedanceGeneration._get_parameters(node)["return_last_frame"])
 
     def test_migrated_normal_run_preserves_explicit_mp4_settings(self):
         for model in (t.MODEL_NAME_SEEDANCE_2_0, t.MODEL_NAME_SEEDANCE_2_0_FAST):

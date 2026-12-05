@@ -319,7 +319,7 @@ jobs:
       - name: Require tested even-to-odd runtime parity
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         shell: pwsh
-        run: python tools/package_runtime_release.py --check-parity-proof .github/hmb-release-parity.json
+        run: python tools/verify_source_release.py --proof .github/hmb-release-parity.json
       - name: Verify Team tag matches the audited version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh

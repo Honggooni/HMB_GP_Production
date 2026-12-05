@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -21,13 +20,12 @@ _fixture_directory = tempfile.TemporaryDirectory(prefix="hmb-reset-media-")
 _fixture_projects = Path(_fixture_directory.name) / "projects"
 _fixture_project = _fixture_projects / "RESET_PROJECT"
 _fixture_project.mkdir(parents=True)
-_previous_projects_root = os.environ.get("HMB_IMAGE_PROJECTS_ROOT")
-os.environ["HMB_IMAGE_PROJECTS_ROOT"] = str(_fixture_projects)
-
 import _hmb_shot_routing as routing
 import HMBImageAssetLibrary as image
 import HMBVideoPickerLibrary as picker
 
+_previous_projects_root = image.PRODUCTION_PROJECTS_ROOT
+image.PRODUCTION_PROJECTS_ROOT = _fixture_projects.as_posix()
 
 def uuid_text() -> str:
     return str(uuid.uuid4())
@@ -474,10 +472,7 @@ try:
 finally:
     routing._same_flow_nodes = original_same_flow_nodes
     routing.schedule_post_deletion_reconcile = original_schedule_deletion
-    if _previous_projects_root is None:
-        os.environ.pop("HMB_IMAGE_PROJECTS_ROOT", None)
-    else:
-        os.environ["HMB_IMAGE_PROJECTS_ROOT"] = _previous_projects_root
+    image.PRODUCTION_PROJECTS_ROOT = _previous_projects_root
     _fixture_directory.cleanup()
 
 

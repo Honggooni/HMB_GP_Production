@@ -113,7 +113,7 @@ class WorkspaceIndex(unittest.TestCase):
 
     def test_images_without_an_exact_import_binding_require_registration(self):
         source = self.project / "item.png"
-        with patch.object(image, "_PREVIOUS_PROJECTS_ROOT", self.catalog.as_posix()):
+        with patch.object(image, "PRODUCTION_PROJECTS_ROOT", self.catalog.as_posix()):
             with self.assertRaisesRegex(ValueError, "소스 누락"):
                 image.require_registered_shared_image(source)
             image._write_asset_manifest_record(self.project, {
@@ -121,6 +121,35 @@ class WorkspaceIndex(unittest.TestCase):
                 "image_main_type": "Character", "image_sub_type": "Full Appearance",
             })
             self.assertEqual(image.require_registered_shared_image(source), source.resolve())
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive and saved UNC aliases")
+    def test_saved_registry_aliases_only_probe_p_drive(self):
+        project = Path("P:/projects/superwings12/Ai_Ct_image")
+        mapped = project / "item.png"
+        aliases = (str(mapped), "//192.168.200.19/v/projects/superwings12/Ai_Ct_image/item.png",
+                   "//fin-rcomp1/Composite_Team/projects_AI/superwings12/Ai_Ct_image/item.png")
+        available = True
+
+        def resolve(path, *, strict=False):
+            self.assertEqual(path.drive, "P:", f"Registry probed a retired or unrelated address: {path}")
+            if not available:
+                raise FileNotFoundError(path)
+            return path
+
+        with (patch.object(Path, "resolve", resolve),
+              patch.object(Path, "is_file", lambda path: path == mapped),
+              patch.object(image, "_is_reparse_point", return_value=False),
+              patch.object(image, "_shared_registration_contains", side_effect=lambda root, file: (
+                  root == project and file.as_posix() == "item.png")) as registered):
+            for source in aliases:
+                self.assertEqual(image.require_registered_shared_image(source), mapped)
+                self.assertEqual(image.require_registered_render_image(source, project_id="superwings12"), mapped)
+            self.assertEqual(registered.call_count, 2 * len(aliases))
+            available = False
+            for source in aliases:
+                with self.assertRaisesRegex(ValueError, "소스 누락"):
+                    image.require_registered_shared_image(source)
+            self.assertEqual(registered.call_count, 2 * len(aliases))
 
     def test_selected_import_matches_exact_final_slot_and_original(self):
         from HMBSeedanceGeneration import HMBSeedanceGeneration

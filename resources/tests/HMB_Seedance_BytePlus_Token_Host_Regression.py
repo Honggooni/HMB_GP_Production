@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import ExitStack
+import json
 import logging
 import os
 from pathlib import Path
@@ -32,11 +33,13 @@ def send(engine, request):
 
 async def exercise(engine):
     import httpx
+    import HMBImageAssetLibrary as images
     import HMBSeedanceGeneration as hmb
     from _hmb_seedance_managed import BYTEPLUS_USE_TOKEN, CHECKPOINT, DRAFT_INPUT, DRAFT_OUTPUT, stock_node
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
     from griptape_nodes_library.proxy import griptape_proxy_node as proxy
     from griptape_nodes_library.video import seedance_2_5_video_generation as standard
 
@@ -48,6 +51,10 @@ async def exercise(engine):
         library = LibraryRegistry.generate_new_library(schema)
         definition = next(row for row in schema.nodes if row.class_name == class_name)
         library.register_lazy_node_type(class_name, definition.metadata, lambda cls=cls: cls)
+        if class_name == "HMBSeedanceGeneration":
+            image_definition = next(row for row in schema.nodes if row.class_name == "HMBImageAssetLibrary")
+            library.register_lazy_node_type("HMBImageAssetLibrary", image_definition.metadata,
+                                            lambda: images.HMBImageAssetLibrary)
 
     engine.event_manager.initialize_queue()
     project = send(engine, EnsureWorkflowAndFlowRequest(flow_name="BytePlusOffline"))
@@ -85,7 +92,15 @@ async def exercise(engine):
         native = stock_node(owner, values)
         assert type(native) is standard.Seedance25VideoGeneration and not native._is_byok_enabled()
         assert native._get_parameters()["mode"] == "Draft"
-        assert native._get_parameters()["return_last_frame"] is True
+        assert native._get_parameters()["return_last_frame"] is False
+        owner.set_parameter_value("mode", "Normal")
+        for resolution, expected in (("720p", False), ("1080p", True), ("4k", True)):
+            owner.set_parameter_value("resolution", resolution)
+            candidate = stock_node(owner, owner._managed_stock_values(owner._get_parameters_for_start_validation()))
+            normal_wire = await candidate._build_payload()
+            assert normal_wire["resolution"] == resolution and normal_wire["return_last_frame"] is expected
+        owner.set_parameter_value("mode", "Draft")
+        assert owner.get_parameter_value("return_last_frame") is True
         assert native._get_parameters()["reference_images"][1].value.endswith("/b.png")
         assert native._get_parameters()["reference_videos"] == ["https://media.example.net/clip.mp4?k=example"]
         assert native._get_parameters()["reference_audio"][0].value.endswith("/sound.wav")
@@ -148,6 +163,7 @@ async def exercise(engine):
         assert "X-GTC-PROXY-AUTH-INFO" not in kwargs["headers"]
         assert [call.kwargs for call in headers.await_args_list] == [{"attribution": True}, {"attribution": False}]
         assert payload["draft"] is True and payload["resolution"] == "480p" and payload["output_format"] == "mov"
+        assert payload["return_last_frame"] is False
         assert [row.get("role", "text") for row in payload["content"]] == [
             "text", "reference_image", "reference_image", "reference_video", "reference_audio",
         ]
@@ -164,11 +180,44 @@ async def exercise(engine):
         assert client.post.await_count == 1
 
         owner.set_parameter_value(route, BYTEPLUS_USE_TOKEN)
-        owner.set_parameter_value("mode", "Final")
-        assert owner.get_parameter_value("mode") == "Final"
+        try:
+            owner.set_parameter_value("mode", "Final")
+        except ValueError as error:
+            assert str(error) == hmb.ONLY_DRAFT_FINAL_DISABLED
+        else:
+            raise AssertionError("Only exposed BytePlus Final after completing a Draft")
+        assert owner.get_parameter_value("mode") == "Draft"
+        assert owner.parameter_output_values[DRAFT_OUTPUT] == DRAFT_ID
+        assert client.post.await_count == 1
+
+        from HMB_Seedance_Execution_Mode_Host_Regression import CHANNEL, PUBLISHER, SHOTS, catalog
+
+        created_source = send(engine, CreateNodeRequest(node_type="HMBImageAssetLibrary",
+            specific_library_name="HMB_GP_Production", node_name="Offline image publisher",
+            initial_setup=True, create_error_proxy_on_failure=False))
+        source = engine.node_manager.get_node_by_name(created_source.node_name)
+        bound_shots = [dict(row, name=f"e001_s{row['number']:03d}") for row in SHOTS]
+        image_state = images._default_state()
+        image_state[images.WIDGET_RUNTIME_LEASE_KEY] = source._hmb_widget_runtime_lease
+        image_state["shot_routing"].update(channel_uuid=CHANNEL, publisher_instance_uuid=PUBLISHER, generation=1,
+            shots=[dict(row, selected_source_uids=[]) for row in bound_shots], active_shot_uuid=bound_shots[0]["shot_uuid"])
+        send(engine, SetParameterValueRequest(node_name=source.name, parameter_name=images.WIDGET_STATE_PARAMETER,
+            value=json.dumps(image_state), initial_setup=True))
+        source._hmb_initial_catalog_scan_pending = False
+        owner._hmb_reconcile_shot_routing(catalog(hmb, shots=bound_shots))
+        shot_uuid = bound_shots[0]["shot_uuid"]
+        owner._hmb_commit_seedance_mode(shot_uuid)
+        owner._apply_seedance_shot_selection(shot_uuid, fallback_to_available=False)
+        assert owner._hmb_seedance_execution_mode() == "shot"
+        set_test_shot_code(owner, hmb)
+        owner.set_parameter_value("draft_action", hmb.DRAFT_ACTION_FINAL, initial_setup=True)
+        assert owner.get_parameter_value("mode") == "Draft"
+        assert owner.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
         owner.set_parameter_value(DRAFT_INPUT, DRAFT_ID)
         final = stock_node(owner, owner._managed_stock_values(owner._get_parameters()))
-        assert (await final._build_payload())["content"] == [{"type": "draft_task", "draft_task": {"id": DRAFT_ID}}]
+        final_wire = await final._build_payload()
+        assert final_wire["content"] == [{"type": "draft_task", "draft_task": {"id": DRAFT_ID}}]
+        assert final_wire["return_last_frame"] is True
         owner.set_parameter_value(DRAFT_INPUT, "job-" + "a" * 32)
         try:
             owner._managed_stock_values(owner._get_parameters())
@@ -180,11 +229,11 @@ async def exercise(engine):
         owner.set_parameter_value(DRAFT_INPUT, DRAFT_ID)
         client.post.return_value = response(503, {})
         await owner.aprocess()
-        assert client.post.await_count == 2
+        assert client.post.await_count == 2, owner.parameter_output_values.get("result_details")
         assert owner.get_parameter_value(CHECKPOINT)["status"] == "submission_unknown"
         await owner.aprocess()
         assert client.post.await_count == 2
-        print("BytePlus SDK selection, all five Draft tasks, managed POST, result, same-ID Refresh, Final, and ambiguity guard passed")
+        print("BytePlus SDK selection, all five Draft tasks, Only block, bound Final, same-ID retrieval, and ambiguity guard passed")
 
 
 if __name__ == "__main__":
@@ -195,6 +244,7 @@ if __name__ == "__main__":
         env = {key: str(local / key) for key in (
             "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
             "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY",
+            "HMB_IMAGE_PROJECTS_ROOT",
         )}
         for folder in env.values():
             Path(folder).mkdir()

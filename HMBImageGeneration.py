@@ -6,6 +6,7 @@ network discovery happens while constructing, opening or editing this node.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ import re
 import threading
 from typing import Any
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 from griptape.artifacts import ImageUrlArtifact
 from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterList, ParameterMode
@@ -55,6 +57,7 @@ from _hmb_image_generation import (
     serialize_option_schema, serialize_option_spec,
     GOOGLE_NATIVE_CONTRACT, NANO_BANANA_21_ID, image_job_failure_message,
 )
+from _hmb_node_controls import create_image_canvas_loader
 
 logger = logging.getLogger(__name__)
 _CHECKPOINT_SCHEMA = "hmb-personal-image-checkpoint-v1"
@@ -68,6 +71,17 @@ _NANO_BANANA_21_KEY = "google/" + NANO_BANANA_21_ID
 _NANO_BANANA_21_LABEL = "nanobanana 2.1"
 _FIXED_MODEL_LABELS = {key: item.display_name for key, item in _BUILTIN_PROFILES.items()}
 _FIXED_MODEL_LABELS[_NANO_BANANA_21_KEY] = _NANO_BANANA_21_LABEL
+_IMAGE_UI = "HMB_IMAGE_GENERATION_UI"
+_IMAGE_GALLERY = "HMB_IMAGE_GENERATION_GALLERY"
+_IMAGE_HISTORY = "HMB_IMAGE_GENERATION_HISTORY"
+_GALLERY_ACTION_SCHEMA = "hmb-image-gallery-action-v1"
+
+
+@dataclass(frozen=True)
+class _QueuedImageGeneration:
+    id: str
+    timeout: Any
+    inputs: tuple[dict[str, Any], tuple[Any, ...], str] | None
 
 
 class HMBImageGeneration(SuccessFailureNode):
@@ -98,9 +112,15 @@ class HMBImageGeneration(SuccessFailureNode):
         self._model_settings_error = ""
         self._model_label_keys: dict[str, str] = {}
         self._syncing_model_label = False
+        self._generation_ui_revision = 0
+        self._generation_ui_busy = False
+        self._gallery_images: list[dict[str, str]] = []
+        self._gallery_image_urls: dict[str, str] = {}
+        self._generation_queue: deque[_QueuedImageGeneration] = deque()
+        self._generation_cards: dict[str, dict[str, str]] = {}
 
         header_traits = {Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production")} if Widget is not None else set()
-        self.add_parameter(ParameterString(name="HMB_IMAGE_GENERATION_UI", default_value="HMBImageGeneration",
+        self.add_parameter(ParameterString(name=_IMAGE_UI, default_value='{"busy":false,"revision":0}',
             settable=False, serializable=False, allowed_modes={ParameterMode.PROPERTY},
             traits=header_traits, ui_options={"display_name": "", "hide_label": True,
                 "hide_handles": True, "is_full_width": True,
@@ -140,16 +160,28 @@ class HMBImageGeneration(SuccessFailureNode):
                     "The original files and generated output resolution are unchanged.",
             ui_options={"display_name": "Auto Image Resize"}))
         self.add_node_element(self._generation_settings)
-        # Keep the first installed preview alias for existing saved edges, but
-        # expose one canonical image preview/output in the current surface.
+        # The gallery owns previews. The native Image Out and legacy alias
+        # retain their original media type and connection identities.
         self.add_parameter(ParameterImage(name="image_url", default_value=None, settable=False,
             allowed_modes={ParameterMode.PROPERTY, ParameterMode.OUTPUT},
             hide=True, hide_property=True, hide_label=True,
             ui_options={"hide": True, "hide_property": True, "hide_handles": True}))
         self.add_parameter(ParameterImage(name="IMAGE_OUT", default_value=None, settable=False,
             allowed_modes={ParameterMode.PROPERTY, ParameterMode.OUTPUT},
-            ui_options={"display_name": "Image", "hide_property": False},
-            tooltip="Original saved image, connectable to an Image loader or HMBImageAssetLibrary.IMAGE_IMPORT_IN."))
+            hide_property=True, ui_options={"display_name": "Image Out", "hide_property": True,
+                "hide_handles": False, "hmb_blue_image_output": True},
+            tooltip="Original image selected in the gallery."))
+        if Widget is not None:
+            self.add_parameter(ParameterString(name=_IMAGE_GALLERY,
+                default_value='{"kind":"gallery","images":[],"jobs":[],"selected_image_id":"","busy":false}', serializable=False,
+                allowed_modes={ParameterMode.PROPERTY},
+                traits={Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production")},
+                ui_options={"display_name": "", "hide_label": True, "hide_handles": True, "is_full_width": True,
+                    "height": 200, "min_height": 200, "max_height": 200, "widget_height": 200,
+                    "expandable": False, "resizable": False}))
+        self.add_parameter(ParameterDict(name=_IMAGE_HISTORY, default_value={}, settable=False,
+            allowed_modes={ParameterMode.PROPERTY}, hide=True, hide_property=True,
+            ui_options={"hide": True, "hide_handles": True}))
         self.add_parameter(Parameter(name="all_images", output_type="list[ImageUrlArtifact]",
             type="list[ImageUrlArtifact]", default_value=[], settable=False,
             allowed_modes={ParameterMode.PROPERTY, ParameterMode.OUTPUT}, hide=True, hide_property=True,
@@ -306,6 +338,124 @@ class HMBImageGeneration(SuccessFailureNode):
                 return projected
         parent = getattr(super(), "get_display_value_for_output", None)
         return parent(parameter_name, output_value) if callable(parent) else output_value
+
+    def _gallery_history(self) -> list[dict[str, str]]:
+        value = self.get_parameter_value(_IMAGE_HISTORY)
+        items = value.get("images", []) if isinstance(value, dict) else []
+        entries = {}
+        for entry in items if isinstance(items, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            ident, path = entry.get("id"), entry.get("path")
+            if (isinstance(ident, str) and _IDENTIFIER.fullmatch(ident) and isinstance(path, str)
+                    and 0 < len(path) <= 4096 and not re.search(r"[\x00-\x1f\x7f]", path)
+                    and Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}):
+                entries[ident] = {"id": ident, "path": path, "name": Path(path).name}
+        return list(entries.values())
+
+    def _checkpoint_gallery_images(self) -> list[dict[str, str]]:
+        with suppress(ImageGenerationError):
+            checkpoint = self._checkpoint()
+            if checkpoint:
+                saved = checkpoint.get("saved_images", [])
+                if not saved and checkpoint.get("saved_path"):
+                    saved = [{"index": checkpoint.get("saved_index", 0), "path": checkpoint["saved_path"]}]
+                return [{"id": hashlib.sha256(
+                    f"{checkpoint['client_request_id']}:{entry['index']}".encode()).hexdigest(),
+                    "path": entry["path"], "name": Path(entry["path"]).name} for entry in saved]
+        return []
+
+    def _gallery_selection(self) -> str:
+        state = self.get_parameter_value(_IMAGE_HISTORY)
+        selected = state.get("selected_id") if isinstance(state, dict) else None
+        return selected if isinstance(selected, str) and _IDENTIFIER.fullmatch(selected) else ""
+
+    def _merge_gallery_checkpoint(self, *, persist: bool = False) -> list[dict[str, str]]:
+        history = self._gallery_history()
+        latest = self._checkpoint_gallery_images()
+        if not (history or latest):
+            # Saves that predate task recovery can still have native image outputs.
+            outputs = self.parameter_output_values
+            batch = outputs.get("all_images") or self.get_parameter_value("all_images")
+            artifacts = list(batch) if isinstance(batch, list) else []
+            artifacts.extend(outputs.get(name) or self.get_parameter_value(name) for name in ("IMAGE_OUT", "image_url"))
+            paths = dict.fromkeys(artifact.value for artifact in artifacts
+                if isinstance(artifact, ImageUrlArtifact) and isinstance(artifact.value, str)
+                and Path(artifact.value).is_absolute()
+                and Path(artifact.value).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
+            latest = [{"id": hashlib.sha256(path.encode()).hexdigest(), "path": path, "name": Path(path).name}
+                for path in paths]
+        if not latest:
+            return history
+        current_ids = {entry["id"] for entry in latest}
+        merged = latest + [entry for entry in history if entry["id"] not in current_ids]
+        if persist and merged != history:
+            self.parameter_values[_IMAGE_HISTORY] = {"images": merged, "selected_id": self._gallery_selection()}
+        return merged
+
+    def _publish_gallery(self, *, refresh: bool = False, persist: bool = False) -> None:
+        entries = self._merge_gallery_checkpoint(persist=persist) if refresh else []
+        if self.get_parameter_by_name(_IMAGE_GALLERY) is None:
+            return
+        if refresh:
+            images = []
+            urls = {}
+            for entry in entries:
+                path = entry["path"]
+                url = self._gallery_image_urls.get(path, "")
+                if not url:
+                    artifact = ImageUrlArtifact(value=path, name=entry["name"])
+                    projected = self._local_image_display_artifact(artifact)
+                    url = projected.value if projected is not artifact else ""
+                urls[path] = url
+                images.append({"id": entry["id"], "name": entry["name"], "url": url})
+            self._gallery_image_urls = urls
+            self._gallery_images = images
+        explicit_selection = self._gallery_selection()
+        selected = explicit_selection
+        if selected not in {entry["id"] for entry in self._gallery_images}:
+            selected = self._gallery_images[0]["id"] if self._gallery_images else ""
+        value = json.dumps({"kind": "gallery", "images": self._gallery_images,
+            "selected_image_id": selected, "selection_explicit": selected == explicit_selection and bool(selected),
+            "jobs": list(self._generation_cards.values()),
+            "busy": self._generation_ui_busy}, ensure_ascii=False)
+        self.parameter_values[_IMAGE_GALLERY] = value
+        self._publish(_IMAGE_GALLERY, value)
+
+    def _apply_gallery_action(self, value: Any) -> None:
+        try:
+            action = json.loads(value) if isinstance(value, str) and len(value) <= 1024 else None
+        except ValueError:
+            action = None
+        if (self._deleted or self.lock or not isinstance(action, dict)
+                or action.get("schema") != _GALLERY_ACTION_SCHEMA):
+            raise ValueError("현재 노드의 생성 이미지에서 선택하세요.")
+        image_id = action.get("image_id")
+        if not isinstance(image_id, str) or _IDENTIFIER.fullmatch(image_id) is None:
+            raise ValueError("선택한 생성 이미지를 확인하세요.")
+        entries = self._merge_gallery_checkpoint()
+        image = next((entry for entry in entries if entry["id"] == image_id), None)
+        if image is None:
+            raise ValueError("선택한 생성 이미지를 찾을 수 없습니다.")
+        original = ImageUrlArtifact(value=image["path"], name=image["name"])
+        if self._local_image_display_artifact(original) is original:
+            raise ValueError("선택한 이미지 파일을 열 수 없습니다.")
+        fields = {"schema", "action", "image_id"}
+        if action.get("action") == "load" and set(action) - {"drop_selection"} == fields | {"x", "y"}:
+            create_image_canvas_loader(self, Path(File(image["path"]).resolve()), action["x"], action["y"],
+                drop_selection=action.get("drop_selection"))
+            return
+        if action.get("action") != "select" or set(action) != fields:
+            raise ValueError("지원하지 않는 이미지 갤러리 요청입니다.")
+        self.parameter_values[_IMAGE_HISTORY] = {"images": entries, "selected_id": image_id}
+        self._publish("IMAGE_OUT", original)
+        self._publish_gallery()
+
+    def _set_generation_ui(self, busy: bool) -> None:
+        self._generation_ui_busy = busy
+        self._generation_ui_revision += 1
+        self._publish(_IMAGE_UI, json.dumps({"busy": busy, "revision": self._generation_ui_revision}))
+        self._publish_gallery()
 
     def _complete_success(self, details: str) -> None:
         # The validated file and immutable task have already been committed.
@@ -701,6 +851,10 @@ class HMBImageGeneration(SuccessFailureNode):
 
     def set_parameter_value(self, param_name: str, value: Any, *, initial_setup: bool = False,
                             emit_change: bool = True, skip_before_value_set: bool = False) -> None:
+        if param_name == _IMAGE_GALLERY:
+            if not initial_setup:
+                self._apply_gallery_action(value)
+            return
         if initial_setup and param_name.startswith("model_option__") and self.get_parameter_by_name(param_name) is not None:
             # Replayed scalar values must keep their original type even when a
             # provider has since changed number -> integer (or boolean). They
@@ -717,6 +871,8 @@ class HMBImageGeneration(SuccessFailureNode):
             return
         super().set_parameter_value(param_name, value, initial_setup=initial_setup,
             emit_change=emit_change, skip_before_value_set=skip_before_value_set)
+        if initial_setup and param_name in {_IMAGE_HISTORY, "image_recovery", "all_images", "IMAGE_OUT", "image_url"} and value:
+            self._publish_gallery(refresh=True)
         # SDK hydration suppresses value hooks. Element Add/Alter commands have
         # finished before values replay, so reuse them now without duplicate IDs.
         if initial_setup and getattr(self, "_model_settings_ready", False):
@@ -767,10 +923,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 loop = self.engine.event_manager.event_loop
                 if loop is None or not loop.is_running():
                     raise RuntimeError("Engine loop unavailable")
-                self._scheduled = True
-                future = asyncio.run_coroutine_threadsafe(self._execute(action), loop)
-                self._button_futures.add(future)
-                future.add_done_callback(self._button_futures.discard)
+                self._schedule_action(action, loop)
             except Exception:
                 self._scheduled = False
                 return NodeMessageResult(success=False, details="Engine is not ready. Retry after the workflow opens.",
@@ -778,11 +931,67 @@ class HMBImageGeneration(SuccessFailureNode):
         return NodeMessageResult(success=True, details="Image action scheduled in the background.",
             response=details, altered_workflow_state=False)
 
+    def _schedule_action(self, action: str, loop: asyncio.AbstractEventLoop,
+                         queued: _QueuedImageGeneration | None = None) -> None:
+        self._scheduled = True
+        operation = self._execute(action, queued, reserved=True)
+        try:
+            future = asyncio.run_coroutine_threadsafe(operation, loop)
+        except Exception:
+            operation.close()
+            self._scheduled = False
+            raise
+        self._button_futures.add(future)
+        future.add_done_callback(self._button_futures.discard)
+
+    @staticmethod
+    def _checkpoint_needs_retrieval(checkpoint: dict[str, Any]) -> bool:
+        return checkpoint.get("status") in _UNFINISHED or (
+            checkpoint.get("status") == "succeeded" and not checkpoint.get("saved_path"))
+
+    def _stop_generation_queue(self, message: str) -> None:
+        while self._generation_queue:
+            queued = self._generation_queue.popleft()
+            self._update_generation_card(queued.id, "interrupted", message)
+
+    def _update_generation_card(self, image_id: str, state: str, message: str = "") -> None:
+        self._generation_cards[image_id] = {"id": image_id, "state": state, "message": message}
+        finished = [key for key, detail in self._generation_cards.items() if detail["state"] in {"failed", "interrupted"}]
+        for key in finished[:-20]:
+            del self._generation_cards[key]
+
     def _on_connect(self, _button: Any, details: Any) -> NodeMessageResult:
         return self._schedule("connect", details)
 
     def _on_generate(self, _button: Any, details: Any) -> NodeMessageResult:
-        return self._schedule("run", details)
+        with self._operation_lock:
+            if not self._is_live():
+                return NodeMessageResult(success=True, details="Image generation requires an active, unlocked node.",
+                    response=details, altered_workflow_state=False)
+            request_id = "img-" + uuid4().hex
+            try:
+                loop = self.engine.event_manager.event_loop
+                if loop is None or not loop.is_running():
+                    raise RuntimeError("Engine loop unavailable")
+                waiting = self._busy or self._scheduled
+                checkpoint = self._checkpoint() if not waiting else {}
+                retrieve = not waiting and (self._checkpoint_needs_retrieval(checkpoint)
+                    or bool(str(self.get_parameter_value("resume_task_id") or "").strip()))
+                frozen = None if retrieve else self._capture_inputs()
+                queued = _QueuedImageGeneration(request_id, self.get_parameter_value("timeout"), frozen)
+                self._update_generation_card(request_id, "queued")
+                if waiting:
+                    self._generation_queue.append(queued)
+                else:
+                    self._schedule_action("run", loop, queued)
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, ImageGenerationError) else "이미지 생성 요청을 준비하지 못했습니다."
+                self._update_generation_card(request_id, "failed", message)
+                self._publish_gallery()
+                return NodeMessageResult(success=False, details=message, response=details, altered_workflow_state=False)
+            self._publish_gallery()
+        return NodeMessageResult(success=True, details="Image generation queued.",
+            response=details, altered_workflow_state=False)
 
     def _on_retrieve(self, _button: Any, details: Any) -> NodeMessageResult:
         return self._schedule("retrieve", details)
@@ -948,8 +1157,11 @@ class HMBImageGeneration(SuccessFailureNode):
                 "Retrieve this same Task; no replacement was submitted.", code="IMAGE_DOWNLOAD_FAILED")
         checkpoint["saved_images"] = saved_images
         self._store_checkpoint(checkpoint)
+        self._publish_gallery(refresh=True, persist=True)
         artifacts = [ImageUrlArtifact(value=entry["path"], name=Path(entry["path"]).name) for entry in saved_images]
-        self._publish("IMAGE_OUT", artifacts[0])
+        selected_id = self._gallery_selection()
+        selected = next((entry for entry in self._gallery_history() if entry["id"] == selected_id), None)
+        self._publish("IMAGE_OUT", ImageUrlArtifact(value=selected["path"], name=selected["name"]) if selected else artifacts[0])
         self._publish("image_url", artifacts[0])
         self._publish("all_images", artifacts)
         self._publish("text", job.get("text", ""))
@@ -962,16 +1174,31 @@ class HMBImageGeneration(SuccessFailureNode):
     async def aprocess(self) -> None:
         await self._execute("run")
 
-    async def _execute(self, action: str) -> None:
+    async def _execute(self, action: str, queued: _QueuedImageGeneration | None = None, *, reserved: bool = False) -> None:
         with self._operation_lock:
-            self._scheduled = False
+            if not reserved and self._scheduled:
+                return
+            if reserved:
+                self._scheduled = False
             if self._busy or not self._is_live():
+                if queued is not None and not self._deleted:
+                    self._update_generation_card(queued.id, "interrupted", "생성 시작 전에 작업이 중단되었습니다.")
+                    self._stop_generation_queue("앞선 이미지 생성이 중단되었습니다.")
+                    self._publish_gallery()
                 return
             self._busy = True
             token = self._operation_token = threading.Event()
+            if queued is not None:
+                self._update_generation_card(queued.id, "generating")
         checkpoint: dict[str, Any] = {}
+        completed = False
+        failure_message = ""
         try:
-            poll_timeout = self.get_parameter_value("timeout")
+            if action != "connect":
+                self._set_generation_ui(True)
+                # Preserve the last pre-gallery result before a new Task replaces its recovery record.
+                self._publish_gallery(refresh=True, persist=True)
+            poll_timeout = queued.timeout if queued is not None else self.get_parameter_value("timeout")
             if type(poll_timeout) is not int or not 0 <= poll_timeout <= 86400:
                 raise ImageGenerationError("Polling timeout must be between 0 and 86400 seconds.")
             if action != "connect":
@@ -996,9 +1223,12 @@ class HMBImageGeneration(SuccessFailureNode):
 
             checkpoint = self._checkpoint()
             resume = str(self.get_parameter_value("resume_task_id") or "").strip()
-            retrieving = (action == "retrieve" or bool(resume) or checkpoint.get("status") in _UNFINISHED
-                or (checkpoint.get("status") == "succeeded" and not checkpoint.get("saved_path")))
-            captured = None if retrieving else self._capture_inputs()
+            needs_retrieval = self._checkpoint_needs_retrieval(checkpoint)
+            retrieving = queued.inputs is None if queued is not None else (
+                action == "retrieve" or bool(resume) or needs_retrieval)
+            if needs_retrieval and not retrieving:
+                raise ImageGenerationError("앞선 이미지 작업의 결과를 먼저 확인하세요.")
+            captured = None if retrieving else (queued.inputs if queued is not None else self._capture_inputs())
             # The first authenticated transport lazily loads the existing
             # video module's login bridge. Keep that import off the UI loop.
             broker = await asyncio.to_thread(self._broker_factory, server_url=origin)
@@ -1034,7 +1264,8 @@ class HMBImageGeneration(SuccessFailureNode):
                     raise ImageGenerationError("Update the Broker native Google image adapter before generating. "
                         "No image was submitted.", code="IMAGE_NATIVE_CONTRACT_REQUIRED")
                 refs = await self._prepare_references(refs)
-                invocation = await asyncio.to_thread(prepare_invocation, caps, references=refs, **frozen_inputs)
+                invocation = await asyncio.to_thread(prepare_invocation, caps, references=refs,
+                    client_request_id=queued.id if queued is not None else "", **frozen_inputs)
                 if not self._is_live(token):
                     return
                 checkpoint = {"schema": _CHECKPOINT_SCHEMA, "broker_url": origin,
@@ -1074,6 +1305,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 self._store_checkpoint(checkpoint)
                 if job["status"] == "succeeded":
                     await self._save_completed_images(broker, checkpoint, job, token)
+                    completed = self._is_live(token)
                     return
                 if job["status"] in JOB_FAILURE_STATUSES:
                     reason = image_job_failure_message(job)
@@ -1099,17 +1331,40 @@ class HMBImageGeneration(SuccessFailureNode):
             if self._is_live(token):
                 # Never render raw provider bodies or tokens in workflow data.
                 message = str(exc) if isinstance(exc, ImageGenerationError) else f"Image action failed ({type(exc).__name__})."
+                failure_message = message
                 if action == "connect":
                     self._publish("broker_status", message)
                 else:
                     self._set_status_results(was_successful=False, result_details=message)
                 logger.warning("%s personal image action failed: %s", self.name, type(exc).__name__)
         finally:
+            stopped = not self._is_live(token) or asyncio.current_task().cancelling() > 0
             token.set()
             with self._operation_lock:
                 if self._operation_token is token:
                     self._operation_token = None
                     self._busy = False
+                if queued is not None:
+                    if completed:
+                        self._generation_cards.pop(queued.id, None)
+                    elif stopped:
+                        self._update_generation_card(queued.id, "interrupted", "이미지 생성 확인이 중단되었습니다.")
+                    else:
+                        self._update_generation_card(queued.id, "failed", failure_message)
+                if self._generation_queue:
+                    if stopped or self._checkpoint_needs_retrieval(checkpoint):
+                        self._stop_generation_queue("앞선 이미지의 기존 작업 결과를 먼저 확인하세요.")
+                    else:
+                        next_image = self._generation_queue.popleft()
+                        try:
+                            self._schedule_action("run", asyncio.get_running_loop(), next_image)
+                        except Exception:
+                            self._update_generation_card(next_image.id, "interrupted", "이미지 생성 대기를 시작하지 못했습니다.")
+                            self._stop_generation_queue("이미지 생성 대기가 중단되었습니다.")
+            if action != "connect" and not self._deleted:
+                self._set_generation_ui(False)
+            elif self._generation_cards and not self._deleted:
+                self._publish_gallery()
 
     def after_node_deleted(self, *args: Any, **kwargs: Any) -> Any:
         self._deleted = True

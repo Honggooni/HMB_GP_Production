@@ -360,7 +360,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertIs(payload["publish_to_reviews"], False)
         self.assertEqual(payload["persistence_scope"], "personal_local")
 
-    def test_compact_native_ui_keeps_one_visible_image_and_collapsed_status(self):
+    def test_compact_native_ui_uses_gallery_and_one_image_socket_with_collapsed_status(self):
         header = self.node.get_parameter_by_name("HMB_IMAGE_GENERATION_UI")
         self.assertIsNotNone(header)
         self.assertFalse(header.serializable)
@@ -379,12 +379,17 @@ class PersonalImageNodeTests(unittest.TestCase):
         for name in ("resume_task_id", "generation_id", "generation_status", "broker_status", "was_successful", "result_details"):
             parameter = self.node.get_parameter_by_name(name)
             self.assertEqual(parameter.allowed_modes, {ParameterMode.PROPERTY}, name)
-        visible = [parameter.name for parameter in self.node.parameters if isinstance(parameter, ParameterImage)
+        previews = [parameter.name for parameter in self.node.parameters if isinstance(parameter, ParameterImage)
             and ParameterMode.OUTPUT in parameter.allowed_modes and not parameter.hide and not parameter.hide_property]
-        self.assertEqual(visible, ["IMAGE_OUT"])
+        self.assertEqual(previews, [])
+        gallery = self.node.get_parameter_by_name("HMB_IMAGE_GENERATION_GALLERY")
+        self.assertEqual(gallery.allowed_modes, {ParameterMode.PROPERTY})
         canonical = self.node.get_parameter_by_name("IMAGE_OUT")
         alias = self.node.get_parameter_by_name("image_url")
         self.assertEqual(canonical.allowed_modes, {ParameterMode.PROPERTY, ParameterMode.OUTPUT})
+        self.assertFalse(canonical.hide)
+        self.assertTrue(canonical.hide_property)
+        self.assertFalse(canonical.ui_options.get("hide_handles"))
         self.assertEqual(alias.allowed_modes, {ParameterMode.PROPERTY, ParameterMode.OUTPUT})
         self.assertTrue(alias.hide)
         self.assertTrue(alias.ui_options.get("hide_handles"))
@@ -780,7 +785,11 @@ class PersonalImageNodeTests(unittest.TestCase):
                     before = deepcopy(dict(node.parameter_output_values))
                     self.backend.release.set()
                     await running
-                    self.assertEqual(dict(node.parameter_output_values), before)
+                    after = dict(node.parameter_output_values)
+                    if action == "delete":
+                        self.assertEqual(after, before)
+                    else:
+                        self.assert_only_generation_indicator_stopped(before, after)
                 asyncio.run(scenario())
                 checkpoint = node.get_parameter_value("image_recovery")
                 self.assertEqual(checkpoint["client_request_id"], self.backend.created[0].client_request_id)
@@ -843,7 +852,7 @@ class PersonalImageNodeTests(unittest.TestCase):
             before = deepcopy(dict(self.node.parameter_output_values))
             self.backend.release.set()
             await running
-            self.assertEqual(dict(self.node.parameter_output_values), before)
+            self.assert_only_generation_indicator_stopped(before, dict(self.node.parameter_output_values))
         asyncio.run(scenario())
         self.assertFalse(self.backend.saved)
         checkpoint = deepcopy(self.node.get_parameter_value("image_recovery"))
@@ -855,6 +864,19 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assert_success()
         self.assertEqual(len(self.backend.created), 1)
         self.assertEqual(self.backend.refreshed[-1], (checkpoint["task_id"], checkpoint["client_request_id"]))
+
+    def assert_only_generation_indicator_stopped(self, before, after):
+        header = "HMB_IMAGE_GENERATION_UI"
+        gallery = "HMB_IMAGE_GENERATION_GALLERY"
+        previous_header = json.loads(before.pop(header))
+        previous_gallery = json.loads(before.pop(gallery))
+        self.assertIs(previous_header["busy"], True)
+        self.assertIs(previous_gallery["busy"], True)
+        self.assertEqual(json.loads(after.pop(header)), {
+            **previous_header, "busy": False, "revision": previous_header["revision"] + 1,
+        })
+        self.assertEqual(json.loads(after.pop(gallery)), {**previous_gallery, "busy": False})
+        self.assertEqual(after, before)
 
     def test_native_stop_interrupts_poll_wait_without_another_lookup(self):
         self.authored()
@@ -964,7 +986,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         path = project / name
         path.write_bytes(PNG)
         assets._write_asset_manifest_record(project, {"path": name, "asset_id": name, "image_name": name})
-        return path, mock.patch.object(assets, "_PREVIOUS_PROJECTS_ROOT", share.as_posix())
+        return path, mock.patch.object(assets, "PRODUCTION_PROJECTS_ROOT", share.as_posix())
 
     def test_native_nested_registered_references_are_read_in_order(self):
         import base64

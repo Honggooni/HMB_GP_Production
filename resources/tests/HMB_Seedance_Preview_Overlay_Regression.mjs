@@ -425,6 +425,18 @@ assert.match(
   overlay.querySelector(".hmb-seedance-preview-overlay__title").textContent,
   /렌더 중/,
 );
+const track = overlay.querySelector(".hmb-seedance-preview-overlay__tracking");
+assert.equal(track.textContent, "추적 ID broker-job-existing-1");
+for (const phase of ["submitting", "submission_unknown"]) {
+  widget.hmbSeedanceSyncPreviewOverlay(fixture.container, {
+    generation: generation(phase, { job_id: "hmb-fixture-create" }),
+  });
+  assert.equal(track.textContent, "추적 ID hmb-fixture-create");
+}
+widget.hmbSeedanceSyncPreviewOverlay(fixture.container, {
+  generation: generation("preparing", { job_id: "" }),
+});
+assert.equal(track.textContent, "");
 
 const retainedVideo = element("video");
 retainedVideo.src = "http://127.0.0.1:8124/external/old-success.mp4";

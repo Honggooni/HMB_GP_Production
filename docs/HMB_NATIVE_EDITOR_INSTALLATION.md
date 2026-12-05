@@ -27,9 +27,9 @@ Git 라이브러리의 **Update Override**와 라이브러리 **Download의 덮�
 
 기존 Runtime ZIP 설치기는 별도의 수동 복구 수단으로 남긴다. 이 경로는 계속 앱 완전 종료를 요구하며, Override 전용 디스크 동기화가 기존 설치기의 종료 검사나 복구 규칙을 완화하지 않는다.
 
-## 이미지 프로젝트 위치
+## 프로젝트 위치
 
-이미지 라이브러리는 `P:\projects\<프로젝트>\Ai_Ct_image`를 프로젝트의 이미지 경계로 사용한다. 현재 위치는 `P:\projects\superwings12\Ai_Ct_image`와 `P:\projects\Katuri8\Ai_Ct_image`다. 같은 공유 위치의 UNC 표기는 `\\192.168.200.19\v\projects\<프로젝트>\Ai_Ct_image`다.
+프로젝트 목록의 기준은 `P:/projects`다. ImageAsset과 CGT 샷 선택은 각 프로젝트의 `Ai_Ct_image`를, Sound Library는 `Ai_Ct_audio`를 사용한다. `P:`에 연결할 수 없으면 연결과 읽기 권한을 확인한 뒤 새로고침한다.
 
 이전 저장본의 알려진 주소 문자열은 새 위치로 한 번 변환한다. 이전 폴더를 조회하거나 카탈로그·JSON 복구 위치로 사용하지 않는다. 기존 샷·묶음 연결·ID·결과를 유지하며 공유 파일을 자동 이동하거나 다시 등록하지 않는다.
 

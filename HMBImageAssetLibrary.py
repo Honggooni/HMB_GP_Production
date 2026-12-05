@@ -42,8 +42,14 @@ from _hmb_image_asset_sites import (
     _mapped_path, run_site_folder_command, get_site_settings, save_site_settings,
     site_profiles, verify_folder_identity, image_execution_workspace,
 )
-from _hmb_node_controls import add_project_folder_parameter, add_site_folder_parameter
-from _hmb_project import project_display_name, project_from_asset_payload
+from _hmb_node_controls import add_project_folder_parameter, add_site_folder_parameter, create_image_canvas_loader
+from _hmb_project import (
+    PRODUCTION_PROJECTS_ROOT,
+    project_display_name,
+    project_from_asset_payload,
+    relocate_production_projects_path,
+    resolve_project_drive_path as _resolve_image_path,
+)
 
 
 def _load_hmb_common():
@@ -139,6 +145,7 @@ RESET_HANDOFF_IDENTITY_CONTRACT = (
 )
 UI_EDIT_REVISION_KEY = "ui_edit_revision"
 IMAGE_ASSET_EDIT_SCHEMA = "hmb-image-asset-edit-v1"
+IMAGE_ASSET_CANVAS_LOAD_SCHEMA = "hmb-image-asset-canvas-load-v1"
 WIDGET_RUNTIME_LEASE_KEY = "widget_runtime_lease"
 IMAGE_ASSET_EDIT_CATALOG_FIELDS = (
     "catalog_root", "project_root", "project_uid", "project_cache_uid",
@@ -191,34 +198,15 @@ ASSET_MANIFEST_VERSION = 1
 ASSET_MANIFEST_LOCK_NAME = ".hmb_image_assets.lock"
 ASSET_MANIFEST_LOCK_TIMEOUT_SECONDS = 60.0
 ASSET_THUMBNAIL_LOCK_TIMEOUT_SECONDS = 10.0
-PRODUCTION_PROJECTS_ROOT = "P:/projects"
-_PREVIOUS_PROJECTS_ROOT = "//192.168.200.19/v/projects"
+# Historic ImageAsset layouts are recognized only when converting saved paths.
 _RETIRED_PROJECTS_ROOT = "//fin-rcomp1/Composite_Team/projects_AI"
 
 
-def _production_projects_address() -> str:
-    if os.name != "nt" or PRODUCTION_PROJECTS_ROOT != "P:/projects":
-        return PRODUCTION_PROJECTS_ROOT
-    import ctypes
-
-    remote = ctypes.create_unicode_buffer(1024)
-    size = ctypes.c_ulong(len(remote))
-    if ctypes.windll.mpr.WNetGetConnectionW("P:", remote, ctypes.byref(size)) == 0:
-        mapped = remote.value.replace("\\", "/").rstrip("/").casefold()
-        if f"{mapped}/projects" == _PREVIOUS_PROJECTS_ROOT.casefold():
-            return PRODUCTION_PROJECTS_ROOT
-    return _PREVIOUS_PROJECTS_ROOT
-
-
-_PRODUCTION_PROJECTS_ADDRESS = _production_projects_address()
-
-
-def _relocate_image_project_path(value: Any, *, preserve_mapped_drive: bool = False) -> str:
+def _relocate_image_project_path(value: Any) -> str:
     """Replace retired saved addresses in memory; never read the old storage."""
     text = str(value or "").strip()
     path = text.replace("\\", "/")
-    destination = (_PRODUCTION_PROJECTS_ADDRESS if PRODUCTION_PROJECTS_ROOT == "P:/projects"
-                   else PRODUCTION_PROJECTS_ROOT)
+    destination = PRODUCTION_PROJECTS_ROOT
     prefix = _RETIRED_PROJECTS_ROOT
     if path.casefold() == prefix.casefold() or path.casefold().startswith(prefix.casefold() + "/"):
         parts = path[len(prefix):].strip("/").split("/")
@@ -226,15 +214,13 @@ def _relocate_image_project_path(value: Any, *, preserve_mapped_drive: bool = Fa
             return destination
         if any(part in (".", "..") for part in parts):
             return text
-        return "/".join((destination, parts[0], "Ai_Ct_image", *parts[1:]))
-    if "://" in path or any(part in (".", "..") for part in path.split("/")):
+        if len(parts) > 1 and parts[1].casefold() == "ai_ct_image":
+            parts.pop(1)
+        path = "/".join((destination, parts[0], "Ai_Ct_image", *parts[1:]))
+    if any(part in (".", "..") for part in path.split("/")):
         return text
-    for alias in (_PREVIOUS_PROJECTS_ROOT, PRODUCTION_PROJECTS_ROOT):
-        if path.casefold() == alias.casefold() or path.casefold().startswith(alias.casefold() + "/"):
-            selected = alias if preserve_mapped_drive and alias == PRODUCTION_PROJECTS_ROOT else destination
-            path = selected + path[len(alias):]
-            break
-    else:
+    path = relocate_production_projects_path(path)
+    if not (path == destination or path.startswith(destination + "/")):
         return text
     flat = re.fullmatch(r"(.*?/projects)/ai_ct_image(?:/([^/]+)(/.*)?)?/?", path, re.IGNORECASE)
     if flat:
@@ -246,27 +232,7 @@ def _relocate_image_project_path(value: Any, *, preserve_mapped_drive: bool = Fa
     return path
 
 
-def _resolve_image_path(path: Path, *, strict: bool = False) -> Path:
-    """Resolve links, but address a mapped project through its requested drive."""
-    resolved = path.resolve(strict=strict)
-    if os.name == "nt" and path.is_relative_to(Path("P:/projects")):
-        drive = Path(path.anchor)
-        try:
-            relative = resolved.relative_to(drive.resolve(strict=True))
-        except ValueError:
-            # A link left this drive. Keep its real destination for the caller's
-            # containment check; never give it a fabricated in-project address.
-            return resolved
-        return drive / relative
-    return resolved
-
-
-DEFAULT_PROJECTS_ROOT = Path(
-    _relocate_image_project_path(os.environ.get(
-        "HMB_IMAGE_PROJECTS_ROOT",
-        PRODUCTION_PROJECTS_ROOT,
-    ))
-)
+DEFAULT_PROJECTS_ROOT = Path(PRODUCTION_PROJECTS_ROOT)
 IMAGE_EXTENSIONS = frozenset(
     {
         ".png",
@@ -470,9 +436,9 @@ def _project_root_text(value: Any) -> str:
         if current is None or depth > MAX_INPUT_NESTING:
             continue
         if isinstance(current, Path):
-            return _relocate_image_project_path(current, preserve_mapped_drive=True)
+            return _relocate_image_project_path(current)
         if isinstance(current, bytes):
-            return _relocate_image_project_path(current.decode("utf-8", errors="replace"), preserve_mapped_drive=True)
+            return _relocate_image_project_path(current.decode("utf-8", errors="replace"))
         if isinstance(current, dict):
             identity = id(current)
             if identity in visited:
@@ -516,7 +482,7 @@ def _project_root_text(value: Any) -> str:
                 pass
         if text.casefold().startswith("file:"):
             text = _decode_file_uri(text)
-        return _relocate_image_project_path(os.path.expandvars(text), preserve_mapped_drive=True)
+        return _relocate_image_project_path(os.path.expandvars(text))
     return ""
 
 
@@ -817,14 +783,6 @@ def _get_parameter_raw(node: Any, name: str) -> Any:
         return getattr(parameter, "default_value", "") if parameter is not None else ""
 
 
-def _restored_catalog_root(node: Any, saved_catalog_root: Any) -> str:
-    picker_root = _project_root_text(_get_parameter_raw(node, PROJECT_ROOT_PARAMETER))
-    # Native setup stores an authored picker value separately from its default.
-    if picker_root and PROJECT_ROOT_PARAMETER in getattr(node, "parameter_values", {}):
-        return picker_root
-    return _project_root_text(saved_catalog_root) or picker_root
-
-
 def _set_parameter_value(node: Any, name: str, value: Any) -> None:
     try:
         node.set_parameter_value(name, value)
@@ -973,6 +931,8 @@ def _discover_project_catalog(projects_root: Any) -> Dict[str, Any]:
         root = _resolve_image_path(root)
     except Exception:
         root = Path(root_text)
+    if Path(root_text) == Path(PRODUCTION_PROJECTS_ROOT) and root != Path(root_text):
+        raise ValueError(f"The production catalog must resolve to {PRODUCTION_PROJECTS_ROOT}.")
     if not root.is_dir():
         raise ValueError(
             f"Projects root does not exist or is not a directory: {root}"
@@ -2364,18 +2324,21 @@ def _match_catalog_project(
     previous_path: Any = "",
     previous_uid: Any = "",
     previous_project_id: Any = "",
+    require_path_match: bool = False,
 ) -> Dict[str, Any] | None:
     """Restore one selection across drive-letter/UNC aliases and v1 UIDs."""
-    path_key = _clean(previous_path).replace("\\", "/").casefold()
+    path_key = _project_root_text(previous_path).replace("\\", "/").rstrip("/").casefold()
     if path_key:
         exact = [
             item
             for item in projects
-            if _clean(item.get("path")).replace("\\", "/").casefold()
+            if _project_root_text(item.get("path")).replace("\\", "/").rstrip("/").casefold()
             == path_key
         ]
         if len(exact) == 1:
             return exact[0]
+        if require_path_match:
+            return None
 
     uid = _clean(previous_uid)
     if uid:
@@ -2609,25 +2572,15 @@ def _existing_asset_manifest_path(root: Path) -> Path | None:
 
 def _manifest_asset_relative_path(root: Path, record: Dict[str, Any]) -> str:
     """Read moved registrations against the new media root without rewriting JSON."""
-    roots = [root.as_posix()]
-    # The production mapped drive and canonical UNC denote the same share.
-    # Do not infer aliases for arbitrary user drives or for other projects.
-    production_share = "//192.168.200.19/v"
-    for value in tuple(roots):
-        if value.casefold().startswith(production_share.casefold() + "/"):
-            roots.append("P:" + value[len(production_share):])
-        elif value.casefold().startswith("p:/projects/"):
-            roots.append(production_share + value[2:])
+    prefix = _relocate_image_project_path(root).replace("\\", "/").rstrip("/") + "/"
     for field in ("path", "relative_path"):
         text = _relocate_image_project_path(record.get(field)).replace("\\", "/")
         if not text:
             continue
         if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
-            match = next((prefix for prefix in roots
-                          if text.casefold().startswith(prefix.rstrip("/").casefold() + "/")), None)
-            if match is None:
+            if not text.casefold().startswith(prefix.casefold()):
                 continue
-            text = text[len(match.rstrip("/")) + 1:]
+            text = text[len(prefix):]
         parts = text.split("/")
         if (not text or any(not part or part in (".", "..") for part in parts)
                 or ":" in text or text.startswith("/")):
@@ -3903,7 +3856,7 @@ def resolve_render_import(reference: str, *, workflow=None) -> str:
     """Resolve one selected IMAGE_IMPORT_IN reference in the owning workflow."""
     if reference.startswith(("data:image/", "https://", "http://")):
         return reference  # Media preparation validates the actual image bytes.
-    text = _decode_file_uri(reference)
+    text = _relocate_image_project_path(_decode_file_uri(reference))
     if "://" not in text:
         try:
             path = Path(text)
@@ -3911,7 +3864,7 @@ def resolve_render_import(reference: str, *, workflow=None) -> str:
                 from griptape_nodes.files.file import File
 
                 file = File(text, workflow=workflow) if workflow is not None else File(text)
-                path = Path(file.resolve())
+                path = Path(_relocate_image_project_path(file.resolve()))
             if path.is_absolute() and path.is_file() and path.suffix.casefold() in IMAGE_EXTENSIONS:
                 return str(path)
         except (OSError, RuntimeError, ValueError):
@@ -3930,14 +3883,14 @@ def _registered_source_paths(value: Any) -> tuple[Path, Path]:
     if re.match(r"^(?:data:|[A-Za-z][A-Za-z0-9+.-]*://)", text, re.IGNORECASE):
         raise ValueError(_REGISTERED_IMAGE_REQUIRED)
     try:
-        path = Path(text)
+        path = Path(_relocate_image_project_path(text))
         if not path.is_absolute():
             from griptape_nodes.files.file import File
 
-            path = Path(File(text).resolve())
+            path = Path(_relocate_image_project_path(File(text).resolve()))
         if not path.is_absolute() or path.suffix.casefold() not in IMAGE_EXTENSIONS or _is_reparse_point(path):
             raise ValueError(_REGISTERED_IMAGE_REQUIRED)
-        resolved = path.resolve(strict=True)
+        resolved = _resolve_image_path(path, strict=True)
         if not resolved.is_file():
             raise ValueError(_REGISTERED_IMAGE_REQUIRED)
         return path, resolved
@@ -3948,7 +3901,7 @@ def _registered_source_paths(value: Any) -> tuple[Path, Path]:
 def require_registered_shared_image(value: Any) -> Path:
     """Resolve an image for ImageAsset's cross-project registration copy."""
     path, resolved = _registered_source_paths(value)
-    shared = Path(_PREVIOUS_PROJECTS_ROOT)
+    shared = Path(PRODUCTION_PROJECTS_ROOT)
     try:
         if resolved.is_relative_to(shared):
             relative = resolved.relative_to(shared)
@@ -3983,7 +3936,7 @@ def _manual_render_project_roots(path: Path, project_id: str) -> tuple[Path, ...
 def require_registered_render_image(value: Any, *, project_id: str, project_roots=()) -> Path:
     """Require the original from this run's registered project or connected site."""
     path, resolved = _registered_source_paths(value)
-    roots = tuple(Path(root) for root in project_roots)
+    roots = tuple(Path(_relocate_image_project_path(root)) for root in project_roots)
     direct_roots = roots or _manual_render_project_roots(resolved, project_id)
     for root in direct_roots:
         if not root.is_absolute():
@@ -3991,7 +3944,7 @@ def require_registered_render_image(value: Any, *, project_id: str, project_root
         try:
             if path.is_relative_to(root) or resolved.is_relative_to(_mapped_path(root)):
                 if not _is_reparse_point(root):
-                    physical = root.resolve(strict=True)
+                    physical = _resolve_image_path(root, strict=True)
                     if resolved.is_relative_to(physical) and _shared_registration_contains(physical, resolved.relative_to(physical)):
                         return resolved
         except (OSError, RuntimeError, ValueError):
@@ -4037,7 +3990,7 @@ def registered_render_image_candidates(filename: str, *, project_id: str, projec
 
     roots = set()
     for hint in project_roots:
-        root = Path(hint)
+        root = Path(_relocate_image_project_path(hint))
         if root.is_absolute() and _project_identity_key(_project_id(root)) == project["project_id"]:
             roots.add(root)
     # Include this project's catalog even when the open workflow points at a partner site.
@@ -4067,7 +4020,7 @@ def registered_render_image_candidates(filename: str, *, project_id: str, projec
         try:
             if _is_reparse_point(root):
                 continue
-            physical = root.resolve(strict=True)
+            physical = _resolve_image_path(root, strict=True)
             records = _read_asset_manifest(physical)
         except (OSError, RuntimeError, ValueError):
             continue
@@ -4451,7 +4404,7 @@ def _normalize_asset(raw: Any) -> Dict[str, Any] | None:
     library_id = _clean(raw.get("asset_library_id") or raw.get("asset_key"))
     asset_id = _clean(raw.get("asset_id"))
     image_name = _clean(raw.get("image_name") or raw.get("label"))
-    path = _relocate_image_project_path(raw.get("path") or raw.get("asset_path"), preserve_mapped_drive=True).replace("\\", "/")
+    path = _relocate_image_project_path(raw.get("path") or raw.get("asset_path")).replace("\\", "/")
     if not library_id or not asset_id or not image_name:
         return None
     source_kind = _clean(raw.get("source_kind")).casefold()
@@ -6480,6 +6433,8 @@ def _load_project_catalog(
     use_shared_cache: bool = True,
 ) -> Dict[str, Any]:
     previous_state = _normalize_state(previous_state)
+    requested_root = _project_root_text(projects_root)
+    require_path_match = requested_root.rstrip("/").casefold() == PRODUCTION_PROJECTS_ROOT.casefold()
     try:
         catalog = _discover_shared_image_projects(projects_root, refresh=not use_shared_cache)
     except (OSError, ValueError):
@@ -6490,7 +6445,8 @@ def _load_project_catalog(
             raise
         selected = _match_catalog_project(projects, previous_path=previous_state.get("project_root"),
                                           previous_uid=previous_state.get("project_uid"),
-                                          previous_project_id=previous_state.get("project_id"))
+                                           previous_project_id=previous_state.get("project_id"),
+                                           require_path_match=require_path_match)
         local_state = {**previous_state, "catalog_root": _project_root_text(projects_root), "projects": projects}
         if not selected:
             if previous_state.get("project_root"):
@@ -6508,12 +6464,13 @@ def _load_project_catalog(
         previous_path=previous_state.get("project_root"),
         previous_uid=previous_state.get("project_uid"),
         previous_project_id=previous_state.get("project_id"),
+        require_path_match=require_path_match,
     )
     selected_path = _clean(selected.get("path")) if selected else ""
     previous_catalog = _project_root_text(previous_state.get("catalog_root")).replace("\\", "/").rstrip("/").casefold()
     discovered_catalog = _project_root_text(catalog.get("catalog_root")).replace("\\", "/").rstrip("/").casefold()
-    if (not selected_path and previous_catalog and previous_catalog == discovered_catalog
-            and _clean(previous_state.get("project_root"))):
+    if (not selected_path and _clean(previous_state.get("project_root"))
+            and (require_path_match or (previous_catalog and previous_catalog == discovered_catalog))):
         raise ValueError("The selected ImageAsset project is no longer available in this catalog. Reconnect the project and retry.")
     if not selected_path and len(catalog["projects"]) == 1:
         only_project = catalog["projects"][0]
@@ -7011,6 +6968,11 @@ def _select_catalog_project(
     )
     if selected is None:
         raise ValueError("Selected project is outside the enumerated project catalog.")
+    if (Path(normalized["catalog_root"]) == Path(PRODUCTION_PROJECTS_ROOT)
+            and not _state_project_belongs_to_catalog(
+                {"project_root": selected["path"]}, PRODUCTION_PROJECTS_ROOT,
+            )):
+        raise ValueError("Selected project is outside the production project catalog.")
     catalog = {
         "catalog_root": normalized["catalog_root"],
         "projects": normalized["projects"],
@@ -7110,7 +7072,7 @@ def _resolve_import_file_reference(value: str, *, workflow=None) -> Path | None:
         except Exception:
             return None
     try:
-        return _resolve_image_path(Path(text).expanduser())
+        return _resolve_image_path(Path(_relocate_image_project_path(text)).expanduser())
     except Exception:
         return None
 
@@ -7293,7 +7255,7 @@ def _register_external_file(asset, media, root, folder, project_id, record):
     root = _resolve_image_path(root, strict=True)
     parent = _registration_folder_path(root, folder)
     source, payload = _import_original(asset, media)
-    if source is not None and (_is_shared_unc_path(source) or source.is_relative_to(Path(_PREVIOUS_PROJECTS_ROOT))):
+    if source is not None and (_is_shared_unc_path(source) or source.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT))):
         source = require_registered_shared_image(source)
     embedded_digest = hashlib.sha256(payload).digest() if payload is not None else None
     filename = Path(_safe_import_filename(asset, media, source))
@@ -10793,7 +10755,6 @@ class HMBImageAssetLibrary(DataNode):
         )
         self._hmb_state_syncing = False
         self._hmb_thumbnail_bridge_syncing = False
-        self._hmb_root_syncing = False
         self._hmb_refresh_revision = 0
         self._hmb_refresh_authority = None
         self._hmb_manifest_poll_received = False
@@ -10843,7 +10804,6 @@ class HMBImageAssetLibrary(DataNode):
         # exact catalog result must advertise once, but a subsequently hydrated
         # saved workflow must never let this constructor-default scan win.
         self._hmb_fresh_registration_scan_key = ""
-        self._hmb_initial_catalog_root = str(DEFAULT_PROJECTS_ROOT)
         # Constructor/default catalog scans are not serialized workflow
         # authority. The host initial_setup lifecycle or an explicit user
         # action adopts the aggregate before any whole-flow reconciliation.
@@ -10924,14 +10884,6 @@ class HMBImageAssetLibrary(DataNode):
         if ParameterMode is not None:
             _install_asset_initial_value_admission(self.engine)
         self._hmb_widget_constructing = False
-        root_value = _project_root_text(
-            _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-        )
-        # The constructor is a retained-mode/UI callback and may run while the
-        # default catalog points at an unavailable UNC share.  Keep the
-        # parameter's already-normalized snapshot paintable immediately; exact
-        # registration below owns the first filesystem discovery generation.
-        self._hmb_initial_catalog_root = root_value or str(DEFAULT_PROJECTS_ROOT)
         scheduler = getattr(
             _hmb_shot_routing, "schedule_post_registration_reconcile", None
         )
@@ -10944,9 +10896,8 @@ class HMBImageAssetLibrary(DataNode):
         _add_shot_asset_output(self)
         _add_image_bash_outputs(self)
         _add_image_import_input(self)
-        add_project_folder_parameter(self, PROJECT_ROOT_PARAMETER, str(DEFAULT_PROJECTS_ROOT),
-            "Select a projects catalog. Each direct child "
-            "folder is one project; a direct project folder is also accepted. Optional "
+        add_project_folder_parameter(self, PROJECT_ROOT_PARAMETER, PRODUCTION_PROJECTS_ROOT,
+            "Fixed ImageAsset projects catalog. Each project has an Ai_Ct_image folder. Optional "
             "hmb_image_assets.json records may override inferred Asset ID, Image "
             "Name, optional Main/Sub metadata, and default selection. Registered "
             "records are read-only; only unregistered project media can use Add."
@@ -11140,8 +11091,9 @@ class HMBImageAssetLibrary(DataNode):
                 or getattr(self, "_hmb_state_syncing", False)
                 or getattr(self, "_hmb_restoring_widget_state", False)):
             raw[WIDGET_RUNTIME_LEASE_KEY] = lease_id
-            return raw
-        assignment = self._widget_initial_assignment(WIDGET_STATE_PARAMETER)
+            assignment = None
+        else:
+            assignment = self._widget_initial_assignment(WIDGET_STATE_PARAMETER)
         if assignment is not None:
             digest = _widget_assignment_digest(raw)
             if digest not in assignment["allowed"]:
@@ -11162,10 +11114,12 @@ class HMBImageAssetLibrary(DataNode):
                     assignment["hydration_digest"] = digest
                 assignment["allowed"].add(digest)
             raw[WIDGET_RUNTIME_LEASE_KEY] = lease_id
-            assignment["allowed"].add(_widget_assignment_digest(raw))
-            return raw
         if _clean(raw.get(WIDGET_RUNTIME_LEASE_KEY)) != lease_id:
             raise ValueError("이미지 라이브러리 화면 연결이 갱신되었습니다. 최신 화면을 확인한 뒤 다시 시도하세요.")
+        if raw.get("schema") == STATE_SCHEMA:
+            raw["catalog_root"] = PRODUCTION_PROJECTS_ROOT
+        if assignment is not None:
+            assignment["allowed"].add(_widget_assignment_digest(raw))
         return raw
 
     def _admit_thumbnail_bridge(self, value: Any) -> Dict[str, Any]:
@@ -11225,6 +11179,8 @@ class HMBImageAssetLibrary(DataNode):
             value = _json_text(self._expand_widget_edit(value))
         elif param_name == THUMBNAIL_PATCH_PARAMETER:
             value = self._admit_thumbnail_bridge(value)
+        elif param_name == PROJECT_ROOT_PARAMETER:
+            value = PRODUCTION_PROJECTS_ROOT
         if initial_setup and param_name == THUMBNAIL_PATCH_PARAMETER:
             saved_request = _normalize_thumbnail_bridge(value)
             if saved_request.get("operation") in {"cgt_catalog", "cgt_confirm", "cgt_cancel"} and saved_request.get("phase") == "request":
@@ -11354,13 +11310,7 @@ class HMBImageAssetLibrary(DataNode):
             registration_generation = self._hmb_scan_generation
 
         snapshot = self._current_state()
-        requested_root = (
-            _restored_catalog_root(self, snapshot.get("catalog_root"))
-            or _project_root_text(
-                getattr(self, "_hmb_initial_catalog_root", "")
-            )
-            or str(DEFAULT_PROJECTS_ROOT)
-        ).replace("\\", "/")
+        requested_root = PRODUCTION_PROJECTS_ROOT
         candidate = dict(snapshot)
         candidate["catalog_root"] = requested_root
         candidate["error"] = ""
@@ -12158,11 +12108,6 @@ class HMBImageAssetLibrary(DataNode):
         state = _reset_image_asset_state_preserving_shot_media(
             payload.get("state")
         )
-        project_root = (
-            _project_root_text(payload.get("project_root"))
-            or _project_root_text(state.get("catalog_root"))
-            or str(DEFAULT_PROJECTS_ROOT)
-        )
         import_value = payload.get("import_value")
         import_media = payload.get("import_media_by_uid")
         if not isinstance(import_media, dict):
@@ -12196,12 +12141,11 @@ class HMBImageAssetLibrary(DataNode):
         # Store reconstructed connection aggregates through the ordinary host
         # lifecycle, but keep their callbacks inert until the one coherent
         # durable snapshot is published below.
-        self._hmb_root_syncing = True
         self._hmb_state_syncing = True
         try:
             self.set_parameter_value(
                 PROJECT_ROOT_PARAMETER,
-                project_root,
+                PRODUCTION_PROJECTS_ROOT,
                 initial_setup=True,
                 emit_change=False,
                 skip_before_value_set=True,
@@ -12215,13 +12159,11 @@ class HMBImageAssetLibrary(DataNode):
             )
         finally:
             self._hmb_state_syncing = False
-            self._hmb_root_syncing = False
 
-        state["catalog_root"] = project_root.replace("\\", "/")
+        state["catalog_root"] = PRODUCTION_PROJECTS_ROOT
         self._hmb_hydration_adopted = False
         adopted = self._publish_state(state)
         self._hmb_hydration_adopted = True
-        self._hmb_initial_catalog_root = project_root
         # Publishing assigns the replacement's own publisher identity and
         # recomputes media summaries; neither changes durable Shot membership.
         expected_routing = copy.deepcopy(state.get("shot_routing") or {})
@@ -12370,6 +12312,7 @@ class HMBImageAssetLibrary(DataNode):
             # Durable cache IO was completed on the scan/probe worker.  This
             # retained callback also handles pending results and cache hits;
             # none of those routes may revisit a project path or write a file.
+        before_completion = getattr(self, "_hmb_last_accepted_widget_state", "")
         try:
             published = self._publish_state(normalized_state, normalized=True)
         except TypeError as exc:
@@ -12377,6 +12320,8 @@ class HMBImageAssetLibrary(DataNode):
             if "normalized" not in str(exc):
                 raise
             published = self._publish_state(normalized_state)
+        if before_completion != getattr(self, "_hmb_last_accepted_widget_state", ""):
+            self._hmb_previous_catalog_publication = before_completion
         if _cgt_path_restore_candidate(normalized_state) is not None:
             self._schedule_cgt_path_restore()
         return published
@@ -12401,6 +12346,7 @@ class HMBImageAssetLibrary(DataNode):
         if not raw:
             return
         normalized_state = _normalize_state(raw)
+        normalized_state["catalog_root"] = PRODUCTION_PROJECTS_ROOT
         self._accept_normalized_widget_state_baseline(normalized_state)
 
     def _expand_widget_edit(self, value: Any) -> Dict[str, Any]:
@@ -12487,6 +12433,10 @@ class HMBImageAssetLibrary(DataNode):
         identity = raw.get("catalog_identity")
         if not isinstance(identity, dict):
             raise ValueError("Image asset edit is missing its catalog identity.")
+        previous = getattr(self, "_hmb_previous_catalog_publication", "")
+        if previous and identity != {field: base.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}:
+            raw = self._rebase_compact_edit_after_catalog_completion(raw, _parse_mapping(previous), base)
+            identity = raw["catalog_identity"]
         for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS:
             supplied, current = identity.get(field), base.get(field)
             if field == "scan_revision":
@@ -12610,7 +12560,8 @@ class HMBImageAssetLibrary(DataNode):
         expected = {field: before.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}
         updates = {field: after.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}
         if (not isinstance(identity, dict) or type(identity.get("scan_revision")) is not int
-                or type(updates["scan_revision"]) is not int or identity != expected or updates == expected):
+                or type(updates["scan_revision"]) is not int or identity != expected
+                or updates["scan_revision"] <= identity["scan_revision"]):
             return request
         if any(before.get(field) != after.get(field) for field in (
             "catalog_root", "project_root", "project_id", "project_uid", "project_cache_uid",
@@ -12620,7 +12571,7 @@ class HMBImageAssetLibrary(DataNode):
         edits = request.get("edits")
         if not isinstance(edits, dict) or any(edits.get(field) for field in (
             "thumbnail_request", "asset_registration_request", "asset_cleanup_request",
-            "disconnect_import_uid", "shot_hierarchy_request", "image_bash_workspace_request",
+            "disconnect_import_uid", "shot_hierarchy_request", "image_bash_workspace_request", "site_settings_request",
             IMAGE_BASH_WORKSPACE_EDIT_KEY,
         )):
             return request
@@ -14132,6 +14083,7 @@ class HMBImageAssetLibrary(DataNode):
         reconcile_graph: bool = True,
     ) -> Dict[str, Any]:
         state = dict(state)
+        state["catalog_root"] = PRODUCTION_PROJECTS_ROOT
         state[WIDGET_RUNTIME_LEASE_KEY] = self._hmb_widget_runtime_lease
         state["site_settings_request"] = {}
         try:
@@ -14164,25 +14116,6 @@ class HMBImageAssetLibrary(DataNode):
             # A busy acknowledgement deliberately keeps the last staged outputs:
             # it must be paintable without touching a manifest, image, or share.
             self._cache_shot_routing_snapshot(normalized, normalized=True)
-        catalog_root = _project_root_text(normalized.get("catalog_root"))
-        raw_root = _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-        # Compare the stored spelling. Resolving the current value first
-        # considers a saved UNC alias equal and leaves the old path in the picker.
-        current_root = str(raw_root or "").strip().replace("\\", "/").rstrip("/")
-        if (
-            catalog_root
-            and not normalized.get("error")
-            and catalog_root.rstrip("/").casefold() != current_root.casefold()
-        ):
-            self._hmb_root_syncing = True
-            try:
-                _set_parameter_value(
-                    self,
-                    PROJECT_ROOT_PARAMETER,
-                    catalog_root,
-                )
-            finally:
-                self._hmb_root_syncing = False
         serialized = _json_text(normalized)
         # The SDK echoes the complete widget parameter to the editor. An
         # unchanged execution can still owe downstream ports a readiness
@@ -15269,25 +15202,21 @@ class HMBImageAssetLibrary(DataNode):
             _diagnostic_exception("Project catalog scan failed", exc)
         return self._publish_state(state, preserve_outputs=True) if preserve_outputs else self._publish_state(state)
 
-    def _schedule_catalog_root_change(self, root_value: Any) -> Dict[str, Any]:
-        """Acknowledge a picker edit immediately and discover it off-thread."""
+    def _retry_catalog_scan(self) -> Dict[str, Any]:
+        """Retry discovery of the fixed catalog off-thread."""
 
         self._hmb_initial_catalog_scan_pending = False
         self._hmb_refresh_authority = None
         self._ensure_catalog_probe_runtime_state()
         with self._hmb_catalog_probe_lock:
-            # A probe belongs to the project snapshot captured when it started.
-            # Retire it before publishing a new catalog root so an old scan can
-            # never merge back over the user's new root selection.
+            # Retire probes from the previous catalog snapshot before retrying.
             self._hmb_catalog_probe_generation += 1
             self._hmb_catalog_probe_pending_key = ""
             self._hmb_catalog_probe_pending_result = None
             self._hmb_catalog_probe_thread = None
             self._hmb_catalog_probe_pending_folder_signature = ""
             self._hmb_catalog_probe_pending_folder_since = 0.0
-        requested_root = (
-            _project_root_text(root_value) or str(DEFAULT_PROJECTS_ROOT)
-        ).replace("\\", "/")
+        requested_root = PRODUCTION_PROJECTS_ROOT
         previous = self._current_state()
         previous["asset_refresh_review"] = {}
         previous["asset_cleanup_request"] = {}
@@ -15299,10 +15228,10 @@ class HMBImageAssetLibrary(DataNode):
             IMAGE_IMPORT_PARAMETER,
         )
         return self._schedule_catalog_scan(
-            f"root-parameter:{requested_root.casefold()}",
+            f"catalog:{requested_root.casefold()}",
             candidate,
             lambda: self._merge_captured_imports_into_scan(
-                _load_project_catalog(requested_root, previous),
+                _load_project_catalog(requested_root, previous, use_shared_cache=False),
                 captured_import_value,
             ),
             failure_state=candidate,
@@ -15922,6 +15851,7 @@ class HMBImageAssetLibrary(DataNode):
             state = expanded
         else:
             state = _normalize_state(expanded)
+        state["catalog_root"] = PRODUCTION_PROJECTS_ROOT
         site_request = state.pop("site_settings_request", None)
         if site_request and site_request == getattr(self, "_hmb_live_site_request", None):
             self._hmb_live_site_request = None
@@ -16121,48 +16051,15 @@ class HMBImageAssetLibrary(DataNode):
         refresh_requested = _non_negative_int(
             state.get("refresh_revision")
         ) > _non_negative_int(self._hmb_refresh_revision)
-        requested_catalog = (
-            _project_root_text(state.get("catalog_root"))
-            or str(DEFAULT_PROJECTS_ROOT)
-        )
-        current_catalog = (
-            _project_root_text(
-                _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-            )
-            or str(DEFAULT_PROJECTS_ROOT)
-        )
         captured_import_value = _get_parameter_raw(
             self,
             IMAGE_IMPORT_PARAMETER,
         )
-        # The native FileSystemPicker can return Windows separators for the
-        # same catalog that the widget stores with forward slashes. A Shot
-        # edit in that catalog must publish its selection, not rescan the root.
-        catalog_key = requested_catalog.replace("\\", "/").rstrip("/").casefold()
-        current_catalog_key = current_catalog.replace("\\", "/").rstrip("/").casefold()
-        catalog_changed = catalog_key != current_catalog_key
-        if refresh_requested and (catalog_changed or state.get("error")):
-            # Retry the native picker, even when the widget carries an older
-            # catalog snapshot after an interrupted or failed folder discovery.
-            return self._schedule_catalog_root_change(current_catalog)
-        if catalog_changed:
-            self._hmb_refresh_authority = None
-            state["asset_refresh_review"] = {}
-            return self._schedule_catalog_scan(
-                f"catalog:{catalog_key}",
-                state,
-                lambda: self._merge_captured_imports_into_scan(
-                    _load_project_catalog(requested_catalog, state),
-                    captured_import_value,
-                ),
-                failure_state={
-                    **state,
-                    "catalog_root": current_catalog.replace("\\", "/"),
-                },
-            )
+        if refresh_requested and state.get("error"):
+            return self._retry_catalog_scan()
         if refresh_requested:
             return self._schedule_project_manifest_refresh(
-                state, requested_catalog, captured_import_value
+                state, PRODUCTION_PROJECTS_ROOT, captured_import_value
             )
         requested_path = _clean(state.get("project_root")).replace("\\", "/")
         selected_record = next(
@@ -16790,12 +16687,43 @@ class HMBImageAssetLibrary(DataNode):
             request_normalized=True,
         )
 
+    def _load_catalog_image_on_canvas(self, command: Dict[str, Any]) -> str:
+        identity = command.get("asset_library_id")
+        x, y = command.get("x"), command.get("y")
+        required = {"schema", WIDGET_RUNTIME_LEASE_KEY, "asset_library_id", "x", "y"}
+        if (set(command) - {"drop_selection"} != required
+                or self._widget_initial_assignment(WIDGET_STATE_PARAMETER) is not None
+                or any(getattr(self, name, False) for name in ("_hmb_node_deleted", "_hmb_widget_constructing",
+                    "_hmb_state_syncing", "_hmb_restoring_widget_state", "lock"))
+                or not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{24}", identity)
+                or not all(type(value) in (int, float) and -1_000_000 <= value <= 1_000_000 for value in (x, y))):
+            raise ValueError("현재 프로젝트에서 이미지를 선택하고 캔버스에 놓아 주세요.")
+        accepted = self._hmb_last_accepted_widget_state
+        state = _parse_mapping(accepted)
+        asset = next((row for row in state.get("assets", ())
+            if isinstance(row, dict) and row.get("asset_library_id") == identity), None)
+        root = _project_root_text(state.get("project_root"))
+        project_id = _clean(state.get("project_id"))
+        if (not asset or asset.get("source_uid") != f"project:{identity}"
+                or not asset.get("relative_path") or not root or not project_id
+                or not _state_project_belongs_to_catalog(state, PRODUCTION_PROJECTS_ROOT)):
+            raise ValueError("현재 프로젝트의 원본 이미지를 찾을 수 없습니다.")
+        try:
+            path, _, _ = _resolve_project_asset_file(Path(root), project_id, asset["relative_path"], identity,
+                project_cache_uid=_clean(state.get("project_cache_uid")))
+        except (OSError, ValueError) as exc:
+            raise ValueError("현재 프로젝트의 원본 이미지를 열 수 없습니다.") from exc
+        create_image_canvas_loader(self, path, x, y, drop_selection=command.get("drop_selection"))
+        return accepted
+
     def before_value_set(self, parameter: Any, value: Any) -> Any:
         name = _clean(getattr(parameter, "name", ""))
         # Reject old live containers before consuming pending work or changing
         # any baseline. Only real initial native assignments may rebase a file.
         if name == WIDGET_STATE_PARAMETER:
             value = self._admit_widget_state(value)
+            if value.get("schema") == IMAGE_ASSET_CANVAS_LOAD_SCHEMA:
+                return self._load_catalog_image_on_canvas(value)
         elif name == THUMBNAIL_PATCH_PARAMETER:
             return self._admit_thumbnail_bridge(value)
         previous: Dict[str, Any] = {}
@@ -16890,7 +16818,7 @@ class HMBImageAssetLibrary(DataNode):
             # Return the current state without treating the nonce as a user edit.
             return _json_text(candidate)
         if name == PROJECT_ROOT_PARAMETER:
-            return _project_root_text(value)
+            return PRODUCTION_PROJECTS_ROOT
         if name == THUMBNAIL_PATCH_PARAMETER:
             return _normalize_thumbnail_bridge(value)
         return value
@@ -16939,7 +16867,6 @@ class HMBImageAssetLibrary(DataNode):
             return result
         self._consume_pending_import_thumbnail_result()
         if name in {
-            PROJECT_ROOT_PARAMETER,
             IMAGE_IMPORT_PARAMETER,
             WIDGET_STATE_PARAMETER,
         }:
@@ -16948,9 +16875,7 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_widget_live_authored = True
         _begin_image_output_side_effect_callback(self)
         try:
-            if name == PROJECT_ROOT_PARAMETER and not self._hmb_root_syncing:
-                self._schedule_catalog_root_change(value)
-            elif name == IMAGE_IMPORT_PARAMETER:
+            if name == IMAGE_IMPORT_PARAMETER:
                 self._apply_import_value(value)
             elif name == WIDGET_STATE_PARAMETER:
                 if clean_state.get("schema") == IMAGE_ASSET_EDIT_SCHEMA:
@@ -17134,16 +17059,10 @@ class HMBImageAssetLibrary(DataNode):
         saved_state["thumbnail_busy"] = False
         saved_state["thumbnail_request"] = {}
         saved_state["thumbnail_result"] = {}
-        # Deserialization is a retained-mode/UI callback.  Pick the saved
-        # candidate without probing it here; discovery and asset walking run
-        # in the generation-owned worker below.
-        root_value = _restored_catalog_root(self, saved_state.get("catalog_root")) or str(DEFAULT_PROJECTS_ROOT)
-        if root_value:
-            self._hmb_root_syncing = True
-            try:
-                _set_parameter_value(self, PROJECT_ROOT_PARAMETER, root_value)
-            finally:
-                self._hmb_root_syncing = False
+        root_value = PRODUCTION_PROJECTS_ROOT
+        self.set_parameter_value(
+            PROJECT_ROOT_PARAMETER, root_value, emit_change=False, skip_before_value_set=True,
+        )
         candidate_state = dict(saved_state)
         candidate_state["catalog_root"] = root_value.replace("\\", "/")
         import_value = _get_parameter_raw(self, IMAGE_IMPORT_PARAMETER)
@@ -17265,7 +17184,7 @@ class HMBImageAssetLibrary(DataNode):
         imports = _get_parameter_raw(self, IMAGE_IMPORT_PARAMETER)
         routing = state["shot_routing"]
         return _sha256_canonical({
-            "root": _project_root_text(_get_parameter_raw(self, PROJECT_ROOT_PARAMETER)),
+            "root": PRODUCTION_PROJECTS_ROOT,
             "selection": _project_output_fingerprint(
                 state, getattr(self, "_hmb_import_media_by_uid", {}),
                 _non_negative_int(getattr(self, "_hmb_import_revision", 0)),
@@ -17369,7 +17288,7 @@ class HMBImageAssetLibrary(DataNode):
         if base.get("scan_busy"):
             raise _ImageAssetSelectionPreparing("ImageAsset project catalog is still preparing.")
         identity = self._execution_preparation_identity(base)
-        root_value = _project_root_text(_get_parameter_raw(self, PROJECT_ROOT_PARAMETER)) or str(DEFAULT_PROJECTS_ROOT)
+        root_value = PRODUCTION_PROJECTS_ROOT
         import_value = _get_parameter_raw(self, IMAGE_IMPORT_PARAMETER)
         media = dict(getattr(self, "_hmb_import_media_by_uid", {}) or {})
         revision = _non_negative_int(getattr(self, "_hmb_import_revision", 0))
@@ -17460,12 +17379,7 @@ class HMBImageAssetLibrary(DataNode):
         if callable(probe_consumer):
             probe_consumer()
         self._ensure_parameters()
-        root_value = (
-            _project_root_text(
-                _get_parameter_raw(self, PROJECT_ROOT_PARAMETER)
-            )
-            or str(DEFAULT_PROJECTS_ROOT)
-        )
+        root_value = PRODUCTION_PROJECTS_ROOT
         current = self._current_state()
         loaded_catalog = not _state_catalog_is_current(current, root_value)
         state = self._load_catalog(root_value) if loaded_catalog else current

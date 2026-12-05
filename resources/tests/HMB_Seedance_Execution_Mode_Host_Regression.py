@@ -119,7 +119,7 @@ def select(engine, t, node, shot="", *, channel=CHANNEL):
     assert snapshots and snapshots[-1] == final, (node.name, "Missing or stale final selection acknowledgement", snapshots, final)
     assert final["draft"] == node._draft_ui_state(), (node.name, "Draft controls lost during normalization")
     assert final["execution_mode"] == ("shot" if shot else "only"), final
-    assert node.get_parameter_by_name("only_project").hide is bool(shot)
+    assert node.get_parameter_by_name(t.ONLY_PROJECT_PARAMETER).hide is True
     assert node.get_parameter_by_name(t.SEEDANCE_ONLY_SHOT_PARAMETER).hide is bool(shot)
     record("one_selection_publishes_complete_final_state", node=node.name,
            mode=final["execution_mode"], publications=len(snapshots), controls_visible_immediately=True)
@@ -234,9 +234,9 @@ async def check_production_shot_codes(engine, t, node, source, images):
                        {"channel_uuid": CHANNEL, "shots": [{"shot_uuid": first}]}):
         with mock.patch.object(node, "_hmb_shot_catalog_snapshot", unresolved):
             fields = node._hmb_seedance_mode_widget_fields()
-            assert fields["execution_mode"] == "waiting" and not fields["production_shot_code_editable"]
-            assert fields["production_shot_code"] == ""
-            blocked(t.PRODUCTION_SHOT_CATALOG_WAITING)
+            assert fields["execution_mode"] == "only" and fields["production_shot_code_editable"]
+            assert fields["pending_shot"]["shot_uuid"] == first
+            assert fields["production_shot_code"] == node._require_production_shot_code() == "e202_s079"
     node._hmb_reconcile_shot_routing(current)
     assert node._require_production_shot_code() == canonical
     select(engine, t, node)
@@ -349,23 +349,50 @@ async def check_only_cgt_cut(engine, t, node):
         cgt_read.reset_mock(side_effect=True)
         cgt_read.side_effect = AssertionError("Confirm must succeed with no CGT connection")
         expected = "e201_s002c002-s003c002-s004c002__"
-        first = target(action="only_shot_select",name=expected)
+        first = target(action="only_shot_select", name=expected, project_id="superwings12")
         await _handle_only_shot_request(engine,first,workflow=True)
         assert node._production_shot_code(node._shot_identity()) == expected
         assert node.get_parameter_value(t.SEEDANCE_ONLY_SHOT_PARAMETER)["production_shot_code"] == expected
-        assert node._selected_only_project() == destination
+        assert node._selected_only_project()["project_id"] == "superwings12"
+        assert node.get_parameter_value(t.SEEDANCE_ONLY_SHOT_PARAMETER)["production_shot_project"] == "superwings12"
         assert node.metadata[t.ONLY_SHOT_NAME_METADATA] == expected and t.ONLY_CGT_CUT_METADATA not in node.metadata
         with mock.patch.object(node._output_file,"build_file",return_value=mock.Mock(resolve=lambda:"volcengine_seedance_video.mov")):
             assert Path(node._build_generation_output_destination().resolve()).stem == expected
-        for invalid in (first, target(action="only_shot_select",name="e201_s002/unsafe")):
+        current_name_state = deepcopy(node.get_parameter_value(t.SEEDANCE_ONLY_SHOT_PARAMETER))
+        current_metadata = deepcopy(node.metadata)
+        node._generation_run_active.set()
+        try:
+            menu_during_run = await _handle_only_shot_request(engine, target(action="only_shot_catalog"), workflow=True)
+            assert menu_during_run == menu
+            for repeat in (first, target(action="only_shot_select", name=expected, project_id="superwings12")):
+                receipt = await _handle_only_shot_request(engine, repeat, workflow=True)
+                assert receipt == {"changed": False, "name": expected, "project_id": "superwings12"}
+            for changed in (dict(name="e202s055c001__", project_id="superwings12"), dict(name=expected, project_id="Katuri8")):
+                try:
+                    await _handle_only_shot_request(engine, target(action="only_shot_select", **changed), workflow=True)
+                except BasketError as error:
+                    assert "영상 생성이 끝난 뒤" in str(error)
+                else:
+                    raise AssertionError("An active render's project or naming was changed")
+        finally:
+            node._generation_run_active.clear()
+        assert node.metadata == current_metadata
+        assert node.get_parameter_value(t.SEEDANCE_ONLY_SHOT_PARAMETER) == current_name_state
+        for invalid in (dict(first, name="e202s055c001__"), dict(first, instance="f" * 32),
+                        target(action="only_shot_select", name="e201_s002/unsafe", project_id="superwings12"),
+                        target(action="only_shot_select", name=expected, project_id="Archive9")):
             try:
                 await _handle_only_shot_request(engine,invalid,workflow=True)
             except BasketError:
                 pass
             else:
                 raise AssertionError("A stale or unsafe name was accepted")
+        moved = await _handle_only_shot_request(engine,
+            target(action="only_shot_select", name=expected, project_id="Katuri8"), workflow=True)
+        assert moved == {"changed": True, "name": expected, "project_id": "katuri8"}
+        assert node._selected_only_project() == destination
         replacement = "e202s055c001__"
-        await _handle_only_shot_request(engine,target(action="only_shot_select",name=replacement),workflow=True)
+        await _handle_only_shot_request(engine, target(action="only_shot_select", name=replacement, project_id="Katuri8"), workflow=True)
         assert node._production_shot_code(node._shot_identity()) == replacement
         cgt_read.assert_not_called()
         cgt_write.assert_not_called()
@@ -393,9 +420,11 @@ async def check_only_shot_stock_parameter(engine, t, node):
 
     def action(action, **fields):
         widget = node.get_parameter_value(prop)
-        assert widget["action_protocol"] == 1
+        assert widget["action_protocol"] == 2
         payload = {"schema": t.SEEDANCE_ONLY_SHOT_ACTION_SCHEMA, "action": action, "request_id": uuid4().hex,
                    "instance": widget["execution_mode_instance"], "revision": widget["execution_mode_state_revision"], **fields}
+        if action == "select":
+            payload.setdefault("project_id", "superwings12")
         result = send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=prop, value=payload, initial_setup=False))
         assert "action" not in node.get_parameter_value(prop)
         if action == "select":
@@ -417,18 +446,32 @@ async def check_only_shot_stock_parameter(engine, t, node):
         prepare.assert_called_once_with(engine)
         req = action("catalog", project_id="superwings12")
         await asyncio.wait_for(read_started.wait(), timeout=1)
-        read_release.set()
-        await asyncio.wait_for(node._hmb_only_shot_catalog_task, timeout=1)
+        node._generation_run_active.set()
+        try:
+            read_release.set()
+            await asyncio.wait_for(node._hmb_only_shot_catalog_task, timeout=1)
+        finally:
+            node._generation_run_active.clear()
         assert response(published, req) == {"request_id": req, "ok": True, "data": fixture}
         assert "action_result" not in node.get_parameter_value(prop)
         stale = action("select", name="e201s002c002__", instance="f" * 32)
         assert not response(published, stale)["ok"] and not node._only_browsed_shot_name()
         chosen = action("select", name="e201s002c002__", node_name="Other Seedance", flow_name="Other Flow")
         assert response(published, chosen) == {"request_id": chosen, "ok": True,
-            "data": {"changed": True, "name": "e201s002c002__"}}
+            "data": {"changed": True, "name": "e201s002c002__", "project_id": "superwings12"}}
         assert node._only_browsed_shot_name() == "e201s002c002__"
-        same = action("select", name="e201s002c002__")
-        assert response(published, same)["ok"]
+        same_revision = node.get_parameter_value(prop)["execution_mode_state_revision"]
+        node._generation_run_active.set()
+        try:
+            same = action("select", name="e201s002c002__", revision=same_revision - 1)
+            assert response(published, same) == {"request_id": same, "ok": True,
+                "data": {"changed": False, "name": "e201s002c002__", "project_id": "superwings12"}}
+            change = action("select", name="e201s003c002__")
+            assert not response(published, change)["ok"]
+        finally:
+            node._generation_run_active.clear()
+        assert node._only_browsed_shot_name() == "e201s002c002__"
+        assert node.get_parameter_value(prop)["execution_mode_state_revision"] == same_revision
         read.assert_awaited_once()
         assert t.ONLY_CGT_CUT_METADATA not in node.metadata
     record("stock_only_shot_parameter_uses_sdk_node_owner_and_local_name", provider_calls=0)
@@ -705,10 +748,145 @@ async def check_only_load_image_path(engine, t, images, node, out):
         assert loader.get_parameter_value("image").value == str(standalone_original)
         assert checked()["reference_images"] == [str(standalone_original)]
 
+        def cold_path_only(path):
+            loader.set_parameter_value("image", None, initial_setup=True)
+            loader.set_parameter_value("path", str(path), initial_setup=True)
+            loader.parameter_output_values.update(path=None, image=None)
+            node.set_parameter_value(child, None, initial_setup=True)
+            node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {}, initial_setup=True)
+            assert not node._has_reference_value(node.get_parameter_value(child))
+            assert not node._has_reference_value(loader.get_parameter_value("image"))
+            assert loader.get_parameter_value("path") == str(path)
+
+        cold_path_only(standalone_original)
+        await node._restore_saved_loader_previews()
+        assert node.get_parameter_value(child) == loader.get_parameter_value("path") == str(standalone_original)
+        assert loader.get_parameter_value("image").value == str(standalone_original)
+        key, = node._local_reference_paths(str(standalone_original))
+        assert node.get_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER)[key] == digest
+        node._prepare_video_references_for_run(checked(), cloud_driver=object())
+        assert upload.call_args.args[1:3] == (content, standalone_original.name)
+
+        cold_path_only(cached)
+        await node._restore_saved_loader_previews()
+        assert not node._has_reference_value(node.get_parameter_value(child))
+        old_key, = node._local_reference_paths(str(cached))
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, {old_key: digest}, initial_setup=True)
+        await node._restore_saved_loader_previews()
+        assert node.get_parameter_value(child) == loader.get_parameter_value("path") == str(standalone_original)
+        assert loader.get_parameter_value("image").value == str(standalone_original)
+        assert checked()["reference_images"] == [str(standalone_original)]
+
+        non_image = standalone_original.with_suffix(".mov")
+        non_image.write_bytes(content)
+        cold_path_only(non_image)
+        await node._restore_saved_loader_previews()
+        assert not node._has_reference_value(node.get_parameter_value(child))
+        assert not node._has_reference_value(loader.get_parameter_value("image"))
+
         send(engine, DeleteConnectionRequest(**edge))
+        cold_path_only(standalone_original)
+        await node._restore_saved_loader_previews()
+        assert not node._has_reference_value(node.get_parameter_value(child))
+        assert not node._has_reference_value(loader.get_parameter_value("image"))
         retained(str(original))
         rejected()
+    record("only_load_image_path_recovers_existing_file_with_empty_cold_target_and_preview", provider_calls=0)
     record("only_load_image_path_exact_source_and_cold_workspace_sibling", provider_calls=0)
+
+
+async def check_only_load_video_path(engine, t, node, out):
+    from griptape.artifacts import VideoUrlArtifact
+    from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes_library.video.load_video import LoadVideo
+
+    schema = LibrarySchema.model_validate_json((STANDARD / "griptape_nodes_library.json").read_bytes())
+    library = LibraryRegistry.get_library(schema.name)
+    definition = next(row for row in schema.nodes if row.class_name == "LoadVideo")
+    library.register_lazy_node_type("LoadVideo", definition.metadata, lambda: LoadVideo)
+    result = send(engine, CreateNodeRequest(node_type="LoadVideo", specific_library_name=schema.name,
+        node_name="Portable video Path wire", initial_setup=True, create_error_proxy_on_failure=False))
+    loader = engine.node_manager.get_node_by_name(result.node_name)
+    child = node.get_parameter_by_name(t.VIDEO_REFERENCES_PARAMETER).add_child_parameter().name
+    edge = dict(source_node_name=loader.name, source_parameter_name="path",
+                target_node_name=node.name, target_parameter_name=child)
+    send(engine, CreateConnectionRequest(**edge, initial_setup=True))
+    node.set_parameter_value("task", t.TASK_VIDEO_EDITING, initial_setup=True)
+    node.set_parameter_value(t.ONLY_PROJECT_PARAMETER, "superwings12", initial_setup=True)
+
+    project = out / "only-video" / "superwings12" / "pipelines" / "shot" / "ai_shot" / "e205s097c001__"
+    source = project / "inputs" / "videos" / "e205_s097c001__Lip.mov"
+    source.parent.mkdir(parents=True)
+    content = b"Selected shot source, with independently checked bytes"
+    source.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    saved = project / "e205s097c001__.py"
+    saved.write_text("# Saved workflow location for this isolated SDK fixture\n", encoding="utf-8")
+    registry = node.workflow.engine.workflow_registry
+    registry.set_file_path(registry.get(node.workflow.workflow_id), saved)
+    old = str(out / "old-workstation" / "staticfiles" / source.name)
+    macro = "{project_dir}/staticfiles/" + source.name
+
+    def retain(authored, *, stored=None, hashes=None):
+        delivered = stored or authored
+        loader.set_parameter_value("path", authored, initial_setup=True)
+        loader.set_parameter_value("video", VideoUrlArtifact(authored), initial_setup=True)
+        loader.parameter_output_values.update(path=delivered, video=VideoUrlArtifact(delivered))
+        node.set_parameter_value(child, delivered, initial_setup=True)
+        node.set_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER, hashes or {}, initial_setup=True)
+        node._hmb_manual_reference_errors = {}
+
+    async def accepted():
+        await node._await_manual_reference_content()
+        references = node._get_list_input(t.VIDEO_REFERENCES_PARAMETER)
+        assert len(references) == 1, references
+        selected = str(node._coerce_reference_value(references[0]))
+        resolved = Path(t._generation_file(selected, node.workflow).resolve()).resolve()
+        assert resolved == source.resolve(), (selected, resolved, source)
+        assert resolved.read_bytes() == content
+        assert digest in node.get_parameter_value(t.ONLY_REFERENCE_DIGESTS_PARAMETER).values()
+
+    async def rejected(expected):
+        try:
+            await node._await_manual_reference_content()
+        except t.LocalReferenceVideoError as exc:
+            assert "VIDEO_REFERENCES[1]" in str(exc) and expected in str(exc), str(exc)
+        else:
+            raise AssertionError("A stale video wire was silently matched to an unverified file")
+
+    retain(str(source), stored=old)
+    await accepted()
+    record("only_load_video_uses_reselected_source_over_stale_child", provider_calls=0)
+
+    retain(old)
+    await accepted()
+    assert not Path(old).exists() and not (project / "staticfiles" / source.name).exists()
+    record("only_load_video_recovers_legacy_workstation_path_from_saved_shot", provider_calls=0)
+
+    alternative = project / "source" / source.name
+    alternative.parent.mkdir()
+    alternative.write_bytes(b"Another take with the same basename")
+    retain(macro, stored=old)
+    await rejected(source.name)
+    old_key, = node._local_reference_paths(old)
+    retain(macro, stored=old, hashes={old_key: digest})
+    await accepted()
+    assert alternative.read_bytes() != content
+    record("only_load_video_requires_saved_content_for_ambiguous_macros_and_aliases", provider_calls=0)
+
+    foreign = source.parent / "e205_s097c005__Lip.mov"
+    foreign.write_bytes(content)
+    retain(str(out / "other-workstation" / "staticfiles" / foreign.name))
+    await rejected(foreign.name)
+    record("only_load_video_does_not_guess_other_shots_from_basename", provider_calls=0)
+
+    # A direct path without the exact native wire must never acquire a loader's source.
+    send(engine, DeleteConnectionRequest(**edge))
+    retain(old)
+    await rejected(source.name)
+    record("only_load_video_does_not_recover_unwired_manual_path", provider_calls=0)
 
 
 def check_connected_only_agent(engine, t, agents, generator):
@@ -767,10 +945,69 @@ def check_connected_only_agent(engine, t, agents, generator):
     record("only_agent_defaults_follow_actual_route_and_preserve_authored_state", model_calls=0)
 
 
+def check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase):
+    from PIL import Image
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+
+    project = out / "image-source-parity" / "superwings12" / "Ai_Ct_image"
+    cases = [(port, status) for port in ("IMAGE_OUT", "path") for status in ("registered", "unregistered")]
+    if phase != "reopen":
+        project.mkdir(parents=True, exist_ok=True)
+        for status in ("registered", "unregistered"):
+            Image.new("RGB", (320, 320)).save(project / f"{status}.png")
+        images._write_asset_manifest_record(project, {"path": "registered.png", "asset_id": "only-parity-fixture",
+            "image_name": "Registered parity source", "image_main_type": "Character", "image_sub_type": "Full Appearance"})
+
+    def native(kind, name):
+        if phase != "reopen":
+            send(engine, CreateNodeRequest(node_type=kind, specific_library_name=schema.name,
+                node_name=name, initial_setup=True, create_error_proxy_on_failure=False))
+        return engine.node_manager.get_node_by_name(name)
+
+    for port, status in cases:
+        source = native("HMBImageLoader", f"Fixture {port} {status} loader")
+        node = native("HMBSeedanceGeneration", f"Fixture {port} {status} generator")
+        path = project / f"{status}.png"
+        if phase != "reopen":
+            source.set_parameter_value(loaders.IMAGE_LOADER_SOURCE, str(path), initial_setup=True)
+            for key, value in {"task": t.TASK_REFERENCE_TO_VIDEO, "prompt": "Animate fixture image.",
+                "duration": 4, "ratio": "16:9", "resolution": "480p", "output_file": f"{port}-{status}.mp4",
+                t.ONLY_PROJECT_PARAMETER: "superwings12"}.items():
+                node.set_parameter_value(key, value, initial_setup=True)
+            select(engine, t, node)
+            assert set_production_code(engine, t, node, production_code_request(t, node, "e901_s001")) == "e901_s001"
+            target = node.get_parameter_by_name("reference_images").add_child_parameter().name
+            send(engine, CreateConnectionRequest(source_node_name=source.name, source_parameter_name=port,
+                target_node_name=node.name, target_parameter_name=target))
+        assert node._hmb_seedance_execution_mode() == "only"
+        params = node._hmb_preflight_parameters(bound=False)
+        assert len(params["reference_images"]) == 1 and Path(node._coerce_reference_value(params["reference_images"][0])) == path
+        selection = node._capture_imageasset_project_selection()
+        params.update(selection["project"], _hmb_generation_mode="only", _hmb_imageasset_project_selection=selection)
+        report = node._hmb_render_preflight_report()
+        assert report["scope"] == "only" and len(report["rows"]) == 1, report
+        if status == "registered":
+            assert report["ok"], report
+            assert node._registered_image_inputs(params)["reference_images"] == [str(path.resolve())]
+        else:
+            assert not report["ok"], report
+            issue, = [item for item in report["rows"][0]["issues"] if item["code"] == "only_image_source_unavailable"]
+            assert "참조 이미지 1 (unregistered.png)" in issue["message"] and str(project) not in issue["message"]
+            try:
+                node._registered_image_inputs(params)
+            except ValueError as error:
+                assert "참조 이미지 1 (unregistered.png)" in str(error)
+            else:
+                raise AssertionError("Unregistered HMB loader source passed execution admission")
+    record(f"only_image_source_preflight_execution_parity_{phase}", combinations=len(cases), provider_calls=0)
+
+
 async def exercise(engine, phase, out):
     t = importlib.import_module("HMBSeedanceGeneration")
     agents = importlib.import_module("HMBAgentLibrary")
     images = importlib.import_module("HMBImageAssetLibrary")
+    loaders = importlib.import_module("HMBImageLoader")
     routing = importlib.import_module("_hmb_shot_routing")
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -779,11 +1016,12 @@ async def exercise(engine, phase, out):
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
     from griptape_nodes.retained_mode.events.execution_events import StartFlowRequest
     schema = register(engine, {"HMBSeedanceGeneration": t, "HMBAgentLibrary": agents,
-                               "HMBImageAssetLibrary": images})
+                               "HMBImageAssetLibrary": images, "HMBImageLoader": loaders})
     engine.event_manager.initialize_queue()
     saved = out / "synthetic-mode-workflow.py"
     expected_file = out / "expected.json"
     with ExitStack() as guards:
+        guards.enter_context(mock.patch.object(images, "PRODUCTION_PROJECTS_ROOT", (out / "image-source-parity").as_posix()))
         if phase != "reopen":
             for key in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile"):
                 guards.enter_context(mock.patch.object(routing, key, lambda *a, **k: False))
@@ -807,10 +1045,11 @@ async def exercise(engine, phase, out):
                     assert node.get_parameter_by_name("duration").ui_options["simple_dropdown"] == list(t.DURATION_STORAGE_CHOICES)
                     node._validate_local_render_preflight()
                 actual = node._hmb_seedance_execution_mode()
+                assert node.get_parameter_by_name(t.ONLY_PROJECT_PARAMETER).hide is True
                 if wanted["intent"]["mode"] == "only":
                     assert actual == "only" and not node._hmb_shot_channel_subscription()["enabled"]
                 else:
-                    assert actual in {"shot", "waiting"} and node._hmb_seedance_requested_shot_identity()["shot_uuid"] == wanted["intent"]["shot_uuid"]
+                    assert actual in {"shot", "only"} and node._hmb_seedance_requested_shot_identity()["shot_uuid"] == wanted["intent"]["shot_uuid"]
                 # First getter is observed before any manual restore/reconcile.
                 first = deepcopy(node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER))
                 observation = dict(node=name, actual_mode=actual,
@@ -825,11 +1064,10 @@ async def exercise(engine, phase, out):
                         assert len(wanted["production_codes"]) == 3
                         record("native_cold_restore_retains_only_and_legacy_metadata", scopes=3)
                 else:
-                    # Actual native source discovery can advance its private
-                    # catalog between two reads. Both first snapshots must keep
-                    # the requested Shot, never report independent Only.
-                    assert first["execution_mode"] in {"shot", "waiting"}, observation
-                    assert first["requested_mode"] == "shot", observation
+                    # A saved target remains recoverable even when this first
+                    # snapshot displays Only while its publisher is unavailable.
+                    assert first["execution_mode"] in {"shot", "only"}, observation
+                    assert first["requested_mode"] == first["execution_mode"], observation
                     assert first["pending_shot"]["shot_uuid"] == wanted["intent"]["shot_uuid"], observation
                 restored.append((node, wanted))
                 record("cold_saved_file_first_getter", node=name, mode=actual,
@@ -854,6 +1092,7 @@ async def exercise(engine, phase, out):
                     assert not node._hmb_shot_channel_subscription()["enabled"]
                 record("cold_natural_restore_settled_exact_mode", node=node.name,
                        mode=node._hmb_seedance_execution_mode(), manual_hook_calls=0)
+            check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
             return
 
         ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="ExplicitOnlySDK"))
@@ -872,10 +1111,22 @@ async def exercise(engine, phase, out):
         source._hmb_initial_catalog_scan_pending = False
         assert source._hmb_shot_channel_subscription()["channel_uuid"] == CHANNEL
         def create(name, mode="only", shot=None):
-            value = {t.SEEDANCE_EXECUTION_MODE_METADATA: intent(t, mode, shot), "preserved_literal": {"OFF": False, "zero": 0, "text": "한글 {literal}"}}
+            value = {"preserved_literal": {"OFF": False, "zero": 0, "text": "한글 {literal}"}}
+            if mode is not None:
+                value[t.SEEDANCE_EXECUTION_MODE_METADATA] = intent(t, mode, shot)
             result = send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration", specific_library_name=schema.name,
                 node_name=name, initial_setup=True, metadata=value, create_error_proxy_on_failure=False))
             return engine.node_manager.get_node_by_name(result.node_name)
+        fresh = create("Fresh Only then native binding", None)
+        assert fresh._hmb_seedance_execution_mode() == "only"
+        assert t._shot_routing._seedance_execution_mode(fresh) == "auto"
+        assert fresh.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
+        fresh._hmb_reconcile_shot_routing(catalog(t))
+        assert fresh._hmb_seedance_execution_mode() == "shot"
+        assert fresh.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
+        fresh._hmb_commit_seedance_mode()
+        fresh._apply_seedance_shot_selection("", fallback_to_available=False)
+        record("fresh_generator_starts_only_and_binds_when_a_real_catalog_arrives")
         only = create("Mode Only")
         configure(t, only, 6)
         only._hmb_clear_shot_routing_catalog()
@@ -905,26 +1156,160 @@ async def exercise(engine, phase, out):
         target._apply_seedance_shot_selection("", fallback_to_available=False)
         request = select(engine, t, only, SHOTS[4]["shot_uuid"])
         assert only._hmb_seedance_execution_mode() == "shot"
+        assert only.get_parameter_by_name("resolution").hide
+        mode = only.get_parameter_by_name("mode")
+        def mode_choices():
+            choices = mode.ui_options["simple_dropdown"]
+            assert any(isinstance(trait, t.Options) and list(trait.choices) == choices for trait in mode._children)
+            return choices
+        assert mode_choices() == ["Normal", "Draft"]
         select(engine, t, only)
         assert only._hmb_seedance_execution_mode() == "only" and authored(t, only) == before
+        assert mode_choices() == ["Normal", "Draft"]
         # Stale request replays the old instance/revision and cannot bind again.
         from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
         send(engine, SetParameterValueRequest(node_name=only.name, parameter_name=t.SEEDANCE_SHOT_WIDGET_PARAMETER, value=request))
         assert only._hmb_seedance_execution_mode() == "only"
         record("native_only_shot_only_and_stale_request", authored_values_preserved=True)
 
+        only.set_parameter_value("resume_generation_id", "", initial_setup=True)
+        only.set_parameter_value("mode", "Normal", initial_setup=True)
+        resolution_parameter = only.get_parameter_by_name("resolution")
+        frame_parameter = only.get_parameter_by_name("return_last_frame")
+        frame_output = only.get_parameter_by_name("last_frame_url")
+        assert frame_parameter._parent.name == "Generation Settings"
+        only.set_parameter_value("return_last_frame", True, initial_setup=True)
+        assert not resolution_parameter.hide
+        for resolution in ("480p", "720p", "1080p", "4k"):
+            send(engine, SetParameterValueRequest(node_name=only.name, parameter_name="resolution", value=resolution))
+            params = only._get_parameters()
+            frame_allowed = resolution in ("1080p", "4k")
+            assert params["resolution"] == resolution
+            assert params["return_last_frame"] is frame_allowed
+            assert frame_parameter.hide is not frame_allowed
+            assert frame_output.hide is not frame_allowed
+        only.set_parameter_value("mode", "Draft", initial_setup=True)
+        assert resolution_parameter.hide
+        only._update_parameter_visibility()
+        assert frame_parameter.hide
+        assert only._get_parameters()["resolution"] == "480p"
+        assert only._get_parameters()["return_last_frame"] is False
+        only.parameter_output_values["last_frame_url"] = t.ImageUrlArtifact("saved-fixture.png")
+        only._update_parameter_visibility()
+        assert frame_parameter.hide and not frame_output.hide
+        del only.parameter_output_values["last_frame_url"]
+
+        final_name = t.DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER
+        final_frame = only.get_parameter_by_name(final_name)
+        previous_preference = only.get_parameter_value(final_name)
+        selected_preference = not bool(previous_preference)
+        child_id = "job-" + "f" * 32
+        phases = (
+            ({"final_available": True}, True),
+            ({"final_busy": True}, False),
+            ({"finals_by_resolution": {"1080p": "running", "4k": "available"},
+              "final_task_id": child_id, "final_available": True}, False),
+            ({"final_state": "unknown", "final_task_id": child_id}, False),
+            ({"final_state": "completed", "final_task_id": child_id}, False),
+            ({"finals_by_resolution": {"1080p": "completed", "4k": "available"},
+              "final_task_id": child_id, "final_available": True}, True),
+        )
+        for state, editable in phases:
+            with mock.patch.object(only, "_draft_ui_state", return_value={"source_completed": True, **state}):
+                only._sync_seedance_shot_widget()
+                assert not final_frame.hide and final_frame.settable is editable
+                if editable:
+                    send(engine, SetParameterValueRequest(node_name=only.name, parameter_name=final_name,
+                                                          value=selected_preference))
+                else:
+                    update = engine.handle_request(SetParameterValueRequest(node_name=only.name,
+                        parameter_name=final_name, value=previous_preference, broadcast_result=False))
+                    assert not update.succeeded()
+                assert only.get_parameter_value(final_name) == selected_preference
+        only.set_parameter_value(final_name, previous_preference, initial_setup=True)
+        only._sync_seedance_shot_widget()
+        assert final_frame.hide and not only._get_parameters()["return_last_frame"]
+        record("native_only_final_frame_stays_visible_and_frozen_until_next_available_target", provider_calls=0)
+        # An older save or a connected resolution can still contain 4K.
+        only.set_parameter_value("resolution", "4k", initial_setup=True)
+        with mock.patch.object(only, "_has_incoming_parameter_connection",
+                               side_effect=lambda name: name == "resolution"):
+            send(engine, SetParameterValueRequest(node_name=only.name, parameter_name="resolution", value="1080p"))
+        assert only.get_parameter_value("mode") == "Draft" and resolution_parameter.hide
+        assert only._get_parameters()["resolution"] == "480p"
+        only.set_parameter_value("mode", "Normal", initial_setup=True)
+        assert not resolution_parameter.hide
+        assert only._get_parameters()["resolution"] == "1080p"
+        only.set_parameter_value("mode", "Draft", initial_setup=True)
+        only.set_parameter_value("return_last_frame", False, initial_setup=True)
+        only.set_parameter_value("resume_generation_id", before["values"]["resume_generation_id"], initial_setup=True)
+        record("draft_resolution_stays_hidden_and_480p_after_native_resolution_replay",
+               hidden_in_draft=True, normal_choices=4, provider_calls=0)
+        for param, value in (("mode", "Final"), ("draft_action", t.DRAFT_ACTION_FINAL)):
+            try:
+                only.set_parameter_value(param, value)
+            except ValueError as error:
+                assert str(error) == t.ONLY_DRAFT_FINAL_DISABLED
+            else:
+                raise AssertionError("An Only node accepted a new Final action")
+        only.set_parameter_value("draft_action", t.DRAFT_ACTION_FINAL, initial_setup=True)
+        assert only.get_parameter_value("mode") == "Draft"
+        assert not only._draft_ui_state()["final_visible"]
+        resume = before["values"]["resume_generation_id"]
+        assert only._get_parameters()["resume_generation_id"] == resume
+        only.set_parameter_value("resume_generation_id", "", initial_setup=True)
+        try:
+            only._get_parameters()
+        except ValueError as error:
+            assert str(error) == t.ONLY_DRAFT_FINAL_DISABLED
+        else:
+            raise AssertionError("Restoring an old Only Final could start a new render")
+        for param in ("draft_action", "resolution", "resume_generation_id"):
+            only.set_parameter_value(param, before["values"][param], initial_setup=True)
+        record("native_only_normal_and_draft_keep_choices_old_final_is_retrieval_only", provider_calls=0)
+
         node = generators[0]
         preserved = authored(t, node)
+        previous_frame_settings = {
+            key: node.get_parameter_value(key)
+            for key in ("draft_action", "resolution", "resume_generation_id", "return_last_frame")
+        }
+        node.set_parameter_value("resume_generation_id", "", initial_setup=True)
+        node.set_parameter_value("return_last_frame", True, initial_setup=True)
+        node.set_parameter_value("mode", "Normal", initial_setup=True)
+        bound_frame_parameter = node.get_parameter_by_name("return_last_frame")
+        final_frame_parameter = node.get_parameter_by_name(t.DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER)
+        assert bound_frame_parameter._parent.name == "Generation Settings"
+        assert final_frame_parameter._parent.name == "Generation Settings"
+        for resolution, frame_allowed in (("720p", False), ("1080p", True), ("4k", True)):
+            send(engine, SetParameterValueRequest(node_name=node.name, parameter_name="resolution", value=resolution))
+            assert bound_frame_parameter.hide is not frame_allowed
+            assert node._get_parameters()["return_last_frame"] is frame_allowed
+        send(engine, SetParameterValueRequest(node_name=node.name, parameter_name="mode", value="Draft"))
+        assert bound_frame_parameter.hide and final_frame_parameter.hide
+        assert not node._get_parameters()["return_last_frame"]
+        with mock.patch.object(node, "_draft_ui_state", return_value={"source_completed": True, "final_available": True}):
+            node._sync_seedance_shot_widget()
+            assert bound_frame_parameter.hide and not final_frame_parameter.hide
+        node._sync_seedance_shot_widget()
+        assert final_frame_parameter.hide
+        for key, value in previous_frame_settings.items():
+            node.set_parameter_value(key, value, initial_setup=True)
+        assert authored(t, node) == preserved
+        record("native_bound_generation_last_frame_follows_output_resolution", provider_calls=0)
         wanted = node._hmb_seedance_requested_shot_identity()["shot_uuid"]
         node._hmb_clear_shot_routing_catalog()
-        assert node._hmb_seedance_execution_mode() == "waiting" and not node._draft_only_mode()
+        assert node._hmb_seedance_execution_mode() == "only" and node._draft_only_mode()
+        assert node._hmb_seedance_routing_mode() == "waiting"
+        assert node.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
         altered = [dict(row, shot_uuid="44444444-4444-4444-8444-444444444444") if row["shot_uuid"] == wanted else row for row in SHOTS]
         node._hmb_reconcile_shot_routing(catalog(t, shots=altered, generation=2))
-        assert node._hmb_seedance_execution_mode() == "waiting"
+        assert node._hmb_seedance_routing_mode() == "waiting"
         node._hmb_reconcile_shot_routing(catalog(t, channel=PUBLISHER, generation=3))
-        assert node._hmb_seedance_execution_mode() == "waiting" and node._hmb_seedance_requested_shot_identity()["shot_uuid"] == wanted
+        assert node._hmb_seedance_routing_mode() == "waiting" and node._hmb_seedance_requested_shot_identity()["shot_uuid"] == wanted
         node._hmb_reconcile_shot_routing(catalog(t, generation=4, shots=[dict(row, name="Renamed exact UUID") if row["shot_uuid"] == wanted else row for row in SHOTS]))
         assert node._hmb_seedance_execution_mode() == "shot" and node._shot_identity()["shot_uuid"] == wanted
+        assert node.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
         assert node._shot_identity()["shot_name"] == "Renamed exact UUID" and authored(t, node) == preserved
         record("waiting_new_uuid_and_foreign_channel_rejected_exact_uuid_restored")
 
@@ -936,18 +1321,18 @@ async def exercise(engine, phase, out):
         legacy.metadata.pop(t.SEEDANCE_EXECUTION_MODE_METADATA)
         without_five = SHOTS[:4]
         legacy._hmb_reconcile_shot_routing(catalog(t, shots=without_five, generation=2))
-        assert legacy._hmb_seedance_execution_mode() == "waiting"
+        assert legacy._hmb_seedance_routing_mode() == "waiting" and legacy._hmb_seedance_execution_mode() == "only"
         assert legacy._hmb_seedance_requested_shot_identity()["shot_uuid"] == SHOTS[4]["shot_uuid"]
         assert legacy.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]["mode"] == "shot"
         replacement = [*without_five, dict(SHOTS[4], shot_uuid="55555555-5555-4555-8555-555555555555")]
         legacy._hmb_reconcile_shot_routing(catalog(t, shots=replacement, generation=3))
-        assert legacy._hmb_seedance_execution_mode() == "waiting"
+        assert legacy._hmb_seedance_routing_mode() == "waiting"
         legacy._hmb_reconcile_shot_routing(catalog(t, generation=4))
         assert legacy._shot_identity()["shot_uuid"] == SHOTS[4]["shot_uuid"]
         legacy._hmb_reconcile_shot_routing(catalog(t, shots=without_five, generation=5))
         record("legacy_missing_shot_keeps_exact_durable_owner_and_rejects_same_number_new_uuid")
 
-        # Preserve waiting bindings across native save; they must not open as Only.
+        # Preserve unavailable bindings across save so the exact Shot can return.
         node._hmb_clear_shot_routing_catalog()
         automatic = create("Project Only Auto audio")
         saved_intent = automatic.metadata.pop(t.SEEDANCE_EXECUTION_MODE_METADATA)
@@ -971,6 +1356,7 @@ async def exercise(engine, phase, out):
         expected = {n.name: dict(intent=deepcopy(n.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]),
             literal=deepcopy(n.metadata["preserved_literal"]), authored=authored(t, n),
             production_codes=deepcopy(n.metadata.get(t.PRODUCTION_SHOT_CODES_METADATA, {}))) for n in all_nodes}
+        check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
         await asend(engine, SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=serialized,
             file_name=saved.stem, file_path=str(saved), display_name="Offline explicit-mode fixture"))
@@ -1073,6 +1459,7 @@ async def exercise(engine, phase, out):
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
         await check_only_load_image_path(engine, t, images, create("Direct Load Image Path"), out)
+        await check_only_load_video_path(engine, t, create("Direct Load Video Path"), out)
 
 
 def run_phase(phase, out, *, workspace=None, exercise_flow=None, use_standard=True, expected_cases=()):

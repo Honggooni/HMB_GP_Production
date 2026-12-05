@@ -30,6 +30,90 @@ try{
  assert.equal(await page.locator('[data-finish-shot]').count(),5);assert.equal(await page.locator('.hmb-finish-look__content').count(),1);
  assert.equal(await page.locator('[data-shot-selector]').isVisible(),false);assert.equal(await page.locator('[data-finish-step]').count(),11);
  assert.equal(await page.evaluate(()=>Object.values(widget.HMB_FINISH_LOOK_STEPS).reduce((total,list)=>total+list.length,0)),62);
+ const retained=await page.evaluate(()=>{
+   const fixture=document.createElement('div'),style=document.createElement('style');
+   fixture.id='finish-view-regression';fixture.style.width='980px';
+   style.textContent='#finish-view-regression .hmb-finish-look__scroll{height:140px!important;min-height:0!important}';
+   document.head.append(style);document.body.append(fixture);
+   const changes=[];
+   const authored=structuredClone(initial);
+   const liveProps={value:authored,onChange:value=>changes.push(value)};
+   const live=widget.default(fixture,liveProps);
+   const scrollSelector='.hmb-finish-look__scroll';
+   const sliderSelector='[data-finish-step="beauty.brightness"]';
+   const root=fixture.querySelector('.hmb-finish-look');
+   const scroll=fixture.querySelector(scrollSelector),slider=fixture.querySelector(sliderSelector);
+   const scrollTop=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+   const scrollLeft=Object.getOwnPropertyDescriptor(Element.prototype,'scrollLeft');
+   const active=Object.getOwnPropertyDescriptor(Document.prototype,'activeElement');
+   const create=document.createElement;
+   let reads={top:0,left:0,focus:0,templates:0};
+   const track=element=>{
+     Object.defineProperties(element,{
+       scrollTop:{get(){reads.top++;return scrollTop.get.call(this);},set(value){scrollTop.set.call(this,value);}},
+       scrollLeft:{get(){reads.left++;return scrollLeft.get.call(this);},set(value){scrollLeft.set.call(this,value);}},
+     });
+   };
+   try {
+     track(scroll);
+     Object.defineProperty(document,'activeElement',{configurable:true,get(){reads.focus++;return active.get.call(this);}});
+     document.createElement=function(tag,...args){if(tag==='template')reads.templates++;return create.call(this,tag,...args);};
+     slider.focus({preventScroll:true});scroll.scrollTop=80;
+     const stableOffset=scrollTop.get.call(scroll);
+     reads={top:0,left:0,focus:0,templates:0};
+     for(let i=0;i<12;i++){
+       authored.shot={channel_uuid:'channel',...catalog.shots[i%5]};
+       authored.finish_look.beauty.brightness=i%2===0 ? 1 : 1.2;
+       live.update({...liveProps,value:structuredClone(authored)});
+     }
+     const stable={reads:{...reads},sameRoot:fixture.querySelector('.hmb-finish-look')===root,
+       sameScroll:fixture.querySelector(scrollSelector)===scroll,focused:active.get.call(document)===slider,
+       offset:scrollTop.get.call(scroll),expectedOffset:stableOffset,value:slider.value,
+       expectedValue:String(widget.hmbFinishLookStepIndex('beauty.brightness',1.2)),
+       selected:fixture.querySelector('[aria-pressed="true"]').getAttribute('data-finish-shot')};
+     reads={top:0,left:0,focus:0,templates:0};
+     authored.language='en';
+     live.update({...liveProps,value:structuredClone(authored)});
+     const chrome={reads:{...reads},sameScroll:fixture.querySelector(scrollSelector)===scroll,
+       focused:active.get.call(document)===slider,offset:scrollTop.get.call(scroll),
+       language:root.getAttribute('data-language')};
+     // Simulate a host-owned element change so the morph must recreate the scroller.
+     const old=create.call(document,'aside');old.className=scroll.className;
+     old.append(...scroll.childNodes);scroll.replaceWith(old);
+     track(old);slider.focus({preventScroll:true});old.scrollTop=96;
+     const previousOffset=scrollTop.get.call(old);
+     reads={top:0,left:0,focus:0,templates:0};
+     authored.finish_look.beauty.brightness=1;
+     live.update({...liveProps,value:structuredClone(authored)});
+     const next=fixture.querySelector(scrollSelector),newSlider=fixture.querySelector(sliderSelector);
+     const replaced={reads:{...reads},scrollerReplaced:next!==old,focusRestored:active.get.call(document)===newSlider,
+       offset:scrollTop.get.call(next),previousOffset};
+     newSlider.value='0';newSlider.dispatchEvent(new Event('change',{bubbles:true}));
+     return {stable,chrome,replaced,published:changes.at(-1)?.finish_look.beauty.brightness,
+       expectedPublished:widget.HMB_FINISH_LOOK_STEPS['beauty.brightness'][0].value};
+   } finally {
+     document.createElement=create;delete document.activeElement;
+     live.cleanup();fixture.remove();style.remove();
+   }
+ });
+ assert.deepEqual(retained.stable.reads,{top:0,left:0,focus:0,templates:0});
+ assert.ok(retained.stable.sameRoot&&retained.stable.sameScroll&&retained.stable.focused);
+ assert.ok(retained.stable.expectedOffset>0);
+ assert.equal(retained.stable.offset,retained.stable.expectedOffset);
+ assert.equal(retained.stable.value,retained.stable.expectedValue);
+ assert.equal(retained.stable.selected,'uuid-2');
+ assert.deepEqual(retained.chrome.reads,{top:0,left:0,focus:0,templates:1});
+ assert.ok(retained.chrome.sameScroll&&retained.chrome.focused);
+ assert.equal(retained.chrome.offset,retained.stable.expectedOffset);
+ assert.equal(retained.chrome.language,'en');
+ assert.equal(retained.replaced.reads.top,1);
+ assert.equal(retained.replaced.reads.left,1);
+ assert.equal(retained.replaced.reads.templates,1);
+ assert.ok(retained.replaced.scrollerReplaced&&retained.replaced.focusRestored);
+ assert.equal(retained.replaced.offset,retained.replaced.previousOffset);
+ assert.equal(retained.published,retained.expectedPublished);
+ receipt.retained_update=retained;
+ receipt.cases.push('twelve authored host updates retain the editor without viewport reads or template parsing; changed chrome and replaced scroller preserve focus, scroll and editing');
  await page.evaluate(()=>{
    const shot={channel_uuid:"channel",shot_uuid:"uuid-1"};
    controller.update({...props,value:{...initial,shot_edit_locks:[shot]}});

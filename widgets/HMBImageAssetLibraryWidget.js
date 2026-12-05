@@ -1434,7 +1434,8 @@ export function hmbRelocateImageProjectPath(value) {
     const parts = path.slice(prefix.length).replace(/^\/+|\/+$/g, "").split("/");
     if (!parts[0]) return PRODUCTION_PROJECTS_ROOT;
     if (parts.some((part) => part === "." || part === "..")) return text;
-    return [PRODUCTION_PROJECTS_ROOT, parts[0], "Ai_Ct_image", ...parts.slice(1)].join("/");
+    const assetStart = parts[1]?.toLowerCase() === "ai_ct_image" ? 2 : 1;
+    path = [PRODUCTION_PROJECTS_ROOT, parts[0], "Ai_Ct_image", ...parts.slice(assetStart)].join("/");
   }
   if (path.includes("://") || path.split("/").some((part) => part === "." || part === "..")) return text;
   const alias = [PREVIOUS_PROJECTS_ROOT, PRODUCTION_PROJECTS_ROOT].find(root =>
@@ -3675,19 +3676,17 @@ function isUserImportFolder(value) {
   );
 }
 
-function assetSearchText(asset) {
-  return [
-    asset.asset_id,
-    asset.image_name,
-    asset.relative_path,
-    asset.image_main_type,
-    asset.image_sub_type,
-  ].map((value) => clean(value).toLowerCase()).join("\n");
-}
+const imageAssetSearchWords = new WeakMap();
 
-function assetMatchesSearch(asset, search) {
-  const needle = String(search || "").trim().toLowerCase();
-  return !needle || assetSearchText(asset).includes(needle);
+function assetSearchText(asset) {
+  const {asset_id, image_name, relative_path, image_main_type, image_sub_type} = asset;
+  const previous = imageAssetSearchWords.get(asset);
+  if (previous && previous.asset_id === asset_id && previous.image_name === image_name && previous.relative_path === relative_path
+    && previous.image_main_type === image_main_type && previous.image_sub_type === image_sub_type) return previous.text;
+  const text = [asset_id, image_name, relative_path, image_main_type, image_sub_type]
+    .map((value) => clean(value).toLowerCase()).join("\n");
+  imageAssetSearchWords.set(asset, {asset_id, image_name, relative_path, image_main_type, image_sub_type, text});
+  return text;
 }
 
 const IMAGE_ASSET_SCROLL_SELECTORS = [".tree", ".asset-scroll", ".shot-stack", ".tray-scroll", ".asset-passport"];
@@ -3817,27 +3816,30 @@ function restoreImageAssetUi(container, state, memory) {
   }
 }
 
+const IMAGE_ASSET_DOM_KEY_ATTRIBUTES = [
+  "data-asset-key",
+  "data-selected-key",
+  "data-compact-asset-key",
+  "data-hmb-native-identity",
+  "data-hmb-native-actions",
+  "data-image-bash-instance",
+  "data-image-bash-panel",
+  "data-hmb-catalog-grid",
+  "data-compact-shot-row",
+  "data-shot-uuid",
+  "data-folder-key",
+  "data-registration-backdrop",
+  "data-refresh-review-backdrop",
+  "data-hier-member",
+  "data-hier-cgt-task",
+  "data-hier-cgt-scroll",
+  "data-hier-selected-scroll",
+  "id",
+];
+
 function imageAssetDomKey(node) {
   if (!node || node.nodeType !== 1) return "";
-  for (const attribute of [
-    "data-hmb-native-identity",
-    "data-hmb-native-actions",
-    "data-image-bash-instance",
-    "data-image-bash-panel",
-    "data-asset-key",
-    "data-selected-key",
-    "data-compact-shot-row",
-    "data-compact-asset-key",
-    "data-shot-uuid",
-    "data-folder-key",
-    "data-registration-backdrop",
-    "data-refresh-review-backdrop",
-    "data-hier-member",
-    "data-hier-cgt-task",
-    "data-hier-cgt-scroll",
-    "data-hier-selected-scroll",
-    "id",
-  ]) {
+  for (const attribute of IMAGE_ASSET_DOM_KEY_ATTRIBUTES) {
     if (!node.hasAttribute?.(attribute)) continue;
     return `${node.tagName}:${attribute}:${node.getAttribute(attribute) || ""}`;
   }
@@ -3845,20 +3847,24 @@ function imageAssetDomKey(node) {
 }
 
 function hmbSyncImageAssetAttributes(current, desired) {
-  const desiredNames = new Set(Array.from(desired.attributes || []).map((item) => item.name));
-  Array.from(current.attributes || []).forEach((item) => {
+  const currentAttributes = current.attributes;
+  const desiredAttributes = desired.attributes;
+  // Attribute collections are live. Remove backward so the next index still
+  // refers to the same attribute without taking an array snapshot.
+  for (let index = currentAttributes.length - 1; index >= 0; index -= 1) {
+    const { name } = currentAttributes[index];
+    if (desired.hasAttribute(name)) continue;
     if (
-      item.name === "src"
+      name === "src"
       && current.matches?.("img[data-hmb-compact-src]")
       && desired.matches?.("img[data-hmb-compact-src]")
-    ) return;
-    if (!desiredNames.has(item.name)) current.removeAttribute?.(item.name);
-  });
-  Array.from(desired.attributes || []).forEach((item) => {
-    if (current.getAttribute?.(item.name) !== item.value) {
-      current.setAttribute?.(item.name, item.value);
-    }
-  });
+    ) continue;
+    current.removeAttribute(name);
+  }
+  for (let index = 0, count = desiredAttributes.length; index < count; index += 1) {
+    const { name, value } = desiredAttributes[index];
+    if (current.getAttribute(name) !== value) current.setAttribute(name, value);
+  }
   if ("disabled" in current && current.disabled !== desired.disabled) current.disabled = Boolean(desired.disabled);
   if ("checked" in current && current.checked !== desired.checked) current.checked = Boolean(desired.checked);
   if (
@@ -3892,15 +3898,21 @@ export function hmbPatchImageAssetElement(current, desired) {
     return true;
   }
   if (current.nodeType !== 1 || current.tagName !== desired.tagName) return false;
+  // The catalog patches its bounded page independently of the surrounding
+  // widget. An empty slot in the widget template owns only the grid shell.
+  if (current.hasAttribute?.("data-hmb-catalog-grid") && desired.hasAttribute?.("data-hmb-catalog-grid")
+    && !desired.firstChild) return true;
   if (current.matches?.("[data-hmb-native-identity],[data-hmb-native-actions]")
     && desired.matches?.("[data-hmb-native-identity],[data-hmb-native-actions]")) return true;
   if (current.matches?.("[data-hier-drag-handle]") && desired.matches?.("[data-hier-drag-handle]")) return true;
   const hierarchyPanel = "[data-hier-cgt],[data-hier-name-preview]";
   if (current.matches?.(hierarchyPanel) && desired.matches?.(hierarchyPanel) && !desired.firstChild) return true;
+  // Catalog cards have no live form values. Compare the mounted card instead
+  // of just its template so independent selection and thumbnail updates count.
+  const catalogCard = desired.hasAttribute?.("data-asset-key");
+  if (catalogCard && current.isEqualNode?.(desired)) return true;
   hmbSyncImageAssetAttributes(current, desired);
-  // Cards have no live input values. Once the selection attributes are
-  // synchronized, the browser can compare unchanged descendants at once.
-  if (desired.hasAttribute?.("data-asset-key") && current.isEqualNode?.(desired)) return true;
+  if (catalogCard && current.isEqualNode?.(desired)) return true;
 
   hmbPatchImageAssetChildren(current, Array.from(desired.childNodes || []));
   // Option nodes are retained by position. Updating their values/selected
@@ -4109,6 +4121,15 @@ function assetThumbnailHtml(asset, state) {
   `;
 }
 
+function hmbImageAssetCanDragOriginal(asset) {
+  const id = asset?.asset_library_id;
+  if (typeof id !== "string" || !/^[0-9a-f]{24}$/.test(id)
+      || asset.source_uid !== `project:${id}` || typeof asset.relative_path !== "string") return false;
+  const relative = asset.relative_path.replace(/^site:site-[0-9a-f]{32}\//, "");
+  return Boolean(relative) && !relative.startsWith("/") && !/[:\\]/.test(relative)
+    && !relative.split("/").some(part => !part || part === "." || part === "..");
+}
+
 function renderAssetCard(asset, selectedCount, search, state, shot = activeImageAssetShot(state)) {
   const dimensions = asset.width && asset.height
     ? `${asset.width} × ${asset.height}`
@@ -4127,15 +4148,18 @@ function renderAssetCard(asset, selectedCount, search, state, shot = activeImage
     ? unclassified
     : imageAssetTaxonomyLabel(state, asset.image_main_type) || unclassified;
   const subUnassigned = imageAssetText(state, "sub_unassigned");
+  const subTypeLabel = imageAssetTaxonomyLabel(state, asset.image_sub_type) || subUnassigned;
   const extension = (asset.extension || ".img").replace(".", "").toUpperCase() || "IMG";
   const location = imageFolderDisplayPath(state, asset.relative_path || asset.media_ref_kind);
+  const searchText = assetSearchText(asset);
   return `
     <article class="asset-card ${selectedForShot ? "selected" : ""} ${selectionBlocked ? "selection-blocked" : ""} ${selectable ? "" : "unregistered"}"
       data-asset-key="${escapeHtml(asset.asset_library_id)}"
       data-asset-registered="${asset.registered ? "1" : "0"}"
-      data-search-text="${escapeHtml(assetSearchText(asset))}"
+      data-search-text="${escapeHtml(searchText)}"
       data-selection-disabled="${selectionBlocked ? "1" : "0"}"
-      ${assetMatchesSearch(asset, search) ? "" : "hidden"}
+      ${hmbImageAssetCanDragOriginal(asset) ? 'draggable="true"' : ""}
+      ${!search || searchText.includes(search) ? "" : "hidden"}
       role="${selectable ? "button" : "group"}" tabindex="0" ${selectable ? `aria-pressed="${selectedForShot ? "true" : "false"}"` : ""}
       title="${escapeHtml(cardTitle)}">
       ${assetThumbnailHtml(asset, state)}
@@ -4149,7 +4173,7 @@ function renderAssetCard(asset, selectedCount, search, state, shot = activeImage
         </div>
         <div class="asset-meta">
           <b title="${escapeHtml(imageAssetText(state, "main_type"))}: ${escapeHtml(sourceTypeLabel)}">${escapeHtml(sourceTypeLabel)}</b>
-          <span title="${escapeHtml(imageAssetText(state, "sub_type"))}: ${escapeHtml(imageAssetTaxonomyLabel(state, asset.image_sub_type) || subUnassigned)}">${escapeHtml(imageAssetTaxonomyLabel(state, asset.image_sub_type) || subUnassigned)}</span>
+          <span title="${escapeHtml(imageAssetText(state, "sub_type"))}: ${escapeHtml(subTypeLabel)}">${escapeHtml(subTypeLabel)}</span>
           <span class="asset-location" title="${escapeHtml(`${dimensions} · ${location}`)}">${escapeHtml(dimensions)} · ${escapeHtml(location)}</span>
         </div>
       </div>
@@ -4166,7 +4190,9 @@ export function hmbImageAssetCatalogWindow(
   if(page && page.source_view === imageAssetCatalogView(state)){const byId=new Map(state.assets.map(asset=>[asset.asset_library_id,asset]));return {
     matches:{length:page.total},rendered:page.asset_library_ids.map(id=>byId.get(id)).filter(Boolean),
     offset:page.offset,limit:page.limit};}
-  const matches = folderAssets(state).filter((asset) => assetMatchesSearch(asset, state.search));
+  const assets = folderAssets(state);
+  const search = String(state.search || "").trim().toLowerCase();
+  const matches = search ? assets.filter(asset => assetSearchText(asset).includes(search)) : assets;
   const boundedLimit = Math.min(
     IMAGE_ASSET_RENDER_WINDOW,
     Math.max(1, Math.floor(Number(limit) || IMAGE_ASSET_RENDER_WINDOW)),
@@ -4226,12 +4252,16 @@ export function hmbImageAssetThumbnailRequestIds(
   // priority. The scheduler uses 12 items for its first response, then drains
   // the remainder through 64-item post-paint batches.
   const workspaceAssets = hmbImageBashWorkspaceAssets(canonical).map(row => row.asset).filter(Boolean);
-  const candidates = options.includeCatalog === false
-    ? [...selectedAssets(canonical), ...workspaceAssets, ...visible]
-    : [...selectedAssets(canonical), ...workspaceAssets, ...visible, ...canonical.assets];
+  const groups = [selectedAssets(canonical), workspaceAssets];
+  if (options.viewportIds?.size) groups.push(visible.filter(asset => options.viewportIds.has(asset.asset_library_id)));
+  groups.push(visible);
+  if (options.includeCatalog !== false) groups.push(canonical.assets);
+  const batchSize = Math.min(IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH,
+    Math.max(1, Number.parseInt(options.batchSize, 10) || IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH));
+  const result = [];
   const seen = new Set();
-  return candidates
-    .filter((asset) => {
+  for (const assets of groups) {
+    for (const asset of assets) {
       const key = clean(asset?.asset_library_id);
       // The project catalog can legitimately contain source_kind="user"
       // assets after they are registered into its User folder. Eligibility is
@@ -4240,16 +4270,13 @@ export function hmbImageAssetThumbnailRequestIds(
       // remain browser-owned instead of entering backend hydration.
       const persistedProjectAsset = Number(asset?.import_index || 0) === 0
         && Boolean(clean(asset?.relative_path));
-      return key
-        && persistedProjectAsset
-        && !imageSource(asset)
-        && !options.excludeIds?.has(key)
-        && !seen.has(key)
-        && seen.add(key);
-    })
-    .map((asset) => clean(asset.asset_library_id))
-    .slice(0, Math.min(IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH,
-      Math.max(1, Number.parseInt(options.batchSize, 10) || IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH)));
+      if (!key || !persistedProjectAsset || options.excludeIds?.has(key) || seen.has(key) || imageSource(asset)) continue;
+      seen.add(key);
+      result.push(key);
+      if (result.length === batchSize) return result;
+    }
+  }
+  return result;
 }
 
 function imageAssetThumbnailRequestTracking(container, state) {
@@ -4865,6 +4892,7 @@ export function hmbScheduleImageAssetThumbnailRequest(
       options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
       options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
       { ...options, excludeIds: currentTracking.requested,
+        viewportIds: options.includeWindow === false ? null : hmbImageAssetViewportIds(container),
         batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
           ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
     );
@@ -4965,6 +4993,29 @@ function imageAssetBrowseKey(state) {
   return JSON.stringify([imageAssetThumbnailRuntimeId(state), state.project_uid, state.project_root]);
 }
 
+function hmbImageAssetViewportIds(container) {
+  const scroll = container.querySelector?.("[data-asset-scroll]");
+  if (!scroll?.getBoundingClientRect) return null;
+  const viewport = scroll.getBoundingClientRect();
+  if (!viewport.height) return null;
+  const cards = Array.from(container.__hmbImageAssetCardByLibraryId || []).filter(([, card]) => !card.hidden);
+  // The CSS grid keeps cards in row order. Locate the viewport edges only when
+  // a real hydration batch is about to run, without measuring the whole page.
+  const boundary = (outside) => {
+    let first = 0;
+    let end = cards.length;
+    while (first < end) {
+      const middle = first + Math.floor((end - first) / 2);
+      if (outside(cards[middle][1].getBoundingClientRect())) first = middle + 1;
+      else end = middle;
+    }
+    return first;
+  };
+  const first = boundary(bounds => bounds.bottom <= viewport.top);
+  const end = boundary(bounds => bounds.top < viewport.bottom);
+  return new Set(cards.slice(first, end).map(([key]) => key));
+}
+
 function imageAssetGridVisible(container, state) {
   return Boolean(state.my_upload_only || clean(state.search) || state.selected_folder_path || state.selected_source_view !== "project"
     || container?.__hmbImageAssetBrowseKey === imageAssetBrowseKey(state));
@@ -4984,9 +5035,10 @@ function hmbImageAssetGridContents(
   const windowed = hmbImageAssetCatalogWindow(state, limit, offset);
   const shot = activeImageAssetShot(state);
   const selectedCount = imageAssetShotAssets(state, shot).length;
+  const search = String(state.catalog_page?.query ?? state.search ?? "").trim().toLowerCase();
   const cards = windowed.rendered.map((asset) => ({
     key: asset.asset_library_id,
-    markup: renderAssetCard(asset, selectedCount, state.catalog_page?.query ?? state.search, state, shot).trim(),
+    markup: renderAssetCard(asset, selectedCount, search, state, shot).trim(),
   }));
   const empty = windowed.matches.length
     ? ""
@@ -5018,22 +5070,32 @@ function hmbPatchImageAssetGrid(grid, ownerDocument, contents) {
   // against them even when the markup matches, as selection and thumbnails
   // can also update a mounted card independently.
   const previous = imageAssetGridCardTemplates.get(grid);
-  const changed = contents.cards.filter((card) => previous?.get(card.key)?.markup !== card.markup);
-  const template = ownerDocument.createElement("template");
-  template.innerHTML = changed.map((card) => card.markup).join("") + contents.footer;
-  const parsed = Array.from(template.content.childNodes);
-  template.content.replaceChildren();
+  const templates = previous?.cards || new Map();
+  const changed = contents.cards.filter((card) => templates.get(card.key)?.markup !== card.markup);
+  const footerChanged = previous?.footer !== contents.footer;
+  let parsed = [];
+  if (changed.length || footerChanged) {
+    const template = ownerDocument.createElement("template");
+    template.innerHTML = changed.map((card) => card.markup).join("") + (footerChanged ? contents.footer : "");
+    parsed = Array.from(template.content.childNodes);
+    template.content.replaceChildren();
+  }
   const updates = new Map(changed.map((card, index) => [card.key, { markup: card.markup, element: parsed[index] }]));
-  const visible = new Map(contents.cards.map((card) => [card.key, updates.get(card.key) || previous?.get(card.key)]));
-  hmbPatchImageAssetChildren(grid, [
-    ...contents.cards.map((card) => visible.get(card.key).element),
-    ...parsed.slice(changed.length),
-  ]);
-  imageAssetGridCardTemplates.set(grid, visible);
+  const desired = contents.cards.map((card) => {
+    const entry = updates.get(card.key) || templates.get(card.key);
+    templates.delete(card.key);
+    templates.set(card.key, entry);
+    return entry.element;
+  });
+  // A search refinement can hide cards still needed by the next keystroke.
+  // Retain only two pages of inert templates and always check their markup.
+  while (templates.size > IMAGE_ASSET_RENDER_WINDOW * 2) templates.delete(templates.keys().next().value);
+  const footerNodes = footerChanged ? parsed.slice(changed.length) : previous.footerNodes;
+  hmbPatchImageAssetChildren(grid, [...desired, ...footerNodes]);
+  imageAssetGridCardTemplates.set(grid, { cards: templates, footer: contents.footer, footerNodes });
 }
 
-export function hmbReconcileImageAssetCatalog(container, state, options = {}) {
-  if(hmbRequestImageAssetCatalogPage(container,state,options.offset ?? container?.__hmbImageAssetRenderOffset ?? 0))return {pending:true};
+function hmbPaintImageAssetCatalog(container, state, options = {}) {
   const grid = container?.querySelector?.(".asset-grid");
   const ownerDocument = grid?.ownerDocument || container?.ownerDocument
     || (typeof document !== "undefined" ? document : null);
@@ -5049,10 +5111,18 @@ export function hmbReconcileImageAssetCatalog(container, state, options = {}) {
     0,
     Math.floor(Number(options.offset ?? container.__hmbImageAssetRenderOffset) || 0),
   );
-  container.__hmbImageAssetRenderLimit = limit;
   const rendered = hmbImageAssetGridContents(state, limit, offset, imageAssetGridVisible(container, state));
-  container.__hmbImageAssetRenderOffset = rendered.offset;
   hmbPatchImageAssetGrid(grid, ownerDocument, rendered);
+  return {grid, rendered, limit};
+}
+
+export function hmbReconcileImageAssetCatalog(container, state, options = {}) {
+  if(hmbRequestImageAssetCatalogPage(container,state,options.offset ?? container?.__hmbImageAssetRenderOffset ?? 0))return {pending:true};
+  const painted = hmbPaintImageAssetCatalog(container, state, options);
+  if (!painted) return null;
+  const {grid, rendered, limit} = painted;
+  container.__hmbImageAssetRenderLimit = limit;
+  container.__hmbImageAssetRenderOffset = rendered.offset;
   if (options.browseOnly && container.__hmbImageAssetIndexedState === state
     && container.__hmbImageAssetIndexedAssets === state.assets) {
     container.__hmbImageAssetCardByLibraryId = hmbIndexImageAssetGrid(grid);
@@ -5134,25 +5204,30 @@ function hmbCreateSelectedAssetCard(tray, asset, index, selected, state, factory
   return template.content?.firstElementChild || null;
 }
 
-function hmbUpdateSelectedAssetCard(card, asset, index, selected, state, shot = null) {
+function hmbUpdateSelectedAssetCard(card, asset, index, state, shot = null) {
   if (!card || !asset) return false;
   const number = String(index + 1).padStart(2, "0");
   const removeTitle = imageAssetText(state, "remove_selection");
   card.classList?.toggle("missing", !asset.connected);
-  card.setAttribute?.("data-selected-key", asset.asset_library_id);
-  card.setAttribute?.("data-shot-source-uid", asset.source_uid);
-  card.setAttribute?.("data-shot-uuid", shot?.shot_uuid || "");
-  if (!card.classList?.contains?.("dragging")) card.setAttribute?.("aria-grabbed", "false");
-  card.setAttribute?.("aria-label", `${number} ${asset.image_name}`);
-  card.setAttribute?.("title", asset.image_name);
+  const set = (element, key, value) => {
+    if (element.getAttribute?.(key) !== value) element.setAttribute?.(key, value);
+  };
+  const locked = Boolean(imageShotStatus(state, shot?.shot_uuid));
+  set(card, "data-selected-key", asset.asset_library_id);
+  set(card, "data-shot-source-uid", asset.source_uid);
+  set(card, "data-shot-uuid", shot?.shot_uuid || "");
+  set(card, "draggable", String(!locked));
+  if (!card.classList?.contains?.("dragging")) set(card, "aria-grabbed", "false");
+  set(card, "aria-label", `${number} ${asset.image_name}`);
+  set(card, "title", asset.image_name);
   const slot = card.querySelector?.(".slot");
-  if (slot) slot.textContent = number;
+  if (slot && slot.textContent !== number) slot.textContent = number;
   const remove = card.querySelector?.("[data-remove-selected]");
   if (remove) {
-    remove.disabled = false;
-    remove.setAttribute?.("title", removeTitle);
-    remove.setAttribute?.("aria-label", removeTitle);
-    remove.removeAttribute?.("aria-busy");
+    if (remove.disabled !== locked) remove.disabled = locked;
+    set(remove, "title", removeTitle);
+    set(remove, "aria-label", removeTitle);
+    if (remove.hasAttribute?.("aria-busy")) remove.removeAttribute?.("aria-busy");
   }
   return true;
 }
@@ -5181,12 +5256,18 @@ export function hmbReconcileImageAssetSelectionTray(tray, selected, state, optio
   let retained = 0;
   const empty = tray.querySelector?.(".tray-empty");
   if (ordered.length) empty?.remove?.();
+  const wanted = new Set(ordered.map(asset => clean(asset.asset_library_id)));
+  for (const [key, card] of cardsByKey) {
+    if (wanted.has(key)) continue;
+    card.remove?.();
+    cardsByKey.delete(key);
+    removed += 1;
+  }
 
   ordered.forEach((asset, index) => {
     const key = clean(asset.asset_library_id);
     let card = cardsByKey.get(key) || null;
     if (card) {
-      cardsByKey.delete(key);
       retained += 1;
     } else {
       card = hmbCreateSelectedAssetCard(
@@ -5201,16 +5282,12 @@ export function hmbReconcileImageAssetSelectionTray(tray, selected, state, optio
       if (!card) return;
       created += 1;
     }
-    hmbUpdateSelectedAssetCard(card, asset, index, ordered, state, options.shot || null);
+    hmbUpdateSelectedAssetCard(card, asset, index, state, options.shot || null);
     const current = tray.children?.[index] || null;
     if (current !== card) {
       if (typeof tray.insertBefore === "function") tray.insertBefore(card, current);
       else tray.appendChild?.(card);
     }
-  });
-  cardsByKey.forEach((card) => {
-    card.remove?.();
-    removed += 1;
   });
   if (!ordered.length && !tray.querySelector?.(".shot-link-notice") && !tray.querySelector?.(".tray-empty")) {
     const trayEmpty = hmbCreateSelectedAssetTrayEmpty(
@@ -6619,12 +6696,8 @@ const imageAssetNativeAllocationCss = `
 function render(
   state,
   registrationDraft = null,
-  renderLimit = IMAGE_ASSET_RENDER_WINDOW,
-  renderOffset = 0,
   refreshReview = null,
-  gridVisible = true,
 ) {
-  const catalog = hmbRenderImageAssetGrid(state, renderLimit, renderOffset, gridVisible);
   const activeShot = activeImageAssetShot(state);
   const viewportKey = (section, folder = "") => state.project_root && activeShot?.shot_uuid
     ? ` data-hmb-wheel-key="${escapeHtml(JSON.stringify([section, state.project_root, activeShot.shot_uuid, folder]))}"` : "";
@@ -6645,6 +6718,7 @@ function render(
       .hmb-image-assets :is(.tree,.asset-scroll,.shot-stack,[data-shot-tray]){overflow-anchor:none}
       .hmb-image-assets :is(button,input,select,textarea):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){font-family:inherit}
       .hmb-image-assets .compact-shot-asset[draggable="true"]{cursor:grab;user-select:none}
+      .hmb-image-assets .asset-grid [data-asset-key][draggable="true"]{cursor:grab;user-select:none}
       .hmb-image-assets .compact-shot-asset.dragging{cursor:grabbing;opacity:.6}
       .hmb-image-assets .compact-shot-asset.drop-target{border-color:var(--shot-accent);box-shadow:inset 0 0 0 1px var(--shot-accent)}
       .hmb-image-assets{--bg:#090c16;--panel:#101523;--line:rgba(148,163,184,.19);--accent:#22d3ee;--pink:#f472b6;--asset-selection:#f472b6;--text:#e6edf7;--muted:#8fa3b8;--selection-rgb:244,114,182;--selection-deep-rgb:190,24,93;--selection-secondary-rgb:217,70,239;--selection-text:#f8c6df;--selection-soft:#f3a8ce;--selection-strong:#ffe4f2;--selection-panel:rgba(30,14,30,.9);--selection-card:rgba(61,23,49,.6);--header-tint:rgba(72,35,101,.44);container-type:inline-size;position:relative;width:100%;height:100%;min-height:680px;display:grid;grid-template-rows:58px minmax(0,1fr);overflow:hidden;border:1px solid var(--line);border-radius:11px;background:radial-gradient(circle at 8% -10%,rgba(168,85,247,.16),transparent 34%),linear-gradient(180deg,#0b1020,#060912);color:var(--text);font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;font-synthesis:none;-webkit-font-smoothing:antialiased;box-sizing:border-box}
@@ -6731,7 +6805,7 @@ function render(
             <span class="filter-chip">${escapeHtml(filterLabel)}</span>
           </div>
           <div class="asset-scroll nodrag nopan nowheel" data-asset-scroll${viewportKey("image-cards", [imageAssetCatalogView(state), imageAssetCatalogFolder(state)])}>
-            ${catalog.markup}
+            <div class="asset-grid" data-hmb-catalog-grid></div>
           </div>
           ${state.warnings.length ? `<div class="warnings">${state.warnings.map((item) => `<div>${escapeHtml(item)}</div>`).join("")}</div>` : ""}
         </section>
@@ -7606,8 +7680,7 @@ export function hmbGuardSelectedNodeKeyboardDelete(container, event) {
   return true;
 }
 
-function nativeProjectRootElements(container) {
-  const root = findNodeRoot(container);
+function nativeProjectRootElements(container, root = findNodeRoot(container)) {
   if (!root?.querySelectorAll) return [];
   const selectors = [
     '[data-parameter-name="PROJECT_ROOT"] input',
@@ -7635,8 +7708,7 @@ function nativeProjectRootElements(container) {
   return found;
 }
 
-function nativeProjectRootHosts(container) {
-  const root = findNodeRoot(container);
+function nativeProjectRootHosts(container, root) {
   if (!root?.querySelectorAll) return [];
   const found = [];
   const seen = new Set();
@@ -7653,7 +7725,7 @@ function nativeProjectRootHosts(container) {
     '[data-parameter-id*="PROJECT_ROOT" i]',
     '[aria-label*="PROJECT_ROOT" i]',
   ].forEach((selector) => root.querySelectorAll(selector).forEach(add));
-  nativeProjectRootElements(container).forEach((element) => {
+  nativeProjectRootElements(container, root).forEach((element) => {
     add(element.closest?.(
       '[data-parameter-name], [data-parameter], [data-parameter-key], [data-parameter-id], [role="group"]',
     ) || element.parentElement);
@@ -7661,38 +7733,20 @@ function nativeProjectRootHosts(container) {
   return found;
 }
 
-function pathFromNativeElement(element) {
-  if (!element) return "";
-  const values = [
-    element.value,
-    element.getAttribute?.("value"),
-    element.getAttribute?.("title"),
-    element.getAttribute?.("data-value"),
-    element.getAttribute?.("data-path"),
-  ];
-  for (const value of values) {
-    const path = clean(value).replace(/^["']|["']$/g, "");
-    if (path && !/[\\/]fakepath[\\/]/i.test(path)) return path;
-  }
-  return "";
-}
-
-function nativeProjectRootValue(container) {
-  for (const element of nativeProjectRootElements(container)) {
-    const value = pathFromNativeElement(element);
-    if (value) return value;
-  }
-  return "";
-}
-
 export function hmbCollapseNativeProjectRootRows(container) {
+  return hmbApplyNativeProjectRootRowLayout(container, false);
+}
+
+function hmbApplyNativeProjectRootRowLayout(container, concealHosts) {
   const shell = findNodeRoot(container);
+  const hosts = nativeProjectRootHosts(container, shell);
   // Native collapsed footers can contain a third, opacity:0 widget copy in
   // addition to the regular visibility:hidden measurement row. Neither copy
   // may prune the live node's authoring column through a sibling PROJECT_ROOT.
-  if (!shell || !hmbImageAssetMountIsVisible(container)) return 0;
+  // Only measure a mount that can actually change native rows.
+  if (!hosts.length || !hmbImageAssetMountIsVisible(container)) return 0;
   let collapsed = 0;
-  nativeProjectRootHosts(container).forEach((host) => {
+  hosts.forEach((host) => {
     let branch = host;
     while (
       branch?.parentElement
@@ -7705,30 +7759,34 @@ export function hmbCollapseNativeProjectRootRows(container) {
     }
     if (!branch?.style || branch === shell || branch.contains?.(container)
         || branch.querySelector?.(".hmb-image-assets")) return;
-    branch.dataset.hmbProjectRootLayoutCollapsed = "1";
-    ["height", "min-height", "max-height", "margin", "padding", "border"].forEach((property) => {
-      branch.style.setProperty(property, property.includes("height") ? "0px" : "0", "important");
+    if (branch.dataset.hmbProjectRootLayoutCollapsed !== "1") {
+      branch.dataset.hmbProjectRootLayoutCollapsed = "1";
+    }
+    // A direct native row receives its final height during concealment below.
+    if (!concealHosts || !hosts.includes(branch)) hmbSetImageAssetStyleValue(branch, "height", "0px");
+    ["min-height", "max-height", "margin", "padding", "border"].forEach((property) => {
+      hmbSetImageAssetStyleValue(branch, property, "0px");
     });
-    branch.style.setProperty("flex", "0 0 0px", "important");
-    branch.style.setProperty("overflow", "hidden", "important");
+    hmbSetImageAssetStyleValue(branch, "flex", "0 0 0px");
+    hmbSetImageAssetStyleValue(branch, "overflow", "hidden");
     collapsed += 1;
+  });
+  if (!concealHosts) return collapsed;
+  hosts.forEach((host) => {
+    if (host.getAttribute("aria-hidden") !== "true") host.setAttribute("aria-hidden", "true");
+    hmbSetImageAssetStyleValue(host, "position", "absolute");
+    hmbSetImageAssetStyleValue(host, "left", "-100000px");
+    hmbSetImageAssetStyleValue(host, "width", "1px");
+    hmbSetImageAssetStyleValue(host, "height", "1px");
+    hmbSetImageAssetStyleValue(host, "overflow", "hidden");
+    hmbSetImageAssetStyleValue(host, "opacity", "0");
+    hmbSetImageAssetStyleValue(host, "pointer-events", "none");
   });
   return collapsed;
 }
 
 function concealNativeProjectRootPicker(container) {
-  if (!hmbImageAssetMountIsVisible(container)) return;
-  hmbCollapseNativeProjectRootRows(container);
-  nativeProjectRootHosts(container).forEach((host) => {
-    host.setAttribute("aria-hidden", "true");
-    host.style.setProperty("position", "absolute", "important");
-    host.style.setProperty("left", "-100000px", "important");
-    host.style.setProperty("width", "1px", "important");
-    host.style.setProperty("height", "1px", "important");
-    host.style.setProperty("overflow", "hidden", "important");
-    host.style.setProperty("opacity", "0", "important");
-    host.style.setProperty("pointer-events", "none", "important");
-  });
+  hmbApplyNativeProjectRootRowLayout(container, true);
 }
 
 function hmbInstallShotHierarchyDragging(dialog, doc) {
@@ -8250,6 +8308,102 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   return true;
 }
 
+export function hmbInstallImageAssetCanvasLoad(container, on, currentState, assetById, props) {
+  const mime = "application/x-hmb-image-asset-original";
+  const win = container.ownerDocument?.defaultView;
+  let active = null;
+
+  function end() {
+    if (!active) return;
+    active.canvas.removeEventListener("dragover", onDragOver, true);
+    active.canvas.removeEventListener("drop", onDrop, true);
+    active = null;
+  }
+
+  function disabled() {
+    return container.__hmbNativeUiContract?.props?.disabled ?? props?.disabled;
+  }
+
+  function begin(event) {
+    const card = event.target?.closest?.('.asset-grid [data-asset-key][draggable="true"]');
+    if (!card || !container.contains(card)) return;
+    end();
+    const id = card.getAttribute("data-asset-key");
+    const canvas = container.closest(".react-flow");
+    const state = currentState();
+    const lease = hmbImageAssetWidgetLease(state);
+    const project = state.project_uid || state.project_id;
+    if (!canvas || !event.dataTransfer || !win || disabled() || !lease || !project
+        || !hmbImageAssetCanDragOriginal(assetById(id))
+        || event.target.closest("button,input,select,textarea,a,[contenteditable=true]")) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.setData(mime, id);
+    event.dataTransfer.effectAllowed = "copy";
+    // The selected-shot reorder listener is delegated on the same host.
+    event.stopImmediatePropagation();
+    active = {canvas, id, lease, project};
+    canvas.addEventListener("dragover", onDragOver, true);
+    canvas.addEventListener("drop", onDrop, true);
+  }
+
+  function positionForDrop(event) {
+    if (!active || disabled() || !container.isConnected || container.closest(".react-flow") !== active.canvas) return null;
+    const target = event.target;
+    const pane = target?.closest?.(".react-flow__pane");
+    if (pane?.closest(".react-flow") !== active.canvas || target.closest(".react-flow__node,[data-hmb-color-lut-widget]")) return null;
+    if (!Array.from(event.dataTransfer?.types || []).includes(mime)) return null;
+    const viewport = pane.querySelector(".react-flow__viewport");
+    if (!viewport) return null;
+    const transform = win.getComputedStyle(viewport).transform;
+    const matrix = new win.DOMMatrixReadOnly(transform === "none" ? undefined : transform);
+    if (!matrix.is2D || matrix.b || matrix.c || matrix.a <= 0 || matrix.d <= 0) return null;
+    const bounds = viewport.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / matrix.a;
+    const y = (event.clientY - bounds.top) / matrix.d;
+    return Number.isFinite(x) && Number.isFinite(y) ? {x, y} : null;
+  }
+
+  function onDragOver(event) {
+    if (!positionForDrop(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function onDrop(event) {
+    const position = positionForDrop(event);
+    if (!position || event.dataTransfer.getData(mime) !== active.id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const {canvas, id, lease, project} = active;
+    const {x, y} = position;
+    end();
+    const latest = currentState();
+    if (hmbImageAssetWidgetLease(latest) !== lease || (latest.project_uid || latest.project_id) !== project
+        || !hmbImageAssetCanDragOriginal(assetById(id)) || typeof props?.onChange !== "function") return;
+    let dropSelection;
+    const fail = () => {
+      if (dropSelection) win.__hmbCancelImageCanvasDrop?.(dropSelection);
+      hmbShowImageAssetTransportError(container, imageAssetLanguage(latest) === "ko"
+        ? "HMB Image Loader를 만들지 못했습니다." : "Could not create HMB Image Loader.", latest);
+    };
+    hmbClearImageAssetTransportError(container);
+    try {
+      dropSelection = win.__hmbBeginImageCanvasDrop?.(canvas);
+      const result = props.onChange(JSON.stringify({schema:"hmb-image-asset-canvas-load-v1", widget_runtime_lease:lease,
+        asset_library_id:id, x, y, drop_selection:dropSelection}));
+      if (result?.success === false) { fail(); return; }
+      Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
+    } catch { fail(); }
+  }
+
+  on(container, "dragstart", begin, true);
+  on(container, "dragend", end, true);
+  return end;
+}
+
 function installEvents(container, state, props, remount, listeners) {
   const on = (target, type, handler, options) => {
     if (!target?.addEventListener) return;
@@ -8299,6 +8453,9 @@ function installEvents(container, state, props, remount, listeners) {
   const assetsBySourceUid = new Map(
     state.assets.map((asset) => [clean(asset.source_uid), asset]),
   );
+  container.__hmbImageAssetCanvasLoadCleanup = hmbInstallImageAssetCanvasLoad(container, on,
+    () => container.__hmbImageAssetLatestState || state,
+    id => (container.__hmbImageAssetByLibraryId || assetsByLibraryId).get(id), props);
   const scrollCardStrip = event => {
     const strip = event.target?.closest?.(".tray-scroll,[data-compact-shot-assets]");
     if (!strip || !event.deltaY || event.deltaX || event.ctrlKey || strip.scrollWidth <= strip.clientWidth
@@ -9402,27 +9559,6 @@ function installEvents(container, state, props, remount, listeners) {
     }
   });
 
-  const syncNativeRoot = () => {
-    state = container.__hmbImageAssetLatestState || state;
-    const nativePath = hmbRelocateImageProjectPath(nativeProjectRootValue(container)).replaceAll("\\", "/");
-    if (!nativePath || nativePath.toLowerCase() === state.catalog_root.toLowerCase()) return;
-    commitSlowProjectMutation(() => {
-      state.catalog_root = nativePath;
-      state.project_root = "";
-      state.project_id = "";
-      state.project_display_name = "";
-      state.project_uid = "";
-      state.project_cache_uid = "";
-      state.folder_signature = "";
-    });
-  };
-  // PROJECT_ROOT is an explicit host input. Listen only to the actual native
-  // controls so unrelated node edits, focus changes, and ambient browser
-  // lifecycle events can never trigger a catalog read.
-  nativeProjectRootElements(container).forEach((element) => {
-    on(element, "change", syncNativeRoot);
-    on(element, "input", syncNativeRoot);
-  });
 }
 
 function hmbNativeUiImplementation(container, props) {
@@ -9554,6 +9690,8 @@ function hmbNativeUiImplementation(container, props) {
   );
 
   const clearListeners = () => {
+    container.__hmbImageAssetCanvasLoadCleanup?.();
+    delete container.__hmbImageAssetCanvasLoadCleanup;
     listeners.forEach(([target, type, handler, options]) => {
       try {
         target.removeEventListener(type, handler, options);
@@ -9626,12 +9764,10 @@ function hmbNativeUiImplementation(container, props) {
     const markup = hmbScopeWidgetStyleMarkup(render(
       state,
       container.__hmbImageAssetRegistrationDraft || null,
-      container.__hmbImageAssetRenderLimit || IMAGE_ASSET_RENDER_WINDOW,
-      container.__hmbImageAssetRenderOffset || 0,
       refreshReview,
-      imageAssetGridVisible(container, state),
     ), ".hmb-image-assets");
     hmbPatchImageAssetMarkup(container, markup);
+    hmbPaintImageAssetCatalog(container, state);
     hmbApplyCgtWorkStartNotice(container,state);
     if (container.__hmbImageAssetRegistrationDraft) {
       const root = container.querySelector(".hmb-image-assets");
@@ -10753,7 +10889,13 @@ function hmbAcquireCanvasWheel(container) {
       .map(a => JSON.stringify([a.name,a.value])).sort().join(",");
     const afterClick = event => {
       const current = selected;
-      if (event.button !== 0 || !current?.surface.contains(event.target)) return;
+      if (event.button !== 0 || !current) return;
+      const pane = event.target;
+      if (pane?.matches?.(".react-flow__pane") && pane.closest(".react-flow") === current.root.closest(".react-flow")) {
+        clear();
+        return;
+      }
+      if (!current.surface.contains(event.target)) return;
       const action = actionAt(event.target), identity = actionKey(action);
       if (!identity) return;
       const shotAt = el => actionKey(el.closest("[data-shot-row],[data-workspace-uuid],[data-shot-uuid]"));

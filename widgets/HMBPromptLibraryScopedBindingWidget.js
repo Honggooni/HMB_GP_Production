@@ -3421,7 +3421,7 @@ export function hmbFlushPromptInteractionCommit(container) {
 // Native node/flow Run controls live outside this widget. Drain only this
 // widget's pending draft during capture, before the host's click/shortcut
 // handler. Never consume the gesture or publish an unfinished IME composition.
-export function hmbInstallPromptExternalCommitBoundary(container, getContext) {
+export function hmbInstallPromptExternalCommitBoundary(container, getContext, flushNavigation) {
   const ownerDocument = container?.ownerDocument;
   if (!ownerDocument?.addEventListener) return () => {};
   const flush = (event) => {
@@ -3430,6 +3430,7 @@ export function hmbInstallPromptExternalCommitBoundary(container, getContext) {
       && event.key === "Enter" && (event.ctrlKey || event.metaKey);
     const outsideClick = event?.type === "click" && !container.contains?.(event.target);
     if (!shortcut && !outsideClick) return;
+    flushNavigation?.(event);
     if (hmbFlushPromptInteractionCommit(container)) return;
     if (!container.__hmbPromptLibraryCommitPending) return;
     const context = getContext();
@@ -5587,14 +5588,12 @@ export function hmbConsumePendingPromptStateEcho(container, nextProps, currentSt
   container.__hmbPromptLastConsumedEchoWasStale = false;
   try { delete container.__hmbPromptPendingRevisionMerge; } catch (_error) {}
   try { delete container.__hmbPromptPendingRevisionMergeNeedsPublication; } catch (_error) {}
-  let incoming = "";
   let incomingState = null;
   try {
     // parseValue already returns a canonical state. A second normalization
     // walks every image/video row again on each retained-mode props update.
     incomingState = parseValue(nextProps.value);
     if (parsedIncoming) parsedIncoming.state = incomingState;
-    incoming = JSON.stringify(incomingState);
   } catch (_error) {
     return false;
   }
@@ -5615,6 +5614,10 @@ export function hmbConsumePendingPromptStateEcho(container, nextProps, currentSt
     container.__hmbPromptLastConsumedEchoWasStale = true;
     return true;
   }
+  // A stale document is never compared to the exact-echo queue. Avoid
+  // escaping all of its inactive Shot documents only to discard that string.
+  let incoming;
+  try { incoming = JSON.stringify(incomingState); } catch (_error) { return false; }
   if (revisionDisposition === "merge") {
     let current = currentState && typeof currentState === "object"
       ? normalizeState(currentState)
@@ -7119,12 +7122,14 @@ export function hmbApplyPromptShotFeedback(container, state) {
 }
 
 function hmbApplyPromptDisabledFeedback(container, disabled) {
-  container.querySelector?.(".hmb-dashboard")?.classList?.toggle("disabled", Boolean(disabled));
+  const locked = Boolean(disabled);
+  container.querySelector?.(".hmb-dashboard")?.classList?.toggle("disabled", locked);
   for (const tab of container.querySelectorAll?.("[data-prompt-shot]") || []) {
-    if (tab.disabled !== Boolean(disabled)) tab.disabled = Boolean(disabled);
+    if (tab.disabled !== locked) tab.disabled = locked;
   }
   for (const field of container.querySelectorAll?.("[data-sound-speaker],[data-sound-speaker-action]") || []) {
-    field.disabled = Boolean(disabled) || field.hasAttribute("data-speaker-unavailable");
+    const unavailable = locked || field.hasAttribute("data-speaker-unavailable");
+    if (field.disabled !== unavailable) field.disabled = unavailable;
   }
 }
 
@@ -7334,6 +7339,17 @@ function readPromptShotStatus(value, includeDocument = false) {
   } catch { return null; }
 }
 
+function hmbPromptShotStatusChanged(previous, next) {
+  const same = (before, after, equal) => {
+    before = Array.isArray(before) ? before : [];
+    after = Array.isArray(after) ? after : [];
+    return before === after || (before.length === after.length && before.every((entry, index) => equal(entry, after[index])));
+  };
+  return !same(previous.shot_edit_locks, next.shot_edit_locks, (before, after) =>
+    before?.channel_uuid === after?.channel_uuid && before?.shot_uuid === after?.shot_uuid)
+    || !same(previous.completed_prompt_shots, next.completed_prompt_shots, (before, after) => before === after);
+}
+
 export function hmbApplyPromptShotRunState(container, channel, options = {}) {
   const locks = new Set((options.shot_edit_locks || []).filter(item => item.channel_uuid === channel).map(item => item.shot_uuid));
   const complete = new Set(options.completed_prompt_shots || []);
@@ -7345,8 +7361,9 @@ export function hmbApplyPromptShotRunState(container, channel, options = {}) {
     tab.toggleAttribute("data-stage-completed", checked);
     const number = tab.querySelector(".prompt-shot-number");
     if (number) {
-      number.dataset.hmbShotCheck = String(checked);
-      number.title = checked ? "완료" : "";
+      const mark = String(checked), title = checked ? "완료" : "";
+      if (number.dataset.hmbShotCheck !== mark) number.dataset.hmbShotCheck = mark;
+      if (number.title !== title) number.title = title;
     }
     let label = tab.querySelector(".prompt-shot-lock");
     if (locked) {
@@ -10024,6 +10041,95 @@ function hmbNativeUiImplementation(container, props) {
   let discoveryRequested = false;
   let renderRevision = 0;
   let identicalPropsEcho = null;
+  let pendingShotNavigation = null;
+  const cancelShotNavigation = () => {
+    const job = pendingShotNavigation;
+    pendingShotNavigation = null;
+    if (job) clearTimeout(job.timer);
+    return job;
+  };
+  const hasPendingShotText = () => Boolean(
+    container.__hmbPromptLibraryCommitPending
+    || container.__hmbPromptLibraryCompositionActive
+    || container.__hmbPromptLibraryDirtyText instanceof Map,
+  );
+  const selectPromptShot = (uuid, pointerTextFocus) => {
+    if (uuid === state.shot?.shot_uuid) return;
+    const navigationOnly = !hasPendingShotText();
+    // Scroll and resize listeners already own these values. Snapshot the
+    // mounted Shot just once before activating the requested editor.
+    hmbPreserveManualGroupHeights(container, state);
+    const memories = container.__hmbPromptShotInteractionStates || new Map();
+    memories.set(hmbPromptDocumentKey(state.shot), {
+      text: pointerTextFocus || container.__hmbPromptLibraryTextFocus,
+      scroll: { ...(container.__hmbPromptLibraryScrollMemory || {}) },
+    });
+    container.__hmbPromptShotInteractionStates = memories;
+    if (!hmbSwitchPromptShot(state, uuid)) return;
+    if (navigationOnly) container.__hmbPromptNavigationOnlyState = state;
+    else delete container.__hmbPromptNavigationOnlyState;
+    state.ui.shot_editor_expanded = true;
+    hmbClearImmediateStateCommit(container);
+    hmbReleasePromptCompositionLatch(container);
+    hmbClearPromptDirtyText(container);
+    hmbRestorePromptShotInteraction(container, state);
+    container.__hmbPromptShotSwitchInProgress = true;
+    try {
+      hmbCommitLocalPromptStructure(container, props, state, remount, () => {
+        if (showPreparedView()) return true;
+        preparingViews = true;
+        try { remount(null, true); } finally { preparingViews = false; }
+        return false;
+      });
+    } finally {
+      container.__hmbPromptShotSwitchInProgress = false;
+    }
+  };
+  const flushShotNavigation = () => {
+    const job = cancelShotNavigation();
+    if (!job || !lifecycleCurrent() || hasPendingShotText()) return;
+    // Apply a staged Picker/Asset generation before reading the destinations.
+    const incoming = container.__hmbPromptLibrarySourcePropsApply;
+    if (incoming && !incoming.cancelled) {
+      hmbClearPromptSourcePropsApply(container);
+      incoming.applyNow(hmbPendingPromptProps(incoming));
+    }
+    if (!state.multi_shot_enabled || state.disabled
+      || state.shot?.channel_uuid !== job.channel
+      || state.image_asset?.shot_catalog_routing?.publisher_instance_uuid !== job.publisher) return;
+    const tab = Array.from(container.querySelectorAll("[data-prompt-shot]"))
+      .find((button) => button.getAttribute("data-prompt-shot") === job.uuid);
+    // A fresh click may open an already-locked Shot in read-only mode.
+    // A new lock invalidates an earlier uncommitted navigation request.
+    if (tab && !tab.disabled && (job.locked || !tab.hasAttribute("data-render-locked"))) {
+      selectPromptShot(job.uuid, job.focus);
+    }
+  };
+  const queueShotNavigation = (uuid, focus, locked) => {
+    if (pendingShotNavigation) {
+      pendingShotNavigation.uuid = uuid;
+      pendingShotNavigation.locked = locked;
+      if (focus) pendingShotNavigation.focus = focus;
+      return;
+    }
+    if (uuid === state.shot?.shot_uuid) return;
+    const job = {
+      uuid,
+      focus,
+      locked,
+      channel: state.shot?.channel_uuid,
+      publisher: state.image_asset?.shot_catalog_routing?.publisher_instance_uuid,
+      timer: null,
+    };
+    pendingShotNavigation = job;
+    const run = () => {
+      if (pendingShotNavigation === job) flushShotNavigation();
+    };
+    // Keep one callback per frame. The existing Prompt publication fallback
+    // also uses this deadline when a suspended window stops receiving frames.
+    job.timer = setTimeout(run, 120);
+    scheduleLifecycleFrame(run);
+  };
   const remount = (nextState = null, stateIsNormalized = false, replaceEditor = false) => {
     const ownRenderRevision = ++renderRevision;
     if (nextState && typeof nextState === "object") {
@@ -10096,6 +10202,10 @@ function hmbNativeUiImplementation(container, props) {
     hmbRestoreTextEditingStateDeferred(container);
     if (!sharedListenersInstalled) {
     const activateTargetOptions = (event) => {
+      // A gesture on the visible editor belongs to that Shot. Do not detach its
+      // target in between the pointer/keyboard gesture and the input handler.
+      if (pendingShotNavigation && (event.type === "pointerdown" || event.type === "keydown")
+        && event.target?.closest?.(".prompt-shot-content")) cancelShotNavigation();
       const select = event.target?.closest?.(pendingTargetSelector);
       if (select && container.contains(select) && !select.disabled && !state.disabled) {
         hmbFillPromptTargetOptions(select, state);
@@ -10105,7 +10215,10 @@ function hmbNativeUiImplementation(container, props) {
       container.addEventListener(event, activateTargetOptions, true);
       listeners.push([container, event, activateTargetOptions, true]);
     }
-    const contentChanged = () => { delete container.__hmbPromptNavigationOnlyState; };
+    const contentChanged = () => {
+      cancelShotNavigation();
+      delete container.__hmbPromptNavigationOnlyState;
+    };
     container.addEventListener('input', contentChanged, true);
     container.addEventListener('change', contentChanged, true);
     listeners.push([container, 'input', contentChanged, true]);
@@ -10135,6 +10248,7 @@ function hmbNativeUiImplementation(container, props) {
     listeners.push([container, "focusin", clearPendingTextTargetOnFocusIn]);
     const compositionStart = (event) => {
       if (!hmbIsEditableTextControl(event && event.target)) return;
+      cancelShotNavigation();
       container.__hmbPromptLibraryCompositionActive = true;
       hmbRememberPromptDirtyTextControl(container, event.target, state);
     };
@@ -10615,45 +10729,23 @@ function hmbNativeUiImplementation(container, props) {
     if (!sharedListenersInstalled) {
       const handler = (event) => {
         const button = event.target?.closest?.("[data-prompt-shot]");
-        if (!state.multi_shot_enabled || !button || !container.contains(button) || state.disabled || button.disabled) return;
+        if (!button) {
+          if (pendingShotNavigation && event.target?.closest?.(".prompt-shot-content")) cancelShotNavigation();
+          return;
+        }
+        if (!state.multi_shot_enabled || !container.contains(button) || state.disabled || button.disabled) return;
         event.preventDefault();
         event.stopPropagation();
         const nextUuid = clean(button.getAttribute("data-prompt-shot"));
-        const sameShot = nextUuid === state.shot?.shot_uuid;
-        if (sameShot) return;
-        const navigationOnly = !container.__hmbPromptLibraryCommitPending
-          && !container.__hmbPromptLibraryCompositionActive
-          && !(container.__hmbPromptLibraryDirtyText instanceof Map);
-        // Scroll events and resize handlers already retain their values. Reading
-        // scrollTop or textarea offsetHeight here would lay out a just-attached
-        // editor synchronously, even if the user only selected another tab.
-        hmbPreserveManualGroupHeights(container, state);
-        const pointerTextFocus = container.__hmbPromptShotPointerFocus;
+        const pointerTextFocus = container.__hmbPromptShotPointerFocus || container.__hmbPromptLibraryTextFocus;
         delete container.__hmbPromptShotPointerFocus;
-        const memories = container.__hmbPromptShotInteractionStates || new Map();
-        memories.set(hmbPromptDocumentKey(state.shot), {
-          text: pointerTextFocus || container.__hmbPromptLibraryTextFocus,
-          scroll: { ...(container.__hmbPromptLibraryScrollMemory || {}) },
-        });
-        container.__hmbPromptShotInteractionStates = memories;
-        if (!sameShot && !hmbSwitchPromptShot(state, nextUuid)) return;
-        if (navigationOnly) container.__hmbPromptNavigationOnlyState = state;
-        else delete container.__hmbPromptNavigationOnlyState;
-        state.ui.shot_editor_expanded = true;
-        hmbClearImmediateStateCommit(container);
-        hmbReleasePromptCompositionLatch(container);
-        hmbClearPromptDirtyText(container);
-        hmbRestorePromptShotInteraction(container, state);
-        container.__hmbPromptShotSwitchInProgress = true;
-        try {
-          hmbCommitLocalPromptStructure(container, props, state, remount, () => {
-            if (showPreparedView()) return true;
-            preparingViews = true;
-            try { remount(null, true); } finally { preparingViews = false; }
-            return false;
-          });
+        if (!hasPendingShotText() && (!container.__hmbPromptLibraryInteractionCommit
+          || container.__hmbPromptNavigationOnlyState === state)) {
+          queueShotNavigation(nextUuid, pointerTextFocus, button.hasAttribute("data-render-locked"));
+        } else {
+          cancelShotNavigation();
+          selectPromptShot(nextUuid, pointerTextFocus);
         }
-        finally { container.__hmbPromptShotSwitchInProgress = false; }
       };
       container.addEventListener("click", handler, true);
       listeners.push([container, "click", handler, true]);
@@ -11089,6 +11181,16 @@ function hmbNativeUiImplementation(container, props) {
     }
   };
   warmPreparedViews();
+  const refreshEchoDisabled = (nextProps) => {
+    const disabled = Boolean(nextProps?.disabled);
+    const changed = state.disabled !== disabled;
+    state.disabled = disabled;
+    hmbRememberPromptRevisionState(container, state, disabled, false);
+    if (changed) {
+      hmbApplyPromptDisabledFeedback(container, disabled);
+      expandedEditors.refresh();
+    }
+  };
   const applyPropsNow = (nextProps = {}) => {
     const hadPendingAuthoredEdit = hmbPromptHasPendingAuthoredEdit(container);
     const navigationEcho = container.__hmbPromptNavigationEcho;
@@ -11105,10 +11207,7 @@ function hmbNativeUiImplementation(container, props) {
       // Exact bytes generated by this current prepared-page selection are an
       // acknowledgement, not a source payload requiring normalization.
       props = nextProps;
-      state.disabled = Boolean(nextProps.disabled);
-      hmbRememberPromptRevisionState(container, state, state.disabled, false);
-      hmbApplyPromptDisabledFeedback(container, state.disabled);
-      expandedEditors.refresh();
+      refreshEchoDisabled(nextProps);
       return;
     }
     delete container.__hmbPromptNavigationEcho;
@@ -11122,10 +11221,7 @@ function hmbNativeUiImplementation(container, props) {
       } else {
         props = { ...props, disabled: Boolean(nextProps?.disabled) };
       }
-      state.disabled = Boolean(nextProps?.disabled);
-      hmbRememberPromptRevisionState(container, state, state.disabled, false);
-      hmbApplyPromptDisabledFeedback(container, state.disabled);
-      expandedEditors.refresh();
+      refreshEchoDisabled(nextProps);
       return;
     }
     const revisionMergedState = hmbTakePromptRevisionMerge(container);
@@ -11138,6 +11234,7 @@ function hmbNativeUiImplementation(container, props) {
     const publisherChanged = hmbPromptPublisherChanged(state.image_asset.shot_catalog_routing,
       parsedIncoming.state?.image_asset?.shot_catalog_routing);
     if (publisherChanged) {
+      cancelShotNavigation();
       expandedEditors.closeAll();
       // Finish any draft through its original callback before adopting the
       // replacement workflow. Never archive that draft in the incoming file.
@@ -11233,9 +11330,8 @@ function hmbNativeUiImplementation(container, props) {
     hmbRememberPromptRevisionState(container, state, state.disabled, false);
     if (shotRegionOnly) {
       hmbApplyPromptShotFeedback(container, state);
-      applyShotRunState();
       hmbApplyPromptDisabledFeedback(container, state.disabled);
-      expandedEditors.refresh();
+      applyShotRunState();
       try { container.__hmbPromptLastPaintedValue = JSON.stringify(state); } catch (_e) {}
     } else {
       remount(null, !hadUncommittedText, publisherChanged);
@@ -11249,11 +11345,12 @@ function hmbNativeUiImplementation(container, props) {
   const applyProps = (nextProps = {}) => {
     const status = readPromptShotStatus(nextProps.value);
     const nextOptions = status?.options || nextProps.ui_options || {};
-    if ((nextOptions.shot_status_revision || 0) >= (shotRunOptions.shot_status_revision || 0) &&
-        (shotRunOptions.shot_edit_locks !== nextOptions.shot_edit_locks ||
-         shotRunOptions.completed_prompt_shots !== nextOptions.completed_prompt_shots)) {
+    if ((nextOptions.shot_status_revision || 0) >= (shotRunOptions.shot_status_revision || 0)) {
+      const statusChanged = hmbPromptShotStatusChanged(shotRunOptions, nextOptions);
       shotRunOptions = nextOptions;
-      applyShotRunState();
+      // Host replays frequently allocate fresh arrays with the same lock and
+      // completion state. Retain the newer watermark without touching controls.
+      if (statusChanged) applyShotRunState();
     }
     if (status) return;
     const value = nextProps.value;
@@ -11302,10 +11399,21 @@ function hmbNativeUiImplementation(container, props) {
   };
   container.__hmbPromptLibraryApplyProps = applyProps;
   const stopExternalCommitBoundary = hmbInstallPromptExternalCommitBoundary(
-    container, () => ({ props, state }),
+    container, () => ({ props, state }), (event) => {
+      if (!pendingShotNavigation) return;
+      // These controls only select a Shot in their own widget. Keep Prompt's
+      // queued paint batched while clicking through the Shot tabs in a flow.
+      // Unknown controls and execution shortcuts still drain before the host.
+      if (event.type === "click" && event.target?.closest?.(
+        "button[data-prompt-shot],button[data-picker-shot-activate],button[data-compact-shot-tab],"
+        + "button.hs-shot-head[data-shot],button.agent-shot-tab[data-agent-shot],button[data-finish-shot]",
+      )) return;
+      flushShotNavigation();
+    },
   );
   const cleanup = () => {
     hmbAnnouncePromptNativeHeader(container, "retire");
+    cancelShotNavigation();
     disposeLifecycle();
     expandedEditors.cleanup();
     delete container.__hmbSyncMediaPreview;

@@ -32,6 +32,88 @@ try{
  assert.equal(await page.locator('#live-widget .hmb-image-assets').count(),1);
  receipt.cases.push('Twelve actual footer factory mount/teardown cycles preserve live body and sibling styles');
  await page.evaluate(()=>live.cleanup());assert.deepEqual(await page.evaluate(()=>styleSnapshot()),await page.evaluate(()=>liveBaseline));
+
+ const refreshes=await page.evaluate(()=>{
+  const node=document.createElement('div');
+  node.className='react-flow__node';
+  const container=node.appendChild(document.createElement('div'));
+  document.body.append(node);
+  const initial=w.hmbNormalizeImageAssetState({assets:[]});
+  const props=value=>({value,onChange:()=>{throw Error('unexpected fixture publication');}});
+  const mount=w.default(container,props(initial));
+  const originalStyle=window.getComputedStyle;
+  const originalRects=Element.prototype.getClientRects;
+  let reads;
+  window.getComputedStyle=function(...args){
+   if(new Error().stack.includes('hmbImageAssetMountIsVisible')) reads.style++;
+   return originalStyle.apply(this,args);
+  };
+  Element.prototype.getClientRects=function(...args){
+   if(new Error().stack.includes('hmbImageAssetMountIsVisible')) reads.rect++;
+   return originalRects.apply(this,args);
+  };
+  let revision=0;
+  const refresh=()=>{
+   const search=`search-${++revision}`;
+   mount.update(props({...initial,search,ui_edit_revision:revision}));
+   return container.querySelector('[data-search]')?.value===search;
+  };
+  try{
+   reads={style:0,rect:0};
+   const withoutRows=Array.from({length:12},refresh).every(Boolean);
+   const noRows={...reads,updated:withoutRows};
+
+   const wrapper=document.createElement('div');
+   const row=wrapper.appendChild(document.createElement('div'));
+   row.dataset.parameterName='PROJECT_ROOT';
+   row.append(document.createElement('input'));
+   node.prepend(wrapper);
+   const directRow=node.appendChild(document.createElement('div'));
+   directRow.dataset.parameterName='HMB_SITE_FOLDER_DRAFT';
+   reads={style:0,rect:0};
+   const afterRowAppears=refresh();
+   const newRow={...reads,updated:afterRowAppears,aria:row.getAttribute('aria-hidden'),height:wrapper.style.height,
+    directHeight:directRow.style.height,directMaxHeight:directRow.style.maxHeight};
+
+   const observer=new MutationObserver(()=>{});
+   observer.observe(wrapper,{attributes:true,subtree:true});
+   observer.observe(directRow,{attributes:true});
+   reads={style:0,rect:0};
+   const withRows=Array.from({length:12},refresh).every(Boolean);
+   const retainedRow={...reads,updated:withRows,writes:observer.takeRecords().length};
+   observer.disconnect();
+
+   const replacement=wrapper.cloneNode(true);
+   replacement.removeAttribute('style');
+   replacement.firstElementChild.removeAttribute('style');
+   replacement.firstElementChild.removeAttribute('aria-hidden');
+   wrapper.replaceWith(replacement);
+   reads={style:0,rect:0};
+   const afterReplacement=refresh();
+   const replacedRow={...reads,updated:afterReplacement,
+    aria:replacement.firstElementChild.getAttribute('aria-hidden'),height:replacement.style.height};
+   return {noRows,newRow,retainedRow,replacedRow};
+  }finally{
+   window.getComputedStyle=originalStyle;
+   Element.prototype.getClientRects=originalRects;
+   mount.cleanup();
+   node.remove();
+  }
+ });
+ assert.deepEqual(refreshes.noRows,{style:0,rect:0,updated:true});
+ for(const row of [refreshes.newRow,refreshes.replacedRow]){
+  assert.equal(row.rect,1);
+  assert.equal(row.updated,true);
+  assert.equal(row.aria,'true');
+  assert.equal(row.height,'0px');
+ }
+ assert.equal(refreshes.retainedRow.rect,12);
+ assert.equal(refreshes.retainedRow.updated,true);
+ assert.equal(refreshes.retainedRow.writes,0);
+ assert.equal(refreshes.newRow.directHeight,'1px');
+ assert.equal(refreshes.newRow.directMaxHeight,'0px');
+ receipt.search_refreshes=refreshes;
+ receipt.cases.push('Search refreshes skip geometry with no native row; visible rows use one pass, repeat without style writes, and recover on native replacement');
  assert.deepEqual(errors,[]);assert.equal(receipt.external_requests,0);receipt.passed=true;receipt.errors=errors;
  const out=process.env.HMB_POPUP_REPORT_DIR||path.join(root,'reports/popup-compact-audit-20261023');fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'asset-native-clone-isolation.json'),JSON.stringify(receipt,null,2));
  console.log(`HMB ImageAsset native clone isolation: PASS (${receipt.cases.length} Chromium cases; no editor/provider)`);

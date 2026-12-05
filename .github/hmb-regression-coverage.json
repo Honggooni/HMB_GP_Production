@@ -404,6 +404,12 @@
       "reason": "Requires an isolated installed SDK for personal image lifecycle, native parameter compatibility, cancellation, duplicate submission guards and saved command hydration. Model and Broker transport are mocked."
     },
     {
+      "name": "HMB_Image_Loader_Widget_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
       "name": "HMB_Seedance_Native_Local_Preview_Replay_Host_Regression.py",
       "mode": "manual",
       "coverage": "installed_sdk",

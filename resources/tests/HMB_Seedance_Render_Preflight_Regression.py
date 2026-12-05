@@ -194,6 +194,77 @@ class PreflightTests(unittest.TestCase):
             node.values["task"]=task;report=node._hmb_render_preflight_report();self.assertTrue(report["ok"],report)
         self.assertEqual(node.values["resolution"],before["resolution"]);node.values["VIDEO_REFERENCES"]=[]
         self.assertFalse(node._hmb_render_preflight_report()["ok"])
+
+    def _only_image_node(self, image):
+        node = self.gens[0]
+        node.subscription.update(enabled=False, channel_uuid="", shot_uuid="", shot_name="Only")
+        self.nodes[:] = [node]
+        self.edges.clear()
+        node.values.update(task=t.TASK_REFERENCE_TO_VIDEO, reference_images=[image])
+        return node
+
+    def test_only_uses_render_origin_rules_and_defers_remote_images_without_fetching(self):
+        from HMBImageAssetLibrary import _REGISTERED_IMAGE_REQUIRED
+        from HMBImageAssetLibrary import require_registered_render_image
+
+        local = "C:/private-location/authored.png"
+        node = self._only_image_node(local)
+        admitted = {**node._hmb_preflight_parameters(bound=False), **PROJECT, "_hmb_generation_mode": "only"}
+        with patch("HMBImageAssetLibrary.require_registered_render_image", autospec=True,
+                   side_effect=ValueError(_REGISTERED_IMAGE_REQUIRED)) as require_origin:
+            with self.assertRaisesRegex(ValueError, r"참조 이미지 1 \(authored.png\)"):
+                node._registered_image_inputs(admitted)
+            report = node._hmb_render_preflight_report()
+            self.assertFalse(report["ok"], report)
+            issues = [item for item in report["rows"][0]["issues"] if item["code"] == "only_image_source_unavailable"]
+            self.assertEqual(len(issues), 1, report)
+            self.assertIn("참조 이미지 1 (authored.png)", issues[0]["message"])
+            self.assertNotIn("private-location", json.dumps(report))
+            self.assertEqual(require_origin.call_count, 2)
+            self.assertEqual(require_origin.call_args_list[0], require_origin.call_args_list[1])
+        with patch("HMBImageAssetLibrary.require_registered_render_image", spec=require_registered_render_image,
+                   return_value=Path(local)):
+            report = node._hmb_render_preflight_report()
+            self.assertTrue(report["ok"], report)
+        node.values["reference_images"] = ["https://example.invalid/private.png?secret=never-publish"]
+        with patch("HMBImageAssetLibrary.require_registered_render_image", side_effect=AssertionError("remote resolution")):
+            report = node._hmb_render_preflight_report()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["rows"][0]["status"], "warning")
+        self.assertIn("only_remote_image_unverified", [item["code"] for item in report["rows"][0]["issues"]])
+        self.assertNotIn("never-publish", json.dumps(report))
+
+    def test_only_image_worker_marks_changed_selection_stale(self):
+        async def exercise():
+            node = self._only_image_node("C:/before.png")
+            node._hmb_preflight_epoch = 0
+            node._hmb_preflight_task = None
+            node._hmb_node_deleted = False
+            node._hmb_preflight_command_ids = set()
+            node._hmb_preflight_active_request_id = ""
+            node._hmb_preflight_client_sequences = {}
+            node._hmb_publish_preflight = Mock()
+            node._hmb_only_image_source_issues = Mock(return_value=[])
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def worker(function, *args):
+                started.set()
+                await release.wait()
+                return function(*args)
+
+            with patch.object(t.asyncio, "to_thread", side_effect=worker):
+                node._hmb_handle_preflight_command({"action": "inspect", "request_id": "a" * 32})
+                await asyncio.wait_for(started.wait(), timeout=2)
+                node.values["reference_images"] = ["C:/after.png"]
+                release.set()
+                await node._hmb_preflight_task
+            report, = node._hmb_publish_preflight.call_args.args
+            self.assertEqual(report["phase"], "stale")
+            self.assertEqual(report["rows"], [])
+            self.assertEqual(node._hmb_only_image_source_issues.call_args.args[0]["reference_images"], ["C:/before.png"])
+
+        asyncio.run(exercise())
+
     @staticmethod
     def _real_only_project_fixture():
         # Reuse its registered graph and actual project capture instead of the

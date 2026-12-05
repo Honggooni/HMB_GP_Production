@@ -62,6 +62,82 @@ SHOT_ROUTING_CATALOG_VERSION = 1
 MAX_SHOTS = 5
 
 
+def create_image_canvas_loader(node: Any, path: Path, x: Any, y: Any, *, drop_selection: Any = None) -> None:
+    """Add the HMB loader for an already authorized original image."""
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.files.file import File, FileLoadError
+    from griptape_nodes.retained_mode.events.base_events import GriptapeNodeEvent
+    from griptape_nodes.retained_mode.events.node_events import (
+        CreateNodeRequest, DeleteNodeRequest, GetFlowForNodeRequest,
+    )
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+    from griptape_nodes.retained_mode.events.project_events import AttemptMapAbsolutePathToProjectRequest
+    from HMBImageLoader import IMAGE_LOADER_SOURCE
+
+    if not all(type(value) in (int, float) and -1_000_000 <= value <= 1_000_000 for value in (x, y)):
+        raise ValueError("캔버스 안에 이미지를 놓아 주세요.")
+    if drop_selection is not None and (not isinstance(drop_selection, str)
+            or re.fullmatch(r"hmb-image-canvas-drop-[a-f0-9]{32}", drop_selection) is None):
+        raise ValueError("이미지를 놓은 작업공간을 확인해 주세요.")
+    workflow = getattr(node, "workflow", None)
+    request = workflow.handle_request if workflow is not None else node.engine.handle_request
+    get_node = workflow.objects.get if workflow is not None else node.engine.node_manager.get_node_by_name
+    if node.lock or get_node(node.name) is not node:
+        raise ValueError("이미지를 놓은 작업공간을 확인해 주세요.")
+    flow = request(GetFlowForNodeRequest(node_name=node.name, broadcast_result=False))
+    if not flow.succeeded():
+        raise ValueError("이미지를 놓은 작업공간을 찾을 수 없습니다.")
+    try:
+        original = path.resolve(strict=True)
+        if not original.is_file():
+            raise ValueError("원본 이미지를 열 수 없습니다.")
+    except OSError as exc:
+        raise ValueError("원본 이미지를 열 수 없습니다.") from exc
+
+    source = str(original)
+    try:
+        mapped = request(AttemptMapAbsolutePathToProjectRequest(absolute_path=original, broadcast_result=False))
+        if mapped.succeeded() and mapped.mapped_path:
+            resolved = File(mapped.mapped_path, workflow=workflow).resolve()
+            if Path(resolved).samefile(original):
+                source = mapped.mapped_path
+    except (FileLoadError, OSError, ValueError):
+        pass  # The verified external original stays linked by its canonical path.
+
+    create_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=WIDGET_LIBRARY_NAME,
+        override_parent_flow_name=flow.flow_name, metadata={"position": {"x": x, "y": y}},
+        create_error_proxy_on_failure=False, broadcast_result=drop_selection is None, request_id=drop_selection)
+    creation_event = None
+    if drop_selection is None:
+        created = request(create_request)
+    else:
+        # Keep the node off the canvas until its original can be read. Route the
+        # delayed native creation result to the same open workflow as the drop.
+        events = node.engine.EventManager()
+        context = {"result_context": {"open_workflow_id": workflow.workflow_id}} if workflow is not None else {}
+        creation_event = events.handle_request(request=create_request, **context)
+        created = creation_event.result
+    if not created.succeeded():
+        raise ValueError("HMB Image Loader를 만들 수 없습니다.")
+    try:
+        updated = request(SetParameterValueRequest(node_name=created.node_name, parameter_name=IMAGE_LOADER_SOURCE,
+            value=source, broadcast_result=creation_event is None))
+        image = get_node(created.node_name).get_parameter_value("IMAGE_OUT") if updated.succeeded() else None
+        if not isinstance(image, ImageUrlArtifact) or not Path(image.value).samefile(original):
+            raise ValueError("HMB Image Loader에서 원본 이미지를 열 수 없습니다.")
+        if creation_event is not None and not events.should_suppress_event(creation_event):
+            events.put_event(GriptapeNodeEvent(wrapped_event=creation_event))
+    except Exception as exc:
+        # If rollback itself fails, reveal the remaining node without selecting it.
+        rolled_back = request(DeleteNodeRequest(node_name=created.node_name, broadcast_result=creation_event is None))
+        if not rolled_back.succeeded():
+            if creation_event is not None and not events.should_suppress_event(creation_event):
+                create_request.request_id = "hmb-image-canvas-drop-recovery"
+                events.put_event(GriptapeNodeEvent(wrapped_event=creation_event))
+            raise ValueError("이미지를 불러오지 못했습니다. 생성된 HMB Image Loader를 확인해 주세요.") from exc
+        raise ValueError("HMB Image Loader에서 원본 이미지를 열 수 없습니다.") from exc
+
+
 class FinishLookValidationError(ValueError):
     """A state or remote request violates the public Finish Look contract."""
 

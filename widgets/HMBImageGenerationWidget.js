@@ -50,30 +50,50 @@ function hmbInstallNativeHeaderBridge(container, nodeType, selector) {
   refresh(); announce("ready"); return bridge;
 }
 
+function readImageGenerationUI(props) {
+  const value = props?.value;
+  if (typeof value === "string") {
+    if (!value.startsWith("{")) return null;
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  return value && typeof value === "object" ? value : null;
+}
+
 /** Native SDK parameters own generation and its enabled state. */
 const mountedHeaders = new WeakMap();
 const generateParameter = '[data-parameter-name="generate_image"][data-param-node]';
-const headerHostStyles = [
-  ["height", "64px"], ["min-height", "64px"], ["max-height", "64px"],
-  ["flex-grow", "0"], ["flex-shrink", "0"], ["flex-basis", "64px"], ["box-sizing", "border-box"],
-];
 
-function compactHeaderHost(element) {
-  if (!element.style) return;
-  for (const [name, value] of headerHostStyles) {
-    if (element.style.getPropertyValue(name) !== value || element.style.getPropertyPriority(name) !== "important") {
-      element.style.setProperty(name, value, "important");
+function reserveWidgetHeight(element, height) {
+  const size = `${height}px`;
+  const overrides = [
+    ["height", size], ["min-height", size], ["max-height", size],
+    ["flex-grow", "0"], ["flex-shrink", "0"], ["flex-basis", size], ["box-sizing", "border-box"],
+  ];
+  const original = overrides.map(([property, owned]) => ({property, owned,
+    value: element.style.getPropertyValue(property), priority: element.style.getPropertyPriority(property)}));
+  return {
+    apply() {
+      for (const [property, value] of overrides) {
+        if (element.style.getPropertyValue(property) !== value || element.style.getPropertyPriority(property) !== "important") {
+          element.style.setProperty(property, value, "important");
+        }
+      }
+    },
+    restore() {
+      for (const {property, owned, value, priority} of original) {
+        if (element.style.getPropertyValue(property) !== owned || element.style.getPropertyPriority(property) !== "important") continue;
+        if (value) element.style.setProperty(property, value, priority);
+        else element.style.removeProperty(property);
+      }
     }
-  }
+  };
 }
 
-function hmbNativeStockSafetyImplementation(element, _context) {
+function hmbNativeStockSafetyImplementation(element, props) {
   if (!element?.ownerDocument) return { update() {}, cleanup() {} };
   const current = mountedHeaders.get(element);
   if (current?.active && current.header.parentNode === element) {
-    compactHeaderHost(element);
-    current.nativeHeader.refresh();
-    current.syncGenerate();
+    current.handle.update(props);
     return current.handle;
   }
   current?.handle.cleanup();
@@ -81,10 +101,8 @@ function hmbNativeStockSafetyImplementation(element, _context) {
   // The editor's widget carrier reserves its own minimum height. Sizing only
   // the painted header leaves that reservation below it (the blank strip).
   // Compact only our carrier; do not resize the node, its parents or controls.
-  const originalHostStyles = headerHostStyles.map(([name]) => [
-    name, element.style?.getPropertyValue(name) || "", element.style?.getPropertyPriority(name) || "",
-  ]);
-  compactHeaderHost(element);
+  const carrierHeight = reserveWidgetHeight(element, 64);
+  carrierHeight.apply();
 
   const header = element.ownerDocument.createElement("div");
   header.className = "hmb-image-generation-header";
@@ -146,12 +164,13 @@ function hmbNativeStockSafetyImplementation(element, _context) {
 
   const nativeHeader = hmbInstallNativeHeaderBridge(element, "HMBImageGeneration", ".hmb-image-generation-header");
   const generate = header.querySelector("[data-hmb-image-generate]");
+  const win = element.ownerDocument.defaultView;
   let node = null;
   const nativeGenerate = () => {
     const row = node?.querySelector(generateParameter);
     return row?.closest(".react-flow__node") === node ? row.querySelector("button") : null;
   };
-  const observer = element.ownerDocument.defaultView?.MutationObserver;
+  const observer = win?.MutationObserver;
   const generationState = observer ? new observer(() => syncGenerate()) : null;
   function syncGenerate() {
     const next = element.closest(".react-flow__node[data-id]");
@@ -171,9 +190,14 @@ function hmbNativeStockSafetyImplementation(element, _context) {
     if (original && !original.disabled) original.click();
   });
   syncGenerate();
-  const state = { active: true, header, nativeHeader, syncGenerate, handle: null };
+  const state = { active: true, header, handle: null };
   const handle = {
-    update() { if (state.active) { compactHeaderHost(element); nativeHeader.refresh(); syncGenerate(); } },
+    update() {
+      if (!state.active) return;
+      carrierHeight.apply();
+      nativeHeader.refresh();
+      syncGenerate();
+    },
     cleanup() {
       if (!state.active) return;
       state.active = false;
@@ -182,17 +206,496 @@ function hmbNativeStockSafetyImplementation(element, _context) {
       if (header.parentNode === element) header.remove();
       if (mountedHeaders.get(element) === state) {
         mountedHeaders.delete(element);
-        for (const [name, value, priority] of originalHostStyles) {
-          const owned = headerHostStyles.find(([property]) => property === name)?.[1];
-          if (element.style?.getPropertyValue(name) !== owned || element.style?.getPropertyPriority(name) !== "important") continue;
-          if (value) element.style.setProperty(name, value, priority);
-          else element.style.removeProperty(name);
-        }
+        carrierHeight.restore();
       }
     },
   };
   state.handle = handle;
   mountedHeaders.set(element, state);
+  return handle;
+}
+
+const mountedGalleries = new WeakMap();
+const imageJobLabels = {queued: "대기 중", generating: "생성 중…", failed: "생성 실패", interrupted: "생성 중단"};
+
+function galleryImageURL(value) {
+  if (typeof value !== "string" || !value) return "";
+  try {
+    const url = new URL(value);
+    if (["http:", "https:"].includes(url.protocol) && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+        && !url.username && !url.password) return url.href;
+  } catch { /* Legacy or missing file paths cannot be loaded by the browser. */ }
+  return "";
+}
+
+function hmbBindImageGalleryDrag(element, send) {
+  const mime = "application/x-hmb-generated-image";
+  const win = element.ownerDocument.defaultView;
+  let active = null;
+
+  function end() {
+    if (!active) return;
+    active.canvas.removeEventListener("dragover", onDragOver, true);
+    active.canvas.removeEventListener("drop", onDrop, true);
+    active = null;
+  }
+
+  function begin(event, id) {
+    end();
+    const canvas = element.closest(".react-flow");
+    if (!canvas || !event.dataTransfer || event.target?.closest?.(".hmb-image-generation-gallery__select")) {
+      event.preventDefault();
+      return false;
+    }
+    event.dataTransfer.setData(mime, id);
+    event.dataTransfer.effectAllowed = "copy";
+    event.stopPropagation();
+    active = {canvas, id};
+    canvas.addEventListener("dragover", onDragOver, true);
+    canvas.addEventListener("drop", onDrop, true);
+    return true;
+  }
+
+  function canvasDrop(event) {
+    if (!active || !element.isConnected || element.closest(".react-flow") !== active.canvas) return null;
+    const target = event.target;
+    const pane = target?.closest?.(".react-flow__pane");
+    if (pane?.closest(".react-flow") !== active.canvas || target.closest(".react-flow__node,[data-hmb-color-lut-widget]")) return null;
+    if (!Array.from(event.dataTransfer?.types || []).includes(mime)) return null;
+    const viewport = pane.querySelector(".react-flow__viewport");
+    if (!viewport) return null;
+    const transform = win.getComputedStyle(viewport).transform;
+    const matrix = new win.DOMMatrixReadOnly(transform === "none" ? undefined : transform);
+    if (!matrix.is2D || matrix.b || matrix.c || matrix.a <= 0 || matrix.d <= 0) return null;
+    const bounds = viewport.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / matrix.a;
+    const y = (event.clientY - bounds.top) / matrix.d;
+    return Number.isFinite(x) && Number.isFinite(y) ? {x, y} : null;
+  }
+
+  function onDragOver(event) {
+    if (!canvasDrop(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function onDrop(event) {
+    const position = canvasDrop(event);
+    if (!position || event.dataTransfer.getData(mime) !== active.id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const {canvas, id: imageId} = active;
+    end();
+    send({schema: "hmb-image-gallery-action-v1", action: "load", image_id: imageId, ...position}, canvas);
+  }
+
+  return {begin, end, cleanup: end};
+}
+
+function mountImageGenerationGallery(element, props) {
+  if (!element?.ownerDocument) return { update() {}, cleanup() {} };
+  const current = mountedGalleries.get(element);
+  if (current?.gallery.parentNode === element) {
+    current.handle.update(props);
+    return current.handle;
+  }
+  current?.handle.cleanup();
+
+  const doc = element.ownerDocument;
+  const carrierHeight = reserveWidgetHeight(element, 200);
+  const gallery = doc.createElement("section");
+  gallery.className = "hmb-image-generation-gallery nodrag";
+  gallery.setAttribute("aria-label", "생성 이미지 모아보기");
+  gallery.innerHTML = `
+    <style>
+      .hmb-image-generation-gallery{
+        box-sizing:border-box;width:100%;height:100%;min-width:0;min-height:0;padding:10px;
+        display:grid;grid-template-rows:auto minmax(0,1fr);gap:8px;color:#e6edf7;
+        border:1px solid #754363;border-radius:9px;background:linear-gradient(150deg,#1d1727,#0c1220 65%);
+        font:13px/1.35 "Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,sans-serif;
+      }
+      .hmb-image-generation-gallery [hidden]{display:none!important}
+      .hmb-image-generation-gallery__title{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:700}
+      .hmb-image-generation-gallery__count{color:#f9a8d4;font-variant-numeric:tabular-nums;white-space:nowrap}
+      .hmb-image-generation-gallery__status{flex:1;text-align:right;color:#ffb4bc;font-size:11px}
+      .hmb-image-generation-gallery__rail{display:flex;gap:8px;align-items:stretch;min-width:0;min-height:0;overflow:auto;padding:3px 3px 5px}
+      .hmb-image-generation-gallery__empty{margin:0;align-self:center;text-align:center;color:#a8b6cb}
+      .hmb-image-generation-gallery__item{
+        box-sizing:border-box;flex:0 0 clamp(100px,23%,154px);display:grid;grid-template-rows:minmax(30px,1fr) auto;gap:5px;
+        align-content:stretch;min-width:0;min-height:0;padding:5px;border:1px solid #3c4358;border-radius:7px;
+        position:relative;background:#0a101d;color:inherit;text-align:left;font:inherit;
+      }
+      .hmb-image-generation-gallery__item[draggable=true]{cursor:grab}
+      .hmb-image-generation-gallery__item[draggable=true]:active{cursor:grabbing}
+      .hmb-image-generation-gallery__item:hover{border-color:#f9a8d4}
+      .hmb-image-generation-gallery button:focus-visible{outline:2px solid #f9a8d4;outline-offset:1px}
+      .hmb-image-generation-gallery__item[data-selected=true]{border-color:#58aaff;box-shadow:0 0 0 2px #58aaff}
+      .hmb-image-generation-gallery__job{
+        box-sizing:border-box;flex:0 0 clamp(100px,23%,154px);display:grid;align-content:center;justify-items:center;
+        gap:8px;min-width:0;padding:8px;border:1px solid #4c435d;border-radius:7px;background:#131624;
+        color:#f0c8db;text-align:center;font-size:11px;overflow:hidden;
+      }
+      .hmb-image-generation-gallery__job[data-state=failed],.hmb-image-generation-gallery__job[data-state=interrupted]{color:#ffb4bc}
+      .hmb-image-generation-gallery__job[data-state=generating]::before{
+        content:"";width:18px;height:18px;border:2px solid #f9a8d44d;border-top-color:currentColor;
+        border-radius:50%;animation:hmb-image-gallery-spin .8s linear infinite;
+      }
+      .hmb-image-generation-gallery__job-details{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow-wrap:anywhere;color:#b5c3d9}
+      @keyframes hmb-image-gallery-spin{to{transform:rotate(360deg)}}
+      @media(prefers-reduced-motion:reduce){.hmb-image-generation-gallery__job[data-state=generating]::before{animation:none}}
+      .hmb-image-generation-gallery__tile-button,.hmb-image-generation-gallery__nav{
+        z-index:1;box-sizing:border-box;display:grid;place-items:center;padding:0;flex:none;
+        border:1px solid #53637f;border-radius:5px;background:#0c1629e8;color:#e6edf7;cursor:pointer;
+      }
+      .hmb-image-generation-gallery__select{
+        position:absolute;top:7px;right:7px;min-width:38px;height:23px;padding:0 5px;
+        font:inherit;font-size:11px;font-weight:700;line-height:1;white-space:nowrap;
+      }
+      .hmb-image-generation-gallery__nav svg{display:block;pointer-events:none}
+      .hmb-image-generation-gallery__tile-button:hover:not(:disabled),.hmb-image-generation-gallery__nav:hover:not(:disabled){background:#243653}
+      .hmb-image-generation-gallery__select[aria-pressed=true]{color:#071c35;border-color:#58aaff;background:#58aaff}
+      .hmb-image-generation-gallery__select[aria-pressed=true]:hover:not(:disabled){background:#8bc5ff}
+      .hmb-image-generation-gallery button:disabled{opacity:.45;cursor:default}
+      .hmb-image-generation-gallery__media{
+        position:relative;display:grid;place-items:center;min-height:0;border:0;padding:0;
+        background:#050911;border-radius:4px;overflow:hidden;cursor:zoom-in;
+      }
+      .hmb-image-generation-gallery__media img{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain}
+      .hmb-image-generation-gallery__name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+      .hmb-image-generation-gallery__missing{padding:4px;color:#b1bfd2;text-align:center;font-size:11px}
+      .hmb-image-generation-gallery__viewer{
+        position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(1100px,calc(100vw - 32px));
+        max-width:none;max-height:calc(100dvh - 32px);overflow:auto;padding:13px;color:#e6edf7;
+        background:#101827;border:1px solid #9c6087;border-radius:12px;box-shadow:0 16px 54px #000c;
+      }
+      .hmb-image-generation-gallery__viewer::backdrop{background:#02050cd9}
+      .hmb-image-generation-gallery__viewer-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}
+      .hmb-image-generation-gallery__viewer-name{overflow-wrap:anywhere}
+      .hmb-image-generation-gallery__viewer-body{position:relative;display:grid;min-height:56px;align-items:center}
+      .hmb-image-generation-gallery__viewer-body>img{display:block;width:100%;max-height:calc(100dvh - 188px);object-fit:contain}
+      .hmb-image-generation-gallery__close{flex:none;border:1px solid #566580;background:#1d263a;color:inherit;border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit}
+      .hmb-image-generation-gallery__nav{position:absolute;top:50%;width:34px;height:38px;transform:translateY(-50%);border-radius:7px}
+      .hmb-image-generation-gallery__prev{left:8px}
+      .hmb-image-generation-gallery__next{right:8px}
+      .hmb-image-generation-gallery__viewer-strip{display:flex;gap:7px;margin-top:10px;padding:4px;overflow-x:auto;scrollbar-width:thin}
+      .hmb-image-generation-gallery__viewer-thumb{
+        flex:0 0 76px;display:grid;place-items:center;height:50px;min-width:0;padding:1px;
+        border:1px solid #53637f;border-radius:5px;background:#050911;cursor:pointer;
+      }
+      .hmb-image-generation-gallery__viewer-thumb[aria-current=true]{border-color:#58aaff;box-shadow:0 0 0 2px #58aaff}
+      .hmb-image-generation-gallery__viewer-thumb img{width:100%;height:100%;min-height:0;object-fit:contain}
+      .react-flow__node:has(.hmb-image-generation-gallery) .react-flow__handle.source[data-handleid="IMAGE_OUT"]{border-color:#58aaff!important}
+      .react-flow__node:has(.hmb-image-generation-gallery) .react-flow__handle.source[data-handleid="IMAGE_OUT"] svg circle{stroke:#58aaff!important}
+      .react-flow__node:has(.hmb-image-generation-gallery) .react-flow__handle.source[data-handleid="IMAGE_OUT"] svg circle:not([fill=transparent]):not([fill=none]){fill:#58aaff!important}
+    </style>
+    <div class="hmb-image-generation-gallery__title"><span>생성 이미지</span><span class="hmb-image-generation-gallery__status" role="status"></span><span class="hmb-image-generation-gallery__count"></span></div>
+    <p class="hmb-image-generation-gallery__empty"></p>
+    <div class="hmb-image-generation-gallery__rail" data-hmb-scroll-viewport data-hmb-wheel-key="image-generation-gallery" hidden></div>
+    <dialog class="hmb-image-generation-gallery__viewer nodrag" aria-label="생성 이미지 미리보기">
+      <div class="hmb-image-generation-gallery__viewer-top">
+        <strong class="hmb-image-generation-gallery__viewer-name"></strong>
+        <form method="dialog"><button type="submit" class="hmb-image-generation-gallery__close" autofocus>닫기</button></form>
+      </div>
+      <div class="hmb-image-generation-gallery__viewer-body">
+        <button type="button" class="hmb-image-generation-gallery__nav hmb-image-generation-gallery__prev" aria-label="이전 이미지" title="이전 이미지">
+          <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg>
+        </button>
+        <img alt="" decoding="async" hidden>
+        <p class="hmb-image-generation-gallery__missing" hidden>이미지를 불러올 수 없습니다.</p>
+        <button type="button" class="hmb-image-generation-gallery__nav hmb-image-generation-gallery__next" aria-label="다음 이미지" title="다음 이미지">
+          <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg>
+        </button>
+      </div>
+      <div class="hmb-image-generation-gallery__viewer-strip" role="group" aria-label="미리보기 이미지 목록"></div>
+    </dialog>`;
+  element.appendChild(gallery);
+
+  const count = gallery.querySelector(".hmb-image-generation-gallery__count");
+  const status = gallery.querySelector(".hmb-image-generation-gallery__status");
+  const empty = gallery.querySelector(".hmb-image-generation-gallery__empty");
+  const rail = gallery.querySelector(".hmb-image-generation-gallery__rail");
+  const viewer = gallery.querySelector("dialog");
+  const viewerName = viewer.querySelector("strong");
+  const viewerImage = viewer.querySelector("img");
+  const viewerMissing = viewer.querySelector(".hmb-image-generation-gallery__missing");
+  const viewerPrevious = viewer.querySelector(".hmb-image-generation-gallery__prev");
+  const viewerNext = viewer.querySelector(".hmb-image-generation-gallery__next");
+  const viewerStrip = viewer.querySelector(".hmb-image-generation-gallery__viewer-strip");
+  const tiles = new Map();
+  const jobCards = new Map();
+  const viewerThumbs = new Map();
+  let orderedImageIds = [];
+  let active = true;
+  let selectedImageId = "";
+  let selectionExplicit = false;
+  let previewedImageId = "";
+  let lastValue;
+  let currentProps = props;
+  let latestAction = 0;
+
+  function sendAction(payload, canvas) {
+    const action = ++latestAction;
+    const win = doc.defaultView;
+    let dropSelection;
+    const fail = () => {
+      if (dropSelection) win?.__hmbCancelImageCanvasDrop?.(dropSelection);
+      if (!active || action !== latestAction) return;
+      status.textContent = payload.action === "load" ? "HMB Image Loader를 만들지 못했습니다." : "이미지를 선택하지 못했습니다.";
+    };
+    status.textContent = "";
+    try {
+      if (typeof currentProps?.onChange !== "function") return fail();
+      if (canvas) dropSelection = win?.__hmbBeginImageCanvasDrop?.(canvas);
+      const result = currentProps.onChange(JSON.stringify({...payload, drop_selection: dropSelection}));
+      Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
+    } catch { fail(); }
+  }
+  const drag = hmbBindImageGalleryDrag(element, sendAction);
+
+  function showViewer(entry) {
+    previewedImageId = entry.id;
+    viewerName.textContent = entry.name;
+    viewerImage.alt = entry.name;
+    viewerImage.hidden = false;
+    viewerMissing.hidden = true;
+    viewerImage.src = entry.url;
+    if (!viewer.open) viewer.showModal();
+    updateViewerNavigation();
+    updateViewerStrip();
+  }
+  const previewOrder = () => orderedImageIds.filter(id => {
+    const record = tiles.get(id);
+    return record?.url && record.tile.dataset.available === "true";
+  });
+  function updateViewerNavigation() {
+    const order = previewOrder();
+    const index = order.indexOf(previewedImageId);
+    viewerPrevious.disabled = index <= 0;
+    viewerNext.disabled = index < 0 || index >= order.length - 1;
+  }
+  function updateViewerStrip() {
+    const order = previewOrder();
+    const retained = new Set(order);
+    for (const [id, record] of viewerThumbs) {
+      if (retained.has(id)) continue;
+      record.button.remove();
+      viewerThumbs.delete(id);
+    }
+    let cursor = viewerStrip.firstElementChild;
+    for (const id of order) {
+      const entry = tiles.get(id);
+      let thumb = viewerThumbs.get(id);
+      if (!thumb) {
+        const button = doc.createElement("button");
+        button.type = "button";
+        button.className = "hmb-image-generation-gallery__viewer-thumb";
+        const image = doc.createElement("img");
+        image.alt = "";
+        image.loading = "lazy";
+        image.decoding = "async";
+        image.draggable = false;
+        button.appendChild(image);
+        button.addEventListener("click", () => {
+          if (tiles.has(id) && id !== previewedImageId) showViewer(tiles.get(id));
+        });
+        thumb = {button, image};
+        viewerThumbs.set(id, thumb);
+      }
+      if (thumb.image.getAttribute("src") !== entry.url) thumb.image.src = entry.url;
+      thumb.button.setAttribute("aria-label", entry.name);
+      thumb.button.title = entry.name;
+      thumb.button.setAttribute("aria-current", String(id === previewedImageId));
+      if (thumb.button !== cursor) viewerStrip.insertBefore(thumb.button, cursor);
+      cursor = thumb.button.nextElementSibling;
+    }
+    const current = viewerThumbs.get(previewedImageId)?.button;
+    if (!current) return;
+    const box = current.getBoundingClientRect();
+    const strip = viewerStrip.getBoundingClientRect();
+    if (box.left - 4 < strip.left) viewerStrip.scrollLeft += box.left - 4 - strip.left;
+    else if (box.right + 4 > strip.right) viewerStrip.scrollLeft += box.right + 4 - strip.right;
+  }
+  function movePreview(direction) {
+    const order = previewOrder();
+    const index = order.indexOf(previewedImageId);
+    const next = index < 0 ? null : tiles.get(order[index + direction]);
+    if (next) showViewer(next);
+  }
+  viewerPrevious.addEventListener("click", () => movePreview(-1));
+  viewerNext.addEventListener("click", () => movePreview(1));
+  viewer.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    event.stopPropagation();
+    movePreview(event.key === "ArrowLeft" ? -1 : 1);
+  });
+  viewerImage.addEventListener("error", () => {
+    if (!viewer.open) return;
+    viewerImage.hidden = true;
+    viewerMissing.hidden = false;
+  });
+  viewer.addEventListener("close", () => {
+    if (viewer.open) return;
+    previewedImageId = "";
+    viewerImage.removeAttribute("src");
+  });
+
+  function createTile(entry) {
+    const tile = doc.createElement("div");
+    tile.className = "hmb-image-generation-gallery__item nodrag";
+    tile.title = entry.name;
+    tile.draggable = Boolean(entry.url);
+    tile.dataset.available = String(Boolean(entry.url));
+    const select = doc.createElement("button");
+    select.type = "button";
+    select.title = "Image Out으로 보내기";
+    select.className = "hmb-image-generation-gallery__tile-button hmb-image-generation-gallery__select";
+    select.setAttribute("aria-label", `${entry.name} Image Out으로 선택`);
+    select.textContent = "선택";
+    select.disabled = !entry.url;
+    const media = doc.createElement("button");
+    media.type = "button";
+    media.className = "hmb-image-generation-gallery__media";
+    media.setAttribute("aria-label", `${entry.name} 크게 보기`);
+    media.disabled = !entry.url;
+    media.draggable = Boolean(entry.url);
+    const missing = doc.createElement("span");
+    missing.className = "hmb-image-generation-gallery__missing";
+    missing.textContent = "이미지 없음";
+    missing.hidden = Boolean(entry.url);
+    media.appendChild(missing);
+    if (entry.url) {
+      const image = doc.createElement("img");
+      image.alt = "";
+      image.draggable = false;
+      image.loading = "lazy";
+      image.decoding = "async";
+      image.addEventListener("error", () => {
+        image.hidden = true;
+        missing.hidden = false;
+        tile.dataset.available = "false";
+        media.disabled = select.disabled = true;
+        media.draggable = tile.draggable = false;
+        if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
+      });
+      image.src = entry.url;
+      media.appendChild(image);
+      let dragged = false;
+      tile.addEventListener("pointerdown", () => { dragged = false; });
+      tile.addEventListener("dragstart", event => { dragged = drag.begin(event, entry.id); });
+      tile.addEventListener("dragend", drag.end);
+      media.addEventListener("click", event => {
+        event.stopPropagation();
+        if (!dragged || event.detail === 0) showViewer(entry);
+      });
+      select.addEventListener("click", event => {
+        event.stopPropagation();
+        if (entry.id !== selectedImageId || !selectionExplicit) {
+          sendAction({schema: "hmb-image-gallery-action-v1", action: "select", image_id: entry.id});
+        }
+      });
+    }
+    const name = doc.createElement("span");
+    name.className = "hmb-image-generation-gallery__name";
+    name.textContent = entry.name;
+    tile.append(media, name, select);
+    return {...entry, tile, select};
+  }
+
+  function update(nextProps) {
+    if (!active) return;
+    currentProps = nextProps;
+    carrierHeight.apply();
+    if (nextProps?.value === lastValue) return;
+    const data = readImageGenerationUI(nextProps);
+    if (data?.kind !== "gallery" || !Array.isArray(data.images)) return;
+    lastValue = nextProps.value;
+    selectedImageId = typeof data.selected_image_id === "string" ? data.selected_image_id : "";
+    selectionExplicit = data.selection_explicit === true;
+    const retained = new Set();
+    const retainedJobs = new Set();
+    let cursor = rail.firstElementChild;
+    for (const job of Array.isArray(data.jobs) ? data.jobs : []) {
+      const id = job?.id;
+      const state = job?.state;
+      if (typeof id !== "string" || !id || retainedJobs.has(id) || !Object.hasOwn(imageJobLabels, state)) continue;
+      retainedJobs.add(id);
+      let record = jobCards.get(id);
+      if (!record) {
+        const card = doc.createElement("div");
+        const label = doc.createElement("strong");
+        const details = doc.createElement("span");
+        card.className = "hmb-image-generation-gallery__job";
+        card.setAttribute("role", "status");
+        details.className = "hmb-image-generation-gallery__job-details";
+        card.append(label, details);
+        record = {card, label, details};
+        jobCards.set(id, record);
+      }
+      const message = typeof job.message === "string" && job.message !== imageJobLabels[state] ? job.message : "";
+      if (record.card.dataset.state !== state) record.card.dataset.state = state;
+      if (record.label.textContent !== imageJobLabels[state]) record.label.textContent = imageJobLabels[state];
+      if (record.details.textContent !== message) record.details.textContent = message;
+      record.details.hidden = !message;
+      record.card.title = message;
+      if (record.card !== cursor) rail.insertBefore(record.card, cursor);
+      cursor = record.card.nextElementSibling;
+    }
+    for (const image of data.images) {
+      if (typeof image?.id !== "string" || !image.id || retained.has(image.id)) continue;
+      const entry = {id: image.id, url: galleryImageURL(image.url), name: String(image.name || "생성 이미지")};
+      retained.add(entry.id);
+      let record = tiles.get(entry.id);
+      if (!record || record.url !== entry.url || record.name !== entry.name) {
+        const fresh = createTile(entry);
+        if (record) {
+          if (record.tile === cursor) cursor = fresh.tile;
+          record.tile.replaceWith(fresh.tile);
+        }
+        record = fresh;
+        tiles.set(entry.id, record);
+      }
+      if (record.tile !== cursor) rail.insertBefore(record.tile, cursor);
+      const selected = String(entry.id === selectedImageId);
+      record.tile.dataset.selected = selected;
+      record.select.setAttribute("aria-pressed", selected);
+      cursor = record.tile.nextElementSibling;
+    }
+    for (const [id, record] of tiles) {
+      if (retained.has(id)) continue;
+      record.tile.remove();
+      tiles.delete(id);
+    }
+    for (const [id, record] of jobCards) {
+      if (retainedJobs.has(id)) continue;
+      record.card.remove();
+      jobCards.delete(id);
+    }
+    orderedImageIds = [...retained];
+    if (previewedImageId && !retained.has(previewedImageId)) viewer.close();
+    else if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
+    rail.hidden = retained.size + retainedJobs.size === 0;
+    empty.hidden = !rail.hidden;
+    empty.textContent = data.busy ? "첫 이미지를 생성 중…" : "아직 생성한 이미지가 없습니다.";
+    count.textContent = `${retained.size}장`;
+  }
+  const handle = {
+    update,
+    cleanup() {
+      if (!active) return;
+      active = false;
+      drag.cleanup();
+      if (viewer.open) viewer.close();
+      gallery.remove();
+      if (mountedGalleries.get(element)?.handle === handle) {
+        mountedGalleries.delete(element);
+        carrierHeight.restore();
+      }
+    },
+  };
+  mountedGalleries.set(element, {gallery, handle});
+  update(props);
   return handle;
 }
 
@@ -595,5 +1098,6 @@ function hmbNativeStockSafetyContract(container, props, mount) {
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
 export default function HMBImageGenerationWidget(container, props) {
-  return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
+  const gallery = readImageGenerationUI(props)?.kind === "gallery";
+  return hmbNativeStockSafetyContract(container, props, gallery ? mountImageGenerationGallery : hmbNativeStockSafetyImplementation);
 }

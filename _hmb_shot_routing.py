@@ -560,8 +560,10 @@ def _bounded_int(value: Any, minimum: int, maximum: int, default: int) -> int:
 
 
 def _seedance_execution_mode(node: Any) -> str:
-    """Read durable execution intent without guessing for legacy participants."""
-    getter = getattr(node, "_hmb_seedance_execution_mode", None)
+    """Keep unbound generators eligible for their first real Shot binding."""
+    getter = getattr(node, "_hmb_seedance_routing_mode", None)
+    if not callable(getter):
+        getter = getattr(node, "_hmb_seedance_execution_mode", None)
     if not callable(getter):
         return ""
     try:

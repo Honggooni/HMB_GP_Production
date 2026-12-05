@@ -147,17 +147,17 @@ def _project_options(session: _Session, *, foreground_status: bool = False) -> t
     def discover() -> None:
         projects = []
         notice = ""
-        mapped_root = False
+        from _hmb_project import PRODUCTION_PROJECTS_ROOT
+
         try:
-            from HMBImageAssetLibrary import DEFAULT_PROJECTS_ROOT, _discover_project_catalog
-            mapped_root = DEFAULT_PROJECTS_ROOT.as_posix().casefold() == "p:/projects"
-            projects = _discover_project_catalog(DEFAULT_PROJECTS_ROOT)["projects"]
+            from HMBImageAssetLibrary import _discover_project_catalog
+
+            projects = _discover_project_catalog(PRODUCTION_PROJECTS_ROOT)["projects"]
             if not projects:
                 notice = "선택 가능한 프로젝트가 없습니다. 공유 폴더에서 프로젝트의 Ai_Ct_image 폴더와 읽기 권한을 확인한 뒤 다시 확인하세요."
         except Exception:
             _LOG.debug("HMB shot basket project discovery failed", exc_info=True)
-            notice = ("P:/projects를 읽지 못했습니다. P: 드라이브 연결과 폴더의 읽기 권한을 확인한 뒤 다시 확인하세요."
-                      if mapped_root else "공유 프로젝트 목록을 읽지 못했습니다. 네트워크 연결과 프로젝트 폴더의 읽기 권한을 확인한 뒤 다시 확인하세요.")
+            notice = f"{PRODUCTION_PROJECTS_ROOT}를 읽지 못했습니다. 드라이브 연결과 폴더의 읽기 권한을 확인한 뒤 다시 확인하세요."
         with session.discovery_lock:
             session.projects = projects
             session.discovery_notice = notice
@@ -952,7 +952,35 @@ def _handle_scoped_request(engine: Any, payload: dict, workflow=None) -> dict:
         return handle_workspace_request(engine, payload)
 
 
-def _only_shot_target(engine, payload):
+def only_shot_project_id(value) -> str:
+    """Accept only an explicit render project code from the shot picker."""
+    from _hmb_project import PROJECTS
+
+    project_id = _text(value, 128).casefold()
+    if project_id not in PROJECTS:
+        raise BasketError("샷 이름과 함께 출력 프로젝트를 선택하세요.")
+    return project_id
+
+
+def validate_only_shot_action(node, *, instance, revision, name="", project_id="") -> bool:
+    """Validate the Only owner and report whether confirmation is already satisfied."""
+    fields = node._hmb_seedance_mode_widget_fields()
+    current_revision = fields["execution_mode_state_revision"]
+    same_selection = bool(name and name == fields["production_shot_code"]
+                          and project_id == node._only_browsed_shot_project())
+    if (fields["execution_mode"] != "only" or fields["execution_mode_instance"] != instance
+            or type(revision) is not int or not 0 < revision <= current_revision
+            or (revision != current_revision and not same_selection)):
+        raise BasketError("제네레이터 상태가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
+    if name and not same_selection:
+        if node.lock:
+            raise BasketError("잠긴 제네레이터의 샷 이름을 변경할 수 없습니다.")
+        if node._generation_run_active.is_set():
+            raise BasketError("영상 생성이 끝난 뒤 샷 이름을 변경하세요.")
+    return same_selection
+
+
+def _only_shot_target(engine, payload, *, name="", project_id=""):
     from griptape_nodes.node_library.library_registry import LibraryRegistry
 
     workflow = _text(payload.get("workflow_name", ""), 512)
@@ -966,14 +994,9 @@ def _only_shot_target(engine, payload):
     library = LibraryRegistry.get_library_for_node_type(node_type, _LIBRARY)
     if not isinstance(candidate, library.get_node_class(node_type)):
         raise BasketError("현재 작업공간에서 제네레이터를 찾을 수 없습니다.")
-    fields = candidate._hmb_seedance_mode_widget_fields()
-    revision = payload.get("revision")
-    if (fields["execution_mode"] != "only"
-            or fields["execution_mode_instance"] != payload.get("instance")
-            or type(revision) is not int or fields["execution_mode_state_revision"] != revision
-            or candidate._generation_run_active.is_set()):
-        raise BasketError("제네레이터 상태가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
-    return candidate
+    return candidate, validate_only_shot_action(
+        candidate, instance=payload.get("instance"), revision=payload.get("revision"), name=name, project_id=project_id,
+    )
 
 
 def prepare_only_shot_catalog(engine) -> None:
@@ -1019,20 +1042,26 @@ async def _handle_only_shot_request(engine, payload, workflow=None):
     from HMBSeedanceGeneration import _only_shot_output_name
 
     with _basket_scope(engine, payload, workflow):
-        node = _only_shot_target(engine, payload)
-        if payload["action"] == "only_shot_select":
+        action = payload["action"]
+        name = ""
+        project_id = ""
+        if action == "only_shot_select":
             # Confirmation is a local text edit, independent of the CGT catalog.
             name = _only_shot_output_name(payload.get("name"))
             if not name:
                 raise BasketError("선택한 네이밍을 확인하세요.")
-            node._commit_only_shot_name(name)
-            return {"changed": True, "name": name}
-        if payload["action"] == "only_shot_prepare":
+            project_id = only_shot_project_id(payload.get("project_id"))
+        node, same_selection = _only_shot_target(engine, payload, name=name, project_id=project_id)
+        if action == "only_shot_select":
+            if not same_selection:
+                node._commit_only_shot_name(name, project_id)
+            return {"changed": not same_selection, "name": name, "project_id": project_id}
+        if action == "only_shot_prepare":
             prepare_only_shot_catalog(engine)
             return {"prepared": True}
 
         def ensure_current() -> None:
-            if _only_shot_target(engine, payload) is not node:
+            if _only_shot_target(engine, payload)[0] is not node:
                 raise BasketError("제네레이터가 바뀌었습니다. 프로젝트 · 샷 선택을 다시 여세요.")
 
         return await read_only_shot_catalog(engine, payload.get("project_id", ""),

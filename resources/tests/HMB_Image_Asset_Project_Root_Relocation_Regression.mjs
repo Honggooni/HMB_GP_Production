@@ -21,6 +21,7 @@ const next = 'P:/projects';
 const show = next + '/superwings12/Ai_Ct_image';
 for (const prefix of [old, old.toUpperCase(), old.replaceAll('/', '\\')]) {
   assert.equal(widget.hmbRelocateImageProjectPath(prefix + '/superwings12/캐릭터/Hero.png'), show + '/캐릭터/Hero.png');
+  assert.equal(widget.hmbRelocateImageProjectPath(prefix + '/superwings12/Ai_Ct_image/CH/Hero.png'), show + '/CH/Hero.png');
 }
 for (const base of [next, share]) {
   assert.equal(widget.hmbRelocateImageProjectPath(base + '/Ai_Ct_image'), next);
@@ -52,8 +53,7 @@ assert.deepEqual(widget.hmbNormalizeImageAssetState(JSON.parse(before.replaceAll
 assert.deepEqual(widget.hmbNormalizeImageAssetState(moved),moved);
 assert.equal(JSON.stringify(raw),before);
 assert.equal(widget.hmbNormalizeImageAssetState({}).catalog_root,next);
-assert.match(source,/const nativePath = hmbRelocateImageProjectPath\(nativeProjectRootValue\(container\)\)/);
-console.log('ImageAsset UI share relocation, saved state and native-root echo: PASS');
+console.log('ImageAsset UI share relocation and saved state: PASS');
 
 // Preserve the CGT forest's durable scope even when its catalog address
 // changes. A live host marker allows local dialog validation only.
@@ -268,6 +268,33 @@ if (!playwright || !fs.existsSync(executablePath)) {
       assert.equal(view.folder_root, name, JSON.stringify(view));
       assert.equal(view.sidebar, name, JSON.stringify(view));
     };
+    const nativeRoot = await page.evaluate(async () => {
+      const f = fixture, current = document.getElementById('widget');
+      const shell = document.createElement('div');
+      shell.className = 'react-flow__node';
+      const host = document.createElement('div');
+      host.dataset.parameterName = 'PROJECT_ROOT';
+      const input = document.createElement('input');
+      input.value = 'P:/projects';
+      host.append(input);
+      current.replaceWith(shell);
+      shell.append(host, current);
+      const state = { ...f.base, catalog_root:'P:/projects', project_root:'P:/projects/superwings12/Ai_Ct_image',
+        project_id:'superwings12', project_uid:'project-sw12', assets:[],
+        projects:[{path:'P:/projects/superwings12/Ai_Ct_image', project_id:'superwings12', name:'superwings12'}] };
+      f.mount(state);
+      input.value = 'D:/other-catalog';
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+      for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+      const result = {catalog:f.container.__hmbImageAssetLatestState.catalog_root,
+        project:f.snap().project_root, writes:f.writes.length};
+      f.controller.cleanup();
+      shell.replaceWith(f.container);
+      return result;
+    });
+    assert.deepEqual(nativeRoot, {catalog:'P:/projects', project:'P:/projects/superwings12/Ai_Ct_image', writes:0});
+    evidence.cases.push({case:'legacy-native-root-cannot-redirect-project-catalog', ...nativeRoot});
     for (const compact of [false, true]) {
       await page.evaluate((compact) => fixture.mount(fixture.base, compact), compact);
       const initial = await page.evaluate(() => fixture.snap());

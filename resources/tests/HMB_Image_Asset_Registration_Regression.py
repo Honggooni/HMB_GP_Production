@@ -246,7 +246,7 @@ try:
     }), encoding="utf-8")
 
     def register_import(state, request, media):
-        with patch.object(asset_library, "_PREVIOUS_PROJECTS_ROOT", server_projects.resolve().as_posix()):
+        with patch.object(asset_library, "PRODUCTION_PROJECTS_ROOT", server_projects.resolve().as_posix()):
             return asset_library._apply_asset_registration(state, request, media)
 
     # A registered server original wired through IMAGE_IMPORT_IN can be copied

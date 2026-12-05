@@ -62,6 +62,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "HMBImageAssetLibrary.py",
     "HMBImageBash.py",
     "HMBImageGeneration.py",
+    "HMBImageLoader.py",
     "HMBPromptLibrary.py",
     "HMBSoundLibrary.py",
     "HMBSeedanceGeneration.py",
@@ -125,6 +126,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "widgets/HMBImageAssetLibraryWidget.js",
     "widgets/HMBImageAssetThumbnailPatchBridgeWidget.js",
     "widgets/HMBImageGenerationWidget.js",
+    "widgets/HMBImageLoaderWidget.js",
     "widgets/HMBImageBashWidget.js",
     "widgets/HMBPromptLibraryScopedBindingWidget.js",
     "widgets/HMBSoundLibraryWidget.js",
@@ -526,7 +528,7 @@ assert re.search(
 )
 assert "Require tested even-to-odd runtime parity" in workflow_text
 assert (
-    "python tools/package_runtime_release.py --check-parity-proof "
+    "python tools/verify_source_release.py --proof "
     ".github/hmb-release-parity.json"
 ) in workflow_text
 

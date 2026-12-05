@@ -291,10 +291,10 @@
     ],
     "author": "HMB Pipeline",
     "description": "Funny HMB_GP_Production",
-    "library_version": "1.0.33",
+    "library_version": "1.0.37",
     "engine_version": "",
     "agent_policy_delivery": {
-      "archive_source_count": 145,
+      "archive_source_count": 147,
       "mode": "bundled_signed_dat",
       "runtime_path": "resources/agent/superwings12/hmb_agent_core.dat",
       "policy_version": "2026-12-03.focus-clarity.v9.0",
@@ -717,6 +717,19 @@
       }
     },
     {
+      "class_name": "HMBImageLoader",
+      "file_path": "HMBImageLoader.py",
+      "metadata": {
+        "category": "HMB_GP_Production",
+        "description": "Compact preview and output for an original image dragged from an HMB library.",
+        "display_name": "HMB Image Loader",
+        "icon": "Image",
+        "group": "general",
+        "width": 350,
+        "tags": ["image", "loader", "HMB"]
+      }
+    },
+    {
       "class_name": "HMBSeedanceGeneration",
       "file_path": "HMBSeedanceGeneration.py",
       "metadata": {
@@ -947,6 +960,11 @@
       "name": "HMBPromptLibraryScopedBindingWidget",
       "path": "widgets/HMBPromptLibraryScopedBindingWidget.js",
       "description": "Goal-first Prompt dashboard where verified Asset Sub Type remains registered and Target stays editable from a Main-Type default. The image + button is locked only while IMAGE_ASSET_IN is connected and automatically returns after disconnect; video, Picker, Color Pick, VIDEO VFX, and Keep Out data remain optional without downstream prerequisites."
+    },
+    {
+      "name": "HMBImageLoaderWidget",
+      "path": "widgets/HMBImageLoaderWidget.js",
+      "description": "Compact original-image preview for HMB drag-out nodes."
     },
     {
       "name": "HMBSeedanceGenerationWidget",

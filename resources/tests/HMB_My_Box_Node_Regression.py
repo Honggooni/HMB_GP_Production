@@ -382,7 +382,7 @@ class MyBoxNodeTests(unittest.TestCase):
         self.assertEqual(len(self.backend.created), 2)
         # A Project Only node uses the same stock control and shared verifier.
         self.node = self.create("Project Only manual references")
-        self.node.set_parameter_value("only_project", target.ONLY_PROJECT_CHOICES[1])
+        self.node.set_parameter_value("only_project", "superwings12")
         self.node.set_parameter_value("task", target.TASK_REFERENCE_TO_VIDEO)
         self.node.set_parameter_value("reference_images", [str(path)])
         asyncio.run(self.node._await_manual_reference_content())

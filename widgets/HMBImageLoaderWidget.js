@@ -1,0 +1,235 @@
+const mountedLoaders = new WeakMap();
+const footerLeases = new WeakMap();
+
+function hideUnusedLoaderFooter(container) {
+  const node = container.closest(".react-flow__node");
+  if (!node) return () => {};
+  let lease = footerLeases.get(node);
+  if (!lease) {
+    let footer;
+    const sync = () => {
+      const handle = node.querySelector('.react-flow__handle[data-handleid^="ghost-item-"][data-handleid$="-hidden-param"]');
+      const next = handle?.closest(".border-t.flex-shrink-0");
+      if (footer && footer !== next) footer.removeAttribute("data-hmb-loader-empty-footer");
+      footer = next;
+      if (footer) footer.toggleAttribute("data-hmb-loader-empty-footer",
+        /Collapsed\s*\(\d+\)\s*\|\s*Hidden\s*&\s*Connected\s*\(0\)/.test(footer.textContent));
+    };
+    const observer = new node.ownerDocument.defaultView.MutationObserver(sync);
+    observer.observe(node, {subtree: true, childList: true, characterData: true});
+    sync();
+    lease = {count: 0, cleanup() {
+      observer.disconnect();
+      footer?.removeAttribute("data-hmb-loader-empty-footer");
+    }};
+    footerLeases.set(node, lease);
+  }
+  lease.count += 1;
+  return () => {
+    if (--lease.count) return;
+    lease.cleanup();
+    footerLeases.delete(node);
+  };
+}
+
+function loaderState(props) {
+  let data = props?.value;
+  if (typeof data === "string") {
+    try { data = JSON.parse(data); }
+    catch { data = null; }
+  }
+  const name = typeof data?.name === "string" ? data.name : "";
+  if (data?.state === "ready" && typeof data.url === "string") {
+    try {
+      const preview = new URL(data.url);
+      if (["http:", "https:"].includes(preview.protocol)
+          && ["127.0.0.1", "localhost", "[::1]"].includes(preview.hostname)
+          && !preview.username && !preview.password) {
+        return {name, url: preview.href, state: "ready"};
+      }
+    } catch { /* The editor can only display the resolved local preview. */ }
+  }
+  return {name, url: "", state: data?.state === "ready" || data?.state === "missing" ? "missing" : "empty"};
+}
+
+export default function HMBImageLoaderWidget(container, props) {
+  if (!container?.ownerDocument) return {update() {}, cleanup() {}};
+  const previous = mountedLoaders.get(container);
+  if (previous?.card.parentNode === container) {
+    previous.handle.update(props);
+    return previous.handle;
+  }
+  previous?.handle.cleanup();
+
+  const card = container.ownerDocument.createElement("section");
+  card.className = "hmb-image-loader nodrag";
+  card.setAttribute("aria-label", "HMB Image Loader 미리보기");
+  card.innerHTML = `
+    <style>
+      .hmb-image-loader{box-sizing:border-box;width:100%;height:auto;min-height:0;min-width:0;padding:7px;
+        display:grid;gap:6px;border:1px solid #305889;border-radius:9px;
+        background:linear-gradient(155deg,#16273e,#101626 62%);color:#e6edf7;
+        font:13px/1.4 "Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,sans-serif}
+      .hmb-image-loader [hidden]{display:none!important}
+      .hmb-image-loader__media{display:grid;place-items:center;min-height:0;overflow:hidden;
+        border-radius:5px;border:1px solid #294362;background:#080b13}
+      .hmb-image-loader__preview{display:block;width:100%;margin:0;padding:0;border:0;
+        background:transparent;cursor:zoom-in}
+      .hmb-image-loader__preview:focus-visible{outline:2px solid #58aaff;outline-offset:-3px}
+      .hmb-image-loader__preview img{display:block;width:100%;height:auto}
+      .hmb-image-loader__status{margin:0;min-height:44px;padding:8px;display:grid;place-items:center;color:#aebbd0;text-align:center}
+      .hmb-image-loader__name{padding:0 3px 1px;min-width:0;color:#e6edf7;overflow:hidden;
+        text-overflow:ellipsis;white-space:nowrap;line-height:1.45}
+      .hmb-image-loader__dialog{box-sizing:border-box;position:fixed;inset:0;margin:auto;padding:12px;width:min(1120px,calc(100vw - 32px));
+        max-width:none;max-height:calc(100dvh - 32px);overflow:auto;border:1px solid #305889;border-radius:11px;
+        background:#101827;color:#e6edf7;box-shadow:0 18px 62px #000c;font:inherit}
+      .hmb-image-loader__dialog::backdrop{background:#02050cd9}
+      .hmb-image-loader__dialog-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 9px}
+      .hmb-image-loader__dialog-title{overflow-wrap:anywhere}
+      .hmb-image-loader__dialog-bar form{margin:0}
+      .hmb-image-loader__dialog-close{padding:4px 10px;border:1px solid #305889;border-radius:6px;
+        background:#16273e;color:#e6edf7;cursor:pointer;font:inherit}
+      .hmb-image-loader__dialog-close:focus-visible{outline:2px solid #58aaff;outline-offset:1px}
+      .hmb-image-loader__dialog img{display:block;width:100%;max-height:calc(100dvh - 106px);object-fit:contain}
+      /* The visible row owns the height. Side and corner resizing keep the
+         native width and the decoded image supplies its intrinsic ratio. */
+      .react-flow__node:has(.flex-shrink-0.overflow-hidden > [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader){
+        height:auto!important;min-height:0!important}
+      .react-flow__node:has(.flex-shrink-0.overflow-hidden > [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader)
+        >.flex.flex-col.h-full{height:auto!important;min-height:0!important}
+      .react-flow__node .flex-shrink-0.overflow-hidden:has(> [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader){
+        height:auto!important}
+      .react-flow__node [data-parameter-name="HMB_IMAGE_LOADER_UI"]:has(.hmb-image-loader){height:auto!important}
+      .react-flow__node [data-parameter-name="HMB_IMAGE_LOADER_UI"]:has(.hmb-image-loader) .h-full:has(.hmb-image-loader){
+        height:auto!important}
+      .react-flow__node .flex-1.min-h-0:has(> .bg-card > .flex-shrink-0.overflow-hidden > [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader){
+        flex:0 0 auto}
+      .react-flow__node .bg-card:has(> .flex-shrink-0.overflow-hidden > [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader){
+        height:auto!important;min-height:0!important;padding-bottom:12px}
+      .react-flow__node:has(.hmb-image-loader) [data-hmb-loader-empty-footer]{display:none!important}
+      .react-flow__node:has(.hmb-image-loader) .react-flow__resize-control:is(.top,.bottom):not(.left,.right){display:none!important}
+      .react-flow__node:has(.hmb-image-loader)> .flex.flex-col.h-full{--tw-ring-color:#305889}
+      .react-flow__node.selected:has(.hmb-image-loader)> .flex.flex-col.h-full{--tw-ring-color:#58aaff}
+      .react-flow__node.selected:has(.hmb-image-loader) .hmb-image-loader{border-color:#58aaff}
+      /* The stock canvas positions each node with a transform, which makes the
+         node the containing block of its native fixed-position output handle. */
+      .react-flow__node:has(.hmb-image-loader) .group[class~="h-[48px]"]{padding-right:32px}
+      .react-flow__node:has(.hmb-image-loader) .flex-shrink-0.overflow-hidden:has(> [data-param-node][data-parameter-name="IMAGE_OUT"]){
+        height:0!important;margin-bottom:0!important}
+      .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]{
+        height:0!important;min-height:0!important;margin:0!important;padding:0!important}
+      .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]>
+        :not(.handle-container){display:none}
+      .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]
+        .react-flow__handle.source[data-handleid="IMAGE_OUT"]{
+        position:fixed!important;top:24px!important;right:6px!important;bottom:auto!important;left:auto!important;
+        transform:translateY(-50%)!important;z-index:5}
+      .react-flow__node:has(.hmb-image-loader) .react-flow__handle.source[data-handleid="IMAGE_OUT"]{border-color:#58aaff!important}
+      .react-flow__node:has(.hmb-image-loader) .react-flow__handle.source[data-handleid="IMAGE_OUT"] svg circle{stroke:#58aaff!important}
+      .react-flow__node:has(.hmb-image-loader) .react-flow__handle.source[data-handleid="IMAGE_OUT"] svg circle:not([fill=transparent]):not([fill=none]){fill:#58aaff!important}
+    </style>
+    <div class="hmb-image-loader__media">
+      <button type="button" class="hmb-image-loader__preview nodrag" aria-label="이미지 확대" hidden><img alt="" draggable="false" decoding="async"></button>
+      <p class="hmb-image-loader__status" role="status"></p>
+    </div>
+    <div class="hmb-image-loader__name" hidden></div>
+    <dialog class="hmb-image-loader__dialog nodrag" aria-label="원본 이미지 미리보기">
+      <div class="hmb-image-loader__dialog-bar">
+        <strong class="hmb-image-loader__dialog-title"></strong>
+        <form method="dialog"><button type="submit" class="hmb-image-loader__dialog-close" autofocus>닫기</button></form>
+      </div>
+      <img alt="" draggable="false" decoding="async">
+    </dialog>`;
+
+  const hostOverrides = [
+    ["height", "auto"], ["min-height", "0px"], ["max-height", "none"], ["flex-basis", "auto"],
+    ["flex-grow", "0"], ["flex-shrink", "0"], ["box-sizing", "border-box"],
+  ];
+  const hostStyles = hostOverrides.map(([name, owned]) => [
+    name, owned, container.style.getPropertyValue(name), container.style.getPropertyPriority(name),
+  ]);
+  const restoreWheel = container.matches(".widget-container.nowheel");
+  container.appendChild(card);
+  const releaseFooter = hideUnusedLoaderFooter(container);
+
+  const preview = card.querySelector("button.hmb-image-loader__preview");
+  const image = preview.querySelector("img");
+  const filename = card.querySelector(".hmb-image-loader__name");
+  const status = card.querySelector(".hmb-image-loader__status");
+  const dialog = card.querySelector("dialog");
+  const dialogTitle = dialog.querySelector("strong");
+  const dialogImage = dialog.querySelector("img");
+  let state;
+
+  function showStatus(message) {
+    preview.hidden = true;
+    status.textContent = message;
+    status.hidden = false;
+  }
+
+  function showDialogImage() {
+    dialogTitle.textContent = state.name;
+    dialogImage.alt = state.name;
+    if (dialogImage.getAttribute("src") !== state.url) dialogImage.src = state.url;
+  }
+
+  preview.addEventListener("click", event => {
+    event.stopPropagation();
+    if (!state?.url || preview.hidden || dialog.open) return;
+    showDialogImage();
+    dialog.showModal();
+  });
+  preview.addEventListener("dblclick", event => event.stopPropagation());
+  image.addEventListener("error", () => {
+    if (!state?.url) return;
+    if (dialog.open) dialog.close();
+    showStatus("이미지를 불러올 수 없습니다.");
+  });
+  dialog.addEventListener("click", event => event.stopPropagation());
+  dialog.addEventListener("close", () => dialogImage.removeAttribute("src"));
+
+  const handle = {
+    update(nextProps) {
+      if (mountedLoaders.get(container)?.handle !== handle) return;
+      for (const [name, value] of hostOverrides) {
+        if (container.style.getPropertyValue(name) !== value || container.style.getPropertyPriority(name) !== "important") {
+          container.style.setProperty(name, value, "important");
+        }
+      }
+      if (container.matches(".widget-container.nowheel")) container.classList.remove("nowheel");
+      const next = loaderState(nextProps);
+      if (state && next.name === state.name && next.url === state.url && next.state === state.state) return;
+      state = next;
+      filename.textContent = state.name;
+      filename.title = state.name;
+      filename.hidden = !state.name;
+      image.alt = state.name;
+      if (!state.url) {
+        if (dialog.open) dialog.close();
+        image.removeAttribute("src");
+        showStatus(state.state === "missing" ? "원본 이미지를 찾을 수 없습니다." : "연결된 이미지가 없습니다.");
+        return;
+      }
+      status.hidden = true;
+      preview.hidden = false;
+      if (image.getAttribute("src") !== state.url) image.src = state.url;
+      if (dialog.open) showDialogImage();
+    },
+    cleanup() {
+      if (mountedLoaders.get(container)?.handle !== handle) return;
+      mountedLoaders.delete(container);
+      if (dialog.open) dialog.close();
+      card.remove();
+      releaseFooter();
+      for (const [name, owned, value, priority] of hostStyles) {
+        if (container.style.getPropertyValue(name) !== owned || container.style.getPropertyPriority(name) !== "important") continue;
+        if (value) container.style.setProperty(name, value, priority);
+        else container.style.removeProperty(name);
+      }
+      if (restoreWheel) container.classList.add("nowheel");
+    },
+  };
+  mountedLoaders.set(container, {card, handle});
+  handle.update(props);
+  return handle;
+}

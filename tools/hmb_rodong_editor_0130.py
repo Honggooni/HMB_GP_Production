@@ -90,6 +90,110 @@ def editor_patch_fragment(fragment, bindings):
     return re.sub(pattern, lambda match: bindings[match.group()], fragment)
 
 
+IMAGE_CANVAS_DROP = """
+const hmbImageCanvasDrops = new Map();
+const hmbImageCanvasLatestDrop = new WeakMap();
+const hmbImageCanvasSelectionSelector = ".react-flow__node.selected,.react-flow__edge.selected";
+
+function hmbImageCanvasSelection(canvas) {
+  return Array.from(canvas.querySelectorAll(hmbImageCanvasSelectionSelector))
+    .filter(element => element.closest(".react-flow") === canvas);
+}
+
+function hmbCancelImageCanvasDrop(ticket) {
+  const drop = hmbImageCanvasDrops.get(ticket);
+  if (!drop) return;
+  hmbImageCanvasDrops.delete(ticket);
+  hmbImageCanvasLatestDrop.delete(drop.canvas);
+  drop.observer.disconnect();
+  clearTimeout(drop.timeout);
+}
+
+window.__hmbBeginImageCanvasDrop = canvas => {
+  hmbCancelImageCanvasDrop(hmbImageCanvasLatestDrop.get(canvas));
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+  const ticket = `hmb-image-canvas-drop-${id}`;
+  const selection = new Set(hmbImageCanvasSelection(canvas));
+  const selectionChanged = records => records.some(({target, oldValue}) =>
+    target.matches(".react-flow__node,.react-flow__edge") && target.closest(".react-flow") === canvas &&
+    (oldValue?.split(/\\s+/).includes("selected") ?? false) !== target.classList.contains("selected"));
+  const observer = new MutationObserver(records => {
+    if (selectionChanged(records)) hmbCancelImageCanvasDrop(ticket);
+  });
+  observer.observe(canvas, {subtree:true, attributes:true, attributeFilter:["class"], attributeOldValue:true});
+  const current = () => {
+    const selected = hmbImageCanvasSelection(canvas);
+    return !selectionChanged(observer.takeRecords()) && selected.length === selection.size &&
+      selected.every(element => selection.has(element));
+  };
+  hmbImageCanvasDrops.set(ticket, {canvas, observer, current, timeout:setTimeout(() => hmbCancelImageCanvasDrop(ticket), 120000)});
+  hmbImageCanvasLatestDrop.set(canvas, ticket);
+  return ticket;
+};
+window.__hmbCancelImageCanvasDrop = hmbCancelImageCanvasDrop;
+
+function hmbImageCanvasDropTicket(result, request) {
+  return result.node_type === "HMBImageLoader" && result.specific_library_name === "HMB_GP_Production" &&
+    typeof request?.request_id === "string" && request.request_id.startsWith("hmb-image-canvas-drop-") ? request.request_id : null;
+}
+
+function hmbSelectImageCanvasDrop(ticket, name, selectExactly, setEdges) {
+  const drop = hmbImageCanvasDrops.get(ticket);
+  if (!drop) return;
+  const canSelect = drop.canvas.isConnected && drop.canvas.getClientRects().length && drop.current();
+  hmbCancelImageCanvasDrop(ticket);
+  if (!canSelect) return;
+  selectExactly([name]);
+  setEdges(edges => edges.some(edge => edge.selected) ? edges.map(edge => edge.selected ? {...edge, selected:false} : edge) : edges);
+}
+"""
+
+IMAGE_OUTPUT_COLOR = """
+function hmbImageWireColor(elements, port) {
+  if (port !== "IMAGE_OUT" || !Array.isArray(elements)) return "";
+  return elements.some(element => element.name === port && element.ui_options?.hmb_blue_image_output === true)
+    ? "#58aaff" : "";
+}
+
+function hmbImageDragWireColor(handle, getNode) {
+  if (handle?.direction !== "output" || handle.id !== "IMAGE_OUT" || !handle.nodeId) return "";
+  return hmbImageWireColor(getNode(handle.nodeId)?.data?.elements, handle.id);
+}
+"""
+
+
+def integrate_image_output_color(source: str, digest: str) -> str:
+    """Color only opted-in image outputs, preserving the native media type."""
+    if digest == EDITOR_1320.stock_digest:
+        edge = "S=e}let C=S,{deleteElements:w}=gh()"
+        drag = "h=e}let g=h,_=l?.id,v=l?.direction,y=l?.nodeId"
+        source = replace_once(source, edge, edge.replace("C=S,", "C=hmbImageWireColor(d,b)||S,"))
+        return replace_once(source, drag, drag.replace("g=h,", "g=hmbImageDragWireColor(l,f)||h,"))
+    flow_hook = "Nm" if digest == STOCK_SHA256 else "Wm" if digest == EDITOR_1302_STOCK else "Fm"
+    edge = f"C=e}}let w=C,{{deleteElements:T}}={flow_hook}()"
+    drag = "g=e}let _=g,v=u?.id,y=u?.direction,b=u?.nodeId"
+    source = replace_once(source, edge, edge.replace("w=C,", "w=hmbImageWireColor(f,x)||C,"))
+    return replace_once(source, drag, drag.replace("_=g,", "_=hmbImageDragWireColor(u,p)||g,"))
+
+
+def integrate_image_canvas_drop(source: str, digest: str) -> str:
+    """Preserve selection while a verified image loader is pending on the engine."""
+    request, node, selected, focus, select, set_edges = {
+        EDITOR_1320.stock_digest: ("r", "i", "!_", "E&&!_&&C(E)", "C", "o"),
+        EDITOR_1303.stock_digest: ("t", "r", "!m", "C&&!m&&E(C)", "E", "a"),
+    }.get(digest, ("t", "r", "!m", "w&&!m&&D(w)", "D", "a"))
+    start = f"`CreateNodeResultSuccess`,async(e,{request})=>{{"
+    if source.count(start) != 1:
+        raise ValueError("Editor create-node event anchor changed")
+    first = source.index(start)
+    last = source.index("CreateNodeResultFailure", first)
+    handler = source[first:last]
+    handler = replace_once(handler, start, start + f"const hmbDrop=hmbImageCanvasDropTicket(e,{request});")
+    handler = replace_once(handler, f"selected:{selected},", f"selected:!hmbDrop&&{selected},")
+    handler = replace_once(handler, f"),{focus},", f"),hmbSelectImageCanvasDrop(hmbDrop,{node},{select},{set_edges}),{focus},")
+    return source[:first] + handler + source[last:]
+
+
 def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | None = None) -> bytes:
     digest = sha256(stock).hexdigest()
     if digest not in (STOCK_SHA256, EDITOR_1302_STOCK, EDITOR_1303.stock_digest, EDITOR_1320.stock_digest):
@@ -97,6 +201,16 @@ def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | No
     bindings = {EDITOR_1302_STOCK: EDITOR_1302_BINDINGS,
                 EDITOR_1303.stock_digest: EDITOR_1303_BINDINGS}.get(digest, {})
     source = stock.decode("utf-8")
+    # This is the editor's shared node catalog, after widget registration.
+    # Retain Python type registration for saved nodes and canvas drops.
+    if digest == EDITOR_1320.stock_digest:
+        row, metadata = "Object.entries(n).forEach(([t,n])=>{", "let a=n.metadata||{},o=a.category"
+    else:
+        row, metadata = "Object.entries(r).forEach(([t,r])=>{", "let c=r.metadata||{},l=c.category"
+    source = replace_once(source, row + metadata, row
+        + 'if(e===`HMB_GP_Production`&&t===`HMBImageLoader`)return;' + metadata)
+    source = integrate_image_canvas_drop(source, digest)
+    source = integrate_image_output_color(source, digest)
     basket = (EDITOR / "hmb-shot-basket.js").read_text(encoding="utf-8")
     basket = replace_once(basket, 'close.textContent = "로동 작업 계속";',
                           'close.textContent = "로동 작업 계속"; window.__hmbDecorateContinueWork(close);')
@@ -124,7 +238,8 @@ def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | No
 
     entry = bindings.get("hFn", "hFn")
     opening = f"function {entry}(){{"
-    components = "\n".join((adapter, connection_ui(helper), header_source.read_text(encoding="utf-8")))
+    components = "\n".join((adapter, connection_ui(helper), header_source.read_text(encoding="utf-8"),
+                           IMAGE_CANVAS_DROP, IMAGE_OUTPUT_COLOR))
     if digest == EDITOR_1320.stock_digest:
         return build_0132(source, components, basket).encode("utf-8")
     if bindings:

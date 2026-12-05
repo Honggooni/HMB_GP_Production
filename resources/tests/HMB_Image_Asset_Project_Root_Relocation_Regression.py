@@ -1,4 +1,4 @@
-"""Retired UNC root moves without changing Shot/asset identity or custom paths."""
+"""Use the P: catalog for legacy aliases without changing Shot/asset identity."""
 import copy
 import importlib.util
 import json
@@ -19,11 +19,12 @@ spec.loader.exec_module(module)
 old = "//fin-rcomp1/Composite_Team/projects_AI"
 previous = "//192.168.200.19/v/projects"
 mapped = "P:/projects"
-new = module._PRODUCTION_PROJECTS_ADDRESS
-assert new in (previous, mapped)
+new = mapped
+assert module.PRODUCTION_PROJECTS_ROOT == new
 show = new + "/superwings12/Ai_Ct_image"
 for prefix in (old, old.upper(), old.replace("/", "\\")):
-    for suffix, expected in (("", new), ("/superwings12", show), ("/superwings12/캐릭터/Hero.png", show + "/캐릭터/Hero.png")):
+    for suffix, expected in (("", new), ("/superwings12", show), ("/superwings12/캐릭터/Hero.png", show + "/캐릭터/Hero.png"),
+                             ("/superwings12/Ai_Ct_image", show), ("/superwings12/ai_ct_image/CH/Hero.png", show + "/CH/Hero.png")):
         assert module._relocate_image_project_path(prefix + suffix) == expected
         assert module._project_root_text({"path": prefix + suffix}) == expected
 for base in (previous, mapped):
@@ -142,49 +143,47 @@ with ExitStack() as offline:
     for method in ("catalog", "start_own_wait_after_commit"):
         offline.enter_context(patch.object(cgt, method, side_effect=AssertionError("CGT transport forbidden")))
     offline.enter_context(patch.object(subprocess, "Popen", side_effect=AssertionError("CGT subprocess forbidden")))
-    for preferred in (mapped, previous):
-        with patch.object(module, "_PRODUCTION_PROJECTS_ADDRESS", preferred):
-            for legacy_root, project_id in legacy_roots:
-                suffix = f"/{project_id}/Ai_Ct_image"
-                for saved_root in (legacy_root, mapped + suffix, previous + suffix):
-                    saved = cgt_fixture(saved_root, project_id)
-                    projected = copy.deepcopy(saved["shot_hierarchy"])
-                    saved["project_root"] = saved_root
-                    saved["shot_hierarchy"]["project_identity"] = legacy_root.lower()
-                    untouched = copy.deepcopy(saved)
-                    with ExitStack() as no_storage:
-                        for method in ("stat", "lstat", "resolve", "iterdir", "open"):
-                            no_storage.enter_context(patch.object(Path, method,
-                                side_effect=AssertionError("Cold CGT normalization performed storage IO")))
-                        no_storage.enter_context(patch.object(os, "scandir", side_effect=AssertionError("CGT storage scan")))
-                        restored = module._normalize_state(json.dumps(saved))
-                        candidate = module._cgt_path_restore_candidate(restored)
-                    assert saved == untouched
-                    assert restored["shot_hierarchy"] == saved["shot_hierarchy"]
-                    assert restored["shot_routing"] == saved["shot_routing"]
-                    assert restored["assets"] == saved["assets"]
-                    assert restored["project_cache_uid"] == saved["project_cache_uid"]
-                    assert restored["project_uid"] == saved["project_uid"]
-                    assert candidate == (routing.hierarchy_project_key(restored), project_id, restored["shot_hierarchy"]), (
-                        preferred, legacy_root, saved_root)
-                    owner = restore_owner(restored)
-                    assert all(not hierarchy_snapshot(owner, restored, slot) for slot in range(5))
-                    result = own_task_result(restored)
-                    assert owner._accept_cgt_path_restore(restored, candidate, result)
-                    live = owner._with_verified_cgt_path(restored)
-                    assert live["shot_hierarchy"] == projected
-                    assert routing.shot_hierarchy_edit_structure(live)["binding"]["project_identity"] == candidate[0]
-                    for slot in range(5):
-                        assert hierarchy_snapshot(owner, restored, slot) == projected
-                    projected_copy = hierarchy_snapshot(owner, restored)
-                    projected_copy["members"].clear()
-                    assert hierarchy_snapshot(owner, restored) == projected
-                    assert restored["shot_hierarchy"] == untouched["shot_hierarchy"]
-                    assert all(row["status"] == "InProgress" for row in restored["shot_hierarchy"]["members"])
-                    reopened = module._normalize_state(json.dumps(restored))
-                    assert reopened == restored
-                    assert not hierarchy_snapshot(restore_owner(reopened), reopened)
-                    hierarchy_cases += 1
+    for legacy_root, project_id in legacy_roots:
+        suffix = f"/{project_id}/Ai_Ct_image"
+        for saved_root in (legacy_root, mapped + suffix, previous + suffix):
+            saved = cgt_fixture(saved_root, project_id)
+            projected = copy.deepcopy(saved["shot_hierarchy"])
+            saved["project_root"] = saved_root
+            saved["shot_hierarchy"]["project_identity"] = legacy_root.lower()
+            untouched = copy.deepcopy(saved)
+            with ExitStack() as no_storage:
+                for method in ("stat", "lstat", "resolve", "iterdir", "open"):
+                    no_storage.enter_context(patch.object(Path, method,
+                        side_effect=AssertionError("Cold CGT normalization performed storage IO")))
+                no_storage.enter_context(patch.object(os, "scandir", side_effect=AssertionError("CGT storage scan")))
+                restored = module._normalize_state(json.dumps(saved))
+                candidate = module._cgt_path_restore_candidate(restored)
+            assert saved == untouched
+            assert restored["shot_hierarchy"] == saved["shot_hierarchy"]
+            assert restored["shot_routing"] == saved["shot_routing"]
+            assert restored["assets"] == saved["assets"]
+            assert restored["project_cache_uid"] == saved["project_cache_uid"]
+            assert restored["project_uid"] == saved["project_uid"]
+            assert candidate == (routing.hierarchy_project_key(restored), project_id, restored["shot_hierarchy"]), (
+                legacy_root, saved_root)
+            owner = restore_owner(restored)
+            assert all(not hierarchy_snapshot(owner, restored, slot) for slot in range(5))
+            result = own_task_result(restored)
+            assert owner._accept_cgt_path_restore(restored, candidate, result)
+            live = owner._with_verified_cgt_path(restored)
+            assert live["shot_hierarchy"] == projected
+            assert routing.shot_hierarchy_edit_structure(live)["binding"]["project_identity"] == candidate[0]
+            for slot in range(5):
+                assert hierarchy_snapshot(owner, restored, slot) == projected
+            projected_copy = hierarchy_snapshot(owner, restored)
+            projected_copy["members"].clear()
+            assert hierarchy_snapshot(owner, restored) == projected
+            assert restored["shot_hierarchy"] == untouched["shot_hierarchy"]
+            assert all(row["status"] == "InProgress" for row in restored["shot_hierarchy"]["members"])
+            reopened = module._normalize_state(json.dumps(restored))
+            assert reopened == restored
+            assert not hierarchy_snapshot(restore_owner(reopened), reopened)
+            hierarchy_cases += 1
 
     same_show = cgt_fixture(new + "/superwings12/Ai_Ct_image", "superwings12")
     existing = copy.deepcopy(same_show)
@@ -296,28 +295,28 @@ with ExitStack() as offline:
     hierarchy_cases += 1
 print(f"ImageAsset CGT v2 five-slot cold restore, exact live authority, and foreign scope: PASS ({hierarchy_cases} cases)")
 
-# Defaults and stale environment overrides must resolve identically on startup.
-for configured, expected in ((None, new), (old, new), (previous, new), ("//artist-server/custom-projects", "//artist-server/custom-projects")):
+# The process environment and both legacy shares are not catalog authorities.
+for configured in (None, old, previous, "//artist-server/custom-projects", "D:/custom-projects"):
     env = dict(os.environ)
     env.pop("HMB_IMAGE_PROJECTS_ROOT", None)
     if configured is not None:
         env["HMB_IMAGE_PROJECTS_ROOT"] = configured
-    code = "import HMBImageAssetLibrary as m; assert m._default_state()['catalog_root'].rstrip('/')==" + repr(expected)
+    code = "import HMBImageAssetLibrary as m; assert m._default_state()['catalog_root'].rstrip('/')==" + repr(new)
     subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, check=True)
-print("ImageAsset retired share relocation, native inputs, saved identity and custom paths: PASS")
+print("ImageAsset P: catalog, retired share relocation, saved identity and environment isolation: PASS")
 
 if os.name == "nt":
     from unittest.mock import patch
     drive = Path("P:/")
     asset = drive / "projects/Vendor/Ai_Ct_image"
     for target in (Path("//192.168.200.19/v"), Path("//external-artist/art")):
-        def mapped(path, *, strict=False):
+        def mapped_resolve(path, *, strict=False):
             if path == drive:
                 return target
             if path == asset:
                 return target / asset.relative_to(drive)
             raise AssertionError(path)
-        with patch.object(Path, "resolve", mapped):
+        with patch.object(Path, "resolve", mapped_resolve):
             assert module._resolve_image_path(asset) == asset
             key = module._asset_manifest_cache_root_key(asset)
             assert key == os.path.normcase(str(target / asset.relative_to(drive)))
@@ -331,12 +330,13 @@ if os.name == "nt":
     def unmapped(path, *, strict=False):
         attempted.append(path)
         raise FileNotFoundError(path)
-    with patch.object(Path, "resolve", unmapped), patch.object(Path, "is_dir", return_value=False), \
-         patch.object(module, "_PRODUCTION_PROJECTS_ADDRESS", previous):
-        try:
-            module._discover_project_catalog(previous)
-        except ValueError as exc:
-            assert str(Path(previous)) in str(exc) and attempted == [Path(previous)]
-        else:
-            raise AssertionError("An unavailable canonical share was accepted")
+    with patch.object(Path, "resolve", unmapped), patch.object(Path, "is_dir", return_value=False):
+        for address in (mapped, previous, old):
+            attempted.clear()
+            try:
+                module._discover_project_catalog(address)
+            except ValueError as exc:
+                assert str(Path(mapped)) in str(exc) and attempted == [Path(mapped)]
+            else:
+                raise AssertionError("An unavailable P: catalog was accepted")
     print("Mapped storage I/O, remap cache isolation, containment and unavailable drive: PASS")

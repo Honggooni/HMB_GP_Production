@@ -22,6 +22,8 @@ from collections import OrderedDict
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from _hmb_project import PRODUCTION_PROJECTS_ROOT, production_project_path_identity, relocate_production_projects_path, resolve_project_drive_path
+
 SCHEMA = "hmb-sound-library-snapshot"
 VERSION = 1
 ROLES = ("Dialogue", "SFX", "Ambience", "Music")
@@ -33,7 +35,7 @@ MAX_TRACKS = 64
 MAX_SPEAKER_BINDINGS = 64
 MAX_CATALOG_FILES = 20000
 MAX_SOURCE_BYTES = 1024 * 1024 * 1024
-DEFAULT_PROJECTS_ROOT = os.environ.get("HMB_IMAGE_PROJECTS_ROOT") or "P:/projects"
+DEFAULT_PROJECTS_ROOT = PRODUCTION_PROJECTS_ROOT
 _CATALOG_LOCK = threading.RLock()
 _CATALOG_FLIGHTS: dict[tuple[str, str], dict] = {}
 _SESSION_CATALOGS: dict[tuple[str, str], SoundCatalog] = {}
@@ -89,12 +91,25 @@ def _boolean(value: Any, default: bool) -> bool:
 
 
 def project_uid(root: Path) -> str:
-    return str(uuid5(NAMESPACE_URL, "hmb-sound-project:" + str(absolute_path(root)).replace("\\", "/").casefold()))
+    identity = str(production_project_path_identity(absolute_path(root))).replace("\\", "/").casefold()
+    return str(uuid5(NAMESPACE_URL, "hmb-sound-project:" + identity))
 
 
 def absolute_path(value: str | Path) -> Path:
     """Normalize authored absolute spelling without opening an SMB path."""
     return Path(os.path.abspath(os.path.normpath(os.fspath(value))))
+
+
+def sound_project_path(value: str | Path) -> Path:
+    """Read old headquarters spellings on the current mapped project drive."""
+    return absolute_path(relocate_production_projects_path(value))
+
+
+def _resolve_sound_project_path(path: Path) -> Path:
+    resolved = resolve_project_drive_path(path)
+    if path.is_relative_to(Path(DEFAULT_PROJECTS_ROOT)) and resolved != path:
+        raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "P: 프로젝트의 실제 사운드 폴더를 확인하세요.")
+    return resolved
 
 
 def source_uid(root: Path, relative_path: str) -> str:
@@ -118,6 +133,7 @@ def _reject_reparse_path(path: Path) -> None:
 
 
 def _audio_location(root: Path, relative: str, profile: dict | None = None) -> tuple[Path, str]:
+    root = sound_project_path(root)
     match = _SITE_PREFIX.match(relative) if isinstance(relative, str) else None
     if not match:
         return root, relative
@@ -148,7 +164,7 @@ def relative_audio_path(root: Path, relative: str, profile: dict | None = None) 
 
 
 def _source_path(root: Path, relative: str) -> Path:
-    project = root
+    project = sound_project_path(root)
     site = _SITE_PREFIX.match(relative) if isinstance(relative, str) else None
     root, relative = _audio_location(project, relative)
     if site:
@@ -156,8 +172,11 @@ def _source_path(root: Path, relative: str) -> Path:
         verify_folder_identity(root, project, site[1])
     path = _join_audio_path(root, relative)
     _reject_reparse_path(path)
-    resolved = path.resolve()
-    if not resolved.is_relative_to(root.resolve()) or resolved.suffix.casefold() not in EXTENSIONS:
+    if site:
+        resolved, boundary = path.resolve(), root.resolve()
+    else:
+        resolved, boundary = _resolve_sound_project_path(path), _resolve_sound_project_path(root)
+    if not resolved.is_relative_to(boundary) or resolved.suffix.casefold() not in EXTENSIONS:
         raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "프로젝트 사운드 폴더 안의 지원 음원을 선택하세요.")
     return resolved
 
@@ -232,26 +251,27 @@ def probe_sound(path: Path) -> dict[str, Any]:
 
 def known_sound_projects(projects_root: str | Path) -> list[dict]:
     with _CATALOG_LOCK:
-        return copy.deepcopy(_DISCOVERED_PROJECTS.get(str(absolute_path(projects_root)).casefold(), []))
+        return copy.deepcopy(_DISCOVERED_PROJECTS.get(str(sound_project_path(projects_root)).casefold(), []))
 
 
 def discover_sound_projects(projects_root: str | Path = DEFAULT_PROJECTS_ROOT, *, refresh: bool = False) -> list[dict[str, str]]:
-    key = str(absolute_path(projects_root)).casefold()
+    requested = sound_project_path(projects_root)
+    key = str(requested).casefold()
     with _CATALOG_LOCK:
         if not refresh and key in _DISCOVERED_PROJECTS:
             return copy.deepcopy(_DISCOVERED_PROJECTS[key])
-    _reject_reparse_path(Path(projects_root))
-    root = Path(projects_root).resolve()
+    _reject_reparse_path(requested)
     try:
+        root = _resolve_sound_project_path(requested)
         result = [{"project_id": child.name, "project_root": str(child / "Ai_Ct_audio").replace("\\", "/"),
                    "project_uid": project_uid(child / "Ai_Ct_audio")}
             for child in sorted(root.iterdir(), key=lambda p: p.name.casefold())
             if child.is_dir() and not child.is_symlink() and (child / "Ai_Ct_audio").is_dir()
-            and (child / "Ai_Ct_audio").resolve().is_relative_to(root)]
+            and resolve_project_drive_path(child / "Ai_Ct_audio").is_relative_to(root)]
         with _CATALOG_LOCK:
             _DISCOVERED_PROJECTS[key] = _DISCOVERED_PROJECTS[str(root).casefold()] = result
             for item in result:
-                authored = absolute_path(projects_root) / item["project_id"] / "Ai_Ct_audio"
+                authored = requested / item["project_id"] / "Ai_Ct_audio"
                 _PROJECT_ALIASES[str(authored).casefold()] = str(absolute_path(item["project_root"])).casefold()
         return copy.deepcopy(result)
     except OSError:
@@ -284,7 +304,7 @@ def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
         if site_id:
             from _hmb_image_asset_sites import verify_folder_identity
             verify_folder_identity(root, project, site_id)
-        canonical = root.resolve()
+        canonical = root.resolve() if site_id else _resolve_sound_project_path(root)
         if not canonical.is_dir():
             raise SoundError("SOUND_PROJECT_ROOT_UNAVAILABLE", "선택한 사운드 폴더와 연결을 확인하세요.")
         result = _scan_sound_inventory(canonical, previous_assets)
@@ -309,7 +329,7 @@ def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
 
 def scan_sound_project(project_root: str | Path, *, previous_assets: list[dict] | None = None,
                        refresh: bool = True, profile: dict | None = None) -> SoundCatalog:
-    root = absolute_path(project_root)
+    root = sound_project_path(project_root)
     if root.name.casefold() != "ai_ct_audio":
         raise SoundError("SOUND_PROJECT_ROOT_UNAVAILABLE", "선택한 프로젝트의 Ai_Ct_audio 폴더를 확인하세요.")
     base = _read_sound_folder(root, previous_assets or [], refresh)
@@ -454,8 +474,9 @@ def _prepared_sound_info(path: Path, identity: str) -> dict[str, Any]:
 
 
 def make_sound_track(root: str | Path, relative: str, *, channel_uuid: str = "", shot_uuid: str = "") -> dict[str, Any]:
-    _reject_reparse_path(Path(root))
-    root = Path(root).resolve()
+    root = sound_project_path(root)
+    _reject_reparse_path(root)
+    root = _resolve_sound_project_path(root)
     path = _source_path(root, relative)
     identity = media_signature(path)
     info = _prepared_sound_info(path, identity)
@@ -532,7 +553,7 @@ def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
     root_text = _text(value.get("project_root"))
     if not root_text or not Path(root_text).is_absolute():
         raise SoundError("SOUND_PROJECT_INVALID", "사운드 프로젝트 경로가 올바르지 않습니다.")
-    root = absolute_path(root_text)
+    root = sound_project_path(root_text)
     pid = _text(value.get("project_id"), 256)
     if root.name.casefold() != "ai_ct_audio" or not pid or root.parent.name.casefold() != pid.casefold():
         raise SoundError("SOUND_PROJECT_INVALID", "사운드 프로젝트 식별자가 일치하지 않습니다.")
@@ -581,7 +602,7 @@ def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
             raise SoundError("SOUND_SOURCE_IDENTITY_INVALID", "사운드 원본·인스턴스 식별자가 올바르지 않습니다.")
         if (row_channel and row_channel != channel) or bool(row_channel) != bool(shot):
             raise SoundError("SOUND_SHOT_MISMATCH", "사운드의 프로젝트·샷 연결이 일치하지 않습니다.")
-        if not site and _text(row.get("path")) and absolute_path(row["path"]) != path:
+        if not site and _text(row.get("path")) and sound_project_path(row["path"]) != path:
             raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "사운드 원본 경로가 프로젝트와 일치하지 않습니다.")
         role, purpose = row.get("role", DEFAULT_ROLE), row.get("purpose", "both")
         if role not in ROLES or purpose not in PURPOSES:
@@ -629,7 +650,7 @@ def resolve_sound_tracks(snapshot: Any, *, channel_uuid: str = "", shot_uuid: st
         return []
     declared_root = Path(normalized["project_root"])
     _reject_reparse_path(declared_root)
-    root = declared_root.resolve()
+    root = _resolve_sound_project_path(declared_root)
     if not root.is_dir() or project_uid(root) != normalized["project_uid"]:
         raise SoundError("SOUND_PROJECT_INVALID", "사운드 프로젝트 경로·식별자가 현재 원본과 일치하지 않습니다.")
     for row in selected:

@@ -161,11 +161,11 @@ initial_visible_before = deepcopy(initial_live["state"])
 initial_node._hmb_post_registration_shot_discovery()
 initial_node._hmb_post_registration_shot_discovery()
 assert len(initial_calls) == 1
-assert initial_calls[0][0] == "initial:c:/catalog"
+assert initial_calls[0][0] == "initial:p:/projects"
 assert initial_calls[0][1]["assets"] == initial_visible_before["assets"]
 assert initial_live["state"] == initial_visible_before
 assert initial_node._hmb_initial_catalog_scan_pending is False
-assert initial_node._hmb_fresh_registration_scan_key == "initial:c:/catalog"
+assert initial_node._hmb_fresh_registration_scan_key == "initial:p:/projects"
 
 # Root/saved-state discovery runs outside the scan lock. If a newer explicit
 # scan generation starts and finishes in that interval, its pending key can be
@@ -202,14 +202,14 @@ assert getattr(race_node, "_hmb_fresh_registration_scan_key", "") == ""
 # adoption key is one-shot, so a duplicate/stale completion cannot advertise.
 initial_node._publish_completed_catalog_scan(
     initial_visible_before,
-    "initial:c:/catalog",
+    "initial:p:/projects",
 )
 assert initial_node._hmb_hydration_adopted is True
 assert initial_node._hmb_fresh_registration_scan_key == ""
 initial_node._hmb_hydration_adopted = False
 initial_node._publish_completed_catalog_scan(
     initial_visible_before,
-    "initial:c:/catalog",
+    "initial:p:/projects",
 )
 assert initial_node._hmb_hydration_adopted is False
 
@@ -378,102 +378,66 @@ assert dropped_node._hmb_scan_pending_result is None
 assert dropped_node._hmb_scan_pending_key == ""
 
 
-# The visible PROJECT_ROOT callback must schedule the generation-owned path,
-# never call the synchronous catalog loader directly.
-root_node, root_live, _ = fake_node(failure_snapshot)
+# A legacy PROJECT_ROOT write cannot direct a scan to a different catalog.
+root_field = asset_library.PROJECT_ROOT_PARAMETER
+root_node, root_live, _ = fake_node({**failure_snapshot, "catalog_root": "P:/projects"})
 root_node._hmb_state_syncing = False
 root_node._hmb_thumbnail_bridge_syncing = False
 root_node._hmb_restoring_widget_state = False
 root_node._hmb_root_syncing = False
-root_started = threading.Event()
-root_release = threading.Event()
-original_catalog_loader = asset_library._load_project_catalog
+with patch.object(asset_library, "_load_project_catalog", side_effect=AssertionError("Native root attempted a scan")) as load:
+    root_node.after_value_set(SimpleNamespace(name=root_field), "C:/other-catalog")
+    assert root_live["state"]["catalog_root"] == "P:/projects"
+    assert root_live["state"]["assets"] == failure_snapshot["assets"]
+    assert not getattr(root_node, "_hmb_scan_pending_key", "")
+    load.assert_not_called()
 
-
-def slow_root_load(root_value, previous):
-    root_started.set()
-    if not root_release.wait(timeout=2.0):
-        raise RuntimeError("root discovery ran synchronously")
-    result = asset_library._normalize_state(previous)
-    result["catalog_root"] = str(root_value).replace("\\", "/")
-    result["projects"] = []
-    result["project_root"] = ""
-    result["project_id"] = ""
-    result["project_uid"] = ""
-    result["assets"] = []
-    return asset_library._normalize_state(result)
-
-
-asset_library._load_project_catalog = slow_root_load
-try:
-    before = time.monotonic()
-    root_node.after_value_set(SimpleNamespace(name=asset_library.PROJECT_ROOT_PARAMETER), "C:/new-catalog")
-    root_pending = root_live["state"]
-    elapsed = time.monotonic() - before
-    assert elapsed < 0.5, "PROJECT_ROOT callback waited for discovery."
-    assert root_started.wait(timeout=1.0)
-    assert root_pending["scan_busy"] is True
-    assert root_pending["catalog_root"] == "C:/new-catalog"
-    # Old verified rows remain visible but outputs are not restaged while busy.
-    assert root_pending["assets"] == failure_snapshot["assets"]
-    root_release.set()
-    root_completed = finish_worker(root_node, root_live)
-    assert root_completed["scan_busy"] is False
-    assert root_completed["catalog_root"] == "C:/new-catalog"
-    assert root_completed["assets"] == []
-finally:
-    root_release.set()
-    asset_library._load_project_catalog = original_catalog_loader
-
-
-# Publishing a verified catalog rewrites the displayed legacy alias, even
-# though both spellings are already the same effective project location.
-root_field = asset_library.PROJECT_ROOT_PARAMETER
+# The actual setter must also pin values loaded with initial_setup or when
+# the host skips the normal before-value callback.
+root_owner = asset_library.HMBImageAssetLibrary(name="FixedCatalogRootFixture")
 widget_field = asset_library.WIDGET_STATE_PARAMETER
-picker_node = object.__new__(asset_library.HMBImageAssetLibrary)
-initialize_detached_image_asset(picker_node, asset_library, state=asset_library._default_state())
-picker_node.parameter_values = {root_field: r"\\192.168.200.19\v\projects"}
-picker_node.get_parameter_value = lambda name: picker_node.parameter_values.get(name)
-picker_node.set_parameter_value = lambda name, value: picker_node.parameter_values.__setitem__(name, value)
-picker_node._sync_thumbnail_bridge_identity = lambda _state: None
-with patch.object(asset_library, "_PRODUCTION_PROJECTS_ADDRESS", "P:/projects"):
-    picker_node._publish_state({**asset_library._default_state(), "catalog_root": "P:/projects"},
-                               preserve_outputs=True, reconcile_graph=False)
-    assert picker_node.parameter_values[root_field] == "P:/projects"
-    picker_node.parameter_values[root_field] = "D:/chosen-projects"
-    assert asset_library._restored_catalog_root(picker_node, "P:/projects") == "D:/chosen-projects"
-    picker_node.parameter_values.pop(root_field)
-    assert asset_library._restored_catalog_root(picker_node, "P:/projects") == "P:/projects"
-    assert widget_field in picker_node.parameter_values
+with patch.object(root_owner, "_schedule_post_hydration_shot_reconcile", return_value=False), \
+        patch.object(asset_library, "_load_project_catalog", side_effect=AssertionError("Root hydration attempted a scan")) as load:
+    for initial_setup, submitted in ((True, r"\\192.168.200.19\v\projects"), (True, "D:/other-catalog"),
+                                     (False, "D:/other-catalog")):
+        root_owner.set_parameter_value(root_field, submitted, initial_setup=initial_setup,
+                                       skip_before_value_set=True)
+        assert asset_library._get_parameter_raw(root_owner, root_field) == "P:/projects"
+    saved_state = deepcopy(failure_snapshot)
+    saved_state.update(catalog_root="D:/other-catalog", project_root="//192.168.200.19/v/projects/superwings12/Ai_Ct_image",
+                       project_id="superwings12")
+    saved_state[asset_library.WIDGET_RUNTIME_LEASE_KEY] = root_owner._hmb_widget_runtime_lease
+    root_owner.set_parameter_value(widget_field, saved_state, initial_setup=True, skip_before_value_set=True)
+    restored = root_owner._current_state()
+    assert restored["catalog_root"] == "P:/projects"
+    assert restored["project_root"] == "P:/projects/superwings12/Ai_Ct_image"
+    assert restored["project_id"] == "superwings12"
+    load.assert_not_called()
 
+with TemporaryDirectory(prefix="hmb-catalog-drive-reconnect-") as directory:
+    base = Path(directory).resolve()
+    catalog = base / "projects"
+    project = catalog / "superwings12" / "Ai_Ct_image"
+    with patch.object(asset_library, "PRODUCTION_PROJECTS_ROOT", catalog.as_posix()), \
+            patch.object(asset_library, "_ASSET_CATALOG_INDEX_ROOT", base / "catalog-cache"), \
+            patch.object(asset_library, "_load_project_catalog", wraps=asset_library._load_project_catalog) as load:
+        retry_node, retry_live, _ = fake_node(asset_library._default_state())
+        assert retry_node._retry_catalog_scan()["scan_busy"]
+        unavailable = finish_worker(retry_node, retry_live)
+        assert unavailable["catalog_root"] == catalog.as_posix() and unavailable["error"]
+        (project / "BG").mkdir(parents=True)
+        assert retry_node._retry_catalog_scan()["scan_busy"]
+        reconnected = finish_worker(retry_node, retry_live)
+        assert reconnected["catalog_root"] == catalog.as_posix() and not reconnected["error"]
+        assert [entry["path"] for entry in reconnected["projects"]] == [project.as_posix()]
+        assert [(call.args[0], call.kwargs["use_shared_cache"]) for call in load.call_args_list] == [
+            (catalog.as_posix(), False), (catalog.as_posix(), False),
+        ]
 
+# An explicit regional asset location remains a valid path; it is not a
+# separate catalog authority.
 regional_root = "P:/projects/superwings12/Ai_Ct_image_Gwangju"
-with patch.object(asset_library, "_PRODUCTION_PROJECTS_ADDRESS", asset_library._PREVIOUS_PROJECTS_ROOT):
-    # At the regional office P: can be mapped to a different server. A native
-    # picker selection should keep that drive through failure and refresh.
-    assert asset_library._project_root_text(regional_root) == regional_root
-    root_node.get_parameter_value = lambda name: regional_root if name == root_field else []
-    attempts = []
-
-    def regional_load(root, previous):
-        attempts.append(root)
-        if len(attempts) == 1:
-            raise OSError("simulated regional mount delay")
-        return {**previous, "catalog_root": root, "error": ""}
-
-    with patch.object(asset_library, "_load_project_catalog", regional_load):
-        root_node._schedule_catalog_root_change(regional_root)
-        failed = finish_worker(root_node, root_live)
-        assert failed["catalog_root"] == regional_root
-        assert "regional mount delay" in failed["error"]
-        # The widget can still send the previous root with the refresh event.
-        stale = {**failed, "catalog_root": asset_library._PREVIOUS_PROJECTS_ROOT,
-                 "refresh_revision": root_node._hmb_refresh_revision + 1}
-        with patch.object(root_node, "_expand_widget_edit", return_value=stale):
-            root_node._apply_widget_state(stale)
-        recovered = finish_worker(root_node, root_live)
-        assert recovered["catalog_root"] == regional_root and not recovered["error"]
-        assert attempts == [regional_root, regional_root]
+assert asset_library._project_root_text(regional_root) == regional_root
 
 with TemporaryDirectory(prefix="hmb-regional-project-root-") as directory:
     site = Path(directory) / "projects" / "superwings12" / "Ai_Ct_image_Gwangju"

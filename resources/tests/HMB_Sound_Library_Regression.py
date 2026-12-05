@@ -19,7 +19,7 @@ import threading
 import types
 import unittest
 from unittest import mock
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 import wave
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +99,49 @@ class SoundLibraryRegression(unittest.TestCase):
         with self.assertRaises(helper.SoundError): helper.scan_sound_project(missing)
         self.assertFalse(missing.exists())
         self.assertEqual(self.path.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows mapped project paths require Windows path semantics")
+    def test_production_sound_relocates_saved_unc_without_changing_bindings(self):
+        former = Path("//192.168.200.19/v/projects/showA/Ai_Ct_audio")
+        current = Path("P:/projects/showA/Ai_Ct_audio")
+        relative = "Dialogue/voice.wav"
+        legacy_uid = str(uuid5(NAMESPACE_URL, "hmb-sound-project:" + former.as_posix().casefold()))
+        legacy_source = "sound:" + hashlib.sha256((legacy_uid + "\n" + relative.casefold()).encode()).hexdigest()
+        saved = dict(self.snapshot, project_root=str(former), project_uid=legacy_uid,
+            tracks=[dict(self.track, source_uid=legacy_source, path=str(former / relative))])
+        self.assertEqual(helper.DEFAULT_PROJECTS_ROOT, "P:/projects")
+        self.assertEqual(helper.project_uid(current), legacy_uid)
+        self.assertEqual(helper.source_uid(current, relative), legacy_source)
+
+        with mock.patch.object(Path, "resolve", side_effect=AssertionError("saved-path migration must be lexical")):
+            restored = helper.normalize_sound_snapshot(saved)
+            vendor = Path("S:/approved/vendor-audio")
+            site_id = "site-" + "1" * 32
+            profile = {"links": [{"id": site_id, "root": str(vendor)}]}
+            self.assertEqual(helper.relative_audio_path(former, f"site:{site_id}/{relative}", profile), vendor / relative)
+        self.assertEqual(restored["project_uid"], legacy_uid)
+        self.assertEqual(restored["project_root"], str(current))
+        self.assertEqual(restored["tracks"][0]["source_uid"], legacy_source)
+        self.assertEqual(restored["tracks"][0]["instance_id"], saved["tracks"][0]["instance_id"])
+        self.assertEqual(restored["tracks"][0]["path"], str(current / relative))
+
+        def drive_only(path):
+            self.assertTrue(path.is_relative_to(Path("P:/projects")), path)
+            return path
+
+        with (mock.patch.object(helper, "resolve_project_drive_path", side_effect=drive_only),
+              mock.patch.object(helper, "_reject_reparse_path", side_effect=drive_only),
+              mock.patch.object(Path, "is_dir", autospec=True, side_effect=lambda path: bool(drive_only(path))),
+              mock.patch.object(helper, "media_signature", side_effect=lambda path: saved["tracks"][0]["media_signature"] if drive_only(path) else None) as media):
+            tracks = helper.resolve_sound_tracks(saved)
+        self.assertEqual(tracks[0]["path"], str(current / relative))
+        media.assert_called_once_with(current / relative)
+
+        with (mock.patch.object(helper, "_reject_reparse_path", side_effect=drive_only),
+              mock.patch.object(helper, "resolve_project_drive_path", return_value=former),
+              mock.patch.object(helper, "media_signature", side_effect=AssertionError("UNC escape reached audio read"))):
+            with self.assertRaisesRegex(helper.SoundError, "P:"):
+                helper.resolve_sound_tracks(saved)
 
     def test_four_read_only_sound_roots_refresh_restart_and_detach(self):
         import subprocess

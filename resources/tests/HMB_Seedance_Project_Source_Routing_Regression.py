@@ -193,7 +193,7 @@ class ProjectSourceTests(unittest.TestCase):
             _hmb_project_identity=lambda: resolve_project('katuri8')))
         graph.edge(foreign, 'IMAGE_OUT', node, 'reference_images')
         node.values['prompt'] = 'project katuri8 //server/Katuri8/some.png'
-        with graph.context(), self.assertRaisesRegex(ValueError, r'Select Project \(Only\), or connect'):
+        with graph.context(), self.assertRaisesRegex(ValueError, '프로젝트 · 샷 선택'):
             node._capture_imageasset_project_selection()
 
     def test_lookup_failure_is_not_default_project(self):
@@ -234,7 +234,7 @@ class ProjectSourceTests(unittest.TestCase):
     def test_no_source_process_blocks_before_broker_upload_or_post(self):
         node = Node(); graph = Graph(node)
         node._ensure_broker_connected = mock.AsyncMock(side_effect=AssertionError('Broker accessed'))
-        with graph.context(), self.assertRaisesRegex(ValueError, r'Select Project \(Only\), or connect'):
+        with graph.context(), self.assertRaisesRegex(ValueError, '프로젝트 · 샷 선택'):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(node.upload_calls, 0)
         self.assertEqual(node.bridge.posts, [])
@@ -323,6 +323,32 @@ class ProjectSourceTests(unittest.TestCase):
         # of the optional index offered to the parameter component.
         with mock.patch.object(native._output_file, '_get_upstream_destination', return_value=destination):
             self.assertIs(native._build_generation_output_destination(draft=True), destination)
+
+    @unittest.skipIf(t.ProjectFileParameter.__name__ == 'StubProjectFileParameter', 'Actual SDK macro test runs on the installed host.')
+    def test_actual_sdk_named_normal_output_resolves_required_index_and_advances_on_collision(self):
+        native = t.HMBSeedanceGeneration(name='Only Named Normal Output SDK Fixture')
+        name = 'e205s097c001__'
+        native._hmb_commit_seedance_mode()
+        native.metadata[t.ONLY_SHOT_NAME_METADATA] = name
+        self.assertEqual(native._hmb_seedance_execution_mode(), 'only')
+        with mock.patch.object(native._output_file, '_get_upstream_destination', return_value=None):
+            unbound = native._output_file.build_file()
+            with self.assertRaisesRegex(Exception, '_index'):
+                unbound.resolve()
+            first_unnamed = next(native._output_destination_candidates(unbound))
+            destination = native._build_generation_output_destination()
+        first, second = list(itertools.islice(native._output_destination_candidates(destination), 2))
+        self.assertEqual(first, first_unnamed.with_name(f'{name}.mp4'))
+        self.assertEqual(second, first.with_name(f'{name}_1.mp4'))
+        self.assertEqual(native._output_destination_policy(destination), t.ExistingFilePolicy.CREATE_NEW)
+        with tempfile.TemporaryDirectory() as directory:
+            existing = Path(directory) / first.name
+            existing.write_bytes(b'previous render')
+            isolated = t._SeedanceResolvedOutputDestination(destination, str(existing), use_resolved_name=True)
+            candidate = native._preflight_output_destination(isolated)
+            self.assertEqual(candidate, existing.with_name(second.name))
+            self.assertEqual(existing.read_bytes(), b'previous render')
+            self.assertFalse(candidate.exists())
 
     def test_resolved_normal_and_preview_process_submit_once_with_selected_project(self):
         for action in (t.DRAFT_ACTION_OFF, t.DRAFT_ACTION_PREVIEW):

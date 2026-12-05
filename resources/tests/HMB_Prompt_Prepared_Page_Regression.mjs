@@ -29,6 +29,13 @@ for (const [name, probe] of [
   assert.ok(declaration && source.includes(declaration), String(probe));
   source = source.replace(declaration, `${declaration}\nif (globalThis.__pageProbe) { globalThis.__pageProbe.${name}++; ${name === 'normalize' ? 'globalThis.__pageStacks.push(new Error().stack);' : ''} }`);
 }
+for (const [name, declaration] of [
+  ['status', 'export function hmbApplyPromptShotRunState(container, channel, options = {}) {'],
+  ['disabled', 'function hmbApplyPromptDisabledFeedback(container, disabled) {'],
+]) {
+  assert.ok(source.includes(declaration));
+  source = source.replace(declaration, `${declaration}\nif (globalThis.__replayProbe) globalThis.__replayProbe.${name}++;`);
+}
 source += '\nexport {hmbReadStoredSourceScroll};';
 const server = http.createServer((request, response) => {
   response.setHeader('Content-Type', request.url === '/widget.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
@@ -147,9 +154,7 @@ try {
       return performance.now() - started;
     };
     const durations = [];
-    for (let index = 0; index < 40; index++) {
-      const shot = shots[(index * 3 + 1) % 5];
-      durations.push(timedClick(shot));
+    const checkPreparedPage = shot => {
       const originalView = references.get(shot.shot_uuid);
       if (host.querySelector('.center') !== originalView.center || host.querySelector(`[data-text-key="${key}"]`) !== originalView.text || host.querySelector('.source-row.image') !== originalView.row) throw Error('A prepared view/control was recreated during navigation');
       if (originalView.text.value !== expected.get(shot.shot_uuid)) throw Error('Cross-shot literal text changed');
@@ -158,12 +163,50 @@ try {
         || JSON.stringify(groupIds) !== JSON.stringify(['imageSources', 'videoSources', 'soundSources', 'imageText', 'videoText'])) {
         throw Error(`Visible editor structure changed or duplicated: ${JSON.stringify(groupIds)}`);
       }
+    };
+    const countPageChanges = records => records.flatMap(record => [...record.addedNodes])
+      .filter(node => node.matches?.('.prompt-shot-content')).length;
+    let burstActivations = 0;
+    const burstObserver = new MutationObserver(records => { burstActivations += countPageChanges(records); });
+    burstObserver.observe(host, { childList: true, subtree: true });
+    const beforeBurstPublications = publications;
+    const otherShotControls = document.createElement('div');
+    otherShotControls.innerHTML = '<button data-picker-shot-activate></button><button class="hs-shot-head" data-shot></button>'
+      + '<button class="agent-shot-tab" data-agent-shot></button><button data-finish-shot></button>';
+    document.body.append(otherShotControls);
+    const otherTabs = [...otherShotControls.children];
+    let burstDestination;
+    for (let index = 0; index < 40; index++) {
+      burstDestination = shots[(index * 3 + 1) % 5];
+      durations.push(timedClick(burstDestination));
+      if (baseline) checkPreparedPage(burstDestination);
+      else otherTabs[index % otherTabs.length].click();
     }
+    otherShotControls.remove();
+    if (!baseline) checkPreparedPage(shots[4]);
     await frames(); await frames();
+    burstActivations += countPageChanges(burstObserver.takeRecords());
+    checkPreparedPage(burstDestination);
+    const burstPublications = publications - beforeBurstPublications;
+    if (!baseline && (burstActivations !== 1 || burstPublications !== 1 || latest.shot.shot_uuid !== burstDestination.shot_uuid)) {
+      throw Error(`Burst activated ${burstActivations} editors and published ${burstPublications} times`);
+    }
+    burstObserver.disconnect();
+    if (!baseline) {
+      const stable = publications;
+      const returnedEditor = host.querySelector('.prompt-shot-content');
+      timedClick(shots[0]);
+      timedClick(burstDestination);
+      await frames(); await frames();
+      if (host.querySelector('.prompt-shot-content') !== returnedEditor || publications !== stable) {
+        throw Error('A→B→A replaced or published the current editor');
+      }
+    }
     const acknowledgedDurations = [];
     for (const index of [4, 3, 2, 1, 0, 1, 2, 3, 4, 0]) {
       acknowledgedDurations.push(timedClick(shots[index]));
       await frames(); await frames();
+      checkPreparedPage(shots[index]);
     }
     stopLayoutProbes.forEach(stop => stop());
     JSON.stringify = stringify;
@@ -227,8 +270,10 @@ try {
     removed.image_asset.shot_catalog_routing.generation++;
     removed.image_asset.shot_catalog_routing.metadata_sha256 = 'c'.repeat(64);
     latest = removed;
+    if (!baseline) host.querySelector(`[data-prompt-shot="${shots[2].shot_uuid}"]`).click();
     controller.update(props(removed)); await frames(); await frames();
     if (host.querySelector(`[data-prompt-shot="${shots[2].shot_uuid}"]`)) throw Error('Deleted catalog slot remained visible');
+    if (!baseline && latest.shot.shot_uuid === shots[2].shot_uuid) throw Error('A queued removed Shot was published');
     const replacement = {...shots[2], shot_uuid: '33333333-3333-4333-8333-000000000003', name: 'New UUID at number 3'};
     const replaced = structuredClone(latest);
     replaced.image_asset.shot_catalog = [...replaced.image_asset.shot_catalog, replacement].sort((a, b) => a.number - b.number);
@@ -269,6 +314,7 @@ try {
     // has just been reattached and Chromium still reports zero.
     host.querySelector(`[data-prompt-shot="${shots[1].shot_uuid}"]`).click();
     document.body.dispatchEvent(new MouseEvent('click', {bubbles:true}));
+    if (latest.shot.shot_uuid !== shots[1].shot_uuid) throw Error('External Run did not flush the requested Shot synchronously');
     await frames(); await frames();
     const afterFlush=host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop;
     if(Math.abs(afterFlush-expectedScroll.get(shots[1].shot_uuid))>1)throw Error(`Early commit lost shot scroll: ${afterFlush} expected ${expectedScroll.get(shots[1].shot_uuid)}`);
@@ -320,6 +366,81 @@ try {
       if(Math.abs(host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop-expectedScroll.get(shots[index].shot_uuid))>1)throw Error('Reconstructed zero/nonzero page scroll leaked');
     }
     const active = () => host.querySelector('[data-prompt-shot][aria-selected="true"]')?.dataset.promptShot;
+    if (!baseline) {
+      const tab = host.querySelector(`[data-prompt-shot="${shots[4].shot_uuid}"]`);
+      const prior = active();
+      const beforeLock = publications;
+      const status = (revision, locks) => ({
+        ...props(latest), value: JSON.stringify({ schema: 'hmb-prompt-shot-status',
+          status: { shot_status_revision: revision, shot_edit_locks: locks, completed_prompt_shots: [] },
+          document: latest }),
+      });
+      tab.click();
+      controller.update(status(9, [{ channel_uuid: channel, shot_uuid: shots[4].shot_uuid }]));
+      await frames(); await frames();
+      if (active() !== prior || publications !== beforeLock) throw Error('A queued Shot passed a newly received lock');
+      tab.click();
+      await frames(); await frames();
+      if (active() !== shots[4].shot_uuid || !host.querySelector(`[data-text-key="${key}"]`).inert) {
+        throw Error('An explicitly selected locked Shot lost its read-only editor');
+      }
+      controller.update(status(10, []));
+      const visibleEditor = host.querySelector('.prompt-shot-content');
+      const replayField = host.querySelector(`[data-text-key="${key}"]`);
+      replayField.focus({preventScroll:true});
+      replayField.setSelectionRange(1, 3);
+      const stale = props(saved);
+      globalThis.__replayProbe = {status:0, disabled:0};
+      for (let count = 0; count < 8; count++) {
+        controller.update(status(11 + count, []));
+        controller.update(stale);
+      }
+      const replay = globalThis.__replayProbe;
+      globalThis.__replayProbe = null;
+      if (replay.status || replay.disabled) throw Error(`Unchanged replays touched editor controls: ${JSON.stringify(replay)}`);
+      // The replayed higher status watermark must still supersede an older lock.
+      controller.update(status(10, [{ channel_uuid: channel, shot_uuid: shots[4].shot_uuid }]));
+      if (host.querySelector('.prompt-shot-content') !== visibleEditor || replayField.inert
+        || active() !== shots[4].shot_uuid || document.activeElement !== replayField || replayField.selectionStart !== 1
+        || replayField.selectionEnd !== 3 || replayField.value !== expected.get(shots[4].shot_uuid)) {
+        throw Error('Status or stale old-shot replay changed current lock, UUID, text or caret');
+      }
+      host.querySelector(`[data-prompt-expand-text="${key}"]`).click();
+      const expanded = document.querySelector(`[data-prompt-expanded-editor="${key}"]`);
+      const floatingField = expanded?.querySelector('textarea');
+      if (!floatingField || floatingField.readOnly) throw Error('Missing editable expanded Prompt');
+      const title = expanded.getAttribute('aria-label');
+      const renamed = structuredClone(latest);
+      renamed.shot.name = 'Renamed active Shot';
+      renamed.image_asset.shot_catalog.find(shot => shot.shot_uuid === renamed.shot.shot_uuid).name = renamed.shot.name;
+      renamed.image_asset.shot_catalog_routing.generation++;
+      renamed.image_asset.shot_catalog_routing.metadata_sha256 = 'f'.repeat(64);
+      renamed.source_sync_revision++;
+      latest = renamed;
+      controller.update(props(renamed));
+      await frames(); await frames();
+      if (!tab.textContent.includes(renamed.shot.name) || !expanded.isConnected || expanded.getAttribute('aria-label') !== title
+        || floatingField.value !== expected.get(shots[4].shot_uuid) || floatingField.readOnly) {
+        throw Error('Same-UUID authoritative rename desynchronized the floating Prompt title, document or permissions');
+      }
+      controller.update({...stale, disabled:true});
+      if (!floatingField.readOnly) throw Error('A host-disabled stale echo did not protect the open floating Prompt');
+      controller.update({...stale, disabled:false});
+      if (floatingField.readOnly) throw Error('Restoring host editing did not unlock the open floating Prompt');
+      expanded.querySelector('[data-prompt-expanded-close]').click();
+      await select(1);
+      const previous = host.querySelector(`[data-text-key="${key}"]`);
+      host.querySelector(`[data-prompt-shot="${shots[4].shot_uuid}"]`).click();
+      const edited = previous.value + ' immediately before paint';
+      previous.value = edited;
+      previous.dispatchEvent(new Event('input', {bubbles: true}));
+      document.body.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+      await frames(); await frames();
+      if (active() !== shots[1].shot_uuid || latest.text[key] !== edited) {
+        throw Error('Input sent to the still-visible editor lost its Shot before the queued navigation');
+      }
+      expected.set(shots[1].shot_uuid, edited);
+    }
     const waitFor = async predicate => {
       const deadline = performance.now() + 3000;
       while (!predicate()) {
@@ -373,16 +494,39 @@ try {
         throw Error(`Recovery publication changed archived fields for ${shot.shot_uuid}`);
       }
     }
+    if (!baseline) {
+      const retainedShot = active();
+      const rebased = structuredClone(latest);
+      rebased.source_sync_revision++;
+      rebased.image_asset.shot_catalog_routing.publisher_instance_uuid = '44444444-4444-4444-8444-444444444444';
+      rebased.image_asset.shot_catalog_routing.generation = 1;
+      host.querySelector(`[data-prompt-shot="${shots[3].shot_uuid}"]`).click();
+      latest = rebased;
+      controller.update(props(rebased));
+      await frames(); await frames();
+      if (active() !== retainedShot || latest.shot.shot_uuid !== retainedShot) {
+        throw Error('Pending Shot crossed into a replacement catalog publisher');
+      }
+      const raf = window.requestAnimationFrame;
+      window.requestAnimationFrame = () => 0;
+      try {
+        host.querySelector(`[data-prompt-shot="${shots[3].shot_uuid}"]`).click();
+        await waitFor(() => active() === shots[3].shot_uuid && latest.shot.shot_uuid === shots[3].shot_uuid);
+      } finally {
+        window.requestAnimationFrame = raf;
+      }
+    }
     const max = Math.max(...durations);
     host.querySelector(`[data-prompt-shot="${shots[2].shot_uuid}"]`).click();
     controller.cleanup();
     const cleanupPublications=publications;
     await frames();await frames();
+    if (!baseline) await new Promise(resolve => setTimeout(resolve, 150));
     if(publications!==cleanupPublications)throw Error('Cleanup allowed a deferred navigation publication');
     if (host.children.length || host.__hmbPromptLibraryApplyProps || host.__hmbPromptLibraryLifecycle) throw Error('Cleanup left a cached page or lifecycle behind');
     const sorted = [...durations].sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
-    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
+    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
   }, {imageRows, baseline});
   assert.deepEqual(errors, []);
   assert.equal(receipt.external_requests, 0);

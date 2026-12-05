@@ -728,7 +728,7 @@ const HMB_SEEDANCE_ONLY_SHOT_ACTION = "hmb-seedance-only-shot-action";
 const HMB_SEEDANCE_ONLY_SHOT_WAIT = "CGT 창 연결 중…";
 const HMB_SEEDANCE_ONLY_SHOT_ERROR = "CGT 창을 열 수 없습니다. 작업공간 연결을 확인하세요.";
 
-function hmbSeedanceOnlyShotDialog(trigger, request, current) {
+function hmbSeedanceOnlyShotDialog(trigger, request, current, {initialProject = "", projectAware = false} = {}) {
   const doc = trigger.ownerDocument;
   const dialog = doc.createElement("dialog");
   dialog.className = "hmb-seedance-cgt-dialog nodrag nopan nowheel";
@@ -867,8 +867,15 @@ function hmbSeedanceOnlyShotDialog(trigger, request, current) {
     setElementText(error, "");
     render();
     try {
-      const data = await request("select", {name:naming()});
-      if (data?.changed !== true) throw Error("샷 선택을 적용하지 못했습니다.");
+      const name = naming();
+      const projectId = project.value;
+      const data = await request("select", projectAware ? {name, project_id:projectId} : {name});
+      const confirmed = projectAware
+        ? data?.name === name && data?.project_id?.toLowerCase() === projectId.toLowerCase()
+        : data?.changed === true;
+      if (!confirmed) {
+        throw Error("프로젝트 · 샷 선택을 적용하지 못했습니다.");
+      }
       if (dialog.open) dialog.close();
     } catch (failure) {
       if (active()) setElementText(error, failure.message || "샷 선택을 적용하지 못했습니다.");
@@ -891,7 +898,7 @@ function hmbSeedanceOnlyShotDialog(trigger, request, current) {
   doc.body.append(dialog);
   try { dialog.showModal(); }
   catch (failure) { dialog.remove(); throw failure; }
-  void load();
+  void load(initialProject);
   return dialog;
 }
 
@@ -914,7 +921,9 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
   let openTarget;
   let fallbackDialog;
   let pendingAction;
-  const acceptsActions = state => state.action_protocol === 1 && typeof props?.onChange === "function";
+  const usesProjectActions = state => state.action_protocol === 2;
+  const acceptsActions = state => (state.action_protocol === 1 || usesProjectActions(state))
+    && typeof props?.onChange === "function";
   const actionId = () => Array.from(container.ownerDocument.defaultView.crypto.getRandomValues(new Uint8Array(16)),
     value => value.toString(16).padStart(2, "0")).join("");
   const actionPayload = (state, action, fields) => ({schema:HMB_SEEDANCE_ONLY_SHOT_ACTION, action,
@@ -958,10 +967,12 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
   const warm = (remaining = 6) => {
     const state = hmbSeedanceShotSource(props);
     if (!button.isConnected || state.execution_mode !== "only" || !state.execution_mode_instance) return;
-    const target = targetFor(state);
-    const prepare = container.ownerDocument.defaultView?.__hmbPrepareOnlyProjectShot;
-    try { if (target && prepare?.(target)) return; }
-    catch { /* Use the Generator's own transport when the editor cannot prepare. */ }
+    if (!usesProjectActions(state)) {
+      const target = targetFor(state);
+      const prepare = container.ownerDocument.defaultView?.__hmbPrepareOnlyProjectShot;
+      try { if (target && prepare?.(target)) return; }
+      catch { /* Use the Generator's own transport when the editor cannot prepare. */ }
+    }
     if (acceptsActions(state)) {
       try { Promise.resolve(props.onChange(actionPayload(state, "prepare"))).catch(() => {}); }
       catch { /* Preparation is optional and a later click can still query CGT. */ }
@@ -1013,7 +1024,8 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
         && latest.execution_mode_state_revision === revision;
     };
     try {
-      const dialog = hmbSeedanceOnlyShotDialog(button, (action, fields) => fallbackRequest(state, action, fields), current);
+      const dialog = hmbSeedanceOnlyShotDialog(button, (action, fields) => fallbackRequest(state, action, fields),
+        current, {initialProject:state.production_shot_project, projectAware:usesProjectActions(state)});
       const modal = {dialog, instance, revision};
       fallbackDialog = modal;
       dialog.addEventListener("close", () => {
@@ -1028,6 +1040,12 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
     if (button.disabled || openTarget || fallbackDialog?.dialog.open) return;
     if (fallbackDialog) { abortAction(); fallbackDialog = null; }
     const state = hmbSeedanceShotSource(props);
+    if (usesProjectActions(state)) {
+      // The project-aware selection must use this node's parameter. The legacy
+      // editor overlay can confirm a name but cannot confirm its project.
+      if (!openFallback(state)) showStatus(HMB_SEEDANCE_ONLY_SHOT_ERROR);
+      return;
+    }
     const target = targetFor(state);
     const nativePicker = () => container.ownerDocument.defaultView?.__hmbOpenOnlyProjectShot;
     if (!target) {
@@ -1183,6 +1201,7 @@ function render(state) {
       .hmb-seedance-preview-overlay__detail{color:#aeb9c9;font-size:11px;line-height:1.45}
       .hmb-seedance-preview-overlay[data-mode="badge"] .hmb-seedance-preview-overlay__detail{font-size:9px}
       .hmb-seedance-preview-overlay__elapsed{color:#cbd5e1;font-variant-numeric:tabular-nums;font-size:10px;font-weight:750}
+      .hmb-seedance-preview-overlay__tracking{color:#cbd5e1;font:10px/1.4 ui-monospace,monospace;overflow-wrap:anywhere;user-select:text}
       .hmb-seedance-preview-overlay__action{margin-top:5px;padding:7px 11px;border:1px solid rgba(var(--shot-rgb),.7);border-radius:7px;background:rgba(var(--shot-rgb),.2);color:var(--shot-soft);font:inherit;font-size:10px;font-weight:850;cursor:pointer;pointer-events:auto}
       .hmb-seedance-preview-overlay__action:hover{background:rgba(var(--shot-rgb),.34)}.hmb-seedance-preview-overlay__action:disabled{cursor:wait;opacity:.55}
       .react-flow__edge[${HMB_SEEDANCE_PROMPT_EDGE_ATTRIBUTE}="true"]{display:none!important}
@@ -1206,6 +1225,8 @@ function render(state) {
         <div class="hmb-seedance-shot__final-controls nodrag nopan" data-hmb-seedance-final-controls hidden>
           <select class="hmb-seedance-shot__final-quality nodrag nopan" data-hmb-seedance-final-resolution aria-label="출력 해상도" hidden disabled></select>
           <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-finalize-draft hidden disabled title="${HMB_SEEDANCE_FINAL_HELP}">생성</button>
+          <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-final-target="1080p" hidden disabled>1080p Final</button>
+          <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-final-target="4k" hidden disabled>4K Final</button>
           <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-retry-final hidden>상태 다시 조회</button>
         </div>
         <span class="hmb-seedance-shot__progress" role="status" aria-live="polite">${hmbSeedanceShotProgress(state)}</span>
@@ -2148,12 +2169,14 @@ function createPreviewOverlay(region) {
   detail.className = "hmb-seedance-preview-overlay__detail";
   const elapsed = documentRef.createElement("div");
   elapsed.className = "hmb-seedance-preview-overlay__elapsed";
+  const tracking = documentRef.createElement("div");
+  tracking.className = "hmb-seedance-preview-overlay__tracking";
   const action = documentRef.createElement("button");
   action.className = "hmb-seedance-preview-overlay__action nodrag";
   action.type = "button";
   action.setAttribute("data-hmb-seedance-preview-action", "refresh_existing");
   action.textContent = "기존 작업 결과 확인";
-  panel.append(indicator, title, detail, elapsed, action);
+  panel.append(indicator, title, detail, elapsed, tracking, action);
   overlay.append(panel);
   region.append(overlay);
   return overlay;
@@ -2397,6 +2420,14 @@ function draftFinalTargetAvailable(draft, resolution, selection) {
   return !selection?.used.size && draft.final_visible !== false && (!draft.final_state || draft.final_state === "available");
 }
 
+function draftModeCanFinalize(mode) {
+  return !mode || mode === "only" || mode === "shot";
+}
+
+function draftSourceCompleted(state) {
+  return state.execution_mode ? state.draft.source_completed === true : state.draft.source_completed !== false;
+}
+
 export function hmbSeedanceSyncDraftAction(container, state) {
   if (!container) return false;
   const draft = state.draft;
@@ -2405,7 +2436,8 @@ export function hmbSeedanceSyncDraftAction(container, state) {
   const verifiedAvailable = !draft.final_state || draft.final_state === "available";
   const ended = ["completed", "consumed"].includes(draft.final_state);
   const reserved = ["reserved", "running"].includes(draft.final_state);
-  const supportedSource = draft.visible && draft.job_id && draft.source_completed !== false && (!draft.busy || draft.final_busy)
+  const allowFinal = draftModeCanFinalize(state.execution_mode);
+  const supportedSource = allowFinal && draft.visible && draft.job_id && draftSourceCompleted(state) && (!draft.busy || draft.final_busy)
     && !container.__hmbSeedancePendingShot && !["expired", "source_pending", "not_draft"].includes(draft.final_state);
   const selection = supportedSource ? draftFinalSelection(node, state, sourceScope,
     draft.source_completed === true || draft.final_available && verifiedAvailable || ended || reserved) : null;
@@ -2471,10 +2503,13 @@ export function hmbSeedanceSyncDraftAction(container, state) {
   if (selection && !inFlight && target) selection.resolution = target;
   const showFinal = Boolean(selection) && Boolean(options.length || reserved || draft.final_busy)
     && (ended || draft.final_visible !== false);
+  const directTargets = Boolean(state.execution_mode) && showFinal && !cancelling && !waiting
+    && options.some(resolution => draftFinalTargetAvailable(draft, resolution, selection));
   group.hidden = button.hidden = !showFinal && !cancelling;
+  if (directTargets) button.hidden = true;
   button.disabled = button.hidden || waiting || (!cancelling && (!draftFinalTargetAvailable(draft, target, selection)
     || container.__hmbSeedanceLatestProps?.disabled));
-  quality.hidden = !showFinal || !options.length;
+  quality.hidden = Boolean(state.execution_mode) || !showFinal || !options.length;
   quality.disabled = quality.hidden || waiting || cancelling || draft.busy || reserved || Boolean(scopedActive || lockedTarget)
     || (!ended && !verifiedAvailable) || container.__hmbSeedanceLatestProps?.disabled === true;
   if (quality.value !== target) quality.value = target;
@@ -2505,7 +2540,15 @@ export function hmbSeedanceSyncDraftAction(container, state) {
     : ["unknown", "unavailable"].includes(status) ? "Final 확인 필요" : "생성";
   setElementText(button, cancelling ? (waiting ? "중지 요청 중…" : "Final 중지")
     : waiting || state.draft.final_busy ? "Final 처리 중…" : statusLabel);
-  return !button.hidden;
+  for (const targetButton of group.querySelectorAll("[data-hmb-seedance-final-target]")) {
+    const resolution = targetButton.dataset.hmbSeedanceFinalTarget;
+    targetButton.hidden = !directTargets || !options.includes(resolution)
+      || !draftFinalTargetAvailable(draft, resolution, selection);
+    targetButton.disabled = targetButton.hidden || waiting || Boolean(container.__hmbSeedanceLatestProps?.disabled);
+    targetButton.title = container.__hmbSeedanceDraftError?.message || HMB_SEEDANCE_FINAL_HELP;
+    targetButton.setAttribute("aria-busy", waiting ? "true" : "false");
+  }
+  return directTargets || !button.hidden;
 }
 
 export function hmbSeedanceRequestDraftFinal(container, finalResolution = "1080p") {
@@ -2523,7 +2566,8 @@ function requestDraftAction(container, action, finalResolution) {
   const cancelling = action === "cancel_draft_final";
   const available = (live) => cancelling
     ? live.draft.cancel_available && Boolean(live.draft.active_job_id)
-    : !container.__hmbSeedanceLatestProps?.disabled && !container.__hmbSeedancePendingShot
+    : draftModeCanFinalize(live.execution_mode) && draftSourceCompleted(live)
+      && !container.__hmbSeedanceLatestProps?.disabled && !container.__hmbSeedancePendingShot
       && draftFinalTargetAvailable(live.draft, finalResolution, draftFinalSelection(root, live, draftScope(live), false));
   if (
     !container || container.__hmbSeedancePreviewDisposed || container.isConnected === false
@@ -2844,6 +2888,7 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   const title = overlay.querySelector?.(".hmb-seedance-preview-overlay__title");
   const detail = overlay.querySelector?.(".hmb-seedance-preview-overlay__detail");
   const elapsed = overlay.querySelector?.(".hmb-seedance-preview-overlay__elapsed");
+  const tracking = overlay.querySelector?.(".hmb-seedance-preview-overlay__tracking");
   const action = overlay.querySelector?.("[data-hmb-seedance-preview-action]");
   const actionError = text(container.__hmbSeedancePreviewActionError, 240);
   setElementText(
@@ -2857,6 +2902,8 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   );
   setElementText(elapsed, presentation.elapsed ? `경과 시간 ${presentation.elapsed}` : "");
   if (elapsed?.style) elapsed.style.display = presentation.elapsed ? "" : "none";
+  setElementText(tracking, generation.job_id ? `추적 ID ${generation.job_id}` : "");
+  if (tracking?.style) tracking.style.display = generation.job_id ? "" : "none";
   if (action) {
     if (action.style) {
       action.style.display = presentation.action === "refresh_existing" ? "" : "none";
@@ -3048,7 +3095,7 @@ function refresh(container, props) {
 function hmbSeedanceShotWaiting(state) {
   if (!state?.execution_mode) return false;
   if (state.selection_request) return true;
-  if (state.execution_mode === "only") return false;
+  if (state.execution_mode === "only" || state.execution_mode === "auto" && state.requested_mode !== "shot") return false;
   return state.execution_mode !== "shot" || !state.shot?.shot_uuid
     || state.shot_catalog?.channel_uuid !== state.shot.channel_uuid
     || !(state.shot_catalog.shots || []).some((shot) => shot.shot_uuid === state.shot.shot_uuid);
@@ -3057,7 +3104,7 @@ function hmbSeedanceShotWaiting(state) {
 function hmbSeedanceModeLabel(state) {
   if (state.selection_request?.mode === "only") return "Only · 적용 중";
   if (state.selection_request?.mode === "shot") return "샷 선택 적용 중";
-  return state.requested_mode === "shot" || state.execution_mode === "waiting" ? "샷 연결 대기" : "선택 대기";
+  return "샷 연결 대기";
 }
 
 function hmbSeedanceShotKey(state) {
@@ -3333,8 +3380,8 @@ function hmbNativeUiImplementation(container, props) {
     if (retry && !retry.hidden && event.detail <= 1 && container.contains(retry)) {
       event.preventDefault?.();
       event.stopPropagation?.();
-      const { draft } = hmbSeedanceShotState(container.__hmbSeedanceLatestProps || {});
-      if (draft.source_completed && !draft.busy && ["unknown", "unavailable"].includes(draft.final_state)
+      const { draft, execution_mode: mode } = hmbSeedanceShotState(container.__hmbSeedanceLatestProps || {});
+      if (draftModeCanFinalize(mode) && draft.source_completed && !draft.busy && ["unknown", "unavailable"].includes(draft.final_state)
           && /^job-[0-9a-f]{32}$/.test(draft.job_id)) {
         const bridge = hmbSeedanceRefreshCommandBridge(container);
         const failed = () => { retry.title = "상태 조회 요청을 전달하지 못했습니다. 엔진 연결을 확인하세요."; };
@@ -3347,12 +3394,14 @@ function hmbNativeUiImplementation(container, props) {
       }
       return;
     }
-    const button = event.target?.closest?.("[data-hmb-seedance-finalize-draft]");
+    const button = event.target?.closest?.("[data-hmb-seedance-finalize-draft],[data-hmb-seedance-final-target]");
     if (!button || button.disabled || button.hidden || event.detail > 1 || !container.contains(button)) return;
     event.preventDefault?.();
     event.stopPropagation?.();
     const state = hmbSeedanceShotState(container.__hmbSeedanceLatestProps || {});
     if (state.draft.cancel_available) hmbSeedanceRequestDraftCancel(container);
+    else if (button.dataset.hmbSeedanceFinalTarget)
+      hmbSeedanceRequestDraftFinal(container, button.dataset.hmbSeedanceFinalTarget);
     else {
       const quality = button.parentElement.querySelector("[data-hmb-seedance-final-resolution]");
       hmbSeedanceRequestDraftFinal(container, quality.value);

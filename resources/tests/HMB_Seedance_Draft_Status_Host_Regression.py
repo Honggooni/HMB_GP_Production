@@ -14,16 +14,18 @@ import HMB_Seedance_Execution_Mode_Host_Regression as host
 
 
 async def exercise(engine, phase, out):
+    import HMBImageAssetLibrary as images
     import HMBSeedanceGeneration as t
     import _hmb_shot_routing as routing
     from griptape_nodes.retained_mode.engine import NO_WORKFLOW
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
     from griptape_nodes.retained_mode.events.workflow_events import RunWorkflowWithCurrentStateRequest, SaveWorkflowFileFromSerializedFlowRequest
 
-    schema = host.register(engine, {"HMBSeedanceGeneration": t})
+    schema = host.register(engine, {"HMBSeedanceGeneration": t, "HMBImageAssetLibrary": images})
     engine.event_manager.initialize_queue()
     job = "job-" + "a" * 32
     created_at = int(time.time()) - 10 * 86400
@@ -67,6 +69,10 @@ async def exercise(engine, phase, out):
 
     bridge = t._HMBAIBrokerBridge(server_url=origin)
     name = "Completed 480p"
+    image_name = "Offline bound Draft source"
+    shot = dict(host.SHOTS[0], name="e001_s001")
+    project_root = out / "Katuri8" / "Ai_Ct_image"
+    project_root.mkdir(parents=True, exist_ok=True)
     saved = out / "offline-draft.py"
     with ExitStack() as guards:
         for method in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile"):
@@ -82,29 +88,44 @@ async def exercise(engine, phase, out):
             flow = ensured.flow_name
             if getattr(ensured, "open_workflow", None) is not None:
                 guards.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
+            host.send(engine, CreateNodeRequest(node_type="HMBImageAssetLibrary", specific_library_name=schema.name,
+                      node_name=image_name, initial_setup=True, create_error_proxy_on_failure=False))
+            image_node = engine.node_manager.get_node_by_name(image_name)
+            state = images._default_state()
+            state.update(project_id=project["project_id"], project_root=str(project_root))
+            state[images.WIDGET_RUNTIME_LEASE_KEY] = image_node._hmb_widget_runtime_lease
+            state["shot_routing"].update(channel_uuid=host.CHANNEL, publisher_instance_uuid=host.PUBLISHER, generation=1,
+                shots=[dict(shot, selected_source_uids=[])], active_shot_uuid=shot["shot_uuid"])
+            host.send(engine, SetParameterValueRequest(node_name=image_name, parameter_name=images.WIDGET_STATE_PARAMETER,
+                value=json.dumps(state), initial_setup=True))
+            image_node._hmb_initial_catalog_scan_pending = False
             host.send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration", specific_library_name=schema.name,
-                      node_name=name, initial_setup=True, metadata={t.SEEDANCE_EXECUTION_MODE_METADATA: host.intent(t)},
+                      node_name=name, initial_setup=True, metadata={t.SEEDANCE_EXECUTION_MODE_METADATA: host.intent(t, "shot", shot)},
                       create_error_proxy_on_failure=False))
+            host.send(engine, CreateConnectionRequest(source_node_name=image_name, source_parameter_name="SHOT_ASSET_OUT",
+                      target_node_name=name, target_parameter_name=t.SHOT_ASSET_INPUT_PARAMETER, initial_setup=True))
         else:
             result = await host.asend(engine, RunWorkflowWithCurrentStateRequest(file_path=str(saved)))
             assert str(getattr(result.status, "name", result.status)) == "GOOD"
             if getattr(result, "open_workflow", None) is not None:
                 guards.enter_context(engine.bind_workflow(engine.open_workflows.get(result.workflow_id)))
         node = engine.node_manager.get_node_by_name(name)
+        image_node = engine.node_manager.get_node_by_name(image_name)
+        image_node._hmb_initial_catalog_scan_pending = False
+        node._hmb_reconcile_shot_routing(image_node._hmb_shot_routing_catalog())
         if phase == "save":
             host.configure(t, node, 6)
-            node._hmb_clear_shot_routing_catalog()
-            host.select(engine, t, node)
             node.set_parameter_value("draft_action", "Draft 480p", emit_change=False)
             node._store_draft_source(dict(draft_job_id=job, completed=True, created_at_ms=created_at * 1000,
                 draft_reuse_window_seconds=1123200,
                 broker_server_url=origin, project_id=project["project_id"], project_name=project["project_name"],
-                generation_origin=node._capture_generated_video_origin(), owner_id=node._draft_owner_id(), source_bindings={}))
+                generation_origin=node._capture_generated_video_origin(), owner_id=node._draft_owner_id(),
+                source_bindings={"image_asset": host.PUBLISHER}))
             serialized = host.send(engine, SerializeFlowToCommandsRequest(flow_name=flow)).serialized_flow_commands
             await host.asend(engine, SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=serialized,
                                file_name=saved.stem, file_path=str(saved), display_name="Offline Draft"))
         source = node._draft_source_record()
-        assert source["draft_job_id"] == job and source["completed"] and node._draft_only_mode()
+        assert source["draft_job_id"] == job and source["completed"] and node._hmb_seedance_execution_mode() == "shot"
         assert source["draft_reuse_window_seconds"] == 1123200
         created_at = source["created_at_ms"] // 1000
         await clear_watch()

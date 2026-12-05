@@ -214,6 +214,7 @@ tmp_parent.mkdir(parents=True, exist_ok=True)
 catalog_root = Path(
     tempfile.mkdtemp(prefix="hmb_project_catalog_", dir=tmp_parent)
 )
+production_root = asset_library.PRODUCTION_PROJECTS_ROOT
 try:
     sw12 = catalog_root / "sw12"
     ka8 = catalog_root / "ka8"
@@ -1083,11 +1084,7 @@ try:
         assert asset_library.parameter_exists(node, parameter_name)
     assert asset_library.MEDIA_OUTPUT_PARAMETER == "IMAGE_OUT"
     assert not asset_library.parameter_exists(node, "IMAGE_MEDIA_OUT")
-    expected_projects_root = os.environ.get(
-        "HMB_IMAGE_PROJECTS_ROOT",
-        "P:/projects",
-    )
-    expected_projects_root = asset_library._relocate_image_project_path(expected_projects_root).replace("\\", "/")
+    expected_projects_root = "P:/projects"
     assert asset_library.DEFAULT_PROJECTS_ROOT.as_posix() == expected_projects_root
     assert asset_library._default_state()["catalog_root"] == expected_projects_root
     custom_catalog_root = "//artist-server/custom-projects"
@@ -1265,6 +1262,7 @@ try:
         {"value": "file:///C:/Project"}
     ).replace("\\", "/") == "C:/Project"
 
+    asset_library.PRODUCTION_PROJECTS_ROOT = catalog_root.as_posix()
     asset_library._set_parameter_value(
         node,
         asset_library.PROJECT_ROOT_PARAMETER,
@@ -1324,12 +1322,14 @@ try:
     node.after_deserialize()
     assert node._current_state()["project_id"] == "ka8"
     assert not (catalog_root / "HMBImageAssetLibrary.project-set.json").exists()
-    invalid_state = deepcopy(valid_state)
+    invalid_state = deepcopy(workflow_only_state)
     invalid_state["catalog_root"] = str(catalog_root / "missing-root")
     rejected = apply_widget_state_and_wait(node, invalid_state)
     assert Path(rejected["catalog_root"]).resolve() == catalog_root.resolve()
-    assert "does not exist" in rejected["error"]
+    assert rejected["project_id"] == workflow_only_state["project_id"]
+    assert rejected["assets"] == workflow_only_state["assets"]
 finally:
+    asset_library.PRODUCTION_PROJECTS_ROOT = production_root
     shutil.rmtree(catalog_root, ignore_errors=True)
 
 

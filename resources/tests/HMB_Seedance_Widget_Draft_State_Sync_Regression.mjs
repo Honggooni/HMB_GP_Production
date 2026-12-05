@@ -241,6 +241,82 @@ try {
       assert.equal(await page.evaluate(()=>fixtures[0].commands.length),1);
     });
   }
+  await check("denied-existing-1080p-shows-authorization-and-only-verified-4k-can-arm", async () => {
+    const task = await page.evaluate(() => {
+      const f = createFixture(makeState(1, { source_completed: true, final_available: false, final_state: "unknown",
+        final_task_id: "job-" + "b".repeat(32), finals_by_resolution: { "1080p": "completed", "4k": "unknown" },
+        reason: "이 계정으로 Draft 상태를 조회할 수 없습니다 (HTTP 403). 원래 계정과 프로젝트를 확인하세요." }));
+      return f.state.draft.job_id;
+    });
+    const retry = page.locator("[data-hmb-seedance-retry-final]");
+    const generate = page.locator("[data-hmb-seedance-finalize-draft]");
+    assert.equal(await retry.isVisible(), true);
+    assert.match(await retry.getAttribute("title"), /HTTP 403/);
+    assert.equal(await generate.isVisible(), false);
+    await retry.dblclick();
+    const beforeAuthorization = await page.evaluate(async () => {
+      await flushFrames();
+      return fixtures[0].commands.map(c => [c.action, c.expected_draft_job_id]);
+    });
+    assert.deepEqual(beforeAuthorization, [["refresh_draft_final_status", task]]);
+    await page.evaluate(() => fixtures[0].update(makeState(1, { source_completed: true, final_state: "completed",
+      final_visible: true, final_available: true, final_task_id: "job-" + "b".repeat(32),
+      finals_by_resolution: { "1080p": "completed", "4k": "available" } })));
+    assert.equal(await retry.isVisible(), false);
+    assert.equal(await generate.isEnabled(), true);
+    assert.deepEqual(await page.evaluate(() => view(fixtures[0]).options), ["4k"]);
+    assert.equal(await page.evaluate(() => fixtures[0].commands.length), 1);
+  });
+  for (const [mode, resolution] of [["only", "1080p"], ["shot", "4k"]]) {
+    await check(`${mode}-has-direct-1080p-and-4K-Final-actions-for-a-verified-Draft`, async () => {
+      const result = await page.evaluate(async ({ mode, resolution }) => {
+        const completed = makeState(mode === "only" ? 0 : 1, { source_completed: true,
+          finals_by_resolution: { "1080p": "available", "4k": "available" } });
+        const f = createFixture({ ...completed, execution_mode: mode, requested_mode: mode,
+          execution_mode_revision: 1, execution_mode_state_revision: 1, execution_mode_instance: "a".repeat(32) });
+        const targetButtons = [...f.container.querySelectorAll("[data-hmb-seedance-final-target]")];
+        const labels = targetButtons.filter(button => !button.hidden && !button.disabled).map(button => button.textContent);
+        const before = view(f);
+        targetButtons.find(button => button.dataset.hmbSeedanceFinalTarget === resolution).click();
+        // A quick second click cannot arm another resolution while the first dispatch is pending.
+        targetButtons.find(button => button.dataset.hmbSeedanceFinalTarget !== resolution).click();
+        await flushFrames();
+        const commands = f.commands.map(command => [command.action, command.final_resolution, command.expected_draft_job_id]);
+        return { labels, dropdownHidden: before.qualityHidden, genericButtonHidden: before.hidden,
+          commands, authored: f.authored, job: completed.draft.job_id };
+      }, { mode, resolution });
+      assert.deepEqual(result.labels, ["1080p Final", "4K Final"]);
+      assert.equal(result.dropdownHidden, true);
+      assert.equal(result.genericButtonHidden, true);
+      assert.deepEqual(result.commands, [["finalize_draft", resolution, result.job]]);
+      assert.deepEqual(result.authored, []);
+    });
+  }
+  await check("unconfirmed-Shot-hides-a-new-Final-action", async () => {
+    const observed = await page.evaluate(async () => {
+      const draft = makeState(0, { source_completed: true, finals_by_resolution: { "1080p": "available" } });
+      return Promise.all(["auto", "waiting"].map(async mode => {
+        const f = createFixture({ ...draft, execution_mode: mode, requested_mode: mode === "waiting" ? "shot" : mode,
+          execution_mode_revision: 1, execution_mode_state_revision: 1, execution_mode_instance: "a".repeat(32) });
+        const accepted = widget.hmbSeedanceRequestDraftFinal(f.container, "1080p");
+        await flushFrames();
+        return { hidden: view(f).hidden, qualityHidden: view(f).qualityHidden, accepted, commands: f.commands.length };
+      }));
+    });
+    assert.deepEqual(observed, Array(2).fill({ hidden: true, qualityHidden: true, accepted: false, commands: 0 }));
+  });
+  await check("Only-Final-requires-a-completed-Draft-even-with-target-availability", async () => {
+    const result = await page.evaluate(async () => {
+      const draft = makeState(0, { finals_by_resolution: { "1080p": "available", "4k": "available" } });
+      const f = createFixture({ ...draft, execution_mode: "only", requested_mode: "only",
+        execution_mode_revision: 1, execution_mode_state_revision: 1, execution_mode_instance: "a".repeat(32) });
+      const visible = [...f.container.querySelectorAll("[data-hmb-seedance-final-target]")].filter(button => !button.hidden);
+      const accepted = widget.hmbSeedanceRequestDraftFinal(f.container, "1080p");
+      await flushFrames();
+      return { visible: visible.length, accepted, commands: f.commands.length };
+    });
+    assert.deepEqual(result, { visible: 0, accepted: false, commands: 0 });
+  });
   await check("legacy-receipt-shows-only-the-unconfirmed-alternate-for-a-known-completed-target", async () => {
     const results = await page.evaluate(async () => {
       const all = ["completed", "consumed", "expired", "not_draft"].map((final_state) => createFixture(makeState(1,

@@ -1,6 +1,6 @@
 # HMB GP Production
 
-Team **v0.9.83**는 Griptape Desktop **0.31.0**용 HMB 노드 라이브러리입니다.
+Team **v1.0.37**은 Griptape Desktop **0.31.0**용 HMB 노드 라이브러리입니다.
 
 ## 샷 실행과 재시도
 
@@ -22,6 +22,8 @@ Team **v0.9.83**는 Griptape Desktop **0.31.0**용 HMB 노드 라이브러리입
 ## 팀 PC 업데이트 안내
 
 설치된 HMB Git 라이브러리는 Griptape의 **Git Update/Override**로 갱신합니다. 현재 작업을 저장하고 갱신한 뒤 Griptape를 완전히 종료·재시작합니다. 기존 저장본을 열어 샷 바인딩과 이미지·비디오 연결을 확인합니다.
+
+Team 업데이트는 Git으로 배포합니다. GitHub Releases의 기존 v1.0.31은 마지막 Runtime ZIP입니다.
 
 Griptape Desktop의 자동 업데이트 차단은 팀 PC에 Windows 정책을 적용한 뒤 작동합니다. GitHub에서 HMB 라이브러리를 업데이트하는 절차와 별개입니다.
 

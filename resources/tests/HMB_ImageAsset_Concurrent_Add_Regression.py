@@ -105,7 +105,7 @@ def client(number, connection, workstation, burst_start):
                     raise TimeoutError("Burst barrier was not released")
             elif command != "add":
                 raise RuntimeError("Bad test protocol")
-            source_registry = (patch.object(lib, "_PREVIOUS_PROJECTS_ROOT",
+            source_registry = (patch.object(lib, "PRODUCTION_PROJECTS_ROOT",
                                            authorized_source_project(catalog).parents[1].resolve().as_posix())
                                if external else nullcontext())
             try:

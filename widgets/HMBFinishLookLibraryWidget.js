@@ -618,23 +618,36 @@ export function hmbSyncFinishLookShotSelect(select, state) {
   return changed;
 }
 
-export function hmbApplyFinishLookShotFeedback(container, state) {
-  const root = container?.querySelector?.(".hmb-finish-look");
-  if (!root) return false;
+function hmbSetFinishLookAttribute(element, name, value) {
+  const text = String(value);
+  if (element?.getAttribute?.(name) !== text) element?.setAttribute?.(name, text);
+}
+
+function hmbUpdateFinishLookShotPresentation(root, state, syncOptions = false) {
   const shotNumber = hmbFinishLookPaletteShotNumber(state);
   const bound = shotNumber > 0;
-  root.setAttribute?.("data-shot-number", String(shotNumber));
-  root.setAttribute?.("data-shot-bound", bound ? "true" : "false");
-  root.setAttribute?.("data-render-locked", String(shotHasStatus(state, "shot_edit_locks")));
+  hmbSetFinishLookAttribute(root, "data-shot-number", shotNumber);
+  hmbSetFinishLookAttribute(root, "data-shot-bound", bound);
+  hmbSetFinishLookAttribute(root, "data-render-locked", shotHasStatus(state, "shot_edit_locks"));
   const label = root.querySelector?.("[data-finish-selection-status]");
-  if (label) label.textContent = finishShotStatus(state);
-  hmbApplyFinishLookControlAvailability(container, state);
-  hmbSyncFinishLookShotSelect(root.querySelector?.("[data-shot-selector]"), state);
+  const status = finishShotStatus(state);
+  if (label && label.textContent !== status) label.textContent = status;
+  const select = root.querySelector?.("[data-shot-selector]");
+  if (select && (syncOptions || select.value !== (bound ? hmbFinishLookShotKey(state) : ""))) {
+    hmbSyncFinishLookShotSelect(select, state);
+  }
   const badge = root.querySelector?.("[data-shot-bound-badge]");
-  if (badge) {
+  if (badge && badge.hasAttribute?.("hidden") !== !bound) {
     if (bound) badge.removeAttribute?.("hidden");
     else badge.setAttribute?.("hidden", "");
   }
+}
+
+export function hmbApplyFinishLookShotFeedback(container, state) {
+  const root = container?.querySelector?.(".hmb-finish-look");
+  if (!root) return false;
+  hmbUpdateFinishLookShotPresentation(root, state, true);
+  hmbApplyFinishLookControlAvailability(container, state);
   return true;
 }
 
@@ -676,25 +689,37 @@ export function hmbApplyFinishLookControlAvailability(container, state) {
   }
 }
 
+function hmbFinishLookChromeKey(state) {
+  return JSON.stringify([
+    state.language, state.remote_connected, state.shot_manager, state.shot_catalog_live,
+    state.shot_catalog.channel_uuid,
+    state.shot_catalog.shots?.map(({ shot_uuid, number, name }) => [shot_uuid, number, name]),
+    state.shot_edit_locks?.map(({ shot_uuid }) => shot_uuid),
+    state.verified_shots?.map(({ shot_uuid }) => shot_uuid),
+  ]);
+}
+
 function hmbApplyFinishLookActiveEditor(container, state) {
-  const root=container.querySelector?.(".hmb-finish-look");
-  if(!root)return false;
-  const attribute=(element,name,value)=>{if(element?.getAttribute(name)!==String(value))element?.setAttribute(name,String(value));};
-  attribute(root,"data-shot-number",hmbFinishLookPaletteShotNumber(state));
-  attribute(root,"data-shot-bound",Boolean(hmbFinishLookBoundShot(state)));
-  const locked = shotHasStatus(state, "shot_edit_locks");
-  attribute(root,"data-render-locked",locked);
-  for(const button of container.querySelectorAll?.("[data-finish-shot]") || []){
-    const selected=button.getAttribute("data-finish-shot")===state.shot.shot_uuid;
-    attribute(button,"aria-pressed",selected);attribute(button,"aria-expanded",selected);
+  const root = container.querySelector?.(".hmb-finish-look");
+  if (!root) return false;
+  hmbUpdateFinishLookShotPresentation(root, state);
+  for (const button of container.querySelectorAll?.("[data-finish-shot]") || []) {
+    const selected = button.getAttribute("data-finish-shot") === state.shot.shot_uuid;
+    hmbSetFinishLookAttribute(button, "aria-pressed", selected);
+    hmbSetFinishLookAttribute(button, "aria-expanded", selected);
   }
-  const toggle=container.querySelector?.('[data-enable="beauty"]');
-  if(toggle){toggle.checked=state.finish_look.beauty.enabled;toggle.disabled=state.remote_connected || locked;}
-  for(const input of container.querySelectorAll?.("[data-finish-step]") || []){
-    const path=input.getAttribute("data-finish-step"),value=hmbGetPath(state.finish_look,path);
-    const index=String(hmbFinishLookStepIndex(path,value));if(input.value!==index)input.value=index;
-    const text=hmbFinishLookStepLabel(path,value,state.language);attribute(input,"aria-valuetext",text);
-    const output=container.querySelector?.(`[data-step-label="${path}"]`);if(output && output.textContent!==text)output.textContent=text;
+  const toggle = container.querySelector?.('[data-enable="beauty"]');
+  const enabled = state.finish_look.beauty.enabled;
+  if (toggle && toggle.checked !== enabled) toggle.checked = enabled;
+  for (const input of container.querySelectorAll?.("[data-finish-step]") || []) {
+    const path = input.getAttribute("data-finish-step");
+    const value = hmbGetPath(state.finish_look, path);
+    const index = String(hmbFinishLookStepIndex(path, value));
+    if (input.value !== index) input.value = index;
+    const text = hmbFinishLookStepLabel(path, value, state.language);
+    hmbSetFinishLookAttribute(input, "aria-valuetext", text);
+    const output = container.querySelector?.(`[data-step-label="${path}"]`);
+    if (output && output.textContent !== text) output.textContent = text;
   }
   hmbApplyFinishLookControlAvailability(container,state);
   return true;
@@ -834,26 +859,41 @@ function hmbSetPath(root, path, value) {
 function hmbSetStatus(container, message, tone = "neutral") {
   const status = container?.querySelector?.("[data-status]");
   if (!status) return false;
-  status.textContent = String(message || "");
-  status.setAttribute?.("data-tone", tone);
+  const text = String(message || "");
+  if (status.textContent !== text) status.textContent = text;
+  hmbSetFinishLookAttribute(status, "data-tone", tone);
   return true;
 }
 
-export function hmbCaptureFinishLookView(container) {
+const HMB_FINISH_LOOK_FOCUS_KEYS = [
+  "data-finish-step", "data-enable", "data-finish-shot", "data-shot-selector", "data-language-toggle",
+];
+const HMB_FINISH_LOOK_FOCUS_SELECTOR = HMB_FINISH_LOOK_FOCUS_KEYS.map((key) => `[${key}]`).join(",");
+
+function hmbHasFinishLookControl(element) {
+  return element?.matches?.(HMB_FINISH_LOOK_FOCUS_SELECTOR)
+    || Boolean(element?.querySelector?.(HMB_FINISH_LOOK_FOCUS_SELECTOR));
+}
+
+export function hmbCaptureFinishLookView(container, replaced = container, view = {}) {
   const scroll = container?.querySelector?.(".hmb-finish-look__scroll");
+  if (scroll && view.top === undefined
+    && (replaced === container || replaced === scroll || replaced?.contains?.(scroll))) {
+    view.top = scroll.scrollTop;
+    view.left = scroll.scrollLeft;
+  }
+  if (view.focus || (replaced !== container && !hmbHasFinishLookControl(replaced))) return view;
   const active = container?.ownerDocument?.activeElement
     || (typeof document !== "undefined" ? document.activeElement : null);
-  const focusKeys = ["data-finish-step", "data-enable", "data-shot-selector", "data-language-toggle"];
-  let focus = null;
-  if (active && container?.contains?.(active)) {
-    for (const key of focusKeys) {
+  if (active && (replaced === active || replaced?.contains?.(active))) {
+    for (const key of HMB_FINISH_LOOK_FOCUS_KEYS) {
       if (active.hasAttribute?.(key)) {
-        focus = { key, value: active.getAttribute(key) };
+        view.focus = { key, value: active.getAttribute(key) };
         break;
       }
     }
   }
-  return scroll ? { top: scroll.scrollTop, left: scroll.scrollLeft, focus } : { focus };
+  return view;
 }
 
 export function hmbRestoreFinishLookView(container, view) {
@@ -867,10 +907,12 @@ export function hmbRestoreFinishLookView(container, view) {
       catch (_error) { candidate.focus?.(); }
     }
   }
-  const scroll = container.querySelector?.(".hmb-finish-look__scroll");
-  if (scroll && Number.isFinite(view.top) && Number.isFinite(view.left)) {
-    scroll.scrollTop = view.top;
-    scroll.scrollLeft = view.left;
+  if (Number.isFinite(view.top) && Number.isFinite(view.left)) {
+    const scroll = container.querySelector?.(".hmb-finish-look__scroll");
+    if (scroll) {
+      scroll.scrollTop = view.top;
+      scroll.scrollLeft = view.left;
+    }
   }
 }
 
@@ -883,9 +925,10 @@ function hmbFinishLookTransportTargetKey(state) {
   return state?.shot?.shot_uuid ? hmbFinishLookShotKey(state) : "__standalone__";
 }
 
-function hmbMorphFinishLook(current, desired) {
+function hmbMorphFinishLook(current, desired, beforeRemove) {
   if (!current || !desired) return;
   if (current.nodeType !== desired.nodeType || current.nodeName !== desired.nodeName) {
+    if (current.nodeType === 1) beforeRemove(current);
     current.replaceWith(desired.cloneNode(true));return;
   }
   if (current.nodeType === 3) {if(current.nodeValue!==desired.nodeValue)current.nodeValue=desired.nodeValue;return;}
@@ -900,10 +943,14 @@ function hmbMorphFinishLook(current, desired) {
   }
   const wanted=Array.from(desired.childNodes);
   for(let index=0;index<wanted.length;index++){
-    if(current.childNodes[index])hmbMorphFinishLook(current.childNodes[index],wanted[index]);
+    if(current.childNodes[index])hmbMorphFinishLook(current.childNodes[index],wanted[index],beforeRemove);
     else current.appendChild(wanted[index].cloneNode(true));
   }
-  while(current.childNodes.length>wanted.length)current.lastChild.remove();
+  while(current.childNodes.length>wanted.length){
+    const removed = current.lastChild;
+    if (removed.nodeType === 1) beforeRemove(removed);
+    removed.remove();
+  }
 }
 
 function hmbNativeUiImplementation(container, props) {
@@ -923,6 +970,9 @@ function hmbNativeUiImplementation(container, props) {
   let state = hmbNormalizeFinishLookWidgetValue(incoming);
   let disposed = false;
   let nativeHeader = null;
+  let renderedRoot = null;
+  let renderedScroll = null;
+  let renderedChrome = "";
   let listenerCleanups = [];
   let publicationOwner = 0;
   let pendingShot = null;
@@ -1044,17 +1094,20 @@ function hmbNativeUiImplementation(container, props) {
     }
     const sameRevision=uiClock && meta.session_id===uiClock.session_id && meta.revision===uiClock.revision;
     // Render status changes independently of authored Finish Look revisions.
-    if (sameRevision && (JSON.stringify(nextState.shot_edit_locks) !== JSON.stringify(confirmedState.shot_edit_locks)
-      || JSON.stringify(nextState.verified_shots) !== JSON.stringify(confirmedState.verified_shots))) {
+    const statusChanged = sameRevision && (
+      JSON.stringify(nextState.shot_edit_locks) !== JSON.stringify(confirmedState.shot_edit_locks)
+      || JSON.stringify(nextState.verified_shots) !== JSON.stringify(confirmedState.verified_shots));
+    if (statusChanged) {
       copyShotStatus(confirmedState, nextState);
       copyShotStatus(state, nextState);
-      remount();
     }
     if(sameRevision && JSON.stringify(nextState)!==JSON.stringify(confirmedState)
       && !(matches && transportFlight.operation==="refresh" && ["refreshed","duplicate"].includes(meta.status))){
+      if (statusChanged) remount();
       retainTransportProps(nextProps);queueTransportRefresh();return true;
     }
     if(sameRevision && !matches && JSON.stringify(nextState)===JSON.stringify(confirmedState)){
+      if (statusChanged) remount();
       uiClock=meta;retainTransportProps(nextProps);return true;
     }
     const completed=matches?transportFlight:null;
@@ -1093,21 +1146,44 @@ function hmbNativeUiImplementation(container, props) {
 
   const remount = () => {
     if (disposed) return;
-    const view = hmbCaptureFinishLookView(container);
-    const markup=hmbRenderFinishLookWidget(state);
-    const root=container.querySelector?.(".hmb-finish-look");
-    const document=container.ownerDocument;
-    if(root && document?.createElement && root.childNodes){
-      const template=document.createElement("template");template.innerHTML=markup;
-      hmbMorphFinishLook(root,template.content.querySelector(".hmb-finish-look"));
-    }else{
-      clearListeners();container.innerHTML=markup;
-      container.classList?.add("nodrag");container.setAttribute?.("data-hmb-node-delete-protected","true");installInteractions();
+    const root = container.querySelector?.(".hmb-finish-look");
+    const document = container.ownerDocument;
+    const canMorph = root && document?.createElement && root.childNodes;
+    const scroll = root?.querySelector?.(".hmb-finish-look__scroll");
+    const chrome = hmbFinishLookChromeKey(state);
+    if (!(canMorph && root === renderedRoot && scroll && scroll === renderedScroll && chrome === renderedChrome
+      && hmbApplyFinishLookActiveEditor(container, state))) {
+      const markup = hmbRenderFinishLookWidget(state);
+      const view = {};
+      if (canMorph) {
+        const template = document.createElement("template");
+        template.innerHTML = markup;
+        let controlsRemoved = false;
+        hmbMorphFinishLook(root, template.content.querySelector(".hmb-finish-look"), (removed) => {
+          hmbCaptureFinishLookView(container, removed, view);
+          controlsRemoved ||= hmbHasFinishLookControl(removed);
+        });
+        if (controlsRemoved) {
+          clearListeners();
+          installInteractions();
+        }
+      } else {
+        hmbCaptureFinishLookView(container, container, view);
+        clearListeners();
+        container.innerHTML = markup;
+        container.classList?.add("nodrag");
+        container.setAttribute?.("data-hmb-node-delete-protected", "true");
+        installInteractions();
+      }
+      renderedRoot = container.querySelector?.(".hmb-finish-look");
+      renderedScroll = renderedRoot?.querySelector?.(".hmb-finish-look__scroll");
+      renderedChrome = chrome;
+      nativeHeader = hmbInstallNativeHeaderBridge(container, "HMBFinishLookLibrary", ".hmb-finish-look");
+      hmbRestoreFinishLookView(container, view);
     }
-    nativeHeader = hmbInstallNativeHeaderBridge(container, "HMBFinishLookLibrary", ".hmb-finish-look");
-    hmbRestoreFinishLookView(container, view);
     // A read-only recovery reply must not erase why an edit was rejected.
-    if(transportFailureNotice)hmbSetStatus(container,transportFailureNotice,"error");
+    hmbSetStatus(container, transportFailureNotice || hmbFinishLookLabels(state.language).ready,
+      transportFailureNotice ? "error" : "neutral");
   };
 
   const rollback = (previous, owner, error) => {
@@ -1288,16 +1364,14 @@ function hmbNativeUiImplementation(container, props) {
           const statusChanged = JSON.stringify(state.shot_edit_locks) !== JSON.stringify(nextState.shot_edit_locks)
             || JSON.stringify(state.verified_shots) !== JSON.stringify(nextState.verified_shots);
           copyShotStatus(state,nextState);
-          if (statusChanged) remount();
-          else hmbApplyFinishLookActiveEditor(container,state);
+          const remoteChanged = nextState.remote_connected && !state.remote_connected;
+          if (remoteChanged) state.remote_connected = true;
+          if (statusChanged || remoteChanged) remount();
+          else hmbApplyFinishLookActiveEditor(container, state);
           const retained = hmbFinishLookPublication(state);
           container.__hmbFinishLookLatestProps = {
             ...nextProps, value: retained, parameterValue: retained, defaultValue: retained,
           };
-          if (nextState.remote_connected && !state.remote_connected) {
-            state.remote_connected = true;
-            remount();
-          }
           return;
         }
         pendingShot = null;cancelQueuedTab();
@@ -1305,14 +1379,12 @@ function hmbNativeUiImplementation(container, props) {
     }
     cancelQueuedTab();
     publicationOwner += 1;
-    const previousFingerprint = hmbFinishLookNonShotStateFingerprint(state);
+    const standaloneFeedback = !nextState.shot_manager
+      && hmbFinishLookNonShotStateFingerprint(state) === hmbFinishLookNonShotStateFingerprint(nextState);
     container.__hmbFinishLookLatestProps = nextProps;
     state = nextState;
     confirmedState=hmbNormalizeFinishLookWidgetValue(nextState);
-    const authoredUnchanged = previousFingerprint === hmbFinishLookNonShotStateFingerprint(nextState);
-    if (!state.shot_manager && authoredUnchanged && hmbApplyFinishLookShotFeedback(container, nextState)) {
-      return;
-    }
+    if (standaloneFeedback && hmbApplyFinishLookShotFeedback(container, nextState)) return;
     remount();
   };
   const cleanup = () => {

@@ -1,6 +1,6 @@
 # Griptape Desktop 업데이트 검증
 
-Desktop 호환성은 실제 SDK·Engine·Editor 및 Standard Library 조합으로 기록한다. HMB 설치 버전은 승인 ZIP과 로컬 영수증으로 확인하며 팀원용 설치 및 Git Update는 별도 배포로 관리한다.
+Desktop 호환성은 실제 SDK·Engine·Editor 및 Standard Library 조합으로 기록한다. Local 설치 버전은 승인 매니페스트와 설치 영수증으로 확인한다. 팀원은 Git Update로 갱신한다.
 
 ### 새 기능을 HMB에 반영하는 절차
 
@@ -32,7 +32,7 @@ Windows 시작 메뉴의 **HMB Griptape Local**은 `%LOCALAPPDATA%\HMB_GP_Produc
 python tools/publish_team_tag.py <Team버전> --push
 ```
 
-게시가 끝나면 GitHub ZIP과 SHA-256을 실제로 내려받아 일치하는지 확인하고, 설치에 사용한 Local ZIP과 기능 구성의 일치도 확인한다.
+Team은 Git으로 배포한다. 공개 Releases의 기존 v1.0.31이 마지막 Runtime ZIP이다. Team 소스의 기능 지문과 실제 Local 설치 매니페스트 및 파일 해시를 비교한다.
 
 별도 워크트리에서 배포할 때는 Team 게시물과 Local 설치 검증이 끝난 뒤 개발 PC의 배포 완료 절차에서 다음 명령을 실행한다. 팀원 PC의 일반 설치 절차는 이 명령을 사용하지 않는다.
 

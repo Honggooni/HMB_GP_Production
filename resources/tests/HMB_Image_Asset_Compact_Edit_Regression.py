@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hmb_image_asset_detached_fixture import initialize_detached_image_asset
@@ -110,11 +111,64 @@ for invalid in invalid_edits:
 for key, changed in [('project_uid', 'different-project'), ('ui_edit_revision', 3), ('shot_routing', {})]:
     assert rebase_compact(race_edit, accepted, dict(refreshed, **{key: changed})) == race_edit
 
+# A worker can publish before the native setter is entered, so no scan is
+# drained by the setter. Only the exact prior catalog can carry this edit.
+project_root = image.PRODUCTION_PROJECTS_ROOT + '/superwings12/Ai_Ct_image'
+before_publication = dict(accepted, project_root=project_root, project_id='superwings12')
+after_publication = dict(refreshed, project_root=project_root, project_id='superwings12')
+queued_edit = copy.deepcopy(race_edit)
+queued_edit['catalog_identity'] = {field: before_publication[field] for field in image.IMAGE_ASSET_EDIT_CATALOG_FIELDS}
+node._ensure_scan_runtime_state()
+node._current_state = lambda: json.loads(node._hmb_last_accepted_widget_state)
+node._consume_pending_catalog_probe_result = lambda: None
+
+
+def publish_catalog_first(snapshot):
+    node._accept_widget_state_baseline(copy.deepcopy(before_publication))
+    original = node._hmb_last_accepted_widget_state
+
+    def remember_publication(incoming, *, normalized=False):
+        assert normalized
+        node._accept_normalized_widget_state_baseline(incoming)
+        return incoming
+
+    with (patch.object(node, '_publish_state', remember_publication),
+          patch.object(image, '_store_shared_catalog_snapshot', return_value=None)):
+        node._publish_completed_catalog_scan(copy.deepcopy(snapshot), 'refresh:catalog-first')
+    assert node._hmb_previous_catalog_publication == original
+
+
+publish_catalog_first(after_publication)
+canonical = json.loads(node.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), queued_edit))
+assert canonical['scan_revision'] == 8 and canonical['folder_signature'] == 'now-ready'
+assert canonical['project_root'] == project_root and canonical['catalog_root'] == image.PRODUCTION_PROJECTS_ROOT
+assert canonical['assets'][1]['image_name'] == 'From refreshed catalog'
+assert canonical['shot_routing']['shots'][0]['selected_source_uids'] == [source1]
+
+publish_catalog_first(dict(after_publication, project_root=image.PRODUCTION_PROJECTS_ROOT + '/Katuri8/Ai_Ct_image',
+                           project_id='katuri8', project_uid='another-project'))
+rejected(queued_edit)
+publish_catalog_first(dict(after_publication, scan_revision=before_publication['scan_revision']))
+rejected(queued_edit)
+publish_catalog_first(after_publication)
+for field, command in [('asset_registration_request', {'request_id': 'old-register'}),
+                       ('site_settings_request', {'request_id': 'old-site', 'action': 'confirm'})]:
+    old_command = copy.deepcopy(queued_edit)
+    old_command['edits'][field] = command
+    rejected(old_command)
+removed_source = state['assets'][2]['source_uid']
+publish_catalog_first(dict(after_publication, assets=[asset for asset in after_publication['assets']
+                                                    if asset['source_uid'] != removed_source]))
+old_source_edit = copy.deepcopy(queued_edit)
+old_source_edit['selected_source_uids'].append(removed_source)
+old_source_edit['edits']['shot_routing']['shots'][0]['selected_source_uids'].append(removed_source)
+rejected(old_source_edit)
+
 # An older ready scan may advance the scan clock during the exact value-set
 # that selects a project. Rebase only that fresh path, never the client's old
 # catalog, Shot routing, identities or commands.
 prior = image._normalize_state(state)
-root = image._PRODUCTION_PROJECTS_ADDRESS
+root = image.PRODUCTION_PROJECTS_ROOT
 target = root + '/Dinoster5/Ai_Ct_image'
 prior.update(catalog_root=root, project_root='', project_id='', project_uid='', project_cache_uid='',
              projects=[dict(path=target, project_id='Dinoster5', project_uid='server-project', name='Dinoster5')],
@@ -179,7 +233,8 @@ for variant in ('probe', 'thumbnail', 'removed-target', 'new-ui', 'new-catalog')
     if variant == 'new-catalog': newer['catalog_root'] = root + '/Other'
     race._consume_pending_catalog_probe_result = lambda: race._accept_widget_state_baseline(newer)
     after = json.loads(race.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), intent))
-    if variant in ('removed-target', 'new-ui', 'new-catalog'):
+    assert after['catalog_root'] == root
+    if variant in ('removed-target', 'new-ui'):
         assert after['project_root'] == newer['project_root'], variant
     else:
         assert after['project_root'] == target and after['scan_revision'] == 8, variant

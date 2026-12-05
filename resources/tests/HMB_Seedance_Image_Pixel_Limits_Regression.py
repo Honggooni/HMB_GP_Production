@@ -186,7 +186,7 @@ class SeedanceImagePipelineIntegrationRegression(unittest.TestCase):
         self.project = projects / "katuri8" / "Ai_Ct_image"
         self.manifest = self.project / ".json" / image_assets.MANIFEST_NAMES[0]
         self.manifest.parent.mkdir(parents=True)
-        self.enterContext(patch.object(image_assets, "_PREVIOUS_PROJECTS_ROOT", projects.as_posix()))
+        self.enterContext(patch.object(image_assets, "PRODUCTION_PROJECTS_ROOT", projects.as_posix()))
 
     def register_images(self, paths):
         self.manifest.write_text(json.dumps({"assets": [

@@ -36,6 +36,7 @@ class AbsentStandard:
 
 
 async def exercise_sdk(engine, library_path, stack):
+    import _hmb_project
     import _hmb_library_bootstrap as bootstrap
     from griptape_nodes.exe_types.core_types import Parameter
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
@@ -44,6 +45,9 @@ async def exercise_sdk(engine, library_path, stack):
     from griptape_nodes.traits.widget import Widget
     from HMB_Desktop031_Workflow_Envelope_Host_Regression import check_basket_envelopes, draft_final
 
+    projects = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "fixture-projects"
+    projects.mkdir(exist_ok=True)
+    stack.enter_context(patch.object(_hmb_project, "PRODUCTION_PROJECTS_ROOT", projects.as_posix()))
     schema = LibrarySchema.model_validate_json((library_path / "griptape-nodes-library.json").read_bytes())
     library = LibraryRegistry.generate_new_library(schema)
     classes = {}
@@ -53,7 +57,7 @@ async def exercise_sdk(engine, library_path, stack):
         cls = getattr(module, row.class_name)
         library.register_lazy_node_type(row.class_name, row.metadata, lambda cls=cls: cls)
         classes[row.class_name] = cls
-    assert len(classes) == 11
+    assert "HMBImageLoader" in classes and len(classes.keys() - {"HMBImageLoader"}) == 11
     # Scope the product handlers to this isolated engine. External server start
     # and writes to the user's installed editor are outside this fixture.
     stack.enter_context(patch.object(bootstrap._Registration, "start_web_worker", return_value=None))
@@ -68,7 +72,7 @@ async def exercise_sdk(engine, library_path, stack):
         request.broadcast_result = False
         return await engine.ahandle_request(request, result_context={"open_workflow_id": workflow} if workflow else {})
 
-    await check_basket_envelopes(engine, send)
+    await check_basket_envelopes(engine, send, projects)
     test_tabs = []
     for label in ("Independent Draft", "Independent shot"):
         tab = await send(EnsureWorkflowAndFlowRequest(flow_name=label))
@@ -115,7 +119,7 @@ async def exercise_sdk(engine, library_path, stack):
     widgets.append({"name": bridge, "node": picker.name, "parameter": command.name,
         "options": {"widget": bridge, "library": schema.name}, "value": picker.get_parameter_value(command.name),
         "binding": "registered legacy module, explicit mount"})
-    assert len(schema.widgets) == 13
+    assert "HMBImageLoaderWidget" in registered_names and len(registered_names - {"HMBImageLoaderWidget"}) == 13
     return {"nodes": node_names, "widgets": widgets, "basket_create_reopen": True,
         "offline_draft_final_requests": 1, "offline_bound_shot_requests": 1}
 
@@ -146,7 +150,7 @@ def main():
         env = {}
         for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                     "XDG_STATE_HOME", "XDG_CACHE_HOME", "GTN_CONFIG_WORKSPACE_DIRECTORY", "GTN_ENGINE_CONFIG_DIR",
-                    "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR", "HMB_IMAGE_PROJECTS_ROOT"):
+                    "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR"):
             (scratch / key).mkdir()
             env[key] = str(scratch / key)
         missing = str(scratch / "uninstalled-standard")

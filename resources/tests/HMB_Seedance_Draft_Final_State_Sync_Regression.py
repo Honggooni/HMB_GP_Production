@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import urllib.error
@@ -95,6 +96,87 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         self.guard.stop()
         while fixture.base.TEMPORARIES:
             fixture.base.TEMPORARIES.pop().cleanup()
+
+    def test_saved_1080p_final_keeps_its_receipt_when_broker_refuses_4k_status(self):
+        node = Node()
+        node._store_draft_source({**node.source, "final_jobs": {"1080p": CHILD}})
+        node.opener.reply = lambda request: urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+        with self.assertRaises(t._BrokerError):
+            node.query()
+
+        state = node._draft_ui_state()
+        self.assertTrue(state["source_completed"])
+        self.assertFalse(state["final_available"])
+        self.assertEqual(state["final_task_id"], CHILD)
+        self.assertEqual(state["finals_by_resolution"], {"1080p": "completed", "4k": "unknown"})
+        self.assertIn("HTTP 403", state["reason"])
+        self.assertEqual(node._draft_source_record()["final_jobs"], {"1080p": CHILD})
+        node._hmb_draft_final_status_cache["received_at"] -= 60
+        self.assertEqual(node._draft_ui_state(), state)
+        node._schedule_draft_final_status_sync.assert_not_called()
+        self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
+
+    def test_new_completed_draft_arms_both_verified_resolutions(self):
+        node = Node()
+        rows = {target: projection(node.source, resolution=target,
+                    idempotency_key=t._seedance_draft_final_request_id(JOB, target))
+                for target in t.DRAFT_FINAL_RESOLUTIONS}
+        node.opener.reply = {**projection(node.source), "finals_by_resolution": rows}
+        node.query()
+        state = node._draft_ui_state()
+        self.assertTrue(state["source_completed"] and state["final_available"])
+        self.assertEqual(state["finals_by_resolution"], {"1080p": "available", "4k": "available"})
+        self.assertEqual(state["final_task_id"], "")
+        self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
+
+    def test_explicit_only_preserves_existing_final_and_arms_only_verified_other_target(self):
+        node = Node(shot=False)
+        node._hmb_seedance_execution_mode = mock.Mock(return_value="only")
+        receipt = {**node.source, "final_jobs": {"1080p": CHILD}}
+        node._store_draft_source(receipt)
+        state = node._draft_ui_state()
+        self.assertTrue(state["visible"])
+        self.assertEqual(state["job_id"], JOB)
+        self.assertFalse(state["final_available"])
+        self.assertEqual(node._draft_source_record()["final_jobs"], {"1080p": CHILD})
+        self.assertEqual(node._bound_draft_final_source()["final_jobs"], {"1080p": CHILD})
+        result = node._schedule_bound_draft_final(None, "offline-action", JOB, "4k")
+        self.assertFalse(result.success)
+        self.assertFalse(node.opener.calls)
+        completed = projection(node.source, "completed", consumed=True, child_task_id=CHILD, child_status="succeeded")
+        available = projection(node.source, expires_at=completed["expires_at"])
+        node.opener.reply = {**completed, "finals_by_resolution": {
+            "1080p": {**completed, "idempotency_key": t._seedance_draft_final_request_id(JOB, "1080p")},
+            "4k": {**available, "idempotency_key": t._seedance_draft_final_request_id(JOB, "4k")},
+        }}
+        node.query()
+        state = node._draft_ui_state()
+        self.assertTrue(state["final_available"])
+        self.assertEqual(state["finals_by_resolution"], {"1080p": "completed", "4k": "available"})
+        self.assertEqual(node._draft_source_record()["final_jobs"], {"1080p": CHILD})
+        self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
+
+    def test_legacy_private_only_play_can_retrieve_existing_final_without_creating(self):
+        private = SimpleNamespace(checkpoint=mock.Mock(return_value={}), run=mock.AsyncMock())
+        node = SimpleNamespace(
+            _runtime_node_is_live=lambda **_kwargs: True,
+            _managed_seedance_pending=lambda: False,
+            _uses_managed_seedance=lambda: False,
+            _clear_execution_status=mock.Mock(),
+            _hmb_my_box_controller=lambda: private,
+            _draft_final_requested=lambda: True,
+            _hmb_seedance_execution_mode=lambda: "only",
+            _set_status_results=mock.Mock(),
+            get_parameter_value=lambda _name: "",
+        )
+        with mock.patch.object(t._my_box_node, "is_selected", return_value=True):
+            asyncio.run(t.HMBSeedanceGeneration._aprocess_impl(node))
+            private.run.assert_not_awaited()
+            self.assertEqual(node._set_status_results.call_args.kwargs["result_details"], t.ONLY_DRAFT_FINAL_DISABLED)
+            private.checkpoint.return_value = {"job_id": CHILD}
+            asyncio.run(t.HMBSeedanceGeneration._aprocess_impl(node))
+        private.run.assert_awaited_once_with(refresh=True)
 
     def test_get_exact_source_subset_and_no_prompt_or_submit_payload_retention(self):
         node = Node()
@@ -214,12 +296,13 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         self.assertTrue(node._draft_ui_state()["final_available"])
         self.assertEqual(node.parameter_values, before)
 
-    def test_legacy_only_id_does_not_show_controls_before_completion_is_verified(self):
+    def test_unverified_legacy_draft_id_is_preserved_without_arming_final(self):
         node = Node(shot=False)
         node._store_draft_source(dict(fixture.base.SOURCE))
-        self.assertFalse(node._draft_ui_state()["source_completed"])
-        node.query()
-        self.assertTrue(node._draft_ui_state()["source_completed"])
+        state = node._draft_ui_state()
+        self.assertFalse(state["final_available"])
+        self.assertFalse(state["source_completed"])
+        self.assertEqual(state["job_id"], JOB)
 
     def test_same_draft_web_running_disables_completed_hides_and_keeps_child(self):
         node = Node()
@@ -426,6 +509,34 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             self.assertEqual(node._draft_ui_state()["final_state"], "completed")
         asyncio.run(scenario())
 
+    def test_denied_background_get_waits_for_explicit_status_retry(self):
+        async def scenario():
+            node = Node()
+            node._store_draft_source({**node.source, "final_jobs": {"1080p": CHILD}})
+            identity = node._draft_final_status_identity(node.source)
+            node.opener.reply = lambda request: urllib.error.HTTPError(
+                request.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+            polling = asyncio.create_task(node._poll_draft_final_server_state(node.source, identity))
+            try:
+                for _ in range(100):
+                    if getattr(node, "_hmb_draft_final_status_wake", None):
+                        break
+                    await asyncio.sleep(.01)
+                await asyncio.sleep(.06)
+                self.assertIn("HTTP 403", node._draft_ui_state()["reason"])
+                self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
+                node._hmb_draft_final_status_wake[2].set()
+                for _ in range(100):
+                    if len(node.opener.calls) == 2:
+                        break
+                    await asyncio.sleep(.01)
+                self.assertEqual([call[0] for call in node.opener.calls], ["GET", "GET"])
+            finally:
+                polling.cancel()
+                await asyncio.gather(polling, return_exceptions=True)
+        with mock.patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", .01):
+            asyncio.run(scenario())
+
     def test_unscheduled_lookup_uses_only_a_fresh_authenticated_reply(self):
         node = Node()
         node.query()
@@ -448,18 +559,16 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         self.assertFalse(ui["final_busy"])
         self.assertFalse(ui["cancel_available"])
 
-    def test_only_current_project_change_disables_old_draft_but_legacy_missing_project_is_retained(self):
+    def test_only_project_switch_never_arms_final_or_rewrites_the_original_draft_project(self):
         node = Node(shot=False)
-        node.query()
-        self.assertTrue(node._draft_ui_state()["final_available"])
+        self.assertFalse(node._draft_ui_state()["final_available"])
         node.current_project = {"project_id": "katuri8", "project_name": "까투리8"}
         self.assertFalse(node._draft_ui_state()["final_available"])
-        self.assertIn("project", node._draft_ui_state()["reason"])
-        with self.assertRaisesRegex(ValueError, "Only project"):
+        with self.assertRaisesRegex(ValueError, "project does not match"):
             node._validated_draft_final_source()
         node._hmb_generation_project = mock.Mock(side_effect=t._ProjectSelectionRequired("no project source"))
-        self.assertTrue(node._draft_ui_state()["final_available"])
-        self.assertEqual(node._validated_draft_final_source()["project_id"], node.source["project_id"])
+        self.assertFalse(node._draft_ui_state()["final_available"])
+        self.assertEqual(node._draft_source_record()["project_id"], node.source["project_id"])
         node._hmb_generation_project = mock.Mock(side_effect=ValueError("invalid registered project route"))
         self.assertFalse(node._draft_ui_state()["final_available"])
 

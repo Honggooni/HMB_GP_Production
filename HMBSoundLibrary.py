@@ -30,7 +30,7 @@ from _hmb_sound import (
     DEFAULT_PROJECTS_ROOT, SCHEMA, VERSION, SoundError, discover_sound_projects,
     scan_sound_project, make_sound_track, normalize_sound_snapshot, project_uid,
     MAX_TRACKS,
-    relative_audio_path, absolute_path, _SITE_PREFIX, known_sound_projects,
+    relative_audio_path, absolute_path, sound_project_path, _SITE_PREFIX, known_sound_projects,
 )
 
 UI = "HMB_SOUND_UI_STATE"
@@ -264,8 +264,9 @@ class HMBSoundLibrary(DataNode):
         saved["shot"] = _normalize_shot_selection(saved["shot"], saved["shot_catalog"])
         if not saved["shot_catalog"]:
             saved["shot"] = default_state()["shot"]
-        saved["projects"] = [p for p in saved["projects"][:1000] if isinstance(p, dict)
-            and isinstance(p.get("project_id"), str) and isinstance(p.get("project_root"), str)]
+        saved["projects"] = [{**p, "project_root": str(sound_project_path(p["project_root"]))} for p in saved["projects"][:1000]
+            if isinstance(p, dict) and isinstance(p.get("project_id"), str) and p.get("project_root")
+            and isinstance(p["project_root"], str) and Path(p["project_root"]).is_absolute()]
         saved["assets"] = [p for p in saved["assets"][:20000] if isinstance(p, dict)
             and isinstance(p.get("relative_path"), str) and isinstance(p.get("name"), str)]
         saved["folders"] = [p for p in saved.get("folders", []) if isinstance(p, str)
@@ -633,10 +634,10 @@ class HMBSoundLibrary(DataNode):
                     raw = json.loads(raw)
                 if not isinstance(raw, dict) or not raw.get("project_root"):
                     continue
-                image_root = absolute_path(raw["project_root"])
+                image_root = sound_project_path(raw["project_root"])
                 if image_root.name.casefold() != "ai_ct_image":
                     continue
-                if isinstance(expected_project, dict) and expected_project.get("root") and absolute_path(expected_project["root"]) != image_root:
+                if isinstance(expected_project, dict) and expected_project.get("root") and sound_project_path(expected_project["root"]) != image_root:
                     continue
                 catalog = _normalize_shot_catalog(source._hmb_shot_routing_catalog(), strict=True, allow_sparse=True)
                 if not catalog:
@@ -659,7 +660,7 @@ class HMBSoundLibrary(DataNode):
 
     def _activate_sound_context(self, context: dict[str, Any]) -> None:
         """Switch only Sound's own project state; old assignments remain archived."""
-        root = absolute_path(context["project_root"])
+        root = sound_project_path(context["project_root"])
         root = Path(self._root_aliases.get(str(root).casefold(), str(root)))
         catalog = _normalize_shot_catalog(context.get("catalog"), strict=True, allow_sparse=True)
         channel = catalog.get("channel_uuid", "")

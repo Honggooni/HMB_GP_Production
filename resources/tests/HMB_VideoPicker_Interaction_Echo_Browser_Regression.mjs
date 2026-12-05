@@ -750,6 +750,113 @@ try {
     assert.equal(await page.evaluate(()=>window.live().preview_video_uid),'s3-c','expanding must retain compact replay authority');
     assert.ok((await page.locator('#picker-video').getAttribute('src')).includes('s3-c.mp4'));
   },crossedEchoFixture());
+  await check('Compact video and Shot reorder retain the playing card and discard stale placement', async () => {
+    const url = await page.evaluate(async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 24;
+      const ctx = canvas.getContext('2d');
+      const stream = canvas.captureStream(15);
+      const recorder = new MediaRecorder(stream, {mimeType:'video/webm'});
+      const result = new Promise(resolve => {
+        recorder.ondataavailable = event => resolve(URL.createObjectURL(event.data));
+      });
+      recorder.start();
+      for (let i = 0; i < 15; i += 1) {
+        ctx.fillStyle = i % 2 ? 'blue' : 'green';
+        ctx.fillRect(0, 0, 24, 24);
+        await new Promise(resolve => setTimeout(resolve, 65));
+      }
+      recorder.stop();
+      stream.getTracks().forEach(track => track.stop());
+      return result;
+    });
+    try {
+      const value = crossedEchoFixture();
+      const legacy = value.picker_shots[2];
+      legacy.video_uids = legacy.video_asset_uids;
+      delete legacy.video_asset_uids;
+      value.videos.find(item => item.video_uid === 's3-a').video_url = url;
+      await page.evaluate(value => window.start(value), value);
+      if (await page.locator('.hmbvp').getAttribute('data-picker-view') !== 'compact') {
+        await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
+      }
+      await page.waitForFunction(() => host.querySelector('.hmbvp')?.dataset.pickerView === 'compact');
+      await page.locator('[data-play-video-uid="s3-a"]').click();
+      await page.waitForFunction(() => {
+        const player = host.__hmbCompactSharedVideoPlayer;
+        return player && !player.paused && player.currentTime > 0;
+      });
+      const result = await page.evaluate(async () => {
+        const player = host.__hmbCompactSharedVideoPlayer;
+        const playingCard = player.closest('.compact-shot-asset[data-video-uid]');
+        const playingRow = playingCard.closest('[data-picker-shot-row]');
+        const rail = playingCard.parentElement;
+        const tabs = playingRow.parentElement;
+        const getOrder = () => [...rail.children].map(card => card.dataset.videoUid);
+        const beforeTime = player.currentTime;
+        const beforeOrder = getOrder();
+        const events = [];
+        for (const name of ['emptied', 'loadstart', 'pause']) player.addEventListener(name, () => events.push(name));
+        let detached = 0;
+        const observer = new MutationObserver(entries => {
+          for (const entry of entries) {
+            detached += [...entry.removedNodes].filter(node => node === playingCard || node === playingRow).length;
+          }
+        });
+        observer.observe(tabs, {subtree:true, childList:true});
+        const secondCard = rail.querySelector('[data-video-uid="s3-b"]');
+        secondCard.querySelector('[data-toggle-video-uid]').click();
+        const selectedImmediately = secondCard.querySelector('[data-toggle-video-uid]').getAttribute('aria-pressed');
+        const transfer = new DataTransfer();
+        for (const [type, target] of [['dragstart', playingCard], ['dragover', secondCard], ['drop', secondCard], ['dragend', playingCard]]) {
+          target.dispatchEvent(new DragEvent(type, {bubbles:true, cancelable:true, dataTransfer:transfer}));
+        }
+        const visualOrder = getOrder();
+        const movedImmediately = playingCard.dataset.selectedVideoOrder;
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        await frame(); await frame(); await frame();
+        const draft = structuredClone(live());
+        for (let i = 0; i < 3; i += 1) {
+          const update = structuredClone(draft);
+          update.state_revision += i + 1;
+          update.state_writer = 'python';
+          update.message = 'Layout echo ' + i;
+          update.shot_selections[0].number = 3;
+          update.shot_selections[2].number = 1;
+          update.videos.find(item => item.video_uid === 's3-a').label = 'Renamed playing source';
+          controller.update(props(update));
+        }
+        await frame(); await frame(); await frame();
+        observer.disconnect();
+        const after = {visualOrder:getOrder(), firstRow:tabs.firstElementChild === playingRow,
+          samePlayer:player === host.__hmbCompactSharedVideoPlayer && playingCard.contains(player),
+          label:playingCard.getAttribute('title'), playheadRetained:player.currentTime >= beforeTime && !player.paused,
+          events:[...events], detached,
+          pending:host.hasAttribute('data-hmb-video-picker-compact-sizing-pending')};
+        const next = structuredClone(live());
+        next.state_revision += 4;
+        next.videos = next.videos.filter(item => item.video_uid !== 's3-a');
+        controller.update(props(next));
+        await frame();
+        after.removed = !playingCard.isConnected && !host.__hmbCompactSharedVideoPlayer;
+        const retainedOrder = getOrder();
+        host.__hmbQueueVideoPickerCardOrder(rail, [...rail.children].reverse());
+        window.start({...next, runtime_instance_id:'resaved-compact-picker-runtime'});
+        await frame(); await frame();
+        after.cleanupDiscarded = JSON.stringify(getOrder()) === JSON.stringify(retainedOrder) && !rail.isConnected;
+        return {beforeOrder, visualOrder, selectedImmediately, movedImmediately, after};
+      });
+      assert.deepEqual(result.beforeOrder, ['s3-a','s3-b','s3-c']);
+      assert.equal(result.selectedImmediately, 'true');
+      assert.equal(result.movedImmediately, '2');
+      assert.deepEqual(result.visualOrder, result.beforeOrder, 'No physical reorder in the input-event turn');
+      assert.deepEqual(result.after, {visualOrder:['s3-b','s3-a','s3-c'], firstRow:true, samePlayer:true,
+        label:'Renamed playing source', playheadRetained:true, events:[], detached:0, pending:false,
+        removed:true, cleanupDiscarded:true});
+    } finally {
+      await page.evaluate(url => URL.revokeObjectURL(url), url);
+    }
+  });
   await check('Crop intent owns media pause before any old-mode media event',async()=>{
     const installed=await page.evaluate(()=>{
       const media=window.host.querySelector('#picker-video');

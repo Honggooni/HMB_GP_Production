@@ -245,20 +245,23 @@ try {
   };
 
   await page.evaluate(() => {
-    // The stock Team Editor does not load either Rodong hook. Only the
-    // normal custom widget parameter transport is available in this fixture.
+    // A pinned editor can still expose legacy Rodong hooks. Project-aware
+    // selection must bypass both and use the node's direct parameter transport.
     for (const key of ["__hmbOpenOnlyProjectShot","__hmbPrepareOnlyProjectShot","__hmbOpenFlowMap",
       "__hmbMountShotBasket","__hmbMountRodongMartStartup","__hmbStylePopupHeader","__hmbRodongMartHeaderArt"]) {
       delete window[key];
     }
+    window.stockOverlayCalls = {open:0, prepare:0};
+    window.__hmbOpenOnlyProjectShot = () => { stockOverlayCalls.open++; return false; };
+    window.__hmbPrepareOnlyProjectShot = () => { stockOverlayCalls.prepare++; return false; };
     document.getElementById("hmb-mart-header-art-style")?.remove();
     const host = document.createElement("div");
     document.querySelector("main").append(host);
     const requests = [];
     let snapshot = {
-      schema:"hmb-seedance-only-shot-ui", action_protocol:1, node_name:"Stock Editor Seedance",
+      schema:"hmb-seedance-only-shot-ui", action_protocol:2, node_name:"Stock Editor Seedance",
       execution_mode:"only", execution_mode_instance:instanceA,
-      execution_mode_state_revision:41, production_shot_code:"",
+      execution_mode_state_revision:41, production_shot_code:"", production_shot_project:"",
     };
     const props = () => ({
       value:JSON.stringify(snapshot),
@@ -276,9 +279,11 @@ try {
       const projectId = request.project_id || "";
       const data = action === "catalog"
         ? {projects,project_id:projectId,tasks:tasks[projectId] || [],account:"Fixture",available:true,truncated:false}
-        : {changed:true,name:request.name};
-      if (action === "select") {
+        : {changed:snapshot.production_shot_code !== request.name || snapshot.production_shot_project !== projectId,
+          name:request.name,project_id:projectId};
+      if (action === "select" && data.changed) {
         snapshot.production_shot_code = request.name;
+        snapshot.production_shot_project = projectId;
         snapshot.execution_mode_state_revision++;
       }
       snapshot = {...snapshot, action_result:{request_id:request.request_id,ok:true,data:{...data,...patch}}};
@@ -321,38 +326,58 @@ try {
   await stockPicker.getByRole("button",{name:"확인",exact:true}).click();
   const stockName = await waitForStockRequest("select",1);
   assert.equal(stockName.name,expectedGroup);
+  assert.equal(stockName.project_id,"superwings12");
   assert.equal(stockName.schema,"hmb-seedance-only-shot-action");
   assert.equal(stockName.instance,"a".repeat(32));
   assert.equal(stockName.revision,41);
   assert.match(stockName.request_id,/^[a-f0-9]{32}$/);
-  assert.deepEqual(Object.keys(stockName).sort(),["action","instance","name","request_id","revision","schema"]);
+  assert.deepEqual(Object.keys(stockName).sort(),["action","instance","name","project_id","request_id","revision","schema"]);
   await stockReply(stockName);
   await stockPicker.waitFor({state:"hidden"});
   await stockButton.getByText(expectedGroup,{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(() => stockOverlayCalls),{open:0, prepare:0});
+  assert.equal((await stockRequests("prepare")).length,1);
   report.cases.push("stock_editor_only_picker_opens_centered_and_commits_only_one_representative_group_name");
+  report.cases.push("project_aware_picker_bypasses_legacy_editor_overlay");
 
-  await page.evaluate(() => { window.__hmbOpenOnlyProjectShot = () => false; });
   await stockButton.click();
-  const closedCatalog = await waitForStockRequest("catalog",3);
+  const restoredCatalog = await waitForStockRequest("catalog",3);
+  assert.equal(restoredCatalog.project_id,"superwings12");
+  await stockReply(restoredCatalog);
+  for (const shot of [4,2,3,5,6]) {
+    await stockPicker.getByRole("button",{name:`e201s00${shot}c002__ 선택 추가`,exact:true}).click();
+  }
+  await stockPicker.getByRole("button",{name:"확인",exact:true}).click();
+  await stockReply(await waitForStockRequest("select",2));
+  await stockPicker.waitFor({state:"hidden"});
+  await stockButton.getByText(expectedGroup,{exact:true}).waitFor();
+  report.cases.push("stock_only_picker_closes_when_the_existing_name_is_confirmed_again");
+
+  await stockButton.click();
+  const closedCatalog = await waitForStockRequest("catalog",4);
   await stockPicker.waitFor();
   await page.keyboard.press("Escape");
   await stockPicker.waitFor({state:"hidden"});
-  await page.evaluate(() => { delete window.__hmbOpenOnlyProjectShot; });
   await stockButton.click();
-  const reopenedCatalog = await waitForStockRequest("catalog",4);
+  const reopenedCatalog = await waitForStockRequest("catalog",5);
   assert.notEqual(reopenedCatalog.request_id,closedCatalog.request_id);
   await stockReply(closedCatalog,{projects:[{id:"stale-project",label:"Stale project"}],project_id:"stale-project"});
   assert.equal(await stockProjects.getByRole("option",{name:"Stale project"}).count(),0);
   await stockReply(reopenedCatalog);
   await stockProjects.selectOption("katuri8");
-  const boundCatalog = await waitForStockRequest("catalog",5);
+  const boundCatalog = await waitForStockRequest("catalog",6);
   await page.evaluate(() => stockOnly.bind());
   await stockPicker.waitFor({state:"hidden"});
   await stockReply(boundCatalog);
   assert.equal(await stockPicker.isVisible(),false,"A response from the prior Only mode must not reopen the picker.");
   assert.ok(await stockButton.count() === 0 || !(await stockButton.isEnabled()));
-  assert.deepEqual((await stockRequests("select")).map(request => request.name),[expectedGroup]);
-  await page.evaluate(() => stockOnly.cleanup());
+  assert.deepEqual((await stockRequests("select")).map(request => request.name),[expectedGroup,expectedGroup]);
+  assert.deepEqual(await page.evaluate(() => stockOverlayCalls),{open:0, prepare:0});
+  await page.evaluate(() => {
+    stockOnly.cleanup();
+    delete window.__hmbOpenOnlyProjectShot;
+    delete window.__hmbPrepareOnlyProjectShot;
+  });
   report.cases.push("stock_editor_picker_ignores_closed_dialog_and_previous_mode_catalog_responses");
 
   const runNotice = page.getByRole("alertdialog",{name:"샷 번호 입력 안내"});
@@ -435,7 +460,7 @@ try {
   assert.equal(result.waitingUuid, "10000000-0000-4000-8000-000000000006");
   assert.equal(result.waitingKey.waiting, true); assert.equal(result.waitingKey.name, "샷 연결 대기");
   assert.equal(result.waitingColour, "#8B5CF6"); assert.equal(result.onlyUuid, "");
-  assert.equal(result.autoLabel, "선택 대기"); assert.equal(result.legacy.shot.name, "Only");
+  assert.equal(result.autoLabel, "Only"); assert.equal(result.legacy.shot.name, "Only");
   assert.equal(Object.hasOwn(result.legacy, "execution_mode"), false);
   report.cases.push("modern_waiting_is_not_only_and_legacy_shape_preserved");
 
@@ -577,7 +602,9 @@ try {
   report.cases.push("deleted_queued_uuid_is_not_submitted_or_resurrected_when_catalog_returns");
 
   await page.evaluate(()=>{
-    window.f=makeFixture(state("only",0,11,11));f.commands=[];
+    const completed = state("shot", 1, 11, 11);
+    completed.draft.source_completed = true;
+    window.f=makeFixture(completed);f.commands=[];
     const parameter=document.createElement("div");parameter.dataset.parameterName="HMB_SEEDANCE_REFRESH_COMMAND";
     const carrier=document.createElement("div");parameter.append(carrier);f.node.append(parameter);
     f.bridge=widget.default(carrier,{value:{schema:"hmb-seedance-refresh-command",version:1},onChange(command){f.commands.push(clone(command));return Promise.resolve();}});
@@ -585,7 +612,7 @@ try {
   });
   await page.waitForFunction(()=>f.commands.length===1,{},{timeout:3000});
   result=await page.evaluate(()=>({view:f.view(),command:f.commands[0]}));
-  assert.equal(result.command.action,"finalize_draft");assert.equal(result.view.mode,"only");assert.equal(result.view.revision,11);
+  assert.equal(result.command.action,"finalize_draft");assert.equal(result.view.mode,"shot");assert.equal(result.view.revision,11);
   assert.equal(result.view.writes,0);assert.equal(Object.hasOwn(result.command,"execution_mode"),false);
   assert.equal(Object.hasOwn(result.command,"selection_request"),false);assert.equal(Object.hasOwn(result.command,"shot"),false);
   await page.evaluate(()=>{f.bridge.cleanup();f.cleanup();});

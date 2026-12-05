@@ -139,12 +139,19 @@ def retained_edges(engine):
 
 
 async def exercise(engine, phase, out):
+    import _hmb_project
+
+    projects = media_files(out).as_posix()
+    with mock.patch.object(_hmb_project, "PRODUCTION_PROJECTS_ROOT", projects):
+        modules = {kind: importlib.import_module(name) for kind, name in NODE_MODULES.items()}
+        await exercise_basket(engine, phase, out, modules)
+
+
+async def exercise_basket(engine, phase, out, modules):
     logging.disable(logging.NOTSET)
     basket_log = logging.getLogger("_hmb_shot_basket")
     basket_log.setLevel(logging.DEBUG)
     basket_log.addHandler(logging.StreamHandler())
-    os.environ["HMB_IMAGE_PROJECTS_ROOT"] = str(media_files(out))
-    modules = {kind: importlib.import_module(name) for kind, name in NODE_MODULES.items()}
     from _hmb_library_bootstrap import HMBProductionLibrary
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode import engine as sdk_engine

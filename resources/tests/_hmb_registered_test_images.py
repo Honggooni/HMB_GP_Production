@@ -25,4 +25,4 @@ class RegisteredTestImages:
     def active(self):
         import HMBImageAssetLibrary as registry
 
-        return patch.object(registry, "_PREVIOUS_PROJECTS_ROOT", str(self.catalog))
+        return patch.object(registry, "PRODUCTION_PROJECTS_ROOT", str(self.catalog))

@@ -247,7 +247,7 @@ class WebDraftChainTests(unittest.TestCase):
                 'image_main_type': 'Character', 'image_sub_type': 'Full Appearance',
             })
             self.registered_image_paths.append(str(path))
-        self.context.enter_context(mock.patch.object(image_registry, '_PREVIOUS_PROJECTS_ROOT', str(catalog)))
+        self.context.enter_context(mock.patch.object(image_registry, 'PRODUCTION_PROJECTS_ROOT', str(catalog)))
         self.expected_image_urls = [f'https://example.com/{Path(path).name}' for path in self.registered_image_paths]
 
         def synthetic_media_transport(run, params):

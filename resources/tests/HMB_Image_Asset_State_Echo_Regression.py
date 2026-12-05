@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +15,6 @@ TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="hmb_asset_echo_", dir=TEMP_ROOT) as root:
     # Keep construction deterministic and offline under both fallback Python
     # and the exact bundled Griptape host runtime.
-    os.environ["HMB_IMAGE_PROJECTS_ROOT"] = root
     module_path = ROOT / "HMBImageAssetLibrary.py"
     spec = importlib.util.spec_from_file_location(
         "hmb_image_asset_state_echo_regression",
@@ -26,6 +24,7 @@ with tempfile.TemporaryDirectory(prefix="hmb_asset_echo_", dir=TEMP_ROOT) as roo
     asset = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = asset
     spec.loader.exec_module(asset)
+    asset.PRODUCTION_PROJECTS_ROOT = Path(root).as_posix()
 
     assert asset._default_state()[asset.UI_EDIT_REVISION_KEY] == 0
     assert asset._normalize_state(

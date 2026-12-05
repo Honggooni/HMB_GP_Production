@@ -1132,6 +1132,33 @@ class CapabilityRoutingTests(unittest.TestCase):
                     self.assertEqual(len(cloud_probes), int(reason == "no_cloud"))
                     self.assertEqual(node.transport.capability_paths.count(STOCK_DRAFT_PATH if draft else STOCK_NORMAL_PATH), 1)
 
+    def test_stock_final_uses_optional_frame_without_duplicate_submission(self):
+        for available in (False, True):
+            with self.subTest(frame_available=available):
+                node = RoutingNode(t.DRAFT_ACTION_FINAL)
+                advertise_stock_ark_final(node.transport)
+                node._hmb_draft_final_status_cache = {}
+                target_capabilities = node.transport.transform
+
+                def frame_capability(document, draft, occurrence):
+                    document = target_capabilities(document, draft, occurrence)
+                    if draft:
+                        document["models"][t.SEEDANCE_2_5_MODEL_ID]["return_last_frame"] = available
+                    return document
+
+                node.transport.transform = frame_capability
+                node.values["_hmb_draft_authored_output"] = {
+                    "output_format": "mov", "watermark": False, "return_last_frame": True,
+                }
+                build = mock.AsyncMock(side_effect=fake_stock_ark_final_builder)
+                with mock_stock_builder(build), mock.patch.object(node, "_active_draft_final_context", return_value={}):
+                    asyncio.run(node._process_generation_impl())
+                self.assertEqual(len(node.transport.posts), 1)
+                self.assertEqual(build.await_count, 1)
+                frame = node.transport.posts[0]["body"][STOCK_FIELD]["payload"]["return_last_frame"]
+                self.assertIs(frame, available)
+                self.assertTrue(node.values["_hmb_draft_authored_output"]["return_last_frame"])
+
     def test_stock_auto_run_reuses_same_project_check_and_blocks_account_change(self):
         for draft, changed_account in ((False, False), (True, False), (True, True)):
             with self.subTest(draft=draft, changed_account=changed_account):

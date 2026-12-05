@@ -106,7 +106,7 @@ class NativeTransport(unittest.TestCase):
         self.final_text = FINAL
         self.structured_field = "instruction"
         self.patchers = ExitStack()
-        self.patchers.enter_context(mock.patch.object(asset_module, "_PREVIOUS_PROJECTS_ROOT", server_projects.as_posix()))
+        self.patchers.enter_context(mock.patch.object(asset_module, "PRODUCTION_PROJECTS_ROOT", server_projects.as_posix()))
         native_get = hmb._BaseAgent.get_parameter_value
         self.patchers.enter_context(mock.patch.object(hmb._BaseAgent, "get_parameter_value",
             lambda _self, name: self.values[name] if name in self.values and _self is self.node else native_get(_self, name)))

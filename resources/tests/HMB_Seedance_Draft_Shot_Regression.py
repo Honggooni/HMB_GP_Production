@@ -66,7 +66,7 @@ class Node(base.Node):
         super().__init__()
         self.parameter_values.update(base.params())
         self.parameter_values.update(model_id=t.MODEL_NAME_SEEDANCE_2_5, resolution='480p',
-                                     draft_action=t.DRAFT_ACTION_OFF, draft_job_id='')
+                                     draft_action=t.DRAFT_ACTION_PREVIEW, draft_job_id='')
         self.parameter_values[t.DRAFT_OWNER_PARAMETER] = str(uuid4())
         self._hmb_generated_source_instance_id = SOURCE_INSTANCE
         self._set_status_results = mock.Mock()
@@ -204,13 +204,19 @@ class DraftShotTests(unittest.TestCase):
         self.assertEqual(wire['quality'], '480p')
         self.assertEqual(wire['output_format'], 'mov')
 
-    def test_only_and_shot_final_parameter_snapshot_selects_1080p_mov(self):
+    def test_bound_final_parameter_snapshot_selects_1080p_mov_and_only_is_retrieval_only(self):
         for shot in (False, True):
             with self.subTest(shot=shot):
                 node = Node(shot=shot)
                 node._store_draft_source(completed_source(node))
                 node.parameter_values.update(draft_action=t.DRAFT_ACTION_FINAL,
                                              resolution='480p', output_format='mp4')
+                if not shot:
+                    with self.assertRaisesRegex(ValueError, "Only 모드"):
+                        node._get_parameters()
+                    node.parameter_values["resume_generation_id"] = JOB
+                    self.assertEqual(node._get_parameters()["resume_generation_id"], JOB)
+                    continue
                 values = node._get_parameters()
                 self.assertEqual((values['resolution'], values['output_format']), ('1080p', 'mov'))
                 wire = node._build_broker_payload(values)
@@ -352,11 +358,8 @@ class DraftShotTests(unittest.TestCase):
         node.parameter_values[t.DRAFT_SOURCE_PARAMETER] = deepcopy(base.SOURCE)
         self.selected_broker.return_value = 'https://synthetic-broker.invalid'
         self.assertEqual(node._selected_broker_server_url(), self.selected_broker.return_value)
-        self.assertEqual(node._validated_draft_final_source(), base.SOURCE)
-        # Deserialized legacy identity is retained, but availability now waits
-        # for an advisory GET against that original authenticated Broker.
-        asyncio.run(node._query_draft_final_server_state(node._draft_source_record()))
-        self.assertTrue(node._draft_ui_state()['final_available'])
+        self.assertEqual(node._draft_source_record(), base.SOURCE)
+        self.assertFalse(node._draft_ui_state()['final_available'])
 
     def test_legacy_shot_model_does_not_enable_saved_draft_intent(self):
         for model in (t.MODEL_NAME_SEEDANCE_2_0, t.MODEL_NAME_SEEDANCE_2_0_FAST):

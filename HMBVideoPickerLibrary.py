@@ -34,6 +34,10 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from _hmb_deletion_guard import hmb_binding_mutation
+from _hmb_project import (
+    PRODUCTION_PROJECTS_ROOT, production_project_path_identity,
+    relocate_production_projects_path, resolve_project_drive_path,
+)
 
 import _hmb_screen_space as _screen_space
 import _hmb_shot_routing as _shot_routing
@@ -8002,6 +8006,7 @@ def _video_import_source_key(value: Any) -> str:
     if not text:
         return ""
     text = os.path.expandvars(os.path.expanduser(text))
+    text = relocate_production_projects_path(text)
     return os.path.normcase(os.path.abspath(text)).replace("\\", "/")
 
 
@@ -9988,7 +9993,7 @@ def _probe_readable_video_reference(value: Any) -> Optional[Path]:
         try:
             from griptape_nodes.files.file import File  # type: ignore
 
-            resolved = Path(File(text).resolve())
+            resolved = _resolve_picker_read_path(Path(File(text).resolve()), already_resolved=True)
         except Exception:
             # Relative project paths must never fall back to the process working
             # directory. Griptape's File resolver is the active-project authority.
@@ -10964,6 +10969,13 @@ def _publish_parameter_update(node: Any, name: str, value: Any) -> None:
         _propagate_parameter_update_to_connections(node, name, value)
 
 
+def _resolve_picker_read_path(path: Path, *, already_resolved: bool = False) -> Path:
+    authored = relocate_production_projects_path(path)
+    if authored == PRODUCTION_PROJECTS_ROOT or authored.startswith(PRODUCTION_PROJECTS_ROOT + "/"):
+        return resolve_project_drive_path(Path(authored))
+    return path if already_resolved else path.resolve()
+
+
 def _norm_path(value: Any) -> Path:
     text = _scene_path_text(value)
     parsed = urlparse(text)
@@ -10971,8 +10983,14 @@ def _norm_path(value: Any) -> Path:
         path_text = unquote(parsed.path)
         if os.name == "nt" and re.match(r"^/[A-Za-z]:", path_text):
             path_text = path_text[1:]
+        if parsed.netloc:
+            # Restore the authority only for the known production alias. Leave
+            # the existing parsing of other file references to their callers.
+            production_path = relocate_production_projects_path(f"//{parsed.netloc}{path_text}")
+            if production_path == PRODUCTION_PROJECTS_ROOT or production_path.startswith(PRODUCTION_PROJECTS_ROOT + "/"):
+                path_text = production_path
         text = path_text
-    return Path(os.path.expandvars(os.path.expanduser(text))).resolve()
+    return _resolve_picker_read_path(Path(os.path.expandvars(os.path.expanduser(text))))
 
 
 def _scene_path_key(value: Any) -> str:
@@ -11188,7 +11206,7 @@ def _safe_remove_private_tree(path: Path) -> None:
 
 def _external_media_url(path: Path) -> str:
     """Return the Griptape static-server URL used by browser video elements."""
-    resolved = path.resolve()
+    resolved = _resolve_picker_read_path(path)
     try:
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes  # type: ignore
 
@@ -11285,7 +11303,7 @@ def _video_thumbnail_signature(path: Path) -> str:
     """
 
     try:
-        resolved = path.resolve()
+        resolved = _resolve_picker_read_path(path)
         details = resolved.stat()
         size = int(details.st_size)
         with _open_video_for_inspection(resolved) as handle:
@@ -11299,7 +11317,7 @@ def _video_thumbnail_signature(path: Path) -> str:
         if (after.st_size, after.st_mtime_ns) != (details.st_size, details.st_mtime_ns):
             return ""
         signature_text = "|".join((
-            str(resolved).replace("\\", "/").casefold(),
+            production_project_path_identity(resolved).casefold(),
             str(int(details.st_size)),
             str(int(details.st_mtime_ns)),
             hashlib.sha256(sample).hexdigest(),
@@ -11459,7 +11477,7 @@ def _video_asset_thumbnail_url(
     """
 
     try:
-        resolved = path.resolve()
+        resolved = _resolve_picker_read_path(path)
     except Exception:
         return "", ""
     signature = _video_thumbnail_signature(resolved)
