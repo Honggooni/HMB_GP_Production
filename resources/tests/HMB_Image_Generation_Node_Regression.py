@@ -1209,6 +1209,65 @@ class PersonalImageNodeTests(unittest.TestCase):
             self.assertFalse(other_node._execution_succeeded)
             self.assertEqual(len(self.backend.created), 1)
 
+    def test_catalog_loader_and_standalone_legacy_loader_submit_verified_originals(self):
+        import base64
+        from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+        from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+        import HMBImageAssetLibrary as assets
+        from HMBImageLoader import HMBImageLoader, IMAGE_LOADER_SOURCE, catalog_canvas_source
+
+        definition = next(item for item in self.schema.nodes if item.class_name == "HMBImageLoader")
+        self.library.register_lazy_node_type("HMBImageLoader", definition.metadata, lambda: HMBImageLoader)
+        shared = self.folder / "projects"
+        project = shared / "superwings12" / "Ai_Ct_image"
+        project.mkdir(parents=True)
+        original = project / "original.png"
+        original.write_bytes(PNG)
+        legacy = project / "previous.png"
+        with Image.new("RGB", (19, 11), (204, 72, 39)) as image:
+            image.save(legacy)
+        catalog = (str(project), "superwings12", original.name, assets._asset_library_id("superwings12", original.name))
+
+        def attach(generator, name, port, source=None):
+            made = self.send(CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=self.schema.name,
+                node_name=name, create_error_proxy_on_failure=False))
+            loader = self.engine.node_manager.get_node_by_name(made.node_name)
+            if source:
+                self.send(SetParameterValueRequest(node_name=loader.name, parameter_name=IMAGE_LOADER_SOURCE, value=source))
+            row = generator.get_parameter_by_name("reference_images").add_child_parameter()
+            self.send(CreateConnectionRequest(source_node_name=loader.name, source_parameter_name=port,
+                target_node_name=generator.name, target_parameter_name=row.name))
+            return loader
+
+        with mock.patch.object(assets, "PRODUCTION_PROJECTS_ROOT", shared.as_posix()):
+            self.authored()
+            current = attach(self.node, "Catalog drag source", "IMAGE_OUT")
+            source = current.set_pending_catalog_source(catalog, "")
+            self.run_node()
+            self.assertFalse(self.node._execution_succeeded)
+            self.assertFalse(self.backend.created)
+            self.assertIn("불러오는 중", self.node.get_parameter_value("result_details"))
+            self.send(SetParameterValueRequest(node_name=current.name, parameter_name=IMAGE_LOADER_SOURCE, value=source))
+            self.assertEqual(current.get_parameter_value(IMAGE_LOADER_SOURCE), source)
+            self.assertEqual(Path(current.parameter_output_values["IMAGE_OUT"].value), original)
+            attach(self.node, "Old standalone loader", "path", str(legacy))
+            self.run_node()
+            self.assert_success()
+            refs = self.backend.created[-1].payload()["reference_images"]
+            self.assertEqual([base64.b64decode(value.split(",", 1)[1]) for value in refs], [PNG, legacy.read_bytes()])
+
+            outside = shared / "outside.png"
+            outside.write_bytes(PNG)
+            forged = self.create("Unapproved catalog root")
+            forged.set_parameter_value("prompt", "Synthetic forbidden source")
+            forged_descriptor = catalog_canvas_source((str(shared), "projects", outside.name,
+                assets._asset_library_id("projects", outside.name)))
+            attach(forged, "Motivated descriptor outside catalog", "IMAGE_OUT", forged_descriptor)
+            self.run_node(forged)
+            self.assertFalse(forged._execution_succeeded)
+            self.assertEqual(len(self.backend.created), 1)
+            self.assertIn("카탈로그에 속하지 않습니다", forged.get_parameter_value("result_details"))
+
     def test_stock_load_image_uses_actual_selected_source_on_both_native_ports(self):
         import base64
         from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest

@@ -47,6 +47,10 @@ def _catalog_reference(source: str) -> tuple[str, str, str, str] | None:
     return None
 
 
+def catalog_canvas_source(reference: tuple[str, str, str, str]) -> str:
+    return _CATALOG_SOURCE_PREFIX + json.dumps(reference, ensure_ascii=False)
+
+
 def _catalog_preview_url(driver: Any, url: str) -> str:
     """Accept a thumbnail only from this engine's local static file server."""
     from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
@@ -135,6 +139,11 @@ class HMBImageLoader(DataNode):
     def canvas_source_state(self) -> tuple[int, str]:
         return self._hmb_source_generation, self._hmb_source_state
 
+    def canvas_catalog_reference(self) -> tuple[str, str, str, str] | None:
+        if self._hmb_source_state in {"ready", "preview_unavailable"}:
+            return _catalog_reference(self.get_parameter_value(IMAGE_LOADER_SOURCE) or "")
+        return None
+
     async def wait_for_canvas_source(self, generation: int) -> tuple[int, str]:
         pending = self._hmb_source_load
         if pending and pending[0] == generation:
@@ -151,7 +160,7 @@ class HMBImageLoader(DataNode):
     def set_pending_catalog_source(self, reference: tuple[str, str, str, str], preview_hint: str) -> str:
         # A save while the original is loading can replay this exact catalog
         # reference. The preview is transient and never enters the output ports.
-        source = _CATALOG_SOURCE_PREFIX + json.dumps(reference, ensure_ascii=False)
+        source = catalog_canvas_source(reference)
         super().set_parameter_value(IMAGE_LOADER_SOURCE, source, emit_change=False)
         self._hmb_source_generation += 1
         self._show_loading(source, preview_hint)
@@ -254,8 +263,6 @@ class HMBImageLoader(DataNode):
         cached = getattr(self, "_hmb_catalog_preview", None)
         self._hmb_catalog_preview = None
         if verified:
-            if reference is not None:
-                super().set_parameter_value(IMAGE_LOADER_SOURCE, output_path, emit_change=False)
             try:
                 driver = self.engine.static_files_manager.storage_driver
                 path, details = verified

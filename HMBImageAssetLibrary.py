@@ -7464,6 +7464,42 @@ def resolve_image_asset_canvas_original(root: str, project_id: str, relative_pat
     return original
 
 
+def resolve_generator_catalog_canvas_original(root: str, project_id: str, relative_path: str, identity: str) -> Path:
+    """Limit image-generation reuse to an exact production catalog or its verified site."""
+    production = Path(PRODUCTION_PROJECTS_ROOT)
+    project_root = Path(_relocate_image_project_path(root))
+    if not project_root.is_absolute() or not project_root.is_relative_to(production):
+        raise ValueError("연결한 이미지가 프로젝트 이미지 카탈로그에 속하지 않습니다.")
+    parts = project_root.relative_to(production).parts
+    if (len(parts) != 2 or parts[1].casefold() != "ai_ct_image" or parts[0].startswith(".") or ":" in parts[0]
+            or _project_identity_key(project_id) != _project_identity_key(_project_id(project_root))
+            or any(_is_reparse_point(path) for path in (production, project_root.parent, project_root))):
+        raise ValueError("연결한 이미지가 프로젝트 이미지 카탈로그에 속하지 않습니다.")
+    site, relative = _site_location(relative_path)
+    if (not re.fullmatch(r"[A-Za-z0-9_-]+", site)
+            or any(not part or part.startswith(".") or ":" in part or re.search(r"[\x00-\x1f\x7f]", part)
+                for part in relative.split("/"))):
+        raise ValueError("연결한 이미지의 원본 경로를 확인해 주세요.")
+    return resolve_image_asset_canvas_original(str(project_root), project_id, relative_path, identity)
+
+
+def resolve_legacy_image_asset_canvas_original(source: str) -> Path | None:
+    """Revalidate an old canvas loader saved before its catalog marker was retained."""
+    if not source or any(part in {".", ".."} for part in source.replace("\\", "/").split("/")):
+        return None
+    root = Path(PRODUCTION_PROJECTS_ROOT)
+    path = Path(_relocate_image_project_path(source))
+    if not path.is_absolute() or not path.is_relative_to(root):
+        return None
+    parts = path.relative_to(root).parts
+    if len(parts) < 3 or parts[1].casefold() != "ai_ct_image":
+        return None
+    project_root = root.joinpath(*parts[:2])
+    relative = Path(*parts[2:]).as_posix()
+    project_id = _project_id(project_root)
+    return resolve_generator_catalog_canvas_original(str(project_root), project_id, relative, _asset_library_id(project_id, relative))
+
+
 def _registered_project_asset_row(
     *,
     project_root: Path,
@@ -16852,7 +16888,7 @@ class HMBImageAssetLibrary(DataNode):
         if not thumbnail:
             thumbnail = _cached_asset_thumbnail_url(signature)
         create_image_canvas_loader(self, path, x, y, drop_selection=command.get("drop_selection"),
-            catalog_original=True, preview_hint=thumbnail)
+            catalog_original=True, preview_hint=thumbnail, catalog_reference=reference)
         return accepted
 
     def before_value_set(self, parameter: Any, value: Any) -> Any:

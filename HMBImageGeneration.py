@@ -91,6 +91,8 @@ class _ImageReference:
     value: Any
     connected_original: bool = False
     stock_original: bool = False
+    loader_source: str = ""
+    catalog_reference: tuple[str, str, str, str] | None = None
 
 
 class HMBImageGeneration(SuccessFailureNode):
@@ -1070,6 +1072,7 @@ class HMBImageGeneration(SuccessFailureNode):
     def _connected_reference_sources(self, parameter: ParameterList) -> tuple[dict[str, _ImageReference], bool]:
         """Capture the selected original from each supported native input edge."""
         from griptape_nodes.node_library.library_registry import LibraryRegistry
+        from HMBImageLoader import IMAGE_LOADER_SOURCE
 
         workflow = getattr(self, "workflow", None)
         if workflow is None:
@@ -1129,23 +1132,46 @@ class HMBImageGeneration(SuccessFailureNode):
                 elif (kind == "HMBImageLoader" and port in {"IMAGE_OUT", "path"}
                         or kind == "HMBImageGeneration" and port in {"IMAGE_OUT", "image_url"}):
                     output = node.parameter_output_values.get(port)
-                    if not output or (kind == "HMBImageLoader"
-                            and node.canvas_source_state()[1] not in {"ready", "preview_unavailable"}):
+                    loader = kind == "HMBImageLoader"
+                    if loader and node.canvas_source_state()[1] == "loading":
+                        raise ImageGenerationError("연결한 이미지 로더가 원본을 불러오는 중입니다. 불러온 뒤 다시 시도하세요.",
+                            code="INVALID_REFERENCE")
+                    if not output or (loader and node.canvas_source_state()[1] not in {"ready", "preview_unavailable"}):
                         raise ImageGenerationError("연결한 노드의 원본 이미지를 불러온 뒤 다시 시도하세요.",
                             code="INVALID_REFERENCE")
-                    sources[slot.name] = _ImageReference(self._resolve_reference(output), connected_original=True)
+                    value = self._resolve_reference(output)
+                    catalog_reference = None
+                    loader_source = ""
+                    if loader:
+                        original_path = node.parameter_output_values.get("path")
+                        if not original_path or self._resolve_reference(original_path) != value:
+                            raise ImageGenerationError("연결한 이미지 로더의 원본 경로를 확인해 주세요.", code="INVALID_REFERENCE")
+                        catalog_reference = node.canvas_catalog_reference()
+                        loader_source = node.get_parameter_value(IMAGE_LOADER_SOURCE) or ""
+                    sources[slot.name] = _ImageReference(value, connected_original=True, loader_source=loader_source,
+                        catalog_reference=catalog_reference)
         return sources, parent_connected
 
     async def _prepare_references(self, references: tuple[_ImageReference, ...]) -> tuple[Path, ...]:
-        from HMBImageAssetLibrary import PRODUCTION_PROJECTS_ROOT, _registered_source_paths, require_registered_shared_image
+        from HMBImageAssetLibrary import (PRODUCTION_PROJECTS_ROOT, _registered_source_paths, require_registered_shared_image,
+            resolve_generator_catalog_canvas_original, resolve_legacy_image_asset_canvas_original)
 
         workspace = Path(self.engine.config_manager.workspace_path)
         shared = Path(PRODUCTION_PROJECTS_ROOT)
 
         def prepare_path(value: Any, reference: _ImageReference) -> Path:
+            if reference.catalog_reference is not None:
+                original = resolve_generator_catalog_canvas_original(*reference.catalog_reference)
+                if original != value:
+                    raise ValueError("연결한 이미지 로더의 원본이 변경되었습니다. ImageAsset에서 다시 선택하세요.")
+                return original
             if isinstance(value, Path) and value.is_absolute() and not value.drive.startswith("\\\\"):
                 in_workspace = value.is_relative_to(workspace)
                 in_shared = value.is_relative_to(shared)
+                if in_shared and reference.loader_source:
+                    original = resolve_legacy_image_asset_canvas_original(reference.loader_source)
+                    if original is not None and original == value:
+                        return original
                 if reference.stock_original or (not in_shared and (reference.connected_original or in_workspace)):
                     _, original = _registered_source_paths(value)
                     if not original.drive.startswith("\\\\") and original.is_relative_to(shared) == in_shared:

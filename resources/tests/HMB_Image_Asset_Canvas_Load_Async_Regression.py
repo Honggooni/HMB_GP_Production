@@ -161,6 +161,7 @@ async def test_canvas_load(root: Path):
                     else:
                         await wait_for(lambda: json.loads(loader.get_parameter_value("HMB_IMAGE_LOADER_UI"))["state"] != "loading")
                         if case == "ready":
+                            assert loader.get_parameter_value(IMAGE_LOADER_SOURCE) == pending_source
                             assert Path(loader.get_parameter_value("path")).samefile(photo)
                             output = loader.get_parameter_value("IMAGE_OUT")
                             assert isinstance(output, ImageUrlArtifact) and Path(output.value).samefile(photo)

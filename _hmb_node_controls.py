@@ -78,7 +78,7 @@ def create_image_canvas_loader(
     )
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
     from griptape_nodes.retained_mode.events.project_events import AttemptMapAbsolutePathToProjectRequest
-    from HMBImageLoader import IMAGE_LOADER_SOURCE
+    from HMBImageLoader import IMAGE_LOADER_SOURCE, catalog_canvas_source
 
     if not all(type(value) in (int, float) and -1_000_000 <= value <= 1_000_000 for value in (x, y)):
         raise ValueError("캔버스 안에 이미지를 놓아 주세요.")
@@ -99,10 +99,10 @@ def create_image_canvas_loader(
     elif path is None:
         raise ValueError("원본 이미지를 열 수 없습니다.")
     elif catalog_original:
-        # The catalog has already verified containment and file identity.
-        # Keep its mapped-drive spelling when creating the Loader.
+        # Preserve the catalog selection for saved workflows. The loader still
+        # publishes the verified mapped-drive original on its native ports.
         original = path
-        source = str(original)
+        source = catalog_canvas_source(catalog_reference) if catalog_reference is not None else str(original)
     else:
         try:
             original = path.resolve(strict=True)

@@ -400,8 +400,18 @@ class NativeEditorCoordinator(unittest.TestCase):
             ('EDITOR_1320', 'bac213ed9a19d91cc5858e6c73ae6e99d4dbfdc7f20356dc894c59460ab6d92d',
              '6ac6fc46972d7868266589bd024db1794bc24d4e9997a515ba0372e2de09a954'),
             ('EDITOR_1320', '7e371d960aed78e9b3e48887cba91bed151020a26f944ad69e3dd452f30cbd7c',
-             adapter['EDITOR_1320'].overlay_digest),
+             'efdecee94766f9f56cc0ba82ae0a59e863602cc91b15758b641ec7f4627ab60a'),
             ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
+             '5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb'),
+            ('EDITOR_1300', 'e2d4a72ae0d8d6ed37bc30d295d734dd564f7060ac8a446a182533e0f5db7dd3',
+             adapter['EDITOR_1300'].overlay_digest),
+            ('EDITOR_1302', '05f39f8c6471d898272e4f3b7ac72036f282c27cfc062295dfa85ebc691efb8c',
+             adapter['EDITOR_1302'].overlay_digest),
+            ('EDITOR_1303', '429f3f38745bca147a2b9129582b4ec50cf0e3bd3e53a3fd26cdd5fb38295328',
+             adapter['EDITOR_1303'].overlay_digest),
+            ('EDITOR_1320', 'bdf4427dbc7ee697c94fb9534af353ad88760026b201401caa48646236ab8225',
+             adapter['EDITOR_1320'].overlay_digest),
+            ('EDITOR_1330', '8870511e8a24523f6b8f3ee712b2b1c62b35649fd3e608ff974b00a5d1eb8c4f',
              adapter['EDITOR_1330'].overlay_digest),
         )
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
@@ -439,7 +449,9 @@ class NativeEditorCoordinator(unittest.TestCase):
                     self.assertEqual(self.run_coordinator()['status'],'current')
             old_pair=('2fa27383826cec99c81d4784643aa658d5ab797821cd7410ab84406540c7a586',
                 '6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f')
-            for html,js in (old_pair,(old_pair[0],overlay),(entry,old_pair[1])):
+            _, prior_entry, prior_overlay = expected[5]
+            for html,js in (old_pair,(old_pair[0],overlay),(entry,old_pair[1]),
+                            (prior_entry,overlay),(entry,prior_overlay)):
                 self.runtime=(target,html,js)
                 process.communicate.return_value=json.dumps(dict(reply,entry_candidate_sha256=html,candidate_sha256=js)).encode(),None
                 with self.assertRaisesRegex(ValueError,'native_update_success_unverified'):
