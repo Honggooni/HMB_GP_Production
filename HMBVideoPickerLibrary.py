@@ -7795,8 +7795,10 @@ def _normalize_video_items(
             and not _positive_int(item.get("legacy_video_slot"))
         ):
             item["legacy_video_slot"] = legacy_slot
-        item["video_path"] = _clean(raw.get("video_path"))
-        item["project_video_path"] = _clean(raw.get("project_video_path"))
+        item["video_path"] = relocate_production_projects_path(_clean(raw.get("video_path")))
+        item["project_video_path"] = relocate_production_projects_path(_clean(raw.get("project_video_path")))
+        if "import_source_path" in raw:
+            item["import_source_path"] = relocate_production_projects_path(_clean(raw["import_source_path"]))
         item["video_url"] = _clean(raw.get("video_url"))
         item["thumbnail_url"] = _clean(raw.get("thumbnail_url"))
         item["thumbnail_runtime_id"] = _clean(
@@ -10981,14 +10983,10 @@ def _norm_path(value: Any) -> Path:
     parsed = urlparse(text)
     if parsed.scheme.lower() == "file":
         path_text = unquote(parsed.path)
-        if os.name == "nt" and re.match(r"^/[A-Za-z]:", path_text):
+        if parsed.netloc and parsed.netloc.casefold() != "localhost":
+            path_text = f"//{parsed.netloc}{path_text}"
+        elif os.name == "nt" and re.match(r"^/[A-Za-z]:", path_text):
             path_text = path_text[1:]
-        if parsed.netloc:
-            # Restore the authority only for the known production alias. Leave
-            # the existing parsing of other file references to their callers.
-            production_path = relocate_production_projects_path(f"//{parsed.netloc}{path_text}")
-            if production_path == PRODUCTION_PROJECTS_ROOT or production_path.startswith(PRODUCTION_PROJECTS_ROOT + "/"):
-                path_text = production_path
         text = path_text
     return _resolve_picker_read_path(Path(os.path.expandvars(os.path.expanduser(text))))
 
@@ -14066,10 +14064,6 @@ def _video_artifact_value(value: str, meta: Optional[Dict[str, Any]] = None) -> 
     return value
 
 
-def _video_artifact(path: Path) -> Any:
-    return _video_artifact_value(str(path.resolve()))
-
-
 def _snapshot_publish_target(
     target: Path,
     backup_folder: Path,
@@ -14318,14 +14312,14 @@ def _copy_video_to_griptape_project(
     try:
         macro_path = _picker_project_macro(path, workflow)
     except ImportError:
-        value = str(path.resolve())
+        value = str(_resolve_picker_read_path(path))
         return _video_artifact_value(value), value
 
     metadata = {} if defer_metadata else _local_video_player_metadata(path)
     if macro_path is not None:
         return _video_artifact_value(macro_path, metadata), macro_path
     if VideoUrlArtifact is None:
-        value = str(path.resolve())
+        value = str(_resolve_picker_read_path(path))
         return value, value
 
     node_name = _clean(getattr(node, "name", "")) or "HMBVideoPickerLibrary"
@@ -19344,7 +19338,7 @@ class HMBVideoPickerLibrary(DataNode):
                 )
 
         item = {
-            "video_path": str(local_video.resolve()).replace("\\", "/"),
+            "video_path": _resolve_picker_read_path(local_video).as_posix(),
             "project_video_path": project_video_path,
             "video_metadata": video_metadata,
             "video_url": _external_media_url(preview_video),
@@ -19356,7 +19350,7 @@ class HMBVideoPickerLibrary(DataNode):
             "source_type_hint": "User Imported Cut Reference",
             "control_role_hint": "User Selected Video Reference",
             "label": _clean(label) or source.stem,
-            "import_source_path": str(source.resolve()).replace("\\", "/"),
+            "import_source_path": source.as_posix(),
             "imported_at_ms": int(time.time() * 1000),
         }
         result = _append_video_asset(
@@ -20138,7 +20132,7 @@ class HMBVideoPickerLibrary(DataNode):
                 raise _video_tools.VideoToolError(
                     "The captured result Shot for the first concatenate source was deleted. The completed file remains available; no different Shot was selected.")
         active_preview = _clean(state.get("preview_video_uid") or state.get("selected_video_uid"))
-        source = Path(output["path"]).resolve(strict=True)
+        source = resolve_project_drive_path(Path(output["path"]), strict=True)
         state, workspace_uuid = _assert_picker_workspace_capacity(state, workspace_uuid, 0)
         row = next(row for row in state["picker_shots"] if row["workspace_uuid"] == workspace_uuid)
         existing = set(row.get("video_asset_uids") or [])
@@ -25338,8 +25332,8 @@ class HMBVideoPickerLibrary(DataNode):
                 except Exception as exc:
                     # A valid scene-local Color artifact remains usable even if
                     # the host project-copy service is unavailable.
-                    project_video_artifact = _video_artifact(video_path)
-                    project_video_path = str(video_path.resolve())
+                    project_video_path = str(_resolve_picker_read_path(video_path))
+                    project_video_artifact = _video_artifact_value(project_video_path)
                     warning = (
                         "Color was published scene-locally because the optional "
                         f"Griptape project copy failed: {_clean(exc) or exc.__class__.__name__}"

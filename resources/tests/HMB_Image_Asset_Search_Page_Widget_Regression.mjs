@@ -28,10 +28,11 @@ const bridge=fs.readFileSync(new URL('widgets/HMBImageAssetThumbnailPatchBridgeW
 const html=`<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#101018}.react-flow__node{width:1220px;height:1020px}#widget{height:1000px}</style><div class="react-flow__node" data-id="fixture"><div id="bridge"></div><div id="widget"></div></div>
 <script type="module">
 import mount,* as api from '/widget.js';import bridgeMount from '/bridge.js';
-window.api=api;window.requests=[];window.writes=[];window.metrics={pageApplyMs:[]};
+window.api=api;window.requests=[];window.hydrates=[];window.writes=[];window.metrics={pageApplyMs:[]};
+window.bridgeChange=value=>{if(value.operation==='catalog_page')window.requests.push(value);if(value.operation==='hydrate')window.hydrates.push(value);};
 window.boot=(full,version=1,mode='')=>{window.full=full;window.root=document.getElementById('widget');
 window.idle={schema:'hmb-image-asset-thumbnail-bridge',version:1,operation:'idle',phase:'idle',runtime_instance_id:full.shot_routing.publisher_instance_uuid};if(version)window.idle.catalog_page_version=version;
-window.bc=bridgeMount(document.getElementById('bridge'),{value:window.idle,onChange:value=>{if(value.operation==='catalog_page'){window.requests.push(value);if(mode==='throw')throw Error('fixture rejection');if(mode==='reject')return Promise.reject(Error('fixture rejection'));}}});
+window.bc=bridgeMount(document.getElementById('bridge'),{value:window.idle,onChange:value=>{window.bridgeChange(value);if(value.operation==='catalog_page'){if(mode==='throw')throw Error('fixture rejection');if(mode==='reject')return Promise.reject(Error('fixture rejection'));}}});
 const start=performance.now();window.wc=mount(window.root,{value:JSON.stringify(full),onChange:value=>window.writes.push(JSON.parse(value))});window.metrics.fullInitialMountMs=performance.now()-start;};
 window.response=(request,overrides={})=>{const full=window.full;const needle=request.query.trim().toLowerCase(),folder=request.folder.toLowerCase();
 const view=request.source_view;
@@ -39,7 +40,7 @@ const matches=full.assets.filter(a=>a.source_kind===(view==='user'?'user':'proje
 const offset=Math.min(request.offset,matches.length?Math.floor((matches.length-1)/80)*80:0),ids=matches.slice(offset,offset+80).map(a=>a.asset_library_id);
 const page={...full,assets:full.assets.filter(a=>a.selected||ids.includes(a.asset_library_id)),catalog_page:{version:1,session_id:request.session_id,sequence:request.sequence,query:request.query,folder:request.folder,source_view:request.source_view,offset,limit:80,total:matches.length,asset_library_ids:ids,folder_counts:{'':5000,CH:2500,BG:2500},...overrides}};
 return{...request,phase:'result',outcome:'ready',catalog_page_version:1,state:page};};
-window.answer=(request,overrides={})=>{const value=window.response(request,overrides),start=performance.now();window.bc.update({value,onChange:value=>{if(value.operation==='catalog_page')window.requests.push(value);}});window.metrics.pageApplyMs.push(performance.now()-start);};
+window.answer=(request,overrides={})=>{const value=window.response(request,overrides),start=performance.now();window.bc.update({value,onChange:window.bridgeChange});window.metrics.pageApplyMs.push(performance.now()-start);};
 window.updateFull=full=>{window.full=full;window.wc.update({value:JSON.stringify(full),onChange:value=>window.writes.push(JSON.parse(value))});};window.ready=true;
 </script>`;
 const server=http.createServer((req,res)=>{res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8');res.end(req.url==='/widget.js'?widget:req.url==='/bridge.js'?bridge:html);});
@@ -166,6 +167,88 @@ try{
   await page.evaluate(request=>window.answer(request),staleImport);
   assert.equal(await page.locator('[data-asset-key]').count(),0);
   assert.deepEqual(await page.evaluate(()=>({writes:window.writes.length,requests:window.requests.length})),beforeCleanup);
+  // Native authority echoes may be compact before any browser search session.
+  // Counts must describe the catalog while only a single folder's 80 rows are mounted.
+  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
+  const excerpt = state.assets.filter(asset => asset.relative_path.startsWith('CH/')).slice(0,80);
+  const compact = {...state,assets:excerpt,catalog_folder_counts:{'':5000,CH:2500,BG:2500},
+    catalog_page:{version:1,query:'',folder:'',source_view:'project',offset:0,limit:80,total:5000,
+      asset_library_ids:excerpt.map(asset=>asset.asset_library_id)}};
+  await page.evaluate(({compact,full})=>{window.boot(compact);window.full=full;},{compact,full:state});
+  const treeCount = key => page.locator(`.tree [data-folder-key="${key}"] > b`).textContent();
+  assert.equal(await treeCount('$root'),'5000');
+  assert.equal(await treeCount('CH'),'2500');
+  assert.equal(await treeCount('BG'),'2500');
+  assert.equal(await page.evaluate(()=>window.root.__hmbImageAssetLatestState.assets.length),80);
+  assert.equal(await page.evaluate(()=>window.root.__hmbImageAssetPageControl.fullState),null,
+    'A compact authority echo is not stored as a full fallback catalog');
+  await openRoot();
+  await page.waitForFunction(()=>window.requests.length===1);
+  await page.evaluate(()=>window.answer(window.requests[0]));
+  await page.waitForFunction(()=>window.root.__hmbImageAssetLatestState.catalog_page?.sequence===1);
+  await page.evaluate(({compact,full})=>{delete compact.catalog_folder_counts;window.updateFull(compact);window.full=full;},
+    {compact,full:state});
+  assert.equal(await treeCount('$root'),'5000','A same-scan legacy compact echo retains the known total');
+  assert.equal(await page.evaluate(()=>window.root.__hmbImageAssetLatestState.catalog_folder_counts?.BG),2500,
+    'A collapsed off-page folder retains its authoritative count');
+  await page.evaluate(()=>{window.wc.cleanup();window.bc.cleanup();});
+  // Open a backend-confirmed compact root and keep its thumbnails when the
+  // next page is already visible by the time their read finishes.
+  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
+  const coldFull={...state,assets:state.assets.map(asset=>({...asset,thumbnail_url:''}))};
+  const coldRoot={...compact,assets:coldFull.assets.slice(0,80),catalog_page:{...compact.catalog_page,
+    asset_library_ids:coldFull.assets.slice(0,80).map(asset=>asset.asset_library_id),
+    runtime_instance_id:state.shot_routing.publisher_instance_uuid,project_uid:state.project_uid,
+    project_cache_uid:state.project_cache_uid,manifest_signature:state.manifest_signature,scan_revision:state.scan_revision,
+    catalog_revision:10,import_revision:2}};
+  await page.evaluate(({compact,full})=>{window.boot(compact);window.full=full;},{compact:coldRoot,full:coldFull});
+  const firstPagePaint=await page.evaluate(()=>{
+    const start=performance.now();
+    document.querySelector('[data-folder-key][data-source-view="project"][data-folder-path=""]').click();
+    return {ms:performance.now()-start,cards:document.querySelectorAll('[data-asset-key]').length};
+  });
+  assert.equal(firstPagePaint.cards,80,'Accepted compact first page renders immediately');
+  assert.equal(await page.evaluate(()=>window.requests.length),0,'Accepted first page does not require another catalog read');
+  await page.waitForFunction(()=>window.hydrates.length===1);
+  const pendingThumbnails=await page.evaluate(()=>window.hydrates[0]);
+  assert.ok(pendingThumbnails.asset_library_ids.includes('asset-0'),'First page hydration is in flight');
+  await page.locator('[data-assets-more]').click();await page.waitForFunction(()=>window.requests.at(-1)?.offset===80);
+  await page.evaluate(()=>window.answer(window.requests.at(-1),{catalog_revision:10,import_revision:2}));
+  assert.equal(await page.locator('[data-asset-key="asset-0"]').count(),0);
+  await page.evaluate(({pendingThumbnails,pixel})=>{
+    const assets=window.full.assets.filter(asset=>pendingThumbnails.asset_library_ids.includes(asset.asset_library_id));
+    window.bc.update({value:{...pendingThumbnails,phase:'result',catalog_page_version:1,thumbnail_revision:1,
+      completed_assets:assets.map(asset=>({asset_library_id:asset.asset_library_id,source_uid:asset.source_uid,
+        media_signature:asset.media_signature,thumbnail_url:pixel})),failed_asset_library_ids:[]},onChange:window.bridgeChange});
+  },{pendingThumbnails,pixel});
+  const warmPagePaint=await page.evaluate(()=>{
+    const start=performance.now();
+    document.querySelector('[data-assets-previous]').click();
+    return {ms:performance.now()-start,src:document.querySelector('[data-asset-key="asset-0"] img')?.getAttribute('src')};
+  });
+  assert.equal(warmPagePaint.src,pixel,
+    'Cached page and signed thumbnail paint before the second root page response');
+  await page.waitForFunction(()=>window.requests.at(-1)?.offset===0);
+  const returnRequest=await page.evaluate(()=>window.requests.at(-1));
+  await page.evaluate(request=>window.answer(request,{catalog_revision:10,import_revision:2}),returnRequest);
+  assert.equal(await page.locator('[data-asset-key="asset-0"] img').getAttribute('src'),pixel,
+    'Authoritative page with unresolved metadata retains the signature-matched image');
+  assert.equal(await treeCount('$root'),'5000');
+  await page.locator('[data-assets-more]').click();
+  await page.waitForFunction(()=>window.requests.at(-1)?.offset===80);
+  await page.evaluate(()=>{
+    const oldFull=window.full;
+    const epoch=window.response(window.requests.at(-1),{catalog_revision:11,import_revision:3});
+    window.answer(window.requests.at(-1),{catalog_revision:11,import_revision:3});
+    window.updateFull({...epoch.state,ui_edit_revision:1});
+    window.full=oldFull;
+  });
+  await page.locator('[data-assets-previous]').click();
+  assert.equal(await page.locator('[data-asset-key="asset-0"]').count(),0,'A newer catalog/import cursor cannot paint an earlier cached page');
+  await page.evaluate(()=>window.answer(window.requests.at(-1),{catalog_revision:11,import_revision:3}));
+  assert.equal(await page.locator('[data-asset-key="asset-0"] img').getAttribute('src'),pixel,
+    'A newer catalog can reuse a thumbnail whose source and media signatures are unchanged');
+  await page.evaluate(()=>{window.wc.cleanup();window.bc.cleanup();});
   // New widget + old backend capability absent: legacy 5,000 catalog remains usable.
   await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
   await page.evaluate(state=>window.boot(state,0),state);
@@ -439,7 +522,8 @@ try{
   assert.deepEqual(errors.filter(message=>!message.includes('ERR_INVALID_URL')),[]);
   fs.writeFileSync(path.join(output,'widget-result.json'),JSON.stringify({browser:'actual Chromium',canonicalRecords:5000,domWindow:80,visibleStateMax:82,latestOnly:true,
     initialAndDelegatedSelectionExactlyOnce:true,offPageTrayRemoval:true,unregisteredPageAssetClassification:true,compositionFocusCaret:true,
-    metadataImportRetire:true,thumbnailMonotonic:true,cleanup:true,newWidgetOldBackendFallback:true,
+    metadataImportRetire:true,thumbnailMonotonic:true,offPageThumbnailReused:true,expiredBrowsePageIgnored:true,
+    firstPageDomMs:firstPagePaint.ms,warmPageDomMs:warmPagePaint.ms,cleanup:true,newWidgetOldBackendFallback:true,
     timeoutRejectLocalFallback:true,changedProjectPageRecovery:true,concurrentIndependentAddClients:clients.length,externalTransport:0,...browserMetrics},null,2));
   console.log('PASS ImageAsset actual Chromium pages: 5k/80 window, debounce, latest-only, focus/selection, metadata/import epochs, thumbnail continuity, cleanup, old-backend and reject/timeout local fallback.');
 }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}

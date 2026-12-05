@@ -1228,9 +1228,10 @@ function videoSourceUrl(value) {
   if (!text) return "";
   if (/^(blob:|data:|https?:|file:)/i.test(text)) return text;
   const normalized = text.replace(/\\/g, "/");
-  if (/^[A-Za-z]:\//.test(normalized)) return encodeURI(`file:///${normalized}`);
-  if (normalized.startsWith("//")) return encodeURI(`file:${normalized}`);
-  return encodeURI(normalized);
+  const encoded = encodeURI(normalized).replaceAll("#", "%23").replaceAll("?", "%3F");
+  if (/^[A-Za-z]:\//.test(normalized)) return `file:///${encoded}`;
+  if (normalized.startsWith("//")) return `file:${encoded}`;
+  return encoded;
 }
 
 export function hmbNormalizeMayaScenePath(value) {
@@ -7421,13 +7422,23 @@ function hmbPickerCssHeight(element, fallback = 0) {
   return Math.max(0, Number(fallback) || 0);
 }
 
-function hmbPickerComputedNumber(element, property, fallback = 0) {
+function hmbPickerComputedStyle(element) {
   try {
-    const style = element && window.getComputedStyle ? window.getComputedStyle(element) : null;
-    const value = style ? parseFloat(style[property] || "") : NaN;
-    if (Number.isFinite(value)) return value;
+    const view = element?.ownerDocument?.defaultView || window;
+    return element && view.getComputedStyle ? view.getComputedStyle(element) : null;
   } catch (_error) {}
-  return Number(fallback) || 0;
+  return null;
+}
+
+function hmbPickerStyleNumber(style, property, fallback = 0) {
+  const value = style ? parseFloat(style[property] || "") : NaN;
+  return Number.isFinite(value) ? value : Number(fallback) || 0;
+}
+
+function hmbPickerBorderHeight(element) {
+  const style = hmbPickerComputedStyle(element);
+  return hmbPickerStyleNumber(style, "borderTopWidth", 1)
+    + hmbPickerStyleNumber(style, "borderBottomWidth", 1);
 }
 
 function hmbPickerIsVerticallyStacked(parent) {
@@ -7475,8 +7486,9 @@ export function hmbPickerNaturalTopInset(container, shell) {
     const parent = current.parentElement;
     if (!parent) break;
     total += hmbPickerPreviousSiblingHeight(parent, current);
-    total += hmbPickerComputedNumber(parent, "paddingTop", 0);
-    total += hmbPickerComputedNumber(parent, "borderTopWidth", 0);
+    const style = hmbPickerComputedStyle(parent);
+    total += hmbPickerStyleNumber(style, "paddingTop");
+    total += hmbPickerStyleNumber(style, "borderTopWidth");
     current = parent;
   }
   return current === shell ? Math.max(0, Math.ceil(total)) : 0;
@@ -7490,28 +7502,22 @@ function hmbPickerSectionRequiredHeight(section, fallback = 96) {
     if (Number.isFinite(inlineHeight) && inlineHeight > 0) value = inlineHeight;
   } catch (_error) {}
   if (!(value > 0)) value = hmbPickerCssHeight(section, fallback);
-  const minimum = hmbPickerComputedNumber(section, "minHeight", fallback);
+  const minimum = hmbPickerStyleNumber(hmbPickerComputedStyle(section), "minHeight", fallback);
   return Math.max(Number(fallback) || 0, minimum || 0, value || 0);
 }
 
-function hmbPickerRightStackRequiredHeight(container) {
-  const stack = container?.querySelector?.(".right-stack");
+function hmbPickerRightStackRequiredHeight(stack, style) {
   if (!stack) return 0;
   const sections = Array.from(stack.querySelectorAll?.(".side-section") || []);
   if (!sections.length) return 0;
   const heights = sections.map((section) => {
     if (section.classList?.contains("video-assets-section")) {
-      return Math.max(240, hmbPickerComputedNumber(section, "minHeight", 240));
+      return Math.max(240, hmbPickerStyleNumber(hmbPickerComputedStyle(section), "minHeight", 240));
     }
     return hmbPickerSectionRequiredHeight(section, 96);
   });
-  let display = "";
-  let gap = 8;
-  try {
-    const style = window.getComputedStyle ? window.getComputedStyle(stack) : null;
-    display = String(style?.display || "").toLowerCase();
-    gap = parseFloat(style?.rowGap || style?.gap || "8") || 8;
-  } catch (_error) {}
+  const display = String(style?.display || "").toLowerCase();
+  const gap = parseFloat(style?.rowGap || style?.gap || "8") || 8;
   if (display === "grid") return Math.max(...heights);
   return heights.reduce((sum, value) => sum + value, 0) + gap * Math.max(0, heights.length - 1);
 }
@@ -7534,7 +7540,7 @@ function hmbPickerViewportPanelRequiredHeight(container) {
   const toolsStatus = panel.querySelector?.("[data-picker-tools-status]");
   const toolsHeight = (toolsPanel && !toolsPanel.hidden ? hmbPickerCssHeight(toolsPanel, 250) + 12 : 0)
     + (toolsStatus && !toolsStatus.hidden ? hmbPickerCssHeight(toolsStatus, 38) : 0);
-  const borders = hmbPickerComputedNumber(panel, "borderTopWidth", 1) + hmbPickerComputedNumber(panel, "borderBottomWidth", 1);
+  const borders = hmbPickerBorderHeight(panel);
   const explicitHeight = parseFloat(panel.style?.height || "");
   return Math.max(
     Number.isFinite(explicitHeight) ? explicitHeight : 0,
@@ -7552,7 +7558,7 @@ function hmbPickerOutlinerPanelRequiredHeight(container) {
     [".outliner-toolbar", 45],
     [".column-head", 28],
   ].reduce((sum, entry) => sum + hmbPickerCssHeight(panel.querySelector?.(entry[0]), entry[1]), 0);
-  const borders = hmbPickerComputedNumber(panel, "borderTopWidth", 1) + hmbPickerComputedNumber(panel, "borderBottomWidth", 1);
+  const borders = hmbPickerBorderHeight(panel);
   return Math.ceil(fixed + HMB_PICKER_OUTLINER_BODY_MIN_HEIGHT + borders);
 }
 
@@ -7577,18 +7583,14 @@ function hmbPickerMainGridRequiredHeight(container) {
   if (!grid) return HMB_PICKER_CONTENT_FALLBACK_HEIGHT;
   const leftHeight = hmbPickerOutlinerPanelRequiredHeight(container);
   const centerHeight = hmbPickerCenterStackRequiredHeight(container);
-  const rightHeight = hmbPickerRightStackRequiredHeight(container);
-  let gridGap = 8;
-  let gridPadding = 16;
-  let rightDisplay = "flex";
-  try {
-    const gridStyle = window.getComputedStyle ? window.getComputedStyle(grid) : null;
-    gridGap = parseFloat(gridStyle?.rowGap || gridStyle?.gap || "8") || 8;
-    gridPadding = (parseFloat(gridStyle?.paddingTop || "0") || 0) + (parseFloat(gridStyle?.paddingBottom || "0") || 0);
-    const rightStack = container.querySelector?.(".right-stack");
-    const rightStyle = rightStack && window.getComputedStyle ? window.getComputedStyle(rightStack) : null;
-    rightDisplay = String(rightStyle?.display || "flex").toLowerCase();
-  } catch (_error) {}
+  const rightStack = container.querySelector?.(".right-stack");
+  const rightStyle = hmbPickerComputedStyle(rightStack);
+  const rightHeight = hmbPickerRightStackRequiredHeight(rightStack, rightStyle);
+  const gridStyle = hmbPickerComputedStyle(grid);
+  const gridGap = parseFloat(gridStyle?.rowGap || gridStyle?.gap || "8") || 8;
+  const gridPadding = hmbPickerStyleNumber(gridStyle, "paddingTop", gridStyle ? 0 : 8)
+    + hmbPickerStyleNumber(gridStyle, "paddingBottom", gridStyle ? 0 : 8);
+  const rightDisplay = String(rightStyle?.display || "flex").toLowerCase();
   const firstRowHeight = Math.max(leftHeight, centerHeight);
   const contentHeight = rightDisplay === "grid"
     ? firstRowHeight + gridGap + rightHeight
@@ -7596,13 +7598,13 @@ function hmbPickerMainGridRequiredHeight(container) {
   return Math.ceil(gridPadding + contentHeight);
 }
 
-function hmbPickerInnerRequiredHeight(container) {
+export function hmbPickerInnerRequiredHeight(container) {
   if (!container) return HMB_PICKER_CONTENT_FALLBACK_HEIGHT;
   const headerHeight = hmbPickerCssHeight(container.querySelector?.(".app-header"), 68);
   const sceneLoadHeight = hmbPickerCssHeight(container.querySelector?.(".scene-load-bar"), 42);
   const mainHeight = hmbPickerMainGridRequiredHeight(container);
   const picker = container.querySelector?.(".hmbvp");
-  const borders = hmbPickerComputedNumber(picker, "borderTopWidth", 1) + hmbPickerComputedNumber(picker, "borderBottomWidth", 1);
+  const borders = hmbPickerBorderHeight(picker);
   return Math.max(
     HMB_PICKER_CONTENT_FALLBACK_HEIGHT,
     Math.ceil(headerHeight + sceneLoadHeight + mainHeight + borders),
@@ -12746,10 +12748,13 @@ export function hmbSyncVideoPickerHostMeasurement(container, value, expanded = f
   if (!shell) return 0;
   const record = hmbVideoPickerHostMeasurementRecord(shell, false);
   if (!record?.controllers?.size) return 0;
+  const measurementHeight = expanded === true
+    ? HMB_VIDEO_PICKER_EXPANDED_MEASUREMENT_HEIGHT
+    : hmbVideoPickerCompactMeasurementHeight(value);
   let updated = 0;
   for (const controller of record.controllers) {
     try {
-      controller({ value }, expanded === true);
+      controller({ value }, expanded === true, measurementHeight);
       updated += 1;
     } catch (_error) {}
   }
@@ -12790,27 +12795,29 @@ export function hmbMountVideoPickerHostMeasurement(container, props = {}, option
   const cancelFrame = typeof cancelAnimationFrame === "function"
     ? cancelAnimationFrame
     : (handle) => clearTimeout(handle);
-  const applyMeasurement = (nextProps = latestProps, forcedExpanded = null) => {
+  const applyMeasurement = (nextProps = latestProps, forcedExpanded = null, measuredHeight = null) => {
     if (nextProps && typeof nextProps === "object") latestProps = nextProps;
     if (!placeholder?.style) return HMB_VIDEO_PICKER_COMPACT_ONE_SHOT_CONTENT_HEIGHT;
-    const nextRuntimeId = clean(
-      hmbPickerStateFromProps(latestProps).runtime_instance_id,
-    );
+    const value = hmbPickerStateFromProps(latestProps);
+    const nextRuntimeId = clean(value?.runtime_instance_id);
     hmbBindVideoPickerRuntimeIdentity(container, nextRuntimeId);
     const storedViewMode = hmbVideoPickerStoredViewMode(container);
     const expanded = typeof forcedExpanded === "boolean"
       ? forcedExpanded
       : storedViewMode === true;
-    const measurementHeight = expanded
+    const measurementHeight = measuredHeight ?? (expanded
       ? HMB_VIDEO_PICKER_EXPANDED_MEASUREMENT_HEIGHT
-      : hmbVideoPickerCompactMeasurementHeight(hmbPickerStateFromProps(latestProps));
+      : hmbVideoPickerCompactMeasurementHeight(value));
     const pixels = `${measurementHeight}px`;
     hmbSetPickerStyleIfChanged(placeholder, "height", pixels);
     hmbSetPickerStyleIfChanged(placeholder, "min-height", pixels);
     hmbSetPickerStyleIfChanged(placeholder, "max-height", pixels);
     hmbSetPickerStyleIfChanged(placeholder, "overflow", "hidden");
     hmbSetPickerStyleIfChanged(placeholder, "box-sizing", "border-box");
-    placeholder.setAttribute?.("data-hmb-video-picker-measurement-height", String(measurementHeight));
+    const heightAttribute = "data-hmb-video-picker-measurement-height";
+    if (placeholder.getAttribute?.(heightAttribute) !== String(measurementHeight)) {
+      placeholder.setAttribute?.(heightAttribute, String(measurementHeight));
+    }
     return measurementHeight;
   };
   const measurementRecord = hmbVideoPickerHostMeasurementRecord(shell, true);

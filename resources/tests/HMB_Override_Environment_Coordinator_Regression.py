@@ -274,6 +274,9 @@ class NativeEditorCoordinator(unittest.TestCase):
         self.ns['_HMB_NATIVE_EDITOR_STATE_MODULE']+='_'+self.root.parents[3].name.replace('-','_')
         self.addCleanup(lambda:sys.modules.pop(self.ns['_HMB_NATIVE_EDITOR_STATE_MODULE'],None))
         self.ns['_hmb_native_editor_documents_path']=lambda:self.documents
+        if 'GRIPTAPE_NODES_EDITOR_DIST' in os.environ:
+            previous_editor_dist = os.environ.pop('GRIPTAPE_NODES_EDITOR_DIST')
+            self.addCleanup(os.environ.__setitem__, 'GRIPTAPE_NODES_EDITOR_DIST', previous_editor_dist)
         # Default worker identity models an already-matching editor. Individual
         # tests below exercise the real fingerprint reader and file races.
         self.runtime=('private/editor.js','e'*64,'a'*64)
@@ -386,29 +389,38 @@ class NativeEditorCoordinator(unittest.TestCase):
     def test_embedded_release_pairs_are_current_only_after_matching_cli_and_disk_readback(self):
         release=self.copy_release_support()
         adapter=runpy.run_path(str(ROOT/'tools/restore_rodong_local_editor.py'))
-        # SHA-256 of each official wheel's entry after entry_for_overlay.
-        expected={
-            'EDITOR_1300':'4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7',
-            'EDITOR_1302':'40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3',
-            'EDITOR_1303':'d56c71b816614e15afbc93f3b8a0adad728858c04020b270647dd0ddcf4c13ab',
-            'EDITOR_1320':'bac213ed9a19d91cc5858e6c73ae6e99d4dbfdc7f20356dc894c59460ab6d92d'}
+        # The historical approved overlays keep their own entry and bundle pair.
+        expected = (
+            ('EDITOR_1300', '4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7',
+             '264d321cc609569da6ee379bb5ec5421f8d477dee761ef00c7a5489058ef03ff'),
+            ('EDITOR_1302', '40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3',
+             '4eb3cefceb329fd00da278cc6f9129235a5904f912759ae03c5b27819c25b862'),
+            ('EDITOR_1303', 'd56c71b816614e15afbc93f3b8a0adad728858c04020b270647dd0ddcf4c13ab',
+             '70c5bbe168ef614eb5a048c3470236de3862f1541c69b7349ca2d5528bd5068f'),
+            ('EDITOR_1320', 'bac213ed9a19d91cc5858e6c73ae6e99d4dbfdc7f20356dc894c59460ab6d92d',
+             '6ac6fc46972d7868266589bd024db1794bc24d4e9997a515ba0372e2de09a954'),
+            ('EDITOR_1320', '7e371d960aed78e9b3e48887cba91bed151020a26f944ad69e3dd452f30cbd7c',
+             adapter['EDITOR_1320'].overlay_digest),
+            ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
+             adapter['EDITOR_1330'].overlay_digest),
+        )
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
-            {(entry,adapter[name].overlay_digest) for name,entry in expected.items()})
+            {(entry, overlay) for _, entry, overlay in expected})
         child=self.child_function()
         process=mock.Mock(returncode=0)
         process.poll.return_value=0
         assets=self.root/'griptape_nodes_editor_dist/editor/assets'
         with mock.patch.object(subprocess,'Popen',return_value=process):
-            for name,entry in expected.items():
+            for name, entry, overlay in expected:
                 profile=adapter[name]
-                target=str(assets/profile.overlay)
-                disk=(target,entry,profile.overlay_digest)
+                target=str(assets/f'index-hmb-rodong-{overlay[:16]}.js')
+                disk=(target,entry,overlay)
                 for status in ('applied','current'):
                     with self.subTest(profile=name,status=status):
                         self.ns['_hmb_native_editor_state']().jobs.clear()
                         self.runtime=(str(assets/profile.bundle),profile.entry_digest,profile.stock_digest) if status=='applied' else disk
                         reply=dict(self.reply(status),target=target,entry_candidate_sha256=entry,
-                            candidate_sha256=profile.overlay_digest,source_profile='reviewed-adapter')
+                            candidate_sha256=overlay,source_profile='reviewed-adapter')
                         def receive(*,timeout):
                             self.runtime=disk
                             return json.dumps(reply).encode(),None
@@ -416,7 +428,7 @@ class NativeEditorCoordinator(unittest.TestCase):
                         self.run_coordinator()
                         self.assertEqual(self.settled()['status'],status)
                 self.ns['_hmb_native_editor_state']().jobs.clear()
-                self.runtime=(target,'0'*64,profile.overlay_digest)
+                self.runtime=(target,'0'*64,overlay)
                 process.communicate.side_effect=None
                 process.communicate.return_value=json.dumps(reply).encode(),None
                 self.run_coordinator()
@@ -427,7 +439,7 @@ class NativeEditorCoordinator(unittest.TestCase):
                     self.assertEqual(self.run_coordinator()['status'],'current')
             old_pair=('2fa27383826cec99c81d4784643aa658d5ab797821cd7410ab84406540c7a586',
                 '6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f')
-            for html,js in (old_pair,(old_pair[0],profile.overlay_digest),(entry,old_pair[1])):
+            for html,js in (old_pair,(old_pair[0],overlay),(entry,old_pair[1])):
                 self.runtime=(target,html,js)
                 process.communicate.return_value=json.dumps(dict(reply,entry_candidate_sha256=html,candidate_sha256=js)).encode(),None
                 with self.assertRaisesRegex(ValueError,'native_update_success_unverified'):
@@ -538,6 +550,36 @@ class NativeEditorCoordinator(unittest.TestCase):
             html.write_text('<script src="./assets/index-first.js"></script><script src="./assets/index-second.js"></script>')
             with self.assertRaisesRegex(ValueError,'ambiguous'):
                 self.ns['_hmb_native_editor_runtime_fingerprint']()
+
+    def test_external_editor_override_uses_its_own_hashes_and_never_patches_vendor(self):
+        node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                    and n.name == '_hmb_native_editor_runtime_fingerprint')
+        exec(compile(ast.Module([node], []), str(SOURCE), 'exec'), self.ns)
+        dist = self.root / 'approved-dist'
+        editor = dist / 'editor'
+        assets = editor / 'assets'
+        assets.mkdir(parents=True)
+        (dist / 'local-parent').mkdir()
+        bundle = assets / 'index-reviewed.js'
+        bundle.write_bytes(b'reviewed overlay fixture')
+        entry = editor / 'index-editor.html'
+        entry.write_bytes(b'<script src="./assets/index-reviewed.js"></script>')
+        reviewed = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for path in (entry, bundle))
+        self.ns['_HMB_EDITOR_0130_OUTPUTS'] = {reviewed}
+        with mock.patch.dict(os.environ, {'GRIPTAPE_NODES_EDITOR_DIST': str(dist)}):
+            self.assertEqual(self.ns['_hmb_native_editor_runtime_fingerprint'](), (str(bundle), *reviewed))
+            result = self.run_coordinator()
+            self.assertEqual(result['reason'], 'reviewed_external_editor')
+            self.assertTrue(result['disk_ready'])
+            self.assertFalse(result['renderer_verified'])
+            bundle.write_bytes(b'unknown external overlay fixture')
+            result = self.run_coordinator()
+            self.assertEqual(result['reason'], 'external_editor_requires_repair')
+            self.assertFalse(result['disk_ready'])
+            (dist / 'local-parent').rmdir()
+            result = self.run_coordinator()
+            self.assertEqual(result['reason'], 'external_editor_distribution_incomplete')
+        self.assertFalse(self.calls)
     def test_late_old_generation_cannot_replace_new_engine_status(self):
         entered=threading.Event();release=threading.Event();old_owner=self.owner
         def child(*args):

@@ -1,6 +1,7 @@
 """Initial catalog reuse and bounded thumbnail work, without application/network IO."""
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import importlib.util
@@ -171,6 +172,113 @@ class FirstPaintRegression(unittest.TestCase):
             self.assertEqual(selected["assets"][0][field], before["assets"][0][field])
         self.assertEqual(self.manifest.read_bytes(), manifest_bytes)
         self.assertFalse((self.project / "add").exists(), "Catalog reopen leaves the unused default Add destination virtual")
+
+    def test_startup_warms_local_roster_and_thumbnails_before_share_read(self):
+        library._write_catalog_index(self.state)
+        signature = self.state["assets"][0]["media_signature"]
+        library._write_persistent_thumbnail_cache(signature, b"cached", "webp", 1, 1)
+        entered, release = threading.Event(), threading.Event()
+
+        def held_roster(_):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Held shared roster was not released")
+            return {"catalog_root": self.catalog.as_posix(), "projects": self.state["projects"]}
+
+        driver = type("LocalDriver", (), {"create_signed_download_url": lambda _, path: f"memory://{path.name}"})()
+        with patch.object(library, "DEFAULT_PROJECTS_ROOT", self.catalog), \
+             patch.dict(library._WARM_PROJECT_LIST, clear=True), \
+             patch.dict(library._LOCAL_CATALOG_PREVIEWS, clear=True), \
+             patch.object(library, "_discover_shared_image_projects", side_effect=held_roster), \
+             patch.object(library, "_scan_project_assets", side_effect=AssertionError("Opened shared source")), \
+             patch.object(library, "_local_thumbnail_storage_driver", return_value=driver):
+            worker = library.HMBImageAssetLibrary.start_catalog_warmup(threading.Event())
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(library._WARM_PROJECT_LIST["projects"], self.state["projects"])
+                with patch.object(library, "_read_local_index_json", wraps=library._read_local_index_json) as read:
+                    view = library._read_local_catalog_snapshot(self.project, self.state)
+                    self.assertEqual(read.call_count, 1, "Warm reads should only recheck the local identity lookup")
+                library._attach_published_catalog_thumbnails(view)
+                self.assertEqual(view["assets"][0]["thumbnail_url"], f"memory://{signature}.webp")
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+
+    def test_project_switch_publishes_target_preview_before_blocked_authority(self):
+        other = self.catalog / "Other" / "Ai_Ct_image"
+        other.mkdir(parents=True)
+        (other / "Other.png").write_bytes(b"second project fixture")
+        identity_dir = other / ".json"
+        identity_dir.mkdir()
+        (identity_dir / "hmb_image_assets.json").write_text(json.dumps({
+            "schema": "hmb-image-assets", "version": 1, "project_cache_uid": "hmbpc1:" + "2" * 32,
+            "assets": [{"path": "Other.png", "asset_id": "Other", "image_name": "Other"}],
+        }), encoding="utf-8")
+        roster = library._discover_project_catalog(self.catalog)["projects"]
+        target = library._merge_scan_with_state(library._scan_project_assets(other), {
+            "catalog_root": self.catalog.as_posix(), "projects": roster,
+        })
+        library._write_catalog_index(target)
+        # Match the backend's compact project picker request: changed path,
+        # outgoing catalog identities and assets carried by the accepted state.
+        candidate = {**self.state, "project_root": other.as_posix(), "projects": roster}
+        self.assertIsNone(library._read_local_catalog_snapshot(other, candidate))
+        release = threading.Event()
+
+        class ScanOwner:
+            _ensure_scan_runtime_state = library.HMBImageAssetLibrary._ensure_scan_runtime_state
+            _schedule_catalog_scan = library.HMBImageAssetLibrary._schedule_catalog_scan
+
+            def __init__(self):
+                self.state = candidate
+                self.preview = asyncio.Event()
+                self.completed = asyncio.Event()
+
+            def _current_state(self):
+                return self.state
+
+            def _scan_owner_is_current(self):
+                return True
+
+            def _publish_state(self, state, *, preserve_outputs=False, **kwargs):
+                self.state = state
+                if preserve_outputs and not state["scan_busy"]:
+                    self.preview.set()
+                return state
+
+            def _publish_completed_catalog_scan(self, state, _key):
+                self.state = state
+                self.completed.set()
+                return state
+
+        def held_scan():
+            if not release.wait(5):
+                raise TimeoutError("Held shared verification was not released")
+            return target
+
+        async def check():
+            owner = ScanOwner()
+            acknowledgement = owner._schedule_catalog_scan("project:fixture", candidate, held_scan, candidate_normalized=True)
+            self.assertTrue(acknowledgement["scan_busy"])
+            try:
+                await asyncio.wait_for(owner.preview.wait(), 5)
+                self.assertFalse(owner.completed.is_set())
+                self.assertEqual(owner.state["project_cache_uid"], target["project_cache_uid"])
+                self.assertEqual([row["relative_path"] for row in owner.state["assets"]], ["Other.png"])
+                self.assertFalse(owner.state["assets"][0]["selected"])
+            finally:
+                release.set()
+            await asyncio.wait_for(owner.completed.wait(), 5)
+            self.assertEqual(owner.state["project_uid"], target["project_uid"])
+
+        with patch.dict(library._CATALOG_READS, clear=True):
+            asyncio.run(check())
+        with patch.object(library, "_read_verified_image_catalog", side_effect=PermissionError("Offline share")):
+            offline = library._select_catalog_project(candidate, other)
+        self.assertEqual(offline["project_cache_uid"], target["project_cache_uid"])
+        self.assertEqual([row["relative_path"] for row in offline["assets"]], ["Other.png"])
 
     def test_changed_folder_index_falls_back_to_scan(self):
         library._write_catalog_index(self.state)

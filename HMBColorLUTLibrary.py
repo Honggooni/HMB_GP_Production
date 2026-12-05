@@ -33,7 +33,10 @@ from _hmb_node_controls import (
 from _hmb_color_lut import CODEC_EXTENSIONS, default_settings, normalize_settings, normalize_audio_mix, probe_source, export_video, write_cube
 from _hmb_color_lut import UnsupportedGrade, make_mov_preview
 from _hmb_deletion_guard import hmb_binding_mutation
-from _hmb_project import project_display_name
+from _hmb_project import (
+    PRODUCTION_PROJECTS_ROOT, local_original_preview_url, project_display_name,
+    relocate_production_projects_path, resolve_project_drive_path,
+)
 
 UI = "HMB_COLOR_LUT_UI_STATE"
 COMMAND = "HMB_COLOR_LUT_COMMAND"
@@ -539,10 +542,21 @@ def _output(value: Any) -> dict[str, Any]:
 
 def _media_url(path: Path) -> str:
     from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-    base = str(GriptapeNodes.StaticFilesManager().static_server_base_url).rstrip("/")
-    raw = str(path.resolve())
+    files = GriptapeNodes.StaticFilesManager()
+    resolved = resolve_project_drive_path(path, strict=True)
+    details = resolved.stat()
+    if resolved.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)):
+        url = local_original_preview_url(getattr(files, "storage_driver", None), resolved, details)
+        if url:
+            return url
+    base = str(files.static_server_base_url).rstrip("/")
+    raw = str(resolved)
     external = raw if raw.startswith("\\\\") else raw.replace("\\", "/").lstrip("/")
-    return f"{base}/external/{quote(external, safe='/:')}?v={path.stat().st_mtime_ns}"
+    return f"{base}/external/{quote(external, safe='/:')}?v={details.st_mtime_ns}"
+
+
+def _same_media_path(left: Any, right: Any) -> bool:
+    return relocate_production_projects_path(left) == relocate_production_projects_path(right)
 
 
 def _browse() -> str:
@@ -574,9 +588,9 @@ def _workflow_data_directory() -> Path:
         workflow = WorkflowRegistry.get_workflow_by_name(context.get_current_workflow_name())
         if workflow.file_path:
             path = Path(workflow.file_path)
-            return (path if path.is_absolute() else workspace / path).resolve().parent / "data"
+            return resolve_project_drive_path(path if path.is_absolute() else workspace / path).parent / "data"
     # A new unsaved canvas has no file yet; use Griptape's configured save root.
-    return workspace.resolve() / "data"
+    return resolve_project_drive_path(workspace) / "data"
 
 
 class HMBColorLUTLibrary(DataNode):
@@ -1460,7 +1474,7 @@ class HMBColorLUTLibrary(DataNode):
         """Private durable receipt, never accepted from browser state."""
         if state["shot"].get("shot_uuid"):
             self._upload_graph_context(state)
-        path = Path(result["path"]).resolve()
+        path = resolve_project_drive_path(Path(result["path"]))
         info = path.stat()
         captured = state.get("_usage_export")
         artifact = captured.get("artifact") if isinstance(captured, dict) else None
@@ -1489,20 +1503,20 @@ class HMBColorLUTLibrary(DataNode):
         proof = _read_upload_receipt(str(result.get("web_export_proof") or "")) if result.get("web_export_proof") else {}
         if proof.get("schema") != "hmb-color-lut-local-export-v1" or _digest(proof) != result.get("web_export_proof"):
             raise ValueError("현재 설정으로 최종 출력한 보정 영상이 필요합니다.")
-        if proof.get("path") != result.get("path"):
+        if not _same_media_path(proof.get("path"), result.get("path")):
             raise ValueError("보정 영상 경로가 변경되었습니다.")
         if proof.get("sound_contract_sha256"):
             current_sound = state.get("_sound_snapshot") if isinstance(state.get("_sound_snapshot"), dict) else self._capture_sound_snapshot(state)
             if proof["sound_contract_sha256"] != _digest(current_sound):
                 raise ValueError("Sound direction changed. Export a new video before uploading.")
-        path = Path(proof["path"]).resolve()
+        path = resolve_project_drive_path(Path(proof["path"]))
         info = path.stat()
         if (proof.get("schema") != "hmb-color-lut-local-export-v1" or _digest(proof) != result.get("web_export_proof")
                 or proof.get("settings") != normalize_settings(state["settings"])
                 or proof.get("audio_mix", normalize_audio_mix({})) != _audio_mix_identity(state)
                 or ("output" in proof and proof["output"] != _output(state["output"]))
                 or proof.get("source_identity") != list(_source_identity(state["source"]))
-                or proof.get("selection") != _export_selection(state) or proof.get("path") != str(path)
+                or proof.get("selection") != _export_selection(state) or not _same_media_path(proof.get("path"), path)
                 or proof.get("size") != info.st_size or proof.get("mtime_ns") != info.st_mtime_ns
                 or (recheck_file and proof.get("sha256") != _file_digest(path))):
             raise ValueError("현재 설정으로 최종 출력한 보정 영상이 필요합니다.")
@@ -1512,7 +1526,7 @@ class HMBColorLUTLibrary(DataNode):
                                 artifact: str = "export") -> dict[str, Any]:
         context = self._upload_source_context(state)
         if artifact == "source":
-            path = Path(state["source"]["path"]).resolve()
+            path = resolve_project_drive_path(Path(state["source"]["path"]))
             info = path.stat()
             cache_key = (str(path), info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino)
             with self._lock:
@@ -1527,7 +1541,7 @@ class HMBColorLUTLibrary(DataNode):
             proof = {**facts, "settings": default_settings()}
         elif artifact == "export":
             proof = self._export_upload_proof(state, recheck_file=recheck_file)
-            path = Path(proof["path"])
+            path = resolve_project_drive_path(Path(proof["path"]))
             info = path.stat()
         else:
             raise ValueError("Unknown upload artifact.")
@@ -2387,7 +2401,7 @@ class HMBColorLUTLibrary(DataNode):
                         if Path(path).suffix.lower() != ".mov":
                             raise
                         info = exc.media
-                    media = Path(str(info.get("path") or path)).resolve()
+                    media = resolve_project_drive_path(Path(str(info.get("path") or path)))
                     source = {**snap, **info, "_reference_path": str(snap.get("_reference_path") or path),
                               "path": str(media), "url": "", "name": media.name,
                               "fps": float(info.get("frame_rate") or info.get("fps") or 0),
@@ -2396,9 +2410,10 @@ class HMBColorLUTLibrary(DataNode):
                         if token != self._source_token or self._hmb_node_deleted:
                             continue
                         result = copy.deepcopy(self._hmb_color_lut_state["result"])
-                    if result.get("path") and result.get("source_path") != source["path"]:
+                    same_source = _same_media_path(result.get("source_path"), source["path"])
+                    if result.get("path") and not same_source:
                         raise ValueError("The saved Color LUT video does not belong to this source.")
-                    restored = bool(result.get("path") and result.get("source_path") == source["path"]
+                    restored = bool(result.get("path") and same_source
                                     and Path(result["path"]).suffix.lower() != ".cube")
                     if restored:
                         # A saved path or existing filename is not proof of a

@@ -41,6 +41,10 @@ from PIL import Image
 
 from _hmb_image_bash_render import render_scene
 from _hmb_image_bash_state import sync_scene, scene_fingerprint, validate_png_bytes
+from _hmb_project import (
+    PRODUCTION_PROJECTS_ROOT, local_original_preview_url, relocate_production_projects_path,
+    resolve_project_drive_path,
+)
 
 CONTEXT_SCHEMA = "hmb-image-bash-inputs-v1"
 RECEIPT_SCHEMA = "hmb-image-bash-apply-v1"
@@ -350,13 +354,45 @@ def _flatten(value: Any) -> list:
     return [value]
 
 
+def _bash_mapped_path(value: Any) -> str:
+    """Retain the approved drive for originals without altering other SDK values."""
+    from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+
+    authored = str(value)
+    mapped = relocate_production_projects_path(strip_windows_long_path_prefix(authored))
+    return mapped if Path(mapped).is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)) else authored
+
+
+def _bash_download_url(driver: Any, path: Path) -> str:
+    mapped = Path(_bash_mapped_path(path))
+    if not mapped.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)):
+        return driver.create_signed_download_url(path)
+    resolved = resolve_project_drive_path(mapped, strict=True)
+    if not resolved.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)) or not resolved.is_file():
+        raise ValueError("Image Bash 원본 이미지의 실제 프로젝트 경로를 확인하세요.")
+    # Image Bash serializes these URLs into SDK File inputs as well as the
+    # editor document. The native static-file resolver expects raw path text.
+    url = local_original_preview_url(driver, resolved, resolved.stat(), encode_path=False)
+    if not url:
+        raise ValueError("Image Bash 원본을 제공할 로컬 파일 서비스를 확인하세요.")
+    return url
+
+
 def _read_bytes(url: str) -> bytes:
     if url.startswith("data:"):
         header, encoded = url.split(",", 1)
         if ";base64" not in header:
             raise ValueError("Only base64 image data URLs are supported.")
         return base64.b64decode(encoded, validate=True)
-    return File(url).read_bytes()
+    file = File(_bash_mapped_path(url))
+    if url.startswith(("http://localhost:", "https://localhost:")):
+        from griptape_nodes.files.drivers.static_server_file_driver import StaticServerFileDriver
+
+        if type(_snapshot_driver(file)) is StaticServerFileDriver:
+            resolved = _bash_mapped_path(file.resolve())
+            if Path(resolved).is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)):
+                file = File(resolved)
+    return file.read_bytes()
 
 
 def _busy(node: Any) -> bool:
@@ -1158,7 +1194,7 @@ class HMBImageBash(DataNode):
                 driver = GriptapeNodes.StaticFilesManager().storage_driver
                 if not isinstance(driver, LocalStorageDriver):
                     raise ValueError("ImageAsset 원본을 제공할 로컬 파일 서비스를 확인하세요.")
-                record["url"] = driver.create_signed_download_url(Path(File(url).resolve()))
+                record["url"] = _bash_download_url(driver, Path(File(_bash_mapped_path(url)).resolve()))
         return editor_records
 
     def _sync_metadata_with_input_images(self, *, force_draft: bool = False) -> None:
@@ -1766,7 +1802,7 @@ class HMBImageBash(DataNode):
             file = File(url)
             if type(_snapshot_driver(file)) not in {LocalFileDriver, StaticServerFileDriver}:
                 return None
-            resolved = file.resolve()
+            resolved = _bash_mapped_path(file.resolve())
             if urlparse(resolved).scheme in {"http", "https"}:
                 return None
             paths[url] = resolved
@@ -1995,7 +2031,7 @@ class HMBImageBash(DataNode):
                     try:
                         _raw, expected = self._verify_apply(project, self._records())
                         if (cached.get("key") == self._output_key(project, expected)
-                                and validate_png_bytes(File(cached["path"]).read_bytes()) == expected):
+                                and validate_png_bytes(File(_bash_mapped_path(cached["path"])).read_bytes()) == expected):
                             self._adopt_verified_saved_editor_scope(project, self._records())
                             if self._hmb_output_pending:
                                 output = self.parameter_output_values.get("output_image")
@@ -2211,7 +2247,7 @@ class HMBImageBash(DataNode):
         # the original driver policy. Never call a custom SDK driver in a worker.
         _raw, expected = self._verify_apply(project, records)
         try:
-            actual = validate_png_bytes(File(path).read_bytes())
+            actual = validate_png_bytes(File(_bash_mapped_path(path)).read_bytes())
         except Exception:
             self._status("저장된 Apply 파일을 찾을 수 없습니다 · 다시 Apply하세요")
             return
@@ -2374,7 +2410,7 @@ class HMBImageBash(DataNode):
             return False
         if self._hmb_node_deleted:
             return False
-        value = ImageUrlArtifact(value=driver.create_signed_download_url(Path(File(path).resolve())))
+        value = ImageUrlArtifact(value=_bash_download_url(driver, Path(File(_bash_mapped_path(path)).resolve())))
         # Resolving/signing stays on the host and can re-enter its request
         # hooks. The async result must still own the exact current lease.
         if self._hmb_node_deleted or (guard is not None and not guard()):
@@ -2499,21 +2535,22 @@ class HMBImageBash(DataNode):
         saved = None
         if isinstance(cached, dict) and cached.get("key") == key:
             try:
-                candidate = File(cached["path"])
+                candidate = File(_bash_mapped_path(cached["path"]))
                 if validate_png_bytes(candidate.read_bytes()) == expected:
                     saved = candidate
             except Exception:
                 pass
         if saved is None:
             result = GriptapeNodes.handle_request(WriteFileRequest(
-                file_path=configured._file_path, content=raw,
+                file_path=_bash_mapped_path(configured._file_path) if isinstance(configured._file_path, str)
+                else configured._file_path, content=raw,
                 existing_file_policy=destination._existing_file_policy,
                 append=destination._append, create_parents=destination._create_parents,
                 coerce_extension_to_match_bytes=destination._coerce_extension_to_match_bytes,
                 file_metadata=configured._build_file_metadata(), skip_metadata_injection=True))
             if not result.succeeded():
                 raise ValueError("Apply PNG 저장 실패: " + str(result.result_details))
-            saved = File(str(result.final_file_path))
+            saved = File(_bash_mapped_path(result.final_file_path))
         actual = validate_png_bytes(saved.read_bytes())
         if actual != expected:
             raise ValueError("Run 저장 이미지와 검증한 PNG가 다릅니다.")
@@ -2535,14 +2572,14 @@ class HMBImageBash(DataNode):
         previous_output = self.parameter_output_values.get("output_image")
         if (isinstance(cached, dict) and cached.get("key") == key and previous_output is not None):
             try:
-                if Path(File(_url(previous_output)).resolve()) == Path(saved.resolve()):
+                if Path(_bash_mapped_path(File(_url(previous_output)).resolve())) == Path(_bash_mapped_path(saved.resolve())):
                     if self._hmb_output_pending:
                         self._hmb_output_pending = not self._propagate_output(previous_output, self._hmb_output_generation)
                         self._status("Apply 저장 완료 · 연결된 입력이 사용 가능해지면 Run으로 다시 전달하세요" if self._hmb_output_pending else "Apply 저장 및 이미지 출력 완료")
                     return
             except Exception:
                 pass
-        result = ImageUrlArtifact(value=driver.create_signed_download_url(Path(saved.resolve())))
+        result = ImageUrlArtifact(value=_bash_download_url(driver, Path(saved.resolve())))
         proof = {"schema": "hmb-image-bash-run-v1", **actual,
                  "apply_pixel_equal": exact_apply, "output": saved.location}
         self.set_parameter_value("HMB_BASH_VERIFICATION", proof)

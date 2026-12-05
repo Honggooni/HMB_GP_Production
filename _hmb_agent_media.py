@@ -20,6 +20,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from _hmb_project import relocate_production_projects_path
+
 MAX_ATTACHMENTS = 8
 MAX_IMAGE_ATTACHMENTS = 4
 # The Prompt admits up to 50 image rows. Generator applies its model's
@@ -269,6 +271,8 @@ def _source(value: Any, kind: str, *, allow_verified_network: bool = False,
         raise ValueError("nonlocal")
     if text.startswith(("\\\\", "//")) and not allow_verified_network:
         raise ValueError("nonlocal")
+    if allow_verified_network:
+        text = relocate_production_projects_path(text)
     try:
         from griptape_nodes.files.file import File
         text = str(File(text).resolve())
@@ -277,6 +281,9 @@ def _source(value: Any, kind: str, *, allow_verified_network: bool = False,
         # reinterpret a project-relative path against the engine working dir.
         if not Path(text).is_absolute():
             raise ValueError("unavailable") from None
+    if allow_verified_network:
+        # The SDK may return the mapped drive's physical share spelling.
+        text = relocate_production_projects_path(text)
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text) or text.startswith(("data:", "asset:")) or (
             text.startswith(("\\\\", "//")) and not allow_verified_network):
         raise ValueError("nonlocal")

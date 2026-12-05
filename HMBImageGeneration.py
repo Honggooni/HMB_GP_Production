@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import threading
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from griptape.artifacts import ImageUrlArtifact
@@ -58,6 +58,7 @@ from _hmb_image_generation import (
     GOOGLE_NATIVE_CONTRACT, NANO_BANANA_21_ID, image_job_failure_message,
 )
 from _hmb_node_controls import create_image_canvas_loader
+from _hmb_project import local_original_preview_url, relocate_production_projects_path, resolve_project_drive_path
 
 logger = logging.getLogger(__name__)
 _CHECKPOINT_SCHEMA = "hmb-personal-image-checkpoint-v1"
@@ -277,40 +278,22 @@ class HMBImageGeneration(SuccessFailureNode):
             return artifact
         try:
             from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-            from griptape_nodes.files.path_utils import canonicalize_to_posix, strip_windows_long_path_prefix
+            from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
 
             driver = self.engine.static_files_manager.storage_driver
             if not isinstance(driver, LocalStorageDriver):
                 return artifact  # Never publish personal media to a cloud driver.
-            path = Path(File(source).resolve()).resolve()
+            resolved = strip_windows_long_path_prefix(File(relocate_production_projects_path(source)).resolve())
+            path = resolve_project_drive_path(Path(resolved), strict=True)
             if not path.is_file():
                 return artifact
             identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size,
                                      stat.st_mtime_ns, stat.st_ctime_ns)
-            before = identity(path.stat())
-            url = driver.create_signed_download_url(path)
-            base = urlsplit(driver.base_url)
-            if (base.scheme not in {"http", "https"}
-                    or base.hostname not in {"localhost", "127.0.0.1", "::1"}
-                    or base.username or base.password or base.query or base.fragment
-                    or before != identity(path.stat()) or self._deleted):
+            details = path.stat()
+            before = identity(details)
+            url = local_original_preview_url(driver, path, details)
+            if not url or before != identity(path.stat()) or self._deleted:
                 return artifact
-            absolute = Path(strip_windows_long_path_prefix(path))
-            workspace = Path(strip_windows_long_path_prefix(driver.workspace_directory)).resolve()
-            try:
-                display_path = f"{base.path}/{absolute.relative_to(workspace).as_posix()}"
-            except ValueError:
-                external = canonicalize_to_posix(str(absolute)).removeprefix("/")
-                display_path = f"{base.path.rsplit('/workspace', 1)[0]}/external/{external}"
-            expected = base._replace(path=display_path).geturl()
-            if not url.startswith(expected):
-                return artifact
-            version = url[len(expected):]
-            if re.fullmatch(r"\?v=[A-Za-z0-9_-]{1,128}", version) is None:
-                return artifact
-            # Encode literal %, #, ?, spaces and Unicode as filename content,
-            # after proving the driver's exact original-file route.
-            url = base._replace(path=quote(display_path, safe="/:"), query=version[1:]).geturl()
             key = (id(artifact), source, before, url)
             cache = getattr(self, "_local_image_display_cache", None)
             if not isinstance(cache, dict):

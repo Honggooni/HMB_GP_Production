@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+from hashlib import blake2b
+from os import stat_result
 from pathlib import Path
 import re
 import unicodedata
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 
 PRODUCTION_PROJECTS_ROOT = "P:/projects"
@@ -35,6 +37,12 @@ def relocate_production_projects_path(value: Any) -> str:
         path = f"//{parsed.netloc}{unquote(parsed.path)}" if parsed.netloc else unquote(parsed.path)
         if re.match(r"^/[A-Za-z]:/", path):
             path = path[1:]
+    # Native Windows file APIs can persist their extended spelling. Strip it
+    # only after the resulting path matches one of the known roots below.
+    if path.casefold().startswith("//?/unc/"):
+        path = "//" + path[8:]
+    elif path.startswith("//?/"):
+        path = path[4:]
     if any(part in (".", "..") for part in path.split("/")):
         return text
     key = path.casefold()
@@ -67,6 +75,50 @@ def resolve_project_drive_path(path: Path, *, strict: bool = False) -> Path:
             # the caller can reject an out-of-bound path.
             return resolved
     return resolved
+
+
+def local_original_preview_url(
+    driver: Any, path: Path, details: stat_result, *, encode_path: bool = True,
+) -> str:
+    """Encode the native local download route without changing the file output."""
+    from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
+    from griptape_nodes.files.path_utils import canonicalize_to_posix, strip_windows_long_path_prefix
+
+    if not isinstance(driver, LocalStorageDriver):
+        return ""
+    base = urlsplit(driver.base_url)
+    if (base.scheme not in {"http", "https"} or base.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or base.username or base.password or base.query or base.fragment):
+        return ""
+    absolute = Path(strip_windows_long_path_prefix(path))
+    if not absolute.is_absolute() or ".." in absolute.parts:
+        return ""
+    if absolute.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)):
+        # The SDK signs the resolved UNC spelling of a mapped drive. The
+        # verified original and the local static route both support the drive
+        # spelling, so reuse the SDK's stat-based cache version without a
+        # second SMB resolve/stat or sending the physical UNC to the browser.
+        display_path = f"{base.path.rsplit('/workspace', 1)[0]}/external/{absolute.as_posix()}"
+        identity = f"{details.st_ino}:{details.st_size}:{details.st_mtime_ns}"
+        version = blake2b(identity.encode("ascii"), digest_size=8).hexdigest()
+        browser_path = quote(display_path, safe="/:") if encode_path else display_path
+        return base._replace(path=browser_path, query=f"v={version}").geturl()
+    workspace = Path(strip_windows_long_path_prefix(driver.workspace_directory)).resolve()
+    try:
+        display_path = f"{base.path}/{absolute.relative_to(workspace).as_posix()}"
+    except ValueError:
+        external = canonicalize_to_posix(str(absolute)).removeprefix("/")
+        display_path = f"{base.path.rsplit('/workspace', 1)[0]}/external/{external}"
+    native_url = driver.create_signed_download_url(path)
+    expected = base._replace(path=display_path).geturl()
+    if not native_url.startswith(expected):
+        return ""
+    version = native_url[len(expected):]
+    if re.fullmatch(r"\?v=[A-Za-z0-9_-]{1,128}", version) is None:
+        return ""
+    browser_path = quote(display_path, safe="/:") if encode_path else display_path
+    return base._replace(path=browser_path, query=version[1:]).geturl()
+
 
 
 DEFAULT_PROJECT_ID = "superwings12"

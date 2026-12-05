@@ -61,6 +61,18 @@
       "required": true
     },
     {
+      "name": "HMB_Desktop_Recovery_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_Team_Managed_Update_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
       "name": "HMB_ImageAsset_Site_Settings_Regression.py",
       "mode": "ci",
       "coverage": "python_contract",
@@ -408,6 +420,13 @@
       "mode": "ci",
       "coverage": "host_browser",
       "required": true
+    },
+    {
+      "name": "HMB_Image_Asset_Canvas_Load_Async_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "desktop_031"
     },
     {
       "name": "HMB_Seedance_Native_Local_Preview_Replay_Host_Regression.py",

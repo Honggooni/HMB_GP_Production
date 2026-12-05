@@ -15,7 +15,8 @@ function argument(name) {
 const library = argument('--library-root') || root;
 const manifest = JSON.parse(fs.readFileSync(path.join(library, 'griptape-nodes-library.json')));
 const hidden = new Set(['HMBImageAssetThumbnailPatchBridgeWidget', 'HMBVideoPickerCommandBridgeWidget']);
-const widgets = manifest.widgets.filter(widget => !hidden.has(widget.name));
+// Canvas drops create the Image Loader without a library wheel viewport.
+const widgets = manifest.widgets.filter(widget => !hidden.has(widget.name) && widget.name !== 'HMBImageLoaderWidget');
 const explicitEditor = process.env.HMB_STOCK_EDITOR_0130_SOURCE || process.env.HMB_NATIVE_HEADER_EDITOR_SOURCE;
 const stock = explicitEditor ? fs.readFileSync(explicitEditor, 'utf8') : readNativeEditorSource(root);
 const hostClass = stock.match(/className:`(widget-container [^`]*\bnowheel)`/)?.[1];

@@ -263,7 +263,9 @@ async def exercise(engine, modules, folder, out):
                 installed_SDK_fixture_ms=dict(min=min(durations), max=max(durations), mean=sum(durations)/len(durations)))
 
             deleted = await engine.ahandle_request(DeleteNodeRequest(node_name=agent.name, broadcast_result=False))
-            assert not deleted.succeeded() and "HMB_DELETE_CONNECTED" in str(deleted.result_details)
+            assert not deleted.succeeded() and "HMB_LIBRARY_CONFIRM_REQUIRED" in str(deleted.result_details)
+            assert engine.node_manager.get_node_by_name(agent.name) is agent
+            assert authoring(nodes) == expected and edges(engine) == original_edges
             record("connected_actual_Agent_delete_denied_before_detach")
 
             # A neighbour executing a model/render makes a topology mutation

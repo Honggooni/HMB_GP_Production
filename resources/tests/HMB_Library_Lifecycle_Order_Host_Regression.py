@@ -193,7 +193,18 @@ async def scenario(engine, modules, state, order, label, replacement=None):
                 nodes[kind] = create(kind, f"Native-{kind}")
             await asyncio.sleep(.02)
         source = nodes[KINDS[0]]
-        shots = source._hmb_shot_routing_snapshot()["shots"]
+        shots = []
+        expected_shots = [row["shot_uuid"] for row in state["shot_routing"]["shots"]]
+
+        def publisher_ready():
+            nonlocal shots
+            try:
+                shots = source._hmb_shot_routing_snapshot(expected_channel_uuid=CHANNEL)["shots"]
+            except images._ImageAssetSelectionPreparing:
+                return False
+            return [row["shot_uuid"] for row in shots] == expected_shots
+
+        await settle(publisher_ready)
         def ready():
             try:
                 assert_graph(engine, flow, nodes, shots)

@@ -50,15 +50,26 @@ try{
  widget.hmbApplyExactGroupFlex(card,300);events.length=0;for(let i=0;i<30;i++)widget.hmbApplyExactGroupFlex(card,300);
  assert.deepEqual(events,[],'Unchanged group dimensions do not rewrite inline styles.');
 }finally{for(const [key,value]of Object.entries(saved)){if(value===undefined)delete globalThis[key];else globalThis[key]=value;}}
-const state=widget.normalizeState({source_sync_revision:4,ui_edit_revision:7,images:Array.from({length:50},(_,index)=>({slot:index+1,label:'Image '+index,present:true})),videos:Array.from({length:10},(_,index)=>({slot:index+1,label:'Video '+index,present:true}))});
+const archivedShot = '11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222';
+const archivedValue = JSON.stringify({text:{SCENE_CONTEXT:'Remember this inactive shot'}});
+const state=widget.normalizeState({source_sync_revision:4,ui_edit_revision:7,
+ shot_documents:{[archivedShot]:archivedValue},
+ images:Array.from({length:50},(_,index)=>({slot:index+1,label:'Image '+index,present:true})),
+ videos:Array.from({length:10},(_,index)=>({slot:index+1,label:'Video '+index,present:true}))});
 const retained={__hmbPromptCurrentSourceSyncRevision:4,__hmbPromptCurrentUiEditRevision:7,__hmbPromptLatestLocalUiEditRevision:7,__hmbPromptLatestLocalStateValue:JSON.stringify(state)};
 globalThis.__hmbPaintNormalizeCalls=0;const parsed={};
 assert.equal(widget.hmbConsumePendingPromptStateEcho(retained,{value:JSON.stringify(state)},state,parsed),false);
-assert.equal(globalThis.__hmbPaintNormalizeCalls,2,'Same-revision comparison normalizes incoming and retained snapshots once each.');
+assert.equal(globalThis.__hmbPaintNormalizeCalls,1,'Byte-identical reply needs only the incoming normalization.');
 assert.equal(parsed.state.images.length,50);assert.equal(parsed.state.videos.length,10);
 const stale=structuredClone(state);stale.images[0].label='Delayed old ownership';
 assert.equal(widget.hmbConsumePendingPromptStateEcho(retained,{value:JSON.stringify(stale)},state,{}),true);
 assert.equal(retained.__hmbPromptLastConsumedEchoWasStale,true,'Bounded normalization preserves semantic stale-echo protection.');
+const incompatibleArchive = structuredClone(state);
+incompatibleArchive.shot_documents[archivedShot] = JSON.stringify({text:{SCENE_CONTEXT:'Wrong inactive shot'}});
+assert.equal(widget.hmbConsumePendingPromptStateEcho(retained,{value:JSON.stringify(incompatibleArchive)},state,{}),true);
+assert.equal(retained.__hmbPromptLastConsumedEchoWasStale,true,'Equal revisions cannot replace an inactive document.');
+assert.equal(widget.hmbConsumePendingPromptStateEcho(retained,{value:JSON.stringify(state,null,2)},state,{}),false);
+assert.equal(retained.__hmbPromptLastConsumedEchoWasStale,false,'Different transport formatting is not a stale document.');
 delete globalThis.__hmbPaintNormalizeCalls;
 const priorRows=widget.normalizeState({images:Array.from({length:50},(_,index)=>({
  slot:index+1,label:`Manual ${index}`,present:true,manual:true,

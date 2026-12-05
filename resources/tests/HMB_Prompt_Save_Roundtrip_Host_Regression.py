@@ -236,8 +236,11 @@ async def exercise(engine, directory):
                 reference_spy.enter_context(mock.patch.object(cls, "__init__", measured))
             serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name,
                 include_create_flow_command=True)).serialized_flow_commands
-        assert len(reference_nodes) == 10, reference_nodes
-        assert reference_nodes.count("HMBSeedanceGeneration") == 5
+        # Griptape 0.32 shares comparison nodes by type within one save.
+        shares_references = callable(getattr(engine.node_manager, "sharing_reference_nodes", None))
+        expected_references = dict.fromkeys(classes, 1)
+        expected_references["HMBSeedanceGeneration"] = 1 if shares_references else len(gens)
+        assert {name: reference_nodes.count(name) for name in classes} == expected_references, reference_nodes
         assert prompt._get_raw_parameter_value(prompts.WIDGET_PARAMETER_NAME) == expected_raw
         assert edge_records(engine, flow) == edges_before
 
@@ -313,7 +316,7 @@ async def exercise(engine, directory):
             assert view["videos"][0]["keep_out"] == f"OFF 0 literal boundary {row['number']}"
             assert view["images"][0]["color_picks"] == ["Red" if row["number"] % 2 else "Blue"]
         assert not ATTEMPTS, ATTEMPTS
-        print("HMB_PROMPT_SAVE_ROUNDTRIP_HOST=PASS (actual SDK10 reference constructors; 120 catalog ACK/write0; codegen AST; native temp atomic save + denied-rename old-file protection; 10 nodes/21 exact edges + five Prompt/Agent/Finish bodies preserved; RGB/OFF/0/literals; Draft/Resume/480p unchanged; model/render/network0)")
+        print(f"HMB_PROMPT_SAVE_ROUNDTRIP_HOST=PASS (actual SDK {len(reference_nodes)} reference constructors; 120 catalog ACK/write0; codegen AST; native temp atomic save + denied-rename old-file protection; 10 nodes/21 exact edges + five Prompt/Agent/Finish bodies preserved; RGB/OFF/0/literals; Draft/Resume/480p unchanged; model/render/network0)")
     finally:
         workflow_context.close()
         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)

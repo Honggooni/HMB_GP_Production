@@ -188,6 +188,23 @@ try {
   ];
   const durationValue = { ...fixture(), source_fps: 60, start_frame: 1001, end_frame: 2000, videos: durationVideos };
   durationValue.picker_shots[2].video_asset_uids = durationVideos.map(item => item.video_uid);
+  await check("Drive and UNC playback fallbacks keep the complete decoded filename", async () => {
+    const samples = await page.evaluate(async () => {
+      const {hmbVideoPickerPreviewDescriptor: describe} = await import('/widget.js');
+      return ['P:/projects/Fixture/Take #1.mov', '\\\\fixture-host\\Animation\\Take #1.mov',
+        'file:///P:/projects/Fixture/Take%20%231.mov'].map(video_path => {
+        const video_uid = "source";
+        const url = new URL(describe({videos: [{video_uid, video_path, selected: true}],
+          preview_video_uid: video_uid}).url);
+        return {host: url.host, pathname: decodeURIComponent(url.pathname), hash: url.hash};
+      });
+    });
+    assert.deepEqual(samples, [
+      {host: "", pathname: "/P:/projects/Fixture/Take #1.mov", hash: ""},
+      {host: "fixture-host", pathname: "/Animation/Take #1.mov", hash: ""},
+      {host: "", pathname: "/P:/projects/Fixture/Take #1.mov", hash: ""},
+    ]);
+  });
   await check('Expanded output cards show only their own duration and update when metadata arrives', async () => {
     const read = name => page.locator(`.video-asset-grid [data-video-uid="${name}"] .video-asset-details`);
     const initial = ['64:25', '04:17 · 1920×1080', '60:00', '07:03', '04:17', '--:--', '--:--'];

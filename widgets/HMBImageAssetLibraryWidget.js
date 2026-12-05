@@ -314,6 +314,8 @@ const HMB_IMAGE_ASSET_THUMBNAIL_BRIDGE_REGISTRY_KEY =
 const HMB_IMAGE_ASSET_PRESENTATION_CACHE_KEY =
   "__HMB_IMAGE_ASSET_PRESENTATION_CACHE_V1__";
 const HMB_IMAGE_ASSET_PRESENTATION_CACHE_LIMIT = 32;
+const IMAGE_ASSET_PROJECT_THUMBNAIL_CACHE_LIMIT = 5000;
+const IMAGE_ASSET_BROWSE_CACHE_LIMIT = 12;
 let imageAssetWidgetMountSequence = 0;
 const imageAssetMountedContainers = new Set();
 const imageAssetCompactNodeKeys = new Set();
@@ -610,6 +612,17 @@ function imageAssetPresentationIdentityMatches(cached, asset) {
   );
 }
 
+function rememberImageAssetThumbnail(entry, key, identity, thumbnailUrl) {
+  entry.thumbnails.delete(key);
+  entry.thumbnails.set(key, { ...identity, thumbnailUrl });
+  while (entry.thumbnails.size > IMAGE_ASSET_PROJECT_THUMBNAIL_CACHE_LIMIT) {
+    entry.thumbnails.delete(entry.thumbnails.keys().next().value);
+  }
+  entry.failed.delete(key);
+  entry.requested.delete(key);
+  entry.inflight.delete(key);
+}
+
 export function hmbRememberImageAssetPresentation(state, changedAssets = null) {
   const entry = imageAssetPresentationCacheEntry(state, true);
   if (!entry || !Array.isArray(state?.assets)) return 0;
@@ -620,25 +633,19 @@ export function hmbRememberImageAssetPresentation(state, changedAssets = null) {
     const persistedProjectAsset = Number(asset?.import_index || 0) === 0
       && Boolean(clean(asset?.relative_path));
     if (!key || !thumbnailUrl || !persistedProjectAsset) return;
-    entry.thumbnails.set(key, {
-      ...imageAssetPresentationIdentity(asset),
-      thumbnailUrl,
-    });
-    entry.failed.delete(key);
-    entry.requested.delete(key);
-    entry.inflight.delete(key);
+    rememberImageAssetThumbnail(entry, key, imageAssetPresentationIdentity(asset), thumbnailUrl);
     remembered += 1;
   });
   return remembered;
 }
 
-export function hmbAdoptImageAssetPresentation(state) {
+export function hmbAdoptImageAssetPresentation(state, preferCached = false) {
   const entry = imageAssetPresentationCacheEntry(state, false);
   if (!entry || !Array.isArray(state?.assets)) return [];
   const adopted = [];
   state.assets.forEach((asset) => {
     const key = clean(asset?.asset_library_id);
-    if (!key || imageSource(asset)) return;
+    if (!key || (!preferCached && imageSource(asset))) return;
     const cached = entry.thumbnails.get(key);
     if (!imageAssetPresentationIdentityMatches(cached, asset)) {
       if (cached) {
@@ -651,6 +658,8 @@ export function hmbAdoptImageAssetPresentation(state) {
       return;
     }
     asset.thumbnail_url = cached.thumbnailUrl;
+    entry.thumbnails.delete(key);
+    entry.thumbnails.set(key, cached);
     entry.requested.delete(key);
     entry.failed.delete(key);
     entry.inflight.delete(key);
@@ -1990,6 +1999,8 @@ export function hmbBuildImageBashWorkspaceEdit(previous,next,hint={}) {
 
 function normalizeState(value) {
   const input = parseValue(value);
+  const catalogProjection = hmbCatalogProjection(input.catalog_page);
+  const folderCounts = input.catalog_folder_counts ?? catalogProjection?.folder_counts;
   const taxonomy = normalizeImageTaxonomyContract(input.taxonomy);
   const projects = [];
   const seenProjects = new Set();
@@ -2066,7 +2077,8 @@ function normalizeState(value) {
     taxonomy,
     folders,
     assets,
-    ...(hmbCatalogPage(input.catalog_page) ? {catalog_page:hmbCatalogPage(input.catalog_page)} : {}),
+    ...(catalogProjection ? {catalog_page: catalogProjection} : {}),
+    ...(catalogProjection && folderCounts ? {catalog_folder_counts: folderCounts} : {}),
     shot_routing: shotRouting,
     shot_edit_locks: Array.isArray(input.shot_edit_locks) ? input.shot_edit_locks : [],
     verified_shots: Array.isArray(input.verified_shots) ? input.verified_shots : [],
@@ -2116,7 +2128,14 @@ function normalizeState(value) {
       : "",
     warnings: uniqueStrings(input.warnings).slice(0, 100),
     error: clean(input.error),
-    status: hmbCatalogPage(input.catalog_page) ? {...input.status,selected_count:assets.filter(asset=>asset.selected).length} : {
+    status: catalogProjection ? {
+      ...input.status,
+      project_asset_count: input.status?.project_asset_count
+        ?? folderCounts?.[""]
+        ?? (catalogProjection.source_view === "project" && !catalogProjection.query && !catalogProjection.folder
+          ? catalogProjection.total : undefined),
+      selected_count: assets.filter((asset) => asset.selected).length,
+    } : {
       asset_count: assets.length,
       selected_count: assets.filter((asset) => asset.selected).length,
       project_asset_count: assets.filter((asset) => asset.source_kind === "project").length,
@@ -2296,10 +2315,23 @@ function hmbApplyImageAssetThumbnailPresentationPatch(localValue, patchValue) {
   const completed = [];
   const completedAssets = [];
   const rejected = [];
+  const offPage = new Set(uniqueStrings(local.thumbnail_request?.asset_library_ids));
   entries.forEach((entry) => {
     const key = clean(entry?.asset_library_id);
     const asset = localById.get(key);
     const thumbnailUrl = clean(entry?.thumbnail_url);
+    if (!asset && thumbnailUrl && pendingRequestId && offPage.has(key)) {
+      // A page may leave the window while its thumbnails are in flight. This
+      // result belongs to the accepted request, not to the newly visible page.
+      const sourceUid = clean(entry.source_uid);
+      const mediaSignature = clean(entry.media_signature);
+      const cache = sourceUid && mediaSignature && imageAssetPresentationCacheEntry(local);
+      if (cache) {
+        rememberImageAssetThumbnail(cache, key, {sourceUid, mediaSignature}, thumbnailUrl);
+        completed.push(key);
+        return;
+      }
+    }
     if (
       !asset
       || !thumbnailUrl
@@ -3434,14 +3466,16 @@ export function hmbImageAssetProjectDisplayName(state) {
   return project ? clean(project.name) || clean(project.project_id) : "";
 }
 
-function buildFolderTree(state) {
-  const projectAssets = state.assets.filter((asset) => asset.source_kind === "project");
+const imageAssetFolderCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+function buildFolderTree(state, sortFolders = true) {
+  const folderCounts = state.catalog_folder_counts ?? state.catalog_page?.folder_counts;
   const root = {
     key: ROOT_FOLDER_KEY,
     path: "",
     label: hmbImageAssetProjectDisplayName(state) || imageAssetText(state, "select_project"),
     children: [],
-    assetCount: projectAssets.length,
+    assetCount: 0,
   };
   const byPath = new Map([["", root]]);
   state.folders.filter((folderPath) => !isUserImportFolder(folderPath)).forEach((folderPath) => {
@@ -3459,19 +3493,25 @@ function buildFolderTree(state) {
     (byPath.get(parentPath) || root).children.push(node);
   });
   const directCounts = new Map();
-  projectAssets.forEach((asset) => {
-    const relative = clean(asset.relative_path).replaceAll("\\", "/");
-    const folder = relative.includes("/") ? relative.slice(0, relative.lastIndexOf("/")) : "";
-    directCounts.set(folder, (directCounts.get(folder) || 0) + 1);
-  });
+  const knownCount = (path) => folderCounts?.[path]
+    ?? (path === "" && state.catalog_page ? state.status?.project_asset_count : undefined);
+  const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+  const needsProjectCounts = Array.from(byPath.keys()).some((path) => !isCount(knownCount(path)));
+  let importedCount = state.catalog_page ? Number(state.status?.user_asset_count) || 0 : 0;
+  if (needsProjectCounts || !state.catalog_page) {
+    for (const asset of state.assets) {
+      if (!state.catalog_page && asset.source_kind === "user") importedCount += 1;
+      if (!needsProjectCounts || asset.source_kind !== "project") continue;
+      const relative = clean(asset.relative_path).replaceAll("\\", "/");
+      const folder = relative.slice(0, Math.max(0, relative.lastIndexOf("/")));
+      directCounts.set(folder, (directCounts.get(folder) || 0) + 1);
+    }
+  }
   const finalize = (node) => {
-    node.children.sort((left, right) => left.label.localeCompare(right.label, undefined, {
-      numeric: true,
-      sensitivity: "base",
-    }));
-    node.assetCount = (directCounts.get(node.path) || 0)
-      + node.children.reduce((total, child) => total + finalize(child), 0);
-    if(state.catalog_page?.folder_counts && Number.isFinite(state.catalog_page.folder_counts[node.path]))node.assetCount=state.catalog_page.folder_counts[node.path];
+    if (sortFolders) node.children.sort((left, right) => imageAssetFolderCollator.compare(left.label, right.label));
+    const children = node.children.reduce((total, child) => total + finalize(child), 0);
+    const total = knownCount(node.path);
+    node.assetCount = isCount(total) ? total : (directCounts.get(node.path) || 0) + children;
     return node.assetCount;
   };
   finalize(root);
@@ -3485,18 +3525,30 @@ function buildFolderTree(state) {
         children: defaultFolders, assetCount: Math.max(0, root.assetCount - linkedAssetCount)},
     ];
   }
-  const importedAssets = state.assets.filter((asset) => asset.source_kind === "user");
-  if (importedAssets.length || Number(state.catalog_page && state.status?.user_asset_count)>0) {
+  if (importedCount > 0 || (state.catalog_page && state.assets.some((asset) => asset.source_kind === "user"))) {
     root.children.push({
       key: "$imports",
       path: "",
       label: imageAssetText(state, "import_in"),
       sourceView: "user",
       children: [],
-      assetCount: state.catalog_page ? Number(state.status?.user_asset_count)||0 : importedAssets.length,
+      assetCount: importedCount,
     });
   }
   return root;
+}
+
+function hmbPatchImageAssetFolderCounts(container, state) {
+  const counts = new Map();
+  const collect = (node) => {
+    counts.set(node.key, node.assetCount);
+    node.children.forEach(collect);
+  };
+  collect(buildFolderTree(state, false));
+  for (const badge of container.querySelectorAll(".tree [data-folder-key] > b")) {
+    const count = counts.get(badge.parentElement.dataset.folderKey);
+    if (count != null && badge.textContent !== String(count)) badge.textContent = String(count);
+  }
 }
 
 function renderFolderNode(node, state, depth = 0) {
@@ -3536,13 +3588,17 @@ function folderAssets(state) {
   });
 }
 
+function hmbCatalogProjection(value) {
+  if (!value || value.version !== 1 || !Array.isArray(value.asset_library_ids)
+    || value.asset_library_ids.length > 80 || !Number.isSafeInteger(value.total) || value.total < 0
+    || !Number.isSafeInteger(value.offset) || value.offset < 0 || !Number.isSafeInteger(value.limit)
+    || value.limit < 1 || value.limit > 80) return null;
+  return {...value, asset_library_ids: uniqueStrings(value.asset_library_ids)};
+}
+
 function hmbCatalogPage(value) {
-  if(!value || value.version!==1 || !Array.isArray(value.asset_library_ids)
-    || value.asset_library_ids.length>80 || !Number.isSafeInteger(value.total) || value.total<0
-    || !Number.isSafeInteger(value.offset) || value.offset<0 || !Number.isSafeInteger(value.limit)
-    || value.limit<1 || value.limit>80 || !Number.isSafeInteger(value.sequence) || value.sequence<1
-    || !clean(value.session_id))return null;
-  return {...value,asset_library_ids:uniqueStrings(value.asset_library_ids).slice(0,80)};
+  if (!Number.isSafeInteger(value?.sequence) || value.sequence < 1 || !clean(value.session_id)) return null;
+  return hmbCatalogProjection(value);
 }
 
 function hmbImageAssetCatalogFingerprint(assets) {
@@ -3560,20 +3616,45 @@ function hmbCatalogPageContext(state) {
 
 function hmbCatalogPageContextKey(state) {return JSON.stringify(hmbCatalogPageContext(state));}
 
+function hmbImageAssetBrowseCacheKey(requestKey, state) {
+  return JSON.stringify([requestKey, state.catalog_page?.catalog_revision, state.catalog_page?.import_revision]);
+}
+
 function hmbImageAssetPageMatchesBrowse(state, request) {
   return String(state.search || "").slice(0, 256).trim() === request.query
     && imageAssetCatalogFolder(state) === request.folder
     && imageAssetCatalogView(state) === request.source_view;
 }
 
+function hmbImageAssetAcceptedFirstPage(page, request) {
+  // A native compact snapshot already contains the root page. Treat it as a
+  // ready page only with the backend's verified catalog and import cursor.
+  return Boolean(page && request.offset === 0 && page.offset === 0
+    && Number.isSafeInteger(page.catalog_revision) && Number.isSafeInteger(page.import_revision)
+    && page.runtime_instance_id === request.runtime_instance_id
+    && page.project_uid === request.project_uid && page.project_cache_uid === request.project_cache_uid
+    && page.manifest_signature === request.manifest_signature && page.scan_revision === request.scan_revision
+    && page.query === request.query && page.folder === request.folder && page.source_view === request.source_view);
+}
+
 function hmbImageAssetLocalPageProjection(value,current,container) {
   const control=container?.__hmbImageAssetPageControl;
+  const projection = hmbCatalogProjection(value?.catalog_page);
+  if (projection) {
+    const knownCounts = current?.catalog_folder_counts ?? current?.catalog_page?.folder_counts;
+    if (!value.catalog_folder_counts && !projection.folder_counts && knownCounts
+        && hmbCatalogPageContextKey(value) === hmbCatalogPageContextKey(current)) {
+      return {...value, catalog_folder_counts: knownCounts};
+    }
+    return value;
+  }
   if(control && Array.isArray(value?.assets) && hmbImageAssetRevisionDisposition(container,value)!=="stale") {
     control.fullState=value;
     const fingerprint=hmbImageAssetCatalogFingerprint(value.assets);
     if(fingerprint!==control.fingerprint) {
       control.fingerprint=fingerprint;
       clearTimeout(control.timer);control.pending=null;control.key="";control.acceptedContext="";control.disabledContext="";
+      control.pageCache?.clear();
       return value;
     }
   }
@@ -3595,10 +3676,20 @@ export function hmbRequestImageAssetCatalogPage(container,state,offset=0) {
   const key=JSON.stringify(request);
   if(control.key===key && control.pending)return true;
   const page=hmbCatalogPage(state.catalog_page);
+  if(!control.pending && !page && hmbImageAssetAcceptedFirstPage(hmbCatalogProjection(state.catalog_page),request)) {
+    control.rememberPage(key,{...state,assets:[...state.assets]});
+    return false;
+  }
   if(!control.pending && page && page.session_id===control.session && page.query===request.query && page.folder===request.folder
     && page.source_view===request.source_view && page.offset===request.offset && control.acceptedContext===hmbCatalogPageContextKey(state))return false;
   control.sequence+=1;request.sequence=control.sequence;request.request_id=`page-${control.session}-${control.sequence}`;
   control.key=key;control.pending=request;control.pendingContext=hmbCatalogPageContextKey(state);
+  const cacheKey=hmbImageAssetBrowseCacheKey(key,state),cached=control.pageCache.get(cacheKey);
+  if(cached){
+    control.pageCache.delete(cacheKey);
+    control.pageCache.set(cacheKey,cached);
+    control.paintCached(cached,request);
+  }
   clearTimeout(control.timer);
   const fallback = () => control.fallback(request);
   control.timer=setTimeout(fallback,15000);
@@ -3609,7 +3700,17 @@ export function hmbRequestImageAssetCatalogPage(container,state,offset=0) {
 
 function hmbInstallImageAssetCatalogPages(container,getState,accept,acceptFallback) {
   const control={session:`${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}`,sequence:0,pending:null,key:"",runtime:"",timer:0,
-    fingerprint:hmbImageAssetCatalogFingerprint(getState()?.assets),fullState:{...getState()}};
+    pageCache:new Map(),
+    fingerprint:hmbImageAssetCatalogFingerprint(getState()?.assets),
+    fullState:getState()?.catalog_page ? null : {...getState()}};
+  control.rememberPage=(key,pageState)=>{
+    const cacheKey=hmbImageAssetBrowseCacheKey(key,pageState);
+    control.pageCache.delete(cacheKey);
+    control.pageCache.set(cacheKey,pageState);
+    while(control.pageCache.size>IMAGE_ASSET_BROWSE_CACHE_LIMIT)control.pageCache.delete(control.pageCache.keys().next().value);
+  };
+  control.paintCached=(cached,request)=>accept({...cached,
+    catalog_page:{...cached.catalog_page,session_id:request.session_id,sequence:request.sequence}},true);
   container.__hmbImageAssetPageControl=control;
   const retire=request=>{
     if(container.__hmbImageAssetPageControl!==control || control.pending!==request)return false;
@@ -3622,7 +3723,7 @@ function hmbInstallImageAssetCatalogPages(container,getState,accept,acceptFallba
     if(!hmbImageAssetPageMatchesBrowse(current,request)
       || control.pendingContext!==hmbCatalogPageContextKey(current))return;
     control.disabledContext=control.pendingContext;
-    if(hmbCatalogPageContextKey(control.fullState)!==hmbCatalogPageContextKey(current))return;
+    if (!control.fullState || hmbCatalogPageContextKey(control.fullState) !== hmbCatalogPageContextKey(current)) return;
     acceptFallback(control.fullState);
   };
   const wake=()=>{
@@ -3630,6 +3731,7 @@ function hmbInstallImageAssetCatalogPages(container,getState,accept,acceptFallba
     if(runtime!==control.runtime){
       const old=imageAssetThumbnailBridgeRegistry()?.get(control.runtime);old?.pageConsumers?.delete(control.session);
       control.runtime=runtime;control.pending=null;control.key="";
+      control.pageCache.clear();
     }
     if(!runtime)return;
     const registry=imageAssetThumbnailBridgeRegistry();const entry=registry?.get(runtime)||{};
@@ -3655,6 +3757,7 @@ function hmbInstallImageAssetCatalogPages(container,getState,accept,acceptFallba
     if(JSON.stringify(hmbCatalogPageContext(result.state))!==JSON.stringify(hmbCatalogPageContext(state)))return false;
     const page=hmbCatalogPage(result.state?.catalog_page);if(!page || page.session_id!==control.session || page.sequence!==request.sequence)return false;
     if(page.query!==request.query || page.folder!==request.folder || page.source_view!==request.source_view)return false;
+    control.rememberPage(control.key,result.state);
     retire(request);control.acceptedContext=hmbCatalogPageContextKey(state);
     accept(result.state);return true;
   };
@@ -4130,14 +4233,13 @@ function hmbImageAssetCanDragOriginal(asset) {
     && !relative.split("/").some(part => !part || part === "." || part === "..");
 }
 
-function renderAssetCard(asset, selectedCount, search, state, shot = activeImageAssetShot(state)) {
+function renderAssetCard(asset, search, state, selection) {
   const dimensions = asset.width && asset.height
     ? `${asset.width} × ${asset.height}`
     : imageAssetText(state, "metadata_pending");
   const selectable = hmbImageAssetCanSelect(asset);
-  const selectedForShot = state.image_bash_active ? imageBashSourceUids(state).has(asset.source_uid) : imageAssetShotContains(shot, asset.source_uid);
-  const selectionBlocked = (!state.image_bash_active && imageShotStatus(state, shot?.shot_uuid)) || selectable && (state.image_bash_active
-    ? state.image_bash_workspace.instances.length >= MAX_SELECTED_IMAGES : !selectedForShot && selectedCount >= MAX_SHOT_IMAGES);
+  const selectedForShot = selection.sourceUids.has(clean(asset.source_uid));
+  const selectionBlocked = selection.locked || selectable && selection.full && (state.image_bash_active || !selectedForShot);
   const cardTitle = !selectable
     ? imageAssetText(state, "register_before_select")
     : selectionBlocked
@@ -4186,7 +4288,7 @@ export function hmbImageAssetCatalogWindow(
   limit = IMAGE_ASSET_RENDER_WINDOW,
   offset = 0,
 ) {
-  const page=hmbCatalogPage(state?.catalog_page);
+  const page=hmbCatalogProjection(state?.catalog_page);
   if(page && page.source_view === imageAssetCatalogView(state)){const byId=new Map(state.assets.map(asset=>[asset.asset_library_id,asset]));return {
     matches:{length:page.total},rendered:page.asset_library_ids.map(id=>byId.get(id)).filter(Boolean),
     offset:page.offset,limit:page.limit};}
@@ -5034,11 +5136,19 @@ function hmbImageAssetGridContents(
   };
   const windowed = hmbImageAssetCatalogWindow(state, limit, offset);
   const shot = activeImageAssetShot(state);
-  const selectedCount = imageAssetShotAssets(state, shot).length;
+  const selection = state.image_bash_active ? {
+    sourceUids: imageBashSourceUids(state),
+    locked: false,
+    full: state.image_bash_workspace.instances.length >= MAX_SELECTED_IMAGES,
+  } : {
+    sourceUids: new Set(shot?.selected_source_uids || []),
+    locked: Boolean(imageShotStatus(state, shot?.shot_uuid)),
+    full: imageAssetShotAssets(state, shot).length >= MAX_SHOT_IMAGES,
+  };
   const search = String(state.catalog_page?.query ?? state.search ?? "").trim().toLowerCase();
   const cards = windowed.rendered.map((asset) => ({
     key: asset.asset_library_id,
-    markup: renderAssetCard(asset, selectedCount, search, state, shot).trim(),
+    markup: renderAssetCard(asset, search, state, selection).trim(),
   }));
   const empty = windowed.matches.length
     ? ""
@@ -5117,7 +5227,7 @@ function hmbPaintImageAssetCatalog(container, state, options = {}) {
 }
 
 export function hmbReconcileImageAssetCatalog(container, state, options = {}) {
-  if(hmbRequestImageAssetCatalogPage(container,state,options.offset ?? container?.__hmbImageAssetRenderOffset ?? 0))return {pending:true};
+  if(!options.paintOnly && hmbRequestImageAssetCatalogPage(container,state,options.offset ?? container?.__hmbImageAssetRenderOffset ?? 0))return {pending:true};
   const painted = hmbPaintImageAssetCatalog(container, state, options);
   if (!painted) return null;
   const {grid, rendered, limit} = painted;
@@ -8308,6 +8418,43 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   return true;
 }
 
+function hmbShowPendingImageLoader(viewport, position, ticket, asset, korean) {
+  const doc = viewport.ownerDocument;
+  const win = doc.defaultView;
+  const card = doc.createElement("section");
+  card.dataset.hmbPendingImageLoader = ticket;
+  card.setAttribute("role", "status");
+  card.setAttribute("aria-busy", "true");
+  Object.assign(card.style, {
+    position: "absolute", left: `${position.x}px`, top: `${position.y}px`, zIndex: "10",
+    width: "240px", padding: "10px 12px", boxSizing: "border-box", display: "grid", gap: "6px",
+    border: "1px solid #305889", borderRadius: "9px", background: "#101626", color: "#e6edf7",
+    pointerEvents: "none", font: '12px/1.4 Inter,"Noto Sans KR",system-ui,sans-serif',
+  });
+  const title = doc.createElement("strong");
+  title.textContent = "HMB Image Loader";
+  const name = doc.createElement("span");
+  name.textContent = asset?.image_name || asset?.asset_id || "";
+  Object.assign(name.style, {overflow:"hidden", whiteSpace:"nowrap", textOverflow:"ellipsis"});
+  const progress = doc.createElement("progress");
+  progress.style.width = "100%";
+  const message = korean ? "원본 이미지를 확인 중입니다." : "Checking the original image.";
+  progress.setAttribute("aria-label", message);
+  const status = doc.createElement("span");
+  status.textContent = message;
+  card.append(title, name, progress, status);
+  const remove = () => {
+    win.clearTimeout(timer);
+    viewport.removeEventListener("hmb-image-loader-mounted", onMounted);
+    card.remove();
+  };
+  const onMounted = event => { if (event.detail?.ticket === ticket) remove(); };
+  const timer = win.setTimeout(remove, 30000);
+  viewport.addEventListener("hmb-image-loader-mounted", onMounted);
+  viewport.appendChild(card);
+  return remove;
+}
+
 export function hmbInstallImageAssetCanvasLoad(container, on, currentState, assetById, props) {
   const mime = "application/x-hmb-image-asset-original";
   const win = container.ownerDocument?.defaultView;
@@ -8348,13 +8495,17 @@ export function hmbInstallImageAssetCanvasLoad(container, on, currentState, asse
     canvas.addEventListener("drop", onDrop, true);
   }
 
-  function positionForDrop(event) {
+  function paneForDrop(event) {
     if (!active || disabled() || !container.isConnected || container.closest(".react-flow") !== active.canvas) return null;
     const target = event.target;
     const pane = target?.closest?.(".react-flow__pane");
     if (pane?.closest(".react-flow") !== active.canvas || target.closest(".react-flow__node,[data-hmb-color-lut-widget]")) return null;
     if (!Array.from(event.dataTransfer?.types || []).includes(mime)) return null;
-    const viewport = pane.querySelector(".react-flow__viewport");
+    return pane;
+  }
+
+  function positionForDrop(event) {
+    const viewport = paneForDrop(event)?.querySelector(".react-flow__viewport");
     if (!viewport) return null;
     const transform = win.getComputedStyle(viewport).transform;
     const matrix = new win.DOMMatrixReadOnly(transform === "none" ? undefined : transform);
@@ -8362,11 +8513,11 @@ export function hmbInstallImageAssetCanvasLoad(container, on, currentState, asse
     const bounds = viewport.getBoundingClientRect();
     const x = (event.clientX - bounds.left) / matrix.a;
     const y = (event.clientY - bounds.top) / matrix.d;
-    return Number.isFinite(x) && Number.isFinite(y) ? {x, y} : null;
+    return Number.isFinite(x) && Number.isFinite(y) ? {x, y, viewport} : null;
   }
 
   function onDragOver(event) {
-    if (!positionForDrop(event)) return;
+    if (!paneForDrop(event)) return;
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
@@ -8378,22 +8529,31 @@ export function hmbInstallImageAssetCanvasLoad(container, on, currentState, asse
     event.preventDefault();
     event.stopPropagation();
     const {canvas, id, lease, project} = active;
-    const {x, y} = position;
+    const {x, y, viewport} = position;
     end();
     const latest = currentState();
+    const asset = assetById(id);
     if (hmbImageAssetWidgetLease(latest) !== lease || (latest.project_uid || latest.project_id) !== project
-        || !hmbImageAssetCanDragOriginal(assetById(id)) || typeof props?.onChange !== "function") return;
-    let dropSelection;
+        || !hmbImageAssetCanDragOriginal(asset)) return;
+    const bridge = imageAssetBridgeForNode(container, imageAssetThumbnailRuntimeId(latest));
+    if (typeof bridge?.dispatch !== "function" && typeof props?.onChange !== "function") return;
+    let dropSelection, dismissPending;
     const fail = () => {
+      dismissPending?.();
       if (dropSelection) win.__hmbCancelImageCanvasDrop?.(dropSelection);
       hmbShowImageAssetTransportError(container, imageAssetLanguage(latest) === "ko"
         ? "HMB Image Loader를 만들지 못했습니다." : "Could not create HMB Image Loader.", latest);
     };
     hmbClearImageAssetTransportError(container);
     try {
-      dropSelection = win.__hmbBeginImageCanvasDrop?.(canvas);
-      const result = props.onChange(JSON.stringify({schema:"hmb-image-asset-canvas-load-v1", widget_runtime_lease:lease,
-        asset_library_id:id, x, y, drop_selection:dropSelection}));
+      dropSelection = win.__hmbBeginImageCanvasDrop?.(canvas)
+        || "hmb-image-canvas-drop-" + Array.from(win.crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, "0")).join("");
+      dismissPending = hmbShowPendingImageLoader(viewport, {x, y}, dropSelection, asset, imageAssetLanguage(latest) === "ko");
+      const command = {schema:"hmb-image-asset-canvas-load-v1", widget_runtime_lease:lease,
+        asset_library_id:id, x, y, drop_selection:dropSelection};
+      const result = typeof bridge?.dispatch === "function"
+        ? bridge.dispatch(command) : props.onChange(JSON.stringify(command));
       if (result?.success === false) { fail(); return; }
       Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
     } catch { fail(); }
@@ -8601,7 +8761,7 @@ function installEvents(container, state, props, remount, listeners) {
     container.__hmbImageAssetProjectAuthorityPending = true;
     hmbSetImageAssetBusy(container, true, imageAssetLanguage(state)==="en"?"Checking connection…":"연결 확인 중…");
     for(const item of container.__hmbImageAssetBusyControls||[])if(item.control?.matches?.("[data-project-select]")&&!item.disabled&&!container.__hmbNativeUiContract?.props?.disabled)item.control.disabled=false;
-    hmbWaitForImageAssetAuthority(container,state,{fresh:true}).then(()=>{
+    hmbWaitForImageAssetAuthority(container,state,{fresh:action.refresh===true}).then(()=>{
       if(container.__hmbImageAssetSlowActionToken!==token)return;
       delete container.__hmbImageAssetProjectAuthorityPending;
       hmbSetImageAssetBusy(container,true,imageAssetText(state,"busy_loading"));
@@ -8633,6 +8793,7 @@ function installEvents(container, state, props, remount, listeners) {
         refresh_revision: state.refresh_revision,
       };
       delete container.__hmbImageAssetPendingSlowAction;
+      if (pendingAction.targetProjectRoot) container.__hmbImageAssetSelectedProjectToShow = pendingAction.targetProjectRoot;
       mutate();
       if (action.refresh) {
         hmbClearImageAssetRefreshWait(container);
@@ -8661,6 +8822,7 @@ function installEvents(container, state, props, remount, listeners) {
         failedSynchronously = true;
         if (container.__hmbImageAssetSlowActionToken !== token) return;
         if (action.refresh) hmbClearImageAssetRefreshWait(container);
+        delete container.__hmbImageAssetSelectedProjectToShow;
         Object.assign(state, previous);
         delete container.__hmbImageAssetSlowActionToken;
         hmbSetImageAssetBusy(container, false);
@@ -9626,7 +9788,7 @@ function hmbNativeUiImplementation(container, props) {
   hmbRememberImageAssetRevisionState(container, state, false);
   let listeners = [];
   let renderRevision = 0;
-  const catalogPages=hmbInstallImageAssetCatalogPages(container,()=>state,(dto)=>{
+  const catalogPages=hmbInstallImageAssetCatalogPages(container,()=>state,(dto,fromCache=false)=>{
     const page=normalizeState(dto),selected=selectedAssets(state),selectedIds=new Set(selected.map(asset=>asset.source_uid));
     const retained=[...selected,...hmbImageBashWorkspaceAssets(state).map(row=>row.asset).filter(Boolean)];
     const byId=new Map(retained.map(asset=>[asset.asset_library_id,asset]));
@@ -9642,10 +9804,19 @@ function hmbNativeUiImplementation(container, props) {
       byId.set(asset.asset_library_id,retained);
     }
     state.assets=[...byId.values()];state.catalog_page=page.catalog_page;
-    state.status={...page.status,selected_count:selected.length};
+    const preferCachedThumbnail=fromCache || state.thumbnail_revision>page.thumbnail_revision;
+    if (preferCachedThumbnail) hmbAdoptImageAssetPresentation(state, true);
+    hmbRememberImageAssetPresentation(state);
+    if (!preferCachedThumbnail) hmbAdoptImageAssetPresentation(state);
+    hmbApplyImageAssetThumbnailFailurePresentation(container,state);
+    if (!fromCache) {
+      if (page.catalog_folder_counts) state.catalog_folder_counts = page.catalog_folder_counts;
+      state.status={...page.status,selected_count:selected.length};
+    }
     container.__hmbImageAssetLatestState=state;
     container.__hmbImageAssetRenderOffset=page.catalog_page.offset;
-    hmbReconcileImageAssetCatalog(container,state);
+    hmbPatchImageAssetFolderCounts(container, state);
+    hmbReconcileImageAssetCatalog(container,state,{paintOnly:true});
     hmbScheduleImageAssetThumbnailRequest(container,state,props,{includeWindow:!container.__hmbImageAssetCompact});
   },(full)=>{
     const canonical=normalizeState(full),selected=selectedAssets(state),order=new Map(selected.map((asset,index)=>[asset.source_uid,index+1]));
@@ -9658,7 +9829,9 @@ function hmbNativeUiImplementation(container, props) {
     });
     state.status={...canonical.status,selected_count:selected.length};
     delete state.catalog_page;
+    delete state.catalog_folder_counts;
     container.__hmbImageAssetLatestState=state;
+    hmbPatchImageAssetFolderCounts(container, state);
     hmbReconcileImageAssetCatalog(container,state);
     hmbScheduleImageAssetThumbnailRequest(container,state,props,{includeWindow:!container.__hmbImageAssetCompact});
   });
@@ -9700,7 +9873,7 @@ function hmbNativeUiImplementation(container, props) {
     listeners = [];
   };
 
-  const remount = (nextState = state) => {
+  const remount = (nextState = state, alreadyNormalized = false) => {
     const revisionBeforeFlush = renderRevision;
     if (
       container.__hmbImageAssetSelectionCommitPending
@@ -9712,8 +9885,14 @@ function hmbNativeUiImplementation(container, props) {
       if (renderRevision !== revisionBeforeFlush) return state;
     }
     renderRevision += 1;
+    const target = container.__hmbImageAssetSelectedProjectToShow;
+    if (target && nextState.project_uid && Array.isArray(nextState.assets)
+      && nextState.assets.length && imageAssetProjectPathKey(nextState.project_root) === imageAssetProjectPathKey(target)) {
+      container.__hmbImageAssetBrowseKey = imageAssetBrowseKey(nextState);
+      delete container.__hmbImageAssetSelectedProjectToShow;
+    }
     if (container.__hmbImageAssetCompact) {
-      state = normalizeState(nextState);
+      state = alreadyNormalized ? nextState : normalizeState(nextState);
       hmbRememberImageAssetPresentation(state);
       hmbAdoptImageAssetPresentation(state);
       hmbApplyImageAssetThumbnailFailurePresentation(container, state);
@@ -9744,7 +9923,7 @@ function hmbNativeUiImplementation(container, props) {
     const hierarchyDialog = container.__hmbHierarchyDialog;
     if (hierarchyDialog?.isConnected && container.contains(hierarchyDialog)) { hierarchyDialog.close?.(); hierarchyDialog.remove(); }
     clearListeners();
-    state = normalizeState(nextState);
+    state = alreadyNormalized ? nextState : normalizeState(nextState);
     hmbRememberImageAssetPresentation(state);
     hmbAdoptImageAssetPresentation(state);
     hmbApplyImageAssetThumbnailFailurePresentation(container, state);
@@ -10310,7 +10489,9 @@ function hmbNativeUiImplementation(container, props) {
         scope: incomingRefreshScope, revision: nextState.refresh_revision, requestId: nextState.scan_request_id,
       };
     }
-    remount(nextState);
+    // The incoming view has already been normalized and checked against the
+    // current owner and revision. Avoid walking every asset a second time.
+    remount(nextState, true);
     if (imageAssetScanLoading(nextState)) {
       container.__hmbImageAssetBusy = true;
     } else if (container.__hmbImageAssetRefreshWait) {
@@ -10381,6 +10562,7 @@ function hmbNativeUiImplementation(container, props) {
     // Its bounded RAF/task may still run, but the token guard makes it inert.
     delete container.__hmbImageAssetPendingSlowAction;
     delete container.__hmbImageAssetSlowActionToken;
+    delete container.__hmbImageAssetSelectedProjectToShow;
     clearListeners();
     container.__hmbImageAssetRefreshReviewCleanup?.();
     delete container.__hmbImageAssetRefreshReviewCleanup;
@@ -10448,7 +10630,7 @@ function hmbNativeUiImplementation(container, props) {
     container.innerHTML = "";
   };
   container.__hmbImageAssetCleanup = cleanup;
-  remount(state);
+  remount(state, true);
   catalogPages.wake();
   return {
     cleanup: container.__hmbImageAssetCleanupProxy,

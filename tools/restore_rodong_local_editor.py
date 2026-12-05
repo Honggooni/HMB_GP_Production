@@ -55,9 +55,14 @@ EDITOR_1320 = EditorProfile("index-BnKynVUp.js",
     "885afee77565b37d5905fc32a09b4017c5d34d9f391e19db9ff0ff7d2a6ffebe",
     "efdecee94766f9f56cc0ba82ae0a59e863602cc91b15758b641ec7f4627ab60a")
 
+EDITOR_1330 = EditorProfile("index-C7qo75yz.js",
+    "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
+    "6a7b428bd8475914c433ba69f8c742c0bb4777c2f8a1c171436c4a0502f5aa11",
+    "5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb")
+
 
 def editor_profile(entry: bytes) -> EditorProfile:
-    return next((profile for profile in (EDITOR_1320, EDITOR_1303, EDITOR_1302)
+    return next((profile for profile in (EDITOR_1330, EDITOR_1320, EDITOR_1303, EDITOR_1302)
                  if profile.ref in entry), EDITOR_1300)
 
 
@@ -81,6 +86,7 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
         EDITOR_1302: ("index-hmb-rodong-043ef416b045f748.js", "index-hmb-rodong-4eb3cefceb329fd0.js", "index-hmb-rodong-e28c598a09deae8c.js", "index-hmb-rodong-730e91546587db87.js", "index-hmb-rodong-f2204a7041321be1.js", "index-hmb-rodong-d0358ae0adf48c1e.js", "index-hmb-rodong-dd0e6caaf6c8ba2a.js", "index-hmb-rodong-aa676dc047c1da0c.js", "index-hmb-rodong-a0695269fc01d4b2.js", "index-hmb-rodong-323ed9b1240414cf.js", "index-hmb-rodong-f8584e60977a7313.js", "index-hmb-rodong-a66b4418781b1f85.js", "index-hmb-rodong-ba1b96f56bc3c465.js",),
         EDITOR_1320: ("index-hmb-rodong-8b04b68b1e6fa37d.js", "index-hmb-rodong-6ac6fc46972d7868.js", "index-hmb-rodong-52999a67f660e652.js", "index-hmb-rodong-b748bbe4d795bc2a.js", "index-hmb-rodong-efb7e1f3536c7121.js", "index-hmb-rodong-4f16b1e92c478bb7.js", "index-hmb-rodong-dc78193103c07c94.js", "index-hmb-rodong-d5658420c94e0c41.js", "index-hmb-rodong-a613412b45908e2a.js", "index-hmb-rodong-119a6916510e365c.js", "index-hmb-rodong-74bc17db683bd39f.js",
                       "index-hmb-rodong-cd8e6758c89ead31.js", "index-hmb-rodong-9a3a6a07efe41529.js", "index-hmb-rodong-b8f6c9b6dfddfda8.js"),
+        EDITOR_1330: (),
         EDITOR_1303: ("index-hmb-rodong-0a1390d5cab79ed8.js", "index-hmb-rodong-70c5bbe168ef614e.js", "index-hmb-rodong-26d46472a8057ac1.js", "index-hmb-rodong-7ef8c2d8e3ffe9a2.js", "index-hmb-rodong-da826b36da55d752.js", "index-hmb-rodong-3ea8a24881e664ee.js", "index-hmb-rodong-57605ad8fcf6f66e.js", "index-hmb-rodong-196484594708e896.js", "index-hmb-rodong-2ab9d9ef348e691c.js", "index-hmb-rodong-5321ea7b71a735af.js", "index-hmb-rodong-aca8b7a3768a7963.js", "index-hmb-rodong-19ffa1631d33cc31.js", "index-hmb-rodong-38cbcd43a1959b4f.js",),
     }[profile]
     for name in (overlay_name, *previous):
@@ -164,7 +170,8 @@ def main() -> int:
     try:
         editor_package = distribution("griptape-nodes-editor-dist")
         if (version("griptape-nodes"), editor_package.version) not in (
-            ("0.104.0", "0.130.0"), ("0.104.2", "0.130.2"), ("0.104.3", "0.130.3"), ("0.106.0", "0.132.0")
+            ("0.104.0", "0.130.0"), ("0.104.2", "0.130.2"), ("0.104.3", "0.130.3"),
+            ("0.106.0", "0.132.0"), ("0.107.0", "0.133.0"),
         ):
             raise ValueError("SDK and Editor versions need isolated preflight")
         bundled_editor = Path(editor_package.locate_file("griptape_nodes_editor_dist/editor")).resolve()

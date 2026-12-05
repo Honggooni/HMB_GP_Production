@@ -177,6 +177,135 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
                 runner.run_selected()
             start.assert_not_called()
 
+    def test_private_editor_survives_vendor_editor_replacement(self):
+        _, manifest, _ = self.install_fixture("1.0.38")
+        approved = self.directory / "release-manifest.json"
+        approved.write_bytes(manifest)
+        local_parent = (self.gold / launcher.EDITOR).parent / "local-parent"
+        local_parent.mkdir(parents=True)
+        (local_parent / "index.html").write_bytes(b"Reviewed editor parent")
+        for name in (*launcher.CANONICAL_FILES, self.asset, "sq.version", launcher.VELOPACK_ADDON):
+            reviewed = self.gold / name
+            vendor = self.current / name
+            if not reviewed.exists():
+                reviewed.parent.mkdir(parents=True, exist_ok=True)
+                reviewed.write_bytes(vendor.read_bytes())
+        launcher.select(self.gold, self.library, all_versions=True, manifest=approved, private_editor=True)
+        runner = self.load_active_runner()
+
+        (self.current / launcher.EDITOR / "index-editor.html").write_bytes(b"Updated stock Editor")
+        (self.current / self.asset).unlink()
+        checks = {"ensure_desktop_closed": mock.Mock(), "verify_protocol": mock.Mock(),
+                  "ensure_no_pending_desktop_update": mock.Mock()}
+        with (mock.patch.object(runner.sys, "executable", str(self.interpreter)),
+              mock.patch.object(runner.runpy, "run_path", return_value=checks),
+              mock.patch.object(runner.subprocess, "Popen") as start):
+            self.assertEqual(runner.run_selected(), 0)
+            start.assert_called_once_with([str(self.current / launcher.DESKTOP_EXE)], cwd=self.current, env=mock.ANY)
+            self.assertEqual(start.call_args.kwargs["env"]["GRIPTAPE_NODES_EDITOR_DIST"],
+                             str((self.gold / launcher.EDITOR).parent))
+            self.assertEqual(start.call_args.kwargs["env"]["GTN_DESKTOP_DISABLE_UPDATES"], "1")
+            checks["ensure_no_pending_desktop_update"].assert_called_once_with(self.current)
+            start.reset_mock()
+            checks["ensure_no_pending_desktop_update"].side_effect = ValueError("A newer package is pending")
+            with self.assertRaisesRegex(runner.DesktopUpgradeRequired, "newer package is pending"):
+                runner.run_selected()
+            start.assert_not_called()
+            checks["ensure_no_pending_desktop_update"].side_effect = None
+            (local_parent / "index.html").write_bytes(b"Modified editor parent")
+            with self.assertRaisesRegex(ValueError, "approved HMB Desktop file"):
+                runner.run_selected()
+            start.assert_not_called()
+            (local_parent / "index.html").write_bytes(b"Reviewed editor parent")
+            (self.current / launcher.DESKTOP_EXE).write_bytes(b"New official Desktop")
+            with self.assertRaisesRegex(ValueError, "Griptape Desktop was updated"):
+                runner.run_selected()
+            start.assert_not_called()
+
+    def test_upgrade_dialog_includes_active_version_and_recovery(self):
+        self.current.mkdir(exist_ok=True)
+        (self.current / "sq.version").write_bytes(b"<package><metadata><version>0.33.0</version></metadata></package>")
+        gui = mock.Mock()
+        import ctypes
+        with mock.patch.object(ctypes, "windll", gui):
+            gui.user32.MessageBoxW.return_value = 1
+            self.assertTrue(launcher.notify_desktop_upgrade("Cached Desktop 0.34.0"))
+            gui.user32.MessageBoxW.return_value = 2
+            self.assertFalse(launcher.notify_desktop_upgrade("Cached Desktop 0.34.0"))
+        parameters = gui.user32.MessageBoxW.call_args.args
+        self.assertIn("0.33.0", parameters[1])
+        self.assertIn("0.34.0", parameters[1])
+        self.assertIn("복구 필요", parameters[2])
+
+    def test_accepted_upgrade_recovers_before_relaunch(self):
+        mismatch = launcher.DesktopUpgradeRequired("Different Desktop")
+        operations = mock.Mock()
+        operations.run.side_effect = [mismatch, 0]
+        operations.confirm.return_value = True
+        with (mock.patch.object(launcher, "run_selected", operations.run),
+              mock.patch.object(launcher, "notify_desktop_upgrade", operations.confirm),
+              mock.patch.object(launcher, "recover_selected_desktop", operations.recover)):
+            self.assertEqual(launcher.run_interactive(), 0)
+        self.assertEqual(operations.mock_calls, [mock.call.run(verify_only=False),
+                         mock.call.confirm(str(mismatch)), mock.call.recover(), mock.call.run()])
+
+    def test_cancel_ends_this_attempt_and_the_next_launch_prompts_again(self):
+        mismatch = launcher.DesktopUpgradeRequired("New Desktop")
+        with (mock.patch.object(launcher, "run_selected", side_effect=[mismatch, mismatch, 0]) as run,
+              mock.patch.object(launcher, "notify_desktop_upgrade", side_effect=[False, True]) as notify,
+              mock.patch.object(launcher, "recover_selected_desktop") as repair):
+            self.assertEqual(launcher.run_interactive(), 0)
+            notify.assert_called_once_with(str(mismatch))
+            repair.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+
+            self.assertEqual(launcher.run_interactive(), 0)
+            self.assertEqual(notify.call_args_list, [mock.call(str(mismatch)), mock.call(str(mismatch))])
+            repair.assert_called_once_with()
+            self.assertEqual(run.call_args_list, [mock.call(verify_only=False), mock.call(verify_only=False), mock.call()])
+
+    def test_verification_never_prompts_or_repairs(self):
+        with (mock.patch.object(launcher, "run_selected", side_effect=launcher.DesktopUpgradeRequired("New Desktop")),
+              mock.patch.object(launcher, "notify_desktop_upgrade") as notify,
+              mock.patch.object(launcher, "recover_selected_desktop") as repair):
+            with self.assertRaises(launcher.DesktopUpgradeRequired):
+                launcher.run_interactive(verify_only=True)
+            notify.assert_not_called()
+            repair.assert_not_called()
+
+    def test_local_uses_reviewed_editor_with_updates_enabled_and_stock_for_queued_update(self):
+        editor = self.gold / launcher.EDITOR
+        checks = {"ensure_desktop_closed": mock.Mock(), "verify_protocol": mock.Mock(),
+                  "pending_desktop_updates": mock.Mock(side_effect=[(), (Path("queued.nupkg"),)])}
+        with (mock.patch.dict(os.environ, {"GTN_DESKTOP_DISABLE_UPDATES": "1",
+                                           "GRIPTAPE_NODES_EDITOR_DIST": "other-editor"}),
+              mock.patch.object(launcher.runpy, "run_path", return_value=checks),
+              mock.patch.object(launcher.subprocess, "Popen") as start):
+            launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
+            launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
+        old_env, queued_env = [call.kwargs["env"] for call in start.call_args_list]
+        self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", old_env)
+        self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", queued_env)
+        self.assertEqual(old_env["GRIPTAPE_NODES_EDITOR_DIST"], str(editor))
+        self.assertNotIn("GRIPTAPE_NODES_EDITOR_DIST", queued_env)
+
+    def test_local_review_preserves_new_desktop_until_compatible_editor_is_registered(self):
+        identity = ("1.0.38", {"mode": "all", "private_editor": True, "local_updates": True,
+                               "canonical_host": {}}, self.gold, self.interpreter, {})
+        mismatch = launcher.DesktopUpgradeRequired("Installed Desktop differs")
+        with (mock.patch.object(launcher, "reviewed_selection", return_value=identity),
+              mock.patch.object(launcher, "approved_helper"),
+              mock.patch.object(launcher, "verify_private_editor", side_effect=mismatch),
+              mock.patch.object(launcher, "recover_selected_desktop") as restore,
+              mock.patch.object(launcher, "notify_local_desktop_review") as notify,
+              mock.patch.object(launcher, "launch_current") as start):
+            self.assertEqual(launcher.run_interactive(), 0)
+            with self.assertRaises(launcher.LocalDesktopReviewRequired):
+                launcher.run_interactive(verify_only=True)
+        notify.assert_called_once_with(str(mismatch))
+        restore.assert_not_called()
+        start.assert_not_called()
+
     def test_legacy_pinned_mode_still_requires_the_selected_release(self):
         first_archive, _, _ = self.install_fixture("1.0.16")
         launcher.select(self.gold, self.library, first_archive, digest(first_archive.read_bytes()))

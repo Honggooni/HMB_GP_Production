@@ -54,7 +54,6 @@ async def exercise(engine,_phase,out):
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
-    from griptape_nodes.retained_mode.events.object_events import ClearAllObjectStateRequest
     from griptape_nodes.retained_mode.events.workflow_events import RunWorkflowWithCurrentStateRequest,SaveWorkflowFileFromSerializedFlowRequest
     schema=harness.register(engine,{"HMBSeedanceGeneration":t,"HMBImageAssetLibrary":images,
         "HMBFinishLookLibrary":finishes,"HMBColorLUTLibrary":luts})
@@ -132,10 +131,11 @@ async def exercise(engine,_phase,out):
             manifest.write_text(json.dumps(registry), encoding="utf-8")
             if hasattr(engine, "close_workflow"):
                 from griptape_nodes.retained_mode.engine import NO_WORKFLOW
-                engine.close_workflow(engine.current_workflow())
+                from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest
+                await harness.asend(engine, CloseWorkflowRequest(workflow_id=engine.current_workflow().workflow_id))
                 guards.enter_context(engine.bind_workflow(NO_WORKFLOW))
             else:
-                await harness.asend(engine,ClearAllObjectStateRequest(i_know_what_im_doing=True))
+                await harness.asend(engine, deletion.HMBPrepareWorkflowTransitionRequest())
 
             # Reproduce the saved-file Node scope where an external snapshot
             # previously could enter and steal the loader's shared Flow scope.
@@ -244,10 +244,10 @@ async def exercise(engine,_phase,out):
                 file_name=new_saved.stem,file_path=str(new_saved),display_name="Save after refusal"))
             await settle()
             if hasattr(engine, "close_workflow"):
-                engine.close_workflow(engine.current_workflow())
+                await harness.asend(engine, CloseWorkflowRequest(workflow_id=engine.current_workflow().workflow_id))
                 guards.enter_context(engine.bind_workflow(NO_WORKFLOW))
             else:
-                await harness.asend(engine,ClearAllObjectStateRequest(i_know_what_im_doing=True))
+                await harness.asend(engine, deletion.HMBPrepareWorkflowTransitionRequest())
             reopened=await engine.ahandle_request(RunWorkflowWithCurrentStateRequest(file_path=str(new_saved),broadcast_result=False))
             assert reopened.succeeded(),str(reopened.result_details)
             if getattr(reopened, "open_workflow", None) is not None:

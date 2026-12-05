@@ -97,6 +97,7 @@ def media_fixture(source):
 
 
 async def exercise(engine, directory):
+    import _hmb_deletion_guard as deletion
     import _hmb_workflow_migration as migration
     import _hmb_shot_routing as routing
     from griptape_nodes.node_library.library_registry import LibraryRegistry
@@ -107,10 +108,13 @@ async def exercise(engine, directory):
         CreateNodeRequest, SerializeSelectedNodesToCommandsRequest, DeserializeSelectedNodesFromCommandsRequest)
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+    from griptape_nodes.retained_mode.events.workflow_events import (
+        RunWorkflowWithCurrentStateRequest, SaveWorkflowFileFromSerializedFlowRequest)
     from griptape_nodes.serialization.values import decode_value
     engine.event_manager.initialize_queue()
     library, advanced, images, finishes, generators = register_library(engine)
     current_flow = ExitStack()
+    workflow_view = ExitStack()
     try:
         result = send(engine, EnsureWorkflowAndFlowRequest(flow_name="LegacyFiveFinishLook"))
         flow = engine.flow_manager.get_flow_by_name(result.flow_name)
@@ -220,18 +224,34 @@ async def exercise(engine, directory):
         assert any(value.get("documents") == raw_store["documents"] for value in saved_stores), [list(value.get("documents", {})) for value in saved_stores]
         merged_documents = manager._hmb_finish_merge_snapshot()["documents"]
         old_name = flow.name
-        from HMB_Workflow_Consolidation_Host_Regression import disconnect_fixture_nodes
-        disconnect_fixture_nodes(engine, flow, tuple(flow.nodes))
-        # SDK CreateFlow(None) means the ambient flow when one exists. A real
-        # reopen clears that context; discard this fixture's deleted canvas
-        # before replay so it cannot become its own parent by name.
-        send(engine, DeleteFlowRequest(flow_name=old_name))
+        destination = directory / "finish-manager-saved.py"
+        saved_file = await engine.ahandle_request(SaveWorkflowFileFromSerializedFlowRequest(
+            serialized_flow_commands=serialized, file_name=destination.stem, file_path=str(destination),
+            display_name="Finish manager saved fixture", broadcast_result=False))
+        assert saved_file.succeeded() and destination.is_file(), str(saved_file.result_details)
+        saved_bytes = destination.read_bytes()
+        refused = send(engine, DeleteFlowRequest(flow_name=old_name), success=False)
+        assert "HMB_LIBRARY_CONFIRM_REQUIRED" in str(refused.result_details)
+        assert engine.flow_manager.get_flow_by_name(old_name) is flow
         with migration._LOCK:
             migration._RESULTS.get(migration._migration_scope(engine), {}).pop(old_name, None)
-        loaded = await engine.ahandle_request(DeserializeFlowFromCommandsRequest(
-            serialized_flow_commands=serialized, broadcast_result=False))
+        if hasattr(engine, "close_workflow"):
+            from griptape_nodes.retained_mode.engine import NO_WORKFLOW
+            from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest
+            transition = await engine.ahandle_request(CloseWorkflowRequest(
+                workflow_id=engine.current_workflow().workflow_id, broadcast_result=False))
+            assert transition.succeeded(), str(transition.result_details)
+            workflow_view.enter_context(engine.bind_workflow(NO_WORKFLOW))
+        else:
+            transition = await engine.ahandle_request(deletion.HMBPrepareWorkflowTransitionRequest(broadcast_result=False))
+            assert transition.succeeded(), str(transition.result_details)
+        loaded = await engine.ahandle_request(RunWorkflowWithCurrentStateRequest(
+            file_path=str(destination), broadcast_result=False))
         assert loaded.succeeded(), str(loaded.result_details)
-        flow = engine.flow_manager.get_flow_by_name(loaded.flow_name)
+        assert destination.read_bytes() == saved_bytes
+        if getattr(loaded, "open_workflow", None) is not None:
+            workflow_view.enter_context(engine.bind_workflow(engine.open_workflows.get(loaded.workflow_id)))
+        flow = engine.flow_manager.get_flow_by_name(old_name)
         current_flow.enter_context(engine.context_manager.flow(flow))
         source = next(node for node in flow.nodes.values() if node.metadata.get("node_type") == "HMBImageAssetLibrary")
         media_fixture(source)
@@ -254,7 +274,14 @@ async def exercise(engine, directory):
         # failure and cancellation after some deletes. Both must restore raw
         # inputs/outputs, exact names, edges and private caches before releasing.
         affected = set(result["aliases"])
-        await migration._restore(engine, flow, backup, affected)
+        # Rebuild the synthetic legacy fixture with the same in-process scope
+        # that the production transaction provides to its rollback operation.
+        token = migration._INTERNAL.set(True)
+        try:
+            await migration._restore(engine, flow, backup, affected)
+        finally:
+            migration._INTERNAL.reset(token)
+        assert not migration.mutation_is_internal()
         baseline = migration._stamp(engine, flow)
         probe = engine.handle_request(SerializeFlowToCommandsRequest(flow_name=flow.name, broadcast_result=False))
         assert probe.succeeded(), str(probe.result_details)
@@ -351,6 +378,8 @@ async def exercise(engine, directory):
         clock_flow = send(engine, CreateFlowRequest(flow_name="FinishUITransport", parent_flow_name=flow.name))
         current_flow.enter_context(engine.context_manager.flow(clock_flow.flow_name))
         clock_node = create("HMBFinishLookLibrary", "Native UI Clock Finish")
+        clock_node._hmb_reconcile_shot_routing(catalog)
+        target_key = CHANNEL + "\x1f" + SHOTS[0]["shot_uuid"]
         def ui_wire(node):
             node._restore_widget_parameter(live=False)
             return deepcopy(node.get_parameter_value(finishes.WIDGET_PARAMETER_NAME))
@@ -360,14 +389,15 @@ async def exercise(engine, directory):
             clock = supplied_clock or ui_wire(node)[finishes.UI_TRANSPORT_KEY]
             value[finishes.UI_TRANSPORT_KEY] = dict(schema=finishes.UI_TRANSPORT_SCHEMA,version=1,
                 operation=operation,session_id=clock["session_id"],base_revision=clock["revision"],
-                base_target_revision=clock["target_revisions"]["__standalone__"],client_id="native-ui-editor",
+                base_target_revision=clock["target_revisions"][target_key],client_id="native-ui-editor",
                 client_epoch=epoch,request_id=f"native-ui-{sequence}",sequence=sequence)
             return value
         def apply_ui(node, value):
             send(engine, SetParameterValueRequest(node_name=node.name,parameter_name=finishes.WIDGET_PARAMETER_NAME,
                 value=value,initial_setup=False))
             return ui_wire(node)[finishes.UI_TRANSPORT_KEY]
-        before_outputs=deepcopy(dict(clock_node.parameter_output_values))
+        before_outputs=deepcopy({key:value for key,value in clock_node.parameter_output_values.items()
+            if key!=finishes.WIDGET_PARAMETER_NAME})
         with mock.patch.object(finishes,"compile_finish_look_prompt",side_effect=AssertionError("Native UI refresh compiled")):
             acknowledgement=apply_ui(clock_node,ui_command(clock_node,"refresh",1))
         assert acknowledgement["status"]=="refreshed" and acknowledgement["request_id"]=="native-ui-1"
@@ -387,6 +417,13 @@ async def exercise(engine, directory):
         saved=send(engine,SerializeFlowToCommandsRequest(flow_name=clock_flow.flow_name)).serialized_flow_commands
         saved_ui_values=[value for value in saved.unique_parameter_uuid_to_values.values() if isinstance(value,dict) and finishes.UI_TRANSPORT_KEY in value]
         assert saved_ui_values and all(len(finishes.validate_widget_state(value))==9 for value in saved_ui_values)
+        # Retire only this disconnected editor fixture; the parent workflow
+        # and its other fixtures must remain loaded for the native replay.
+        plan = send(engine, deletion.HMBCheckNodeDeletionRequest(node_names=[clock_node.name], confirm_libraries=True))
+        assert plan.can_delete and plan.check_token and plan.confirmation["nodes"][0]["connections"] == []
+        removed = await engine.ahandle_request(deletion.HMBDeleteCheckedNodeRequest(node_name=clock_node.name,
+            check_token=plan.check_token, confirmed=True, broadcast_result=False))
+        assert removed.succeeded(), str(removed.result_details)
         current_flow.close()
         send(engine,DeleteFlowRequest(flow_name=clock_flow.flow_name))
         reopened=await engine.ahandle_request(DeserializeFlowFromCommandsRequest(serialized_flow_commands=saved,broadcast_result=False))
@@ -394,6 +431,7 @@ async def exercise(engine, directory):
         reopened_flow=engine.flow_manager.get_flow_by_name(reopened.flow_name)
         current_flow.enter_context(engine.context_manager.flow(reopened_flow))
         clock_node=reopened_flow.nodes["Native UI Clock Finish"]
+        clock_node._hmb_reconcile_shot_routing(catalog)
         assert clock_node._last_valid_state["beauty"]["brightness"]==1.2
         assert ui_wire(clock_node)[finishes.UI_TRANSPORT_KEY]["session_id"]!=old_session
         assert apply_ui(clock_node,editing)["status"]=="stale_session"
@@ -404,12 +442,13 @@ async def exercise(engine, directory):
         print("PASS actual SetParameterValueRequest refresh/edit/duplicate carries UI request ID and lease; official save/reload preserves Beauty with a fresh instance session and rejects old commands; refresh compiles nothing")
     finally:
         current_flow.close()
+        workflow_view.close()
         LibraryRegistry.unregister_library("HMB_GP_Production", event_manager=engine.event_manager)
 
 
 async def queued_owner_checks(engine, root):
     from griptape_nodes.retained_mode.events.context_events import (
-        EnsureWorkflowAndFlowRequest, EnsureWorkflowAndFlowResultSuccess)
+        CloseWorkflowRequest, EnsureWorkflowAndFlowRequest, EnsureWorkflowAndFlowResultSuccess)
     from griptape_nodes.retained_mode.events.flow_events import CreateFlowRequest, DeleteFlowRequest
     import _hmb_workflow_migration as migration
 
@@ -437,7 +476,8 @@ async def queued_owner_checks(engine, root):
 
     with mock.patch.object(migration, "migrate_flow", observe):
         migration.schedule_loaded_flow_migrations(engine)
-        engine.close_workflow(first)
+        closed = await engine.ahandle_request(CloseWorkflowRequest(workflow_id=first.workflow_id, broadcast_result=False))
+        assert closed.succeeded(), str(closed.result_details)
         reopened = engine.open_workflow(first.workflow_id)
         with engine.bind_workflow(reopened):
             send(engine, CreateFlowRequest(flow_name=name, parent_flow_name=None))

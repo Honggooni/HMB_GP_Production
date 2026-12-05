@@ -45,6 +45,16 @@ def hooks(engine, modules, guard):
     return library, schema, owner
 
 
+def automatic_generator_edges(engine, flow, generator):
+    expected = {
+        ('Offline HMBImageAssetLibrary', 'SHOT_ASSET_OUT', generator.name, 'SHOT_ASSET_IN'),
+        ('Offline HMBVideoPickerLibrary', 'SHOT_PICKER_OUT', generator.name, 'SHOT_PICKER_IN'),
+        ('Offline HMBAgentLibrary', 'output', generator.name, 'prompt'),
+        ('Offline HMBFinishLookLibrary', 'SHOT_FINISH_LOOK_OUT', generator.name, 'SHOT_FINISH_LOOK_IN'),
+    }
+    return expected & base.edges(engine, flow)
+
+
 async def save_healthy(engine, modules, folder):
     from griptape_nodes.node_library.library_registry import LibraryRegistry
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
@@ -80,9 +90,15 @@ async def save_healthy(engine, modules, folder):
             key = agent._hmb_active_slot_key
             agent._hmb_shot_results[key] = dict(status='succeeded', text=f'Synthetic retained output {number}', run_id=f'saved-{number}')
         agent._hmb_persist_shot_store()
+        generator = nodes['HMBSeedanceGeneration']
+        flow = engine.flow_manager.get_flow_by_name('OfflineGeneratedRestore')
+        await base.settle(lambda: len(automatic_generator_edges(engine, flow, generator)) == 4, seconds=3)
+        assert not generator._hmb_seedance_mode_intent()
         expected = dict(agent_store=deepcopy(agent.get_parameter_value('HMB_AGENT_SHOT_STATES')),
             finish_documents=deepcopy(finish._hmb_finish_documents),
             picker_memberships=deepcopy(picker._picker_state()['shot_selections']),
+            generator_shot=generator._shot_identity(),
+            generator_edges=automatic_generator_edges(engine, flow, generator),
             catalog=source._hmb_shot_routing_catalog())
         result = base.send(engine, SaveWorkflowRequest(file_name=str(folder / 'healthy-generated.py'), display_name='Offline healthy generated restore'))
         saved = Path(result.file_path)
@@ -128,11 +144,16 @@ async def restore_generated(engine, modules, saved, expected, *, legacy_cursor=F
         picker = engine.node_manager.get_node_by_name('Offline HMBVideoPickerLibrary')
         agent = engine.node_manager.get_node_by_name('Offline HMBAgentLibrary')
         finish = engine.node_manager.get_node_by_name('Offline HMBFinishLookLibrary')
+        generator = engine.node_manager.get_node_by_name('Offline HMBSeedanceGeneration')
         await base.settle(lambda: bool(getattr(agent, '_hmb_shot_catalog_snapshot', {}).get('shots'))
             and bool(getattr(picker, '_hmb_shot_catalog_snapshot', None)), seconds=3)
         outcome = routing.reconcile_shot_routing(source)
         assert outcome['code'] == 'ready', outcome
         assert not migration.flow_migration_pending(engine, flow.name)
+        assert not generator._hmb_seedance_mode_intent()
+        assert generator._hmb_seedance_execution_mode() == 'shot'
+        assert generator._shot_identity() == expected['generator_shot']
+        assert automatic_generator_edges(engine, flow, generator) == expected['generator_edges']
         catalog = source._hmb_shot_routing_catalog()
         if legacy_cursor:
             assert catalog['generation'] > expected['catalog']['generation']
@@ -140,6 +161,9 @@ async def restore_generated(engine, modules, saved, expected, *, legacy_cursor=F
             assert catalog['generation'] == expected['catalog']['generation']
         assert catalog['shots'] == expected['catalog']['shots']
         assert picker._hmb_shot_catalog_snapshot == catalog
+        # The generated builder fixture bypasses the editor's first media read.
+        picker._ensure_video_output_preparation()
+        await base.settle(lambda: picker.parameter_output_values['SHOT_PICKER_OUT']['generation'] > 0, seconds=3)
         output = picker.parameter_output_values['SHOT_PICKER_OUT']
         assert output['generation'] > 0 and output['metadata_sha256']
         assert picker._picker_state()['shot_selections'] == expected['picker_memberships']
@@ -173,14 +197,16 @@ def main():
             try:
                 modules = {kind:importlib.import_module(kind) for kind in base.KINDS}
                 from hmb_host_workflow import run_in_fixture_workflow
-                with engine_scope() as engine, asyncio.Runner() as runner:
-                    saved, expected = runner.run(run_in_fixture_workflow(
-                        engine, 'OfflineGeneratedRestore', save_healthy, modules, folder))
-                for legacy in (False, True):
-                    with engine_scope() as engine:
-                        with asyncio.Runner() as runner: runner.run(restore_generated(engine, modules, saved, expected, legacy_cursor=legacy))
+                with mock.patch.object(modules['HMBImageAssetLibrary'], 'PRODUCTION_PROJECTS_ROOT',
+                                       (folder / 'media' / 'Projects').as_posix()):
+                    with engine_scope() as engine, asyncio.Runner() as runner:
+                        saved, expected = runner.run(run_in_fixture_workflow(
+                            engine, 'OfflineGeneratedRestore', save_healthy, modules, folder))
+                    for legacy in (False, True):
+                        with engine_scope() as engine, asyncio.Runner() as runner:
+                            runner.run(restore_generated(engine, modules, saved, expected, legacy_cursor=legacy))
                 assert not ATTEMPTS
-                print('HMB_SHOT_ROUTING_GENERATED_RESTORE_HOST=PASS (SDK Save/property replay; healthy and old cursor; five slots/results; Only-safe authority; external/model/render calls 0)')
+                print('HMB_SHOT_ROUTING_GENERATED_RESTORE_HOST=PASS (SDK Save/property replay; four automatic Generator wires; healthy and old cursor; five slots/results; external/model/render calls 0)')
             finally:
                 os.chdir(previous)
                 logging.shutdown()

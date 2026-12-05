@@ -229,7 +229,7 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
     return root, python, hashes, descriptor
 
 
-# Active HTML and JavaScript pairs emitted by the four reviewed wheel adapters.
+# Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
     ("4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7",
@@ -240,6 +240,10 @@ _HMB_EDITOR_0130_OUTPUTS = {
      "70c5bbe168ef614eb5a048c3470236de3862f1541c69b7349ca2d5528bd5068f"),  # 0.130.3
     ("bac213ed9a19d91cc5858e6c73ae6e99d4dbfdc7f20356dc894c59460ab6d92d",
      "6ac6fc46972d7868266589bd024db1794bc24d4e9997a515ba0372e2de09a954"),  # 0.132.0
+    ("7e371d960aed78e9b3e48887cba91bed151020a26f944ad69e3dd452f30cbd7c",
+     "efdecee94766f9f56cc0ba82ae0a59e863602cc91b15758b641ec7f4627ab60a"),  # 0.132.0
+    ("1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb",
+     "5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb"),  # 0.133.0
 }
 
 
@@ -263,6 +267,21 @@ def _hmb_private_desktop_resources() -> Path | None:
     return hosts / relative.parts[0] / "resources"
 
 
+def _hmb_native_editor_external_root() -> Path | None:
+    configured = os.environ.get("GRIPTAPE_NODES_EDITOR_DIST")
+    if not configured:
+        return None
+    supplied = Path(configured)
+    if not supplied.is_absolute():
+        raise LookupError("external_editor_requires_absolute_path")
+    dist = _hmb_native_editor_plain_path(supplied)
+    editor = _hmb_native_editor_plain_path(dist / "editor")
+    parent = _hmb_native_editor_plain_path(dist / "local-parent")
+    if not editor.is_dir() or not parent.is_dir():
+        raise LookupError("external_editor_distribution_incomplete")
+    return editor
+
+
 def _hmb_native_editor_runtime_fingerprint() -> tuple[str, str, str]:
     """Fingerprint the *active* editor, so vendor updates invalidate a cache.
 
@@ -271,13 +290,15 @@ def _hmb_native_editor_runtime_fingerprint() -> tuple[str, str, str]:
     """
     import re
 
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        raise ValueError("native_editor_local_appdata_missing")
-    resources = _hmb_private_desktop_resources() or Path(local) / "ai.griptape.nodes.desktop/current/resources"
-    embedded = _hmb_native_editor_plain_path(resources /
-        "engine-bundle/python/Lib/site-packages/griptape_nodes_editor_dist/editor")
-    root = embedded if (embedded / "index-editor.html").is_file() else _hmb_native_editor_plain_path(resources / "editor-bundle")
+    root = _hmb_native_editor_external_root()
+    if root is None:
+        local = os.environ.get("LOCALAPPDATA")
+        if not local:
+            raise ValueError("native_editor_local_appdata_missing")
+        resources = _hmb_private_desktop_resources() or Path(local) / "ai.griptape.nodes.desktop/current/resources"
+        embedded = _hmb_native_editor_plain_path(resources /
+            "engine-bundle/python/Lib/site-packages/griptape_nodes_editor_dist/editor")
+        root = embedded if (embedded / "index-editor.html").is_file() else _hmb_native_editor_plain_path(resources / "editor-bundle")
     entry = _hmb_native_editor_plain_path(root / "index-editor.html")
 
     def read_stable(path: Path, limit: int) -> bytes:
@@ -389,6 +410,18 @@ def _hmb_coordinate_native_editor_update(owner: Any, engine: Any, library_data: 
         state = _hmb_native_editor_state()
         runtime = _hmb_native_editor_runtime_fingerprint()
         identity = (str(root), tuple(sorted(hashes.items())), runtime)
+        external_editor = _hmb_native_editor_external_root()
+        if external_editor is not None:
+            ready = (Path(runtime[0]).parent.parent == external_editor
+                     and runtime[1:] in _HMB_EDITOR_0130_OUTPUTS)
+            summary = _hmb_native_editor_summary(
+                "current" if ready else "unsupported",
+                "reviewed_external_editor" if ready else "external_editor_requires_repair",
+                restart_required=not ready)
+            summary["disk_ready"] = ready
+            owner._hmb_native_editor_update_identity = engine._hmb_native_editor_update_identity = identity
+            _hmb_native_editor_publish(owner, engine, identity, summary)
+            return summary
         if _hmb_private_desktop_resources() is not None:
             # The private host is built atomically alongside the HMB release.
             # Its startup checks must never write to the standard Desktop.

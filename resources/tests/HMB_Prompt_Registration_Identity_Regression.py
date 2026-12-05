@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import importlib.util
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -306,6 +306,62 @@ class RegistrationIdentityTests(unittest.TestCase):
             alternate = {**new, "source_uid": alternate_uid, "order_key": alternate_uid}
             result = reconcile(deepcopy(empty_state), [new, alternate], [reference, alternative])
             self.assertTrue(all(row["owner"] != "Authored Target 1" for row in result["images"]))
+
+    def test_exact_macro_reconnect_recovers_saved_production_path_aliases(self):
+        class ReadableWindowsPath(PureWindowsPath):
+            def is_file(self):
+                return True
+
+        def uid(kind, reference):
+            return "import:" + hashlib.sha256(f"{kind}\n{reference}".encode()).hexdigest()[:24]
+
+        def with_uid(source_uid):
+            return {**external("Take #1"), "source_uid": source_uid, "order_key": source_uid}
+
+        drive = ReadableWindowsPath("P:/projects/Fixture/inputs/Take #1.png")
+        legacy = ReadableWindowsPath("//192.168.200.19/v/projects/Fixture/inputs/Take #1.png")
+        foreign = ReadableWindowsPath("//fixture-host/v/projects/Fixture/inputs/Take #1.png")
+        reference = "{inputs}/Take #1.png"
+        macro_uid = uid("artifact", reference)
+        snapshot = {
+            "channel_uuid": "channel",
+            "generation": 2,
+            "ordered_assets": [{"source_uid": macro_uid, "metadata": with_uid(macro_uid)}],
+            "media_by_source_uid": {macro_uid: reference},
+        }
+        shot = {"shot_uuid": "shot", "selected_source_uids": [macro_uid]}
+        drive_uid, legacy_uid = (uid("path", path.as_posix().casefold()) for path in (drive, legacy))
+
+        def reconcile(state, canonical):
+            file_module = SimpleNamespace(
+                File=lambda _: SimpleNamespace(resolve=lambda: str(drive)),
+                FileLoadError=OSError,
+            )
+            resolved = SimpleNamespace(is_absolute=lambda: True, resolve=lambda *, strict: canonical)
+            with (
+                patch.dict(sys.modules, {"griptape_nodes.files.file": file_module}),
+                patch.object(prompt, "Path", return_value=resolved),
+            ):
+                return prompt._restore_external_macro_row_authoring(state, snapshot, shot)
+
+        for canonical in (drive, legacy):
+            for old_uid in (drive_uid, legacy_uid):
+                with self.subTest(canonical=canonical, old_uid=old_uid):
+                    previous = authored([with_uid(old_uid)])
+                    state = deepcopy(previous)
+                    _, retired = reconcile(state, canonical)
+                    self.assertEqual(retired, {old_uid})
+                    routed, _ = prompt._shot_image_payload_from_snapshot(snapshot, shot)
+                    result = prompt._apply_image_asset_payload(state, routed, connected=True)
+                    self.assertEqual(result["images"][0]["asset_source_uid"], macro_uid)
+                    self.assert_authored(previous["images"][0], result["images"][0])
+
+        for canonical, old_uids in ((legacy, [drive_uid, legacy_uid]), (foreign, [drive_uid])):
+            with self.subTest(canonical=canonical, old_uids=old_uids):
+                state = authored([with_uid(old_uid) for old_uid in old_uids])
+                previous = deepcopy(state)
+                self.assertEqual(reconcile(state, canonical), (set(), set()))
+                self.assertEqual(state, previous)
 
 
 if __name__ == "__main__":

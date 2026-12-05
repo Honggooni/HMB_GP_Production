@@ -945,7 +945,7 @@ def check_connected_only_agent(engine, t, agents, generator):
     record("only_agent_defaults_follow_actual_route_and_preserve_authored_state", model_calls=0)
 
 
-def check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase):
+async def check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase):
     from PIL import Image
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -981,6 +981,7 @@ def check_only_image_source_preflight(engine, t, images, loaders, schema, out, p
             send(engine, CreateConnectionRequest(source_node_name=source.name, source_parameter_name=port,
                 target_node_name=node.name, target_parameter_name=target))
         assert node._hmb_seedance_execution_mode() == "only"
+        await node._await_connected_hmb_image_loaders()
         params = node._hmb_preflight_parameters(bound=False)
         assert len(params["reference_images"]) == 1 and Path(node._coerce_reference_value(params["reference_images"][0])) == path
         selection = node._capture_imageasset_project_selection()
@@ -1000,6 +1001,17 @@ def check_only_image_source_preflight(engine, t, images, loaders, schema, out, p
                 assert "참조 이미지 1 (unregistered.png)" in str(error)
             else:
                 raise AssertionError("Unregistered HMB loader source passed execution admission")
+        if phase != "reopen" and port == "path" and status == "registered":
+            source.set_parameter_value(loaders.IMAGE_LOADER_SOURCE, str(project / "missing.png"), initial_setup=True)
+            try:
+                await node._await_connected_hmb_image_loaders()
+            except t._shot_routing._HMBSourcePreparationError as error:
+                assert error.code == "SOURCE_MEDIA_UNAVAILABLE", str(error)
+            else:
+                raise AssertionError("A missing wired Loader must prevent silent reference omission")
+            source.set_parameter_value(loaders.IMAGE_LOADER_SOURCE, str(path), initial_setup=True)
+            await node._await_connected_hmb_image_loaders()
+            assert Path(node._coerce_reference_value(node._hmb_preflight_parameters(bound=False)["reference_images"][0])) == path
     record(f"only_image_source_preflight_execution_parity_{phase}", combinations=len(cases), provider_calls=0)
 
 
@@ -1092,7 +1104,7 @@ async def exercise(engine, phase, out):
                     assert not node._hmb_shot_channel_subscription()["enabled"]
                 record("cold_natural_restore_settled_exact_mode", node=node.name,
                        mode=node._hmb_seedance_execution_mode(), manual_hook_calls=0)
-            check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
+            await check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
             return
 
         ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="ExplicitOnlySDK"))
@@ -1356,7 +1368,7 @@ async def exercise(engine, phase, out):
         expected = {n.name: dict(intent=deepcopy(n.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA]),
             literal=deepcopy(n.metadata["preserved_literal"]), authored=authored(t, n),
             production_codes=deepcopy(n.metadata.get(t.PRODUCTION_SHOT_CODES_METADATA, {}))) for n in all_nodes}
-        check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
+        await check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
         await asend(engine, SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=serialized,
             file_name=saved.stem, file_path=str(saved), display_name="Offline explicit-mode fixture"))

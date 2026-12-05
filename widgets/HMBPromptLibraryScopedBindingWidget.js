@@ -4752,15 +4752,6 @@ function hmbPendingPromptEchoIsLive(item, now) {
   return !Number.isFinite(expiresAt) || expiresAt > now;
 }
 
-function hmbPromptStateRevisionFromSerialized(value) {
-  try {
-    const parsed = typeof value === "string" ? JSON.parse(value) : value;
-    return normalizeSourceSyncRevision(parsed?.source_sync_revision);
-  } catch (_error) {
-    return 0;
-  }
-}
-
 function hmbRememberPromptRevisionState(container, state, disabled, local = false) {
   if (!container) return;
   const uiEditRevision = normalizeUiEditRevision(state?.[UI_EDIT_REVISION_KEY]);
@@ -5108,6 +5099,18 @@ export function hmbMergePromptRevisionAxes(sourceState, uiState) {
   return normalizeState(source);
 }
 
+function hmbPromptCanonicalStatesEqual(left, right) {
+  const { shot_documents: leftDocuments, disabled: _leftDisabled, ...leftBody } = left;
+  const { shot_documents: rightDocuments, disabled: _rightDisabled, ...rightBody } = right;
+  const leftKeys = Object.keys(leftDocuments);
+  const rightKeys = Object.keys(rightDocuments);
+  // Archived documents are already serialized. Compare their immutable bytes
+  // without quoting the entire archive again, including canonical key order.
+  return leftKeys.length === rightKeys.length
+    && leftKeys.every((key, index) => key === rightKeys[index] && leftDocuments[key] === rightDocuments[key])
+    && JSON.stringify(leftBody) === JSON.stringify(rightBody);
+}
+
 function hmbPromptRevisionDisposition(container, nextProps, incomingState) {
   if (!container || !incomingState) return "unknown";
   const currentRouting = container.__hmbPromptCurrentShotCatalogRouting;
@@ -5172,24 +5175,15 @@ function hmbPromptRevisionDisposition(container, nextProps, incomingState) {
   // replace a newer optimistic control value. A semantically different
   // payload at the same two clocks is necessarily a delayed/stale echo.
   if (hasCurrentSourceRevision && hasUiRevision) {
-    let currentValue = "";
+    const pending = container.__hmbPromptLibraryInteractionCommit;
+    const snapshot = container.__hmbPromptLatestLocalStateValue || container.__hmbPromptLastPaintedValue;
+    const pendingEdit = pending && !pending.cancelled;
     try {
-      const pending = container.__hmbPromptLibraryInteractionCommit;
-      // A serialized snapshot is already canonical after parseValue. Only a
-      // live pending draft still needs normalization; do not walk all five
-      // archived Shot documents twice for the same revision comparison.
-      const currentState = pending && !pending.cancelled ? normalizeState(pending.state) : hmbReadPromptPaintedValue(
-        container.__hmbPromptLatestLocalStateValue || container.__hmbPromptLastPaintedValue,
-      );
-      currentValue = JSON.stringify(currentState);
+      if (pendingEdit || typeof snapshot !== "string" || snapshot !== nextProps.value) {
+        const currentState = pendingEdit ? normalizeState(pending.state) : hmbReadPromptPaintedValue(snapshot);
+        if (!hmbPromptCanonicalStatesEqual(currentState, incomingState)) return "stale";
+      }
     } catch (_error) {}
-    if (currentValue) {
-      let incomingValue = "";
-      // The sole caller obtains incomingState from parseValue in this same
-      // update. Reuse it only for this comparison, never across revisions.
-      try { incomingValue = JSON.stringify(incomingState); } catch (_error) {}
-      if (incomingValue && currentValue !== incomingValue) return "stale";
-    }
   }
 
   // Disabled is host-owned, but an old source/UI payload must never roll back
@@ -5228,7 +5222,6 @@ function hmbRegisterPendingPromptStateEcho(container, value, disabled, publicati
     value,
     disabled: Boolean(disabled),
     publicationToken,
-    sourceSyncRevision: hmbPromptStateRevisionFromSerialized(value),
     expiresAt: now + HMB_PROMPT_LOCAL_ECHO_TTL_MS,
     remainingEchoes: HMB_PROMPT_LOCAL_ECHO_MAX_CONSUMES,
   };
@@ -5614,10 +5607,6 @@ export function hmbConsumePendingPromptStateEcho(container, nextProps, currentSt
     container.__hmbPromptLastConsumedEchoWasStale = true;
     return true;
   }
-  // A stale document is never compared to the exact-echo queue. Avoid
-  // escaping all of its inactive Shot documents only to discard that string.
-  let incoming;
-  try { incoming = JSON.stringify(incomingState); } catch (_error) { return false; }
   if (revisionDisposition === "merge") {
     let current = currentState && typeof currentState === "object"
       ? normalizeState(currentState)
@@ -5651,7 +5640,9 @@ export function hmbConsumePendingPromptStateEcho(container, nextProps, currentSt
       sourceState,
       uiState,
     );
-    container.__hmbPromptPendingRevisionMergeNeedsPublication = JSON.stringify(container.__hmbPromptPendingRevisionMerge) !== incoming;
+    container.__hmbPromptPendingRevisionMergeNeedsPublication = !hmbPromptCanonicalStatesEqual(
+      container.__hmbPromptPendingRevisionMerge, incomingState,
+    );
     hmbClearPendingPromptStateEchoes(container);
     return false;
   }
@@ -5667,9 +5658,12 @@ export function hmbConsumePendingPromptStateEcho(container, nextProps, currentSt
   const incomingDisabled = Boolean(nextProps.disabled);
   const now = Date.now();
   const livePending = pending.filter((item) => hmbPendingPromptEchoIsLive(item, now));
-  const matchIndex = livePending.findIndex((item) => (
-    hmbPromptStateEchoMatches(item, incoming, incomingDisabled)
-  ));
+  let matchIndex = livePending.findIndex((item) => hmbPromptStateEchoMatches(item, nextProps.value, incomingDisabled));
+  if (matchIndex < 0 && livePending.length) {
+    let incoming;
+    try { incoming = JSON.stringify(incomingState); } catch (_error) { return false; }
+    matchIndex = livePending.findIndex((item) => hmbPromptStateEchoMatches(item, incoming, incomingDisabled));
+  }
   if (matchIndex < 0) {
     hmbClearPendingPromptStateEchoes(container);
     return false;
@@ -7277,6 +7271,7 @@ function hmbPromptNonShotNormalizedFingerprint(normalizedState) {
   const normalized = normalizedState || normalizeState({});
   const {
     source_sync_revision: _sourceSyncRevision,
+    [UI_EDIT_REVISION_KEY]: _uiEditRevision,
     shot: _shot,
     shot_documents: _shotDocuments,
     disabled: _disabled,
@@ -11210,7 +11205,6 @@ function hmbNativeUiImplementation(container, props) {
       refreshEchoDisabled(nextProps);
       return;
     }
-    delete container.__hmbPromptNavigationEcho;
     const parsedIncoming = {};
     if (hmbConsumePendingPromptStateEcho(container, nextProps || {}, state, parsedIncoming)) {
       // Do not replace the live callbacks/state with an older retained-mode
@@ -11283,12 +11277,9 @@ function hmbNativeUiImplementation(container, props) {
     // equality and Shot-region classification.
     const normalizedCurrentState = normalizeState(state);
     const normalizedNextState = nextState;
-    const currentValue = JSON.stringify(normalizedCurrentState);
-    const { disabled: _nextDisabled, ...canonicalNextState } = normalizedNextState;
-    const nextValue = JSON.stringify(canonicalNextState);
     const disabledChanged = Boolean(state.disabled) !== Boolean(nextState.disabled);
     props = nextProps || {};
-    if (currentValue === nextValue && !disabledChanged) {
+    if (!disabledChanged && hmbPromptCanonicalStatesEqual(normalizedCurrentState, normalizedNextState)) {
       if (dirtyText.length || shouldRepublishRevisionMerge) {
         hmbScheduleImmediateStateCommit(container, props, state,
           {reconcileOnly: !hadPendingAuthoredEdit && !dirtyText.length});

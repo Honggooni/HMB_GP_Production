@@ -4633,8 +4633,8 @@ def assert_mov_and_last_frame_pair_refresh_contract() -> None:
             assert secret not in persistent_state
             assert secret not in log_text
 
-    # If optional frame retrieval fails, the paid and verified video remains a
-    # success, while the prior video's frame must not be paired with the new one.
+    # If both frame retrieval and local extraction fail, the verified video
+    # remains a success and clears the previous video's frame.
     failed_frame_bridge = FakeBrokerBridge([response])
     failed_frame_node = RuntimeRegisteredSeedance(
         name="Optional Last Frame Failure Regression"
@@ -4685,10 +4685,16 @@ def assert_mov_and_last_frame_pair_refresh_contract() -> None:
         failed_frame_node._download_video = download_video_after_frame_failure
         failed_frame_node._download_image = reject_frame
         failed_frame_node._download_broker_image = reject_frame
-        with mock.patch.object(target.logger, "warning") as warning_log:
+        with (
+            mock.patch.object(target.logger, "warning") as warning_log,
+            mock.patch.object(
+                failed_frame_node, "_extract_completed_video_last_frame", side_effect=RuntimeError("decode fixture"),
+            ) as extract_frame,
+        ):
             asyncio.run(failed_frame_node._refresh_async())
 
         assert failed_frame_bridge.generate_payloads == []
+        extract_frame.assert_called_once_with(VALID_MOV_BYTES, "mov")
         assert failed_frame_bridge.refresh_ids == ["existing-format-pair-job"]
         assert video_path.read_bytes() == VALID_MOV_BYTES
         assert not frame_path.exists()

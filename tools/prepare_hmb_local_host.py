@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 
 EXECUTABLE = "griptape-nodes-desktop.exe"
 VENDOR = "ai.griptape.nodes.desktop"
@@ -37,6 +38,18 @@ BUNDLE = Path("resources/engine-bundle")
 HOST_FILES = (Path(LAUNCHER), Path(LAUNCH_HELPER), Path(EXECUTABLE), Path("resources/app.asar"),
               EDITOR / "index-editor.html", BUNDLE / "python/python.exe", BUNDLE / ".distributions",
               BUNDLE / ".engine-version", BUNDLE / ".editor-version", BUNDLE / ".version")
+DESKTOP_0320_PACKAGE_SHA256 = "a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04"
+RECOVERY_INVENTORY = "hmb-recovery-inventory.json"
+RECOVERY_STOCK_ENTRY = "hmb-recovery-stock-entry.html"
+RECOVERY_HELPER = "hmb_desktop_recovery.py"
+_VERSION_COMPONENT = r"(?:0|[1-9][0-9]{0,19})"
+_PRERELEASE_ID = rf"(?:{_VERSION_COMPONENT}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER = re.compile(
+    rf"(?P<core>{_VERSION_COMPONENT}\.{_VERSION_COMPONENT}\.{_VERSION_COMPONENT})"
+    rf"(?P<prerelease>-{_PRERELEASE_ID}(?:\.{_PRERELEASE_ID})*)?"
+    r"(?P<build>\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+_MANIFEST_BYTES = 1024 * 1024
 
 
 def digest(path):
@@ -54,6 +67,10 @@ def verified_host(target, record):
             or json.loads((target / RECEIPT).read_bytes()) != record):
         raise ValueError(f"Unexpected Desktop identity: {target}")
     expected_files = {**record["files"], str(assets): overlay}
+    recovery_files = record.get("recovery_files", {})
+    if recovery_files and set(recovery_files) != {RECOVERY_INVENTORY, RECOVERY_STOCK_ENTRY, RECOVERY_HELPER}:
+        raise ValueError("Unexpected Desktop recovery files")
+    expected_files.update(recovery_files)
     for file, expected in expected_files.items():
         path = target / file
         if path.resolve() != path or digest(path) != expected:
@@ -118,6 +135,88 @@ def ensure_desktop_closed():
         raise RuntimeError("Save your work and close the running Griptape Desktop before starting HMB.")
 
 
+def _desktop_update_metadata(stream):
+    raw = stream.read(_MANIFEST_BYTES + 1)
+    if len(raw) > _MANIFEST_BYTES:
+        raise ValueError("A Desktop update manifest exceeds the size limit.")
+    try:
+        metadata = ElementTree.fromstring(raw).find("{*}metadata")
+    except ElementTree.ParseError as exc:
+        raise ValueError("A Desktop update manifest could not be read.") from exc
+    if metadata is None:
+        raise ValueError("A Desktop update manifest is missing package metadata.")
+    return metadata
+
+
+def pending_desktop_updates(current: Path, *, approved_version: str | None = None) -> tuple[Path, ...]:
+    """Read the full cached packages Velopack could apply at startup."""
+    if (current.name != "current" or current.parent.name != VENDOR
+            or not current.parent.is_dir() or current.resolve() != current):
+        raise ValueError("The Desktop update check requires the canonical installation path.")
+    installed = ""
+    if current.exists() or approved_version is None:
+        manifest = current / "sq.version"
+        if manifest.resolve() != manifest:
+            raise ValueError("The installed Desktop update manifest is redirected.")
+        with manifest.open("rb") as stream:
+            metadata = _desktop_update_metadata(stream)
+        installed = metadata.findtext("{*}version", "")
+        if (metadata.findtext("{*}id") != VENDOR or metadata.findtext("{*}rid") != "win-x64"
+                or metadata.findtext("{*}mainExe") != EXECUTABLE or not _SEMVER.fullmatch(installed)):
+            raise ValueError("The installed Desktop update manifest differs from the reviewed Windows host.")
+    # Recovery can compare against its verified version before switching back.
+    # An equal-to-current cached package could otherwise immediately reapply.
+    baseline = installed if approved_version is None else approved_version
+    baseline_version = _SEMVER.fullmatch(baseline)
+    if not baseline_version or baseline_version.group("prerelease") or baseline_version.group("build"):
+        raise ValueError("The approved Desktop version must be an unqualified Stable release.")
+    installed_core = tuple(map(int, baseline_version.group("core").split(".")))
+    packages = current.parent / "packages"
+    if packages.resolve() != packages:
+        raise ValueError("The Desktop update cache is redirected.")
+    try:
+        cached = sorted(packages.iterdir())
+    except FileNotFoundError:
+        return ()
+    pending = []
+    for package in cached:
+        # Velopack selects by the ZIP's manifest version, not the package's
+        # filename or channel. Its startup scan considers every full package.
+        if not package.name.endswith("-full.nupkg") or package.is_dir():
+            continue
+        if package.resolve() != package:
+            raise ValueError("A cached Desktop update package is redirected.")
+        try:
+            with ZipFile(package) as archive:
+                manifest = next((item for item in archive.infolist() if item.filename.endswith(".nuspec")), None)
+                if manifest is None:
+                    continue
+                with archive.open(manifest) as stream:
+                    metadata = _desktop_update_metadata(stream)
+        except BadZipFile:
+            continue
+        version = metadata.findtext("{*}version", "")
+        candidate = _SEMVER.fullmatch(version)
+        if not candidate or not metadata.findtext("{*}id") or not metadata.findtext("{*}mainExe"):
+            continue
+        core = tuple(map(int, candidate.group("core").split(".")))
+        if max(core) >= 2**64:
+            continue
+        # The approved installed hosts are unqualified Stable releases. An
+        # equal-version prerelease is older; Rust semver also orders build metadata.
+        if core > installed_core or (core == installed_core and not candidate.group("prerelease")
+                                     and candidate.group("build")):
+            pending.append(package)
+    return tuple(pending)
+
+
+def ensure_no_pending_desktop_update(current: Path) -> None:
+    pending = pending_desktop_updates(current)
+    if pending:
+        names = ", ".join(package.name for package in pending)
+        raise ValueError(f"Desktop has pending updates that would apply on startup: {names}")
+
+
 def launch():
     local = Path(os.environ["LOCALAPPDATA"]).resolve()
     desktop = local / VENDOR
@@ -138,20 +237,48 @@ def launch():
     subprocess.Popen([str(target / EXECUTABLE)], cwd=target, env=child_env)
 
 
-def prepare(package: Path, parent: Path) -> Path:
+def reviewed_package(package):
     from hmb_review_upstream import DESKTOP, DESKTOP_SHA256
-    from hmb_rodong_editor_0130 import build
-    from restore_rodong_local_editor import EDITOR_1320, entry_for_overlay
+    from restore_rodong_local_editor import EDITOR_1320
 
-    if digest(package) != DESKTOP_SHA256:
-        raise ValueError("Desktop package differs from the reviewed official Windows release.")
+    fingerprint = digest(package)
+    if fingerprint == DESKTOP_SHA256:
+        return DESKTOP, "0.106.0", "0.113.0", "0.132.0", fingerprint, EDITOR_1320
+    if fingerprint == DESKTOP_0320_PACKAGE_SHA256:
+        from restore_rodong_local_editor import EDITOR_1330
+
+        return "0.32.0", "0.107.0", "0.115.0", "0.133.0", fingerprint, EDITOR_1330
+    raise ValueError("Desktop package differs from the reviewed official Windows release.")
+
+
+def stage_stock_recovery(directory, stock_entry):
+    # Velopack places these two installers one level above the active runtime.
+    root_installers = {"Squirrel.exe", "griptape-nodes-desktop_ExecutionStub.exe"}
+    files = {path.relative_to(directory).as_posix(): digest(path) for path in sorted(directory.rglob("*"))
+             if path.is_file() and path.relative_to(directory).as_posix() not in root_installers}
+    stock = directory / RECOVERY_STOCK_ENTRY
+    stock.write_bytes(stock_entry)
+    inventory = directory / RECOVERY_INVENTORY
+    manifest = {"schema": "hmb-desktop-recovery-inventory", "version": 1, "files": files,
+                "stock_entry": {"file": RECOVERY_STOCK_ENTRY, "target": (EDITOR / "index-editor.html").as_posix()}}
+    inventory.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    helper = directory / RECOVERY_HELPER
+    shutil.copyfile(Path(__file__).with_name(RECOVERY_HELPER), helper)
+    return {path.name: digest(path) for path in (inventory, stock, helper)}
+
+
+def prepare(package: Path, parent: Path) -> Path:
+    from hmb_rodong_editor_0130 import build
+    from restore_rodong_local_editor import entry_for_overlay
+
+    desktop, sdk, engine, editor_version, package_sha, profile = reviewed_package(package)
     parent = parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
     launcher_version = hashlib.sha256(Path(__file__).read_bytes() + LAUNCH_BYTES).hexdigest()[:8]
-    target = parent.resolve() / f"desktop-{DESKTOP}-{EDITOR_1320.overlay_digest[:8]}-{launcher_version}"
+    target = parent / f"desktop-{desktop}-{profile.overlay_digest[:8]}-{launcher_version}"
     if target.exists():
         record = json.loads((target / RECEIPT).read_bytes())
-        if (record["package_sha256"] != DESKTOP_SHA256 or record["overlay_sha256"] != EDITOR_1320.overlay_digest
+        if (record["package_sha256"] != package_sha or record["overlay_sha256"] != profile.overlay_digest
                 or (target / LAUNCHER).read_bytes() != LAUNCH_BYTES
                 or (target / LAUNCH_HELPER).read_bytes() != Path(__file__).read_bytes()):
             raise ValueError(f"Installed private host differs from its receipt: {target}")
@@ -172,21 +299,28 @@ def prepare(package: Path, parent: Path) -> Path:
                 with archive.open(entry) as source, path.open("xb") as destination:
                     shutil.copyfileobj(source, destination)
         editor = pending / EDITOR
-        stock = editor / "assets" / EDITOR_1320.bundle
+        stock = editor / "assets" / profile.bundle
         html = editor / "index-editor.html"
-        if digest(html) != EDITOR_1320.entry_digest or digest(stock) != EDITOR_1320.stock_digest:
+        if digest(html) != profile.entry_digest or digest(stock) != profile.stock_digest:
             raise ValueError("Stock editor does not match the reviewed profile.")
+        if ((pending / BUNDLE / ".engine-version").read_text().strip() != engine
+                or (pending / BUNDLE / ".editor-version").read_text().strip() != editor_version):
+            raise ValueError("Bundled engine or editor version differs from the reviewed package.")
         overlay = build(stock.read_bytes())
-        if hashlib.sha256(overlay).hexdigest() != EDITOR_1320.overlay_digest:
+        if hashlib.sha256(overlay).hexdigest() != profile.overlay_digest:
             raise ValueError("HMB editor overlay differs from the reviewed build.")
-        (editor / "assets" / EDITOR_1320.overlay).write_bytes(overlay)
-        html.write_bytes(entry_for_overlay(html.read_bytes(), EDITOR_1320.overlay))
+        stock_entry = html.read_bytes()
+        recovery_files = stage_stock_recovery(pending, stock_entry) if desktop == "0.32.0" else {}
+        (editor / "assets" / profile.overlay).write_bytes(overlay)
+        html.write_bytes(entry_for_overlay(stock_entry, profile.overlay))
         (pending / LAUNCHER).write_bytes(LAUNCH_BYTES)
         shutil.copyfile(__file__, pending / LAUNCH_HELPER)
         identity = {str(file): digest(pending / file) for file in HOST_FILES}
-        receipt = {"desktop": DESKTOP, "sdk": "0.106.0", "engine": "0.113.0", "editor": "0.132.0",
-                   "package_sha256": DESKTOP_SHA256, "overlay_sha256": EDITOR_1320.overlay_digest,
+        receipt = {"desktop": desktop, "sdk": sdk, "engine": engine, "editor": editor_version,
+                   "package_sha256": package_sha, "overlay_sha256": profile.overlay_digest,
                    "files": identity}
+        if recovery_files:
+            receipt["recovery_files"] = recovery_files
         (pending / RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         pending.rename(target)
     return target

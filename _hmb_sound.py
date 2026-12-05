@@ -143,7 +143,7 @@ def _audio_location(root: Path, relative: str, profile: dict | None = None) -> t
     link = next((item for item in profile["links"] if item["id"] == match[1]), None)
     if link is None:
         raise SoundError("SOUND_FOLDER_DISCONNECTED", "이 음원의 등록 폴더를 다시 연결하세요.")
-    return Path(link["root"]), relative[match.end():]
+    return Path(relocate_production_projects_path(link["root"])), relative[match.end():]
 
 
 def _join_audio_path(root: Path, relative: str) -> Path:
@@ -172,10 +172,7 @@ def _source_path(root: Path, relative: str) -> Path:
         verify_folder_identity(root, project, site[1])
     path = _join_audio_path(root, relative)
     _reject_reparse_path(path)
-    if site:
-        resolved, boundary = path.resolve(), root.resolve()
-    else:
-        resolved, boundary = _resolve_sound_project_path(path), _resolve_sound_project_path(root)
+    resolved, boundary = _resolve_sound_project_path(path), _resolve_sound_project_path(root)
     if not resolved.is_relative_to(boundary) or resolved.suffix.casefold() not in EXTENSIONS:
         raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "프로젝트 사운드 폴더 안의 지원 음원을 선택하세요.")
     return resolved
@@ -304,7 +301,7 @@ def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
         if site_id:
             from _hmb_image_asset_sites import verify_folder_identity
             verify_folder_identity(root, project, site_id)
-        canonical = root.resolve() if site_id else _resolve_sound_project_path(root)
+        canonical = _resolve_sound_project_path(root)
         if not canonical.is_dir():
             raise SoundError("SOUND_PROJECT_ROOT_UNAVAILABLE", "선택한 사운드 폴더와 연결을 확인하세요.")
         result = _scan_sound_inventory(canonical, previous_assets)
@@ -339,7 +336,7 @@ def scan_sound_project(project_root: str | Path, *, previous_assets: list[dict] 
     result.warnings = list(base.warnings)
     for site in (profile or {}).get("links", []):
         prefix = "site:" + site["id"]
-        folder = Path(site["root"])
+        folder = Path(relocate_production_projects_path(site["root"]))
         try:
             inventory = _read_sound_folder(folder, [], refresh, root, site["id"])
         except (SoundError, OSError, ValueError) as exc:

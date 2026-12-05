@@ -342,6 +342,8 @@ _SHARED_CATALOG_CACHE_LIMIT = 32
 _CATALOG_READS: Dict[tuple, Future] = {}
 _CATALOG_SESSION_LOCKS: Dict[tuple, Any] = {}
 _WARM_PROJECT_LIST: Dict[str, Any] = {}
+_LOCAL_CATALOG_PREVIEWS: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+_LOCAL_CATALOG_PREVIEW_LIMIT = 4
 # Process-only directory facts. Workflow or local-index data cannot seed these.
 _CATALOG_INVENTORIES = OrderedDict()
 _CATALOG_INVENTORIES_LOCK = threading.Lock()
@@ -502,6 +504,21 @@ def _image_asset_source_view(value: Any) -> str:
     return view if view in {"project", "user", "owned", "default"} else "project"
 
 
+def _count_catalog_asset_folders(counts: Dict[str, int], relative_path: Any) -> None:
+    parts = _clean(relative_path).replace("\\", "/").strip("/").split("/")[:-1]
+    for depth in range(len(parts) + 1):
+        folder = "/".join(parts[:depth])
+        counts[folder] = counts.get(folder, 0) + 1
+
+
+def _catalog_project_folder_counts(assets: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    counts = {"": 0}
+    for asset in assets:
+        if asset.get("source_kind") == "project":
+            _count_catalog_asset_folders(counts, asset.get("relative_path"))
+    return counts
+
+
 class _ImageCatalogSearchIndex:
     """Immutable, background-built substring index; no files or SDK access."""
 
@@ -524,10 +541,7 @@ class _ImageCatalogSearchIndex:
             if asset.get("source_kind") == "project":
                 if asset["registration_revision"]:
                     self.owned_rows.append(number)
-                parts = _clean(asset.get("relative_path")).replace("\\", "/").split("/")[:-1]
-                for depth in range(len(parts) + 1):
-                    folder = "/".join(parts[:depth])
-                    self.folder_counts[folder] = self.folder_counts.get(folder, 0) + 1
+                _count_catalog_asset_folders(self.folder_counts, asset.get("relative_path"))
 
     def query(self, request: Dict[str, Any], cancelled: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
         needle = str(request.get("query") or "").strip().lower()
@@ -1528,6 +1542,16 @@ def _restore_cached_catalog_thumbnails(state: Dict[str, Any]) -> None:
             url = _cached_asset_thumbnail_url(_clean(row.get("media_signature")), driver)
             if url:
                 row["thumbnail_url"] = url
+
+
+def _attach_published_catalog_thumbnails(state: Dict[str, Any]) -> None:
+    """Reuse photos served by this engine without reopening any cache files."""
+    with _ASSET_THUMBNAIL_LOCK:
+        for row in state.get("assets", ()):
+            if not row.get("thumbnail_url"):
+                url = _ASSET_THUMBNAIL_URLS.get(row.get("media_signature"))
+                if url:
+                    row["thumbnail_url"] = url
 
 
 def _flush_persistent_thumbnail_cache_prune() -> None:
@@ -6414,11 +6438,7 @@ def _read_selected_image_catalog(
     merged["site_catalog_revision"] = facts.get("_site_catalog_revision", "")
     # A replacement node can adopt thumbnails published by this engine after
     # the immutable catalog was pinned, without reopening the source files.
-    with _ASSET_THUMBNAIL_LOCK:
-        for asset in merged["assets"]:
-            url = _ASSET_THUMBNAIL_URLS.get(asset.get("media_signature"))
-            if url:
-                asset["thumbnail_url"] = url
+    _attach_published_catalog_thumbnails(merged)
     if same_revision:
         merged["scan_revision"] = _non_negative_int(state.get("scan_revision"))
     merged["catalog_root"] = catalog["catalog_root"]
@@ -6616,6 +6636,66 @@ def _read_local_project_list(catalog_root: Any) -> List[Dict[str, str]]:
         return []
 
 
+def _read_local_catalog_facts(
+    index_path: Path, root: Path, catalog: Path, identity: str, links: Dict[str, str],
+) -> Dict[str, Any] | None:
+    """Cache validated workstation preview rows, never shared-drive authority."""
+    try:
+        file = index_path
+        details = file.lstat()
+    except FileNotFoundError:
+        file = _LEGACY_CATALOG_INDEX_ROOT / index_path.name
+        details = file.lstat()
+    if (not stat.S_ISREG(details.st_mode) or details.st_size > _ASSET_CATALOG_INDEX_MAX_BYTES
+            or getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    token = (details.st_mtime_ns, details.st_ctime_ns, details.st_size, details.st_ino)
+    key = (file, root, catalog, identity, tuple(sorted(links.items())), token)
+    with _SHARED_CATALOG_CACHE_LOCK:
+        cached = _LOCAL_CATALOG_PREVIEWS.get(key)
+        if cached is not None:
+            _LOCAL_CATALOG_PREVIEWS.move_to_end(key)
+            return cached
+    raw = _read_local_index_json(file)
+    project_id = _project_id(root)
+    if (not isinstance(raw, dict) or raw.get("schema") != _ASSET_CATALOG_INDEX_SCHEMA
+            or raw.get("version") != _ASSET_CATALOG_INDEX_VERSION or raw.get("project_cache_uid") != identity
+            or Path(_project_root_text(raw.get("project_root"))) != root
+            or Path(_project_root_text(raw.get("catalog_root"))) != catalog
+            or raw.get("project_id") != project_id or raw.get("project_uid") != _project_uid(root)):
+        return None
+    assets = raw.get("assets")
+    if not isinstance(assets, list) or len(assets) > MAX_ASSETS:
+        return None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            return None
+        virtual_path = _clean(asset.get("relative_path"))
+        site, site_rel = _site_location(virtual_path)
+        relative = Path(site_rel)
+        row_root, identity_project = root, project_id
+        if site != "hq":
+            if site not in links or raw.get("linked_site_roots", {}).get(site) != links[site]:
+                return None
+            row_root, identity_project = Path(links[site]), _site_project_key(project_id, site)
+        if (relative.anchor or ".." in relative.parts or relative.suffix.casefold() not in IMAGE_EXTENSIONS
+                or asset.get("asset_library_id") != _asset_library_id(identity_project, relative.as_posix())):
+            return None
+        asset["path"] = (row_root / relative).as_posix()
+        asset["thumbnail_url"] = ""
+        # Older indexes may carry registrations inferred from a moved filename.
+        origin = _clean(asset.get("registration_relative_path"))
+        if origin and origin.casefold() != virtual_path.casefold():
+            return None
+        asset.pop("registration_relative_path", None)
+    with _SHARED_CATALOG_CACHE_LOCK:
+        _LOCAL_CATALOG_PREVIEWS[key] = raw
+        _LOCAL_CATALOG_PREVIEWS.move_to_end(key)
+        while len(_LOCAL_CATALOG_PREVIEWS) > _LOCAL_CATALOG_PREVIEW_LIMIT:
+            _LOCAL_CATALOG_PREVIEWS.popitem(last=False)
+    return raw
+
+
 def _read_local_catalog_snapshot(project_root: Any, previous_state: Dict[str, Any]) -> Dict[str, Any] | None:
     """Show the last verified workstation catalog without touching the shared drive."""
     root = Path(_project_root_text(project_root))
@@ -6646,38 +6726,9 @@ def _read_local_catalog_snapshot(project_root: Any, previous_state: Dict[str, An
             pass  # Older local indexes only had the saved identity.
         if not identity:
             return None
-        raw, _ = _read_index_or_legacy(_catalog_index_path_for_verified_uid(identity))
-        if (not isinstance(raw, dict) or raw.get("schema") != _ASSET_CATALOG_INDEX_SCHEMA
-                or raw.get("version") != _ASSET_CATALOG_INDEX_VERSION or raw.get("project_cache_uid") != identity
-                or Path(_project_root_text(raw.get("project_root"))) != root
-                or Path(_project_root_text(raw.get("catalog_root"))) != catalog
-                or raw.get("project_id") != _project_id(root) or raw.get("project_uid") != _project_uid(root)):
+        raw = _read_local_catalog_facts(_catalog_index_path_for_verified_uid(identity), root, catalog, identity, links)
+        if raw is None:
             return None
-        assets = raw.get("assets")
-        if not isinstance(assets, list) or len(assets) > MAX_ASSETS:
-            return None
-        for asset in assets:
-            if not isinstance(asset, dict):
-                return None
-            virtual_path = _clean(asset.get("relative_path"))
-            site, site_rel = _site_location(virtual_path)
-            relative = Path(site_rel)
-            row_root, identity_project = root, raw["project_id"]
-            if site != "hq":
-                if site not in links or raw.get("linked_site_roots", {}).get(site) != links[site]:
-                    return None
-                row_root, identity_project = Path(links[site]), _site_project_key(raw["project_id"], site)
-            if (relative.anchor or ".." in relative.parts or relative.suffix.casefold() not in IMAGE_EXTENSIONS
-                    or asset.get("asset_library_id") != _asset_library_id(identity_project, relative.as_posix())):
-                return None
-            asset["path"] = (row_root / relative).as_posix()
-            asset["thumbnail_url"] = ""
-            # An older cache may have assigned a registration by filename after
-            # a move. Rebuild that snapshot from the exact manifest paths.
-            origin = _clean(asset.get("registration_relative_path"))
-            if origin and origin.casefold() != virtual_path.casefold():
-                return None
-            asset.pop("registration_relative_path", None)
         if _catalog_conflicts_with_saved_selection(raw, previous_state):
             return {**previous_state, "warnings": ["공유 프로젝트의 이미지 등록을 확인하는 중입니다."]}
         merged = _merge_scan_with_state(raw, previous_state)
@@ -6952,6 +7003,21 @@ def _state_project_belongs_to_catalog(
         return False
 
 
+def _project_switch_preview_baseline(state: Dict[str, Any], project_path: Any) -> Dict[str, Any]:
+    """A project picker request carries the outgoing project's cache identity."""
+    requested = _project_root_text(project_path).casefold()
+    if not requested or _project_root_text(state.get("project_root")).casefold() != requested:
+        return state
+    current_uid = _clean(state.get("project_uid"))
+    for project in state.get("projects", ()):
+        if _project_root_text(project.get("path")).casefold() == requested:
+            destination_uid = _clean(project.get("project_uid"))
+            if destination_uid and destination_uid != current_uid:
+                return {**state, "project_cache_uid": ""}
+            break
+    return state
+
+
 def _select_catalog_project(
     state: Dict[str, Any],
     project_path: Any,
@@ -6977,7 +7043,8 @@ def _select_catalog_project(
         "catalog_root": normalized["catalog_root"],
         "projects": normalized["projects"],
     }
-    merged = _read_selected_image_catalog(catalog, selected, normalized)
+    baseline = _project_switch_preview_baseline(normalized, requested)
+    merged = _read_selected_image_catalog(catalog, selected, baseline)
     merged["selected_main_type"] = ""
     merged["selected_sub_type"] = ""
     merged["selected_source_view"] = "project"
@@ -7325,8 +7392,9 @@ def _resolve_project_asset_file(
     verified_file_facts: Dict[str, tuple[Path, int, int, str]] | None = None,
     project_cache_uid: str = "",
     site_scopes: dict | None = None,
+    include_media_signature: bool = True,
 ) -> tuple[Path, str, str]:
-    """Resolve one exact image row without walking the surrounding project."""
+    """Resolve one exact image row, optionally fingerprinting its contents."""
 
     relative_text = _clean(relative_value).replace("\\", "/").strip("/")
     site, site_rel = _site_location(relative_text)
@@ -7341,7 +7409,7 @@ def _resolve_project_asset_file(
         resolved, physical_rel, signature = _resolve_project_asset_file(
             physical, _site_project_key(project_id, site), site_rel, expected_library_id,
             allow_user_import_path=allow_user_import_path, verified_file_facts=verified_file_facts,
-            project_cache_uid=uid)
+            project_cache_uid=uid, include_media_signature=include_media_signature)
         return resolved, f"site:{site}/{physical_rel}", signature
     relative_path = Path(relative_text)
     parts = [part for part in relative_path.parts if part]
@@ -7375,6 +7443,8 @@ def _resolve_project_asset_file(
     expected_id = _clean(expected_library_id)
     if expected_id and library_id != expected_id:
         raise ValueError("The image identity changed while the operation was pending.")
+    if not include_media_signature:
+        return resolved, canonical_relative, ""
     facts = _asset_file_facts(
         resolved,
         project_uid=project_cache_uid or _project_cache_uid(resolved_root),
@@ -7384,6 +7454,14 @@ def _resolve_project_asset_file(
         verified_file_facts[library_id] = facts
     _resolved, _size, _mtime_ns, media_signature = facts
     return resolved, canonical_relative, media_signature
+
+
+def resolve_image_asset_canvas_original(root: str, project_id: str, relative_path: str, identity: str) -> Path:
+    if not _state_project_belongs_to_catalog({"project_root": root}, PRODUCTION_PROJECTS_ROOT):
+        raise ValueError("현재 프로젝트의 원본 이미지를 찾을 수 없습니다.")
+    original, _, _ = _resolve_project_asset_file(Path(root), project_id, relative_path, identity,
+        include_media_signature=False)
+    return original
 
 
 def _registered_project_asset_row(
@@ -10694,20 +10772,46 @@ class HMBImageAssetLibrary(DataNode):
 
     @staticmethod
     def start_catalog_warmup(stop: threading.Event) -> threading.Thread:
-        """Discover available projects; opening a project owns its asset scan."""
+        """Prepare the workstation's visible catalog before verifying the share."""
         root = DEFAULT_PROJECTS_ROOT
+        host_context = contextvars.copy_context()
 
         def prepare() -> None:
             started = time.monotonic()
             discovered = failures = 0
             _LOGGER.info("[HMB_IMAGE_CATALOG_WARMUP] started root=%s", root)
-            try:
-                catalog = _discover_shared_image_projects(root)
+            catalog_root = _cached_catalog_spelling(Path(_project_root_text(root))).as_posix()
+            prepared: set[str] = set()
+
+            def warm(catalog: Dict[str, Any]) -> None:
                 if stop.is_set():
                     return
                 with _SHARED_CATALOG_CACHE_LOCK:
                     _WARM_PROJECT_LIST.update(catalog)
+                # Decode a bounded number of local indexes and prepare their
+                # cached posters. This does not open any source image or pin
+                # a share read for a project the user has not selected.
+                for project in catalog["projects"]:
+                    path = project["path"]
+                    if stop.is_set() or len(prepared) >= _LOCAL_CATALOG_PREVIEW_LIMIT:
+                        break
+                    if path in prepared:
+                        continue
+                    baseline = {"catalog_root": catalog["catalog_root"], "projects": catalog["projects"], "assets": []}
+                    preview = _read_local_catalog_snapshot(path, baseline)
+                    if preview is not None:
+                        prepared.add(path)
+                        _restore_cached_catalog_thumbnails(preview)
+
+            try:
+                local_projects = _read_local_project_list(catalog_root)
+                if local_projects:
+                    warm({"catalog_root": catalog_root, "projects": local_projects})
+                if stop.is_set():
+                    return
+                catalog = _discover_shared_image_projects(root)
                 discovered = len(catalog["projects"])
+                warm(catalog)
             except Exception as exc:
                 failures += 1
                 _diagnostic_warning("Startup project discovery", exc)
@@ -10718,7 +10822,7 @@ class HMBImageAssetLibrary(DataNode):
                     time.monotonic() - started,
                 )
 
-        worker = threading.Thread(target=prepare, name="HMBImageCatalogWarmup", daemon=True)
+        worker = threading.Thread(target=host_context.run, args=(prepare,), name="HMBImageCatalogWarmup", daemon=True)
         worker.start()
         return worker
 
@@ -11146,6 +11250,8 @@ class HMBImageAssetLibrary(DataNode):
             return _normalize_thumbnail_bridge(raw)
         if _clean(raw.get(WIDGET_RUNTIME_LEASE_KEY)) != self._hmb_widget_runtime_lease:
             raise ValueError("이미지 라이브러리의 이전 화면 요청입니다. 최신 연결로 다시 시도하세요.")
+        if raw.get("schema") == IMAGE_ASSET_CANVAS_LOAD_SCHEMA:
+            return raw
         return _normalize_thumbnail_bridge(raw)
 
     @hmb_binding_mutation
@@ -12655,6 +12761,7 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_catalog_search_projection = projection
             self._hmb_catalog_search_catalog_revision = (
                 getattr(self, "_hmb_catalog_search_catalog_revision", 0) + 1)
+            self._hmb_catalog_folder_counts = _catalog_project_folder_counts(normalized_state.get("assets", []))
         # Owner-local accepted read view; never authority supplied by a page.
         self._hmb_catalog_search_authority = normalized_state
         self._hmb_catalog_search_assets = {
@@ -13770,14 +13877,18 @@ class HMBImageAssetLibrary(DataNode):
         """Presentation only. The raw property and routing outputs stay full."""
         page = dict(page or getattr(self, "_hmb_catalog_search_page", {}) or {})
         epoch = self._catalog_search_epoch(state)
+        current_catalog = state is getattr(self, "_hmb_catalog_search_authority", None)
+        folder_counts = getattr(self, "_hmb_catalog_folder_counts", None) if current_catalog else None
+        if folder_counts is None:
+            folder_counts = _catalog_project_folder_counts(state.get("assets", []))
         if page.get("epoch") != epoch:
             ids = list(islice((_clean(asset.get("asset_library_id")) for asset in state.get("assets", [])
                                if asset.get("source_kind") == "project"), 80))
             page = {"query": "", "folder": "", "source_view": "project", "offset": 0,
-                "limit": 80, "total": state.get("status", {}).get("project_asset_count", len(state.get("assets", []))),
+                "limit": 80, "total": folder_counts[""],
                 "asset_library_ids": ids, "epoch": epoch}
         wanted = set(page.get("asset_library_ids", []))
-        if state is getattr(self, "_hmb_catalog_search_authority", None):
+        if current_catalog:
             by_id = self._hmb_catalog_search_assets
             assets = list(self._hmb_catalog_search_selected)
             selected = {_clean(asset.get("asset_library_id")) for asset in assets}
@@ -13791,9 +13902,10 @@ class HMBImageAssetLibrary(DataNode):
             existing = {_clean(row.get("source_uid")) for row in assets}
             assets.extend(row for row in state.get("assets", [])
                           if row.get("source_uid") in retained and row.get("source_uid") not in existing)
-        # The retained tree repeats every asset ID. The widget derives its
-        # folder tree from folders/counts, so never copy that full export here.
+        # Project-wide counts travel separately from the current browse window.
+        # The retained tree repeats every asset ID, so do not send that export.
         dto = {key: value for key, value in state.items() if key not in {"assets", "catalog_page", "tree"}}
+        dto["catalog_folder_counts"] = folder_counts
         binding = state.get("shot_hierarchy", {})
         projected = self._cgt_binding_for_active_path(state, binding)
         if projected is not binding:
@@ -14692,6 +14804,7 @@ class HMBImageAssetLibrary(DataNode):
         timeout_seconds: float | None = None,
         delay_notice_seconds: float | None = None,
         keep_editable: bool = False,
+        candidate_normalized: bool = False,
     ) -> Dict[str, Any]:
         """Publish a busy snapshot and run filesystem work off the UI thread.
 
@@ -14721,7 +14834,7 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_scan_pending_result = None
             self._hmb_scan_delay_notice = None
 
-        scan_base = _normalize_state(candidate_state)
+        scan_base = dict(candidate_state) if candidate_normalized else _normalize_state(candidate_state)
         scan_import_revision = _non_negative_int(
             getattr(self, "_hmb_import_revision", 0)
         )
@@ -14730,7 +14843,10 @@ class HMBImageAssetLibrary(DataNode):
         busy["scan_delayed"] = False
         busy["scan_request_id"] = request_id
         busy["error"] = ""
-        busy = self._publish_state(busy, preserve_outputs=True) if keep_editable else self._publish_state(busy)
+        if candidate_normalized:
+            busy = self._publish_state(busy, normalized=True, preserve_outputs=keep_editable)
+        else:
+            busy = self._publish_state(busy, preserve_outputs=True) if keep_editable else self._publish_state(busy)
         node_ref = weakref.ref(self)
         # Never instantiate/resolve Griptape's Engine from this UI callback.
         # In actual-host tests a cold EventManager lookup can take seconds.  A
@@ -14890,9 +15006,9 @@ class HMBImageAssetLibrary(DataNode):
                         or key != owner._hmb_scan_pending_key or not owner._scan_owner_is_current()):
                     return
             live = owner._current_state()
-            visible = _merge_async_scan_result_with_live_state(preview, scan_base, live)
+            visible = _merge_async_scan_result_with_live_state(preview, scan_base, live, normalized=True)
             visible.update(scan_busy=False, scan_request_id=request_id)
-            owner._publish_state(visible, preserve_outputs=True)
+            owner._publish_state(visible, normalized=True, preserve_outputs=True)
             # The visible cached metadata is the new baseline. Subsequent
             # changes from the startup check must supersede its old values.
             scan_base = visible
@@ -14902,18 +15018,24 @@ class HMBImageAssetLibrary(DataNode):
             owner = node_ref()
             if owner is None:
                 return
+            restore_persistent_thumbnails = True
             if key.startswith(("initial:", "project:", "deserialize:", "catalog:")):
                 project = _project_root_text(scan_base.get("project_root"))
                 scope = _project_root_text(scan_base.get("catalog_root"))
                 session_key = _session_catalog_key("catalog", project) if project else _session_catalog_key("projects", scope)
                 with _SHARED_CATALOG_CACHE_LOCK:
-                    has_session = session_key in _CATALOG_READS
+                    session = _CATALOG_READS.get(session_key)
+                has_session = session is not None and session.done() and not session.cancelled() and session.exception() is None
+                restore_persistent_thumbnails = not has_session
                 if not has_session and scope:
                     try:
                         if project:
-                            first_paint = _read_local_catalog_snapshot(project, scan_base)
+                            preview_base = scan_base
+                            if key.startswith("project:"):
+                                preview_base = _project_switch_preview_baseline(scan_base, project)
+                            first_paint = _read_local_catalog_snapshot(project, preview_base)
                             if first_paint is not None:
-                                host_context.copy().run(_restore_cached_catalog_thumbnails, first_paint)
+                                _attach_published_catalog_thumbnails(first_paint)
                         else:
                             roster = _read_local_project_list(scope)
                             if roster:
@@ -14939,7 +15061,7 @@ class HMBImageAssetLibrary(DataNode):
                     scanned_state = scanned
                     media_by_uid = None
                 result = _normalize_state(scanned_state)
-                if first_paint is None:
+                if restore_persistent_thumbnails:
                     host_context.copy().run(_restore_cached_catalog_thumbnails, result)
                 result["error"] = ""
             except Exception as exc:
@@ -16088,6 +16210,7 @@ class HMBImageAssetLibrary(DataNode):
                     _select_catalog_project(state, requested_path),
                     captured_import_value,
                 ),
+                candidate_normalized=True,
             )
         if thumbnail_request:
             self._ensure_thumbnail_runtime_state()
@@ -16699,21 +16822,37 @@ class HMBImageAssetLibrary(DataNode):
                 or not all(type(value) in (int, float) and -1_000_000 <= value <= 1_000_000 for value in (x, y))):
             raise ValueError("현재 프로젝트에서 이미지를 선택하고 캔버스에 놓아 주세요.")
         accepted = self._hmb_last_accepted_widget_state
-        state = _parse_mapping(accepted)
-        asset = next((row for row in state.get("assets", ())
-            if isinstance(row, dict) and row.get("asset_library_id") == identity), None)
+        state = getattr(self, "_hmb_catalog_search_authority", None)
+        if state is None:
+            state = _parse_mapping(accepted)
+            asset = next((row for row in state.get("assets", ())
+                if isinstance(row, dict) and row.get("asset_library_id") == identity), None)
+        else:
+            asset = self._hmb_catalog_search_assets.get(identity)
         root = _project_root_text(state.get("project_root"))
         project_id = _clean(state.get("project_id"))
         if (not asset or asset.get("source_uid") != f"project:{identity}"
-                or not asset.get("relative_path") or not root or not project_id
-                or not _state_project_belongs_to_catalog(state, PRODUCTION_PROJECTS_ROOT)):
+                or not asset.get("relative_path") or not root or not project_id):
             raise ValueError("현재 프로젝트의 원본 이미지를 찾을 수 없습니다.")
+        reference = (root, project_id, asset["relative_path"], identity)
+        signature = _clean(asset.get("media_signature"))
+        with _ASSET_THUMBNAIL_LOCK:
+            thumbnail = _ASSET_THUMBNAIL_URLS.get(signature, "")
+        loop = getattr(self.engine.event_manager, "event_loop", None)
+        if getattr(self, "workflow", None) is not None and loop is not None and loop.is_running():
+            # The accepted row identifies the reference. Resolve its shared
+            # file after the native editor can already display the Loader.
+            create_image_canvas_loader(self, None, x, y, drop_selection=command.get("drop_selection"),
+                preview_hint=thumbnail, catalog_reference=reference, catalog_loop=loop)
+            return accepted
         try:
-            path, _, _ = _resolve_project_asset_file(Path(root), project_id, asset["relative_path"], identity,
-                project_cache_uid=_clean(state.get("project_cache_uid")))
+            path = resolve_image_asset_canvas_original(*reference)
         except (OSError, ValueError) as exc:
             raise ValueError("현재 프로젝트의 원본 이미지를 열 수 없습니다.") from exc
-        create_image_canvas_loader(self, path, x, y, drop_selection=command.get("drop_selection"))
+        if not thumbnail:
+            thumbnail = _cached_asset_thumbnail_url(signature)
+        create_image_canvas_loader(self, path, x, y, drop_selection=command.get("drop_selection"),
+            catalog_original=True, preview_hint=thumbnail)
         return accepted
 
     def before_value_set(self, parameter: Any, value: Any) -> Any:
@@ -16725,7 +16864,14 @@ class HMBImageAssetLibrary(DataNode):
             if value.get("schema") == IMAGE_ASSET_CANVAS_LOAD_SCHEMA:
                 return self._load_catalog_image_on_canvas(value)
         elif name == THUMBNAIL_PATCH_PARAMETER:
-            return self._admit_thumbnail_bridge(value)
+            value = self._admit_thumbnail_bridge(value)
+            if value.get("schema") == IMAGE_ASSET_CANVAS_LOAD_SCHEMA:
+                self._load_catalog_image_on_canvas(value)
+                state = getattr(self, "_hmb_catalog_search_authority", None) or {}
+                bridge = _default_thumbnail_bridge(self._thumbnail_runtime_id(state))
+                bridge[WIDGET_RUNTIME_LEASE_KEY] = self._hmb_widget_runtime_lease
+                return bridge
+            return value
         previous: Dict[str, Any] = {}
         compact_before: str | None = None
         external_state = name == WIDGET_STATE_PARAMETER and not (

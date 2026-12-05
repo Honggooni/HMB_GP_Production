@@ -11,6 +11,7 @@ import runpy
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 PRODUCT = "HMB_GP_Production"
@@ -33,6 +34,58 @@ CANONICAL_FILES = (
     DESKTOP_EXE, "resources/app.asar", PYTHON, f"{EDITOR}/index-editor.html",
     *(f"{ENGINE}/{name}" for name in (".distributions", ".engine-version", ".editor-version", ".version")),
 )
+
+
+class DesktopUpgradeRequired(ValueError):
+    """Desktop must be checked with its HMB editor before it can be started."""
+
+
+class LocalDesktopReviewRequired(DesktopUpgradeRequired):
+    """Preserve the new Local Desktop for compatibility review."""
+
+
+def desktop_version(current):
+    try:
+        raw = (current / "sq.version").read_bytes()
+        if len(raw) <= 64 * 1024:
+            for value in ElementTree.fromstring(raw).iter():
+                if value.tag.rsplit("}", 1)[-1] == "version" and value.text and RELEASE_VERSION.fullmatch(value.text):
+                    return value.text
+    except (OSError, ElementTree.ParseError):
+        pass
+    return "확인 필요"
+
+
+def notify_desktop_upgrade(detail):
+    if os.name != "nt":
+        return False
+    from ctypes import windll
+
+    vendor_current = Path(os.environ["LOCALAPPDATA"]) / "ai.griptape.nodes.desktop/current"
+    active = desktop_version(vendor_current)
+    message = (f"현재 Griptape Desktop 버전: {active}\n\n"
+               "Griptape 버전 또는 설치 파일의 변경을 감지했습니다. "
+               "확인을 누르면 현재 설치를 백업하고 검증된 HMB UI와 로동마트를 복구한 뒤 "
+               "Griptape를 다시 엽니다.\n\n"
+               f"{detail}")
+    return windll.user32.MessageBoxW(None, message, "HMB · Griptape 업데이트 복구 필요", 0x00010031) == 1
+
+
+def notify_repair_failure(detail):
+    if os.name == "nt":
+        from ctypes import windll
+
+        windll.user32.MessageBoxW(None, f"HMB 복구를 완료하지 못했습니다.\n\n{detail}",
+                                  "HMB · Griptape 복구 오류", 0x00010010)
+
+
+def notify_local_desktop_review(detail):
+    if os.name == "nt":
+        from ctypes import windll
+
+        windll.user32.MessageBoxW(None, "새 Griptape 설치를 유지합니다. 이 버전에서 HMB 편집기와 "
+                                  "라이브러리의 호환성을 확인한 뒤 Local 런처에 등록합니다.\n\n" + detail,
+                                  "HMB · Local 업데이트 검증 필요", 0x00010030)
 
 
 def digest(path: Path) -> str:
@@ -179,7 +232,55 @@ def verify_current_desktop(binding, receipt):
     return desktop / "current"
 
 
-def launch_current(current, helper):
+def private_editor_binding(gold, record):
+    binding = canonical_host_binding(gold, record)
+    entry = f"{EDITOR}/index-editor.html"
+    roots = (gold / EDITOR, (gold / EDITOR).parent / "local-parent")
+    assets = {}
+    for root in roots:
+        if not root.is_dir() or root.resolve() != root:
+            raise ValueError("The reviewed editor distribution is missing or redirected.")
+        for path in sorted(root.rglob("*")):
+            if path.resolve() != path:
+                raise ValueError(f"The reviewed editor path is redirected: {path}")
+            if path.is_file():
+                assets[path.relative_to(gold).as_posix()] = digest(path)
+    if assets.get(entry) != binding["files"][f"current/{entry}"]:
+        raise ValueError("The reviewed editor entry differs from its Desktop receipt.")
+    binding["editor_files"] = assets
+    if recovery := record.get("recovery_files"):
+        approved = {"hmb-recovery-inventory.json", "hmb-recovery-stock-entry.html", "hmb_desktop_recovery.py"}
+        if set(recovery) != approved:
+            raise ValueError("The reviewed desktop has an invalid recovery inventory.")
+        binding["recovery_files"] = recovery
+        binding["desktop_version"] = record["desktop"]
+    binding["vendor_files"] = {
+        name: expected
+        for name, expected in binding["files"].items() if name.startswith("current/")
+        and not name.startswith(f"current/{EDITOR}/")
+    }
+    return binding
+
+
+def verify_private_editor(binding, receipt, gold):
+    vendor = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop"
+    patch_sha = (receipt.get("native_editor_patch") or {}).get("candidate_sha256")
+    if patch_sha and patch_sha != binding["overlay_sha256"]:
+        raise ValueError("The installed Local library requires a different editor overlay.")
+    verified_gold = {**binding["editor_files"], **binding.get("recovery_files", {})}
+    for root, records in ((gold, verified_gold), (vendor, binding["vendor_files"])):
+        if root.resolve() != root:
+            raise ValueError(f"The approved HMB Desktop path is redirected: {root}")
+        for name, expected in records.items():
+            path = root / name
+            if path.resolve() != path or not path.is_file() or digest(path) != expected:
+                if root == vendor:
+                    raise DesktopUpgradeRequired(f"Griptape Desktop was updated. Verify the new engine and editor before starting HMB: {name}")
+                raise ValueError(f"The approved HMB Desktop file is missing or changed: {name}")
+    return vendor / "current", (gold / EDITOR).parent
+
+
+def launch_current(current, helper, editor_dist=None, *, local_updates=False):
     # Reuse the reviewed host helper's process and protocol checks. Velopack
     # requires the real executable inside its canonical current directory.
     checks = runpy.run_path(str(helper))
@@ -188,27 +289,58 @@ def launch_current(current, helper):
         raise ValueError("Desktop is configured for a custom engine. Use the existing Desktop shortcut.")
     checks["ensure_desktop_closed"]()
     checks["verify_protocol"](current.parent)
-    env = {**os.environ, "GTN_DESKTOP_DISABLE_UPDATES": "1", "GRIPTAPE_NODES_EDITOR_DIST": str((current / EDITOR).parent)}
+    if editor_dist is not None:
+        try:
+            if local_updates:
+                # A pending vendor update may switch the engine on startup.
+                # Let that boot use the official editor until a new overlay is reviewed.
+                if checks["pending_desktop_updates"](current):
+                    editor_dist = None
+            else:
+                checks["ensure_no_pending_desktop_update"](current)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise DesktopUpgradeRequired(str(error)) from error
+    env = dict(os.environ)
+    if local_updates:
+        env.pop("GTN_DESKTOP_DISABLE_UPDATES", None)
+        env.pop("GRIPTAPE_NODES_EDITOR_DIST", None)
+        if editor_dist is not None:
+            env["GRIPTAPE_NODES_EDITOR_DIST"] = str(editor_dist)
+    else:
+        env["GTN_DESKTOP_DISABLE_UPDATES"] = "1"
+        env["GRIPTAPE_NODES_EDITOR_DIST"] = str(editor_dist or (current / EDITOR).parent)
     subprocess.Popen([str(current / DESKTOP_EXE)], cwd=current, env=env)
     return 0
 
 
-def select(gold, library, archive, archive_sha256, *, all_versions=False):
+def select(gold, library, archive=None, archive_sha256=None, *, all_versions=False, manifest=None,
+           private_editor=False, local_updates=False):
     gold, library = gold.absolute(), library.absolute()
     if (not re.fullmatch(r"desktop-\d+\.\d+\.\d+-[0-9a-f]{8}-[0-9a-f]{8}", gold.name)
             or gold.resolve() != gold or gold.parent.name != "hosts"
             or gold.parent.parent.name != PRODUCT or library.resolve() != library):
         raise ValueError("The installation path is not a regular HMB installation.")
-    if digest(archive) != archive_sha256:
-        raise ValueError("Local release ZIP differs from the approved SHA-256.")
+    if private_editor and not all_versions:
+        raise ValueError("A private editor requires the all-versions Local launcher.")
+    if local_updates and not (private_editor and all_versions):
+        raise ValueError("Local updates require the verified private-editor launcher.")
+    if manifest is None:
+        if archive is None or digest(archive) != archive_sha256:
+            raise ValueError("Local release ZIP differs from the approved SHA-256.")
+        with ZipFile(archive) as release:
+            raw = release.read(MANIFEST)
+    else:
+        if archive is not None or archive_sha256 is not None or not all_versions:
+            raise ValueError("Use a loose approved manifest with the all-versions Local launcher.")
+        raw = manifest.read_bytes()
     record = json.loads((gold / "hmb-host.json").read_bytes())
     for name in ("hmb_start_desktop.py", "resources\\engine-bundle\\python\\python.exe"):
         if digest(gold / name) != record["files"][name]:
             raise ValueError(f"Private Desktop launcher changed: {name}")
-    with ZipFile(archive) as release:
-        raw = release.read(MANIFEST)
     selection = manifest_selection(raw, library)
-    selection.update(gold=gold.name, stage_local_archive_sha256=archive_sha256)
+    selection["gold"] = gold.name
+    if archive_sha256 is not None:
+        selection["stage_local_archive_sha256"] = archive_sha256
     receipt = read_receipt(library)
     check_manifest_install(selection, receipt)
     home = gold.parent.parent
@@ -219,10 +351,18 @@ def select(gold, library, archive, archive_sha256, *, all_versions=False):
     if launchers.resolve() != launchers or stable.resolve() != stable:
         raise ValueError("The launcher path is redirected.")
     if all_versions:
-        binding = canonical_host_binding(gold, record)
-        verify_current_desktop(binding, receipt)
+        if private_editor:
+            binding = private_editor_binding(gold, record)
+            verify_private_editor(binding, receipt, gold)
+        else:
+            binding = canonical_host_binding(gold, record)
+            verify_current_desktop(binding, receipt)
         store_approval(home / APPROVALS, selection["source_manifest_sha256"], raw)
         selection = {"library": str(library), "gold": gold.name, "mode": "all", "canonical_host": binding}
+        if private_editor:
+            selection["private_editor"] = True
+        if local_updates:
+            selection["local_updates"] = True
     encoded = (json.dumps(selection, indent=2, ensure_ascii=False) + "\n").encode()
     implementation = Path(__file__).read_bytes()
     target = launchers / launcher_identity(selection, implementation, encoded)
@@ -260,7 +400,7 @@ def launcher_identity(selection, implementation, baseline):
     return f"{label}-{sha256(implementation + baseline).hexdigest()[:16]}"
 
 
-def run_selected(*, verify_only=False):
+def reviewed_selection():
     selected = Path(__file__).resolve().parent
     baseline = (selected / SPEC).read_bytes()
     selection = json.loads(baseline)
@@ -277,33 +417,105 @@ def run_selected(*, verify_only=False):
     interpreter = gold / "resources/engine-bundle/python/python.exe"
     if interpreter.resolve() != Path(sys.executable).resolve():
         raise ValueError("The selected Desktop Python changed.")
+    return version, selection, gold, interpreter, receipt if selection.get("mode") == "all" else None
+
+
+def approved_helper(binding, gold, interpreter):
+    helper = gold / "hmb_start_desktop.py"
+    if (helper.resolve() != helper or digest(helper) != binding["helper_sha256"]
+            or interpreter.resolve() != interpreter or digest(interpreter) != binding["files"][f"current/{PYTHON}"]):
+        raise ValueError("The selected HMB launch helper or interpreter changed.")
+    return helper
+
+
+def recover_selected_desktop():
+    _, selection, gold, interpreter, receipt = reviewed_selection()
+    binding = selection["canonical_host"]
+    if not selection.get("private_editor") or not binding.get("recovery_files"):
+        raise ValueError("No verified Griptape recovery source is installed.")
+    helper = approved_helper(binding, gold, interpreter)
+    checks = runpy.run_path(str(helper))
+    current = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop/current"
+    checks["ensure_desktop_closed"]()
+    checks["verify_protocol"](current.parent)
+    pending = checks["pending_desktop_updates"](current, approved_version=binding["desktop_version"])
+    recovery = binding["recovery_files"]
+    for name, expected in recovery.items():
+        path = gold / name
+        if path.resolve() != path or digest(path) != expected:
+            raise ValueError(f"The approved Griptape recovery file changed: {name}")
+    expected_core = {**binding["vendor_files"], **recovery, helper.name: binding["helper_sha256"]}
+    action = runpy.run_path(str(gold / "hmb_desktop_recovery.py"))["recover_desktop"]
+    result = action(gold, current, pending, expected_core)
+    verify_private_editor(binding, receipt, gold)
+    checks["ensure_no_pending_desktop_update"](current)
+    print(json.dumps(result, ensure_ascii=True))
+
+
+def run_selected(*, verify_only=False):
+    version, selection, gold, interpreter, receipt = reviewed_selection()
     if selection.get("mode") == "all":
         binding = selection["canonical_host"]
-        helper = gold / "hmb_start_desktop.py"
-        if (helper.resolve() != helper or digest(helper) != binding["helper_sha256"]
-                or interpreter.resolve() != interpreter or digest(interpreter) != binding["files"][f"current/{PYTHON}"]):
-            raise ValueError("The selected HMB launch helper or interpreter changed.")
-        current = verify_current_desktop(binding, receipt)
-        if not verify_only:
-            return launch_current(current, helper)
+        helper = approved_helper(binding, gold, interpreter)
+        local_updates = selection.get("local_updates", False)
+        try:
+            if selection.get("private_editor"):
+                current, editor_dist = verify_private_editor(binding, receipt, gold)
+            else:
+                current, editor_dist = verify_current_desktop(binding, receipt), None
+            if not verify_only:
+                return launch_current(current, helper, editor_dist, local_updates=local_updates)
+        except DesktopUpgradeRequired as error:
+            if local_updates:
+                raise LocalDesktopReviewRequired(str(error)) from error
+            raise
     if verify_only:
         print(f"Verified HMB Local {version}, launcher mode {selection.get('mode', 'pinned')}.")
         return 0
     return subprocess.run([str(interpreter), "-I", "-B", str(gold / "hmb_start_desktop.py")], check=False).returncode
 
 
+def run_interactive(*, verify_only=False):
+    try:
+        return run_selected(verify_only=verify_only)
+    except LocalDesktopReviewRequired as error:
+        if verify_only:
+            raise
+        notify_local_desktop_review(str(error))
+        return 0
+    except DesktopUpgradeRequired as error:
+        if verify_only:
+            raise
+        if not notify_desktop_upgrade(str(error)):
+            return 0
+    try:
+        recover_selected_desktop()
+        return run_selected()
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        notify_repair_failure(str(error))
+        raise
+
+
 if __name__ == "__main__":
     if Path(__file__).name == RUNNER:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--verify-only", action="store_true")
+        actions = parser.add_mutually_exclusive_group()
+        actions.add_argument("--verify-only", action="store_true")
+        actions.add_argument("--restore-approved", action="store_true")
+        args = parser.parse_args()
         try:
-            sys.exit(run_selected(**vars(parser.parse_args())))
-        except (KeyError, OSError, TypeError, ValueError) as error:
-            sys.exit(f"HMB was not started. {error}\nRestore the approved Local ZIP using the HMB installer.")
+            if args.restore_approved:
+                recover_selected_desktop()
+            sys.exit(run_interactive(verify_only=args.verify_only))
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+            sys.exit(f"HMB was not started. {error}\nVerify the approved HMB Local installation.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gold", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
-    parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--archive-sha256", required=True)
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--archive-sha256")
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--all-versions", action="store_true")
+    parser.add_argument("--private-editor", action="store_true")
+    parser.add_argument("--local-updates", action="store_true")
     print(select(**vars(parser.parse_args())))

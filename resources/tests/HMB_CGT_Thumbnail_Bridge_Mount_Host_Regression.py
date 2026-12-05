@@ -47,7 +47,6 @@ async def exercise(engine):
     with ExitStack() as patches:
         for name in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile", "reconcile_shot_routing"):
             patches.enter_context(mock.patch.object(routing, name))
-        patches.enter_context(mock.patch.object(source.HMBImageAssetLibrary, "_schedule_catalog_root_change"))
         patches.enter_context(mock.patch.object(source.HMBImageAssetLibrary, "_schedule_catalog_scan"))
         created = engine.handle_request(CreateNodeRequest(node_type="HMBImageAssetLibrary", specific_library_name=schema.name,
             node_name="SyntheticCGTBridgeMount", override_parent_flow_name=created_flow.flow_name,

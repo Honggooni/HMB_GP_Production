@@ -206,7 +206,8 @@ def _prewarm_library(engine: Any, session: _Session) -> None:
         session.prewarm_library = library
         session.prewarmed_types.clear()
     registered = library.get_registered_nodes()
-    prioritized = [node_type for node_type, *_ in _NODES.values() if node_type in registered]
+    prioritized = [node_type for node_type in ("HMBImageLoader", "HMBImageAssetLibrary",
+        *(node_type for node_type, *_ in _NODES.values())) if node_type in registered]
     remaining = iter(node_type for node_type in dict.fromkeys([*prioritized, *registered])
                      if node_type not in session.prewarmed_types)
     session.prewarm_pending = True
@@ -227,7 +228,8 @@ def _prewarm_library(engine: Any, session: _Session) -> None:
                     library.get_node_class(node_type)
                 except Exception:
                     _LOG.debug("HMB shot basket class prewarm failed for %s", node_type, exc_info=True)
-                session.prewarmed_types.add(node_type)
+                else:
+                    session.prewarmed_types.add(node_type)
                 loop.call_later(0.05, resolve_next)
             except Exception:
                 session.prewarm_pending = False

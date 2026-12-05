@@ -1,12 +1,13 @@
 const mountedLoaders = new WeakMap();
-const footerLeases = new WeakMap();
+const nodeDecorationLeases = new WeakMap();
 
-function hideUnusedLoaderFooter(container) {
+function decorateLoaderNode(container) {
   const node = container.closest(".react-flow__node");
   if (!node) return () => {};
-  let lease = footerLeases.get(node);
+  let lease = nodeDecorationLeases.get(node);
   if (!lease) {
-    let footer;
+    let footer, output;
+    let restoreOutput = () => {};
     const sync = () => {
       const handle = node.querySelector('.react-flow__handle[data-handleid^="ghost-item-"][data-handleid$="-hidden-param"]');
       const next = handle?.closest(".border-t.flex-shrink-0");
@@ -14,6 +15,22 @@ function hideUnusedLoaderFooter(container) {
       footer = next;
       if (footer) footer.toggleAttribute("data-hmb-loader-empty-footer",
         /Collapsed\s*\(\d+\)\s*\|\s*Hidden\s*&\s*Connected\s*\(0\)/.test(footer.textContent));
+      if (output && node.contains(output)) return;
+      restoreOutput();
+      restoreOutput = () => {};
+      output = node.querySelector('[data-parameter-name="IMAGE_OUT"] .react-flow__handle.source[data-handleid="IMAGE_OUT"]');
+      if (output) {
+        const {style} = output;
+        const top = style.getPropertyValue("top");
+        const priority = style.getPropertyPriority("top");
+        // The stock layer uses !important to center handles in parameter rows.
+        style.setProperty("top", "24px", "important");
+        restoreOutput = () => {
+          if (style.getPropertyValue("top") !== "24px" || style.getPropertyPriority("top") !== "important") return;
+          if (top) style.setProperty("top", top, priority);
+          else style.removeProperty("top");
+        };
+      }
     };
     const observer = new node.ownerDocument.defaultView.MutationObserver(sync);
     observer.observe(node, {subtree: true, childList: true, characterData: true});
@@ -21,14 +38,15 @@ function hideUnusedLoaderFooter(container) {
     lease = {count: 0, cleanup() {
       observer.disconnect();
       footer?.removeAttribute("data-hmb-loader-empty-footer");
+      restoreOutput();
     }};
-    footerLeases.set(node, lease);
+    nodeDecorationLeases.set(node, lease);
   }
   lease.count += 1;
   return () => {
     if (--lease.count) return;
     lease.cleanup();
-    footerLeases.delete(node);
+    nodeDecorationLeases.delete(node);
   };
 }
 
@@ -39,17 +57,19 @@ function loaderState(props) {
     catch { data = null; }
   }
   const name = typeof data?.name === "string" ? data.name : "";
-  if (data?.state === "ready" && typeof data.url === "string") {
+  const dropTicket = typeof data?.drop_ticket === "string" ? data.drop_ticket : "";
+  if (["ready", "loading"].includes(data?.state) && typeof data.url === "string" && data.url) {
     try {
       const preview = new URL(data.url);
       if (["http:", "https:"].includes(preview.protocol)
           && ["127.0.0.1", "localhost", "[::1]"].includes(preview.hostname)
           && !preview.username && !preview.password) {
-        return {name, url: preview.href, state: "ready"};
+        return {name, url: preview.href, state: data.state, dropTicket};
       }
     } catch { /* The editor can only display the resolved local preview. */ }
   }
-  return {name, url: "", state: data?.state === "ready" || data?.state === "missing" ? "missing" : "empty"};
+  const state = data?.state === "ready" ? "preview_unavailable" : data?.state;
+  return {name, url: "", state: ["loading", "missing", "preview_unavailable"].includes(state) ? state : "empty", dropTicket};
 }
 
 export default function HMBImageLoaderWidget(container, props) {
@@ -113,7 +133,7 @@ export default function HMBImageLoaderWidget(container, props) {
       .react-flow__node.selected:has(.hmb-image-loader) .hmb-image-loader{border-color:#58aaff}
       /* The stock canvas positions each node with a transform, which makes the
          node the containing block of its native fixed-position output handle. */
-      .react-flow__node:has(.hmb-image-loader) .group[class~="h-[48px]"]{padding-right:32px}
+      .react-flow__node:has(.hmb-image-loader) .group[class~="h-[48px]"]{padding-right:52px!important}
       .react-flow__node:has(.hmb-image-loader) .flex-shrink-0.overflow-hidden:has(> [data-param-node][data-parameter-name="IMAGE_OUT"]){
         height:0!important;margin-bottom:0!important}
       .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]{
@@ -122,8 +142,8 @@ export default function HMBImageLoaderWidget(container, props) {
         :not(.handle-container){display:none}
       .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]
         .react-flow__handle.source[data-handleid="IMAGE_OUT"]{
-        position:fixed!important;top:24px!important;right:6px!important;bottom:auto!important;left:auto!important;
-        transform:translateY(-50%)!important;z-index:5}
+        position:fixed!important;right:32px!important;bottom:auto!important;left:auto!important;
+        transform:translate(50%,-50%)!important;transition-property:width,height,opacity;z-index:5}
       .react-flow__node:has(.hmb-image-loader) .react-flow__handle.source[data-handleid="IMAGE_OUT"]{border-color:#58aaff!important}
       .react-flow__node:has(.hmb-image-loader) .react-flow__handle.source[data-handleid="IMAGE_OUT"] svg circle{stroke:#58aaff!important}
       .react-flow__node:has(.hmb-image-loader) .react-flow__handle.source[data-handleid="IMAGE_OUT"] svg circle:not([fill=transparent]):not([fill=none]){fill:#58aaff!important}
@@ -150,7 +170,7 @@ export default function HMBImageLoaderWidget(container, props) {
   ]);
   const restoreWheel = container.matches(".widget-container.nowheel");
   container.appendChild(card);
-  const releaseFooter = hideUnusedLoaderFooter(container);
+  const releaseNodeDecoration = decorateLoaderNode(container);
 
   const preview = card.querySelector("button.hmb-image-loader__preview");
   const image = preview.querySelector("img");
@@ -160,6 +180,7 @@ export default function HMBImageLoaderWidget(container, props) {
   const dialogTitle = dialog.querySelector("strong");
   const dialogImage = dialog.querySelector("img");
   let state;
+  let acknowledgedDrop;
 
   function showStatus(message) {
     preview.hidden = true;
@@ -183,7 +204,7 @@ export default function HMBImageLoaderWidget(container, props) {
   image.addEventListener("error", () => {
     if (!state?.url) return;
     if (dialog.open) dialog.close();
-    showStatus("이미지를 불러올 수 없습니다.");
+    showStatus("원본 이미지 미리보기를 열 수 없습니다.");
   });
   dialog.addEventListener("click", event => event.stopPropagation());
   dialog.addEventListener("close", () => dialogImage.removeAttribute("src"));
@@ -198,6 +219,13 @@ export default function HMBImageLoaderWidget(container, props) {
       }
       if (container.matches(".widget-container.nowheel")) container.classList.remove("nowheel");
       const next = loaderState(nextProps);
+      if (next.dropTicket && acknowledgedDrop !== next.dropTicket) {
+        acknowledgedDrop = next.dropTicket;
+        const view = container.ownerDocument.defaultView;
+        card.dispatchEvent(new view.CustomEvent("hmb-image-loader-mounted", {
+          bubbles: true, detail: {ticket: next.dropTicket},
+        }));
+      }
       if (state && next.name === state.name && next.url === state.url && next.state === state.state) return;
       state = next;
       filename.textContent = state.name;
@@ -207,7 +235,10 @@ export default function HMBImageLoaderWidget(container, props) {
       if (!state.url) {
         if (dialog.open) dialog.close();
         image.removeAttribute("src");
-        showStatus(state.state === "missing" ? "원본 이미지를 찾을 수 없습니다." : "연결된 이미지가 없습니다.");
+        if (state.state === "loading") showStatus("원본 이미지를 확인 중입니다.");
+        else if (state.state === "missing") showStatus("원본 이미지를 찾을 수 없습니다.");
+        else if (state.state === "preview_unavailable") showStatus("원본 이미지 미리보기를 열 수 없습니다.");
+        else showStatus("연결된 이미지가 없습니다.");
         return;
       }
       status.hidden = true;
@@ -220,7 +251,7 @@ export default function HMBImageLoaderWidget(container, props) {
       mountedLoaders.delete(container);
       if (dialog.open) dialog.close();
       card.remove();
-      releaseFooter();
+      releaseNodeDecoration();
       for (const [name, owned, value, priority] of hostStyles) {
         if (container.style.getPropertyValue(name) !== owned || container.style.getPropertyPriority(name) !== "important") continue;
         if (value) container.style.setProperty(name, value, priority);

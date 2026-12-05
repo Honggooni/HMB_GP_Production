@@ -316,6 +316,11 @@ async def exercise(engine, directory):
         assert loader.get_parameter_by_name("HMB_IMAGE_LOADER_SOURCE").hide
         assert loader.get_parameter_by_name("IMAGE_OUT").hide_property
 
+    async def wait_for_loader(loader):
+        async with asyncio.timeout(5):
+            while json.loads(loader.get_parameter_value("HMB_IMAGE_LOADER_UI"))["state"] == "loading":
+                await asyncio.sleep(0.01)
+
 
     try:
         ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="PersonalImageFixture"))
@@ -555,7 +560,10 @@ async def exercise(engine, directory):
         assert_preserved_edges()
         loader = engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[loader_name]
         assert loader.name == "해안 원본"
+        await wait_for_loader(loader)
         assert_gallery_loader(loader, dropped_path, additional_images[1].data, position=drop_position)
+        reopened_sink = engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[loader_sink]
+        assert Path(reopened_sink.get_parameter_value("image").value).samefile(dropped_path)
         assert isinstance(engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[standard.node_name], LoadImage)
         node.set_parameter_value("prompt", "", initial_setup=True)
         assert "queued" in click_generate(node)

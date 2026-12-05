@@ -226,7 +226,9 @@ async def exercise(engine, _phase, out):
                     node_name=node.name, check_token=plan.check_token, confirmed=confirmed))
 
             guarded_types = {definition.class_name for definition in schema.nodes}
-            assert guarded_types == set(guard._LIBRARY_KINDS), guarded_types
+            # A dropped Image Loader is an ordinary canvas node. It uses the
+            # common connection guard, without a dashboard confirmation plan.
+            assert guarded_types == set(guard._LIBRARY_KINDS) | {"HMBImageLoader"}, guarded_types
             kept = create("Library unaffected")
             peer = create("Library wire")
             wire(peer, kept)
@@ -283,6 +285,21 @@ async def exercise(engine, _phase, out):
             for definition in schema.nodes:
                 cls = getattr(importlib.import_module(definition.class_name), definition.class_name)
                 library.register_lazy_node_type(definition.class_name, definition.metadata, lambda cls=cls: cls)
+            loader_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=schema.name,
+                node_name="Private Image Loader", initial_setup=True, create_error_proxy_on_failure=False)
+            loader_name = harness.send(engine, loader_request).node_name
+            consumer = create("Private Loader Consumer")
+            loader_edge = dict(source_node_name=loader_name, source_parameter_name="path",
+                               target_node_name=consumer.name, target_parameter_name="input")
+            harness.send(engine, CreateConnectionRequest(**loader_edge, initial_setup=True))
+            await blocked(DeleteNodeRequest(node_name=loader_name), "private_loader_connected_native_delete_is_refused")
+            await harness.asend(engine, DeleteConnectionRequest(**loader_edge))
+            loader = engine.node_manager.get_node_by_name(loader_name)
+            loader_plan = plan_for(loader)
+            assert loader_plan.can_delete and not loader_plan.confirmation
+            await harness.asend(engine, DeleteNodeRequest(node_name=loader_name))
+            await harness.asend(engine, DeleteNodeRequest(node_name=consumer.name))
+            harness.record("private_loader_disconnected_native_delete_needs_no_dashboard_confirmation")
             for class_name, kind in guard._LIBRARY_KINDS.items():
                 create_request = lambda: CreateNodeRequest(node_type=class_name, specific_library_name=schema.name,
                     node_name="Product " + kind, initial_setup=True, create_error_proxy_on_failure=False)

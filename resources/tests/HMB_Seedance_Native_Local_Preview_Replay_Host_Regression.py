@@ -9,6 +9,7 @@ import asyncio
 from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
+import io
 import logging
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import socket
 import sys
 import tempfile
 from unittest import mock
+from hmb_host_workflow import run_in_fixture_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -38,6 +40,9 @@ def identity(path):
 
 async def exercise(engine, temporary):
     import HMBSeedanceGeneration as target
+    import httpx
+    from PIL import Image
+    from griptape_nodes_app.servers.static import _create_app
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest, GetAllNodeInfoRequest
@@ -52,16 +57,22 @@ async def exercise(engine, temporary):
         ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name='SyntheticNativePreviewHydration'))
         flow_name = ensured.flow_name
         saved = {}
-        paths = []
         for slot in range(1, 6):
             created = send(engine, CreateNodeRequest(node_type='HMBSeedanceGeneration',
                 node_name=f'Synthetic Native Preview {slot}', specific_library_name=schema.name, initial_setup=True))
             node = engine.node_manager.get_node_by_name(created.node_name)
-            path = temporary / f'slot-{slot}-original.mov'
+            path = temporary / f'slot {slot} # 75%-original.mov'
             path.write_bytes(b'synthetic immutable original movie fixture ' + bytes([slot]))
-            paths.append(path)
             original = target.VideoUrlArtifact(value=str(path), name=path.name, meta={'slot': slot})
             originals = identity(path)
+            driver = engine.static_files_manager.storage_driver
+            workspace = Path(driver.workspace_directory).resolve()
+            assert workspace.is_relative_to(temporary.resolve())
+            directory = workspace if slot % 2 else temporary
+            frame_path = directory / f'Last frame {slot} # 75%.png'
+            with Image.new('RGB', (8, 6), (slot, 44, 199)) as frame:
+                frame.save(frame_path)
+            original_frame = target.ImageUrlArtifact(value=str(frame_path), name=frame_path.name, meta={'slot': slot})
             # Native saved outputs bypass the node setter and after-value hook.
             # Exercise both recorded output orders. Never call a restore method.
             keys = ('video_url', 'VIDEO_OUT') if slot % 2 else ('VIDEO_OUT', 'video_url')
@@ -70,30 +81,46 @@ async def exercise(engine, temporary):
                     value=original, initial_setup=True, is_output=True))
             send(engine, SetParameterValueRequest(node_name=node.name, parameter_name='generation_id',
                 value=f'job-saved-slot-{slot}', initial_setup=True, is_output=True))
+            send(engine, SetParameterValueRequest(node_name=node.name, parameter_name='last_frame_url',
+                value=original_frame, initial_setup=True, is_output=True))
             node.set_parameter_value('resolution', '480p', initial_setup=True)
             native = assert_snapshot(engine, node, original)
+            native_frame = assert_last_frame_snapshot(engine, node, original_frame)
+            assert ('/workspace/' if slot % 2 else '/external/') in native_frame.value
+            app = _create_app(driver.base_url)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as browser:
+                response = await browser.get(native_frame.value)
+            assert response.status_code == 200 and response.headers['content-type'] == 'image/png'
+            assert response.content == frame_path.read_bytes()
+            with Image.open(io.BytesIO(response.content)) as frame:
+                assert frame.getpixel((0, 0)) == (slot, 44, 199)
             for _ in range(10):
                 assert_snapshot(engine, node, original, expected_id=native.id)
+                assert_last_frame_snapshot(engine, node, original_frame, expected_id=native_frame.id)
             assert identity(path) == originals
             assert node.get_parameter_value('resolution') == '480p'
-            saved[node.name] = original.value, native.id, originals, f'job-saved-slot-{slot}'
+            saved[node.name] = original.value, originals, f'job-saved-slot-{slot}', original_frame.value
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow_name))
         send(engine, DeleteFlowRequest(flow_name=None))
         restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized.serialized_flow_commands))
         flow = engine.flow_manager.get_flow_by_name(restored.flow_name)
-        for name, (path, _prior_display_id, originals, task_id) in saved.items():
+        for name, (path, originals, task_id, frame_path) in saved.items():
             node = flow.nodes[name]
             canonical = node.parameter_output_values['VIDEO_OUT']
             assert canonical.value == path
             assert node.parameter_output_values['video_url'].value == path
             assert node.parameter_output_values['generation_id'] == task_id
             native = assert_snapshot(engine, node, canonical)
+            canonical_frame = node.parameter_output_values['last_frame_url']
+            assert canonical_frame.value == frame_path
+            native_frame = assert_last_frame_snapshot(engine, node, canonical_frame)
             for _ in range(10):
                 assert_snapshot(engine, node, canonical, expected_id=native.id)
+                assert_last_frame_snapshot(engine, node, canonical_frame, expected_id=native_frame.id)
             assert node.get_parameter_value('resolution') == '480p'
             assert identity(Path(path)) == originals
         assert not ATTEMPTS
-        print('HMB_NATIVE_PREVIEW_REPLAY_HOST=PASS (5 nodes; both native output replay orders; GetNodeElementDetails/GetAllNodeInfo; native serialize/delete/reopen; 100 repeated snapshots; canonical MOV+Task+480p unchanged; render/network/user-save0)')
+        print('HMB_NATIVE_PREVIEW_REPLAY_HOST=PASS (5 nodes; native snapshots and serialize/delete/reopen; browser local routes return exact PNGs; canonical MOV/PNG/Task unchanged; render/network/user-save0)')
     finally:
         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)
 
@@ -104,6 +131,7 @@ def assert_snapshot(engine, node, canonical, *, expected_id=None):
     details = send(engine, GetNodeElementDetailsRequest(node_name=node.name))
     native = details.element_details['element_id_to_value'][key]
     assert native is not canonical and native.value.startswith(('http://127.0.0.1:', 'http://localhost:'))
+    assert "%23" in native.value and "%25" in native.value
     assert native.value == node._local_original_generation_preview()['url']
     assert native.name == canonical.name and native.meta == canonical.meta
     if expected_id is not None: assert native.id == expected_id
@@ -116,6 +144,27 @@ def assert_snapshot(engine, node, canonical, *, expected_id=None):
     # All unrelated output parameters retain the parent SDK's display rules.
     task = node.parameter_output_values.get('generation_id')
     assert node.get_display_value_for_output('generation_id', task) == task
+    return native
+
+
+def assert_last_frame_snapshot(engine, node, canonical, *, expected_id=None):
+    from griptape_nodes.retained_mode.events.node_events import GetAllNodeInfoRequest
+    from griptape_nodes.retained_mode.events.parameter_events import GetNodeElementDetailsRequest, GetParameterValueRequest
+
+    key = node.get_parameter_by_name('last_frame_url').element_id
+    details = send(engine, GetNodeElementDetailsRequest(node_name=node.name))
+    native = details.element_details['element_id_to_value'][key]
+    assert native.value.startswith(('http://127.0.0.1:', 'http://localhost:'))
+    assert '%23' in native.value and '%25' in native.value
+    assert native.name == canonical.name and native.meta == canonical.meta
+    if expected_id is not None:
+        assert native.id == expected_id
+    snapshot = send(engine, GetAllNodeInfoRequest(node_name=node.name))
+    assert snapshot.element_id_to_value[key].value == native.value
+    assert snapshot.element_id_to_value[key].id == native.id
+    raw = send(engine, GetParameterValueRequest(node_name=node.name, parameter_name='last_frame_url'))
+    assert raw.value.value == canonical.value
+    assert node.parameter_output_values['last_frame_url'] is canonical
     return native
 
 def main():
@@ -152,7 +201,7 @@ def main():
                     runner.get_loop()
                     with mock.patch.object(socket.socket, 'connect', guarded_connect), mock.patch.object(socket.socket, 'connect_ex', deny):
                         with engine_scope() as engine:
-                            runner.run(exercise(engine, base))
+                            runner.run(run_in_fixture_workflow(engine, "SyntheticNativePreviewHydration", exercise, base))
             finally:
                 logging.shutdown()
                 os.chdir(previous)

@@ -16,6 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from _hmb_project import relocate_production_projects_path, resolve_project_drive_path
+
 MAX_PROCESS_LOG_CHARS = 32_000
 VIDEO_PROCESS_TIMEOUT_SECONDS = 600.0
 
@@ -680,7 +682,7 @@ def _default_output_path(input_path: Path, suffix: str, extension: str) -> Path:
 
 def _resolved_output_path(raw: str, first_input: Path, suffix: str, extension: str) -> Path:
     if raw.strip():
-        output = Path(raw).expanduser().resolve()
+        output = resolve_project_drive_path(Path(relocate_production_projects_path(raw)).expanduser())
         if output.suffix.lower() != f".{extension.lower()}":
             raise VideoToolError(f"Output path must use .{extension}.")
         if not output.parent.is_dir():
@@ -800,7 +802,7 @@ class VideoMediaService:
         if text.lower().startswith(("http://", "https://", "data:")):
             raise VideoToolError("Video Tools accepts verified local files only.")
         try:
-            path = Path(text).expanduser().resolve(strict=True)
+            path = resolve_project_drive_path(Path(relocate_production_projects_path(text)).expanduser(), strict=True)
         except OSError as exc:
             raise VideoToolError(f"Source video is missing or unavailable: {text}") from exc
         if not path.is_file():

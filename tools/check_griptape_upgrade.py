@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from hmb_griptape_update_preflight import (
-    DELETION_CHECK, DESKTOP_NAME, OUT_ARGUMENT_CHECKS, PYTHON_ROOT, ROOT, TESTS, check_inventory,
+    DELETION_CHECK, DESKTOP_NAME, OUT_ARGUMENT_CHECKS, PYTHON_ROOT, ROOT, TESTS, WORKFLOW_SCOPED_EDITOR_VERSIONS, check_inventory,
     desktop_evidence_scope, digest, inspect_candidate, isolated_environment, product_digest, required_check_outcome,
     runtime_source_digest, standard_identity, validate_deletion_evidence, validate_desktop_evidence,
 )
@@ -112,7 +112,7 @@ def inspect_installed(desktop: Path, standard: Path, report_dir: Path, launcher_
         editor = python.parent / "Lib/site-packages/griptape_nodes_editor_dist/editor"
         stock = editor / "assets" / editor_profile((editor / "index-editor.html").read_bytes()).bundle
         tests = INSTALLED_CHECKS
-        if host["editor"] == "0.132.0":
+        if host["editor"] in WORKFLOW_SCOPED_EDITOR_VERSIONS:
             tests += WORKFLOW_SCOPED_INSTALLED_CHECKS
         for script in tests:
             folder = report_dir / Path(script).stem

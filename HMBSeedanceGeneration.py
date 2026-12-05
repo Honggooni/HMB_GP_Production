@@ -171,6 +171,7 @@ import _hmb_seedance_managed as _managed_seedance
 from _hmb_image_limits import MAX_IMAGE_BYTES, SeedanceImageLimitError, inspect_seedance_image_payload
 from _hmb_project import (
     PROJECTS,
+    local_original_preview_url,
     project_display_name,
     relocate_production_projects_path,
     resolve_project_drive_path,
@@ -6657,35 +6658,24 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if urlparse(source).scheme and not re.match(r"^[A-Za-z]:[\\/]", source):
                 return {}
             from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-            from griptape_nodes.files.path_utils import canonicalize_to_posix, strip_windows_long_path_prefix
+            from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
 
             driver = self.engine.static_files_manager.storage_driver
             if not isinstance(driver, LocalStorageDriver):
                 return {}  # A cloud/custom driver must never receive this file.
-            resolved = File(source).resolve()
-            path = Path(str(getattr(resolved, "location", resolved))).resolve()
+            resolved = File(relocate_production_projects_path(source)).resolve()
+            authored = strip_windows_long_path_prefix(str(getattr(resolved, "location", resolved)))
+            path = resolve_project_drive_path(Path(authored), strict=True)
             if not path.is_file():
                 return {}
             before = path.stat()
             identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size,
                                      stat.st_mtime_ns, stat.st_ctime_ns)
-            url = driver.create_signed_download_url(path)
+            url = local_original_preview_url(driver, path, before)
             if identity(before) != identity(path.stat()):
                 return {}  # Never bind a read URL across an original replacement.
             preview = _seedance_local_preview_value({"source": source, "url": url})
             if not preview:
-                return {}
-            # Prove the URL's path as well as its host: a driver returning an
-            # unrelated local resource cannot bind it to this original source.
-            absolute = Path(strip_windows_long_path_prefix(path))
-            workspace = Path(strip_windows_long_path_prefix(driver.workspace_directory)).resolve()
-            try:
-                relative = absolute.relative_to(workspace)
-                expected = f"{driver.base_url}/{relative.as_posix()}"
-            except ValueError:
-                external = canonicalize_to_posix(str(absolute)).removeprefix("/")
-                expected = f"{driver.base_url.rsplit('/workspace', 1)[0]}/external/{external}"
-            if urlparse(url)._replace(query="").geturl() != expected:
                 return {}
             current = (self.parameter_output_values.get("VIDEO_OUT")
                        or self.parameter_output_values.get("video_url")
@@ -6737,6 +6727,44 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # a failure, change Task identity, or fall back to server media.
             return artifact
 
+    def _native_local_last_frame_preview_artifact(self, artifact: Any) -> Any:
+        """Serve the saved PNG to the editor while keeping its output path intact."""
+        if not isinstance(artifact, ImageUrlArtifact) or getattr(self, "_hmb_node_deleted", False):
+            return artifact
+        source = artifact.value
+        if (not isinstance(source, str) or not source.strip() or len(source) > 4096
+                or re.search(r"[\x00-\x1f\x7f]", source)):
+            return artifact
+        try:
+            if urlparse(source).scheme and not re.match(r"^[A-Za-z]:[\\/]", source):
+                return artifact
+            from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
+            from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+
+            driver = self.engine.static_files_manager.storage_driver
+            if not isinstance(driver, LocalStorageDriver):
+                return artifact
+            resolved = _generation_reference_path(source, getattr(self, "workflow", None))
+            path = resolve_project_drive_path(Path(strip_windows_long_path_prefix(str(resolved))), strict=True)
+            if not path.is_file():
+                return artifact
+            details = path.stat()
+            identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            url = local_original_preview_url(driver, path, details)
+            if (not _seedance_local_preview_value({"source": source, "url": url})
+                    or identity(details) != identity(path.stat()) or getattr(self, "_hmb_node_deleted", False)
+                    or artifact.value != source):
+                return artifact
+            key = (id(artifact), source, identity(details), url)
+            cached = getattr(self, "_hmb_native_local_last_frame_preview", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            projected = ImageUrlArtifact(value=url, name=artifact.name or path.name, meta=deepcopy(artifact.meta))
+            self._hmb_native_local_last_frame_preview = (key, projected)
+            return projected
+        except Exception:
+            return artifact
+
     def get_display_value_for_output(self, parameter_name: str, output_value: Any) -> Any:
         """Project native output replay as well as ordinary completion events.
 
@@ -6748,8 +6776,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         """
         if parameter_name == "video_url":
             projected = self._native_local_video_preview_artifact(output_value)
-            if projected is not output_value:
-                return projected
+        elif parameter_name == "last_frame_url":
+            projected = self._native_local_last_frame_preview_artifact(output_value)
+        else:
+            projected = output_value
+        if projected is not output_value:
+            return projected
         parent = getattr(super(), "get_display_value_for_output", None)
         return parent(parameter_name, output_value) if callable(parent) else output_value
 
@@ -7073,7 +7105,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         suspended = getattr(self, "_hmb_suspended_shot_identity", None)
         if isinstance(suspended, dict) and self._shot_uuid(suspended.get("channel_uuid")) and self._shot_uuid(suspended.get("shot_uuid")):
             return dict(suspended)
-        identity = self._shot_identity()
+        # On reopen the saved UUIDs identify which catalog to request. Execution
+        # still requires _shot_identity() to verify that catalog before binding.
+        identity = self._retained_shot_identity()
         return identity if identity.get("channel_uuid") and identity.get("shot_uuid") else {}
 
     @staticmethod
@@ -12102,7 +12136,76 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         failures = getattr(self, "_hmb_manual_reference_errors", {})
         return bool((dirty or failures) and self._selected_manual_reference_paths().keys() & (dirty.keys() | failures.keys()))
 
+    def _connected_hmb_image_loaders(self, task: str) -> tuple:
+        """Read only the canvas Loader edges used by this Only task."""
+        from griptape_nodes.node_library.library_registry import LibraryRegistry
+
+        workflow = getattr(self, "workflow", None)
+        if (self._hmb_seedance_execution_mode() != "only" or workflow is None or workflow.closed
+                or workflow.objects.get(self.name) is not self):
+            return ()
+        if task == TASK_FIRST_LAST_FRAME:
+            slots = ("first_frame", "last_frame")
+        elif TASK_INPUT_MODES.get(task) == INPUT_MODE_MULTIMODAL_REFERENCES:
+            parameter = self.get_parameter_by_name("reference_images")
+            slots = ("reference_images", *(child.name for child in parameter.get_child_parameters()))
+        else:
+            return ()
+        try:
+            loader_type = LibraryRegistry.get_library("HMB_GP_Production").get_node_class("HMBImageLoader")
+            flow_name = workflow.nodes.parent_flow_name(self.name)
+        except (AttributeError, KeyError, ValueError):
+            return ()
+        graph = workflow.flows.connections
+        incoming = graph.incoming_index.get(self.name, {})
+        sources = []
+        for slot in slots:
+            for edge_id in incoming.get(slot, ()):
+                edge = graph.connections.get(edge_id)
+                if edge is None or edge.target_node is not self:
+                    continue
+                loader = edge.source_node
+                port = edge.source_parameter.name
+                if (type(loader) is loader_type and port in {"IMAGE_OUT", "path"}
+                        and workflow.objects.get(loader.name) is loader
+                        and workflow.nodes.parent_flow_name(loader.name) == flow_name):
+                    sources.append((slot, edge_id, loader, port))
+        return tuple(sources)
+
+    async def _await_connected_hmb_image_loaders(self) -> None:
+        task = self.get_parameter_value(TASK_PARAMETER)
+        sources = self._connected_hmb_image_loaders(task)
+        if not sources:
+            return
+        states = {loader: loader.canvas_source_state() for _, _, loader, _ in sources}
+        pending = [loader.wait_for_canvas_source(generation) for loader, (generation, state) in states.items()
+                   if state == "loading"]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending), _shot_routing._HMB_SOURCE_PREPARE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                raise _shot_routing._HMBSourcePreparationError("SOURCE_PREPARATION_TIMEOUT") from None
+            if self.is_cancellation_requested:
+                raise asyncio.CancelledError()
+        if task != self.get_parameter_value(TASK_PARAMETER) or sources != self._connected_hmb_image_loaders(task):
+            raise _shot_routing._HMBSourcePreparationError("SOURCE_CONNECTION_UNAVAILABLE")
+        for slot, _, loader, port in sources:
+            generation, state = loader.canvas_source_state()
+            if generation != states[loader][0]:
+                raise _shot_routing._HMBSourcePreparationError("SOURCE_CONNECTION_UNAVAILABLE")
+            if state == "empty":
+                continue
+            source = loader.parameter_output_values.get(port)
+            target = self._as_list(self.get_parameter_value(slot)) if slot == "reference_images" else [self.get_parameter_value(slot)]
+            if (state not in {"ready", "preview_unavailable"} or not self._has_reference_value(source)
+                    or not any(self._has_reference_value(value)
+                        and self._coerce_reference_value(value) == self._coerce_reference_value(source) for value in target)):
+                raise _shot_routing._HMBSourcePreparationError("SOURCE_MEDIA_UNAVAILABLE")
+
     async def _await_manual_reference_content(self) -> None:
+        # Loader metadata and preview can open before its authored original.
+        # Fence its native wires before gathering the manual-reference digest.
+        await self._await_connected_hmb_image_loaders()
         await self._restore_saved_video_paths()
         # Play may arrive before the background cold-open preview restored a
         # connected Path value. Resolve it before collecting authored digests.
@@ -16517,6 +16620,36 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     stage.unlink()
         raise FileExistsError("No unused generated last-frame output filename is available.")
 
+    @staticmethod
+    def _extract_completed_video_last_frame(content: bytes, output_format: str) -> bytes:
+        """Extract the last decoded picture from the same bytes published as the video."""
+        from _hmb_video_tools import _find_ffmpeg
+
+        with TemporaryDirectory(prefix="hmb-seedance-last-frame-") as folder:
+            work = Path(folder)
+            source = work / f"completed.{output_format}"
+            source.write_bytes(content)
+            ffmpeg = _find_ffmpeg()
+            # Audio or container padding can place the final picture before the
+            # short seek window. In that case decode without the initial seek.
+            for name, seek in (("tail", ["-sseof", "-0.5"]), ("full", [])):
+                image = work / f"{name}.png"
+                command = [
+                    ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+                    *seek, "-i", str(source), "-map", "0:V:0", "-fps_mode", "passthrough",
+                    "-c:v", "png", "-compression_level", "1", "-update", "1", str(image),
+                ]
+                result = subprocess.run(
+                    command, timeout=90, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode == 0 and image.is_file():
+                    with image.open("rb") as stream:
+                        frame = stream.read(MAX_LAST_FRAME_BYTES + 1)
+                    if len(frame) <= MAX_LAST_FRAME_BYTES and _is_valid_png(frame):
+                        return frame
+        raise RuntimeError("The saved video has no decodable last frame.")
+
     async def _save_completed_task(
         self,
         final_task: dict[str, Any],
@@ -16582,32 +16715,34 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         )
         if wants_last_frame:
             last_frame_download_url = self._extract_last_frame_url(final_task)
+            frame_bytes = None
             if last_frame_download_url:
                 try:
                     frame_bytes = await self._download_broker_image(
                         last_frame_download_url
                     )
-                    frame_destination = self._last_frame_file.build_file()
-                    saved_frame = await self._atomic_publish_completed_png(
-                        frame_destination,
-                        frame_bytes,
-                    )
-                    frame_artifact = ImageUrlArtifact(
-                        value=saved_frame.location,
-                        name=saved_frame.name,
-                    )
                 except Exception as exc:
-                    # The paid, verified video remains a success. Never include
-                    # the signed frame URL in the warning or persistent state.
-                    logger.warning(
-                        "Generated video was saved, but its optional last frame "
-                        "could not be published locally (%s).",
+                    logger.info(
+                        "Could not download the Broker last frame (%s); extracting it from the completed video.",
                         type(exc).__name__,
                     )
-            else:
+            try:
+                if frame_bytes is None or not _is_valid_png(frame_bytes):
+                    frame_bytes = await asyncio.to_thread(
+                        self._extract_completed_video_last_frame, video_bytes, effective_output_format,
+                    )
+                if not self._runtime_node_is_live(require_registered=True):
+                    return
+                saved_frame = await self._atomic_publish_completed_png(
+                    self._last_frame_file.build_file(), frame_bytes,
+                )
+                frame_artifact = ImageUrlArtifact(value=saved_frame.location, name=saved_frame.name)
+            except Exception as exc:
+                # The verified video remains available if its PNG cannot be written.
+                # Do not log signed frame URLs.
                 logger.warning(
-                    "Generated video was saved, but the requested last frame "
-                    "was absent from the Broker result."
+                    "Generated video was saved, but its requested last frame could not be saved (%s).",
+                    type(exc).__name__,
                 )
         if not self._runtime_node_is_live(require_registered=True):
             return

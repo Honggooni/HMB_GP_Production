@@ -4465,6 +4465,7 @@ def _restore_external_macro_row_authoring(
         return set(), set()
 
     from griptape_nodes.files.file import File, FileLoadError
+    from _hmb_project import production_project_path_identity, relocate_production_projects_path
 
     def resolve(reference: str) -> Path | None:
         try:
@@ -4495,7 +4496,14 @@ def _restore_external_macro_row_authoring(
         canonical = resolve(reference)
         if canonical is None:
             continue
-        candidates = {import_uid("path", canonical.as_posix().casefold())}
+        canonical_path = canonical.as_posix()
+        # Windows may resolve the same mapped source to its physical UNC spelling.
+        path_spellings = {
+            canonical_path,
+            relocate_production_projects_path(canonical_path),
+            production_project_path_identity(canonical),
+        }
+        candidates = {import_uid("path", path.casefold()) for path in path_spellings}
         inputs = re.fullmatch(r"\{inputs\}(?P<tail>[/\\].+)", reference)
         project = re.fullmatch(r"\{project_dir\}[/\\]inputs(?P<tail>[/\\].+)", reference)
         alternate = ("{project_dir}/inputs" + inputs["tail"] if inputs else

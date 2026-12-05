@@ -346,6 +346,7 @@ function hmbNativeUiImplementation(container, props) {
     const source = rawRequest && typeof rawRequest === "object" ? rawRequest : {};
     if (clean(source.operation) === "widget_authority") return queryWidgetLease();
     if (widgetLease && clean(source.widget_runtime_lease) !== widgetLease) throw new Error("Image library connection changed; refresh before editing.");
+    if (source.schema === "hmb-image-asset-canvas-load-v1") return latestProps.onChange(source);
     const operation = ["catalog_probe", "catalog_page", "cgt_catalog", "cgt_confirm", "cgt_cancel"].includes(clean(source.operation))
       ? clean(source.operation) : "hydrate";
     const request = {

@@ -263,7 +263,7 @@ assert.match(assetSource, /hmbCollapseNativeProjectRootRows/, "The hidden native
 assert.match(assetSource, /selected_folder_path/, "ImageAssetLibrary must persist the active real project folder.");
 assert.match(assetSource, /expanded_folders/, "ImageAssetLibrary must persist independently expanded folders.");
 assert.match(assetSource, /PROJECT FOLDERS/, "ImageAssetLibrary must render real project folders rather than a synthetic taxonomy list.");
-assert.match(assetSource, /key: "\$imports"[\s\S]*?sourceView: "user"[\s\S]*?importedAssets\.length/, "Connected IMAGE_IMPORT_IN sources must remain reachable in a virtual Import In tree entry after tray deselection.");
+assert.match(assetSource, /if \(importedCount > 0[\s\S]*?key: "\$imports"[\s\S]*?sourceView: "user"[\s\S]*?assetCount: importedCount/, "Connected IMAGE_IMPORT_IN sources must remain reachable in a virtual Import In tree entry after tray deselection.");
 assert.match(assetSource, /state\.selected_source_view === "user"[\s\S]*?asset\.source_kind === "user"/, "Selecting Import In must render external source cards in the main grid.");
 assert.match(assetSource, /SELECTED IMAGES \/ GENERATOR ORDER/, "ImageAssetLibrary must expose the ordered selection tray.");
 assert.match(assetSource, /data-selected-key/, "ImageAssetLibrary must expose stable draggable selection identities.");
@@ -1343,7 +1343,7 @@ assert.match(
 );
 assert.match(
   promptSource,
-  /if \(currentValue === nextValue && !disabledChanged\) \{[\s\S]*?return;[\s\S]*?\}[\s\S]*?state = normalizedNextState;[\s\S]*?hmbRememberPromptRevisionState\(container, state, state\.disabled, false\);[\s\S]*?if \(shotRegionOnly\) \{[\s\S]*?hmbApplyPromptShotFeedback\(container, state\);[\s\S]*?\} else \{\s*remount\(null, !hadUncommittedText, publisherChanged\);/,
+  /if \(!disabledChanged && hmbPromptCanonicalStatesEqual\(normalizedCurrentState, normalizedNextState\)\) \{[\s\S]*?return;[\s\S]*?\}[\s\S]*?state = normalizedNextState;[\s\S]*?hmbRememberPromptRevisionState\(container, state, state\.disabled, false\);[\s\S]*?if \(shotRegionOnly\) \{[\s\S]*?hmbApplyPromptShotFeedback\(container, state\);[\s\S]*?\} else \{\s*remount\(null, !hadUncommittedText, publisherChanged\);/,
   "A newer state must patch only the Shot selector when possible and reserve full Prompt remounting for other authoritative changes.",
 );
 assert.match(promptSource, /hmbCapturePromptControlFocus\(container\)[\s\S]*?hmbRestorePromptControlFocus\(container\)/, "Prompt structural refreshes must preserve non-text control focus.");
@@ -1775,7 +1775,7 @@ assert.match(videoSource, /hmbSetVideoPickerHybridView\(container, false, compac
 assert.match(videoSource, /hmbSetVideoPickerHybridView\(container, true, compactPickerMarkup\)/);
 assert.match(
   videoSource,
-  /const expanded = typeof forcedExpanded === "boolean"[\s\S]*?const measurementHeight = expanded/,
+  /const expanded = typeof forcedExpanded === "boolean"[\s\S]*?const measurementHeight = measuredHeight \?\? \(expanded/,
 );
 assert.match(videoSource, /export function hmbRequestVideoPickerNodeInternalsUpdate\([^)]*\) \{\s*return false;/);
 assert.match(videoSource, /export function hmbScheduleVideoPickerNodeInternalsUpdate\([\s\S]*?\) \{\s*container\?\.removeAttribute\?\.\("data-hmb-video-picker-node-internals-pending"\);\s*return false;/);

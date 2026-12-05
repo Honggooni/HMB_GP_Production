@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from _hmb_project import relocate_production_projects_path, resolve_project_drive_path
 from _hmb_video_tools import VideoMediaService, VideoToolError, _find_ffmpeg, _find_ffprobe
 
 
@@ -127,7 +128,7 @@ def write_cube(path: str | Path, settings: Any, size: int = CUBE_SIZE) -> dict[s
     """Write a deterministic .cube (red fastest), refusing existing destinations."""
     if isinstance(size, bool) or not isinstance(size, int) or not 2 <= size <= 65:
         raise ColorLUTError("LUT grid size must be an integer between 2 and 65.")
-    destination = Path(path).expanduser().resolve()
+    destination = resolve_project_drive_path(Path(relocate_production_projects_path(path)).expanduser())
     if destination.suffix.lower() != ".cube":
         raise ColorLUTError("LUT output must use the .cube extension.")
     if not destination.parent.is_dir():
@@ -362,7 +363,7 @@ def _review_media_tools() -> tuple[str, str]:
 def make_review_media(source: Path, directory: Path, cancel_event: threading.Event, *,
                       expected_sha256: str) -> tuple[Path, Path]:
     """Build the broker's poster and review MP4 in the caller's private temporary directory."""
-    source = Path(source).resolve(strict=True)
+    source = resolve_project_drive_path(Path(source), strict=True)
     if source.suffix.lower() not in {".mov", ".mp4", ".m4v", ".webm"} or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ColorLUTError("Review media requires a MOV, MP4, M4V or WebM and its upload SHA-256.")
 
@@ -682,7 +683,7 @@ def export_video(source_path: Any, output_path: str | Path, settings: Any, codec
     if cancel_event is not None and cancel_event.is_set():
         raise ColorLUTError("Color LUT export was cancelled.")
     source = resolve_source(source_path)
-    output = Path(output_path).expanduser().resolve()
+    output = resolve_project_drive_path(Path(relocate_production_projects_path(output_path)).expanduser())
     if output == source or output.exists():
         raise ColorLUTError("Output already exists or matches the source; choose a new path.")
     if output.suffix.lower() != CODEC_EXTENSIONS[codec]:

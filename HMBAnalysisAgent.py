@@ -26,6 +26,7 @@ from _hmb_analysis_delivery import (
     get_analysis_original, get_analysis_originals, get_analysis_results_only,
     prepare_analysis_for_run, schedule_analysis_refresh,
 )
+from _hmb_project import relocate_production_projects_path, resolve_project_drive_path
 from _hmb_reference_analysis import ANALYSIS_CATEGORIES, AnalysisError, _source_path, analysis_model_choices
 from _hmb_shot_routing import (_same_flow_nodes, assert_shot_editable, publish_source_widget_view, release_node_lifecycle,
                                schedule_post_registration_reconcile, shot_edit_locks)
@@ -75,14 +76,16 @@ def _seconds(value: Any) -> float | None:
 
 
 def _local_file(value: Any) -> tuple[Path, str]:
-    raw = _text(value, 4096)
+    raw = relocate_production_projects_path(_text(value, 4096))
     candidate = Path(raw)
     if not raw or not candidate.is_absolute() or raw.startswith(("\\\\", "//")) or "://" in raw:
         raise _AnalysisStateError("이미지·영상·오디오의 로컬 파일을 선택하세요.")
     try:
-        path = candidate.resolve(strict=True)
+        path = resolve_project_drive_path(candidate, strict=True)
     except (OSError, ValueError, RuntimeError):
         raise _AnalysisStateError("선택한 파일을 읽을 수 없습니다.") from None
+    if str(path).startswith(("\\\\", "//")):
+        raise _AnalysisStateError("이미지·영상·오디오의 로컬 파일을 선택하세요.")
     for kind, suffixes in _SUFFIXES.items():
         if path.suffix.casefold() in suffixes and path.is_file():
             return path, kind

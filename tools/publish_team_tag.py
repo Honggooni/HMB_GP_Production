@@ -9,6 +9,8 @@ import re
 import subprocess
 import tomllib
 
+from hmb_team_desktop_compatibility import load_team_compatibility
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS_JOB = "windows-release-audit"
@@ -74,15 +76,22 @@ def require_release_audit(repo: str, commit: str) -> str:
     return latest["url"]
 
 
-def publish(version: str, *, push: bool) -> dict[str, str]:
+def publish(version: str, *, push: bool, desktop_approval: Path | None = None,
+            desktop_approval_sha256: str | None = None) -> dict[str, str]:
     if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version) or int(version.rsplit(".", 1)[1]) % 2 != 1:
         raise ValueError("Team release requires an explicit odd patch version.")
     major, minor, patch = version.split(".")
     tag = f"v{major}.{minor}.{int(patch):02d}"
     ref = f"refs/tags/{tag}"
     main_ref = "refs/heads/main"
-    repo = origin_repo()
     commit = run("git", "rev-parse", "HEAD")
+    if push or desktop_approval is not None or desktop_approval_sha256 is not None:
+        if desktop_approval is None or desktop_approval_sha256 is None:
+            raise ValueError("Team publication requires the Local Desktop approval and its pinned SHA-256.")
+        approved = load_team_compatibility(desktop_approval, desktop_approval_sha256)
+        if (approved["release"]["team_commit"], approved["release"]["team_version"]) != (commit, version):
+            raise ValueError("The Desktop approval belongs to a different Team Git commit or HMB version.")
+    repo = origin_repo()
     configured = tomllib.loads(run("git", "show", f"{commit}:pyproject.toml"))["project"]["version"]
     if configured != version:
         raise ValueError(f"The commit declares version {configured}, but {version} was requested.")
@@ -103,9 +112,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="Team version, for example 0.9.61")
     parser.add_argument("--push", action="store_true", help="Push the verified new tag")
+    parser.add_argument("--desktop-approval", type=Path, help="Local compatibility approval for both Desktop versions")
+    parser.add_argument("--desktop-approval-sha256", help="Independently pinned SHA-256 of the approval")
     args = parser.parse_args()
     try:
-        print(json.dumps(publish(args.version, push=args.push)))
+        print(json.dumps(publish(**vars(args))))
     except (KeyError, OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

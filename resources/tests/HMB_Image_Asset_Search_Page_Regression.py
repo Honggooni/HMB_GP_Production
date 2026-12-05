@@ -93,6 +93,13 @@ async def check_protocol():
     node._set_thumbnail_bridge_value = lambda value: events.append((deepcopy(value), threading.get_ident()))
     original = deepcopy(state)
     raw_before = node._hmb_last_accepted_widget_state
+    initial = node._catalog_page_projection(state, shot_status={})
+    totals = initial["catalog_folder_counts"]
+    assert len(initial["catalog_page"]["asset_library_ids"]) == 80
+    assert totals[""] == original["status"]["project_asset_count"] > 80
+    assert totals["CH"] == len(expected(state["assets"], folder="CH")) > 80
+    assert totals["BG"] == len(expected(state["assets"], folder="BG")) > 80
+    assert "catalog_folder_counts" not in json.loads(raw_before)
     current_request = request_for(node, state, 0)
     assert node._admit_thumbnail_bridge(current_request)[image.WIDGET_RUNTIME_LEASE_KEY] == node._hmb_widget_runtime_lease
     for stale in ({**current_request, image.WIDGET_RUNTIME_LEASE_KEY:str(uuid4())},
@@ -111,6 +118,7 @@ async def check_protocol():
     assert len(first["state"]["assets"]) <= 82
     assert first["state"]["shot_routing"] == original["shot_routing"]
     assert first["state"]["status"]["project_asset_count"] == original["status"]["project_asset_count"]
+    assert first["state"]["catalog_folder_counts"] == totals
     assert events[-1][1] == main_thread, "SDK publication ran on search thread"
     for number in range(2, 8):
         node._request_catalog_search(request_for(node, state, number, query=f"ID-{number:06d}"))
@@ -132,11 +140,19 @@ async def check_protocol():
     edited = deepcopy(presentation)
     edited["assets"][3]["image_name"] = "OnlyNewMetadata"
     edited["assets"][3]["image_main_type"] = "new-category"
+    edited["assets"][3]["relative_path"] = "site:partner/NEW/moved.png"
     node._accept_normalized_widget_state_baseline(edited)
+    pending = node._catalog_page_projection(edited, shot_status={})
+    assert len(pending["catalog_page"]["asset_library_ids"]) == 80
+    assert pending["catalog_folder_counts"][""] == totals[""]
+    assert pending["catalog_folder_counts"]["CH"] == totals["CH"] - 1
+    assert pending["catalog_folder_counts"]["site:partner"] == 1
+    assert pending["catalog_folder_counts"]["site:partner/NEW"] == 1
     node._request_catalog_search(request_for(node, edited, 9, query="OnlyNewMetadata"))
     await wait_until(lambda: len(events) == 9)
     assert node._hmb_catalog_search_builds == 2
     assert events[-1][0]["state"]["catalog_page"]["asset_library_ids"] == [edited["assets"][3]["asset_library_id"]]
+    assert events[-1][0]["state"]["catalog_folder_counts"] == pending["catalog_folder_counts"]
 
     # An in-flight older query is retired by the next intent, project/scan/import epoch and delete.
     entered, release = threading.Event(), threading.Event()

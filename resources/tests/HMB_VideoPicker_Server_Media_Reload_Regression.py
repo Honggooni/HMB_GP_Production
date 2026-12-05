@@ -9,6 +9,7 @@ import tempfile
 import threading
 from types import ModuleType, SimpleNamespace
 from urllib.parse import unquote, urlparse
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,6 +95,62 @@ def external_route_parameter(url: str) -> str:
     path = urlparse(url).path
     assert "/external/" in path
     return unquote(path.split("/external/", 1)[1])
+
+
+with (
+    patch.object(picker, "Path", PureWindowsPath),
+    patch.object(picker.os, "name", "nt"),
+    patch.object(picker, "_resolve_picker_read_path", side_effect=lambda path: path),
+):
+    for reference, expected in (
+        ("file://fixture-host/Animation/Take%20%231.mov", r"\\fixture-host\Animation\Take #1.mov"),
+        ("file://192.168.200.19/v/projects/Show/Take%20%231.mov", r"\\192.168.200.19\v\projects\Show\Take #1.mov"),
+        ("file:///P:/projects/Show/Take%20%231.mov", r"P:\projects\Show\Take #1.mov"),
+        ("file://localhost/C:/Video/Take%20%231.mov", r"C:\Video\Take #1.mov"),
+    ):
+        authored = picker._norm_path(reference)
+        assert authored.is_absolute() and authored == PureWindowsPath(expected)
+
+
+with patch.object(Path, "resolve", side_effect=AssertionError("Retained state must normalize without file I/O")):
+    restored = picker._normalize_video_items([{
+        "video_uid": "mapped-video",
+        "video_path": r"\\192.168.200.19\v\projects\Show\Take #1.mov",
+        "project_video_path": "file://192.168.200.19/v/projects/Show/Take%20%231.mov",
+        "import_source_path": "P:/projects/Show/Original.mov",
+        "video_url": "https://fixture.invalid/video.mov",
+    }, {
+        "video_uid": "external-video",
+        "video_path": r"\\fixture-host\Animation\Take #1.mov",
+        "project_video_path": "{project_dir}/staticfiles/Take #1.mov",
+    }], 2)
+assert restored[0]["video_uid"] == restored[0]["source_uid"] == "mapped-video"
+assert restored[0]["video_path"] == restored[0]["project_video_path"] == "P:/projects/Show/Take #1.mov"
+assert restored[0]["import_source_path"] == "P:/projects/Show/Original.mov"
+assert restored[0]["video_url"] == "https://fixture.invalid/video.mov"
+assert restored[1]["video_path"] == r"\\fixture-host\Animation\Take #1.mov"
+assert restored[1]["project_video_path"] == "{project_dir}/staticfiles/Take #1.mov"
+assert "import_source_path" not in restored[1]
+
+if os.name == "nt":
+    drive = Path("P:/")
+    selected = drive / "projects/Show/Take #1.mov"
+    unc = Path("//mapped-host/media")
+
+    def resolve_mapped_video(path: Path, *, strict: bool = False) -> Path:
+        if path == drive:
+            assert strict
+            return unc
+        assert path == selected
+        return unc / path.relative_to(drive)
+
+    with (
+        patch.object(Path, "resolve", resolve_mapped_video),
+        patch.object(picker, "_picker_project_macro", side_effect=ImportError("Mock unavailable host mapping")),
+    ):
+        artifact, saved_path = picker._copy_video_to_griptape_project(SimpleNamespace(), selected, 1)
+        assert Path(saved_path) == selected
+        assert Path(str(getattr(artifact, "value", artifact))) == selected
 
 
 server_scene = r"\\SERVER\Animation\show\shot_010\scene.ma"

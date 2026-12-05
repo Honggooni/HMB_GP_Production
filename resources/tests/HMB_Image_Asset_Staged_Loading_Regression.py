@@ -1029,7 +1029,11 @@ try:
         def blocked_hydrator(state_value, request_value, **kwargs):
             started.set()
             assert release.wait(timeout=5.0)
-            return original_bootstrap_hydrator(state_value, request_value, **kwargs)
+            # The fake EventManager makes has_current_engine true without a
+            # real engine. Keep the thumbnail path offline so StaticFilesManager
+            # cannot start an unrelated root engine inside the worker.
+            with patch.object(asset_library, "_local_thumbnail_storage_driver", return_value=None):
+                return original_bootstrap_hydrator(state_value, request_value, **kwargs)
 
         def record_result(value):
             callback_threads.append(threading.get_ident())

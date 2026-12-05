@@ -1,0 +1,342 @@
+"""Apply an offline, Local-approved Windows Desktop and Team Git update."""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from hashlib import file_digest, sha256
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory, mkdtemp
+from zipfile import ZipFile
+
+import hmb_desktop_recovery as recovery
+from hmb_griptape_update_preflight import inspect_candidate, standard_identity
+from hmb_team_desktop_compatibility import load_team_compatibility
+from package_runtime_release import CANONICAL_CRLF_SOURCE_FILES, CANONICAL_LF_SOURCE_FILES, canonical_release_source_data
+import prepare_hmb_local_host as host
+
+
+def _require_machine_hold(program_data: Path) -> None:
+    policy = program_data / "GriptapeNodes/policy.json"
+    info = recovery._path_info(policy, missing=True)
+    settings = (json.loads(policy.read_text(encoding="utf-8-sig"), object_pairs_hook=recovery._unique_pairs)
+                if info is not None and info.st_size <= 1024 * 1024 else None)
+    if not isinstance(settings, dict) or settings.get("disableUpdates") is not True:
+        raise ValueError("Apply the administrator Griptape Desktop update hold before using Team managed update.")
+
+
+def _profile_at(current: Path, profiles: dict) -> dict:
+    metadata = current / "sq.version"
+    recovery._path_info(metadata)
+    version = recovery._stock_version(metadata)
+    profile = next((item for item in profiles.values() if item["desktop_version"] == version), None)
+    if profile is None or recovery._digest(metadata) != profile["desktop_metadata_sha256"]:
+        raise ValueError("The current Windows Desktop is outside the Local-approved Team pair.")
+    for name, expected in profile["application_sha256"].items():
+        target = current / name
+        recovery._path_info(target)
+        if recovery._digest(target) != expected:
+            raise ValueError(f"The installed Desktop differs from the approved Team profile: {name}")
+    actual = inspect_candidate(current)
+    keys = ("sdk", "sdk_source_sha256", "engine", "editor", "editor_fixture_sha256")
+    if (any(actual[key] != profile[key] for key in keys)
+            or actual["compiled_overlay_sha256"] != profile["overlay_sha256"]):
+        raise ValueError("The installed SDK and Editor differ from the approved Team profile.")
+    return profile
+
+
+def _git_command(library: Path, *args: str) -> list[str]:
+    return ["git", "-C", str(library), "-c", f"core.hooksPath={os.devnull}",
+            "-c", "protocol.allow=never", "-c", "submodule.recurse=false", "-c", "maintenance.auto=false", *args]
+
+
+def _git(library: Path, *args: str) -> bytes:
+    return subprocess.check_output(_git_command(library, *args), env=_git_environment())
+
+
+def _git_environment() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+
+
+def _clean_git_head(library: Path) -> str:
+    checkout = Path(os.fsdecode(_git(library, "rev-parse", "--show-toplevel").rstrip())).resolve(strict=True)
+    if checkout != library or _git(library, "status", "--porcelain", "--untracked-files=no").strip():
+        raise ValueError("Team update requires the installed Git checkout with no tracked edits.")
+    for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"):
+        location = Path(os.fsdecode(_git(library, "rev-parse", "--git-path", ref).rstrip()))
+        if (library / location).exists():
+            raise ValueError("Finish the Git operation in the Team library before updating.")
+    return _git(library, "rev-parse", "HEAD").decode("ascii").strip()
+
+
+def _runtime_inventory(path: Path, release: dict) -> dict:
+    if recovery._path_info(path).st_size > 1024 * 1024:
+        raise ValueError("Team release manifest exceeds the approved size limit.")
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != release["team_manifest_sha256"]:
+        raise ValueError("The Team release manifest differs from the Local approval.")
+    manifest = json.loads(raw, object_pairs_hook=recovery._unique_pairs)
+    if (manifest.get("schema") != "hmb-release-closure" or manifest.get("version") != 1
+            or manifest.get("library") != "HMB_GP_Production"
+            or manifest.get("release_version") != release["team_version"]
+            or manifest.get("runtime_fingerprint_sha256") != release["team_runtime_fingerprint_sha256"]):
+        raise ValueError("The Team release identity differs from the Local approval.")
+    rows = [dict(path=row["path"], bytes=row["bytes"], sha256=row["sha256"])
+            for row in manifest["files"] if row.get("install") is True]
+    rows.sort(key=lambda row: row["path"])
+    identity = sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    inventory = {}
+    for row in rows:
+        name = row["path"]
+        recovery._member(name)
+        if (type(row["bytes"]) is not int or not 0 <= row["bytes"] <= 512 * 1024 * 1024
+                or not recovery.SHA256.fullmatch(row["sha256"]) or name.casefold() in inventory):
+            raise ValueError(f"Invalid Team runtime record: {name}")
+        inventory[name.casefold()] = row
+    if (len(rows) != manifest["install_file_count"] or identity != release["team_runtime_fingerprint_sha256"]
+            or "griptape-nodes-library.json" not in inventory):
+        raise ValueError("The Team runtime inventory differs from the Local approval.")
+    return {row["path"]: row for row in rows}
+
+
+def _verify_runtime_file(name: str, stream, row: dict) -> None:
+    member = PurePosixPath(name)
+    expected_size = row["bytes"]
+    if member in CANONICAL_CRLF_SOURCE_FILES or member in CANONICAL_LF_SOURCE_FILES:
+        data = canonical_release_source_data(member, stream.read(2 * expected_size + 1))
+        size, digest = len(data), sha256(data).hexdigest()
+    else:
+        size, digest = None, file_digest(stream, "sha256").hexdigest()
+    if ((size is not None and size != expected_size) or digest != row["sha256"] or stream.read(1)):
+        raise ValueError(f"Team runtime content differs from the Local approval: {name}")
+
+
+def _verify_git_runtime(library: Path, commit: str, inventory: dict) -> None:
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
+        raise ValueError("Team approval must identify an exact Git commit.")
+    seen = set()
+    with subprocess.Popen(_git_command(library, "archive", "--format=tar", commit, "--", *inventory),
+                          env=_git_environment(), stdout=subprocess.PIPE) as proc:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                for member in archive:
+                    if member.isdir():
+                        continue
+                    if not member.isfile() or member.name not in inventory or member.name in seen:
+                        raise ValueError(f"Unexpected file in the approved Team commit: {member.name}")
+                    with archive.extractfile(member) as stream:
+                        _verify_runtime_file(member.name, stream, inventory[member.name])
+                    seen.add(member.name)
+            # Git tar can leave zero padding after the logical archive end.
+            proc.stdout.read()
+        except BaseException:
+            proc.stdout.close()
+            raise
+        if proc.wait() or seen != set(inventory):
+            raise ValueError("The approved Team commit is absent or incomplete in the local Git objects.")
+
+
+@contextmanager
+def _switch_hmb(library: Path, old: str, commit: str, inventory: dict):
+    if _clean_git_head(library) != old:
+        raise ValueError("The Team checkout changed while the update was being staged.")
+    switched = False
+    try:
+        if old != commit:
+            _git(library, "merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", commit)
+            switched = True
+        if _clean_git_head(library) != commit:
+            raise ValueError("Git did not select the approved Team commit.")
+        for name, row in inventory.items():
+            path = library / name
+            recovery._path_info(path)
+            with path.open("rb") as file:
+                _verify_runtime_file(name, file, row)
+        yield
+    except BaseException:
+        if switched:
+            if _clean_git_head(library) != commit:
+                raise RuntimeError(f"Team checkout changed during update. Original commit is {old}.")
+            _git(library, "reset", "--keep", old)
+            if _clean_git_head(library) != old:
+                raise RuntimeError(f"Team checkout rollback did not return to {old}.")
+        raise
+
+
+@contextmanager
+def _hold_pending(current: Path, pending: tuple[Path, ...], backup: Path):
+    if host.pending_desktop_updates(current) != pending:
+        raise ValueError("The cached Desktop updates changed during staging.")
+    moved = []
+    try:
+        for package in pending:
+            recovery._path_info(package)
+            destination = backup / package.name
+            package.rename(destination)
+            moved.append((package, destination))
+        if host.pending_desktop_updates(current):
+            raise ValueError("A new Desktop update appeared during the managed Team update.")
+        yield
+    except BaseException:
+        for package, destination in reversed(moved):
+            destination.rename(package)
+        raise
+
+
+def _stage_official_package(package: Path, gold: Path, target: dict) -> dict[str, str]:
+    """Prepare the pinned official package using the existing stock recovery format."""
+    with package.open("rb") as source:
+        if file_digest(source, "sha256").hexdigest() != target["desktop_package_sha256"]:
+            raise ValueError("The supplied official package differs from the exact Local-released Desktop.")
+        source.seek(0)
+        with ZipFile(source) as archive:
+            names = set()
+            for info in archive.infolist():
+                member = PurePosixPath(info.filename)
+                if member.parts[:2] != ("lib", "app") or info.is_dir():
+                    continue
+                relative = info.filename.removeprefix("lib/app/")
+                if relative.casefold() in recovery.EXCLUDED:
+                    continue
+                recovery._member(relative)
+                if relative.casefold() in names:
+                    raise ValueError("The approved Desktop archive contains a repeated Windows path.")
+                names.add(relative.casefold())
+                destination = gold / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(info) as data, destination.open("xb") as output:
+                    shutil.copyfileobj(data, output)
+    if _profile_at(gold, {"target": target}) != target:
+        raise ValueError("The staged official Desktop differs from the Local approval.")
+    expected = host.stage_stock_recovery(gold, (gold / recovery.STOCK_TARGET).read_bytes())
+    shutil.copyfile(host.__file__, gold / recovery.HELPER)
+    expected[recovery.HELPER] = recovery._digest(gold / recovery.HELPER)
+    return {**expected, **{f"current/{name}": digest for name, digest in target["application_sha256"].items()}}
+
+
+def apply(approval: dict, manifest: Path, library: Path, current: Path, program_data: Path, standard: Path,
+          *, desktop_package: Path | None = None) -> dict:
+    release = approval["release"]
+    profiles = approval["profiles"]
+    target = profiles["candidate_latest"]
+    if target["desktop_version"] != approval["max_team_desktop_version"]:
+        raise ValueError("The target Desktop is not the exact Local-released Team upper bound.")
+    recovery._path_info(library, directory=True)
+    recovery._path_info(current, directory=True)
+    if (library.name != "HMB_GP_Production" or library.is_relative_to(current.parent)
+            or library.anchor.startswith("\\\\")):
+        raise ValueError("Use the installed HMB Team library checkout outside the Desktop installation.")
+    if current != Path(os.environ["LOCALAPPDATA"]).absolute() / recovery.VENDOR / "current":
+        raise ValueError("Use the canonical Windows Desktop installation.")
+    metadata = current / "sq.version"
+    recovery._path_info(metadata)
+    installed_version = recovery._stock_version(metadata)
+    version_numbers = lambda version: tuple(map(int, version.split(".")))
+    if version_numbers(installed_version) > version_numbers(target["desktop_version"]):
+        return {"status": "compatibility_review_needed", "desktop": installed_version,
+                "max_team_desktop_version": target["desktop_version"], "team_version": release["team_version"]}
+    _require_machine_hold(program_data)
+    host.ensure_desktop_closed()
+    recovery._path_info(standard, directory=True)
+    if standard_identity(standard) != approval["standard"]:
+        raise ValueError("The installed Standard library differs from the Local-approved Team pair.")
+    before = _profile_at(current, profiles)
+    commit = release["team_commit"]
+    old = _clean_git_head(library)
+    _git(library, "merge-base", "--is-ancestor", old, commit)
+    inventory = _runtime_inventory(manifest, release)
+    _verify_git_runtime(library, commit, inventory)
+    change_desktop = desktop_package is not None and before != target
+    if desktop_package is not None:
+        recovery._path_info(desktop_package)
+        if not change_desktop and recovery._digest(desktop_package) != target["desktop_package_sha256"]:
+            raise ValueError("The supplied official package differs from the exact Local-released Desktop.")
+    if change_desktop and Path(sys.executable).resolve().is_relative_to(current):
+        raise ValueError("Run the managed update from Python outside the Desktop tree being replaced.")
+    proof = {"schema": "hmb-team-managed-update-receipt/v1", "team_version": release["team_version"],
+             "local_version": release["local_version"], "team_manifest_sha256": release["team_manifest_sha256"],
+             "local_manifest_sha256": release["local_manifest_sha256"],
+             "team_runtime_fingerprint_sha256": release["team_runtime_fingerprint_sha256"],
+             "original_git_commit": old, "approved_git_commit": commit, "previous_desktop": before["desktop_version"],
+             "desktop": target["desktop_version"] if change_desktop else before["desktop_version"],
+             "max_team_desktop_version": target["desktop_version"]}
+    if not change_desktop:
+        with recovery._exclusive_recovery(current.parent):
+            host.ensure_desktop_closed()
+            _require_machine_hold(program_data)
+            if _profile_at(current, profiles) != before:
+                raise ValueError("Desktop changed while the Team update was being staged.")
+            pending = host.pending_desktop_updates(current)
+            backup = Path(mkdtemp(prefix=".hmb-team-update-", dir=current.parent))
+            record = {**proof, "held_packages": [item.name for item in pending], "backup": str(backup)}
+            with _hold_pending(current, pending, backup), _switch_hmb(library, old, commit, inventory):
+                if host.pending_desktop_updates(current):
+                    raise ValueError("A cached Desktop update appeared before Team verification.")
+                recovery._receipt(backup / "receipt.json", record, "hmb_updated")
+            return {**record, "status": "hmb_updated"}
+
+    def confirm_source():
+        _require_machine_hold(program_data)
+        if _profile_at(current, profiles) != before:
+            raise ValueError("Desktop changed while the Team update was being staged.")
+
+    @contextmanager
+    def finish_pair(desktop_receipt: dict):
+        _require_machine_hold(program_data)
+        if _profile_at(current, profiles) != target:
+            raise ValueError("The active official Desktop differs from the Local approval.")
+        with _switch_hmb(library, old, commit, inventory):
+            if host.pending_desktop_updates(current):
+                raise ValueError("A cached Desktop update appeared before Team verification.")
+            desktop_receipt["team_pair"] = proof
+            yield
+
+    pending = host.pending_desktop_updates(current, approved_version=target["desktop_version"])
+    staging = current.parent.parent / "HMB_GP_Production/team-stage"
+    recovery._path_info(staging, directory=True, missing=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=staging, prefix="official-desktop-") as temporary:
+        gold = Path(temporary)
+        expected = _stage_official_package(desktop_package, gold, target)
+        result = recovery.recover_desktop(gold, current, pending, expected, before_switch=confirm_source,
+                                          after_switch=finish_pair)
+    return {**proof, "status": "desktop_and_hmb_updated", "desktop_recovery": result}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--approval", required=True, type=Path)
+    parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--team-manifest", required=True, type=Path)
+    parser.add_argument("--library", required=True, type=Path)
+    parser.add_argument("--standard", required=True, type=Path)
+    parser.add_argument("--desktop-package", type=Path)
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("The managed Team updater supports Windows only.")
+    current = Path(os.environ["LOCALAPPDATA"]).absolute() / recovery.VENDOR / "current"
+    approval = load_team_compatibility(args.approval.absolute(), args.approval_sha256)
+    result = apply(approval, args.team_manifest.absolute(), args.library.absolute(), current,
+                   Path(os.environ["ProgramData"]).absolute(), args.standard.absolute(),
+                   desktop_package=args.desktop_package.absolute() if args.desktop_package else None)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["status"] == "compatibility_review_needed":
+        from ctypes import windll
+
+        current_version = result["desktop"]
+        approved_version = result["max_team_desktop_version"]
+        windll.user32.MessageBoxW(None,
+            f"현재 Griptape {current_version}의 HMB 호환성 검증이 필요합니다.\n\n"
+            f"팀에서 검증한 Griptape 버전은 {approved_version}입니다. 현재 Desktop과 HMB 설치를 유지합니다.\n"
+            "Local에서 이 조합을 검증하고 승인한 뒤 HMB를 갱신해 주세요.",
+            "HMB · Griptape 호환성 검토 필요", 0x00010040)
+
+
+if __name__ == "__main__":
+    main()

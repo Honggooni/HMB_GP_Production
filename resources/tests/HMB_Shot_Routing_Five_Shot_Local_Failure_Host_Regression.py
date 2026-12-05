@@ -59,6 +59,7 @@ async def exercise(engine, phase, out):
         native_agent_module = importlib.import_module(agents._BaseAgent.__module__)
         guard.enter_context(mock.patch.object(native_agent_module, "resolve_cloud_api_key", return_value="offline-fixture-not-a-credential"))
         state = base.create_project(images, out / "fixture-media")
+        guard.enter_context(mock.patch.object(images, "PRODUCTION_PROJECTS_ROOT", state["catalog_root"]))
         for shot in state["shot_routing"]["shots"]:
             shot["name"] = f"e001_s{shot['number']:03d}"
         ensured = host.send(engine, EnsureWorkflowAndFlowRequest(flow_name="FiveShotAdmissionIsolation"))
@@ -227,7 +228,7 @@ async def exercise(engine, phase, out):
             values = {node.name: dict(status=str(node.parameter_output_values.get("generation_status", "")),
                 successful=node.parameter_output_values.get("was_successful"),
                 details=str(node.parameter_output_values.get("result_details", "")),
-                mode=node._hmb_seedance_execution_mode(),
+                mode=node._hmb_seedance_execution_mode(), routing_mode=node._hmb_seedance_routing_mode(),
                 task_id=str(node.parameter_output_values.get("generation_id", ""))) for node in generators}
             observation = dict(name=name, result_type=result_type, result_details=str(result.result_details),
                 elapsed_seconds=time.perf_counter()-started,
@@ -244,8 +245,18 @@ async def exercise(engine, phase, out):
                     if node._hmb_shot_channel_subscription().get("shot_uuid") in cancelled_agent_rows:
                         assert outcome["status"] in {"cancelled", "failed", "skipped"}, observation
                         assert "cancelled for this shot" in outcome["details"].casefold(), observation
+                    elif "waiting" in name:
+                        assert outcome["routing_mode"] == "waiting" and outcome["mode"] == "only", observation
+                        if concurrent:
+                            assert outcome["status"] == "skipped" and outcome["details"].startswith("SKIPPED:"), observation
+                            assert "프로젝트와 CGT 샷을 선택하세요." in outcome["details"], observation
+                        else:
+                            assert outcome["details"] == t.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED, observation
                     else:
                         assert outcome["status"] == "skipped" and outcome["details"].startswith("SKIPPED:"), observation
+                        reason = ("execution_expires_after" if "model_option" in name
+                                  else "프로젝트와 CGT 샷을 선택하세요.")
+                        assert reason in outcome["details"], observation
                 else:
                     assert values[node.name]["successful"] is True, observation
             assert not getattr(manager, "_hmb_shot_request_records", {}), "Per-run exact tickets leaked"
@@ -267,7 +278,7 @@ async def exercise(engine, phase, out):
             cancelled_agent_rows.clear()
             first.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] = waiting
             routing.reconcile_shot_routing(first)
-            assert first._hmb_seedance_execution_mode() == "waiting"
+            assert first._hmb_seedance_routing_mode() == "waiting"
             await run_case("one_waiting_shot_four_continue", invalid=(first,))
             first.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] = deepcopy(original_intents[0])
             routing.reconcile_shot_routing(first)
@@ -297,7 +308,7 @@ async def exercise(engine, phase, out):
             await run_case("corrected_option_five_continue_without_duplicates")
         first.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] = waiting
         routing.reconcile_shot_routing(first)
-        assert first._hmb_seedance_execution_mode() == "waiting"
+        assert first._hmb_seedance_routing_mode() == "waiting"
         overlap["enabled"] = True
         await run_case("concurrent_one_waiting_four_exact_tickets_continue", invalid=(first,), concurrent=True)
         assert not host.ATTEMPTS

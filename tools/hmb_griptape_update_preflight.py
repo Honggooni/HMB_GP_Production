@@ -63,15 +63,25 @@ EDITOR_1320_FIXTURES = {
     "rolldown-runtime-DSDNlrLa.js": "9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69",
     "index-BQL8JrHF.css": "966abada52c3d0d45325367b32e1bafbff4181f501a90387684baa0c0eafad5c",
 }
+EDITOR_1330_FIXTURES = {
+    "index-C7qo75yz.js": "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
+    "EngineContext-CgeTbYd4.js": "167b5a6a85b307727c16f36749505d7ef1f51b7646c66f886c240b0bdf5d7167",
+    "react-Cwox1F5v.js": "75402e251c1c48d61f32cf23335006f37da987d3cefb3ae72f5b4cc3fcd0fe64",
+    "rolldown-runtime-DSDNlrLa.js": "9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69",
+    "index-DGhiw818.css": "1b65f43abff412799aebc592282558781b81771594262754f332d763ab9e8be4",
+}
 REVIEWED_HOSTS = {
     ("0.104.0", "0.130.0"): ("0.108.0", EDITOR_0130_FIXTURES),
     ("0.104.2", "0.130.2"): ("0.108.1", EDITOR_1302_FIXTURES),
     ("0.104.3", "0.130.3"): ("0.108.1", EDITOR_1303_FIXTURES),
     ("0.106.0", "0.132.0"): ("0.113.0", EDITOR_1320_FIXTURES),
+    ("0.107.0", "0.133.0"): ("0.115.0", EDITOR_1330_FIXTURES),
 }
 HEADER_CHECK = "HMB_Editor_0130_Integrated_Header_Regression.mjs"
 DELETION_CHECK = "HMB_Native_Stock_Deletion_Safety_Browser_Regression.mjs"
 WHEEL_CHECK = "HMB_Widget_Selected_Wheel_Browser_Regression.mjs"
+IMAGE_LOADER_CHECK = "HMB_Image_Loader_Widget_Regression.mjs"
+WORKFLOW_SCOPED_EDITOR_VERSIONS = frozenset(("0.132.0", "0.133.0"))
 CHECKS = (
     ("HMB_Library_Lifecycle_Order_Host_Regression.py", {}),
     ("HMB_CGT_Own_Task_Regression.py", {}),
@@ -106,6 +116,7 @@ BROWSER_CHECKS = (
     DELETION_CHECK,
     WHEEL_CHECK,
     "HMB_Image_Asset_Authority_Lifecycle_Regression.mjs",
+    IMAGE_LOADER_CHECK,
     "HMB_Image_Bash_Owned_Editor_Browser_Regression.mjs",
     "HMB_CGT_Hierarchy_Widget_Regression.mjs",
     "HMB_Analysis_Agent_Widget_Regression.mjs",
@@ -147,7 +158,15 @@ LIBRARY_CHECKS = {
     "HMBFinishLookLibrary": "HMB_Finish_Multishot_Consolidation_Host_Regression.py",
     "HMBColorLUTLibrary": "HMB_Color_LUT_Web_Upload_Widget_Regression.mjs",
     "HMBImageBash": "HMB_Image_Bash_Apply_Readiness_Host_Regression.py",
+    "HMBImageLoader": IMAGE_LOADER_CHECK,
 }
+# The drop-only Loader has its own native port and preview checks. It has no
+# public library header or selected-wheel viewport.
+PUBLIC_LIBRARY_NODES = LIBRARY_CHECKS.keys() - {"HMBImageLoader"}
+DESKTOP_WIDGETS = WIDGET_FILES.keys() - {
+    "HMBImageAssetThumbnailPatchBridgeWidget", "HMBVideoPickerCommandBridgeWidget",
+}
+WHEEL_WIDGETS = DESKTOP_WIDGETS - {"HMBImageLoaderWidget"}
 OUT_ARGUMENT_CHECKS = frozenset((
     "HMB_Workflow_Context_Snapshot_Guard_Host_Regression.py",
     "HMB_Connected_Deletion_Guard_Host_Regression.py", "HMB_Common_Connection_Management_Host_Regression.py",
@@ -191,18 +210,26 @@ def version(site: Path, package: str) -> str:
     return BytesParser().parsebytes(metadata.read_bytes(), headersonly=True)["Version"]
 
 
+SOURCE_TREE_IGNORED_DIRECTORIES = frozenset({".git", ".venv", "__pycache__", "node_modules", "reports"})
+SOURCE_TREE_SUFFIXES = frozenset({".py", ".js", ".json", ".mjs"})
+
+
+def source_inventory_digest(files: list[tuple[str, str]]) -> str:
+    return sha256(json.dumps(sorted(files), separators=(",", ":")).encode()).hexdigest()
+
+
 def source_tree_digest(root: Path) -> str:
     """Detect same-version SDK/Standard changes, without hashing caches or media."""
     files = []
     for directory, subdirs, names in os.walk(root):
-        subdirs[:] = [name for name in subdirs if name not in {".git", ".venv", "__pycache__", "node_modules", "reports"}]
+        subdirs[:] = [name for name in subdirs if name not in SOURCE_TREE_IGNORED_DIRECTORIES]
         for name in names:
             path = Path(directory) / name
-            if path.suffix in {".py", ".js", ".json", ".mjs"}:
+            if path.suffix in SOURCE_TREE_SUFFIXES:
                 files.append((path.relative_to(root).as_posix(), digest(path)))
     if not files:
         raise ValueError(f"No runtime source files in {root}")
-    return sha256(json.dumps(sorted(files), separators=(",", ":")).encode()).hexdigest()
+    return source_inventory_digest(files)
 
 
 def desktop_distribution(candidate: Path) -> dict[str, str]:
@@ -277,6 +304,7 @@ def isolated_environment(folder: Path, standard: Path, editor: Path) -> dict[str
     env.update(USERPROFILE=str(home), HOME=str(home), PYTHONUTF8="1",
                PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
                HMB_GRIPTAPE_STANDARD_LIBRARY_PATH=str(standard), HMB_IMAGE_BASH_STANDARD_LIBRARY_PATH=str(standard),
+               HMB_STANDARD_LIBRARY_ROOT=str(standard),
                HMB_IMAGE_BASH_EDITOR_BUNDLE_PATH=str(editor))
     return env
 
@@ -323,15 +351,13 @@ def validate_header_evidence(proof: Path, header_sha: str, stock_sha: str = STOC
             or report.get("passed") is not True
             or report.get("editor_source_sha256") != stock_sha
             or report.get("header_sha256") != header_sha
-            or report.get("integrated_headers") != len(LIBRARY_CHECKS)):
+            or report.get("integrated_headers") != len(PUBLIC_LIBRARY_NODES)):
         raise ValueError("Editor 0.130 integrated header evidence is incomplete")
 
 
 def validate_wheel_evidence(proof: Path, stock_sha: str) -> None:
     report = json.loads(proof.read_bytes())
-    bridges = {"HMBImageAssetThumbnailPatchBridgeWidget", "HMBVideoPickerCommandBridgeWidget"}
-    visible = WIDGET_FILES.keys() - bridges
-    expected_hashes = {WIDGET_FILES[name]: digest(ROOT / WIDGET_FILES[name]) for name in visible}
+    expected_hashes = {WIDGET_FILES[name]: digest(ROOT / WIDGET_FILES[name]) for name in WHEEL_WIDGETS}
     if (not isinstance(report, dict) or report.get("passed") is not True
             or report.get("editor_sha256") != stock_sha or report.get("widget_sha256") != expected_hashes
             or report.get("paid_calls") != 0 or report.get("external_requests") != 0
@@ -340,7 +366,7 @@ def validate_wheel_evidence(proof: Path, stock_sha: str) -> None:
     cases = report.get("cases")
     required = {"only_selected", "middle_pan", "selected_viewport_outline_without_reflow",
                 "unmount_releases_outline", "four_edges_visible_in_pixels"}
-    if (not isinstance(cases, dict) or cases.keys() != visible
+    if (not isinstance(cases, dict) or cases.keys() != WHEEL_WIDGETS
             or any(not isinstance(checks, dict) or not required.issubset(checks)
                    or any(passed is not True for passed in checks.values()) for checks in cases.values())):
         raise ValueError("Wheel evidence is missing a passing visible-widget interaction")
@@ -378,12 +404,11 @@ def validate_desktop_evidence(proof: Path, scope: dict) -> tuple[dict, str]:
     nodes = receipt.get("registered_node_types")
     widgets = receipt.get("tested_widgets")
     installation = receipt.get("installation")
-    visible_widgets = {name for name in WIDGET_FILES if "BridgeWidget" not in name}
     if (not isinstance(steps, dict) or any(steps.get(name) is not True for name in DESKTOP_SMOKE_CHECKS)
             or not isinstance(nodes, list) or any(not isinstance(name, str) for name in nodes)
             or sorted(nodes) != sorted(LIBRARY_CHECKS)
             or not isinstance(widgets, list) or any(not isinstance(name, str) for name in widgets)
-            or sorted(widgets) != sorted(visible_widgets)
+            or sorted(widgets) != sorted(DESKTOP_WIDGETS)
             or not isinstance(installation, dict) or installation.get("mode") != "all"
             or installation.get("runtime_source_sha256") != scope["hmb_runtime_source_sha256"]
             or not isinstance(installation.get("manifest_sha256"), str)
@@ -413,7 +438,7 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
         result["identity"] = inspect_candidate(candidate, header_source=header_source)
         host_checks = CHECKS
         browser_checks = BROWSER_CHECKS
-        if result["identity"]["editor"] == "0.132.0":
+        if result["identity"]["editor"] in WORKFLOW_SCOPED_EDITOR_VERSIONS:
             host_checks += WORKFLOW_SCOPED_CHECKS
             browser_checks += WORKFLOW_SCOPED_BROWSER_CHECKS
             expected = {name for name, _ in host_checks} | set(browser_checks)
@@ -430,11 +455,16 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
         editor = python.parent / "Lib/site-packages/griptape_nodes_editor_dist/editor"
         # Compile into evidence only. Never modify a staged or active Desktop to run a test.
         reviewed_header = output / "reviewed-header.js"
-        stock = editor / "assets" / editor_profile((editor / "index-editor.html").read_bytes()).bundle
+        editor_entry = (editor / "index-editor.html").read_bytes()
+        stock = editor / "assets" / editor_profile(editor_entry).bundle
         reviewed_header.write_bytes(build(stock.read_bytes(), header_source=header_source))
         result["tested_header_sha256"] = digest(reviewed_header)
         if result["tested_header_sha256"] != result["identity"]["compiled_overlay_sha256"]:
             raise ValueError("Compiled Editor overlay differs from the inspected candidate")
+        overlay_name = f"index-hmb-rodong-{result['tested_header_sha256'][:16]}.js"
+        reviewed_stock_entry = output / "reviewed-stock-entry.html"
+        reviewed_stock_entry.write_bytes(stock_entry_from_active(editor_entry, overlay_name))
+        result["reviewed_stock_entry_sha256"] = digest(reviewed_stock_entry)
         if legacy_editor_fixture is not None:
             result["legacy_fixture_sha256"] = digest(legacy_editor_fixture)
         for script, reports in host_checks:
@@ -466,6 +496,7 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
                 env.update(NODE_PATH=os.environ.get("NODE_PATH", str(bundled_node_modules)),
                            HMB_LIFECYCLE_REPORT_DIR=str(folder), HMB_REGRESSION_PYTHON=str(python),
                            HMB_HEADER_0130_CANDIDATE=str(reviewed_header),
+                           HMB_REVIEWED_STOCK_ENTRY=str(reviewed_stock_entry),
                            HMB_STOCK_EDITOR_0130_SOURCE=str(stock))
                 if legacy_editor_fixture is not None:
                     env["HMB_NATIVE_HEADER_EDITOR_SOURCE"] = str(legacy_editor_fixture)
@@ -486,6 +517,7 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
                 or product_digest() != result["hmb_source_sha256"]
                 or runtime_source_digest() != result["hmb_runtime_source_sha256"]
                 or digest(reviewed_header) != result["tested_header_sha256"]
+                or digest(reviewed_stock_entry) != result["reviewed_stock_entry_sha256"]
                 or standard_identity(standard) != result["standard"]
                 or (legacy_editor_fixture is not None and digest(legacy_editor_fixture) != result["legacy_fixture_sha256"])):
             raise ValueError("Candidate or source identity changed while checks ran")

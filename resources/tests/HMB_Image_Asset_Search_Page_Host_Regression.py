@@ -10,6 +10,8 @@ import threading
 import time
 from unittest.mock import patch
 
+from hmb_host_workflow import run_in_fixture_workflow
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 try:
@@ -30,9 +32,9 @@ async def wait_until(predicate):
     assert predicate(), "Native search page completion timed out"
 
 
-async def main():
+async def main(engine):
     GriptapeNodes.EventManager().initialize_queue()
-    flow = ControlFlow(name="ImageSearchPageOfflineFlow", engine=current_engine())
+    flow = ControlFlow(name="ImageSearchPageOfflineFlow", engine=engine)
 
     from _hmb_fixture_sdk import ensure_fixture_flow
     flow = ensure_fixture_flow(GriptapeNodes, flow.name)
@@ -52,6 +54,10 @@ async def main():
             selected=i in (1,87), selection_order=1 if i==1 else 2 if i==87 else 0) for i in range(5000)])
     state = image._normalize_state(state)
     source._store_thumbnail_state_silently(state, normalized=True)
+    initial_view = source._catalog_page_projection(state, shot_status={})
+    project_counts = {"": 5000, "CH": 4998, "site:partner": 2, "site:partner/add": 2}
+    assert len(initial_view["catalog_page"]["asset_library_ids"]) == 80
+    assert initial_view["catalog_folder_counts"] == project_counts
     # Model an existing last-good native output pair. Search must neither clear
     # nor resolve it; a fresh process/scan belongs to the separate owner path.
     source.parameter_output_values[image.OUTPUT_PARAMETER] = json.dumps({"assets":state["assets"][:2]})
@@ -107,6 +113,7 @@ async def main():
         owned = events[-1]["state"]
         assert owned["catalog_page"]["asset_library_ids"] == ["library-1", "library-4998"]
         assert owned["catalog_page"]["source_view"] == "owned" and owned["catalog_page"]["total"] == 2
+        assert owned["catalog_folder_counts"] == project_counts
         assert source._hmb_catalog_search_builds == 1
         assert all(thread != owner_thread for thread in worker_threads)
         assert all(thread == owner_thread for thread in threads)
@@ -140,5 +147,5 @@ async def main():
     print(json.dumps(result))
 
 
-asyncio.run(main())
+asyncio.run(run_in_fixture_workflow(current_engine(), "ImageSearchPageOfflineFlow", main))
 print("PASS ImageAsset search page native SDK dispatch/heartbeat/latest-only/full authority/output preservation")

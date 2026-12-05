@@ -1,6 +1,7 @@
 """Shared native controls and Shot selector contracts used by independent HMB nodes."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import hmac
@@ -62,7 +63,12 @@ SHOT_ROUTING_CATALOG_VERSION = 1
 MAX_SHOTS = 5
 
 
-def create_image_canvas_loader(node: Any, path: Path, x: Any, y: Any, *, drop_selection: Any = None) -> None:
+def create_image_canvas_loader(
+    node: Any, path: Path | None, x: Any, y: Any, *, drop_selection: Any = None,
+    catalog_original: bool = False, preview_hint: str = "",
+    catalog_reference: tuple[str, str, str, str] | None = None,
+    catalog_loop: asyncio.AbstractEventLoop | None = None,
+) -> None:
     """Add the HMB loader for an already authorized original image."""
     from griptape.artifacts import ImageUrlArtifact
     from griptape_nodes.files.file import File, FileLoadError
@@ -87,32 +93,43 @@ def create_image_canvas_loader(node: Any, path: Path, x: Any, y: Any, *, drop_se
     flow = request(GetFlowForNodeRequest(node_name=node.name, broadcast_result=False))
     if not flow.succeeded():
         raise ValueError("이미지를 놓은 작업공간을 찾을 수 없습니다.")
-    try:
-        original = path.resolve(strict=True)
-        if not original.is_file():
-            raise ValueError("원본 이미지를 열 수 없습니다.")
-    except OSError as exc:
-        raise ValueError("원본 이미지를 열 수 없습니다.") from exc
+    if catalog_reference is not None and catalog_loop is not None:
+        original = None
+        source = ""
+    elif path is None:
+        raise ValueError("원본 이미지를 열 수 없습니다.")
+    elif catalog_original:
+        # The catalog has already verified containment and file identity.
+        # Keep its mapped-drive spelling when creating the Loader.
+        original = path
+        source = str(original)
+    else:
+        try:
+            original = path.resolve(strict=True)
+            if not original.is_file():
+                raise ValueError("원본 이미지를 열 수 없습니다.")
+        except OSError as exc:
+            raise ValueError("원본 이미지를 열 수 없습니다.") from exc
+        source = str(original)
+        try:
+            mapped = request(AttemptMapAbsolutePathToProjectRequest(absolute_path=original, broadcast_result=False))
+            if mapped.succeeded() and mapped.mapped_path:
+                resolved = File(mapped.mapped_path, workflow=workflow).resolve()
+                if Path(resolved).samefile(original):
+                    source = mapped.mapped_path
+        except (FileLoadError, OSError, ValueError):
+            pass  # The verified external original stays linked by its canonical path.
 
-    source = str(original)
-    try:
-        mapped = request(AttemptMapAbsolutePathToProjectRequest(absolute_path=original, broadcast_result=False))
-        if mapped.succeeded() and mapped.mapped_path:
-            resolved = File(mapped.mapped_path, workflow=workflow).resolve()
-            if Path(resolved).samefile(original):
-                source = mapped.mapped_path
-    except (FileLoadError, OSError, ValueError):
-        pass  # The verified external original stays linked by its canonical path.
-
+    defer_create_event = drop_selection is not None or catalog_reference is not None
     create_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=WIDGET_LIBRARY_NAME,
         override_parent_flow_name=flow.flow_name, metadata={"position": {"x": x, "y": y}},
-        create_error_proxy_on_failure=False, broadcast_result=drop_selection is None, request_id=drop_selection)
+        create_error_proxy_on_failure=False, broadcast_result=not defer_create_event, request_id=drop_selection)
     creation_event = None
-    if drop_selection is None:
+    if not defer_create_event:
         created = request(create_request)
     else:
-        # Keep the node off the canvas until its original can be read. Route the
-        # delayed native creation result to the same open workflow as the drop.
+        # Initialize the Loader before publishing its native creation, in the
+        # same open workflow as the drop.
         events = node.engine.EventManager()
         context = {"result_context": {"open_workflow_id": workflow.workflow_id}} if workflow is not None else {}
         creation_event = events.handle_request(request=create_request, **context)
@@ -120,10 +137,23 @@ def create_image_canvas_loader(node: Any, path: Path, x: Any, y: Any, *, drop_se
     if not created.succeeded():
         raise ValueError("HMB Image Loader를 만들 수 없습니다.")
     try:
+        loader = get_node(created.node_name)
+        if drop_selection is not None:
+            loader.set_canvas_drop_ticket(drop_selection)
+        if catalog_reference is not None and catalog_loop is not None:
+            pending_source = loader.set_pending_catalog_source(catalog_reference, preview_hint)
+            if not events.should_suppress_event(creation_event):
+                events.put_event(GriptapeNodeEvent(wrapped_event=creation_event))
+            loader.schedule_catalog_load(catalog_loop, pending_source)
+            return
+        if preview_hint:
+            loader.set_catalog_preview_hint(preview_hint)
         updated = request(SetParameterValueRequest(node_name=created.node_name, parameter_name=IMAGE_LOADER_SOURCE,
             value=source, broadcast_result=creation_event is None))
-        image = get_node(created.node_name).get_parameter_value("IMAGE_OUT") if updated.succeeded() else None
-        if not isinstance(image, ImageUrlArtifact) or not Path(image.value).samefile(original):
+        image = loader.get_parameter_value("IMAGE_OUT") if updated.succeeded() else None
+        if not isinstance(image, ImageUrlArtifact) or (
+            Path(image.value) != original and not Path(image.value).samefile(original)
+        ):
             raise ValueError("HMB Image Loader에서 원본 이미지를 열 수 없습니다.")
         if creation_event is not None and not events.should_suppress_event(creation_event):
             events.put_event(GriptapeNodeEvent(wrapped_event=creation_event))

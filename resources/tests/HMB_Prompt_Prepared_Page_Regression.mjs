@@ -247,11 +247,21 @@ try {
     expected.set(shots[3].shot_uuid, changed.text[key]);
     next.shot_documents[targetKey] = JSON.stringify(changed);
     next.source_sync_revision++;
+    if (!baseline) next.ui_edit_revision++;
     next.image_asset.shot_catalog_routing.generation++;
     next.image_asset.shot_catalog_routing.metadata_sha256 = 'b'.repeat(64);
+    const unchangedEditor = host.querySelector('.center');
+    if (!baseline) globalThis.__pageProbe = newProbe();
     latest = next;
     controller.update(props(next));
     await frames(); await frames();
+    if (!baseline) {
+      const {render, tree_patch} = globalThis.__pageProbe;
+      globalThis.__pageProbe = null;
+      if (render || tree_patch || host.querySelector('.center') !== unchangedEditor) {
+        throw Error('Updating only an inactive Shot rebuilt the visible editor');
+      }
+    }
     await select(3);
     if (host.querySelector(`[data-text-key="${key}"]`).value !== expected.get(shots[3].shot_uuid)) throw Error('Changed inactive page reused stale controls');
     const saved = structuredClone(latest);

@@ -167,4 +167,41 @@ picker.hmbApplyVideoPickerExpandedGeometryFloor(masked.container);
 assert.equal(masked.shell.style.getPropertyValue("width"), "1760px");
 assert.equal(masked.shell.style.getPropertyValue("height"), "1480px");
 
+// Expanded fit reads each element's computed style once, including the right
+// stack whose display mode contributes to both its own and the grid's height.
+const styleReads = new Map();
+const view = { getComputedStyle(element) {
+  styleReads.set(element, (styleReads.get(element) || 0) + 1);
+  return element.computed;
+} };
+const measuredElement = (computed = {}, offsetHeight = 0) => ({
+  ownerDocument: { defaultView: view }, computed, offsetHeight,
+  style: {}, querySelector: () => null,
+});
+const panel = measuredElement({ borderTopWidth: "1px", borderBottomWidth: "1px" });
+const centerStack = measuredElement();
+const rightStack = measuredElement({ display: "flex", rowGap: "8px" });
+rightStack.querySelectorAll = () => [firstSection, secondSection];
+const firstSection = measuredElement({}, 800);
+const secondSection = measuredElement({}, 700);
+const bySelector = new Map([
+  [".viewport-panel", panel], [".right-stack", rightStack], [".center-stack", centerStack],
+  [".main-grid", measuredElement({ paddingTop: "8px", paddingBottom: "8px" })],
+  [".hmbvp", measuredElement({ borderTopWidth: "2px", borderBottomWidth: "2px" })],
+]);
+const heightFixture = {
+  querySelector: (selector) => bySelector.get(selector),
+  querySelectorAll: () => [],
+};
+const firstHeight = picker.hmbPickerInnerRequiredHeight(heightFixture);
+assert.ok(firstHeight > 1500);
+assert.ok([...styleReads.values()].every((count) => count === 1));
+assert.equal(styleReads.get(panel), 1);
+assert.equal(styleReads.get(rightStack), 1);
+secondSection.offsetHeight += 100;
+styleReads.clear();
+assert.equal(picker.hmbPickerInnerRequiredHeight(heightFixture), firstHeight + 100);
+rightStack.computed.display = "grid";
+assert.ok(picker.hmbPickerInnerRequiredHeight(heightFixture) < firstHeight + 100);
+
 console.log("HMB VideoPicker CSS-minimum masked resize regression checks passed.");

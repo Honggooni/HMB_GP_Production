@@ -6,7 +6,9 @@ import importlib.util
 import io
 from pathlib import Path
 import random
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -20,6 +22,7 @@ ROOT = TESTS.parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 from _hmb_seedance_clean_ci_stubs import install_clean_ci_griptape_stubs
+from _hmb_video_tools import _find_ffmpeg
 install_clean_ci_griptape_stubs()
 spec = importlib.util.spec_from_file_location("hmb_last_frame_formats", ROOT / "HMBSeedanceGeneration.py")
 assert spec and spec.loader
@@ -115,6 +118,27 @@ class ReturnedFrameFormats(unittest.TestCase):
     def test_helper_normalizes_jpeg_actual_decoded_pixels(self):
         raw = image_bytes("JPEG")
         self.assert_png_equivalent(t._normalize_returned_last_frame(raw), raw)
+
+    def test_extracts_the_last_saved_picture_for_mov_and_mp4(self):
+        for extension, fps in (("mov", 24), ("mp4", 1)):
+            with self.subTest(extension=extension, fps=fps), TemporaryDirectory() as folder:
+                root = Path(folder)
+                Image.new("RGB", (64, 48), (220, 30, 20)).save(root / "frame-01.png")
+                Image.new("RGB", (64, 48), (20, 30, 220)).save(root / "frame-02.png")
+                video = root / f"movie.{extension}"
+                subprocess.run(
+                    [_find_ffmpeg(), "-nostdin", "-v", "error", "-framerate", str(fps),
+                     "-i", str(root / "frame-%02d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)],
+                    check=True, capture_output=True, timeout=20,
+                )
+                result = t.HMBSeedanceGeneration._extract_completed_video_last_frame(video.read_bytes(), extension)
+                with Image.open(io.BytesIO(result)) as saved:
+                    self.assertEqual(saved.format, "PNG")
+                    self.assertEqual(saved.size, (64, 48))
+                    red, green, blue = saved.convert("RGB").getpixel((32, 24))
+                    self.assertLess(red, 30)
+                    self.assertLess(green, 40)
+                    self.assertGreater(blue, 210)
 
     def test_unsupported_gif_rejected(self):
         with self.assertRaises((RuntimeError, ValueError)):
