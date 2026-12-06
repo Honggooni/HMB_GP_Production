@@ -174,8 +174,33 @@ for (const nodeId of new Set(hostEvents.map((event) => event.nodeId))) {
   }
 }
 
+// Equal-clock comparisons must use the saved document and its active taxonomy
+// even when another Prompt receives a different palette between two echoes.
+const coral = stateAt(7, 9, "Saved label 한글 0 OFF");
+coral.image_taxonomy.actor_color_pick_choices.push("Local Coral");
+coral.shot_documents = { __unbound__: '{"scene":"saved"}' };
+const ruby = structuredClone(coral);
+ruby.image_taxonomy.actor_color_pick_choices = ruby.image_taxonomy.actor_color_pick_choices
+  .map((color) => color === "Local Coral" ? "Other Ruby" : color);
+const coralContainer = containerAt(coral);
+const rubyContainer = containerAt(ruby);
+const consume = (container, value) => prompt.hmbConsumePendingPromptStateEcho(
+  container, { value: structuredClone(value), disabled: false },
+);
+assert.equal(consume(coralContainer, coral), false);
+assert.equal(consume(coralContainer, coral), false);
+assert.equal(consume(rubyContainer, ruby), false);
+assert.equal(consume(coralContainer, ruby), true);
+assert.equal(coralContainer.__hmbPromptLastConsumedEchoWasStale, true);
+assert.ok(prompt.colorPickChoicesForImageTaxonomy("Character").includes("Local Coral"));
+assert.ok(!prompt.colorPickChoicesForImageTaxonomy("Character").includes("Other Ruby"));
+const changedArchive = structuredClone(coral);
+changedArchive.shot_documents.__unbound__ = '{"scene":"stale"}';
+assert.equal(consume(coralContainer, changedArchive), true);
+assert.equal(coralContainer.__hmbPromptLastConsumedEchoWasStale, true);
+
 console.log(
   "HMB Prompt revision-rewind diagnostic: PASS "
   + "(exact echo monotonic / crossed merge max clocks / resize neutral / "
-  + "flattened multi-instance stream reproduces 129->132->129)",
+  + "multi-instance stream and palette isolation / archived document comparison)",
 );

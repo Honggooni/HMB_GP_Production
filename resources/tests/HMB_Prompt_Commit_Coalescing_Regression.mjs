@@ -71,6 +71,49 @@ pending[0].callback();
 assert.deepEqual(published, ["latest"]);
 clearTimeout(burst.container.__hmbPromptPendingLocalTimer);
 
+// The first text edit after idle is due immediately. A second burst still
+// batches against the previous send, and new input must not move its deadline.
+const cadence = focusedTextFixture();
+const clock = Object.getOwnPropertyDescriptor(globalThis, "performance");
+const callbacks = new Map();
+const publishedCadence = [];
+const originalClearTimeout = globalThis.clearTimeout;
+let clockMs = 100;
+let serial = 0;
+const type = (value) => {
+  cadence.input.value = value;
+  widget.hmbScheduleImmediateStateCommit(cadence.container, {
+    onChange(payload) { publishedCadence.push(JSON.parse(payload).text.SCENE_CONTEXT); },
+  }, widget.normalizeState({ text: { SCENE_CONTEXT: value } }));
+  return callbacks.get(cadence.container.__hmbPromptLibraryCommitTimer);
+};
+try {
+  Object.defineProperty(globalThis, "performance", { configurable: true, value: { now: () => clockMs } });
+  globalThis.document = { activeElement: cadence.input };
+  globalThis.setTimeout = (run, delay) => {
+    callbacks.set(++serial, { run, delay });
+    return serial;
+  };
+  globalThis.clearTimeout = (id) => callbacks.delete(id);
+  const first = type("first after idle");
+  assert.equal(first.delay, 0);
+  first.run();
+  clockMs = 104;
+  const second = type("intermediate");
+  assert.equal(second.delay, 12);
+  clockMs = 110;
+  assert.equal(type("latest in the frame"), second);
+  clockMs = 116;
+  second.run();
+  assert.deepEqual(publishedCadence, ["first after idle", "latest in the frame"]);
+  clockMs = 150;
+  assert.equal(type("idle again").delay, 0);
+} finally {
+  Object.defineProperty(globalThis, "performance", clock);
+  globalThis.setTimeout = realTimer;
+  globalThis.clearTimeout = originalClearTimeout;
+}
+
 const composing = focusedTextFixture();
 globalThis.document = { activeElement: composing.input };
 composing.container.__hmbPromptLibraryCompositionActive = true;
@@ -410,7 +453,7 @@ assert.match(
 );
 assert.match(
   source,
-  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false\) => \{[\s\S]*?const compositionWasActive = Boolean\([\s\S]*?if \(dashboardMounted\) \{[\s\S]*?const dynamicMarkup = render\(state, false\);[\s\S]*?if \(!hmbPatchPromptDashboard\(container, dynamicMarkup, replaceEditor\)\) \{\s*hmbReplacePromptDashboardMarkup\(container, hmbPromptFullDashboardMarkup\(state\)\);\s*\}[\s\S]*?if \(\s*compositionWasActive[\s\S]*?\) hmbReleasePromptCompositionLatch\(container\);/,
+  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false(?:, \{coldShotVisit = false\} = \{\})?\) => \{[\s\S]*?const compositionWasActive = Boolean\([\s\S]*?if \(dashboardMounted\) \{[\s\S]*?const dynamicMarkup = render\(state, false(?:, colorMarkup)?\);[\s\S]*?if \(!hmbPatchPromptDashboard\(container, dynamicMarkup, replaceEditor\)\) \{\s*hmbReplacePromptDashboardMarkup\(container, hmbPromptFullDashboardMarkup\(state\)\);\s*\}[\s\S]*?if \(\s*compositionWasActive[\s\S]*?\) hmbReleasePromptCompositionLatch\(container\);/,
   "A remount must patch first and release composition only when the composing control was replaced.",
 );
 assert.match(

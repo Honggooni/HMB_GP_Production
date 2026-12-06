@@ -252,7 +252,7 @@ try {
         throw Error("A folder read warning cancelled a new selection after the old link notice was dismissed.");
       }
     });
-    const eight = await page.evaluate(() => {
+    const eight = await page.evaluate(async () => {
       const f = selectionFixture, prompt = document.querySelector("#prompt");
       const next = structuredClone(f.container.__hmbImageAssetLatestState);
       next.scan_revision++;
@@ -263,7 +263,14 @@ try {
       next.shot_routing.shots.forEach(shot=>{shot.selected_source_uids=[];shot.media_count=0;});
       f.controller.cleanup();
       f.controller=f.widget.default(f.container,{value:JSON.stringify(next),onChange:f.onChange});
-      const startWrites=f.promptWrites, timings=[];
+      const startWrites=f.promptWrites, assetWrites=f.writes.length, timings=[];
+      const selectedOrder = () => [...f.container.querySelectorAll('.shot-panel.active [data-shot-tray] [data-shot-source-uid]')]
+        .map(card => card.dataset.shotSourceUid);
+      const imageFor = i => f.container.querySelector(`.asset-grid [data-asset-key="asset-${i}"] img`);
+      const unchangedImages = Array.from({ length:7 }, (_,index) => imageFor(index));
+      if (!unchangedImages.every(Boolean)) throw Error('Missing a thumbnail before the catalog race');
+      await Promise.all(unchangedImages.map(image=>image.decode()));
+      const deliveries=[];
       for (let i=0;i<8;i++) {
         const start=performance.now();
         f.container.querySelector('.asset-grid [data-asset-key="asset-'+i+'"]').click();
@@ -274,19 +281,55 @@ try {
           || !row.querySelector('[data-field="owner"]') || !row.querySelector('[data-field="color_picks"]'))
           throw Error("Selecting a registered image did not immediately expose its normal controls at slot "+(i+1));
         timings.push(performance.now()-start);
+        if (i===2 || i===5) {
+          // This is a background catalog snapshot from before the current
+          // selection burst. It owns the metadata, not the pending clicks.
+          const catalog=structuredClone(next);
+          catalog.scan_revision+=deliveries.length+1;
+          catalog.manifest_signature=`manifest-refresh-${catalog.scan_revision}`;
+          catalog.assets[7].width=1000+catalog.scan_revision;
+          const prior=selectedOrder().join();
+          f.controller.update({ value:JSON.stringify(catalog), onChange:f.onChange });
+          if (selectedOrder().join()!==prior || !row.isConnected || f.writes.length!==assetWrites) {
+            throw Error('Background catalog delivery interrupted the pending ImageAsset selection burst');
+          }
+          deliveries.push(catalog);
+        }
       }
       const uid = () => [...prompt.querySelectorAll('.image-card [data-hmb-image-selection-pending]')].map(row=>row.dataset.hmbImageSelectionUid);
+      const beforeAcknowledgment=selectedOrder().join();
+      const expectedOrder=Array.from({length:8},(_,index)=>`source-${index}`).join();
+      if (beforeAcknowledgment!==expectedOrder) throw Error('The eight ImageAsset selections were not kept in click order');
+      f.widget.hmbFlushImageAssetSelectionCommit(f.container);
+      if (f.writes.length!==assetWrites+1) throw Error('The merged selection burst was not published exactly once');
+      const latestCatalog=deliveries.at(-1);
+      const mergedWire=JSON.parse(f.writes.at(-1));
+      const authority=mergedWire.catalog_identity ?? mergedWire;
+      const routing=mergedWire.edits?.shot_routing ?? mergedWire.shot_routing;
+      const selected=routing?.shots.find(shot=>shot.shot_uuid===routing.active_shot_uuid)?.selected_source_uids;
+      if (authority.scan_revision!==latestCatalog.scan_revision || authority.manifest_signature!==latestCatalog.manifest_signature
+          || selected?.join()!==beforeAcknowledgment || f.canonical.assets[7].width!==latestCatalog.assets[7].width) {
+        throw Error('The published edit lost selection order or the authoritative catalog metadata');
+      }
+      f.controller.update({ value:JSON.stringify(f.canonical), onChange:f.onChange });
+      f.controller.update({ value:JSON.stringify(deliveries[0]), onChange:f.onChange });
+      if (selectedOrder().join()!==beforeAcknowledgment || uid().join()!==beforeAcknowledgment
+          || unchangedImages.some((image,index)=>image!==imageFor(index) || image.naturalWidth===0)) {
+        throw Error('The older catalog echo rolled back the acknowledged selection or replaced unchanged thumbnails');
+      }
       const last=prompt.querySelector('[data-hmb-image-selection-pending="source-7"]');
       last.querySelector(".move-image-up").click();
       if (uid()[6]!=="source-7") throw Error("The eighth image did not move up.");
       const transfer=new DataTransfer(), first=prompt.querySelector('[data-hmb-image-selection-pending="source-0"]');
       for (const [el,type] of [[last.querySelector("[data-image-drag-handle]"),"dragstart"],[first,"dragover"],
         [first,"drop"],[last,"dragend"]]) el.dispatchEvent(new DragEvent(type,{bubbles:true,cancelable:true,dataTransfer:transfer}));
-      return {timings,first:uid()[0],promptWrites:f.promptWrites-startWrites};
+      return {timings,first:uid()[0],promptWrites:f.promptWrites-startWrites,
+        backgroundCatalogDeliveries:deliveries.length, retainedThumbnails:unchangedImages.length};
     });
     assert.equal(eight.first,'source-7');
     assert.equal(eight.promptWrites,0);
-    console.log(JSON.stringify({format,eighth_click_to_full_editor_ms:eight.timings[7],order:eight.first}));
+    console.log(JSON.stringify({format,eighth_click_to_full_editor_ms:eight.timings[7],order:eight.first,
+      background_catalog_deliveries:eight.backgroundCatalogDeliveries,retained_thumbnails:eight.retainedThumbnails}));
     await page.evaluate(() => {
       const f=selectionFixture;
       f.widget.hmbFlushImageAssetSelectionCommit(f.container);

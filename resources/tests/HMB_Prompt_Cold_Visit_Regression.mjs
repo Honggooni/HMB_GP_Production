@@ -46,7 +46,7 @@ const report = {
   workload: { shots: 5, images_per_shot: 50, viewport_width: 1800, viewport_height: 1400 },
   scope: {
     paint: 'Click to first observed Chromium compositor frame displaying the actual target source input. Captured by CDP screencast; the captured frame is an observation bound, not a claim about unobserved frames.',
-    edit: 'Separate cold visits. Record first hit-testable control, first browser-generated trusted InputEvent at capture, and completion of input handlers. The edit is then verified in the published state.',
+    edit: 'Separate cold visits. Record first hit-testable control, first trusted InputEvent, completion of input handlers, and receipt of the published current-shot edit.',
     state: 'Synthetic saved Prompt widget state; each timing sample remounts a fresh widget on Shot 1 before selecting an unopened Shot 2.',
   },
   measurements: {},
@@ -161,9 +161,13 @@ function setupWidget(mode) {
     let controller;
     let latest;
     let publications = 0;
+    let observedEdit = null;
     const props = value => ({ value: JSON.stringify(value), disabled: false, onChange(next) {
       latest = JSON.parse(next);
       publications++;
+      if (observedEdit && latest.shot?.shot_uuid === observedEdit.shot && latest.images[0]?.label === observedEdit.label) {
+        observedEdit.receivedAt ??= performance.timeOrigin + performance.now();
+      }
       controller.update(props(latest));
     } });
     const paintBoundary = () => new Promise(resolve => requestAnimationFrame(resolve));
@@ -258,6 +262,7 @@ function setupWidget(mode) {
       const mountedWhenEditing = rows().length;
       let inputAt = null;
       let inputHandlerDoneAt = null;
+      observedEdit = { shot: target, label: edit, receivedAt: null };
       field.addEventListener('input', event => {
         if (event.isTrusted && field.value === edit) inputAt = performance.timeOrigin + performance.now();
       }, { once: true, capture: true });
@@ -271,10 +276,15 @@ function setupWidget(mode) {
       field.blur();
       await waitFor(() => rows().length === 50 && latest.images[0]?.label === edit, 'First edit did not publish or rows did not complete');
       expectShot(2, edit);
+      const publishedAt = observedEdit.receivedAt;
+      observedEdit = null;
+      if (publishedAt == null || publishedAt < inputAt) throw Error('Current Shot edit publication was not measured');
       return { ...timing, mount_to_working_edit_ms: inputAt - timing.mount_epoch_ms,
         click_to_editable_control_ms: editableAt - timing.click_epoch_ms,
         click_to_working_edit_ms: inputAt - timing.click_epoch_ms,
         click_to_input_handlers_complete_ms: inputHandlerDoneAt - timing.click_epoch_ms,
+        click_to_edit_published_ms: publishedAt - timing.click_epoch_ms,
+        input_to_edit_published_ms: publishedAt - inputAt,
         mounted_rows_when_editing: mountedWhenEditing };
     };
     const compatibility = async () => {
@@ -381,7 +391,75 @@ function setupWidget(mode) {
       controller.cleanup();
       return true;
     };
-    window.coldPromptTest = { cold, click, earlyEdit, compatibility, preparationAtMount, beginKeyboardTarget, checkKeyboardFocus, checkKeyboardSelection };
+    const customColor = '사용자 색상 "A" & B';
+    const colorControl = () => rows()[keyboardRow]?.querySelector('select[data-field="color_picks"][data-color-index="1"]');
+    let keyboardColor;
+    const beginKeyboardColor = async (retained) => {
+      const saved = structuredClone(keyboardShot);
+      saved.images[keyboardRow].color_picks = ['Red', customColor, 'Blue'];
+      saved.images[keyboardRow].binding_video_slots = [1, 3, 2];
+      widget.hmbStorePromptShotDocument(saved);
+      widget.hmbSwitchPromptShot(saved, shots[0].shot_uuid);
+      await mount(saved);
+      keyboardColor = { requestIdle: window.requestIdleCallback, trusted: false, chosen: null };
+      // Focus itself must populate the menu while idle work is unavailable.
+      window.requestIdleCallback = () => 0;
+      const open = async (uuid) => {
+        startTab(uuid).click();
+        await waitFor(() => host.querySelector(`[data-shot-editor="${uuid}"]`)
+          && latest.shot.shot_uuid === uuid && rows().length === 50, 'Color Pick shot did not become current');
+      };
+      await open(target);
+      const first = colorControl();
+      if (retained) {
+        await open(shots[0].shot_uuid);
+        await open(target);
+        if (mode === 'after' && colorControl() !== first) throw Error('Expected the retained Color Pick control');
+      }
+      const color = colorControl();
+      if (color.value !== customColor || (mode === 'after'
+        && (!color.hasAttribute('data-hmb-color-options-pending') || color.options.length !== 1))) {
+        throw Error('Color Pick did not retain its saved value before opening');
+      }
+      const previous = rows()[keyboardRow].querySelector('select[data-field="binding_video_slots"][data-binding-index="1"]');
+      previous.focus({ preventScroll: true });
+    };
+    const checkKeyboardColorFocus = () => {
+      const color = colorControl();
+      const actual = [...color.options].map(option => option.value);
+      const expected = [...new Set(['', customColor, ...widget.colorPickChoicesForImageTaxonomy('Character')])];
+      if (document.activeElement !== color || color.value !== customColor
+        || color.hasAttribute('data-hmb-color-options-pending') || JSON.stringify(actual) !== JSON.stringify(expected)) {
+        throw Error('Keyboard Tab did not populate the same Color Pick palette and focus the control');
+      }
+      keyboardColor.chosen = expected.at(-1);
+      color.addEventListener('change', event => { keyboardColor.trusted = event.isTrusted; }, { capture: true, once: true });
+    };
+    const checkKeyboardColorSelection = async () => {
+      const { chosen, requestIdle } = keyboardColor;
+      try {
+        await waitFor(() => keyboardColor.trusted && latest.shot.shot_uuid === target
+          && latest.images[keyboardRow].color_picks[1] === chosen, 'Keyboard End did not publish its trusted Color Pick');
+        const { color_picks, binding_video_slots } = latest.images[keyboardRow];
+        if (JSON.stringify(color_picks) !== JSON.stringify(['Red', chosen, 'Blue'])
+          || JSON.stringify(binding_video_slots) !== JSON.stringify([1, 3, 2])) {
+          throw Error('Color Pick edit changed neighboring colors or video slots');
+        }
+        await mount(structuredClone(latest));
+        if (colorControl().value !== chosen || colorControl().hasAttribute('data-hmb-color-options-pending')) {
+          throw Error('Saved Color Pick did not reopen with its full menu');
+        }
+        return true;
+      } finally {
+        window.requestIdleCallback = requestIdle;
+        controller.cleanup();
+      }
+    };
+    window.coldPromptTest = {
+      cold, click, earlyEdit, compatibility, preparationAtMount,
+      beginKeyboardTarget, checkKeyboardFocus, checkKeyboardSelection,
+      beginKeyboardColor, checkKeyboardColorFocus, checkKeyboardColorSelection,
+    };
   });
 }
 
@@ -478,6 +556,8 @@ try {
     measurement.mount_to_first_working_edit = stats(measurement.edit_samples.map(sample => sample.mount_to_working_edit_ms));
     measurement.first_editable_control = stats(measurement.edit_samples.map(sample => sample.click_to_editable_control_ms));
     measurement.first_edit_handlers_complete = stats(measurement.edit_samples.map(sample => sample.click_to_input_handlers_complete_ms));
+    measurement.first_edit_published = stats(measurement.edit_samples.map(sample => sample.click_to_edit_published_ms));
+    measurement.edit_publication_delay = stats(measurement.edit_samples.map(sample => sample.input_to_edit_published_ms));
     measurement.click_handler = stats(measurement.paint_samples.map(sample => sample.sync_ms));
     const { page } = contexts[mode];
     await page.bringToFront();
@@ -487,6 +567,13 @@ try {
     await page.evaluate(() => window.coldPromptTest.checkKeyboardFocus());
     await page.keyboard.press('End');
     report.compatibility[mode].keyboard_target_selection = await page.evaluate(() => window.coldPromptTest.checkKeyboardSelection());
+    for (const [retained, name] of [[false, 'keyboard_color_first_visit'], [true, 'keyboard_color_retained_visit']]) {
+      await page.evaluate(retained => window.coldPromptTest.beginKeyboardColor(retained), retained);
+      await page.keyboard.press('Tab');
+      await page.evaluate(() => window.coldPromptTest.checkKeyboardColorFocus());
+      await page.keyboard.press('End');
+      report.compatibility[mode][name] = await page.evaluate(() => window.coldPromptTest.checkKeyboardColorSelection());
+    }
   }
   assert.deepEqual(errors, []);
   assert.equal(report.external_requests, 0);

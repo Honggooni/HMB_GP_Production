@@ -123,20 +123,24 @@ node._current_state = lambda: json.loads(node._hmb_last_accepted_widget_state)
 node._consume_pending_catalog_probe_result = lambda: None
 
 
-def publish_catalog_first(snapshot, *, reset=True):
+def publish_catalog_first(snapshot, *, reset=True, preview=False):
     if reset:
         node._accept_widget_state_baseline(copy.deepcopy(before_publication))
         node._hmb_catalog_publication_history = ()
     original = node._hmb_last_accepted_widget_state
 
-    def remember_publication(incoming, *, normalized=False):
+    def remember_publication(incoming, *, normalized=False, preserve_outputs=False):
         assert normalized
+        assert preserve_outputs == preview
         node._accept_normalized_widget_state_baseline(incoming)
         return incoming
 
     with (patch.object(node, '_publish_state', remember_publication),
           patch.object(image, '_store_shared_catalog_snapshot', return_value=None)):
-        node._publish_completed_catalog_scan(copy.deepcopy(snapshot), 'refresh:catalog-first')
+        if preview:
+            node._publish_scanned_catalog_state(copy.deepcopy(snapshot), preserve_outputs=True)
+        else:
+            node._publish_completed_catalog_scan(copy.deepcopy(snapshot), 'refresh:catalog-first')
     assert node._hmb_catalog_publication_history[-1][0] == original
 
 
@@ -150,7 +154,9 @@ assert canonical['shot_routing']['shots'][0]['selected_source_uids'] == [source1
 publish_catalog_first(dict(after_publication, project_root=image.PRODUCTION_PROJECTS_ROOT + '/Katuri8/Ai_Ct_image',
                            project_id='katuri8', project_uid='another-project'))
 rejected(queued_edit)
-publish_catalog_first(dict(after_publication, scan_revision=before_publication['scan_revision']))
+node._accept_widget_state_baseline(before_publication)
+node._hmb_catalog_publication_history = ()
+node._accept_widget_state_baseline(dict(after_publication, scan_revision=before_publication['scan_revision']))
 rejected(queued_edit)
 publish_catalog_first(after_publication)
 for field, command in [('asset_registration_request', {'request_id': 'old-register'}),
@@ -205,6 +211,22 @@ publish_catalog_first(second_publication, reset=False)
 canonical = json.loads(node.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), queued_edit))
 assert canonical['scan_revision'] == 9 and canonical['folder_signature'] == 'second-ready'
 assert canonical['shot_routing']['shots'][0]['selected_source_uids'] == [source1]
+
+# Startup publishes a local cache preview carrying the saved scan clock. A
+# click from the saved view must survive the preview and terminal verification,
+# even if the worker started before publication and carries the preview clock.
+cached_preview = dict(facts_publication, scan_revision=7, folder_signature='cached-preview')
+fresh_after_preview = dict(second_publication, scan_revision=8)
+publish_catalog_first(cached_preview, preview=True)
+assert node._current_state()['scan_revision'] == 8
+publish_catalog_first(fresh_after_preview, reset=False)
+canonical = json.loads(node.before_value_set(SimpleNamespace(name=image.WIDGET_STATE_PARAMETER), queued_edit))
+assert canonical['scan_revision'] == 9 and canonical['folder_signature'] == 'second-ready'
+assert canonical['shot_routing']['shots'][0]['selected_source_uids'] == [source1]
+
+publish_catalog_first(dict(retargeted, scan_revision=7), preview=True)
+publish_catalog_first(fresh_after_preview, reset=False)
+rejected(queued_edit)
 
 for barrier in (retargeted, renamed):
     publish_catalog_first(barrier)

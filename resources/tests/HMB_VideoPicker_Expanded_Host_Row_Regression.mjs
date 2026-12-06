@@ -299,6 +299,46 @@ assert.equal(
 );
 assert.equal(picker.hmbRestoreVideoPickerExpandedHostHeightPropagation(insetFixture.container), true);
 
+// A single expanded fit reads common shell bounds once. Each target retains
+// its own offset at non-native zoom, with the same shell padding and border.
+const zoomedFixture = expandedAllocatorFixture({ topInset: 72, containerTopInset: 84 });
+const zoom = 0.7;
+let shellBoundsReads = 0;
+let shellBottomReads = 0;
+for (const element of [zoomedFixture.shell, zoomedFixture.layoutRow, zoomedFixture.container]) {
+  const readBounds = element.getBoundingClientRect;
+  element.getBoundingClientRect = () => {
+    if (element === zoomedFixture.shell) shellBoundsReads += 1;
+    const { top, height, width } = readBounds();
+    return { top: top * zoom, bottom: (top + height) * zoom, height: height * zoom, width: width * zoom };
+  };
+}
+const readStyle = window.getComputedStyle;
+window.getComputedStyle = (element) => {
+  const style = readStyle(element);
+  if (element !== zoomedFixture.shell) return style;
+  return {
+    ...style,
+    get paddingBottom() { shellBottomReads += 1; return "14px"; },
+    borderBottomWidth: "2px",
+  };
+};
+try {
+  const { container, layoutRow, shell } = zoomedFixture;
+  assert.equal(picker.hmbPickerAvailableHeightToShell(container, shell), 1100);
+  assert.equal(picker.hmbPickerAvailableHeightToShell(layoutRow, shell), 1112);
+  shellBoundsReads = 0;
+  shellBottomReads = 0;
+  assert.equal(picker.hmbApplyVideoPickerExpandedHostHeightPropagation(container, null, shell), 1112);
+  assert.equal(container.style.getPropertyValue("height"), "1100px");
+  assert.equal(layoutRow.style.getPropertyValue("height"), "1112px");
+  assert.equal(shellBoundsReads, 1);
+  assert.equal(shellBottomReads, 1);
+} finally {
+  window.getComputedStyle = readStyle;
+  picker.hmbRestoreVideoPickerExpandedHostHeightPropagation(zoomedFixture.container);
+}
+
 // React's allocator can rewrite inline declarations on the same mounted row
 // after the first widget sizing pass. A subsequent pass must capture that new
 // host-authored state, reapply the exact override, and restore to the newer host

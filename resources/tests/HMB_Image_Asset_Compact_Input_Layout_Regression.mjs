@@ -148,12 +148,12 @@ try {
   await page.evaluate(async url => {
     const product = await import(url);
     const viewport = document.querySelector(".react-flow__viewport");
-    let controller, hiddenController, lastOptions;
+    let controller, hiddenController, lastOptions, activeProps;
     window.layoutWrites = [];
-    window.openImageLayout = ({ count, height, zoom, laterRow = 0, refresh = false }) => {
+    window.openImageLayout = ({ count, height, zoom, laterRow = 0, refresh = false, nativeMeasurement = false }) => {
       hiddenController?.cleanup();
       controller?.cleanup();
-      lastOptions = { count, height, zoom, laterRow, refresh };
+      lastOptions = { count, height, zoom, laterRow, refresh, nativeMeasurement };
       viewport.style.transform = refresh ? `translate(180px, 97px) scale(${zoom})` : `scale(${zoom})`;
       viewport.innerHTML = `<article class="react-flow__node" data-id="ImageAsset Geometry" style="height:${height}px">
         <header class="node-header">Flow In</header><section class="node-content"><div class="node-body relative flex flex-col h-full px-3 pt-2 bg-card">
@@ -168,8 +168,8 @@ try {
           ${laterRow ? `<div id="native-output-row" class="flex-shrink-0 overflow-hidden" style="height:${laterRow}px;margin-bottom:0px">Other native parameter</div>` : ""}
           <div id="native-spacer" aria-hidden="true" class="min-h-0 grow shrink-0 basis-0"></div>
           <div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden">
-            <div style="height:1px;overflow:hidden">
-              <div id="measurement-widget" class="widget-container flex flex-col w-full h-full min-h-0 nodrag nowheel"></div>
+            <div style="height:${nativeMeasurement ? 40 : 1}px;overflow:hidden" ${nativeMeasurement ? 'data-parameter-name="HMB_IMAGE_ASSET_STATE"' : ''}>
+              <div id="measurement-widget" class="widget-container flex flex-col w-full h-full min-h-0 nodrag nowheel" ${nativeMeasurement ? 'style="height:40px"' : ''}></div>
             </div>
           </div>
         </div></section></article>`;
@@ -186,8 +186,35 @@ try {
       const state = product.hmbNormalizeImageAssetState(raw);
       const props = { value: JSON.stringify(state), nodeName: "ImageAsset Geometry",
         parameterName: "HMB_IMAGE_ASSET_STATE", onChange: value => window.layoutWrites.push(value) };
+      activeProps = props;
       hiddenController = product.default(document.querySelector("#measurement-widget"), props);
       controller = product.default(document.querySelector("#image-widget"), props);
+    };
+    window.remountVisibleImageLayout = () => {
+      const previous = document.querySelector("#image-widget");
+      controller.cleanup();
+      const next = previous.cloneNode(false);
+      previous.replaceWith(next);
+      controller = product.default(next, activeProps);
+    };
+    window.retireImageLayoutBesideIdenticallyNamedMeasurement = () => {
+      const node = document.querySelector('.react-flow__node');
+      const otherNode = node.cloneNode(false);
+      const branch = document.querySelector('#measurement-widget').closest('.pointer-events-none').cloneNode(true);
+      const otherMeasurement = branch.querySelector('#measurement-widget');
+      otherMeasurement.removeAttribute('id');
+      otherMeasurement.removeAttribute('data-hmb-image-asset-host-measurement');
+      otherNode.append(branch);
+      viewport.append(otherNode);
+      const otherController = product.default(otherMeasurement, activeProps);
+      try {
+        hiddenController.cleanup();
+        controller.cleanup();
+        return product.hmbImageAssetCompactRegistryHas(otherMeasurement);
+      } finally {
+        otherController.cleanup();
+        otherNode.remove();
+      }
     };
     window.reopenImageLayout = () => window.openImageLayout(lastOptions);
     window.setCompactLayout = enabled => product.hmbSetImageAssetLibraryCompact(document.querySelector("#image-widget"), enabled);
@@ -269,6 +296,29 @@ try {
     assert.ok(item.resized.widgetHeight > item.open.widgetHeight && item.shortened.widgetHeight < item.open.widgetHeight,
       `${item.name}: library follows native resize in both directions`);
   }
+  await page.evaluate(() => window.openImageLayout({ count:5, height:1200, zoom:1, nativeMeasurement:true }));
+  const ruler = page.locator('#measurement-widget');
+  assert.equal(await ruler.getAttribute('data-hmb-image-asset-host-measurement'), 'true');
+  assert.equal(await ruler.locator('.hmb-image-assets').count(), 0);
+  assert.equal((await afterLayout()).measurableCloneHeight, 40);
+  const libraryHeader = page.locator('#image-widget [data-library-toggle-surface="header"]');
+  await libraryHeader.evaluate(header=>header.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0})));
+  await page.locator('#image-widget [data-library-compact="true"]').waitFor();
+  await page.evaluate(() => window.remountVisibleImageLayout());
+  const restoredCompact = await afterLayout();
+  assert.equal(restoredCompact.compact, 'true', 'A retained measuring row must preserve compact mode through a visible remount.');
+  assert.equal(restoredCompact.compactRows, 5);
+  assert.equal(restoredCompact.measurableCloneHeight, 40);
+  assert.equal(await ruler.locator('.hmb-image-assets').count(), 0);
+  await libraryHeader.evaluate(header=>header.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0})));
+  assert.equal((await afterLayout()).compact, 'false');
+  await libraryHeader.evaluate(header=>header.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0})));
+  assert.equal((await afterLayout()).compact, 'true');
+  assert.equal(await page.evaluate(() => window.retireImageLayoutBesideIdenticallyNamedMeasurement()), false,
+    'A measuring row in a different node shell must not retain a retired node’s compact state.');
+  await page.evaluate(() => window.reopenImageLayout());
+  assert.equal((await afterLayout()).compact, 'false', 'Retired hosts must release compact state before an unrelated reopen.');
+  console.log('PASS ImageAsset native 40px measuring row: inert DOM, compact visible remount preserved, clean reopen.');
   await page.setViewportSize({ width: 820, height: 610 });
   await page.evaluate(() => window.openImageLayout({ count:1, height:1200, zoom:0.58, refresh:true }));
   const review = page.locator("#image-widget [data-refresh-review-backdrop]:popover-open");

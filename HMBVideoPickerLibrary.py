@@ -21386,59 +21386,13 @@ class HMBVideoPickerLibrary(DataNode):
         self,
         owner_generation: int,
     ) -> None:
-        """Backfill restored card posters/durations in one UID-scoped merge."""
+        """Backfill the active poster first, then merge remaining card facts by UID."""
 
         published: Dict[str, tuple[str, str, float]] = {}
         durations: Dict[str, float] = {}
         identity_fields = ("picker_shot_uuid", "project_video_path", "video_path", "import_source_path")
-        try:
-            if (
-                getattr(self, "_hmb_node_deleted", False)
-                or owner_generation
-                != int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)
-            ):
-                return
-            snapshot = self._picker_state()
-            for raw_item in snapshot.get("videos", []):
-                if (
-                    getattr(self, "_hmb_node_deleted", False)
-                    or owner_generation
-                    != int(
-                        getattr(self, "_hmb_lifecycle_generation", 0) or 0
-                    )
-                ):
-                    return
-                if not isinstance(raw_item, dict):
-                    continue
-                needs_thumbnail = not (
-                    _clean(raw_item.get("thumbnail_url"))
-                    and _clean(raw_item.get("thumbnail_runtime_id"))
-                    == _VIDEO_THUMBNAIL_RUNTIME_ID
-                )
-                needs_duration = not _video_asset_has_duration(raw_item)
-                if not (needs_thumbnail or needs_duration):
-                    continue
-                uid = _clean(
-                    raw_item.get("video_uid") or raw_item.get("source_uid")
-                )
-                if not uid:
-                    continue
-                local_video = _resolved_video_asset_path(raw_item)
-                if local_video is None:
-                    continue
-                url, signature = (
-                    _video_asset_thumbnail_url(local_video, uid)
-                    if needs_thumbnail
-                    else ("", _video_thumbnail_signature(local_video))
-                )
-                if not signature:
-                    continue
-                if needs_duration and signature not in durations:
-                    facts = _local_video_player_metadata(local_video)
-                    durations[signature] = _finite_float(facts.get("duration_seconds"))
-                duration = durations.get(signature, 0.0) if needs_duration else 0.0
-                if url or duration > 0:
-                    published[uid] = (url, signature, duration)
+
+        def publish_verified() -> None:
             if not published:
                 return
 
@@ -21506,6 +21460,75 @@ class HMBVideoPickerLibrary(DataNode):
                     # increments one global revision. Selection/order and all
                     # expanded playback fields are left byte-for-byte intact.
                     self._write_state(latest)
+            published.clear()
+
+        try:
+            if (
+                getattr(self, "_hmb_node_deleted", False)
+                or owner_generation
+                != int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)
+            ):
+                return
+            snapshot = self._picker_state()
+            preferred = _clean(snapshot.get("preview_video_uid"))
+            videos = snapshot.get("videos", [])
+            if preferred:
+                # Decode the visible card ahead of background posters. Sorting
+                # this local work list never changes the saved or displayed order.
+                videos = sorted(
+                    videos,
+                    key=lambda item: not isinstance(item, dict)
+                    or _clean(item.get("video_uid") or item.get("source_uid")) != preferred,
+                )
+            for raw_item in videos:
+                if (
+                    getattr(self, "_hmb_node_deleted", False)
+                    or owner_generation
+                    != int(
+                        getattr(self, "_hmb_lifecycle_generation", 0) or 0
+                    )
+                ):
+                    return
+                if not isinstance(raw_item, dict):
+                    continue
+                needs_thumbnail = not (
+                    _clean(raw_item.get("thumbnail_url"))
+                    and _clean(raw_item.get("thumbnail_runtime_id"))
+                    == _VIDEO_THUMBNAIL_RUNTIME_ID
+                )
+                needs_duration = not _video_asset_has_duration(raw_item)
+                if not (needs_thumbnail or needs_duration):
+                    continue
+                uid = _clean(
+                    raw_item.get("video_uid") or raw_item.get("source_uid")
+                )
+                if not uid:
+                    continue
+                local_video = _resolved_video_asset_path(raw_item)
+                if local_video is None:
+                    continue
+                url, signature = (
+                    _video_asset_thumbnail_url(local_video, uid)
+                    if needs_thumbnail
+                    else ("", _video_thumbnail_signature(local_video))
+                )
+                if not signature:
+                    continue
+                if needs_duration and signature not in durations:
+                    facts = _local_video_player_metadata(local_video)
+                    durations[signature] = _finite_float(facts.get("duration_seconds"))
+                duration = durations.get(signature, 0.0) if needs_duration else 0.0
+                if url or duration > 0:
+                    published[uid] = (url, signature, duration)
+                    if url and uid == preferred:
+                        # Avoid waiting on unrelated media reads before painting.
+                        try:
+                            publish_verified()
+                        except Exception as exc:
+                            # Keep the result in the final batch if the first
+                            # publication failed before the host accepted it.
+                            _diagnostic_exception("Active video poster publication failed", exc)
+            publish_verified()
         except Exception as exc:
             _diagnostic_exception("Video thumbnail recovery failed", exc)
         finally:

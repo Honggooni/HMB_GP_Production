@@ -7389,10 +7389,10 @@ export function hmbNormalizePickerHostAncestors(container) {
   return Boolean(container);
 }
 
-function hmbPickerElementScaleY(element) {
+function hmbPickerElementScaleY(element, measuredRect) {
   if (!element) return 1;
   try {
-    const rect = element.getBoundingClientRect?.();
+    const rect = measuredRect === undefined ? element.getBoundingClientRect?.() : measuredRect;
     const cssHeight = Number(element.offsetHeight || 0);
     const visualHeight = Number(rect?.height || 0);
     if (cssHeight > 0 && visualHeight > 0) {
@@ -8396,8 +8396,9 @@ export function hmbApplyVideoPickerExpandedHostHeightPropagation(
 
   // The row begins above the custom widget container in some Editor builds.
   // Preserve that exact inset while extending both to the same shell bottom.
-  const containerAvailable = hmbPickerAvailableHeightToShell(container, shell);
-  const rowAvailable = hmbPickerAvailableHeightToShell(targets.layoutRow, shell);
+  const shellMetrics = hmbReadPickerShellMetrics(shell);
+  const containerAvailable = hmbPickerHeightFromShellMetrics(container, shell, shellMetrics);
+  const rowAvailable = hmbPickerHeightFromShellMetrics(targets.layoutRow, shell, shellMetrics);
   const rowToContainerInset = Math.max(0, rowAvailable - containerAvailable);
   const innerHeight = Math.max(
     1,
@@ -9025,7 +9026,7 @@ export function hmbApplyVideoPickerCompactHostSizing(container, stateValue = und
   return measured;
 }
 
-function hmbVideoPickerCompactGeometryIsCurrent(container, state) {
+function hmbReuseVideoPickerCompactGeometry(container, state) {
   if (!state || typeof state !== "object") return false;
   const sizing = hmbVideoPickerCompactContainerMinimums.get(container);
   const geometry = sizing?.geometry;
@@ -9033,8 +9034,11 @@ function hmbVideoPickerCompactGeometryIsCurrent(container, state) {
     || geometry.shell !== hmbVideoPickerExactReactFlowNode(container)
     || sizing.root !== container.querySelector?.(".hmbvp") || sizing.clip !== container.querySelector?.(".hmbvp-clip")) return false;
   const pixels = `${geometry.contentHeight}px`;
+  const hostHeight = hmbVideoPickerHybridStyleValue(container, "height");
+  const hostHeightIsCurrent = hostHeight.value === "auto" && !hostHeight.priority;
+  const hasAllocatorHeight = !hostHeight.priority && /^\d+(?:\.\d+)?px$/.test(hostHeight.value);
+  if (!hostHeightIsCurrent && !hasAllocatorHeight) return false;
   if (!hmbVideoPickerInlineStyleMatches(container, "min-height", pixels, "important")
-    || !hmbVideoPickerInlineStyleMatches(container, "height", "auto")
     || !hmbVideoPickerInlineStyleMatches(container, "max-height", "none")
     || !hmbVideoPickerInlineStyleMatches(container, "overflow", "visible")
     || !hmbVideoPickerInlineStyleMatches(sizing.clip, "overflow", "hidden")
@@ -9051,21 +9055,25 @@ function hmbVideoPickerCompactGeometryIsCurrent(container, state) {
   if (chrome.length !== geometry.chrome.length || chrome.some((value, index) => value !== geometry.chrome[index])) return false;
   const targets = hmbVideoPickerCompactTailTargets(container);
   const applied = hmbVideoPickerCompactTailReclaims.get(container);
-  if (!targets) return !applied;
-  return applied?.layoutRow === targets.layoutRow && applied.trailingSpacer === targets.trailingSpacer
+  if (!targets) return !applied && hostHeightIsCurrent;
+  const tailIsCurrent = applied?.layoutRow === targets.layoutRow && applied.trailingSpacer === targets.trailingSpacer
     && HMB_VIDEO_PICKER_COMPACT_TAIL_ROW_PROPERTIES.every(property => (
       hmbVideoPickerInlineStyleMatches(targets.layoutRow, property, pixels, "important")
     ))
     && HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_PROPERTIES.every(property => (
       hmbVideoPickerInlineStyleMatches(targets.trailingSpacer, property, HMB_VIDEO_PICKER_COMPACT_TAIL_SPACER_STYLE[property], "important")
     ));
+  // Griptape can rewrite the widget's raw height while the compact minimum,
+  // allocator row and chrome still agree. Repair only that declaration.
+  if (tailIsCurrent && hasAllocatorHeight) hmbSetPickerStyleIfChanged(container, "height", "auto");
+  return tailIsCurrent;
 }
 
 function hmbReconcileVideoPickerCompactGeometry(container, state) {
   // Changing the active Shot or its videos keeps the fixed Shot rows intact.
   // Check our inline ownership without measuring rendered positions, so a
   // change to the real allocator still takes the same repair path.
-  if (hmbVideoPickerCompactGeometryIsCurrent(container, state)) return false;
+  if (hmbReuseVideoPickerCompactGeometry(container, state)) return false;
   const height = hmbApplyVideoPickerCompactHostSizing(container, state);
   hmbApplyVideoPickerCompactGeometry(container, height);
   return true;
@@ -9190,29 +9198,12 @@ export function hmbPickerNodeShellHeight(shell) {
   return 0;
 }
 
-export function hmbPickerAvailableHeightToShell(element, shell) {
-  if (!element || !shell) return 0;
-  const shellHeight = hmbPickerNodeShellHeight(shell);
-  if (!(shellHeight > 0)) return 0;
-  let topOffset = 0;
-  try {
-    const shellRect = shell.getBoundingClientRect?.();
-    const elementRect = element.getBoundingClientRect?.();
-    const scale = hmbPickerElementScaleY(shell) || 1;
-    let measuredTopOffset = 0;
-    if (shellRect && elementRect) {
-      measuredTopOffset = Math.max(
-        0,
-        (Number(elementRect.top || 0) - Number(shellRect.top || 0)) / Math.max(0.05, scale),
-      );
-    }
-    const naturalTopOffset = hmbPickerNaturalTopInset(element, shell);
-    topOffset = naturalTopOffset > 0
-      ? (measuredTopOffset > 0 ? Math.min(measuredTopOffset, naturalTopOffset) : naturalTopOffset)
-      : measuredTopOffset;
-  } catch (_error) {
-    topOffset = hmbPickerNaturalTopInset(element, shell);
-  }
+function hmbReadPickerShellMetrics(shell) {
+  const height = hmbPickerNodeShellHeight(shell);
+  if (!(height > 0)) return null;
+  let rect = null;
+  try { rect = shell.getBoundingClientRect?.() || null; } catch (_error) {}
+  const scale = hmbPickerElementScaleY(shell, rect);
   let bottomInset = 0;
   try {
     const style = window.getComputedStyle ? window.getComputedStyle(shell) : null;
@@ -9222,7 +9213,34 @@ export function hmbPickerAvailableHeightToShell(element, shell) {
       + (parseFloat(style?.borderBottomWidth || "0") || 0),
     );
   } catch (_error) {}
-  return Math.max(1, Math.floor(shellHeight - topOffset - bottomInset));
+  return { height, rect, scale, bottomInset };
+}
+
+function hmbPickerHeightFromShellMetrics(element, shell, metrics) {
+  if (!metrics) return 0;
+  let topOffset = 0;
+  try {
+    const elementRect = element.getBoundingClientRect?.();
+    let measuredTopOffset = 0;
+    if (metrics.rect && elementRect) {
+      measuredTopOffset = Math.max(
+        0,
+        (Number(elementRect.top || 0) - Number(metrics.rect.top || 0)) / Math.max(0.05, metrics.scale),
+      );
+    }
+    const naturalTopOffset = hmbPickerNaturalTopInset(element, shell);
+    topOffset = naturalTopOffset > 0
+      ? (measuredTopOffset > 0 ? Math.min(measuredTopOffset, naturalTopOffset) : naturalTopOffset)
+      : measuredTopOffset;
+  } catch (_error) {
+    topOffset = hmbPickerNaturalTopInset(element, shell);
+  }
+  return Math.max(1, Math.floor(metrics.height - topOffset - metrics.bottomInset));
+}
+
+export function hmbPickerAvailableHeightToShell(element, shell) {
+  if (!element || !shell) return 0;
+  return hmbPickerHeightFromShellMetrics(element, shell, hmbReadPickerShellMetrics(shell));
 }
 
 function hmbPickerParameterLayoutRow(container, parameterName) {

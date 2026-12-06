@@ -254,12 +254,15 @@ try:
         )
         assert all(not item["thumbnail_url"] for item in restored["videos"])
 
-        # Recovery is daemonized. While its one decode is blocked, mutate the
-        # newest state. The final single write must merge posters by UID without
-        # reverting that concurrent label/selection edit.
+        # The visible poster must reach the editor before a blocked background
+        # clip. Both merges must retain concurrent label and selection edits.
         reset_thumbnail_cache()
         worker_started = threading.Event()
         worker_release = threading.Event()
+        background_started = threading.Event()
+        background_release = threading.Event()
+        background_path = media_path.with_name("background.mp4")
+        background_path.write_bytes(b"background-video-source")
         worker_calls: list[list[str]] = []
         probes: list[Path] = []
 
@@ -270,8 +273,12 @@ try:
 
         def blocking_run(command, **_kwargs):
             worker_calls.append([str(value) for value in command])
-            worker_started.set()
-            assert worker_release.wait(timeout=5.0)
+            if str(background_path) in worker_calls[-1]:
+                background_started.set()
+                assert background_release.wait(timeout=5.0)
+            else:
+                worker_started.set()
+                assert worker_release.wait(timeout=5.0)
             return SimpleNamespace(
                 returncode=0,
                 stdout=b"\x89PNG\r\n\x1a\nbackground-poster",
@@ -281,6 +288,10 @@ try:
         picker.subprocess.run = blocking_run
         picker._local_video_player_metadata = metadata_probe
         store = {"value": copy.deepcopy(restored)}
+        store["value"]["videos"][-1].update(
+            video_path=str(background_path), project_video_path=str(background_path),
+        )
+        preferred = store["value"]["preview_video_uid"]
         writes: list[dict] = []
         node = fake_node(store, writes)
         schedule_started = time.perf_counter()
@@ -297,12 +308,18 @@ try:
             store["value"]["picker_shots"][0]["video_asset_uids"][1]
         ]
         worker_release.set()
+        try:
+            assert background_started.wait(timeout=5.0)
+            assert len(writes) == 1
+            assert [item["video_uid"] for item in writes[0]["videos"] if item["thumbnail_url"]] == [preferred]
+        finally:
+            background_release.set()
         worker.join(timeout=10.0)
         assert worker.is_alive() is False
-        assert len(worker_calls) == 1
-        assert probes == [media_path]
-        assert len(published_static_files) == 1
-        assert len(writes) == 1
+        assert len(worker_calls) == 2
+        assert probes == [media_path, background_path]
+        assert len(published_static_files) == 2
+        assert len(writes) == 2
         assert store["value"]["videos"][0]["label"] == "newest-label"
         assert store["value"]["picker_shots"][0]["selected_video_uids"] == [
             store["value"]["picker_shots"][0]["video_asset_uids"][1]
@@ -314,6 +331,22 @@ try:
             for item in store["value"]["videos"]
         )
         assert [item["video_metadata"]["duration_seconds"] for item in store["value"]["videos"]] == [5.5] + [4.25] * 49
+
+        retry_writes: list[dict] = []
+        retry_node = fake_node({"value": restored}, retry_writes)
+        write = retry_node._write_state
+
+        def interrupt_first_write(value):
+            if attempts.call_count == 1:
+                raise RuntimeError("first poster publication interrupted")
+            write(value)
+
+        with patch.object(retry_node, "_write_state", side_effect=interrupt_first_write) as attempts, \
+                patch.object(picker, "_diagnostic_exception") as diagnostic:
+            retry_node._recover_missing_video_thumbnails(1)
+        diagnostic.assert_called_once()
+        assert attempts.call_count == 2
+        assert all(item["thumbnail_url"] for item in retry_writes[0]["videos"])
 
         # A current thumbnail does not disqualify a legacy card from missing
         # duration recovery. An already-known generated duration needs no probe.
@@ -332,7 +365,7 @@ try:
             duration_worker.join(timeout=5.0)
             assert not duration_worker.is_alive()
         assert probes == [media_path]
-        assert len(worker_calls) == 1 and len(duration_writes) == 1
+        assert len(worker_calls) == 2 and len(duration_writes) == 1
         current_videos = duration_store["value"]["videos"]
         assert "video_metadata" not in current_videos[0]
         assert current_videos[1]["video_metadata"] == {"width": 1920, "duration_seconds": 4.25}

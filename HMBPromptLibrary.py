@@ -3545,12 +3545,16 @@ def _looks_like_private_media_string(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     text = value.strip()
-    lowered = text.casefold()
+    if text.startswith(("\\\\", "//", "/", "~/", "~\\")):
+        return True
+    # Every remaining scheme and drive path requires a colon. Most image
+    # registration labels have none, even when their state is normalized again.
+    if ":" not in text:
+        return False
     return bool(
-        lowered.startswith(("data:", "file:", "http://", "https://"))
+        text.casefold().startswith(("data:", "file:", "http://", "https://"))
         or re.match(r"^[a-z][a-z0-9+.-]*://", text, re.IGNORECASE)
         or re.match(r"^[a-z]:[\\/]", text, re.IGNORECASE)
-        or text.startswith(("\\\\", "//", "/", "~/", "~\\"))
     )
 
 
@@ -12979,7 +12983,11 @@ class HMBPromptLibrary(DataNode):
                          or self.parameter_output_values.get(SHOT_VIDEO_OUTPUT_PARAMETER_NAME) != videos)):
                 self._hmb_current_shot_images = list(images)
                 self._hmb_current_shot_videos = list(videos)
-                self._publish_compiled_prompt_state(state, visible, machine, fingerprint, publish_shot_media=True)
+                # This exact read refreshes the selected Shot's output. Keep
+                # sibling views whose saved state and current source proofs still match.
+                self._publish_compiled_prompt_state(
+                    state, visible, machine, fingerprint, publish_shot_media=True, media_edit=True,
+                )
             else:
                 self._hmb_remember_prompt_shot_view(state, visible)
             return document

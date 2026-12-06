@@ -212,6 +212,26 @@ async def exercise(engine, *, check_image_repair=False):
             routed.clear()
             prompt._hmb_prepare_prompt_shot_views()
             assert set(routed) == {row["shot_uuid"] for row in ROWS}, routed
+            # An execution-side publication still verifies the requested Shot,
+            # but a prepared sibling needs a new read only if its proof changed.
+            routed.clear()
+            prompt._hmb_last_machine_prompt_output = None
+            issued = prompt._hmb_prompt_shot_document(channel_uuid=CHANNEL, shot_uuid=active,
+                                                      _publish_for_agent=True)
+            assert issued["subscription"]["shot_uuid"] == active
+            assert routed == [active, active], routed
+            sibling = next(row["shot_uuid"] for row in ROWS if row["shot_uuid"] != active)
+            read_epoch = image._hmb_prompt_view_epoch
+
+            def changed_epoch(channel, shot):
+                epoch = read_epoch(channel, shot)
+                return (epoch, "changed display metadata") if shot == sibling else epoch
+
+            routed.clear()
+            prompt._hmb_last_machine_prompt_output = None
+            with mock.patch.object(image, "_hmb_prompt_view_epoch", side_effect=changed_epoch):
+                prompt._hmb_prompt_shot_document(channel_uuid=CHANNEL, shot_uuid=active, _publish_for_agent=True)
+            assert sorted(routed) == sorted([active, active, sibling]), routed
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
         original_names = set(flow.nodes)
         send(engine, DeleteFlowRequest(flow_name=flow.name))

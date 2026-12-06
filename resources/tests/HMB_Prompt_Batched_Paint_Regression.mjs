@@ -35,19 +35,23 @@ try{
  assert.deepEqual([...measured.heights].map(([el,height])=>[el.name,height]),[['host',1102],['inner',1132],['outer',1162]]);
  assert.equal(events.filter(value=>value==='read:shell').length,2,'One scale/rect read pair for all wrappers.');
  assert.equal(events.filter(value=>value==='computed:shell').length,1);
- events.length=0;widget.hmbApplyDashboardHostSizing(host,{multi_shot_enabled:true});
+ events.length=0;assert.equal(widget.hmbApplyDashboardHostSizing(host,{multi_shot_enabled:true}),true);
  const firstWrite=events.findIndex(value=>value.startsWith('write:'));
  assert.ok(firstWrite>0);assert.equal(events.slice(firstWrite).some(value=>value.startsWith('read:')||value.startsWith('computed:')),false,'No host read after a sizing write in the same pass.');
  assert.equal(host.style.height,'1102px');assert.equal(inner.style.height,'1132px');assert.equal(outer.style.height,'1162px');
  const before=JSON.stringify(shell.style);shell.clientHeight=1600;shell.offsetHeight=1600;events.length=0;
- widget.hmbApplyDashboardHostSizing(host,{multi_shot_enabled:true});
+ assert.equal(widget.hmbApplyDashboardHostSizing(host,{multi_shot_enabled:true}),true);
  assert.equal(host.style.height,'1352px','The next pass must read a resized host afresh.');
  assert.equal(JSON.stringify(shell.style),before,'Sizing never changes the native node or canvas.');
+ events.length=0;
+ assert.equal(widget.hmbApplyDashboardHostSizing(host,{multi_shot_enabled:true}),false);
+ assert.ok(events.every(value=>!value.startsWith('write:')),'An unchanged fit does not need scroll restoration.');
  let storedWrites=0;host.dataset=new Proxy({},{set(owner,key,value){storedWrites++;owner[key]=value;return true;}});
  widget.hmbStoreGroupHeight(host,'imageSources',300);for(let i=0;i<30;i++)widget.hmbStoreGroupHeight(host,'imageSources',300);
  assert.equal(storedWrites,1,'Same stored height does not invalidate attribute-based styles.');
  const card=make('card',0,0);card.getAttribute=name=>name==='data-group-id'?'imageSources':null;
- widget.hmbApplyExactGroupFlex(card,300);events.length=0;for(let i=0;i<30;i++)widget.hmbApplyExactGroupFlex(card,300);
+ assert.equal(widget.hmbApplyExactGroupFlex(card,300),true);
+ events.length=0;for(let i=0;i<30;i++)assert.equal(widget.hmbApplyExactGroupFlex(card,300),false);
  assert.deepEqual(events,[],'Unchanged group dimensions do not rewrite inline styles.');
 }finally{for(const [key,value]of Object.entries(saved)){if(value===undefined)delete globalThis[key];else globalThis[key]=value;}}
 const archivedShot = '11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222';

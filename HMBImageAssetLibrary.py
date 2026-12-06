@@ -1197,10 +1197,11 @@ def _persistent_thumbnail_entry(
 
     try:
         metadata_path, _ = _thumbnail_cache_paths(signature)
+        metadata_facts = metadata_path.lstat()
         if (
-            not metadata_path.is_file()
-            or _is_reparse_point(metadata_path)
-            or metadata_path.stat().st_size > 16 * 1024
+            not stat.S_ISREG(metadata_facts.st_mode)
+            or getattr(metadata_facts, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or metadata_facts.st_size > 16 * 1024
         ):
             return None
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1210,10 +1211,11 @@ def _persistent_thumbnail_entry(
         if extension not in {"webp", "png"}:
             return None
         _, media_path = _thumbnail_cache_paths(signature, extension)
-        media_size = media_path.stat().st_size
+        media_facts = media_path.lstat()
+        media_size = media_facts.st_size
         if (
-            not media_path.is_file()
-            or _is_reparse_point(media_path)
+            not stat.S_ISREG(media_facts.st_mode)
+            or getattr(media_facts, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or media_size <= 0
             or media_size > 8 * 1024 * 1024
             or ("bytes" in metadata and metadata["bytes"] != media_size)
@@ -12455,25 +12457,47 @@ class HMBImageAssetLibrary(DataNode):
             # Durable cache IO was completed on the scan/probe worker.  This
             # retained callback also handles pending results and cache hits;
             # none of those routes may revisit a project path or write a file.
-        before_completion = getattr(self, "_hmb_last_accepted_widget_state", "")
+        published = self._publish_scanned_catalog_state(normalized_state)
+        if _cgt_path_restore_candidate(normalized_state) is not None:
+            self._schedule_cgt_path_restore()
+        return published
+
+    def _publish_scanned_catalog_state(
+        self, state: Dict[str, Any], *, preserve_outputs: bool = False,
+    ) -> Dict[str, Any]:
+        """Record the visible catalog transitions used to admit in-flight edits."""
+        before_publication = getattr(self, "_hmb_last_accepted_widget_state", "")
         previous_authority = getattr(self, "_hmb_catalog_search_authority", None) or {}
-        try:
-            published = self._publish_state(normalized_state, normalized=True)
-        except TypeError as exc:
-            # Compatibility for legacy monkey-patched publication stubs.
-            if "normalized" not in str(exc):
-                raise
-            published = self._publish_state(normalized_state)
-        after_completion = getattr(self, "_hmb_last_accepted_widget_state", "")
+        if (previous_authority.get("project_root")
+                and all(previous_authority.get(field) == state.get(field) for field in (
+                    "catalog_root", "project_root", "project_id", "project_uid", "project_cache_uid",
+                ))
+                and any(previous_authority.get(field) != state.get(field) for field in (
+                    "manifest_signature", "folder_signature",
+                ))):
+            # A local cache preview retains the saved revision. If its catalog
+            # is different, the visible snapshot needs its own revision before
+            # fresh verification can publish a second transition.
+            state = dict(state, scan_revision=max(_non_negative_int(state.get("scan_revision")),
+                                                   _non_negative_int(previous_authority.get("scan_revision")) + 1))
+        if preserve_outputs:
+            published = self._publish_state(state, normalized=True, preserve_outputs=True)
+        else:
+            try:
+                published = self._publish_state(state, normalized=True)
+            except TypeError as exc:
+                # Compatibility for legacy monkey-patched publication stubs.
+                if "normalized" not in str(exc):
+                    raise
+                published = self._publish_state(state)
+        after_publication = getattr(self, "_hmb_last_accepted_widget_state", "")
         current_authority = getattr(self, "_hmb_catalog_search_authority", None) or {}
-        if (before_completion and after_completion != before_completion
+        if (before_publication and after_publication != before_publication
                 and any(previous_authority.get(field) != current_authority.get(field)
                         for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS)):
             history = getattr(self, "_hmb_catalog_publication_history", ())
-            self._hmb_catalog_publication_history = (*history, (before_completion, after_completion))[
+            self._hmb_catalog_publication_history = (*history, (before_publication, after_publication))[
                 -IMAGE_ASSET_EDIT_PUBLICATION_HISTORY:]
-        if _cgt_path_restore_candidate(normalized_state) is not None:
-            self._schedule_cgt_path_restore()
         return published
 
     @staticmethod
@@ -12703,7 +12727,7 @@ class HMBImageAssetLibrary(DataNode):
     def _rebase_compact_edit_after_catalog_publications(
         self, request: Dict[str, Any], base: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Follow a bounded contiguous chain of accepted terminal catalogs."""
+        """Follow a bounded contiguous chain of accepted scanned catalogs."""
         history = getattr(self, "_hmb_catalog_publication_history", ())
         identity = request["catalog_identity"]
         canonical = {field: base.get(field) for field in IMAGE_ASSET_EDIT_CATALOG_FIELDS}
@@ -14131,6 +14155,10 @@ class HMBImageAssetLibrary(DataNode):
                     def epoch_retired() -> bool:
                         live = getattr(owner, "_hmb_catalog_search_authority", {})
                         return bool(getattr(owner, "_hmb_node_deleted", False)) or identity != owner._catalog_search_epoch(live)
+
+                    def request_retired() -> bool:
+                        return epoch_retired() or current_generation != owner._hmb_catalog_search_generations.get(intent["session_id"])
+
                     try:
                         if owner._hmb_catalog_search_index_epoch != identity:
                             index = _ImageCatalogSearchIndex(
@@ -14143,14 +14171,16 @@ class HMBImageAssetLibrary(DataNode):
                         index = owner._hmb_catalog_search_index
                         if index is None or epoch_retired():
                             continue
-                        page = index.query(intent, lambda: epoch_retired() or current_generation != owner._hmb_catalog_search_generations.get(intent["session_id"]))
-                        if epoch_retired():
+                        page = index.query(intent, request_retired)
+                        if request_retired():
                             continue
                         driver = host_context.copy().run(_local_thumbnail_storage_driver)
                         if driver is not None:
                             cached = {}
                             rows = getattr(owner, "_hmb_catalog_search_assets", {})
                             for asset_id in page["asset_library_ids"]:
+                                if request_retired():
+                                    raise InterruptedError
                                 row = rows.get(asset_id, {})
                                 if (row.get("relative_path") and not row.get("thumbnail_url")
                                         and not _non_negative_int(row.get("import_index"))):
@@ -15116,10 +15146,9 @@ class HMBImageAssetLibrary(DataNode):
             live = owner._current_state()
             visible = _merge_async_scan_result_with_live_state(preview, scan_base, live, normalized=True)
             visible.update(scan_busy=False, scan_request_id=request_id)
-            owner._publish_state(visible, normalized=True, preserve_outputs=True)
             # The visible cached metadata is the new baseline. Subsequent
             # changes from the startup check must supersede its old values.
-            scan_base = visible
+            scan_base = owner._publish_scanned_catalog_state(visible, preserve_outputs=True)
 
         def worker() -> None:
             nonlocal first_paint

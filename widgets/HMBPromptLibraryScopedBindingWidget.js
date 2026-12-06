@@ -3277,6 +3277,8 @@ function hmbClearImmediateStateCommit(container) {
   return pending;
 }
 
+const hmbPromptLastAuthoredPublication = new WeakMap();
+
 export function hmbScheduleImmediateStateCommit(container, props, state, publicationOptions = null) {
   if (!container) return;
   delete container.__hmbPromptNavigationOnlyState;
@@ -3309,7 +3311,9 @@ export function hmbScheduleImmediateStateCommit(container, props, state, publica
     // Register the exact local value before calling the host. A synchronous
     // props echo can then be consumed without replacing the focused control.
     hmbEmitLocalPromptState(container, draft.props, draft.state, null, draft.publicationOptions);
-  }, reconciliation ? 260 : 16);
+  }, reconciliation ? 260 : Math.max(0, 16 - (
+    performance.now() - (hmbPromptLastAuthoredPublication.get(container) ?? -Infinity)
+  )));
   container.__hmbPromptLibraryCommitTimer = timer;
 }
 
@@ -4031,9 +4035,20 @@ function hmbPromptLifecycleFrame(container, callback) {
 }
 
 function hmbRestoreTextEditingStateDeferred(container) {
+  const memory = container.__hmbPromptLibraryTextFocus;
+  const ownerDocument = container.ownerDocument;
+  const initialFocus = ownerDocument?.activeElement;
+  if (!memory?.key || (initialFocus && initialFocus !== ownerDocument.body && !container.contains(initialFocus))) return;
+  const stillOwnsFocus = expected => (
+    container.__hmbPromptLibraryTextFocus === memory && ownerDocument?.activeElement === expected
+  );
   hmbPromptLifecycleFrame(container, () => {
+    if (!stillOwnsFocus(initialFocus)) return;
     hmbRestoreTextEditingState(container);
-    hmbPromptLifecycleFrame(container, () => hmbRestoreTextEditingState(container));
+    const restoredFocus = ownerDocument?.activeElement;
+    hmbPromptLifecycleFrame(container, () => {
+      if (stillOwnsFocus(restoredFocus)) hmbRestoreTextEditingState(container);
+    });
   });
 }
 
@@ -4383,10 +4398,14 @@ function colorPickChoices(current) {
   return uniqueList(["", current, ...COLOR_PICK_CHOICES]);
 }
 
-function hmbRenderColorPickOptions(state) {
+function hmbRenderColorPickOptions(state, deferredMarkup = null) {
   const markup = new Map();
   return current => {
-    if (!markup.has(current)) markup.set(current, options(colorPickChoices(current), current, "—", state));
+    if (!markup.has(current)) {
+      const full = options(colorPickChoices(current), current, "—", state);
+      if (deferredMarkup) deferredMarkup.set(current, full);
+      markup.set(current, deferredMarkup ? options([current], current, "—", state) : full);
+    }
     return markup.get(current);
   };
 }
@@ -5099,16 +5118,37 @@ export function hmbMergePromptRevisionAxes(sourceState, uiState) {
   return normalizeState(source);
 }
 
-function hmbPromptCanonicalStatesEqual(left, right) {
-  const { shot_documents: leftDocuments, disabled: _leftDisabled, ...leftBody } = left;
-  const { shot_documents: rightDocuments, disabled: _rightDisabled, ...rightBody } = right;
-  const leftKeys = Object.keys(leftDocuments);
-  const rightKeys = Object.keys(rightDocuments);
+function hmbPromptArchivedDocumentsEqual(left, right) {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
   // Archived documents are already serialized. Compare their immutable bytes
   // without quoting the entire archive again, including canonical key order.
   return leftKeys.length === rightKeys.length
-    && leftKeys.every((key, index) => key === rightKeys[index] && leftDocuments[key] === rightDocuments[key])
+    && leftKeys.every((key, index) => key === rightKeys[index] && left[key] === right[key]);
+}
+
+function hmbPromptCanonicalStatesEqual(left, right) {
+  const { shot_documents: leftDocuments, disabled: _leftDisabled, ...leftBody } = left;
+  const { shot_documents: rightDocuments, disabled: _rightDisabled, ...rightBody } = right;
+  return hmbPromptArchivedDocumentsEqual(leftDocuments, rightDocuments)
     && JSON.stringify(leftBody) === JSON.stringify(rightBody);
+}
+
+const HMB_PROMPT_SNAPSHOT_COMPARISONS = new WeakMap();
+
+function hmbPromptSerializedSnapshotMatches(container, snapshot, incoming) {
+  const taxonomy = JSON.stringify(incoming.image_taxonomy);
+  let comparison = HMB_PROMPT_SNAPSHOT_COMPARISONS.get(container);
+  if (comparison?.snapshot !== snapshot || comparison.taxonomy !== taxonomy) {
+    const { shot_documents: documents, disabled: _disabled, ...body } = hmbReadPromptPaintedValue(snapshot);
+    comparison = { snapshot, taxonomy: JSON.stringify(body.image_taxonomy), documents, body: JSON.stringify(body) };
+    HMB_PROMPT_SNAPSHOT_COMPARISONS.set(container, comparison);
+  }
+  // The incoming state was just normalized. Reuse the immutable comparison
+  // only when it would leave the same taxonomy and palettes active.
+  const { shot_documents: documents, disabled: _disabled, ...body } = incoming;
+  return hmbPromptArchivedDocumentsEqual(comparison.documents, documents)
+    && comparison.body === JSON.stringify(body);
 }
 
 function hmbPromptRevisionDisposition(container, nextProps, incomingState) {
@@ -5180,8 +5220,13 @@ function hmbPromptRevisionDisposition(container, nextProps, incomingState) {
     const pendingEdit = pending && !pending.cancelled;
     try {
       if (pendingEdit || typeof snapshot !== "string" || snapshot !== nextProps.value) {
-        const currentState = pendingEdit ? normalizeState(pending.state) : hmbReadPromptPaintedValue(snapshot);
-        if (!hmbPromptCanonicalStatesEqual(currentState, incomingState)) return "stale";
+        const currentMatches = !pendingEdit && typeof snapshot === "string"
+          ? hmbPromptSerializedSnapshotMatches(container, snapshot, incomingState)
+          : hmbPromptCanonicalStatesEqual(
+            pendingEdit ? normalizeState(pending.state) : hmbReadPromptPaintedValue(snapshot),
+            incomingState,
+          );
+        if (!currentMatches) return "stale";
       }
     } catch (_error) {}
   }
@@ -5399,6 +5444,7 @@ export function hmbEmitLocalPromptState(container, props, state, onFinalFailure 
     currentDisabled: container?.__hmbPromptCurrentDisabled,
   };
   const reconcileOnly = publicationOptions?.reconcileOnly === true;
+  if (container && !reconcileOnly) hmbPromptLastAuthoredPublication.set(container, performance.now());
   const nextUiEditRevision = reconcileOnly ? Math.max(
     normalizeUiEditRevision(state?.[UI_EDIT_REVISION_KEY]),
     normalizeUiEditRevision(container?.__hmbPromptCurrentUiEditRevision),
@@ -6042,9 +6088,9 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
   });
 }
 
-function renderColorPickControls(item, state, renderColorOptions) {
+function renderColorPickControls(item, state, renderColorOptions, deferColors) {
   const title = escapeHtml(uiText(state, "video_marker_source", "video marker source"));
-  return `<div class="video-color-pick-wrap"><div class="color-pick-stack">${item.color_picks.map((pick, pickIndex) => `<div class="color-binding-entry"><select class="source-select image-video-index binding-video-index" data-field="binding_video_slots" data-binding-index="${pickIndex}" title="${title}" aria-label="${title}">${videoNumberOptions(state, item.binding_video_slots[pickIndex])}</select><select class="source-select color-pick-select" data-field="color_picks" data-color-index="${pickIndex}" aria-label="${escapeHtml(uiText(state, "video_color_pick", "Video / Color Pick"))}">${renderColorOptions(pick)}</select></div>`).join("")}</div></div>`;
+  return `<div class="video-color-pick-wrap"><div class="color-pick-stack">${item.color_picks.map((pick, pickIndex) => `<div class="color-binding-entry"><select class="source-select image-video-index binding-video-index" data-field="binding_video_slots" data-binding-index="${pickIndex}" title="${title}" aria-label="${title}">${videoNumberOptions(state, item.binding_video_slots[pickIndex])}</select><select class="source-select color-pick-select" data-field="color_picks" data-color-index="${pickIndex}"${deferColors ? " data-hmb-color-options-pending" : ""} aria-label="${escapeHtml(uiText(state, "video_color_pick", "Video / Color Pick"))}">${renderColorOptions(pick)}</select></div>`).join("")}</div></div>`;
 }
 
 function videoNumberOptions(state, current) {
@@ -6538,6 +6584,7 @@ function hmbRefreshImageColorControls(container, state) {
         "—",
         state,
       );
+      select.removeAttribute?.("data-hmb-color-options-pending");
       select.disabled = false;
       select.setAttribute?.("data-hmb-base-disabled", "0");
     });
@@ -6622,7 +6669,7 @@ function hmbRefreshImageSurfaceControl(row, item) {
   checkbox.setAttribute?.("data-hmb-base-disabled", checkbox.disabled ? "1" : "0");
 }
 
-function renderImageRow(item, index, images, state, renderTargetOptions, deferredTargets, renderColorOptions) {
+function renderImageRow(item, index, images, state, renderTargetOptions, deferredTargets, renderColorOptions, deferColors = false) {
   // All child controls consume this one normalized binding, including legacy rows.
   normalizeImageBindingFields(item, videoSlotCount(state));
   const sourceTypeChoices = uniqueList([...IMAGE_MAIN_TYPES, clean(item.image_main_type)].filter(Boolean));
@@ -6651,7 +6698,7 @@ function renderImageRow(item, index, images, state, renderTargetOptions, deferre
     <div class="source-role image-main-type-cell"><select class="source-select" data-field="image_main_type" ${verifiedAsset ? "disabled" : ""}>${options(sourceTypeChoices, item.image_main_type, "", state)}</select></div>
     <div class="source-role binding-scope-cell">${renderSubtypeControls(item, state)}</div>
     <div class="source-role image-target-cell">${renderImageTargetControls(item, renderTargetOptions, state, deferredTargets)}</div>
-    <div class="source-role color-pick-cell image-video-surface-columns"><div class="image-video-color-controls">${renderColorPickControls(item, state, renderColorOptions)}</div>${renderImageSurfaceControl(item, state)}</div>
+    <div class="source-role color-pick-cell image-video-surface-columns"><div class="image-video-color-controls">${renderColorPickControls(item, state, renderColorOptions, deferColors)}</div>${renderImageSurfaceControl(item, state)}</div>
     <div class="source-status image-actions-cell">${renderImageActions(item, state, index, images.length)}</div>
     ${renderFrameRangeRow(item, index, state)}
     ${renderImageCustomPanel(item, state)}
@@ -7199,7 +7246,9 @@ export function hmbPatchPromptShotSelector(container, state) {
     const staging = list.ownerDocument.createElement("div");
     staging.innerHTML = markup;
     hmbPatchPromptShotSections(list, staging.firstElementChild, true);
-    hmbApplyDashboardHostSizing(container, state);
+    const scheduleLayout = container.__hmbPromptScheduleFluidLayout;
+    if (typeof scheduleLayout === "function") scheduleLayout();
+    else hmbApplyDashboardHostSizing(container, state);
     return true;
   }
   const selector = container?.querySelector?.("[data-shot-selector]");
@@ -7653,12 +7702,12 @@ export function hmbRenderPromptSoundSources(state) {
   return markup || `${empty}${promptControl()}`;
 }
 
-function render(state, includeStyle = true) {
+function render(state, includeStyle = true, deferredColorMarkup = null) {
   const paletteShotNumber = hmbPromptPaletteShotNumber(state);
   const images = state.images || [];
   const deferredTargets = images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT;
   const renderTargetOptions = hmbRenderImageTargetOptions(images, state, deferredTargets);
-  const renderColorOptions = hmbRenderColorPickOptions(state);
+  const renderColorOptions = hmbRenderColorPickOptions(state, deferredColorMarkup);
   const videos = state.videos || [];
   const groupBFields = TEXT_FIELDS.filter((x) => x[3] === "image").map(([key, label, ph]) => textField(key, label, state.text[key], ph, state)).join("");
   const groupDFields = TEXT_FIELDS.filter((x) => x[3] === "video").map(([key, label, ph]) => textField(key, label, state.text[key], ph, state)).join("");
@@ -7669,7 +7718,7 @@ function render(state, includeStyle = true) {
   const hVideoText = groupHeightStyle(state, "videoText");
   const editorMarkup = `<div class="layout nodrag"${state.manual_rebind?.required ? ' inert aria-disabled="true"' : ""}>
       <main class="center">
-        <section class="group-card image-card" data-group-id="imageSources" ${hImageSources}><h3>${escapeHtml(uiText(state, "image_source_binding", "IMAGE SOURCE BINDING"))} <b>${state.status.active_images} / ${state.status.max_images}</b></h3><div class="group-body source-scrollbox" data-scroll-id="imageSources" data-hmb-scroll-viewport ${state.shot?.shot_uuid ? `data-hmb-wheel-key="${escapeHtml(JSON.stringify(["prompt-images", state.shot.channel_uuid, state.shot.shot_uuid]))}"` : ""}><div class="source-header image-header"><span>#</span><span>${escapeHtml(uiText(state, "name", "NAME"))}</span><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><span>${escapeHtml(uiText(state, "target", "TARGET"))}</span><span class="image-video-surface-columns"><span>${escapeHtml(uiText(state, "video_color_pick", "VIDEO / COLOR PICK"))}</span><span class="image-surface-heading">${escapeHtml(uiText(state, "surface_2d", "2DSurface"))}</span></span><span></span></div>${images.map((item, idx) => renderImageRow(item, idx, images, state, renderTargetOptions, deferredTargets, renderColorOptions)).join("")}${renderImageAddRow(images, state)}${renderImageLinkNotices(state)}</div><div class="group-resize-bar nodrag" data-resize-group="imageSources" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
+        <section class="group-card image-card" data-group-id="imageSources" ${hImageSources}><h3>${escapeHtml(uiText(state, "image_source_binding", "IMAGE SOURCE BINDING"))} <b>${state.status.active_images} / ${state.status.max_images}</b></h3><div class="group-body source-scrollbox" data-scroll-id="imageSources" data-hmb-scroll-viewport ${state.shot?.shot_uuid ? `data-hmb-wheel-key="${escapeHtml(JSON.stringify(["prompt-images", state.shot.channel_uuid, state.shot.shot_uuid]))}"` : ""}><div class="source-header image-header"><span>#</span><span>${escapeHtml(uiText(state, "name", "NAME"))}</span><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><span>${escapeHtml(uiText(state, "target", "TARGET"))}</span><span class="image-video-surface-columns"><span>${escapeHtml(uiText(state, "video_color_pick", "VIDEO / COLOR PICK"))}</span><span class="image-surface-heading">${escapeHtml(uiText(state, "surface_2d", "2DSurface"))}</span></span><span></span></div>${images.map((item, idx) => renderImageRow(item, idx, images, state, renderTargetOptions, deferredTargets, renderColorOptions, Boolean(deferredColorMarkup))).join("")}${renderImageAddRow(images, state)}${renderImageLinkNotices(state)}</div><div class="group-resize-bar nodrag" data-resize-group="imageSources" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
         <section class="group-card video-card" data-group-id="videoSources" ${hVideoSources}><h3>${escapeHtml(uiText(state, "video_source_binding", "VIDEO SOURCE BINDING"))} <b>${state.status.active_videos} / ${state.status.max_videos}</b></h3><div class="group-body source-scrollbox" data-scroll-id="videoSources"><div class="source-header video-header"><span>#</span><span>${escapeHtml(uiText(state, "name", "NAME"))}</span><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><span>${escapeHtml(uiText(state, "keep_out", "KEEP OUT"))}</span><span></span></div>${videos.map((item, idx) => renderVideoRow(item, idx, images, state)).join("")}${renderVideoAddRow(videos, state)}</div><div class="group-resize-bar nodrag" data-resize-group="videoSources" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
         <section class="group-card sound-card" data-group-id="soundSources" ${hSoundSources}><h3>${escapeHtml(uiLanguage(state) === "ko" ? "사운드 / 발화 / 립싱크 바인딩" : "SOUND / SPEECH / LIP-SYNC BINDING")} <b>${state.sound_sources?.length || 0} / 64</b></h3><div class="group-body source-scrollbox" data-scroll-id="soundSources">${hmbRenderPromptSoundSources(state)}</div><div class="group-resize-bar nodrag" data-resize-group="soundSources" title="Resize sound binding"></div></section>
         <section class="group-card imgtext" data-group-id="imageText" ${hImageText}><h3>${escapeHtml(uiText(state, "image_text_context", "SHOT TEXT DIRECTION / EXACT LITERALS"))} <b>${escapeHtml(uiText(state, "scene_level_notes", "scene-level notes"))}</b></h3><div class="group-body"><div class="text-grid">${groupBFields}</div></div><div class="group-resize-bar nodrag" data-resize-group="imageText" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
@@ -8065,32 +8114,42 @@ function hmbMeasurePromptHostHeights(container) {
   return {ancestors, heights};
 }
 
+function hmbSetPromptLayoutStyles(element, values) {
+  if (!element?.style) return false;
+  let changed = false;
+  for (const [key, value] of Object.entries(values)) {
+    if (element.style[key] === value) continue;
+    element.style[key] = value;
+    changed = true;
+  }
+  return changed;
+}
+
 function hmbApplyDashboardHostSizing(container, state, measuredHosts = null) {
-  if (!container || !container.style) return 0;
+  if (!container || !container.style) return false;
   if (hmbPromptUsesFluidLayout(container, state)) {
     // Read the shared node geometry and every local host before writing any
     // height. Interleaving a parent write with the next parent's rect read
     // otherwise forces a full layout of the 50-row editor per wrapper.
     const {ancestors, heights} = measuredHosts || hmbMeasurePromptHostHeights(container);
     const available = heights.get(container);
-    const assign = (element, values) => {
-      if (!element?.style) return;
-      for (const [key, value] of Object.entries(values)) if (element.style[key] !== value) element.style[key] = value;
-    };
+    let changed = false;
     // Serialized widget ui_options may retain an older fixed-height SDK
     // wrapper. Resize only this widget's local host chain, never the node or
     // canvas, so it cannot clip the bounded editor after a workflow restore.
     for (const ancestor of ancestors) {
       const ancestorHeight = heights.get(ancestor);
-      assign(ancestor,{height:`${ancestorHeight}px`,minHeight:"0",maxHeight:`${ancestorHeight}px`,overflow:"hidden",boxSizing:"border-box"});
+      changed = hmbSetPromptLayoutStyles(ancestor,{height:`${ancestorHeight}px`,minHeight:"0px",maxHeight:`${ancestorHeight}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
     }
-    assign(container, {width:"100%",minWidth:"0",maxWidth:"100%",height:`${available}px`,minHeight:"0",maxHeight:`${available}px`,overflow:"hidden",boxSizing:"border-box"});
-    container.classList?.toggle("nodrag", container.__hmbPromptNativeHeaderActive !== true);
+    changed = hmbSetPromptLayoutStyles(container, {width:"100%",minWidth:"0px",maxWidth:"100%",height:`${available}px`,minHeight:"0px",maxHeight:`${available}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
+    const noDrag = container.__hmbPromptNativeHeaderActive !== true;
+    if (container.classList?.contains?.("nodrag") !== noDrag || container.classList?.contains?.("nowheel")) changed = true;
+    container.classList?.toggle("nodrag", noDrag);
     container.classList?.remove("nowheel");
     for (const element of [container.querySelector?.(".hmb-dashboard-clip"),container.querySelector?.(".hmb-dashboard")]) {
-      assign(element,{width:"100%",height:"100%",minWidth:"0",minHeight:"0",maxWidth:"100%",maxHeight:"100%",overflow:"hidden",boxSizing:"border-box"});
+      changed = hmbSetPromptLayoutStyles(element,{width:"100%",height:"100%",minWidth:"0px",minHeight:"0px",maxWidth:"100%",maxHeight:"100%",overflow:"hidden",boxSizing:"border-box"}) || changed;
     }
-    return available;
+    return changed;
   }
   const required = hmbPromptInnerRequiredHeight(container, state);
   const applyMinimum = (element) => {
@@ -8132,7 +8191,8 @@ function hmbApplyDashboardHostSizing(container, state, measuredHosts = null) {
       if (!dashboard.style.paddingRight) dashboard.style.paddingRight = "var(--safe-x)";
     }
   } catch (_e) {}
-  return required;
+  // The legacy layout can change its outer height after these minimums apply.
+  return true;
 }
 
 function hmbReadPromptHostGeometry(container) {
@@ -8183,8 +8243,9 @@ function hmbInstallFluidLayoutSync(container, getState) {
       try {
         hmbCaptureSourceScroll(container);
         const state = typeof getState === "function" ? getState() : null;
-        hmbFitGroupHeightsToCenter(container, state);
-        hmbRestoreSourceScroll(container);
+        // Capture native scrolling even before its scroll event. A fit that
+        // leaves the layout intact needs no follow-up scroll reads or writes.
+        if (hmbFitGroupHeightsToCenter(container, state)) hmbRestoreSourceScroll(container);
       } finally {
         hmbPromptLifecycleFrame(container, () => { applying = false; });
       }
@@ -8199,9 +8260,11 @@ function hmbInstallFluidLayoutSync(container, getState) {
       if (shell) observer.observe(shell);
     }
   } catch (_e) { observer = null; }
+  container.__hmbPromptScheduleFluidLayout = apply;
   apply();
   return () => {
     stopped = true;
+    if (container.__hmbPromptScheduleFluidLayout === apply) delete container.__hmbPromptScheduleFluidLayout;
     try { observer && observer.disconnect(); } catch (_e) {}
     if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
     frame = 0;
@@ -8421,14 +8484,14 @@ function hmbRestorePromptShotInteraction(container, state) {
 }
 
 function hmbApplyExactGroupFlex(card, height) {
-  if (!card || !card.style) return;
+  if (!card || !card.style) return false;
   const groupId = card.getAttribute ? (card.getAttribute("data-group-id") || "") : "";
   const minHeight = HMB_GROUP_MIN_HEIGHTS[groupId] || 120;
   const finalHeight = Math.max(minHeight, Math.min(HMB_GROUP_MAX_HEIGHT, Math.round(Number(height) || minHeight)));
   try {
     const values = {flex:`0 0 ${finalHeight}px`,flexBasis:`${finalHeight}px`,minHeight:`${minHeight}px`,height:""};
-    for (const [key, value] of Object.entries(values)) if (card.style[key] !== value) card.style[key] = value;
-  } catch (_e) {}
+    return hmbSetPromptLayoutStyles(card, values);
+  } catch (_e) { return true; }
 }
 
 function hmbNodeShellHeight(shell) {
@@ -8552,13 +8615,11 @@ function hmbEnsureOuterNodeFitsGroups(container, state, allowShrink, sizingAlrea
 }
 
 function hmbFitGroupHeightsToCenter(container, state, measuredHosts = null) {
-  if (!container || !state || hmbIsGroupResizeDragging(container)) return;
+  if (!container || !state || hmbIsGroupResizeDragging(container)) return false;
   state.ui = normalizeUi(state.ui);
   const center = container.querySelector ? container.querySelector(".center") : null;
-  if (center && center.style) {
-    const overflow = hmbPromptUsesFluidLayout(container,state) ? "auto" : "hidden";
-    if (center.style.overflowY !== overflow) center.style.overflowY = overflow;
-  }
+  const overflowY = hmbPromptUsesFluidLayout(container,state) ? "auto" : "hidden";
+  let changed = hmbSetPromptLayoutStyles(center, {overflowY});
   HMB_GROUP_KEYS.forEach((key) => {
     const minHeight = HMB_GROUP_MIN_HEIGHTS[key] || 120;
     const stored = Number(state.ui.group_heights[key]);
@@ -8567,10 +8628,11 @@ function hmbFitGroupHeightsToCenter(container, state, measuredHosts = null) {
     state.ui.group_heights[key] = value;
     hmbStoreGroupHeight(container, key, value);
     const card = container.querySelector(`.group-card[data-group-id="${key}"]`);
-    if (card) hmbApplyExactGroupFlex(card, value);
+    changed = hmbApplyExactGroupFlex(card, value) || changed;
   });
-  hmbApplyDashboardHostSizing(container, state, measuredHosts);
+  changed = hmbApplyDashboardHostSizing(container, state, measuredHosts) || changed;
   hmbEnsureOuterNodeFitsGroups(container, state, Boolean(state.multi_shot_enabled && state.ui.shot_editor_expanded === false), true);
+  return changed;
 }
 
 function hmbApplyStoredGroupHeightsToDom(container, state) {
@@ -9759,7 +9821,7 @@ function hmbNativeUiImplementation(container, props) {
             || item.asset_source_unavailable || state.disabled || !field || field.disabled || field.readOnly) continue;
           if (edit.type === "click") { field.click(); continue; }
           if (field.matches("select")) {
-            hmbFillPromptTargetOptions(field, state);
+            fillPendingOptions(field);
             if (![...field.options].some(option => option.value === edit.value && !option.disabled)) continue;
           }
           if (field.type === "checkbox") field.checked = edit.checked;
@@ -9957,24 +10019,39 @@ function hmbNativeUiImplementation(container, props) {
     syncMediaPreview();
   };
   let preparingViews = false;
-  let targetOptionWarmup = null;
+  let sourceOptionWarmup = null;
   const pendingTargetSelector = "select[data-hmb-target-options-pending]";
-  const warmCurrentTargetOptions = () => {
+  const pendingColorSelector = "select[data-hmb-color-options-pending]";
+  const pendingOptionSelector = `${pendingTargetSelector}, ${pendingColorSelector}`;
+  // Retain the exact rendered palette/translation with the cold editor. A
+  // different Prompt can load another taxonomy before this menu receives focus.
+  const colorMarkupByEditor = new WeakMap();
+  const fillPendingOptions = (select, context = null) => {
+    if (select.hasAttribute("data-hmb-color-options-pending")) {
+      const markup = colorMarkupByEditor.get(select.closest(".layout"))?.get(select.value);
+      if (markup !== undefined) select.innerHTML = markup;
+      else hmbSyncSelectOptions(select, colorPickChoices(select.value), select.value, "—", state);
+      select.removeAttribute("data-hmb-color-options-pending");
+    } else hmbFillPromptTargetOptions(select, state, context);
+  };
+  const warmCurrentSourceOptions = () => {
     const editor = container.querySelector(".layout");
-    targetOptionWarmup = editor ? { editor } : null;
-    if (!editor?.querySelector(pendingTargetSelector)) return;
-    const warmup = targetOptionWarmup;
+    sourceOptionWarmup = editor ? { editor } : null;
+    if (!editor?.querySelector(pendingOptionSelector)) return;
+    const warmup = sourceOptionWarmup;
     const step = (deadline) => {
-      if (warmup !== targetOptionWarmup || !container.contains(editor)) return;
+      if (warmup !== sourceOptionWarmup || !container.contains(editor)) return;
       if (deadline.timeRemaining() >= 3) {
-        const context = hmbImageTargetChoicesContext(state.images);
+        let context = null;
         for (let remaining = 3; remaining > 0 && deadline.timeRemaining() >= 2; remaining--) {
-          const select = editor.querySelector(pendingTargetSelector);
+          const target = editor.querySelector(pendingTargetSelector);
+          const select = target || editor.querySelector(pendingColorSelector);
           if (!select) return;
-          hmbFillPromptTargetOptions(select, state, context);
+          if (target && !context) context = hmbImageTargetChoicesContext(state.images);
+          fillPendingOptions(select, context);
         }
       }
-      if (editor.querySelector(pendingTargetSelector)) scheduleLifecycleIdle(step);
+      if (editor.querySelector(pendingOptionSelector)) scheduleLifecycleIdle(step);
     };
     // Leave the first presentation and immediate input ahead of background
     // preparation. A pointer or keyboard interaction fills its own menu now.
@@ -10051,7 +10128,7 @@ function hmbNativeUiImplementation(container, props) {
     // the selected page on the next frame, after the editor has been attached.
     hmbRestoreSourceScroll(container, true);
     hmbRestoreTextEditingStateDeferred(container);
-    warmCurrentTargetOptions();
+    warmCurrentSourceOptions();
     return true;
   };
   hmbApplyInitialNodeSizeOnce(container, state);
@@ -10097,7 +10174,7 @@ function hmbNativeUiImplementation(container, props) {
       hmbCommitLocalPromptStructure(container, props, state, remount, () => {
         if (showPreparedView()) return;
         preparingViews = true;
-        try { remount(null, true); } finally { preparingViews = false; }
+        try { remount(null, true, false, { coldShotVisit: true }); } finally { preparingViews = false; }
       });
     } finally {
       container.__hmbPromptShotSwitchInProgress = false;
@@ -10148,7 +10225,7 @@ function hmbNativeUiImplementation(container, props) {
     job.timer = setTimeout(run, 120);
     scheduleLifecycleFrame(run);
   };
-  const remount = (nextState = null, stateIsNormalized = false, replaceEditor = false) => {
+  const remount = (nextState = null, stateIsNormalized = false, replaceEditor = false, {coldShotVisit = false} = {}) => {
     const ownRenderRevision = ++renderRevision;
     if (nextState && typeof nextState === "object") {
       const normalizedNextState = hmbMergeStoredGroupHeights(container, normalizeState(nextState));
@@ -10195,9 +10272,14 @@ function hmbNativeUiImplementation(container, props) {
       || container.querySelector?.(".hmb-dashboard"),
     );
     if (dashboardMounted) {
-      const dynamicMarkup = render(state, false);
+      const colorMarkup = coldShotVisit && state.images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT
+        ? new Map() : null;
+      const dynamicMarkup = render(state, false, colorMarkup);
       if (!hmbPatchPromptDashboard(container, dynamicMarkup, replaceEditor)) {
         hmbReplacePromptDashboardMarkup(container, hmbPromptFullDashboardMarkup(state));
+      } else if (colorMarkup) {
+        const editor = container.querySelector(".layout");
+        if (editor) colorMarkupByEditor.set(editor, colorMarkup);
       }
     } else {
       hmbReplacePromptDashboardMarkup(container, hmbPromptFullDashboardMarkup(state));
@@ -10224,9 +10306,9 @@ function hmbNativeUiImplementation(container, props) {
       // target in between the pointer/keyboard gesture and the input handler.
       if (pendingShotNavigation && (event.type === "pointerdown" || event.type === "keydown")
         && event.target?.closest?.(".prompt-shot-content")) cancelShotNavigation();
-      const select = event.target?.closest?.(pendingTargetSelector);
+      const select = event.target?.closest?.(pendingOptionSelector);
       if (select && container.contains(select) && !select.disabled && !state.disabled) {
-        hmbFillPromptTargetOptions(select, state);
+        fillPendingOptions(select);
       }
     };
     for (const event of ["focusin", "pointerdown", "mousedown", "keydown", "click"]) {
@@ -11164,7 +11246,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     listeners = pageListeners;
     sharedListenersInstalled = true;
-    warmCurrentTargetOptions();
+    warmCurrentSourceOptions();
     // Background preparation cannot become the rollback target. An actual
     // first visit records its checkpoint in the owning structural commit.
     if (!preparingViews) {
@@ -11282,12 +11364,9 @@ function hmbNativeUiImplementation(container, props) {
       }
     }
     const dirtyText = hmbPromptDirtyTextEntries(container);
-    if (hadUncommittedText) {
-      hmbClearImmediateStateCommit(container);
-      // The old composing DOM may be replaced below, so explicitly finish that
-      // session and arm a fresh trailing commit against the merged state.
-      hmbReleasePromptCompositionLatch(container);
-    }
+    // Retain composition while the editing control survives the source update.
+    // remount releases the latch if it removes that control.
+    if (hadUncommittedText) hmbClearImmediateStateCommit(container);
     let nextState = hmbMergeStoredGroupHeights(
       container,
       revisionMergedState || parsedIncoming.state || parseValue(nextProps?.value),
@@ -11493,6 +11572,7 @@ function hmbNativeUiImplementation(container, props) {
       delete container.__hmbPromptPreviousPublisher;
       delete container.__hmbPromptLastPaintedValue;
       delete container.__hmbPromptLatestLocalStateValue;
+      HMB_PROMPT_SNAPSHOT_COMPARISONS.delete(container);
       delete container.__hmbPromptPendingRevisionMerge;
       delete container.__hmbPromptLastConsumedEchoWasStale;
       delete container.__hmbPromptLibraryInteractionCommit;
@@ -12061,6 +12141,139 @@ function hmbNativeStockSafetyContract(container, props, mount) {
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
+const HMB_PROMPT_NATIVE_MEASUREMENTS = new WeakMap();
+
+function hmbFindPromptNativeMeasurement(container) {
+  if (!container?.matches?.(".widget-container")) return null;
+  const measurement = container.closest(".absolute.left-0.right-0.pointer-events-none");
+  if (measurement?.style?.visibility !== "hidden") return null;
+  const parameter = container.closest('[data-parameter-name="HMB_UI_STATE"]');
+  const shell = hmbFindSafeReactFlowNode(container);
+  if (!shell || !parameter || !measurement.contains(parameter)
+    || measurement.closest(".react-flow__node") !== shell) return null;
+  const hosts = [container];
+  while (hosts.at(-1) !== measurement && hosts.length <= 6) {
+    hosts.push(hosts.at(-1).parentElement);
+  }
+  if (hosts.at(-1) !== measurement) return null;
+  return { measurement, row:hosts.at(-2), shell, hosts };
+}
+
+function hmbMountPromptNativeMeasurement(container, props, geometryHost) {
+  const { measurement, row, shell } = geometryHost;
+  const document = container.ownerDocument;
+  const view = document.defaultView;
+  const marker = "data-hmb-prompt-host-measurement";
+  const ruler = document.createElement("div");
+  ruler.setAttribute(marker, "true");
+  ruler.setAttribute("aria-hidden", "true");
+  ruler.style.cssText = "display:block;box-sizing:border-box;width:100%;height:100%;overflow:hidden;pointer-events:none";
+  container.replaceChildren(ruler);
+  container.setAttribute(marker, "true");
+  let latestProps = props || {};
+  const ownedStyles = new Map();
+  let frame = null;
+  let disposed = false;
+  let live = null;
+
+  const assign = (element, values) => {
+    let properties = ownedStyles.get(element);
+    if (!properties) ownedStyles.set(element, properties = new Map());
+    for (const [property, value] of Object.entries(values)) {
+      const before = element.style.getPropertyValue(property);
+      const priority = element.style.getPropertyPriority(property);
+      if (before === value && !priority) continue;
+      let record = properties.get(property);
+      if (!record || before !== record.applied || priority !== record.appliedPriority) {
+        record = { before, priority };
+      }
+      element.style.setProperty(property, value);
+      record.applied = element.style.getPropertyValue(property);
+      record.appliedPriority = element.style.getPropertyPriority(property);
+      properties.set(property, record);
+    }
+  };
+  const restore = (element, properties) => {
+    for (const [property, record] of properties) {
+      if (element.style.getPropertyValue(property) !== record.applied
+        || element.style.getPropertyPriority(property) !== record.appliedPriority) continue;
+      if (record.before) element.style.setProperty(property, record.before, record.priority);
+      else element.style.removeProperty(property);
+    }
+    ownedStyles.delete(element);
+  };
+
+  const resize = () => {
+    frame = null;
+    if (disposed || live || !container.isConnected) return;
+    const current = hmbFindPromptNativeMeasurement(container);
+    if (!current) {
+      releaseMeasurement();
+      live = hmbNativeStockSafetyContract(container, latestProps, hmbNativeStockSafetyImplementation);
+      return;
+    }
+    const geometry = hmbReadPromptHostGeometry(container);
+    if (!geometry || geometry.shellHeight <= 0) return;
+    // The stock allocator reads the absolute branch's direct child (row),
+    // while the legacy clone bounded every parent through that hidden branch.
+    // Take the same rect snapshot before writing any styles. Never pass the
+    // measurement boundary into the shared visible stack or native shell.
+    const measured = current.hosts.map(element => [element,
+      hmbPromptAvailableHeightFromGeometry(element, geometry) + "px"]);
+    for (const [element, properties] of ownedStyles) {
+      if (!current.hosts.includes(element)) restore(element, properties);
+    }
+    for (const [element, height] of measured) {
+      assign(element, {height, "min-height":"0px", "max-height":height, overflow:"hidden", "box-sizing":"border-box"});
+    }
+    assign(container, {width:"100%", "min-width":"0px", "max-width":"100%"});
+  };
+  const schedule = () => {
+    if (frame === null && !disposed && !live) frame = view.requestAnimationFrame(resize);
+  };
+  const resizeObserver = new view.ResizeObserver(schedule);
+  resizeObserver.observe(shell);
+  resizeObserver.observe(row);
+  const roles = new view.MutationObserver(schedule);
+  roles.observe(measurement, { attributes:true, attributeFilter:["style","class","hidden"], childList:true });
+  const releaseMeasurement = () => {
+    resizeObserver.disconnect();
+    roles.disconnect();
+    if (frame !== null) view.cancelAnimationFrame(frame);
+    frame = null;
+    for (const [element, properties] of ownedStyles) restore(element, properties);
+    container.removeAttribute(marker);
+    ruler.remove();
+  };
+  const controller = {
+    update(nextProps) {
+      if (disposed) return;
+      latestProps = nextProps || {};
+      if (live) live.update(latestProps);
+      else schedule();
+    },
+    cleanup() {
+      if (disposed) return;
+      disposed = true;
+      if (live) live.cleanup();
+      else releaseMeasurement();
+      if (HMB_PROMPT_NATIVE_MEASUREMENTS.get(container) === controller) HMB_PROMPT_NATIVE_MEASUREMENTS.delete(container);
+    },
+  };
+  HMB_PROMPT_NATIVE_MEASUREMENTS.set(container, controller);
+  resize();
+  return controller;
+}
+
 export default function HMBPromptLibraryScopedBindingWidget(container, props) {
+  const existingMeasurement = HMB_PROMPT_NATIVE_MEASUREMENTS.get(container);
+  if (existingMeasurement) {
+    existingMeasurement.update(props);
+    return existingMeasurement;
+  }
+  const geometryHost = hmbFindPromptNativeMeasurement(container);
+  if (geometryHost && !container.__hmbNativeStockSafety?.active) {
+    return hmbMountPromptNativeMeasurement(container, props, geometryHost);
+  }
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }

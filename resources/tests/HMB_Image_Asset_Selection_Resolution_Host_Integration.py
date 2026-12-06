@@ -100,7 +100,7 @@ async def check_wired_image_with_existing_shot(workspace):
         image.metadata.update(library=standard_schema.name, node_type="LoadImage")
         register(flow, image)
         image.set_parameter_value("path", str(path))
-        with patch.object(asset, "DEFAULT_PROJECTS_ROOT", catalog):
+        with patch.multiple(asset, DEFAULT_PROJECTS_ROOT=catalog, PRODUCTION_PROJECTS_ROOT=catalog.as_posix()):
             library = asset.HMBImageAssetLibrary(name="HMB ImageAsset Library")
             library.metadata.update(library=schema.name, node_type="HMBImageAssetLibrary")
             register(flow, library)
@@ -295,6 +295,12 @@ async def check_wired_image_with_existing_shot(workspace):
                 source_node_name=library.name, source_parameter_name="SHOT_ASSET_OUT",
                 target_node_name=generator.name, target_parameter_name="SHOT_ASSET_IN", initial_setup=True))
             assert wire.succeeded(), wire.result_details
+            # The fixture's manual registration does not invoke the SDK's
+            # post-registration discovery hook. Run that hook on the real graph.
+            generator._hmb_post_registration_shot_discovery()
+            subscription = generator._hmb_shot_channel_subscription()
+            assert subscription["enabled"] and subscription["shot_uuid"] == shot_id, (
+                subscription, generator._hmb_shot_route_status)
             params = generator._resolve_exact_shot_generation_inputs({
                 **generator._get_parameters(), "model_id": seedance.SEEDANCE_2_5_MODEL_ID,
                 "local_video_upload_service": seedance.LOCAL_VIDEO_UPLOAD_GRIPTAPE,

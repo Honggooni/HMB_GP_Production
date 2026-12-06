@@ -7174,6 +7174,7 @@ const IMAGE_ASSET_COMPACT_GEOMETRY_PROPERTIES = Object.freeze([
   "max-height",
 ]);
 const IMAGE_ASSET_COMPACT_NODE_ATTRIBUTE = "data-hmb-image-asset-compact";
+const IMAGE_ASSET_HOST_MEASUREMENT_ATTRIBUTE = "data-hmb-image-asset-host-measurement";
 const IMAGE_ASSET_RESIZE_LOCK_ATTRIBUTE = "data-hmb-image-asset-resize-locked";
 const IMAGE_ASSET_NATIVE_RESIZE_CONTROL_SELECTOR = ".react-flow__resize-control";
 
@@ -7283,9 +7284,12 @@ function hmbImageAssetTempFinalIdentityRename(previousId, nextId) {
 
 function hmbImageAssetCompactKeyHasOtherOwner(nodeKey, excludedContainer = null) {
   if (!nodeKey) return false;
+  const sourceRoot = excludedContainer?.__hmbImageAssetRecordedNodeRoot;
   return Array.from(imageAssetMountedContainers).some((candidate) => (
     candidate !== excludedContainer
-    && candidate.__hmbImageAssetCompact === true
+    && (candidate.__hmbImageAssetCompact === true
+      || (sourceRoot && candidate.__hmbImageAssetRecordedNodeRoot === sourceRoot
+        && candidate.hasAttribute?.(IMAGE_ASSET_HOST_MEASUREMENT_ATTRIBUTE)))
     && candidate.__hmbImageAssetRecordedNodeKey === nodeKey
   ));
 }
@@ -7773,6 +7777,7 @@ function hmbSetImageAssetLibraryCompactGroup(container, compactMode) {
   const candidates = [container, ...Array.from(imageAssetMountedContainers).filter(
     (candidate) => (
       candidate !== container
+      && !candidate.hasAttribute?.(IMAGE_ASSET_HOST_MEASUREMENT_ATTRIBUTE)
       && hmbImageAssetRecordedNodeIdentity(candidate) === nodeKey
     ),
   )];
@@ -7933,16 +7938,32 @@ export function hmbCollapseNativeProjectRootRows(container) {
   return hmbApplyNativeProjectRootRowLayout(container, false);
 }
 
+const HMB_PROJECT_ROOT_BRANCH_STYLES = [
+  ["min-height", "0px"], ["max-height", "0px"], ["margin", "0px"],
+  ["padding", "0px"], ["border", "0px"], ["flex", "0 0 0px"], ["overflow", "hidden"],
+];
+const HMB_PROJECT_ROOT_WRAPPER_STYLES = [["height", "0px"], ...HMB_PROJECT_ROOT_BRANCH_STYLES];
+const HMB_PROJECT_ROOT_CONCEALED_STYLES = [
+  ["position", "absolute"], ["left", "-100000px"], ["width", "1px"], ["height", "1px"],
+  ["overflow", "hidden"], ["opacity", "0"], ["pointer-events", "none"],
+];
+
+function hmbHasImageAssetInlineStyles(element, styles) {
+  return styles.every(([property, value]) => {
+    const current = hmbImageAssetStyleValue(element, property);
+    return current.value === value && current.priority === "important";
+  });
+}
+
 function hmbApplyNativeProjectRootRowLayout(container, concealHosts) {
   const shell = findNodeRoot(container);
   const hosts = nativeProjectRootHosts(container, shell);
   // Native collapsed footers can contain a third, opacity:0 widget copy in
   // addition to the regular visibility:hidden measurement row. Neither copy
   // may prune the live node's authoring column through a sibling PROJECT_ROOT.
-  // Only measure a mount that can actually change native rows.
-  if (!hosts.length || !hmbImageAssetMountIsVisible(container)) return 0;
-  let collapsed = 0;
-  hosts.forEach((host) => {
+  if (!hosts.length || (!concealHosts && !hmbImageAssetMountIsVisible(container))) return 0;
+  const branches = [];
+  for (const host of hosts) {
     let branch = host;
     while (
       branch?.parentElement
@@ -7954,31 +7975,41 @@ function hmbApplyNativeProjectRootRowLayout(container, concealHosts) {
       branch = branch.parentElement;
     }
     if (!branch?.style || branch === shell || branch.contains?.(container)
-        || branch.querySelector?.(".hmb-image-assets")) return;
+        || branch.querySelector?.(".hmb-image-assets")) continue;
+    // A direct native row receives its final height during concealment below.
+    const styles = concealHosts && hosts.includes(branch)
+      ? HMB_PROJECT_ROOT_BRANCH_STYLES
+      : HMB_PROJECT_ROOT_WRAPPER_STYLES;
+    branches.push({ branch, styles });
+  }
+  if (concealHosts) {
+    // Native rows can be replaced or restyled by the editor. Inspect the current
+    // inline declarations first so that routine widget refreshes need no layout read.
+    const branchesCollapsed = branches.every(({ branch, styles }) => (
+      branch.dataset.hmbProjectRootLayoutCollapsed === "1" && hmbHasImageAssetInlineStyles(branch, styles)
+    ));
+    const hostsConcealed = branchesCollapsed && hosts.every((host) => (
+      host.getAttribute("aria-hidden") === "true" && hmbHasImageAssetInlineStyles(host, HMB_PROJECT_ROOT_CONCEALED_STYLES)
+    ));
+    if (hostsConcealed || !hmbImageAssetMountIsVisible(container)) return 0;
+  }
+  branches.forEach(({ branch, styles }) => {
     if (branch.dataset.hmbProjectRootLayoutCollapsed !== "1") {
       branch.dataset.hmbProjectRootLayoutCollapsed = "1";
     }
-    // A direct native row receives its final height during concealment below.
-    if (!concealHosts || !hosts.includes(branch)) hmbSetImageAssetStyleValue(branch, "height", "0px");
-    ["min-height", "max-height", "margin", "padding", "border"].forEach((property) => {
-      hmbSetImageAssetStyleValue(branch, property, "0px");
+    styles.forEach(([property, value]) => {
+      hmbSetImageAssetStyleValue(branch, property, value);
     });
-    hmbSetImageAssetStyleValue(branch, "flex", "0 0 0px");
-    hmbSetImageAssetStyleValue(branch, "overflow", "hidden");
-    collapsed += 1;
   });
-  if (!concealHosts) return collapsed;
-  hosts.forEach((host) => {
-    if (host.getAttribute("aria-hidden") !== "true") host.setAttribute("aria-hidden", "true");
-    hmbSetImageAssetStyleValue(host, "position", "absolute");
-    hmbSetImageAssetStyleValue(host, "left", "-100000px");
-    hmbSetImageAssetStyleValue(host, "width", "1px");
-    hmbSetImageAssetStyleValue(host, "height", "1px");
-    hmbSetImageAssetStyleValue(host, "overflow", "hidden");
-    hmbSetImageAssetStyleValue(host, "opacity", "0");
-    hmbSetImageAssetStyleValue(host, "pointer-events", "none");
-  });
-  return collapsed;
+  if (concealHosts) {
+    hosts.forEach((host) => {
+      if (host.getAttribute("aria-hidden") !== "true") host.setAttribute("aria-hidden", "true");
+      HMB_PROJECT_ROOT_CONCEALED_STYLES.forEach(([property, value]) => {
+        hmbSetImageAssetStyleValue(host, property, value);
+      });
+    });
+  }
+  return branches.length;
 }
 
 function concealNativeProjectRootPicker(container) {
@@ -11291,6 +11322,47 @@ function hmbNativeStockSafetyContract(container, props, mount) {
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
+function hmbIsNativeImageAssetMeasurement(container) {
+  if (container?.style?.height !== "40px") return false;
+  const shell = container.closest?.(".react-flow__node");
+  const measurement = container.closest?.(".absolute.left-0.right-0.pointer-events-none");
+  const parameter = container.closest?.('[data-parameter-name="HMB_IMAGE_ASSET_STATE"]');
+  return Boolean(shell && measurement?.style?.visibility === "hidden"
+    && measurement.closest(".react-flow__node") === shell && parameter
+    && measurement.contains(parameter));
+}
+
 export default function HMBImageAssetLibraryWidget(container, props) {
+  if (hmbIsNativeImageAssetMeasurement(container)) {
+    // The native container already supplies this row's measurement height.
+    // Keep its compact-mode identity while the visible controller remounts.
+    container.setAttribute(IMAGE_ASSET_HOST_MEASUREMENT_ATTRIBUTE, "true");
+    hmbAttachImageAssetRegistryContainer(container);
+    let live = null;
+    let disposed = false;
+    const releaseMeasurement = () => {
+      hmbDetachImageAssetRegistryContainer(container);
+      container.removeAttribute(IMAGE_ASSET_HOST_MEASUREMENT_ATTRIBUTE);
+    };
+    return {
+      update(nextProps) {
+        if (disposed) return;
+        if (live) live.update(nextProps);
+        else if (hmbIsNativeImageAssetMeasurement(container)) hmbImageAssetRecordedNodeIdentity(container);
+        else {
+          const compact = hmbImageAssetCompactRegistryHas(container);
+          releaseMeasurement();
+          if (compact) hmbRememberImageAssetCompactRegistry(container, true);
+          live = hmbNativeStockSafetyContract(container, nextProps, hmbNativeStockSafetyImplementation);
+        }
+      },
+      cleanup() {
+        if (disposed) return;
+        disposed = true;
+        if (live) live.cleanup();
+        else releaseMeasurement();
+      },
+    };
+  }
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }

@@ -828,6 +828,64 @@ try {
   await choose(0);
   assert.equal(await inline(firstKey).inputValue(), completedText);
 
+  const compositionRefresh = await page.evaluate(async (initial) => {
+    const key = "SCENE_CONTEXT";
+    const original = "저장된 문장";
+    const partial = "조합 중인 ㅎ";
+    const complete = "완성된 한글 {literal}";
+    const getInput = () => window.host.querySelector(`textarea[data-text-key="${key}"]`);
+    const cases = [];
+    const run = document.createElement("button");
+    document.body.append(run);
+    for (const runDuringComposition of [false, true]) {
+      window.start({ ...initial, text: { [key]: original } });
+      const input = getInput();
+      input.focus();
+      const before = window.changes;
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "ㅎ" }));
+      input.value = partial;
+      input.setSelectionRange(partial.length, partial.length);
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, data: "ㅎ", isComposing: true }));
+      const newer = structuredClone(window.latest);
+      newer.source_sync_revision = (newer.source_sync_revision || 0) + 1;
+      newer.image_asset.shot_catalog[1].name = "renamed while composing";
+      newer.image_asset.shot_catalog_routing.generation += 1;
+      newer.image_asset.shot_catalog_routing.metadata_sha256 = "b".repeat(64);
+      window.latest = newer;
+      window.controller.update(window.props(newer));
+      const seenByRun = [];
+      run.onclick = () => seenByRun.push(window.latest.text[key]);
+      if (runDuringComposition) run.click();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const active = getInput();
+      const during = {
+        sameInput: active === input, focusRetained: document.activeElement === active,
+        caret: active.selectionStart, composing: Boolean(window.host.__hmbPromptLibraryCompositionActive),
+        renameApplied: window.host.querySelectorAll(".prompt-shot-row b")[1].textContent === "renamed while composing",
+        value: active.value, saved: window.latest.text[key], publications: window.changes - before,
+      };
+      active.value = complete;
+      active.dispatchEvent(new InputEvent("input", { bubbles: true, data: complete, isComposing: true }));
+      active.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: complete }));
+      run.click();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      cases.push({ runDuringComposition, during, seenByRun, publications: window.changes - before,
+        latestSource: window.latest.source_sync_revision === newer.source_sync_revision });
+    }
+    run.remove();
+    return { cases, original, partial, complete };
+  }, fixture);
+  assert.deepEqual(compositionRefresh.cases, [false, true].map(runDuringComposition => ({
+    runDuringComposition,
+    during: {
+      sameInput: true, focusRetained: true, caret: compositionRefresh.partial.length, composing: true,
+      renameApplied: true, value: compositionRefresh.partial, saved: compositionRefresh.original, publications: 0,
+    },
+    seenByRun: runDuringComposition
+      ? [compositionRefresh.original, compositionRefresh.complete] : [compositionRefresh.complete],
+    publications: 1, latestSource: true,
+  })), "A catalog refresh must preserve inline composition until the final text can reach Run.");
+
   assert.equal(externalRequests, 0);
   assert.deepEqual(failures, []);
   console.log("HMB Prompt multi Shot browser: PASS (5 independent touch tabs; overlapping editor windows without a shared selection bar, pointer activation/move/resize, pencil stacking, maximize/restore, live edits, IME, lock/disabled protection, isolated closing and Shot switch; native sizing, VFX, echo guards and no external requests)");

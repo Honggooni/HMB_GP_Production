@@ -247,6 +247,30 @@ try {
   assert.equal((await measure()).shellHeight, originalShellHeight);
   assert.deepEqual(await page.evaluate(() => window.viewport()), viewport);
 
+  const heightOnlyUpdates = await page.evaluate(() => {
+    const host = document.getElementById("widget");
+    const latest = window.publications.at(-1) || window.current;
+    return ["965px", "1012px", "970.5px"].map((height, index) => {
+      host.style.setProperty("height", height);
+      window.geometryActivity.reads.length = 0;
+      window.geometryActivity.writes.length = 0;
+      window.controller.update({
+        value:{...latest,state_revision:80+index,state_writer:"python",project_name:`Allocator height ${height}`},
+        onChange:(next)=>window.publications.push(next),
+      });
+      const reads = [...window.geometryActivity.reads];
+      const writes = [...window.geometryActivity.writes];
+      return {height:host.style.height,reads,writes,metrics:window.measure()};
+    });
+  });
+  for (const result of heightOnlyUpdates) {
+    assert.equal(result.height, "auto", "An ordinary raw holder height is repaired immediately.");
+    assert.deepEqual(result.reads, [], "A height-only allocator write must not remeasure compact chrome.");
+    assert.deepEqual(result.writes, ["widget.height"], "A height-only allocator write must only restore the raw holder height.");
+    assert.equal(result.metrics.shellHeight, originalShellHeight);
+    checkVisible(result.metrics, 5, "Back-to-back raw holder height restoration before paint");
+  }
+
   // Same-height updates still repair changes to the host allocator or chrome.
   const repaired = await page.evaluate(() => {
     const row = document.getElementById("layout-row");

@@ -230,6 +230,7 @@ class FirstPaintRegression(unittest.TestCase):
         class ScanOwner:
             _ensure_scan_runtime_state = library.HMBImageAssetLibrary._ensure_scan_runtime_state
             _schedule_catalog_scan = library.HMBImageAssetLibrary._schedule_catalog_scan
+            _publish_scanned_catalog_state = library.HMBImageAssetLibrary._publish_scanned_catalog_state
 
             def __init__(self):
                 self.state = candidate
@@ -337,6 +338,9 @@ class FirstPaintRegression(unittest.TestCase):
         signature = self.state["assets"][0]["media_signature"]
         library._write_persistent_thumbnail_cache(signature, b"cached", "webp", 1, 1)
         _, media_path = library._thumbnail_cache_paths(signature)
+        with patch.object(Path, "lstat", autospec=True, side_effect=Path.lstat) as cache_stat:
+            self.assertEqual(library._persistent_thumbnail_entry(signature), (media_path, "webp", 1, 1))
+        self.assertEqual(cache_stat.call_count, 2, "Only one no-follow file lookup is needed per entry file")
         media_mtime = media_path.stat().st_mtime_ns
 
         class LocalDriver:

@@ -83,6 +83,22 @@ try{
    const retainedRow={...reads,updated:withRows,writes:observer.takeRecords().length};
    observer.disconnect();
 
+   // A native layout update can remove accessibility or style declarations
+   // without replacing the element. Hidden copies still must not repair it.
+   row.removeAttribute('aria-hidden');
+   wrapper.style.setProperty('height','0px');
+   directRow.style.setProperty('left','0px');
+   container.hidden=true;
+   reads={style:0,rect:0};
+   const whileHidden=refresh();
+   const hiddenRestyledRow={...reads,updated:whileHidden,aria:row.getAttribute('aria-hidden'),
+    heightPriority:wrapper.style.getPropertyPriority('height'),left:directRow.style.left};
+   container.hidden=false;
+   reads={style:0,rect:0};
+   const whileVisible=refresh();
+   const restyledRow={...reads,updated:whileVisible,aria:row.getAttribute('aria-hidden'),height:wrapper.style.height,
+    heightPriority:wrapper.style.getPropertyPriority('height'),left:directRow.style.left};
+
    const replacement=wrapper.cloneNode(true);
    replacement.removeAttribute('style');
    replacement.firstElementChild.removeAttribute('style');
@@ -92,7 +108,7 @@ try{
    const afterReplacement=refresh();
    const replacedRow={...reads,updated:afterReplacement,
     aria:replacement.firstElementChild.getAttribute('aria-hidden'),height:replacement.style.height};
-   return {noRows,newRow,retainedRow,replacedRow};
+   return {noRows,newRow,retainedRow,hiddenRestyledRow,restyledRow,replacedRow};
   }finally{
    window.getComputedStyle=originalStyle;
    Element.prototype.getClientRects=originalRects;
@@ -101,19 +117,20 @@ try{
   }
  });
  assert.deepEqual(refreshes.noRows,{style:0,rect:0,updated:true});
- for(const row of [refreshes.newRow,refreshes.replacedRow]){
+ for(const row of [refreshes.newRow,refreshes.replacedRow,refreshes.restyledRow]){
   assert.equal(row.rect,1);
   assert.equal(row.updated,true);
   assert.equal(row.aria,'true');
   assert.equal(row.height,'0px');
  }
- assert.equal(refreshes.retainedRow.rect,12);
- assert.equal(refreshes.retainedRow.updated,true);
- assert.equal(refreshes.retainedRow.writes,0);
+ assert.deepEqual(refreshes.retainedRow,{style:0,rect:0,updated:true,writes:0});
+ assert.deepEqual(refreshes.hiddenRestyledRow,{style:0,rect:0,updated:true,aria:null,heightPriority:'',left:'0px'});
+ assert.equal(refreshes.restyledRow.heightPriority,'important');
+ assert.equal(refreshes.restyledRow.left,'-100000px');
  assert.equal(refreshes.newRow.directHeight,'1px');
  assert.equal(refreshes.newRow.directMaxHeight,'0px');
  receipt.search_refreshes=refreshes;
- receipt.cases.push('Search refreshes skip geometry with no native row; visible rows use one pass, repeat without style writes, and recover on native replacement');
+ receipt.cases.push('Search refreshes skip geometry for retained rows and repair new, restyled or replaced rows only from the visible mount');
  assert.deepEqual(errors,[]);assert.equal(receipt.external_requests,0);receipt.passed=true;receipt.errors=errors;
  const out=process.env.HMB_POPUP_REPORT_DIR||path.join(root,'reports/popup-compact-audit-20261023');fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'asset-native-clone-isolation.json'),JSON.stringify(receipt,null,2));
  console.log(`HMB ImageAsset native clone isolation: PASS (${receipt.cases.length} Chromium cases; no editor/provider)`);

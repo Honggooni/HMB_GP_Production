@@ -602,7 +602,7 @@ try {
 }
 assert.match(
   source,
-  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false\) => \{[\s\S]*?if \(!replaceEditor && !container\.__hmbPromptShotSwitchInProgress\) \{[\s\S]*?hmbCapturePromptControlFocus\(container\);[\s\S]*?hmbRestoreSourceScroll\(container, Boolean\(container\.__hmbPromptShotSwitchInProgress\)\);\s*hmbRestorePromptControlFocus\(container\);/,
+  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false(?:, \{coldShotVisit = false\} = \{\})?\) => \{[\s\S]*?if \(!replaceEditor && !container\.__hmbPromptShotSwitchInProgress\) \{[\s\S]*?hmbCapturePromptControlFocus\(container\);[\s\S]*?hmbRestoreSourceScroll\(container, Boolean\(container\.__hmbPromptShotSwitchInProgress\)\);\s*hmbRestorePromptControlFocus\(container\);/,
   "Local remounts must preserve source scrolling and keyboard focus without capturing focus from a previous publisher.",
 );
 assert.match(

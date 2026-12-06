@@ -85,6 +85,37 @@ async def wait_until(predicate, timeout=8):
     assert predicate(), "Search worker did not finish"
 
 
+async def check_thumbnail_supersession():
+    state = state_for(225)
+    node = node_for(state)
+    entered, release = threading.Event(), threading.Event()
+    probes, events = [], []
+    node._set_thumbnail_bridge_value = events.append
+
+    def cache_lookup(signature, _driver):
+        probes.append(signature)
+        if len(probes) == 1:
+            entered.set()
+            assert release.wait(5)
+        return f"http://127.0.0.1/thumbnail/{signature}"
+
+    with patch.object(image, "_local_thumbnail_storage_driver", return_value=object()), \
+            patch.object(image, "_cached_asset_thumbnail_url", side_effect=cache_lookup):
+        node._request_catalog_search(request_for(node, state, 1, folder="CH"))
+        try:
+            await wait_until(entered.is_set)
+            node._request_catalog_search(request_for(node, state, 2, folder="BG"))
+        finally:
+            release.set()
+        await wait_until(lambda: len(events) == 1 and node._hmb_catalog_search_thread is None)
+
+    page = events[0]["state"]["catalog_page"]
+    assert page["sequence"] == 2 and page["asset_library_ids"] == expected(state["assets"], folder="BG")[:80]
+    assert len(probes) == 81 and sum(int(signature.split("-")[1]) % 2 for signature in probes) == 1
+    assets_by_id = {asset["asset_library_id"]: asset for asset in events[0]["state"]["assets"]}
+    assert all(assets_by_id[uid]["thumbnail_url"] for uid in page["asset_library_ids"])
+
+
 async def check_protocol():
     state = state_for()
     node = node_for(state)
@@ -221,6 +252,7 @@ assert owned_index.query({"source_view": "default"})["asset_library_ids"] == ["l
 assert owned_index.query({"source_view": "project", "folder": "site:partner"})["asset_library_ids"] == ["lib-2", "lib-3"]
 assert image._normalize_thumbnail_bridge({"operation": "catalog_page", "phase": "request", "source_view": "owned"})["source_view"] == "owned"
 result = asyncio.run(check_protocol())
+asyncio.run(check_thumbnail_supersession())
 
 # Stress index only: production import/scan limit stays 5,000.
 assert image.MAX_ASSETS == 5000

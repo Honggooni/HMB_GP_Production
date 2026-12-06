@@ -20,7 +20,7 @@ assert.ok([4, 50].includes(imageRows));
 let source = original;
 for (const [name, probe] of [
   ['normalize', 'export function normalizeState(input) {'],
-  ['render', 'function render(state, includeStyle = true) {'],
+  ['render', /function render\([^)]*\) \{/u],
   ['tree_patch', /export function hmbPatchPromptDashboard\([^)]*\) \{/u],
   ['fit', 'function hmbFitGroupHeightsToCenter(container, state, measuredHosts = null) {'],
   ['scroll_restore', 'function hmbRestoreSourceScrollNow(container) {'],
@@ -372,6 +372,34 @@ try {
       if(document.activeElement!==field || field.selectionStart!==index+1 || field.selectionEnd!==index+3)throw Error('Per-shot focus or caret lost '+index);
       if(field.value!==expected.get(shots[index].shot_uuid))throw Error('Focus restore changed authored text');
     }
+    const externalControl = document.createElement('input');
+    externalControl.style.cssText = 'position:fixed;top:5px;left:5px;z-index:101';
+    document.body.append(externalControl);
+    try {
+      for (const [index, afterFirstRestore] of [[4, false], [1, true]]) {
+        const tab = host.querySelector(`[data-prompt-shot="${shots[index].shot_uuid}"]`);
+        tab.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, button:0}));
+        tab.focus({preventScroll:true});
+        tab.click();
+        document.body.dispatchEvent(new MouseEvent('click', {bubbles:true}));
+        if (!host.querySelector(`[data-shot-editor="${shots[index].shot_uuid}"]`)) {
+          throw Error('The external action did not flush the requested prepared Shot');
+        }
+        if (afterFirstRestore) {
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          if (document.activeElement !== host.querySelector(`[data-text-key="${key}"]`)) {
+            throw Error('The first deferred frame did not restore the requested Shot field');
+          }
+        }
+        externalControl.focus({preventScroll:true});
+        await frames(); await frames();
+        if (document.activeElement !== externalControl) {
+          throw Error('Deferred Prompt restore overrode the latest external focus');
+        }
+      }
+    } finally {
+      externalControl.remove();
+    }
     const finalSaved=JSON.parse(JSON.stringify(latest));
     controller.cleanup();
     controller=widget.default(host,props(finalSaved));await frames();await frames();
@@ -546,9 +574,47 @@ try {
     if (!baseline) await new Promise(resolve => setTimeout(resolve, 150));
     if(publications!==cleanupPublications)throw Error('Cleanup allowed a deferred navigation publication');
     if (host.children.length || host.__hmbPromptLibraryApplyProps || host.__hmbPromptLibraryLifecycle) throw Error('Cleanup left a cached page or lifecycle behind');
+    let nativeMeasurement = false;
+    if (!baseline) {
+      const shell = document.createElement('div');
+      shell.className = 'react-flow__node';
+      shell.style.cssText = 'position:relative;width:1220px;height:1300px';
+      shell.innerHTML = '<div class="native-stack"><div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden"><div style="min-height:40px"><div><div><div data-parameter-name="HMB_UI_STATE"><div class="widget-container"></div></div></div></div></div></div></div>';
+      document.body.appendChild(shell);
+      const stack = shell.firstElementChild;
+      const layer = stack.firstElementChild;
+      const row = layer.firstElementChild;
+      const hidden = row.querySelector('.widget-container');
+      const stackStyle = stack.getAttribute('style');
+      const observedHeight = () => new Promise(resolve => {
+        const observer = new ResizeObserver(([entry]) => {
+          observer.disconnect();
+          resolve(entry.contentRect.height);
+        });
+        observer.observe(row);
+      });
+      const measurementProps = {
+        value: JSON.stringify(latest), disabled: false,
+        onChange() { throw Error('Hidden measurement published Prompt state'); },
+      };
+      const measurement = widget.default(hidden, measurementProps);
+      if (widget.default(hidden, measurementProps) !== measurement) throw Error('Hidden measurement lost its controller');
+      for (const height of [1300, 1540]) {
+        shell.style.height = `${height}px`;
+        await frames(); await frames();
+        if (await observedHeight() !== widget.hmbPromptResponsiveAvailableHeight(row)) throw Error('Native measurement row height drifted');
+        if (hidden.children.length !== 1 || hidden.querySelector('input, textarea, select, button')) throw Error('Hidden measurement mounted the full Prompt');
+        if (stack.getAttribute('style') !== stackStyle || shell.offsetHeight !== height) throw Error('Hidden measurement changed a shared host');
+      }
+      measurement.cleanup();
+      measurement.cleanup();
+      if (row.style.minHeight !== '40px' || row.style.height || hidden.children.length) throw Error('Hidden measurement left stale sizing or content');
+      shell.remove();
+      nativeMeasurement = true;
+    }
     const sorted = [...durations].sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
-    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, passed: true};
+    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, native_measurement: nativeMeasurement, passed: true};
   }, {imageRows, baseline});
   assert.deepEqual(errors, []);
   assert.equal(receipt.external_requests, 0);

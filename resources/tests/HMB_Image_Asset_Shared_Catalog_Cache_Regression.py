@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 
@@ -239,6 +239,9 @@ with tempfile.TemporaryDirectory(prefix="hmb_shared_catalog_") as temporary:
         _current_state=lambda: deepcopy(current_publication[0]),
         _publish_state=publish_selection,
     )
+    selection_publisher._publish_scanned_catalog_state = MethodType(
+        asset_library.HMBImageAssetLibrary._publish_scanned_catalog_state, selection_publisher,
+    )
     completed_selection = asset_library.HMBImageAssetLibrary._publish_completed_catalog_scan(
         selection_publisher, cached_selection, "project:verified-cache-hit"
     )
@@ -345,6 +348,9 @@ with tempfile.TemporaryDirectory(prefix="hmb_shared_catalog_") as temporary:
         _hmb_fresh_registration_scan_key="",
         _hmb_node_deleted=False,
         _publish_state=lambda payload, **_kwargs: deepcopy(payload),
+    )
+    publisher._publish_scanned_catalog_state = MethodType(
+        asset_library.HMBImageAssetLibrary._publish_scanned_catalog_state, publisher,
     )
 
     def prepare_in_worker(payload):
