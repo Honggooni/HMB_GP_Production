@@ -56,6 +56,49 @@ if (editor132 || editor133) {
   const actions = editor133 ? '_e.map(e=>ye(e)),re?' : 'ge.map(e=>ve(e)),ne?';
   assert.ok(candidate.includes('children:[hmb130ConnectionIcon(e,hmbLibrary),' + actions),
     'An empty slot was left between the header actions and the status');
+
+  const workflowStore = editor133 ? 'oO' : 'nO';
+  const engineClient = editor133 ? 'nt' : 'Nt';
+  const carrier = 'HMB_IMAGE_ASSET_THUMBNAIL_PATCH';
+  const requestStart = candidate.indexOf('function hmb132Request(');
+  const requestEnd = candidate.indexOf('\n}', requestStart) + 2;
+  const authorityStart = candidate.indexOf('function hmb132ImageAssetWorkflowReady(');
+  const authorityEnd = candidate.indexOf('function hmb130ConnectionError(', authorityStart);
+  assert.ok(requestStart >= 0 && requestEnd > requestStart && authorityStart >= 0 && authorityEnd > authorityStart);
+  const widgetStart = candidate.indexOf('h=(0,Y.useCallback)(e=>{let t=d.current;', candidate.indexOf('let hmbWidgetScope='));
+  const callbackEnd = candidate.indexOf('},[f,hmbWidgetScope]),g=', widgetStart);
+  assert.ok(widgetStart >= 0 && callbackEnd > widgetStart, 'Missing ImageAsset native change admission');
+  const callback = candidate.slice(widgetStart + 'h=(0,Y.useCallback)('.length, callbackEnd + 1);
+  const resolveChange = callback.match(/\b([\w$]+)\(e,t\.value,m\.current\)/)[1];
+  let state = {workflowId:'original', workflowReady:true, isOpeningWorkflow:false, isRestoringWorkflow:false};
+  const scope = {workflowId:'original', disposed:false};
+  const outgoing = [], widgetChanges = [], target = {};
+  const props = {current:{parameterName:carrier, onChange:value=>widgetChanges.push(value)}};
+  const change = new Function('window', workflowStore, engineClient, 'hmbWidgetScope', 'd', resolveChange, 'm', 'p',
+    candidate.slice(requestStart, requestEnd) + '\n' + candidate.slice(authorityStart, authorityEnd) +
+      `return ${callback};`)(target, {getState:()=>state}, {forWorkflow:workflowId=>({
+        request(name, payload){outgoing.push({workflowId,name,payload});return {finalized_value:payload.value};},
+      })}, scope, props, ()=>null, {}, {});
+  const value = {operation:'widget_authority'};
+  const authority = () => target.__hmbReadImageAssetAuthority0130('HMB ImageAsset Library', value, 1000, scope.workflowId);
+  for (const transition of [{workflowReady:false}, {isOpeningWorkflow:true}, {isRestoringWorkflow:true}, {workflowId:'blank'}]) {
+    const previous = state;
+    state = {...state,...transition};
+    change(value);
+    await assert.rejects(authority(), /Image library connection changed/);
+    assert.deepEqual(widgetChanges, [], 'A stale carrier must not call the native setter');
+    assert.deepEqual(outgoing, [], 'A stale authority read must not send a request');
+    state = previous;
+  }
+  scope.disposed = true;
+  change(value);
+  assert.deepEqual(widgetChanges, []);
+  scope.disposed = false;
+  change(value);
+  assert.deepEqual(widgetChanges, [value]);
+  assert.deepEqual(await authority(), value);
+  assert.deepEqual(outgoing, [{workflowId:'original', name:'SetParameterValueRequest',
+    payload:{node_name:'HMB ImageAsset Library',parameter_name:carrier,value}}]);
 }
 // Run the bundled click handler with the same outer node and inner action
 // scopes as the native toolbar. Using the fixture's node directly hides shadowing.

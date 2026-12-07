@@ -10697,7 +10697,13 @@ def _install_asset_initial_value_admission(engine: Any) -> None:
     node merely by claiming initial_setup in their JSON. The context is shared
     by this engine across module reloads, and expires even in copied contexts.
     """
-    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+    from griptape_nodes.exe_types.node_types import BaseNode
+    from griptape_nodes.retained_mode.events.parameter_events import (
+        SetParameterValueRequest,
+        SetParameterValueResultSuccess,
+    )
+    altered_state_field = SetParameterValueResultSuccess.__dataclass_fields__["altered_workflow_state"]
+    retired_result_fields = {"altered_workflow_state": False} if altered_state_field.init else {}
     manager = engine.event_manager
     mapping = getattr(manager, "_request_type_to_manager", None)
     if not isinstance(mapping, dict):
@@ -10761,8 +10767,42 @@ def _install_asset_initial_value_admission(engine: Any) -> None:
         node = lease.get("node")
         if node is not None:
             node._finish_workspace_assignment(lease)
+
+    def discard_retired_background_read(request, workflow):
+        # A request already queued by the editor can outlive its node. The SDK
+        # normally rejects it before calling a node hook. This transient,
+        # non-authoring carrier has nothing to update in the bound workflow.
+        if (request.parameter_name != THUMBNAIL_PATCH_PARAMETER or not request.node_name
+                or request.initial_setup or request.is_output
+                or request.incoming_connection_source_node_name is not None
+                or request.incoming_connection_source_parameter_name is not None or workflow is None):
+            return None
+        raw = _parse_mapping(request.value)
+        operation = raw.get("operation")
+        request_id = raw.get("request_id")
+        if (raw.get("schema") != THUMBNAIL_BRIDGE_SCHEMA
+                or type(raw.get("version")) is not int or raw["version"] != THUMBNAIL_BRIDGE_VERSION
+                or raw.get("phase") != "request"
+                or operation not in ("widget_authority", "hydrate", "catalog_probe", "catalog_page")
+                or not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128
+                or not _uuid_text(raw.get("runtime_instance_id"))):
+            return None
+        if workflow.objects.get_as_type(request.node_name, BaseNode) is not None:
+            return None
+        result = SetParameterValueResultSuccess(
+            finalized_value=None, data_type="dict",
+            result_details="Obsolete ImageAsset background request discarded.",
+            **retired_result_fields,
+        )
+        if not altered_state_field.init:
+            result.altered_workflow_state = False
+        return result
+
     if inspect.iscoroutinefunction(original) or inspect.iscoroutinefunction(getattr(original, "__call__", None)):
         async def wrapped(request, *args, **kwargs):
+            retired = discard_retired_background_read(request, kwargs.get("workflow"))
+            if retired is not None:
+                return retired
             lease = lease_for(request)
             token = context.set(lease)
             workspace = workspace_lease_for(request)
@@ -10779,6 +10819,9 @@ def _install_asset_initial_value_admission(engine: Any) -> None:
                     context.reset(token)
     else:
         def wrapped(request, *args, **kwargs):
+            retired = discard_retired_background_read(request, kwargs.get("workflow"))
+            if retired is not None:
+                return retired
             lease = lease_for(request)
             token = context.set(lease)
             workspace = workspace_lease_for(request)

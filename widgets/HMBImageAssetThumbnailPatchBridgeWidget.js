@@ -333,7 +333,7 @@ function hmbNativeUiImplementation(container, props) {
         const request = { schema: "hmb-image-asset-thumbnail-bridge", version: 1,
           operation: "widget_authority", phase: "request", runtime_instance_id: runtimeId, request_id: requestId };
         const readAuthority = container.ownerDocument?.defaultView?.__hmbReadImageAssetAuthority0130;
-        if (typeof readAuthority === "function" && pending.name) {
+        if (typeof readAuthority === "function" && pending.name && (!workflowId || typeof activeWorkflow === "function")) {
           Promise.resolve(readAuthority(pending.name, request, Math.min(IMAGE_ASSET_AUTHORITY_ATTEMPT_MS, remaining), workflowId))
             .then(value => {
               if (authority === pending && pending.requestId === requestId && isAuthorityResult(value)) register(value);

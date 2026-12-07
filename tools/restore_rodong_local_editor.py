@@ -53,12 +53,12 @@ EDITOR_1303 = EditorProfile("index-Dq4UDcw5.js",
 EDITOR_1320 = EditorProfile("index-BnKynVUp.js",
     "547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4",
     "885afee77565b37d5905fc32a09b4017c5d34d9f391e19db9ff0ff7d2a6ffebe",
-    "b594a39dbdbfdd25d6db1b378686fc970987a651dd19c8ec5fce90e5e6c089e9")
+    "59470bb06fd7f80ad5ee2467783ee1a21d7720148e186bbc5cfda09caf8329d4")
 
 EDITOR_1330 = EditorProfile("index-C7qo75yz.js",
     "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
     "6a7b428bd8475914c433ba69f8c742c0bb4777c2f8a1c171436c4a0502f5aa11",
-    "fd3fe0bfb86fd23f9446a920dd5b17d9c83a52c8892f6d47cfd4faa8f371090e")
+    "9d3a2e665ed54e22d8fc88ca1886af4ababe4878a5905a80e18090f090e81adf")
 
 
 def editor_profile(entry: bytes) -> EditorProfile:
@@ -86,8 +86,9 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
         EDITOR_1302: ("index-hmb-rodong-47015c5bf2410fd9.js", "index-hmb-rodong-043ef416b045f748.js", "index-hmb-rodong-4eb3cefceb329fd0.js", "index-hmb-rodong-e28c598a09deae8c.js", "index-hmb-rodong-730e91546587db87.js", "index-hmb-rodong-f2204a7041321be1.js", "index-hmb-rodong-d0358ae0adf48c1e.js", "index-hmb-rodong-dd0e6caaf6c8ba2a.js", "index-hmb-rodong-aa676dc047c1da0c.js", "index-hmb-rodong-a0695269fc01d4b2.js", "index-hmb-rodong-323ed9b1240414cf.js", "index-hmb-rodong-f8584e60977a7313.js", "index-hmb-rodong-a66b4418781b1f85.js", "index-hmb-rodong-ba1b96f56bc3c465.js",),
         EDITOR_1320: ("index-hmb-rodong-efdecee94766f9f5.js", "index-hmb-rodong-8b04b68b1e6fa37d.js", "index-hmb-rodong-6ac6fc46972d7868.js", "index-hmb-rodong-52999a67f660e652.js", "index-hmb-rodong-b748bbe4d795bc2a.js", "index-hmb-rodong-efb7e1f3536c7121.js", "index-hmb-rodong-4f16b1e92c478bb7.js", "index-hmb-rodong-dc78193103c07c94.js", "index-hmb-rodong-d5658420c94e0c41.js", "index-hmb-rodong-a613412b45908e2a.js", "index-hmb-rodong-119a6916510e365c.js", "index-hmb-rodong-74bc17db683bd39f.js",
                       "index-hmb-rodong-cd8e6758c89ead31.js", "index-hmb-rodong-9a3a6a07efe41529.js", "index-hmb-rodong-b8f6c9b6dfddfda8.js",
-                      "index-hmb-rodong-98ddfd8de22c1323.js"),
-        EDITOR_1330: ("index-hmb-rodong-5467ff383d8e5b3a.js", "index-hmb-rodong-46d14e13ea680cfc.js"),
+                      "index-hmb-rodong-98ddfd8de22c1323.js", "index-hmb-rodong-b594a39dbdbfdd25.js"),
+        EDITOR_1330: ("index-hmb-rodong-5467ff383d8e5b3a.js", "index-hmb-rodong-46d14e13ea680cfc.js",
+                      "index-hmb-rodong-fd3fe0bfb86fd23f.js"),
         EDITOR_1303: ("index-hmb-rodong-8222efb9b3c15cd7.js", "index-hmb-rodong-0a1390d5cab79ed8.js", "index-hmb-rodong-70c5bbe168ef614e.js", "index-hmb-rodong-26d46472a8057ac1.js", "index-hmb-rodong-7ef8c2d8e3ffe9a2.js", "index-hmb-rodong-da826b36da55d752.js", "index-hmb-rodong-3ea8a24881e664ee.js", "index-hmb-rodong-57605ad8fcf6f66e.js", "index-hmb-rodong-196484594708e896.js", "index-hmb-rodong-2ab9d9ef348e691c.js", "index-hmb-rodong-5321ea7b71a735af.js", "index-hmb-rodong-aca8b7a3768a7963.js", "index-hmb-rodong-19ffa1631d33cc31.js", "index-hmb-rodong-38cbcd43a1959b4f.js",),
     }[profile]
     for name in (overlay_name, *previous):

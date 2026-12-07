@@ -368,18 +368,32 @@ def build_0132(source: str, components: str, basket: str, *, editor_1330: bool =
     scope, live_values = ("Kt()", "$N") if editor_1330 else ("pn()", "rP")
     patch(f"let f={scope}.store({live_values}),p=",
           f"let hmbWidgetScope={scope},f=hmbWidgetScope.store({live_values}),p=")
+    patch("h=(0,Y.useCallback)(e=>{let t=d.current,{setParameterValue:n}=t",
+          "h=(0,Y.useCallback)(e=>{let t=d.current;"
+          "if(t.parameterName===`HMB_IMAGE_ASSET_THUMBNAIL_PATCH`&&"
+          f"!hmb132ImageAssetWorkflowReady({store}.getState(),hmbWidgetScope))return;"
+          "let {setParameterValue:n}=t")
+    patch("p.current&&f.getState().clearNode(p.current)},[f])",
+          "p.current&&f.getState().clearNode(p.current)},[f,hmbWidgetScope])")
     patch("return{...e,value:n,...v.length>0?{locked:S}:{},onChange:h,onLiveChange:g,setParameterValue:void 0}},[f,v,S,C,y,h,g])",
           "return{...e,value:n,...v.length>0?{locked:S}:{},onChange:h,onLiveChange:g,setParameterValue:void 0,"
-          f"hmbWorkflowId:hmbWidgetScope.workflowId,hmbIsWorkflowCurrent:()=>!hmbWidgetScope.disposed&&"
-          f"{store}.getState().workflowId===hmbWidgetScope.workflowId" + "}},[f,v,S,C,y,h,g,hmbWidgetScope])")
+          f"hmbWorkflowId:hmbWidgetScope.workflowId,hmbIsWorkflowCurrent:()=>"
+          f"hmb132ImageAssetWorkflowReady({store}.getState(),hmbWidgetScope)" + "}},[f,v,S,C,y,h,g,hmbWidgetScope])")
 
     components = replace_once(
         components, "window.__hmbReadImageAssetAuthority0130 = async (nodeName, value, timeoutMs) => {",
-        """window.__hmbImageAssetActiveWorkflow0130 = () => nO.getState().workflowId || "";
+        """function hmb132ImageAssetWorkflowReady(state, scope) {
+  return Boolean(scope.workflowId && !scope.disposed && state.workflowId === scope.workflowId
+    && state.workflowReady && !state.isOpeningWorkflow && !state.isRestoringWorkflow);
+}
+window.__hmbImageAssetActiveWorkflow0130 = () => nO.getState().workflowId || "";
 window.__hmbReadImageAssetAuthority0130 = async (nodeName, value, timeoutMs, workflowId) => {
-  const currentWorkflow = window.__hmbImageAssetActiveWorkflow0130();
-  if (!workflowId || currentWorkflow !== workflowId) throw new Error("Image library connection changed.");""",
+  if (!hmb132ImageAssetWorkflowReady(nO.getState(), {workflowId})) {
+    throw new Error("Image library connection changed.");
+  }""",
     )
+    components = replace_once(components, "  }, {timeoutMs});\n  return result.finalized_value;",
+                              "  }, {timeoutMs}, workflowId);\n  return result.finalized_value;")
     # 0.132 routes workflow operations by open_workflow_id. Keep engine-only
     # startup prewarm available before the first workflow has been opened.
     components = components.replace("yn.request(", "hmb132Request(").replace("yn.getSessionId?.()", "Nt.getSessionId()")
@@ -422,8 +436,8 @@ function Le(fields) {
     return hmb132ListWorkflows(fields);
   });
 }
-function hmb132Request(type, payload, options) {
-  const id = nO.getState().workflowId;
+function hmb132Request(type, payload, options, workflowId = null) {
+  const id = workflowId ?? nO.getState().workflowId;
   if (id) return Nt.forWorkflow(id).request(type, payload, options);
   if (type === "HMBShotBasketRequest" && payload.action === "status" && payload.payload?.prewarm) {
     return Nt.request(type, payload, options);

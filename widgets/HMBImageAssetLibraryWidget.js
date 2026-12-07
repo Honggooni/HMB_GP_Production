@@ -10282,10 +10282,12 @@ function hmbNativeUiImplementation(container, props) {
             const readAuthority = container.ownerDocument?.defaultView?.__hmbReadImageAssetAuthority0130;
             const bridge = currentBridge
               || imageAssetBridgeForNode(container,imageAssetThumbnailRuntimeId(state));
-            if (!(typeof readAuthority === "function" && owner && nodeName) && typeof bridge?.queryWidgetLease !== "function") return;
+            const canReadDirectly = typeof readAuthority === "function" && owner && nodeName
+              && (!workflowId || typeof activeWorkflow === "function");
+            if (!canReadDirectly && typeof bridge?.queryWidgetLease !== "function") return;
             pending.querying = true;
             const requestId = `widget-authority-recovery-${newImageAssetUuid()}`;
-            const read = typeof readAuthority === "function" && owner && nodeName
+            const read = canReadDirectly
               ? Promise.resolve().then(() => {
                 if (!owned()) throw new Error("Image library connection changed.");
                 return readAuthority(nodeName, {

@@ -1,6 +1,7 @@
 """Exercise editor-style request envelopes against the installed multi-workflow SDK."""
 import asyncio
 from contextlib import ExitStack, nullcontext
+from copy import deepcopy
 import importlib
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
@@ -410,6 +412,92 @@ async def check_basket_envelopes(engine, send, projects):
         print("HMB_CONNECTED_TAB_CLOSE=PASS unsaved, saved, failed-close, sibling, direct protection, reopen, fresh basket")
 
 
+async def check_stale_asset_bridge_after_additive_open(engine, send, project_root):
+    import HMBImageAssetLibrary as images
+    from griptape_nodes.retained_mode.events.context_events import OpenWorkflowRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+
+    original = await send(OpenWorkflowRequest(display_name="Original Asset Bridge",
+        working_directory=str(project_root), create_flow=True))
+    assert original.succeeded(), original.result_details
+    original_id = original.open_workflow.workflow_id
+    original_runtime = engine.open_workflows.get(original_id)
+    name = "Asset Bridge for New Workflow"
+    created = await send(CreateNodeRequest(node_type="HMBImageAssetLibrary", node_name=name,
+        specific_library_name=images.WIDGET_LIBRARY_NAME, create_error_proxy_on_failure=False), original_id)
+    assert created.succeeded(), created.result_details
+    node = engine.node_manager.get_node_by_name_in(original_runtime, name)
+    assert type(node) is images.HMBImageAssetLibrary
+    carrier = node.get_parameter_value(images.THUMBNAIL_PATCH_PARAMETER)
+
+    blank = await send(OpenWorkflowRequest(display_name="Blank Asset Bridge",
+        working_directory=str(project_root), create_flow=True), original_id)
+    assert blank.succeeded() and blank.open_workflow.workflow_id != original_id, blank.result_details
+    blank_id = blank.open_workflow.workflow_id
+    blank_runtime = engine.open_workflows.get(blank_id)
+    assert not blank_runtime.top_level_flow().nodes
+    original_state = deepcopy(node.get_parameter_value(images.WIDGET_STATE_PARAMETER))
+    original_carrier = deepcopy(carrier)
+    original_dirty = original_runtime.has_unsaved_changes
+    blank_dirty = blank_runtime.has_unsaved_changes
+
+    def bridge_request(operation, fields=None):
+        return {"schema": images.THUMBNAIL_BRIDGE_SCHEMA, "version": images.THUMBNAIL_BRIDGE_VERSION,
+            "phase": "request", "operation": operation, "request_id": str(uuid4()),
+            "runtime_instance_id": carrier["runtime_instance_id"],
+            images.WIDGET_RUNTIME_LEASE_KEY: carrier[images.WIDGET_RUNTIME_LEASE_KEY], **(fields or {})}
+
+    async def set_value(value, *, workflow_id=blank_id, parameter_name=images.THUMBNAIL_PATCH_PARAMETER, **kwargs):
+        return await send(SetParameterValueRequest(node_name=name, parameter_name=parameter_name,
+            value=value, **kwargs), workflow_id)
+
+    project = {"project_uid": "fixture-project", "manifest_signature": "manifest-revision", "scan_revision": 1}
+    operations = {
+        "widget_authority": {},
+        "hydrate": {**project, "asset_library_ids": ["fixture-image"]},
+        "catalog_probe": {**project, "project_root": project_root.as_posix(), "probe_kind": "manifest"},
+        "catalog_page": {**project, "session_id": str(uuid4()), "sequence": 1, "offset": 0, "limit": 80},
+    }
+    for operation, fields in operations.items():
+        dropped = await set_value(bridge_request(operation, fields))
+        assert dropped.succeeded() and not dropped.altered_workflow_state, (operation, dropped.result_details)
+        assert dropped.finalized_value is None, operation
+
+    authored_or_malformed = (
+        (bridge_request("cgt_confirm", {"session_id": str(uuid4()), "project_identity": "fixture"}), {}),
+        (bridge_request("cgt_cancel", {"session_id": str(uuid4())}), {}),
+        (bridge_request("widget_authority", {"schema": images.IMAGE_ASSET_CANVAS_LOAD_SCHEMA}), {}),
+        (bridge_request("widget_authority", {"phase": "result"}), {}),
+        (bridge_request("widget_authority", {"version": True}), {}),
+        (bridge_request("widget_authority", {"request_id": ""}), {}),
+        (bridge_request("widget_authority", {"request_id": "x" * 129}), {}),
+        (bridge_request("widget_authority", {"runtime_instance_id": ""}), {}),
+        (bridge_request("widget_authority"), {"initial_setup": True}),
+        (bridge_request("widget_authority"), {"is_output": True}),
+        (bridge_request("widget_authority"), {"incoming_connection_source_node_name": "Missing Source",
+          "incoming_connection_source_parameter_name": "source"}),
+        (bridge_request("widget_authority"), {"incoming_connection_source_parameter_name": "source"}),
+        (original_state, {"parameter_name": images.WIDGET_STATE_PARAMETER}),
+    )
+    for value, options in authored_or_malformed:
+        denied = await set_value(value, **options)
+        assert denied.failed() and "no such Node could be found" in str(denied.result_details), denied.result_details
+
+    assert blank_runtime.has_unsaved_changes == blank_dirty and not blank_runtime.top_level_flow().nodes
+    assert engine.node_manager.get_node_by_name_in(original_runtime, name) is node
+    assert original_runtime.has_unsaved_changes == original_dirty
+    assert node.get_parameter_value(images.WIDGET_STATE_PARAMETER) == original_state
+    assert node.get_parameter_value(images.THUMBNAIL_PATCH_PARAMETER) == original_carrier
+
+    with patch.object(node, "_reply_to_widget_authority") as reply:
+        valid = await set_value(bridge_request("widget_authority"), workflow_id=original_id)
+        assert valid.succeeded(), valid.result_details
+        reply.assert_called_once()
+
+    print("HMB_STALE_ASSET_BRIDGE=PASS read-only blank tab, missing-node errors, real owner routing")
+
+
 async def exercise(engine, patches):
     import _hmb_project
     import _hmb_library_bootstrap as bootstrap
@@ -539,6 +627,7 @@ async def exercise(engine, patches):
         deletion = await send(DeleteNodeRequest(node_name=generator.name), a)
         assert deletion.failed() and "[HMB_LIBRARY_CONFIRM_REQUIRED]" in str(deletion.result_details), deletion.result_details
     assert engine.node_manager.get_node_by_name_in(engine.open_workflows.get(a), generator.name) is generator
+    await check_stale_asset_bridge_after_additive_open(engine, send, projects)
     print(json.dumps({"created_nodes": list(nodes), "executed_offline": list(run_names),
                       "same_names_isolated": True, "offline_draft_final_posts": 1, "offline_bound_shot_posts": 1,
                       "native_model_choices": list(native._model_access.model_choices),
