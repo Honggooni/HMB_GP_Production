@@ -92,7 +92,7 @@ class Fixture:
         self.git("config", "commit.gpgsign", "false")
         self.git("config", "core.autocrlf", "true")
         write_file(self.library / ".gitignore", b"cache/\n")
-        self.old_bytes = b'{"name":"HMB_GP_Production","metadata":{"library_version":"1.0.35"}}\n'
+        self.old_bytes = b'{"name":"HMB_GP_Production","metadata":{"library_version":"1.0.31"}}\n'
         self.new_bytes = b'{"name":"HMB_GP_Production","metadata":{"library_version":"1.0.37"}}\n'
         write_file(self.library / NAME, self.old_bytes)
         binary_name = "runtime.bin"
@@ -154,14 +154,14 @@ class Fixture:
         profile = self.profile(version)
         return {**profile, "compiled_overlay_sha256": profile["overlay_sha256"]}
 
-    def run(self, package=None):
+    def run(self, package=None, *, repair_registration=False):
         with (patch.dict(os.environ, LOCALAPPDATA=str(self.local), GTN_ENGINE_CONFIG_DIR=str(self.config.parent)),
               patch.object(update, "inspect_candidate", side_effect=self.inspect),
               patch.object(update, "standard_identity", return_value=self.standard_proof),
               patch.object(update.host, "__file__", str(self.helper)),
               patch.object(update.host, "ensure_desktop_closed")):
             return update.apply(self.approval, self.manifest, self.library, self.current, self.program_data,
-                                self.standard, desktop_package=package)
+                                self.standard, desktop_package=package, repair_registration=repair_registration)
 
     def desktop(self):
         return update.recovery._stock_version(self.current / "sq.version")
@@ -243,6 +243,53 @@ class ManagedTeamUpdate(unittest.TestCase):
         second = fixture.run()
         self.assertEqual(second["hmb_registration"]["status"], "already_registered")
         self.assertEqual(fixture.config.read_bytes(), registered)
+
+    def test_registration_only_restores_approved_files_without_git_or_desktop_changes(self):
+        fixture = self.sandbox(installed=CAP)
+        fixture.git("switch", "--detach", fixture.new)
+        git_metadata = fixture.library.with_name("git-metadata")
+        (fixture.library / ".git").rename(git_metadata)
+        with patch.object(update, "_git", side_effect=AssertionError("Unexpected Git access")):
+            result = fixture.run(repair_registration=True)
+            self.assertEqual(result["status"], "hmb_registration_checked")
+            self.assertEqual(result["hmb_registration"]["status"], "restored")
+            self.assert_registration_restored(fixture)
+            config = fixture.config.read_bytes()
+            again = fixture.run(repair_registration=True)
+            self.assertEqual(again["hmb_registration"]["status"], "already_registered")
+            self.assertEqual(fixture.config.read_bytes(), config)
+        self.assertTrue(git_metadata.is_dir())
+        self.assertTrue(fixture.pending.is_file())
+        self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), f"stock {CAP}".encode())
+
+    def test_registration_only_rejects_unapproved_runtime_bytes(self):
+        fixture = self.sandbox(installed=CAP)
+        fixture.git("switch", "--detach", fixture.new)
+        (fixture.library / "runtime.bin").write_bytes(b"changed runtime")
+        with self.assertRaisesRegex(ValueError, "Team runtime content differs.*runtime.bin"):
+            fixture.run(repair_registration=True)
+        self.assertEqual(fixture.config.read_bytes(), fixture.config_before)
+        self.assertTrue(fixture.pending.is_file())
+
+    def test_failed_old_registered_checkout_uses_the_approved_update(self):
+        fixture = self.sandbox()
+        fixture.git("tag", "v1.0.31", fixture.old)
+        fixture.git("switch", "--detach", "v1.0.31")
+        startup = fixture.config_value["app_events"]["on_app_initialization_complete"]
+        startup["libraries_to_register"].append(str(fixture.library / NAME))
+        old_config = json.dumps(fixture.config_value).encode()
+        fixture.config.write_bytes(old_config)
+        with self.assertRaisesRegex(ValueError, "Team runtime content differs.*griptape-nodes-library.json"):
+            fixture.run(repair_registration=True)
+        self.assertEqual(fixture.head(), fixture.old)
+        self.assertEqual(fixture.config.read_bytes(), old_config)
+        result = fixture.run()
+        self.assertEqual(fixture.head(), fixture.new)
+        self.assertEqual(result["hmb_registration"]["status"], "already_registered")
+        self.assertEqual(fixture.config.read_bytes(), old_config)
+        self.assertEqual(fixture.workflow.read_bytes(), b"existing use")
+        self.assertEqual(fixture.desktop(), OLD)
+        self.assertEqual(fixture.git("rev-parse", "v1.0.31").decode().strip(), fixture.old)
 
     def test_invalid_registration_config_rolls_back_hmb_only_update(self):
         fixture = self.sandbox()

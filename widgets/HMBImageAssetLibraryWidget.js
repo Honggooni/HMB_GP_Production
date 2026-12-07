@@ -9864,6 +9864,15 @@ function hmbNativeUiImplementation(container, props) {
   hmbAttachImageAssetRegistryContainer(container);
   container.setAttribute?.("data-hmb-node-delete-protected", "true");
   props = hmbUpdateImageAssetPropsReference({}, props);
+  const document = container.ownerDocument;
+  const activeWorkflow = document?.defaultView?.__hmbImageAssetActiveWorkflow0130;
+  const selectedWorkflow = () => document?.querySelector?.('[role="tab"][aria-selected="true"][data-workflow-id]')
+    ?.getAttribute("data-workflow-id") || "";
+  const workflowId = clean(props.hmbWorkflowId || selectedWorkflow() || activeWorkflow?.());
+  const workflowIsCurrent = () => {
+    if (typeof props.hmbIsWorkflowCurrent === "function" && !props.hmbIsWorkflowCurrent()) return false;
+    return (typeof activeWorkflow === "function" ? activeWorkflow() : selectedWorkflow()) === workflowId;
+  };
   const rememberNodeInternalsUpdater = (candidate = {}) => {
     container.__hmbImageAssetNativeNodeName = clean(candidate.nodeName);
     const updater = candidate?.updateNodeInternals
@@ -10220,7 +10229,7 @@ function hmbNativeUiImplementation(container, props) {
           const owner = container.closest?.(".react-flow__node");
           const nodeName = clean(owner?.getAttribute?.("data-id") || container.__hmbImageAssetNativeNodeName);
           const pending = leaseTransition = {props:nextProps, lease:incomingLease, runtime, attempt:0, querying:false, failed:false};
-          const owned = () => !leaseDisposed && leaseTransition === pending && container.isConnected !== false
+          const owned = () => !leaseDisposed && leaseTransition === pending && container.isConnected !== false && workflowIsCurrent()
             && container.closest?.(".react-flow__node") === owner
             && clean(owner?.getAttribute?.("data-id") || container.__hmbImageAssetNativeNodeName) === nodeName;
           const root = container.querySelector?.(".hmb-image-assets");
@@ -10277,10 +10286,13 @@ function hmbNativeUiImplementation(container, props) {
             pending.querying = true;
             const requestId = `widget-authority-recovery-${newImageAssetUuid()}`;
             const read = typeof readAuthority === "function" && owner && nodeName
-              ? Promise.resolve().then(() => readAuthority(nodeName, {
-                schema:"hmb-image-asset-thumbnail-bridge",version:1,operation:"widget_authority",phase:"request",
-                runtime_instance_id:runtime,request_id:requestId,include_view:true,
-              }, 4000)).then(snapshot => {
+              ? Promise.resolve().then(() => {
+                if (!owned()) throw new Error("Image library connection changed.");
+                return readAuthority(nodeName, {
+                  schema:"hmb-image-asset-thumbnail-bridge",version:1,operation:"widget_authority",phase:"request",
+                  runtime_instance_id:runtime,request_id:requestId,include_view:true,
+                }, 4000, workflowId);
+              }).then(snapshot => {
                 if (snapshot?.schema !== "hmb-image-asset-thumbnail-bridge" || snapshot.version !== 1
                     || snapshot.operation !== "widget_authority" || snapshot.phase !== "result"
                     || snapshot.request_id !== requestId || snapshot.request_runtime_instance_id !== runtime

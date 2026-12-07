@@ -156,6 +156,14 @@ def _verify_git_runtime(library: Path, commit: str, inventory: dict) -> None:
             raise ValueError("The approved Team commit is absent or incomplete in the local Git objects.")
 
 
+def _verify_installed_runtime(library: Path, inventory: dict) -> None:
+    for name, row in inventory.items():
+        path = library / name
+        recovery._path_info(path)
+        with path.open("rb") as file:
+            _verify_runtime_file(name, file, row)
+
+
 @contextmanager
 def _switch_hmb(library: Path, old: str, commit: str, inventory: dict):
     if _clean_git_head(library) != old:
@@ -167,11 +175,7 @@ def _switch_hmb(library: Path, old: str, commit: str, inventory: dict):
             switched = True
         if _clean_git_head(library) != commit:
             raise ValueError("Git did not select the approved Team commit.")
-        for name, row in inventory.items():
-            path = library / name
-            recovery._path_info(path)
-            with path.open("rb") as file:
-                _verify_runtime_file(name, file, row)
+        _verify_installed_runtime(library, inventory)
         yield
     except BaseException:
         if switched:
@@ -235,7 +239,9 @@ def _stage_official_package(package: Path, gold: Path, target: dict) -> dict[str
 
 
 def apply(approval: dict, manifest: Path, library: Path, current: Path, program_data: Path, standard: Path,
-          *, desktop_package: Path | None = None) -> dict:
+          *, desktop_package: Path | None = None, repair_registration: bool = False) -> dict:
+    if repair_registration and desktop_package is not None:
+        raise ValueError("Registration repair cannot change the installed Desktop package.")
     release = approval["release"]
     profiles = approval["profiles"]
     target = profiles["candidate_latest"]
@@ -262,11 +268,22 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
         raise ValueError("The installed Standard library differs from the Local-approved Team pair.")
     before = _profile_at(current, profiles)
     commit = release["team_commit"]
+    inventory = _runtime_inventory(manifest, release)
+    manifest_record = inventory["griptape-nodes-library.json"]
+    if repair_registration:
+        with recovery._exclusive_recovery(current.parent):
+            host.ensure_desktop_closed()
+            _require_machine_hold(program_data)
+            if _profile_at(current, profiles) != before or standard_identity(standard) != approval["standard"]:
+                raise ValueError("Desktop or Standard changed while Team registration repair was being staged.")
+            _verify_installed_runtime(library, inventory)
+            with _restore_registration(library, manifest_record) as registration:
+                return {"status": "hmb_registration_checked", "hmb_registration": registration,
+                        "desktop": installed_version, "max_team_desktop_version": target["desktop_version"],
+                        "team_version": release["team_version"], "approved_git_commit": commit}
     old = _clean_git_head(library)
     _git(library, "merge-base", "--is-ancestor", old, commit)
-    inventory = _runtime_inventory(manifest, release)
     _verify_git_runtime(library, commit, inventory)
-    manifest_record = inventory["griptape-nodes-library.json"]
     change_desktop = desktop_package is not None and before != target
     if desktop_package is not None:
         recovery._path_info(desktop_package)
@@ -336,7 +353,10 @@ def main() -> None:
     parser.add_argument("--team-manifest", required=True, type=Path)
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--standard", required=True, type=Path)
-    parser.add_argument("--desktop-package", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--desktop-package", type=Path)
+    mode.add_argument("--repair-registration", action="store_true",
+                      help="Restore a missing startup entry for an already-approved HMB installation.")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("The managed Team updater supports Windows only.")
@@ -344,7 +364,8 @@ def main() -> None:
     approval = load_team_compatibility(args.approval.absolute(), args.approval_sha256)
     result = apply(approval, args.team_manifest.absolute(), args.library.absolute(), current,
                    Path(os.environ["ProgramData"]).absolute(), args.standard.absolute(),
-                   desktop_package=args.desktop_package.absolute() if args.desktop_package else None)
+                   desktop_package=args.desktop_package.absolute() if args.desktop_package else None,
+                   repair_registration=args.repair_registration)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] == "compatibility_review_needed":
         from ctypes import windll

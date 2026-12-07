@@ -266,6 +266,18 @@ function hmbNativeUiImplementation(container, props) {
   let deliveredResultKey = "";
   const token = `hmb-image-thumbnail-bridge-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const registry = bridgeRegistry();
+  const document = container.ownerDocument;
+  const selectedWorkflow = () => document?.querySelector?.('[role="tab"][aria-selected="true"][data-workflow-id]')
+    ?.getAttribute("data-workflow-id") || "";
+  const activeWorkflow = document?.defaultView?.__hmbImageAssetActiveWorkflow0130;
+  const workflowId = clean(latestProps.hmbWorkflowId || selectedWorkflow() || activeWorkflow?.());
+  const workflowIsCurrent = () => {
+    if (disposed || container.isConnected === false) return false;
+    if (typeof latestProps.hmbIsWorkflowCurrent === "function" && !latestProps.hmbIsWorkflowCurrent()) return false;
+    if (!workflowId) return !selectedWorkflow() && !activeWorkflow?.();
+    return (typeof activeWorkflow === "function" ? activeWorkflow() : selectedWorkflow()) === workflowId
+      && container.closest?.(".react-flow__node")?.isConnected === true;
+  };
   const currentScope = () => {
     const root = container.closest?.(".react-flow__node") || null;
     return {root, name:clean(root?.getAttribute?.("data-id") || latestProps?.nodeName)};
@@ -292,7 +304,7 @@ function hmbNativeUiImplementation(container, props) {
   const queryWidgetLease = () => {
     refreshScope();
     if (latestProps.disabled) return Promise.reject(authorityError("locked"));
-    if (disposed || container.isConnected === false || registry?.get(runtimeId)?.bridgeOwners?.get(token)?.container !== container
+    if (!workflowIsCurrent() || registry?.get(runtimeId)?.bridgeOwners?.get(token)?.container !== container
         || typeof latestProps?.onChange !== "function") return Promise.reject(new Error("Image library connection is unavailable."));
     if (authority) return authority.promise;
     let resolve, reject;
@@ -308,7 +320,7 @@ function hmbNativeUiImplementation(container, props) {
       refreshScope();
       if(authority!==pending)return;
       if (latestProps.disabled) { fail(authorityError("locked")); return; }
-      if(disposed||container.isConnected===false||scopeRoot!==pending.root||scopeName!==pending.name||runtimeId!==pending.runtime
+      if(!workflowIsCurrent()||scopeRoot!==pending.root||scopeName!==pending.name||runtimeId!==pending.runtime
         ||registry?.get(runtimeId)?.bridgeOwners?.get(token)?.container!==container){fail(new Error("Image library connection changed."));return;}
       clearTimeout(pending.timer);pending.attempts+=1;
       const requestId=pending.requestId=`widget-authority-${token}-${++authoritySequence}`;
@@ -322,7 +334,7 @@ function hmbNativeUiImplementation(container, props) {
           operation: "widget_authority", phase: "request", runtime_instance_id: runtimeId, request_id: requestId };
         const readAuthority = container.ownerDocument?.defaultView?.__hmbReadImageAssetAuthority0130;
         if (typeof readAuthority === "function" && pending.name) {
-          Promise.resolve(readAuthority(pending.name, request, Math.min(IMAGE_ASSET_AUTHORITY_ATTEMPT_MS, remaining)))
+          Promise.resolve(readAuthority(pending.name, request, Math.min(IMAGE_ASSET_AUTHORITY_ATTEMPT_MS, remaining), workflowId))
             .then(value => {
               if (authority === pending && pending.requestId === requestId && isAuthorityResult(value)) register(value);
             })
@@ -339,7 +351,7 @@ function hmbNativeUiImplementation(container, props) {
   };
 
   const dispatch = (rawRequest) => {
-    if (disposed) throw new Error("This image bridge is no longer mounted.");
+    if (!workflowIsCurrent()) throw new Error("Image library connection changed.");
     if (typeof latestProps?.onChange !== "function") {
       throw new Error("HMB image thumbnail bridge did not receive props.onChange.");
     }
@@ -422,7 +434,7 @@ function hmbNativeUiImplementation(container, props) {
     const responseRuntime = clean(value?.runtime_instance_id);
     const requestRuntime = clean(value?.request_runtime_instance_id);
     const lease = clean(value?.widget_runtime_lease);
-    if (!pending || !pending.requestId || latestProps.disabled || container.isConnected === false
+    if (!pending || !pending.requestId || latestProps.disabled || !workflowIsCurrent()
         || registry?.get(runtimeId)?.bridgeOwners?.get(token)?.container !== container || pending.root !== scopeRoot
         || pending.name !== scopeName || clean(value.request_id) !== pending.requestId
         || clean(value.canonical_node_name) !== pending.name || !isRuntimeId(lease)

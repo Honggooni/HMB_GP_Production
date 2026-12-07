@@ -362,6 +362,24 @@ def build_0132(source: str, components: str, basket: str, *, editor_1330: bool =
         nonlocal source
         source = replace_once(source, old, new)
 
+    # WidgetLoader's provider owns the request envelope. A previous tab can
+    # remain mounted briefly after the active workflow store has switched.
+    store = "oO" if editor_1330 else "nO"
+    scope, live_values = ("Kt()", "$N") if editor_1330 else ("pn()", "rP")
+    patch(f"let f={scope}.store({live_values}),p=",
+          f"let hmbWidgetScope={scope},f=hmbWidgetScope.store({live_values}),p=")
+    patch("return{...e,value:n,...v.length>0?{locked:S}:{},onChange:h,onLiveChange:g,setParameterValue:void 0}},[f,v,S,C,y,h,g])",
+          "return{...e,value:n,...v.length>0?{locked:S}:{},onChange:h,onLiveChange:g,setParameterValue:void 0,"
+          f"hmbWorkflowId:hmbWidgetScope.workflowId,hmbIsWorkflowCurrent:()=>!hmbWidgetScope.disposed&&"
+          f"{store}.getState().workflowId===hmbWidgetScope.workflowId" + "}},[f,v,S,C,y,h,g,hmbWidgetScope])")
+
+    components = replace_once(
+        components, "window.__hmbReadImageAssetAuthority0130 = async (nodeName, value, timeoutMs) => {",
+        """window.__hmbImageAssetActiveWorkflow0130 = () => nO.getState().workflowId || "";
+window.__hmbReadImageAssetAuthority0130 = async (nodeName, value, timeoutMs, workflowId) => {
+  const currentWorkflow = window.__hmbImageAssetActiveWorkflow0130();
+  if (!workflowId || currentWorkflow !== workflowId) throw new Error("Image library connection changed.");""",
+    )
     # 0.132 routes workflow operations by open_workflow_id. Keep engine-only
     # startup prewarm available before the first workflow has been opened.
     components = components.replace("yn.request(", "hmb132Request(").replace("yn.getSessionId?.()", "Nt.getSessionId()")

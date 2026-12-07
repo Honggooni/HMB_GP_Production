@@ -29,7 +29,110 @@ mountBridge('a','visible');mountBridge('b','measurement');mountBridge('c','foote
 window.send=id=>registry().get(id||runtime).dispatch({schema:'hmb-image-asset-thumbnail-bridge',operation:'cgt_cancel',phase:'request',runtime_instance_id:id||runtime,request_id:crypto.randomUUID(),session_id:crypto.randomUUID(),project_identity:''});
 window.ready=true;
 </script>`;
-const server=http.createServer((req,res)=>{res.setHeader('Content-Type',sources[req.url]?'text/javascript':'text/html');res.end(sources[req.url]||html);});
+const workflowHtml=`<!doctype html><meta charset="utf-8">
+<nav>
+ <button role="tab" data-workflow-id="original" aria-selected="true">Original workflow</button>
+ <button role="tab" data-workflow-id="blank" aria-selected="false">Blank workflow</button>
+ <button role="tab" data-workflow-id="sibling" aria-selected="false">Sibling workflow</button>
+</nav>
+<article class="react-flow__node" data-id="Same Asset" id="original"><div id="original-bridge"></div></article>
+<article class="react-flow__node" data-id="Same Asset" id="sibling"><div id="sibling-bridge"></div></article>
+<script type="module">
+import bridge,{hmbImageAssetThumbnailPatchBridgeRegistry as registry} from '/bridge.js';
+const native = new URLSearchParams(location.search).has('native');
+const runtimeId = crypto.randomUUID();
+const requests = [];
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+let activeWorkflow = 'original';
+if (native) window.__hmbImageAssetActiveWorkflow0130 = () => activeWorkflow;
+
+const mount = workflowId => bridge(document.getElementById(workflowId + '-bridge'), {
+ value: {schema:'hmb-image-asset-thumbnail-bridge',version:1,runtime_instance_id:runtimeId},
+ ...(native ? {hmbWorkflowId:workflowId,hmbIsWorkflowCurrent:() => activeWorkflow === workflowId} : {}),
+ onChange: request => requests.push({owner:workflowId,operation:request.operation}),
+});
+const owner = workflowId => registry().get(runtimeId)?.forNode('Same Asset',document.getElementById(workflowId));
+const select = workflowId => {
+ activeWorkflow = workflowId;
+ // A native switch can change its store before the tab DOM updates.
+ if (!native) for (const tab of tabs) tab.setAttribute('aria-selected',String(tab.dataset.workflowId === workflowId));
+};
+const hydrate = transport => transport.dispatch({
+ operation:'hydrate',runtime_instance_id:runtimeId,request_id:crypto.randomUUID(),
+ project_uid:'fixture-project',manifest_signature:'fixture-revision',asset_library_ids:['fixture-asset'],
+});
+const original = mount('original');
+window.workflowOwner = {mount,owner,select,hydrate,original,requests};
+</script>`;
+
+async function checkWorkflowOwnership(browser, address, scope) {
+ const page = await browser.newPage();
+ const errors = [];
+ page.on('pageerror',error => errors.push(error.message));
+ const verify = (actual, expected, message) => assert.deepEqual(actual,expected,scope + ' · ' + message);
+ try {
+  await page.route('**/*',route => route.request().url().startsWith(address + '/') ? route.continue() : route.abort());
+  await page.clock.install({time:new Date(0)});
+  await page.goto(address + '/workflow-owner.html' + (scope === 'native' ? '?native' : ''));
+  await page.waitForFunction(() => window.workflowOwner);
+  const blank = await page.evaluate(async () => {
+   const fixture = window.workflowOwner;
+   const original = fixture.originalOwner = fixture.owner('original');
+   fixture.hydrate(original);
+   fixture.pendingRead = original.queryWidgetLease().then(() => 'resolved',() => 'rejected');
+   fixture.select('blank');
+   let hydrateBlocked = false;
+   try { fixture.hydrate(original); } catch { hydrateBlocked = true; }
+   const inactiveRead = original.queryWidgetLease().then(() => 'resolved',() => 'rejected');
+   return {
+    stillMounted:document.getElementById('original-bridge').isConnected,
+    hydrateBlocked,
+    inactiveRead:await inactiveRead,
+    requests:fixture.requests.slice(),
+   };
+  });
+  const originalRequests = [
+   {owner:'original',operation:'hydrate'},
+   {owner:'original',operation:'widget_authority'},
+  ];
+  verify(blank,{stillMounted:true,hydrateBlocked:true,inactiveRead:'rejected',requests:originalRequests},
+   'a mounted bridge cannot send an operation while a blank workflow is active');
+  await page.clock.runFor(10_100);
+  verify(await page.evaluate(async () => ({
+   pendingRead:await window.workflowOwner.pendingRead,requests:window.workflowOwner.requests,
+  })),{pendingRead:'rejected',requests:originalRequests},'an in-flight authority read cannot retry after switching');
+
+  const sibling = await page.evaluate(async () => {
+   const fixture = window.workflowOwner;
+   fixture.select('sibling');
+   fixture.sibling = fixture.mount('sibling');
+   let hydrateBlocked = false;
+   try { fixture.hydrate(fixture.originalOwner); } catch { hydrateBlocked = true; }
+   const inactiveRead = await fixture.originalOwner.queryWidgetLease().then(() => 'resolved',() => 'rejected');
+   fixture.hydrate(fixture.owner('sibling'));
+   return {hydrateBlocked,inactiveRead,requests:fixture.requests.slice()};
+  });
+  const siblingRequests = [...originalRequests,{owner:'sibling',operation:'hydrate'}];
+  verify(sibling,{hydrateBlocked:true,inactiveRead:'rejected',requests:siblingRequests},
+   'a same-name node with the same runtime receives only its own workflow requests');
+  verify(await page.evaluate(() => {
+   const fixture = window.workflowOwner;
+   fixture.select('original');
+   fixture.hydrate(fixture.owner('original'));
+   fixture.sibling.cleanup();
+   fixture.original.cleanup();
+   return fixture.requests;
+  }),[...siblingRequests,{owner:'original',operation:'hydrate'}],'switching back routes normally through the original mount');
+  verify(errors,[],'the browser recorded no unexpected errors');
+  return 5;
+ } finally { await page.close(); }
+}
+
+const server=http.createServer((req,res)=>{
+ const pathname = new URL(req.url,'http://127.0.0.1').pathname;
+ res.setHeader('Content-Type',sources[pathname]?'text/javascript':'text/html');
+ res.end(sources[pathname] || (pathname === '/workflow-owner.html' ? workflowHtml : html));
+});
 await listenBrowserSafeLoopback(server);let browser,checks=0;
 try{
  browser=await playwright.chromium.launch({executablePath:nativeTestBrowserPath(),headless:true});
@@ -71,5 +174,7 @@ try{
  await page.evaluate(()=>{handles.a.cleanup();assetHandle.cleanup();});
  assert.equal(await page.evaluate(()=>Array.from(registry().values()).some(entry=>entry.dispatch)),false);checks++;
  assert.deepEqual(errors,[]);checks++;
+ const address = 'http://127.0.0.1:' + server.address().port;
+ for (const scope of ['native','stock']) checks += await checkWorkflowOwnership(browser,address,scope);
  console.log(JSON.stringify({test:'HMB_Image_Asset_Thumbnail_Bridge_Owner_Regression',status:'PASS',checks,scope:'Actual Asset CGT dialog and bridge modules in isolated Chrome; no SDK/app/account/server calls',external_calls:0,paid_calls:0}));
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
