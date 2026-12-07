@@ -3977,6 +3977,13 @@ def require_registered_render_image(value: Any, *, project_id: str, project_root
         except (OSError, RuntimeError, ValueError):
             pass  # A disconnected root must not hide another verified registration.
 
+    # The project resolver keeps the workstation's P: spelling. Linked site
+    # identities, however, are verified against their physical folder.
+    try:
+        physical_source = (resolved.resolve(strict=True)
+                           if resolved.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)) else resolved)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(_REGISTERED_IMAGE_REQUIRED) from exc
     with image_execution_workspace():
         for root in roots or (None,):
             try:
@@ -3990,13 +3997,18 @@ def require_registered_render_image(value: Any, *, project_id: str, project_root
                 continue
             for link in settings["links"]:
                 configured = Path(link["root"])
-                if not (path.is_relative_to(configured) or resolved.is_relative_to(_mapped_path(configured))):
-                    continue
+                if path.is_relative_to(configured):
+                    relative = path.relative_to(configured)
+                else:
+                    mapped_source, mapped_root = _mapped_path(path), _mapped_path(configured)
+                    if not mapped_source.is_relative_to(mapped_root):
+                        continue
+                    relative = mapped_source.relative_to(mapped_root)
                 try:
                     physical = (_site_root(root, settings, link["id"]) if root is not None else
                                 verify_folder_identity(configured, None, link["id"]))
-                    if resolved.is_relative_to(physical) and _shared_registration_contains(physical, resolved.relative_to(physical)):
-                        return resolved
+                    if physical_source == physical / relative and _shared_registration_contains(physical, relative):
+                        return path if path.is_relative_to(Path(PRODUCTION_PROJECTS_ROOT)) else configured / relative
                 except (OSError, RuntimeError, ValueError):
                     continue
     raise ValueError(_REGISTERED_IMAGE_REQUIRED)

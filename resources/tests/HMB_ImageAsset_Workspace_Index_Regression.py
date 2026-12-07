@@ -151,6 +151,66 @@ class WorkspaceIndex(unittest.TestCase):
                     image.require_registered_shared_image(source)
             self.assertEqual(registered.call_count, 2 * len(aliases))
 
+    @unittest.skipUnless(os.name == "nt", "Windows linked image folders on a mapped drive")
+    def test_render_checks_verified_link_manifest_across_drive_and_unc(self):
+        import _hmb_image_asset_sites as sites
+
+        drive = Path("P:/")
+        storage = Path("//fixture-media/assets/P")
+        other_storage = Path("//fixture-other/assets/P")
+        mapped_to = storage
+        show = Path("projects/superwings12")
+        project = drive / show / "Ai_Ct_image"
+        regional = show / "Ai_Ct_image_Gwangju"
+        site = storage / regional
+        original = Path("CH/e203/Anna_01.png")
+        unregistered = Path("CH/e204/Anna_01.png")
+        redirected = Path("CH/moved/Anna_01.png")
+        files = {site / original, site / unregistered, other_storage / regional / original}
+
+        def mapped(path):
+            return mapped_to / path.relative_to(drive) if path.is_relative_to(drive) else path
+
+        def resolve(path, *, strict=False):
+            physical = mapped(path)
+            if physical == site / redirected:
+                # A redirected ancestor swaps the relative path within the same site.
+                return site / original
+            return physical
+
+        # Both servers expose the same manifest entry, so accepting the wrong
+        # site cannot accidentally pass a negative case due to an empty registry.
+        manifest = {original.as_posix().casefold(): {"asset_id": "Anna_01"}}
+        settings = {"links": [{"id": sites._folder_identity(site), "root": str(drive / regional)}]}
+        def validate(source):
+            return image.require_registered_render_image(source, project_id="superwings12", project_roots=(project,))
+
+        with (patch.object(Path, "resolve", resolve),
+              patch.object(Path, "is_file", lambda path: mapped(path) in files),
+              patch.object(image, "_is_reparse_point", return_value=False),
+              patch.object(sites, "_check_directory_route"),
+              patch.object(image, "_mapped_path", mapped), patch.object(sites, "_mapped_path", mapped),
+              patch.object(image, "get_site_settings", return_value=settings),
+              patch.object(image, "_read_asset_manifest", side_effect=lambda root: (
+                  manifest if mapped(root) in {site, other_storage / regional} else {}))):
+            for configured in (drive / regional, site):
+                settings["links"][0]["root"] = str(configured)
+                for source in (drive / regional / original, site / original):
+                    with self.subTest(configured=configured, source=source):
+                        self.assertEqual(mapped(validate(source)), site / original)
+                for source in (site / unregistered, drive / regional / unregistered, site / redirected,
+                               drive / regional / redirected, other_storage / regional / original):
+                    with self.subTest(configured=configured, rejected=source):
+                        with self.assertRaisesRegex(ValueError, "소스 누락"):
+                            validate(source)
+
+            settings["links"][0]["root"] = str(drive / regional)
+            mapped_to = other_storage
+            for source in (drive / regional / original, other_storage / regional / original):
+                with self.subTest(remapped=source):
+                    with self.assertRaisesRegex(ValueError, "소스 누락"):
+                        validate(source)
+
     def test_selected_import_matches_exact_final_slot_and_original(self):
         from HMBSeedanceGeneration import HMBSeedanceGeneration
 
