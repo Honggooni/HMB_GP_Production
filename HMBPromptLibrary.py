@@ -3005,6 +3005,16 @@ def _normal_prompt_visual_rows(
         for item in state["videos"]
         if _clean_string(item.get("video_sub_type")) == _ANALYSIS_SUB_TYPE
     }
+    picker = state["picker"]
+    if (
+        picker["enabled"]
+        and picker["order_managed"]
+        and not picker["awaiting_data"]
+        and picker["selected_video_count"] == 0
+    ):
+        # The connected Picker confirmed an empty selection. Keep the saved
+        # editing fields but publish no addresses from video slot placeholders.
+        excluded_video_slots.update(range(1, MAX_VIDEOS + 1))
     return (
         [item for item in active_images
          if _clean_string(item.get("image_sub_type")) != _ANALYSIS_SUB_TYPE],

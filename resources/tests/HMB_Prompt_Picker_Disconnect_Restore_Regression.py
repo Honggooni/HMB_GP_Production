@@ -226,6 +226,20 @@ default_empty = prompt._apply_picker_payload(
     connected=True,
 )
 assert default_empty["picker"]["dormant_manual_rows"] == []
+
+# A confirmed empty Picker must not publish the image editor's default video
+# address. A restored selection can still use it without losing the image.
+image_only = prompt._default_widget_state()
+image_only["images"][0]["label"] = "Image without video"
+with_video = prompt._apply_picker_payload(image_only, uid_payload(("picked",)), connected=True)
+assert "@video1" in prompt._build_prompt_package(with_video)
+without_video = prompt._apply_picker_payload(with_video, empty_uid_payload(), connected=True)
+assert without_video["images"][0]["label"] == "Image without video"
+assert "@video1" not in prompt._build_prompt_package(without_video)
+assert "@video1" not in prompt._build_data_only_prompt_package(without_video)
+without_video["text"]["PRESERVED_TEXT"] = "Keep literal @video1"
+assert "Keep literal @video1" in prompt._build_data_only_prompt_package(without_video)
+
 default_selected = prompt._apply_picker_payload(
     copy.deepcopy(default_empty),
     uid_payload(("selected-after-empty",)),
