@@ -23,7 +23,12 @@ assert.equal(reduce(next.state,next.transport,delta(2,1,{status:'duplicate'})).k
 assert.equal(reduce(next.state,next.transport,delta(4,3,{tracks:[]})).needsSync,true,'A lost predecessor must not remove tracks');
 assert.equal(reduce(next.state,next.transport,{__hmb_sound_command:{id:'echo',action:'remove'}}).kind,'ignored');
 assert.equal(reduce(next.state,next.transport,structuredClone(next.state)).needsSync,false,'Actual native finalized_value echo must not create a sync loop');
-assert.equal(reduce(next.state,next.transport,{...next.state,revision:0}).needsSync,true,'Unordered raw result cannot rewind state; it requests a sequenced full snapshot');
+const oldEcho=reduce(next.state,next.transport,{...next.state,revision:0,status:'Older native result'});
+assert.equal(oldEcho.kind,'ignored');assert.equal(oldEcho.state,next.state);
+assert.equal(oldEcho.needsSync,false,'An old echo from the same scope cannot rewind state or block authoring');
+assert.equal(reduce(next.state,next.transport,{...next.state,status:'Divergent current result'}).needsSync,true,
+ 'A divergent result at the current revision still requests an authoritative snapshot');
+assert.equal(reduce(next.state,next.transport,{...next.state,project_uid:'other',revision:0}).needsSync,true,'A foreign scope still requests an authoritative snapshot');
 assert.equal(reduce(next.state,next.transport,delta(3,2,{assets:[]})).needsSync,true);
 assert.equal(reduce(next.state,next.transport,delta(3,2,{unknown:1})).needsSync,true);
 assert.equal(reduce(next.state,next.transport,delta(3,2,{}, {catalog_key:'other'})).needsSync,true);

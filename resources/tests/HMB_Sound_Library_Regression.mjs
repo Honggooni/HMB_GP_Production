@@ -257,6 +257,55 @@ try{
  const screenshot=process.env.HMB_SOUND_LIBRARY_SCREENSHOT||path.resolve('reports/local0860-sound/Sound-Library-A.png');fs.mkdirSync(path.dirname(screenshot),{recursive:true});await page.locator('#widget').screenshot({path:screenshot});
  await page.locator('[data-detail="bound-0"]').click();
  await page.locator('#widget').screenshot({path:path.resolve('reports/local0860-sound/Sound-Library-A-Details.png')});
+ // An older stock host can echo an earlier unordered snapshot after a native full.
+ // Its missing read bridge must not lock current cards on a healthy ordered stream.
+ await page.locator('[data-search]').fill('');
+ await page.evaluate(({assets,channel,shot})=>{
+   const snapshot={...window.state,project_uid:'project-a',channel_uuid:channel,shot:{},
+     shot_catalog:{channel_uuid:channel,shots:[shot]},revision:100,assets,tracks:[],shot_edit_locks:[],status:'Ready'};
+   window.soundTransport={schema:'hmb-sound-ui-transport',version:1,mode:'full',sequence:1,stream_id:'test-sound-stock',catalog_key:'test-sound'};
+   window.stockReads=0;
+   document.getElementById('widget').addEventListener('hmb-sound-read-snapshot',()=>window.stockReads++);
+   window.state={...snapshot,__hmb_sound_transport:window.soundTransport};
+   window.controller.update(window.props());
+   window.controller.update({...window.props(),value:{...snapshot,revision:99,assets:[],status:'Stale echo'}});
+ },{assets,channel,shot:shots[0]});
+ await page.evaluate(()=>Promise.resolve());
+ assert.equal(await page.evaluate(()=>window.stockReads),0,'An older unordered echo must not trigger futile recovery on stock.');
+ assert.equal(await page.locator('[data-add="source-0"]').isEnabled(),true,'A sole current Shot is usable when saved selection is blank.');
+ await page.locator('[data-add="source-0"]').click();
+ let scoped=await page.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
+ assert.equal(scoped.action,'shot_add');assert.equal(scoped.shot_uuid,'shot-1');
+ assert.deepEqual(scoped.context,{project_uid:'project-a',channel_uuid:channel,shot_uuid:'',revision:100},'Shot add uses the authoritative roster channel even with an empty retained selection.');
+ await page.evaluate(({id,bound})=>{
+   window.soundTransport.sequence++;
+   window.state={...window.state,revision:101,ack_command_id:id,tracks:[bound]};
+   window.controller.update(window.props());
+ },{id:scoped.id,bound:{...track,...assets[0],instance_id:'bound-solo',channel_uuid:channel,shot_uuid:'shot-1'}});
+ const source=page.locator('[data-add="source-1"]'),destination=page.locator('[data-shot-row="shot-1"]');
+ assert.equal(await source.getAttribute('draggable'),'true');
+ const beforeForeign=await page.evaluate(()=>window.commands.length);
+ const foreign=await page.evaluateHandle(()=>{const data=new DataTransfer();data.setData('application/x-hmb-sound-card','foreign');return data;});
+ await destination.dispatchEvent('drop',{dataTransfer:foreign});
+ assert.equal(await page.evaluate(()=>window.commands.length),beforeForeign,'A forged transfer cannot bind a card.');
+ await source.dragTo(destination);
+ scoped=await page.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
+ assert.equal(scoped.action,'shot_add');assert.equal(scoped.source_uid,'source-1');assert.equal(scoped.shot_uuid,'shot-1');
+ assert.deepEqual(scoped.context,{project_uid:'project-a',channel_uuid:channel,shot_uuid:'',revision:101});
+ await page.evaluate(({id,channel})=>{
+   window.soundTransport.sequence++;
+   window.state={...window.state,revision:102,ack_command_id:id,shot_edit_locks:[{channel_uuid:channel,shot_uuid:'shot-1'}]};
+   window.controller.update(window.props());
+ },{id:scoped.id,channel});
+ assert.equal(await source.isDisabled(),true,'A live render lock is still honored.');
+ assert.notEqual(await source.getAttribute('draggable'),'true');
+ await page.evaluate(({channel,shots})=>{
+   window.soundTransport.sequence++;
+   window.state={...window.state,revision:103,shot_edit_locks:[],shot_catalog:{channel_uuid:channel,shots}};
+   window.controller.update(window.props());
+ },{channel,shots:shots.slice(0,2)});
+ assert.equal(await source.isDisabled(),true,'A missing selection cannot choose between two different Shots.');
+ await foreign.dispose();
  const finalAudio=await page.locator('audio').evaluate(a=>{window.cleanupAudio=a;return a.isConnected;});assert.equal(finalAudio,true);
  await page.evaluate(()=>window.controller.cleanup());
  assert.equal(await page.evaluate(()=>window.cleanupAudio.paused&&!window.cleanupAudio.getAttribute('src')&&!window.cleanupAudio.isConnected),true);

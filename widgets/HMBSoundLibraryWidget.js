@@ -250,7 +250,10 @@ export function hmbReduceSoundTransport(state, transport, props, fromRead = fals
       // It carries no stream ordering; acknowledge an identical echo without
       // rewinding state or requesting another synchronization indefinitely.
       if(raw.schema==="hmb-sound-library-ui"&&raw.version===1){
-        if(sameSoundValue(hmbSoundState(raw),state))return unchanged();
+        const echo = hmbSoundState(raw);
+        if(sameSoundValue(echo,state)
+          ||(Number.isSafeInteger(raw.revision)&&raw.revision>=0&&echo.revision<state.revision
+            &&scopeKey(echo)===scopeKey(state)))return unchanged();
       }
       return unchanged(true);
     }
@@ -300,6 +303,13 @@ export function hmbSoundShotRows(state) {
   if (state.shot_catalog.shots.length) return state.shot_catalog.shots.map(row=>({...row,channel_uuid:String(row.channel_uuid || state.shot_catalog.channel_uuid || "")}));
   return !state.shot_catalog.channel_uuid && !state.shot.channel_uuid && !state.shot.shot_uuid
     ? [{shot_uuid:"",channel_uuid:"",number:0,name:"Only",legacy:true}] : [];
+}
+function activeSoundShot(state, rows = hmbSoundShotRows(state), selection = state.shot) {
+  const active = rows.find(row => sameShot(selection, row));
+  if (active || selection.shot_uuid || rows.length !== 1) return active;
+  const only = rows[0];
+  if (only.shot_uuid && only.channel_uuid === state.channel_uuid
+      && (!selection.channel_uuid || selection.channel_uuid === only.channel_uuid)) return only;
 }
 const seconds = value => {const n=Number(value);return !Number.isFinite(n)||n<0?"--:--":`${Math.floor(n/60)}:${String(Math.floor(n%60)).padStart(2,"0")}`;};
 const folderIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg>';
@@ -356,14 +366,15 @@ function renderSoundResults(state, ui, active, selected, busy) {
   );
   const assets=list.slice(0,ui.limit).map(a=>{
     const id=assetIdentity(a),chosen=selected.some(t=>String(t.source_uid||t.relative_path||"")===id),url=assetPreview(state,a);
-    return `<article class="hs-asset${chosen?' selected':''}" data-asset="${escape(id)}" style="--audio-color:${colors[a.role]||'#22d3ee'}"><div class="hs-art">${wave(id)}<button type="button" class="hs-preview" data-preview-asset="${escape(id)}" aria-label="${escape(a.name)} 미리듣기" aria-pressed="false" ${url?'':'disabled'}>${playIcon}</button></div><strong class="hs-asset-name" title="${escape(a.relative_path)}">${escape(a.name)}</strong><div class="hs-asset-meta"><span>${escape(labels[a.role]||a.role||'사운드')}</span><span>${a.duration_seconds?seconds(a.duration_seconds):escape(String(a.extension||'').replace('.','').toUpperCase())}</span></div><button type="button" class="hs-asset-select" data-add="${escape(id)}" aria-label="${escape(assetLabel(a.name,chosen))}" ${busy||chosen||!active||soundShotStatus(state,active)?'disabled':''}></button></article>`;
+    const disabled=busy||chosen||!active||soundShotStatus(state,active);
+    return `<article class="hs-asset${chosen?' selected':''}" data-asset="${escape(id)}" style="--audio-color:${colors[a.role]||'#22d3ee'}"><div class="hs-art">${wave(id)}<button type="button" class="hs-preview" data-preview-asset="${escape(id)}" aria-label="${escape(a.name)} 미리듣기" aria-pressed="false" ${url?'':'disabled'}>${playIcon}</button></div><strong class="hs-asset-name" title="${escape(a.relative_path)}">${escape(a.name)}</strong><div class="hs-asset-meta"><span>${escape(labels[a.role]||a.role||'사운드')}</span><span>${a.duration_seconds?seconds(a.duration_seconds):escape(String(a.extension||'').replace('.','').toUpperCase())}</span></div><button type="button" class="hs-asset-select" data-add="${escape(id)}" aria-label="${escape(assetLabel(a.name,chosen))}" ${disabled?'disabled':'draggable="true"'}></button></article>`;
   }).join("");
   return {count:list.length, content:`<div class="hs-files">${assets}</div>${!list.length?'<div class="hs-empty">사운드가 없습니다.<br>대사 · 효과음 · 환경음 · 음악</div>':''}${list.length>ui.limit?'<button class="hs-more" data-more>더 보기</button>':''}`};
 }
 
 function render(state, ui, pending) {
   const busy=Boolean(state.busy||pending),rows=hmbSoundShotRows(state);
-  const active=rows.find(row=>sameShot(state.shot,row)),selected=active?state.tracks.filter(t=>sameShot(t,active)):[];
+  const active=activeSoundShot(state,rows),selected=active?state.tracks.filter(t=>sameShot(t,active)):[];
   const results=renderSoundResults(state,ui,active,selected,busy);
   const options=(values,current,label=v=>v)=>values.map(v=>`<option value="${escape(v)}"${v===current?" selected":""}>${escape(label(v))}</option>`).join("");
   const field=(t,key,label)=>`<label>${label}<input data-track="${escape(t.instance_id)}" data-field="${key}" type="number" step="0.01" ${key==="gain_db"?'min="-60" max="12"':'min="0"'} value="${escape(t[key]??"")}"></label>`;
@@ -387,6 +398,8 @@ function hmbSoundImplementation(container, props = {}) {
   if (container.__hmbSoundController) {container.__hmbSoundController.update(props);return container.__hmbSoundController;}
   const initial=hmbReduceSoundTransport(read({}),null,props);
   let latest=props,state=initial.state,transport=initial.transport,disposed=false,pending=null,preview=null,playGeneration=0,pendingSeek=null;
+  const soundCardType = "application/x-hmb-sound-card";
+  let draggedCard = null;
   let syncWaiting=initial.needsSync,syncTimer=null,syncAttempts=0,syncCycle=0,ackTimer=null;
   let painted=null;
   let syncFloor=initial.gap||null;
@@ -446,7 +459,7 @@ function hmbSoundImplementation(container, props = {}) {
     // reuse the prepared cards, scroll positions and playing audio element.
     if(!painted || ui.detail || !root() || !sameSoundValue(painted.ui,ui)
       || !["project_uid","project_id","project_root","assets","folders","tracks","shot_catalog","verified_shots","shot_edit_locks"].every(key=>sameSoundValue(painted.state[key],state[key])))return false;
-    const rows=hmbSoundShotRows(view),active=rows.find(row=>sameShot(view.shot,row));
+    const rows=hmbSoundShotRows(view),active=activeSoundShot(view,rows);
     const selected=active?view.tracks.filter(t=>sameShot(t,active)):[];
     const selectedIds=new Set(selected.map(t=>String(t.source_uid||t.relative_path||"")));
     const busy=Boolean(state.busy||pending||syncWaiting),current=root();
@@ -457,6 +470,7 @@ function hmbSoundImplementation(container, props = {}) {
     for(const card of current.querySelectorAll("[data-asset]")){
       const chosen=selectedIds.has(card.dataset.asset),add=card.querySelector("[data-add]");
       card.classList.toggle("selected",chosen);add.disabled=busy||latest.disabled||chosen||!active||!!soundShotStatus(view,active);
+      add.draggable=!add.disabled;
       add.setAttribute("aria-label",assetLabel(card.querySelector(".hs-asset-name").textContent,chosen));
     }
     for(const row of current.querySelectorAll("[data-shot-row]")){
@@ -480,7 +494,7 @@ function hmbSoundImplementation(container, props = {}) {
     const panel = root(), catalog = panel?.querySelector(".hs-catalog");
     if (!catalog) return;
     const rows = hmbSoundShotRows(state);
-    const active = rows.find(row => sameShot(pending?.displayShot || state.shot, row));
+    const active = activeSoundShot(state,rows,pending?.displayShot || state.shot);
     const selected = active ? state.tracks.filter(track => sameShot(track, active)) : [];
     const busy = Boolean(state.busy || pending || syncWaiting);
     const results = renderSoundResults(state, ui, active, selected, busy || latest.disabled);
@@ -521,7 +535,7 @@ function hmbSoundImplementation(container, props = {}) {
     for(const el of frame.querySelectorAll(".hs-catalog,.hs-shot-stack,.hs-folder-list,.hs-bound-list")){const saved=scroll.get(el.className+":"+(el.closest("[data-shot-row]")?.dataset.shotRow||""));if(saved){el.scrollTop=saved[0];el.scrollLeft=saved[1];}}
     root()?.toggleAttribute("data-sound-sync-waiting",syncWaiting);
     for(const control of frame.querySelectorAll('.hs-detail[data-render-locked="true"] [data-track],.hs-detail[data-render-locked="true"] [data-duplicate]'))control.disabled=true;
-    if(latest.disabled)for(const control of frame.querySelectorAll("[data-add]"))control.disabled=true;
+    if(latest.disabled)for(const control of frame.querySelectorAll("[data-add]")){control.disabled=true;control.draggable=false;}
     if(state.busy||pending||syncWaiting)for(const control of frame.querySelectorAll("button,input,select,textarea"))if(!control.matches("[data-action=cancel],[data-action=site-settings],[data-search],[data-folder],[data-role-filter],[data-preview-track],[data-preview-asset],[data-scrub],[data-detail],[data-close-detail],[data-hmb-native-identity] *,[data-hmb-native-actions] *")&&!(syncWaiting&&control.matches('[data-action="refresh"]')))control.disabled=true;
     syncPlayback();
     const filteredCount=Number(frame.querySelector(".hs-filter b").textContent.match(/\/ (\d+)개$/)?.[1]||0);
@@ -557,12 +571,19 @@ function hmbSoundImplementation(container, props = {}) {
     if (soundShotStatus(state,target)) return;
     const fail=()=>{if(!disposed){clearTimeout(ackTimer);ackTimer=null;pending=null;state={...state,error_code:"SOUND_TRANSPORT_FAILED",status:"사운드 변경을 전송하지 못했습니다. 연결을 확인하세요."};paint();}};
     if(typeof latest.onChange!=="function"){fail();return;}
-    const request={id:globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`,action,...extra,context:{project_uid:state.project_uid,channel_uuid:state.shot.channel_uuid,shot_uuid:state.shot.shot_uuid,revision:state.revision}};
+    const contextChannel = action === "shot_add" ? state.channel_uuid : state.shot.channel_uuid;
+    const request={id:globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random()}`,action,...extra,context:{project_uid:state.project_uid,channel_uuid:contextChannel,shot_uuid:state.shot.shot_uuid,revision:state.revision}};
     const displayShot=action==="shot"?hmbSoundShotRows(state).find(row=>row.shot_uuid===extra.shot_uuid):null;
     const owned={id:request.id,revision:state.revision,scope:scopeKey(state),displayShot};pending=owned;ui.commandNotice="";
     clearTimeout(ackTimer);ackTimer=setTimeout(()=>{ackTimer=null;if(!disposed&&pending===owned){owned.recovering=true;requestSync();}},12000);
     const captured={__hmb_sound_command:request};paint();
     try{Promise.resolve(latest.onChange(captured)).catch(()=>{if(pending===owned)fail();});}catch{if(pending===owned)fail();}
+  }
+  function addAsset(asset, shot) {
+    if (!asset || !shot || state.tracks.some(track=>sameShot(track,shot)
+        && String(track.source_uid || track.relative_path || "")===assetIdentity(asset))) return;
+    command(shot.legacy?"add":"shot_add",{relative_path:asset.relative_path,source_uid:asset.source_uid||"",
+      ...(shot.legacy?{}:{shot_uuid:shot.shot_uuid})});
   }
   function choosePreview(next,shouldPlay=true){
     if(!next?.url||disposed)return;
@@ -598,7 +619,7 @@ function hmbSoundImplementation(container, props = {}) {
     if(button.hasAttribute("data-close-detail")){ui.detail="";paint();return;}
     if(button.hasAttribute("data-shot")){if(button.dataset.shot!==state.shot.shot_uuid){ui.detail="";command("shot",{shot_uuid:button.dataset.shot});}return;}
     if(button.dataset.action){command(button.dataset.action,button.dataset.action==="refresh"?{project_id:state.project_id}:{});return;}
-    if(button.dataset.add){const a=state.assets.find(a=>assetIdentity(a)===button.dataset.add),active=hmbSoundShotRows(state).find(row=>sameShot(state.shot,row));if(a&&active)command(active.legacy?"add":"shot_add",{relative_path:a.relative_path,source_uid:a.source_uid||"",...(active.legacy?{}:{shot_uuid:active.shot_uuid})});return;}
+    if(button.dataset.add){addAsset(state.assets.find(a=>assetIdentity(a)===button.dataset.add),activeSoundShot(state));return;}
     for(const action of ["remove","duplicate"])if(button.dataset[action]){command(action,{instance_id:button.dataset[action]});return;}
   };
   const seek=el=>{const next=previewTrack(el.dataset.scrub);if(!next?.url)return;const time=Number(el.value);if(!Number.isFinite(time))return;choosePreview(next,false);const segment=bounds();pendingSeek=Math.max(segment.start,Math.min(segment.end||time,time));syncPlayback();};
@@ -606,7 +627,42 @@ function hmbSoundImplementation(container, props = {}) {
   const input=event=>{const el=event.target;if(el.hasAttribute?.("data-scrub")){event.stopPropagation();seek(el);return;}if(!el.hasAttribute?.("data-search"))return;event.stopPropagation();ui.search=el.value;ui.limit=80;paintSearchResults();};
   const localPointer=event=>{if(event.button===1)return;if(event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]"))return;if(event.target.closest?.("button,input,select,textarea,.hs-asset,.hs-bound,.hs-shot-row"))event.stopPropagation();};
   const keydown=event=>{if(event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]"))return;event.stopPropagation();if(["Delete","Backspace"].includes(event.key)&&!event.target.matches?.("input,textarea,[contenteditable=true]"))event.preventDefault();};
-  const dragstart=event=>{if(!event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]")){event.preventDefault();event.stopPropagation();}};
+  const dragstart = event => {
+    if (event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]")) return;
+    event.stopPropagation();
+    draggedCard = null;
+    const button = event.target.closest?.("[data-add]");
+    if (!button?.draggable || button.disabled || !event.dataTransfer || pending || state.busy || latest.disabled || syncWaiting) {
+      event.preventDefault();return;
+    }
+    const asset = state.assets.find(row=>assetIdentity(row)===button.dataset.add);
+    if (!asset) {event.preventDefault();return;}
+    const token = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+    event.dataTransfer.setData(soundCardType,token);
+    event.dataTransfer.effectAllowed = "copy";
+    draggedCard = {token,id:assetIdentity(asset),relative:asset.relative_path,scope:scopeKey(state)};
+  };
+  function dropShot(event) {
+    if (!draggedCard || pending || state.busy || latest.disabled || syncWaiting || draggedCard.scope!==scopeKey(state)) return;
+    const row = event.target.closest?.("[data-shot-row]");
+    if (!row || !container.contains(row)) return;
+    const shot = hmbSoundShotRows(state).find(item=>item.shot_uuid===row.dataset.shotRow);
+    if (shot && !soundShotStatus(state,shot)) return shot;
+  }
+  const dragover = event => {
+    if (!dropShot(event) || !event.dataTransfer?.types.includes(soundCardType)) return;
+    event.preventDefault();event.stopPropagation();event.dataTransfer.dropEffect="copy";
+  };
+  const drop = event => {
+    if (!event.dataTransfer?.types.includes(soundCardType)) return;
+    event.preventDefault();event.stopPropagation();
+    const shot = dropShot(event), card = draggedCard;
+    draggedCard = null;
+    if (!shot || !card || event.dataTransfer.getData(soundCardType)!==card.token) return;
+    const asset = state.assets.find(item=>assetIdentity(item)===card.id && item.relative_path===card.relative);
+    addAsset(asset,shot);
+  };
+  const dragend = () => {draggedCard=null;};
   const nativeHeader=event=>{if(event.target===container){ui.nativeHeader=event.detail?.active===true;applyNativeHeader();}};
   const toggleView=event=>{
     const target=event.target?.nodeType===3?event.target.parentElement:event.target;
@@ -627,7 +683,7 @@ function hmbSoundImplementation(container, props = {}) {
     event.preventDefault();
     event.stopPropagation();
   };
-  const listeners=[["wheel",scrollCardStrip],["click",click],["change",change],["input",input],["keydown",keydown],["keyup",keydown],["pointerdown",localPointer],["mousedown",localPointer],["dragstart",dragstart],["dblclick",toggleView],["hmb-color-lut-header-state",nativeHeader]];
+  const listeners=[["wheel",scrollCardStrip],["click",click],["change",change],["input",input],["keydown",keydown],["keyup",keydown],["pointerdown",localPointer],["mousedown",localPointer],["dragstart",dragstart],["dragover",dragover],["drop",drop],["dragend",dragend],["dblclick",toggleView],["hmb-color-lut-header-state",nativeHeader]];
   for(const [name,fn]of listeners)container.addEventListener(name,fn);
   const mediaEvents=["play","pause","ended","timeupdate","loadedmetadata","durationchange","canplay","canplaythrough","progress","error"];
   for(const name of mediaEvents)audio.addEventListener(name,syncPlayback);
