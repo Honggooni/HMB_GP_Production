@@ -28,6 +28,7 @@ function parentBridge(engineVersion) {
   window.calls=[];
   const workflow={workflow_id:'00000000-0000-4000-8000-000000000132',name:'workflow_1',display_name:'workflow_1',is_saved:false};
   let open=false;
+  let basketPending=false;
   function result(type,args) {
     switch(type) {
       case 'ListOpenWorkflowsRequest': return {open_workflows:open?[workflow]:[]};
@@ -35,7 +36,18 @@ function parentBridge(engineVersion) {
       case 'ListAllWorkflowsRequest': return {workflows:{}};
       case 'GetTopLevelFlowRequest': return {flow_name:'main'};
       case 'GetWorkflowMetadataRequest': return {metadata:{}};
-      case 'HMBShotBasketRequest': return {data:{status:'empty',flow_name:args.payload.flow_name,projects:[{project_id:'fixture-project'}],shots:[]}};
+      case 'HMBShotBasketRequest': {
+        const data={status:'empty',flow_name:args.payload.flow_name,projects:[{project_id:'fixture-project'}],shots:[]};
+        if (args.action==='create') {
+          basketPending=true;
+          return {data:{...data,status:'preparing',accepted_pending:true}};
+        }
+        if (args.action==='status' && basketPending) {
+          basketPending=false;
+          return {data:{...data,status:'ready',changed:true,created:true,cgt_required:true,cgt_bound:false}};
+        }
+        return {data};
+      }
       case 'ListFlowsInWorkflowRequest': return {flow_names:['main']};
       case 'ListNodesInFlowRequest': return {node_names:[],nodes:[]};
       case 'ListConnectionsForFlowRequest': return {connections:[]};
@@ -110,9 +122,18 @@ try{
   await basket.waitFor();
   await page.keyboard.press('Escape');
   await basket.waitFor({state:'hidden'});
+  await frame.locator('.hmb-shot-basket-launcher button:visible').click();
+  await basket.getByRole('combobox',{name:'프로젝트'}).selectOption('fixture-project');
+  await basket.getByRole('button',{name:'샷 바구니 들기'}).click();
+  await basket.getByRole('button',{name:'CGT 샷 선택',exact:true}).waitFor({timeout:12000});
+  assert.equal(await basket.getByText(/setState is not a function/).count(),0);
   const calls=await page.evaluate(()=>window.calls);
   const prepared=calls.filter(row=>row.type==='HMBShotBasketRequest'&&row.args.action==='prepare');
+  const created=calls.filter(row=>row.type==='HMBShotBasketRequest'&&row.args.action==='create');
   assert.equal(prepared.length,1);
+  assert.equal(created.length,1);
+  assert.equal(created[0].raw.open_workflow_id,'00000000-0000-4000-8000-000000000132');
+  assert.equal(created[0].args.payload.project_id,'fixture-project');
   assert.equal(calls.filter(row=>row.type==='OpenWorkflowRequest').length,1);
   assert.equal(prepared[0].raw.open_workflow_id,'00000000-0000-4000-8000-000000000132');
   assert.equal(prepared[0].args.payload.flow_name,'main');
@@ -123,9 +144,10 @@ try{
     surface:'Complete Desktop Editor in Chromium with an in-memory parent and engine',
     stock_workflows_lacks_launcher:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
     open_workflow_requests:1,prepare_requests:1,prepare_workflow_id:prepared[0].raw.open_workflow_id,
+    create_requests:1,accepted_pending_reached_cgt:true,
     external_requests_sent:0,blocked_external_hosts:[...external],page_errors:errors,
   },null,2)+'\n');
-  console.log('Desktop startup, continue, reopen, workflow creation and basket preparation/close: PASS');
+  console.log('Desktop startup, workflow creation, basket preparation and accepted-pending CGT transition: PASS');
 }catch(error){
   console.error(await page.frames().at(-1).locator('body').innerText().catch(()=>''), errors, diagnostics,
     await page.evaluate(()=>[...new Set(window.calls.map(row=>row.type))]));

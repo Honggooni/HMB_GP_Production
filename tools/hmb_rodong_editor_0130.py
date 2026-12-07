@@ -397,7 +397,7 @@ window.__hmbReadImageAssetAuthority0130 = async (nodeName, value, timeoutMs, wor
     # 0.132 routes workflow operations by open_workflow_id. Keep engine-only
     # startup prewarm available before the first workflow has been opened.
     components = components.replace("yn.request(", "hmb132Request(").replace("yn.getSessionId?.()", "Nt.getSessionId()")
-    components = components.replace("fO.getState().setIsSaved(false)", "nO.setState({isSaved:false})")
+    components = components.replace("fO.getState().setIsSaved(false)", f"{store}.setState({{isSaved:false}})")
     components = components.replace("fO.getState()", "nO.getState()").replace("Cm.createPortal", "th.createPortal")
     components = components.replace("$D(node)", "DD(node)")
     for level in ("warning", "error", "success"):
