@@ -26,8 +26,14 @@ assert.equal(reduce(next.state,next.transport,structuredClone(next.state)).needs
 const oldEcho=reduce(next.state,next.transport,{...next.state,revision:0,status:'Older native result'});
 assert.equal(oldEcho.kind,'ignored');assert.equal(oldEcho.state,next.state);
 assert.equal(oldEcho.needsSync,false,'An old echo from the same scope cannot rewind state or block authoring');
-assert.equal(reduce(next.state,next.transport,{...next.state,status:'Divergent current result'}).needsSync,true,
- 'A divergent result at the current revision still requests an authoritative snapshot');
+const decorativeEcho=reduce(next.state,next.transport,{...next.state,status:'Saved workflow restored'});
+assert.equal(decorativeEcho.needsSync,false,'A same-revision status echo cannot block authoring');
+assert.equal(decorativeEcho.state,next.state,'The ordered status and shot stay authoritative');
+for(const material of [{busy:true},{ack_command_id:'different-ack'},
+ {shot_edit_locks:[{channel_uuid:'channel',shot_uuid:'shot'}]},{tracks:[]}]){
+ assert.equal(reduce(next.state,next.transport,{...next.state,status:'Saved workflow restored',...material}).needsSync,true,
+  'Material differences at the current revision still request an authoritative snapshot');
+}
 assert.equal(reduce(next.state,next.transport,{...next.state,project_uid:'other',revision:0}).needsSync,true,'A foreign scope still requests an authoritative snapshot');
 assert.equal(reduce(next.state,next.transport,delta(3,2,{assets:[]})).needsSync,true);
 assert.equal(reduce(next.state,next.transport,delta(3,2,{unknown:1})).needsSync,true);
@@ -107,12 +113,16 @@ try{
  await page.evaluate(()=>{const id=window.requests.at(-1).value.__hmb_sound_command.id;window.delta({revision:2,ack_command_id:id,tracks:[...window.state.tracks,{...window.state.tracks[0],instance_id:'copy'}]});for(const [key,owner]of Object.entries(window.owners))owner.update(window.props(key,structuredClone(window.state)));});
  assert.equal(await page.locator('#a [data-instance]').count(),2);assert.equal(await page.locator('#b [data-instance]').count(),2);
  assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),false);
- // The SDK can echo retained full state before the ordered delta arrives.
- // Once that delta is applied, a failed read must not keep authoring locked.
+ // A saved workflow status echo must not block cards, even when no read
+ // response or later ordered packet arrives. Real state changes still recover.
+ const readsBeforeStatusEcho=await page.evaluate(()=>window.reads.length);
  await page.evaluate(()=>{
    window.rejectSync=true;
    window.owners.a.update(window.props('a',{...window.state,status:'plain echo from different delivery order'}));
  });
+ assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),false);
+ assert.equal(await page.evaluate(()=>window.reads.length),readsBeforeStatusEcho);
+ await page.evaluate(()=>window.owners.a.update(window.props('a',{...window.state,busy:true})));
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent.includes('다시 연결하는 중'));
  await page.evaluate(()=>window.delta({status:'ordered update received'}));
  assert.equal(await page.locator('#a [role=status]').textContent(),'ordered update received');

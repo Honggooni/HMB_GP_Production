@@ -171,6 +171,7 @@ class HMBSoundLibrary(DataNode):
         self._pending_job = None
         self._desired_project_root = ""
         self._catalog_available = False
+        self._restore_unselected_channel = ""
         self._sound_preparing = False
         self._sound_preparation_error = ""
         self._sound_pending_scope = ("", "")
@@ -296,6 +297,18 @@ class HMBSoundLibrary(DataNode):
         roster = tuple((row["shot_uuid"], row["number"], row["name"]) for row in catalog.get("shots", ()))
         return catalog.get("channel_uuid"), catalog.get("publisher_instance_uuid"), roster
 
+    def _select_catalog_shot(self, selection: dict[str, Any], catalog: dict[str, Any], *, select_first: bool = False) -> dict[str, Any]:
+        rows = catalog.get("shots", ())
+        if not rows:
+            return _normalize_shot_selection(selection, catalog) if catalog else default_state()["shot"]
+        select_first = select_first or self._restore_unselected_channel == catalog["channel_uuid"]
+        self._restore_unselected_channel = ""
+        selected = _normalize_shot_selection(selection, catalog)
+        if selected["shot_uuid"] or not select_first:
+            return selected
+        first = rows[0]
+        return {"channel_uuid": catalog["channel_uuid"], **{key: first[key] for key in ("shot_uuid", "number", "name")}}
+
     def _sound_completion_inputs(self) -> tuple:
         state = self._state_sound
         return (state["project_id"], state["project_root"], state["project_uid"], state["channel_uuid"],
@@ -378,6 +391,8 @@ class HMBSoundLibrary(DataNode):
                     self._sound_preparing = False
                     self._sound_preparation_error = ""
                     self._state_sound = restored
+                    # An old save can retain a binding without its selected Shot.
+                    self._restore_unselected_channel = "" if restored["shot"]["shot_uuid"] else restored["channel_uuid"]
                     self._site_result = {}
                     self._site_picker = {}
                     self._site_profile = {"links": [], "revision": "0", "write_site_id": "hq"}
@@ -689,14 +704,14 @@ class HMBSoundLibrary(DataNode):
                     self._site_profile = {"links": [], "revision": "0", "write_site_id": "hq"}
             self._image_project_source = context.get("source")
             self._catalog_available = bool(catalog)
-            if state["shot_catalog"] != catalog or changed:
-                if changed or self._sound_shot_roster(state["shot_catalog"]) != self._sound_shot_roster(catalog):
+            catalog_changed = changed or state["shot_catalog"] != catalog
+            if catalog_changed or (channel and channel == self._restore_unselected_channel):
+                selected = self._select_catalog_shot(state["shot"], catalog, select_first=catalog_changed)
+                roster_changed = changed or self._sound_shot_roster(state["shot_catalog"]) != self._sound_shot_roster(catalog)
+                if roster_changed or state["shot"] != selected:
                     state["revision"] += 1
                 state["shot_catalog"] = catalog
-                selected = _normalize_shot_selection(state["shot"], catalog)
-                if catalog and not selected.get("shot_uuid"):
-                    selected = {"channel_uuid": channel, **{key: catalog["shots"][0][key] for key in ("shot_uuid", "number", "name")}}
-                state["shot"] = selected if catalog else default_state()["shot"]
+                state["shot"] = selected
             if changed or owner_changed:
                 self._context_epoch += 1
                 self._generation += 1
@@ -1173,10 +1188,11 @@ class HMBSoundLibrary(DataNode):
                 return
             self._state_sound["channel_uuid"] = catalog["channel_uuid"]
             self._state_sound["shot_catalog"] = catalog
-            self._state_sound["shot"] = _normalize_shot_selection(self._state_sound["shot"], catalog)
+            previous_shot = self._state_sound["shot"]
+            self._state_sound["shot"] = self._select_catalog_shot(previous_shot, catalog)
             self._catalog_available = True
             roster_changed = self._sound_shot_roster(previous) != self._sound_shot_roster(catalog)
-            if roster_changed:
+            if roster_changed or self._state_sound["shot"] != previous_shot:
                 self._state_sound["revision"] += 1
             self._publish(notify=False, outputs=roster_changed)
 

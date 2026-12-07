@@ -247,13 +247,16 @@ export function hmbReduceSoundTransport(state, transport, props, fromRead = fals
   if(!Object.keys(meta).length&&raw.schema!=="hmb-sound-ui-patch"){
     if(transport?.stream_id){
       // Native SetParameterValueResultSuccess echoes the retained full value.
-      // It carries no stream ordering; acknowledge an identical echo without
-      // rewinding state or requesting another synchronization indefinitely.
+      // It carries no stream ordering. Ignore stale echoes and status-only
+      // differences at the same revision without changing the ordered state.
       if(raw.schema==="hmb-sound-library-ui"&&raw.version===1){
         const echo = hmbSoundState(raw);
-        if(sameSoundValue(echo,state)
-          ||(Number.isSafeInteger(raw.revision)&&raw.revision>=0&&echo.revision<state.revision
-            &&scopeKey(echo)===scopeKey(state)))return unchanged();
+        const comparableRevision = Number.isSafeInteger(raw.revision) && raw.revision >= 0
+          && scopeKey(echo) === scopeKey(state);
+        if(comparableRevision && echo.revision < state.revision)return unchanged();
+        const comparableEcho = comparableRevision && echo.revision === state.revision && echo.status !== state.status
+          ? {...echo,status:state.status} : echo;
+        if(sameSoundValue(comparableEcho,state))return unchanged();
       }
       return unchanged(true);
     }
