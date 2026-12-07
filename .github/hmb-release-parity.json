@@ -1,6 +1,6 @@
 {
-  "canonical_source_sha256": "b351e8977c9ccb9ca309a194adb20d1164489d2e3c4e895510b9cce8863c29c1",
-  "local_manifest_sha256": "31200f25f4c2287fd539d67b9a7b905cd3808c3895ad941131ddf7814ff115f1",
+  "canonical_source_sha256": "3e18606a5fbcedc5b6ef2f8d6513351aa00858dfb94f2110479b1751e6f4d314",
+  "local_manifest_sha256": "2f02dcd3faead41d292fcdb9e1176a047771f8b8f20eec81c0c2684435cf9fca",
   "local_release_label": "v1.0.50",
   "local_runtime_fingerprint_sha256": "30c19fcfc4e5d428cb7b24bce527f60414f95398aad38034841922c045832a0d",
   "local_version": "1.0.50",
