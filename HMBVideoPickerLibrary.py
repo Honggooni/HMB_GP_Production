@@ -9967,6 +9967,57 @@ def _is_remote_video_reference(value: Any) -> bool:
     return False
 
 
+_SAVED_DRIVE_PROJECT_VIDEO = re.compile(
+    r"(?P<drive>[A-Z]):/projects/(?P<relative>[^\\:*?\"<>|\x00-\x1f]+\.mp4)",
+    re.IGNORECASE,
+)
+_VIDEO_ASSET_REFERENCE_FIELDS = ("project_video_path", "video_path", "import_source_path")
+
+
+def _saved_shot_source_paths(item: Dict[str, Any]) -> tuple[str, ...]:
+    """Return the saved project video and its one exact P: fallback."""
+    sources: Dict[str, str] = {}
+    for field in ("import_source_path", "video_path", "project_video_path"):
+        source = _clean(item.get(field)).replace("\\", "/")
+        match = _SAVED_DRIVE_PROJECT_VIDEO.fullmatch(source)
+        if match and match["drive"].casefold() != "p":
+            sources[source.casefold()] = source
+    if len(sources) != 1:
+        return ()
+    source = next(iter(sources.values()))
+    parts = source.split("/")[2:]
+    if len(parts) < 2 or any(not part or part.endswith((".", " ")) for part in parts):
+        return ()
+    # Old workstations added their drive letter to the shared Shot folder.
+    if (len(parts) == 7 and [part.casefold() for part in parts[1:4]]
+            == ["pipelines", "shot", f"ai_shot_{source[0].casefold()}"]
+            and parts[5].casefold() == "source"):
+        parts[3] = "ai_shot"
+    return source, f"{PRODUCTION_PROJECTS_ROOT}/{'/'.join(parts)}"
+
+
+def _read_saved_shot_source(
+    paths: tuple[str, ...], probe_cache: Optional[Dict[str, Optional[Path]]] = None,
+) -> tuple[str, Optional[Path]]:
+    for index, reference in enumerate(paths):
+        resolved = _resolve_readable_video_reference(reference, probe_cache=probe_cache)
+        if resolved is not None and (index == 0 or resolved == Path(reference)):
+            return reference, resolved
+    return "", None
+
+
+def _is_transient_video_preview_url(value: Any) -> bool:
+    try:
+        parsed = urlparse(_clean(value))
+    except ValueError:
+        return False
+    return parsed.scheme == "file" or (
+        parsed.scheme in {"http", "https"}
+        and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        and parsed.path.startswith(("/external/", "/workspace/"))
+    )
+
+
 _open_video_for_inspection = _hmb.open_shared_media
 
 
@@ -10069,16 +10120,26 @@ def _select_synchronized_video_media(
 
     project_reference = _clean(item.get("project_video_path"))
     local_reference = _clean(item.get("video_path"))
-    had_local_candidate = bool(project_reference or local_reference)
+    import_reference = _clean(item.get("import_source_path"))
+    had_local_candidate = bool(project_reference or local_reference or import_reference)
+
+    saved_paths = _saved_shot_source_paths(item)
+    if saved_paths:
+        reference, resolved = _read_saved_shot_source(saved_paths, probe_cache)
+        if resolved is not None:
+            item["project_video_path"] = ""
+            item["video_path"] = reference
+        return reference
 
     for field, reference in (
         ("project_video_path", project_reference),
         ("video_path", local_reference),
+        ("import_source_path", import_reference),
     ):
         if not reference:
             continue
         if _is_remote_video_reference(reference):
-            if field == "video_path":
+            if field != "project_video_path":
                 item["project_video_path"] = ""
             return reference
         resolved_reference = (
@@ -10090,10 +10151,11 @@ def _select_synchronized_video_media(
             )
         )
         if resolved_reference is not None:
-            if field == "video_path":
+            if field != "project_video_path":
                 # The project copy is stale, so it must not remain authoritative
                 # in PICKER_OUT after the verified local-source fallback.
                 item["project_video_path"] = ""
+                item["video_path"] = reference
             return reference
         item[field] = ""
 
@@ -11236,11 +11298,10 @@ def _resolved_video_asset_path(value: Any) -> Optional[Path]:
 
     item = value if isinstance(value, dict) else {}
     probe_cache: Dict[str, Optional[Path]] = {}
-    for field in (
-        "project_video_path",
-        "video_path",
-        "import_source_path",
-    ):
+    saved_paths = _saved_shot_source_paths(item)
+    if saved_paths:
+        return _read_saved_shot_source(saved_paths, probe_cache)[1]
+    for field in _VIDEO_ASSET_REFERENCE_FIELDS:
         reference = _clean(item.get(field))
         if not reference:
             continue
@@ -11638,29 +11699,23 @@ def _refresh_saved_video_media_urls(
             item["thumbnail_url"] = ""
             item["thumbnail_runtime_id"] = ""
             changed = True
-        references: List[str] = []
-        for field in (
-            "project_video_path",
-            "video_path",
-            "import_source_path",
-        ):
-            reference = _clean(item.get(field))
-            if reference and reference not in references:
-                references.append(reference)
-        resolved = next(
-            (
-                candidate
-                for candidate in (
-                    _resolve_readable_video_reference(
-                        reference, probe_cache=probe_cache
-                    )
-                    for reference in references
-                )
-                if candidate is not None
-            ),
-            None,
-        )
+        references = list(dict.fromkeys(
+            reference for field in _VIDEO_ASSET_REFERENCE_FIELDS
+            if (reference := _clean(item.get(field)))
+        ))
+        saved_paths = _saved_shot_source_paths(item)
+        source = ""
+        if saved_paths:
+            source, resolved = _read_saved_shot_source(saved_paths, probe_cache)
+        else:
+            resolved = next((path for reference in references
+                             if (path := _resolve_readable_video_reference(reference, probe_cache=probe_cache)) is not None), None)
         if resolved is not None:
+            if source and (item.get("video_path") != source or item.get("import_source_path") != source
+                           or item.get("project_video_path")):
+                item["project_video_path"] = ""
+                item["video_path"] = item["import_source_path"] = source
+                changed = True
             restored_count += 1
             refreshed_url = _external_media_url(resolved)
             if refreshed_url and refreshed_url != _clean(item.get("video_url")):
@@ -11669,6 +11724,9 @@ def _refresh_saved_video_media_urls(
             continue
 
         if references:
+            if _is_transient_video_preview_url(item.get("video_url")):
+                item["video_url"] = ""
+                changed = True
             label = _selected_video_label(item)
             warning = (
                 f"Saved video is unavailable: {label}. The Shot assignment "

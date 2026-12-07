@@ -10688,8 +10688,29 @@ function hmbNativeUiImplementation(container, props) {
 
     container.querySelectorAll("[data-dismiss-image-link]").forEach(button => {
       const dismiss = () => {
-        state.image_link_notices = (state.image_link_notices || []).filter(item => item.uid !== button.dataset.dismissImageLink);
-        hmbCommitLocalPromptStructure(container, props, state, remount);
+        const notice = state.image_link_notices?.find(item => item.uid === button.dataset.dismissImageLink);
+        if (state.disabled || !notice) return;
+        const owner = state.image_asset?.enabled && promptImageOrderOwner(state);
+        if (!owner) {
+          state.image_link_notices = state.image_link_notices.filter(item => item !== notice);
+          hmbCommitLocalPromptStructure(container, props, state, remount);
+          return;
+        }
+        // Keep the document's source revision intact. A simultaneous ImageAsset
+        // update must not turn this explicit click into an older snapshot.
+        const row = button.closest(".image-link-notice");
+        const display = row.style.display;
+        row.style.display = "none";
+        const failed = error => {
+          row.style.display = display;
+          hmbSetPromptPublicationStatus(container,
+            uiLanguage(state) === "ko" ? "이전 연결을 지우지 못했습니다." : "Could not dismiss the link notice.", error);
+        };
+        const request = {schema:"hmb-prompt-image-link-dismiss-v1", publisher:owner.publisher_instance_uuid,
+          channel:owner.channel_uuid, shot:state.shot.shot_uuid, uid:notice.uid, label:notice.label, path:notice.path};
+        try {
+          Promise.resolve(props.onChange(JSON.stringify(request))).catch(failed);
+        } catch (error) { failed(error); }
       };
       button.addEventListener("click", dismiss);
       listeners.push([button, "click", dismiss]);
@@ -11451,8 +11472,8 @@ function hmbNativeUiImplementation(container, props) {
     }
     if (status) return;
     const value = nextProps.value;
-    if (value?.schema === "hmb-prompt-image-order-v1"
-      || (typeof value === "string" && value.startsWith('{"schema":"hmb-prompt-image-order-v1",'))) return;
+    if (["hmb-prompt-image-order-v1", "hmb-prompt-image-link-dismiss-v1"].some(schema =>
+      value?.schema === schema || (typeof value === "string" && value.startsWith(`{"schema":"${schema}",`)))) return;
     const nextSources = nextProps.ui_options?.media_preview_sources;
     if (directSources?.image_asset !== nextSources?.image_asset || directSources?.picker !== nextSources?.picker) {
       directSources = nextSources;

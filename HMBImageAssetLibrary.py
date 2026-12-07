@@ -4912,6 +4912,39 @@ def _shot_link_notices(entries):
     return list(notices.values())[-MAX_SHOT_IMAGES:]
 
 
+def _dismissed_shot_image_links(entries):
+    if not isinstance(entries, list):
+        return []
+    uids = dict.fromkeys(uid for value in entries if isinstance(value, str) and (uid := value.strip()[:512]))
+    return list(uids)[-MAX_SHOT_IMAGES * 4:]
+
+
+def _dismiss_shot_image_links(shot, uids):
+    notices = shot.get("image_link_notices", [])
+    removed = [notice["uid"] for notice in notices if notice["uid"] in uids]
+    if removed:
+        shot["image_link_notices"] = [notice for notice in notices if notice["uid"] not in uids]
+        shot["dismissed_image_link_uids"] = _dismissed_shot_image_links(
+            [*shot.get("dismissed_image_link_uids", []), *removed],
+        )
+    return bool(removed)
+
+
+def _retain_shot_image_link_history(row, previous):
+    proposed = row.pop("image_link_notices", None)
+    row.pop("dismissed_image_link_uids", None)
+    if previous is None:
+        return
+    if "dismissed_image_link_uids" in previous:
+        row["dismissed_image_link_uids"] = previous["dismissed_image_link_uids"]
+    if "image_link_notices" in previous:
+        notices = previous["image_link_notices"]
+        row["image_link_notices"] = notices
+        if isinstance(proposed, list) and _non_negative_int(row.get("revision")) > previous["revision"]:
+            retained = {notice["uid"] for notice in _shot_link_notices(proposed)}
+            _dismiss_shot_image_links(row, {notice["uid"] for notice in notices} - retained)
+
+
 def _normalize_shot_routing(
     value: Any,
     ordered_selected_source_uids: Sequence[str],
@@ -4981,6 +5014,9 @@ def _normalize_shot_routing(
             metadata_sha256 = ""
         if not re.fullmatch(r"[0-9a-f]{64}", media_sha256):
             media_sha256 = ""
+        dismissed = _dismissed_shot_image_links(item.get("dismissed_image_link_uids"))
+        notices = [notice for notice in _shot_link_notices(item.get("image_link_notices"))
+                   if notice["uid"] not in dismissed]
         shots.append(
             {
                 "shot_uuid": shot_uuid,
@@ -4989,8 +5025,9 @@ def _normalize_shot_routing(
                 "name_is_custom": name_is_custom,
                 "revision": revision,
                 "selected_source_uids": selected_source_uids,
-                **({"image_link_notices": _shot_link_notices(item["image_link_notices"])}
+                **({"image_link_notices": notices}
                    if "image_link_notices" in item else {}),
+                **({"dismissed_image_link_uids": dismissed} if dismissed else {}),
                 "media_count": min(
                     len(selected_source_uids),
                     _non_negative_int(item.get("media_count")),
@@ -5525,6 +5562,7 @@ def _reset_image_asset_state_preserving_shot_media(value: Any) -> Dict[str, Any]
                     if isinstance(shot.get("selected_source_uids"), list)
                     else []
                 ),
+                "dismissed_image_link_uids": list(shot.get("dismissed_image_link_uids", [])),
                 # Media hashes are derived again by the new publisher runtime;
                 # no previous process cache is authority after Reset.
                 "media_count": 0,
@@ -5585,6 +5623,13 @@ def _retire_shot_image_links(state, removed):
             lost = [dict(uid=uid, label=removed[uid].get("image_name"), path=removed[uid].get("path"))
                     for uid in members if uid in removed]
             if lost:
+                # A verified removal from live membership starts a new notice
+                # even if an earlier loss of this same source was dismissed.
+                retired_uids = {notice["uid"] for notice in lost}
+                if "dismissed_image_link_uids" in shot:
+                    shot["dismissed_image_link_uids"] = [
+                        uid for uid in shot["dismissed_image_link_uids"] if uid not in retired_uids
+                    ]
                 shot["image_link_notices"] = _shot_link_notices([*shot.get("image_link_notices", []), *lost])
                 shot["selected_source_uids"] = [uid for uid in members if uid not in removed]
                 shot["revision"] += 1
@@ -11440,6 +11485,7 @@ class HMBImageAssetLibrary(DataNode):
             if initial_setup and param_name == WIDGET_STATE_PARAMETER:
                 self._hmb_hydration_adopted = True
                 self._schedule_post_hydration_shot_reconcile()
+                self._hmb_publish_shot_link_notice_changes()
             return
         parent_setter(
             param_name,
@@ -11454,6 +11500,7 @@ class HMBImageAssetLibrary(DataNode):
             if assignment is not None and assignment.get("hydration_digest"):
                 self._hmb_widget_hydration_digest = assignment["hydration_digest"]
             self._schedule_post_hydration_shot_reconcile()
+            self._hmb_publish_shot_link_notice_changes()
 
     def _schedule_post_hydration_shot_reconcile(self) -> bool:
         """Re-advertise the restored Shot catalog after host hydration."""
@@ -12033,6 +12080,37 @@ class HMBImageAssetLibrary(DataNode):
     def _hmb_prompt_snapshot_and_link_notices(self, *, channel_uuid, shot_uuid):
         return self._hmb_shot_routing_snapshot_for(channel_uuid=channel_uuid, shot_uuid=shot_uuid, include_link_notices=True)
 
+    def _hmb_shot_link_notice_projection(self, channel_uuid, shot_uuids, *, include_empty=False):
+        routing = getattr(self, "_hmb_catalog_search_authority", {}).get("shot_routing", {})
+        if routing.get("channel_uuid") != channel_uuid:
+            return {}
+        return {row["shot_uuid"]: row.get("image_link_notices", []) for row in routing.get("shots", ())
+                if row["shot_uuid"] in shot_uuids and (include_empty or "image_link_notices" in row)}
+
+    def _hmb_publish_shot_link_notice_changes(self):
+        pending = getattr(self, "_hmb_pending_shot_link_notice_changes", None)
+        if not pending:
+            return
+        self._hmb_pending_shot_link_notice_changes = None
+        channel_uuid, shot_uuids = pending
+        try:
+            targets = {edge.target_node_name for edge in _import_connection_snapshot(self).outgoing_connections
+                       if (edge.source_parameter_name, edge.target_parameter_name) in {
+                           (SHOT_ASSET_OUTPUT_PARAMETER, "SHOT_ASSET_IN"), (OUTPUT_PARAMETER, "IMAGE_ASSET_IN"),
+                       }}
+            if not targets:
+                return
+            _flow, nodes = _hmb_shot_routing._same_flow_nodes(self)
+            for node in nodes:
+                publish = getattr(node, "_hmb_receive_image_shot_link_notices", None)
+                if node.name in targets and callable(publish):
+                    try:
+                        publish(self, channel_uuid, shot_uuids)
+                    except Exception as exc:
+                        _diagnostic_warning("Prompt image-link history observer failed", exc)
+        except Exception as exc:
+            _diagnostic_warning("Prompt image-link history could not be published", exc)
+
     @hmb_binding_mutation
     def _hmb_update_shot_link_notices(self, channel_uuid, shot_uuid, *, additions=(), dismiss=()):
         state = self._current_state()
@@ -12041,13 +12119,36 @@ class HMBImageAssetLibrary(DataNode):
             raise ValueError("Image history belongs to a different publisher.")
         shot = next(row for row in routing["shots"] if row["shot_uuid"] == shot_uuid)
         prior = shot.get("image_link_notices", [])
-        notices = _shot_link_notices([*(n for n in prior if n["uid"] not in dismiss), *additions])
-        if notices != prior:
+        prior_dismissed = shot.get("dismissed_image_link_uids", [])
+        dismissed = _dismissed_shot_image_links([*prior_dismissed, *sorted(dismiss)])
+        blocked = set(dismissed)
+        incoming = [notice for notice in _shot_link_notices(list(additions)) if notice["uid"] not in blocked]
+        notices = _shot_link_notices([*(notice for notice in prior if notice["uid"] not in blocked), *incoming])
+        if notices != prior or dismissed != prior_dismissed:
+            if dismissed:
+                shot["dismissed_image_link_uids"] = dismissed
             shot["image_link_notices"] = notices
             shot["revision"] += 1
             routing["generation"] += 1
             self._publish_state(state, preserve_outputs=True, reconcile_graph=False)
         return notices
+
+    @hmb_binding_mutation
+    def _hmb_dismiss_prompt_image_link(self, request, notice, *, legacy_visible=False):
+        state = self._current_state()
+        routing = state["shot_routing"]
+        channel_uuid, shot_uuid = request["channel"], request["shot"]
+        shot = next((row for row in routing["shots"] if row["shot_uuid"] == shot_uuid), None)
+        if (routing["channel_uuid"] != channel_uuid or routing["publisher_instance_uuid"] != request["publisher"]
+                or shot is None or getattr(self, "lock", False)):
+            raise ValueError("이미지 라이브러리와 현재 샷 연결을 확인하세요.")
+        _hmb_shot_routing.assert_shot_editable(self, channel_uuid, shot_uuid)
+        uid = notice["uid"]
+        current = next((row for row in shot.get("image_link_notices", ()) if row["uid"] == uid), None)
+        # A delayed click for an older occurrence must not remove its replacement.
+        if current == notice or (current is None and legacy_visible
+                and uid not in shot.get("dismissed_image_link_uids", ())):
+            self._hmb_update_shot_link_notices(channel_uuid, shot_uuid, dismiss={uid})
 
     def _hmb_prompt_known_image_sources(self, source_uids: set[str]) -> set[str]:
         return {row["source_uid"] for row in self._current_state()["assets"]
@@ -12611,6 +12712,15 @@ class HMBImageAssetLibrary(DataNode):
             return self._prepare_shot_hierarchy_edit(raw, raw["shot_hierarchy_request"])
         if raw.get("schema") == STATE_SCHEMA and not privileged:
             base = _parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", ""))
+            current_routing = base.get("shot_routing") or {}
+            routing = raw.get("shot_routing")
+            if isinstance(routing, dict) and all(
+                routing.get(key) == current_routing.get(key) for key in ("publisher_instance_uuid", "channel_uuid")
+            ) and isinstance(routing.get("shots"), list):
+                previous = {row["shot_uuid"]: row for row in current_routing.get("shots", [])}
+                for row in routing["shots"]:
+                    if isinstance(row, dict):
+                        _retain_shot_image_link_history(row, previous.get(_uuid_text(row.get("shot_uuid"))))
             retained = base.get("shot_hierarchy") or {}
             if (retained.get("cgt_account_id") and raw.get("shot_hierarchy") != retained
                     and any(retained.get("project_identity") != _hmb_shot_routing.hierarchy_project_key(snapshot)
@@ -12735,13 +12845,7 @@ class HMBImageAssetLibrary(DataNode):
             previous = old_rows.get(row["shot_uuid"])
             # The catalog owns notice contents. The widget may only dismiss
             # existing entries in a newer Shot edit, never author an old link.
-            proposed = row.pop("image_link_notices", None)
-            if previous is not None and "image_link_notices" in previous:
-                notices = previous["image_link_notices"]
-                if isinstance(proposed, list) and _non_negative_int(row.get("revision")) > previous["revision"]:
-                    retained = {n["uid"] for n in _shot_link_notices(proposed)}
-                    notices = [n for n in notices if n["uid"] in retained]
-                row["image_link_notices"] = notices
+            _retain_shot_image_link_history(row, previous)
             if previous is not None and _non_negative_int(row.get("revision")) < _non_negative_int(previous.get("revision")):
                 raise ValueError("Image asset Shot edit is older than the accepted Shot.")
             members = row.get("selected_source_uids")
@@ -12916,6 +13020,18 @@ class HMBImageAssetLibrary(DataNode):
         normalized_state[WIDGET_RUNTIME_LEASE_KEY] = self._hmb_widget_runtime_lease
         routing = normalized_state["shot_routing"]
         shots = routing["shots"]
+        history = {row["shot_uuid"]: row["image_link_notices"] for row in shots if "image_link_notices" in row}
+        channel_uuid = routing["channel_uuid"]
+        previous_history = getattr(self, "_hmb_shot_link_notice_baseline", None)
+        self._hmb_shot_link_notice_baseline = (channel_uuid, history)
+        previous_notices = previous_history[1] if previous_history and previous_history[0] == channel_uuid else {}
+        changed = {row["shot_uuid"] for row in shots
+                   if history.get(row["shot_uuid"]) != previous_notices.get(row["shot_uuid"])}
+        if changed:
+            pending = getattr(self, "_hmb_pending_shot_link_notice_changes", None)
+            if pending and pending[0] == channel_uuid:
+                changed.update(pending[1])
+            self._hmb_pending_shot_link_notice_changes = (channel_uuid, frozenset(changed))
         sound_roster = (normalized_state["project_root"], normalized_state.get("project_uid"),
                         normalized_state.get("project_id"), normalized_state.get("project_cache_uid"),
                         routing["publisher_instance_uuid"], routing["channel_uuid"], routing["active_shot_uuid"],
@@ -14445,6 +14561,7 @@ class HMBImageAssetLibrary(DataNode):
         elif resolution_pending and normalized.get("image_bash_workspace"):
             self._sync_image_bash_output(normalized, pending=True)
         self._sync_thumbnail_bridge_identity(normalized)
+        self._hmb_publish_shot_link_notice_changes()
         # Optional finishing UI only; no catalog scan, selection or output change.
         if reconcile_graph:
             try:
@@ -17236,6 +17353,7 @@ class HMBImageAssetLibrary(DataNode):
                     if value != self._hmb_last_accepted_widget_state:
                         self._accept_widget_state_baseline(value)
                 self._apply_widget_state(value)
+                self._hmb_publish_shot_link_notice_changes()
                 command = clean_state.get("image_bash_workspace_request")
                 if command:
                     # A presentation-only edit can leave all normal Shot

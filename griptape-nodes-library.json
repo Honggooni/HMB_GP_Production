@@ -48,6 +48,17 @@
               }
             }
           },
+          "kling": {
+            "display_name": "Kling AI",
+            "models": {
+              "gtc_kling_4_0": {
+                "display_name": "Kling 4.0",
+                "family": "Kling",
+                "provider_model_id": "kling-4.0",
+                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
+              }
+            }
+          },
           "deepseek": {
             "display_name": "DeepSeek",
             "models": {
@@ -291,10 +302,10 @@
     ],
     "author": "HMB Pipeline",
     "description": "Funny HMB_GP_Production",
-    "library_version": "1.0.45",
+    "library_version": "1.0.49",
     "engine_version": "",
     "agent_policy_delivery": {
-      "archive_source_count": 147,
+      "archive_source_count": 149,
       "mode": "bundled_signed_dat",
       "runtime_path": "resources/agent/superwings12/hmb_agent_core.dat",
       "policy_version": "2026-12-03.focus-clarity.v9.0",
@@ -734,8 +745,14 @@
       "file_path": "HMBSeedanceGeneration.py",
       "metadata": {
         "category": "HMB_GP_Production",
-        "description": "Generates Seedance video through FN AI Broker or the installed Standard Seedance node with BytePlus Use Token. Only uses manual references; Shot resolves the exact same-Shot references.",
+        "description": "Generates Seedance 2.5 video and Kling 4.0 video using the installed Griptape Standard node for Kling. Shot resolves the exact same-Shot references.",
         "display_name": "HMB Seedance Generation",
+        "declarations": [
+          {
+            "type": "model_usage",
+            "model_ids": ["gtc_kling_4_0"]
+          }
+        ],
         "icon": "Sparkles",
         "group": "create",
         "width": 750,

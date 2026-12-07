@@ -37,10 +37,11 @@ class MigrationExecutionGuard(unittest.TestCase):
     def setUp(self):
         self.previous = {name: sys.modules.get(name) for name in (
             '_hmb_workflow_migration', 'griptape_nodes.retained_mode.events.generic_events')}
-        self.inflight, self.internal = True, False
+        self.inflight, self.internal, self.reading_shared_media = True, False, False
         migration = ModuleType('_hmb_workflow_migration')
         migration.mutation_is_internal = lambda: self.internal
         migration.flow_migration_inflight = lambda _engine, flow=None: self.inflight and flow in (None, 'Migrating')
+        migration.migration_waits_for_shared_media = lambda _engine, flow: self.reading_shared_media and flow == 'Migrating'
         generic = ModuleType('griptape_nodes.retained_mode.events.generic_events')
         generic.GenericResultFailure = Failure
         sys.modules[migration.__name__] = migration
@@ -78,6 +79,18 @@ class MigrationExecutionGuard(unittest.TestCase):
     def test_authoring_mutations_still_have_flow_scope(self):
         self.assertIsInstance(guard(self.owner, request('SetParameterValueRequest', node_name='Old')), Failure)
         self.assertIsNone(guard(self.owner, request('SetParameterValueRequest', node_name='Elsewhere')))
+
+    def test_parameter_updates_continue_only_during_optional_share_read(self):
+        self.reading_shared_media = True
+        self.assertIsNone(guard(self.owner, request('SetParameterValueRequest', node_name='Old')))
+        for name in ('StartFlowRequest', 'CreateConnectionRequest', 'DeleteNodeRequest'):
+            self.assertIsInstance(guard(self.owner, request(name, flow_name='Migrating')), Failure)
+        self.reading_shared_media = False
+        self.assertIsInstance(guard(self.owner, request('SetParameterValueRequest', node_name='Old')), Failure)
+
+    def test_set_without_a_known_target_remains_fenced_during_share_read(self):
+        self.reading_shared_media = True
+        self.assertIsInstance(guard(self.owner, request('SetParameterValueRequest', node_name='Unknown')), Failure)
 
     def test_internal_transaction_requests_are_allowed(self):
         self.internal = True

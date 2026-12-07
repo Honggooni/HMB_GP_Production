@@ -81,6 +81,24 @@ def disconnect_fixture_nodes(engine, flow, names):
         assert authored() == before, "Explicit fixture detach changed saved inputs or Shot results"
 
 
+async def delete_fixture_nodes(engine, flow, names):
+    """Retire synthetic fixture nodes through the editor's confirmation path."""
+    from _hmb_deletion_guard import HMBCheckNodeDeletionRequest, HMBDeleteCheckedNodeRequest
+    from griptape_nodes.retained_mode.events.node_events import DeleteNodeRequest
+
+    disconnect_fixture_nodes(engine, flow, names)
+    with engine.context_manager.flow(flow):
+        for name in names:
+            if flow.nodes[name].metadata.get("library") != "HMB_GP_Production":
+                send(engine, DeleteNodeRequest(node_name=name))
+                continue
+            plan = send(engine, HMBCheckNodeDeletionRequest(node_names=[name], confirm_libraries=True))
+            assert plan.can_delete and plan.check_token, plan.result_details
+            result = await engine.ahandle_request(HMBDeleteCheckedNodeRequest(
+                node_name=name, check_token=plan.check_token, confirmed=True, broadcast_result=False))
+            assert result.succeeded(), result.result_details
+
+
 def register_library(engine):
     import HMBImageAssetLibrary as images
     import HMBPromptLibrary as prompts
@@ -187,7 +205,11 @@ async def canonical_case(engine, directory):
         print("PASS actual Prompt5+Agent5 -> one each; authored UUID/name/text/native rules/schema/results, Generator Resume/Draft/480p, exact edges and full recovery retained")
         # Restore the durable pre-migration document using real SDK node replay,
         # then force one final deletion to fail. A rollback must restore all 16.
-        await migration._restore(engine, flow, backup, set(result["aliases"]))
+        token = migration._INTERNAL.set(True)
+        try:
+            await migration._restore(engine, flow, backup, set(result["aliases"]))
+        finally:
+            migration._INTERNAL.reset(token)
         assert migration._edge_records(engine, set(flow.nodes)) == original_edges
         before_failure = migration._stamp(engine, flow)
         deleted = {"count": 0}
@@ -235,12 +257,9 @@ async def canonical_case(engine, directory):
         await asyncio.sleep(0.05)
         assert migration._stamp(engine, flow) == before_failure
         print("PASS first-hook post-commit failure and cancellation during deletion each finish a verified rollback before releasing the flow")
-        from griptape_nodes.retained_mode.events.node_events import DeleteNodeRequest
         removed_names = [name for name, node in flow.nodes.items()
             if node.metadata.get("node_type") in {"HMBAgentLibrary", "HMBSeedanceGeneration"}]
-        disconnect_fixture_nodes(engine, flow, removed_names)
-        for name in removed_names:
-            send(engine, DeleteNodeRequest(node_name=name))
+        await delete_fixture_nodes(engine, flow, removed_names)
         prompt_only = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
         assert prompt_only["ok"] and set(prompt_only["survivors"]) == {"prompt"}, prompt_only
         assert len(flow.nodes) == 2
@@ -536,7 +555,7 @@ async def actual_saved_file_case(engine, directory, *, complete_manual_rebind=Fa
             migration.flow_migration_inflight(engine))
         serialized = serialization.serialized_flow_commands
         old_name = flow.name
-        disconnect_fixture_nodes(engine, flow, tuple(flow.nodes))
+        await delete_fixture_nodes(engine, flow, tuple(flow.nodes))
         send(engine, DeleteFlowRequest(flow_name=old_name))
         with migration._LOCK:
             migration._RESULTS.get(migration._migration_scope(engine), {}).pop(old_name, None)

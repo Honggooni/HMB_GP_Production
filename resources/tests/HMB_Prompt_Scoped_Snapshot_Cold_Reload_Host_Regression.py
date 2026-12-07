@@ -136,6 +136,7 @@ async def exercise(engine, *, check_image_repair=False):
         probe["images"] = [old, active]
         prompts._renumber_image_rows(probe["images"])
         probe["text"]["SCENE_CONTEXT"] = "Old @image1 / live @image2"
+        stale_prompt = deepcopy(probe)
         probe, actual_media, *_ = prompt._apply_exact_shot_routes(probe)
         assert probe["text"]["SCENE_CONTEXT"] == "Old [deselected image source #1] / live @image1", probe["text"]["SCENE_CONTEXT"]
         assert actual_media == media and len(actual_media) == 1
@@ -150,20 +151,122 @@ async def exercise(engine, *, check_image_repair=False):
         published, history = image._hmb_prompt_snapshot_and_link_notices(channel_uuid=CHANNEL, shot_uuid=ROWS[0]["shot_uuid"])
         assert history == probe["image_link_notices"]
         assert "project:removed-path" not in published["shots"][0]["selected_source_uids"]
-        image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], dismiss={"project:removed-path"})
+        # The paired Prompt is already displaying this Shot. No editor refresh,
+        # source read, preparation or Shot change should be needed after X.
+        prompt._hmb_write_merged_prompt_state(prompts._json_dumps(probe))
+        paired_before = prompt._current_state()
+        paired_key = prompts._prompt_document_key(paired_before["shot"])
+        # Submit the ImageAsset tray's X through the native compact edit,
+        # then replay a Prompt document captured before the exact-media repair.
+        live = image._current_state()
+        routing = live["shot_routing"]
+        shot = routing["shots"][0]
+        shot["image_link_notices"] = []
+        shot["revision"] += 1
+        routing["generation"] += 1
+        edit = {
+            "schema": images.IMAGE_ASSET_EDIT_SCHEMA, "version": 1,
+            images.WIDGET_RUNTIME_LEASE_KEY: image._hmb_widget_runtime_lease,
+            images.UI_EDIT_REVISION_KEY: live[images.UI_EDIT_REVISION_KEY] + 1,
+            "catalog_identity": {key: live[key] for key in images.IMAGE_ASSET_EDIT_CATALOG_FIELDS},
+            "selected_source_uids": [row["source_uid"] for row in live["assets"] if row["selected"]],
+            "edits": {"shot_routing": routing},
+        }
+        with mock.patch.object(prompt, "_apply_exact_shot_routes", side_effect=AssertionError("Re-resolved Prompt sources")):
+            send(engine, SetParameterValueRequest(node_name=image.name, parameter_name=images.WIDGET_STATE_PARAMETER,
+                value=images._json_text(edit)))
+            await asyncio.sleep(0)
+        paired_after = prompt._current_state()
+        assert not paired_after.get("image_link_notices"), "ImageAsset X did not update the open Prompt"
+        assert not json.loads(paired_after["shot_documents"][paired_key]).get("image_link_notices")
+        assert paired_after["images"] == paired_before["images"] and paired_after["text"] == paired_before["text"]
+        assert paired_after[prompts.SOURCE_SYNC_REVISION_KEY] == paired_before[prompts.SOURCE_SYNC_REVISION_KEY] + 1
         probe, actual_media, *_ = prompt._apply_exact_shot_routes(probe)
         assert not probe.get("image_link_notices") and actual_media == media
+        replayed, actual_media, *_ = prompt._apply_exact_shot_routes(stale_prompt)
+        assert not replayed.get("image_link_notices"), "A stale Prompt row restored a dismissed ImageAsset notice"
+        assert actual_media == media
+        assert not image._current_state()["shot_routing"]["shots"][0].get("image_link_notices")
         # Re-registration at the same path can produce the very same UID.
         # Dismissing the historical notice must never remove the new live row.
         current_uid = ROWS[0]["selected_source_uids"][0]
         same_uid_notice = {"uid": current_uid, "label": active["label"], "path": "old/e203/A.png"}
         image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], additions=[same_uid_notice])
+        await asyncio.sleep(0)
+        before_prompt_x = prompt._current_state()
+        assert before_prompt_x["image_link_notices"] == [same_uid_notice], "ImageAsset notice did not reach the open Prompt"
+        # A saved Prompt can carry an older notice list before any new write
+        # occurs on ImageAsset. Reconcile it even while media is preparing.
+        stale_saved_prompt = deepcopy(before_prompt_x)
+        stale_saved_prompt["image_link_notices"] = [{"uid": "different-old-link", "label": "Old label", "path": None}]
+        prompt._hmb_write_merged_prompt_state(prompts._json_dumps(stale_saved_prompt))
+        with mock.patch.object(prompt, "_sync_prompt_output_now",
+                               side_effect=images._ImageAssetSelectionPreparing("Media is still preparing")):
+            assert not prompt._reconcile_initial_prompt_hydration(schedule_after=False)
+            await asyncio.sleep(0)
+        before_prompt_x = prompt._current_state()
+        assert before_prompt_x["image_link_notices"] == [same_uid_notice], "Pending media blocked notice reconciliation"
         probe, actual_media, *_ = prompt._apply_exact_shot_routes(probe)
         assert probe["image_link_notices"] == [same_uid_notice] and actual_media == media
-        image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], dismiss={current_uid})
+        prompt_x = deepcopy(before_prompt_x)
+        prompt_x["image_link_notices"] = []
+        prompt_x[prompts.UI_EDIT_REVISION_KEY] += 1
+        send(engine, SetParameterValueRequest(node_name=prompt.name, parameter_name=prompts.WIDGET_PARAMETER_NAME,
+            value=prompts._json_dumps(prompt_x)))
+        await asyncio.sleep(0)
+        assert not image._current_state()["shot_routing"]["shots"][0].get("image_link_notices"), "Prompt X did not update ImageAsset"
+        assert not prompt._current_state().get("image_link_notices")
         probe, actual_media, *_ = prompt._apply_exact_shot_routes(probe)
         assert not probe.get("image_link_notices") and actual_media == media
         assert [r["asset_source_uid"] for r in probe["images"] if r.get("asset_managed")] == [current_uid]
+        reset = images._reset_image_asset_state_preserving_shot_media(image._current_state())
+        assert current_uid in reset["shot_routing"]["shots"][0]["dismissed_image_link_uids"]
+        images._retire_shot_image_links(reset, {current_uid: {"image_name": active["label"], "path": "new/A.png"}})
+        reset_shot = reset["shot_routing"]["shots"][0]
+        assert reset_shot["image_link_notices"] == [dict(same_uid_notice, path="new/A.png")]
+        assert current_uid not in reset_shot["dismissed_image_link_uids"]
+
+        def dismiss_command(notice, **scope):
+            request = {"schema": "hmb-prompt-image-link-dismiss-v1",
+                       "channel": CHANNEL, "shot": ROWS[0]["shot_uuid"], "publisher": PUBLISHER,
+                       **notice, **scope}
+            return SetParameterValueRequest(node_name=prompt.name, parameter_name=prompts.WIDGET_PARAMETER_NAME,
+                value=prompts._json_dumps(request), broadcast_result=False)
+
+        notice_a = {"uid": "old-a", "label": "Old A", "path": "old/A.png"}
+        notice_b = {"uid": "old-b", "label": "Old B", "path": "old/B.png"}
+        image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], additions=[notice_a, notice_b])
+        await asyncio.sleep(0)
+        old_prompt_snapshot = prompt._current_state()
+        assert old_prompt_snapshot["image_link_notices"] == [notice_a, notice_b]
+        notice_b_click = dismiss_command(notice_b)
+        image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], dismiss={notice_a["uid"]})
+        await asyncio.sleep(0)
+        assert prompt._current_state()[prompts.SOURCE_SYNC_REVISION_KEY] > old_prompt_snapshot[prompts.SOURCE_SYNC_REVISION_KEY]
+        send(engine, notice_b_click)
+        await asyncio.sleep(0)
+        assert not image._current_state()["shot_routing"]["shots"][0]["image_link_notices"]
+        assert not prompt._current_state().get("image_link_notices"), "Crossed ImageAsset and Prompt X lost one dismissal"
+        revision = image._current_state()["shot_routing"]["shots"][0]["revision"]
+        send(engine, dismiss_command(notice_b))
+        assert image._current_state()["shot_routing"]["shots"][0]["revision"] == revision
+
+        original = {"uid": "reused", "label": "Old", "path": "old/reused.png"}
+        replacement = dict(original, label="New", path="new/reused.png")
+        image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], additions=[original])
+        await asyncio.sleep(0)
+        obsolete_click = dismiss_command(original)
+        image._hmb_update_shot_link_notices(CHANNEL, ROWS[0]["shot_uuid"], additions=[replacement])
+        await asyncio.sleep(0)
+        send(engine, obsolete_click)
+        await asyncio.sleep(0)
+        assert prompt._current_state()["image_link_notices"] == [replacement]
+        foreign = engine.handle_request(dismiss_command(replacement, shot=ROWS[1]["shot_uuid"]))
+        assert not foreign.succeeded(), "Prompt dismissed a notice for an inactive Shot"
+        send(engine, dismiss_command(replacement))
+        await asyncio.sleep(0)
+        assert not image._current_state()["shot_routing"]["shots"][0]["image_link_notices"]
+        assert not prompt._current_state().get("image_link_notices")
         for _ in range(24):
             for n, row in enumerate(ROWS, 1):
                 state = prompts._select_prompt_shot_document(state, {**row, "channel_uuid": CHANNEL})
@@ -248,6 +351,13 @@ async def exercise(engine, *, check_image_repair=False):
         await warm(image, picker)
         assert image._hmb_image_snapshot_view_generation < 100
         raw_before = prompt._get_raw_parameter_value(prompts.WIDGET_PARAMETER_NAME)
+        cold_replay = prompts._select_prompt_shot_document(prompt._current_state(), {**ROWS[0], "channel_uuid": CHANNEL})
+        cold_replay["images"] = deepcopy(stale_prompt["images"])
+        cold_replay, actual_media, *_ = prompt._apply_exact_shot_routes(cold_replay)
+        assert not cold_replay.get("image_link_notices"), "Cold reload lost the ImageAsset notice dismissal"
+        assert actual_media == media
+        assert not image._current_state()["shot_routing"]["shots"][0].get("image_link_notices")
+        print("PASS bidirectional and crossed ImageAsset/Prompt X, stale occurrence and duplicate checks, pending-media hydration and cold reopen; original Shot media preserved")
         for n in [5, 1, 4, 2, 3, 1, 5, 2, 4, 3]:
             record = prompt._hmb_prompt_shot_document(channel_uuid=CHANNEL, shot_uuid=ROWS[n - 1]["shot_uuid"])
             assert f"Cold-reload exact literal {n} {{SIGN}} OFF 0" in record["machine_prompt"]

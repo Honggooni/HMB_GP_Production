@@ -361,7 +361,7 @@ def _review_media_tools() -> tuple[str, str]:
 
 
 def make_review_media(source: Path, directory: Path, cancel_event: threading.Event, *,
-                      expected_sha256: str) -> tuple[Path, Path]:
+                      expected_sha256: str, on_stage: Callable[[str], None] | None = None) -> tuple[Path, Path]:
     """Build the broker's poster and review MP4 in the caller's private temporary directory."""
     source = resolve_project_drive_path(Path(source), strict=True)
     if source.suffix.lower() not in {".mov", ".mp4", ".m4v", ".webm"} or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
@@ -400,16 +400,20 @@ def make_review_media(source: Path, directory: Path, cancel_event: threading.Eve
             span = duration_ticks * int(time_base[1])
             timing = ["-enc_time_base:v", f"1:{clock}", "-bsf:v",
                       rf"setts=duration=if(eq(NEXT_PTS\,NOPTS)\,max(1\,round(({span}/{clock})/TB)-(PTS-STARTPTS))\,DURATION)"]
-        command = [
+        common = [
             review_tools[0], "-hide_banner", "-nostdin", "-n", "-loglevel", "error",
             "-threads", "8", "-filter_threads", "6", "-protocol_whitelist", "file,pipe",
             *_REVIEW_INPUT_FORMATS, "-i", str(source),
+        ]
+        preview_options = [
             "-map", stream, "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn",
             "-vf", "scale=w='min(iw,1280)':h='min(ih,720)':force_original_aspect_ratio=decrease:"
                    "force_divisible_by=2:flags=lanczos,format=yuv420p",
             "-fps_mode:v", "passthrough", "-bf:v", "0", "-c:v", "libx264", "-preset", "veryfast",
             "-crf", "18", "-pix_fmt", "yuv420p", "-threads", "4", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
             *timing, "-movflags", "+faststart", "-fs", str(_REVIEW_PREVIEW_BYTES + 1024 * 1024), "-f", "mp4", str(preview),
+        ]
+        poster_options = [
             "-map", stream, "-frames:v", "1", "-an", "-sn", "-dn", "-threads", "1",
             "-vf", "tpad=stop_mode=clone:stop=1,tpad=stop_mode=clone:stop_duration=0.2,trim=start=0.1,"
                    "scale=w='max(1,trunc(iw*sar*min(1,min(640/(iw*sar),360/ih))))':"
@@ -420,8 +424,20 @@ def make_review_media(source: Path, directory: Path, cancel_event: threading.Eve
         with tempfile.TemporaryDirectory(dir=directory) as work:
             # Review inputs and outputs are absolute. Windows rejects long paths
             # as a child process CWD even when its media files can be opened.
-            _run_export(command, Path(work), cancel_event, None, _stream_duration(details), 0,
-                        use_working_directory=False)
+            def encode(options):
+                _run_export([*common, *options], Path(work), cancel_event, None, _stream_duration(details), 0,
+                            use_working_directory=False)
+
+            if on_stage is None:
+                encode([*preview_options, *poster_options])
+            else:
+                on_stage("thumbnail")
+                encode(poster_options)
+                check_cancelled()
+                if not 16 <= poster.stat().st_size <= _REVIEW_POSTER_BYTES:
+                    raise ColorLUTError("Encoded review thumbnail is outside the broker media size bounds.")
+                on_stage("preview")
+                encode(preview_options)
         check_cancelled()
         if not (16 <= poster.stat().st_size <= _REVIEW_POSTER_BYTES
                 and 32 <= preview.stat().st_size <= _REVIEW_PREVIEW_BYTES):

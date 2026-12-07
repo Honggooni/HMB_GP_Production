@@ -293,4 +293,66 @@ finally:
             sys.modules[name] = saved
 
 
+legacy_shot = "D:/projects/superwings12/pipelines/shot/ai_shot_D/e202s059c001__/source"
+current_shot = "P:/projects/superwings12/pipelines/shot/ai_shot/e202s059c001__/source"
+legacy_state = picker._default_widget_state()
+names = ("e202s059c001__ID.mp4", "e202s059c001__.mp4")
+for index, name in enumerate(names, 1):
+    legacy_state = picker._append_video_asset(legacy_state, {
+        "video_uid": f"saved-{index}",
+        "label": name,
+        "video_path": f"{legacy_shot}/{name}",
+        "import_source_path": f"{legacy_shot}/{name}",
+        "project_video_path": f"{{inputs}}/videos/{name}",
+        "video_url": f"http://localhost:8124/external/C:/old-workstation/inputs/videos/{name}",
+    }, defer_thumbnail=True)
+for index, item in enumerate(legacy_state["videos"], 1):
+    item.update(selected=True, selection_order=index)
+before = picker._parse_state(legacy_state)
+
+expected_sources = [f"{current_shot}/{name}" for name in names]
+
+
+def resolve_project_original(value, **_kwargs):
+    return Path(value) if value in expected_sources else None
+
+
+with (
+    patch.object(picker, "_resolve_readable_video_reference", side_effect=resolve_project_original),
+    patch.object(picker, "_external_media_url", side_effect=lambda path: f"http://localhost:9777/external/{path.as_posix()}"),
+):
+    # The output accepted during hydration must be the same source as the player.
+    payload, ready_media = picker._build_synchronized_video_outputs(before, enforce_media_availability=True)
+    assert payload["media_ready"] and ready_media == expected_sources
+    restored_state, changed = picker._refresh_saved_video_media_urls(before)
+    assert changed and restored_state["saved_video_restore_count"] == 2
+    for original, restored_item, source in zip(before["videos"], restored_state["videos"], expected_sources, strict=True):
+        for field in ("video_uid", "picker_shot_uuid", "selected", "selection_order"):
+            assert original.get(field) == restored_item.get(field)
+        assert restored_item["video_path"] == restored_item["import_source_path"] == source
+        assert restored_item["project_video_path"] == ""
+        assert external_route_parameter(restored_item["video_url"]) == source
+    payload, ready_media = picker._build_synchronized_video_outputs(restored_state, enforce_media_availability=True)
+    assert payload["media_ready"] and ready_media == expected_sources
+
+with patch.object(picker, "_resolve_readable_video_reference", return_value=None):
+    unavailable_state, _changed = picker._refresh_saved_video_media_urls(before)
+    assert unavailable_state["saved_video_restore_count"] == 0
+    assert [item["video_uid"] for item in unavailable_state["videos"]] == ["saved-1", "saved-2"]
+    assert all(not item["video_url"] for item in unavailable_state["videos"])
+    assert all(item["video_path"].startswith("D:/") for item in unavailable_state["videos"])
+
+other_drive = f"E:/{legacy_shot[3:].replace('ai_shot_D', 'ai_shot_E')}/same.mp4"
+other_source = {"import_source_path": other_drive}
+paths = picker._saved_shot_source_paths(other_source)
+assert paths == (other_drive, f"{current_shot}/same.mp4")
+with patch.object(picker, "_resolve_readable_video_reference", return_value=Path(other_drive)) as resolver:
+    assert picker._read_saved_shot_source(paths) == (other_drive, Path(other_drive))
+    resolver.assert_called_once_with(other_drive, probe_cache=None)
+with patch.object(picker, "_resolve_readable_video_reference", return_value=None) as resolver:
+    assert picker._read_saved_shot_source(paths) == ("", None)
+    assert [call.args[0] for call in resolver.call_args_list] == list(paths)
+assert picker._saved_shot_source_paths({"video_path": legacy_shot + "/../same.mp4"}) == ()
+
+
 print("HMB VideoPicker server media URL + saved reload regression: PASS")

@@ -1,4 +1,4 @@
-"""Native SDK completed Draft save/reopen, detached callbacks and GET-only status recovery."""
+"""Native SDK completed Draft save/reopen and automatic GET-only status recovery."""
 import asyncio
 from contextlib import ExitStack
 import json
@@ -80,6 +80,7 @@ async def exercise(engine, phase, out):
         guards.enter_context(patch.object(t.HMBSeedanceGeneration, "_get_broker_bridge", return_value=bridge))
         guards.enter_context(patch.object(t.HMBSeedanceGeneration, "_selected_broker_server_url", return_value=origin))
         guards.enter_context(patch.object(t.HMBSeedanceGeneration, "_process_generation", host.deny))
+        guards.enter_context(patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", 0.2))
         guards.enter_context(patch.object(t._HMBAIBrokerBridge, "_request_json", host.deny))
         guards.enter_context(patch.object(bridge, "_load_access_token", return_value="synthetic-token"))
         guards.enter_context(patch.object(bridge, "_request_json", side_effect=read))
@@ -142,22 +143,17 @@ async def exercise(engine, phase, out):
         assert not (await require_state("unknown"))["final_available"]
         offline = False
         calls.clear()
-        command = dict(schema=t.SEEDANCE_REFRESH_COMMAND_SCHEMA, version=t.SEEDANCE_REFRESH_COMMAND_VERSION,
-                       action="refresh_draft_final_status", action_id="sdk-retry-final-status",
-                       expected_draft_job_id=job, issued_at_ms=int(time.time()*1000))
-        host.send(engine, SetParameterValueRequest(node_name=name, parameter_name=t.SEEDANCE_REFRESH_COMMAND_PARAMETER,
-                                                   value=command, initial_setup=False))
         available = await require_state("available")
         assert available["final_available"] and calls == list(resolutions), (available, calls)
         assert node._draft_source_record()["draft_job_id"] == job
-        host.record("status_retry_wakes_same_draft_without_render", phase=phase, read_only_gets=list(calls))
+        host.record("automatic_status_retry_wakes_same_draft_without_render", phase=phase, read_only_gets=list(calls))
         await clear_watch()
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3:
         phase, out = sys.argv[1], Path(sys.argv[2])
-        expected = ("detached_callback_queries_each_final_quality", "status_retry_wakes_same_draft_without_render")
+        expected = ("detached_callback_queries_each_final_quality", "automatic_status_retry_wakes_same_draft_without_render")
         if phase == "save":
             # Several older SDK probes register their callback after importing the harness.
             with patch.object(host, "exercise", exercise):
@@ -170,4 +166,4 @@ if __name__ == "__main__":
                 subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), case, tmp], check=True, timeout=90)
                 result = json.loads((Path(tmp) / (case + "-result.json")).read_bytes())
                 assert result["passed"] and not result["external_or_live_socket_attempts"] and not result["forbidden_execution_attempts"]
-        print("PASS Native SDK Draft save and cold reopen: detached status, GET-only retry, no paid calls.")
+        print("PASS Native SDK Draft save and cold reopen: detached status, automatic GET-only retry, no paid calls.")

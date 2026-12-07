@@ -22,7 +22,19 @@ if(location.search==='?empty'){
  Object.assign(window.latest.image_asset,{selected_assets:0,verified_assets:0,ordered_source_uids:[]});
  window.latest=widget.normalizeState(window.latest);
 }
-window.props=value=>({value:JSON.stringify(value),disabled:false,onChange(next){window.latest=JSON.parse(next);window.writes++;window.controller.update(window.props(window.latest));}});
+window.props=value=>({value:JSON.stringify(value),disabled:false,onChange(next){
+ const request=JSON.parse(next);
+ window.writes++;
+ if(request.schema==="hmb-prompt-image-link-dismiss-v1"){
+   window.lastNoticeDismissal=request;
+   const state=structuredClone(window.latest);
+   state.source_sync_revision++;
+   state.image_link_notices=(state.image_link_notices||[]).filter(item=>item.uid!==request.uid);
+   window.accept(state);
+   return;
+ }
+ window.latest=request;window.controller.update(window.props(window.latest));
+}});
 window.controller=mount(document.getElementById('host'),window.props(window.latest));window.ready=true;
 window.accept=raw=>{window.latest=widget.normalizeState(raw);window.controller.update(window.props(window.latest));};
 window.preview=(revision,rows,cancelled=false,source_generation)=>{
@@ -308,7 +320,43 @@ try{
  await notice.getByRole('button').click();
  await notice.waitFor({state:'detached'});
  await page.waitForFunction(()=>!(window.latest.image_link_notices||[]).length);
+ const dismissal=await page.evaluate(()=>window.lastNoticeDismissal);
+ assert.equal(dismissal?.schema,'hmb-prompt-image-link-dismiss-v1');
+ assert.equal(dismissal?.uid,'project:old-path');
+ assert.equal(dismissal?.path,'add/e203/Max_ASheet_Control_.png');
  assert.equal(await activeCopy.locator('[data-field="image_sub_type"]').count(),1);
+ // A notice-only ImageAsset update shares the same source order and count.
+ // Remove the exact notice from Prompt without another UI write or Shot switch.
+ await page.evaluate(()=>{
+   const withNotices=structuredClone(window.latest);
+   withNotices.source_sync_revision++;
+   withNotices.image_link_notices=[
+     {uid:'project:remote-old',label:'Dismiss in ImageAsset',path:'old/A.png'},
+     {uid:'project:remote-other',label:'Retain other notice',path:'old/B.png'},
+   ];
+   window.accept(withNotices);
+ });
+ const remotelyDismissed=notice.filter({hasText:'Dismiss in ImageAsset'});
+ const retainedNotice=notice.filter({hasText:'Retain other notice'});
+ await remotelyDismissed.waitFor();
+ const beforeRemoteDismiss=await page.evaluate(()=>window.writes);
+ await page.evaluate(()=>{
+   const next=structuredClone(window.latest);
+   next.source_sync_revision++;
+   next.image_link_notices=next.image_link_notices.filter(item=>item.uid!=='project:remote-old');
+   window.accept(next);
+ });
+ await remotelyDismissed.waitFor({state:'detached'});
+ assert.equal(await retainedNotice.count(),1);
+ assert.equal(await activeCopy.locator('[data-field="image_sub_type"]').count(),1);
+ assert.equal(await page.evaluate(()=>window.writes),beforeRemoteDismiss);
+ await page.evaluate(()=>{
+   const next=structuredClone(window.latest);
+   next.source_sync_revision++;
+   next.image_link_notices=[];
+   window.accept(next);
+ });
+ await retainedNotice.waitFor({state:'detached'});
  // The retained catalog can publish the UID list before the new editable row
  // arrives. A dismissed notice must not acknowledge that replacement.
  const somi = row('project:somi','Somi_ASheet_');

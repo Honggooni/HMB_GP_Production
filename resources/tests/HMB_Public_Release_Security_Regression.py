@@ -77,6 +77,8 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "_hmb_broker_transport.py",
     "_hmb_managed_tos.py",
     "_hmb_seedance_managed.py",
+    "_hmb_local_render_report.py",
+    "_hmb_kling_publication_media.py",
     "_hmb_seedance_stock_request.py",
     "_hmb_build_diagnostics.py",
     "_hmb_library_bootstrap.py",
@@ -411,11 +413,12 @@ assert agent_model_ids
 assert len(agent_model_ids) == len(set(agent_model_ids))
 catalog_model_ids = builder.library_model_catalog_ids(manifest)
 argon_catalog_id = "gtc_gemini_4_argon"
+kling_catalog_id = "gtc_kling_4_0"
 assert builder.node_model_usage_ids(manifest, "HMBAnalysisAgent") == (argon_catalog_id,)
-assert set(agent_model_ids) == set(catalog_model_ids) - {argon_catalog_id}
-assert argon_catalog_id not in agent_model_ids
+assert builder.node_model_usage_ids(manifest, "HMBSeedanceGeneration") == (kling_catalog_id,)
+assert set(agent_model_ids) == set(catalog_model_ids) - {argon_catalog_id, kling_catalog_id}
 assert (
-    builder.library_model_catalog_contract_sha256(manifest, exclude_model_id=argon_catalog_id)
+    builder.library_model_catalog_contract_sha256(manifest, exclude_model_ids=(argon_catalog_id, kling_catalog_id))
     == builder.STANDARD_AGENT_MODEL_CATALOG_SHA256
 )
 saved_standard_root = os.environ.get(builder.STANDARD_AGENT_LIBRARY_ENV)
@@ -465,7 +468,7 @@ if standard_manifest_path is not None:
         if declaration["type"] == "model_usage"
     )
     assert list(agent_model_ids) == standard_agent_ids
-    assert len(catalog_model_ids) == len(standard_agent_ids) + 1
+    assert set(catalog_model_ids) - set(standard_agent_ids) == {argon_catalog_id, kling_catalog_id}
     standard_providers = next(
         declaration["providers"]
         for declaration in standard_manifest["metadata"]["declarations"]
@@ -480,7 +483,7 @@ if standard_manifest_path is not None:
                 if key != argon_catalog_id} == {
             model_id: metadata
             for model_id, metadata in standard_provider["models"].items()
-            if model_id in standard_agent_ids
+            if model_id in {*standard_agent_ids, kling_catalog_id}
         }
 assert sbom["name"] == f"HMB_GP_Production-{RELEASE_VERSION}"
 assert sbom["documentNamespace"].endswith(f"/{RELEASE_VERSION}")

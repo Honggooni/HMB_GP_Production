@@ -421,7 +421,7 @@ class PersonalImageNodeTests(unittest.TestCase):
 
     def test_model_display_names_keep_exact_saved_and_wire_ids(self):
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
-        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2", "nanobanana 2.1"])
+        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2", "Nano Nanana 2.1"])
         canonical = self.node.get_parameter_by_name("model_id")
         self.assertTrue(canonical.hide)
         self.assertTrue(canonical.hide_property)
@@ -447,7 +447,7 @@ class PersonalImageNodeTests(unittest.TestCase):
 
     def test_nano_banana_21_retains_exact_choice_and_requires_live_readiness(self):
         model_id = "gemini-nano-banana-2.1"
-        label = "nanobanana 2.1"
+        label = "Nano Nanana 2.1"
         self.node.set_parameter_value("image_model", label)
         self.authored()
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
@@ -524,7 +524,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.node.set_parameter_value("model_id", "google/gemini-3-pro-image", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
         self.node.set_parameter_value("model_id", "google/gemini-nano-banana-2.1", initial_setup=True)
-        self.assertEqual(self.node.get_parameter_value("image_model"), "nanobanana 2.1")
+        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Nanana 2.1")
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-nano-banana-2.1")
         self.node.set_parameter_value("model_id", "future-provider/not-advertised", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("image_model"), "future-provider/not-advertised")

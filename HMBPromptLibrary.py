@@ -162,6 +162,7 @@ image_taxonomy_wire_pair = _hmb.image_taxonomy_wire_pair
 image_taxonomy_payload = _hmb.image_taxonomy_payload
 WIDGET_PARAMETER_NAME = "HMB_UI_STATE"
 _PROMPT_NODE_RESIZE_COMMAND = "__hmb_prompt_node_resize__"
+_PROMPT_IMAGE_LINK_DISMISS_SCHEMA = "hmb-prompt-image-link-dismiss-v1"
 _PROMPT_NODE_MAX_RESIZE = 6000
 _ANALYSIS_SUB_TYPE = "Analysis"
 PICKER_INPUT_PARAMETER_NAME = "PICKER_IN"
@@ -11763,6 +11764,12 @@ class HMBPromptLibrary(DataNode):
             except ShotImageUnavailable as error:
                 if not show_unavailable_images:
                     raise _ShotRoutingContractError(str(error)) from error
+                project_history = getattr(image_source_node, "_hmb_shot_link_notice_projection", None)
+                if image_targeted and callable(project_history):
+                    shot_id = current_shot["shot_uuid"]
+                    history = project_history(expected_channel, {shot_id})
+                    if shot_id in history:
+                        normalized["image_link_notices"] = _image_link_notices(history[shot_id])
                 restored, _retired = _restore_external_macro_row_authoring(normalized, {
                     "ordered_assets": [{"source_uid": uid, "metadata": {"source_kind": "user"}}
                                        for uid in error.source_paths if uid.startswith("import:")],
@@ -13834,8 +13841,13 @@ class HMBPromptLibrary(DataNode):
         parent_setter = getattr(super(), "set_parameter_value")
         is_widget_write = param_name == WIDGET_PARAMETER_NAME
         if is_widget_write and (isinstance(value, dict) or (
-                isinstance(value, str) and "hmb-prompt-image-order-v1" in value[:72])):
+                isinstance(value, str) and any(schema in value[:72] for schema in (
+                    "hmb-prompt-image-order-v1", _PROMPT_IMAGE_LINK_DISMISS_SCHEMA)))):
             request = value if isinstance(value, dict) else _parse_state(value)
+            if request.get("schema") == _PROMPT_IMAGE_LINK_DISMISS_SCHEMA:
+                if not initial_setup:
+                    self._hmb_dismiss_image_link_notice(request)
+                return
             if request.get("schema") == "hmb-prompt-image-order-v1":
                 if initial_setup:
                     return
@@ -13855,6 +13867,7 @@ class HMBPromptLibrary(DataNode):
             return
         resize_request = None
         resize_shot_key = None
+        image_notice_dismissal = None
         if is_widget_write and (
             (isinstance(value, dict) and _PROMPT_NODE_RESIZE_COMMAND in value)
             or (isinstance(value, str) and _PROMPT_NODE_RESIZE_COMMAND in value)
@@ -13933,7 +13946,8 @@ class HMBPromptLibrary(DataNode):
                     source = sources.get(SHOT_ASSET_INPUT_PARAMETER_NAME) or sources.get(IMAGE_ASSET_INPUT_PARAMETER_NAME)
                     share = getattr(source, "_hmb_update_shot_link_notices", None)
                     if removed_notices and callable(share):
-                        share(before["shot"]["channel_uuid"], before["shot"]["shot_uuid"], dismiss=removed_notices)
+                        image_notice_dismissal = (share, before["shot"]["channel_uuid"],
+                                                  before["shot"]["shot_uuid"], removed_notices)
             if any(row.get("asset_source_unavailable") for row in before["images"]):
                 after = _normalize_state(value if isinstance(value, dict) else _parse_state(value))
                 if _prompt_document_key(before["shot"]) == _prompt_document_key(after["shot"]):
@@ -13986,6 +14000,9 @@ class HMBPromptLibrary(DataNode):
             if is_widget_write:
                 self._hmb_widget_write_in_progress = False
             self._hmb_ui_only_widget_write = previous_ui_only_write
+        if image_notice_dismissal:
+            share, channel_uuid, shot_uuid, removed_notices = image_notice_dismissal
+            share(channel_uuid, shot_uuid, dismiss=removed_notices)
         if guarded_widget_write and emit_change and resize_request is not None:
             self._hmb_apply_prompt_section_resize(resize_request)
         if (
@@ -14030,6 +14047,9 @@ class HMBPromptLibrary(DataNode):
         try:
             self._hmb_hydration_reconciling = True
             if self._reconcile_connected_source_inputs_from_graph():
+                image_source = getattr(self, "_hmb_registered_image_shot_source", None)
+                if image_source is not None:
+                    self._hmb_receive_image_shot_link_notices(image_source)
                 pending_media_publication = bool(
                     getattr(self, "_hmb_sync_publish_shot_media_pending", False)
                 )
@@ -14503,6 +14523,83 @@ class HMBPromptLibrary(DataNode):
         finally:
             self._hmb_restored_external_rows = set()
             self._hmb_ui_syncing = False
+
+    def _hmb_dismiss_image_link_notice(self, request):
+        fields = {"channel", "shot", "publisher", "uid", "label", "path"}
+        if set(request) != fields | {"schema"} or any(not isinstance(request[key], str) for key in fields):
+            raise ValueError("이전 연결 삭제 요청을 확인하세요.")
+        notices = _image_link_notices([request])
+        if not notices or any(notices[0][key] != request[key] for key in ("uid", "label", "path")):
+            raise ValueError("이전 연결 정보를 확인하세요.")
+        state = self._current_state()
+        shot = state["shot"]
+        channel_uuid, shot_uuid = request["channel"], request["shot"]
+        sources = getattr(self, "_hmb_connected_source_nodes", {})
+        source = sources.get(SHOT_ASSET_INPUT_PARAMETER_NAME) or sources.get(IMAGE_ASSET_INPUT_PARAMETER_NAME)
+        dismiss = getattr(source, "_hmb_dismiss_prompt_image_link", None)
+        if (getattr(self, "lock", False) or self._hmb_manual_rebind_pending() or not callable(dismiss)
+                or (channel_uuid, shot_uuid) != (shot["channel_uuid"], shot["shot_uuid"])
+                or not channel_uuid or not shot_uuid):
+            raise ValueError("현재 프롬프트와 연결된 샷을 확인하세요.")
+        from _hmb_shot_routing import assert_shot_editable
+        assert_shot_editable(self, channel_uuid, shot_uuid)
+        notice = notices[0]
+        dismiss(request, notice, legacy_visible=notice in state.get("image_link_notices", ()))
+        self._hmb_receive_image_shot_link_notices(source, channel_uuid, {shot_uuid})
+
+    def _hmb_receive_image_shot_link_notices(self, image_source, channel_uuid="", shot_uuids=()) -> None:
+        """Project only the shared history for the affected Shot documents."""
+        read_history = getattr(image_source, "_hmb_shot_link_notice_projection", None)
+        if not callable(read_history):
+            return
+        workflow = getattr(self, "workflow", None)
+        engine = getattr(workflow, "engine", None)
+
+        def apply():
+            bind = getattr(engine, "bind_workflow", None)
+            with bind(workflow) if callable(bind) else nullcontext(), self._hmb_sync_lock:
+                sources = getattr(self, "_hmb_connected_source_nodes", {})
+                connected_image = sources.get(SHOT_ASSET_INPUT_PARAMETER_NAME) or sources.get(IMAGE_ASSET_INPUT_PARAMETER_NAME)
+                if (self._hmb_node_deleted or connected_image is not image_source
+                        or self._hmb_manual_rebind_pending()):
+                    return
+                state = self._current_state()
+                active = _prompt_document_key(state["shot"])
+                documents = state["shot_documents"]
+                owner_channel, scope = channel_uuid, shot_uuids
+                if not owner_channel:
+                    owner_channel = state["shot"]["channel_uuid"]
+                    if not owner_channel:
+                        return
+                    scope = {key.split("/", 1)[1] for key in (*documents, active)
+                             if key.startswith(f"{owner_channel}/")}
+                history = read_history(owner_channel, scope, include_empty=bool(channel_uuid))
+                changed = False
+                for shot_uuid, notices in history.items():
+                    key = f"{owner_channel}/{shot_uuid}"
+                    notices = _image_link_notices(notices)
+                    if key == active and notices != state.get("image_link_notices", []):
+                        state["image_link_notices"] = notices
+                        changed = True
+                    if key in documents:
+                        saved = _parse_state(documents[key])
+                        if notices != saved.get("image_link_notices", []):
+                            saved["image_link_notices"] = notices
+                            documents[key] = _json_dumps(saved)
+                            changed = True
+                if not changed:
+                    return
+                state[SOURCE_SYNC_REVISION_KEY] = min(MAX_SOURCE_SYNC_REVISION, state[SOURCE_SYNC_REVISION_KEY] + 1)
+                raw = _json_dumps(_normalize_state(state))
+                self._hmb_write_merged_prompt_state(raw)
+                from _hmb_shot_routing import publish_source_widget_view
+                publish_source_widget_view(self, WIDGET_PARAMETER_NAME, raw)
+
+        loop = getattr(getattr(engine, "event_manager", None), "event_loop", None)
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(apply)
+        else:
+            apply()
 
     def _hmb_wake_reconnected_prompt_images(self, image_source: Any) -> None:
         sources = getattr(self, "_hmb_connected_source_nodes", {})
@@ -15518,6 +15615,11 @@ class HMBPromptLibrary(DataNode):
                     self._hmb_release_picker_receipts(previous, target_name)
                 self._hmb_connected_source_nodes[target_name] = source_node
                 source_name = getattr(source_parameter, "name", "")
+                if (target_name, source_name) in {
+                    (SHOT_ASSET_INPUT_PARAMETER_NAME, "SHOT_ASSET_OUT"),
+                    (IMAGE_ASSET_INPUT_PARAMETER_NAME, "IMAGE_ASSET_OUT"),
+                }:
+                    self._hmb_receive_image_shot_link_notices(source_node)
                 self._hmb_media_preview_source_ports[target_name] = source_name
                 self._hmb_refresh_media_preview_sources()
                 sentinel = object()

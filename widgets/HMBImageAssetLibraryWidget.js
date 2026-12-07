@@ -1409,6 +1409,39 @@ function uniqueStrings(value) {
     .filter((item) => item && !seen.has(item) && seen.add(item));
 }
 
+function hmbImageAssetOnlyWarningsChanged(currentValue, currentWarnings, nextValue, nextWarnings) {
+  const prefix = ',"warnings":';
+  const currentField = prefix + JSON.stringify(currentWarnings);
+  const nextField = prefix + JSON.stringify(nextWarnings);
+  if (currentField === nextField) return false;
+  const offset = currentValue.lastIndexOf(currentField);
+  return offset >= 0 && nextValue.startsWith(nextField, offset)
+    && currentValue.slice(0, offset) === nextValue.slice(0, offset)
+    && currentValue.slice(offset + currentField.length) === nextValue.slice(offset + nextField.length);
+}
+
+function hmbPatchImageAssetWarnings(container, warnings) {
+  const panel = container.querySelector("[data-library-expanded] .assets-panel");
+  if (!panel) return false;
+  let list = panel.querySelector(":scope > .warnings");
+  if (!warnings.length) {
+    list?.remove();
+    return true;
+  }
+  const document = panel.ownerDocument;
+  if (!list) {
+    list = document.createElement("div");
+    list.className = "warnings";
+    panel.appendChild(list);
+  }
+  list.replaceChildren(...warnings.map((warning) => {
+    const line = document.createElement("div");
+    line.textContent = warning;
+    return line;
+  }));
+  return true;
+}
+
 function normalizeRelativeFolder(value) {
   const parts = clean(value)
     .replaceAll("\\", "/")
@@ -2265,6 +2298,8 @@ function imageAssetThumbnailOnlyTransition(localState, incomingState, expectedRe
     && clean(localState.manifest_signature) === clean(incomingState.manifest_signature)
     && hmbNormalizeImageAssetRevision(localState.scan_revision)
       === hmbNormalizeImageAssetRevision(incomingState.scan_revision)
+    && localState.refresh_revision === incomingState.refresh_revision
+    && localState.scan_request_id === incomingState.scan_request_id
     && hmbNormalizeImageAssetRevision(localState[IMAGE_ASSET_UI_EDIT_REVISION_KEY])
       === hmbNormalizeImageAssetRevision(incomingState[IMAGE_ASSET_UI_EDIT_REVISION_KEY])
     && Boolean(localState.scan_busy) === Boolean(incomingState.scan_busy)
@@ -8918,18 +8953,27 @@ function installEvents(container, state, props, remount, listeners) {
         container.__hmbImageAssetRefreshWait = wait;
         wait.timer = setTimeout(() => {
           if (container.__hmbImageAssetRefreshWait !== wait) return;
-          hmbClearImageAssetRefreshWait(container);
           const current = container.__hmbImageAssetLatestState || state;
           if (hmbImageAssetRefreshScope(current) !== wait.scope || container.__hmbImageAssetSlowActionToken !== token) return;
-          container.__hmbImageAssetSettledRefresh = {
-            scope: wait.scope, revision: wait.revision, requestId: wait.requestId, timedOut: true,
-          };
+          wait.overdue = true;
           delete container.__hmbImageAssetSlowActionToken;
           hmbSetImageAssetBusy(container, false);
-          state = remount({ ...current, scan_busy: false, scan_delayed: false });
-          hmbShowImageAssetTransportError(container, imageAssetLanguage(state) === "en"
-            ? "Refresh did not return a result. The current catalog is still available. Try refresh again."
-            : "새로고침 결과를 받지 못했습니다. 현재 목록을 유지했습니다. 다시 시도하세요.", state);
+          // The browser's deadline cannot finish a scan owned by the engine.
+          // Keep its receipt live so a late failure or report can still arrive.
+          if (wait.requestId && current.scan_busy && current.scan_request_id === wait.requestId) {
+            state = remount({ ...current, scan_delayed: true }, true);
+          } else {
+            hmbShowImageAssetTransportError(container, imageAssetLanguage(state) === "en"
+              ? "Refresh acknowledgement is pending. The current catalog is available. Check the connection before retrying."
+              : "새로고침 접수를 확인하지 못했습니다. 현재 목록을 사용할 수 있습니다. 연결 상태를 확인한 뒤 다시 시도하세요.", state);
+          }
+          // Re-publish the owner's retained view once in case its completion
+          // event was missed. This never requests a new filesystem scan.
+          const lease = hmbImageAssetWidgetLease(current);
+          const bridge = lease && imageAssetBridgeForNode(container, imageAssetThumbnailRuntimeId(current));
+          if (lease && bridge?.widget_runtime_lease === lease && typeof bridge.queryWidgetLease === "function") {
+            bridge.queryWidgetLease().catch(() => {});
+          }
         }, IMAGE_ASSET_REFRESH_RESPONSE_TIMEOUT_MS);
       }
       container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
@@ -10369,8 +10413,7 @@ function hmbNativeUiImplementation(container, props) {
     const settledRefresh = container.__hmbImageAssetSettledRefresh;
     if (settledRefresh?.scope === incomingRefreshScope && incomingState.scan_busy
         && incomingState.refresh_revision <= settledRefresh.revision
-        && (!settledRefresh.requestId || incomingState.scan_request_id === settledRefresh.requestId)
-        && !(settledRefresh.timedOut && incomingState.scan_delayed)) return;
+        && incomingState.scan_request_id === settledRefresh.requestId) return;
     // A delayed generation cannot go back to its initial busy phase.
     if (state.scan_delayed && incomingState.scan_busy && !incomingState.scan_delayed
         && state.scan_request_id && state.scan_request_id === incomingState.scan_request_id
@@ -10599,6 +10642,7 @@ function hmbNativeUiImplementation(container, props) {
     hmbInvalidateImageAssetPublication(container);
     const nextState = incomingState;
     hmbAcceptImageAssetThumbnailResult(container, nextState);
+    let warningsOnly = false;
     // These revisions are enumerable fields in every normalized snapshot.
     // A changed revision makes the complete JSON different already.
     if (state.scan_revision === nextState.scan_revision
@@ -10609,36 +10653,48 @@ function hmbNativeUiImplementation(container, props) {
       const draft = container.__hmbImageAssetSearchDraft;
       const compareSearchDraft = typeof draft === "string" && state.search === draft && nextState.search !== draft
         && !forceAuthority && !container.__hmbImageAssetRegistrationDraft && !container.__hmbImageAssetRefreshWait
-        && !settledRefresh?.timedOut && !container.__hmbImageAssetSelectedProjectToShow
+        && !container.__hmbImageAssetSelectedProjectToShow
         && !container.__hmbImageAssetBusy && !container.__hmbImageAssetSlowActionToken && !imageAssetScanLoading(nextState);
       const incomingView = compareSearchDraft ? { ...nextState, search: draft } : nextState;
       const nextValue = incomingView === nextState && typeof incomingSerialized === "string"
         ? incomingSerialized : JSON.stringify(incomingView);
       if (currentValue === nextValue) return;
+      // Equal revisions alone do not prove that the catalog is identical.
+      // Compare the full normalized snapshots around the warning field.
+      warningsOnly = !forceAuthority && !container.__hmbImageAssetCompact
+        && !container.__hmbImageAssetRefreshWait && !container.__hmbImageAssetBusy
+        && !state.scan_busy && !nextState.scan_busy && incomingView === nextState
+        && hmbImageAssetOnlyWarningsChanged(currentValue, state.warnings, nextValue, nextState.warnings);
     }
     if (hmbDeferImageAssetPropsDuringRegistration(container, props)) return;
     const refreshWait = container.__hmbImageAssetRefreshWait;
     if (refreshWait && refreshWait.scope !== incomingRefreshScope) {
       hmbClearImageAssetRefreshWait(container);
-    } else if (refreshWait && nextState.refresh_revision >= refreshWait.revision && nextState.scan_request_id
-        && nextState.scan_request_id !== refreshWait.previousRequestId) {
+    } else if (refreshWait && nextState.refresh_revision === refreshWait.revision && nextState.scan_request_id
+        && nextState.scan_request_id !== refreshWait.previousRequestId
+        && (!refreshWait.requestId || refreshWait.requestId === nextState.scan_request_id)) {
       refreshWait.requestId = nextState.scan_request_id;
+      if (refreshWait.overdue && nextState.scan_busy) nextState.scan_delayed = true;
+      if (refreshWait.overdue) hmbClearImageAssetTransportError(container);
       if (nextState.scan_delayed || !nextState.scan_busy) hmbClearImageAssetRefreshWait(container);
     }
     if (!nextState.scan_busy && nextState.scan_request_id && (refreshWait?.requestId === nextState.scan_request_id
-        || (state.scan_delayed && state.scan_request_id === nextState.scan_request_id)
-        || (settledRefresh?.timedOut && settledRefresh.scope === incomingRefreshScope
-          && settledRefresh.revision === nextState.refresh_revision))) {
+        || (state.scan_delayed && state.scan_request_id === nextState.scan_request_id))) {
       container.__hmbImageAssetSettledRefresh = {
         scope: incomingRefreshScope, revision: nextState.refresh_revision, requestId: nextState.scan_request_id,
       };
     }
     // The incoming view has already been normalized and checked against the
     // current owner and revision. Avoid walking every asset a second time.
-    remount(nextState, true);
+    if (warningsOnly && hmbPatchImageAssetWarnings(container, nextState.warnings)) {
+      state.warnings = nextState.warnings;
+      delete container.__hmbImageAssetCanonicalSerialization;
+    } else {
+      remount(nextState, true);
+    }
     if (imageAssetScanLoading(nextState)) {
       container.__hmbImageAssetBusy = true;
-    } else if (container.__hmbImageAssetRefreshWait) {
+    } else if (container.__hmbImageAssetRefreshWait && !container.__hmbImageAssetRefreshWait.overdue) {
       hmbSetImageAssetBusy(container, true, imageAssetText(nextState, "busy_loading"));
     } else {
       delete container.__hmbImageAssetSlowActionToken;

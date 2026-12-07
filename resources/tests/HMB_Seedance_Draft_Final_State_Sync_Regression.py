@@ -114,7 +114,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         self.assertEqual(node._draft_source_record()["final_jobs"], {"1080p": CHILD})
         node._hmb_draft_final_status_cache["received_at"] -= 60
         self.assertEqual(node._draft_ui_state(), state)
-        node._schedule_draft_final_status_sync.assert_not_called()
+        node._schedule_draft_final_status_sync.assert_called()
         self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
 
     def test_new_completed_draft_arms_both_verified_resolutions(self):
@@ -500,7 +500,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             self.assertEqual(node._hmb_draft_final_status_cache["value"]["state"], "unknown")
             self.assertEqual(len(node.opener.calls), 1)
             self.assertEqual(node._draft_source_record()["final_request_id"], t._seedance_draft_final_request_id(JOB))
-            self.assertIn("다시 조회", node._hmb_draft_final_status_cache["value"]["status_reason"])
+            self.assertIn("자동", node._hmb_draft_final_status_cache["value"]["status_reason"])
             node.opener.reply = projection(node.source, "completed", consumed=True,
                 child_task_id=CHILD, child_status="completed")
             node._hmb_draft_final_status_wake[2].set()
@@ -509,33 +509,84 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             self.assertEqual(node._draft_ui_state()["final_state"], "completed")
         asyncio.run(scenario())
 
-    def test_denied_background_get_waits_for_explicit_status_retry(self):
-        async def scenario():
+    def test_denied_background_get_retries_automatically_and_only_arms_verified_final(self):
+        async def scenario(status):
             node = Node()
-            node._store_draft_source({**node.source, "final_jobs": {"1080p": CHILD}})
             identity = node._draft_final_status_identity(node.source)
-            node.opener.reply = lambda request: urllib.error.HTTPError(
-                request.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+            states = []
+            node._sync_seedance_shot_widget.side_effect = lambda **_kw: states.append(node._draft_ui_state())
+
+            def reply(request):
+                if len(node.opener.calls) < 3:
+                    return urllib.error.HTTPError(request.full_url, status, "Denied", {}, io.BytesIO(b"{}"))
+                return projection(node.source)
+
+            node.opener.reply = reply
             polling = asyncio.create_task(node._poll_draft_final_server_state(node.source, identity))
             try:
-                for _ in range(100):
-                    if getattr(node, "_hmb_draft_final_status_wake", None):
-                        break
-                    await asyncio.sleep(.01)
-                await asyncio.sleep(.06)
-                self.assertIn("HTTP 403", node._draft_ui_state()["reason"])
-                self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
-                node._hmb_draft_final_status_wake[2].set()
-                for _ in range(100):
-                    if len(node.opener.calls) == 2:
-                        break
-                    await asyncio.sleep(.01)
-                self.assertEqual([call[0] for call in node.opener.calls], ["GET", "GET"])
+                async with asyncio.timeout(2):
+                    while len(states) < 3:
+                        await asyncio.sleep(.002)
+                self.assertEqual([state["final_available"] for state in states[:3]], [False, False, True])
+                self.assertTrue(all(verb == "GET" for verb, _path, _timeout in node.opener.calls))
+                self.assertEqual(node._draft_source_record()["draft_job_id"], JOB)
             finally:
                 polling.cancel()
                 await asyncio.gather(polling, return_exceptions=True)
-        with mock.patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", .01):
+
+        with mock.patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", .01), \
+                mock.patch.object(t, "_DRAFT_FINAL_AUTH_RETRY_MAX_SECONDS", .025):
+            for status in (401, 403, 404):
+                with self.subTest(status=status):
+                    asyncio.run(scenario(status))
+
+    def test_credential_change_retires_denied_watcher_and_starts_current_account_check(self):
+        async def scenario():
+            node = Node()
+            old_identity = node._draft_final_status_identity(node.source)
+            node.opener.reply = lambda request: urllib.error.HTTPError(
+                request.full_url, 403, "Denied", {}, io.BytesIO(b"{}"))
+            node._sync_seedance_shot_widget.side_effect = lambda **_kw: node._draft_ui_state()
+            polling = asyncio.create_task(node._poll_draft_final_server_state(node.source, old_identity))
+            try:
+                async with asyncio.timeout(2):
+                    while not getattr(node, "_hmb_draft_final_status_wake", None):
+                        await asyncio.sleep(.002)
+                node.credential = "offline-account-B"
+                await asyncio.wait_for(polling, timeout=2)
+                self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
+                new_identity = node._draft_final_status_identity(node.source)
+                self.assertNotEqual(old_identity, new_identity)
+                node._schedule_draft_final_status_sync.assert_called_with(node.source, new_identity)
+                self.assertFalse(node._draft_ui_state()["final_available"])
+            finally:
+                polling.cancel()
+                await asyncio.gather(polling, return_exceptions=True)
+
+        with mock.patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", .02):
             asyncio.run(scenario())
+
+    def test_result_refresh_republishes_verified_final_after_releasing_busy_state(self):
+        async def scenario():
+            node = Node()
+            await node._query_draft_final_server_state(node.source)
+            published = []
+            node._sync_seedance_shot_widget.side_effect = lambda **_kw: published.append(node._draft_ui_state())
+
+            async def recover():
+                self.assertTrue(node._generation_refresh_running)
+                node._sync_seedance_shot_widget(emit_change=True)
+
+            node._refresh_async = recover
+            with fixture.engine_loop_patch(asyncio.get_running_loop()):
+                self.assertTrue(node._on_refresh_clicked(None, None).success)
+                async with asyncio.timeout(2):
+                    while len(published) < 2:
+                        await asyncio.sleep(.002)
+                self.assertEqual([state["final_available"] for state in published], [False, True])
+            self.assertFalse(node._generation_refresh_running)
+
+        asyncio.run(scenario())
 
     def test_unscheduled_lookup_uses_only_a_fresh_authenticated_reply(self):
         node = Node()

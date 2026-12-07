@@ -404,7 +404,7 @@ async def restore_shared_shot_media(engine, flow, prompt):
     from griptape_nodes.files.file import File
     from _hmb_connection_management import is_detached
     from _hmb_shot_routing import _mark_authoritative
-    from _hmb_workflow_migration import _edge_records, _engine_has_running_flow
+    from _hmb_workflow_migration import _edge_records, _engine_has_running_flow, read_shared_media_for_migration
 
     nodes = tuple(flow.nodes.values())
     images = [node for node in nodes if _kind(node) == "HMBImageAssetLibrary"]
@@ -421,6 +421,10 @@ async def restore_shared_shot_media(engine, flow, prompt):
     loaders = [node for node in nodes if _kind(node,"Griptape Nodes Library") == "LoadImage" and any(
             source == node.name and port in {"image", "path"} and target == image.name and input_name.startswith("IMAGE_IMPORT_IN")
             for source,port,target,input_name in wires)]
+    def generator_bindings():
+        return tuple(tuple(node.get_parameter_value(key) for key in (
+            "shot_channel_uuid", "shot_uuid", "shot_number", "shot_name")) for node in generators)
+    original_bindings = generator_bindings()
     image_state = image._current_state()
     picker_state = picker._picker_state() if picker else {}
     root = Path(image_state.get("project_root") or "")
@@ -451,7 +455,8 @@ async def restore_shared_shot_media(engine, flow, prompt):
                                import_roots=import_roots,loader_imports=loader_imports),
                 _video_paths(picker_state,resolved_root.parent,resolved_workdir,import_roots.get("{inputs}")))
     try:
-        changes, videos = await asyncio.wait_for(asyncio.to_thread(read_sources), timeout=45)
+        with read_shared_media_for_migration(engine, flow.name):
+            changes, videos = await asyncio.wait_for(asyncio.to_thread(read_sources), timeout=45)
     except TimeoutError:
         return {"status": "share_timeout"}
     except (OSError, ValueError):
@@ -460,6 +465,7 @@ async def restore_shared_shot_media(engine, flow, prompt):
     live_picker = picker._picker_state() if picker else {}
     if (_engine_has_running_flow(engine) or tuple(flow.nodes.values()) != nodes or getattr(image.workflow,"closed",False)
             or wires != edge_snapshot() or _image_selection(live_images) != _image_selection(image_state)
+            or generator_bindings() != original_bindings or _saved_loader_imports(loaders) != (sizes, loader_imports)
             or _picker_selection(live_picker) != _picker_selection(picker_state)):
         return {"status": "selection_changed", "image_candidates": len(changes), "video_candidates": len(videos)}
     live_rows = {row["source_uid"]:row.get("path") for row in live_images["assets"]}

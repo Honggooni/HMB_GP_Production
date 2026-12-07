@@ -213,7 +213,12 @@ if (playwright && fs.existsSync(executablePath)) {
     await page.goto("http://imageasset.test/");
     await page.waitForFunction(() => window.ready);
     await page.clock.install();
-    const saved = { ...initial, project_uid: "example", project_cache_uid: "example-cache", asset_refresh_review: {} };
+    const saved = { ...initial, project_uid: "example", project_cache_uid: "example-cache", asset_refresh_review: {},
+      edit_transport_schema: "hmb-image-asset-edit-v1",
+      assets: [{ source_uid: "source-hero", asset_library_id: "asset-hero", asset_id: "Hero", registered: true, relative_path: "BG/Hero.png",
+        selected: true, selection_order: 1, source_kind: "project", image_name: "Hero" }],
+      shot_routing: { ...initial.shot_routing, shots: initial.shot_routing.shots.map(
+        (shot, index) => index ? shot : { ...shot, selected_source_uids: ["source-hero"] }) } };
     await page.evaluate(value => {
       window.bridgeRequests = [];
       const registry = window.__HMB_IMAGE_ASSET_THUMBNAIL_PATCH_BRIDGES_V1__ ||= new Map();
@@ -237,12 +242,22 @@ if (playwright && fs.existsSync(executablePath)) {
     await page.waitForFunction(() => window.writes.some(value => (value.edits || value).refresh_revision === 1));
     assert.equal(await reload.isDisabled(), true);
     await page.evaluate(() => {
-      window.ack = { ...window.container.__hmbImageAssetLatestState, scan_busy: true, scan_request_id: "lost-ack", refresh_revision: 1 };
+      window.ack = { ...window.container.__hmbImageAssetLatestState, scan_busy: true, scan_request_id: "slow-refresh", refresh_revision: 1 };
       window.controller.update(window.props(window.ack));
     });
+    assert.equal(await page.evaluate(() => window.writes.find(value => value.edits?.refresh_revision === 1)?.schema),
+      "hmb-image-asset-edit-v1", "Exercise the installed widget's compact edit transport");
+    assert.equal(await page.evaluate(() => window.container.__hmbImageAssetLatestState.scan_request_id), "slow-refresh",
+      "An engine scan receipt must not be consumed as the compact edit's local echo");
     await page.clock.fastForward(41000);
-    assert.equal(await reload.isEnabled(), true, "A missing completion frees the Refresh button");
-    assert.match(await page.locator("[data-transport-status]").textContent(), /새로고침 결과를 받지 못했습니다/);
+    assert.equal(await reload.isEnabled(), true, "An acknowledged slow scan leaves the catalog usable");
+    assert.equal(await page.locator(".toolbar-status strong").textContent(), "새로고침 지연 중");
+    assert.equal(await page.locator("[data-transport-status]").textContent(), "");
+    assert.deepEqual(await page.evaluate(() => {
+      const state = window.container.__hmbImageAssetLatestState;
+      return [state.assets.map(row => row.source_uid), state.shot_routing.shots[0].selected_source_uids,
+        window.writes.filter(value => value.edits?.refresh_revision === 1).length];
+    }), [["source-hero"], ["source-hero"], 1], "A UI deadline preserves cards and shot selections without resubmitting");
     await page.evaluate(() => window.controller.update(window.props({ ...window.ack })));
     assert.equal(await reload.isEnabled(), true, "A late busy frame cannot re-lock Refresh");
     await page.evaluate(() => window.controller.update(window.props({ ...window.ack, scan_delayed: true })));
@@ -280,6 +295,62 @@ if (playwright && fs.existsSync(executablePath)) {
     });
     assert.doesNotMatch(await status.textContent(), /지연 중|불러오는 중/);
     assert.equal(await reload.isEnabled(), true);
+    await reload.click();
+    await page.waitForFunction(() => window.writes.some(value => value.edits?.refresh_revision === 4));
+    await page.clock.fastForward(41000);
+    assert.match(await page.locator("[data-transport-status]").textContent(), /새로고침 접수를 확인하지 못했습니다/);
+    await page.evaluate(() => {
+      window.late = { ...window.container.__hmbImageAssetLatestState, scan_busy: true,
+        scan_request_id: "late-receipt", refresh_revision: 4 };
+      window.controller.update(window.props(window.late));
+    });
+    assert.equal(await status.textContent(), "새로고침 지연 중");
+    assert.equal(await page.locator("[data-transport-status]").textContent(), "");
+    await page.evaluate(() => window.controller.update(window.props({
+      ...window.late, scan_busy: false, error: "프로젝트 공유 폴더 접근 거부",
+    })));
+    assert.equal(await status.textContent(), "프로젝트 공유 폴더 접근 거부", "A real scan error remains visible after a late receipt");
+    await page.evaluate(value => {
+      const node = document.createElement("div");
+      node.className = "react-flow__node";
+      node.dataset.id = "RefreshOwner";
+      window.container.replaceWith(node);
+      node.appendChild(window.container);
+      window.serverView = { ...value, widget_runtime_lease: "50428a08-7111-43b8-886f-4dc478587382" };
+      window.readCount = 0;
+      const bridge = {
+        authorityProtocol: "hmb-imageasset-authority-scope-v2",
+        widget_runtime_lease: window.serverView.widget_runtime_lease,
+        get authoritySnapshot() {
+          return { canonical_node_name: node.dataset.id, canonical_scope: window.widget.hmbImageAssetAuthorityScope(window.serverView) };
+        },
+        async queryWidgetLease() {
+          window.readCount++;
+          window.controller.update(window.props(JSON.stringify(window.serverView)));
+          return this.widget_runtime_lease;
+        },
+      };
+      window.mountReview(window.serverView, false);
+      const registry = window.__HMB_IMAGE_ASSET_THUMBNAIL_PATCH_BRIDGES_V1__;
+      const runtime = value.shot_routing.publisher_instance_uuid;
+      registry.set(runtime, { ...registry.get(runtime), forNode: (name, root) => name === node.dataset.id && root === node ? bridge : null });
+    }, saved);
+    await reload.click();
+    await page.clock.runFor(150);
+    await page.waitForFunction(() => window.writes.some(value => value.edits?.refresh_revision === 1));
+    await page.evaluate(() => {
+      const state = window.container.__hmbImageAssetLatestState;
+      window.readsBeforeDeadline = window.readCount;
+      window.serverView = { ...state, scan_revision: state.scan_revision + 1,
+        scan_busy: false, scan_request_id: "completed-while-restoring", error: "읽기 권한 없음" };
+      // The engine finished during restore, but its normal completion event was dropped.
+    });
+    await page.clock.fastForward(41000);
+    assert.equal(await status.textContent(), "읽기 권한 없음");
+    assert.equal(await page.locator("[data-transport-status]").textContent(), "");
+    assert.deepEqual(await page.evaluate(() => [window.readCount - window.readsBeforeDeadline,
+      window.writes.filter(value => value.edits?.refresh_revision === 1).length]), [1, 1],
+      "A single read-only recovery retrieves the retained result without starting another scan");
     for (const compact of [false, true]) {
       await page.evaluate(({ value, compact }) => window.mountReview(value, compact), { value: { ...initial, asset_refresh_review: {} }, compact });
       const sizeBefore = await page.locator(".hmb-image-assets").boundingBox();

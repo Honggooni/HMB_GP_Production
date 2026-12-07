@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -33,6 +33,7 @@ _EXPORT_HOOKS = {"prompt": "_hmb_prompt_merge_snapshot", "agent": "_hmb_export_a
 _LOCK = threading.RLock()
 _PENDING: Any = weakref.WeakKeyDictionary()
 _INFLIGHT: Any = weakref.WeakKeyDictionary()
+_READING_SHARED_MEDIA: Any = weakref.WeakKeyDictionary()
 _RESULTS: Any = weakref.WeakKeyDictionary()
 _SCHEDULE_GENERATIONS: Any = weakref.WeakKeyDictionary()
 _BLOCKED: Any = weakref.WeakKeyDictionary()
@@ -307,6 +308,30 @@ def flow_migration_inflight(engine: Any, flow_name: str | None = None) -> bool:
             return any(names for scope, names in _INFLIGHT.items()
                        if scope is engine or getattr(scope, "engine", None) is engine)
         return flow_name in _INFLIGHT.get(_migration_scope(engine), ())
+
+
+@contextmanager
+def read_shared_media_for_migration(engine: Any, flow_name: str):
+    """Mark only the optional, asynchronous lookup with no graph writes."""
+    scope = _migration_scope(engine)
+    with _LOCK:
+        active = flow_name in _INFLIGHT.get(scope, ())
+        if active:
+            _READING_SHARED_MEDIA.setdefault(scope, set()).add(flow_name)
+    try:
+        yield
+    finally:
+        if active:
+            with _LOCK:
+                reading = _READING_SHARED_MEDIA.get(scope, set())
+                reading.discard(flow_name)
+                if not reading:
+                    _READING_SHARED_MEDIA.pop(scope, None)
+
+
+def migration_waits_for_shared_media(engine: Any, flow_name: str) -> bool:
+    with _LOCK:
+        return flow_name in _READING_SHARED_MEDIA.get(_migration_scope(engine), ())
 
 
 def _edge_records(engine: Any, node_names: set[str]) -> list[dict[str, Any]]:

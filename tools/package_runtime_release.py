@@ -18,8 +18,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.45"
-RELEASE_VERSION = "1.0.45"
+RELEASE_LABEL = "v1.0.49"
+RELEASE_VERSION = "1.0.49"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -107,6 +107,8 @@ RUNTIME_INSTALL_FILES = (
     "_hmb_broker_transport.py",
     "_hmb_managed_tos.py",
     "_hmb_seedance_managed.py",
+    "_hmb_local_render_report.py",
+    "_hmb_kling_publication_media.py",
     "_hmb_seedance_stock_request.py",
     "_hmb_build_diagnostics.py",
     "_hmb_library_bootstrap.py",
@@ -207,7 +209,7 @@ CANONICAL_LF_SOURCE_FILES = {
     if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 125 or len(DISTRIBUTION_ONLY_FILES) != 22:
+if len(RUNTIME_INSTALL_FILES) != 127 or len(DISTRIBUTION_ONLY_FILES) != 22:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
@@ -710,17 +712,19 @@ def library_model_catalog_contract_sha256(
     library_manifest: dict[str, Any],
     *,
     exclude_model_id: str | None = None,
+    exclude_model_ids: tuple[str, ...] = (),
 ) -> str:
     """Hash every provider and model field in the pinned Agent catalog subset."""
 
     providers = library_model_catalog_providers(library_manifest)
-    if exclude_model_id:
+    excluded = {*exclude_model_ids, exclude_model_id} - {None}
+    if excluded:
         providers = {
             key: {**provider, "models": {
                 model_id: model for model_id, model in provider["models"].items()
-                if model_id != exclude_model_id
+                if model_id not in excluded
             }}
-            for key, provider in providers.items()
+            for key, provider in providers.items() if set(provider["models"]) - excluded
         }
     canonical = json.dumps(
         providers,
@@ -783,9 +787,16 @@ def validate_standard_agent_model_parity(
                 "provider_model_id": "gemini-4-argon", "key_support": "REQUIRES_GRIPTAPE_KEY",
             } or analysis_id in hmb_ids):
         raise RuntimeError("HMBAnalysisAgent Argon catalog declaration is invalid.")
-    catalog_ids.remove(analysis_id)
+    kling_id = "gtc_kling_4_0"
+    if (node_model_usage_ids(library_manifest, "HMBSeedanceGeneration") != (kling_id,)
+            or providers.get("kling") != {"display_name": "Kling AI", "models": {kling_id: {
+                "display_name": "Kling 4.0", "family": "Kling", "provider_model_id": "kling-4.0",
+                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY",
+            }}} or kling_id in hmb_ids):
+        raise RuntimeError("HMBSeedanceGeneration Kling catalog declaration is invalid.")
+    catalog_ids.difference_update((analysis_id, kling_id))
     catalog_contract_sha256 = library_model_catalog_contract_sha256(
-        library_manifest, exclude_model_id=analysis_id)
+        library_manifest, exclude_model_ids=(analysis_id, kling_id))
     if catalog_contract_sha256 != STANDARD_AGENT_MODEL_CATALOG_SHA256:
         raise RuntimeError(
             "HMBAgentLibrary pinned Standard Agent model catalog contract changed "

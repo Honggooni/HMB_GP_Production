@@ -5,7 +5,7 @@
 ## 사용자 동작
 
 - 별도 `HMB Image Generation` 노드에서 **이미지 모델만 선택**한다. 오프라인 입력 안내는 Google Nano Banana Pro (`google/gemini-3-pro-image`)와 Nano Banana 2 (`google/gemini-3.1-flash-image`)를 제공한다. 실제 사용 가능 모델·옵션·자격증명은 서버가 알린다. 공급자 입력란이나 공급자별 전용 노드는 만들지 않는다.
-- `nanobanana 2.1` 선택은 `google/gemini-nano-banana-2.1`을 저장한다. Broker가 같은 모델 ID를 활성화하고 자격증명 준비 상태를 광고한 경우에만 사용할 수 있으며, 모델 옵션은 해당 응답을 따른다.
+- `Nano Nanana 2.1` 선택은 `google/gemini-nano-banana-2.1`을 저장한다. Broker가 같은 모델 ID를 활성화하고 자격증명 준비 상태를 광고한 경우에만 사용할 수 있으며, 모델 옵션은 해당 응답을 따른다.
 - 텍스트 생성 / 참조 이미지 편집, 비율·이미지 크기·지원 출력 포맷을 선택한다. 입력 프롬프트를 그대로 제출하며 HMB Agent를 실행하지 않는다.
 - 결과는 개인 로컬 파일로 저장하고 기본 이미지 미리보기와 `IMAGE_OUT`으로 제공한다. `HMBImageAssetLibrary.IMAGE_IMPORT_IN` 등 일반 이미지 입력에 연결할 수 있다.
 - 프로젝트·샷 선택, 자동 어셋 등록, 작업관리 웹 게시가 없다. 기존 Seedance 영상의 프로젝트 필수 규칙은 바꾸지 않는다.

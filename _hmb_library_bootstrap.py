@@ -2381,7 +2381,14 @@ class _Registration:
         # Native migration deletion is permitted only while the whole engine is
         # idle, so execution in a different flow must wait for consolidation too.
         global_mutation = execution or type(request) in _LOAD_TYPES or name.startswith(("ClearAll", "DeleteWorkflow", "ResetWorkflow", "UnregisterLibrary", "ReloadLibrary"))
-        if global_mutation or not flows or any(migration.flow_migration_inflight(engine, flow_name) for flow_name in flows):
+        active_flows = {flow_name for flow_name in flows if migration.flow_migration_inflight(engine, flow_name)}
+        if name == "SetParameterValueRequest" and active_flows:
+            # A slow network-share read has no graph write to protect. Allow
+            # property updates and deferred graph propagation until it resumes.
+            waits_for_media = getattr(migration, "migration_waits_for_shared_media", None)
+            if callable(waits_for_media) and all(waits_for_media(engine, flow_name) for flow_name in active_flows):
+                return None
+        if global_mutation or not flows or active_flows:
             from griptape_nodes.retained_mode.events.generic_events import GenericResultFailure
             return GenericResultFailure(result_details="HMB editor consolidation is updating this flow. Retry after it finishes; no render was started.")
         return None

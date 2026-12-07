@@ -3176,6 +3176,13 @@
       "required": true
     },
     {
+      "name": "HMB_Canvas_Image_Loader_Video_Host_Regression.py",
+      "mode": "manual",
+      "coverage": "installed_sdk",
+      "required": false,
+      "reason": "Isolated Desktop SDK verifies canvas loader image and path connections, registered original bytes, and Only/Shot routing without any generation or network calls."
+    },
+    {
       "name": "HMB_Prompt_Scoped_Snapshot_Cold_Reload_Host_Regression.py",
       "mode": "manual",
       "coverage": "installed_sdk",

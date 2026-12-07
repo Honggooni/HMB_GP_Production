@@ -97,6 +97,14 @@ const PREVIEW_PHASES = new Set([
   "submission_unknown", "failed", "succeeded",
 ]);
 
+const PUBLICATION_STATUS_LABELS = new Map([
+  ["thumbnail", "썸네일 제작 중…"],
+  ["preview", "프리뷰 제작 중…"],
+  ["uploading", "업로드 중…"],
+  ["waiting", "게시 재시도 대기 중…"],
+  ["failed", "영상 게시 실패"],
+]);
+
 export const HMB_SEEDANCE_JEWEL_NIGHT_PALETTE = Object.freeze({
   1: "#F472B6",
   2: "#3B82F6",
@@ -196,6 +204,11 @@ export function hmbSeedanceGenerationPreview(value) {
   };
   const localPreview = localOriginalPreview(candidate.local_preview);
   if (localPreview) normalized.local_preview = localPreview;
+  const publication = candidate.publication;
+  if (normalized.phase === "succeeded" && normalized.job_id && publication?.job_id === normalized.job_id
+    && PUBLICATION_STATUS_LABELS.has(publication.stage)) {
+    normalized.publication = { job_id: normalized.job_id, stage: publication.stage };
+  }
   return normalized;
 }
 
@@ -232,7 +245,7 @@ export function hmbSeedancePreviewPresentation(value, options = {}) {
     case "source_preparing":
       return { ...base, title: "샷 참조 준비 중…", detail: base.detail || "이 샷의 최신 입력을 확인하고 있습니다.", busy: true };
     case "submitting":
-      return { ...base, title: "작업 제출 중…", detail: base.detail || "FN AI Broker에 작업을 안전하게 전달하고 있습니다.", busy: true };
+      return { ...base, title: "작업 제출 중…", detail: base.detail || "생성 서버에 작업을 전달하고 있습니다.", busy: true };
     case "queued":
       return { ...base, title: "렌더 대기 중…", detail: base.detail || "서버 렌더 순서를 기다리고 있습니다.", elapsed, busy: true };
     case "running":
@@ -242,7 +255,7 @@ export function hmbSeedancePreviewPresentation(value, options = {}) {
     case "downloading":
       return { ...base, title: "완료된 영상 다운로드 중…", detail: base.detail || "서버 결과를 로컬 출력으로 가져오고 있습니다.", busy: true };
     case "verifying":
-      return { ...base, title: "영상 검증 중…", detail: base.detail || "다운로드된 MP4를 재생 검증하고 있습니다.", busy: true };
+      return { ...base, title: "영상 검증 중…", detail: base.detail || "내려받은 영상 파일을 재생 검증하고 있습니다.", busy: true };
     case "cancelled_locally":
       return {
         ...base,
@@ -482,6 +495,9 @@ function hmbSeedanceShotSource(props) {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
 }
 
+const HMB_SEEDANCE_MODEL_RESET_ACTION = "hmb-seedance-model-reset-action";
+const hmbSeedanceAnsweredModelChanges = new WeakMap();
+
 export function hmbSeedanceShotState(props) {
   const source = hmbSeedanceShotSource(props);
   const catalog = hmbSeedanceShotCatalog(source.shot_catalog);
@@ -532,6 +548,11 @@ export function hmbSeedanceShotState(props) {
   if (typeof source.production_shot_code_editable === "boolean") {
     state.production_shot_code_editable = source.production_shot_code_editable;
   }
+  const confirmation = source.model_change_confirmation;
+  if (typeof confirmation?.token === "string" && confirmation.token.length <= 128
+      && confirmation.token && text(confirmation.from_model, 120) && text(confirmation.to_model, 120)) {
+    state.model_change_confirmation = confirmation;
+  }
   return state;
 }
 
@@ -543,6 +564,10 @@ export function hmbSeedanceDraftState(value) {
     preview_available: source.preview_available === true,
     render_completed: source.render_completed === true,
     final_available: source.final_available === true,
+    final_can_prepare: typeof source.final_can_prepare === "boolean" ? source.final_can_prepare : undefined,
+    prepare_final_resolutions: Array.isArray(source.prepare_final_resolutions)
+      ? HMB_SEEDANCE_FINAL_RESOLUTIONS.filter(resolution => source.prepare_final_resolutions.includes(resolution)) : [],
+    final_preparing: source.final_preparing === true,
     job_id: text(source.job_id, 160),
     effective_resolution: text(source.effective_resolution, 16),
     busy: source.busy === true,
@@ -1141,6 +1166,88 @@ function hmbSeedanceSyncProductionShotRunError(container, state, props) {
   dialog.showModal();
 }
 
+function hmbSeedanceSyncModelResetPrompt(container, state, props) {
+  const request = state.model_change_confirmation;
+  const current = container.__hmbSeedanceModelResetPrompt;
+  if (request?.token === current?.token && current && !props?.disabled) return;
+  current?.dispose();
+  if (!request || props?.disabled || typeof props?.onChange !== "function" || !container.isConnected) return;
+
+  const doc = container.ownerDocument;
+  let answered = hmbSeedanceAnsweredModelChanges.get(doc);
+  if (!answered) hmbSeedanceAnsweredModelChanges.set(doc, answered = new Set());
+  if (answered.has(request.token)) return;
+
+  const dialog = doc.createElement("dialog");
+  dialog.className = "hmb-seedance-model-reset nodrag nopan";
+  dialog.setAttribute("role", "alertdialog");
+  dialog.setAttribute("aria-label", "모델 변경 확인");
+  dialog.innerHTML = `<style>
+      .hmb-seedance-model-reset{
+        position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);margin:0;
+        width:min(460px,calc(100vw - 36px));max-height:calc(100dvh - 36px);overflow:auto;
+        box-sizing:border-box;padding:22px;border:1px solid #47534f;border-radius:12px;
+        background:#202624;color:#eef4f0;font:14px/1.5 "Malgun Gothic",system-ui,sans-serif;
+      }
+      .hmb-seedance-model-reset::backdrop{background:transparent;backdrop-filter:none}
+      .hmb-seedance-model-reset h2{font-size:19px;margin:0 0 12px}
+      .hmb-seedance-model-reset p{margin:8px 0;color:#d3ddd7;overflow-wrap:anywhere}
+      .hmb-seedance-model-reset [role="alert"]{color:#ffb7bd}.hmb-seedance-model-reset [role="alert"]:empty{display:none}
+      .hmb-seedance-model-reset footer{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+      .hmb-seedance-model-reset button{font:inherit;color:#fff;background:#3b4641;border:1px solid #69736d;border-radius:6px;padding:6px 14px;cursor:pointer}
+      .hmb-seedance-model-reset button[data-model-reset-accept]{background:#853d40;border-color:#a35154}
+      .hmb-seedance-model-reset button:disabled{opacity:.6;cursor:wait}
+    </style><h2>모델을 변경하고 초기화할까요?</h2>
+    <p data-model-reset-models></p>
+    <p>이 제네레이터의 이전 생성 결과와 렌더 상태를 초기화합니다. 저장된 영상 파일은 보존됩니다.</p>
+    <p data-model-reset-error role="alert"></p>
+    <footer><button type="button" data-model-reset-cancel autofocus>취소</button>
+      <button type="button" data-model-reset-accept>초기화 후 변경</button></footer>`;
+  dialog.querySelector("[data-model-reset-models]").textContent =
+    `${text(request.from_model, 120)} → ${text(request.to_model, 120)}`;
+  const cancel = dialog.querySelector("[data-model-reset-cancel]");
+  const accept = dialog.querySelector("[data-model-reset-accept]");
+  const error = dialog.querySelector("[data-model-reset-error]");
+  let sending = false;
+  const prompt = { token: request.token, dispose() {
+    if (container.__hmbSeedanceModelResetPrompt === prompt) delete container.__hmbSeedanceModelResetPrompt;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  }};
+  container.__hmbSeedanceModelResetPrompt = prompt;
+
+  const answer = async confirm => {
+    if (sending || container.__hmbSeedanceModelResetPrompt !== prompt) return;
+    const latest = container.__hmbSeedanceLatestProps;
+    if (latest?.disabled || hmbSeedanceShotState(latest).model_change_confirmation?.token !== request.token) {
+      prompt.dispose();
+      return;
+    }
+    sending = cancel.disabled = accept.disabled = true;
+    answered.add(request.token);
+    if (answered.size > 64) answered.delete(answered.values().next().value);
+    error.textContent = "";
+    try {
+      await latest.onChange({ schema: HMB_SEEDANCE_MODEL_RESET_ACTION, token: request.token, confirm });
+    } catch {
+      answered.delete(request.token);
+      if (container.__hmbSeedanceModelResetPrompt === prompt) {
+        sending = cancel.disabled = accept.disabled = false;
+        error.textContent = "모델 변경 응답을 보내지 못했습니다. 다시 시도하세요.";
+      }
+      return;
+    }
+    prompt.dispose();
+  };
+  cancel.onclick = () => answer(false);
+  accept.onclick = () => answer(true);
+  dialog.addEventListener("cancel", event => { event.preventDefault(); answer(false); });
+  dialog.addEventListener("close", () => { prompt.dispose(); }, {once:true});
+  for (const type of ["keydown", "pointerdown", "click"]) dialog.addEventListener(type, event => event.stopPropagation());
+  doc.body.append(dialog);
+  try { dialog.showModal(); cancel.focus(); } catch { prompt.dispose(); }
+}
+
 function render(state) {
   const number = hmbSeedancePaletteShotNumber(state);
   const accent = HMB_SEEDANCE_JEWEL_NIGHT_PALETTE[number];
@@ -1168,6 +1275,7 @@ function render(state) {
       /* HMB_FINAL_RESOLUTION_INLINE_BEGIN */
       .hmb-seedance-shot__final-controls{display:inline-flex;flex:0 0 auto;align-items:center;gap:4px;white-space:nowrap}
       .hmb-seedance-shot__final-controls[hidden],.hmb-seedance-shot__final-quality[hidden]{display:none}
+      .hmb-seedance-shot__final[data-hmb-seedance-final-target][aria-busy="true"]{opacity:1;cursor:progress;background:rgba(var(--shot-rgb),.3)}
       .hmb-seedance-shot__final-quality{height:36px;padding:0 3px;border:1px solid rgba(var(--shot-rgb),.52);border-radius:7px;color:var(--shot-soft);background:#131724;color-scheme:dark;font-size:11px;font-weight:750}
       .hmb-seedance-shot__final-quality:focus-visible,.hmb-seedance-shot__final:focus-visible{outline:2px solid var(--shot-accent);outline-offset:1px}
       .hmb-seedance-shot:has(.hmb-seedance-shot__final-controls:not([hidden])){container-type:inline-size}
@@ -1184,11 +1292,13 @@ function render(state) {
       .hmb-seedance-shot-code-dialog footer{display:flex;justify-content:flex-end;gap:7px;margin-top:14px}.hmb-seedance-shot-code-dialog button{padding:5px 11px;border:1px solid #526487;border-radius:5px;background:#1b293d;color:inherit;cursor:pointer}.hmb-seedance-shot-code-dialog button[type=submit]{background:#285479}.hmb-seedance-shot-code-dialog button:disabled{opacity:.55;cursor:wait}
       .hmb-seedance-shot-run-notice{width:420px}.hmb-seedance-shot-run-notice p{font-size:16px;line-height:1.5;margin:0}
       /* HMB_PRODUCTION_SHOT_CODE_END */
-      .hmb-seedance-preview-overlay{position:absolute;inset:0;z-index:24;display:flex;align-items:center;justify-content:center;padding:18px;pointer-events:none;color:#f8fafc;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif}
-      .hmb-seedance-preview-overlay[data-mode="center"]{background:radial-gradient(circle at 50% 42%,rgba(30,41,59,.34),rgba(0,0,0,.76) 74%)}
-      [data-hmb-seedance-preview-static="true"]>:not(.hmb-seedance-preview-overlay),[data-hmb-seedance-preview-static="true"]>:not(.hmb-seedance-preview-overlay) *{visibility:hidden!important;pointer-events:none!important}
+      /* HMB_PREVIEW_STATUS_BEGIN */
+      .hmb-seedance-preview-overlay{--hmb-preview-heading-size:14px;position:absolute;inset:0;z-index:24;display:flex;align-items:center;justify-content:center;padding:18px;pointer-events:none;color:#f8fafc;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif}
+      .hmb-seedance-preview-overlay[data-mode="center"]{padding:0;overflow:hidden;border-radius:inherit;background:radial-gradient(circle at 50% 42%,rgba(30,41,59,.34),rgba(0,0,0,.76) 74%)}
+      .hmb-seedance-preview-overlay[data-mode="center"] .hmb-seedance-preview-overlay__panel{box-sizing:border-box;width:100%;height:100%;max-width:none;justify-content:center;padding:clamp(8px,3%,18px);border-radius:inherit;overflow-wrap:anywhere}
+      [data-hmb-seedance-preview-static="true"]>:not(.hmb-seedance-preview-overlay,.hmb-seedance-preview-publication),[data-hmb-seedance-preview-static="true"]>:not(.hmb-seedance-preview-overlay,.hmb-seedance-preview-publication) *{visibility:hidden!important;pointer-events:none!important}
       .hmb-seedance-preview-overlay[data-static="true"]{background:#080d17}
-      .hmb-seedance-preview-overlay[data-mode="badge"]{align-items:flex-start;justify-content:flex-start;padding:10px;background:linear-gradient(180deg,rgba(0,0,0,.38),transparent 44%)}
+      .hmb-seedance-preview-overlay[data-mode="badge"]{--hmb-preview-heading-size:11px;align-items:flex-start;justify-content:flex-start;padding:10px;background:linear-gradient(180deg,rgba(0,0,0,.38),transparent 44%)}
       .hmb-seedance-preview-overlay__panel{display:flex;flex-direction:column;align-items:center;gap:7px;max-width:min(420px,88%);padding:15px 18px;border:1px solid rgba(148,163,184,.2);border-radius:12px;background:rgba(3,7,18,.8);box-shadow:0 14px 34px rgba(0,0,0,.32);backdrop-filter:blur(8px);text-align:center}
       .hmb-seedance-preview-overlay[data-mode="badge"] .hmb-seedance-preview-overlay__panel{align-items:flex-start;max-width:min(360px,78%);padding:8px 11px;gap:3px;border-radius:8px;text-align:left;background:rgba(3,7,18,.76)}
       .hmb-seedance-preview-overlay__indicator{width:22px;height:22px;border:2px solid rgba(255,255,255,.18);border-top-color:#e2e8f0;border-radius:50%}
@@ -1196,14 +1306,17 @@ function render(state) {
       .hmb-seedance-preview-overlay[data-busy="true"] .hmb-seedance-preview-overlay__indicator{animation:hmb-seedance-preview-spin .85s linear infinite}
       .hmb-seedance-preview-overlay[data-busy="false"] .hmb-seedance-preview-overlay__indicator{border-color:#f59e0b;background:#f59e0b;box-shadow:0 0 13px rgba(245,158,11,.5)}
       .hmb-seedance-preview-overlay[data-tone="error"] .hmb-seedance-preview-overlay__indicator{border-color:#fb7185;background:#fb7185;box-shadow:0 0 13px rgba(251,113,133,.5)}
-      .hmb-seedance-preview-overlay__title{font-size:14px;font-weight:850;letter-spacing:.01em;line-height:1.3}
-      .hmb-seedance-preview-overlay[data-mode="badge"] .hmb-seedance-preview-overlay__title{padding-left:19px;font-size:11px}
+      .hmb-seedance-preview-overlay__title{font-size:var(--hmb-preview-heading-size);font-weight:850;letter-spacing:.01em;line-height:1.3}
+      .hmb-seedance-preview-overlay[data-mode="badge"] .hmb-seedance-preview-overlay__title{padding-left:19px}
       .hmb-seedance-preview-overlay__detail{color:#aeb9c9;font-size:11px;line-height:1.45}
       .hmb-seedance-preview-overlay[data-mode="badge"] .hmb-seedance-preview-overlay__detail{font-size:9px}
-      .hmb-seedance-preview-overlay__elapsed{color:#cbd5e1;font-variant-numeric:tabular-nums;font-size:10px;font-weight:750}
-      .hmb-seedance-preview-overlay__tracking{color:#cbd5e1;font:10px/1.4 ui-monospace,monospace;overflow-wrap:anywhere;user-select:text}
+      .hmb-seedance-preview-overlay__elapsed{color:#cbd5e1;font-variant-numeric:tabular-nums;font-size:var(--hmb-preview-heading-size);font-weight:750;line-height:1.3}
       .hmb-seedance-preview-overlay__action{margin-top:5px;padding:7px 11px;border:1px solid rgba(var(--shot-rgb),.7);border-radius:7px;background:rgba(var(--shot-rgb),.2);color:var(--shot-soft);font:inherit;font-size:10px;font-weight:850;cursor:pointer;pointer-events:auto}
       .hmb-seedance-preview-overlay__action:hover{background:rgba(var(--shot-rgb),.34)}.hmb-seedance-preview-overlay__action:disabled{cursor:wait;opacity:.55}
+      .hmb-seedance-preview-publication{position:absolute;top:10px;right:34px;z-index:25;display:flex;align-items:center;gap:7px;max-width:calc(100% - 52px);padding:7px 10px;border:1px solid rgba(148,163,184,.2);border-radius:8px;background:rgba(3,7,18,.84);color:#f8fafc;font:750 11px/1.3 system-ui;text-align:right;pointer-events:none}
+      .hmb-seedance-preview-publication[data-busy="true"]::before{content:"";box-sizing:border-box;flex:none;width:12px;height:12px;border:2px solid rgba(255,255,255,.18);border-top-color:#e2e8f0;border-radius:50%;animation:hmb-seedance-preview-spin .85s linear infinite}
+      .hmb-seedance-preview-publication[data-stage="failed"]{color:#fda4af}
+      /* HMB_PREVIEW_STATUS_END */
       .react-flow__edge[${HMB_SEEDANCE_PROMPT_EDGE_ATTRIBUTE}="true"]{display:none!important}
       /* HMB_NATIVE_HEADER_SLOTS_BEGIN */
       .hmb-seedance-shot__native-identity,.hmb-seedance-shot__native-actions{display:none;min-width:0;--node-header-text:#e6edf7}
@@ -1227,7 +1340,6 @@ function render(state) {
           <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-finalize-draft hidden disabled title="${HMB_SEEDANCE_FINAL_HELP}">생성</button>
           <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-final-target="1080p" hidden disabled>1080p Final</button>
           <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-final-target="4k" hidden disabled>4K Final</button>
-          <button type="button" class="hmb-seedance-shot__final nodrag" data-hmb-seedance-retry-final hidden>상태 다시 조회</button>
         </div>
         <span class="hmb-seedance-shot__progress" role="status" aria-live="polite">${hmbSeedanceShotProgress(state)}</span>
         <select class="hmb-seedance-shot__select nodrag" aria-label="Shot" title="${hmbSeedanceShotComplete(state) ? "렌더 완료" : ""}"${hmbSeedanceShotLocked(state) ? " disabled" : ""}>${optionMarkup(state)}</select>
@@ -2169,17 +2281,37 @@ function createPreviewOverlay(region) {
   detail.className = "hmb-seedance-preview-overlay__detail";
   const elapsed = documentRef.createElement("div");
   elapsed.className = "hmb-seedance-preview-overlay__elapsed";
-  const tracking = documentRef.createElement("div");
-  tracking.className = "hmb-seedance-preview-overlay__tracking";
   const action = documentRef.createElement("button");
   action.className = "hmb-seedance-preview-overlay__action nodrag";
   action.type = "button";
   action.setAttribute("data-hmb-seedance-preview-action", "refresh_existing");
   action.textContent = "기존 작업 결과 확인";
-  panel.append(indicator, title, detail, elapsed, tracking, action);
+  panel.append(indicator, title, detail, elapsed, action);
   overlay.append(panel);
   region.append(overlay);
   return overlay;
+}
+
+function syncPreviewPublication(region, publication) {
+  let badge = region.querySelector?.(".hmb-seedance-preview-publication");
+  if (!publication) {
+    badge?.remove?.();
+    return;
+  }
+  if (!badge) {
+    const documentRef = region.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (!documentRef?.createElement) return;
+    badge = documentRef.createElement("div");
+    badge.className = "hmb-seedance-preview-publication nodrag nowheel";
+    badge.setAttribute("role", "status");
+    badge.setAttribute("aria-live", "polite");
+    badge.textContent = PUBLICATION_STATUS_LABELS.get(publication.stage);
+    region.append(badge);
+  }
+  if (badge.dataset.stage === publication.stage) return;
+  badge.dataset.stage = publication.stage;
+  badge.dataset.busy = publication.stage === "waiting" || publication.stage === "failed" ? "false" : "true";
+  setElementText(badge, PUBLICATION_STATUS_LABELS.get(publication.stage));
 }
 
 function removePreviewVideoListeners(container) {
@@ -2403,14 +2535,23 @@ function remainingDraftFinalTargets(draft, selection) {
     }
   }
   if (selection.unresolvedReceipt) return [];
+  if (draft.final_can_prepare !== undefined) {
+    return HMB_SEEDANCE_FINAL_RESOLUTIONS.filter(resolution => draftFinalTargetAvailable(draft, resolution, selection));
+  }
   return HMB_SEEDANCE_FINAL_RESOLUTIONS.filter(resolution => !selection.used.has(resolution)
     && (!scoped || scoped[resolution] === "available"));
 }
 
 function draftFinalTargetAvailable(draft, resolution, selection) {
-  if (!draft.final_available || !draft.visible || !draft.job_id || draft.source_completed === false
-    || draft.busy || draft.cancel_available || !HMB_SEEDANCE_FINAL_RESOLUTIONS.includes(resolution)
+  if (!draft.visible || !draft.job_id || draft.source_completed === false
+    || draft.busy || draft.final_busy || draft.final_preparing || draft.cancel_available || !HMB_SEEDANCE_FINAL_RESOLUTIONS.includes(resolution)
     || selection?.used.has(resolution) || selection?.unresolvedReceipt) return false;
+  if (draft.final_can_prepare !== undefined) {
+    return draft.final_can_prepare && draft.prepare_final_resolutions.includes(resolution)
+      && !["completed", "consumed", "reserved", "running", "expired", "not_draft", "source_pending"].includes(
+        draftFinalTargetState(draft, resolution));
+  }
+  if (!draft.final_available) return false;
   if (draft.finals_by_resolution) {
     return ["available", "completed", "consumed"].includes(draft.final_state || "available")
       && Object.values(draft.finals_by_resolution).every(status => ["available", "completed", "consumed",
@@ -2437,7 +2578,8 @@ export function hmbSeedanceSyncDraftAction(container, state) {
   const ended = ["completed", "consumed"].includes(draft.final_state);
   const reserved = ["reserved", "running"].includes(draft.final_state);
   const allowFinal = draftModeCanFinalize(state.execution_mode);
-  const supportedSource = allowFinal && draft.visible && draft.job_id && draftSourceCompleted(state) && (!draft.busy || draft.final_busy)
+  const supportedSource = allowFinal && draft.visible && draft.job_id && draftSourceCompleted(state)
+    && (!draft.busy || draft.final_busy || draft.final_preparing)
     && !container.__hmbSeedancePendingShot && !["expired", "source_pending", "not_draft"].includes(draft.final_state);
   const selection = supportedSource ? draftFinalSelection(node, state, sourceScope,
     draft.source_completed === true || draft.final_available && verifiedAvailable || ended || reserved) : null;
@@ -2488,6 +2630,9 @@ export function hmbSeedanceSyncDraftAction(container, state) {
       hmbSeedanceSyncDraftAction(container, hmbSeedanceShotState(container.__hmbSeedanceLatestProps || {}));
   }, remaining);
   const waiting = Boolean(container.__hmbSeedanceDraftPending || remaining > 0);
+  const preparingTarget = state.execution_mode && draft.final_can_prepare !== undefined && !cancelling && supportedSource
+    && (draft.final_preparing || waiting && !draft.final_busy)
+    ? container.__hmbSeedanceDraftPending?.final_resolution || lockedTarget || draft.final_resolution : "";
   const activeTarget = scopedActive || (draft.final_busy || reserved ? draft.final_resolution
     || (draft.final_busy && HMB_SEEDANCE_FINAL_RESOLUTIONS.includes(draft.effective_resolution) ? draft.effective_resolution : "") : "");
   // While locked, show the active job's quality as a read-only status. Once it
@@ -2502,11 +2647,20 @@ export function hmbSeedanceSyncDraftAction(container, state) {
   const target = inFlight || (availableTargets.includes(selection?.resolution) ? selection.resolution : availableTargets[0] || "");
   if (selection && !inFlight && target) selection.resolution = target;
   const showFinal = Boolean(selection) && Boolean(options.length || reserved || draft.final_busy)
-    && (ended || draft.final_visible !== false);
+    && (ended || draft.final_can_prepare === true || draft.final_visible !== false);
   const directTargets = Boolean(state.execution_mode) && showFinal && !cancelling && !waiting
     && options.some(resolution => draftFinalTargetAvailable(draft, resolution, selection));
-  group.hidden = button.hidden = !showFinal && !cancelling;
-  if (directTargets) button.hidden = true;
+  const pendingTargets = draft.final_can_prepare === undefined && Boolean(state.execution_mode)
+    && selection && draft.source_completed === true
+    && !draft.busy && !cancelling && !waiting && !inFlight && !selection.unresolvedReceipt
+    && ["checking", "unknown", "unavailable"].includes(draft.final_state)
+    ? HMB_SEEDANCE_FINAL_RESOLUTIONS.filter(resolution => !selection.used.has(resolution)
+      && !["completed", "consumed", "reserved", "running", "expired", "not_draft", "source_pending"].includes(
+        draft.finals_by_resolution?.[resolution]))
+    : [];
+  const visibleTargets = preparingTarget ? [preparingTarget] : directTargets ? options : pendingTargets;
+  group.hidden = !showFinal && !cancelling && !visibleTargets.length;
+  button.hidden = group.hidden || Boolean(visibleTargets.length);
   button.disabled = button.hidden || waiting || (!cancelling && (!draftFinalTargetAvailable(draft, target, selection)
     || container.__hmbSeedanceLatestProps?.disabled));
   quality.hidden = Boolean(state.execution_mode) || !showFinal || !options.length;
@@ -2519,18 +2673,6 @@ export function hmbSeedanceSyncDraftAction(container, state) {
     : !button.disabled ? HMB_SEEDANCE_FINAL_HELP : ended && !draft.finals_by_resolution && target && target !== draft.final_resolution
     ? "브로커에서 선택한 해상도의 생성 가능 여부를 확인해야 합니다." : state.draft.reason || HMB_SEEDANCE_FINAL_HELP);
   const status = !ended && !verifiedAvailable ? draft.final_state : draftFinalTargetState(draft, target);
-  const retry = group.querySelector("[data-hmb-seedance-retry-final]");
-  const canRetry = supportedSource && draft.source_completed === true && !draft.busy && !cancelling
-    && /^job-[0-9a-f]{32}$/.test(draft.job_id) && ["unknown", "unavailable"].includes(draft.final_state);
-  if (retry) {
-    retry.hidden = !canRetry;
-    retry.title = canRetry ? draft.reason : "";
-    if (canRetry) {
-      group.hidden = false;
-      button.hidden = true;
-      quality.hidden = true;
-    }
-  }
   const statusLabel = status === "completed" ? "생성 완료"
     : status === "consumed" ? "Final 접수됨"
     : status === "checking" ? "Final 상태 확인 중…"
@@ -2542,13 +2684,16 @@ export function hmbSeedanceSyncDraftAction(container, state) {
     : waiting || state.draft.final_busy ? "Final 처리 중…" : statusLabel);
   for (const targetButton of group.querySelectorAll("[data-hmb-seedance-final-target]")) {
     const resolution = targetButton.dataset.hmbSeedanceFinalTarget;
-    targetButton.hidden = !directTargets || !options.includes(resolution)
-      || !draftFinalTargetAvailable(draft, resolution, selection);
-    targetButton.disabled = targetButton.hidden || waiting || Boolean(container.__hmbSeedanceLatestProps?.disabled);
-    targetButton.title = container.__hmbSeedanceDraftError?.message || HMB_SEEDANCE_FINAL_HELP;
-    targetButton.setAttribute("aria-busy", waiting ? "true" : "false");
+    const preparing = resolution === preparingTarget;
+    const available = draftFinalTargetAvailable(draft, resolution, selection);
+    targetButton.hidden = !visibleTargets.includes(resolution) || (directTargets && !available && !preparing);
+    targetButton.disabled = targetButton.hidden || !available || waiting || preparing || Boolean(container.__hmbSeedanceLatestProps?.disabled);
+    targetButton.title = container.__hmbSeedanceDraftError?.message
+      || (preparing ? "이 Draft의 Final 생성을 준비하고 있습니다." : !available && draft.reason) || HMB_SEEDANCE_FINAL_HELP;
+    targetButton.setAttribute("aria-busy", preparing ? "true" : "false");
+    setElementText(targetButton, preparing ? "준비 중…" : resolution === "4k" ? "4K Final" : "1080p Final");
   }
-  return directTargets || !button.hidden;
+  return Boolean(visibleTargets.length) || !button.hidden;
 }
 
 export function hmbSeedanceRequestDraftFinal(container, finalResolution = "1080p") {
@@ -2771,21 +2916,76 @@ export function hmbSeedanceRequestExistingResult(container) {
   return true;
 }
 
+function stopPreviewElapsedClock(container) {
+  const clock = container.__hmbSeedancePreviewElapsedClock;
+  if (!clock) return;
+  clearInterval(clock.interval);
+  delete container.__hmbSeedancePreviewElapsedClock;
+}
+
+function syncPreviewElapsedClock(container, element, state, generation, presentation, pending) {
+  const scope = [state?.execution_mode_instance, state?.shot?.channel_uuid, state?.shot?.shot_uuid].join("\u001f");
+  let clock = container.__hmbSeedancePreviewElapsedClock;
+  if (clock && (clock.scope !== scope
+    || (clock.job && generation.job_id && clock.job !== generation.job_id)
+    || (clock.startedAt && generation.started_at_ms && clock.startedAt !== generation.started_at_ms))) {
+    stopPreviewElapsedClock(container);
+    clock = null;
+  }
+  const transferring = generation.phase === "downloading" || generation.phase === "verifying";
+  const active = !pending && (presentation.elapsed
+    || (transferring && (clock || generation.started_at_ms || generation.elapsed_seconds)));
+  if (!active || !element) {
+    stopPreviewElapsedClock(container);
+    setElementText(element, "");
+    if (element?.style) element.style.display = "none";
+    return;
+  }
+  element.style.display = "";
+  const now = () => performance.now();
+  if (!clock) {
+    clock = {scope, job: generation.job_id, startedAt: generation.started_at_ms,
+      base: generation.elapsed_seconds, started: now(), element};
+    clock.seconds = () => clock.base + Math.floor((now() - clock.started) / 1000);
+    clock.paint = () => {
+      if (clock.element.isConnected === false) {
+        stopPreviewElapsedClock(container);
+        return;
+      }
+      setElementText(clock.element, `경과 시간 ${elapsedLabel(clock.seconds())}`);
+    };
+    container.__hmbSeedancePreviewElapsedClock = clock;
+    clock.interval = setInterval(clock.paint, 1000);
+    clock.interval?.unref?.();
+  } else {
+    clock.element = element;
+    if (generation.job_id) clock.job = generation.job_id;
+    if (generation.started_at_ms) clock.startedAt = generation.started_at_ms;
+    clock.base += Math.max(0, generation.elapsed_seconds - clock.seconds());
+  }
+  clock.paint();
+}
+
 export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = null) {
   if (!container || container.__hmbSeedancePreviewDisposed) return false;
   container.__hmbSeedancePreviewOnRetrieve = typeof onRetrieve === "function"
     ? onRetrieve : () => hmbSeedanceRequestExistingResult(container);
   const generation = hmbSeedanceGenerationPreview(state?.generation);
   const region = hmbSeedanceFindPreviewRegion(container);
-  if (!region) return false;
+  if (!region) {
+    stopPreviewElapsedClock(container);
+    return false;
+  }
   const previousRegion = container.__hmbSeedancePreviewRegion;
   if (previousRegion && previousRegion !== region) {
     previousRegion.querySelector?.(".hmb-seedance-preview-overlay")?.remove?.();
+    previousRegion.querySelector?.(".hmb-seedance-preview-publication")?.remove?.();
     previousRegion.removeAttribute?.("data-hmb-seedance-preview-static");
     restorePreviewRegionPosition(previousRegion);
   }
   container.__hmbSeedancePreviewRegion = region;
   ensurePreviewRegionPosition(region);
+  syncPreviewPublication(region, generation.publication);
   const video = previewVideo(region);
   bindPreviewVideo(container, video);
   const binding = container.__hmbSeedancePreviewVideoBinding;
@@ -2858,12 +3058,16 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   });
   let overlay = region.querySelector?.(".hmb-seedance-preview-overlay");
   if (!presentation.visible) {
+    stopPreviewElapsedClock(container);
     region.removeAttribute?.("data-hmb-seedance-preview-static");
     overlay?.remove?.();
     return true;
   }
   if (!overlay) overlay = createPreviewOverlay(region);
-  if (!overlay) return false;
+  if (!overlay) {
+    stopPreviewElapsedClock(container);
+    return false;
+  }
   const pending = previewActionPending(container, generation);
   const visiblyBusy = presentation.busy || pending;
   const staticPreview = !visibleVideo && !playableVideo
@@ -2888,7 +3092,6 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   const title = overlay.querySelector?.(".hmb-seedance-preview-overlay__title");
   const detail = overlay.querySelector?.(".hmb-seedance-preview-overlay__detail");
   const elapsed = overlay.querySelector?.(".hmb-seedance-preview-overlay__elapsed");
-  const tracking = overlay.querySelector?.(".hmb-seedance-preview-overlay__tracking");
   const action = overlay.querySelector?.("[data-hmb-seedance-preview-action]");
   const actionError = text(container.__hmbSeedancePreviewActionError, 240);
   setElementText(
@@ -2900,10 +3103,7 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
     actionError
       || (pending ? "새 작업을 만들지 않고 기존 작업만 확인합니다." : presentation.detail),
   );
-  setElementText(elapsed, presentation.elapsed ? `경과 시간 ${presentation.elapsed}` : "");
-  if (elapsed?.style) elapsed.style.display = presentation.elapsed ? "" : "none";
-  setElementText(tracking, generation.job_id ? `추적 ID ${generation.job_id}` : "");
-  if (tracking?.style) tracking.style.display = generation.job_id ? "" : "none";
+  syncPreviewElapsedClock(container, elapsed, state, generation, presentation, pending);
   if (action) {
     if (action.style) {
       action.style.display = presentation.action === "refresh_existing" ? "" : "none";
@@ -2927,7 +3127,8 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
 function hmbSeedancePreviewAncestorKind(element) {
   let current = element || null;
   for (let depth = 0; current && depth < 20; depth += 1, current = current.parentElement) {
-    if (current.classList?.contains?.("hmb-seedance-preview-overlay")) return "overlay";
+    if (current.classList?.contains?.("hmb-seedance-preview-overlay")
+      || current.classList?.contains?.("hmb-seedance-preview-publication")) return "overlay";
     if (
       String(current.tagName || "").toUpperCase() === "VIDEO"
       || current.hasAttribute?.("data-vp-video-area") === true
@@ -2993,6 +3194,7 @@ function installPreviewObserver(container) {
 export function hmbSeedanceCleanupPreviewOverlay(container) {
   if (!container) return false;
   container.__hmbSeedancePreviewDisposed = true;
+  stopPreviewElapsedClock(container);
   clearDraftRequest(container);
   clearTimeout(container.__hmbSeedanceDraftRetryTimer);
   delete container.__hmbSeedanceDraftAttempt;
@@ -3015,6 +3217,7 @@ export function hmbSeedanceCleanupPreviewOverlay(container) {
   removePreviewVideoListeners(container);
   const region = container.__hmbSeedancePreviewRegion;
   region?.querySelector?.(".hmb-seedance-preview-overlay")?.remove?.();
+  region?.querySelector?.(".hmb-seedance-preview-publication")?.remove?.();
   region?.removeAttribute?.("data-hmb-seedance-preview-static");
   restorePreviewRegionPosition(region);
   delete container.__hmbSeedancePreviewRegion;
@@ -3076,6 +3279,7 @@ function refresh(container, props) {
     if (select.title !== title) select.title = title;
   }
   hmbSeedanceSyncProductionShotRunError(container, state, props);
+  hmbSeedanceSyncModelResetPrompt(container, state, props);
   hmbSeedanceSyncDraftAction(container, state);
   const error = container.__hmbSeedanceShotChangeError || "";
   const draftError = container.__hmbSeedanceDraftError?.message || "";
@@ -3132,6 +3336,7 @@ function hmbSeedanceResolveShotEcho(container, incomingProps) {
   const retainedProps = container.__hmbSeedanceLatestProps;
   const retained = hmbSeedanceShotState(retainedProps);
   const reject = () => ({ props: retainedProps, stale: true });
+  if (hmbSeedanceShotSource(incomingProps).schema === HMB_SEEDANCE_MODEL_RESET_ACTION) return reject();
   const instance = incoming.execution_mode_instance;
   const baseline = container.__hmbSeedanceModeBaseline;
   if (baseline && (!instance || container.__hmbSeedanceRetiredModeInstances?.has(instance))) return reject();
@@ -3370,30 +3575,13 @@ function hmbNativeUiImplementation(container, props) {
   container.innerHTML = render(initialState);
   syncLockedParameterRows(container, initialState);
   const nativeHeader = hmbInstallNativeHeaderBridge(container, "HMBSeedanceGeneration", ".hmb-seedance-shot");
+  hmbSeedanceSyncModelResetPrompt(container, initialState, resolved.props);
   hmbSeedanceSyncDraftAction(container, initialState);
   hmbSeedanceSyncPreviewOverlay(container, initialState);
   installPreviewObserver(container);
   hmbSeedanceSyncRemotePromptEdge(container, initialState);
   const select = container.querySelector?.(".hmb-seedance-shot__select");
   const onFinalize = (event) => {
-    const retry = event.target?.closest?.("[data-hmb-seedance-retry-final]");
-    if (retry && !retry.hidden && event.detail <= 1 && container.contains(retry)) {
-      event.preventDefault?.();
-      event.stopPropagation?.();
-      const { draft, execution_mode: mode } = hmbSeedanceShotState(container.__hmbSeedanceLatestProps || {});
-      if (draftModeCanFinalize(mode) && draft.source_completed && !draft.busy && ["unknown", "unavailable"].includes(draft.final_state)
-          && /^job-[0-9a-f]{32}$/.test(draft.job_id)) {
-        const bridge = hmbSeedanceRefreshCommandBridge(container);
-        const failed = () => { retry.title = "상태 조회 요청을 전달하지 못했습니다. 엔진 연결을 확인하세요."; };
-        if (!bridge) failed();
-        else try {
-          Promise.resolve(bridge.dispatch({action: "refresh_draft_final_status",
-            action_id: `draft-status-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
-            issued_at_ms: Date.now(), expected_draft_job_id: draft.job_id})).catch(failed);
-        } catch { failed(); }
-      }
-      return;
-    }
     const button = event.target?.closest?.("[data-hmb-seedance-finalize-draft],[data-hmb-seedance-final-target]");
     if (!button || button.disabled || button.hidden || event.detail > 1 || !container.contains(button)) return;
     event.preventDefault?.();
@@ -3546,6 +3734,7 @@ function hmbNativeUiImplementation(container, props) {
   const cleanup = () => {
     container.__hmbSeedanceProductionShotRunNotice?.close();
     delete container.__hmbSeedanceProductionShotRunToken;
+    container.__hmbSeedanceModelResetPrompt?.dispose();
     nativeHeader.cleanup();
     syncLockedParameterRows(container, null);
     hmbSeedanceCleanupRemotePromptEdge(container);

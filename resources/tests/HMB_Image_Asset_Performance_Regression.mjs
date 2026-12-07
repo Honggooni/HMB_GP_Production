@@ -2633,6 +2633,27 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
         && beforeScroll > 0 && assetScroll.scrollTop === beforeScroll
         && readCard("005").querySelector(".asset-source-name").textContent === "Hero 005 updated";
 
+      const warningText = () => container.querySelector(".assets-panel > .warnings")?.textContent;
+      const warningObserver = new MutationObserver(() => {});
+      warningObserver.observe(originalGrid, { attributes: true, childList: true, subtree: true });
+      ui.update(props({ ...metadata, warnings: [" <em>Catalog warning</em> "] }));
+      const warningShown = warningText() === "<em>Catalog warning</em>"
+        && !container.querySelector(".assets-panel > .warnings em");
+      ui.update(props({ ...metadata, warnings: ["Updated warning"] }));
+      const warningReplaced = warningText() === "Updated warning";
+      ui.update(props(metadata));
+      const warningOnlyPreservedGrid = warningShown && warningReplaced && warningText() === undefined
+        && warningObserver.takeRecords().length === 0 && document.activeElement === search()
+        && search().selectionStart === 1 && search().selectionEnd === 2;
+      warningObserver.disconnect();
+      const sameRevision = structuredClone(metadata);
+      sameRevision.warnings = ["Catalog updated"];
+      sameRevision.assets[5].image_name = "Hero 005 renamed";
+      ui.update(props(sameRevision));
+      const sameRevisionMetadataApplied = warningText() === "Catalog updated"
+        && readCard("005").querySelector(".asset-source-name").textContent === "Hero 005 renamed";
+      ui.update(props(metadata));
+
       changeQuery("Hero 01");
       await delay(100);
       const nativeFindAll = container.querySelectorAll;
@@ -2725,7 +2746,8 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
         && retriedRequest.request_id !== originalRequest.request_id;
       ui.cleanup();
       return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested,
-        pageRoundtrip, folderRoundtrip, retainedTrayUnchanged, editedUpdateParsedCards, unchangedCardAttributeReads: attributeReads.unchanged,
+        pageRoundtrip, folderRoundtrip, retainedTrayUnchanged, warningOnlyPreservedGrid, sameRevisionMetadataApplied,
+        editedUpdateParsedCards, unchangedCardAttributeReads: attributeReads.unchanged,
         editedCardCompared: attributeReads.edited > attributeReads.unchanged, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
     }, {
       mainUri: "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"),
@@ -2735,7 +2757,8 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
     assert.ok(unchangedCardAttributeReads <= 1, "An unchanged card may read its key without scanning attributes again.");
     assert.deepEqual(catalogBehavior, {
       preserved: true, overlap: true, newCardSelectedOnce: true, lateErrorIgnored: true, returnedQueryRequested: true,
-      pageRoundtrip: true, folderRoundtrip: true, retainedTrayUnchanged: true, editedUpdateParsedCards: 1,
+      pageRoundtrip: true, folderRoundtrip: true, retainedTrayUnchanged: true, warningOnlyPreservedGrid: true,
+      sameRevisionMetadataApplied: true, editedUpdateParsedCards: 1,
       editedCardCompared: true,
       scrollReads: [], unrelatedScans: [], reparsedCards: 0,
     });
