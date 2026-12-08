@@ -505,7 +505,15 @@ def _attempt(path):
             return time.time() + 10
         try:
             event = json.loads(path.read_text("utf-8"))
-            if event["schema"] != 1 or event["state"] != "pending":
+            if event["schema"] != 1:
+                return None
+            if event["state"] == "held" and event.get("last_error") == "report_shot_not_assigned":
+                # An earlier client held an otherwise scoped render based on CGT assignment.
+                # Keep its captured project, shot, fingerprint and account on the retry.
+                event.update(state="pending", next_attempt=0)
+                event.pop("last_error", None)
+                _write_status(path, event)
+            if event["state"] != "pending":
                 return None
             if event["next_attempt"] > time.time():
                 return event["next_attempt"]

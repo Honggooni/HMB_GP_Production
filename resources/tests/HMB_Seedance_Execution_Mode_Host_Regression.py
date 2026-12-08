@@ -488,6 +488,124 @@ def register(engine, modules):
     return schema
 
 
+def check_kling_transition_retains_compatible_settings(t, node):
+    for name, value in {"task": t.TASK_TEXT_ONLY, "ratio": "9:16", "duration": 7}.items():
+        node.set_parameter_value(name, value, initial_setup=True)
+    node.parameter_output_values["video_url"] = "completed-fixture.mov"
+    node.set_parameter_value("model_id", t.MODEL_NAME_KLING_4)
+    pending = node._hmb_model_reset_request
+    assert pending and node.get_parameter_value("model_id") == t.MODEL_NAME_SEEDANCE_2_5
+    assert node.parameter_output_values["video_url"] == "completed-fixture.mov"
+    node.set_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER, {
+        "schema": t.MODEL_RESET_ACTION_SCHEMA, "token": pending["token"], "confirm": True,
+    })
+    assert node.get_parameter_value("model_id") == t.MODEL_NAME_KLING_4
+    assert node.get_parameter_value("task") == t.TASK_TEXT_ONLY
+    assert node.get_parameter_value("ratio") == "9:16"
+    assert node.get_parameter_value("duration") == 7
+    assert node.get_parameter_value("resolution") == "1080p"
+    record("completed_seedance_to_kling_model_switch_preserves_task_ratio_and_duration")
+
+
+def check_kling_audio_selector(t, node):
+    import _hmb_cgt as cgt
+    from griptape_nodes.exe_types.core_types import ParameterMode
+
+    node.set_parameter_value("model_id", t.MODEL_NAME_KLING_4, initial_setup=True)
+    node._update_parameter_visibility()
+    audio = node.get_parameter_by_name("kling_audio")
+    sound_input = node.get_parameter_by_name(t.SHOT_SOUND_INPUT_PARAMETER)
+    direct_audio = node.get_parameter_by_name(t.KLING_4_ONLY_AUDIO_INPUT)
+    source_parameter = node.get_parameter_by_name("kling_audio_source")
+    dynamic = node.get_parameter_by_name("kling_dynamic_range")
+    root_rows = node.root_ui_element.children
+    input_order = [root_rows.index(node.get_parameter_by_name(name)) for name in (
+        "kling_audio_source", "reference_images", t.VIDEO_REFERENCES_PARAMETER, t.KLING_4_ONLY_AUDIO_INPUT,
+    )]
+    assert input_order == sorted(input_order)
+    assert node.get_parameter_value("kling_audio_source") == "sound_library"
+    assert node.get_parameter_value("resolution") == "1080p"
+    assert node.get_parameter_value("kling_dynamic_range") == "sdr" and not dynamic.hide
+    assert node._local_kling_stock_values(node._get_parameters())["dynamic_range"] == "sdr"
+    assert audio.hide and sound_input.hide and not source_parameter.hide and direct_audio.hide
+    assert direct_audio.display_name == "Reference Audio"
+    node.set_parameter_value("kling_dynamic_range", "hdr", initial_setup=True)
+    assert node._local_kling_stock_values(node._get_parameters())["dynamic_range"] == "hdr"
+    node.set_parameter_value("resolution", "720p", initial_setup=True)
+    node._update_parameter_visibility()
+    assert dynamic.hide and node.get_parameter_value("kling_dynamic_range") == "hdr"
+    assert node._local_kling_stock_values(node._get_parameters())["dynamic_range"] == "sdr"
+    node.set_parameter_value("resolution", "4k", initial_setup=True)
+    node._update_parameter_visibility()
+    assert not dynamic.hide and node._local_kling_stock_values(node._get_parameters())["dynamic_range"] == "hdr"
+
+    with mock.patch.object(node, "_require_production_shot_code", return_value="e201_s001c001__"):
+        with mock.patch.object(node, "_hmb_seedance_execution_mode", return_value="only"):
+            with mock.patch.object(node, "_only_browsed_shot_project", return_value="superwings12"), \
+                 mock.patch.object(node, "_only_browsed_shot_name", return_value="e201_s001c001__"):
+                assert node._require_local_kling_shot({"_hmb_generation_mode": "only", "project_id": "superwings12"})
+                try:
+                    node._require_local_kling_shot({"_hmb_generation_mode": "only", "project_id": "katuri8"})
+                except ValueError as exc:
+                    assert "샷 번호를 다시 선택" in str(exc)
+                else:
+                    raise AssertionError("Kling accepted the previous Only shot under a different project")
+
+        identity = {"channel_uuid": str(uuid4()), "shot_uuid": str(uuid4())}
+        with (mock.patch.object(node, "_hmb_seedance_execution_mode", return_value="shot"),
+             mock.patch.object(node, "_capture_generated_video_origin", return_value=identity),
+             mock.patch.object(cgt, "catalog", side_effect=AssertionError("A collaborator can use the saved link"))):
+            node.metadata.pop(t.KLING_BOUND_SHOT_PROJECT_METADATA, None)
+            with mock.patch.object(node, "_local_kling_checkpoint", return_value={}):
+                assert node._require_local_kling_shot({"_hmb_generation_mode": "shot", "project_id": "superwings12"})
+            node.metadata[t.KLING_BOUND_SHOT_PROJECT_METADATA] = {**identity, "project_id": "superwings12"}
+            try:
+                assert node._require_local_kling_shot({"_hmb_generation_mode": "shot", "project_id": "superwings12"})
+                try:
+                    node._require_local_kling_shot({"_hmb_generation_mode": "shot", "project_id": "katuri8"})
+                except ValueError as exc:
+                    assert "샷 번호를 다시 선택" in str(exc)
+                else:
+                    raise AssertionError("Kling accepted the previous bound shot under a different project")
+                node.metadata[t.KLING_BOUND_SHOT_PROJECT_METADATA] = {**identity, "project_id": "katuri8"}
+                assert node._require_local_kling_shot({"_hmb_generation_mode": "shot", "project_id": "katuri8"})
+            finally:
+                node.metadata.pop(t.KLING_BOUND_SHOT_PROJECT_METADATA, None)
+    node.set_parameter_value("kling_audio_source", "stock", initial_setup=True)
+    node._update_parameter_visibility()
+    assert audio.type == "str" and audio.input_types == ["str"]
+    assert audio.allowed_modes == {ParameterMode.INPUT, ParameterMode.PROPERTY} and not audio.hide
+    assert not audio.hide_property and sound_input.hide and not source_parameter.hide and not direct_audio.hide
+    assert node.get_parameter_by_name("kling_output_audio") is None
+    assert node.get_parameter_by_name("reference_audio").hide
+    assert node.get_parameter_value("kling_audio") == "off"
+    for value in ("native", "original"):
+        node.set_parameter_value("kling_audio", value, initial_setup=True)
+        assert node.get_parameter_value("kling_audio") == value
+
+    sound = object()
+    with (mock.patch.object(node, "_exact_incoming_source", return_value=sound) as source,
+          mock.patch.object(node, "_hmb_preflight_kind", return_value="HMBSoundLibrary") as kind):
+        for mode in ("only", "shot"):
+            with mock.patch.object(node, "_hmb_seedance_execution_mode", return_value=mode):
+                node.set_parameter_value("kling_audio_source", "sound_library", initial_setup=True)
+                node._update_parameter_visibility()
+                source.assert_called_with(t.SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
+                kind.assert_called_with(sound)
+                assert source_parameter.get_badge().title == "음원 연결됨" and sound_input.hide and audio.hide
+                assert direct_audio.hide
+                assert node._hmb_uses_auto_sound_source()
+                node.set_parameter_value("kling_audio_source", "stock", initial_setup=True)
+                node._update_parameter_visibility()
+                assert source_parameter.get_badge() is None and sound_input.hide and not audio.hide and not direct_audio.hide
+                assert not node._hmb_uses_auto_sound_source() and node.get_parameter_value("kling_audio") == "original"
+
+    node.set_parameter_value("model_id", t.MODEL_NAME_SEEDANCE_2_5, initial_setup=True)
+    node._update_parameter_visibility()
+    assert audio.hide and source_parameter.hide and not node.get_parameter_by_name("reference_audio").hide
+    record("kling_audio_native_input_and_shot_connection_indicator", disconnected_badge_removed=True)
+
+
 def check_registered_only_workspace_image(engine, t, images, node, out):
     from griptape.artifacts import ImageUrlArtifact
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
@@ -1468,6 +1586,8 @@ async def exercise(engine, phase, out):
         await check_production_code_before_submission(engine, t, create("Production Code Admission"))
         await check_only_cgt_cut(engine, t, create("Only CGT Cut"))
         await check_only_shot_stock_parameter(engine, t, create("Only CGT Stock Parameter"))
+        check_kling_transition_retains_compatible_settings(t, create("Kling Model Switch", "only"))
+        check_kling_audio_selector(t, create("Kling Audio Selector", "only"))
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
         await check_only_load_image_path(engine, t, images, create("Direct Load Image Path"), out)

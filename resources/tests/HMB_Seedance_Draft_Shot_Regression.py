@@ -572,8 +572,9 @@ class DraftShotTests(unittest.TestCase):
                 children[target] = 'job-' + str(len(children)+1)*32
                 return {'id': children[target], 'status': 'succeeded', 'video_url': children[target]}
 
-            async def publish_bytes(destination, video_bytes, output_format, verifier):
-                path = Path(destination.resolve())
+            async def publish_bytes(destination, video_bytes, output_format, verifier, *, normalize_delivery=False):
+                self.assertTrue(normalize_delivery)
+                path = Path(destination.resolve()).with_suffix('.mov')
                 with path.open('xb') as stream:
                     stream.write(video_bytes)
                 node.saved.append((video_bytes.decode('ascii'), path, output_format))

@@ -1,4 +1,4 @@
-"""Prepare Kling MOV masters and review media on the user's PC."""
+"""Prepare HMB video delivery MOVs and Kling review media on the user's PC."""
 from __future__ import annotations
 
 from fractions import Fraction
@@ -6,14 +6,21 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
-from typing import Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from PIL import Image
 
-from _hmb_color_lut import _publish_exclusive, _review_media_tools, make_review_media
+from _hmb_color_lut import (
+    _mix_audio_filter,
+    _prepare_sound_tracks,
+    _publish_exclusive,
+    _review_media_tools,
+    make_review_media,
+)
 from _hmb_project import resolve_project_drive_path
 from _hmb_video_tools import _find_ffmpeg
 
@@ -25,6 +32,8 @@ _COLOR_FLAGS = {
     "color_space": "-colorspace",
     "color_range": "-color_range",
 }
+_REC709 = {"color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv"}
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 _MOV_AUDIO_COPY_CODECS = {"aac", "alac", "pcm_s16le", "pcm_s24le", "pcm_s32le", "mp3", "ac3", "eac3"}
 _UNKNOWN = {None, "", "unknown", "unspecified", "reserved"}
 
@@ -36,7 +45,7 @@ def _run(command: list[str], timeout: int) -> str:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
     )
     if completed.returncode:
-        raise ValueError(f"{Path(command[0]).name} failed to prepare or verify Kling media. "
+        raise ValueError(f"{Path(command[0]).name} failed to prepare or verify video media. "
                          f"{completed.stderr.strip()[-1000:]}")
     return completed.stdout
 
@@ -44,7 +53,7 @@ def _run(command: list[str], timeout: int) -> str:
 def _read_local_video(source: Path) -> Path:
     path = resolve_project_drive_path(Path(source), strict=True)
     if path.suffix.lower() not in {".mov", ".mp4"} or not path.is_file():
-        raise ValueError("Kling media requires a local MP4 or MOV video.")
+        raise ValueError("Video delivery requires a local MP4 or MOV video.")
     return path
 
 
@@ -60,7 +69,7 @@ def _probe_movie(ffprobe: str, path: Path) -> tuple[dict, list[dict], dict]:
     video = next((track for track in streams if track.get("codec_type") == "video"
                   and not track.get("disposition", {}).get("attached_pic")), None)
     if not video:
-        raise ValueError("Kling media does not contain a playable video track.")
+        raise ValueError("The source does not contain a playable video track.")
     return video, [track for track in streams if track.get("codec_type") == "audio"], detail["format"]
 
 
@@ -94,7 +103,10 @@ def build_publication_media(
     with TemporaryDirectory(dir=directory.parent, prefix=".hmb-review-") as temporary:
         bundle = Path(temporary) / "bundle"
         bundle.mkdir()
-        poster, preview = make_review_media(source, bundle, Event(), expected_sha256=expected_sha256, on_stage=on_stage)
+        review_filter = (_rec709_filter(original_video) + ",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+                         if original_video.get("color_transfer") in _HDR_TRANSFERS else "")
+        poster, preview = make_review_media(source, bundle, Event(), expected_sha256=expected_sha256,
+                                           on_stage=on_stage, video_filter=review_filter)
         video, audio, container = _probe_movie(ffprobe, preview)
         width, height = video["width"], video["height"]
         duration = _video_duration(video, container)
@@ -129,18 +141,53 @@ def _hdr_metadata(ffprobe: str, path: Path, video: dict) -> tuple[dict, dict]:
     return mastering, light
 
 
-def _mastering_values(mastering: dict, light: dict) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    chromaticity = ("green_x", "green_y", "blue_x", "blue_y", "red_x", "red_y", "white_point_x", "white_point_y")
-    display = (tuple(round(_number(mastering.get(key)) * 50_000) for key in chromaticity)
-               + tuple(round(_number(mastering.get(key)) * 10_000) for key in ("max_luminance", "min_luminance"))
-               if mastering else ())
-    levels = tuple(int(light[key]) for key in ("max_content", "max_average")) if light else ()
-    return display, levels
-
-
 def _is_main10(video: dict) -> bool:
     return (video.get("codec_name") == "hevc" and video.get("profile") == "Main 10"
             and video.get("pix_fmt") == "yuv420p10le")
+
+
+def is_delivery_mov(video: dict, container: dict) -> bool:
+    return (_is_main10(video) and video.get("codec_tag_string") == "hvc1"
+            and container.get("tags", {}).get("major_brand", "").strip() == "qt"
+            and all(video.get(key) == value for key, value in _REC709.items()))
+
+
+def _container_extension(container: dict) -> str:
+    return "mov" if container.get("tags", {}).get("major_brand", "").strip() == "qt" else "mp4"
+
+
+def is_native_hdr(video: dict) -> bool:
+    return _is_main10(video) and video.get("color_transfer") in _HDR_TRANSFERS
+
+
+def native_hdr_extension(source: Path) -> str:
+    _, ffprobe = _review_media_tools()
+    video, _, container = _probe_movie(ffprobe, _read_local_video(source))
+    if not is_native_hdr(video):
+        raise ValueError("Kling returned no native 10-bit HDR stream for this generation.")
+    return _container_extension(container)
+
+
+def _rec709_filter(video: dict) -> str:
+    hdr = video.get("color_transfer") in _HDR_TRANSFERS
+    if not any(video.get(key) not in _UNKNOWN and video.get(key) != value for key, value in _REC709.items()):
+        return "format=yuv420p10le"
+
+    def source_color(key: str, default: str) -> str:
+        value = video.get(key)
+        return default if value in _UNKNOWN else value
+
+    primaries = source_color("color_primaries", "bt2020" if hdr else "bt709")
+    transfer = source_color("color_transfer", "bt709")
+    matrix = source_color("color_space", "bt2020nc" if hdr else "bt709")
+    source_range = "full" if video.get("color_range") == "pc" else "limited"
+    source = f"zscale=pin={primaries}:tin={transfer}:min={matrix}:rin={source_range}"
+    target = "zscale=p=bt709:t=bt709:m=bt709:r=limited"
+    strip_hdr = ",sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
+    if hdr:
+        return (f"{source}:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+                f"tonemap=tonemap=mobius,{target},format=yuv420p10le{strip_hdr}")
+    return f"{source}:p=bt709:t=bt709:m=bt709:r=limited,format=yuv420p10le"
 
 
 def _rotation(video: dict) -> int:
@@ -148,71 +195,115 @@ def _rotation(video: dict) -> int:
                  if "rotation" in item), 0)
 
 
-def export_kling_mov(
+def export_delivery_mov(
     source: Path, destination: Path, *, include_audio: bool | None = None,
+    sound_tracks: Sequence[Mapping[str, Any]] = (),
+    preserve_hdr: bool = False,
 ) -> Path:
-    """Create an exclusive, verified Main 10 MOV. Keep the source for recovery."""
+    """Save the standard SDR MOV or preserve Kling's native HDR video stream."""
     source = _read_local_video(source)
     destination = Path(destination).absolute()
-    if destination.suffix.lower() != ".mov":
-        raise ValueError("Kling production output must have a .mov extension.")
     if os.path.lexists(destination):
         raise FileExistsError(destination)
     source_stamp = _source_stamp(source)
     review_ffmpeg, ffprobe = _review_media_tools()
     if not ffprobe:
-        raise ValueError("FFprobe is required to verify the Kling delivery MOV.")
+        raise ValueError("FFprobe is required to verify the delivery MOV.")
     video, audio, source_container = _probe_movie(ffprobe, source)
-    video_copy = _is_main10(video)
+    output_format = _container_extension(source_container) if preserve_hdr else "mov"
+    if destination.suffix.lower() != "." + output_format:
+        raise ValueError(f"Video delivery output must have a .{output_format} extension.")
+    if preserve_hdr and not is_native_hdr(video):
+        raise ValueError("Kling returned no native 10-bit HDR stream for this generation.")
+    video_copy = preserve_hdr or (_is_main10(video) and all(video.get(key) == value for key, value in _REC709.items()))
     if not video_copy and (video["width"] % 2 or video["height"] % 2):
-        raise ValueError("HEVC Main 10 requires even source dimensions. The Kling original is kept.")
+        raise ValueError("HEVC Main 10 requires even source dimensions.")
+    source_duration = _video_duration(video, source_container)
+    if sound_tracks and source_duration <= 0:
+        raise ValueError("Kling Audio Mix requires a verified positive video duration.")
+    tracks = _prepare_sound_tracks(sound_tracks, float(source_duration)) if sound_tracks else []
     if include_audio is False:
         audio = []
     sound = ["-an"]
-    if audio:
-        copy_audio = all(track.get("codec_name") in _MOV_AUDIO_COPY_CODECS for track in audio)
+    sound_inputs = []
+    timestamps = []
+    if tracks:
+        for track in tracks:
+            sound_inputs.extend(["-protocol_whitelist", "file,pipe", "-i", track["path"]])
+        # Keep source PTS through the filter. Only the mixed samples are encoded
+        # when the video is already suitable for a frame-preserving remux.
+        start = _number(video.get("start_time", source_container.get("start_time")))
+        graph = _mix_audio_filter({"duration": float(source_duration), "start_time": float(start),
+                                   "audio_streams": audio}, tracks, "preserve" if audio else "mute")
+        sound_inputs.extend(["-filter_complex", graph])
+        timestamps = ["-copyts", "-avoid_negative_ts", "disabled", "-movie_timescale", "48000"]
+        sound = ["-map", "[mixed_audio]", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"]
+    elif audio:
+        copy_codecs = {"aac", "alac", "mp3", "ac3", "eac3"} if output_format == "mp4" else _MOV_AUDIO_COPY_CODECS
+        copy_audio = all(track.get("codec_name") in copy_codecs for track in audio)
         sound = ["-map", "0:a?", "-c:a", "copy"] if copy_audio else ["-map", "0:a?", "-c:a", "aac", "-b:a", "256k"]
-    color = [item for key, flag in _COLOR_FLAGS.items() if video.get(key) not in _UNKNOWN
-             for item in (flag, video[key])]
-    hdr = video.get("color_transfer") in {"smpte2084", "arib-std-b67"}
-    display, levels = _mastering_values(*_hdr_metadata(ffprobe, source, video)) if hdr else ((), ())
+    color = [] if preserve_hdr else [item for key, flag in _COLOR_FLAGS.items() for item in (flag, _REC709[key])]
+    hdr = video.get("color_transfer") in _HDR_TRANSFERS
+    mux = ["-movflags", "+faststart+write_colr"]
+    if preserve_hdr:
+        if (tag := video.get("codec_tag_string")) in ("hvc1", "hev1"):
+            mux.extend(["-tag:v", tag])
+        if re.fullmatch(r"[A-Za-z0-9 ]{4}", brand := source_container.get("tags", {}).get("major_brand", "")):
+            mux.extend(["-brand", brand])
+    else:
+        mux.extend(["-tag:v", "hvc1", "-brand", "qt  "])
     options = ["-c:v", "copy"] if video_copy else [
         "-c:v", "libx265", "-preset", "fast", "-crf", "16", "-profile:v", "main10",
         "-pix_fmt", "yuv420p10le", "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux",
+        "-vf", _rec709_filter(video), "-x265-params",
+        "log-level=error:pools=2:frame-threads=2:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited",
     ]
-    if not video_copy:
-        x265 = ["log-level=error", "pools=2", "frame-threads=2"]
-        if video.get("color_transfer") == "smpte2084":
-            x265.append("hdr10=1")
-        if display:
-            x265.append("master-display=G({},{})B({},{})R({},{})WP({},{})L({},{})".format(*display))
-        if levels:
-            x265.append("max-cll={},{}".format(*levels))
-        options.extend(["-x265-params", ":".join(x265)])
-    with TemporaryDirectory(dir=destination.parent, prefix=".hmb-kling-mov-") as temporary:
-        staged = Path(temporary) / "master.mov"
-        _run([review_ffmpeg if video_copy else _find_ffmpeg(), "-hide_banner", "-nostdin",
-            "-v", "error", "-xerror", "-n", *_FORMATS, "-noautorotate", "-i", str(source),
-            "-map", f"0:{video['index']}", *sound, "-map_metadata", "0", "-map_chapters", "0",
-            *options, *color, "-tag:v", "hvc1", "-movflags", "+faststart+write_colr",
-            "-brand", "qt  ", "-f", "mov", str(staged)], 600)
+    with TemporaryDirectory(dir=destination.parent, prefix=".hmb-kling-media-") as temporary:
+        staged = Path(temporary) / ("master." + output_format)
+        ffmpeg = review_ffmpeg if video_copy and not tracks else _find_ffmpeg()
+        _run([ffmpeg, "-hide_banner", "-nostdin",
+            "-v", "error", "-xerror", "-n", *_FORMATS, "-noautorotate", "-i", str(source), *sound_inputs,
+            "-map", f"0:{video['index']}", *sound, *timestamps, "-map_metadata", "0", "-map_chapters", "0",
+            *options, *color, *mux, "-f", output_format, str(staged)], 600)
         result, result_audio, container = _probe_movie(ffprobe, staged)
         expected_size = video["width"], video["height"]
         source_rate, result_rate = (_number(track.get("avg_frame_rate")) for track in (video, result))
-        source_duration, result_duration = _video_duration(video, source_container), _video_duration(result, container)
+        result_duration = _video_duration(result, container)
         source_frames, result_frames = (track.get("nb_frames") for track in (video, result))
-        if (not _is_main10(result) or result.get("codec_tag_string") != "hvc1"
-                or container.get("tags", {}).get("major_brand", "").strip() != "qt"
-                or (result["width"], result["height"]) != expected_size or len(audio) != len(result_audio)
+        if preserve_hdr:
+            compatible = (is_native_hdr(result) and _container_extension(container) == output_format
+                          and all(result.get(key) == video.get(key) for key in _COLOR_FLAGS)
+                          and _hdr_metadata(ffprobe, staged, result) == _hdr_metadata(ffprobe, source, video))
+        else:
+            compatible = is_delivery_mov(result, container) and not (hdr and any(_hdr_metadata(ffprobe, staged, result)))
+        if (not compatible
+                or (result["width"], result["height"]) != expected_size
+                or len(result_audio) != (1 if tracks else len(audio))
                 or _rotation(result) != _rotation(video)
                 or not result_duration or not source_duration or abs(result_duration - source_duration) > Fraction(1, 4)
                 or (source_rate and abs(result_rate - source_rate) > max(Fraction(1, 100), source_rate / 1000))
                 or (str(source_frames).isdigit() and str(result_frames).isdigit()
-                    and source_frames != result_frames)
-                or any(result.get(key) != video[key] for key in _COLOR_FLAGS if video.get(key) not in _UNKNOWN)
-                or (hdr and _mastering_values(*_hdr_metadata(ffprobe, staged, result)) != (display, levels))):
-            raise ValueError("Kling MOV failed verification of Main 10, source timing, or color metadata.")
+                    and source_frames != result_frames)):
+            raise ValueError("Delivery video failed verification of Main 10, color metadata, or source timing.")
+        if tracks:
+            mixed = result_audio[0]
+            if (mixed.get("codec_name") != "aac" or mixed.get("channels") != 2 or mixed.get("sample_rate") != "48000"
+                    or abs(_number(mixed.get("duration")) - source_duration) > Fraction(1, 20)
+                    or abs(_number(mixed.get("start_time")) - _number(result.get("start_time"))) > Fraction(1, 20)):
+                raise ValueError("Kling Audio Mix did not cover the entire video with synchronized stereo AAC.")
+        for track in tracks:
+            audio_path, captured = Path(track["path"]), track["_stat"]
+            expected = captured.st_dev, captured.st_ino, captured.st_size, captured.st_mtime_ns, captured.st_ctime_ns
+            if signature := track.get("media_signature"):
+                with audio_path.open("rb") as original:
+                    if file_digest(original, "sha256").hexdigest() != signature:
+                        raise ValueError("A Kling sound source no longer matches its selected bytes.")
+            if _source_stamp(audio_path) != expected:
+                raise ValueError("A Kling sound source changed while preparing the MOV.")
         if _source_stamp(source) != source_stamp:
-            raise ValueError("The Kling original changed while preparing the MOV.")
+            raise ValueError("The source video changed while preparing the MOV.")
         _publish_exclusive(staged, destination)
     return destination
+
+
+export_kling_mov = export_delivery_mov

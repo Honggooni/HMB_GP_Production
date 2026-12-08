@@ -414,6 +414,13 @@ class HMBSoundLibrary(DataNode):
         return result
 
     def _hmb_sound_snapshot_for(self, *, channel_uuid: str | None = None, shot_uuid: str | None = None) -> dict[str, Any]:
+        return self._sound_snapshot_selection(channel_uuid, shot_uuid)[1]
+
+    def _hmb_selected_sound_snapshot(self) -> tuple[dict[str, str], dict[str, Any]]:
+        return self._sound_snapshot_selection(None, None, use_active_shot=True)
+
+    def _sound_snapshot_selection(self, channel_uuid: str | None, shot_uuid: str | None, *,
+                                  use_active_shot: bool = False) -> tuple[dict[str, str], dict[str, Any]]:
         context = self._registered_image_context()
         if context is not None:
             self._activate_sound_context(context)
@@ -422,6 +429,11 @@ class HMBSoundLibrary(DataNode):
         with self._lock:
             if self._hmb_node_deleted:
                 raise SoundError("SOUND_OWNER_UNAVAILABLE", "사운드 라이브러리 연결을 확인하세요.")
+            if use_active_shot:
+                channel_uuid = self._state_sound["channel_uuid"]
+                shot_uuid = self._state_sound["shot"].get("shot_uuid", "")
+                if channel_uuid and not shot_uuid:
+                    raise SoundError("SOUND_SHOT_MISMATCH", "Sound Library에서 사용할 샷을 먼저 선택하세요.")
             snapshot = self._snapshot()
             if channel_uuid and snapshot and snapshot["channel_uuid"] != channel_uuid:
                 raise SoundError("SOUND_SHOT_MISMATCH", "사운드 라이브러리의 샷 연결을 확인하세요.")
@@ -435,7 +447,7 @@ class HMBSoundLibrary(DataNode):
                     _shot_routing.observe_prompt_source_read(self, self._state_sound, channel_uuid, shot_uuid)
                 else:
                     _shot_routing.clear_source_shot_check(self, channel_uuid, shot_uuid)
-            return snapshot  # Normalization creates new track and range dictionaries.
+            return {"channel_uuid": channel_uuid or "", "shot_uuid": shot_uuid or ""}, snapshot
 
     def _hmb_current_source_shot_key(self, channel, shot):
         with self._lock:

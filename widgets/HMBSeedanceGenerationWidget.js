@@ -1331,7 +1331,7 @@ function render(state) {
     <div class="hmb-seedance-shot nodrag" data-shot-number="${number}" data-bound-shot="${Boolean(state.shot.shot_uuid)}" data-locked-shot="${hmbSeedanceShotLocked(state)}">
       <div class="hmb-seedance-shot__row group">
         <div class="hmb-seedance-shot__mark" aria-hidden="true">SD</div>
-        <div class="hmb-seedance-shot__title">HMBSeedanceGeneration</div>
+        <div class="hmb-seedance-shot__title">HMB Video Generation</div>
         <div class="hmb-seedance-shot__native-identity" data-hmb-native-identity></div>
         <div class="hmb-seedance-shot__native-actions nodrag" data-hmb-native-actions></div>
         <span class="hmb-seedance-shot__status" role="status" aria-live="polite" aria-atomic="true"></span>
@@ -4329,6 +4329,95 @@ function hmbNativeStockSafetyContract(container, props, mount) {
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
+function hmbKlingAudioSourceTabs(container, props) {
+  const doc = container.ownerDocument;
+  const parameter = '[data-parameter-name="kling_audio_source"]';
+  const row = container.closest(parameter);
+  const carriers = new Set([container, row].filter(Boolean));
+  const root = hmbSeedanceNodeRoot(container);
+  for (let parent = row?.parentElement; parent && parent !== root; parent = parent.parentElement) {
+    if ([...parent.querySelectorAll("[data-parameter-name]")].some(element => !element.matches(parameter))) break;
+    if (parent.classList.contains("flex-shrink-0") && parent.classList.contains("overflow-hidden")) {
+      carriers.add(parent);
+      break;
+    }
+  }
+  const marker = "data-hmb-kling-audio-compact";
+  if (!doc.getElementById("hmb-kling-audio-layout")) {
+    const style = doc.createElement("style");
+    style.id = "hmb-kling-audio-layout";
+    style.textContent = `[${marker}]{height:34px!important;min-height:34px!important;max-height:34px!important;
+      flex:0 0 34px!important;box-sizing:border-box!important}`;
+    doc.head.append(style);
+  }
+  for (const carrier of carriers) carrier.setAttribute(marker, "");
+  const tabs = doc.createElement("div");
+  tabs.className = "nodrag";
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "Kling 오디오 소스");
+  Object.assign(tabs.style, { display: "flex", gap: "6px", width: "100%" });
+  let current = props;
+  let pending = false;
+  let disposed = false;
+  const choices = [
+    ["stock", "기본 Audio", "Kling의 Native 또는 Original 오디오를 사용합니다."],
+    ["sound_library", "HMB Sound Library", "Sound Library에서 선택한 트랙을 결과 영상에 믹싱합니다."],
+  ];
+  const buttons = choices.map(([value, label, title]) => {
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "tab");
+    button.textContent = label;
+    button.title = title;
+    Object.assign(button.style, {
+      flex: "1", minHeight: "30px", border: "1px solid #35435a", borderRadius: "6px",
+      fontSize: "12px", fontWeight: "600", padding: "3px 6px", whiteSpace: "nowrap",
+    });
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      if (pending || current.disabled || value === selected() || typeof current.onChange !== "function") return;
+      pending = true;
+      sync();
+      try { await current.onChange(value); }
+      catch (error) { console.warn("Unable to switch Kling audio source", error); }
+      finally { pending = false; if (!disposed) sync(); }
+    });
+    tabs.append(button);
+    return button;
+  });
+  const selected = () => current.value === "stock" ? "stock" : "sound_library";
+  function sync() {
+    for (const [index, button] of buttons.entries()) {
+      const active = choices[index][0] === selected();
+      button.setAttribute("aria-selected", String(active));
+      button.disabled = Boolean(pending || current.disabled);
+      button.style.background = active ? "#20375c" : "#151b28";
+      button.style.color = active ? "#e2efff" : "#bac5d7";
+      button.style.borderColor = active ? "#5b9df4" : "#35435a";
+      button.style.cursor = button.disabled ? "default" : "pointer";
+    }
+  }
+  tabs.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || current.disabled || pending) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const focused = buttons.indexOf(event.target);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - Math.max(focused, 0);
+    buttons[next].focus();
+  });
+  container.replaceChildren(tabs);
+  sync();
+  return {
+    update(next) { current = next; sync(); },
+    cleanup() {
+      disposed = true;
+      tabs.remove();
+      for (const carrier of carriers) carrier.removeAttribute(marker);
+    },
+  };
+}
+
 export default function HMBSeedanceGenerationWidget(container, props) {
+  if (props?.parameterName === "kling_audio_source") return hmbKlingAudioSourceTabs(container, props);
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }

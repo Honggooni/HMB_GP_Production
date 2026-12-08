@@ -718,6 +718,7 @@ assert target.TASK_VIDEO_EXTENSION == TASK_VIDEO_EXTENSION
 assert target.TASK_STORAGE_CHOICES == TASK_STORAGE_CHOICES
 assert target.MODEL_TASK_CHOICES == {
     target.SEEDANCE_2_5_MODEL_ID: TASK_STORAGE_CHOICES,
+    target.KLING_4_MODEL_ID: (TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME, TASK_REFERENCE_TO_VIDEO, TASK_VIDEO_EDITING),
 }
 assert "task" in target._HMBAIBrokerBridge._ALLOWED_GENERATION_FIELDS
 assert "omni_reference_task_type" in target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS[
@@ -1424,6 +1425,22 @@ except ValueError as exc:
     assert "Provide a prompt" in str(exc)
 else:
     raise AssertionError("Runtime accepted an empty connected prompt result.")
+
+stale_render_prompt = "Use @image11 from the previous shot."
+for model, execution_mode, managed, expected_prompt in (
+    (target.KLING_4_MODEL_ID, "shot", True, "HMB connected prompt pending execution"),
+    (target.KLING_4_MODEL_ID, "only", False, stale_render_prompt),
+    (target.SEEDANCE_2_5_MODEL_ID, "shot", True, stale_render_prompt),
+):
+    source_params = dict(preflight_only_base, model_id=model, prompt=stale_render_prompt)
+    preflight_only._get_parameters = lambda: source_params
+    preflight_only._resolve_exact_shot_generation_inputs = lambda params: dict(params, _hmb_generation_mode=execution_mode)
+    preflight_only._manual_agent_prompt_source = lambda: preflight_only if managed else None
+    assert preflight_only._get_parameters_for_start_validation()["prompt"] == expected_prompt
+    assert source_params["prompt"] == stale_render_prompt
+
+assert target.HMBSeedanceGeneration._kling_output_sound_tracks({"kling_audio_source": "sound_library"}) == []
+assert target.HMBSeedanceGeneration._kling_output_sound_tracks({"kling_audio_source": "sound_library", "_hmb_sound_tracks": []}) == []
 
 
 async def assert_blocking_stage_is_background_and_cleanup_safe() -> None:

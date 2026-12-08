@@ -118,9 +118,9 @@ def _context(engine: Any) -> tuple[str, str]:
     return manager.get_current_workflow_name(), manager.get_current_flow().name
 
 
-def _busy(node: Any) -> bool:
+def _busy(node: Any, *, allow_retired: bool = False) -> bool:
     state = getattr(node, "state", None)
-    if (bool(getattr(node, "lock", False)) or bool(getattr(node, "_hmb_node_deleted", False))
+    if (bool(getattr(node, "lock", False)) or (not allow_retired and bool(getattr(node, "_hmb_node_deleted", False)))
             or str(getattr(state, "value", state)).casefold() == "resolving"
             or str(getattr(state, "name", "")).casefold() == "resolving"):
         return True

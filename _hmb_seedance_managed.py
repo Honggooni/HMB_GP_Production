@@ -1,10 +1,15 @@
 """Bridge HMB inputs to the installed, Griptape-authenticated Seedance node."""
 
-from asyncio import CancelledError
+from asyncio import CancelledError, to_thread
+import base64
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+import json
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from httpx import HTTPStatusError
@@ -21,6 +26,60 @@ DRAFT_INPUT = "byteplus_draft_task_id"
 DRAFT_OUTPUT = "byteplus_draft_task_id_output"
 FINAL_RESOLUTION = "byteplus_final_resolution"
 PROXY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
+_KLING_REQUEST_LIMIT = 100_000_000
+_KLING_IMAGE_ITEMS = {"first_frame", "middle_frame", "last_frame", "refer_image"}
+
+
+def _write_kling_reference(destination: Path, encoded: str) -> None:
+    data = base64.b64decode(encoded, validate=True)
+    if len(data) > 30_000_000:
+        raise ValueError("Kling 4.0 참조 이미지 한 장이 30MB를 넘습니다. 생성 요청을 보내지 않았습니다.")
+    destination.write_bytes(data)
+
+
+async def _fit_kling_request(node: Any, payload: dict[str, Any], image_uploads: list) -> dict[str, Any]:
+    contents = payload.get("contents")
+    if not isinstance(contents, list):
+        return payload
+    candidates = []
+    for index, entry in enumerate(contents):
+        if not isinstance(entry, dict) or entry.get("type") not in _KLING_IMAGE_ITEMS:
+            continue
+        value = entry.get("url")
+        if not isinstance(value, str):
+            continue
+        extension = ".png" if value.startswith("iVBORw0KGgo") else ".jpg" if value.startswith("/9j/") else ""
+        if extension:
+            candidates.append((index, value, extension))
+    smaller = list(contents)
+    for index, _, _ in candidates:
+        smaller[index] = {**contents[index], "url": ""}
+    # Serialized base64 consists of ASCII characters that JSON does not escape.
+    overhead = len(json.dumps({**payload, "contents": smaller}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    size = overhead + sum(len(image) for _, image, _ in candidates)
+    if size <= _KLING_REQUEST_LIMIT:
+        return payload
+
+    from griptape_nodes_library.media.public_urls import PublicListItemUrl
+
+    smaller = list(contents)
+    with TemporaryDirectory(prefix="hmb-kling-reference-") as directory:
+        for index, image, extension in sorted(candidates, key=lambda item: len(item[1]), reverse=True):
+            # The stock node already assembled these exact image bytes. Use
+            # the same Cloud storage helper and cleanup as the video inputs.
+            path = Path(directory) / f"reference-{index}{extension}"
+            await to_thread(_write_kling_reference, path, image)
+            upload = PublicListItemUrl(node, str(path), name=f"hmb_kling_image_{index}")
+            image_uploads.append(upload)
+            url = await upload.aget_public_url_for_parameter()
+            uri = urlsplit(url)
+            if uri.scheme != "https" or not uri.hostname or uri.username or uri.password:
+                raise ValueError("Kling 4.0 참조 이미지의 HTTPS 주소를 확인하지 못했습니다. 생성 요청을 보내지 않았습니다.")
+            size += len(json.dumps(url, ensure_ascii=False).encode("utf-8")) - 2 - len(image)
+            smaller[index] = {**contents[index], "url": url}
+            if size <= _KLING_REQUEST_LIMIT:
+                return {**payload, "contents": smaller}
+    raise ValueError("Kling 4.0 요청 한도 100MB를 넘습니다. 생성 요청을 보내지 않았습니다.")
 
 
 def proxy_id(value: Any, *, route: str = BYTEPLUS_USE_TOKEN) -> str:
@@ -83,9 +142,16 @@ async def run_stock(
     inspect_status = getattr(node, "_handle_terminal_status", None)
     active_id = ""
     visible_phase = ""
+    image_uploads = []
 
     async def observe_submit(payload, headers, model_id):
         nonlocal active_id, visible_phase
+        if route == "Kling 4.0":
+            try:
+                payload = await _fit_kling_request(node, payload, image_uploads)
+            except Exception:
+                mark("failed", "")
+                raise
         # With progress support the caller persists the same uncertain
         # checkpoint but displays "submitting" until the POST returns.
         mark("submitting" if progress is not None else "submission_unknown", "")
@@ -97,9 +163,11 @@ async def run_stock(
             raise
         except Exception as error:
             cause = error.__cause__
-            if isinstance(cause, HTTPStatusError) and cause.response.status_code in {
-                400, 401, 402, 403, 404, 422, 429,
-            }:
+            code = cause.response.status_code if isinstance(cause, HTTPStatusError) else None
+            kling_size_rejected = route == "Kling 4.0" and (code == 413 or (
+                isinstance(error, HTTPStatusError) and error.response.status_code == 413
+            ))
+            if code in {400, 401, 402, 403, 404, 422, 429} or kling_size_rejected:
                 mark("failed", "")
             elif progress is not None:
                 mark("submission_unknown", "")
@@ -141,3 +209,7 @@ async def run_stock(
         node._submit_generation = submit
         if observe_progress:
             node._handle_terminal_status = inspect_status
+        if image_uploads:
+            from griptape_nodes_library.media.public_urls import adelete_uploaded_artifacts
+
+            await adelete_uploaded_artifacts(image_uploads, node_name=node.name)

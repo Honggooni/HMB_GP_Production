@@ -96,6 +96,7 @@ def main() -> None:
                 from griptape_nodes.retained_mode.events.app_events import AppInitializationComplete
                 from griptape_nodes.retained_mode.file_metadata.sidecar_metadata import SituationMetadata, _resolve_sidecar_path
                 from HMBSeedanceGeneration import HMBSeedanceGeneration
+                from _hmb_kling_publication_media import _probe_movie, _review_media_tools, is_delivery_mov
                 from _hmb_video_tools import _find_ffmpeg
                 ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(
                     display_name="Offline publication", flow_name="OfflinePublication"))
@@ -136,6 +137,19 @@ def main() -> None:
                         assert not list(target.parent.glob("*.partial*"))
                     assert source.read_bytes() == content
                     assert all(path.read_bytes() == content for path in published_paths)
+                    if extension != "png":
+                        delivery = ProjectFileDestination.from_situation_in_workflow(workflow,
+                            filename=f"delivery-from-{extension}.{extension}", situation="save_node_output",
+                            node_name="OfflineSeedance", parameter_name="video_url")
+                        saved = asyncio.run(HMBSeedanceGeneration._atomic_publish_completed_video(
+                            delivery, content, extension, normalize_delivery=True))
+                        target = Path(saved.resolve())
+                        assert target.suffix == ".mov" and target.is_relative_to(workspace)
+                        video, _, container = _probe_movie(_review_media_tools()[1], target)
+                        assert is_delivery_mov(video, container) and (video["width"], video["height"]) == (96, 64)
+                        document = json.loads(_resolve_sidecar_path(target, engine, workflow).read_text(encoding="utf-8"))
+                        assert document["situation"]["variables"]["file_extension"] == "mov"
+                        assert source.read_bytes() == content and not list(target.parent.glob("*.partial*"))
                 check_competing_directory_versions(workspace, workflow, (root / "external.mp4").read_bytes())
     print("HMB_SEEDANCE_SIDECAR_HOST=PASS (actual SDK atomic MP4/MOV/PNG, collision versions and typed metadata; no generation/network)")
 

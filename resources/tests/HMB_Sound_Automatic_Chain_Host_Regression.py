@@ -158,6 +158,28 @@ async def exercise(engine, phase, out):
             document1 = prompt._hmb_prompt_shot_document(channel_uuid=CHANNEL, shot_uuid=SHOTS[0]["shot_uuid"])
             assert sound_helper.resolve_sound_tracks(document1["audio_sources"], channel_uuid=CHANNEL,
                 shot_uuid=SHOTS[0]["shot_uuid"], project_id=project_id) == []
+            if not sound_first:
+                only_kling = create("HMBSeedanceGeneration", "Kling Only audio tabs")
+                for target in (generator, only_kling):
+                    harness.send(engine, SetParameterValueRequest(node_name=target.name,
+                        parameter_name="model_id", value="Kling 4.0"))
+                    assert target.get_parameter_value("model_id") == "Kling 4.0"
+                    set_audio_source = lambda value: harness.send(engine, SetParameterValueRequest(
+                        node_name=target.name, parameter_name="kling_audio_source", value=value))
+                    assert target.get_parameter_value("kling_audio_source") == "sound_library"
+                    await settled(lambda: wired(target, "SHOT_SOUND_IN", sound, "SHOT_SOUND_OUT"),
+                                  "Default Kling Sound tab did not attach the actual same-flow Sound edge")
+                    set_audio_source("stock")
+                    await settled(lambda: not wired(target, "SHOT_SOUND_IN", sound, "SHOT_SOUND_OUT"),
+                                  "Returning to Native or Original did not detach the Sound edge")
+                    set_audio_source("sound_library")
+                    await settled(lambda: wired(target, "SHOT_SOUND_IN", sound, "SHOT_SOUND_OUT"),
+                                  "Kling Sound tab did not restore the same-flow Sound edge")
+                    assert wired(prompt, "SOUND_IN", sound, "SHOT_SOUND_OUT")
+                scope, selected_snapshot = sound._hmb_selected_sound_snapshot()
+                assert scope["shot_uuid"] == sound._state_sound["shot"]["shot_uuid"]
+                assert selected_snapshot["channel_uuid"] == scope["channel_uuid"] == CHANNEL
+                harness.record("kling_sound_tab_rewires_only_and_bound", same_flow=True, unaffected_prompt=True)
             source_state = deepcopy(image._current_state())
             old_binding = source_state.get("shot_hierarchy") or {}
             members = []
@@ -252,7 +274,7 @@ def main():
     harness.PRODUCTS = ("HMBSoundLibrary.py", "HMBImageAssetLibrary.py", "HMBPromptLibrary.py", "HMBAgentLibrary.py",
         "HMBSeedanceGeneration.py", "HMBColorLUTLibrary.py", "_hmb_sound.py", "_hmb_shot_routing.py")
     harness.run_phase("automatic", args.out.resolve(), expected_cases=("advanced_alias_automatic_sound_chain_without_save",
-        "protected_sound_and_closed_same_name_registration_keep_exact_lifetime"))
+        "protected_sound_and_closed_same_name_registration_keep_exact_lifetime", "kling_sound_tab_rewires_only_and_bound"))
     result = json.loads((args.out / "automatic-result.json").read_text("utf-8"))
     assert result["passed"]
     print("HMB Sound automatic advanced-library chain: PASS (both source orders; no Save, models, provider, or live graph)")

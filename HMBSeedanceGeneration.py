@@ -390,6 +390,7 @@ OUTPUT_FORMAT_CHOICES = ("mp4", "mov")
 # freshly created 2.5 nodes start with the post-production MOV option.
 DEFAULT_OUTPUT_FORMAT = "mp4"
 NEW_NODE_OUTPUT_FORMAT = "mov"
+DELIVERY_MOV_FORMAT = "mov"
 LAST_FRAME_FILENAME = "seedance_2_5_last_frame.png"
 _AUTO_VIDEO_OUTPUT_NAME_PATTERN = re.compile(
     r"^volcengine_seedance_video(?:_shot_0[1-5])?\.(?:mp4|mov)$",
@@ -459,13 +460,15 @@ DRAFT_SOURCE_PARAMETER = "HMB_SEEDANCE_DRAFT_SOURCE"
 DRAFT_SOURCES_PARAMETER = "HMB_SEEDANCE_DRAFT_SOURCES"
 COMPLETED_RENDER_INPUTS_PARAMETER = "HMB_SEEDANCE_COMPLETED_INPUTS"
 ONLY_REFERENCE_DIGESTS_PARAMETER = "HMB_SEEDANCE_ONLY_REFERENCE_DIGESTS"
-_MANUAL_REFERENCE_FIELDS = ("reference_images", "VIDEO_REFERENCES", "reference_audio", "first_frame", "last_frame",
+KLING_4_ONLY_AUDIO_INPUT = "kling_only_audio"
+_NATIVE_REFERENCE_LISTS = ("reference_images", "VIDEO_REFERENCES", "reference_audio", KLING_4_ONLY_AUDIO_INPUT)
+_MANUAL_REFERENCE_FIELDS = (*_NATIVE_REFERENCE_LISTS, "first_frame", "last_frame",
                             "reference_video_1", "reference_video_2", "reference_video_3")
 _RENDER_AUTHORING_FIELDS = frozenset((
     "model_id", "task", "input_mode", "resolution", "draft_action", "ratio", "duration",
     "generate_audio", "watermark", "output_format", "return_last_frame", "priority",
     "execution_expires_after", "prompt", "first_frame", "last_frame", "reference_images",
-    "VIDEO_REFERENCES", "reference_video_1", "reference_video_2", "reference_video_3", "reference_audio",
+    "VIDEO_REFERENCES", "reference_video_1", "reference_video_2", "reference_video_3", "reference_audio", KLING_4_ONLY_AUDIO_INPUT,
     "only_project", "my_box_title",
 ))
 PROJECT_SELECTION_SCHEMA = "hmb-imageasset-project-selection-v1"
@@ -581,6 +584,9 @@ KLING_4_RESUME = "kling_resume_generation_id"
 KLING_4_OUTPUT_NAME = "kling_omni_video.mov"
 KLING_4_LEGACY_OUTPUT_NAME = "kling_omni_video.mp4"
 KLING_4_AUDIO_OFF = "off"
+KLING_4_DEFAULT_AUDIO_SOURCE = "sound_library"
+KLING_4_DEFAULT_DYNAMIC_RANGE = "sdr"
+KLING_4_HDR_RESOLUTIONS = frozenset({"1080p", "4k"})
 KLING_4_RATIOS = ("adaptive", "16:9", "9:16", "1:1", "21:9")
 KLING_4_DURATIONS = tuple(range(3, 31))
 KLING_4_PENDING = frozenset({"submission_unknown", "queued", "running", "timed_out", "result_failed", "cancelled_locally"})
@@ -735,6 +741,7 @@ PRODUCTION_SHOT_CODES_METADATA = "hmb_production_shot_codes"
 ONLY_CGT_CUT_METADATA = "hmb_only_cgt_cut"
 ONLY_SHOT_NAME_METADATA = "hmb_only_shot_name"
 ONLY_SHOT_PROJECT_METADATA = "hmb_only_shot_project"
+KLING_BOUND_SHOT_PROJECT_METADATA = "hmb_kling_bound_shot_project"
 PRODUCTION_SHOT_CODE_REQUIRED = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
 PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED = "프로젝트 · 샷 선택을 눌러 CGT 샷을 선택하세요."
 PRODUCTION_BOUND_SHOT_CODE_REQUIRED = "ImageAsset Library에서 이 샷의 이름을 수정하세요. " + PRODUCTION_SHOT_CODE_REQUIRED
@@ -3498,10 +3505,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             kwargs["metadata"] = {**metadata, "size": {"width": 750, "height": 1400}}
         super().__init__(**kwargs)
         self.category = "HMB_GP_Production"
-        self.description = (
-            "Generate video with a supported Seedance model through the "
-            "authenticated FN AI Broker using server-managed provider credentials."
-        )
+        self.description = "Generate video with Seedance 2.5 through FN AI Broker or with Kling 4.0 through Griptape Cloud."
         self._temporary_video_uploads: list[
             tuple[GriptapeCloudStorageDriver, Path]
         ] = []
@@ -3766,14 +3770,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 ui_options=dict(hidden_shot_input_ui),
             )
         )
-        self.add_parameter(ParameterDict(
-            name=SHOT_SOUND_INPUT_PARAMETER, type="dict", input_types=["dict"],
-            accept_any=False, default_value={}, allowed_modes={ParameterMode.INPUT},
-            hide=True, hide_label=True, hide_property=True, serializable=False,
-            tooltip="Exact Shot Sound dependency. Reference audio informs the model; exact timing and mixing belong to local finishing.",
-            ui_options=dict(hidden_shot_input_ui),
-        ))
-        self._hmb_sound_port_registered = True
         for name, tooltip in (
             (
                 SHOT_IMAGE_INPUT_PARAMETER,
@@ -3820,7 +3816,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "serializable": False,
             "hide_label": True,
             "ui_options": {
-                "display_name": "HMBSeedanceGeneration",
+                "display_name": "HMB Video Generation",
                 "is_full_width": True,
                 "height": SEEDANCE_SHOT_WIDGET_HEIGHT,
                 "min_height": SEEDANCE_SHOT_WIDGET_HEIGHT,
@@ -4147,6 +4143,18 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 },
             )
         )
+        audio_source = ParameterString(
+            name="kling_audio_source", default_value=KLING_4_DEFAULT_AUDIO_SOURCE, hide=True,
+            tooltip="Choose Kling's native audio or mix from HMB Sound Library.",
+            allowed_modes={ParameterMode.PROPERTY},
+            traits={Options(choices=["stock", "sound_library"])},
+            ui_options={"display_name": "Audio Source", "is_full_width": True},
+        )
+        if Widget is not None:
+            audio_source.add_trait(Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
+            audio_source.update_ui_options({"hide_label": True, "height": 34, "min_height": 34, "max_height": 34,
+                                            "widget_height": 34, "expandable": False, "resizable": False})
+        self.add_parameter(audio_source)
         self.add_parameter(
             ParameterList(
                 name="reference_images",
@@ -4347,13 +4355,34 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             )
             ParameterString(
                 name="kling_audio", default_value=KLING_4_AUDIO_OFF, hide=True,
-                tooltip="Off saves a silent MOV. Native keeps Kling's generated audio. Original keeps the reference video's audio.",
-                allowed_modes={ParameterMode.PROPERTY}, traits={Options(choices=[KLING_4_AUDIO_OFF, "native", "original"])},
+                tooltip=(
+                    "Off omits Kling's audio. Native keeps its generated audio. "
+                    "Original keeps the first reference video's audio."
+                ),
+                allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
+                accept_any=False,
+                traits={Options(choices=[KLING_4_AUDIO_OFF, "native", "original"])},
                 ui_options={"display_name": "Audio"},
             )
+            self.add_parameter(ParameterDict(
+                name=SHOT_SOUND_INPUT_PARAMETER, type="dict", input_types=["dict"],
+                accept_any=False, default_value={}, allowed_modes={ParameterMode.INPUT},
+                hide=True, hide_property=True, serializable=False,
+                tooltip="Connect HMB Sound Library to add its audio to the Kling video.",
+                ui_options={"display_name": "HMB Sound Library 입력"},
+            ))
+            self._hmb_sound_port_registered = True
+            self.add_parameter(ParameterList(
+                name=KLING_4_ONLY_AUDIO_INPUT, type="AudioArtifact",
+                input_types=["AudioArtifact", "AudioUrlArtifact", "str"], default_value=[],
+                allowed_modes={ParameterMode.INPUT}, hide=True,
+                ui_options={"display_name": "Reference Audio", "hide_property": True},
+                tooltip="기본 Audio에서 연결한 로컬 음원을 결과 MOV에 믹싱합니다.",
+                max_items=MAX_REFERENCE_AUDIO,
+            ))
             ParameterString(
-                name="kling_dynamic_range", default_value="sdr", hide=True,
-                tooltip="Kling HDR requires 1080p or 4K.",
+                name="kling_dynamic_range", default_value=KLING_4_DEFAULT_DYNAMIC_RANGE, hide=True,
+                tooltip="HDR preserves the original Kling format at 1080p or 4K. SDR saves a Rec.709 Main 10 MOV.",
                 allowed_modes={ParameterMode.PROPERTY}, traits={Options(choices=["sdr", "hdr"])},
                 ui_options={"display_name": "Dynamic Range"},
             )
@@ -4388,14 +4417,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 name="output_format",
                 default_value=NEW_NODE_OUTPUT_FORMAT,
                 tooltip=(
-                    "Seedance 2.5 output container. New nodes default to MOV for "
-                    "post-production and may require an external "
-                    "HEVC-capable player."
+                    "Container requested from the Seedance 2.5 Broker. Local results "
+                    "are saved as HEVC Main 10 Rec.709 SDR MOV."
                 ),
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
                 traits={Options(choices=list(OUTPUT_FORMAT_CHOICES))},
                 ui_options={
-                    "display_name": "Output Format",
+                    "display_name": "Broker Source Format",
                     "simple_dropdown": list(OUTPUT_FORMAT_CHOICES),
                 },
                 hide=True,
@@ -7282,6 +7310,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             value.update(channel_uuid=catalog["channel_uuid"], shot_uuid=selected["shot_uuid"],
                          shot_number=selected["number"], shot_name=selected["name"])
         self.metadata = {**dict(getattr(self, "metadata", {}) or {}), SEEDANCE_EXECUTION_MODE_METADATA: value}
+        self.metadata.pop(KLING_BOUND_SHOT_PROJECT_METADATA, None)
+        if selected is not None:
+            with suppress(ValueError, RuntimeError):
+                project = self._capture_imageasset_project_selection()["project"]["project_id"]
+                self.metadata[KLING_BOUND_SHOT_PROJECT_METADATA] = {
+                    "project_id": project, "channel_uuid": value["channel_uuid"], "shot_uuid": value["shot_uuid"],
+                }
         self.metadata.pop(SEEDANCE_SETUP_PENDING, None)
         controller = getattr(self, "_hmb_my_box_controller_instance", None)
         if controller is not None:
@@ -7300,6 +7335,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if mode != "only":
             return ""
         metadata = getattr(self, "metadata", None) or {}
+        if self._uses_local_kling():
+            selected_project = self.get_parameter_value(ONLY_PROJECT_PARAMETER)
+            named_project = self._only_browsed_shot_project()
+            if named_project and selected_project not in (None, "", ONLY_PROJECT_UNSELECTED, named_project):
+                return ""
         name = self._only_browsed_shot_name()
         if name:
             return name
@@ -7549,9 +7589,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if projected is not None:
                 return projected
         value = super()._get_raw_parameter_value(param_name)
-        if param_name in {"reference_images", VIDEO_REFERENCES_PARAMETER, "reference_audio"} and isinstance(value, list):
+        if param_name in _NATIVE_REFERENCE_LISTS and isinstance(value, list):
             # The SDK tracks each object's id while saving the workflow, but
-            # produces temporary raw values for ParameterList. Keep the three
+            # produces temporary raw values for ParameterList. Keep the
             # lists alive so a video list cannot be serialized as an image list.
             if not hasattr(self, "_hmb_native_reference_aggregates"):
                 self._hmb_native_reference_aggregates = {}
@@ -7653,6 +7693,26 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 display.hide = not remote
                 display.track_change("value", True)
                 self.emit_parameter_changes()
+        self._hmb_refresh_kling_audio_badge()
+
+    def _hmb_refresh_kling_audio_badge(self) -> None:
+        audio = self.get_parameter_by_name("kling_audio_source")
+        get_badge = getattr(audio, "get_badge", None)
+        if not callable(get_badge):
+            return
+        connected = False
+        if self._uses_local_kling() and self.get_parameter_value("kling_audio_source") == "sound_library":
+            with suppress(AttributeError, KeyError, RuntimeError, ValueError):
+                source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
+                connected = source is not None and self._hmb_preflight_kind(source) == "HMBSoundLibrary"
+        if connected == (get_badge() is not None):
+            return
+        if connected:
+            audio.set_badge(variant="link", color="#60a5fa", title="음원 연결됨",
+                            message="연결된 HMB Sound Library의 음원을 결과 영상에 믹싱합니다.", hide_clear_button=True)
+        else:
+            audio.clear_badge()
+        self.emit_parameter_changes()
 
     def _hmb_has_prompt_sound_audio(self) -> bool:
         """Read authored metadata through the retained Agent/Prompt chain."""
@@ -7907,8 +7967,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             fallback_to_available=fallback_to_available,
             available_catalog=available_snapshot,
         )
-        if self._shot_identity().get("shot_uuid"):
+        active_shot = self._shot_identity()
+        if active_shot.get("shot_uuid"):
             self._hmb_suspended_shot_identity = None
+            self._remember_bound_shot_project(active_shot)
         self._hmb_shot_route_status = {
             "schema": "hmb-shot-routing-status",
             "version": 1,
@@ -8519,14 +8581,23 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     def _reset_model_generation_settings(self, model_id: str) -> None:
         # Preserve the workflow's named Shot and media/Prompt inputs. These
         # fields are the Generator-owned settings, not the source graph.
+        retained_kling_settings = {
+            TASK_PARAMETER: MODEL_TASK_CHOICES[KLING_4_MODEL_ID],
+            "ratio": KLING_4_RATIOS,
+            "duration": KLING_4_DURATIONS,
+        } if model_id == KLING_4_MODEL_ID else {}
         for name in (TASK_PARAMETER, "ratio", "duration", "generate_audio", "return_last_frame",
                      DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER, "output_format", "watermark",
-                     "kling_audio", "kling_dynamic_range", "local_video_upload_service",
+                     "kling_audio", "kling_audio_source", "kling_dynamic_range", "local_video_upload_service",
                      "output_file", "kling_output_file", "last_frame_file", _managed_seedance.FINAL_RESOLUTION):
+            if name in retained_kling_settings and self.get_parameter_value(name) in retained_kling_settings[name]:
+                continue
             parameter = self.get_parameter_by_name(name)
             if parameter is not None and not self._has_incoming_parameter_connection(name):
                 self.set_parameter_value(name, deepcopy(parameter.default_value))
-        if not self._has_incoming_parameter_connection("resolution"):
+        if (not self._has_incoming_parameter_connection("resolution")
+                and (model_id != KLING_4_MODEL_ID
+                     or self.get_parameter_value("resolution") not in MODEL_RESOLUTIONS[model_id])):
             self.set_parameter_value("resolution", MODEL_DEFAULT_RESOLUTIONS[model_id])
         if not self._has_incoming_parameter_connection("draft_action"):
             self.set_parameter_value("draft_action",
@@ -8586,6 +8657,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             value = LOCAL_VIDEO_UPLOAD_TOS
         elif param_name == "auto_publish_local_videos":
             value = True
+        if param_name == ONLY_PROJECT_PARAMETER and not initial_setup and isinstance(value, str):
+            previous_project = self.get_parameter_value(ONLY_PROJECT_PARAMETER)
+            if (value in PROJECTS and isinstance(previous_project, str) and previous_project in PROJECTS
+                    and value != previous_project and not self._only_browsed_shot_project()):
+                self.metadata[ONLY_SHOT_PROJECT_METADATA] = previous_project
         if param_name == BROKER_SERVER_URL_PARAMETER:
             # Workflow hydration is never permission to replace the user's
             # PC-wide setting. Old serialized per-node values are ignored.
@@ -8750,19 +8826,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if (not initial_setup and parent_container_name in _MANUAL_REFERENCE_FIELDS
                 and value != self.get_parameter_value(param_name)):
             self._assert_render_setting_editable(parent_container_name)
-        for list_name in (
-            "reference_images",
-            VIDEO_REFERENCES_PARAMETER,
-            "reference_audio",
-        ):
+        for list_name in _NATIVE_REFERENCE_LISTS:
             if param_name == list_name or parent_container_name == list_name:
                 authority.add(list_name)
 
-        if param_name in {
-            "reference_images",
-            VIDEO_REFERENCES_PARAMETER,
-            "reference_audio",
-        } and isinstance(value, (list, tuple)) and not bool(
+        if param_name in _NATIVE_REFERENCE_LISTS and isinstance(value, (list, tuple)) and not bool(
             getattr(self, "_hmb_list_parent_syncing", False)
         ) and not self._has_incoming_parameter_connection(param_name):
             container = self.get_parameter_by_name(param_name)
@@ -8815,11 +8883,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         parent = super().set_parameter_value
         if param_name == "model_id" and not initial_setup:
             self._hmb_model_switch_previous_id = previous_model_id
-        child_list_sync = parent_container_name in {
-            "reference_images",
-            VIDEO_REFERENCES_PARAMETER,
-            "reference_audio",
-        }
+        child_list_sync = parent_container_name in _NATIVE_REFERENCE_LISTS
         previous_list_sync = bool(
             getattr(self, "_hmb_list_parent_syncing", False)
         )
@@ -9247,6 +9311,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "output_format",
             "return_last_frame",
             "local_video_upload_service",
+            "kling_audio_source",
             "draft_action",
             "resolution",
             "draft_job_id",
@@ -9259,6 +9324,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             SHOT_NAME_PARAMETER,
         }:
             self._update_parameter_visibility()
+        if parameter.name in {"model_id", "kling_audio_source"}:
+            _shot_routing.schedule_post_hydration_reconcile(self)
         if (
             not self._hmb_shot_syncing
             and not self._hmb_generation_action_only_update
@@ -9913,7 +9980,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             legacy_source.update_ui_options({"hide": True, "hide_property": True})
         (self.show_parameter_by_name if manual_output_controls else self.hide_parameter_by_name)("output_format")
         (self.show_parameter_by_name if kling else self.hide_parameter_by_name)(
-            ["kling_audio", "kling_dynamic_range", "kling_output_file", KLING_4_RESUME])
+            ["kling_audio_source", "kling_output_file", KLING_4_RESUME])
+        hdr_supported = kling and self.get_parameter_value("resolution") in KLING_4_HDR_RESOLUTIONS
+        (self.show_parameter_by_name if hdr_supported else self.hide_parameter_by_name)("kling_dynamic_range")
+        use_sound_library = kling and self._hmb_uses_auto_sound_source()
+        (self.show_parameter_by_name if kling and not use_sound_library else self.hide_parameter_by_name)("kling_audio")
+        self.hide_parameter_by_name(SHOT_SOUND_INPUT_PARAMETER)
+        (self.show_parameter_by_name if kling and not use_sound_library else self.hide_parameter_by_name)(KLING_4_ONLY_AUDIO_INPUT)
         (self.hide_parameter_by_name if kling else self.show_parameter_by_name)(
             ["output_file", "generate_audio", "resume_generation_id", "watermark",
              "broker_connection_status", "broker_account", "broker_connect_refresh", "broker_notice"])
@@ -9929,6 +10002,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         else:
             self.hide_parameter_by_name(tos_parameters)
         self.hide_parameter_by_name("auto_publish_local_videos")
+        self._hmb_refresh_kling_audio_badge()
 
     def _update_last_frame_visibility(self, draft_state: Mapping[str, Any]) -> None:
         model = str(self.get_parameter_value("model_id") or "")
@@ -10257,11 +10331,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if not isinstance(by_parameter, dict) or not isinstance(connection_map, dict):
             return 0
 
-        owned_lists = (
-            "reference_images",
-            VIDEO_REFERENCES_PARAMETER,
-            "reference_audio",
-        )
+        owned_lists = _NATIVE_REFERENCE_LISTS
         connection_ids = {
             connection_id
             for values in tuple(by_parameter.values())
@@ -10972,6 +11042,15 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             }:
                 resolved["first_frame"] = None
                 resolved["last_frame"] = None
+            if params.get("model_id") == KLING_4_MODEL_ID:
+                resolved["reference_audio"] = []
+                if params.get("kling_audio_source") == "sound_library":
+                    snapshot, tracks, provenance = self._resolve_exact_shot_sound(
+                        {"channel_uuid": "", "shot_uuid": "", "enabled": False}, params)
+                    resolved.update(_hmb_sound_snapshot=snapshot, _hmb_sound_tracks=tracks, _hmb_sound_provenance=provenance)
+                elif direct := params.get(KLING_4_ONLY_AUDIO_INPUT):
+                    resolved["_hmb_sound_tracks"] = self._resolve_kling_only_audio(direct)
+                return resolved
             sound_snapshot, sound_tracks, sound_provenance = self._resolve_exact_shot_sound(
                 {"channel_uuid": "", "shot_uuid": "", "enabled": False}, params)
             reference_tracks = [row for row in sound_tracks if row.get("purpose") in {"reference", "both"}]
@@ -11230,12 +11309,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             resolved["_hmb_analysis_video_references"] = analysis_videos
         media_bindings = image_bindings + video_bindings
         sound_snapshot, sound_tracks, sound_provenance = self._resolve_exact_shot_sound(subscription, params)
-        reference_tracks = [row for row in sound_tracks if row.get("purpose") in {"reference", "both"}]
+        # Kling's Audio selector only controls provider-generated audio or audio
+        # on its first video reference. Retain the Sound contract for finishing.
+        reference_tracks = [] if model_id == KLING_4_MODEL_ID else [
+            row for row in sound_tracks if row.get("purpose") in {"reference", "both"}]
         if sound_provenance.get("kind") == "sound_library" or sound_provenance.get("base_source_node"):
             sound_source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
             direct_media_reads[SHOT_SOUND_INPUT_PARAMETER] = (sound_source, [row["path"] for row in reference_tracks])
-        audio, audio_bindings = route_analysis_media("audio", [row["path"] for row in reference_tracks], (), originals)
-        media_bindings.extend(audio_bindings)
+        audio = []
+        if model_id != KLING_4_MODEL_ID:
+            audio, audio_bindings = route_analysis_media("audio", [row["path"] for row in reference_tracks], (), originals)
+            media_bindings.extend(audio_bindings)
         if media_bindings:
             resolved["_hmb_analysis_media_bindings"] = media_bindings
         if len(audio) > audio_limit:
@@ -11254,6 +11338,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         else:
             for key in ("_hmb_sound_snapshot", "_hmb_sound_tracks", "_hmb_sound_provenance"):
                 resolved.pop(key, None)
+            if model_id == KLING_4_MODEL_ID:
+                if params.get("kling_audio_source") == "sound_library":
+                    resolved["_hmb_sound_tracks"] = []
+                elif direct := params.get(KLING_4_ONLY_AUDIO_INPUT):
+                    resolved["_hmb_sound_tracks"] = self._resolve_kling_only_audio(direct)
         if (image_bindings or video_bindings or (analysis_results_only and excluded.get("audio"))) and not (
             images or videos or audio
         ):
@@ -11273,6 +11362,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         """
         if not getattr(self, "_hmb_sound_port_registered", False):
             return {}, [], {}
+        kling_remote = params.get("model_id") == KLING_4_MODEL_ID and params.get("kling_audio_source") == "sound_library"
+        if params.get("model_id") == KLING_4_MODEL_ID and not kling_remote:
+            return {}, [], {}
         from _hmb_sound import normalize_sound_snapshot, resolve_sound_tracks
         source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
         provenance = {}
@@ -11280,10 +11372,15 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if source is not None:
             if self._hmb_preflight_kind(source) != "HMBSoundLibrary":
                 raise RuntimeError("Generator Sound input must use the registered HMB Sound Library.")
-            getter = getattr(source, "_hmb_sound_snapshot_for", None)
-            if not callable(getter):
-                raise RuntimeError("The Sound Library snapshot API is unavailable.")
-            base_snapshot = normalize_sound_snapshot(getter(channel_uuid=subscription["channel_uuid"], shot_uuid=subscription["shot_uuid"]))
+            if kling_remote and not subscription.get("enabled"):
+                scope, snapshot = source._hmb_selected_sound_snapshot()
+                subscription = {**subscription, **scope}
+            else:
+                getter = getattr(source, "_hmb_sound_snapshot_for", None)
+                if not callable(getter):
+                    raise RuntimeError("The Sound Library snapshot API is unavailable.")
+                snapshot = getter(channel_uuid=subscription["channel_uuid"], shot_uuid=subscription["shot_uuid"])
+            base_snapshot = normalize_sound_snapshot(snapshot)
             provenance = {"kind": "sound_library", "node_name": str(source.name)}
         normalized = base_snapshot
         if subscription.get("enabled") is True:
@@ -11555,7 +11652,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 **({"image_roots": sorted(image_roots)} if image_roots else {}), **mode_guard}
 
     def _selected_only_project(self) -> dict[str, str]:
-        value = self._only_browsed_shot_project() or self.get_parameter_value(ONLY_PROJECT_PARAMETER)
+        value = self.get_parameter_value(ONLY_PROJECT_PARAMETER)
+        if not self._uses_local_kling() or value in (None, "", ONLY_PROJECT_UNSELECTED):
+            value = self._only_browsed_shot_project() or value
         if value in (None, "", ONLY_PROJECT_UNSELECTED):
             return {}
         if not isinstance(value, str):
@@ -11659,6 +11758,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             output_format=str(read("output_format", NEW_NODE_OUTPUT_FORMAT if model == SEEDANCE_2_5_MODEL_ID else DEFAULT_OUTPUT_FORMAT)).lower(),
             reference_images=self._get_list_input("reference_images"), video_references=videos,
             reference_audio=self._get_list_input("reference_audio"), _hmb_draft_supported=True)
+        if model == KLING_4_MODEL_ID:
+            params.update(kling_audio=read("kling_audio", KLING_4_AUDIO_OFF),
+                          kling_audio_source=read("kling_audio_source", KLING_4_DEFAULT_AUDIO_SOURCE), reference_audio=[])
         if model != SEEDANCE_2_5_MODEL_ID:
             params.update(draft_action=DRAFT_ACTION_OFF, priority=0)
         if params["draft_action"] in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}:
@@ -11701,7 +11803,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         originals = [] if results_only else analysis_originals(prompt, **scope, preview=True)
         images, image_bindings = route_analysis_media("image", params["reference_images"], excluded["images"], originals)
         videos, video_bindings = route_analysis_media("video", params["video_references"], excluded["videos"], originals)
-        audio, _audio_bindings = route_analysis_media("audio", params["reference_audio"], (), originals)
+        audio = []
+        if params["model_id"] != KLING_4_MODEL_ID:
+            audio, _audio_bindings = route_analysis_media("audio", params["reference_audio"], (), originals)
         params.update(reference_images=images, video_references=videos, reference_audio=audio)
         if image_cache_ready and (image_bindings or video_bindings or (results_only and excluded["audio"])) and not (
             images or videos or audio
@@ -11753,6 +11857,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "media": {"images": 0, "videos": 0, "audio": 0}, "connections": {}, "issues": []}
         issue = lambda code, message, severity="error": row["issues"].append(self._hmb_preflight_issue(code, message, severity))
         params = self._hmb_preflight_parameters(bound=bound)
+        reads_sound = params["model_id"] != KLING_4_MODEL_ID or params.get("kling_audio_source") == "sound_library"
         analysis_cache_unavailable = False
         sparse = bool(params["resume_generation_id"] or params["draft_action"] == DRAFT_ACTION_FINAL)
         if not params["resume_generation_id"] and not self._production_shot_code(expected, catalog=source_catalog):
@@ -11846,7 +11951,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 if finish is not None and not self._hmb_preflight_declares(finish, "finish_look", expected):
                     raise ValueError("finish_identity")
                 sound_snapshot = {}
-                sound = edge_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", "HMBSoundLibrary")
+                sound = edge_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", "HMBSoundLibrary") if reads_sound else None
                 if sound is not None:
                     from _hmb_sound import normalize_sound_snapshot
                     sound_snapshot = normalize_sound_snapshot(sound._hmb_sound_snapshot_for(
@@ -11854,11 +11959,14 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     if sound_snapshot and (sound_snapshot["channel_uuid"] != expected["channel_uuid"]
                             or sound_snapshot["project_id"] != params.get("project_id")):
                         raise ValueError("sound_identity")
-                    params["reference_audio"] = [item["path"] for item in sound_snapshot.get("tracks", [])
-                        if item["enabled"] and item["channel_uuid"] == expected["channel_uuid"]
-                        and item["shot_uuid"] == expected["shot_uuid"] and item["purpose"] in {"reference", "both"}]
-                    row["connections"]["Sound"] = "UUID 일치 · 모델 참고/최종 믹스 분리"
-                    direct_media_reads[SHOT_SOUND_INPUT_PARAMETER] = (sound, params["reference_audio"])
+                    if params["model_id"] == KLING_4_MODEL_ID:
+                        row["connections"]["Sound"] = "UUID 일치 · 사운드 설정 보존"
+                    else:
+                        params["reference_audio"] = [item["path"] for item in sound_snapshot.get("tracks", [])
+                            if item["enabled"] and item["channel_uuid"] == expected["channel_uuid"]
+                            and item["shot_uuid"] == expected["shot_uuid"] and item["purpose"] in {"reference", "both"}]
+                        row["connections"]["Sound"] = "UUID 일치 · 모델 참고/최종 믹스 분리"
+                        direct_media_reads[SHOT_SOUND_INPUT_PARAMETER] = (sound, params["reference_audio"])
                 agent_edges = [edge for edge in edges if getattr(edge, "target_parameter_name", "") == "prompt"]
                 if len(agent_edges) > 1:
                     raise ValueError("ambiguous_prompt")
@@ -11878,24 +11986,27 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                             raise ValueError("prompt_identity")
                         row["connections"]["Prompt → Agent"] = "UUID 일치"
                         sound_getter = getattr(prompt, "_hmb_sound_snapshot_for", None)
-                        if callable(sound_getter):
+                        if reads_sound and callable(sound_getter):
                             from _hmb_sound import normalize_sound_snapshot
                             effective_sound = normalize_sound_snapshot(sound_getter(
                                 channel_uuid=expected["channel_uuid"], shot_uuid=expected["shot_uuid"]))
                             if effective_sound:
                                 if sound_snapshot:
                                     self._validate_prompt_sound_originals(effective_sound, sound_snapshot, expected)
-                                params["reference_audio"] = [item["path"] for item in effective_sound.get("tracks", [])
-                                    if item["enabled"] and item["channel_uuid"] == expected["channel_uuid"]
-                                    and item["shot_uuid"] == expected["shot_uuid"] and item["purpose"] in {"reference", "both"}]
-                                row["connections"]["Sound"] = "Prompt 사운드 설정 · UUID 일치"
+                                if params["model_id"] == KLING_4_MODEL_ID:
+                                    row["connections"]["Sound"] = "Prompt 사운드 설정 · UUID 일치"
+                                else:
+                                    params["reference_audio"] = [item["path"] for item in effective_sound.get("tracks", [])
+                                        if item["enabled"] and item["channel_uuid"] == expected["channel_uuid"]
+                                        and item["shot_uuid"] == expected["shot_uuid"] and item["purpose"] in {"reference", "both"}]
+                                    row["connections"]["Sound"] = "Prompt 사운드 설정 · UUID 일치"
                         analysis_cache_unavailable = not self._hmb_route_preflight_analysis(
                             params, agent=agent, prompt=prompt, expected=expected, image_cache_ready=not source_issue)
                         if analysis_cache_unavailable:
                             issue("analysis_cache_unavailable", "분석 원본 선택의 준비 상태를 확인한 뒤 다시 점검하세요.", "warning")
                         # StartFlow also validates a placeholder before Agent output
                         # exists. This sentinel is private to the copied validator.
-                        if not params["prompt"].strip():
+                        if params["model_id"] == KLING_4_MODEL_ID or not params["prompt"].strip():
                             params["prompt"] = "HMB connected prompt pending execution"
                     else:
                         issue("manual_prompt", "일반 Prompt 입력 경로를 사용합니다. Agent 실행 여부는 점검하지 않습니다.", "warning")
@@ -11917,7 +12028,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         try:
             validation = dict(params)
             if analysis_cache_unavailable:
-                validation.update(reference_images=["HMB unverified cached media placeholder"], video_references=[], reference_audio=[])
+                validation.update(reference_images=["HMB unverified cached media placeholder"],
+                                  video_references=params["video_references"] if not reads_sound and params.get("kling_audio") == "original" else [],
+                                  reference_audio=[])
             elif source_issue and bound and not sparse and not (validation["reference_images"] or validation["video_references"]):
                 validation["reference_images"] = ["HMB unverified cached media placeholder"]
             if params["model_id"] == KLING_4_MODEL_ID:
@@ -12235,9 +12348,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 "tos_url_validity_seconds"
             ),
         }
-        # Hidden Only-only controls are dormant outside their supported mode.
-        # Preserve the authored selection for a lossless return to Only, but
-        # never let it override or block an ordinary Shot run.
+        # Read direct tracks only while the Basic Audio tab is active.
+        if model_id == KLING_4_MODEL_ID:
+            params["kling_audio"] = self.get_parameter_value("kling_audio") or KLING_4_AUDIO_OFF
+            params["kling_audio_source"] = self.get_parameter_value("kling_audio_source") or KLING_4_DEFAULT_AUDIO_SOURCE
+            if params["kling_audio_source"] == "stock":
+                params[KLING_4_ONLY_AUDIO_INPUT] = self._get_list_input(KLING_4_ONLY_AUDIO_INPUT)
         if model_id != SEEDANCE_2_5_MODEL_ID or params["_hmb_draft_supported"] is not True:
             params["draft_action"] = DRAFT_ACTION_OFF
         if params["draft_action"] == DRAFT_ACTION_FINAL and not params["resume_generation_id"] and _only_disables_draft_final(self):
@@ -13771,9 +13887,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         # temporary sentinel validates only the connection shape; it never
         # enters runtime state or a Broker payload. Execution reads the actual
         # connected output without imposing a second semantic contract.
-        if (
+        if self._has_incoming_parameter_connection("prompt") and (
             not str(params.get("prompt") or "").strip()
-            and self._has_incoming_parameter_connection("prompt")
+            or (
+                params.get("model_id") == KLING_4_MODEL_ID
+                and params.get("_hmb_generation_mode") == "shot"
+                and self._manual_agent_prompt_source() is not None
+            )
         ):
             params = dict(params)
             params["prompt"] = "HMB connected prompt pending execution"
@@ -13785,6 +13905,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     def _uses_local_kling(self) -> bool:
         return self.get_parameter_value("model_id") in (MODEL_NAME_KLING_4, KLING_4_MODEL_ID)
+
+    def _hmb_uses_auto_sound_source(self) -> bool:
+        choice = self.get_parameter_value("kling_audio_source") or KLING_4_DEFAULT_AUDIO_SOURCE
+        return not self._uses_local_kling() or choice == "sound_library"
 
     def _local_kling_checkpoint(self) -> dict[str, Any]:
         if self.get_parameter_by_name(KLING_4_CHECKPOINT) is None:
@@ -13922,6 +14046,26 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         except Exception as exc:
             logger.warning("Kling Rodong Trace publication could not resume (%s).", type(exc).__name__)
 
+    def _bound_shot_project(self, identity: Mapping[str, Any]) -> str:
+        for binding in (self.metadata.get(KLING_BOUND_SHOT_PROJECT_METADATA),
+                        self._local_kling_checkpoint().get("report")):
+            if (isinstance(binding, dict) and binding.get("project_id") in PROJECTS
+                    and all(binding.get(field) == identity.get(field) for field in ("channel_uuid", "shot_uuid"))):
+                return binding["project_id"]
+        return ""
+
+    def _remember_bound_shot_project(self, identity: Mapping[str, Any]) -> None:
+        saved = self.metadata.get(KLING_BOUND_SHOT_PROJECT_METADATA)
+        if (isinstance(saved, dict) and saved.get("project_id") in PROJECTS
+                and all(saved.get(field) == identity.get(field) for field in ("channel_uuid", "shot_uuid"))):
+            return
+        with suppress(AttributeError, KeyError, RuntimeError, ValueError):
+            project_id = (self._bound_shot_project(identity)
+                          or self._capture_imageasset_project_selection()["project"]["project_id"])
+            self.metadata[KLING_BOUND_SHOT_PROJECT_METADATA] = {
+                "project_id": project_id, "channel_uuid": identity["channel_uuid"], "shot_uuid": identity["shot_uuid"],
+            }
+
     def _require_local_kling_shot(self, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         mode = self._hmb_seedance_execution_mode()
         if (_my_box_node.is_selected(self) or mode not in {"only", "shot"}
@@ -13931,6 +14075,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         origin = self._capture_generated_video_origin() if mode == "shot" else {}
         if mode == "shot" and not origin:
             raise ValueError(PRODUCTION_SHOT_CATALOG_WAITING)
+        project_id = resolve_project(params.get("project_id"), default_legacy=False)["project_id"]
+        previous_project = self._only_browsed_shot_project() if mode == "only" else self._bound_shot_project(origin)
+        if previous_project and previous_project != project_id:
+            raise ValueError("현재 프로젝트에서 샷 번호를 다시 선택하세요.")
         return code, origin
 
     @staticmethod
@@ -13993,11 +14141,20 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return f"@{kind}_{index}"
 
         prompt = re.sub(r"@(image|video)(_?)([0-9]{1,3})(?![\w_])", native_reference, prompt)
-        audio = self.get_parameter_value("kling_audio") or KLING_4_AUDIO_OFF
+        audio = params.get("kling_audio") or self.get_parameter_value("kling_audio") or KLING_4_AUDIO_OFF
+        if params.get("kling_audio_source") == "sound_library":
+            audio = KLING_4_AUDIO_OFF
+        if audio not in (KLING_4_AUDIO_OFF, "native", "original"):
+            raise ValueError("Kling 4.0 Audio에는 off, native, original 중 하나를 연결하세요.")
+        if audio == "original" and not videos:
+            raise ValueError("Kling 4.0 Audio Original에는 소리가 들어 있는 첫 번째 Reference Video가 필요합니다.")
 
         def native_source(value):
             return str(value) if isinstance(value, Path) else value
 
+        request_range = KLING_4_DEFAULT_DYNAMIC_RANGE
+        if params["resolution"] in KLING_4_HDR_RESOLUTIONS and self.get_parameter_value("kling_dynamic_range") == "hdr":
+            request_range = "hdr"
         return {
             "model_name": KLING_4_MODEL_ID, "prompt": prompt,
             "first_frame_image": native_source(first), "end_frame_image": native_source(last),
@@ -14009,16 +14166,52 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # Installed Standard Kling exposes only native/original upstream.
             # The public MOV owns the Off choice and drops the audio track.
             "audio": "native" if audio == KLING_4_AUDIO_OFF else audio,
-            "dynamic_range": self.get_parameter_value("kling_dynamic_range") or "sdr",
+            "dynamic_range": request_range,
             "duration": params["duration"], "output_file": KLING_4_LEGACY_OUTPUT_NAME,
         }
 
     def _validate_local_kling_inputs(self, params: dict[str, Any]):
+        if "_hmb_sound_tracks" in params:
+            self._kling_output_sound_tracks(params)
         native = _managed_seedance.stock_node(self, self._local_kling_stock_values(params), kling=True)
         errors = native.validate_before_node_run()
         if errors:
             raise ValueError(str(errors[0]))
         return native
+
+    def _resolve_kling_only_audio(self, values: list[Any]) -> list[dict[str, Any]]:
+        from _hmb_sound import EXTENSIONS, media_signature, probe_sound
+
+        tracks = []
+        for index, value in enumerate(values, start=1):
+            try:
+                reference = str(self._coerce_reference_value(value))
+                if not reference or "://" in reference or reference.startswith("data:"):
+                    raise ValueError("Kling 믹싱에는 로컬 음원 파일이 필요합니다.")
+                path = _generation_reference_path(reference, getattr(self, "workflow", None))
+                if path.suffix.lower() not in EXTENSIONS or not path.is_file():
+                    raise ValueError("지원되는 로컬 음원 원본을 찾을 수 없습니다.")
+                probe_sound(path)
+                signature = media_signature(path)
+            except (FileLoadError, ValueError, OSError) as error:
+                raise ValueError(f"Reference Audio {index}의 로컬 파일 또는 Load Audio 연결을 확인하세요.") from error
+            tracks.append({"path": str(path), "purpose": "mix", "media_signature": signature,
+                           "in_seconds": 0.0, "out_seconds": None, "start_seconds": 0.0, "gain_db": 0.0, "loop": False})
+        return tracks
+
+    @staticmethod
+    def _kling_output_sound_tracks(params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        selected = params.get("_hmb_sound_tracks") or ()
+        if not selected:
+            return []
+        tracks = [row for row in selected if row["purpose"] in {"mix", "both"}]
+        if not tracks:
+            raise ValueError("HMB Sound Library를 연결하고 사용할 음원의 용도를 믹싱 전용 또는 둘 다로 선택하세요.")
+        duration = params["duration"]
+        fields = ("path", "media_signature", "in_seconds", "out_seconds", "start_seconds", "gain_db", "loop", "ranges")
+        if any(clip["start_seconds"] >= duration for row in tracks for clip in (row.get("ranges") or [row])):
+            raise ValueError("HMB Sound Library의 모든 음원 시작 시간은 Kling 영상 길이 안에 있어야 합니다.")
+        return deepcopy([{key: row[key] for key in fields if key in row} for row in tracks])
 
     def _publish_stock_generation_progress(self, phase: str, generation_id: str) -> None:
         if not self._runtime_node_is_live(require_registered=True):
@@ -14068,10 +14261,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return False
 
     @classmethod
-    def _verified_cached_kling_mov(cls, path: Path, expected: Any, *, include_audio: bool) -> bool:
-        from _hmb_kling_publication_media import _is_main10, _probe_movie, _review_media_tools, _source_stamp
+    def _verified_cached_kling_mov(cls, path: Path, expected: Any, *, include_audio: bool, preserve_hdr: bool = False) -> bool:
+        from _hmb_kling_publication_media import (
+            _container_extension, _probe_movie, _review_media_tools, _source_stamp, is_delivery_mov, is_native_hdr,
+        )
 
-        if path.suffix.lower() != ".mov":
+        if path.suffix.lower() not in ({".mp4", ".mov"} if preserve_hdr else {".mov"}):
             return False
         try:
             before = _source_stamp(path)
@@ -14081,8 +14276,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if not probe:
                 return False
             video, audio, format_info = _probe_movie(probe, path)
-            return (format_info.get("tags", {}).get("major_brand", "").strip() == "qt"
-                    and _is_main10(video) and video.get("codec_tag_string") == "hvc1"
+            valid = (is_native_hdr(video) and path.suffix.lower() == "." + _container_extension(format_info)
+                     if preserve_hdr else is_delivery_mov(video, format_info))
+            return (valid
                     and (include_audio or not audio) and _source_stamp(path) == before)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             return False
@@ -14122,7 +14318,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return self._name_only_output_destination(destination, "mov")
 
     def _pin_kling_output(self, destination: Any, checkpoint: dict[str, Any]) -> None:
-        checkpoint.update(output_file=str(self._preflight_output_destination(destination, "mov")),
+        extension = "mp4" if checkpoint.get("dynamic_range") == "hdr" else "mov"
+        checkpoint.update(output_file=str(self._preflight_output_destination(destination, extension)),
                           output_policy=self._output_destination_policy(destination).value,
                           output_create_parents=bool(getattr(destination, "_create_parents", True)))
 
@@ -14149,24 +14346,27 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     def _save_kling_native_to_recovery(self, native: Any, raw: Path) -> None:
         from griptape_nodes.files.file import FileDestination
 
-        # Override one detached component. The native SDK downloads its original
-        # MP4 normally, while the parent ProjectFileParameter owns the final MOV.
+        # Let the detached native node download its original before the parent
+        # validates and writes the final MOV to the project's destination.
         native._output_file.build_file = lambda: FileDestination(
             str(raw), existing_file_policy=ExistingFilePolicy.FAIL,
             coerce_extension_to_match_bytes=False, workflow=self.workflow,
         )
 
-    async def _publish_kling_mov(self, raw: Path, destination: Any, *, include_audio: bool) -> tuple[File, str]:
-        from _hmb_kling_publication_media import export_kling_mov
+    async def _publish_kling_mov(self, raw: Path, destination: Any, *, include_audio: bool,
+                                 sound_tracks: list[dict[str, Any]] | tuple = (), preserve_hdr: bool = False) -> tuple[File, str]:
+        from _hmb_kling_publication_media import export_kling_mov, native_hdr_extension
 
         policy = self._output_destination_policy(destination)
-        for candidate, macro_index in self._writable_output_candidates(destination, "mov"):
+        extension = await self._run_blocking_generation_stage(native_hdr_extension, raw) if preserve_hdr else "mov"
+        for candidate, macro_index in self._writable_output_candidates(destination, extension):
             if policy is ExistingFilePolicy.CREATE_NEW and candidate.exists():
                 continue
-            stage = candidate.with_name(f".{candidate.stem}.{uuid4().hex}.partial.mov")
+            stage = candidate.with_name(f".{candidate.stem}.{uuid4().hex}.partial.{extension}")
             try:
                 def export() -> str:
-                    export_kling_mov(raw, stage, include_audio=include_audio)
+                    export_kling_mov(raw, stage, include_audio=include_audio, sound_tracks=sound_tracks,
+                                     preserve_hdr=preserve_hdr)
                     return self._kling_media_sha256(stage)
 
                 fingerprint = await self._run_blocking_generation_stage(export)
@@ -14176,7 +14376,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 if await self._await_filesystem_commit(self._publish_output_without_overwrite, stage, candidate):
                     return self._published_generation_file(destination, candidate, macro_index), fingerprint
                 if policy is ExistingFilePolicy.FAIL:
-                    raise FileExistsError(f"Kling output already exists: {candidate}")
+                    raise FileExistsError(f"Video output already exists: {candidate}")
             finally:
                 with suppress(FileNotFoundError):
                     stage.unlink()
@@ -14199,7 +14399,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 available = self._kling_saved_media(checkpoint.get("saved_output"))
                 if available and await self._run_blocking_generation_stage(
                     lambda: self._verified_cached_kling_mov(
-                        available, checkpoint.get("saved_output_sha256"), include_audio=checkpoint.get("include_audio") is not False,
+                        available, checkpoint.get("saved_output_sha256"),
+                        include_audio=bool(checkpoint.get("sound_mix")) or checkpoint.get("include_audio") is not False,
+                        preserve_hdr=checkpoint.get("dynamic_range") == "hdr",
                     ),
                 ):
                     saved = _generation_file(str(available), self.workflow)
@@ -14233,14 +14435,19 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             )
             if params["model_id"] != KLING_4_MODEL_ID:
                 raise ValueError("The generation model changed during Kling input preparation.")
+            sound_mix = self._kling_output_sound_tracks(params)
             shot_code, origin = self._require_local_kling_shot(params)
             native = self._validate_local_kling_inputs(params)
             project_id = resolve_project(params["project_id"], default_legacy=False)["project_id"]
             broker_url = self._selected_broker_server_url()
             checkpoint = {
                 "origin": origin, "status": "preparing",
-                "include_audio": (self.get_parameter_value("kling_audio") or KLING_4_AUDIO_OFF) != KLING_4_AUDIO_OFF,
+                "dynamic_range": native.get_parameter_value("dynamic_range") or KLING_4_DEFAULT_DYNAMIC_RANGE,
+                "include_audio": params.get("kling_audio_source") != "sound_library"
+                and (params.get("kling_audio") or KLING_4_AUDIO_OFF) != KLING_4_AUDIO_OFF,
             }
+            if sound_mix:
+                checkpoint["sound_mix"] = sound_mix
             destination = self._build_kling_output_destination()
             self._pin_kling_output(destination, checkpoint)
             raw = self._kling_raw_media(checkpoint)
@@ -14268,12 +14475,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if isinstance(selection := params.get("_hmb_imageasset_project_selection"), dict):
                 self._assert_imageasset_project_selection(selection)
             self._resume_local_kling_reports()
-            self._hmb_pending_sound = {
-                "snapshot": deepcopy(params.get("_hmb_sound_snapshot") or {}),
-                "tracks": deepcopy(params.get("_hmb_sound_tracks") or []),
-                "provenance": deepcopy(params.get("_hmb_sound_provenance") or {}),
-                "origin": origin,
-            }
+            self._hmb_pending_sound = {}  # A Kling Sound mix is saved into the MOV itself.
             self._set_safe_defaults()
             self._begin_generation_preview()
 
@@ -14316,7 +14518,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 if self.is_cancellation_requested:
                     raise asyncio.CancelledError()
                 self._publish_generation_preview("verifying", generation_id=generation_id)
-                saved, fingerprint = await self._publish_kling_mov(raw, destination, include_audio=checkpoint.get("include_audio") is not False)
+                saved, fingerprint = await self._publish_kling_mov(raw, destination,
+                    include_audio=checkpoint.get("include_audio") is not False, sound_tracks=checkpoint.get("sound_mix", ()),
+                    preserve_hdr=checkpoint.get("dynamic_range") == "hdr")
                 checkpoint.update(saved_output=saved.resolve(), saved_output_sha256=fingerprint)
         except asyncio.CancelledError:
             generation_id = str(outputs.get("generation_id") or checkpoint.get("generation_id") or "")
@@ -14359,7 +14563,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         native_status = str(outputs.get("generation_status") or "").lower()
         if completion_error:
             status = "result_failed"
-            details = f"Kling MOV 저장에 실패했습니다. 기존 작업 {generation_id} 결과를 다시 불러올 수 있습니다. {completion_error}"
+            details = f"Kling 영상 저장에 실패했습니다. 기존 작업 {generation_id} 결과를 다시 불러올 수 있습니다. {completion_error}"
         else:
             status = {"errored": "failed"}.get(native_status, native_status)
             if status not in {"failed", "cancelled", "timed_out", "running", "queued", "cancelled_locally"}:
@@ -14476,11 +14680,26 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             } else "none"
             self._set_generation_status(status, generation_id=generation_id, preview_action=action)
 
+        local_save_started = False
         try:
-            if refresh:
-                await native._refresh_async()
-            else:
-                await _managed_seedance.run_stock(native, mark, progress=self._publish_stock_generation_progress)
+            destination = native._output_file.build_file()
+            with TemporaryDirectory(prefix="hmb-seedance-token-video-") as temporary:
+                raw = Path(temporary) / "original.mp4"
+                self._save_kling_native_to_recovery(native, raw)
+                if refresh:
+                    await native._refresh_async()
+                else:
+                    await _managed_seedance.run_stock(native, mark, progress=self._publish_stock_generation_progress)
+                outputs = native.parameter_output_values
+                if native._execution_succeeded and outputs.get("video_url") is not None:
+                    local_save_started = True
+                    downloaded = outputs.pop("video_url")
+                    if self._kling_saved_media(downloaded) != raw:
+                        raise ValueError("Seedance did not return its downloaded video in the staging folder.")
+                    generation_id = outputs.get("generation_id") or checkpoint.get("generation_id", "")
+                    self._publish_generation_preview("verifying", generation_id=generation_id)
+                    saved, _ = await self._publish_kling_mov(raw, destination, include_audio=True)
+                    outputs["video_url"] = VideoUrlArtifact(value=saved.location, name=saved.name)
         finally:
             outputs = native.parameter_output_values
             generation_id = outputs.get("generation_id") or checkpoint.get("generation_id", "")
@@ -14489,7 +14708,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             succeeded = bool(native._execution_succeeded and video is not None)
             if succeeded:
                 status = "succeeded"
-            elif native_status == "completed":
+            elif native_status == "completed" or local_save_started:
                 status = "result_failed"
             elif native_status == "errored":
                 status = "failed"
@@ -14506,7 +14725,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 self.parameter_output_values[_managed_seedance.DRAFT_OUTPUT] = outputs.get("draft_task_id_output") or ""
                 self._record_completed_video_source(checkpoint.get("origin"), generation_id, File(video.value))
                 self._publish_generation_preview("succeeded", generation_id=generation_id)
-            details = outputs.get("result_details") or "BytePlus generation result is pending."
+            details = (f"Video saved as {video.name}." if succeeded else
+                       "The generation completed but the local MOV could not be saved. Retrieve the same generation to retry."
+                       if local_save_started else outputs.get("result_details") or "BytePlus generation result is pending.")
             self._set_status_results(was_successful=succeeded, result_details=self._safe_exception_message(details))
 
     def _validate_local_render_preflight(self) -> dict[str, Any]:
@@ -17005,8 +17226,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     async def _sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
 
+    @staticmethod
     async def _run_blocking_generation_stage(
-        self,
         operation: Any,
         *args: Any,
     ) -> Any:
@@ -17407,6 +17628,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         content: bytes,
         output_format: str = DEFAULT_OUTPUT_FORMAT,
         verifier: _MP4DecodeVerifier | None = None,
+        *,
+        normalize_delivery: bool = False,
     ) -> File:
         requested = str(output_format or "").strip().lower()
         if requested not in OUTPUT_FORMAT_CHOICES:
@@ -17416,7 +17639,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 f"Generated result is not a valid {requested.upper()} container."
             )
         policy = cls._output_destination_policy(destination)
-        candidates = cls._writable_output_candidates(destination, requested)
+        candidates = cls._writable_output_candidates(destination, DELIVERY_MOV_FORMAT if normalize_delivery else requested)
         workflow = getattr(getattr(destination, "_file", None), "workflow", None)
         published: Path | None = None
         published_macro_index: int | None = None
@@ -17432,8 +17655,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     )
                 candidate.parent.mkdir(parents=True, exist_ok=True)
             stage = candidate.parent / (
-                f".{candidate.stem}.{uuid4().hex}.partial{candidate.suffix}"
+                f".{candidate.stem}.{uuid4().hex}.partial.{requested}"
             )
+            encoded = stage.with_suffix(".delivery.mov") if normalize_delivery else stage
             try:
                 written_stage = await _generation_file(str(stage), workflow).awrite_bytes(
                     content,
@@ -17446,22 +17670,27 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     raise OSError(
                         "Generated-video staging file was not written completely."
                     )
+                if normalize_delivery:
+                    from _hmb_kling_publication_media import export_delivery_mov
+
+                    # Wait for the worker before cleaning its sibling files on cancellation.
+                    await cls._run_blocking_generation_stage(export_delivery_mov, stage, encoded)
                 # Container structure alone cannot prove that the compressed
                 # video stream is decodable. Probe the complete sibling stage
                 # before either overwrite or create-new publication can expose
                 # it at the final destination.
                 await asyncio.to_thread(
                     _validate_decodable_mp4_file,
-                    stage,
+                    encoded,
                     verifier,
                 )
                 if policy is ExistingFilePolicy.OVERWRITE:
-                    await cls._await_filesystem_commit(os.replace, stage, candidate)
+                    await cls._await_filesystem_commit(os.replace, encoded, candidate)
                     claimed = True
                 else:
                     claimed = await cls._await_filesystem_commit(
                         cls._publish_output_without_overwrite,
-                        stage,
+                        encoded,
                         candidate,
                     )
                 if claimed:
@@ -17473,6 +17702,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         f"Generated-video output already exists: {candidate}"
                     )
             finally:
+                if normalize_delivery:
+                    with suppress(OSError):
+                        encoded.unlink()
                 with suppress(OSError):
                     stage.unlink()
             if policy is not ExistingFilePolicy.CREATE_NEW:
@@ -17679,8 +17911,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if not self._runtime_node_is_live(require_registered=True):
             return
         self._publish_generation_preview("verifying", generation_id=generation_id)
+        normalize_delivery = effective_model_id == SEEDANCE_2_5_MODEL_ID
         saved = await self._atomic_publish_completed_video(
             destination, video_bytes, effective_output_format, verifier,
+            **({"normalize_delivery": True} if normalize_delivery else {}),
         )
         if not self._runtime_node_is_live(require_registered=True):
             return
@@ -17817,7 +18051,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             was_successful=True,
             result_details=(
                 f"SUCCESS: FN AI Broker task {generation_id} succeeded.\n"
-                f"Saved {effective_output_format.upper()}: {saved.location}"
+                f"Saved {(DELIVERY_MOV_FORMAT if normalize_delivery else effective_output_format).upper()}: {saved.location}"
             ),
         )
 
@@ -18164,7 +18398,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     )
                 self._preflight_output_destination(
                     destination,
-                    refresh_output_format,
+                    DELIVERY_MOV_FORMAT if refresh_params["model_id"] == SEEDANCE_2_5_MODEL_ID else refresh_output_format,
                 )
                 await self._save_completed_task(
                     task,
@@ -18596,7 +18830,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             # MP4 cannot fall back to another format. Preserve the established
             # local output rejection before Broker authentication for this path.
             prevalidated_destination = self._build_generation_output_destination()
-            self._preflight_output_destination(prevalidated_destination, DEFAULT_OUTPUT_FORMAT)
+            self._preflight_output_destination(prevalidated_destination,
+                DELIVERY_MOV_FORMAT if params["model_id"] == SEEDANCE_2_5_MODEL_ID else DEFAULT_OUTPUT_FORMAT)
 
         self._set_generation_status("connecting_broker", generation_id="")
         broker_origin = (
@@ -18766,6 +19001,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             destination = (prevalidated_destination if prevalidated_destination is not None else
                            self._build_generation_output_destination(draft=draft_action != DRAFT_ACTION_OFF))
         draft_client_request_id = ""
+        delivery_format = (DELIVERY_MOV_FORMAT if params["model_id"] == SEEDANCE_2_5_MODEL_ID
+                           else str(params.get("output_format") or DEFAULT_OUTPUT_FORMAT))
         if not resume_generation_id and draft_action != DRAFT_ACTION_OFF:
             context = self._active_draft_final_context()
             draft_client_request_id = final_intent or (context["client_request_id"] if context is not None else
@@ -18774,17 +19011,16 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if draft_action == DRAFT_ACTION_PREVIEW:
                 params["_hmb_draft_started_at_ms"] = int(time.time() * 1000)
                 params["_hmb_draft_reuse_window_seconds"] = getattr(bridge, "_seedance_draft_reuse_window_seconds", None)
-            draft_output_format = str(params["output_format"])
             # Explicit paths and connected destinations may still contain an
             # unbound {_index} even after build_file(_index=1).
-            base = next(self._output_destination_candidates(destination, draft_output_format))
+            base = next(self._output_destination_candidates(destination, delivery_format))
             phase = "draft480p" if draft_action == DRAFT_ACTION_PREVIEW else f"final{params['resolution']}"
-            unique_path = base.with_name(f"{base.stem}-{phase}-{draft_client_request_id}.{draft_output_format}")
+            unique_path = base.with_name(f"{base.stem}-{phase}-{draft_client_request_id}.{delivery_format}")
             destination = _SeedanceDraftOutputDestination(str(unique_path))
             params["_hmb_output_file"] = str(unique_path)
         preflight_output = self._preflight_output_destination(
             destination,
-            str(params.get("output_format") or DEFAULT_OUTPUT_FORMAT),
+            delivery_format,
         )
         if not resume_generation_id and draft_action == DRAFT_ACTION_OFF:
             destination = _SeedanceResolvedOutputDestination(
@@ -19944,7 +20180,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 "_hmb_finish_look_out", "_hmb_draft_source_bindings", "_hmb_sound_snapshot", "_hmb_sound_tracks",
                 "_hmb_sound_provenance", "_hmb_sound_reference_bindings",
                 "_hmb_analysis_media_bindings", "_hmb_analysis_video_references", "_hmb_shot_image_sources")
-        return self._canonical_sha256({key: params.get(key) for key in keys})
+        values = {key: params.get(key) for key in keys}
+        if params.get("model_id") == KLING_4_MODEL_ID:
+            values["kling_audio"] = params.get("kling_audio")
+            values["kling_audio_source"] = params.get("kling_audio_source")
+            values[KLING_4_ONLY_AUDIO_INPUT] = params.get(KLING_4_ONLY_AUDIO_INPUT)
+        return self._canonical_sha256(values)
 
     @staticmethod
     def _assert_prompt_shot_image_parity(document: Any, params: Mapping[str, Any]) -> None:

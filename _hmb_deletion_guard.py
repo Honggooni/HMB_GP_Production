@@ -995,6 +995,21 @@ def _library_kind(node: Any) -> str:
     return _LIBRARY_KINDS.get(type(node).__name__) or _LIBRARY_KINDS.get(node.metadata.get("node_type"), "")
 
 
+def _library_deletion_busy(node: Any, targets: list[str]) -> bool:
+    from _hmb_connection_management import _busy
+
+    # The host calls cleanup before removing the node. A failed native delete
+    # can leave a retired instance on the canvas. Finish its deletion when it
+    # is a disconnected Kling Only node and no live operation owns it.
+    retired_kling_only = bool(
+        not targets and getattr(node, "_hmb_node_deleted", False)
+        and _library_kind(node) == "seedance"
+        and getattr(node, "_uses_local_kling", lambda: False)()
+        and getattr(node, "_hmb_seedance_execution_mode", lambda: "")() == "only"
+    )
+    return _busy(node, allow_retired=retired_kling_only)
+
+
 def _library_deletion_plan(engine: Any, node: Any, retained: dict, parents: dict) -> tuple[dict, tuple, dict]:
     """Describe exactly what this instance will release, without hydrating media."""
     from _hmb_connection_management import _relations
@@ -1469,10 +1484,10 @@ def guard_request(engine: Any, request: Any) -> Any:
                 if not confirmed or confirmed[0] is not request or set(known) != {confirmed[1]}:
                     return result_type(result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 해당 라이브러리의 삭제 내용을 확인하세요.")
                 name, previous_shots, expected_rows = confirmed[1:]
-                from _hmb_connection_management import _busy
                 parents = {n: _parent(engine, obj) for n, obj in retained.items()}
                 _, live_shots, live_rows = _library_deletion_plan(engine, retained[name], retained, parents)
-                if _busy(retained[name]) or previous_shots != live_shots or expected_rows != live_rows:
+                if (_library_deletion_busy(retained[name], blocked.get(name, []))
+                        or previous_shots != live_shots or expected_rows != live_rows):
                     return result_type(result_details="[HMB_DELETE_SELECTION_CHANGED] 작업이나 연결이 바뀌었습니다. 다시 확인하세요.")
                 blocked.pop(name, None)
         hmb_reset = False
@@ -1646,7 +1661,6 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                 plans = {}
                 refusal = ""
                 parents = {name: _parent(current, node) for name, node in retained.items()}
-                from _hmb_connection_management import _busy
                 for name in sorted(hmb):
                     node = retained[name]
                     kind = _library_kind(node)
@@ -1656,7 +1670,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                         refusal = "기본 라이브러리 " + name + "는 새로고침만 할 수 있습니다."
                     elif request.confirm_libraries is not True or name not in request.node_names:
                         refusal = name + " 라이브러리를 직접 선택하고 삭제 내용을 확인하세요."
-                    elif _busy(node):
+                    elif _library_deletion_busy(node, blocked.get(name, [])):
                         refusal = name + "의 작업을 마치고 편집 잠금을 해제하세요."
                     else:
                         plan, shots, rows = _library_deletion_plan(current, node, retained, parents)

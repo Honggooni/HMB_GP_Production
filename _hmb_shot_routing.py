@@ -1881,7 +1881,9 @@ def _reconcile_sound_routes(values: list[ShotSubscription], subscriptions: dict[
                 continue
         except Exception:
             continue
-        eligible = sound is not None and not relationship_suspended(sound, target.node)
+        uses_sound = getattr(target.node, "_hmb_uses_auto_sound_source", None)
+        eligible = (sound is not None and not relationship_suspended(sound, target.node)
+                    and (not callable(uses_sound) or uses_sound()))
         sound_sub = _subscription_for(sound) if sound is not None else None
         if eligible and target.enabled and (sound_sub is None or not sound_sub.enabled or sound_sub.channel_uuid != target.channel_uuid):
             eligible = False

@@ -1,6 +1,6 @@
 # HMB GP Production
 
-Team **v1.0.49**은 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB 노드 라이브러리입니다.
+Team **v1.0.51**은 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB 노드 라이브러리입니다.
 
 ## 샷 실행과 재시도
 

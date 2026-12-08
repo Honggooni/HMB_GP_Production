@@ -497,7 +497,8 @@ class SavedTaskRefreshTests(unittest.TestCase):
         node, path = self.make_node(stage='remote_succeeded', include_source=False)
         path.unlink()
 
-        async def publish(destination, content, output_format, verifier):
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+            self.assertTrue(normalize_delivery)
             target = Path(destination.resolve())
             target.write_bytes(content)
             return SimpleNamespace(location=str(target), name=target.name,
@@ -520,7 +521,8 @@ class SavedTaskRefreshTests(unittest.TestCase):
     def test_missing_local_movie_is_retrieved_again_instead_of_claiming_success(self):
         node, path = self.make_node()
         path.unlink()
-        async def publish(destination, content, output_format, verifier):
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+            self.assertTrue(normalize_delivery)
             target = Path(destination.resolve())
             self.assertFalse(target.exists())
             target.write_bytes(content)

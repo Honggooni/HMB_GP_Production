@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
@@ -36,6 +37,8 @@ async def exercise(engine):
     import HMBImageAssetLibrary as images
     import HMBSeedanceGeneration as hmb
     from _hmb_seedance_managed import BYTEPLUS_USE_TOKEN, CHECKPOINT, DRAFT_INPUT, DRAFT_OUTPUT, stock_node
+    from _hmb_kling_publication_media import _probe_movie, _review_media_tools, is_delivery_mov
+    from _hmb_video_tools import _find_ffmpeg
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -81,6 +84,7 @@ async def exercise(engine):
         for name, value in (
             ("mode", "Draft"), ("task", "Reference to Video"), ("prompt", "Animate @image1 with @video1."),
             ("ratio", "16:9"), ("duration", 4), ("output_format", "mov"), ("return_last_frame", True),
+            ("output_file", str(Path.cwd() / "fixture.mov")),
             ("reference_images", ["https://media.example.net/a.png", "https://media.example.net/b.png"]),
             (hmb.VIDEO_REFERENCES_PARAMETER, ["https://media.example.net/clip.mp4?k=example"]),
             ("reference_audio", ["https://media.example.net/sound.wav"]),
@@ -148,9 +152,15 @@ async def exercise(engine):
         status_read = guards.enter_context(patch.object(proxy.GriptapeProxyNode, "_fetch_status_for_refresh",
             new=AsyncMock(return_value={"status": "COMPLETED"})))
 
+        source_fixture = Path.cwd() / "cloud-fixture.mp4"
+        subprocess.run([_find_ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=0.25",
+                        "-c:v", "libx264", str(source_fixture)], check=True)
+        content = source_fixture.read_bytes()
+
         async def save(seedance, generation_id, output, artifact_factory, **kwargs):
             assert generation_id == GENERATION_ID
-            seedance.parameter_output_values[output] = artifact_factory("{outputs}/fixture.mov", "fixture.mov")
+            saved = await seedance._output_file.build_file().awrite_bytes(content)
+            seedance.parameter_output_values[output] = artifact_factory(saved.location, saved.name)
             seedance._set_status_results(was_successful=True, result_details="Retrieved fixture")
             return True
 
@@ -168,7 +178,10 @@ async def exercise(engine):
             "text", "reference_image", "reference_image", "reference_video", "reference_audio",
         ]
         assert payload["content"][0]["text"] == values["prompt"]
-        assert owner.parameter_output_values["VIDEO_OUT"].value.endswith("/fixture.mov")
+        delivery = owner._kling_saved_media(owner.parameter_output_values["VIDEO_OUT"])
+        assert delivery and delivery.suffix == ".mov" and delivery != source_fixture
+        movie, _, container = _probe_movie(_review_media_tools()[1], delivery)
+        assert is_delivery_mov(movie, container)
         assert owner.parameter_output_values[DRAFT_OUTPUT] == DRAFT_ID
         checkpoint = owner.get_parameter_value(CHECKPOINT)
         assert checkpoint["generation_id"] == GENERATION_ID and checkpoint["status"] == "succeeded"

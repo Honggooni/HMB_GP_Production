@@ -285,6 +285,27 @@ async def exercise(engine, _phase, out):
             for definition in schema.nodes:
                 cls = getattr(importlib.import_module(definition.class_name), definition.class_name)
                 library.register_lazy_node_type(definition.class_name, definition.metadata, lambda cls=cls: cls)
+            retry_name = harness.send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration",
+                specific_library_name=schema.name, node_name="Retired Kling Only", initial_setup=True,
+                create_error_proxy_on_failure=False)).node_name
+            retry_node = engine.node_manager.get_node_by_name(retry_name)
+            retry_node.set_parameter_value("model_id", "Kling 4.0", initial_setup=True)
+            assert retry_node._hmb_seedance_execution_mode() == "only"
+            original_cleanup = retry_node.after_node_deleted
+
+            def failed_native_delete():
+                original_cleanup()
+                raise ValueError("Host deletion failed after cleanup")
+
+            with mock.patch.object(retry_node, "after_node_deleted", side_effect=failed_native_delete):
+                assert not (await commit(retry_node, plan_for(retry_node))).succeeded()
+            assert retry_node._hmb_node_deleted and engine.node_manager.get_node_by_name(retry_name) is retry_node
+            retry_node._generation_run_active.set()
+            assert not plan_for(retry_node).can_delete
+            retry_node._generation_run_active.clear()
+            retry_plan = plan_for(retry_node)
+            assert retry_plan.can_delete and (await commit(retry_node, retry_plan)).succeeded()
+            harness.record("disconnected_kling_only_can_finish_interrupted_native_delete")
             loader_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=schema.name,
                 node_name="Private Image Loader", initial_setup=True, create_error_proxy_on_failure=False)
             loader_name = harness.send(engine, loader_request).node_name

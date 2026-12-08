@@ -650,6 +650,39 @@ try {
   assert.deepEqual(await page.evaluate(()=>deletedView),{empty:true,baselineGone:true});
   report.cases.push("new_instance_errors_survive_old_ack_and_deleted_controller_does_not_remount");
 
+  await page.evaluate(() => {
+    const container = document.createElement("section");
+    container.id = "kling-source-tabs";
+    container.style.minHeight = "280px";
+    const fixture = document.createElement("div");
+    fixture.className = "react-flow__node";
+    fixture.innerHTML = '<div class="flex-shrink-0 overflow-hidden" style="min-height:280px" data-audio-slot><div data-parameter-name="kling_audio_source"></div></div><div data-parameter-name="reference_images" style="height:35px">Reference Images</div>';
+    fixture.querySelector('[data-parameter-name="kling_audio_source"]').append(container);
+    document.body.append(fixture);
+    const props = { parameterName: "kling_audio_source", value: "stock", onChange(value) {
+      window.klingAudioChanges.push(value);
+      window.klingAudioTabs.update({ ...props, value });
+    } };
+    window.klingAudioChanges = [];
+    window.klingAudioTabs = widget.default(container, props);
+  });
+  const klingAudioTabs = page.locator("#kling-source-tabs");
+  const klingAudioSlot = page.locator("[data-audio-slot]");
+  assert.equal((await klingAudioSlot.boundingBox()).height, 34);
+  assert.equal((await klingAudioTabs.boundingBox()).height, 34);
+  const stock = klingAudioTabs.getByRole("tab", { name: "기본 Audio" });
+  const library = klingAudioTabs.getByRole("tab", { name: "HMB Sound Library" });
+  assert.equal(await stock.getAttribute("aria-selected"), "true");
+  await library.click();
+  assert.equal(await library.getAttribute("aria-selected"), "true");
+  await stock.click();
+  assert.equal(await stock.getAttribute("aria-selected"), "true");
+  assert.deepEqual(await page.evaluate(() => window.klingAudioChanges), ["sound_library", "stock"]);
+  await page.evaluate(() => window.klingAudioTabs.cleanup());
+  assert.equal(await klingAudioTabs.getByRole("tab").count(), 0);
+  assert.equal((await klingAudioSlot.boundingBox()).height, 280);
+  report.cases.push("kling_audio_tab_switch_sends_one_native_parameter_update");
+
   assert.deepEqual(errors,[]); assert.equal(report.external_requests,0);
   assert.equal(hash(fs.readFileSync(widgetPath)),report.widget_sha256);
   report.console_errors=errors; report.source_unchanged=true; report.passed=true;

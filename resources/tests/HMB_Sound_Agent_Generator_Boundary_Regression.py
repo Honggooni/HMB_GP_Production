@@ -80,6 +80,85 @@ class GeneratorSoundBoundary(unittest.TestCase):
         self.assertEqual(value["prompt"], original["prompt"])
         self.assertEqual(value["_hmb_sound_snapshot"]["tracks"][0]["purpose"], "both")
 
+    def test_kling_bound_keeps_the_sound_contract_out_of_native_references(self):
+        self.params.update(model_id=fixture.target.KLING_4_MODEL_ID, kling_audio="original", kling_audio_source="sound_library")
+        agent = self.install_prompt_authority(self.snapshot)
+        agent._hmb_reference_analysis_originals_for = lambda **_scope: [{
+            "kind": "audio", "path": str(self.path), "shot_reference": "@analysis_audio",
+        }]
+        value = self.resolve()
+        native = self.node._local_kling_stock_values(value)
+        self.assertEqual(value["reference_audio"], [])
+        self.assertEqual(value["_hmb_sound_tracks"][0]["path"], str(self.path.resolve()))
+        self.assertEqual(value["_hmb_sound_snapshot"]["tracks"][0]["purpose"], "both")
+        self.assertEqual(native["audio"], "native")
+        self.assertEqual(native["reference_video"], value["video_references"][0])
+        self.assertNotIn(str(self.path.resolve()), str(native))
+        self.assertNotIn("@analysis_audio", str(value.get("_hmb_analysis_media_bindings", ())))
+        self.assertEqual(self.node._kling_output_sound_tracks(value)[0]["path"], str(self.path.resolve()))
+        self.params["kling_audio_source"] = "stock"
+        value = self.resolve()
+        self.assertNotIn("_hmb_sound_tracks", value)
+        self.assertEqual(self.node._local_kling_stock_values(value)["audio"], "original")
+
+    def test_kling_only_uses_stock_audio_without_inheriting_seedance_wav(self):
+        self.node._hmb_shot_channel_subscription = lambda: {"enabled": False}
+        self.params.update(model_id=fixture.target.KLING_4_MODEL_ID, reference_audio=["saved-seedance.wav"],
+                           video_references=["first.mp4", "second.mp4"])
+        for chosen, expected in (("native", "native"), ("original", "original"), ("off", "native")):
+            self.params["kling_audio"] = chosen
+            value = self.resolve()
+            native = self.node._local_kling_stock_values(value)
+            self.assertEqual(value["reference_audio"], [])
+            self.assertNotIn("_hmb_sound_snapshot", value)
+            self.assertEqual(native["audio"], expected)
+            self.assertEqual(native["reference_video"], "first.mp4")
+        self.assertEqual(self.params["reference_audio"], ["saved-seedance.wav"])
+        self.params["kling_audio"] = "unexpected"
+        with self.assertRaisesRegex(ValueError, "off, native, original"):
+            self.node._local_kling_stock_values(self.resolve())
+        self.params.update(kling_audio="original", video_references=[])
+        with self.assertRaisesRegex(ValueError, "Reference Video"):
+            self.node._local_kling_stock_values(self.resolve())
+
+    def test_kling_empty_sound_library_selection_allows_only_and_bound_render(self):
+        self.snapshot["tracks"] = []
+        self.source._hmb_selected_sound_snapshot = lambda: (
+            {"channel_uuid": fixture.CHANNEL, "shot_uuid": fixture.SHOT}, deepcopy(self.snapshot)
+        )
+        self.install_prompt_authority(self.snapshot)
+        self.params.update(model_id=fixture.target.KLING_4_MODEL_ID, kling_audio_source="sound_library",
+                           kling_audio="original")
+
+        def assert_empty_sound_contract():
+            resolved = self.resolve()
+            self.assertEqual(resolved["reference_audio"], [])
+            self.assertEqual(resolved["_hmb_sound_tracks"], [])
+            self.assertEqual(self.node._kling_output_sound_tracks(resolved), [])
+            self.assertEqual(self.node._local_kling_stock_values(resolved)["audio"], "native")
+
+        with self.subTest(mode="bound"):
+            assert_empty_sound_contract()
+        with self.subTest(mode="only"), patch.object(
+                self.node, "_hmb_shot_channel_subscription", return_value={"enabled": False}):
+            assert_empty_sound_contract()
+
+    def test_kling_basic_audio_mixes_direct_tracks_in_only_and_bound_modes(self):
+        self.source._hmb_sound_snapshot_for = Mock(side_effect=AssertionError("basic audio must not read the Sound Library"))
+        with wave.open(str(self.path), "wb") as wav:
+            wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x00\x01" * 48000)
+        self.params.update(model_id=fixture.target.KLING_4_MODEL_ID, kling_audio_source="stock",
+                           reference_audio=["old-seedance.wav"], **{fixture.target.KLING_4_ONLY_AUDIO_INPUT: [{"value": str(self.path)}]})
+        for mode in ("bound", "only"):
+            subscription = self.node._hmb_shot_channel_subscription() if mode == "bound" else {"enabled": False}
+            with self.subTest(mode=mode), patch.object(self.node, "_hmb_shot_channel_subscription", return_value=subscription), \
+                    patch.object(fixture.target, "_generation_reference_path", return_value=self.path):
+                resolved = self.resolve()
+                self.assertEqual(resolved["reference_audio"], [])
+                self.assertEqual(self.node._kling_output_sound_tracks(resolved)[0]["media_signature"], sound.media_signature(self.path))
+                self.assertNotIn(str(self.path), str(self.node._local_kling_stock_values(resolved)))
+
     def test_other_shot_and_other_flow_tracks_never_reach_reference_audio(self):
         self.snapshot["tracks"][0]["shot_uuid"] = "another-shot"
         self.assertEqual(self.resolve()["reference_audio"], [])
