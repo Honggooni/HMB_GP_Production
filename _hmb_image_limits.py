@@ -1,8 +1,4 @@
-"""Validate Seedance image references before upload or paid submission.
-
-This module only inspects supplied bytes. It never edits an original file,
-downloads a URL, changes Pillow's process-wide limits, or resizes media.
-"""
+"""Validate Seedance image references and prepare oversized upload copies."""
 
 from __future__ import annotations
 
@@ -10,11 +6,14 @@ import math
 import re
 import struct
 from io import BytesIO
+from pathlib import PurePath
 from typing import Any
 
 
 MAX_IMAGE_PIXELS = 36_000_000
 MAX_IMAGE_BYTES = 30_000_000
+MAX_IMAGE_SIDE = 6_000
+MIN_IMAGE_SIDE = 300
 
 _MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp",
          "BMP": "image/bmp", "GIF": "image/gif", "TIFF": "image/tiff",
@@ -166,6 +165,45 @@ def inspect_seedance_image_payload(data: bytes | bytearray, *, media_name: str =
     """Validate actual encoded media and return dimensions before transport."""
     return _inspect_image(data, media_name=media_name, reference_ordinal=reference_ordinal,
                           max_pixels=MAX_IMAGE_PIXELS, max_bytes=MAX_IMAGE_BYTES)
+
+
+def fit_validated_seedance_image_upload(data: bytes, mime: str, name: str, *,
+                                        reference_ordinal: int = 1) -> tuple[bytes, str, str, str]:
+    """Fit the provider's side limit using bytes already checked by the decoder."""
+    format_name, width, height = _header_dimensions(data)
+    longest = max(width, height)
+    if longest <= MAX_IMAGE_SIDE:
+        return data, mime, name, ""
+    dimensions = (width * MAX_IMAGE_SIDE // longest, height * MAX_IMAGE_SIDE // longest)
+    info = {"width": width, "height": height}
+    if min(dimensions) < MIN_IMAGE_SIDE or not 0.4 <= dimensions[0] / dimensions[1] <= 2.5:
+        raise SeedanceImageLimitError("SEEDANCE_IMAGE_DIMENSIONS", "Image aspect ratio is outside Seedance limits.",
+                                      {**info, "reason": "aspect_ratio"})
+
+    from PIL import Image, ImageOps
+
+    output = BytesIO()
+    with Image.open(BytesIO(data)) as opened:
+        if getattr(opened, "n_frames", 1) != 1:
+            raise SeedanceImageLimitError("SEEDANCE_IMAGE_DIMENSIONS", "Animated image exceeds the Seedance side limit.",
+                                          {**info, "reason": "animated"})
+        image = ImageOps.exif_transpose(opened)
+        rotated = image.size != (width, height)
+        alpha = "A" in image.getbands() or "transparency" in image.info
+        mode = "RGBA" if alpha else "RGB"
+        encoded_format = "JPEG" if format_name == "JPEG" else "PNG"
+        save_options = {"quality": 95, "subsampling": 0} if encoded_format == "JPEG" else {}
+        if profile := image.info.get("icc_profile"):
+            if image.mode in {"RGB", "RGBA"}:
+                save_options["icc_profile"] = profile
+        with image.convert(mode).resize(dimensions[::-1] if rotated else dimensions, Image.Resampling.LANCZOS) as fitted:
+            fitted.save(output, format=encoded_format, **save_options)
+    result = output.getvalue()
+    final = inspect_seedance_image_payload(result, media_name=name, reference_ordinal=reference_ordinal)
+    suffix = ".jpg" if encoded_format == "JPEG" else ".png"
+    notice = (f"원본 {width:,}×{height:,}px · 한 변 최대 {MAX_IMAGE_SIDE:,}px 초과. "
+              f"렌더 전송본만 {final['width']:,}×{final['height']:,}px로 조정했습니다.")
+    return result, _MIME[encoded_format], str(PurePath(name).with_suffix(suffix)), notice
 
 
 def _inspect_image(data: bytes | bytearray, *, media_name: str, reference_ordinal: int,

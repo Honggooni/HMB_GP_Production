@@ -4075,10 +4075,21 @@ def registered_render_image_candidates(filename: str, *, project_id: str, projec
     return tuple(sorted(paths))
 
 
+def _is_production_selection_root(root: Path, catalog_root: Any) -> bool:
+    production = Path(PRODUCTION_PROJECTS_ROOT)
+    if Path(_project_root_text(catalog_root)) != production or root.parent.parent != production:
+        return False
+    if root.name.casefold() != "ai_ct_image" or root.parent.name.startswith("."):
+        return False
+    return not any(_is_reparse_point(part) for part in (production, root.parent, root))
+
+
 def _manifest_for_selection(root, selected, *, catalog_root=None, wait_for_catalog=False):
     # Only rows obtained from a verified project read or a successful local Add
     # can authorize a handover. Workflow/preview metadata is never authority.
     if wait_for_catalog:
+        if _is_production_selection_root(root, catalog_root):
+            return _read_selection_registrations(root, selected)
         registered = [row for row in selected if row.get("source_kind") == "project" and row.get("registered")]
         if registered and all(_site_location(row.get("relative_path"))[0] != "hq" for row in registered):
             return _read_selection_registrations(root, registered)
@@ -17665,7 +17676,12 @@ class HMBImageAssetLibrary(DataNode):
     ) -> tuple[Dict[str, Any], Dict[str, Any], int, OrderedDict]:
         """Detached filesystem preparation: no node, ports, or graph mutation."""
         state = current
-        if not _state_catalog_is_current(current, root_value):
+        has_imports = bool(_flatten_import_values(import_value))
+        selected = [row for row in current["assets"] if row.get("selected")]
+        imports_only = has_imports and not current.get("site_selection_memory") and all(
+            row.get("source_kind") != "project" for row in selected
+        )
+        if not imports_only and not _state_catalog_is_current(current, root_value):
             # A browse snapshot can be ready before the whole project's scan.
             # Only take this shortcut for a project in the verified roster and
             # only when all saved bookmarks are already represented in state.
@@ -17674,14 +17690,20 @@ class HMBImageAssetLibrary(DataNode):
             catalog_key = _session_catalog_key("catalog", root)
             with _SHARED_CATALOG_CACHE_LOCK:
                 pinned = _CATALOG_READS.get(catalog_key)
-            verified_project = (
+            fixed_project = (_is_production_selection_root(root, root_value)
+                             and current.get("project_uid") == _project_uid(root)
+                             and _project_identity_key(current.get("project_id")) == _project_identity_key(_project_id(root)))
+            roster_project = (
                 (pinned is None or pinned.exception() is not None)
                 and roster is not None and roster.exception() is None
                 and Path(roster.result()["catalog_root"]) == Path(current["catalog_root"])
                 and any(Path(row["path"]) == root and row["project_uid"] == current["project_uid"]
                         and row["project_id"] == current["project_id"] for row in roster.result()["projects"])
+            )
+            verified_project = (
+                (fixed_project or roster_project)
+                and bool(selected)
                 and current.get("project_cache_uid") == _project_cache_uid(root)
-                and any(row.get("selected") for row in current["assets"])
                 and set(current.get("site_selection_memory", {})).issubset(
                     row["source_uid"] for row in current["assets"])
             )
@@ -17689,7 +17711,7 @@ class HMBImageAssetLibrary(DataNode):
                 state = _load_project_catalog(root_value, current)
         media = import_media
         revision = import_revision
-        if _flatten_import_values(import_value):
+        if has_imports:
             state, media = _merge_import_input(state, import_value, defer_thumbnail=True)
             if _import_media_map_identity(media) != _import_media_map_identity(import_media):
                 revision += 1
@@ -17741,7 +17763,7 @@ class HMBImageAssetLibrary(DataNode):
         if bool(getattr(self, "is_cancellation_requested", False)):
             raise asyncio.CancelledError()
         base = self._current_state()
-        if base.get("scan_busy"):
+        if base.get("scan_busy") and not self._hmb_scan_pending_key.startswith("refresh:"):
             raise _ImageAssetSelectionPreparing("ImageAsset project catalog is still preparing.")
         identity = self._execution_preparation_identity(base)
         root_value = PRODUCTION_PROJECTS_ROOT
@@ -17756,11 +17778,13 @@ class HMBImageAssetLibrary(DataNode):
         live = self._current_state()
         if (generation != getattr(self, "_hmb_execution_prepare_generation", 0)
             or not self._scan_owner_is_current()
-            or live.get("scan_busy")
+                or (live.get("scan_busy") and not self._hmb_scan_pending_key.startswith("refresh:"))
             or identity != self._execution_preparation_identity(live)):
             raise ValueError("ImageAsset inputs changed while preparing execution; run again with the current selection.")
         worker_state = prepared
         prepared = _merge_async_scan_result_with_live_state(prepared, base, live, normalized=True)
+        for field in ("scan_busy", "scan_delayed", "scan_request_id", "error"):
+            prepared[field] = live.get(field)
         if _flatten_import_values(import_value):
             # Unlike a background catalog scan, execution already proved that
             # IMAGE_IMPORT_IN is unchanged. Preserve its freshly prepared rows

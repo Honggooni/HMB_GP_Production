@@ -302,6 +302,38 @@ class SeedanceImagePipelineIntegrationRegression(unittest.TestCase):
             self.assertEqual(node.bridge.posts, [])
             node._create_gt_cloud_storage_driver.assert_not_called()
 
+    def test_registered_wide_rgba_reference_uses_fitted_upload_without_editing_source(self):
+        source = self.project / "wide-reference.png"
+        with Image.new("RGBA", (6445, 3528), (20, 40, 60, 128)) as image:
+            image.save(source)
+        original = source.read_bytes()
+        self.register_images((source,))
+        target = self.fixture.t
+        node = self.batch([str(source)]).nodes[0]
+        uploads = []
+
+        def capture(_driver, content, name, **options):
+            uploads.append((content, name, options))
+            return "https://storage.example/wide-reference.png"
+
+        node._upload_cloud_reference_bytes = capture
+        params = {**node._get_parameters(), "model_id": target.SEEDANCE_2_5_MODEL_ID, "project_id": "katuri8",
+                  "reference_images": [str(source)]}
+        prepared = node._prepare_video_references_for_run(node._registered_image_inputs(params))
+        self.assertEqual(prepared["reference_images"], ["https://storage.example/wide-reference.png"])
+        self.assertEqual(prepared["_hmb_image_fit_notices"], [
+            "참조 이미지 1번 (wide-reference.png) · 원본 6,445×3,528px · 한 변 최대 6,000px 초과. "
+            "렌더 전송본만 6,000×3,284px로 조정했습니다.",
+        ])
+        self.assertEqual(len(uploads), 1)
+        encoded, name, _ = uploads[0]
+        self.assertEqual(name, source.name)
+        with Image.open(BytesIO(encoded)) as image:
+            self.assertEqual(image.size, (6000, 3284))
+            self.assertEqual(image.mode, "RGBA")
+            self.assertEqual(image.getpixel((3000, 1600))[3], 128)
+        self.assertEqual(source.read_bytes(), original)
+
     def test_https_reference_fails_at_original_gate_before_any_media_fetch(self):
         good = self.project / "character.png"
         good.write_bytes(image_bytes("PNG"))

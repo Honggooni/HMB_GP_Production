@@ -412,6 +412,41 @@ class SelectionResolutionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReconnectedSiteExecutionTests(unittest.TestCase):
+    def test_selected_production_registration_executes_without_waiting_for_catalog_read(self):
+        from PIL import Image
+        from _hmb_image_asset_sites import _EXECUTION_WORKSPACE
+
+        with TemporaryDirectory(prefix="hmb-selection-during-catalog-") as temp:
+            workspace = Path(temp)
+            production = workspace / "projects"
+            root = production / "Example" / "Ai_Ct_image"
+            metadata = root / ".json"
+            metadata.mkdir(parents=True)
+            source = root / "Anchor.png"
+            with Image.new("RGB", (320, 320)) as image:
+                image.save(source)
+            (metadata / "hmb_image_assets.json").write_text(json.dumps({"assets": [
+                {"path": source.name, "asset_id": "Anchor", "image_name": "Anchor", "image_main_type": "CH"},
+            ]}), encoding="utf-8")
+            token = _EXECUTION_WORKSPACE.set(workspace)
+            self.addCleanup(_EXECUTION_WORKSPACE.reset, token)
+            with patch.object(asset, "PRODUCTION_PROJECTS_ROOT", production.as_posix()):
+                state = asset._load_project_catalog(production, {"project_root": root.as_posix(),
+                    "project_id": root.parent.name, "project_uid": asset._project_uid(root)})
+                row = state["assets"][0]
+                row.update(selected=True, selection_order=1)
+                state["shot_routing"]["shots"][0]["selected_source_uids"] = [row["source_uid"]]
+                state.update(scan_busy=True, scan_delayed=True)
+                with patch.dict(asset._CATALOG_READS, clear=True), patch.object(
+                    asset, "_load_project_catalog", side_effect=AssertionError("execution tried to scan the library"),
+                ):
+                    prepared, media, revision, cache = asset.HMBImageAssetLibrary._prepare_execution_files(
+                        state, str(production), None, {}, 0,
+                    )
+                result = asset._resolve_selected_assets(prepared, media, resolution_cache=cache, import_revision=revision)
+                self.assertEqual(result["unresolved"], [])
+                self.assertEqual([Path(row["media"]) for row in result["resolved"]], [source])
+
     def test_restored_selection_is_verified_on_first_run_and_explicit_edits_survive(self):
         from PIL import Image
         from _hmb_image_asset_sites import _EXECUTION_WORKSPACE

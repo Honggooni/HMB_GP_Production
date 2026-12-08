@@ -168,7 +168,8 @@ import _hmb_broker_config as _broker_config
 import _hmb_my_box_node as _my_box_node
 import _hmb_reference_leases as _reference_leases
 import _hmb_seedance_managed as _managed_seedance
-from _hmb_image_limits import MAX_IMAGE_BYTES, SeedanceImageLimitError, inspect_seedance_image_payload
+from _hmb_image_limits import (MAX_IMAGE_BYTES, SeedanceImageLimitError, fit_validated_seedance_image_upload,
+                               inspect_seedance_image_payload)
 from _hmb_project import (
     PROJECTS,
     local_original_preview_url,
@@ -15232,9 +15233,14 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 f"{kind.capitalize()} reference cannot be read: {path}"
             ) from exc
 
-    def _prepare_image_payload_reference(self, field: str, slot: int, value: Any) -> str:
+    def _prepare_image_payload_reference(self, field: str, slot: int, value: Any, *, fit_seedance: bool = False) -> str:
         try:
-            return self._prepare_media_reference("image", value)
+            reference = str(self._coerce_reference_value(value)).strip()
+            if not fit_seedance or reference.startswith(("asset://", "http://", "https://")):
+                return self._prepare_media_reference("image", value)
+            content, mime, name = self._read_image_for_cloud_upload(value, reference_ordinal=slot)
+            content, mime, _, _ = fit_validated_seedance_image_upload(content, mime, name, reference_ordinal=slot)
+            return f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
         except (ValueError, OSError) as exc:
             raise self._reference_intake_error(field, "image", slot, self._reference_display_filename(value), exc) from exc
 
@@ -15876,6 +15882,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             d = exc.details
             return (f"이미지는 {d['width']}×{d['height']} ({d['pixels']:,}픽셀)이며 한도는 {d['max_pixels']:,}픽셀입니다. "
                     f"가로·세로 300~6,000px, {d['max_pixels']:,}픽셀 이하로 줄인 복사본을 첨부하세요.")
+        if code == "SEEDANCE_IMAGE_DIMENSIONS":
+            d = exc.details
+            size = f"원본 {d['width']:,}×{d['height']:,}px · 한 변 최대 6,000px 초과. "
+            if d.get("reason") == "animated":
+                return size + "움직이는 이미지는 크기를 자동 조정할 수 없습니다. 규격에 맞는 이미지를 첨부하세요."
+            return (size + f"가로세로 비율 {d['width'] / d['height']:.3f}도 허용 범위 0.4~2.5를 벗어납니다. "
+                    "가로·세로 300~6,000px이고 허용 비율에 맞는 이미지를 첨부하세요.")
         if code == "SEEDANCE_IMAGE_BYTE_LIMIT" or "smaller than" in str(exc) or "safety limit" in str(exc):
             if kind == "image":
                 size = getattr(exc, "details", {}).get("bytes")
@@ -15921,6 +15934,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         model = params.get("model_id")
         task = params.get(TASK_PARAMETER)
         video_task = task in (TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION, TASK_REFERENCE_TO_VIDEO)
+        fit_notices = []
 
         def source_key(kind: str, value: Any) -> tuple[str, str]:
             text = str(self._coerce_reference_value(value)).strip()
@@ -15990,6 +16004,14 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                         expected_digest = restored_digests.get(str(value))
                         if expected_digest and hashlib.sha256(content).hexdigest() != expected_digest:
                             raise _RestoredImageChanged()
+                        if model == SEEDANCE_2_5_MODEL_ID:
+                            content, mime, name, notice = fit_validated_seedance_image_upload(
+                                content, mime, name, reference_ordinal=index + 1,
+                            )
+                            if notice:
+                                authored_slot, authored_name = (display or {}).get((field, index), (index + 1, name))
+                                label = {"first_frame": "첫 프레임", "last_frame": "마지막 프레임"}.get(field, "참조 이미지")
+                                fit_notices.append(f"{label} {authored_slot}번 ({authored_name}) · {notice}")
                     else:
                         content, name = self._read_cloud_reference_audio(source)
                         mime = None
@@ -16136,6 +16158,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return dict(
             params, first_frame=first, last_frame=last, reference_images=references,
             video_references=video_urls, reference_audio=audio_urls,
+            **({"_hmb_image_fit_notices": fit_notices} if fit_notices else {}),
         )
 
     def _generation_video_reference_values(self, params: dict[str, Any]) -> list[Any]:
@@ -16541,7 +16564,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self._preflight_broker_media_size(payload, reference_fields)
         for field, kind, values in reference_fields:
             payload[field] = [
-                self._prepare_image_payload_reference(field, slot, value)
+                self._prepare_image_payload_reference(field, slot, value,
+                    fit_seedance=params["model_id"] == SEEDANCE_2_5_MODEL_ID)
                 if kind == "image" else self._prepare_media_reference(kind, value)
                 for slot, value in enumerate(values, 1)
             ]
@@ -18719,6 +18743,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 )
 
     async def _process_generation_impl(self) -> None:
+        image_fit_notice = ""
+        status_component = getattr(self, "status_component", None)
         """Submit and poll Seedance exclusively through the FN AI Broker."""
         if not self._runtime_node_is_live(require_registered=True):
             return
@@ -19092,8 +19118,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     *storage_context,
                 )
                 self._assert_operation_project_selection()
+                image_fit_notice = "\n".join(params.pop("_hmb_image_fit_notices", ()))
             if not self._runtime_node_is_live(require_registered=True):
                 return
+            if image_fit_notice and status_component is not None:
+                status_component.append_to_result_details(image_fit_notice)
             payload = await self._run_blocking_generation_stage(
                 self._build_broker_payload,
                 params,
@@ -19560,6 +19589,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             ),
             return_last_frame=bool(params.get("return_last_frame")),
         )
+        if image_fit_notice and status_component is not None and self._runtime_node_is_live(require_registered=True):
+            status_component.append_to_result_details(image_fit_notice)
 
 
     def _new_generation_client_request_id(self) -> str:
