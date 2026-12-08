@@ -545,6 +545,39 @@ async def exercise(engine, directory):
                       selected=(Path(original_path), original_image))
 
         serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=restored.flow_name))
+        before_counts = len(creates), len(refreshes), len(downloads)
+        latest_checkpoint = node._checkpoint()
+        current_entries = node._merge_gallery_checkpoint()
+        current_files = {Path(item["path"]): Path(item["path"]).read_bytes() for item in current_entries}
+        latest_card = node._checkpoint_images(latest_checkpoint)[0]
+        assert gallery_action(node, latest_card["id"]).succeeded()
+        selected_output = node.parameter_output_values["IMAGE_OUT"].value
+        batch_output = [item.value for item in node.parameter_output_values["all_images"]]
+        assert gallery_action(node, latest_card["id"], "remove").succeeded()
+        assert gallery_action(node, latest_card["id"], "remove").succeeded()
+        kept = [item for item in current_entries if item["id"] != latest_card["id"]]
+        assert_gallery(node, busy=False, paths=[item["path"] for item in kept], selected_id="")
+        assert node.parameter_output_values["IMAGE_OUT"].value == selected_output
+        assert [item.value for item in node.parameter_output_values["all_images"]] == batch_output
+        assert node._checkpoint() == latest_checkpoint
+        assert not gallery_action(node, latest_card["id"]).succeeded()
+        node._remember_checkpoint_images(latest_checkpoint)
+        node._publish_gallery(refresh=True, persist=True)
+        assert_gallery(node, busy=False, paths=[item["path"] for item in kept], selected_id="")
+        for item in kept:
+            assert gallery_action(node, item["id"], "remove").succeeded()
+        assert_gallery(node, busy=False, paths=[], selected_id="")
+        with_removals = send(engine, SerializeFlowToCommandsRequest(flow_name=restored.flow_name))
+        send(engine, DeleteFlowRequest(flow_name=None))
+        restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=with_removals.serialized_flow_commands))
+        node = engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[first_name]
+        assert_gallery(node, busy=False, paths=[], selected_id="")
+        assert node.parameter_output_values["IMAGE_OUT"].value == selected_output
+        assert [item.value for item in node.parameter_output_values["all_images"]] == batch_output
+        assert node._checkpoint() == latest_checkpoint
+        assert all(path.read_bytes() == content for path, content in current_files.items())
+        assert_preserved_edges()
+        assert before_counts == (len(creates), len(refreshes), len(downloads))
         assert "HMB_IMAGE_GENERATION_HISTORY" in repr(serialized.serialized_flow_commands)
         assert "HMB_IMAGE_GENERATION_GALLERY" not in repr(serialized.serialized_flow_commands)
         send(engine, DeleteFlowRequest(flow_name=None))
@@ -634,6 +667,7 @@ async def exercise(engine, directory):
                 "native_selected_image_output": True, "existing_connected_sink_updated": True,
                 "selection_persisted_after_retrieval_and_reopen": True, "unknown_selection_preserves_output": True,
                 "drag_creates_hmb_image_loader_with_original_bytes_after_reopen": True,
+                "removed_cards_stay_removed_after_recovery_and_reopen_with_originals_and_outputs_preserved": True,
                 "renamed_loader_output_remains_connected": True},
             "generate_button": {"native_element": True, "below_prompt": True, "empty_prompt_creates": 0,
                 "ready_and_reopened_creates": 2, "overlapping_clicks": 3, "visible_per_request_spinners": True,

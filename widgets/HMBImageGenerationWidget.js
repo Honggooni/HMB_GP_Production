@@ -262,7 +262,7 @@ function hmbBindImageGalleryDrag(element, send) {
   function begin(event, id) {
     end();
     const canvas = element.closest(".react-flow");
-    if (!canvas || !event.dataTransfer || event.target?.closest?.(".hmb-image-generation-gallery__select")) {
+    if (!canvas || !event.dataTransfer || event.target?.closest?.(".hmb-image-generation-gallery__tile-button")) {
       event.preventDefault();
       return false;
     }
@@ -368,13 +368,20 @@ function mountImageGenerationGallery(element, props) {
         border:1px solid #53637f;border-radius:5px;background:#0c1629e8;color:#e6edf7;cursor:pointer;
       }
       .hmb-image-generation-gallery__select{
-        position:absolute;top:7px;right:7px;min-width:38px;height:23px;padding:0 5px;
+        position:absolute;top:7px;right:36px;min-width:38px;height:23px;padding:0 5px;
         font:inherit;font-size:11px;font-weight:700;line-height:1;white-space:nowrap;
       }
       .hmb-image-generation-gallery__nav svg{display:block;pointer-events:none}
       .hmb-image-generation-gallery__tile-button:hover:not(:disabled),.hmb-image-generation-gallery__nav:hover:not(:disabled){background:#243653}
       .hmb-image-generation-gallery__select[aria-pressed=true]{color:#071c35;border-color:#58aaff;background:#58aaff}
       .hmb-image-generation-gallery__select[aria-pressed=true]:hover:not(:disabled){background:#8bc5ff}
+      .hmb-image-generation-gallery__remove{
+        z-index:2;display:grid;place-items:center;width:23px;height:23px;padding:0;flex:none;
+        border:1px solid #e86a79;border-radius:5px;background:#4a1523;color:#ffb1bb;cursor:pointer;
+        font:700 16px/1 system-ui,sans-serif;
+      }
+      .hmb-image-generation-gallery__remove:hover:not(:disabled){background:#86293d;color:#fff}
+      .hmb-image-generation-gallery__item>.hmb-image-generation-gallery__remove{position:absolute;top:7px;right:7px}
       .hmb-image-generation-gallery button:disabled{opacity:.45;cursor:default}
       .hmb-image-generation-gallery__media{
         position:relative;display:grid;place-items:center;min-height:0;border:0;padding:0;
@@ -391,6 +398,7 @@ function mountImageGenerationGallery(element, props) {
       .hmb-image-generation-gallery__viewer::backdrop{background:#02050cd9}
       .hmb-image-generation-gallery__viewer-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}
       .hmb-image-generation-gallery__viewer-name{overflow-wrap:anywhere}
+      .hmb-image-generation-gallery__viewer-status{margin-inline-start:auto;color:#ffb4bc;font-size:12px}
       .hmb-image-generation-gallery__viewer-body{position:relative;display:grid;min-height:56px;align-items:center}
       .hmb-image-generation-gallery__viewer-body>img{display:block;width:100%;max-height:calc(100dvh - 188px);object-fit:contain}
       .hmb-image-generation-gallery__close{flex:none;border:1px solid #566580;background:#1d263a;color:inherit;border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit}
@@ -398,8 +406,10 @@ function mountImageGenerationGallery(element, props) {
       .hmb-image-generation-gallery__prev{left:8px}
       .hmb-image-generation-gallery__next{right:8px}
       .hmb-image-generation-gallery__viewer-strip{display:flex;gap:7px;margin-top:10px;padding:4px;overflow-x:auto;scrollbar-width:thin}
+      .hmb-image-generation-gallery__viewer-card{position:relative;flex:0 0 76px;min-width:0}
+      .hmb-image-generation-gallery__viewer-card>.hmb-image-generation-gallery__remove{position:absolute;top:2px;right:2px;width:20px;height:20px}
       .hmb-image-generation-gallery__viewer-thumb{
-        flex:0 0 76px;display:grid;place-items:center;height:50px;min-width:0;padding:1px;
+        display:grid;place-items:center;width:100%;height:50px;min-width:0;padding:1px;
         border:1px solid #53637f;border-radius:5px;background:#050911;cursor:pointer;
       }
       .hmb-image-generation-gallery__viewer-thumb[aria-current=true]{border-color:#58aaff;box-shadow:0 0 0 2px #58aaff}
@@ -414,6 +424,7 @@ function mountImageGenerationGallery(element, props) {
     <dialog class="hmb-image-generation-gallery__viewer nodrag" aria-label="생성 이미지 미리보기">
       <div class="hmb-image-generation-gallery__viewer-top">
         <strong class="hmb-image-generation-gallery__viewer-name"></strong>
+        <span class="hmb-image-generation-gallery__viewer-status" role="status"></span>
         <form method="dialog"><button type="submit" class="hmb-image-generation-gallery__close" autofocus>닫기</button></form>
       </div>
       <div class="hmb-image-generation-gallery__viewer-body">
@@ -436,6 +447,7 @@ function mountImageGenerationGallery(element, props) {
   const rail = gallery.querySelector(".hmb-image-generation-gallery__rail");
   const viewer = gallery.querySelector("dialog");
   const viewerName = viewer.querySelector("strong");
+  const viewerStatus = viewer.querySelector(".hmb-image-generation-gallery__viewer-status");
   const viewerImage = viewer.querySelector("img");
   const viewerMissing = viewer.querySelector(".hmb-image-generation-gallery__missing");
   const viewerPrevious = viewer.querySelector(".hmb-image-generation-gallery__prev");
@@ -546,9 +558,12 @@ function mountImageGenerationGallery(element, props) {
     const fail = () => {
       if (dropSelection) win?.__hmbCancelImageCanvasDrop?.(dropSelection);
       if (!active || action !== latestAction) return;
-      status.textContent = payload.action === "load" ? "HMB Image Loader를 만들지 못했습니다." : "이미지를 선택하지 못했습니다.";
+      const message = payload.action === "load" ? "HMB Image Loader를 만들지 못했습니다."
+        : payload.action === "remove" ? "목록에서 이미지를 삭제하지 못했습니다." : "이미지를 선택하지 못했습니다.";
+      (viewer.open ? viewerStatus : status).textContent = message;
     };
     status.textContent = "";
+    viewerStatus.textContent = "";
     try {
       if (typeof currentProps?.onChange !== "function") return fail();
       if (canvas) dropSelection = win?.__hmbBeginImageCanvasDrop?.(canvas);
@@ -558,9 +573,32 @@ function mountImageGenerationGallery(element, props) {
   }
   const drag = hmbBindImageGalleryDrag(element, sendAction);
 
+  function createRemoveButton(getId) {
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "hmb-image-generation-gallery__remove hmb-image-generation-gallery__tile-button nodrag";
+    button.textContent = "×";
+    button.addEventListener("click", event => {
+      event.stopPropagation();
+      const id = getId();
+      if (tiles.has(id)) sendAction({schema: "hmb-image-gallery-action-v1", action: "remove", image_id: id});
+    });
+    return button;
+  }
+
+  function labelRemove(button, name) {
+    button.setAttribute("aria-label", `${name} 목록에서 삭제`);
+    button.title = "목록에서 삭제 (원본 보존)";
+  }
+
+  const viewerRemove = createRemoveButton(() => previewedImageId);
+  viewer.querySelector("form").before(viewerRemove);
+
   function showViewer(entry) {
     previewedImageId = entry.id;
     viewerName.textContent = entry.name;
+    labelRemove(viewerRemove, entry.name);
+    viewerStatus.textContent = "";
     viewerImage.alt = entry.name;
     viewerImage.hidden = false;
     viewerMissing.hidden = true;
@@ -580,11 +618,11 @@ function mountImageGenerationGallery(element, props) {
     viewerNext.disabled = index < 0 || index >= order.length - 1;
   }
   function updateViewerStrip() {
-    const order = previewOrder();
+    const order = orderedImageIds;
     const retained = new Set(order);
     for (const [id, record] of viewerThumbs) {
       if (retained.has(id)) continue;
-      record.button.remove();
+      record.card.remove();
       viewerThumbs.delete(id);
     }
     let cursor = viewerStrip.firstElementChild;
@@ -592,6 +630,8 @@ function mountImageGenerationGallery(element, props) {
       const entry = tiles.get(id);
       let thumb = viewerThumbs.get(id);
       if (!thumb) {
+        const card = doc.createElement("div");
+        card.className = "hmb-image-generation-gallery__viewer-card";
         const button = doc.createElement("button");
         button.type = "button";
         button.className = "hmb-image-generation-gallery__viewer-thumb";
@@ -604,17 +644,23 @@ function mountImageGenerationGallery(element, props) {
         button.addEventListener("click", () => {
           if (tiles.has(id) && id !== previewedImageId) showViewer(tiles.get(id));
         });
-        thumb = {button, image};
+        const remove = createRemoveButton(() => id);
+        card.append(button, remove);
+        thumb = {card, button, image, remove};
         viewerThumbs.set(id, thumb);
       }
-      if (thumb.image.getAttribute("src") !== entry.url) thumb.image.src = entry.url;
+      const available = entry.tile.dataset.available === "true";
+      thumb.button.disabled = !available;
+      thumb.image.hidden = !available;
+      if (available && thumb.image.getAttribute("src") !== entry.url) thumb.image.src = entry.url;
       thumb.button.setAttribute("aria-label", entry.name);
       thumb.button.title = entry.name;
       thumb.button.setAttribute("aria-current", String(id === previewedImageId));
-      if (thumb.button !== cursor) viewerStrip.insertBefore(thumb.button, cursor);
-      cursor = thumb.button.nextElementSibling;
+      labelRemove(thumb.remove, entry.name);
+      if (thumb.card !== cursor) viewerStrip.insertBefore(thumb.card, cursor);
+      cursor = thumb.card.nextElementSibling;
     }
-    const current = viewerThumbs.get(previewedImageId)?.button;
+    const current = viewerThumbs.get(previewedImageId)?.card;
     if (!current) return;
     const box = current.getBoundingClientRect();
     const strip = viewerStrip.getBoundingClientRect();
@@ -704,7 +750,9 @@ function mountImageGenerationGallery(element, props) {
     const name = doc.createElement("span");
     name.className = "hmb-image-generation-gallery__name";
     name.textContent = entry.name;
-    tile.append(media, name, select);
+    const remove = createRemoveButton(() => entry.id);
+    labelRemove(remove, entry.name);
+    tile.append(media, name, select, remove);
     return {...entry, tile, select};
   }
 
@@ -797,6 +845,7 @@ function mountImageGenerationGallery(element, props) {
     for (const id of Array.isArray(data.completed_job_ids) ? data.completed_job_ids : []) clearLocalJob(id);
     selectedImageId = typeof data.selected_image_id === "string" ? data.selected_image_id : "";
     selectionExplicit = data.selection_explicit === true;
+    const oldPreviewOrder = viewer.open ? previewOrder() : [];
     const retained = new Set();
     let cursor = paintJobCards();
     for (const image of data.images) {
@@ -825,7 +874,16 @@ function mountImageGenerationGallery(element, props) {
       tiles.delete(id);
     }
     orderedImageIds = [...retained];
-    if (previewedImageId && !retained.has(previewedImageId)) viewer.close();
+    if (viewer.open && previewedImageId && !retained.has(previewedImageId)) {
+      const index = oldPreviewOrder.indexOf(previewedImageId);
+      const order = previewOrder();
+      const next = [...oldPreviewOrder.slice(index + 1), ...oldPreviewOrder.slice(0, index).reverse()]
+        .find(id => order.includes(id)) ?? order[0];
+      if (next) {
+        showViewer(tiles.get(next));
+        viewerRemove.focus();
+      } else viewer.close();
+    }
     else if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
     updateEmpty();
     syncGeneration();

@@ -312,12 +312,22 @@ try {
     window.galleryExplicit = false;
     window.rejectSelection = false;
     window.rejectLoad = false;
+    window.rejectRemove = false;
     window.galleryValue = (images, busy = false, jobs = []) => ({
       value: JSON.stringify({kind: "gallery", images, busy, jobs, selected_image_id: gallerySelected, selection_explicit: galleryExplicit}),
       onChange: raw => {
         const command = JSON.parse(raw);
         galleryActions.push(command);
         if (command.action === "load") return rejectLoad ? Promise.reject(new Error("fixture engine rejected the loader")) : undefined;
+        if (command.action === "remove") {
+          if (rejectRemove) return Promise.reject(new Error("fixture engine rejected list removal"));
+          if (gallerySelected === command.image_id) {
+            window.gallerySelected = "";
+            window.galleryExplicit = false;
+          }
+          window.gallery.update(galleryValue(images.filter(image => image.id !== command.image_id), busy, jobs));
+          return;
+        }
         if (command.action !== "select") return;
         if (rejectSelection) return Promise.reject(new Error("fixture engine rejected selection"));
         window.gallerySelected = command.image_id;
@@ -421,10 +431,11 @@ try {
   await page.keyboard.press("Enter");
   assert.equal(await viewer.locator("strong").textContent(), "첫 번째 이미지");
   const strip = viewer.getByRole("group", { name: "미리보기 이미지 목록" });
-  assert.deepEqual(await strip.getByRole("button").evaluateAll(items => items.map(item => item.title)), ["두 번째 이미지", "첫 번째 이미지"]);
-  await strip.getByRole("button", { name: "두 번째 이미지" }).click();
+  assert.deepEqual(await strip.locator(".hmb-image-generation-gallery__viewer-thumb").evaluateAll(items => items.map(item => item.title)),
+    ["두 번째 이미지", "첫 번째 이미지", "이동된 이미지"]);
+  await strip.getByRole("button", { name: "두 번째 이미지", exact: true }).click();
   assert.equal(await viewer.locator("strong").textContent(), "두 번째 이미지");
-  assert.equal(await strip.getByRole("button", { name: "두 번째 이미지" }).getAttribute("aria-current"), "true");
+  assert.equal(await strip.getByRole("button", { name: "두 번째 이미지", exact: true }).getAttribute("aria-current"), "true");
   await viewer.getByRole("button", { name: "다음 이미지" }).click();
   assert.equal(await viewer.locator("strong").textContent(), "첫 번째 이미지");
   await page.keyboard.press("ArrowLeft");
@@ -449,7 +460,7 @@ try {
     window.gallery.update(galleryValue(longGallery));
   });
   await firstPreview.click();
-  assert.equal(await strip.getByRole("button", { name: "첫 번째 이미지" }).getAttribute("aria-current"), "true");
+  assert.equal(await strip.getByRole("button", { name: "첫 번째 이미지", exact: true }).getAttribute("aria-current"), "true");
   const currentThumbVisible = await strip.evaluate(rail => {
     const current = rail.querySelector('[aria-current="true"]').getBoundingClientRect();
     const stripBox = rail.getBoundingClientRect();
@@ -525,6 +536,27 @@ try {
   assert.equal(await page.evaluate(() => galleryExplicit && galleryActions.length === 6), true);
   report.widget_commands = 6;
   report.cases.push("selecting the automatic newest output makes it explicit for subsequent generations");
+  const firstRemove = firstTile.getByRole("button", {name: "첫 번째 이미지 목록에서 삭제"});
+  assert.ok((await firstSelect.boundingBox()).x < (await firstRemove.boundingBox()).x);
+  assert.equal(await firstRemove.evaluate(button => getComputedStyle(button).backgroundColor), "rgb(74, 21, 35)");
+  await firstPreview.click();
+  assert.equal(await strip.getByRole("button", {name: /목록에서 삭제/}).count(), 3);
+  await page.evaluate(() => { window.rejectRemove = true; });
+  await strip.getByRole("button", {name: "두 번째 이미지 목록에서 삭제"}).click();
+  await viewer.getByRole("status").getByText("목록에서 이미지를 삭제하지 못했습니다.").waitFor();
+  await page.evaluate(() => { window.rejectRemove = false; });
+  await strip.getByRole("button", {name: "이동된 이미지 목록에서 삭제"}).click();
+  assert.equal(await strip.getByRole("button", {name: /목록에서 삭제/}).count(), 2);
+  assert.equal(await viewer.locator("strong").textContent(), "첫 번째 이미지");
+  await viewer.locator(".hmb-image-generation-gallery__viewer-top").getByRole("button", {name: "첫 번째 이미지 목록에서 삭제"}).click();
+  assert.equal(await viewer.locator("strong").textContent(), "두 번째 이미지");
+  await page.keyboard.press("Escape");
+  await gallery.getByRole("button", {name: "두 번째 이미지 목록에서 삭제"}).click();
+  assert.equal(await gallery.locator(".hmb-image-generation-gallery__count").textContent(), "0장");
+  assert.deepEqual(await page.evaluate(() => galleryActions.slice(6)), ["second", "missing", "first", "second"].map(image_id =>
+    ({schema: "hmb-image-gallery-action-v1", action: "remove", image_id})));
+  report.widget_commands += 4;
+  report.cases.push("Red X removes the exact card from rail or each filmstrip card; rejected removal leaves images and removing the viewed card advances preview");
   await page.evaluate(() => { window.gallery.cleanup(); document.querySelector("#gallery-carrier").remove(); });
   assert.equal(await gallery.count(), 0);
   report.cases.push("earlier thumbnails and an open preview stay available over subsequent busy, failure and success updates; unavailable files are retained");

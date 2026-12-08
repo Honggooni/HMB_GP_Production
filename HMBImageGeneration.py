@@ -139,6 +139,7 @@ class HMBImageGeneration(SuccessFailureNode):
         self._generation_ui_busy = False
         self._gallery_images: list[dict[str, str]] = []
         self._gallery_image_urls: dict[str, str] = {}
+        self._gallery_image_ids: dict[str, str] = {}
         self._generation_cards: dict[str, dict[str, str]] = {}
         self._completed_gallery_jobs: deque[str] = deque(maxlen=64)
         self._acknowledged_gallery_jobs: deque[str] = deque(maxlen=128)
@@ -405,13 +406,20 @@ class HMBImageGeneration(SuccessFailureNode):
                  "path": entry["path"], "name": Path(entry["path"]).name} for entry in saved]
 
     def _remember_checkpoint_images(self, checkpoint: dict[str, Any]) -> None:
-        images = self._checkpoint_images(checkpoint)
+        removed = self._gallery_removed_ids()
+        images = [entry for entry in self._checkpoint_images(checkpoint) if entry["id"] not in removed]
         image_ids = {entry["id"] for entry in images}
         history = self._gallery_history()
-        self.parameter_values[_IMAGE_HISTORY] = {
-            "images": images + [entry for entry in history if entry["id"] not in image_ids],
-            "selected_id": self._gallery_selection(),
-        }
+        self._store_gallery_history(images + [entry for entry in history if entry["id"] not in image_ids],
+                                    self._gallery_selection(), removed)
+
+    def _gallery_removed_ids(self) -> set[str]:
+        state = self.get_parameter_value(_IMAGE_HISTORY)
+        ids = state.get("removed_ids") if isinstance(state, dict) else None
+        return {item for item in ids if isinstance(item, str) and _IDENTIFIER.fullmatch(item)} if isinstance(ids, list) else set()
+
+    def _store_gallery_history(self, entries: list[dict[str, str]], selected: str, removed: set[str]) -> None:
+        self.parameter_values[_IMAGE_HISTORY] = {"images": entries, "selected_id": selected, "removed_ids": sorted(removed)}
 
     def _gallery_selection(self) -> str:
         state = self.get_parameter_value(_IMAGE_HISTORY)
@@ -419,11 +427,12 @@ class HMBImageGeneration(SuccessFailureNode):
         return selected if isinstance(selected, str) and _IDENTIFIER.fullmatch(selected) else ""
 
     def _merge_gallery_checkpoint(self, *, persist: bool = False) -> list[dict[str, str]]:
+        removed = self._gallery_removed_ids()
         history = self._gallery_history()
         latest = []
         with suppress(ImageGenerationError):
             latest = self._checkpoint_images(self._checkpoint())
-        if not (history or latest):
+        if not (history or latest or removed):
             # Saves that predate task recovery can still have native image outputs.
             outputs = self.parameter_output_values
             batch = outputs.get("all_images") or self.get_parameter_value("all_images")
@@ -438,15 +447,19 @@ class HMBImageGeneration(SuccessFailureNode):
         if not latest:
             return history
         history_ids = {entry["id"] for entry in history}
-        merged = [entry for entry in latest if entry["id"] not in history_ids] + history
+        merged = [entry for entry in latest if entry["id"] not in history_ids and entry["id"] not in removed] + history
         if persist and merged != history:
-            self.parameter_values[_IMAGE_HISTORY] = {"images": merged, "selected_id": self._gallery_selection()}
+            self._store_gallery_history(merged, self._gallery_selection(), removed)
         return merged
 
     def _gallery_value(self, *, active_job_count: int, explicit_selection: str = "", include_runtime: bool = True) -> str:
         selected = explicit_selection
         if selected not in {entry["id"] for entry in self._gallery_images}:
-            selected = self._gallery_images[0]["id"] if self._gallery_images else ""
+            output = self.parameter_output_values.get("IMAGE_OUT") if include_runtime else None
+            if isinstance(output, ImageUrlArtifact) and isinstance(output.value, str):
+                selected = self._gallery_image_ids.get(output.value, "")
+            else:
+                selected = self._gallery_images[0]["id"] if self._gallery_images else ""
         return json.dumps({"kind": "gallery", "images": self._gallery_images,
             "selected_image_id": selected, "selection_explicit": selected == explicit_selection and bool(selected),
             "jobs": list(self._generation_cards.values()), "completed_job_ids": list(self._completed_gallery_jobs),
@@ -462,6 +475,7 @@ class HMBImageGeneration(SuccessFailureNode):
             if refresh:
                 images = []
                 urls = {}
+                ids = {}
                 for entry in entries:
                     path = entry["path"]
                     url = self._gallery_image_urls.get(path, "")
@@ -470,8 +484,10 @@ class HMBImageGeneration(SuccessFailureNode):
                         projected = self._local_image_display_artifact(artifact)
                         url = projected.value if projected is not artifact else ""
                     urls[path] = url
+                    ids.setdefault(path, entry["id"])
                     images.append({"id": entry["id"], "name": entry["name"], "url": url})
                 self._gallery_image_urls = urls
+                self._gallery_image_ids = ids
                 self._gallery_images = images
             try:
                 records, _ = self._recovery_records()
@@ -503,21 +519,37 @@ class HMBImageGeneration(SuccessFailureNode):
         image_id = action.get("image_id")
         if not isinstance(image_id, str) or _IDENTIFIER.fullmatch(image_id) is None:
             raise ValueError("선택한 생성 이미지를 확인하세요.")
+        with self._operation_lock:
+            self._apply_gallery_image_action(action, image_id)
+
+    def _apply_gallery_image_action(self, action: dict[str, Any], image_id: str) -> None:
+        fields = {"schema", "action", "image_id"}
+        removing = action.get("action") == "remove" and set(action) == fields
+        removed = self._gallery_removed_ids()
+        if removing and image_id in removed:
+            self._publish_gallery()
+            return
         entries = self._merge_gallery_checkpoint()
         image = next((entry for entry in entries if entry["id"] == image_id), None)
         if image is None:
             raise ValueError("선택한 생성 이미지를 찾을 수 없습니다.")
+        if removing:
+            removed.add(image_id)
+            selected = self._gallery_selection()
+            self._store_gallery_history([entry for entry in entries if entry["id"] != image_id],
+                                        "" if selected == image_id else selected, removed)
+            self._publish_gallery(refresh=True)
+            return
         original = ImageUrlArtifact(value=image["path"], name=image["name"])
         if self._local_image_display_artifact(original) is original:
             raise ValueError("선택한 이미지 파일을 열 수 없습니다.")
-        fields = {"schema", "action", "image_id"}
         if action.get("action") == "load" and set(action) - {"drop_selection"} == fields | {"x", "y"}:
             create_image_canvas_loader(self, Path(File(image["path"]).resolve()), action["x"], action["y"],
                 drop_selection=action.get("drop_selection"))
             return
         if action.get("action") != "select" or set(action) != fields:
             raise ValueError("지원하지 않는 이미지 갤러리 요청입니다.")
-        self.parameter_values[_IMAGE_HISTORY] = {"images": entries, "selected_id": image_id}
+        self._store_gallery_history(entries, image_id, removed)
         self._publish("IMAGE_OUT", original)
         self._publish_gallery()
 
@@ -1523,7 +1555,6 @@ class HMBImageGeneration(SuccessFailureNode):
         checkpoint["saved_images"] = saved_images
         with self._operation_lock:
             self._store_checkpoint(checkpoint, operation)
-            self._publish_gallery(refresh=True, persist=True)
             if self._native_operation is None or self._native_operation is operation:
                 artifacts = [ImageUrlArtifact(value=entry["path"], name=Path(entry["path"]).name) for entry in saved_images]
                 selected_id = self._gallery_selection()
@@ -1532,6 +1563,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 self._publish("image_url", artifacts[0])
                 self._publish("all_images", artifacts)
                 self._publish("text", job.get("text", ""))
+            self._publish_gallery(refresh=True, persist=True)
             if self._owns_status(operation):
                 details = f"SUCCESS: {job['job_id']}\n" + "\n".join("Saved image: " + entry["path"] for entry in saved_images)
                 missing = len(results) - len(saved_images)
