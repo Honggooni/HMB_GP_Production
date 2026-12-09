@@ -302,7 +302,7 @@
     ],
     "author": "HMB Pipeline",
     "description": "Funny HMB_GP_Production",
-    "library_version": "1.0.55",
+    "library_version": "1.0.57",
     "engine_version": "",
     "agent_policy_delivery": {
       "archive_source_count": 149,
