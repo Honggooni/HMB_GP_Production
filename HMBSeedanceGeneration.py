@@ -14327,8 +14327,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return self._name_only_output_destination(destination, "mov")
 
     def _pin_kling_output(self, destination: Any, checkpoint: dict[str, Any]) -> None:
-        extension = "mp4" if checkpoint.get("dynamic_range") == "hdr" else "mov"
-        checkpoint.update(output_file=str(self._preflight_output_destination(destination, extension)),
+        checkpoint.update(output_file=str(self._preflight_output_destination(destination, DELIVERY_MOV_FORMAT)),
                           output_policy=self._output_destination_policy(destination).value,
                           output_create_parents=bool(getattr(destination, "_create_parents", True)))
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import base64
+from enum import Enum
 import importlib.util
 import json
 from pathlib import Path
@@ -109,6 +110,22 @@ class GeneratorSoundBoundary(unittest.TestCase):
         native = self.node._local_kling_stock_values(value)
         self.assertEqual(native["prompt"],
                          "@image_1의 외형과 @video_1의 동작을 유지한다. @image1_notes는 그대로 둔다.")
+
+    def test_kling_hdr_preflights_the_mov_delivery_before_submission(self):
+        original = self.root / "kling.mp4"
+        original.write_bytes(b"existing provider original")
+        delivery = original.with_suffix(".mov")
+        checkpoint = {"dynamic_range": "hdr"}
+        destination = fixture.target._SeedanceDraftOutputDestination(str(original))
+        policy = Enum("FilePolicy", {"FAIL": "fail", "OVERWRITE": "overwrite", "CREATE_NEW": "create_new"})
+        destination._existing_file_policy = policy.FAIL
+        with patch.object(fixture.target, "ExistingFilePolicy", policy):
+            self.node._pin_kling_output(destination, checkpoint)
+            self.assertEqual(Path(checkpoint["output_file"]), delivery)
+            self.assertEqual(original.read_bytes(), b"existing provider original")
+            delivery.write_bytes(b"existing delivery")
+            with self.assertRaises(FileExistsError):
+                self.node._pin_kling_output(destination, checkpoint)
 
     def test_kling_only_uses_stock_audio_without_inheriting_seedance_wav(self):
         self.node._hmb_shot_channel_subscription = lambda: {"enabled": False}
