@@ -134,10 +134,14 @@ async def exercise_live_sync(engine, node, target, source, schema, original_shot
             release.set()
             for _ in range(100):
                 context = target.get_parameter_value("image_bash_context")
-                if context.get("revision") == selected["revision"] and context.get("ready") is True:
+                # Source verification and Image Bash scene preparation finish on
+                # separate callbacks. Wait for the consumer before inspecting its scene.
+                if (context.get("revision") == selected["revision"] and context.get("ready") is True
+                        and target._hmb_prepare_phase == "ready"):
                     break
                 await asyncio.sleep(.05)
             assert context.get("preparation_phase") == "ready" and context.get("requested_count") == 1
+            assert target._hmb_prepare_phase == "ready", target._hmb_prepare_error
             assert resolved_threads and all(t != host_thread for t in resolved_threads), (errors, output_calls.call_count, scan_calls.call_count, node._hmb_selection_resolution_work)
             assert not errors, errors
         assert target._records()[0]["source_uid"] == item["instance_id"]
