@@ -417,7 +417,8 @@ class ReconnectedSiteExecutionTests(unittest.TestCase):
         from _hmb_image_asset_sites import _EXECUTION_WORKSPACE
 
         with TemporaryDirectory(prefix="hmb-selection-during-catalog-") as temp:
-            workspace = Path(temp)
+            # The production root guard compares the resolved path on Windows.
+            workspace = Path(temp).resolve()
             production = workspace / "projects"
             root = production / "Example" / "Ai_Ct_image"
             metadata = root / ".json"

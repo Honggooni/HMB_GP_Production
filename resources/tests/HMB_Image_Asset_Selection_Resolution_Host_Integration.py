@@ -64,6 +64,7 @@ async def check_wired_image_with_existing_shot(workspace):
     import HMBSeedanceGeneration as seedance
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
 
+    workspace = workspace.resolve()
     standard = Path(os.environ.get("HMB_STANDARD_LIBRARY_ROOT",
                                    Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"))
     sys.path.insert(0, str(standard))
