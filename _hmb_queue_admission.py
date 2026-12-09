@@ -102,7 +102,8 @@ def parse(raw: Any) -> QueueAdmission | None:
     # Reuse exact native syntax parsers; this never flips their readiness flags.
     from _hmb_image_generation import parse_capabilities as image_capabilities
     from _hmb_my_box import parse_capabilities as only_capabilities, _workspace
-    image_capabilities(image)
+    if any(model.enabled or model.credential_ready for model in image_capabilities(image).models):
+        raise QueueAdmissionError("Maintenance syntax must not advertise native generation readiness.")
     parsed_only = only_capabilities(only)
     intent = raw.get("workspace_intent")
     if intent is not None:

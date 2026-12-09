@@ -30,6 +30,7 @@ CAPABILITIES_SCHEMA = "hmb-image-generation-capabilities-v1"
 JOB_SCHEMA = "hmb-image-generation-job-v1"
 GOOGLE_NATIVE_CONTRACT = "google-native-image-v1"
 NANO_BANANA_21_ID = "gemini-nano-banana-2.1"
+NANO_BANANA_3_ID = "gemini-nano-banana-3"
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_IMAGE_PIXELS = 64 * 1024 * 1024
@@ -242,7 +243,9 @@ def _with_native_google_contract(model: ImageModelCapability, raw: dict[str, Any
     _identifier(marker, "provider request contract")
     if marker != GOOGLE_NATIVE_CONTRACT:
         return replace(model, provider_request_contract=marker)
-    if model.provider != "google" or model.model_id not in {"gemini-3-pro-image", "gemini-3.1-flash-image", NANO_BANANA_21_ID}:
+    if model.provider != "google" or model.model_id not in {
+        "gemini-3-pro-image", "gemini-3.1-flash-image", NANO_BANANA_21_ID, NANO_BANANA_3_ID,
+    }:
         _fail("The native Google contract belongs to a different model.", "IMAGE_OPTION_SCHEMA_INVALID")
     native = raw.get("native_contract")
     if not isinstance(native, dict):
@@ -283,8 +286,12 @@ def parse_capabilities(raw: Any) -> ImageCapabilities:
             or type(raw.get("enabled")) is not bool or raw.get("persistence_scope") != "personal_local"):
         _fail("This Broker does not advertise the image generation contract.", "IMAGE_GENERATION_UNSUPPORTED")
     models = raw.get("models")
-    if not isinstance(models, list) or len(models) > 128:
+    additional = raw.get("additional_models", [])
+    if not isinstance(models, list) or not isinstance(additional, list) or len(models) + len(additional) > 128:
         _fail("Image generation model catalogue is invalid.")
+    # Older clients read only "models", so the Broker can advertise a new
+    # native model here without invalidating their original catalogue.
+    models = [*models, *additional]
     parsed_models: list[ImageModelCapability] = []
     for item in models:
         if not isinstance(item, dict) or any(type(item.get(name)) is not bool for name in ("enabled", "credential_ready")):

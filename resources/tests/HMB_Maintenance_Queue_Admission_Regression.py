@@ -141,6 +141,19 @@ class AdmissionTests(unittest.TestCase):
                 task="text-to-image", prompt="literal", ratio="16:9", image_size="1K", output_format="png")
         self.assertEqual(self.posts(), [])
 
+    def test_additional_image_models_cannot_advertise_native_readiness(self):
+        profile = {**self.raw["image_syntax"]["models"][0], "model_id": images.NANO_BANANA_3_ID}
+        self.raw["image_syntax"]["additional_models"] = [profile]
+        admission = queue.parse(self.raw)
+        caps = images.parse_capabilities(admission.profile("image_syntax"))
+        self.assertIn(images.NANO_BANANA_3_ID, [model.model_id for model in caps.models])
+        for field in ("enabled", "credential_ready"):
+            with self.subTest(field=field):
+                profile[field] = True
+                with self.assertRaises(queue.QueueAdmissionError):
+                    queue.parse(self.raw)
+                profile[field] = False
+
     def test_auth_rotation_copied_or_foreign_admission_blocks_post(self):
         for changed in ("token", "copy", "bridge"):
             with self.subTest(changed=changed):

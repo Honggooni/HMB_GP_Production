@@ -402,12 +402,14 @@ function mountImageGenerationGallery(element, props) {
       .hmb-image-generation-gallery__viewer-body{position:relative;display:grid;min-height:56px;align-items:center}
       .hmb-image-generation-gallery__viewer-body>img{display:block;width:100%;max-height:calc(100dvh - 188px);object-fit:contain}
       .hmb-image-generation-gallery__close{flex:none;border:1px solid #566580;background:#1d263a;color:inherit;border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit}
+      .hmb-image-generation-gallery__viewer-remove{border-color:#e86a79;background:#4a1523;color:#ffb1bb}
+      .hmb-image-generation-gallery__viewer-remove:hover:not(:disabled){background:#86293d;color:#fff}
       .hmb-image-generation-gallery__nav{position:absolute;top:50%;width:34px;height:38px;transform:translateY(-50%);border-radius:7px}
       .hmb-image-generation-gallery__prev{left:8px}
       .hmb-image-generation-gallery__next{right:8px}
       .hmb-image-generation-gallery__viewer-strip{display:flex;gap:7px;margin-top:10px;padding:4px;overflow-x:auto;scrollbar-width:thin}
-      .hmb-image-generation-gallery__viewer-card{position:relative;flex:0 0 76px;min-width:0}
-      .hmb-image-generation-gallery__viewer-card>.hmb-image-generation-gallery__remove{position:absolute;top:2px;right:2px;width:20px;height:20px}
+      .hmb-image-generation-gallery__viewer-card{display:grid;justify-items:center;align-content:start;gap:4px;flex:0 0 76px;min-width:0}
+      .hmb-image-generation-gallery__viewer-card>.hmb-image-generation-gallery__remove{width:15px;height:15px;font-size:12px}
       .hmb-image-generation-gallery__viewer-thumb{
         display:grid;place-items:center;width:100%;height:50px;min-width:0;padding:1px;
         border:1px solid #53637f;border-radius:5px;background:#050911;cursor:pointer;
@@ -573,11 +575,13 @@ function mountImageGenerationGallery(element, props) {
   }
   const drag = hmbBindImageGalleryDrag(element, sendAction);
 
-  function createRemoveButton(getId) {
+  function createRemoveButton(getId, {viewerHeader = false} = {}) {
     const button = doc.createElement("button");
     button.type = "button";
-    button.className = "hmb-image-generation-gallery__remove hmb-image-generation-gallery__tile-button nodrag";
-    button.textContent = "×";
+    button.className = viewerHeader
+      ? "hmb-image-generation-gallery__close hmb-image-generation-gallery__viewer-remove nodrag"
+      : "hmb-image-generation-gallery__remove hmb-image-generation-gallery__tile-button nodrag";
+    button.textContent = viewerHeader ? "삭제" : "×";
     button.addEventListener("click", event => {
       event.stopPropagation();
       const id = getId();
@@ -591,7 +595,7 @@ function mountImageGenerationGallery(element, props) {
     button.title = "목록에서 삭제 (원본 보존)";
   }
 
-  const viewerRemove = createRemoveButton(() => previewedImageId);
+  const viewerRemove = createRemoveButton(() => previewedImageId, {viewerHeader: true});
   viewer.querySelector("form").before(viewerRemove);
 
   function showViewer(entry) {

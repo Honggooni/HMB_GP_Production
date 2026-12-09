@@ -47,9 +47,9 @@ from griptape_nodes.serialization.values import decode_value
 buffer = io.BytesIO()
 Image.new("RGB", (19, 11), (34, 67, 120)).save(buffer, "PNG")
 PNG = buffer.getvalue()
-NANO_ID = protocol.NANO_BANANA_21_ID
+NANO_ID = protocol.NANO_BANANA_3_ID
 NANO_KEY = f"google/{NANO_ID}"
-NANO_LABEL = "Nano Banana 2.1"
+NANO_LABEL = "nano banana3"
 SEEDREAM_ID = "doubao-seedream-5-5-261028"
 SEEDREAM_PROVIDER = "volcengine_ark"
 SEEDREAM_KEY = f"{SEEDREAM_PROVIDER}/{SEEDREAM_ID}"
@@ -455,8 +455,8 @@ class PersonalImageNodeTests(unittest.TestCase):
             self.assertEqual(self.backend.created[-1].payload()["provider"], provider)
             calls = self.backend.capability_calls
 
-    def test_nano_banana_21_retains_exact_choice_and_requires_live_readiness(self):
-        model_id = "gemini-nano-banana-2.1"
+    def test_nano_banana_3_retains_exact_choice_and_requires_live_readiness(self):
+        model_id = NANO_ID
         label = NANO_LABEL
         self.node.set_parameter_value("image_model", label)
         self.authored()
@@ -465,7 +465,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.node = self.reopen_options_node(self.node)
         self.assertEqual(self.node.get_parameter_value("image_model"), label)
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
-        self.assertIn(f"{label} · Broker 모델 활성화 및 API 키 확인 필요",
+        self.assertIn(f"{label} · Connect / Refresh로 Broker 모델 활성화와 API 키를 확인하세요.",
             self.node.parameter_output_values["broker_status"])
 
         raw = deepcopy(LEGACY_RAW_CAPABILITIES)
@@ -487,22 +487,20 @@ class PersonalImageNodeTests(unittest.TestCase):
                 self.assertIn(label, self.node._choices["image_model"].choices)
                 self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
 
-        for native in (False, True):
-            with self.subTest(native=native):
-                advertised = dict(raw, models=[dict(model, option_schema={"schema": protocol.OPTION_SCHEMA,
-                    "revision": "fixture-nano-banana-21", "properties": {}})])
-                self.backend.capabilities = protocol.parse_capabilities(native_contract(advertised) if native else advertised)
-                self.run_node(action="connect")
-                self.assertEqual(self.node.get_parameter_value("image_model"), label)
-                self.assertEqual(self.node.parameter_output_values["broker_status"], f"Ready: {label}")
-                self.assertNotIn(model["display_name"], self.node._choices["image_model"].choices)
-                self.run_node()
-                self.assert_success()
-                payload = self.backend.created[-1].payload()
-                self.assertEqual((payload["provider"], payload["model"]), ("google", model_id))
-                self.assertEqual(payload.get("provider_request_contract"), protocol.GOOGLE_NATIVE_CONTRACT if native else None)
-                self.assertEqual(payload["output_format"], "native" if native else "png")
-        self.assertEqual(len(self.backend.created), 2)
+        advertised = dict(raw, models=[dict(model, option_schema={"schema": protocol.OPTION_SCHEMA,
+            "revision": "fixture-nano-banana-3", "properties": {}})])
+        self.backend.capabilities = protocol.parse_capabilities(native_contract(advertised))
+        self.run_node(action="connect")
+        self.assertEqual(self.node.get_parameter_value("image_model"), label)
+        self.assertEqual(self.node.parameter_output_values["broker_status"], f"Ready: {label}")
+        self.assertNotIn(model["display_name"], self.node._choices["image_model"].choices)
+        self.run_node()
+        self.assert_success()
+        payload = self.backend.created[-1].payload()
+        self.assertEqual((payload["provider"], payload["model"]), ("google", model_id))
+        self.assertEqual(payload["provider_request_contract"], protocol.GOOGLE_NATIVE_CONTRACT)
+        self.assertEqual(payload["output_format"], "native")
+        self.assertEqual(len(self.backend.created), 1)
 
     def test_model_labels_preserve_per_model_options_and_saved_reopen(self):
         self.backend.capabilities = option_capabilities()
@@ -537,12 +535,30 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.node.set_parameter_value("model_id", "google/gemini-3-pro-image", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro (기존 결과 조회)")
         self.node.set_parameter_value("model_id", "google/gemini-nano-banana-2.1", initial_setup=True)
-        self.assertEqual(self.node.get_parameter_value("image_model"), NANO_LABEL)
+        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana 2.1 (기존 결과 조회)")
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-nano-banana-2.1")
         self.node.set_parameter_value("model_id", "future-provider/not-advertised", initial_setup=True)
         self.assertEqual(self.node.get_parameter_value("image_model"), "future-provider/not-advertised (기존 결과 조회)")
         self.assertFalse(self.backend.created)
         self.assertEqual(self.backend.capability_calls, 0)
+
+    def test_nano_banana_3_display_rename_preserves_a_saved_model(self):
+        previous_label = "나노바나나 3.0"
+        with (mock.patch.object(target, "_NANO_BANANA_3_LABEL", previous_label),
+              mock.patch.dict(target._FIXED_MODEL_LABELS, {NANO_KEY: previous_label})):
+            saved = self.create("Before display rename")
+            self.assertEqual(saved.get_parameter_value("image_model"), previous_label)
+            saved.set_parameter_value("image_task", "Image to Image")
+        reopened = self.reopen_options_node(saved)
+        self.assertEqual(reopened.get_parameter_value("model_id"), NANO_KEY)
+        self.assertEqual(reopened.get_parameter_value("image_task"), "Image to Image")
+        self.assertEqual(reopened.get_parameter_value("image_model"), NANO_LABEL)
+        self.assertEqual(reopened._choices["image_model"].choices, [NANO_LABEL, SEEDREAM_LABEL])
+        caps = option_capabilities()
+        self.backend.capabilities = replace(caps, models=(replace(caps.models[0], display_name=previous_label), caps.models[1]))
+        self.run_node(reopened, "connect")
+        self.assertEqual(reopened.get_parameter_value("image_model"), NANO_LABEL)
+        self.assertFalse(self.backend.created)
 
     def test_duplicate_or_stale_model_label_never_changes_model_identity(self):
         caps = option_capabilities()
@@ -1824,14 +1840,76 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(calls_before, (self.backend.capability_calls, len(self.backend.created), len(self.backend.saved)),
                          "Cold reopen or cached model switching made a request")
 
-    def test_legacy_nano_capability_uses_the_advertised_png_request(self):
+    def test_nano_banana_3_requires_the_native_broker_contract(self):
         self.authored()
         self.backend.capabilities = protocol.parse_capabilities(LEGACY_RAW_CAPABILITIES)
         self.run_node()
+        self.assertFalse(self.node._execution_succeeded)
+        self.assertFalse(self.backend.created)
+        self.assertIn("이미지 출력 계약", self.node.get_parameter_value("result_details"))
+
+    def test_nano_banana_3_uses_broker_resolutions_and_search_options_for_both_tasks(self):
+        raw = deepcopy(LEGACY_RAW_CAPABILITIES)
+        model = raw["models"][0]
+        model.update(image_sizes=["1K", "2K", "4K"], aspect_ratios=[
+            "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+            defaults={"ratio": "16:9", "image_size": "1K"},
+            option_schema={"schema": protocol.OPTION_SCHEMA, "revision": "google-gemini-nano-banana-3-options-v1",
+                           "properties": {key: {"type": "boolean", "default": False}
+                                          for key in ("use_google_search", "use_google_image_search")}})
+        advertised = native_contract(raw)
+        advertised["additional_models"] = [advertised["models"].pop(0)]
+        self.backend.capabilities = protocol.parse_capabilities(advertised)
+        self.authored()
+        self.assertEqual(self.node._choices["image_size"].choices, [])
+        self.run_node(action="connect")
+        self.assertEqual(self.node._choices["image_size"].choices, ["1K", "2K", "4K"])
+        self.assertEqual(self.node._choices["ratio"].choices, model["aspect_ratios"])
+        self.assertEqual(self.node.get_parameter_value("ratio"), "16:9")
+        self.assertEqual(set(self.node._active_option_parameters), {"use_google_search", "use_google_image_search"})
+        self.node.set_parameter_value("image_task", "Text to Image")
+        self.set_option("use_google_search", True)
+        self.run_node()
         self.assert_success()
-        payload = self.backend.created[-1].payload()
-        self.assertEqual(payload["output_format"], "png")
-        self.assertNotIn("provider_request_contract", payload)
+        reference, shared = self._registered_image("nb3-edit.png")
+        self.references([ImageUrlArtifact(value=str(reference))])
+        self.node.set_parameter_value("image_task", "Image to Image")
+        self.node.set_parameter_value("image_size", "4K")
+        with shared:
+            self.run_node()
+        self.assert_success()
+        text, edit = [invocation.payload() for invocation in self.backend.created]
+        self.assertEqual((text["task"], text["image_size"], text["reference_images"]), ("text-to-image", "1K", []))
+        self.assertEqual((edit["task"], edit["image_size"], len(edit["reference_images"])), ("image-to-image", "4K", 1))
+        for payload in (text, edit):
+            self.assertEqual(payload["model"], NANO_ID)
+            self.assertEqual(payload["model_options"], {"use_google_search": True, "use_google_image_search": False})
+
+    def test_retired_nano_21_job_reopens_and_retrieves_without_creating(self):
+        old_id = protocol.NANO_BANANA_21_ID
+        raw = deepcopy(LEGACY_RAW_CAPABILITIES)
+        raw["models"][0].update(model_id=old_id, display_name="Nano Banana 2.1")
+        old = protocol.parse_capabilities(native_contract(raw))
+        invocation = protocol.prepare_invocation(old, model_id=old_id, provider="google", task="text-to-image",
+            prompt="Already submitted", ratio="16:9", image_size="1K", output_format="native",
+            client_request_id="img-old-nano-21", provider_request_contract=protocol.GOOGLE_NATIVE_CONTRACT)
+        self.backend.created.append(invocation)
+        self.node.set_parameter_value("model_id", f"google/{old_id}", initial_setup=True)
+        self.node.set_parameter_value("image_recovery", {
+            "schema": target._CHECKPOINT_SCHEMA, "broker_url": "https://broker.invalid", "provider": "google",
+            "model_id": old_id, "client_request_id": invocation.client_request_id, "task_id": "job-personal-1",
+            "status": "running", "output_path": str(self.folder / "old.png"),
+            "provider_request_contract": protocol.GOOGLE_NATIVE_CONTRACT,
+        }, initial_setup=True)
+        reopened = self.reopen_options_node(self.node)
+        self.assertEqual(reopened.get_parameter_value("image_model"), "Nano Banana 2.1 (기존 결과 조회)")
+        self.run_node(reopened, "retrieve")
+        self.assert_success(reopened)
+        self.assertEqual(reopened.get_parameter_value("image_recovery")["task_id"], "job-personal-1")
+        self.assertEqual(self.backend.refreshed, [("job-personal-1", invocation.client_request_id)])
+        reopened.set_parameter_value("prompt", "A new prompt")
+        self.run_node(reopened)
+        self.assertEqual(len(self.backend.created), 1)
 
     def test_removed_advertised_custom_option_is_preserved_and_rejected_before_create(self):
         self.backend.capabilities = option_capabilities()
