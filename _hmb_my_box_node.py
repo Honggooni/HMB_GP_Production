@@ -59,8 +59,11 @@ def is_selected(node: Any) -> bool:
     """Pure selection predicate: an unavailable Shot is never an Only fallback."""
     try:
         project = node.get_parameter_value("only_project")
-        return bool(isinstance(project, str) and project.strip() == protocol.MY_BOX_LABEL
-                    and node._hmb_seedance_execution_mode() == "only")
+        if not isinstance(project, str) or project.strip() != protocol.MY_BOX_LABEL:
+            return False
+        routing_mode = getattr(node, "_hmb_seedance_routing_mode", None)
+        return (node._hmb_seedance_execution_mode() == "only"
+                and (not callable(routing_mode) or routing_mode() != "waiting"))
     except (AttributeError, KeyError, TypeError, ValueError):
         return False  # Partial native construction is never private authority.
 

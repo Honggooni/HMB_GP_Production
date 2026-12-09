@@ -543,6 +543,13 @@ class MyBoxNodeTests(unittest.TestCase):
                     self.assertFalse(controller_module.is_selected(self.node))
                     asyncio.run(controller.run())
                     self.assertFalse(self.backend.calls); self.assertFalse(self.backend.created)
+        self.node.set_parameter_value('only_project', protocol.MY_BOX_LABEL, initial_setup=True)
+        with mock.patch.object(self.node, '_hmb_seedance_routing_mode', return_value='waiting'):
+            self.assertEqual(self.node._hmb_seedance_execution_mode(), 'only')
+            self.assertFalse(controller_module.is_selected(self.node))
+            asyncio.run(controller.run())
+            self.assertFalse(self.backend.calls)
+            self.assertFalse(self.backend.created)
     def test_regular_project_native_dispatch_still_uses_existing_public_path(self):
         self.node.set_parameter_value('only_project','까투리8',initial_setup=True)
         private=mock.AsyncMock(side_effect=AssertionError('Public project entered My Box'))
