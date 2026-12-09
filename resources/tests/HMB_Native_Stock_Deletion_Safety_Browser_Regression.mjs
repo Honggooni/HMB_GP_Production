@@ -67,7 +67,8 @@ try{
    const calls=[],notices=[],applied=[];
    let reply,fail=false;
    const yn={request:async(name,args)=>{calls.push([name,args]);if(name==='HMBCheckNodeDeletionRequest')return reply;if(fail)throw Error('New connection');}};
-   const z={warning:(...args)=>notices.push(args)},$D=node=>node.type==='GroupNode';
+   const z={warning:(...args)=>notices.push(['warning',...args]),error:(...args)=>notices.push(['error',...args])};
+   const $D=node=>node.type==='GroupNode';
    const api=Function('yn','z','$D',`let hmbNativeStudioFlowEpoch=1; ${implementation} return {hmb130Library,hmb130GuardRemovals};`)(yn,z,$D);
    const node={id:'renamed',data:{node_type:'HMBImageAssetLibrary'}};
    const remove={type:'remove',id:node.id},apply=changes=>applied.push(...changes);
@@ -76,13 +77,14 @@ try{
    const blockedCalls=calls.splice(0);
    reply={protection_ready:true,protection_version:2,can_delete:true,hmb_node_names:[],check_token:'fixture'};
    fail=true;api.hmb130GuardRemovals([remove],[node],apply);await new Promise(resolve=>setTimeout(resolve,0));
-   return {link:api.hmb130Library(node.data),blockedCalls,calls,applied,warnings:notices.length};
+   return {link:api.hmb130Library(node.data),blockedCalls,calls,applied,notices};
   },implementation);
   assert.equal(result.link,'HMB_GP_Production');
   assert.deepEqual(result.blockedCalls,[['HMBCheckNodeDeletionRequest',{node_names:['renamed'],confirm_libraries:true}]]);
   assert.deepEqual(result.calls,[['HMBCheckNodeDeletionRequest',{node_names:['renamed'],confirm_libraries:true}],['HMBDeleteCheckedNodeRequest',{node_name:'renamed',check_token:'fixture',confirmed:false}]]);
   assert.deepEqual(result.applied,[]);
-  assert.equal(result.warnings,2);
+  assert.deepEqual(result.notices.map(([level,,opts])=>[level,opts.style.color]),
+   [['warning','#facc15'],['error','#f87171']]);
  });
  await check('library_delete_confirmation_cancels_before_dispatch_and_submits_checked_native_only_on_accept',async()=>{
   const adapter=fs.readFileSync(path.join(root,'resources/editor/hmb-rodong-editor-0130.js'),'utf8');
