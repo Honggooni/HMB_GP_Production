@@ -584,6 +584,8 @@ def _prepare_sound_tracks(tracks: Any, video_duration: float) -> list[dict[str, 
                 raise ColorLUTError(str(exc)) from exc
             if any(clip["start_seconds"] >= video_duration for clip in clips):
                 raise ColorLUTError("음원 구간의 샷 시작 위치가 영상 길이를 벗어났습니다.")
+            for clip in clips:
+                clip.pop("prompt", None)
             prepared[-1]["ranges"] = clips
     return prepared
 

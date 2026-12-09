@@ -1292,6 +1292,15 @@ try {
   const pair = await assertOverlap(2,simpleMarks);
   assert.equal(pair.span,4);
   assert.equal(pair.marks[0].tooltip,'겹침 0.69–0.78초\n1번 · 0.21–0.78초\n2번 · 0.69–1.54초');
+  await card.locator('[data-sound-range-prompt]').selectOption('1');
+  await dialog.waitFor();
+  assert.equal(await dialog.getAttribute('aria-label'), '샷 구간 2');
+  const rangeNote = dialog.locator('textarea[name="prompt"]');
+  assert.ok(await rangeNote.evaluate(input => input === input.ownerDocument.activeElement));
+  await rangeNote.fill('디지가 조용히 대답한다.');
+  await saveClipTime(1,'start_seconds',.69);
+  await page.waitForFunction(() => window.latest.sound_overlays['track-1'].ranges[1].prompt === '디지가 조용히 대답한다.');
+  assert.equal(await page.evaluate(() => window.latest.sound_overlays['track-1'].ranges[0].prompt), undefined);
   if (targetScreenshots) await card.screenshot({path:path.join(targetScreenshots,'sound-range-overlap.png')});
   const initialWrites = await page.evaluate(()=>window.writes.length);
   const firstOverlap = await openOverlapPicker(.69,.78);
@@ -1334,6 +1343,10 @@ try {
   await assertOverlap(2,simpleMarks);
   assert.deepEqual(await visibleTargetValues(),paintTargetValues([repeatedSheet,friendSheet,blueMask]));
   assert.equal(await speaker('track-1','color',1).inputValue(),'Blue');
+  await card.locator('[data-sound-range-prompt]').selectOption('1');
+  await dialog.waitFor();
+  assert.equal(await rangeNote.inputValue(), '디지가 조용히 대답한다.');
+  await closeClip();
 
   await openTargetCase('overlap-complex');
   await ranges.check();

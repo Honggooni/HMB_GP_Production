@@ -429,6 +429,51 @@ class PromptSoundRegression(unittest.TestCase):
         ])
         self.assertEqual(audio["ranges"][1]["speaker_reference"], {"source": "@image1"})
 
+    def test_timed_sound_prose_attaches_to_exact_overlapping_ranges(self):
+        from HMBAgentLibrary import _has_paired_authored_direction
+
+        state = self.speaker_reference_state()
+        state["images"][1]["label"] = "Dizzy sheet.png"
+        state["image_asset"]["ordered_source_uids"].append("other-shot")
+        jett = {"kind": "image", "source_id": "sheet-id", "color": ""}
+        dizzy = {"kind": "image", "source_id": "other-shot", "color": ""}
+        state["sound_overlays"] = {"track-1": {
+            "range_enabled": True, "lipsync": False,
+            "prompt": ('제트가 2초부터 4초까지 말한다. 디지가 3초부터 4초까지 대답한다.\n'
+                       '작게 말한다. “2초부터 4초까지”는 대사 예시다.'),
+            "ranges": [dict(start_seconds=2, in_seconds=0, out_seconds=2, speaker_bindings=[jett], prompt="차분하게."),
+                       dict(start_seconds=3, in_seconds=2, out_seconds=3, speaker_bindings=[dizzy])],
+        }}
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            saved = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+            projected = self.node._apply_sound_source(saved)
+            audio = self.job_data(projected)["audios"][0]
+            self.assertFalse(audio["lipsync"])
+            self.assertEqual(audio["prompt"], '작게 말한다. “2초부터 4초까지”는 대사 예시다.')
+            first, second = audio["ranges"]
+            self.assertEqual(first["speaker_reference"], {"source": "@image1"})
+            self.assertEqual(first["prompt"], "차분하게.")
+            self.assertEqual(first["timed_directions"], ["제트가 2초부터 4초까지 말한다."])
+            self.assertEqual(second["speaker_reference"], {"source": "@image2"})
+            self.assertEqual(second["timed_directions"], ["디지가 3초부터 4초까지 대답한다."])
+            self.assertEqual([first["start_seconds"], second["start_seconds"]], [2, 3])
+            range_only = deepcopy(projected)
+            range_only["sound_sources"] = [deepcopy(projected["sound_sources"][0])]
+            range_only["sound_sources"][0]["prompt"] = "제트가 2–4초에 말한다."
+            range_only["sound_sources"][0]["ranges"][0].pop("prompt")
+            machine = prompt._build_data_only_prompt_package(range_only)
+            self.assertTrue(_has_paired_authored_direction(machine))
+            self.assertNotIn("prompt", self.job_data(range_only)["audios"][0])
+            duplicate = deepcopy(state)
+            duplicate["sound_overlays"]["track-1"]["ranges"].append(deepcopy(first))
+            duplicate_audio = self.job_data(self.node._apply_sound_source(duplicate))["audios"][0]
+            self.assertIn("제트가 2초부터 4초까지 말한다.", duplicate_audio["prompt"])
+            self.assertNotIn("timed_directions", duplicate_audio["ranges"][0])
+            state["sound_overlays"]["track-1"]["range_enabled"] = False
+            disabled = self.job_data(self.node._apply_sound_source(state))["audios"][0]
+            self.assertNotIn("ranges", disabled)
+            self.assertIn("디지가 3초부터 4초까지 대답한다.", disabled["prompt"])
+
     def test_merged_sound_prompts_keep_literals_separate_and_preserve_explicit_clears(self):
         state = deepcopy(self.state)
         state["sound_direction"] = "  old timing and delivery  "

@@ -609,6 +609,32 @@ try {
       measurement.cleanup();
       measurement.cleanup();
       if (row.style.minHeight !== '40px' || row.style.height || hidden.children.length) throw Error('Hidden measurement left stale sizing or content');
+      const visible = document.createElement('div');
+      stack.appendChild(visible);
+      const live = widget.default(visible, measurementProps);
+      await frames();
+      const dashboard = visible.querySelector('.hmb-dashboard');
+      const viewport = dashboard.querySelector('.center');
+      if (getComputedStyle(viewport).scrollbarWidth !== 'none' || getComputedStyle(viewport).scrollbarGutter !== 'auto') {
+        throw Error(`The Prompt outer scrollbar can still change the layout width (${getComputedStyle(viewport).scrollbarWidth}, ${getComputedStyle(viewport).scrollbarGutter})`);
+      }
+      for (const height of [1580, 1350, 1600, 1400]) {
+        await new Promise((resolve, reject) => {
+          const observer = new ResizeObserver(() => {
+            observer.disconnect();
+            const available = widget.hmbPromptResponsiveAvailableHeight(visible);
+            if (visible.offsetHeight !== available || dashboard.offsetHeight !== available ||
+                visible.querySelector('.hmb-dashboard') !== dashboard) {
+              reject(Error('A native resize left the visible Prompt behind for a frame'));
+              return;
+            }
+            resolve();
+          });
+          observer.observe(shell);
+          shell.style.height = `${height}px`;
+        });
+      }
+      live.cleanup();
       shell.remove();
       nativeMeasurement = true;
     }

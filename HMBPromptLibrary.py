@@ -4821,6 +4821,58 @@ _SOUND_RANGE_CUE = re.compile(
     re.IGNORECASE,
 )
 
+_SOUND_SHOT_INTERVAL = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:초\s*부터|(?:초\s*)?[~～−–—-])\s*"
+    r"(\d+(?:\.\d+)?)\s*초(?:\s*까지)?"
+)
+_SOUND_DIRECTION_SEGMENTS = re.compile(
+    r'“[^”]*”|‘[^’]*’|"[^"\r\n]*"|[^\r\n.!?。！？“‘"]+|[.!?。！？]+(?=\s|$)|.',
+    re.DOTALL,
+)
+_SOUND_QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|"[^"\r\n]*"')
+_SOUND_SOURCE_CLOCK = re.compile(r"원음|원본|source\s+(?:time|clock|in|out)", re.IGNORECASE)
+
+
+def _bind_timed_sound_directions(record):
+    """Route a timed sentence only to a uniquely matching authored shot range."""
+    direction = record.get("prompt")
+    ranges = record.get("ranges")
+    if not direction or not ranges:
+        return
+    chunks = []
+    begin = 0
+    for part in _SOUND_DIRECTION_SEGMENTS.finditer(direction):
+        token = part.group()
+        if token.startswith(("\r", "\n")) or (token[0] in ".!?。！？" and
+                (part.end() == len(direction) or direction[part.end()].isspace())):
+            chunks.append(direction[begin:part.end()])
+            begin = part.end()
+    chunks.append(direction[begin:])
+    remaining = []
+    assigned = False
+    for chunk in chunks:
+        unquoted = _SOUND_QUOTED_TEXT.sub(" ", chunk)
+        intervals = _SOUND_SHOT_INTERVAL.findall(unquoted)
+        if len(intervals) != 1 or _SOUND_SOURCE_CLOCK.search(unquoted):
+            remaining.append(chunk)
+            continue
+        start, end = map(float, intervals[0])
+        matches = [clip for clip in ranges if end > start and
+                   math.isclose(start, clip["start_seconds"], rel_tol=0, abs_tol=0.0005) and
+                   math.isclose(end, clip["start_seconds"] + clip["out_seconds"] - clip["in_seconds"],
+                                rel_tol=0, abs_tol=0.0005)]
+        if len(matches) != 1:
+            remaining.append(chunk)
+            continue
+        matches[0].setdefault("timed_directions", []).append(chunk.strip())
+        assigned = True
+    if assigned:
+        common = "".join(remaining).strip()
+        if common:
+            record["prompt"] = common
+        else:
+            record.pop("prompt")
+
 
 def _apply_sound_range_cues(snapshot, shot, selected_tracks, common_prompt):
     tracks = [row for row in selected_tracks if row["enabled"]]
@@ -10262,8 +10314,11 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
             record.update(_sound_speaker_fields(speakers))
             if range_mode and row.get("ranges"):
                 record["ranges"] = _hmb_sound.public_sound_ranges(row["ranges"])
-                for clip, targets in zip(record["ranges"], clip_speakers):
+                for clip, original, targets in zip(record["ranges"], row["ranges"], clip_speakers):
                     clip.update(_sound_speaker_fields(targets, range_target=True))
+                    if "prompt" in original:
+                        clip["prompt"] = original["prompt"]
+                _bind_timed_sound_directions(record)
             job_data["audios"].append(record)
         job_data["connections"]["sound"] = True
     common_field, common_prompt = _common_sound_prompt(state, sound_sources)
@@ -11364,7 +11419,7 @@ class HMBPromptLibrary(DataNode):
                     direction = _hmb_sound.public_sound_directions(preview, channel_uuid=shot["channel_uuid"], shot_uuid=shot["shot_uuid"])[0]
                     direction["audio"] = ""  # Disabled cards never claim a model slot.
                 for view_clip, saved_clip in zip(direction.get("ranges", []), row.get("ranges", [])):
-                    for key in ("speaker_bindings", "speaker_binding"):
+                    for key in ("speaker_bindings", "speaker_binding", "prompt"):
                         if key in saved_clip:
                             view_clip[key] = copy.deepcopy(saved_clip[key])
                 direction.update(instance_id=row["instance_id"],

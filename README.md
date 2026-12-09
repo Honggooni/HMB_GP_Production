@@ -1,6 +1,9 @@
 # HMB GP Production
 
-Team **v1.0.53**은 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB 노드 라이브러리입니다.
+Team **v1.0.55**는 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB 노드 라이브러리입니다.
+
+- Super Wings RULESETS v9.3과 샷별 Sound Library 구간을 지원합니다. Prompt 창의 하단 크기 조절과 스크롤바 표시를 수정했습니다.
+- Kling HDR은 영상 스트림과 색 정보를 보존해 MOV로 저장합니다. 공급자가 종료한 429 작업의 원인을 표시하고, 실제 저장 실패는 같은 작업 ID로 복구할 수 있습니다.
 
 ## 샷 실행과 재시도
 

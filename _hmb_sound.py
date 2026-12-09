@@ -562,6 +562,8 @@ def normalize_sound_ranges(value: Any, duration: float = 86400) -> list[dict[str
             clip["speaker_bindings"] = normalize_sound_speaker_bindings(item["speaker_bindings"])
         elif "speaker_binding" in item:
             clip["speaker_binding"] = normalize_sound_speaker_binding(item["speaker_binding"])
+        if isinstance(item.get("prompt"), str):
+            clip["prompt"] = _text(item["prompt"], 20000, literal=True)
         result.append(clip)
     return result
 

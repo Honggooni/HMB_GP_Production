@@ -1809,6 +1809,20 @@ def _has_paired_authored_direction(machine_prompt: str) -> bool:
             isinstance(row, dict) and has_text(row.get(name) for name in names) for row in rows
         ):
             return True
+    audios = job.get("audios")
+    if not isinstance(audios, list):
+        return False
+    for row in audios:
+        if not isinstance(row, dict) or not isinstance(row.get("ranges"), list):
+            continue
+        for clip in row["ranges"]:
+            if not isinstance(clip, dict):
+                continue
+            if has_text((clip.get("prompt"),)):
+                return True
+            timed = clip.get("timed_directions")
+            if isinstance(timed, list) and has_text(timed):
+                return True
     return False
 
 

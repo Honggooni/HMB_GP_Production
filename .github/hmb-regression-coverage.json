@@ -3083,6 +3083,12 @@
       "required": true
     },
     {
+      "name": "HMB_Kling_Provider_Failure_Regression.py",
+      "coverage": "python_contract",
+      "mode": "ci",
+      "required": true
+    },
+    {
       "name": "HMB_Kling_Sound_Mix_Media_Regression.py",
       "coverage": "python_contract",
       "mode": "ci",

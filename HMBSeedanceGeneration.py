@@ -591,6 +591,9 @@ KLING_4_HDR_RESOLUTIONS = frozenset({"1080p", "4k"})
 KLING_4_RATIOS = ("adaptive", "16:9", "9:16", "1:1", "21:9")
 KLING_4_DURATIONS = tuple(range(3, 31))
 KLING_4_PENDING = frozenset({"submission_unknown", "queued", "running", "timed_out", "result_failed", "cancelled_locally"})
+KLING_4_TERMINAL_FAILURES = frozenset({"failed", "errored", "cancelled"})
+KLING_4_RATE_LIMIT_MESSAGE = "Griptape 공급자 요청 제한(HTTP 429)으로 Kling 생성이 실패했습니다."
+KLING_4_TERMINAL_GUIDANCE = "Griptape에서 작업이 종료되었습니다. Status에서 상세 내용을 확인하세요."
 KLING_4_REMOTE_REQUIRED = "Kling 4.0은 My Box를 끄고 Only 또는 연결된 샷으로 실행하세요."
 LOCAL_PUBLICATION_STAGES = frozenset({"thumbnail", "preview", "uploading", "waiting", "failed"})
 
@@ -924,6 +927,10 @@ def _seedance_generation_preview_value(value: Any = None) -> dict[str, Any]:
         and phase in GENERATION_PREVIEW_REFRESH_PHASES
         else "none"
     )
+    guidance = GENERATION_PREVIEW_GUIDANCE[phase]
+    if (phase == "failed" and action == "none"
+            and source.get("guidance") in (KLING_4_RATE_LIMIT_MESSAGE, KLING_4_TERMINAL_GUIDANCE)):
+        guidance = source["guidance"]
     result = {
         "schema": GENERATION_PREVIEW_SCHEMA,
         "version": GENERATION_PREVIEW_VERSION,
@@ -931,7 +938,7 @@ def _seedance_generation_preview_value(value: Any = None) -> dict[str, Any]:
         "job_id": job_id,
         "started_at_ms": started_at_ms,
         "elapsed_seconds": elapsed_seconds,
-        "guidance": GENERATION_PREVIEW_GUIDANCE[phase],
+        "guidance": guidance,
         "action": action,
         "has_existing_video": source.get("has_existing_video") is True,
         "media_revision": media_revision,
@@ -6267,8 +6274,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         current_video = self.parameter_output_values.get(
             "VIDEO_OUT"
         ) or self.parameter_output_values.get("video_url")
-        if self._uses_local_kling() and self._restore_local_kling_success_preview(current_video):
-            return
+        if self._uses_local_kling():
+            self._sync_kling_refresh_visibility()
+            if self._restore_local_kling_preview(current_video):
+                return
         video_present = self._generation_artifact_is_locally_available(
             current_video
         )
@@ -6949,6 +6958,12 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         """Build trusted display state for both stored values and UI events."""
         generation = dict(self._hmb_generation_preview_state)
         generation.pop("local_preview", None)
+        if generation.get("phase") == "failed" and self._uses_local_kling():
+            checkpoint = self._local_kling_checkpoint()
+            if (checkpoint.get("status") in KLING_4_TERMINAL_FAILURES
+                    and generation.get("job_id") == str(checkpoint.get("generation_id") or "")):
+                generation["guidance"] = (KLING_4_RATE_LIMIT_MESSAGE if checkpoint.get("provider_status_code") == 429
+                                          else KLING_4_TERMINAL_GUIDANCE)
         local_preview = self._local_original_generation_preview()
         if local_preview:
             generation["local_preview"] = local_preview
@@ -9264,6 +9279,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         controller = getattr(self, "_hmb_my_box_controller_instance", None)
         if controller is not None and parameter.name in {ONLY_PROJECT_PARAMETER, BROKER_SERVER_URL_PARAMETER}:
             controller.invalidate()
+        if parameter.name == KLING_4_RESUME:
+            self._sync_kling_refresh_visibility()
         if parameter.name == _my_box_node.CHECKPOINT_PARAMETER:
             if _my_box_node.is_selected(self):
                 self._hmb_my_box_controller().schedule_local_restore()
@@ -9862,6 +9879,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     def _update_parameter_visibility_impl(self, *, preserve_saved_auto: bool = False) -> None:
         model_id = self._synchronize_model_resolution(preserve_saved_auto=preserve_saved_auto)
+        self._sync_kling_refresh_visibility()
         task = str(
             self.get_parameter_value(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO
         )
@@ -14042,7 +14060,54 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         checkpoint = self._local_kling_checkpoint()
         known = checkpoint.get("generation_id")
         resume = self.get_parameter_value(KLING_4_RESUME) if self._uses_local_kling() else ""
-        return str((known if checkpoint.get("status") in KLING_4_PENDING else "") or resume or known or "").strip()
+        status = checkpoint.get("status")
+        candidate = str((known if status in KLING_4_PENDING else "") or resume or known or "").strip()
+        if status in KLING_4_TERMINAL_FAILURES and candidate == str(known or "").strip():
+            return ""
+        return candidate
+
+    def _sync_kling_refresh_visibility(self) -> None:
+        button = self.get_parameter_by_name("generation_refresh")
+        if button is not None:
+            hidden = (self._uses_local_kling()
+                      and self._local_kling_checkpoint().get("status") in KLING_4_TERMINAL_FAILURES
+                      and not self._local_kling_refresh_id())
+            if button.hide != hidden:
+                button.hide = hidden
+            if button.hide_property != hidden:
+                button.hide_property = hidden
+
+    @staticmethod
+    def _kling_terminal_message(status: str, generation_id: str, code: int | None, reason: str = "") -> str:
+        if code == 429:
+            message = KLING_4_RATE_LIMIT_MESSAGE
+        elif status == "cancelled":
+            message = "Griptape에서 Kling 생성이 취소되었습니다."
+        else:
+            message = "Griptape Cloud에서 Kling 생성이 실패했습니다."
+        if generation_id:
+            message += f" 작업 ID {generation_id}."
+        return f"{message} {reason}" if reason and code != 429 else message
+
+    def _restore_local_kling_preview(self, artifact: Any) -> bool:
+        if self._restore_local_kling_success_preview(artifact):
+            return True
+        checkpoint = self._local_kling_checkpoint()
+        status = checkpoint.get("status")
+        terminal = status in KLING_4_TERMINAL_FAILURES
+        generation_id = str(checkpoint.get("generation_id") or "")
+        if not terminal and not (status == "result_failed" and generation_id):
+            return False
+        action = "none" if terminal else "refresh_existing"
+        preview = self._hmb_generation_preview_state
+        if (preview.get("phase"), preview.get("job_id"), preview.get("action")) != ("failed", generation_id, action):
+            self.parameter_output_values["generation_id"] = generation_id
+            self._set_generation_status(status, generation_id=generation_id, preview_action=action)
+            if terminal:
+                self._set_status_results(was_successful=False, result_details=self._kling_terminal_message(
+                    status, generation_id, checkpoint.get("provider_status_code"),
+                ))
+        return True
 
     def _resume_local_kling_reports(self) -> None:
         if not self._uses_local_kling():
@@ -14390,6 +14455,48 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     stage.unlink()
         raise FileExistsError("No unused Kling MOV output filename is available.")
 
+    @staticmethod
+    @contextmanager
+    def _observe_kling_provider_failure(native: Any, failure: dict[str, Any]):
+        # Standard sets generation_status but discards the error payload on both
+        # the Run and Refresh paths. Retain only the terminal status and code.
+        handle_terminal = native._handle_terminal_status
+        render_status = native._refresh_render_status
+        submission_error = native._handle_submission_error
+
+        def record(status, payload):
+            status = str(status).lower()
+            if status in KLING_4_TERMINAL_FAILURES:
+                failure["status"] = status
+                detail = payload.get("status_detail") if isinstance(payload, Mapping) else None
+                code = detail.get("provider_status_code") if isinstance(detail, Mapping) else None
+                if str(code).isdigit() and len(str(code)) == 3:
+                    failure["provider_status_code"] = int(code)
+
+        def on_terminal(status, payload):
+            record(status, payload)
+            return handle_terminal(status, payload)
+
+        def on_refresh(generation_id, status, payload):
+            record(status, payload)
+            return render_status(generation_id, status, payload)
+
+        def on_submit_error(error):
+            cause = error.__cause__
+            if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 429:
+                failure.update(status="failed", provider_status_code=429)
+            return submission_error(error)
+
+        native._handle_terminal_status = on_terminal
+        native._refresh_render_status = on_refresh
+        native._handle_submission_error = on_submit_error
+        try:
+            yield
+        finally:
+            native._handle_terminal_status = handle_terminal
+            native._refresh_render_status = render_status
+            native._handle_submission_error = submission_error
+
     async def _process_local_kling(self, *, refresh: bool = False) -> None:
         checkpoint = deepcopy(self._local_kling_checkpoint())
         native = None
@@ -14399,6 +14506,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if refresh:
             generation_id = self._local_kling_refresh_id()
             if not generation_id:
+                if checkpoint.get("status") in KLING_4_TERMINAL_FAILURES:
+                    return
                 raise ValueError("조회할 Kling 작업이 없습니다. Griptape Generation ID에 입력하세요.")
             generation_id = _managed_seedance.proxy_id(generation_id, route=MODEL_NAME_KLING_4)
             if checkpoint.get("generation_id") != generation_id:
@@ -14493,6 +14602,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             checkpoint.update(status="submission_unknown" if status == "submitting" else status,
                               generation_id=generation_id)
             self.set_parameter_value(KLING_4_CHECKPOINT, dict(checkpoint))
+            self._sync_kling_refresh_visibility()
             if local_saved:
                 self._publish_local_kling_success_preview(generation_id)
                 return
@@ -14504,15 +14614,18 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
         outputs = native.parameter_output_values if native is not None else {}
         completion_error = ""
+        provider_failure: dict[str, Any] = {}
+        saving_result = False
         try:
             if native is not None:
                 self._save_kling_native_to_recovery(native, raw)
-                if refresh:
-                    await native._refresh_async()
-                else:
-                    await _managed_seedance.run_stock(
-                        native, mark, route=MODEL_NAME_KLING_4, progress=self._publish_stock_generation_progress,
-                    )
+                with self._observe_kling_provider_failure(native, provider_failure):
+                    if refresh:
+                        await native._refresh_async()
+                    else:
+                        await _managed_seedance.run_stock(
+                            native, mark, route=MODEL_NAME_KLING_4, progress=self._publish_stock_generation_progress,
+                        )
             generation_id = str(outputs.get("generation_id") or checkpoint.get("generation_id") or "")
             if saved is None and (native is None or native._execution_succeeded):
                 if (raw is None or not generation_id or not raw.is_file()
@@ -14526,6 +14639,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 if self.is_cancellation_requested:
                     raise asyncio.CancelledError()
                 self._publish_generation_preview("verifying", generation_id=generation_id)
+                saving_result = True
                 saved, fingerprint = await self._publish_kling_mov(raw, destination,
                     include_audio=checkpoint.get("include_audio") is not False, sound_tracks=checkpoint.get("sound_mix", ()),
                     preserve_hdr=checkpoint.get("dynamic_range") == "hdr")
@@ -14536,7 +14650,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             raise
         except Exception as exc:
             generation_id = str(outputs.get("generation_id") or checkpoint.get("generation_id") or "")
-            if not generation_id:
+            if not generation_id and not provider_failure:
                 raise
             completion_error = self._safe_exception_message(exc)
 
@@ -14568,15 +14682,23 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 self._set_status_results(was_successful=True, result_details=details)
             return
 
-        native_status = str(outputs.get("generation_status") or "").lower()
-        if completion_error:
+        native_status = str(provider_failure.get("status") or outputs.get("generation_status") or "").lower()
+        reason = outputs.get("result_details") or (native.get_parameter_value("result_details") if native else "")
+        if native_status in KLING_4_TERMINAL_FAILURES:
+            status = "cancelled" if native_status == "cancelled" else "failed"
+            code = provider_failure.get("provider_status_code")
+            if code is not None:
+                checkpoint["provider_status_code"] = code
+            details = self._kling_terminal_message(status, generation_id, code, reason or completion_error)
+        elif completion_error:
             status = "result_failed"
-            details = f"Kling 영상 저장에 실패했습니다. 기존 작업 {generation_id} 결과를 다시 불러올 수 있습니다. {completion_error}"
+            message = "Kling 영상 저장에 실패했습니다." if saving_result else "Kling 결과를 가져오지 못했습니다."
+            details = f"{message} 기존 작업 {generation_id} 결과를 다시 불러올 수 있습니다. {completion_error}"
         else:
-            status = {"errored": "failed"}.get(native_status, native_status)
-            if status not in {"failed", "cancelled", "timed_out", "running", "queued", "cancelled_locally"}:
+            status = native_status
+            if status not in {"timed_out", "running", "queued", "cancelled_locally"}:
                 status = "result_failed" if generation_id else checkpoint.get("status", "failed")
-            details = outputs.get("result_details") or "Kling 4.0 generation result is pending."
+            details = reason or "Kling 4.0 generation result is pending."
         if self._runtime_node_is_live(require_registered=True):
             mark(status, generation_id)
             self.parameter_output_values["provider_response"] = self._redact_sensitive(outputs.get("provider_response"))

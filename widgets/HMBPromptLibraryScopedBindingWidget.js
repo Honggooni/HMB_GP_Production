@@ -1007,6 +1007,7 @@ function hmbSoundClips(row) {
   if (Array.isArray(row.ranges)) return row.ranges.filter(clip => clip && typeof clip === "object").map(clip => {
     const {start_seconds, in_seconds, out_seconds} = clip;
     return {start_seconds, in_seconds, out_seconds,
+      ...(typeof clip.prompt === "string" ? {prompt: clip.prompt.slice(0, HMB_SOUND_PROMPT_CHARS)} : {}),
       ...(Object.hasOwn(clip, "speaker_binding") ? {speaker_binding: hmbNormalizeSoundSpeakerBinding(clip.speaker_binding)} : {}),
       ...(Object.hasOwn(clip, "speaker_bindings") ? {speaker_bindings: hmbNormalizeSoundSpeakerBindings(clip.speaker_bindings)} : {})};
   });
@@ -7523,6 +7524,7 @@ function hmbEditSoundClip(host, opener, row, index, ko, commit) {
     ${input("start_seconds", ko ? "샷에서 시작할 위치 (초)" : "Start in shot (s)", 86400)}
     ${input("in_seconds", ko ? "원본 시작 (초)" : "Source in (s)", duration)}
     ${input("out_seconds", ko ? "원본 끝 (초)" : "Source out (s)", duration)}
+    <label>${ko ? "이 구간의 사운드 프롬프트" : "Sound prompt for this range"}<textarea name="prompt" rows="3" maxlength="${HMB_SOUND_PROMPT_CHARS}">${escapeHtml(initial.prompt ?? "")}</textarea></label>
     <footer><button type="button" data-remove>${ko ? "구간 삭제" : "Delete range"}</button>
     <button type="submit">${ko ? "수정" : "Save changes"}</button></footer></form>`;
   host.append(dialog);
@@ -7544,6 +7546,8 @@ function hmbEditSoundClip(host, opener, row, index, ko, commit) {
     event.preventDefault();
     const clip = {...initial, start_seconds: form.elements.start_seconds.valueAsNumber,
       in_seconds: form.elements.in_seconds.valueAsNumber, out_seconds: form.elements.out_seconds.valueAsNumber};
+    const direction = form.elements.prompt.value;
+    if (direction || Object.hasOwn(initial, "prompt")) clip.prompt = direction;
     if (clip.out_seconds <= clip.in_seconds) {
       form.elements.out_seconds.setCustomValidity(ko ? "원본 끝은 시작보다 뒤여야 합니다." : "Source out must follow source in.");
       form.reportValidity();
@@ -7559,12 +7563,17 @@ export function hmbRenderPromptSoundSources(state) {
   const korean = uiLanguage(state) === "ko";
   const rows = normalizePromptSoundSources(state.sound_sources);
   const legacyOwner = hmbSoundLegacyPromptOwner(rows);
-  const promptControl = (row, index) => {
+  const promptControl = (row, index, clips = []) => {
     const instance = row?.instance_id || "";
     const key = instance ? `sound:track:${instance}` : "sound:shot";
-    const title = korean ? "사운드 프롬프트 지시" : "Sound prompt instructions";
+    const title = instance && clips.length
+      ? (korean ? "음원 공통 프롬프트" : "Track-wide sound prompt")
+      : (korean ? "사운드 프롬프트 지시" : "Sound prompt instructions");
     const label = row ? `${title} · ${index + 1} ${row.name || row.audio || ""}`.trim() : title;
-    return `<div class="sound-prompt-control"><div class="sound-prompt-heading"><span>${title}</span>${hmbPromptPencilMarkup(key, label, state)}</div>
+    const rangeLabel = korean ? "구간별 프롬프트 편집" : "Edit a range prompt";
+    const rangeOptions = clips.map((clip, i) => `<option value="${i}">${korean ? `${i + 1}번 구간` : `Range ${i + 1}`}${clip.prompt?.trim() ? " ✓" : ""}</option>`).join("");
+    const rangePicker = clips.length ? `<select data-sound-range-prompt aria-label="${rangeLabel}"${state.disabled ? " disabled" : ""}><option value="">${rangeLabel}</option>${rangeOptions}</select>` : "";
+    return `<div class="sound-prompt-control"><div class="sound-prompt-heading"><span>${title}</span>${rangePicker}${hmbPromptPencilMarkup(key, label, state)}</div>
       <textarea rows="2" maxlength="${HMB_SOUND_PROMPT_CHARS}" data-sound-field="${instance ? "prompt" : "sound_prompt"}" data-sound-instance="${escapeHtml(instance)}" data-prompt-sound-editor="${escapeHtml(key)}" aria-label="${escapeHtml(label)}">${escapeHtml(hmbSoundPromptText(state, instance, legacyOwner))}</textarea></div>`;
   };
   const speakerSources = hmbNormalizeSoundSpeakerSources(state.speaker_sources);
@@ -7693,7 +7702,7 @@ export function hmbRenderPromptSoundSources(state) {
       <div class="sound-binding-detail">
         <div class="range-line">${hmbSoundTimeline(row, korean)}<div class="gain">${numeric("gain_db", "dB", -60, 12)}</div>${toggle("loop", korean ? "반복" : "Loop")}</div>
         <div class="sound-range-targets" style="--target-columns:${targetColumns}">${targetMarkup}</div>
-        ${promptControl(row, index)}
+        ${promptControl(row, index, rangeEnabled ? targetClips : [])}
 
       </div>
     </div>`;
@@ -7914,6 +7923,8 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
     .prompt-shot-list{display:flex;flex-direction:column;gap:6px;flex:0 0 auto;padding:8px 8px 0}.prompt-shot-row{--row-accent:#F472B6;--row-rgb:244,114,182;display:grid;grid-template-columns:34px minmax(90px,1fr) auto 20px;gap:10px;align-items:center;width:100%;height:44px;padding:5px 10px;border:1px solid rgba(var(--row-rgb),.4);border-radius:7px;background:linear-gradient(90deg,rgba(var(--row-rgb),.18),rgba(8,13,23,.86));color:#d9e6f3;text-align:left;cursor:pointer}.prompt-shot-row[data-prompt-shot-number="2"]{--row-accent:#3B82F6;--row-rgb:59,130,246}.prompt-shot-row[data-prompt-shot-number="3"]{--row-accent:#10B981;--row-rgb:16,185,129}.prompt-shot-row[data-prompt-shot-number="4"]{--row-accent:#8B5CF6;--row-rgb:139,92,246}.prompt-shot-row[data-prompt-shot-number="5"]{--row-accent:#EAB308;--row-rgb:234,179,8}.prompt-shot-row.active,.prompt-shot-row:focus-visible{border-color:var(--row-accent);outline:none;box-shadow:inset 0 0 0 1px rgba(var(--row-rgb),.2)}.prompt-shot-number{display:grid;place-items:center;height:30px;border:1px solid rgba(var(--row-rgb),.6);border-radius:7px;color:var(--row-accent);font-size:11px;font-weight:950}.prompt-shot-row b{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.prompt-shot-state{font-size:10px;color:var(--row-accent)}.prompt-shot-empty{height:44px;display:flex;align-items:center;padding:0 10px;color:#8fa3b8;font-size:12px}
     .hmb-dashboard[data-prompt-manager="true"] .topbar{background:linear-gradient(90deg,rgba(var(--hmb-shot-rgb),.32),rgba(var(--hmb-shot-rgb),.12) 58%,#0d1625);border-bottom:1px solid rgba(var(--hmb-shot-rgb),.7);box-shadow:inset 4px 0 var(--hmb-shot-accent)}
     .hmb-dashboard[data-prompt-manager="true"] .title-mark{background:rgba(var(--hmb-shot-rgb),.2);border-color:var(--hmb-shot-accent)}
+    .hmb-dashboard .center,.hmb-dashboard .prompt-shot-content .center{scrollbar-width:none;scrollbar-gutter:auto}
+    .hmb-dashboard .center::-webkit-scrollbar{display:none}
     .prompt-shot-row{background:linear-gradient(90deg,rgba(var(--row-rgb),.08),rgba(8,13,23,.92));touch-action:manipulation}
     .prompt-shot-row:hover:not(:disabled){border-color:var(--row-accent);background:linear-gradient(90deg,rgba(var(--row-rgb),.22),rgba(8,13,23,.9))}
     .prompt-shot-row.active{border:2px solid var(--row-accent);padding:4px 6px;background:linear-gradient(105deg,rgba(var(--row-rgb),.42),rgba(var(--row-rgb),.16));color:#f8fafc;box-shadow:inset 3px 0 var(--row-accent),0 0 12px rgba(var(--row-rgb),.2)}
@@ -8230,34 +8241,31 @@ function hmbInstallFluidLayoutSync(container, getState) {
   let frame = 0;
   let applying = false;
   let stopped = false;
+  const sync = () => {
+    if (stopped || applying || hmbIsGroupResizeDragging(container)) return;
+    applying = true;
+    try {
+      hmbCaptureSourceScroll(container);
+      const state = typeof getState === "function" ? getState() : null;
+      if (hmbFitGroupHeightsToCenter(container, state)) hmbRestoreSourceScroll(container);
+    } finally {
+      applying = false;
+    }
+  };
   const apply = () => {
-    if (stopped) return;
-    // ResizeObserver can fire several times in one layout turn. One owned
-    // frame is enough; replacing it would strand cancelled task records until
-    // unmount and recreate the workspace-growth memory pattern.
-    if (frame) return;
+    if (stopped || frame) return;
     frame = hmbPromptLifecycleFrame(container, () => {
       frame = 0;
-      if (stopped || applying || hmbIsGroupResizeDragging(container)) return;
-      applying = true;
-      try {
-        hmbCaptureSourceScroll(container);
-        const state = typeof getState === "function" ? getState() : null;
-        // Capture native scrolling even before its scroll event. A fit that
-        // leaves the layout intact needs no follow-up scroll reads or writes.
-        if (hmbFitGroupHeightsToCenter(container, state)) hmbRestoreSourceScroll(container);
-      } finally {
-        hmbPromptLifecycleFrame(container, () => { applying = false; });
-      }
+      sync();
     });
   };
   try {
     if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(apply);
-      observer.observe(container);
-      hmbLocalHostAncestors(container).forEach(ancestor => observer.observe(ancestor));
       const shell = hmbFindSafeReactFlowNode(container);
-      if (shell) observer.observe(shell);
+      // A native pointer resize changes the shell first. Resize its descendants
+      // in the same pre-paint notification and keep them out of the observer.
+      observer = new ResizeObserver(shell ? sync : apply);
+      observer.observe(shell || container);
     }
   } catch (_e) { observer = null; }
   container.__hmbPromptScheduleFluidLayout = apply;
@@ -10947,6 +10955,19 @@ function hmbNativeUiImplementation(container, props) {
         hmbSetPromptSoundField(state, instance, "range_enabled", true);
         hmbCommitLocalPromptStructure(container, props, state, remount);
       };
+      const rangePrompt = card.querySelector("[data-sound-range-prompt]");
+      if (rangePrompt) {
+        const editRangePrompt = () => {
+          const index = rangePrompt.value;
+          rangePrompt.value = "";
+          if (index !== "" && !state.disabled && toggle.checked) {
+            hmbEditSoundClip(card, rangePrompt, row, Number(index), ko, save);
+            card.querySelector('.sound-range-editor textarea[name="prompt"]')?.focus();
+          }
+        };
+        rangePrompt.addEventListener("change", editRangePrompt);
+        listeners.push([rangePrompt, "change", editRangePrompt]);
+      }
       let dragged = false;
       const choose = event => {
         const overlap = event.target.closest(".sound-clip-overlap");
