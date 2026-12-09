@@ -168,7 +168,9 @@ window.flowRequests=[]; window.flowReady=false; window.closedFixtureView=null;
 window.soundSession='fixture-session'; window.soundReads=[]; window.soundScope=null;
 function hmb130SessionId(){return window.soundSession;}
 function hmb130SoundScope(){return window.soundScope;}
-const fO={getState:()=>({setIsSaved(){}})}, NE=fO, rD=fO, z={success(){},error(){}}, Rn=z;
+window.resetToasts=[];
+const fO={getState:()=>({setIsSaved(){}})}, NE=fO, rD=fO, z=Object.fromEntries(
+  ['success','warning','error'].map(level=>[level,(title,options)=>resetToasts.push({level,title,options})])), Rn=z;
 const nO={setState(){}}, oO=nO, hmb132Toast=z, hmb133Toast=z;
 function hmb130ConnectionError(error){return error.message;}
 async function hmb130ConnectionRequest(type, payload){
@@ -485,6 +487,24 @@ try {
     otherOwners.sort());
   await page.locator('[data-id="Standard"]').getByRole('button',{name:'reset',exact:true}).click();
   assert.equal(await page.evaluate(()=>stockResets),1);
+  assert.ok(await page.evaluate(()=>resetToasts.some(
+    toast=>toast.level==='success'&&toast.title==='재 연결 완료'&&toast.options.style.color==='#4ade80')));
+  const gen = page.locator('[data-id="HMBSeedanceGeneration"] [data-kind="visible"]');
+  await gen.evaluate(root=>{
+    const select=document.createElement('select');
+    select.className='hmb-seedance-shot__select';
+    select.add(new Option('Only','__hmb_shot_only__'));
+    select.add(new Option('Unbound Shot','unbound-shot'));
+    select.showPicker=()=>{window.shotChoices=Array.from(select.options, option=>option.value);};
+    root.append(select);
+  });
+  await gen.getByRole('button',{name:'reset',exact:true}).click();
+  assert.deepEqual(await page.evaluate(()=>shotChoices),['__hmb_shot_only__','unbound-shot']);
+  assert.equal(await page.evaluate(()=>requests.filter(row=>row.payload.operation==='refresh').length),11);
+  await gen.evaluate(root=>root.querySelector('[data-hmb-flow-map-button]').removeAttribute('data-hmb-flow-map-button'));
+  await gen.getByRole('button',{name:'reset',exact:true}).click();
+  assert.ok(await page.evaluate(()=>resetToasts.some(toast=>toast.level==='error'
+    && toast.options.style.color==='#f87171'&&toast.options.description.includes('재설치'))));
   const sound=page.locator('[data-id="HMBSoundLibrary"] [data-kind="visible"]');
   const requestSound=()=>sound.evaluate(container=>{
     window.soundReplies??=0;

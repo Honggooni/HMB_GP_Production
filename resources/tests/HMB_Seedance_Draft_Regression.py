@@ -893,7 +893,9 @@ class DraftTests(unittest.TestCase):
         node._store_draft_source(values["_hmb_draft_source"])
         node._prepare_video_references_for_run = mock.Mock(side_effect=AssertionError("media upload"))
         node._resolve_exact_shot_generation_inputs = mock.Mock(side_effect=AssertionError("new inputs"))
+        selection = {"schema": t.PROJECT_SELECTION_SCHEMA, "project": deepcopy(PROJECT)}
         with mock.patch.object(t, "_resolve_mp4_decode_verifier", return_value=SimpleNamespace(executable="fixture", backend="test")), \
+             mock.patch.object(node, "_capture_imageasset_project_selection", return_value=selection), \
              mock.patch.object(t, "_negotiate_cloud_reference_proof", side_effect=AssertionError("Final must use its existing Draft")) as proof, \
              mock.patch.object(t._review, "capture_inputs", side_effect=AssertionError("media capture")):
             asyncio.run(node._process_generation_impl())

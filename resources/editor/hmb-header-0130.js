@@ -5,6 +5,21 @@ function hmb130HeaderItems(nodeType, library, nativeItems) {
 
 const hmb130PendingRefreshes = new Map();
 async function hmb130RefreshConnections(nodeName) {
+  const root = [...document.querySelectorAll(".react-flow__node[data-id]")]
+    .find(candidate => candidate.getAttribute("data-id") === nodeName);
+  if (!root?.querySelector("[data-hmb-flow-map-button]")) {
+    z.error("HMB 연결 UI를 사용할 수 없습니다", {
+      description:"작업을 저장한 뒤 HMB 라이브러리를 재설치하고 Griptape를 다시 시작하세요.",
+      style:{color:"#f87171"},
+    });
+    return;
+  }
+  const selector = root.querySelector(".hmb-seedance-shot__select");
+  if (selector && !selector.disabled && selector.value === "__hmb_shot_only__") {
+    selector.focus();
+    try { selector.showPicker?.(); } catch { /* Keep the existing selector focused. */ }
+    return;
+  }
   const epoch = hmbNativeStudioFlowEpoch;
   if (hmb130PendingRefreshes.get(nodeName) === epoch) return;
   hmb130PendingRefreshes.set(nodeName, epoch);
@@ -14,7 +29,8 @@ async function hmb130RefreshConnections(nodeName) {
       "HMBGetNodeConnectionsRequest", node, {timeoutMs:10000}), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (status.detached || !status.can_refresh) {
-      z.warning("연결을 다시 적용할 수 없습니다", {description:status.details || "HMB Flow에서 연결을 확인해 주세요."});
+      const title = status.detached ? "연결이 해제되어 있습니다" : "다시 적용할 연결을 확인하세요";
+      z.warning(title, {description:status.details || "HMB Flow에서 연결을 확인하세요.", style:{color:"#facc15"}});
       return;
     }
     const refreshed = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(
@@ -22,10 +38,10 @@ async function hmb130RefreshConnections(nodeName) {
       {timeoutMs:10000}), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (refreshed.altered_workflow_state === true) hmbNativeConnectionDirty();
-    if (refreshed.refresh_confirmed === true) z.success("연결 다시 적용 완료");
-    else z.warning("연결 재적용을 확인할 수 없습니다", {description:refreshed.details || "HMB Flow에서 연결을 확인해 주세요."});
+    if (refreshed.refresh_confirmed === true) z.success("재 연결 완료", {style:{color:"#4ade80"}});
+    else z.warning("연결 대상을 확인하세요", {description:refreshed.details || "HMB Flow에서 연결을 확인하세요.", style:{color:"#facc15"}});
   } catch (error) {
-    if (epoch === hmbNativeStudioFlowEpoch) z.error("연결을 다시 적용하지 못했습니다", {description:hmb130ConnectionError(error)});
+    if (epoch === hmbNativeStudioFlowEpoch) z.error("연결 요청에 실패했습니다", {description:hmb130ConnectionError(error), style:{color:"#f87171"}});
   } finally {
     if (hmb130PendingRefreshes.get(nodeName) === epoch) hmb130PendingRefreshes.delete(nodeName);
   }

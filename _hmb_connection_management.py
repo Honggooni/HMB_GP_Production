@@ -495,7 +495,8 @@ def describe(engine: Any, node_name: str) -> dict:
                 can_forget_missing=bool(missing) and not forget_reason,
                 missing_count=len(missing), forget_missing_reason=forget_reason or (
                     f"삭제된 상대의 연결 기록 {len(missing)}개를 정리할 수 있습니다." if missing else "삭제된 상대의 연결 기록이 없습니다."),
-                connections=rows, details=reason or ("연결 해제됨 · 샷과 결과 보존" if detached else "현재 연결 상태"))
+                connections=rows, details=reason or ("연결 해제됨 · 샷과 결과 보존" if detached
+                    else "현재 연결 상태" if rows else "현재 연결된 소스가 없습니다."))
 
 
 def _persist(engine: Any, node: Any, values: dict) -> None:
@@ -554,23 +555,30 @@ def _native(engine: Any, operation: str, row: dict) -> None:
         raise ValueError(str(result.result_details))
 
 
-def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, verify: Any, *, detached: bool = False) -> bool | None:
+def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, verify: Any, *, detached: bool = False) -> bool:
     """Rehydrate approved live projections without replaying graph callbacks."""
     callbacks = {}
+    shot_targets = {}
     connections = engine.flow_manager.get_connections()
     all_confirmed = True
     for row in relations:
         source, target = nodes[row["source_node_name"]], nodes[row["target_node_name"]]
+        mode = getattr(target, "_hmb_seedance_routing_mode", None)
+        if not detached and callable(mode) and (row.get("shots") or mode() == "waiting"):
+            shot_targets[id(target)] = target
         if row.get("kind") == "remote":
-            if detached or not relationship_suspended(source, target):
-                callback = getattr(target, "_hmb_refresh_retained_analysis_binding", None)
-                if callable(callback):
-                    callbacks[(id(target), id(source))] = (callback, (source,), {}, True)
+            if not detached and relationship_suspended(source, target):
+                all_confirmed = False
+                continue
+            callback = getattr(target, "_hmb_refresh_retained_analysis_binding", None)
+            if callable(callback):
+                callbacks[(id(target), id(source))] = (callback, (source,), {}, True)
             continue
         if detached or row.get("kind") != "wire":
             continue
         output, port = row["source_parameter_name"], row["target_parameter_name"]
         if target_has_suspended_role(target) or relationship_suspended(source, target, source_parameter=output, target_parameter=port):
+            all_confirmed = False
             continue
         source_port, target_port = source.get_parameter_by_name(output), target.get_parameter_by_name(port)
         if (source_port is None or target_port is None or not any(
@@ -613,8 +621,12 @@ def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, 
                 all_confirmed = False
         except Exception:
             all_confirmed = False
+    for target in shot_targets.values():
+        verify()
+        if target._hmb_seedance_routing_mode() != "shot":
+            all_confirmed = False
     verify()
-    return all_confirmed if callbacks or not all_confirmed else None
+    return bool(relations) and all_confirmed
 
 
 @hmb_binding_management
@@ -644,13 +656,19 @@ def manage(engine: Any, node_name: str, operation: str, expected_state_token: st
         if operation == "refresh":
             if any(_busy(value) for value in participants.values()):
                 raise ValueError("연결 상대가 실행 중이거나 잠겨 있습니다.")
+            mode = getattr(node, "_hmb_seedance_routing_mode", None)
+            if callable(mode) and mode() == "waiting":
+                node._reconcile_shared_shot_routing()
+                verify()
+                if mode() == "waiting":
+                    return {**describe(engine, node_name), "refresh_confirmed": False,
+                            "details": "샷 연결 대기 중입니다. HMB Flow에서 원본 샷 연결을 확인하세요."}
+                relations = describe(engine, node_name)["connections"]
+                nodes, _ = _inventory(engine)
             confirmed = _refresh_retained_bindings(engine, relations, nodes, verify)
-            details = {
-                True: "현재 연결과 연결 입력을 새로고침했습니다. 샷과 결과는 유지됩니다.",
-                False: "현재 연결은 유지됐지만 일부 입력 새로고침을 확인하지 못했습니다.",
-                None: "현재 연결을 확인했습니다. 연결된 값은 실행 시 읽습니다.",
-            }
-            return {**describe(engine, node_name), "refresh_confirmed": confirmed, "details": details[confirmed]}
+            details = ("재 연결 완료" if confirmed
+                       else "샷 연결 또는 일부 입력을 확인하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도하세요.")
+            return {**describe(engine, node_name), "refresh_confirmed": confirmed, "details": details}
         def persist(value, metadata):
             verify()
             _persist(engine, value, metadata)
@@ -748,8 +766,8 @@ def manage(engine: Any, node_name: str, operation: str, expected_state_token: st
             from _hmb_shot_routing import schedule_post_hydration_reconcile
             confirmed = _refresh_retained_bindings(engine, relations, nodes, verify)
             schedule_post_hydration_reconcile(node)
-            if confirmed is False:
-                return {**describe(engine, node_name), "details": "연결을 복구했습니다. 일부 입력은 새로고침을 다시 시도하세요."}
+            return {**describe(engine, node_name), "refresh_confirmed": confirmed,
+                    "details": "재 연결 완료" if confirmed else "연결을 복구했습니다. 샷 연결과 입력을 다시 확인하세요."}
         if operation == "disconnect":
             _refresh_retained_bindings(engine, relations, nodes, verify, detached=True)
         return describe(engine, node_name)

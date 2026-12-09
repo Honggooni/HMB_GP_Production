@@ -1000,14 +1000,12 @@ def _library_deletion_busy(node: Any, targets: list[str]) -> bool:
 
     # The host calls cleanup before removing the node. A failed native delete
     # can leave a retired instance on the canvas. Finish its deletion when it
-    # is a disconnected Kling Only node and no live operation owns it.
-    retired_kling_only = bool(
+    # is a disconnected Generator and no live operation owns it.
+    retired_generator = bool(
         not targets and getattr(node, "_hmb_node_deleted", False)
         and _library_kind(node) == "seedance"
-        and getattr(node, "_uses_local_kling", lambda: False)()
-        and getattr(node, "_hmb_seedance_execution_mode", lambda: "")() == "only"
     )
-    return _busy(node, allow_retired=retired_kling_only)
+    return _busy(node, allow_retired=retired_generator)
 
 
 def _library_deletion_plan(engine: Any, node: Any, retained: dict, parents: dict) -> tuple[dict, tuple, dict]:
@@ -1426,7 +1424,7 @@ def message(blocked: dict[str, list[str]]) -> str:
     rows = [f"{name} → {', '.join(peers)}" for name, peers in blocked.items()]
     return (f"[{CODE}] 연결된 HMB 툴은 삭제하거나 초기화할 수 없습니다.\n"
             + "\n".join(rows)
-            + "\n선 연결과 리모트 샷 바인딩을 먼저 해제하세요. 기존 샷과 결과는 유지됩니다.")
+            + "\nHMB Flow에서 연결 대상을 확인하고 해당 링크를 해제한 뒤 다시 시도하세요.")
 
 
 def guard_request(engine: Any, request: Any) -> Any:

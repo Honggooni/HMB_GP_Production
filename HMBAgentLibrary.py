@@ -2751,7 +2751,10 @@ class HMBAgentLibrary(_BaseAgent):
                 if key not in values and key != _AGENT_OUTPUT_LANGUAGE:
                     continue
                 value = _agent_output_language(values.get(key)) if key == _AGENT_OUTPUT_LANGUAGE else values[key]
-                if not _hmb_native_values_equal(self._native_parameter_value(key, None), value):
+                current = self._native_parameter_value(key, None)
+                if key == _AGENT_OUTPUT_LANGUAGE:
+                    current = _agent_output_language(current)
+                if not _hmb_native_values_equal(current, value):
                     self._hmb_preserve_native_model_value(key, value)
                     super().set_parameter_value(key, copy.deepcopy(value))
             for key in ("tools", "rulesets"):

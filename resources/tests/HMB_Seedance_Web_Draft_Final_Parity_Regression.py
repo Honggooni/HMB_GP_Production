@@ -74,7 +74,9 @@ class FinalParityTests(unittest.TestCase):
         node._store_draft_source(values['_hmb_draft_source'])
         node._prepare_video_references_for_run = mock.Mock(side_effect=AssertionError('media upload'))
         node._resolve_exact_shot_generation_inputs = mock.Mock(side_effect=AssertionError('new inputs'))
-        with mock.patch.object(t, '_resolve_mp4_decode_verifier', return_value=SimpleNamespace(executable='fixture', backend='test')):
+        with mock.patch.object(t, '_resolve_mp4_decode_verifier', return_value=SimpleNamespace(executable='fixture', backend='test')), \
+             mock.patch.object(node, '_capture_imageasset_project_selection',
+                               return_value={'schema': t.PROJECT_SELECTION_SCHEMA, 'project': base.PROJECT}):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(node.bridge.posts, [header_body])
 
@@ -91,7 +93,9 @@ class FinalParityTests(unittest.TestCase):
         profile['draft_output_formats'] = ['mp4']
         fixture.forbid_upstream_work(node)
         with mock.patch.object(t, '_resolve_mp4_decode_verifier',
-                return_value=SimpleNamespace(executable='fixture', backend='test')):
+                return_value=SimpleNamespace(executable='fixture', backend='test')), \
+             mock.patch.object(node, '_capture_imageasset_project_selection',
+                               return_value={'schema': t.PROJECT_SELECTION_SCHEMA, 'project': base.PROJECT}):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(node.bridge.posts, [header_body])
         self.assertEqual(node.saved[0][2]['output_format'], 'mp4')

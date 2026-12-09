@@ -7447,13 +7447,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self._sync_seedance_shot_widget(emit_change=True)
 
     def _hmb_seedance_production_code_mode(self) -> str:
-        mode = self._hmb_seedance_execution_mode()
-        if mode == "shot":
-            identity = self._shot_identity()
-            catalog = getattr(self, "_hmb_shot_catalog_snapshot", None)
-            if self._hmb_seedance_catalog_shot(catalog, identity["channel_uuid"], identity["shot_uuid"]) is None:
-                return "waiting"
-        return mode
+        mode = self._hmb_seedance_routing_mode()
+        return "only" if mode == "auto" else mode
 
     @staticmethod
     def _production_shot_code_notice(mode: str) -> str:
@@ -7464,9 +7459,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return PRODUCTION_SHOT_CATALOG_WAITING
 
     def _require_production_shot_code(self, *, from_play: bool = False) -> str:
+        mode = self._hmb_seedance_production_code_mode()
+        if mode == "waiting":
+            raise ValueError(PRODUCTION_SHOT_CATALOG_WAITING)
         code = self._production_shot_code(self._shot_identity())
         if not code:
-            mode = self._hmb_seedance_production_code_mode()
             if from_play and mode == "only":
                 raise ValueError(PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED)
             raise ValueError(self._production_shot_code_notice(mode))
@@ -7502,6 +7499,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         mode = self._hmb_seedance_production_code_mode()
         pending = self._hmb_seedance_requested_shot_identity()
         requested = mode
+        if mode == "waiting":
+            requested = "shot" if pending else "auto"
         fields = {"execution_mode": mode, "requested_mode": requested,
                   "execution_mode_revision": intent.get("revision", 0),
                   "pending_shot": {"channel_uuid": str(pending.get("channel_uuid") or ""),
@@ -20228,8 +20227,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 else:
                     await self._refresh_async(from_active_run=True)
                 return
-            if ((kling or not str(self.get_parameter_value("resume_generation_id") or "").strip())
-                    and self._hmb_seedance_production_code_mode() in {"only", "shot"}):
+            if kling or not str(self.get_parameter_value("resume_generation_id") or "").strip():
                 try:
                     self._require_production_shot_code(from_play=True)
                 except ValueError as exc:

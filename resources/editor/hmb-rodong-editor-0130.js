@@ -133,9 +133,9 @@ const hmb130NodeTypes = new Set([
 ]);
 
 function hmb130Library(node) {
-  if (node?.metadata?.library === "HMB_GP_Production" || node?.node_category === "HMB_GP_Production"
-      || hmb130NodeTypes.has(node?.node_type)) return "HMB_GP_Production";
-  return "";
+  const library = node?.metadata?.library;
+  if (typeof library === "string" && library) return library === "HMB_GP_Production" ? library : "";
+  return node?.node_category === "HMB_GP_Production" || hmb130NodeTypes.has(node?.node_type) ? "HMB_GP_Production" : "";
 }
 
 const hmb130PendingDeletes = new Map();
@@ -170,7 +170,8 @@ function hmb130GuardRemovals(changes, nodes, apply) {
       }
       if (result.can_delete !== true) {
         z.warning("노드 삭제", {
-          description: result.message || "연결 상태를 확인하세요.",
+          description: result.message || "HMB Flow에서 연결 상태를 확인하세요.",
+          style:{color:"#facc15"},
         });
         return;
       }
@@ -200,7 +201,7 @@ function hmb130GuardRemovals(changes, nodes, apply) {
       }
     } catch (error) {
       if (epoch === hmbNativeStudioFlowEpoch) {
-        z.warning("노드 삭제를 확인할 수 없습니다", {description: hmb130ConnectionError(error)});
+        z.error("노드 삭제 요청에 실패했습니다", {description:hmb130ConnectionError(error), style:{color:"#f87171"}});
       }
     } finally {
       names.forEach(name => {

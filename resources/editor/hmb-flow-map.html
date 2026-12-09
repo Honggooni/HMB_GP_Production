@@ -46,6 +46,7 @@
    .picWrap{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto;background:#15191c;overflow:hidden}
    .picBar,.picFoot,.picPins,.picTools{display:flex;align-items:center;gap:12px}.picBar{padding:19px clamp(13px,2vw,38px);border-bottom:1px solid #343c40;justify-content:space-between}.picStart{display:flex;align-items:center;gap:13px;white-space:nowrap}.picStart b{font:800 20px/1 "Segoe UI",sans-serif;letter-spacing:.06em;color:#c2ceca}.picStart strong{font-size:20px;letter-spacing:-.7px}.picPins{gap:5px}.picWrap button,.picWrap select{font:inherit;cursor:pointer;border:1px solid #3c454b;border-radius:7px;background:#20262a;color:#d1dad7;min-height:32px;padding:5px 10px}
    .picPins button{min-width:51px;display:inline-flex;align-items:center;justify-content:center;gap:7px;font:600 14px "Segoe UI",sans-serif}.picPins button[aria-pressed=true]{border-color:#99ada8;background:#353e41;color:#fff}.picDot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--picColor)}
+   .picPins button:disabled{opacity:.48;cursor:default;color:#9ba5a8;border-color:#3c454b;background:#20262a}.picPins button:disabled .picDot{background:#687475}
    .picCanvas{display:block;min-height:0;position:relative;overflow:hidden;background:radial-gradient(ellipse at 50% 42%,#232a2e,#15191c 82%)}.picCanvas svg{width:100%;height:100%;display:block;touch-action:pan-y;user-select:none}.picStage text{font-family:"Malgun Gothic","Segoe UI",sans-serif;pointer-events:none}.picWrap button:focus-visible,.picWrap select:focus-visible{outline:2px solid #c0d9cf}.picTools{gap:6px;white-space:nowrap}
    .picFoot{min-height:38px;padding:6px clamp(13px,2vw,38px);border-top:1px solid #31393d;gap:20px;color:#aab5b4;font-size:12px;flex-wrap:wrap}.picFoot i{font:600 16px/1 sans-serif;margin-right:4px}.picFoot .picContext{margin-left:auto;color:#91a09e}
    .picNativeBar{app-region:drag;user-select:none}.picNativeBar button,.picNativeBar select{app-region:no-drag}
@@ -55,6 +56,7 @@
   let model, actions, host, svg, header, note, filter=null, focused=null, previousView;
   let zoom=1, dx=0, dy=0;
   const shotToken=s=>s?.uuid||'';
+  const activeShot=s=>Boolean(shotToken(s)&&s.slots.length);
   function svgEl(tag,attrs={},children=[]){
     const e=document.createElementNS(NS,tag);
     for(const [k,v] of Object.entries(attrs))if(v!==null)e.setAttribute(k,String(v));
@@ -308,9 +310,12 @@
     const pins=header.querySelector('.picPins');pins.replaceChildren();
     pins.append(button('전체',()=>setFilter(null),{'aria-pressed':String(filter===null)}));
     model.shots.forEach((s,i)=>{
-      const b=button(String(i+1).padStart(2,'0'),()=>setFilter(s.uuid),{'aria-pressed':String(!!s.uuid&&filter===s.uuid),'aria-label':s.label+(s.busy?' · 렌더 중, 편집 잠김':'')});
-      b.disabled=!s.uuid;b.dataset.renderLocked=String(s.busy);
-      if(s.busy){b.title='렌더 중 · 편집 잠김';b.prepend(padlock(12))}
+      const active=activeShot(s);
+      const status=active?(s.busy?'렌더 중 · 편집 잠김':''):'활성 라이브러리 없음';
+      const b=button(String(i+1).padStart(2,'0'),()=>setFilter(s.uuid),{'aria-pressed':String(active&&filter===s.uuid),'aria-label':s.label+(status?' · '+status:'')});
+      b.disabled=!active;b.dataset.renderLocked=String(active&&s.busy);
+      if(status)b.title=status;
+      if(active&&s.busy){b.prepend(padlock(12))}
       else{const dot=document.createElement('i');dot.className='picDot';dot.style.setProperty('--picColor',colors[i]);b.prepend(dot)}
       pins.append(b);
     });
@@ -372,7 +377,7 @@
       focused=({2:'image',3:'pre',5:'agent',6:'prompt',7:'prompt',8:'prompt',9:'picker'})[m.view]||null;
       zoom=1;dx=dy=0;
     }
-    if(filter!==null&&!model.shots.some(s=>s.uuid===filter))filter=null;
+    if(filter!==null&&!model.shots.some(s=>s.uuid===filter&&activeShot(s)))filter=null;
     previousView=m.view;redraw();
   }
   function patch(m,dirty){

@@ -8,7 +8,7 @@
   "helper_path": "resources/editor/hmb-color-lut-native-header.js",
   "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
   "patcher_path": "tools/hmb_color_lut_native_header_patch.py",
-  "patcher_sha256": "ea4cd05422b2735e8ae94863e38277f06395f4687ba1a772c8b28c6934798102",
+  "patcher_sha256": "378747fd730e8f701fc929b7eecca86caf948667f86075fc8c3a46c2a927c8de",
   "previous_candidates": [
     {
       "bundle_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",

@@ -517,7 +517,8 @@ async def exercise_future_wires(engine, api, schema, library, folder, flow):
     assert initial.can_disconnect and len(initial.connections) == 2
     before_refresh = retained()
     verified = await manage(source, "refresh")
-    assert verified.succeeded() and verified.can_refresh and verified.refresh_confirmed is None
+    assert verified.succeeded() and verified.can_refresh and verified.refresh_confirmed is True
+    assert verified.details == "재 연결 완료"
     assert retained() == before_refresh
     record("ordinary_native_future_wire_refresh_verifies_links_without_resets_or_projections")
 

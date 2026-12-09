@@ -337,11 +337,15 @@ function setAgentWidgetHostHeight(container, height) {
   }
 }
 
+function compactAgentWidgetHost(container, state = null) {
+  setAgentWidgetHostHeight(container, hmbAgentWidgetHeight(state));
+}
+
 function hmbRefreshAgentDashboard(container, props) {
   const root = hmbAgentDashboardRoot(container);
   if (!root) return false;
   const state = hmbAgentState(props);
-  setAgentWidgetHostHeight(container, hmbAgentWidgetHeight(state));
+  compactAgentWidgetHost(container, state);
   if (root.style.height !== `${hmbAgentWidgetHeight(state)}px`) root.style.height = `${hmbAgentWidgetHeight(state)}px`;
   hmbPrepareAgentCanvasGestures(container);
   const paletteShotNumber = hmbAgentDisplayShotNumber(container, state);
@@ -532,14 +536,14 @@ function hmbAgentOutputLanguageWidget(container, initialProps) {
 
   container.innerHTML = `<style>
     .hmb-agent-output-language{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;min-height:34px;border:1px solid #51475c;border-radius:8px;box-sizing:border-box;overflow:hidden;background:#161826}
-    .hmb-agent-output-language button{min-width:0;padding:5px 12px;color:#c7bfce;background:transparent;border:0;font:500 13px system-ui;cursor:pointer}
+    .hmb-agent-output-language button{min-width:0;padding:5px 12px;color:#c7bfce;background:transparent;border:0;font:500 13px system-ui}
     .hmb-agent-output-language button+button{border-left:1px solid #51475c}
     .hmb-agent-output-language button[aria-checked="true"]{color:#1d1030;background:#bd8cff;font-weight:700;box-shadow:inset 0 0 0 1px #dfc6ff}
     .hmb-agent-output-language button:hover:not(:disabled){background:#31243b}
     .hmb-agent-output-language button[aria-checked="true"]:hover:not(:disabled){background:#d2aaff}
     .hmb-agent-output-language button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}
-    .hmb-agent-output-language button:disabled{opacity:.6;cursor:default}
-  </style><div class="hmb-agent-output-language nodrag nopan" role="radiogroup" aria-label="출력 언어">
+    .hmb-agent-output-language button:disabled{opacity:.6}
+  </style><div class="hmb-agent-output-language nodrag" role="radiogroup" aria-label="출력 언어">
     <button type="button" role="radio" data-agent-language="ko" lang="ko">한국어</button>
     <button type="button" role="radio" data-agent-language="en" lang="en">English</button>
   </div>`;
@@ -675,7 +679,7 @@ function hmbNativeUiImplementation(container, props) {
     !disposed && container.__hmbAgentLifecycleEpoch === lifecycleEpoch
   );
 
-  setAgentWidgetHostHeight(container, hmbAgentWidgetHeight(hmbAgentState(props)));
+  compactAgentWidgetHost(container, hmbAgentState(props));
   const hadContainerNoDrag = container.classList?.contains("nodrag");
   container.setAttribute?.("data-hmb-node-delete-protected", "true");
   container.setAttribute?.("data-hmb-color-lut-widget", "");

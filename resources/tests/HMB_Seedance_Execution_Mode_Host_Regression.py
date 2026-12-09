@@ -234,9 +234,16 @@ async def check_production_shot_codes(engine, t, node, source, images):
                        {"channel_uuid": CHANNEL, "shots": [{"shot_uuid": first}]}):
         with mock.patch.object(node, "_hmb_shot_catalog_snapshot", unresolved):
             fields = node._hmb_seedance_mode_widget_fields()
-            assert fields["execution_mode"] == "only" and fields["production_shot_code_editable"]
+            assert fields["execution_mode"] == "waiting" and fields["requested_mode"] == "shot"
+            assert not fields["production_shot_code_editable"]
             assert fields["pending_shot"]["shot_uuid"] == first
-            assert fields["production_shot_code"] == node._require_production_shot_code() == "e202_s079"
+            assert not fields["production_shot_code"]
+            try:
+                node._require_production_shot_code()
+            except ValueError as exc:
+                assert str(exc) == t.PRODUCTION_SHOT_CATALOG_WAITING
+            else:
+                raise AssertionError("A pending Shot must not use the saved Only shot code")
     node._hmb_reconcile_shot_routing(current)
     assert node._require_production_shot_code() == canonical
     select(engine, t, node)
@@ -1194,10 +1201,9 @@ async def exercise(engine, phase, out):
                         assert len(wanted["production_codes"]) == 3
                         record("native_cold_restore_retains_only_and_legacy_metadata", scopes=3)
                 else:
-                    # A saved target remains recoverable even when this first
-                    # snapshot displays Only while its publisher is unavailable.
-                    assert first["execution_mode"] in {"shot", "only"}, observation
-                    assert first["requested_mode"] == first["execution_mode"], observation
+                    # A saved target stays pending until its exact publisher is ready.
+                    assert first["execution_mode"] in {"shot", "waiting"}, observation
+                    assert first["requested_mode"] == "shot", observation
                     assert first["pending_shot"]["shot_uuid"] == wanted["intent"]["shot_uuid"], observation
                 restored.append((node, wanted))
                 record("cold_saved_file_first_getter", node=name, mode=actual,
