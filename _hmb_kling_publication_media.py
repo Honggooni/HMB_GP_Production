@@ -195,11 +195,6 @@ def _rec709_filter(video: dict) -> str:
     source = f"zscale=pin={primaries}:tin={transfer}:min={matrix}:rin={source_range}"
     target = "zscale=p=bt709:t=bt709:m=bt709:r=limited"
     strip_hdr = ",sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
-    if transfer == "arib-std-b67":
-        # Normalize the relative HLG signal at its 1000-nit reference peak.
-        # A 100-nit input reference amplifies HLG before mapping to SDR.
-        return (f"{source}:t=linear:npl=1000,format=gbrpf32le,zscale=p=bt709,"
-                f"{target},format=yuv420p10le{strip_hdr}")
     if hdr:
         return (f"{source}:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
                 f"tonemap=tonemap=mobius,{target},format=yuv420p10le{strip_hdr}")

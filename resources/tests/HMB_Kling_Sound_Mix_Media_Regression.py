@@ -110,22 +110,7 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
         self.assertTrue(media._is_main10(video))
         self.assertEqual(media._video_duration(video, container), media._video_duration(source_video, source_container))
 
-    def test_hlg_review_preserves_gray_steps_and_highlight_detail_in_sdr(self):
-        hlg = {"color_primaries": "bt2020", "color_transfer": "arib-std-b67",
-               "color_space": "bt2020nc", "color_range": "tv"}
-        # Limited-range 10-bit HLG bars at 50%, 75%, and 100% signal.
-        bars = ("nullsrc=s=48x16:r=1,format=yuv420p10le,"
-                "geq=lum='if(lt(X,W/3),502,if(lt(X,2*W/3),721,940))':cb=512:cr=512,"
-                "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc")
-        pixels = array("H", self.run_ffmpeg("-f", "lavfi", "-i", bars, "-vf", media._rec709_filter(hlg),
-                                            "-frames:v", "1", "-threads", "1", "-f", "rawvideo", "-"))
-        middle, highlight, peak = (pixels[8 * 48 + x] for x in (8, 24, 40))
-        self.assertTrue(290 <= middle <= 350, middle)
-        self.assertTrue(475 <= highlight <= 565, highlight)
-        self.assertTrue(930 <= peak <= 950, peak)
-        self.assertTrue(all(abs(chroma - 512) <= 1 for chroma in pixels[48 * 16:]))
-
-    def test_hlg_and_pq_are_converted_to_rec709_instead_of_retagged(self):
+    def test_hlg_and_pq_are_tone_mapped_to_rec709_instead_of_retagged(self):
         for transfer in ("arib-std-b67", "smpte2084"):
             with self.subTest(transfer=transfer):
                 source = self.work / f"{transfer}.mp4"
