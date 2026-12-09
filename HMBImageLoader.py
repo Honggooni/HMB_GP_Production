@@ -18,12 +18,12 @@ from griptape_nodes.exe_types.node_types import DataNode
 from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.files.file import File, FileLoadError
-from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
 from griptape_nodes.traits.widget import Widget
 from _hmb_project import (
     local_original_preview_url as _original_preview_url,
     relocate_production_projects_path,
     resolve_project_drive_path,
+    strip_windows_long_path_prefix,
 )
 
 

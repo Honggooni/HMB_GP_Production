@@ -591,6 +591,7 @@ if (!playwright || !fs.existsSync(executablePath)) {
       }, native.before);
       const expectedPath = native.final.project_root.replace(/^[/]{2}192[.]168[.]200[.]19[/]v[/]projects(?=[/]|$)/i, next);
       await page.selectOption('#widget [data-project-select]', expectedPath);
+      await page.waitForFunction(() => fixture.writes.length > 0);
       const timeline = await page.evaluate(async (native) => {
         const f = fixture, views = [];
         for (const [stage, state] of [['worker-final', native.final], ['late-native-ack', native.ack], ['recovery-final', native.final]]) {
@@ -602,8 +603,9 @@ if (!playwright || !fs.existsSync(executablePath)) {
         return views;
       }, native);
       const caseName = `cached-completion-before-old-ack-${native.label}`;
+      const expectedCards = Math.min(80, native.final.assets.length);
       const failedViews = timeline.filter((view) => view.canonical_asset_count !== native.final.assets.length
-        || view.grid_card_count !== 0 || !view.root_retained);
+        || view.grid_card_count !== expectedCards || !view.root_retained);
       if (failedViews.length) dropdownFailures.push({ case: caseName, failures: failedViews });
       if (!(native.final.scan_revision > native.ack.scan_revision)) dropdownFailures.push({
         case: `${caseName}-completion-clock`, failures: [{ ack_scan_revision: native.ack.scan_revision, final_scan_revision: native.final.scan_revision }],
@@ -611,7 +613,7 @@ if (!playwright || !fs.existsSync(executablePath)) {
       checkDropdown(caseName, timeline, expectedPath, native.final.project_id);
       assert.equal(new Set(timeline.map((view) => view.mount_token)).size, 1, 'Late ACK must not replace the widget mount.');
       await page.locator('#widget [data-folder-key][data-source-view="project"][data-folder-path=""]').first().click();
-      assert.equal(await page.locator('#widget .asset-card').count(), Math.min(80, native.final.assets.length),
+      assert.equal(await page.locator('#widget .asset-card').count(), expectedCards,
         'Explicitly opening the root must display the completed project catalog after a late ACK.');
       evidence.cases.push({ case: caseName, timeline, completion_clock_advanced: native.final.scan_revision > native.ack.scan_revision });
     }

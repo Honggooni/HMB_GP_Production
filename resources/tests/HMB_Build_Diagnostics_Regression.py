@@ -196,7 +196,10 @@ assert actual["policy"]["signature_status"] == "verified", actual["policy"]
 project_status = {row["project_id"]: row for row in actual["projects"]}
 assert project_status["superwings12"]["signature_status"] == "verified"
 assert project_status["katuri8"]["signature_status"] == "verified"
-assert project_status["katuri8"]["policy_version"] == "2026-11-17.katuri-project.v1"
+signed_katuri = packager.verify_signed_agent_policy_bytes(
+    (ROOT / "resources/agent/katuri8/hmb_agent_core.dat").read_bytes(), "katuri8",
+)
+assert project_status["katuri8"]["policy_version"] == signed_katuri["final_policy_version"]
 assert project_status["katuri8"]["envelope_sha256"] != project_status["superwings12"]["envelope_sha256"]
 for project_id in ("dinoster5",):
     assert project_status[project_id]["status"] == "pending"

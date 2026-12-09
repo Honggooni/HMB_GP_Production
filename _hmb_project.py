@@ -23,6 +23,17 @@ PRODUCTION_PROJECTS_ROOT = "P:/projects"
 _SAVED_PRODUCTION_PROJECTS_ROOT = "//192.168.200.19/v/projects"
 
 
+def strip_windows_long_path_prefix(path: str | Path) -> str:
+    """Return the ordinary drive or UNC spelling on every supported SDK."""
+    text = str(path)
+    windows = text.replace("/", "\\")
+    if windows.upper().startswith("\\\\?\\UNC\\"):
+        return text[0] * 2 + text[8:]
+    if windows.startswith("\\\\?\\"):
+        return text[4:]
+    return text
+
+
 def relocate_production_projects_path(value: Any) -> str:
     """Translate known saved addresses without touching the filesystem."""
     text = str(value or "").strip()
@@ -39,10 +50,7 @@ def relocate_production_projects_path(value: Any) -> str:
             path = path[1:]
     # Native Windows file APIs can persist their extended spelling. Strip it
     # only after the resulting path matches one of the known roots below.
-    if path.casefold().startswith("//?/unc/"):
-        path = "//" + path[8:]
-    elif path.startswith("//?/"):
-        path = path[4:]
+    path = strip_windows_long_path_prefix(path)
     if any(part in (".", "..") for part in path.split("/")):
         return text
     key = path.casefold()
@@ -82,7 +90,6 @@ def local_original_preview_url(
 ) -> str:
     """Encode the native local download route without changing the file output."""
     from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-    from griptape_nodes.files.path_utils import canonicalize_to_posix, strip_windows_long_path_prefix
 
     if not isinstance(driver, LocalStorageDriver):
         return ""
@@ -107,7 +114,7 @@ def local_original_preview_url(
     try:
         display_path = f"{base.path}/{absolute.relative_to(workspace).as_posix()}"
     except ValueError:
-        external = canonicalize_to_posix(str(absolute)).removeprefix("/")
+        external = absolute.as_posix().removeprefix("/")
         display_path = f"{base.path.rsplit('/workspace', 1)[0]}/external/{external}"
     native_url = driver.create_signed_download_url(path)
     expected = base._replace(path=display_path).geturl()

@@ -225,7 +225,7 @@ assert.match(
 );
 assert.match(
   source,
-  /const dynamicMarkup = render\(state, false\);[\s\S]*hmbPatchPromptDashboard\(container, dynamicMarkup, replaceEditor\)/,
+  /const dynamicMarkup = render\(state, false, colorMarkup\);[\s\S]*hmbPatchPromptDashboard\(container, dynamicMarkup, replaceEditor\)/,
   "Retained remounts must render and parse only dynamic dashboard markup.",
 );
 assert.doesNotMatch(

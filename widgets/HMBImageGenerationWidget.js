@@ -616,10 +616,14 @@ function mountImageGenerationGallery(element, props) {
     return record?.url && record.tile.dataset.available === "true";
   });
   function updateViewerNavigation() {
+    const focused = doc.activeElement;
     const order = previewOrder();
     const index = order.indexOf(previewedImageId);
     viewerPrevious.disabled = index <= 0;
     viewerNext.disabled = index < 0 || index >= order.length - 1;
+    if ((focused === viewerPrevious || focused === viewerNext) && focused.disabled) {
+      viewer.querySelector("form button").focus({preventScroll: true});
+    }
   }
   function updateViewerStrip() {
     const order = orderedImageIds;

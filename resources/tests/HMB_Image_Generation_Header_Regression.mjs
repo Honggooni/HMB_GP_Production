@@ -438,6 +438,7 @@ try {
   assert.equal(await strip.getByRole("button", { name: "두 번째 이미지", exact: true }).getAttribute("aria-current"), "true");
   await viewer.getByRole("button", { name: "다음 이미지" }).click();
   assert.equal(await viewer.locator("strong").textContent(), "첫 번째 이미지");
+  assert.equal(await viewer.getByRole("button", { name: "닫기" }).evaluate(button => button === document.activeElement), true);
   await page.keyboard.press("ArrowLeft");
   assert.equal(await viewer.locator("strong").textContent(), "두 번째 이미지");
   assert.equal(await viewer.getByRole("button", { name: "이전 이미지" }).isDisabled(), true);

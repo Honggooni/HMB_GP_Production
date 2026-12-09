@@ -68,6 +68,7 @@ def make_generator():
     node = object.__new__(target.HMBSeedanceGeneration)
     node.name = "Offline Generator"
     node.parameter_values = {"resume_generation_id": ""}
+    node.parameters = {}
     node.parameter_output_values = {}
     node._hmb_node_deleted = False
     node._hmb_generation_media_revision = 0

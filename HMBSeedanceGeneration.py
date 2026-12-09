@@ -6792,7 +6792,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if urlparse(source).scheme and not re.match(r"^[A-Za-z]:[\\/]", source):
                 return {}
             from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-            from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+            from _hmb_project import strip_windows_long_path_prefix
 
             driver = self.engine.static_files_manager.storage_driver
             if not isinstance(driver, LocalStorageDriver):
@@ -6873,7 +6873,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if urlparse(source).scheme and not re.match(r"^[A-Za-z]:[\\/]", source):
                 return artifact
             from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-            from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+            from _hmb_project import strip_windows_long_path_prefix
 
             driver = self.engine.static_files_manager.storage_driver
             if not isinstance(driver, LocalStorageDriver):
@@ -12552,9 +12552,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     def _connected_hmb_image_loaders(self, task: str) -> tuple:
         """Find the registered native Loader edges used by the active task."""
-        from griptape_nodes.node_library.library_registry import LibraryRegistry
-        from HMBImageLoader import IMAGE_LOADER_SOURCE, _CATALOG_SOURCE_PREFIX
-
         workflow = getattr(self, "workflow", None)
         if workflow is None or workflow.closed or workflow.objects.get(self.name) is not self:
             return ()
@@ -12570,6 +12567,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             slots = ("reference_images", *(child.name for child in parameter.get_child_parameters()))
         else:
             return ()
+        from griptape_nodes.node_library.library_registry import LibraryRegistry
+        from HMBImageLoader import IMAGE_LOADER_SOURCE, _CATALOG_SOURCE_PREFIX
+
         try:
             loader_type = LibraryRegistry.get_library("HMB_GP_Production").get_node_class("HMBImageLoader")
             flow_name = workflow.nodes.parent_flow_name(self.name)
