@@ -146,15 +146,16 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
                 self.assertGreater(differences, 10)
                 self.assertEqual(source.read_bytes(), original)
 
-                native = self.work / f"{transfer}-native.mp4"
-                self.assertEqual(media.native_hdr_extension(source), "mp4")
+                native = self.work / f"{transfer}-native.mov"
                 media.export_delivery_mov(source, native, preserve_hdr=True)
-                self.assertEqual(native.read_bytes(), original)
                 native_video, _, native_container = media._probe_movie(self.ffprobe, native)
                 self.assertTrue(media.is_native_hdr(native_video))
-                self.assertEqual(media._container_extension(native_container), "mp4")
+                self.assertEqual(media._container_extension(native_container), "mov")
                 self.assertEqual(native_video["codec_tag_string"], fixture["codec_tag_string"])
                 self.assertEqual(native_video["color_transfer"], transfer)
+                self.assertEqual(native_video["extradata_hash"], fixture["extradata_hash"])
+                self.assertEqual(media._packet_signatures(self.ffprobe, source, [fixture]),
+                                 media._packet_signatures(self.ffprobe, native, [native_video]))
                 source_digest, native_digest = [self.run_ffmpeg("-i", str(path), "-map", "0:v:0", "-c:v", "copy",
                     "-f", "streamhash", "-") for path in (source, native)]
                 self.assertEqual(source_digest, native_digest)
@@ -170,18 +171,28 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
                                  {key: private_video[key] for key in media._COLOR_FLAGS})
                 self.assertEqual(source_digest, self.run_ffmpeg("-i", str(private_mov), "-map", "0:v:0",
                     "-c:v", "copy", "-f", "streamhash", "-"))
-                self.assertEqual(media.native_hdr_extension(private_mov), "mov")
-                native_mov = self.work / f"{transfer}-native.mov"
+                native_mov = self.work / f"{transfer}-native-copy.mov"
                 media.export_delivery_mov(private_mov, native_mov, preserve_hdr=True)
                 self.assertEqual(native_mov.read_bytes(), private_mov.read_bytes())
 
                 if transfer == "arib-std-b67":
-                    mixed = self.work / "hlg-mixed.mp4"
+                    with_audio = self.work / "hlg-with-provider-audio.mp4"
+                    kept_audio = self.work / "hlg-kept-provider-audio.mov"
+                    self.run_ffmpeg("-i", str(source), "-i", str(self.bed), "-map", "0:v:0", "-map", "1:a:0",
+                                    "-c:v", "copy", "-c:a", "aac", "-shortest", str(with_audio))
+                    media.export_delivery_mov(with_audio, kept_audio, preserve_hdr=True)
+                    before_video, before_audio, _ = media._probe_movie(self.ffprobe, with_audio)
+                    after_video, after_audio, _ = media._probe_movie(self.ffprobe, kept_audio)
+                    self.assertEqual((len(before_audio), len(after_audio)), (1, 1))
+                    self.assertEqual(media._packet_signatures(self.ffprobe, with_audio, [before_video, *before_audio]),
+                                     media._packet_signatures(self.ffprobe, kept_audio, [after_video, *after_audio]))
+
+                    mixed = self.work / "hlg-mixed.mov"
                     track = self.sound_track()
                     track["ranges"] = [{"in_seconds": 0, "out_seconds": .2, "start_seconds": 0}]
                     media.export_delivery_mov(source, mixed, preserve_hdr=True, sound_tracks=[track])
                     mixed_video, mixed_audio, mixed_container = media._probe_movie(self.ffprobe, mixed)
-                    self.assertEqual(media._container_extension(mixed_container), "mp4")
+                    self.assertEqual(media._container_extension(mixed_container), "mov")
                     self.assertEqual(mixed_video["color_transfer"], transfer)
                     self.assertEqual(len(mixed_audio), 1)
                     self.assertEqual(source_digest, self.run_ffmpeg("-i", str(mixed), "-map", "0:v:0",

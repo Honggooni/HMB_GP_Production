@@ -6,7 +6,6 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -35,6 +34,9 @@ _COLOR_FLAGS = {
 }
 _REC709 = {"color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv"}
 _HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+_HDR_VIDEO_FIELDS = (*_COLOR_FLAGS, "codec_name", "codec_tag_string", "profile", "pix_fmt", "width", "height",
+                     "field_order", "chroma_location", "sample_aspect_ratio", "extradata_hash")
+_AUDIO_FIELDS = ("codec_name", "profile", "sample_rate", "channels", "channel_layout", "extradata_hash")
 _MOV_AUDIO_COPY_CODECS = {"aac", "alac", "pcm_s16le", "pcm_s24le", "pcm_s32le", "mp3", "ac3", "eac3"}
 _UNKNOWN = {None, "", "unknown", "unspecified", "reserved"}
 
@@ -64,7 +66,7 @@ def _source_stamp(path: Path) -> tuple[int, int, int, int, int]:
 
 
 def _probe_movie(ffprobe: str, path: Path) -> tuple[dict, list[dict], dict]:
-    detail = json.loads(_run([ffprobe, "-v", "error", *_FORMATS, "-show_streams", "-show_format",
+    detail = json.loads(_run([ffprobe, "-v", "error", *_FORMATS, "-show_streams", "-show_format", "-show_data_hash", "sha256",
                              "-of", "json", str(path)], 30))
     streams = detail["streams"]
     video = next((track for track in streams if track.get("codec_type") == "video"
@@ -161,14 +163,20 @@ def is_native_hdr(video: dict) -> bool:
     return _is_main10(video) and video.get("color_transfer") in _HDR_TRANSFERS
 
 
-def native_hdr_extension(source: Path) -> str:
-    _, ffprobe = _review_media_tools()
-    if not ffprobe:
-        raise ValueError("FFprobe is required to verify Kling HDR.")
-    video, _, container = _probe_movie(ffprobe, _read_local_video(source))
-    if not is_native_hdr(video):
-        raise ValueError("Kling returned no native 10-bit HDR stream for this generation.")
-    return _container_extension(container)
+def _packet_signatures(ffprobe: str, path: Path, streams: Sequence[dict]) -> list[list[tuple]]:
+    """Compare media samples and exact timing independently of container timescales."""
+    payload = json.loads(_run([ffprobe, "-v", "error", *_FORMATS, "-show_packets", "-show_data_hash", "sha256",
+        "-show_entries", "packet=stream_index,pts,dts,duration,flags,data_hash:packet_side_data", "-of", "json", str(path)], 60))
+    by_index = {stream["index"]: (_number(stream.get("time_base")), []) for stream in streams}
+    for packet in payload["packets"]:
+        entry = by_index.get(packet["stream_index"])
+        if entry is None:
+            continue
+        ticks, signatures = entry
+        timestamps = tuple(int(packet[key]) * ticks if str(packet.get(key, "")).lstrip("-").isdigit() else None
+                           for key in ("pts", "dts", "duration"))
+        signatures.append((packet["data_hash"], *timestamps, packet.get("flags"), packet.get("side_data_list")))
+    return [by_index[stream["index"]][1] for stream in streams]
 
 
 def _rec709_filter(video: dict) -> str:
@@ -227,7 +235,7 @@ def export_delivery_mov(
     sound_tracks: Sequence[Mapping[str, Any]] = (),
     preserve_hdr: bool = False,
 ) -> Path:
-    """Save a Rec.709 SDR MOV or preserve the provider's native HDR file."""
+    """Save a MOV with Rec.709 SDR or with the provider's unmodified HDR video stream."""
     source = _read_local_video(source)
     destination = Path(destination).absolute()
     if os.path.lexists(destination):
@@ -237,9 +245,8 @@ def export_delivery_mov(
     if not ffprobe:
         raise ValueError("FFprobe is required to verify the delivery MOV.")
     video, audio, source_container = _probe_movie(ffprobe, source)
-    output_format = _container_extension(source_container) if preserve_hdr else "mov"
-    if destination.suffix.lower() != "." + output_format:
-        raise ValueError(f"Video delivery output must have a .{output_format} extension.")
+    if destination.suffix.lower() != ".mov":
+        raise ValueError("Video delivery output must have a .mov extension.")
     if preserve_hdr and not is_native_hdr(video):
         raise ValueError("Kling returned no native 10-bit HDR stream for this generation.")
     video_copy = preserve_hdr or (_is_main10(video) and all(video.get(key) == value for key, value in _REC709.items()))
@@ -249,12 +256,15 @@ def export_delivery_mov(
     if sound_tracks and source_duration <= 0:
         raise ValueError("Kling Audio Mix requires a verified positive video duration.")
     tracks = _prepare_sound_tracks(sound_tracks, float(source_duration)) if sound_tracks else []
-    copy_original = preserve_hdr and not tracks and (include_audio is not False or not audio)
+    keep_original_audio = not tracks and (include_audio is not False or not audio)
+    copy_original = preserve_hdr and _container_extension(source_container) == "mov" and keep_original_audio
+    if preserve_hdr and not copy_original and source_container.get("nb_streams") != 1 + len(audio):
+        raise ValueError("The HDR source has extra tracks that cannot be verified in this MOV delivery.")
     if include_audio is False:
         audio = []
     sound = ["-an"]
     sound_inputs = []
-    timestamps = []
+    timestamps = ["-copyts", "-avoid_negative_ts", "disabled"] if preserve_hdr else []
     if tracks:
         for track in tracks:
             sound_inputs.extend(["-protocol_whitelist", "file,pipe", "-i", track["path"]])
@@ -267,19 +277,16 @@ def export_delivery_mov(
         timestamps = ["-copyts", "-avoid_negative_ts", "disabled", "-movie_timescale", "48000"]
         sound = ["-map", "[mixed_audio]", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"]
     elif audio:
-        copy_codecs = {"aac", "alac", "mp3", "ac3", "eac3"} if output_format == "mp4" else _MOV_AUDIO_COPY_CODECS
-        copy_audio = all(track.get("codec_name") in copy_codecs for track in audio)
+        copy_audio = preserve_hdr or all(track.get("codec_name") in _MOV_AUDIO_COPY_CODECS for track in audio)
         sound = ["-map", "0:a?", "-c:a", "copy"] if copy_audio else ["-map", "0:a?", "-c:a", "aac", "-b:a", "256k"]
     color = [] if preserve_hdr else [item for key, flag in _COLOR_FLAGS.items() for item in (flag, _REC709[key])]
     hdr = video.get("color_transfer") in _HDR_TRANSFERS
-    mux = ["-movflags", "+faststart+write_colr"]
+    mux = ["-movflags", "+faststart+write_colr", "-brand", "qt  "]
     if preserve_hdr:
-        if (tag := video.get("codec_tag_string")) in ("hvc1", "hev1"):
-            mux.extend(["-tag:v", tag])
-        if re.fullmatch(r"[A-Za-z0-9 ]{4}", brand := source_container.get("tags", {}).get("major_brand", "")):
-            mux.extend(["-brand", brand])
+        mux.extend(["-tag:v", video["codec_tag_string"], "-video_track_timescale",
+                    str(_number(video.get("time_base")).denominator)])
     else:
-        mux.extend(["-tag:v", "hvc1", "-brand", "qt  "])
+        mux.extend(["-tag:v", "hvc1"])
     options = ["-c:v", "copy"] if video_copy else [
         "-c:v", "libx265", "-preset", "fast", "-crf", "16", "-profile:v", "main10",
         "-pix_fmt", "yuv420p10le", "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux",
@@ -287,7 +294,7 @@ def export_delivery_mov(
         "log-level=error:pools=2:frame-threads=2:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited",
     ]
     with TemporaryDirectory(dir=destination.parent, prefix=".hmb-kling-media-") as temporary:
-        staged = Path(temporary) / ("master." + output_format)
+        staged = Path(temporary) / "master.mov"
         if copy_original:
             shutil.copyfile(source, staged)
         else:
@@ -295,17 +302,24 @@ def export_delivery_mov(
             _run([ffmpeg, "-hide_banner", "-nostdin",
                 "-v", "error", "-xerror", "-n", *_FORMATS, "-noautorotate", "-i", str(source), *sound_inputs,
                 "-map", f"0:{video['index']}", *sound, *timestamps, "-map_metadata", "0", "-map_chapters", "0",
-                *options, *color, *mux, "-f", output_format, str(staged)], 600)
+                *options, *color, *mux, "-f", "mov", str(staged)], 600)
         result, result_audio, container = _probe_movie(ffprobe, staged)
         expected_size = video["width"], video["height"]
         source_rate, result_rate = (_number(track.get("avg_frame_rate")) for track in (video, result))
         result_duration = _video_duration(result, container)
         source_frames, result_frames = (track.get("nb_frames") for track in (video, result))
         if preserve_hdr:
-            compatible = (is_native_hdr(result) and _container_extension(container) == output_format
-                          and result.get("codec_tag_string") == video.get("codec_tag_string")
-                          and all(result.get(key) == video.get(key) for key in _COLOR_FLAGS)
+            compatible = (is_native_hdr(result) and _container_extension(container) == "mov"
+                          and all(result.get(key) == video.get(key) for key in _HDR_VIDEO_FIELDS)
+                          and result.get("side_data_list") == video.get("side_data_list")
                           and _hdr_metadata(ffprobe, staged, result) == _hdr_metadata(ffprobe, source, video))
+            if compatible and not copy_original:
+                kept_audio = audio if keep_original_audio else []
+                checked_audio = result_audio if keep_original_audio else []
+                compatible = ([[track.get(key) for key in _AUDIO_FIELDS] for track in kept_audio]
+                              == [[track.get(key) for key in _AUDIO_FIELDS] for track in checked_audio]
+                              and _packet_signatures(ffprobe, source, [video, *kept_audio])
+                              == _packet_signatures(ffprobe, staged, [result, *checked_audio]))
         else:
             compatible = is_delivery_mov(result, container) and not (hdr and any(_hdr_metadata(ffprobe, staged, result)))
         if (not compatible

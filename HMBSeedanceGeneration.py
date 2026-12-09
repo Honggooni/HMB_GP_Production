@@ -4383,7 +4383,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             ))
             ParameterString(
                 name="kling_dynamic_range", default_value=KLING_4_DEFAULT_DYNAMIC_RANGE, hide=True,
-                tooltip="HDR preserves the original Kling format at 1080p or 4K. SDR saves a Rec.709 Main 10 MOV.",
+                tooltip="1080p or 4K HDR copies the native Kling video into MOV without re-encoding. SDR saves a Rec.709 Main 10 MOV.",
                 allowed_modes={ParameterMode.PROPERTY}, traits={Options(choices=["sdr", "hdr"])},
                 ui_options={"display_name": "Dynamic Range"},
             )
@@ -14364,10 +14364,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     async def _publish_kling_mov(self, raw: Path, destination: Any, *, include_audio: bool,
                                  sound_tracks: list[dict[str, Any]] | tuple = (), preserve_hdr: bool = False) -> tuple[File, str]:
-        from _hmb_kling_publication_media import export_kling_mov, native_hdr_extension
+        from _hmb_kling_publication_media import export_kling_mov
 
         policy = self._output_destination_policy(destination)
-        extension = await self._run_blocking_generation_stage(native_hdr_extension, raw) if preserve_hdr else DELIVERY_MOV_FORMAT
+        extension = DELIVERY_MOV_FORMAT
         for candidate, macro_index in self._writable_output_candidates(destination, extension):
             if policy is ExistingFilePolicy.CREATE_NEW and candidate.exists():
                 continue
