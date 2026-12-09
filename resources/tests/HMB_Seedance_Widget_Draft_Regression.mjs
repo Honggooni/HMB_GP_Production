@@ -354,7 +354,7 @@ try {
     const result = await page.evaluate(async () => {
       const f = createFixture(); const nativeTimeout = window.setTimeout; let timeout;
       window.setTimeout = (callback, delay, ...args) => {
-        if (delay === widget.HMB_SEEDANCE_PREVIEW_ACTION_WATCHDOG_MS) { timeout = callback; return 0; }
+        if (delay === 15_000) { timeout = callback; return 0; }
         return nativeTimeout(callback, delay, ...args);
       };
       try {
