@@ -80,36 +80,29 @@ async def exercise(engine, directory):
 
     original_image = fixture_image((40, 110, 180))
     additional_images = (fixture_image((190, 70, 30)), fixture_image((20, 150, 92)))
-    raw_capabilities = {
-        "schema": protocol.CAPABILITIES_SCHEMA, "version": 1, "enabled": True,
+    nano_id, seedream_id = protocol.NANO_BANANA_3_ID, "doubao-seedream-5-5-261028"
+    nano_key, seedream_key = f"google/{nano_id}", f"volcengine_ark/{seedream_id}"
+    common_profile = {"enabled": True, "credential_ready": True, "tasks": ["text-to-image", "image-to-image"],
+        "output_formats": ["png"], "max_reference_images": 4, "max_reference_bytes": 1048576}
+    nano = dict(common_profile, provider="google", model_id=nano_id, display_name="nano banana3",
+        image_sizes=["1K", "2K", "4K"], aspect_ratios=["1:1", "16:9", "4:3"],
+        provider_request_contract=protocol.GOOGLE_NATIVE_CONTRACT,
+        native_contract={"output_formats": ["native"],
+            "defaults": {"task": "text-to-image", "ratio": "1:1", "image_size": "1K", "output_format": "native"},
+            "option_schema": {"schema": protocol.OPTION_SCHEMA, "revision": "nano3-host-v1", "properties": {
+                "use_google_search": {"type": "boolean", "default": False},
+                "use_google_image_search": {"type": "boolean", "default": False},
+            }},
+            "max_reference_image_bytes": 1048576, "max_reference_bytes": 1048576, "max_result_images": 32})
+    seedream = dict(common_profile, provider="volcengine_ark", model_id=seedream_id, display_name="Seedream 5.5",
+        image_sizes=["1K", "1.5K", "2K"], aspect_ratios=["1:1", "16:9", "9:16"],
+        defaults={"task": "text-to-image", "ratio": "16:9", "image_size": "2K", "output_format": "png"},
+        option_schema={"schema": protocol.OPTION_SCHEMA, "revision": "seedream-host-v1", "properties": {
+            "watermark": {"type": "boolean", "default": True},
+        }})
+    caps = protocol.parse_capabilities({"schema": protocol.CAPABILITIES_SCHEMA, "version": 1, "enabled": True,
         "persistence_scope": "personal_local", "client_request_lookup": True,
-        "models": [{"provider": "google", "model_id": "gemini-3-pro-image",
-                    "display_name": "Nano Banana Pro", "enabled": True, "credential_ready": True,
-                    "tasks": ["text-to-image", "image-to-image"], "aspect_ratios": ["1:1", "16:9", "4:3"],
-                    "image_sizes": ["1K", "2K", "4K"], "output_formats": ["png"],
-                    "max_reference_images": 4, "max_reference_bytes": 1048576,
-                    "defaults": {"task": "text-to-image", "ratio": "1:1", "image_size": "1K", "output_format": "png"},
-                    "option_schema": {"schema": "hmb-image-model-options-v1", "revision": "pro-host-v1", "properties": {
-                        "temperature": {"type": "number", "default": 1.0, "minimum": 0, "maximum": 2},
-                        "top_p": {"type": "number", "default": 0.95, "minimum": 0, "maximum": 1},
-                        "use_google_search": {"type": "boolean", "default": False},
-                    }}}],
-    }
-    nb2 = deepcopy(raw_capabilities["models"][0])
-    nb2.update(model_id="gemini-3.1-flash-image", display_name="Nano Banana 2",
-               image_sizes=["512", "1K", "2K", "4K"], aspect_ratios=["1:1", "16:9", "1:8"])
-    nb2["defaults"].update(image_size="512", ratio="16:9")
-    nb2["option_schema"]["revision"] = "nb2-host-v1"
-    nb2["option_schema"]["properties"]["use_google_image_search"] = {"type": "boolean", "default": False}
-    raw_capabilities["models"].append(nb2)
-    for model in raw_capabilities['models']:
-        model['provider_request_contract'] = protocol.GOOGLE_NATIVE_CONTRACT
-        model['native_contract'] = {'output_formats': ['native'],
-            'defaults': {**model['defaults'], 'output_format': 'native'},
-            'option_schema': deepcopy(model['option_schema']),
-            'max_reference_image_bytes': 7 * 1024 * 1024,
-            'max_reference_bytes': model['max_reference_bytes'], 'max_result_images': 32}
-    caps = protocol.parse_capabilities(raw_capabilities)
+        "models": [seedream], "additional_models": [nano]})
     records, creates, refreshes, downloads = {}, [], [], []
     images_by_job = {}
     create_started, release_create = Event(), Event()
@@ -163,7 +156,8 @@ async def exercise(engine, directory):
                    "model": invocation.model_id, "client_request_id": invocation.client_request_id,
                    "persistence_scope": "personal_local", "publish_to_reviews": False,
                    "result": results[0], "results": results}
-            job["provider_request_contract"] = payload["provider_request_contract"]
+            if "provider_request_contract" in payload:
+                job["provider_request_contract"] = payload["provider_request_contract"]
             records[job["job_id"]] = deepcopy(job)
             images_by_job[job["job_id"]] = images
             return deepcopy(job)
@@ -329,6 +323,7 @@ async def exercise(engine, directory):
             node = engine.node_manager.get_node_by_name(created.node_name)
             if slot == 1:
                 check_generate_button(node, "new_blank")
+                assert node.get_parameter_value("image_model") == "nano banana3"
                 saved_port = "model_option__ef0464c2349976ded3615dc4"
                 assert all(parameter.name != saved_port for parameter in node.parameters)
                 send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=saved_port,
@@ -348,16 +343,15 @@ async def exercise(engine, directory):
             node.set_parameter_value("output_file", str(directory / f"personal-{slot}.png"), initial_setup=True)
             node.set_parameter_value("image_size", "4K")
             node.set_parameter_value("ratio", "4:3")
-            option(node, "temperature", slot / 10, write=True)
-            option(node, "top_p", 0.0, write=True)
-            node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-            node.set_parameter_value("image_size", "512")
-            node.set_parameter_value("ratio", "1:8")
-            node.set_parameter_value("auto_image_resize", False)
-            option(node, "temperature", 1.0 + slot / 10, write=True)
+            option(node, "use_google_search", True, write=True)
             option(node, "use_google_image_search", slot % 2 == 0, write=True)
+            node.set_parameter_value("model_id", seedream_key)
+            node.set_parameter_value("image_size", "1.5K")
+            node.set_parameter_value("ratio", "9:16")
+            node.set_parameter_value("auto_image_resize", False)
+            option(node, "watermark", slot % 2 == 0, write=True)
             if slot % 2:
-                node.set_parameter_value("model_id", "google/gemini-3-pro-image")
+                node.set_parameter_value("model_id", nano_key)
             if slot == 1:
                 check_generate_button(node, "new_ready")
                 click_generate(node)
@@ -369,6 +363,7 @@ async def exercise(engine, directory):
             else:
                 await node.aprocess()
             assert len(creates) == slot, node.parameter_output_values.get("result_details")
+            assert creates[-1]["model"] == (nano_id if slot % 2 else seedream_id)
             checkpoint = node._checkpoint()
             path = Path(checkpoint["saved_path"])
             task_id = checkpoint["task_id"]
@@ -437,16 +432,15 @@ async def exercise(engine, directory):
             # Later authoring/model edits legitimately invalidate SDK status.
             assert assert_output(node, Path(path), task_id) == original
             assert_gallery(node, busy=False, paths=[path])
-            node.set_parameter_value("model_id", "google/gemini-3-pro-image")
+            node.set_parameter_value("model_id", nano_key)
             assert node.get_parameter_value("image_size") == "4K"
             assert node.get_parameter_value("ratio") == "4:3"
-            assert option(node, "temperature") == slot / 10
-            assert option(node, "top_p") == 0.0
-            node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-            assert node.get_parameter_value("image_size") == "512"
-            assert node.get_parameter_value("ratio") == "1:8"
-            assert option(node, "temperature") == 1.0 + slot / 10
+            assert option(node, "use_google_search") is True
             assert option(node, "use_google_image_search") is (slot % 2 == 0)
+            node.set_parameter_value("model_id", seedream_key)
+            assert node.get_parameter_value("image_size") == "1.5K"
+            assert node.get_parameter_value("ratio") == "9:16"
+            assert option(node, "watermark") is (slot % 2 == 0)
             assert node.get_parameter_value("auto_image_resize") is False
             node.set_parameter_value("model_id", model_id)
             assert node.get_parameter_value("image_model_settings") == model_settings
