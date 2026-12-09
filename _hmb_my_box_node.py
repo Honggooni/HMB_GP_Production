@@ -568,26 +568,29 @@ class MyBoxController:
         if (cp.get("draft_source_task_id") and not cp.get("request_fingerprint")
                 and _has_stock_draft_source(cp.get("draft_source", {}))):
             # An adopted child has no local request snapshot. Its authenticated
-            # original determines the extension, including after pending recovery.
+            # original determines the transport format, including during recovery.
             data, output_format = await asyncio.to_thread(broker.download_stock_final_result,
                 job, is_alive=is_alive, timeout=300)
             if not m._video_container_matches_format(data, output_format):
                 raise ValueError("The existing private Stock Final container does not match its original format.")
-            cp = {**cp, "output_format": output_format,
-                "output_file": str(Path(cp["output_file"]).with_suffix("." + output_format))}
+            cp = {**cp, "output_format": output_format}
         else:
             data = await asyncio.to_thread(broker.download_result, job, is_alive=is_alive, timeout=300)
         self._guard(epoch, origin)
         self._status("verifying", job["job_id"])
-        destination = m._SeedanceDraftOutputDestination(cp["output_file"])
-        digest = hashlib.sha256(data).hexdigest()
+        output_path = Path(cp["output_file"]).with_suffix("." + m.DELIVERY_MOV_FORMAT)
+        destination = m._SeedanceDraftOutputDestination(str(output_path))
         def same_file() -> bool:
-            path = Path(cp["output_file"])
-            return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+            if cp["output_format"] != m.DELIVERY_MOV_FORMAT or not output_path.is_file():
+                return False
+            with output_path.open("rb") as saved_video:
+                return hashlib.file_digest(saved_video, "sha256").digest() == hashlib.sha256(data).digest()
         if await asyncio.to_thread(same_file):
-            saved = m.File(cp["output_file"])
+            saved = m.File(str(output_path))
         else:
-            publication = asyncio.create_task(node._atomic_publish_completed_video(destination, data, cp["output_format"]))
+            publication = asyncio.create_task(node._atomic_publish_completed_video(
+                destination, data, cp["output_format"], preserve_private_original=True,
+            ))
             while True:
                 try:
                     saved = await asyncio.shield(publication)
@@ -599,6 +602,10 @@ class MyBoxController:
                     if publication.done() and publication.cancelled():
                         raise
         path = str(saved.location)
+        def saved_digest() -> str:
+            with Path(path).open("rb") as saved_video:
+                return hashlib.file_digest(saved_video, "sha256").hexdigest()
+        digest = await asyncio.to_thread(saved_digest)
         cp = {**cp, "stage": "local_succeeded", "status": "completed", "output_file": path, "saved_file_sha256": digest}
         quality = "480p" if cp.get("draft_preview") else cp.get("draft_final_resolution")
         if quality:
@@ -617,7 +624,7 @@ class MyBoxController:
         self._guard(epoch, origin)
         with suppress(Exception):
             self._status("succeeded", cp["job_id"], successful=True,
-                details=f"SUCCESS: My Box task {cp['job_id']} completed.\nSaved {cp['output_format'].upper()}: {path}")
+                details=f"SUCCESS: My Box task {cp['job_id']} completed.\nSaved MOV: {path}")
         return await self._publish_frame(cp, broker, job, epoch=epoch, origin=origin)
 
     def _publish_local(self, cp: dict[str, Any]) -> None:
@@ -1153,9 +1160,10 @@ class MyBoxController:
                         queue_admission=self._capabilities._queue_admission)
                     if frozen_destination is None:
                         frozen_destination = self.node._build_generation_output_destination(draft=True).resolve()
-                    base_path = self.node._normalized_video_output_path(frozen_destination, params["output_format"])
-                    path = str(base_path.with_name(base_path.stem + "-mybox-" + client_id + "." + params["output_format"]))
-                    self.node._preflight_output_destination(_host(self.node)._SeedanceDraftOutputDestination(path), params["output_format"])
+                    host = _host(self.node)
+                    base_path = self.node._normalized_video_output_path(frozen_destination, host.DELIVERY_MOV_FORMAT)
+                    path = str(base_path.with_name(base_path.stem + "-mybox-" + client_id + base_path.suffix))
+                    self.node._preflight_output_destination(host._SeedanceDraftOutputDestination(path), host.DELIVERY_MOV_FORMAT)
                     cp = {"schema": CHECKPOINT_SCHEMA, "version": 1, "journal_id": self._owner_journal_id, "revision": cp.get("revision", 0), "selection": selection,
                         "broker_server_url": origin, "client_request_id": client_id, "job_id": "", "stage": "prepared", "status": "submitting",
                         "model_id": params["model_id"], "task": params["task"], "output_format": params["output_format"], "output_file": path,

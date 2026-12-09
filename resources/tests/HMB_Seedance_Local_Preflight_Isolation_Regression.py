@@ -24,7 +24,8 @@ def picker_preparing():
 def node(error=None, *, existing=False):
     value = t.HMBSeedanceGeneration.__new__(t.HMBSeedanceGeneration)
     value.name = 'Preflight isolated shot'
-    value.parameter_values = {}
+    value.parameter_values = {'model_id': t.MODEL_NAME_SEEDANCE_2_5}
+    value.parameters = {}
     value.get_parameter_value = value.parameter_values.get
     from _hmb_seedance_shot_code_fixture import set_test_shot_code
     set_test_shot_code(value, t)
@@ -72,7 +73,8 @@ class LocalPreflightTests(unittest.TestCase):
         edge = SimpleNamespace(target_node=value, source_node=source, source_parameter=SimpleNamespace(name='SHOT_ASSET_OUT'))
         dag = {}
         graph = SimpleNamespace(incoming_index={value.name: {t.SHOT_ASSET_INPUT_PARAMETER: [1]}}, connections={1: edge})
-        flow = SimpleNamespace(flows=SimpleNamespace(connections=graph, global_dag_builder=SimpleNamespace(node_to_reference=dag)))
+        flow = SimpleNamespace(closed=False, objects={value.name: value},
+            flows=SimpleNamespace(connections=graph, global_dag_builder=SimpleNamespace(node_to_reference=dag)))
         with (mock.patch.object(t.HMBSeedanceGeneration, 'workflow', flow, create=True),
               mock.patch.object(t.SuccessFailureNode, 'validate_before_workflow_run', return_value=None, create=True)):
             value.validate_before_workflow_run()
@@ -279,8 +281,10 @@ class LocalPreflightTests(unittest.TestCase):
 
     def test_resume_input_still_bypasses_model_submission_admission(self):
         value = node()
-        value._get_parameters_for_start_validation.return_value = {'resume_generation_id': 'job-existing'}
-        self.assertEqual(value._validate_local_render_preflight(), {'resume_generation_id': 'job-existing'})
+        frozen = {'resume_generation_id': 'job-existing', 'model_id': t.SEEDANCE_2_5_MODEL_ID}
+        value.parameter_values['resume_generation_id'] = 'job-existing'
+        value._get_parameters_for_start_validation.return_value = frozen
+        self.assertEqual(value._validate_local_render_preflight(), frozen)
         value._validate_broker_model.assert_not_called()
 
 if __name__ == '__main__':

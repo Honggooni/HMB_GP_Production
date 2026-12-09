@@ -849,7 +849,7 @@ class DraftTests(unittest.TestCase):
                 self.assertEqual(len(node.bridge.posts), 1)
                 self.assertEqual(node.bridge.posts[0].get("output_format", "mp4"), expected)
                 self.assertEqual(node.saved[0][2]["output_format"], expected)
-                self.assertTrue(node.saved[0][1].endswith("."+expected))
+                self.assertTrue(node.saved[0][1].endswith(".mov"))
                 self.assertEqual(node._generation_recovery_state()["output_format"], expected)
                 self.assertEqual(node._generation_recovery_state()["output_file"], node.saved[0][1])
                 self.assertTrue(build.called)

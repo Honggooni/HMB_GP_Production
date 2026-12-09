@@ -6,7 +6,6 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -160,14 +159,6 @@ def is_native_hdr(video: dict) -> bool:
     return _is_main10(video) and video.get("color_transfer") in _HDR_TRANSFERS
 
 
-def native_hdr_extension(source: Path) -> str:
-    _, ffprobe = _review_media_tools()
-    video, _, container = _probe_movie(ffprobe, _read_local_video(source))
-    if not is_native_hdr(video):
-        raise ValueError("Kling returned no native 10-bit HDR stream for this generation.")
-    return _container_extension(container)
-
-
 def _rec709_filter(video: dict) -> str:
     hdr = video.get("color_transfer") in _HDR_TRANSFERS
     if not any(video.get(key) not in _UNKNOWN and video.get(key) != value for key, value in _REC709.items()):
@@ -195,12 +186,31 @@ def _rotation(video: dict) -> int:
                  if "rotation" in item), 0)
 
 
+def remux_private_video_to_mov(source: Path, destination: Path) -> None:
+    """Repackage a private provider original without changing its video or audio."""
+    ffmpeg, ffprobe = _review_media_tools()
+    if not ffprobe:
+        raise ValueError("FFprobe is required to verify the private delivery MOV.")
+    video, audio, _ = _probe_movie(ffprobe, source)
+    _run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-n", *_FORMATS,
+          "-i", str(source), "-map", f"0:{video['index']}", "-map", "0:a?", "-c", "copy",
+          "-movflags", "+faststart+write_colr", "-brand", "qt  ", "-f", "mov", str(destination)], 600)
+    result, result_audio, container = _probe_movie(ffprobe, destination)
+    video_fields = (*_COLOR_FLAGS, "codec_name", "profile", "pix_fmt", "width", "height", "nb_frames")
+    if (_container_extension(container) != "mov"
+            or any(video.get(key) != result.get(key) for key in video_fields)
+            or _rotation(result) != _rotation(video)
+            or [track.get("codec_name") for track in result_audio] != [track.get("codec_name") for track in audio]
+            or (is_native_hdr(video) and _hdr_metadata(ffprobe, destination, result) != _hdr_metadata(ffprobe, source, video))):
+        raise ValueError("The private delivery MOV did not preserve the provider's media properties.")
+
+
 def export_delivery_mov(
     source: Path, destination: Path, *, include_audio: bool | None = None,
     sound_tracks: Sequence[Mapping[str, Any]] = (),
     preserve_hdr: bool = False,
 ) -> Path:
-    """Save the standard SDR MOV or preserve Kling's native HDR video stream."""
+    """Save a delivery MOV with either Rec.709 SDR or the original HDR stream."""
     source = _read_local_video(source)
     destination = Path(destination).absolute()
     if os.path.lexists(destination):
@@ -210,9 +220,8 @@ def export_delivery_mov(
     if not ffprobe:
         raise ValueError("FFprobe is required to verify the delivery MOV.")
     video, audio, source_container = _probe_movie(ffprobe, source)
-    output_format = _container_extension(source_container) if preserve_hdr else "mov"
-    if destination.suffix.lower() != "." + output_format:
-        raise ValueError(f"Video delivery output must have a .{output_format} extension.")
+    if destination.suffix.lower() != ".mov":
+        raise ValueError("Video delivery output must have a .mov extension.")
     if preserve_hdr and not is_native_hdr(video):
         raise ValueError("Kling returned no native 10-bit HDR stream for this generation.")
     video_copy = preserve_hdr or (_is_main10(video) and all(video.get(key) == value for key, value in _REC709.items()))
@@ -239,19 +248,11 @@ def export_delivery_mov(
         timestamps = ["-copyts", "-avoid_negative_ts", "disabled", "-movie_timescale", "48000"]
         sound = ["-map", "[mixed_audio]", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"]
     elif audio:
-        copy_codecs = {"aac", "alac", "mp3", "ac3", "eac3"} if output_format == "mp4" else _MOV_AUDIO_COPY_CODECS
-        copy_audio = all(track.get("codec_name") in copy_codecs for track in audio)
+        copy_audio = all(track.get("codec_name") in _MOV_AUDIO_COPY_CODECS for track in audio)
         sound = ["-map", "0:a?", "-c:a", "copy"] if copy_audio else ["-map", "0:a?", "-c:a", "aac", "-b:a", "256k"]
     color = [] if preserve_hdr else [item for key, flag in _COLOR_FLAGS.items() for item in (flag, _REC709[key])]
     hdr = video.get("color_transfer") in _HDR_TRANSFERS
-    mux = ["-movflags", "+faststart+write_colr"]
-    if preserve_hdr:
-        if (tag := video.get("codec_tag_string")) in ("hvc1", "hev1"):
-            mux.extend(["-tag:v", tag])
-        if re.fullmatch(r"[A-Za-z0-9 ]{4}", brand := source_container.get("tags", {}).get("major_brand", "")):
-            mux.extend(["-brand", brand])
-    else:
-        mux.extend(["-tag:v", "hvc1", "-brand", "qt  "])
+    mux = ["-movflags", "+faststart+write_colr", "-tag:v", "hvc1", "-brand", "qt  "]
     options = ["-c:v", "copy"] if video_copy else [
         "-c:v", "libx265", "-preset", "fast", "-crf", "16", "-profile:v", "main10",
         "-pix_fmt", "yuv420p10le", "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux",
@@ -259,19 +260,20 @@ def export_delivery_mov(
         "log-level=error:pools=2:frame-threads=2:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited",
     ]
     with TemporaryDirectory(dir=destination.parent, prefix=".hmb-kling-media-") as temporary:
-        staged = Path(temporary) / ("master." + output_format)
+        staged = Path(temporary) / "master.mov"
         ffmpeg = review_ffmpeg if video_copy and not tracks else _find_ffmpeg()
         _run([ffmpeg, "-hide_banner", "-nostdin",
             "-v", "error", "-xerror", "-n", *_FORMATS, "-noautorotate", "-i", str(source), *sound_inputs,
             "-map", f"0:{video['index']}", *sound, *timestamps, "-map_metadata", "0", "-map_chapters", "0",
-            *options, *color, *mux, "-f", output_format, str(staged)], 600)
+            *options, *color, *mux, "-f", "mov", str(staged)], 600)
         result, result_audio, container = _probe_movie(ffprobe, staged)
         expected_size = video["width"], video["height"]
         source_rate, result_rate = (_number(track.get("avg_frame_rate")) for track in (video, result))
         result_duration = _video_duration(result, container)
         source_frames, result_frames = (track.get("nb_frames") for track in (video, result))
         if preserve_hdr:
-            compatible = (is_native_hdr(result) and _container_extension(container) == output_format
+            compatible = (is_native_hdr(result) and _container_extension(container) == "mov"
+                          and result.get("codec_tag_string") == "hvc1"
                           and all(result.get(key) == video.get(key) for key in _COLOR_FLAGS)
                           and _hdr_metadata(ffprobe, staged, result) == _hdr_metadata(ffprobe, source, video))
         else:

@@ -108,6 +108,8 @@ def make_node(name, bridge):
     node = object.__new__(LiveRetrieveNode)
     node.name = name
     node.bridge = bridge
+    node.parameter_values = {}
+    node.parameters = {}
     node._hmb_node_deleted = False
     node._generation_refresh_lock = threading.Lock()
     node._generation_refresh_running = False
@@ -259,6 +261,7 @@ sync_node = SimpleNamespace(
     },
     _hmb_available_seedance_shot_catalog=lambda _snapshot: {},
     _draft_ui_state=lambda: target._seedance_draft_ui_value(),
+    _update_last_frame_visibility=lambda _draft_state: None,
     get_parameter_value=lambda name: sync_values.get(name),
     _set_shot_value=sync_setter,
     publish_update_to_parameter=sync_publisher,
@@ -349,7 +352,7 @@ try:
         assert accepted_ack.altered_workflow_state is False
         assert "scheduled" in accepted_ack.details
         assert time.monotonic() - started_at < 0.25
-        assert bridge.started.wait(1.0), "existing-job refresh did not start"
+        assert bridge.started.wait(1.0), f"existing-job refresh did not start: {node.status_publications}"
 
         # Retained preview state stays engine-owned; only blocking provider I/O
         # is in the asyncio.to_thread worker.

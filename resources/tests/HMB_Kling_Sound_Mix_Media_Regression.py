@@ -131,16 +131,28 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
                 self.assertGreater(differences, 10)
                 self.assertEqual(source.read_bytes(), original)
 
-                native = self.work / f"{transfer}-native.mp4"
-                self.assertEqual(media.native_hdr_extension(source), "mp4")
+                native = self.work / f"{transfer}-native.mov"
                 media.export_delivery_mov(source, native, preserve_hdr=True)
                 native_video, _, native_container = media._probe_movie(self.ffprobe, native)
                 self.assertTrue(media.is_native_hdr(native_video))
-                self.assertEqual(media._container_extension(native_container), "mp4")
+                self.assertEqual(media._container_extension(native_container), "mov")
+                self.assertEqual(native_video["codec_tag_string"], "hvc1")
                 self.assertEqual(native_video["color_transfer"], transfer)
                 source_digest, native_digest = [self.run_ffmpeg("-i", str(path), "-map", "0:v:0", "-c:v", "copy",
                     "-f", "streamhash", "-") for path in (source, native)]
                 self.assertEqual(source_digest, native_digest)
+                source_frames, native_frames = [self.run_ffmpeg("-i", str(path), "-map", "0:v:0",
+                    "-pix_fmt", "yuv420p10le", "-threads", "1", "-f", "streamhash", "-") for path in (source, native)]
+                self.assertEqual(source_frames, native_frames)
+
+                private_mov = self.work / f"{transfer}-private.mov"
+                media.remux_private_video_to_mov(source, private_mov)
+                private_video, _, private_container = media._probe_movie(self.ffprobe, private_mov)
+                self.assertEqual(media._container_extension(private_container), "mov")
+                self.assertEqual({key: fixture[key] for key in media._COLOR_FLAGS},
+                                 {key: private_video[key] for key in media._COLOR_FLAGS})
+                self.assertEqual(source_digest, self.run_ffmpeg("-i", str(private_mov), "-map", "0:v:0",
+                    "-c:v", "copy", "-f", "streamhash", "-"))
                 review = media.build_publication_media(native, self.work / f"{transfer}-review")
                 proxy, _, _ = media._probe_movie(self.ffprobe, review["preview"])
                 self.assertEqual(proxy["color_transfer"], "bt709")

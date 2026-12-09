@@ -117,6 +117,8 @@ def make_generator(source, number: int = 1):
     node._hmb_draft_final_context = None
     node._hmb_draft_controls_syncing = False
     node._hmb_draft_pending_source = {}
+    node._hmb_model_reset_request = None
+    node.parameters = {}
     node._detached_submission_tasks = set()
     # This fixture deliberately bypasses the native constructor. Preserve its
     # preparation-local upload ownership fields without mocking the lease code.

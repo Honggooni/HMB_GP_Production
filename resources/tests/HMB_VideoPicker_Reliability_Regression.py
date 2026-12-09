@@ -693,6 +693,7 @@ assert registered_widgets == {
     "HMBImageAssetLibraryWidget",
     "HMBImageAssetThumbnailPatchBridgeWidget",
     "HMBImageGenerationWidget",
+    "HMBImageLoaderWidget",
     "HMBPromptLibraryScopedBindingWidget",
     "HMBSeedanceGenerationWidget",
     "HMBSoundLibraryWidget",
@@ -793,7 +794,7 @@ assert 'state.ui.language = uiLanguage(state) === "ko" ? "en" : "ko";' in prompt
 assert prompt_widget_source.count("remount();") == 1  # Initial mount only.
 assert prompt_widget_source.count("remount(null, !hadUncommittedText, publisherChanged);") == 1
 assert "hmbCommitLocalPromptStructure(container, props, state, remount)" in prompt_widget_source
-assert "if (currentValue === nextValue && !disabledChanged) {" in prompt_widget_source
+assert "if (!disabledChanged && hmbPromptCanonicalStatesEqual(normalizedCurrentState, normalizedNextState)) {" in prompt_widget_source
 assert "if (dirtyText.length || shouldRepublishRevisionMerge) {" in prompt_widget_source
 assert 'pending_action: "read_scene"' not in widget_source
 assert 'pending_action: "run_video"' not in widget_source

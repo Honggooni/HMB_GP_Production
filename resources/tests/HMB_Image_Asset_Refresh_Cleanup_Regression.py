@@ -958,8 +958,8 @@ class RefreshCleanupRegression(unittest.TestCase):
         self.assertEqual(completed["assets"], before["assets"])
         self.assertEqual(completed["shot_routing"], before["shot_routing"])
 
-    def test_deserialize_and_root_change_clear_private_and_public_confirmation(self):
-        for lifecycle in ("deserialize", "root-change"):
+    def test_deserialize_and_catalog_retry_clear_private_and_public_confirmation(self):
+        for lifecycle in ("deserialize", "catalog-retry"):
             with self.subTest(lifecycle=lifecycle):
                 node, live, _ = self.refresh_node()
                 live["state"]["asset_cleanup_request"] = {"request_id": node._hmb_refresh_authority["request_id"]}
@@ -970,9 +970,10 @@ class RefreshCleanupRegression(unittest.TestCase):
                     return candidate
 
                 node._schedule_catalog_scan = capture
-                if lifecycle == "root-change":
-                    node._schedule_catalog_root_change(self.root.parent.as_posix())
+                if lifecycle == "catalog-retry":
+                    node._retry_catalog_scan()
                 else:
+                    node.parameters = {}
                     node._ensure_parameters = lambda: None
                     node._schedule_post_hydration_shot_reconcile = lambda: None
                     with patch.object(library.DataNode, "after_deserialize", create=True), patch.object(

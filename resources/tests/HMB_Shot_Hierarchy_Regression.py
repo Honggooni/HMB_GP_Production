@@ -7,6 +7,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest import mock
 from uuid import uuid4
@@ -199,13 +200,19 @@ renamed = routing.apply_shot_hierarchy_edit(local, request(local, renamed_rows))
 assert renamed['shot_routing']['shots'][0]['name'] == 'renamed_local_shot'
 assert renamed['shot_routing']['shots'][0]['shot_uuid'] == manual_slot
 assert renamed['shot_routing']['shots'][0]['selected_source_uids'] == local['shot_routing']['shots'][0]['selected_source_uids']
-unselected_catalog = dict(renamed, projects=[dict(project_id='fixture', project_uid='fixture-project',
-    name='fixture', path='C:/fixture/project/Ai_Ct_image/project')])
-synthetic_scan = dict(project_root='C:/fixture/project/Ai_Ct_image/project', project_id='fixture',
-    project_uid='fixture-project', project_cache_uid='', manifest_signature='', folder_signature='',
-    folders=[], assets=[], warnings=[])
-with mock.patch.object(image, '_adopt_shared_catalog_snapshot', return_value=None), mock.patch.object(image, '_scan_project_assets', return_value=synthetic_scan):
-    selected_project = image._select_catalog_project(unselected_catalog, synthetic_scan['project_root'])
+with tempfile.TemporaryDirectory(prefix='hmb-shot-hierarchy-') as directory:
+    projects = Path(directory).resolve()
+    project_root = projects / 'superwings12' / 'Ai_Ct_image'
+    project_root.mkdir(parents=True)
+    unselected_catalog = dict(renamed, catalog_root=projects.as_posix(), projects=[dict(
+        project_id='superwings12', project_uid='fixture-project', name='superwings12', path=project_root.as_posix())])
+    synthetic_scan = dict(project_root=project_root.as_posix(), project_id='superwings12',
+        project_uid='fixture-project', project_cache_uid='', manifest_signature='', folder_signature='',
+        folders=[], assets=[], warnings=[])
+    with (mock.patch.object(image, 'PRODUCTION_PROJECTS_ROOT', projects.as_posix()),
+          mock.patch.object(image, '_adopt_shared_catalog_snapshot', return_value=None),
+          mock.patch.object(image, '_scan_project_assets', return_value=synthetic_scan)):
+        selected_project = image._select_catalog_project(unselected_catalog, synthetic_scan['project_root'])
 assert selected_project['shot_hierarchy']['project_identity'] == routing.hierarchy_project_key(selected_project)
 assert selected_project['shot_hierarchy']['members'] == renamed['shot_hierarchy']['members']
 assert selected_project['shot_routing']['shots'] == renamed['shot_routing']['shots']

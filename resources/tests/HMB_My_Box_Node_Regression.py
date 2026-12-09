@@ -234,6 +234,7 @@ class MyBoxNodeTests(unittest.TestCase):
             mock.patch.object(urllib.request.OpenerDirector,'open',forbidden),
             mock.patch.object(target._broker_transport,'_broker_load_token',forbidden),
             mock.patch.object(target._broker_config,'load_broker_base_url',side_effect=lambda:self.origin),
+            mock.patch('_hmb_kling_publication_media.remux_private_video_to_mov', side_effect=self.remux_fixture),
             mock.patch.object(target,'_validate_decodable_mp4_file',side_effect=self.verify_staged_bytes)]
         for patch in self.patches: patch.start(); self.addCleanup(patch.stop)
         logging.disable(logging.CRITICAL); self.addCleanup(logging.shutdown)
@@ -252,6 +253,10 @@ class MyBoxNodeTests(unittest.TestCase):
         self.backend=Backend(); self.decode_checks=[]; self.node=self.create('Private Only')
     def verify_staged_bytes(self, path, verifier=None):
         raw=Path(path).read_bytes(); self.assertIn(raw,(MOV,MP4)); self.decode_checks.append(str(path))
+    def remux_fixture(self, source, destination):
+        self.assertEqual(Path(source).read_bytes(), MP4)
+        self.assertEqual(Path(destination).suffix, '.mov')
+        Path(destination).write_bytes(MOV)
     def send(self, request):
         request.broadcast_result=False; result=self.engine.handle_request(request)
         self.assertTrue(result.succeeded(),str(result.result_details)); return result
@@ -591,7 +596,7 @@ class MyBoxNodeTests(unittest.TestCase):
         self.assertTrue(all(p.read_bytes()==MOV for p in paths))
         self.assertTrue(all(row['resolution']=='480p' and row['draft'] is True for row in self.backend.created))
     def test_native_output_component_preserves_named_folder_and_basename_mov_mp4(self):
-        for output_format, expected in (('mov', MOV), ('mp4', MP4)):
+        for output_format in ('mov', 'mp4'):
             with self.subTest(output_format=output_format):
                 node=self.create('Named local output '+output_format)
                 # Restore the actual installed SDK component instead of the
@@ -604,9 +609,11 @@ class MyBoxNodeTests(unittest.TestCase):
                 self.assertEqual(resolved,base)
                 with mock.patch.object(node._output_file,'build_file',wraps=node._output_file.build_file) as build:
                     self.run_node(node)
-                saved=self.assert_success(node,expected=expected)
+                saved=self.assert_success(node)
                 self.assertEqual(saved.parent,base.parent)
-                self.assertEqual(saved.name,base.stem+'-mybox-'+self.checkpoint(node)['client_request_id']+'.'+output_format)
+                cp=self.checkpoint(node)
+                self.assertEqual(cp['output_format'], output_format)
+                self.assertEqual(saved.name,base.stem+'-mybox-'+cp['client_request_id']+'.mov')
                 build.assert_called_once_with(_index=1)
                 self.assertEqual(node.get_parameter_value('output_file'),str(base))
     def test_native_output_component_reuses_situation_and_node_name(self):
@@ -780,31 +787,30 @@ class MyBoxNodeTests(unittest.TestCase):
         self.assertEqual(self.checkpoint()['stage'],'not_submitted')
         self.assertEqual(self.checkpoint()['status'],'not_submitted')
 
-    def test_private_payload_keeps_native_subtask_for_all_models_and_tasks(self):
+    def test_private_payload_keeps_native_subtask_for_all_seedance_tasks(self):
         before=self.authored()
         reference = 'https://93.184.216.34/synthetic-fixture-only/source.mp4'
         cloud = self.use_external_video_fixture(reference)
-        for model,tasks in target.MODEL_TASK_CHOICES.items():
-            for task in tasks:
-                with self.subTest(model=model,task=task):
-                    params=self.node._get_parameters()
-                    params.update(model_id=model,task=task,output_format='mov' if model==target.SEEDANCE_2_5_MODEL_ID else 'mp4',
-                        _private_source_id='',video_reference_slots=[],video_references=[reference]
-                            if task in (target.TASK_REFERENCE_TO_VIDEO,target.TASK_VIDEO_EDITING,target.TASK_VIDEO_EXTENSION) else [],
-                        reference_images=[],reference_audio=[],first_frame=None,last_frame=None)
-                    frozen=deepcopy(params)
-                    previous_count = len(cloud.uploads)
-                    controller=self.controller()
-                    payload=asyncio.run(controller._payload(params,protocol.MyBoxBroker(self.backend.bridge),SELECTION,
-                        'synthetic-task-map',epoch=controller._epoch,origin=BASE))
-                    expected=target.TASK_OMNI_REFERENCE_TYPES.get(task) if model==target.SEEDANCE_2_5_MODEL_ID else None
-                    self.assertEqual(payload.get('omni_reference_task_type'),expected)
-                    self.assertEqual(payload['hmb_generation_task'],task)
-                    self.assertEqual(params,frozen)
-                    if params['video_references']:
-                        self.assert_uploaded_video(cloud, payload, previous_count)
-                    else:
-                        self.assertEqual(len(cloud.uploads), previous_count)
+        model = target.SEEDANCE_2_5_MODEL_ID
+        for task in target.MODEL_TASK_CHOICES[model]:
+            with self.subTest(task=task):
+                params=self.node._get_parameters()
+                params.update(model_id=model,task=task,output_format='mov',
+                    _private_source_id='',video_reference_slots=[],video_references=[reference]
+                        if task in (target.TASK_REFERENCE_TO_VIDEO,target.TASK_VIDEO_EDITING,target.TASK_VIDEO_EXTENSION) else [],
+                    reference_images=[],reference_audio=[],first_frame=None,last_frame=None)
+                frozen=deepcopy(params)
+                previous_count = len(cloud.uploads)
+                controller=self.controller()
+                payload=asyncio.run(controller._payload(params,protocol.MyBoxBroker(self.backend.bridge),SELECTION,
+                    'synthetic-task-map',epoch=controller._epoch,origin=BASE))
+                self.assertEqual(payload.get('omni_reference_task_type'),target.TASK_OMNI_REFERENCE_TYPES.get(task))
+                self.assertEqual(payload['hmb_generation_task'],task)
+                self.assertEqual(params,frozen)
+                if params['video_references']:
+                    self.assert_uploaded_video(cloud, payload, previous_count)
+                else:
+                    self.assertEqual(len(cloud.uploads), previous_count)
         self.assertEqual(self.authored(),before)
     def test_save_failure_recovers_accepted_task_without_another_create(self):
         with mock.patch.object(self.node,'_atomic_publish_completed_video',new_callable=mock.AsyncMock,
@@ -1502,7 +1508,7 @@ class MyBoxNodeTests(unittest.TestCase):
                     self.assertEqual(node.get_parameter_value('model_id'), target.MODEL_NAME_SEEDANCE_2_5)
                     self.assertEqual(node._get_parameters()['draft_action'], target.DRAFT_ACTION_OFF)
                     before=self.authored(node); count=len(self.backend.created); feature_count=len(self.backend.features)
-                    asyncio.run(node._aprocess_impl()); self.assert_success(node,expected=MP4)
+                    asyncio.run(node._aprocess_impl()); self.assertEqual(self.assert_success(node).suffix, '.mov')
                     self.assertEqual(len(self.backend.created),count+1)
                     payload=self.backend.created[-1]
                     self.assertEqual(payload['model'],target.SEEDANCE_2_5_MODEL_ID)
@@ -1517,7 +1523,7 @@ class MyBoxNodeTests(unittest.TestCase):
                            ('output_format', 'mp4'), ('model_id', target.MODEL_NAME_SEEDANCE_2_0)):
             self.node.set_parameter_value(key, value, initial_setup=True)
         self.assertEqual(self.node._get_parameters()['draft_action'], target.DRAFT_ACTION_OFF)
-        before=self.authored(); asyncio.run(self.node._aprocess_impl()); self.assert_success(expected=MP4)
+        before=self.authored(); asyncio.run(self.node._aprocess_impl()); self.assertEqual(self.assert_success().suffix, '.mov')
         self.assertEqual(len(self.backend.created),2); self.assertNotIn('draft_job_id',self.backend.created[-1])
         self.assertEqual(self.authored(),before); self.assertEqual(original.read_bytes(),MOV)
         self.assertEqual(self.backend.created[-1]['model'], target.SEEDANCE_2_5_MODEL_ID)
@@ -1681,8 +1687,9 @@ class MyBoxNodeTests(unittest.TestCase):
             preview = self.checkpoint()['job_id']
             self.assertTrue(self.checkpoint()['draft_final']['stock_request_required'])
             self.run_node(final=True, expected_source_task_id=preview)
-        result = self.assert_success(expected=MP4)
-        self.assertEqual(result.suffix, '.mp4')
+        result = self.assert_success()
+        self.assertEqual(result.suffix, '.mov')
+        self.assertEqual(self.checkpoint()['saved_file_sha256'], hashlib.sha256(MOV).hexdigest())
         self.assertEqual(original.read_bytes(), MOV)
         self.assertEqual(features.call_args_list[-1].kwargs, dict(output_format='mp4', allow_output_fallback=False,
             final_resolution='1080p', stock_output=True))
@@ -1749,7 +1756,7 @@ class MyBoxNodeTests(unittest.TestCase):
         with mock.patch.object(self.backend.bridge, '_request_json', side_effect=stock_child_wire), \
                 mock.patch.object(self.node, '_sleep', new_callable=mock.AsyncMock):
             self.run_node(final=True, expected_source_task_id=preview)
-        self.assertEqual(self.assert_success(expected=MP4).suffix, '.mp4')
+        self.assertEqual(self.assert_success().suffix, '.mov')
         self.assertEqual(self.checkpoint()['job_id'], child_id)
         self.assertEqual(original.read_bytes(), MOV)
         self.assertEqual(len(self.backend.created), 1)

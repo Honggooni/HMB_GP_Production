@@ -45,10 +45,11 @@ class OnlyActiveProjects(unittest.TestCase):
         while fixture.base.TEMPORARIES:
             fixture.base.TEMPORARIES.pop().cleanup()
 
-    def test_new_only_selector_has_all_registered_project_names(self):
+    def test_only_project_is_hidden_and_saved_project_alias_survives_hydration(self):
         node = t.HMBSeedanceGeneration(name="Only active project parameter fixture")
         parameter = node.get_parameter_by_name(t.ONLY_PROJECT_PARAMETER)
-        self.assertEqual(parameter.ui_options["simple_dropdown"], EXPECTED_CHOICES)
+        self.assertTrue(parameter.hide)
+        self.assertNotIn("simple_dropdown", parameter.ui_options)
         find_traits = getattr(parameter, "find_elements_by_type", None)
         traits = find_traits(t.Options) if callable(find_traits) else list(getattr(parameter, "traits", ()))
         self.assertFalse(traits, "Stored labels must survive reopening verbatim")
@@ -59,9 +60,9 @@ class OnlyActiveProjects(unittest.TestCase):
         self.assertFalse(any(row["project_name"] == MY_BOX_LABEL for row in PROJECTS.values()))
         node.set_parameter_value(t.ONLY_PROJECT_PARAMETER, "까투리8", initial_setup=True)
         self.assertEqual(node.get_parameter_value(t.ONLY_PROJECT_PARAMETER), "까투리8")
-        parameter.ui_options["simple_dropdown"] = ["Select Project", "superwings12", "Katuri8", "My Box"]
         node._hmb_post_hydration_state_restore()
-        self.assertEqual(parameter.ui_options["simple_dropdown"], EXPECTED_CHOICES)
+        self.assertTrue(parameter.hide)
+        self.assertNotIn("simple_dropdown", parameter.ui_options)
         self.assertEqual(node.get_parameter_value(t.ONLY_PROJECT_PARAMETER), "까투리8")
         self.assertEqual(node._selected_only_project()["project_name"], PROJECTS["katuri8"]["project_name"])
 

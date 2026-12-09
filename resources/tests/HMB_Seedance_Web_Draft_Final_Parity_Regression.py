@@ -81,7 +81,7 @@ class FinalParityTests(unittest.TestCase):
     def test_header_and_authored_final_share_declared_mp4_fallback_body(self):
         header, header_body = self.header_final(formats=('mp4',))
         self.assertEqual(header_body['output_format'], 'mp4')
-        self.assertTrue(header.saved[0][1].endswith('.mp4'))
+        self.assertTrue(header.saved[0][1].endswith('.mov'))
         values = base.params(t.DRAFT_ACTION_FINAL)
         values.update(resolution='1080p', output_format='mov')
         node = base.Node(values)
@@ -95,7 +95,7 @@ class FinalParityTests(unittest.TestCase):
             asyncio.run(node._process_generation_impl())
         self.assertEqual(node.bridge.posts, [header_body])
         self.assertEqual(node.saved[0][2]['output_format'], 'mp4')
-        self.assertTrue(node.saved[0][1].endswith('.mp4'))
+        self.assertTrue(node.saved[0][1].endswith('.mov'))
         self.assertEqual(node.upload_calls, 0)
         node._manual_agent_prompt_source.assert_not_called()
 

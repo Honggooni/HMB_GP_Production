@@ -484,15 +484,14 @@ for lifecycle_index in (0, 1, 2, 4):
     assert job["frame_ranges"][0]["domain"]["end_frame"] == 120_000
     assert "valid" not in job["frame_ranges"][0]
 
-for lifecycle_index in (3, 5):
-    _, empty_lifecycle_job, _ = machine_sections(lifecycle_states[lifecycle_index])
-    assert any(
-        record["segments"] == [
-            {"start_frame": -50, "end_frame": 10},
-            {"start_frame": 80_000, "end_frame": 90_000},
-        ]
-        for record in empty_lifecycle_job["frame_ranges"]
-    ), (lifecycle_index, empty_lifecycle_job)
+_, empty_connected_job, _ = machine_sections(lifecycle_states[3])
+assert empty_connected_job["videos"] == []
+assert empty_connected_job["frame_ranges"] == []
+_, disconnected_job, _ = machine_sections(lifecycle_states[5])
+assert any(record["segments"] == [
+    {"start_frame": -50, "end_frame": 10},
+    {"start_frame": 80_000, "end_frame": 90_000},
+] for record in disconnected_job["frame_ranges"])
 
 
 # A higher-source stale echo at the same UI revision keeps new source structure

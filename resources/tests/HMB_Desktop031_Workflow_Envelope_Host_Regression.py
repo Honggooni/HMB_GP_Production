@@ -512,7 +512,10 @@ async def exercise(engine, patches):
 
     projects = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "fixture-projects"
     projects.mkdir(exist_ok=True)
+    projects = projects.resolve(strict=True)
     patches.enter_context(patch.object(_hmb_project, "PRODUCTION_PROJECTS_ROOT", projects.as_posix()))
+    images = importlib.import_module("HMBImageAssetLibrary")
+    patches.enter_context(patch.object(images, "PRODUCTION_PROJECTS_ROOT", projects.as_posix()))
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_bytes())
     library = LibraryRegistry.generate_new_library(schema)
     classes = {}

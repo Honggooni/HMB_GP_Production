@@ -653,7 +653,7 @@ class DraftShotTests(unittest.TestCase):
                 future = node._hmb_draft_finalize_future
                 second = node._on_finalize_draft_clicked(None, None, action_id='click-two', expected_draft_job_id=JOB)
                 self.assertTrue(first.success)
-                self.assertTrue(second.success)
+                self.assertTrue(second.success, second.details)
                 self.assertIs(node._hmb_draft_finalize_future, future)
                 await asyncio.wrap_future(future)
                 self.assertEqual(len(node.bridge.posts), 1, node._set_status_results.call_args_list)
@@ -705,7 +705,7 @@ class DraftShotTests(unittest.TestCase):
             self.assertIs(preview_body['draft'], True)
             self.assertIn(('draft', 'mov', expected_format), node.bridge.format_resolution_calls)
             draft_path = Path(node.saved[0][1])
-            self.assertEqual(draft_path.suffix, '.'+expected_format)
+            self.assertEqual(draft_path.suffix, '.mov')
             self.assertEqual(node.saved[0][2]['output_format'], expected_format)
             self.assertTrue(node._draft_ui_state()['final_available'])
 
@@ -723,7 +723,7 @@ class DraftShotTests(unittest.TestCase):
                 duplicate = node._on_finalize_draft_clicked(None, None,
                     action_id='mov-final-double-click', expected_draft_job_id=JOB)
                 self.assertTrue(first.success)
-                self.assertTrue(duplicate.success)
+                self.assertTrue(duplicate.success, duplicate.details)
                 self.assertIs(node._hmb_draft_finalize_future, future)
                 await asyncio.wrap_future(future)
 
@@ -735,7 +735,7 @@ class DraftShotTests(unittest.TestCase):
                 'client_request_id': t._seedance_draft_final_request_id(JOB)})
             self.assertEqual(node.bridge.posts[0], preview_body)
             self.assertEqual(node.saved[1][2]['output_format'], expected_format)
-            self.assertTrue(node.saved[1][1].endswith('.'+expected_format))
+            self.assertTrue(node.saved[1][1].endswith('.mov'))
             self.assertNotEqual(node.saved[1][1], str(draft_path))
             self.assertEqual(draft_path.read_bytes(), b'IMMUTABLE-DRAFT-BYTES')
             node._manual_agent_prompt_source.assert_not_called()
@@ -1086,8 +1086,9 @@ class DraftShotTests(unittest.TestCase):
             self.assertFalse(result.success)
             self.assertFalse(node._hmb_draft_finalize_pending)
             self.assertEqual(node.bridge.posts, [])
-            self.assertEqual(len(coroutines), 1)
-            self.assertIsNone(coroutines[0].cr_frame)
+            self.assertTrue(coroutines)
+            self.assertEqual(sum(coro.cr_code.co_name == '_run_draft_final' for coro in coroutines), 1)
+            self.assertTrue(all(coro.cr_frame is None for coro in coroutines))
         finally:
             for coroutine in coroutines:
                 coroutine.close()

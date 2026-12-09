@@ -13,12 +13,17 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 import unittest
 from unittest import mock
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from _hmb_project import local_original_preview_url, relocate_production_projects_path, resolve_project_drive_path
+
 TREE = ast.parse((ROOT / 'HMBSeedanceGeneration.py').read_text(encoding='utf-8-sig'))
 HOST = next(node for node in TREE.body if isinstance(node, ast.ClassDef) and node.name == 'HMBSeedanceGeneration')
 NAMESPACE = dict(Any=Any, Parameter=Any, re=re, ipaddress=ipaddress, urlparse=urlparse, Path=Path, deepcopy=deepcopy,
+    local_original_preview_url=local_original_preview_url, relocate_production_projects_path=relocate_production_projects_path,
+    resolve_project_drive_path=resolve_project_drive_path,
     _TASK_ID_PATTERN=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,255}'),
     SEEDANCE_SHOT_WIDGET_PARAMETER='shot_widget', SHOT_SELECTOR_PARAMETER='shot_selector')
 for name in ('SEEDANCE_PREFLIGHT_PARAMETER', 'SEEDANCE_RECOVERY_PARAMETER', 'SEEDANCE_ONLY_SHOT_PARAMETER',
@@ -29,7 +34,7 @@ NAMESPACE['_generated_video_source_value'] = lambda value: value if isinstance(v
 for node in TREE.body:
     if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in {
         'GENERATION_PREVIEW_PHASES', 'GENERATION_PREVIEW_REFRESH_PHASES', 'GENERATION_PREVIEW_GUIDANCE',
-        'GENERATION_PREVIEW_SCHEMA', 'GENERATION_PREVIEW_VERSION'} for t in node.targets):
+        'GENERATION_PREVIEW_SCHEMA', 'GENERATION_PREVIEW_VERSION', 'MODEL_RESET_ACTION_SCHEMA'} for t in node.targets):
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<exact-preview-constant>', 'exec'), NAMESPACE)
 definitions = [node for node in TREE.body if isinstance(node, ast.FunctionDef)
     and node.name in {'_seedance_local_preview_value', '_seedance_generation_preview_value'}]
@@ -115,6 +120,9 @@ class Node(NAMESPACE['PreviewHost']):
     def _draft_ui_state(self):
         return {}
 
+    def _update_last_frame_visibility(self, _draft_state):
+        pass  # This preview fixture has no Last Frame controls.
+
     def _set_shot_value(self, name, value, **kwargs):
         self.values[name] = deepcopy(value)
 
@@ -137,11 +145,7 @@ class LocalOriginalPreviewTests(unittest.TestCase):
         NAMESPACE['_seedance_widget_value'] = lambda shot, catalog, generation, route, draft=None: {'generation': normalize_generation(generation)}
         driver_module = ModuleType('griptape_nodes.drivers.storage.local_storage_driver')
         driver_module.LocalStorageDriver = LocalDriver
-        path_module = ModuleType('griptape_nodes.files.path_utils')
-        path_module.strip_windows_long_path_prefix = lambda value: str(value)
-        path_module.canonicalize_to_posix = lambda value: str(value).replace('\\', '/')
-        self.modules = mock.patch.dict(sys.modules, {
-            driver_module.__name__: driver_module, path_module.__name__: path_module})
+        self.modules = mock.patch.dict(sys.modules, {driver_module.__name__: driver_module})
         self.modules.start()
         self.addCleanup(self.modules.stop)
         self.net = mock.patch.object(socket, 'create_connection', side_effect=AssertionError('No network permitted'))
@@ -220,7 +224,7 @@ class LocalOriginalPreviewTests(unittest.TestCase):
         result = Node(driver, source)._local_original_generation_preview()
         self.assertEqual(driver.workspace_directory, self.workspace.resolve())
         self.assertEqual(result['source'], source)
-        self.assertEqual(result['url'], self.driver.create_signed_download_url(self.path.resolve()))
+        self.assertEqual(unquote(result['url']), self.driver.create_signed_download_url(self.path.resolve()))
         self.assertTrue(result['url'].startswith('http://127.0.0.1:8124/workspace/'))
         self.assertEqual(driver.calls, [self.path.resolve()])
         self.assertEqual(self.identity(), before)

@@ -181,18 +181,16 @@ class SubmissionShotTitleTests(unittest.TestCase):
         self.assertEqual({key: shot for key, shot in results},
             {payload["client_request_id"]: payload[FIELD] for payload in payloads})
 
-    def test_all_models_keep_submission_title_without_changing_render_settings(self):
-        for model in t.MODEL_TASK_CHOICES:
-            with self.subTest(model=model):
-                payload, _ = build(model=model)
-                before = deepcopy(payload)
-                bridge, opener = self.bridge()
-                bridge.generate_seedance(payload, timeout=2)
-                self.assertEqual(payload, before)
-                wire = opener.posts[0]["body"]
-                self.assertEqual(wire[FIELD], origin())
-                self.assertEqual(wire["model"], model)
-                self.assertEqual(wire["prompt"], before["prompt"])
+    def test_seedance_broker_keeps_submission_title_without_changing_render_settings(self):
+        payload, _ = build(model=t.SEEDANCE_2_5_MODEL_ID)
+        before = deepcopy(payload)
+        bridge, opener = self.bridge()
+        bridge.generate_seedance(payload, timeout=2)
+        self.assertEqual(payload, before)
+        wire = opener.posts[0]["body"]
+        self.assertEqual(wire[FIELD], origin())
+        self.assertEqual(wire["model"], t.SEEDANCE_2_5_MODEL_ID)
+        self.assertEqual(wire["prompt"], before["prompt"])
 
     def test_only_unknown_missing_snapshot_and_legacy_keep_compatible_requests(self):
         for mode in ("only", None, "legacy"):

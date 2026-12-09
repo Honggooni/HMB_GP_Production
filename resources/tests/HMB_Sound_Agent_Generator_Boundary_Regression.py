@@ -101,6 +101,15 @@ class GeneratorSoundBoundary(unittest.TestCase):
         self.assertNotIn("_hmb_sound_tracks", value)
         self.assertEqual(self.node._local_kling_stock_values(value)["audio"], "original")
 
+    def test_kling_preserves_korean_agent_text_and_maps_adjacent_reference_tokens(self):
+        value = self.resolve()
+        value.update(model_id=fixture.target.KLING_4_MODEL_ID, reference_audio=[],
+                     reference_images=["example.png"], video_references=["example.mov"],
+                     prompt="@image1의 외형과 @video1의 동작을 유지한다. @image1_notes는 그대로 둔다.")
+        native = self.node._local_kling_stock_values(value)
+        self.assertEqual(native["prompt"],
+                         "@image_1의 외형과 @video_1의 동작을 유지한다. @image1_notes는 그대로 둔다.")
+
     def test_kling_only_uses_stock_audio_without_inheriting_seedance_wav(self):
         self.node._hmb_shot_channel_subscription = lambda: {"enabled": False}
         self.params.update(model_id=fixture.target.KLING_4_MODEL_ID, reference_audio=["saved-seedance.wav"],

@@ -550,7 +550,7 @@ root_logger = logging.getLogger()
 root_logger.addHandler(process_warning_capture)
 try:
     with tempfile.TemporaryDirectory(prefix="hmb-hybrid-composition-") as temp_root:
-        image.DEFAULT_PROJECTS_ROOT = Path(temp_root)
+        image.PRODUCTION_PROJECTS_ROOT = Path(temp_root).resolve().as_posix()
         image_node = image.HMBImageAssetLibrary(name="hybrid_composition_image")
         assert image_node.process() is None
         image_payload = json.loads(

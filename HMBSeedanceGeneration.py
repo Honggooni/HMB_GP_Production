@@ -4383,7 +4383,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             ))
             ParameterString(
                 name="kling_dynamic_range", default_value=KLING_4_DEFAULT_DYNAMIC_RANGE, hide=True,
-                tooltip="HDR preserves the original Kling format at 1080p or 4K. SDR saves a Rec.709 Main 10 MOV.",
+                tooltip="1080p or 4K HDR preserves the original Kling HDR video in MOV. SDR saves a Rec.709 Main 10 MOV.",
                 allowed_modes={ParameterMode.PROPERTY}, traits={Options(choices=["sdr", "hdr"])},
                 ui_options={"display_name": "Dynamic Range"},
             )
@@ -6602,10 +6602,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if not self._runtime_node_is_live(require_registered=True):
                 raise ValueError("The Generator is inactive.")
             self._assert_draft_final_flow_idle()
-            state = self._draft_ui_state()
             source = self._draft_source_record()
-            if (expected_draft_job_id != source.get("draft_job_id")
-                    or not self._draft_ui_allows_final(state, expected_draft_job_id, final_resolution)):
+            if not expected_draft_job_id or expected_draft_job_id != source.get("draft_job_id"):
+                raise ValueError("The selected Draft changed. Review the current Shot before finalizing.")
+            with self._generation_refresh_lock:
+                pending = self._hmb_draft_pending_source if self._hmb_draft_finalize_pending else {}
+                if (pending.get("draft_job_id") == expected_draft_job_id
+                        and pending.get("final_resolution") == final_resolution):
+                    return NodeMessageResult(success=True, details="Generator is busy; no duplicate Final was scheduled.",
+                                             response=_details, altered_workflow_state=False)
+            state = self._draft_ui_state()
+            if not self._draft_ui_allows_final(state, expected_draft_job_id, final_resolution):
                 raise ValueError("The selected Draft changed. Review the current Shot before finalizing.")
             owner = getattr(self, "workflow", None)
             manager = owner.engine.event_manager if owner is not None else GriptapeNodes.EventManager()
@@ -14141,7 +14148,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 raise ValueError(f"Kling 참조 {match.group()}의 원본 입력이 없습니다.")
             return f"@{kind}_{index}"
 
-        prompt = re.sub(r"@(image|video)(_?)([0-9]{1,3})(?![\w_])", native_reference, prompt)
+        # Korean particles can directly follow a reference ID in Agent output.
+        prompt = re.sub(r"@(image|video)(_?)([0-9]{1,3})(?![A-Za-z0-9_])", native_reference, prompt)
         audio = params.get("kling_audio") or self.get_parameter_value("kling_audio") or KLING_4_AUDIO_OFF
         if params.get("kling_audio_source") == "sound_library":
             audio = KLING_4_AUDIO_OFF
@@ -14356,10 +14364,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
     async def _publish_kling_mov(self, raw: Path, destination: Any, *, include_audio: bool,
                                  sound_tracks: list[dict[str, Any]] | tuple = (), preserve_hdr: bool = False) -> tuple[File, str]:
-        from _hmb_kling_publication_media import export_kling_mov, native_hdr_extension
+        from _hmb_kling_publication_media import export_kling_mov
 
         policy = self._output_destination_policy(destination)
-        extension = await self._run_blocking_generation_stage(native_hdr_extension, raw) if preserve_hdr else "mov"
+        extension = DELIVERY_MOV_FORMAT
         for candidate, macro_index in self._writable_output_candidates(destination, extension):
             if policy is ExistingFilePolicy.CREATE_NEW and candidate.exists():
                 continue
@@ -17654,6 +17662,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         verifier: _MP4DecodeVerifier | None = None,
         *,
         normalize_delivery: bool = False,
+        preserve_private_original: bool = False,
     ) -> File:
         requested = str(output_format or "").strip().lower()
         if requested not in OUTPUT_FORMAT_CHOICES:
@@ -17663,7 +17672,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 f"Generated result is not a valid {requested.upper()} container."
             )
         policy = cls._output_destination_policy(destination)
-        candidates = cls._writable_output_candidates(destination, DELIVERY_MOV_FORMAT if normalize_delivery else requested)
+        remux_private = preserve_private_original and requested != DELIVERY_MOV_FORMAT
+        candidates = cls._writable_output_candidates(
+            destination, DELIVERY_MOV_FORMAT if normalize_delivery or remux_private else requested,
+        )
         workflow = getattr(getattr(destination, "_file", None), "workflow", None)
         published: Path | None = None
         published_macro_index: int | None = None
@@ -17681,7 +17693,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             stage = candidate.parent / (
                 f".{candidate.stem}.{uuid4().hex}.partial.{requested}"
             )
-            encoded = stage.with_suffix(".delivery.mov") if normalize_delivery else stage
+            encoded = stage.with_suffix(".delivery.mov") if normalize_delivery or remux_private else stage
             try:
                 written_stage = await _generation_file(str(stage), workflow).awrite_bytes(
                     content,
@@ -17699,6 +17711,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
 
                     # Wait for the worker before cleaning its sibling files on cancellation.
                     await cls._run_blocking_generation_stage(export_delivery_mov, stage, encoded)
+                elif remux_private:
+                    from _hmb_kling_publication_media import remux_private_video_to_mov
+
+                    await cls._run_blocking_generation_stage(remux_private_video_to_mov, stage, encoded)
                 # Container structure alone cannot prove that the compressed
                 # video stream is decodable. Probe the complete sibling stage
                 # before either overwrite or create-new publication can expose
@@ -17722,11 +17738,18 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     published_macro_index = macro_index
                     break
                 if policy is ExistingFilePolicy.FAIL:
+                    if remux_private and await asyncio.to_thread(
+                        lambda: cls._kling_matches_media(candidate, cls._kling_media_sha256(encoded))
+                    ):
+                        # The private task may have published before recording local completion.
+                        published = candidate
+                        published_macro_index = macro_index
+                        break
                     raise FileExistsError(
                         f"Generated-video output already exists: {candidate}"
                     )
             finally:
-                if normalize_delivery:
+                if encoded != stage:
                     with suppress(OSError):
                         encoded.unlink()
                 with suppress(OSError):

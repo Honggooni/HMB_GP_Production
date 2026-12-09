@@ -73,6 +73,10 @@ assert grouped_defaults == {
     "ratio": "16:9",
     "duration": 4,
     "generate_audio": False,
+    "kling_audio": "off",
+    "kling_dynamic_range": "sdr",
+    "return_last_frame": False,
+    target.DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER: False,
     target.PROMPT_SOUND_AUDIO_DISPLAY_PARAMETER: None,
     "output_format": "mov",
 }

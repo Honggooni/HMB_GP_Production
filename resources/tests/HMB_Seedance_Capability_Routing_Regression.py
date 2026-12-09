@@ -1026,7 +1026,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     body = node.transport.posts[0]["body"][STOCK_FIELD]["payload"]
                     self.assertEqual((body["output_format"], body["watermark"], body["return_last_frame"]),
                                      (output, True, True))
-                    self.assertTrue(node.saved[0][1].endswith("." + output))
+                    self.assertTrue(node.saved[0][1].endswith(".mov"))
                     self.assertTrue(node._generation_recovery_state()["return_last_frame"])
 
     def test_stock_final_uses_authored_options_instead_of_legacy_mov(self):
@@ -1065,7 +1065,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     self.assertEqual(body["content"], [{"type": "draft_task", "draft_task": {"id": STOCK_PROVIDER_DRAFT}}])
                     self.assertEqual((body["output_format"], body["watermark"], body["return_last_frame"]),
                                      (output, True, True))
-                    self.assertTrue(node.saved[0][1].endswith("." + output))
+                    self.assertTrue(node.saved[0][1].endswith(".mov"))
 
     def test_existing_stock_ark_draft_final_uses_one_bound_wire_per_resolution(self):
         owner = (7, hashlib.sha256(SYNTHETIC_TOKEN.encode()).hexdigest())
@@ -1391,7 +1391,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 self.assertEqual(node.transport.posts[0]["body"].get("output_format", "mp4"), "mp4")
                 self.assertEqual(node.get_parameter_value("output_format"), "mov")
                 self.assertTrue(node.get_parameter_value("output_file").endswith(".mov"))
-                self.assertTrue(node.saved[0][1].endswith(".mp4"))
+                self.assertTrue(node.saved[0][1].endswith(".mov"))
                 self.assertEqual(node.saved[0][2]["output_format"], "mp4")
                 recovery = node._generation_recovery_state()
                 self.assertEqual((recovery["output_format"], recovery["output_file"]),
@@ -1399,7 +1399,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 if action != t.DRAFT_ACTION_FINAL:
                     self.assertEqual(len(node.media_snapshots), 1)
                     self.assertEqual(node.media_snapshots[0]["output_format"], "mp4")
-                    self.assertTrue(node.media_snapshots[0]["_hmb_output_file"].endswith(".mp4"))
+                    self.assertTrue(node.media_snapshots[0]["_hmb_output_file"].endswith(".mov"))
                 METRICS["preupload_format_fallback_cases"] += 1
 
     def test_draft_and_ordinary_support_lists_are_independent_on_real_routes(self):
@@ -1414,7 +1414,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                     self.assertEqual(len(node.transport.posts), 1)
                     self.assertEqual(set(node.transport.capability_paths), {DRAFT_PATH})
                     self.assertEqual(node.transport.posts[0]["body"].get("output_format", "mp4"), expected)
-                    self.assertTrue(node.saved[0][1].endswith("." + expected))
+                    self.assertTrue(node.saved[0][1].endswith(".mov"))
 
     def test_invalid_missing_null_and_http_failures_stop_before_output_upload_or_post(self):
         def changed_formats(document, draft, count, value, missing=False):

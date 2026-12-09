@@ -84,49 +84,49 @@ class GenerationModeTests(unittest.TestCase):
         opener.transform = transform
         return transport.bridge_for(opener), opener
 
-    def test_only_all_current_model_tasks_reach_wire_with_real_execution_snapshot(self):
+    def test_only_all_seedance_tasks_reach_broker_with_real_execution_snapshot(self):
         cases = 0
-        for model, tasks in t.MODEL_TASK_CHOICES.items():
-            for task in tasks:
-                with self.subTest(model=model, task=task):
-                    values = parameters(model, task)
-                    node = fixture.Node(values)
-                    original = deepcopy(node.values)
-                    graph = fixture.Graph(node)
-                    node.select("katuri8")
-                    node.transport.transform = advertise
-                    with graph.context(), fixture.run_boundaries(node, project_id="katuri8"):
-                        asyncio.run(node._process_generation_impl())
-                    self.assertEqual(len(node.transport.posts), 1)
-                    body = node.transport.posts[0]["body"]
-                    self.assertEqual((body[MODE], body[TASK]), ("only", task))
-                    self.assertEqual(body["input_mode"], t.TASK_INPUT_MODES[task])
-                    self.assertEqual(body["prompt"], original["prompt"])
-                    self.assertNotIn("task", body)
-                    self.assertEqual(node.values, original)
-                    self.assertEqual(len(node.saved), 1)
-                    self.assertEqual(body.get("omni_reference_task_type"), t.TASK_OMNI_REFERENCE_TYPES.get(task))
-                    cases += 1
-        self.assertEqual(cases, sum(map(len, t.MODEL_TASK_CHOICES.values())))
+        model = t.SEEDANCE_2_5_MODEL_ID
+        for task in t.MODEL_TASK_CHOICES[model]:
+            with self.subTest(task=task):
+                values = parameters(model, task)
+                node = fixture.Node(values)
+                original = deepcopy(node.values)
+                graph = fixture.Graph(node)
+                node.select("katuri8")
+                node.transport.transform = advertise
+                with graph.context(), fixture.run_boundaries(node, project_id="katuri8"):
+                    asyncio.run(node._process_generation_impl())
+                self.assertEqual(len(node.transport.posts), 1)
+                body = node.transport.posts[0]["body"]
+                self.assertEqual((body[MODE], body[TASK]), ("only", task))
+                self.assertEqual(body["input_mode"], t.TASK_INPUT_MODES[task])
+                self.assertEqual(body["prompt"], original["prompt"])
+                self.assertNotIn("task", body)
+                self.assertEqual(node.values, original)
+                self.assertEqual(len(node.saved), 1)
+                self.assertEqual(body.get("omni_reference_task_type"), t.TASK_OMNI_REFERENCE_TYPES.get(task))
+                cases += 1
+        self.assertEqual(cases, len(t.MODEL_TASK_CHOICES[t.SEEDANCE_2_5_MODEL_ID]))
 
     def test_only_and_shot_wire_contract_matrix_does_not_add_model_tasks(self):
         cases = 0
+        model = t.SEEDANCE_2_5_MODEL_ID
         for mode in ("only", "shot"):
-            for model, tasks in t.MODEL_TASK_CHOICES.items():
-                for task in tasks:
-                    with self.subTest(mode=mode, model=model, task=task):
-                        bridge, opener = self.bridge()
-                        payload = wire_payload(model, task, mode)
-                        before = deepcopy(payload)
-                        bridge.generate_seedance(payload, timeout=2)
-                        self.assertEqual(payload, before)
-                        body = opener.posts[0]["body"]
-                        self.assertEqual((body[MODE], body[TASK]), (mode, task))
-                        self.assertNotIn("task", body)
-                        self.assertFalse(any(value is None or value == [] for value in body.values()))
-                        expected = t.TASK_OMNI_REFERENCE_TYPES.get(task)
-                        self.assertEqual(body.get("omni_reference_task_type"), expected)
-                        cases += 1
+            for task in t.MODEL_TASK_CHOICES[model]:
+                with self.subTest(mode=mode, task=task):
+                    bridge, opener = self.bridge()
+                    payload = wire_payload(model, task, mode)
+                    before = deepcopy(payload)
+                    bridge.generate_seedance(payload, timeout=2)
+                    self.assertEqual(payload, before)
+                    body = opener.posts[0]["body"]
+                    self.assertEqual((body[MODE], body[TASK]), (mode, task))
+                    self.assertNotIn("task", body)
+                    self.assertFalse(any(value is None or value == [] for value in body.values()))
+                    expected = t.TASK_OMNI_REFERENCE_TYPES.get(task)
+                    self.assertEqual(body.get("omni_reference_task_type"), expected)
+                    cases += 1
         self.assertEqual(cases, 10)
 
     def test_snapshot_never_rereads_ui_or_guesses_only_from_project_schema(self):

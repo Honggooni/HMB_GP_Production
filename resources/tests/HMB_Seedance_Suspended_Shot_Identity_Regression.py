@@ -28,6 +28,7 @@ class Node:
         self.identity={'channel_uuid':'original-channel','shot_uuid':'shot-3'}
         self._hmb_shot_catalog_snapshot=None;self.siblings=[];self.choices=[]
     def _shot_identity(self):return deepcopy(self.identity)
+    def _retained_shot_identity(self):return deepcopy(self.identity)
     def _validate_shot_catalog_snapshot(self,value):return deepcopy(value)
     def _set_seedance_shot_choices(self,labels):self.choices=labels
     def _hmb_available_seedance_shot_catalog(self,snapshot):return deepcopy(snapshot) if snapshot else {}
@@ -41,6 +42,7 @@ class Node:
                        'shot_uuid':selected['shot_uuid'] if selected else ''}
     def _hmb_shot_channel_subscription(self):
         return dict(participant_kind='seedance',enabled=bool(self.identity['shot_uuid']),**self.identity)
+    def _remember_bound_shot_project(self, _shot): pass
     def _reconcile_shared_shot_routing(self,*,strict):assert strict
 
 for name in names:setattr(Node,name,scope[name])

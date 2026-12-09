@@ -219,7 +219,10 @@ async def exercise(engine):
         source._hmb_initial_catalog_scan_pending = False
         owner._hmb_reconcile_shot_routing(catalog(hmb, shots=bound_shots))
         shot_uuid = bound_shots[0]["shot_uuid"]
-        owner._hmb_commit_seedance_mode(shot_uuid)
+        with patch.object(owner, "_capture_imageasset_project_selection", return_value={
+            "project": {"project_id": "superwings12"}
+        }):
+            owner._hmb_commit_seedance_mode(shot_uuid)
         owner._apply_seedance_shot_selection(shot_uuid, fallback_to_available=False)
         assert owner._hmb_seedance_execution_mode() == "shot"
         set_test_shot_code(owner, hmb)

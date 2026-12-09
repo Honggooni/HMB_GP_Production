@@ -228,12 +228,15 @@ filename_nodes = []
 filename_channel_uuid = str(uuid4())
 for shot_number in range(1, SHOT_COUNT + 1):
     node = target.HMBSeedanceGeneration(name=f"Filename Shot {shot_number}")
+    shot_uuid = str(uuid4())
+    node._hmb_shot_catalog_snapshot = {"channel_uuid": filename_channel_uuid,
+        "shots": [{"shot_uuid": shot_uuid, "number": shot_number, "name": f"Shot {shot_number}"}]}
     add_stub_parameter(
         node,
         target.SHOT_CHANNEL_UUID_PARAMETER,
         filename_channel_uuid,
     )
-    add_stub_parameter(node, target.SHOT_UUID_PARAMETER, str(uuid4()))
+    add_stub_parameter(node, target.SHOT_UUID_PARAMETER, shot_uuid)
     add_stub_parameter(node, target.SHOT_NUMBER_PARAMETER, shot_number)
     add_stub_parameter(node, target.SHOT_NAME_PARAMETER, f"Shot {shot_number}")
     add_stub_parameter(node, "output_format", "mp4")

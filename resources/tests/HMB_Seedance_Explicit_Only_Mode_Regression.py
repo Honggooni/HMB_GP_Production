@@ -95,8 +95,8 @@ class ExplicitOnlyModeTests(unittest.TestCase):
     def test_shot_disconnect_waits_and_same_uuid_restores_with_renamed_metadata(self):
         node = Node(); node.bind()
         node._hmb_clear_shot_routing_catalog()
-        self.assertEqual(node._hmb_seedance_execution_mode(), 'waiting')
-        self.assertFalse(node._draft_only_mode())
+        self.assertEqual(node._hmb_seedance_routing_mode(), 'waiting')
+        self.assertFalse(node._hmb_shot_channel_subscription()['enabled'])
         node._hmb_reconcile_shot_routing(catalog(generation=2, name='Renamed original'))
         self.assertEqual(node._hmb_seedance_execution_mode(), 'shot')
         self.assertEqual(node._shot_identity()['shot_name'], 'Renamed original')
@@ -105,7 +105,7 @@ class ExplicitOnlyModeTests(unittest.TestCase):
         node = Node(); node.bind(); node._hmb_clear_shot_routing_catalog()
         for snapshot in (catalog(OTHER, generation=2), catalog(channel=PUBLISHER, generation=3)):
             node._hmb_reconcile_shot_routing(snapshot)
-            self.assertEqual(node._hmb_seedance_execution_mode(), 'waiting')
+            self.assertEqual(node._hmb_seedance_routing_mode(), 'waiting')
             self.assertEqual(node._hmb_seedance_requested_shot_identity()['shot_uuid'], SHOT)
 
     def test_mode_widget_revisions_advance_only_for_their_own_changes(self):
@@ -180,7 +180,7 @@ class ExplicitOnlyModeTests(unittest.TestCase):
                     *({'schema': t.SEEDANCE_EXECUTION_MODE_SCHEMA, 'version': 1, 'mode': value, 'revision': 1}
                       for value in ([], {}, None, False, 1))):
             node = Node(); node.metadata[t.SEEDANCE_EXECUTION_MODE_METADATA] = raw
-            self.assertEqual(node._hmb_seedance_execution_mode(), 'waiting')
+            self.assertEqual(node._hmb_seedance_routing_mode(), 'waiting')
             node._hmb_reconcile_shot_routing(catalog())
             self.assertEqual(node._shot_identity()['shot_uuid'], '')
 
@@ -194,8 +194,8 @@ class ExplicitOnlyModeTests(unittest.TestCase):
         # the complete parameter contract in the installed SDK.
         def inputs():
             if node.get_parameter_value('resume_generation_id') or node._draft_final_requested():
-                return {'resume_generation_id': 'job-existing'}
-            if node._hmb_seedance_execution_mode() == 'waiting':
+                return {'resume_generation_id': 'job-existing', 'model_id': t.SEEDANCE_2_5_MODEL_ID}
+            if node._hmb_seedance_routing_mode() == 'waiting':
                 raise ValueError('waiting for its original library binding')
             node._assert_only_mode_inputs()
             return {'model_id': t.SEEDANCE_2_5_MODEL_ID}
@@ -222,7 +222,7 @@ class ExplicitOnlyModeTests(unittest.TestCase):
 
     def test_legacy_without_new_metadata_preserves_fresh_autoclaim(self):
         node = Node()
-        self.assertEqual(node._hmb_seedance_execution_mode(), 'auto')
+        self.assertEqual(node._hmb_seedance_routing_mode(), 'auto')
         node._hmb_reconcile_shot_routing(catalog())
         self.assertEqual(node._shot_identity()['shot_uuid'], SHOT)
         self.assertNotIn(t.SEEDANCE_EXECUTION_MODE_METADATA, node.metadata)

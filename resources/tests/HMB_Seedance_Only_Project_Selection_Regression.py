@@ -167,6 +167,8 @@ class Node(project.Node):
             t.SHOT_NUMBER_PARAMETER: 0, t.SHOT_NAME_PARAMETER: t.SHOT_ONLY_LABEL})
 
     def shot(self):
+        self._hmb_shot_catalog_snapshot = {"channel_uuid": SHOT_CHANNEL,
+            "shots": [{"shot_uuid": SHOT_UUID, "number": 1, "name": "e001_s001"}]}
         self.parameter_values.update({t.SHOT_SELECTOR_PARAMETER: "Shot 1",
             t.SHOT_CHANNEL_UUID_PARAMETER: SHOT_CHANNEL, t.SHOT_UUID_PARAMETER: SHOT_UUID,
             t.SHOT_NUMBER_PARAMETER: 1, t.SHOT_NAME_PARAMETER: "e001_s001"})
