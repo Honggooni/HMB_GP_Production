@@ -120,8 +120,12 @@ async def exercise(engine, phase, out):
             generator, lut = nodes["HMBSeedanceGeneration"], nodes["HMBColorLUTLibrary"]
             await settled(lambda: sound._state_sound.get("project_root") == str(audio_root.resolve())
                 and len(sound._state_sound.get("shot_catalog", {}).get("shots", [])) == 2
-                and sound._state_sound.get("assets") and not sound._state_sound.get("busy"),
+                and "Dialogue" in sound._state_sound.get("folders", []) and not sound._state_sound.get("busy"),
                 "Sound did not adopt the real Image project, independent audio catalog and dynamic two-Shot metadata")
+            assert sound._state_sound["assets"] == []
+            sound._command({"id": f"browse-{index}", "action": "browse", "folder": "Dialogue"})
+            await settled(lambda: sound._state_sound.get("assets") and not sound._state_sound["busy"],
+                "Selecting Dialogue did not load its original audio")
             def wired(target, port, owner, output):
                 return any(edge.source_node_name == owner.name and edge.source_parameter_name == output
                     and edge.target_parameter_name == port for edge in routing._incoming_connections(target))
@@ -254,12 +258,13 @@ async def exercise(engine, phase, out):
         harness.send(engine, SetParameterValueRequest(node_name=temp_image.name, parameter_name=image_module.WIDGET_STATE_PARAMETER,
             value=json.dumps(saved_image, ensure_ascii=False), initial_setup=True))
         await settled(lambda: replacement._state_sound.get("project_root") == expected_audio_roots[0]
-            and not replacement._state_sound.get("busy") and bool(replacement._state_sound.get("assets")),
+            and not replacement._state_sound.get("busy") and "Dialogue" in replacement._state_sound.get("folders", []),
             "The replacement Sound did not retain its own registered context")
         assert engine.node_manager.get_node_by_name(replacement.name) is replacement
         assert retired is not replacement and retired._hmb_node_deleted
         assert retired not in routing._POST_REGISTRATION_PENDING and retired._worker is None
         assert retired._state_sound["tracks"] == [] and replacement._state_sound["tracks"] == []
+        assert replacement._state_sound["assets"] == []
         assert flows[0]["HMBSoundLibrary"]._state_sound["tracks"]
         harness.record("protected_sound_and_closed_same_name_registration_keep_exact_lifetime", provider_calls=0)
         advanced.before_library_unregistered(schema, library)

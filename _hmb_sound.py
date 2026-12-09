@@ -359,36 +359,63 @@ def scan_sound_project(project_root: str | Path, *, previous_assets: list[dict] 
 
 
 def start_sound_catalog_warmup(stop: threading.Event, projects_root: str | Path = DEFAULT_PROJECTS_ROOT):
-    from _hmb_image_asset_sites import get_site_settings
-
     def prepare():
+        if stop.is_set():
+            return
         try:
-            projects = discover_sound_projects(projects_root)
+            discover_sound_projects(projects_root)
         except SoundError as exc:
             logging.getLogger(__name__).warning("Sound catalog discovery: %s", exc)
-            return
-        for project in projects:
-            if stop.is_set():
-                return
-            root = project["project_root"]
-            try:
-                scan_sound_project(root, refresh=False, profile=get_site_settings(root, "sound"))
-            except (SoundError, OSError, ValueError) as exc:
-                logging.getLogger(__name__).warning("Sound catalog warmup %s: %s", root, exc)
 
     worker = threading.Thread(target=prepare, name="HMBSoundCatalogWarmup", daemon=True)
     worker.start()
     return worker
 
 
-def _scan_sound_inventory(root: Path, previous_assets: list[dict]) -> list[dict[str, Any]]:
+def browse_sound_folder(project_root: str | Path, folder: str | None, *, profile: dict, refresh: bool) -> SoundCatalog:
+    """Discover top-level folders or read the files and subfolders in one selection."""
+    if folder == "":  # The user explicitly requested All Sounds.
+        return scan_sound_project(project_root, profile=profile, refresh=refresh)
+    root = sound_project_path(project_root)
+    if root.name.casefold() != "ai_ct_audio":
+        raise SoundError("SOUND_PROJECT_ROOT_UNAVAILABLE", "선택한 프로젝트의 Ai_Ct_audio 폴더를 확인하세요.")
+    _reject_reparse_path(root)
+    canonical = _resolve_sound_project_path(root)
+    source, relative = _audio_location(canonical, folder + "/", profile) if folder is not None else (canonical, "")
+    site = _SITE_PREFIX.match(folder + "/") if folder is not None else None
+    parts = relative.rstrip("/").split("/") if relative else []
+    if any(part in {"", ".", ".."} or part.casefold() == ".json" or any(c in part for c in ":\\\x00") for part in parts):
+        raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "프로젝트 사운드 폴더를 선택하세요.")
+    if site is not None:
+        from _hmb_image_asset_sites import verify_folder_identity
+        _reject_reparse_path(source)
+        verify_folder_identity(source, root, site[1])
+        source = _resolve_sound_project_path(source)
+    directory = source.joinpath(*parts)
+    _reject_reparse_path(directory)
+    result = _scan_sound_inventory(source, [], directory=directory, recursive=False, include_assets=folder is not None)
+    result.canonical_root = canonical
+    result.warnings = []
+    if folder is None:
+        result.folders.extend("site:" + site["id"] for site in profile["links"])
+    elif site is not None:
+        prefix = "site:" + site[1] + "/"
+        result.folders = [prefix + name for name in result.folders]
+        for row in result:
+            row["relative_path"] = prefix + row["relative_path"]
+            row["source_uid"] = source_uid(canonical, row["relative_path"])
+    return result
+
+
+def _scan_sound_inventory(root: Path, previous_assets: list[dict], *,
+                          directory: Path | None = None, recursive: bool = True, include_assets: bool = True) -> SoundCatalog:
     """Presentation inventory only; execution still validates every original.
 
     Reuse the saved catalog rows while collecting each directory entry once.
     Never turn an inaccessible subtree into a successful partial catalog.
     """
     prior = {row.get("relative_path"): row for row in previous_assets if isinstance(row, dict)}
-    assets, pending, folders = [], [root], []
+    assets, pending, folders = [], [root if directory is None else directory], []
     uid = project_uid(root)
     try:
         while pending:
@@ -399,17 +426,19 @@ def _scan_sound_inventory(root: Path, previous_assets: list[dict]) -> list[dict[
             children = []
             with os.scandir(directory) as entries:
                 for entry in sorted(entries, key=lambda value: value.name.casefold()):
+                    path = Path(entry.path)
+                    if not entry.is_dir(follow_symlinks=False) and (not include_assets or path.suffix.casefold() not in EXTENSIONS):
+                        continue
                     facts = entry.stat(follow_symlinks=False)
                     if stat.S_ISLNK(facts.st_mode) or getattr(facts, "st_file_attributes", 0) & 0x400:
                         continue
-                    path = Path(entry.path)
                     if stat.S_ISDIR(facts.st_mode):
                         if entry.name.casefold() == ".json":
                             continue
                         children.append(path)
                         folders.append(path.relative_to(root).as_posix())
                         continue
-                    if not stat.S_ISREG(facts.st_mode) or path.suffix.casefold() not in EXTENSIONS:
+                    if not include_assets or not stat.S_ISREG(facts.st_mode) or path.suffix.casefold() not in EXTENSIONS:
                         continue
                     relative = path.relative_to(root).as_posix()
                     role = next((r for r in ROLES if r.casefold() in [p.casefold() for p in Path(relative).parts[:-1]]), "SFX")
@@ -422,7 +451,8 @@ def _scan_sound_inventory(root: Path, previous_assets: list[dict]) -> list[dict[
             after = directory.lstat()
             if (before.st_dev, before.st_ino, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_mtime_ns):
                 raise OSError("Sound directory changed during discovery")
-            pending.extend(reversed(children))
+            if recursive:
+                pending.extend(reversed(children))
     except OSError:
         raise SoundError("SOUND_SCAN_INCOMPLETE", "사운드 폴더 확인이 끝나지 않았습니다. 연결을 확인하고 새로고침하세요.") from None
     catalog = SoundCatalog(assets)

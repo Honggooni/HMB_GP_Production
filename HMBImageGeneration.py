@@ -70,9 +70,16 @@ _MODEL_SETTINGS_SCHEMA = "hmb-image-model-settings-v1"
 _CORE_SETTINGS = ("task", "ratio", "image_size", "output_format")
 _BUILTIN_PROFILES = {item.provider + "/" + item.model_id: item for item in BUILTIN_IMAGE_MODEL_PROFILES}
 _NANO_BANANA_21_KEY = "google/" + NANO_BANANA_21_ID
-_NANO_BANANA_21_LABEL = "Nano Nanana 2.1"
+_NANO_BANANA_21_LABEL = "Nano Banana 2.1"
+_SEEDREAM_55_KEY = "volcengine_ark/doubao-seedream-5-5-261028"
+_SEEDREAM_55_LABEL = "Seedream 5.5"
+_IMAGE_MODEL_KEYS = (_NANO_BANANA_21_KEY, _SEEDREAM_55_KEY)
+_IMAGE_TASKS = {"Auto": None, "Text to Image": "text-to-image", "Image to Image": "image-to-image"}
+_OFFLINE_RATIOS = BUILTIN_IMAGE_MODEL_PROFILES[0].aspect_ratios
+_OFFLINE_SIZES = BUILTIN_IMAGE_MODEL_PROFILES[0].image_sizes
 _FIXED_MODEL_LABELS = {key: item.display_name for key, item in _BUILTIN_PROFILES.items()}
 _FIXED_MODEL_LABELS[_NANO_BANANA_21_KEY] = _NANO_BANANA_21_LABEL
+_FIXED_MODEL_LABELS[_SEEDREAM_55_KEY] = _SEEDREAM_55_LABEL
 _IMAGE_UI = "HMB_IMAGE_GENERATION_UI"
 _IMAGE_GALLERY = "HMB_IMAGE_GENERATION_GALLERY"
 _IMAGE_HISTORY = "HMB_IMAGE_GENERATION_HISTORY"
@@ -160,11 +167,17 @@ class HMBImageGeneration(SuccessFailureNode):
         # Native Options has no separate value/label mapping. Keep the original
         # serializable model_id for saved workflows, input edges and transport;
         # this property-only view displays names without changing that identity.
-        self._add_choice("image_model", "Nano Banana Pro", list(_FIXED_MODEL_LABELS.values()), "Image Model",
+        self._add_choice("image_model", _NANO_BANANA_21_LABEL, [_FIXED_MODEL_LABELS[key] for key in _IMAGE_MODEL_KEYS], "Image Model",
             allowed_modes={ParameterMode.PROPERTY}, serializable=False)
-        self._add_choice("model_id", "google/gemini-3-pro-image", list(_FIXED_MODEL_LABELS), "Model ID",
+        self._add_choice("model_id", _NANO_BANANA_21_KEY, list(_IMAGE_MODEL_KEYS), "Model ID",
             hide=True, hide_property=True)
-        self._add_choice("task", "text-to-image", ["text-to-image", "image-to-image"], "Task")
+        self._add_choice("task", "text-to-image", ["text-to-image", "image-to-image"], "Task",
+            hide=True, hide_property=True)
+        self._add_choice("image_task", "Auto", list(_IMAGE_TASKS), "Task",
+            allowed_modes={ParameterMode.PROPERTY}, allow_custom=False)
+        self.get_parameter_by_name("image_task").tooltip = (
+            "Auto uses Image to Image when references are connected. "
+            "Text to Image uses only the prompt. Image to Image requires a reference image.")
         self.add_parameter(ParameterString(name="prompt", default_value="", multiline=True,
             placeholder_text="Describe the image, or the changes to your reference images...",
             allowed_modes=_PARAM_MODES, ui_options={"display_name": "Prompt"}))
@@ -176,12 +189,11 @@ class HMBImageGeneration(SuccessFailureNode):
             tooltip="이미지 출력 또는 원본 경로·URL을 연결합니다. 입력 순서대로 참조합니다.",
             ui_options={"display_name": "Input Images", "expander": True, "hide_property": True,
                 "hmb_image_reference_ports": True}))
-        self._add_choice("ratio", "16:9", list(BUILTIN_IMAGE_MODEL_PROFILES[0].aspect_ratios), "Aspect Ratio")
-        self._add_choice("image_size", "1K", ["1K", "2K", "4K"], "Resolution / 해상도")
+        self._add_choice("ratio", "16:9", list(_OFFLINE_RATIOS), "Aspect Ratio")
+        self._add_choice("image_size", "1K", list(_OFFLINE_SIZES), "Resolution / 해상도")
         self._add_choice("output_format", "png", ["png"], "Output Format")
         self.get_parameter_by_name("image_size").tooltip = (
-            "Generated image resolution, using the selected model's supported sizes. "
-            "Nano Banana Pro: 1K / 2K / 4K; Nano Banana 2 also supports 512.")
+            "생성 해상도는 현재 선택한 모델의 Broker 지원 목록을 따릅니다.")
         self._generation_settings = ParameterGroup(name="Generation Settings", ui_options={"collapsed": True})
         self._generation_settings.add_child(ParameterBool(name="auto_image_resize", default_value=True,
             allowed_modes=_PARAM_MODES,
@@ -267,11 +279,12 @@ class HMBImageGeneration(SuccessFailureNode):
             "options": {}, "auto_image_resize": True}
         self._select_model_ui(initial_model, remember_current=False)
 
-    def _add_choice(self, name: str, value: str, choices: list[str], label: str, **kwargs: Any) -> None:
+    def _add_choice(self, name: str, value: str, choices: list[str], label: str, *,
+                    allow_custom: bool = True, **kwargs: Any) -> None:
         # Saved future model/options must survive an offline cold open. The
         # Broker capability validator, rather than a dropdown converter, is
         # the authority at submission time.
-        trait = Options(choices=choices, allow_custom=True)
+        trait = Options(choices=choices, allow_custom=allow_custom)
         self._choices[name] = trait
         modes = kwargs.pop("allowed_modes", _PARAM_MODES)
         self.add_parameter(ParameterString(name=name, default_value=value, allowed_modes=modes,
@@ -654,29 +667,40 @@ class HMBImageGeneration(SuccessFailureNode):
 
     def _publish_selected_model_status(self, key: str) -> None:
         capabilities = self._capabilities
+        queueing = capabilities is not None and capabilities._queue_admission is not None
+        if key not in _IMAGE_MODEL_KEYS:
+            self._publish("broker_status", "기존 결과를 조회할 수 있습니다. 새 생성에는 Nano Banana 2.1 또는 Seedream 5.5를 선택하세요.")
+            return
+        if key == _SEEDREAM_55_KEY:
+            active = self._advertised_seedream(capabilities)
+            if (active is None or "png" not in active.output_formats
+                    or not queueing and (not capabilities.enabled or not active.enabled or not active.credential_ready)):
+                self._publish("broker_status", f"{_SEEDREAM_55_LABEL} · Connect / Refresh로 Broker 모델과 PNG 지원을 확인하세요.")
+                return
         if key == _NANO_BANANA_21_KEY:
             active = next((model for model in capabilities.models
                 if model.provider == "google" and model.model_id == NANO_BANANA_21_ID), None) if capabilities else None
-            if active is None or not capabilities.enabled or not active.enabled or not active.credential_ready:
+            if active is None or not queueing and (not capabilities.enabled or not active.enabled or not active.credential_ready):
                 self._publish("broker_status", f"{_NANO_BANANA_21_LABEL} · Broker 모델 활성화 및 API 키 확인 필요")
                 return
         if capabilities is None:
             self._publish("broker_status", "Server image adapter / API key registration pending")
             return
-        ready = [model for model in capabilities.models if model.enabled and model.credential_ready]
-        names = ", ".join(_NANO_BANANA_21_LABEL if model.provider == "google" and model.model_id == NANO_BANANA_21_ID
-                          else model.display_name for model in ready)
-        self._publish("broker_status", f"Ready: {names}" if capabilities.enabled and ready else
+        ready = {key for model in capabilities.models if model.enabled and model.credential_ready
+            if (key := f"{model.provider}/{model.model_id}") != _SEEDREAM_55_KEY or "png" in model.output_formats}
+        names = ", ".join(_FIXED_MODEL_LABELS[model] for model in _IMAGE_MODEL_KEYS if model in ready)
+        self._publish("broker_status", f"Ready: {names}" if capabilities.enabled and names else
             "Maintenance queue: acceptance only; generation will be revalidated after reopening"
-            if getattr(capabilities, "_queue_admission", None) is not None else
+            if queueing else
             "Image generation not ready: server adapter or provider key registration pending")
 
     def _catalogue_model_keys(self) -> list[str]:
-        models = self._capabilities.models if self._capabilities is not None else BUILTIN_IMAGE_MODEL_PROFILES
-        keys = [item.provider + "/" + item.model_id for item in models]
-        if _NANO_BANANA_21_KEY not in keys:
-            keys.append(_NANO_BANANA_21_KEY)
-        return keys
+        return list(_IMAGE_MODEL_KEYS)
+
+    @staticmethod
+    def _advertised_seedream(capabilities: Any) -> Any:
+        return next((model for model in capabilities.models
+            if f"{model.provider}/{model.model_id}" == _SEEDREAM_55_KEY), None) if capabilities is not None else None
 
     def _update_model_choices(self) -> None:
         self._set_choices("model_id", self._catalogue_model_keys())
@@ -690,28 +714,12 @@ class HMBImageGeneration(SuccessFailureNode):
             # ID dropdown. Keep those input edges and values, show one selector.
             canonical.update_ui_options({"hide": True, "hide_property": True})
         selected = str(self.get_parameter_value("model_id"))
-        keys = self._catalogue_model_keys()
-        if selected not in keys:
-            keys.append(selected)  # Preserve offline/future saved selections.
-        names = {}
-        for key in keys:
-            profile = self._model_profile(key)
-            names[key] = _FIXED_MODEL_LABELS.get(key, profile.display_name if profile is not None else key)
-        # Provider-supplied duplicate names must not select the wrong model.
-        # Reserve the curated names for their exact provider/model IDs.
-        reserved = {name: key for key, name in _FIXED_MODEL_LABELS.items()}
-        labels = {}
-        for key, name in names.items():
-            label = name
-            if (name in reserved and reserved[name] != key) or (
-                    name not in reserved and sum(value == name for value in names.values()) > 1):
-                label = f"{name} ({key})"
-            while label in labels:
-                label += f" ({key})"
-            labels[label] = key
+        labels = {_FIXED_MODEL_LABELS[key]: key for key in _IMAGE_MODEL_KEYS}
         self._model_label_keys = labels
         self._set_choices("image_model", labels)
-        label = next(name for name, key in labels.items() if key == selected)
+        label = _FIXED_MODEL_LABELS.get(selected, selected)
+        if selected not in _IMAGE_MODEL_KEYS:
+            label = f"{label} (기존 결과 조회)"
         self._syncing_model_label = True
         try:
             self._write_ui_value("image_model", label)
@@ -722,11 +730,12 @@ class HMBImageGeneration(SuccessFailureNode):
 
     def _set_choices(self, name: str, values: Any) -> None:
         values = list(values)
-        if self._choices[name].choices != values:
+        parameter = self.get_parameter_by_name(name)
+        if self._choices[name].choices != values or parameter.ui_options.get("simple_dropdown") != values:
             self._choices[name].choices = values
             # Updating a trait's Python list alone does not notify the editor.
             # Keep authored values, including saved future options, untouched.
-            self.get_parameter_by_name(name).update_ui_options({"simple_dropdown": values, "allow_custom": True})
+            parameter.update_ui_options({"simple_dropdown": values, "allow_custom": True})
 
     def _model_profile(self, key: str) -> Any:
         if self._capabilities is not None:
@@ -901,10 +910,26 @@ class HMBImageGeneration(SuccessFailureNode):
                 view["core"] = {name: defaults.get(name, self.get_parameter_value(name)
                     if not available or self.get_parameter_value(name) in available[name] else available[name][0])
                     for name in _CORE_SETTINGS}
+                if key == _SEEDREAM_55_KEY and profile is None:
+                    view["core"].update(ratio="", image_size="", output_format="png")
             if profile is not None:
                 for name, values in (("task", profile.tasks), ("ratio", profile.aspect_ratios),
                                      ("image_size", profile.image_sizes), ("output_format", profile.output_formats)):
                     self._set_choices(name, values)
+            if key == _SEEDREAM_55_KEY:
+                core = view["core"]
+                if profile is None:
+                    self._set_choices("ratio", [])
+                    self._set_choices("image_size", [])
+                else:
+                    defaults = model_defaults(profile)
+                    for name, choices in (("ratio", profile.aspect_ratios), ("image_size", profile.image_sizes)):
+                        if not core.get(name):
+                            core[name] = defaults.get(name, choices[0])
+                self._set_choices("output_format", ["png"])
+            elif profile is None and key == _NANO_BANANA_21_KEY:
+                self._set_choices("ratio", _OFFLINE_RATIOS)
+                self._set_choices("image_size", _OFFLINE_SIZES)
             for name, value in view.get("core", {}).items():
                 self._write_ui_value(name, value)
             self._write_ui_value("auto_image_resize", view.get("auto_image_resize", True))
@@ -924,8 +949,8 @@ class HMBImageGeneration(SuccessFailureNode):
             self._publish_selected_model_status(key)
             native_ui = key in _BUILTIN_PROFILES or (key == _NANO_BANANA_21_KEY and profile is not None
                 and profile.provider_request_contract == GOOGLE_NATIVE_CONTRACT)
-            for parameter_name in ("task", "output_format"):
-                (self.hide_parameter_by_name if native_ui else self.show_parameter_by_name)(parameter_name)
+            self.hide_parameter_by_name("task")
+            (self.hide_parameter_by_name if native_ui or key == _SEEDREAM_55_KEY else self.show_parameter_by_name)("output_format")
             # Reuse other models' controls, but discard superseded descriptors
             # of this model after hiding them. Schema refreshes stay bounded.
             for name, binding in tuple(self._option_bindings.items()):
@@ -1421,13 +1446,30 @@ class HMBImageGeneration(SuccessFailureNode):
         self._remember_model()
         self._store_model_settings()
         inputs = {key: deepcopy(self.get_parameter_value(key)) for key in (
-            "model_id", "task", "prompt", "ratio", "image_size", "output_format")}
+            "model_id", "prompt", "ratio", "image_size", "output_format")}
         selected = inputs["model_id"]
         if not isinstance(selected, str) or selected.count("/") != 1:
             raise ImageGenerationError("Select an image model from the Broker catalogue.")
+        if selected not in _IMAGE_MODEL_KEYS:
+            raise ImageGenerationError("새 이미지 생성에는 Nano Banana 2.1 또는 Seedream 5.5를 선택하세요. 기존 결과는 조회할 수 있습니다.",
+                code="IMAGE_MODEL_REQUIRED")
         inputs["model_options"] = deepcopy(self._model_views.get(selected, {}).get("options", {}))
         inputs["auto_image_resize"] = self.get_parameter_value("auto_image_resize")
         inputs["provider"], inputs["model_id"] = selected.split("/", 1)
+        selected_task = self.get_parameter_value("image_task")
+        if selected_task not in _IMAGE_TASKS:
+            raise ImageGenerationError("Task에서 Auto, Text to Image 또는 Image to Image를 선택하세요.")
+        task = _IMAGE_TASKS[selected_task]
+        refs = () if task == "text-to-image" else self._capture_reference_inputs()
+        if task == "image-to-image" and not refs:
+            raise ImageGenerationError("Image to Image에는 참조 이미지가 한 장 이상 필요합니다.", code="INVALID_REFERENCE")
+        inputs["task"] = task or ("image-to-image" if refs else "text-to-image")
+        output = str(self._output_file.build_file(_index=1).resolve())
+        if urlsplit(output).scheme in {"http", "https", "file"}:
+            raise ImageGenerationError("Select a local image output path.")
+        return inputs, refs, output
+
+    def _capture_reference_inputs(self) -> tuple[_ImageReference, ...]:
         reference_list = self.get_parameter_by_name("reference_images")
         connected, parent_connected = self._connected_reference_sources(reference_list)
         if connected:
@@ -1441,20 +1483,11 @@ class HMBImageGeneration(SuccessFailureNode):
             if isinstance(values, (list, tuple)):
                 return [item for value in values for item in flatten(value, depth + 1)]
             return [] if values is None or isinstance(values, str) and not values else [values]
-        refs = tuple(item if isinstance(item, _ImageReference) else _ImageReference(self._resolve_reference(item))
+        return tuple(item if isinstance(item, _ImageReference) else _ImageReference(self._resolve_reference(item))
             for item in deepcopy(flatten(refs)))
-        if selected in _BUILTIN_PROFILES:
-            # Native Google infers text/image mode from the connected images;
-            # legacy authored controls remain serialized, never hidden inputs.
-            inputs.update(task="image-to-image" if refs else "text-to-image",
-                output_format="native", provider_request_contract=GOOGLE_NATIVE_CONTRACT)
-        output = str(self._output_file.build_file(_index=1).resolve())
-        if urlsplit(output).scheme in {"http", "https", "file"}:
-            raise ImageGenerationError("Select a local image output path.")
-        return inputs, refs, output
 
     @staticmethod
-    def _options_for_capabilities(capabilities: Any, inputs: dict[str, Any], *, has_references: bool) -> dict[str, Any]:
+    def _options_for_capabilities(capabilities: Any, inputs: dict[str, Any]) -> dict[str, Any]:
         """Preserve the old request shape for unchanged native Google defaults.
 
         An old Broker cannot implement new controls. Explicit non-defaults and
@@ -1464,17 +1497,31 @@ class HMBImageGeneration(SuccessFailureNode):
         inputs = deepcopy(inputs)
         models = [item for item in capabilities.models
             if item.provider == inputs["provider"] and item.model_id == inputs["model_id"]]
+        requires_readiness = capabilities._queue_admission is None
+        if f"{inputs['provider']}/{inputs['model_id']}" == _SEEDREAM_55_KEY:
+            model = HMBImageGeneration._advertised_seedream(capabilities)
+            if model is None:
+                raise ImageGenerationError("Seedream 5.5가 현재 Broker에 등록되지 않았습니다.", code="IMAGE_MODEL_REQUIRED")
+            if requires_readiness and (not capabilities.enabled or not model.enabled):
+                raise ImageGenerationError("Seedream 5.5가 현재 Broker에서 비활성화되어 있습니다.", code="IMAGE_MODEL_DISABLED")
+            if requires_readiness and not model.credential_ready:
+                raise ImageGenerationError("Seedream 5.5의 Broker API 키가 준비되지 않았습니다.", code="IMAGE_CREDENTIAL_NOT_READY")
+            if inputs["task"] not in model.tasks or "png" not in model.output_formats:
+                raise ImageGenerationError("Seedream 5.5에서 선택한 입력 방식 또는 PNG 출력이 지원되지 않습니다.",
+                    code="IMAGE_OPTION_UNSUPPORTED")
+            defaults = model_defaults(model)
+            inputs.update(output_format="png", ratio=inputs["ratio"] or defaults.get("ratio", model.aspect_ratios[0]),
+                image_size=inputs["image_size"] or defaults.get("image_size", model.image_sizes[0]))
         if inputs["provider"] == "google" and inputs["model_id"] == NANO_BANANA_21_ID:
             if not models:
                 raise ImageGenerationError(f"{_NANO_BANANA_21_LABEL} 모델이 현재 Broker에 등록되지 않았습니다.", code="IMAGE_MODEL_REQUIRED")
             model = models[0]
-            if not capabilities.enabled or not model.enabled:
+            if requires_readiness and (not capabilities.enabled or not model.enabled):
                 raise ImageGenerationError(f"{_NANO_BANANA_21_LABEL} 모델이 현재 Broker에서 비활성화되어 있습니다.", code="IMAGE_MODEL_DISABLED")
-            if not model.credential_ready:
+            if requires_readiness and not model.credential_ready:
                 raise ImageGenerationError(f"{_NANO_BANANA_21_LABEL} 모델의 Broker API 키가 준비되지 않았습니다.", code="IMAGE_CREDENTIAL_NOT_READY")
             if model.provider_request_contract == GOOGLE_NATIVE_CONTRACT:
-                inputs.update(task="image-to-image" if has_references else "text-to-image",
-                    output_format="native", provider_request_contract=GOOGLE_NATIVE_CONTRACT)
+                inputs.update(output_format="native", provider_request_contract=GOOGLE_NATIVE_CONTRACT)
         if len(models) == 1 and not models[0].option_schema_revision:
             profile = _BUILTIN_PROFILES.get(inputs["provider"] + "/" + inputs["model_id"])
             defaults = {spec.name: spec.default for spec in profile.options} if profile else {}
@@ -1644,7 +1691,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 if not self._is_live(token):
                     return
                 self._apply_capabilities(caps, origin)
-                frozen_inputs = self._options_for_capabilities(caps, inputs, has_references=bool(refs))
+                frozen_inputs = self._options_for_capabilities(caps, inputs)
                 # Check native support before resolving any remote reference.
                 if frozen_inputs.get("provider_request_contract") and not any(
                         model.provider == inputs["provider"] and model.model_id == inputs["model_id"]

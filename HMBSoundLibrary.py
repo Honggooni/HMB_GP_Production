@@ -28,7 +28,7 @@ import _hmb_shot_routing as _shot_routing
 from _hmb_image_asset_sites import DEFAULT as DEFAULT_SITE_PROFILE, run_site_folder_command, get_site_settings, save_site_settings, site_profiles
 from _hmb_sound import (
     DEFAULT_PROJECTS_ROOT, SCHEMA, VERSION, SoundError, discover_sound_projects,
-    scan_sound_project, make_sound_track, normalize_sound_snapshot, project_uid,
+    browse_sound_folder, make_sound_track, normalize_sound_snapshot, project_uid,
     MAX_TRACKS,
     relative_audio_path, absolute_path, sound_project_path, _SITE_PREFIX, known_sound_projects,
 )
@@ -153,7 +153,7 @@ def default_state() -> dict[str, Any]:
         "project_id": "", "project_root": "", "project_uid": "", "channel_uuid": "",
         "shot": {"channel_uuid": "", "shot_uuid": "", "number": 0, "name": "Only"},
         "shot_catalog": {}, "projects": [], "project_states": {}, "assets": [], "folders": [], "tracks": [], "status": "ImageAsset의 샷 연결을 기다리는 중",
-        "busy": False, "error_code": "", "ack_command_id": "", "ui": {"search": "", "role": ""}}
+        "catalog_folder": None, "busy": False, "error_code": "", "ack_command_id": "", "ui": {"search": "", "role": ""}}
 
 
 class HMBSoundLibrary(DataNode):
@@ -169,7 +169,6 @@ class HMBSoundLibrary(DataNode):
         self._hmb_node_deleted = False
         self._worker = None
         self._pending_job = None
-        self._desired_project_root = ""
         self._catalog_available = False
         self._restore_unselected_channel = ""
         self._sound_preparing = False
@@ -182,7 +181,6 @@ class HMBSoundLibrary(DataNode):
         self._resolved_sound_inputs = None
         self._context_epoch = 0
         self._scan_requested_root = ""
-        self._scan_finished_root = ""
         self._standalone_discovery_started = False
         self._root_aliases: dict[str, str] = {}
         # UI transport is ephemeral. The retained property and both sound
@@ -379,7 +377,10 @@ class HMBSoundLibrary(DataNode):
             restoring = name == UI and kwargs.get("initial_setup") is True and not self._syncing and not self._hmb_node_deleted
             if restoring:
                 try:
-                    restored = self._normalize_saved_state(value)
+                    # Older workflows may contain a complete cached inventory.
+                    # Restore the assignments and discover the browser on demand.
+                    restored = self._normalize_saved_state({**value, "assets": [], "folders": [], "catalog_folder": None}
+                                                          if isinstance(value, dict) else value)
                 except Exception:
                     # A malformed saved value never replaces already accepted
                     # originals/assignments or leaks a partial browser payload.
@@ -387,7 +388,6 @@ class HMBSoundLibrary(DataNode):
                 else:
                     self._generation += 1
                     self._pending_job = None
-                    self._desired_project_root = ""
                     self._sound_preparing = False
                     self._sound_preparation_error = ""
                     self._state_sound = restored
@@ -398,7 +398,6 @@ class HMBSoundLibrary(DataNode):
                     self._site_profile = {"links": [], "revision": "0", "write_site_id": "hq"}
                     self._context_epoch += 1
                     self._scan_requested_root = ""
-                    self._scan_finished_root = ""
                     self._catalog_available = bool(restored["shot_catalog"])
                     self._ui_stream = str(uuid4())
                     self._ui_sequence = 0
@@ -711,8 +710,7 @@ class HMBSoundLibrary(DataNode):
                 state.update(project_id=context["project_id"], project_root=str(root), project_uid=uid, channel_uuid=channel,
                     tracks=copy.deepcopy(saved.get("tracks", [])), shot=copy.deepcopy(saved.get("shot", default_state()["shot"])))
                 if old_root != str(root):
-                    state["assets"] = []
-                    state["folders"] = []
+                    state.update(assets=[], folders=[], catalog_folder=None)
                     self._site_profile = {"links": [], "revision": "0", "write_site_id": "hq"}
             self._image_project_source = context.get("source")
             self._catalog_available = bool(catalog)
@@ -732,52 +730,71 @@ class HMBSoundLibrary(DataNode):
                 self._sound_preparation_error = ""
                 state["busy"] = False
             state["projects"] = [{"project_id": state["project_id"], "project_root": state["project_root"]}]
+            if catalog_changed or owner_changed:
+                self._publish(notify=False)
             self._scan_sound_context()
 
-    def _scan_sound_context(self, *, force: bool = False) -> None:
+    def _scan_sound_context(self, *, force: bool = False, folder: str | None = None,
+                            selected: dict[str, Any] | None = None) -> None:
         with self._lock:
             state = self._state_sound
-            root, uid, epoch = state["project_root"], state["project_uid"], self._context_epoch
-            if not root or (not force and self._scan_requested_root == uid):
+            root = selected["project_root"] if selected else state["project_root"]
+            uid, epoch = state["project_uid"], self._context_epoch
+            if not root or (selected is None and folder is None and not force and self._scan_requested_root == uid):
                 return
-            self._scan_requested_root = uid
-            restoring_tracks = bool(state["tracks"] and self._scan_finished_root != uid)
-            previous_assets = copy.deepcopy(state["assets"])
+            if selected is None and folder is None:
+                self._scan_requested_root = uid
             def work():
-                profile = get_site_settings(root, "sound")
-                assets = scan_sound_project(root, previous_assets=previous_assets, profile=profile, refresh=force)
+                profile = get_site_settings(root, "sound", fresh=force)
+                assets = browse_sound_folder(root, folder, profile=profile, refresh=force)
                 canonical_root = assets.canonical_root
                 canonical_uid = project_uid(canonical_root)
                 def commit():
-                    if epoch != self._context_epoch or self._state_sound["project_uid"] != uid:
+                    if epoch != self._context_epoch or state["project_uid"] != uid:
                         return False
                     confirmed = getattr(self, "_confirmed_site_revision", None)
                     if (confirmed and confirmed[0] == root and confirmed[1] != profile["revision"]
                             and confirmed[1] == get_site_settings(root, "sound")["revision"]):
                         return False
-                    if canonical_uid != uid:
-                        current = self._state_sound
-                        old_key = self._project_key(current)
-                        if current["tracks"]:
-                            current["project_states"][old_key] = self._project_document(current)
-                        canonical_key = self._project_key({"project_uid": canonical_uid, "channel_uuid": current["channel_uuid"]})
-                        saved = current["project_states"].get(canonical_key, {})
-                        current.update(project_id=canonical_root.parent.name, project_root=str(canonical_root), project_uid=canonical_uid,
+                    if selected and state["project_root"] != root and state["tracks"]:
+                        raise SoundError("SOUND_PROJECT_IN_USE", "기존 사운드는 보존했습니다. 현재 샷의 사운드 폴더 연결을 확인하세요.")
+                    if canonical_uid != uid or selected:
+                        old_key = self._project_key(state)
+                        if state["tracks"] and canonical_uid != uid:
+                            state["project_states"][old_key] = self._project_document(state)
+                        canonical_key = self._project_key({"project_uid": canonical_uid, "channel_uuid": state["channel_uuid"]})
+                        saved = state["project_states"].get(canonical_key, {}) if canonical_uid != uid else state
+                        state.update(project_id=selected["project_id"] if selected else canonical_root.parent.name,
+                            project_root=str(canonical_root), project_uid=canonical_uid,
                             tracks=copy.deepcopy(saved.get("tracks", [])))
-                        selected = _normalize_shot_selection(saved.get("shot", current["shot"]), current["shot_catalog"])
-                        current["shot"] = selected
-                        self._context_epoch += 1
+                        state["shot"] = _normalize_shot_selection(saved.get("shot", state["shot"]), state["shot_catalog"])
+                        if canonical_uid != uid:
+                            state["folders"] = []
+                            self._context_epoch += 1
                         self._root_aliases[str(absolute_path(root)).casefold()] = str(canonical_root)
-                    self._state_sound["assets"] = assets
+                    state["assets"] = list(assets)
+                    state["folders"] = self._merged_sound_folders(state["folders"], assets.folders, folder)
+                    state["catalog_folder"] = folder
                     self._site_profile = profile
-                    self._state_sound["folders"] = list(getattr(assets, "folders", []))
                     self._scan_requested_root = canonical_uid
-                    self._scan_finished_root = canonical_uid
+                    if canonical_uid != uid and selected is None:
+                        state["revision"] += 1
+                        self._publish(notify=False)
                     if assets.warnings:
-                        self._state_sound.update(status=" / ".join(assets.warnings), error_code="SOUND_FOLDER_UNAVAILABLE")
+                        state.update(status=" / ".join(assets.warnings), error_code="SOUND_FOLDER_UNAVAILABLE")
                         return False
                 return commit
-            self._start_job(work, "사운드 목록 준비 중…", replace=True, preparing=restoring_tracks, scope=None)
+            self._start_job(work, "사운드 폴더 읽는 중…", replace=True, scope=None, catalog_only=selected is None)
+
+    @staticmethod
+    def _merged_sound_folders(previous: list[str], children: list[str], parent: str | None) -> list[str]:
+        if parent == "":
+            return sorted(set(children), key=str.casefold)
+        prefix = parent + "/" if parent is not None else ""
+        immediate = {name.removeprefix(prefix).split("/", 1)[0] for name in children}
+        kept = [name for name in previous if not name.startswith(prefix)
+                or name.removeprefix(prefix).split("/", 1)[0] in immediate]
+        return sorted(set(kept).union(children), key=str.casefold)
 
     def _hmb_follow_image_asset_project(self, project: Any) -> None:
         # Internal context discovery only. Image files, asset selections and UI
@@ -818,7 +835,7 @@ class HMBSoundLibrary(DataNode):
             pass
 
     def _start_job(self, operation, message: str, *, replace: bool = False, preparing: bool = False,
-                   scope: tuple[str, str] | None = ("", ""), on_superseded=None) -> None:
+                   scope: tuple[str, str] | None = ("", ""), on_superseded=None, catalog_only: bool = False) -> None:
         with self._lock:
             if self._worker is not None:
                 if not replace:
@@ -827,9 +844,9 @@ class HMBSoundLibrary(DataNode):
                 self._sound_preparing = preparing
                 self._sound_preparation_error = ""
                 self._sound_pending_scope = scope
-                self._pending_job = (operation, self._generation, on_superseded)
+                self._pending_job = (operation, self._generation, on_superseded, catalog_only)
                 self._state_sound.update(busy=True, status=message, error_code="")
-                self._publish(notify=False)
+                self._publish(notify=False, outputs=not catalog_only)
                 return
             self._generation += 1
             self._sound_preparing = preparing
@@ -850,7 +867,7 @@ class HMBSoundLibrary(DataNode):
                 except Exception:
                     pass
 
-            def launch(active_operation, active_generation, superseded):
+            def launch(active_operation, active_generation, superseded, display_only):
                 def finish(result, failure):
                     with self._lock:
                         if self._worker is not worker:
@@ -862,7 +879,8 @@ class HMBSoundLibrary(DataNode):
                                 outcome = result()
                                 if active_generation == self._generation:
                                     self._sound_preparing = False
-                                    self._state_sound["revision"] += 1
+                                    if not display_only:
+                                        self._state_sound["revision"] += 1
                                     self._state_sound["busy"] = False
                                     if outcome is not False:
                                         self._state_sound.update(status="사운드 준비 완료", error_code="")
@@ -871,7 +889,8 @@ class HMBSoundLibrary(DataNode):
                                 if self._sound_preparing:
                                     self._sound_preparation_error = "SOUND_PREPARATION_FAILED"
                                 self._sound_preparing = False
-                                self._state_sound["revision"] += 1
+                                if not display_only:
+                                    self._state_sound["revision"] += 1
                                 self._state_sound.update(busy=False, status=str(exc) if isinstance(exc, SoundError) else "사운드 준비에 실패했습니다. 연결과 음원 형식을 확인하세요.", error_code=getattr(exc, "code", "SOUND_PREPARATION_FAILED"))
                         pending, self._pending_job = self._pending_job, None
                         self._worker = None
@@ -879,7 +898,8 @@ class HMBSoundLibrary(DataNode):
                             return
                         if active_generation == self._generation:
                             try:
-                                self._publish(edited_shot=self._sound_pending_scope if not self._state_sound.get("error_code") else None)
+                                self._publish(notify=not display_only, outputs=not display_only,
+                                              edited_shot=self._sound_pending_scope if not self._state_sound.get("error_code") else None)
                             except Exception:
                                 pass  # Accepted data is retained for read-only UI recovery.
                         elif superseded is not None:
@@ -912,8 +932,8 @@ class HMBSoundLibrary(DataNode):
                 self._worker = worker
                 worker.start()
 
-            self._publish(notify=False)
-            launch(operation, generation, on_superseded)
+            self._publish(notify=False, outputs=not catalog_only)
+            launch(operation, generation, on_superseded, catalog_only)
 
     def _folder_projects(self):
         state = self._state_sound
@@ -927,6 +947,18 @@ class HMBSoundLibrary(DataNode):
             for item in known_sound_projects(DEFAULT_PROJECTS_ROOT):
                 projects.setdefault(item["project_id"], item)
         return list(projects.values())
+
+    def _install_sound_site_profile(self, root: str, profile: dict[str, Any]) -> None:
+        self._site_profile = profile
+        self._confirmed_site_revision = (root, profile["revision"])
+        state = self._state_sound
+        available = {"site:" + link["id"] for link in profile["links"]}
+        def available_path(path: str) -> bool:
+            return not path.startswith("site:") or path.split("/", 1)[0] in available
+        state["folders"] = sorted({name for name in state["folders"] if available_path(name)} | available, key=str.casefold)
+        state["assets"] = [row for row in state["assets"] if available_path(row["relative_path"])]
+        if state["catalog_folder"] and not available_path(state["catalog_folder"]):
+            state["catalog_folder"] = None
 
     def _folder_settings(self, request):
         if not isinstance(request, dict) or not isinstance(request.get("request_id"), str):
@@ -944,22 +976,13 @@ class HMBSoundLibrary(DataNode):
         self._site_picker_project = uid
         action = request.get("action")
         if action in ("browse_add", "confirm"):
-            confirmed_catalog = None
-            def prepare(profile):
-                nonlocal confirmed_catalog
-                if root == self._state_sound["project_root"]:
-                    # Existing folders join their session reads; only new links scan.
-                    confirmed_catalog = scan_sound_project(root, profile=profile, refresh=False)
             def publish(receipt):
                 with self._lock:
                     self._site_result = receipt
                     if "revision" in receipt and root == self._state_sound["project_root"]:
-                        self._site_profile = {key: receipt[key] for key in DEFAULT_SITE_PROFILE}
-                        if receipt["ok"] and confirmed_catalog is not None:
-                            self._state_sound.update(assets=confirmed_catalog, folders=list(confirmed_catalog.folders))
-                            self._confirmed_site_revision = (root, receipt["revision"])
+                        self._install_sound_site_profile(root, {key: receipt[key] for key in DEFAULT_SITE_PROFILE})
                     self._publish(notify=False, outputs=False)
-            run_site_folder_command(self, root, uid, request, "sound", publish, prepare_catalog=prepare)
+            run_site_folder_command(self, root, uid, request, "sound", publish)
             return
         if action == "update_links":
             try:
@@ -967,7 +990,7 @@ class HMBSoundLibrary(DataNode):
                                              request.get("expected_revision"), media="sound", existing_only=True)
                 result.update(profile, ok=True, message="")
                 if root == self._state_sound["project_root"]:
-                    self._site_profile = profile
+                    self._install_sound_site_profile(root, profile)
             except (ValueError, OSError) as exc:
                 result["message"] = str(exc)
             self._site_result = result
@@ -991,23 +1014,17 @@ class HMBSoundLibrary(DataNode):
 
         epoch = self._context_epoch
         def save():
-            assets = None
             try:
                 profile = save_site_settings(root, request.get("links"), request.get("write_site_id"),
                                              request["expected_revision"], media="sound")
                 result.update(profile, ok=True, message="")
-                if root == self._state_sound["project_root"]:
-                    assets = scan_sound_project(root, profile=profile, refresh=False)
             except (ValueError, OSError) as exc:
                 result["message"] = str(exc)
 
             def commit(*, report_status=True):
                 self._site_result = result
-                if assets is not None and epoch == self._context_epoch and root == self._state_sound["project_root"]:
-                    self._site_profile = profile
-                    self._state_sound.update(assets=assets, folders=assets.folders)
-                    if assets.warnings:
-                        result["message"] = " / ".join(assets.warnings)
+                if result["ok"] and epoch == self._context_epoch and root == self._state_sound["project_root"]:
+                    self._install_sound_site_profile(root, profile)
                 if report_status and result.get("message"):
                     self._state_sound["status"] = result["message"]
                     return False
@@ -1017,7 +1034,7 @@ class HMBSoundLibrary(DataNode):
                 commit(report_status=False)
             else:
                 self._site_result = {**result, "message": str(failure)}
-        self._start_job(save, "사운드 등록 폴더 확인 중…", on_superseded=finish_superseded)
+        self._start_job(save, "사운드 등록 폴더 확인 중…", on_superseded=finish_superseded, catalog_only=True)
 
     @hmb_binding_mutation
     def _command(self, value: Any) -> None:
@@ -1043,7 +1060,6 @@ class HMBSoundLibrary(DataNode):
             if action == "cancel":
                 self._generation += 1
                 self._pending_job = None
-                self._desired_project_root = ""
                 self._sound_preparing = False
                 self._sound_preparation_error = ""
                 state.update(busy=False, status="사운드 준비를 취소했습니다.", error_code="")
@@ -1072,41 +1088,23 @@ class HMBSoundLibrary(DataNode):
                     return lambda: state.update(projects=projects)
                 self._start_job(work, "프로젝트 사운드 폴더 확인 중…")
                 return
-            if action in {"project", "refresh"}:
-                if action == "refresh" and not state["project_root"]:
+            if action in {"browse", "project", "refresh"}:
+                if action == "browse":
+                    folder = command.get("folder")
+                    if not state["project_root"] or not isinstance(folder, str) or (folder and folder not in state["folders"]):
+                        raise SoundError("SOUND_FOLDER_UNAVAILABLE", "현재 사운드 목록의 폴더를 선택하세요.")
+                    self._scan_sound_context(folder=folder)
+                elif action == "refresh" and not state["project_root"]:
                     self._discover_standalone_context(force=True)
-                    return
-                selected = next((p for p in state["projects"] if p["project_id"] == command.get("project_id")), None) if action == "project" else {"project_id": state["project_id"], "project_root": state["project_root"]}
-                if not selected or not selected["project_root"]:
-                    raise SoundError("SOUND_PROJECT_UNAVAILABLE", "현재 샷의 사운드 폴더를 확인하세요.")
-                selected = copy.deepcopy(selected)
-                if state["project_root"] != selected["project_root"] and state["tracks"]:
-                    raise SoundError("SOUND_PROJECT_IN_USE", "기존 사운드는 보존했습니다. 현재 샷의 사운드 폴더 연결을 확인하세요.")
-                self._desired_project_root = selected["project_root"]
-                previous_assets = copy.deepcopy(state["assets"]) if state["project_root"] == selected["project_root"] else []
-                def work():
-                    profile = get_site_settings(selected["project_root"], "sound", fresh=action == "refresh")
-                    assets = scan_sound_project(selected["project_root"], previous_assets=previous_assets,
-                                               profile=profile, refresh=action == "refresh")
-                    def commit():
-                        if state["project_root"] != selected["project_root"] and state["tracks"]:
-                            raise SoundError("SOUND_PROJECT_IN_USE", "기존 사운드는 보존했습니다. 현재 샷의 사운드 폴더 연결을 확인하세요.")
-                        confirmed = getattr(self, "_confirmed_site_revision", None)
-                        if (confirmed and confirmed[0] == selected["project_root"] and confirmed[1] != profile["revision"]
-                                and confirmed[1] == get_site_settings(selected["project_root"], "sound")["revision"]):
-                            self._desired_project_root = ""
-                            return False
-                        state.update(**selected, project_uid=project_uid(Path(selected["project_root"])), assets=assets,
-                                     folders=list(getattr(assets, "folders", [])))
-                        self._site_profile = profile
-                        self._scan_requested_root = state["project_uid"]
-                        self._scan_finished_root = state["project_uid"]
-                        self._desired_project_root = ""
-                        if assets.warnings:
-                            state.update(status=" / ".join(assets.warnings), error_code="SOUND_FOLDER_UNAVAILABLE")
-                            return False
-                    return commit
-                self._start_job(work, "사운드 목록 준비 중…", replace=action == "project")
+                elif action == "refresh":
+                    self._scan_sound_context(force=True, folder=state["catalog_folder"])
+                else:
+                    selected = next((p for p in state["projects"] if p["project_id"] == command.get("project_id")), None)
+                    if not selected or not selected["project_root"]:
+                        raise SoundError("SOUND_PROJECT_UNAVAILABLE", "현재 샷의 사운드 폴더를 확인하세요.")
+                    if state["project_root"] != selected["project_root"] and state["tracks"]:
+                        raise SoundError("SOUND_PROJECT_IN_USE", "기존 사운드는 보존했습니다. 현재 샷의 사운드 폴더 연결을 확인하세요.")
+                    self._scan_sound_context(selected=dict(selected))
                 return
             if action == "shot":
                 identity = command.get("shot_uuid", "")

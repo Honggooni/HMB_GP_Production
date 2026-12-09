@@ -47,6 +47,13 @@ from griptape_nodes.serialization.values import decode_value
 buffer = io.BytesIO()
 Image.new("RGB", (19, 11), (34, 67, 120)).save(buffer, "PNG")
 PNG = buffer.getvalue()
+NANO_ID = protocol.NANO_BANANA_21_ID
+NANO_KEY = f"google/{NANO_ID}"
+NANO_LABEL = "Nano Banana 2.1"
+SEEDREAM_ID = "doubao-seedream-5-5-261028"
+SEEDREAM_PROVIDER = "volcengine_ark"
+SEEDREAM_KEY = f"{SEEDREAM_PROVIDER}/{SEEDREAM_ID}"
+SEEDREAM_LABEL = "Seedream 5.5"
 LEGACY_RAW_CAPABILITIES = {
     "schema": protocol.CAPABILITIES_SCHEMA, "version": 1, "enabled": True,
     "persistence_scope": "personal_local", "client_request_lookup": True,
@@ -54,7 +61,7 @@ LEGACY_RAW_CAPABILITIES = {
                     enabled=True, credential_ready=True, tasks=["text-to-image", "image-to-image"],
                     aspect_ratios=["1:1", "16:9"], image_sizes=["1K", "2K"], output_formats=["png"],
                     max_reference_images=3, max_reference_bytes=1024 * 1024)
-               for provider, model, label in (("google", "gemini-3-pro-image", "Nano Banana Pro"),
+               for provider, model, label in (("google", NANO_ID, NANO_LABEL),
                     ("future-provider", "future-model", "Independent future model"))]}
 def native_contract(raw):
     raw = deepcopy(raw)
@@ -66,7 +73,7 @@ def native_contract(raw):
             'output_formats': ['native'],
             'defaults': {**model.get('defaults', {}), 'output_format': 'native'},
             'option_schema': deepcopy(model.get('option_schema') or protocol.serialize_option_schema(
-                'native-fixture-v1', next(p.options for p in protocol.BUILTIN_IMAGE_MODEL_PROFILES if p.model_id == model['model_id']))),
+                'native-fixture-v1', protocol.BUILTIN_IMAGE_MODEL_PROFILES[0].options)),
             'max_reference_image_bytes': 7 * 1024 * 1024,
             'max_reference_bytes': model['max_reference_bytes'], 'max_result_images': 32}
     return raw
@@ -74,7 +81,7 @@ def native_contract(raw):
 CAPABILITIES = protocol.parse_capabilities(native_contract(LEGACY_RAW_CAPABILITIES))
 
 
-def option_capabilities(*, include_future=False):
+def option_capabilities(*, custom_seedream_options=False):
     """Synthetic advertised profiles, independent of bundled provider defaults."""
     properties = {
         "temperature": {"type": "number", "label": "Temperature", "default": 1.0,
@@ -86,30 +93,28 @@ def option_capabilities(*, include_future=False):
         "seed": {"type": "integer", "label": "Seed", "default": 0, "minimum": 0, "maximum": 100, "step": 1},
         "label": {"type": "string", "label": "Label", "default": "", "max_length": 64},
     }
-    pro = deepcopy(LEGACY_RAW_CAPABILITIES["models"][0])
-    pro.update(image_sizes=["1K", "2K", "4K"], aspect_ratios=["1:1", "16:9", "4:3"],
+    nano = deepcopy(LEGACY_RAW_CAPABILITIES["models"][0])
+    nano.update(image_sizes=["1K", "2K", "4K"], aspect_ratios=["1:1", "16:9", "4:3"],
         defaults={"task": "text-to-image", "ratio": "1:1", "image_size": "1K", "output_format": "png"},
-        option_schema={"schema": "hmb-image-model-options-v1", "revision": "pro-fixture-v1", "properties": properties})
-    nb2 = deepcopy(pro)
-    nb2.update(model_id="gemini-3.1-flash-image", display_name="Nano Banana 2",
-        image_sizes=["512", "1K", "2K", "4K"], aspect_ratios=["1:1", "16:9", "1:8"],
-        defaults={"task": "text-to-image", "ratio": "16:9", "image_size": "512", "output_format": "png"})
-    nb2["option_schema"]["revision"] = "nb2-fixture-v1"
-    nb2["option_schema"]["properties"]["use_google_image_search"] = {
-        "type": "boolean", "label": "Google Image Search", "default": False}
+        option_schema={"schema": "hmb-image-model-options-v1", "revision": "nano-fixture-v1", "properties": properties})
+    seedream = dict(nano, provider=SEEDREAM_PROVIDER, model_id=SEEDREAM_ID, display_name=SEEDREAM_LABEL,
+        image_sizes=["1K", "1.5K", "2K"], aspect_ratios=["1:1", "16:9", "9:16"],
+        defaults={"task": "text-to-image", "ratio": "16:9", "image_size": "2K", "output_format": "png"},
+        option_schema={"schema": protocol.OPTION_SCHEMA, "revision": "seedream-fixture-v1", "properties": {
+            "watermark": {"type": "boolean", "label": "Watermark", "default": True},
+            "background": {"type": "string", "label": "Background", "default": "opaque",
+                           "enum": ["opaque", "transparent"]},
+        }})
     raw = deepcopy(LEGACY_RAW_CAPABILITIES)
-    raw["models"] = [pro, nb2]
-    if include_future:
-        future = deepcopy(pro)
-        future.update(provider="synthetic-provider", model_id="synthetic-image-model", display_name="Synthetic typed model")
-        future["option_schema"] = {"schema": "hmb-image-model-options-v1", "revision": "future-fixture-v1", "properties": {
+    raw["models"] = [nano, seedream]
+    if custom_seedream_options:
+        seedream["option_schema"] = {"schema": protocol.OPTION_SCHEMA, "revision": "custom-seedream-fixture-v1", "properties": {
             "custom_mode": {"type": "string", "label": "Custom Enum", "default": "draft", "enum": ["draft", "quality"]},
             "custom_budget": {"type": "integer", "label": "Custom Integer", "default": 0, "minimum": 0, "maximum": 8},
             "custom_weight": {"type": "number", "label": "Custom Number", "default": 1.0, "minimum": 0, "maximum": 2},
             "custom_enabled": {"type": "boolean", "label": "Custom Boolean", "default": True},
             "custom_label": {"type": "string", "label": "Custom String", "default": "base", "max_length": 64},
         }}
-        raw["models"].append(future)
     return protocol.parse_capabilities(native_contract(raw))
 
 
@@ -227,6 +232,7 @@ class PersonalImageNodeTests(unittest.TestCase):
     def test_queue_headers_survive_native_reopen_and_same_request_recovery(self):
         import _hmb_queue_admission as queue
         raw=json.loads((ROOT/'resources/tests/HMB_Maintenance_Queue_Fixture.json').read_text('utf-8'))
+        raw["image_syntax"]["models"][0].update(model_id=NANO_ID, display_name=NANO_LABEL)
         admission=queue.parse(raw)
         self.authored()
         self.backend.capabilities=replace(protocol.parse_capabilities(native_contract(raw['image_syntax'])),_queue_admission=admission)
@@ -367,13 +373,15 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.capability_calls, 1)
         self.node.set_parameter_value("model_id", "future-provider/future-model")
         self.assertEqual(self.backend.capability_calls, 1, "Selecting a cached model repeated network discovery")
-        self.assertEqual(self.node._choices["model_id"].choices, ["google/gemini-3-pro-image",
-            "future-provider/future-model", "google/gemini-nano-banana-2.1"])
+        self.assertEqual(self.node._choices["model_id"].choices, [NANO_KEY, SEEDREAM_KEY])
+        self.run_node()
+        self.assertFalse(self.backend.created, "A retired model cannot create a new task")
+        self.node.set_parameter_value("image_model", NANO_LABEL)
         self.run_node()
         self.assert_success()
         payload = self.backend.created[0].payload()
-        self.assertEqual(payload["model"], "future-model")
-        self.assertEqual(payload["provider"], "future-provider")
+        self.assertEqual(payload["model"], NANO_ID)
+        self.assertEqual(payload["provider"], "google")
         self.assertIs(payload["publish_to_reviews"], False)
         self.assertEqual(payload["persistence_scope"], "personal_local")
 
@@ -420,8 +428,8 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.capability_calls, 0)
 
     def test_model_display_names_keep_exact_saved_and_wire_ids(self):
-        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
-        self.assertEqual(self.node._choices["image_model"].choices, ["Nano Banana Pro", "Nano Banana 2", "Nano Nanana 2.1"])
+        self.assertEqual(self.node.get_parameter_value("image_model"), NANO_LABEL)
+        self.assertEqual(self.node._choices["image_model"].choices, [NANO_LABEL, SEEDREAM_LABEL])
         canonical = self.node.get_parameter_by_name("model_id")
         self.assertTrue(canonical.hide)
         self.assertTrue(canonical.hide_property)
@@ -433,21 +441,23 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.run_node(action="connect")
         self.authored()
         calls = self.backend.capability_calls
-        for label, model in (("Nano Banana 2", "gemini-3.1-flash-image"),
-                             ("Nano Banana Pro", "gemini-3-pro-image")):
+        for label, provider, model in ((NANO_LABEL, "google", NANO_ID), (SEEDREAM_LABEL, SEEDREAM_PROVIDER, SEEDREAM_ID)):
             self.node.set_parameter_value("image_model", label)
-            self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model)
+            self.assertEqual(self.node.get_parameter_value("model_id"), provider + "/" + model)
+            self.assertEqual(self.node._choices["image_task"].choices, ["Auto", "Text to Image", "Image to Image"])
+            self.assertEqual(self.node.get_parameter_value("image_task"), "Auto")
+            self.assertTrue(self.node.get_parameter_by_name("task").hide)
             self.assertEqual(self.backend.capability_calls, calls)
-            self.assertIn("google/" + model, self.node.get_parameter_by_name("image_model").tooltip)
+            self.assertIn(provider + "/" + model, self.node.get_parameter_by_name("image_model").tooltip)
             self.run_node()
             self.assert_success()
             self.assertEqual(self.backend.created[-1].payload()["model"], model)
-            self.assertEqual(self.backend.created[-1].payload()["provider"], "google")
+            self.assertEqual(self.backend.created[-1].payload()["provider"], provider)
             calls = self.backend.capability_calls
 
     def test_nano_banana_21_retains_exact_choice_and_requires_live_readiness(self):
         model_id = "gemini-nano-banana-2.1"
-        label = "Nano Nanana 2.1"
+        label = NANO_LABEL
         self.node.set_parameter_value("image_model", label)
         self.authored()
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
@@ -460,6 +470,7 @@ class PersonalImageNodeTests(unittest.TestCase):
 
         raw = deepcopy(LEGACY_RAW_CAPABILITIES)
         model = dict(raw["models"][0], model_id=model_id, display_name="Broker-provided model name")
+        raw["models"].pop(0)
         for candidate, expected in ((None, "등록되지 않았습니다"), (dict(model, enabled=False), "비활성화"),
                 (dict(model, credential_ready=False), "API 키가 준비되지 않았습니다")):
             with self.subTest(candidate=candidate):
@@ -496,19 +507,21 @@ class PersonalImageNodeTests(unittest.TestCase):
     def test_model_labels_preserve_per_model_options_and_saved_reopen(self):
         self.backend.capabilities = option_capabilities()
         self.run_node(action="connect")
-        self.node.set_parameter_value("image_model", "Nano Banana Pro")
+        self.node.set_parameter_value("image_model", NANO_LABEL)
         self.node.set_parameter_value("image_size", "4K")
         self.set_option("temperature", 0.0)
-        self.node.set_parameter_value("image_model", "Nano Banana 2")
-        self.node.set_parameter_value("image_size", "512")
-        self.set_option("temperature", 2.0)
+        self.node.set_parameter_value("image_model", SEEDREAM_LABEL)
+        self.node.set_parameter_value("image_size", "1.5K")
+        self.set_option("watermark", False)
+        self.node.set_parameter_value("image_task", "Image to Image")
         before = self.model_settings()
         reopened = self.reopen_options_node(self.node)
-        self.assertEqual(reopened.get_parameter_value("image_model"), "Nano Banana 2")
-        self.assertEqual(reopened.get_parameter_value("model_id"), "google/gemini-3.1-flash-image")
-        self.assertEqual(reopened.get_parameter_value("image_size"), "512")
-        self.assertEqual(self.option_value("temperature", reopened), 2.0)
-        reopened.set_parameter_value("image_model", "Nano Banana Pro")
+        self.assertEqual(reopened.get_parameter_value("image_model"), SEEDREAM_LABEL)
+        self.assertEqual(reopened.get_parameter_value("model_id"), SEEDREAM_KEY)
+        self.assertEqual(reopened.get_parameter_value("image_size"), "1.5K")
+        self.assertIs(self.option_value("watermark", reopened), False)
+        self.assertEqual(reopened.get_parameter_value("image_task"), "Image to Image")
+        reopened.set_parameter_value("image_model", NANO_LABEL)
         self.assertEqual(reopened.get_parameter_value("image_size"), "4K")
         self.assertEqual(self.option_value("temperature", reopened), 0.0)
         self.assertEqual(self.model_settings(reopened), before)
@@ -520,31 +533,28 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image", initial_setup=True)
         self.assertTrue(canonical.hide)
         self.assertTrue(canonical.hide_property)
-        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana 2")
+        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana 2 (기존 결과 조회)")
         self.node.set_parameter_value("model_id", "google/gemini-3-pro-image", initial_setup=True)
-        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
+        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro (기존 결과 조회)")
         self.node.set_parameter_value("model_id", "google/gemini-nano-banana-2.1", initial_setup=True)
-        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Nanana 2.1")
+        self.assertEqual(self.node.get_parameter_value("image_model"), NANO_LABEL)
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-nano-banana-2.1")
         self.node.set_parameter_value("model_id", "future-provider/not-advertised", initial_setup=True)
-        self.assertEqual(self.node.get_parameter_value("image_model"), "future-provider/not-advertised")
+        self.assertEqual(self.node.get_parameter_value("image_model"), "future-provider/not-advertised (기존 결과 조회)")
         self.assertFalse(self.backend.created)
         self.assertEqual(self.backend.capability_calls, 0)
 
     def test_duplicate_or_stale_model_label_never_changes_model_identity(self):
-        caps = option_capabilities(include_future=True)
-        future = replace(caps.models[-1], display_name="Nano Banana Pro")
-        self.backend.capabilities = replace(caps, models=(*caps.models[:-1], future))
+        caps = option_capabilities()
+        duplicate = replace(caps.models[-1], display_name=NANO_LABEL)
+        self.backend.capabilities = replace(caps, models=(*caps.models[:-1], duplicate))
         self.run_node(action="connect")
-        qualified = "Nano Banana Pro (synthetic-provider/synthetic-image-model)"
-        self.assertIn(qualified, self.node._choices["image_model"].choices)
-        self.node.set_parameter_value("image_model", qualified)
-        self.assertEqual(self.node.get_parameter_value("model_id"), "synthetic-provider/synthetic-image-model")
-        self.node.set_parameter_value("image_model", "Nano Banana Pro")
-        self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-3-pro-image")
+        self.assertEqual(self.node._choices["image_model"].choices, [NANO_LABEL, SEEDREAM_LABEL])
+        self.node.set_parameter_value("image_model", SEEDREAM_LABEL)
+        self.assertEqual(self.node.get_parameter_value("model_id"), SEEDREAM_KEY)
         self.node.set_parameter_value("image_model", "stale catalogue entry")
-        self.assertEqual(self.node.get_parameter_value("image_model"), "Nano Banana Pro")
-        self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-3-pro-image")
+        self.assertEqual(self.node.get_parameter_value("image_model"), SEEDREAM_LABEL)
+        self.assertEqual(self.node.get_parameter_value("model_id"), SEEDREAM_KEY)
         self.assertFalse(self.backend.created)
 
     def test_status_buttons_keep_the_original_native_callback_dispatch(self):
@@ -619,6 +629,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.refreshed[-1], (checkpoint["task_id"], checkpoint["client_request_id"]))
 
     def test_live_edits_during_discovery_change_only_the_next_run(self):
+        self.backend.capabilities = option_capabilities()
         self.authored()
         self.node.set_parameter_value("ratio", "1:1")
         self.backend.block_capabilities = True
@@ -626,7 +637,7 @@ class PersonalImageNodeTests(unittest.TestCase):
             running = asyncio.create_task(self.node.aprocess())
             self.assertTrue(await asyncio.to_thread(self.backend.capabilities_started.wait, 5))
             self.node.set_parameter_value("prompt", "A different later prompt")
-            self.node.set_parameter_value("model_id", "future-provider/future-model")
+            self.node.set_parameter_value("model_id", SEEDREAM_KEY)
             self.node.set_parameter_value("ratio", "16:9")
             self.backend.capabilities_release.set()
             await running
@@ -634,12 +645,12 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assert_success()
         first = self.backend.created[0].payload()
         self.assertEqual(first["prompt"], "Keep the exact authored image prompt {literal} 0 OFF")
-        self.assertEqual(first["model"], "gemini-3-pro-image")
+        self.assertEqual(first["model"], NANO_ID)
         self.assertEqual(first["ratio"], "1:1")
         self.run_node()
         second = self.backend.created[1].payload()
         self.assertEqual(second["prompt"], "A different later prompt")
-        self.assertEqual(second["model"], "future-model")
+        self.assertEqual(second["model"], SEEDREAM_ID)
         self.assertEqual(second["ratio"], "16:9")
 
     def test_unknown_create_is_retrieved_by_the_original_identity(self):
@@ -1420,8 +1431,8 @@ class PersonalImageNodeTests(unittest.TestCase):
             target_node_name=self.node.name, target_parameter_name=name))
         self.run_node(action="connect")
         self.assertIs(self.node.get_parameter_by_name(name), generic)
-        self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-        self.node.set_parameter_value("model_id", "google/gemini-3-pro-image")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
+        self.node.set_parameter_value("model_id", NANO_KEY)
         self.assertIs(self.node.get_parameter_by_name(name), generic)
         saved_name = self.node.name
         saved = self.send(SerializeFlowToCommandsRequest(flow_name=self.flow.name))
@@ -1646,7 +1657,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertFalse(self.backend.created)
         self.assertFalse(self.backend.saved)
         self.assertEqual(self.node.get_parameter_value("image_recovery"), {})
-        self.assertIn("API key", self.node.get_parameter_value("result_details") or "")
+        self.assertIn("API 키", self.node.get_parameter_value("result_details") or "")
 
     def test_model_specific_resolution_ratio_and_authored_options_survive_switches(self):
         self.backend.capabilities = option_capabilities()
@@ -1659,28 +1670,28 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.set_option("temperature", 0.4)
         self.set_option("mode", "quality")
         pro_names = dict(self.node._active_option_parameters)
-        self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-        self.assertEqual(self.node._choices["image_size"].choices, ["512", "1K", "2K", "4K"])
-        self.assertEqual(self.node._choices["ratio"].choices, ["1:1", "16:9", "1:8"])
-        self.assertEqual(self.node.get_parameter_value("image_size"), "512")
-        self.node.set_parameter_value("ratio", "1:8")
-        self.set_option("temperature", 0.8)
-        self.set_option("use_google_image_search", True)
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
+        self.assertEqual(self.node._choices["image_size"].choices, ["1K", "1.5K", "2K"])
+        self.assertEqual(self.node._choices["ratio"].choices, ["1:1", "16:9", "9:16"])
+        self.assertEqual(self.node.get_parameter_value("image_size"), "2K")
+        self.node.set_parameter_value("ratio", "9:16")
+        self.set_option("background", "transparent")
+        self.set_option("watermark", False)
         nb2_names = dict(self.node._active_option_parameters)
         calls = self.backend.capability_calls
         for _ in range(5):
-            self.node.set_parameter_value("model_id", "google/gemini-3-pro-image")
+            self.node.set_parameter_value("model_id", NANO_KEY)
             self.assertEqual(self.node.get_parameter_value("image_size"), "4K")
             self.assertEqual(self.node.get_parameter_value("ratio"), "4:3")
             self.assertEqual(self.option_value("temperature"), 0.4)
             self.assertEqual(self.option_value("mode"), "quality")
             self.assertEqual(self.node._active_option_parameters, pro_names)
-            self.assertNotIn("use_google_image_search", self.node._active_option_parameters)
-            self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-            self.assertEqual(self.node.get_parameter_value("image_size"), "512")
-            self.assertEqual(self.node.get_parameter_value("ratio"), "1:8")
-            self.assertEqual(self.option_value("temperature"), 0.8)
-            self.assertIs(self.option_value("use_google_image_search"), True)
+            self.assertNotIn("watermark", self.node._active_option_parameters)
+            self.node.set_parameter_value("model_id", SEEDREAM_KEY)
+            self.assertEqual(self.node.get_parameter_value("image_size"), "2K")
+            self.assertEqual(self.node.get_parameter_value("ratio"), "9:16")
+            self.assertEqual(self.option_value("background"), "transparent")
+            self.assertIs(self.option_value("watermark"), False)
             self.assertEqual(self.node._active_option_parameters, nb2_names)
         self.assertEqual(self.backend.capability_calls, calls, "Page/model switching repeated capability discovery")
         self.assertFalse(self.backend.created)
@@ -1688,34 +1699,34 @@ class PersonalImageNodeTests(unittest.TestCase):
     def test_legacy_hydration_without_new_cache_preserves_authored_model_core(self):
         # A workflow saved before image_model_settings existed replays only its
         # old native fields. Constructor defaults must not masquerade as saved
-        # per-model authoring and overwrite the restored NB2 core on Connect.
+        # per-model authoring and overwrite the restored core on Connect.
         self.backend.capabilities = option_capabilities()
-        self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image", initial_setup=True)
+        self.node.set_parameter_value("model_id", NANO_KEY, initial_setup=True)
         self.node.set_parameter_value("image_size", "4K", initial_setup=True)
         self.node.set_parameter_value("ratio", "16:9", initial_setup=True)
         self.authored()
         self.run_node(action="connect")
-        self.assertEqual(self.node.get_parameter_value("model_id"), "google/gemini-3.1-flash-image")
+        self.assertEqual(self.node.get_parameter_value("model_id"), NANO_KEY)
         self.assertEqual(self.node.get_parameter_value("image_size"), "4K")
         self.assertEqual(self.node.get_parameter_value("ratio"), "16:9")
-        self.node.set_parameter_value("model_id", "google/gemini-3-pro-image")
-        self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
+        self.node.set_parameter_value("model_id", NANO_KEY)
         self.assertEqual(self.node.get_parameter_value("image_size"), "4K")
         self.assertEqual(self.node.get_parameter_value("ratio"), "16:9")
         self.run_node()
         self.assert_success()
         payload = self.backend.created[-1].payload()
         self.assertEqual((payload["model"], payload["image_size"], payload["ratio"]),
-                         ("gemini-3.1-flash-image", "4K", "16:9"))
+                         (NANO_ID, "4K", "16:9"))
 
-    def test_future_advertised_native_types_preserve_zero_false_and_original_strings(self):
+    def test_advertised_native_types_preserve_zero_false_and_original_strings(self):
         from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
         from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
         from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
         from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
-        self.backend.capabilities = option_capabilities(include_future=True)
+        self.backend.capabilities = option_capabilities(custom_seedream_options=True)
         self.run_node(action="connect")
-        self.node.set_parameter_value("model_id", "synthetic-provider/synthetic-image-model")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
         self.authored()
         overrides = {"custom_mode": "quality", "custom_budget": 0, "custom_weight": 0.0,
                      "custom_enabled": False, "custom_label": "  exact {literal} 0 OFF  "}
@@ -1732,7 +1743,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assert_success()
         payload = self.backend.created[-1].payload()
         self.assertEqual(payload["model_options"], overrides)
-        self.assertEqual(payload["model_options_schema_revision"], "future-fixture-v1")
+        self.assertEqual(payload["model_options_schema_revision"], "custom-seedream-fixture-v1")
         self.assertIs(payload["model_options"]["custom_enabled"], False)
         self.assertIs(type(payload["model_options"]["custom_budget"]), int)
         self.assertNotIn("auto_image_resize", payload)
@@ -1779,17 +1790,15 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.option_value("label"), "next run")
         self.assertNotIn("auto_image_resize", payload)
 
-    def test_per_model_settings_and_future_controls_survive_native_cold_reopen(self):
-        self.backend.capabilities = option_capabilities(include_future=True)
+    def test_per_model_settings_and_advertised_controls_survive_native_cold_reopen(self):
+        self.backend.capabilities = option_capabilities(custom_seedream_options=True)
         self.run_node(action="connect")
         self.authored()
         self.node.set_parameter_value("image_size", "4K")
         self.set_option("temperature", 0.2)
-        self.node.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-        self.node.set_parameter_value("image_size", "512")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
+        self.node.set_parameter_value("image_size", "1.5K")
         self.node.set_parameter_value("auto_image_resize", False)
-        self.set_option("use_google_image_search", True)
-        self.node.set_parameter_value("model_id", "synthetic-provider/synthetic-image-model")
         self.set_option("custom_budget", 0)
         self.set_option("custom_enabled", False)
         self.set_option("custom_label", "cold saved authoring")
@@ -1802,28 +1811,27 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(sorted(parameter.name for parameter in reopened.parameters
                                 if parameter.name.startswith("model_option__")), names_before,
                          "Native parameter hydration duplicated dynamic controls or generated _1 names")
-        self.assertEqual(reopened.get_parameter_value("model_id"), "synthetic-provider/synthetic-image-model")
+        self.assertEqual(reopened.get_parameter_value("model_id"), SEEDREAM_KEY)
         self.assertEqual(self.option_value("custom_label", reopened), "cold saved authoring")
         self.assertIs(self.option_value("custom_enabled", reopened), False)
         self.assertEqual(self.option_value("custom_budget", reopened), 0)
-        reopened.set_parameter_value("model_id", "google/gemini-3-pro-image")
+        reopened.set_parameter_value("model_id", NANO_KEY)
         self.assertEqual(reopened.get_parameter_value("image_size"), "4K")
         self.assertEqual(self.option_value("temperature", reopened), 0.2)
-        reopened.set_parameter_value("model_id", "google/gemini-3.1-flash-image")
-        self.assertEqual(reopened.get_parameter_value("image_size"), "512")
+        reopened.set_parameter_value("model_id", SEEDREAM_KEY)
+        self.assertEqual(reopened.get_parameter_value("image_size"), "1.5K")
         self.assertIs(reopened.get_parameter_value("auto_image_resize"), False)
-        self.assertIs(self.option_value("use_google_image_search", reopened), True)
         self.assertEqual(calls_before, (self.backend.capability_calls, len(self.backend.created), len(self.backend.saved)),
                          "Cold reopen or cached model switching made a request")
 
-    def test_legacy_broker_is_refused_before_any_new_google_submission(self):
+    def test_legacy_nano_capability_uses_the_advertised_png_request(self):
         self.authored()
         self.backend.capabilities = protocol.parse_capabilities(LEGACY_RAW_CAPABILITIES)
         self.run_node()
-        self.assertFalse(self.node._execution_succeeded)
-        self.assertFalse(self.backend.created)
-        self.assertFalse(self.node.get_parameter_value("image_recovery"))
-        self.assertIn("Update the Broker native Google image adapter", self.node.get_parameter_value("result_details"))
+        self.assert_success()
+        payload = self.backend.created[-1].payload()
+        self.assertEqual(payload["output_format"], "png")
+        self.assertNotIn("provider_request_contract", payload)
 
     def test_removed_advertised_custom_option_is_preserved_and_rejected_before_create(self):
         self.backend.capabilities = option_capabilities()
@@ -1837,17 +1845,17 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.run_node()
         self.assertFalse(self.node._execution_succeeded)
         self.assertFalse(self.backend.created, "A disappeared authored option was silently dropped")
-        state = self.model_settings()["models"]["google/gemini-3-pro-image"]
+        state = self.model_settings()["models"][NANO_KEY]
         self.assertEqual(state["options"]["mode"], "quality")
 
     def test_unbounded_advertised_number_builds_native_control_and_submits(self):
-        caps = option_capabilities(include_future=True)
+        caps = option_capabilities(custom_seedream_options=True)
         future = caps.models[-1]
         spec = protocol.parse_option_spec("custom_weight", {"type": "number", "default": 0.5})
         future = replace(future, options=tuple(spec if item.name == spec.name else item for item in future.options))
         self.backend.capabilities = replace(caps, models=(*caps.models[:-1], future))
         self.run_node(action="connect")
-        self.node.set_parameter_value("model_id", "synthetic-provider/synthetic-image-model")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
         self.authored()
         self.set_option("custom_weight", 0.75)
         self.run_node()
@@ -1855,14 +1863,14 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.created[-1].payload()["model_options"]["custom_weight"], 0.75)
 
     def test_offset_step_number_uses_advertised_origin_without_native_rejection(self):
-        caps = option_capabilities(include_future=True)
+        caps = option_capabilities(custom_seedream_options=True)
         future = caps.models[-1]
         spec = protocol.parse_option_spec("custom_weight", {
             "type": "number", "default": 0.05, "minimum": 0.05, "maximum": 1.05, "step": 0.1})
         future = replace(future, options=tuple(spec if item.name == spec.name else item for item in future.options))
         self.backend.capabilities = replace(caps, models=(*caps.models[:-1], future))
         self.run_node(action="connect")
-        self.node.set_parameter_value("model_id", "synthetic-provider/synthetic-image-model")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
         self.authored()
         self.set_option("custom_weight", 0.15)
         self.assertEqual(self.option_value("custom_weight"), 0.15)
@@ -1871,10 +1879,10 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.created[-1].payload()["model_options"]["custom_weight"], 0.15)
 
     def test_number_to_integer_schema_change_preserves_fraction_and_rejects_before_create(self):
-        caps = option_capabilities(include_future=True)
+        caps = option_capabilities(custom_seedream_options=True)
         self.backend.capabilities = caps
         self.run_node(action="connect")
-        self.node.set_parameter_value("model_id", "synthetic-provider/synthetic-image-model")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
         self.authored()
         self.set_option("custom_weight", 0.5)
         future = caps.models[-1]
@@ -1884,7 +1892,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.backend.capabilities = replace(caps, models=(*caps.models[:-1], future))
         self.run_node(action="connect")
         self.assertEqual(self.option_value("custom_weight"), 0.5, "New integer converter truncated an authored fraction")
-        state = self.model_settings()["models"]["synthetic-provider/synthetic-image-model"]
+        state = self.model_settings()["models"][SEEDREAM_KEY]
         self.assertEqual(state["options"]["custom_weight"], 0.5)
         self.run_node()
         self.assertFalse(self.node._execution_succeeded)
@@ -1893,7 +1901,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         reopened = self.reopen_options_node(self.node)
         self.assertEqual(self.option_value("custom_weight", reopened), 0.5,
                          "Cold hydrate truncated the original invalid-for-integer fraction")
-        restored_state = self.model_settings(reopened)["models"]["synthetic-provider/synthetic-image-model"]
+        restored_state = self.model_settings(reopened)["models"][SEEDREAM_KEY]
         self.assertEqual(restored_state["options"]["custom_weight"], 0.5)
         self.run_node(reopened)
         self.assertFalse(reopened._execution_succeeded)
@@ -1901,10 +1909,10 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.option_value("custom_weight", reopened), 0.5)
 
     def test_schema_label_revision_refresh_keeps_native_structure_bounded(self):
-        caps = option_capabilities(include_future=True)
+        caps = option_capabilities(custom_seedream_options=True)
         self.backend.capabilities = caps
         self.run_node(action="connect")
-        self.node.set_parameter_value("model_id", "synthetic-provider/synthetic-image-model")
+        self.node.set_parameter_value("model_id", SEEDREAM_KEY)
         self.set_option("custom_label", "preserved authored label")
         count = len([parameter for parameter in self.node.parameters if parameter.name.startswith("model_option__")])
         for index in range(12):

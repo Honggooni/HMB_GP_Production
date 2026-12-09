@@ -231,7 +231,7 @@ const labels = {Dialogue:"대사", SFX:"효과음", Ambience:"환경음", Music:
 const colors = {Dialogue:"#22d3ee", SFX:"#f472b6", Ambience:"#2dd4bf", Music:"#a78bfa"};
 const record = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 const soundPayload = props => {let value=props?.value??props?.parameterValue??props?.data??props; if(typeof value==="string"){try{value=JSON.parse(value);}catch{value={};}}return record(value);};
-const soundFields = new Set(["schema","version","revision","project_id","project_root","project_uid","channel_uuid","shot","shot_catalog","shot_edit_locks","verified_shots","projects","project_states","assets","folders","tracks","status","busy","error_code","ack_command_id","ui","site_settings","site_settings_result","site_picker_draft","site_projects","site_profiles"]);
+const soundFields = new Set(["schema","version","revision","project_id","project_root","project_uid","channel_uuid","shot","shot_catalog","shot_edit_locks","verified_shots","projects","project_states","assets","folders","catalog_folder","tracks","status","busy","error_code","ack_command_id","ui","site_settings","site_settings_result","site_picker_draft","site_projects","site_profiles"]);
 const sameSoundValue = (a,b) => {
   if(a===b)return true;
   if(!a||!b||typeof a!=="object"||typeof b!=="object"||Array.isArray(a)!==Array.isArray(b))return false;
@@ -361,6 +361,9 @@ const style = `
 .hmb-sound .hs-shot-head [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}.hmb-sound .hs-shot-head [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
 `;
 function renderSoundResults(state, ui, active, selected, busy) {
+  if (state.catalog_folder === null) {
+    return {count:0,content:'<div class="hs-empty">사운드 폴더를 선택하세요.</div>'};
+  }
   const search = ui.search.toLocaleLowerCase();
   const list = state.assets.filter(asset =>
     (!ui.role || asset.role === ui.role) &&
@@ -381,7 +384,13 @@ function render(state, ui, pending) {
   const results=renderSoundResults(state,ui,active,selected,busy);
   const options=(values,current,label=v=>v)=>values.map(v=>`<option value="${escape(v)}"${v===current?" selected":""}>${escape(label(v))}</option>`).join("");
   const field=(t,key,label)=>`<label>${label}<input data-track="${escape(t.instance_id)}" data-field="${key}" type="number" step="0.01" ${key==="gain_db"?'min="-60" max="12"':'min="0"'} value="${escape(t[key]??"")}"></label>`;
-  const tree=`<button data-folder="" class="${!ui.folder&&!ui.role?'active':''}">${folderIcon}<span>전체 사운드</span><b>${state.assets.length}</b></button><small>폴더</small>${hmbSoundFolders(state).map(([folder,count])=>`<button data-folder="${escape(folder)}" class="${ui.folder===folder?'active':''}" style="padding-left:${8+(folder.split('/').length-1)*12}px">${folderIcon}<span>${escape((folder.startsWith('site:') && !folder.includes('/') && state.site_settings?.links?.find(link=>link.id===folder.slice(5))?.label) || folder.split('/').at(-1))}</span><b>${count}</b></button>`).join("")}<small>종류별 보기</small>${roles.map(role=>`<button data-role-filter="${role}" class="${ui.role===role?'active':''}"><span>${labels[role]}</span><b>${state.assets.filter(a=>a.role===role).length}</b></button>`).join("")}`;
+  const scoped = Object.hasOwn(state,"catalog_folder");
+  const hasAll = !scoped || state.catalog_folder === "";
+  const folderButton = (folder, label, count, depth=0) => `<button data-folder="${escape(folder)}" class="${ui.folder===folder?'active':''}" style="padding-left:${8+depth*12}px" ${scoped&&(busy||!state.project_root)?'disabled':''}>${folderIcon}<span>${escape(label)}</span><b>${count}</b></button>`;
+  const tree=`${folderButton("", "전체 사운드", hasAll ? state.assets.length : "—")}<small>폴더</small>${hmbSoundFolders(state).map(([folder,count])=>{
+    const label=(folder.startsWith('site:') && !folder.includes('/') && state.site_settings?.links?.find(link=>link.id===folder.slice(5))?.label) || folder.split('/').at(-1);
+    return folderButton(folder,label,hasAll||state.catalog_folder===folder?count:"—",folder.split('/').length-1);
+  }).join("")}<small>종류별 보기</small>${roles.map(role=>`<button data-role-filter="${role}" class="${ui.role===role?'active':''}"><span>${labels[role]}</span><b>${state.catalog_folder===null?"—":state.assets.filter(a=>a.role===role).length}</b></button>`).join("")}`;
   const shots=rows.map(row=>{
     const tracks=state.tracks.filter(t=>sameShot(t,row)),isActive=active===row;
     const locked = !!soundShotStatus(state,row);
@@ -615,8 +624,15 @@ function hmbSoundImplementation(container, props = {}) {
     if(button.dataset.action==="refresh"&&syncWaiting){requestSync(true);return;}
     if(button.hasAttribute("data-preview-track")){choosePreview(previewTrack(button.dataset.previewTrack));return;}
     if(button.hasAttribute("data-preview-asset")){choosePreview(previewAsset(button.dataset.previewAsset));return;}
-    if(button.hasAttribute("data-folder")){ui.folder=button.dataset.folder;ui.role="";ui.limit=80;paint();return;}
-    if(button.hasAttribute("data-role-filter")){ui.role=ui.role===button.dataset.roleFilter?"":button.dataset.roleFilter;ui.folder="";ui.limit=80;paint();return;}
+    if(button.hasAttribute("data-folder")){
+      const folder=button.dataset.folder;
+      ui.role="";ui.limit=80;
+      if(Object.hasOwn(state,"catalog_folder")){
+        if(folder!==state.catalog_folder)command("browse",{folder});else paint();
+      }else{ui.folder=folder;paint();}
+      return;
+    }
+    if(button.hasAttribute("data-role-filter")){ui.role=ui.role===button.dataset.roleFilter?"":button.dataset.roleFilter;if(!Object.hasOwn(state,"catalog_folder"))ui.folder="";ui.limit=80;paint();return;}
     if(button.hasAttribute("data-more")){ui.limit+=80;paint();return;}
     if(button.hasAttribute("data-detail")){ui.detail=ui.detail===button.dataset.detail?"":button.dataset.detail;paint();return;}
     if(button.hasAttribute("data-close-detail")){ui.detail="";paint();return;}
@@ -712,6 +728,7 @@ function hmbSoundImplementation(container, props = {}) {
       ui.commandNotice="사운드 변경 완료를 확인하지 못했습니다. 현재 목록을 확인한 뒤 다시 선택하세요.";
     }
     transport=received.transport;state=incoming;
+    if(Object.hasOwn(state,"catalog_folder"))ui.folder=state.catalog_folder;
     if (container.__hmbFolderCards) container.__hmbFolderCards.receive(state);
     else syncProjectFolderProfiles(container, state);
     const caughtUp = received.kind==="delta" && syncWaiting && !pending

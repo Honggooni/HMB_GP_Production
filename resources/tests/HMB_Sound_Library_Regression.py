@@ -169,7 +169,7 @@ class SoundLibraryRegression(unittest.TestCase):
             worker = helper.start_sound_catalog_warmup(threading.Event(), self.root)
             worker.join(10)
             self.assertFalse(worker.is_alive())
-            self.assertCountEqual([call.args[0] for call in scans.call_args_list], roots)
+            scans.assert_not_called()
 
             def catalog(refresh=False):
                 rows = helper.scan_sound_project(self.audio, profile=profile, refresh=refresh)
@@ -205,9 +205,8 @@ print(json.dumps({row["relative_path"]: row["source_uid"] for row in rows}))
             for root in roots:
                 self.assertEqual(set(root.iterdir()), {root / "Dialogue"})
 
-    def test_extra_folder_preload_once_add_refresh_detach_and_process_restart(self):
+    def test_extra_folder_loads_on_demand_refresh_detach_and_process_restart(self):
         import subprocess
-        import time
         import _hmb_image_asset_sites as sites
         vendor = self.audio.with_name("Ai_Ct_audio_Gang")
         voice = vendor / "Dialogue" / "voice.wav"
@@ -219,21 +218,27 @@ print(json.dumps({row["relative_path"]: row["source_uid"] for row in rows}))
             profile = sites.save_site_settings(self.audio, [link], "hq", "0", media="sound")
             relative = "site:" + profile["links"][0]["id"] + "/Dialogue/voice.wav"
             with mock.patch.object(helper, "_scan_sound_inventory", wraps=helper._scan_sound_inventory) as walk:
-                start = time.perf_counter()
                 worker = helper.start_sound_catalog_warmup(threading.Event(), self.root)
                 worker.join(10)
                 self.assertFalse(worker.is_alive())
-                self.assertEqual(walk.call_count, 2)
+                walk.assert_not_called()
                 self.assertFalse((self.audio / ".json").exists())
                 self.assertFalse((vendor / ".json").exists())
                 make_wave(vendor / ".json" / "not-a-catalog-item.wav")
-                cold = time.perf_counter() - start
-                start = time.perf_counter()
+                site = "site:" + profile["links"][0]["id"]
+                folder_names = helper.browse_sound_folder(self.audio, None, profile=profile, refresh=False)
+                self.assertEqual(folder_names, [])
+                self.assertCountEqual(folder_names.folders, ["Dialogue", site])
+                self.assertEqual(walk.call_args.kwargs, dict(directory=self.audio, recursive=False, include_assets=False))
+                selected = helper.browse_sound_folder(self.audio, site + "/Dialogue", profile=profile, refresh=False)
+                self.assertEqual([row["relative_path"] for row in selected], [relative])
+                self.assertEqual(walk.call_args.kwargs["directory"], vendor / "Dialogue")
+                self.assertFalse(walk.call_args.kwargs["recursive"])
+                self.assertEqual(walk.call_count, 2)
                 for _ in range(5):
                     rows = helper.scan_sound_project(self.audio, profile=profile, refresh=False)
                     self.assertEqual(len(rows), 162)
-                warm = (time.perf_counter() - start) / 5
-                self.assertEqual(walk.call_count, 2)
+                self.assertEqual(walk.call_count, 4)
                 duplicate = [a for a in rows if a["name"] == "voice"]
                 self.assertEqual(len({row["source_uid"] for row in duplicate}), 2)
                 chosen = helper.make_sound_track(self.audio, relative, channel_uuid=CHANNEL, shot_uuid=SHOTS[0]["shot_uuid"])
@@ -247,8 +252,7 @@ print(json.dumps({row["relative_path"]: row["source_uid"] for row in rows}))
                 self.assertEqual(len(helper.scan_sound_project(self.audio, profile=profile, refresh=False)), 162)
                 refreshed = helper.scan_sound_project(self.audio, profile=profile, refresh=True)
                 self.assertEqual(len(refreshed), 163)
-                self.assertEqual(walk.call_count, 4)
-                print(f"Sound fixture: 162 assets, cold {cold*1000:.1f}ms, warm mean {warm*1000:.2f}ms, five opens 0 rescans")
+                self.assertEqual(walk.call_count, 6)
             save = self.root / "shot.json"
             save.write_text(json.dumps(doc), encoding="utf-8")
             script = """import json,sys,threading
@@ -500,8 +504,9 @@ class SoundNodeRegression(SoundLibraryRegression):
         state = target.default_state()
         state.update(**{k:self.snapshot[k] for k in ("project_id", "project_root", "project_uid", "channel_uuid", "revision", "tracks")})
         state["projects"] = [{"project_id":"showA","project_root":str(self.audio)}]
-        state["assets"] = helper.scan_sound_project(self.audio)
+        assets = helper.scan_sound_project(self.audio)
         self.node.set_parameter_value(target.UI, state, initial_setup=True)
+        self.node._state_sound.update(assets=list(assets), folders=list(assets.folders), catalog_folder="")
 
     def command(self, action, **changes): self.node._command({"id":str(uuid4()),"action":action,**changes})
     def drain(self):
@@ -574,7 +579,7 @@ class SoundNodeRegression(SoundLibraryRegression):
         with (mock.patch.object(sites, "_workspace", return_value=self.root / "workspace"),
               mock.patch.object(sites, "threading", types.SimpleNamespace(Thread=ControlledThread)),
               mock.patch.object(sites, "choose_site_folder", side_effect=[str(folder), ""]) as choose,
-              mock.patch.object(target, "scan_sound_project", side_effect=AssertionError("No catalog scan"))):
+              mock.patch.object(target, "browse_sound_folder", side_effect=AssertionError("No catalog scan"))):
             request("browse")
             request("browse")
             self.drain()
@@ -592,7 +597,7 @@ class SoundNodeRegression(SoundLibraryRegression):
             self.assertEqual(self.node._state_sound["tracks"], tracks)
             self.assertTrue(self.node._state_sound["busy"])
 
-    def test_done_updates_active_sound_catalog_and_never_rescans_existing_sources(self):
+    def test_done_exposes_the_added_folder_without_scanning_audio(self):
         import _hmb_image_asset_sites as sites
         vendor = self.audio.with_name("Ai_Ct_audio_Gang")
         make_wave(vendor / "Dialogue" / "vendor.wav")
@@ -613,12 +618,19 @@ class SoundNodeRegression(SoundLibraryRegression):
             for key in ("done","done-again"):
                 done = issue("confirm", key, selected_site_id=saved["added_site_id"], expected_revision=saved["revision"])
                 self.assertEqual(done["revision"], saved["revision"])
-                self.assertTrue(any(a["relative_path"].endswith("/Dialogue/vendor.wav") for a in self.node._state_sound["assets"]))
+                self.assertFalse(any(a["relative_path"].endswith("/Dialogue/vendor.wav") for a in self.node._state_sound["assets"]))
                 self.assertEqual(self.node._state_sound["tracks"], tracks)
-            self.assertEqual(scans.call_count, 1)
-            self.assertTrue(Path(scans.call_args.args[0]).samefile(vendor))
+            scans.assert_not_called()
+            site = "site:" + saved["added_site_id"]
+            self.command("browse", folder=site); self.drain()
+            self.assertEqual(self.node._state_sound["assets"], [])
+            self.command("browse", folder=site + "/Dialogue"); self.drain()
+            self.assertEqual([a["relative_path"] for a in self.node._state_sound["assets"]],
+                             [site + "/Dialogue/vendor.wav"])
+            self.assertEqual(scans.call_count, 2)
+            self.assertEqual(scans.call_args.kwargs["directory"], vendor / "Dialogue")
 
-    def test_committed_folder_receipt_survives_cancel_during_catalog_read(self):
+    def test_committed_folder_receipt_survives_cancel_during_settings_write(self):
         import _hmb_image_asset_sites as sites
         vendor = self.audio.with_name("Ai_Ct_audio_Gang")
         make_wave(vendor / "Dialogue" / "new.wav")
@@ -632,16 +644,18 @@ class SoundNodeRegression(SoundLibraryRegression):
                 self.assertTrue(response.succeeded(), str(response.result_details))
             else:
                 self.node.after_value_set(types.SimpleNamespace(name=target.UI), envelope)
-        def cancel_during_read(*args, **kwargs):
+        saved_settings = target.save_site_settings
+        def cancel_during_write(*args, **kwargs):
             self.assertTrue(self.node._state_sound["busy"])
+            result = saved_settings(*args, **kwargs)
             self.assertEqual(len(sites.get_site_settings(self.audio, "sound", fresh=True)["links"]), 1)
             send("cancel")
-            return helper.scan_sound_project(*args, **kwargs)
+            return result
         with mock.patch.object(sites, "_workspace", return_value=self.root / "workspace"):
             send("site_settings", site_settings_request={"action":"get", "request_id":"first-open","project_uid":uid})
             profile = self.node.get_parameter_value(target.UI)["site_settings_result"]
             self.assertTrue(profile["ok"])
-            with mock.patch.object(target, "scan_sound_project", side_effect=cancel_during_read):
+            with mock.patch.object(target, "save_site_settings", side_effect=cancel_during_write):
                 send("site_settings", site_settings_request={"action":"save","request_id":"link-while-open",
                      "project_uid":uid, "expected_revision":profile["revision"],"write_site_id":"hq",
                      "links":[{"id":"new","label":"광주","root":str(vendor)}]})
@@ -673,6 +687,9 @@ class SoundNodeRegression(SoundLibraryRegression):
             original = folders("get")
             linked = {"id": "new-test", "label": "광주", "root": str(vendor)}
             profile = folders("save", links=[linked], write_site_id="hq", expected_revision=original["revision"])
+            site = "site:" + profile["links"][0]["id"]
+            self.command("browse", folder=site); self.drain()
+            self.command("browse", folder=site + "/Dialogue"); self.drain()
             src = next(row for row in self.node._state_sound["assets"] if row["relative_path"].startswith("site:"))
             self.command("add", relative_path=src["relative_path"], source_uid=src["source_uid"])
             self.drain()
@@ -708,7 +725,7 @@ class SoundNodeRegression(SoundLibraryRegression):
         self.command('refresh');self.drain()
         for key in ('assets','tracks','shot','shot_catalog','channel_uuid','project_uid'):
             self.assertEqual(self.node._state_sound[key],before[key],key)
-        with mock.patch.object(target,'scan_sound_project',side_effect=helper.SoundError('SOUND_SCAN_INCOMPLETE','injected')):
+        with mock.patch.object(target,'browse_sound_folder',side_effect=helper.SoundError('SOUND_SCAN_INCOMPLETE','injected')):
             self.command('refresh');self.drain()
         for key in ('assets','tracks','shot','shot_catalog','channel_uuid','project_uid'):
             self.assertEqual(self.node._state_sound[key],before[key],key)
@@ -776,7 +793,7 @@ class SoundNodeRegression(SoundLibraryRegression):
     def test_project_switch_with_tracks_is_rejected_before_scan(self):
         other=self.root/"showB"/"Ai_Ct_audio";other.mkdir(parents=True)
         self.node._state_sound["projects"].append({"project_id":"showB","project_root":str(other)})
-        with mock.patch.object(target,"scan_sound_project") as scan, self.assertRaises(helper.SoundError):self.command("project",project_id="showB")
+        with mock.patch.object(target,"browse_sound_folder") as scan, self.assertRaises(helper.SoundError):self.command("project",project_id="showB")
         scan.assert_not_called();self.assertEqual(self.node._state_sound["project_id"],"showA")
 
     def test_cancel_and_valid_restore_retire_late_worker_commits(self):
@@ -801,7 +818,7 @@ class SoundNodeRegression(SoundLibraryRegression):
         self.assertEqual(len(ControlledThread.pending),1,"Only one read worker may be active; the newest project is queued.")
         self.drain()
         self.assertEqual(self.node._state_sound["project_id"],"showA")
-        self.assertEqual(len(self.node._state_sound["assets"]),1)
+        self.assertEqual(len(self.node._state_sound["assets"]),0)
         self.assertFalse(self.node._state_sound["busy"])
 
     def test_add_commit_limit_is_atomic_even_if_another_author_changes_state(self):
@@ -928,6 +945,7 @@ class SoundNodeRegression(SoundLibraryRegression):
         context_b={"project_id":"showB","project_root":str(root_b),"catalog":catalog(channel_b,shots_b,1),"source":None}
         self.node._activate_sound_context(context_b);self.drain()
         self.assertEqual(self.node._state_sound["tracks"],[])
+        self.command("browse", folder=""); self.drain()
         self.command("shot_add",source_uid=self.node._state_sound["assets"][0]["source_uid"],shot_uuid=shots_b[0]["shot_uuid"])
         self.drain();revision_b=self.node._state_sound["revision"]
         renamed=[{**SHOTS[0],"name":"A renamed exact UUID"}]
@@ -1013,9 +1031,13 @@ class SoundNodeRegression(SoundLibraryRegression):
         with mock.patch.object(target,"discover_sound_projects",return_value=[row]),mock.patch.object(self.node,"_has_image_peer",return_value=False):
             self.node._discover_standalone_context();self.drain()
         self.assertEqual(self.node._state_sound["project_root"],str(self.audio))
+        self.assertEqual(len(self.node._state_sound["assets"]),0)
+        snapshot=self.node._snapshot()
+        self.command("browse", folder="Dialogue"); self.drain()
         self.assertEqual(len(self.node._state_sound["assets"]),1)
+        self.assertEqual(self.node._snapshot(),snapshot)
         scans=self.node._scan_requested_root
-        with mock.patch.object(target,"scan_sound_project",side_effect=AssertionError("route echo must not rescan")):
+        with mock.patch.object(target,"browse_sound_folder",side_effect=AssertionError("route echo must not rescan")):
             self.node._activate_sound_context({**row,"catalog":{},"source":None})
         self.assertEqual(self.node._scan_requested_root,scans)
         self.node.set_parameter_value(target.UI,target.default_state(),initial_setup=True)

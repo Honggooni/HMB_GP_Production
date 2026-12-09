@@ -47,6 +47,28 @@ try{
  page.setDefaultTimeout(6000);
  await page.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
+ const scopedPage=await browser.newPage();
+ await scopedPage.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
+ await scopedPage.goto(`http://127.0.0.1:${server.address().port}`);await scopedPage.waitForFunction(()=>window.ready);
+ await scopedPage.evaluate(()=>{
+   window.dialogueAssets=window.state.assets;
+   window.state={...window.state,assets:[],folders:['Dialogue','Music'],catalog_folder:null};
+   window.controller.update(window.props());
+ });
+ assert.equal(await scopedPage.locator('.hs-asset').count(),0);
+ assert.equal(await scopedPage.locator('audio').getAttribute('src'),null);
+ await scopedPage.locator('[data-folder="Dialogue"]').click();
+ const browse=await scopedPage.evaluate(()=>window.commands[0].__hmb_sound_command);
+ assert.deepEqual([browse.action,browse.folder],['browse','Dialogue']);
+ await scopedPage.evaluate(id=>{
+   window.state={...window.state,ack_command_id:id,folders:['Dialogue','Dialogue/Take 2','Music'],
+     assets:window.dialogueAssets,catalog_folder:'Dialogue'};
+   window.controller.update(window.props());
+ },browse.id);
+ assert.equal(await scopedPage.locator('.hs-asset').count(),1);
+ assert.equal(await scopedPage.locator('[data-folder="Dialogue/Take 2"] b').innerText(),'—');
+ assert.equal(await scopedPage.locator('[data-folder="Dialogue"]').getAttribute('class'),'active');
+ await scopedPage.close();
  await page.evaluate(()=>{window.state={...window.state,folders:['새 폴더/빈 폴더','Music']};window.controller.update(window.props());});
  assert.equal(await page.locator('[data-folder="새 폴더/빈 폴더"] span').innerText(),'빈 폴더');
  assert.equal(await page.locator('[data-folder="새 폴더/빈 폴더"] b').innerText(),'0');
