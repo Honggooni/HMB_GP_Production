@@ -110,7 +110,22 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
         self.assertTrue(media._is_main10(video))
         self.assertEqual(media._video_duration(video, container), media._video_duration(source_video, source_container))
 
-    def test_hlg_and_pq_are_tone_mapped_to_rec709_instead_of_retagged(self):
+    def test_hlg_review_preserves_gray_steps_and_highlight_detail_in_sdr(self):
+        hlg = {"color_primaries": "bt2020", "color_transfer": "arib-std-b67",
+               "color_space": "bt2020nc", "color_range": "tv"}
+        # Limited-range 10-bit HLG bars at 50%, 75%, and 100% signal.
+        bars = ("nullsrc=s=48x16:r=1,format=yuv420p10le,"
+                "geq=lum='if(lt(X,W/3),502,if(lt(X,2*W/3),721,940))':cb=512:cr=512,"
+                "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc")
+        pixels = array("H", self.run_ffmpeg("-f", "lavfi", "-i", bars, "-vf", media._rec709_filter(hlg),
+                                            "-frames:v", "1", "-threads", "1", "-f", "rawvideo", "-"))
+        middle, highlight, peak = (pixels[8 * 48 + x] for x in (8, 24, 40))
+        self.assertTrue(290 <= middle <= 350, middle)
+        self.assertTrue(475 <= highlight <= 565, highlight)
+        self.assertTrue(930 <= peak <= 950, peak)
+        self.assertTrue(all(abs(chroma - 512) <= 1 for chroma in pixels[48 * 16:]))
+
+    def test_hlg_and_pq_are_converted_to_rec709_instead_of_retagged(self):
         for transfer in ("arib-std-b67", "smpte2084"):
             with self.subTest(transfer=transfer):
                 source = self.work / f"{transfer}.mp4"
@@ -131,12 +146,14 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
                 self.assertGreater(differences, 10)
                 self.assertEqual(source.read_bytes(), original)
 
-                native = self.work / f"{transfer}-native.mov"
+                native = self.work / f"{transfer}-native.mp4"
+                self.assertEqual(media.native_hdr_extension(source), "mp4")
                 media.export_delivery_mov(source, native, preserve_hdr=True)
+                self.assertEqual(native.read_bytes(), original)
                 native_video, _, native_container = media._probe_movie(self.ffprobe, native)
                 self.assertTrue(media.is_native_hdr(native_video))
-                self.assertEqual(media._container_extension(native_container), "mov")
-                self.assertEqual(native_video["codec_tag_string"], "hvc1")
+                self.assertEqual(media._container_extension(native_container), "mp4")
+                self.assertEqual(native_video["codec_tag_string"], fixture["codec_tag_string"])
                 self.assertEqual(native_video["color_transfer"], transfer)
                 source_digest, native_digest = [self.run_ffmpeg("-i", str(path), "-map", "0:v:0", "-c:v", "copy",
                     "-f", "streamhash", "-") for path in (source, native)]
@@ -153,6 +170,22 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
                                  {key: private_video[key] for key in media._COLOR_FLAGS})
                 self.assertEqual(source_digest, self.run_ffmpeg("-i", str(private_mov), "-map", "0:v:0",
                     "-c:v", "copy", "-f", "streamhash", "-"))
+                self.assertEqual(media.native_hdr_extension(private_mov), "mov")
+                native_mov = self.work / f"{transfer}-native.mov"
+                media.export_delivery_mov(private_mov, native_mov, preserve_hdr=True)
+                self.assertEqual(native_mov.read_bytes(), private_mov.read_bytes())
+
+                if transfer == "arib-std-b67":
+                    mixed = self.work / "hlg-mixed.mp4"
+                    track = self.sound_track()
+                    track["ranges"] = [{"in_seconds": 0, "out_seconds": .2, "start_seconds": 0}]
+                    media.export_delivery_mov(source, mixed, preserve_hdr=True, sound_tracks=[track])
+                    mixed_video, mixed_audio, mixed_container = media._probe_movie(self.ffprobe, mixed)
+                    self.assertEqual(media._container_extension(mixed_container), "mp4")
+                    self.assertEqual(mixed_video["color_transfer"], transfer)
+                    self.assertEqual(len(mixed_audio), 1)
+                    self.assertEqual(source_digest, self.run_ffmpeg("-i", str(mixed), "-map", "0:v:0",
+                        "-c:v", "copy", "-f", "streamhash", "-"))
                 review = media.build_publication_media(native, self.work / f"{transfer}-review")
                 proxy, _, _ = media._probe_movie(self.ffprobe, review["preview"])
                 self.assertEqual(proxy["color_transfer"], "bt709")
