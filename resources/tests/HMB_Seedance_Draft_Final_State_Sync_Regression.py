@@ -183,10 +183,54 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         node = Node()
         node.opener.reply.update(prompt="PRIVATE", submit_payload={"prompt": "PRIVATE"}, token="SECRET")
         result = node.query()
-        self.assertEqual(node.opener.calls, [("GET", f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution=1080p", 5.0)])
+        self.assertEqual(node.opener.calls, [("GET", f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution=1080p",
+                                            t._DRAFT_FINAL_STATUS_TIMEOUT)])
         self.assertTrue(result["eligible"])
         self.assertFalse({"prompt", "token", "submit_payload"} & result.keys())
         self.assertNotIn("PRIVATE", repr(node._hmb_draft_final_status_cache))
+
+    def test_final_read_timeout_retries_one_exact_draft_before_any_create(self):
+        async def scenario():
+            node = Node()
+            source = node._draft_source_record()
+            reply = projection(source)
+            node.opener.reply = lambda _request: TimeoutError() if len(node.opener.calls) == 1 else reply
+            node.bridge.generate_seedance = mock.Mock(side_effect=AssertionError("Create during status check"))
+            status = await node._query_draft_final_for_command(source)
+            self.assertTrue(status["eligible"])
+            first, second = node.opener.calls
+            self.assertEqual(first, second)
+            self.assertEqual(first[0], "GET")
+            self.assertGreater(first[2], 10.0)
+            node.bridge.generate_seedance.assert_not_called()
+
+        asyncio.run(scenario())
+
+    def test_final_edit_lock_waits_for_the_confirmed_broker_id(self):
+        node = Node()
+        source = node._draft_source_record()
+        origin = source["generation_origin"]
+        node._hmb_draft_finalize_pending = True
+        node._hmb_draft_pending_source = {**source, "final_resolution": "1080p"}
+        node._hmb_draft_final_context = {"source": source}
+        checkpoint = {"task_id": "provisional-final", "task_identity": "client_request", "stage": "pre_submit",
+                      "status": "submitting", "draft_action": t.DRAFT_ACTION_FINAL, "generation_origin": origin,
+                      "draft_final_resolution": "1080p", "draft_source": source}
+        with mock.patch.object(t._shot_routing, "set_shot_edit_lock") as lock:
+            node._sync_render_edit_lock({})
+            self.assertFalse(lock.call_args.args[1])
+            node._sync_render_edit_lock(checkpoint)
+            self.assertFalse(lock.call_args.args[1])
+            node.set_parameter_value(t.SEEDANCE_RECOVERY_PARAMETER, checkpoint, emit_change=False)
+            self.assertTrue(node._draft_ui_state()["final_preparing"])
+            accepted = {**checkpoint, "task_identity": "broker_task", "task_id": CHILD,
+                        "stage": "accepted", "status": "running"}
+            node._sync_render_edit_lock(accepted)
+            self.assertEqual(lock.call_args.args[1], origin)
+            node.set_parameter_value(t.SEEDANCE_RECOVERY_PARAMETER, accepted, emit_change=False)
+            self.assertFalse(node._draft_ui_state()["final_preparing"])
+            node._sync_render_edit_lock({**accepted, "status": "succeeded", "stage": "local_succeeded"})
+            self.assertFalse(lock.call_args.args[1])
 
     def test_separate_resolution_queries_restore_the_other_target_and_validate_both_replies(self):
         state_path = f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution="

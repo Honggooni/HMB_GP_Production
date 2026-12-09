@@ -102,14 +102,25 @@ class GeneratorSoundBoundary(unittest.TestCase):
         self.assertNotIn("_hmb_sound_tracks", value)
         self.assertEqual(self.node._local_kling_stock_values(value)["audio"], "original")
 
-    def test_kling_preserves_korean_agent_text_and_maps_adjacent_reference_tokens(self):
-        value = self.resolve()
-        value.update(model_id=fixture.target.KLING_4_MODEL_ID, reference_audio=[],
-                     reference_images=["example.png"], video_references=["example.mov"],
-                     prompt="@image1의 외형과 @video1의 동작을 유지한다. @image1_notes는 그대로 둔다.")
-        native = self.node._local_kling_stock_values(value)
-        self.assertEqual(native["prompt"],
-                         "@image_1의 외형과 @video_1의 동작을 유지한다. @image1_notes는 그대로 둔다.")
+    def test_generator_reference_formats_follow_the_model_for_both_output_languages(self):
+        for prompt, kling_prompt in (
+            ("@image1의 외형과 @video1의 동작을 유지한다. @image1_notes는 그대로 둔다.",
+             "@image_1의 외형과 @video_1의 동작을 유지한다. @image1_notes는 그대로 둔다."),
+            ("Match @image1 for appearance and @video1 for movement. Keep @image1_notes unchanged.",
+             "Match @image_1 for appearance and @video_1 for movement. Keep @image1_notes unchanged."),
+        ):
+            with self.subTest(prompt=prompt):
+                self.params["prompt"] = prompt
+                value = self.resolve()
+                with patch.object(self.node, "_preflight_broker_media_size"), \
+                     patch.object(self.node, "_prepare_image_payload_reference",
+                                  side_effect=lambda _field, _slot, source, **_: source), \
+                     patch.object(self.node, "_prepare_media_reference", side_effect=lambda _kind, source: source):
+                    self.assertEqual(self.node._build_broker_payload(value)["prompt"], prompt)
+                value.update(model_id=fixture.target.KLING_4_MODEL_ID, reference_audio=[],
+                             reference_images=["example.png"], video_references=["example.mov"])
+                self.assertEqual(self.node._local_kling_stock_values(value)["prompt"], kling_prompt)
+                self.assertEqual(value["prompt"], prompt)
 
     def test_kling_hdr_preflights_the_mov_delivery_before_submission(self):
         original = self.root / "kling.mp4"

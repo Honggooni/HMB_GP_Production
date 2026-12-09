@@ -329,9 +329,8 @@ function renderAgentDashboard(state, container) {
     </div>`;
 }
 
-function compactAgentWidgetHost(container, state = null) {
+function setAgentWidgetHostHeight(container, height) {
   if (!container?.style) return;
-  const height = hmbAgentWidgetHeight(state);
   const values = {height:`${height}px`,"min-height":`${height}px`,"max-height":`${height}px`,flex:`0 0 ${height}px`,"flex-basis":`${height}px`,overflow:"hidden","box-sizing":"border-box"};
   for (const [name,value] of Object.entries(values)) {
     if (container.style.getPropertyValue?.(name) !== value) container.style.setProperty(name,value,"important");
@@ -342,7 +341,7 @@ function hmbRefreshAgentDashboard(container, props) {
   const root = hmbAgentDashboardRoot(container);
   if (!root) return false;
   const state = hmbAgentState(props);
-  compactAgentWidgetHost(container, state);
+  setAgentWidgetHostHeight(container, hmbAgentWidgetHeight(state));
   if (root.style.height !== `${hmbAgentWidgetHeight(state)}px`) root.style.height = `${hmbAgentWidgetHeight(state)}px`;
   hmbPrepareAgentCanvasGestures(container);
   const paletteShotNumber = hmbAgentDisplayShotNumber(container, state);
@@ -525,10 +524,103 @@ export function hmbGuardSelectedNodeKeyboardDelete(container, event) {
   return true;
 }
 
+function hmbAgentOutputLanguageWidget(container, initialProps) {
+  if (container.__hmbAgentOutputLanguage) {
+    container.__hmbAgentOutputLanguage.update(initialProps);
+    return container.__hmbAgentOutputLanguage;
+  }
+
+  container.innerHTML = `<style>
+    .hmb-agent-output-language{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;min-height:34px;border:1px solid #51475c;border-radius:8px;box-sizing:border-box;overflow:hidden;background:#161826}
+    .hmb-agent-output-language button{min-width:0;padding:5px 12px;color:#c7bfce;background:transparent;border:0;font:500 13px system-ui;cursor:pointer}
+    .hmb-agent-output-language button+button{border-left:1px solid #51475c}
+    .hmb-agent-output-language button[aria-checked="true"]{color:#1d1030;background:#bd8cff;font-weight:700;box-shadow:inset 0 0 0 1px #dfc6ff}
+    .hmb-agent-output-language button:hover:not(:disabled){background:#31243b}
+    .hmb-agent-output-language button[aria-checked="true"]:hover:not(:disabled){background:#d2aaff}
+    .hmb-agent-output-language button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}
+    .hmb-agent-output-language button:disabled{opacity:.6;cursor:default}
+  </style><div class="hmb-agent-output-language nodrag nopan" role="radiogroup" aria-label="출력 언어">
+    <button type="button" role="radio" data-agent-language="ko" lang="ko">한국어</button>
+    <button type="button" role="radio" data-agent-language="en" lang="en">English</button>
+  </div>`;
+  const group = container.querySelector(".hmb-agent-output-language");
+  const buttons = [...group.querySelectorAll("button")];
+  let props = initialProps;
+  let pending = null;
+  let disposed = false;
+
+  const authored = () => props.value ?? props.parameterValue ?? props.defaultValue;
+  const disabled = () => Boolean(props.disabled) || typeof props.onChange !== "function";
+  const sync = () => {
+    setAgentWidgetHostHeight(container, 38);
+    const active = (pending?.value ?? authored()) === "en" ? "en" : "ko";
+    group.setAttribute("aria-busy", String(Boolean(pending)));
+    for (const button of buttons) {
+      const selected = button.dataset.agentLanguage === active;
+      button.setAttribute("aria-checked", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      button.disabled = disabled();
+    }
+  };
+
+  async function select(button) {
+    const value = button.dataset.agentLanguage;
+    if (pending || disabled() || value === authored()) return;
+    const ticket = {value};
+    pending = ticket;
+    sync();
+    try { await props.onChange(value); }
+    catch (error) { console.warn("Unable to set Agent output language", error); }
+    finally {
+      if (!disposed && pending === ticket) { pending = null; sync(); }
+    }
+  }
+
+  const click = (event) => {
+    const button = event.target.closest("[data-agent-language]");
+    if (!button) return;
+    event.stopPropagation();
+    void select(button);
+  };
+  const keydown = (event) => {
+    const index = buttons.indexOf(event.target);
+    if (index < 0 || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (pending || disabled()) return;
+    const next = buttons[event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index];
+    next.focus();
+    void select(next);
+  };
+  group.addEventListener("click", click);
+  group.addEventListener("keydown", keydown);
+  sync();
+  const handle = {
+    update(next) {
+      props = next;
+      if (pending && (authored() === pending.value || disabled())) pending = null;
+      sync();
+    },
+    cleanup() {
+      disposed = true;
+      pending = null;
+      group.removeEventListener("click", click);
+      group.removeEventListener("keydown", keydown);
+      if (container.__hmbAgentOutputLanguage === handle) {
+        delete container.__hmbAgentOutputLanguage;
+        container.replaceChildren();
+      }
+    },
+  };
+  container.__hmbAgentOutputLanguage = handle;
+  return handle;
+}
+
 function hmbNativeUiImplementation(container, props) {
   const rawValue = props?.value ?? props?.parameterValue ?? props?.defaultValue;
-  if (rawValue?.schema === "hmb-agent-shot-row") return hmbAgentShotRowWidget(container, props);
   if (!container) return { cleanup() {}, update() {} };
+  if (props?.parameterName === "output_language") return hmbAgentOutputLanguageWidget(container, props);
+  if (rawValue?.schema === "hmb-agent-shot-row") return hmbAgentShotRowWidget(container, props);
   // The host can call the factory again without replacing the mounted DOM.
   // Keep callbacks/state pointed at the newest props instead of the first
   // mount's closure.
@@ -583,7 +675,7 @@ function hmbNativeUiImplementation(container, props) {
     !disposed && container.__hmbAgentLifecycleEpoch === lifecycleEpoch
   );
 
-  compactAgentWidgetHost(container, hmbAgentState(props));
+  setAgentWidgetHostHeight(container, hmbAgentWidgetHeight(hmbAgentState(props)));
   const hadContainerNoDrag = container.classList?.contains("nodrag");
   container.setAttribute?.("data-hmb-node-delete-protected", "true");
   container.setAttribute?.("data-hmb-color-lut-widget", "");
@@ -856,7 +948,7 @@ function hmbProtectAgentRenderInputs(container) {
     return () => previous.release(container);
   }
   const owned = new Map();
-  const authored = row => /^(?:model_provider|model|agent|include_details|output_schema|additional_context|agent_memory|prompt|tools|rulesets|tools_.+|rulesets_.+|behavior.*)$/i.test(row.getAttribute("data-parameter-name"));
+  const authored = row => /^(?:model_provider|model|agent|include_details|output_language|output_schema|additional_context|agent_memory|prompt|tools|rulesets|tools_.+|rulesets_.+|behavior.*)$/i.test(row.getAttribute("data-parameter-name"));
   const restore = (row,filter) => {row.inert = false; row.style.filter = filter; owned.delete(row);};
   const protect = () => {
     for (const [row,filter] of owned) if (!host.contains(row) || !authored(row)) restore(row,filter);

@@ -67,6 +67,7 @@ const HMB_SEEDANCE_LOCAL_PREVIEW_LOADS = new WeakMap();
 const HMB_SEEDANCE_PROMPT_EDGE_REGISTRY_KEY = "__HMB_SEEDANCE_PROMPT_EDGE_REGISTRY_V1__";
 const HMB_SEEDANCE_PROMPT_EDGE_ATTRIBUTE = "data-hmb-seedance-prompt-edge";
 export const HMB_SEEDANCE_PREVIEW_ACTION_WATCHDOG_MS = 10_000;
+const HMB_SEEDANCE_FINAL_ACTION_WATCHDOG_MS = 15_000;
 
 const HMB_SEEDANCE_REFRESH_DELIVERY_TIMEOUT = (
   "요청 전달을 확인하지 못했습니다. 잠시 후 다시 시도하세요."
@@ -582,6 +583,8 @@ export function hmbSeedanceDraftState(value) {
     active_action: text(source.active_action, 80),
     cancel_available: source.cancel_available === true,
     active_job_id: text(source.active_job_id, 160),
+    final_error: text(source.final_error, 360),
+    final_error_action_id: text(source.final_error_action_id, 128),
     reason: text(source.reason, 360),
   };
 }
@@ -1259,9 +1262,12 @@ function render(state) {
       .hmb-seedance-shot__progress{flex:none;color:#e2e8f0;font-weight:750;font-size:12px}
       .hmb-seedance-shot__progress:empty{display:none}
       .hmb-seedance-shot[data-locked-shot="false"] .hmb-seedance-shot__progress{color:#86efac}
-      .hmb-seedance-shot[data-locked-shot="true"]{filter:grayscale(1)!important}
-.hmb-seedance-shot :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
-.hmb-seedance-shot[data-locked-shot="true"] .hmb-seedance-shot__select{filter:grayscale(1);color:#e5e7eb;opacity:1}
+      .hmb-seedance-shot[data-locked-shot="true"]{border-color:#686868;box-shadow:inset 0 1px 0 #ffffff09,0 8px 24px #0004}
+      .hmb-seedance-shot[data-locked-shot="true"]::before{content:"";position:absolute;inset:0;border-radius:inherit;background:inherit;background-color:#0a0b0f;filter:grayscale(1);pointer-events:none}
+      .hmb-seedance-shot[data-locked-shot="true"] .hmb-seedance-shot__row{position:relative}
+      .hmb-seedance-shot :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]):not([aria-busy="true"],[data-hmb-seedance-final-stop]){filter:grayscale(1)!important;cursor:not-allowed}
+      .hmb-seedance-shot[data-locked-shot="true"] :is(.hmb-seedance-shot__select,.hmb-seedance-shot__mark,[data-hmb-native-identity],[data-hmb-native-actions]){filter:grayscale(1)}
+      .hmb-seedance-shot[data-locked-shot="true"] .hmb-seedance-shot__select{color:#e5e7eb;opacity:1}
       .react-flow__node:has(.hmb-seedance-shot[data-locked-shot="true"]) [data-parameter-name][inert]{filter:grayscale(1)}
       /* HMB_SHOT_PROGRESS_END */
       .hmb-seedance-shot :is(button,input,select,textarea):not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)){font-family:inherit}
@@ -1276,6 +1282,8 @@ function render(state) {
       .hmb-seedance-shot__final-controls{display:inline-flex;flex:0 0 auto;align-items:center;gap:4px;white-space:nowrap}
       .hmb-seedance-shot__final-controls[hidden],.hmb-seedance-shot__final-quality[hidden]{display:none}
       .hmb-seedance-shot__final[data-hmb-seedance-final-target][aria-busy="true"]{opacity:1;cursor:progress;background:rgba(var(--shot-rgb),.3)}
+      .hmb-seedance-shot__final[data-hmb-seedance-final-stop]{border-color:#fb7185;background:#822a42;color:#ffe1e5}
+      .hmb-seedance-shot__final[data-hmb-seedance-final-stop]:hover:not(:disabled){background:#a53350}
       .hmb-seedance-shot__final-quality{height:36px;padding:0 3px;border:1px solid rgba(var(--shot-rgb),.52);border-radius:7px;color:var(--shot-soft);background:#131724;color-scheme:dark;font-size:11px;font-weight:750}
       .hmb-seedance-shot__final-quality:focus-visible,.hmb-seedance-shot__final:focus-visible{outline:2px solid var(--shot-accent);outline-offset:1px}
       .hmb-seedance-shot:has(.hmb-seedance-shot__final-controls:not([hidden])){container-type:inline-size}
@@ -2588,8 +2596,11 @@ export function hmbSeedanceSyncDraftAction(container, state) {
   const action = cancelling ? "cancel_draft_final" : "finalize_draft";
   const scope = draftScope(state, action);
   const pending = container.__hmbSeedanceDraftPending;
+  const rejected = Boolean(pending?.action === "finalize_draft" && draft.final_error
+    && draft.final_error_action_id === pending.action_id);
+  if (rejected && selection?.attempt?.action_id === pending.action_id) delete selection.attempt;
   if (pending && (
-    pending.scope !== scope || pending.action !== action || pending.root !== hmbSeedanceNodeRoot(container)
+    rejected || pending.scope !== scope || pending.action !== action || pending.root !== hmbSeedanceNodeRoot(container)
     || (pending.action === "finalize_draft" && (!draftFinalTargetAvailable(draft, pending.final_resolution, selection)
       || container.__hmbSeedancePendingShot || container.__hmbSeedanceLatestProps?.disabled))
     || container.isConnected === false
@@ -2630,8 +2641,8 @@ export function hmbSeedanceSyncDraftAction(container, state) {
       hmbSeedanceSyncDraftAction(container, hmbSeedanceShotState(container.__hmbSeedanceLatestProps || {}));
   }, remaining);
   const waiting = Boolean(container.__hmbSeedanceDraftPending || remaining > 0);
-  const preparingTarget = state.execution_mode && draft.final_can_prepare !== undefined && !cancelling && supportedSource
-    && (draft.final_preparing || waiting && !draft.final_busy)
+  const preparingTarget = state.execution_mode && draft.final_can_prepare !== undefined && supportedSource
+    && (draft.final_preparing || !cancelling && waiting && !draft.final_busy)
     ? container.__hmbSeedanceDraftPending?.final_resolution || lockedTarget || draft.final_resolution : "";
   const activeTarget = scopedActive || (draft.final_busy || reserved ? draft.final_resolution
     || (draft.final_busy && HMB_SEEDANCE_FINAL_RESOLUTIONS.includes(draft.effective_resolution) ? draft.effective_resolution : "") : "");
@@ -2660,15 +2671,17 @@ export function hmbSeedanceSyncDraftAction(container, state) {
     : [];
   const visibleTargets = preparingTarget ? [preparingTarget] : directTargets ? options : pendingTargets;
   group.hidden = !showFinal && !cancelling && !visibleTargets.length;
-  button.hidden = group.hidden || Boolean(visibleTargets.length);
+  button.hidden = group.hidden || !cancelling && Boolean(visibleTargets.length);
   button.disabled = button.hidden || waiting || (!cancelling && (!draftFinalTargetAvailable(draft, target, selection)
     || container.__hmbSeedanceLatestProps?.disabled));
+  button.toggleAttribute("data-hmb-seedance-final-stop", cancelling);
   quality.hidden = Boolean(state.execution_mode) || !showFinal || !options.length;
   quality.disabled = quality.hidden || waiting || cancelling || draft.busy || reserved || Boolean(scopedActive || lockedTarget)
     || (!ended && !verifiedAvailable) || container.__hmbSeedanceLatestProps?.disabled === true;
   if (quality.value !== target) quality.value = target;
   button.setAttribute?.("aria-busy", waiting || (!cancelling && state.draft.final_busy) ? "true" : "false");
-  button.title = container.__hmbSeedanceDraftError?.message || (cancelling
+  const finalError = waiting ? "" : container.__hmbSeedanceDraftError?.message || draft.final_error;
+  button.title = finalError || (cancelling
     ? "로컬 Final 조회를 중지합니다. 접수된 서버 렌더는 계속될 수 있습니다."
     : !button.disabled ? HMB_SEEDANCE_FINAL_HELP : ended && !draft.finals_by_resolution && target && target !== draft.final_resolution
     ? "브로커에서 선택한 해상도의 생성 가능 여부를 확인해야 합니다." : state.draft.reason || HMB_SEEDANCE_FINAL_HELP);
@@ -2688,7 +2701,7 @@ export function hmbSeedanceSyncDraftAction(container, state) {
     const available = draftFinalTargetAvailable(draft, resolution, selection);
     targetButton.hidden = !visibleTargets.includes(resolution) || (directTargets && !available && !preparing);
     targetButton.disabled = targetButton.hidden || !available || waiting || preparing || Boolean(container.__hmbSeedanceLatestProps?.disabled);
-    targetButton.title = container.__hmbSeedanceDraftError?.message
+    targetButton.title = finalError
       || (preparing ? "이 Draft의 Final 생성을 준비하고 있습니다." : !available && draft.reason) || HMB_SEEDANCE_FINAL_HELP;
     targetButton.setAttribute("aria-busy", preparing ? "true" : "false");
     setElementText(targetButton, preparing ? "준비 중…" : resolution === "4k" ? "4K Final" : "1080p Final");
@@ -2757,7 +2770,7 @@ function requestDraftAction(container, action, finalResolution) {
     update();
   };
   container.__hmbSeedanceDraftTimeout = setTimeout(
-    () => reject(HMB_SEEDANCE_REFRESH_DELIVERY_TIMEOUT), HMB_SEEDANCE_PREVIEW_ACTION_WATCHDOG_MS,
+    () => reject(HMB_SEEDANCE_REFRESH_DELIVERY_TIMEOUT), HMB_SEEDANCE_FINAL_ACTION_WATCHDOG_MS,
   );
   container.__hmbSeedanceDraftTimeout?.unref?.();
   update();
@@ -2772,7 +2785,7 @@ function requestDraftAction(container, action, finalResolution) {
     try {
       pending.dispatched = true;
       if (selection) selection.attempt = { scope, action_id: pending.action_id, final_resolution: finalResolution,
-        dispatched: true, retryAfter: Date.now() + HMB_SEEDANCE_PREVIEW_ACTION_WATCHDOG_MS };
+        dispatched: true, retryAfter: Date.now() + HMB_SEEDANCE_FINAL_ACTION_WATCHDOG_MS };
       const result = bridge.dispatch({
         action, action_id: pending.action_id, issued_at_ms: Date.now(),
         expected_draft_job_id: pending.expected_draft_job_id,
@@ -3282,7 +3295,8 @@ function refresh(container, props) {
   hmbSeedanceSyncModelResetPrompt(container, state, props);
   hmbSeedanceSyncDraftAction(container, state);
   const error = container.__hmbSeedanceShotChangeError || "";
-  const draftError = container.__hmbSeedanceDraftError?.message || "";
+  const draftError = container.__hmbSeedanceDraftPending ? ""
+    : container.__hmbSeedanceDraftError?.message || state.draft.final_error;
   hmbSeedanceSetStatus(
     container,
     error ? "Save failed · previous Shot restored" : container.__hmbSeedanceModeSelectionError || draftError,

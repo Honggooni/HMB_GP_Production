@@ -1015,6 +1015,8 @@ def _pending_render_shot(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
     """An unconfirmed POST or local stop still owns its captured Shot after reopening."""
     if not checkpoint.get("task_id"):
         return {}
+    if checkpoint.get("draft_action") == DRAFT_ACTION_FINAL and checkpoint.get("task_identity") != "broker_task":
+        return {}  # A provisional Final request ID is not a running render.
     stage = checkpoint.get("stage")
     status = checkpoint.get("status")
     if (stage == "local_succeeded" or status in BROKER_SUCCESS_STATUSES
@@ -1189,6 +1191,8 @@ _DRAFT_FINAL_SERVER_STATES = frozenset({"available", "source_pending", "reserved
     "completed", "consumed", "expired", "unknown", "not_draft"})
 _DRAFT_FINAL_HIDDEN_STATES = frozenset({"completed", "consumed", "expired", "not_draft"})
 _DRAFT_FINAL_SYNC_SECONDS = 10.0
+_DRAFT_FINAL_STATUS_TIMEOUT = 20.0
+_DRAFT_FINAL_COMMAND_TIMEOUT = 30.0
 _DRAFT_FINAL_AUTH_RETRY_MAX_SECONDS = 60.0
 
 
@@ -1664,6 +1668,9 @@ def _seedance_draft_ui_value(value: Any = None) -> dict[str, Any]:
             "active_action": source.get("active_action") if source.get("active_action") in DRAFT_ACTION_CHOICES else DRAFT_ACTION_OFF,
             "cancel_available": source.get("cancel_available") is True,
             "active_job_id": str(source.get("active_job_id") or "")[:128],
+            **({"final_error": str(source["final_error"])[:360],
+                "final_error_action_id": str(source.get("final_error_action_id") or "")[:128]}
+               if source.get("final_error") else {}),
             "reason": str(source.get("reason") or "")[:400],
             **({"source_completed": source["source_completed"]} if type(source.get("source_completed")) is bool else {}),
             **({"finals_by_resolution": {key: state for key, state in source["finals_by_resolution"].items()
@@ -3207,7 +3214,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                           **{k: request_payload.get(k) for k in ("project_id", "project_name")}}
                 try:
                     if scoped_intent:
-                        snapshot = self.get_draft_final_state(source, timeout=min(timeout, 15),
+                        snapshot = self.get_draft_final_state(source, timeout=min(timeout, _DRAFT_FINAL_COMMAND_TIMEOUT),
                             **({"expected_auth_digest": draft_final_identity[1]} if draft_final_identity else {}))
                     else:
                         # Maintenance intake may own a previously issued client
@@ -3530,6 +3537,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         self._hmb_model_reset_request: dict[str, str] | None = None
         self._hmb_applying_model_reset = False
         self._hmb_draft_finalize_pending = False
+        self._hmb_draft_final_error = None
         self._hmb_draft_finalize_task = None
         self._hmb_draft_final_context = None
         self._hmb_draft_controls_syncing = False
@@ -5645,9 +5653,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
     def _sync_render_edit_lock(self, checkpoint: Mapping[str, Any]) -> None:
         if isinstance(self, _HMBWebRerenderExecution):
             return  # The detached snapshot cannot own an editor node's controls.
-        draft = getattr(self, "_hmb_draft_pending_source", None) or {}
-        origin = (_pending_render_shot(checkpoint) or getattr(self, "_hmb_running_edit_shot", None)
-                  or _generated_video_origin(draft.get("generation_origin")))
+        origin = _pending_render_shot(checkpoint) or getattr(self, "_hmb_running_edit_shot", None)
         _shot_routing.set_shot_edit_lock(self, origin if not getattr(self, "_hmb_node_deleted", False) else None)
 
     def _hmb_shot_edit_locks_changed(self) -> None:
@@ -6384,6 +6390,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             self._hmb_generation_recovery_restore_fingerprint == fingerprint
             and outputs_match_recovery
         ):
+            self._schedule_reopened_draft_recovery(checkpoint)
             return
         self.parameter_output_values["generation_id"] = generation_id
         self.parameter_output_values["generation_status"] = restored_status
@@ -6424,6 +6431,53 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             has_existing_video=video_present,
         )
         self._hmb_generation_recovery_restore_fingerprint = fingerprint
+        self._schedule_reopened_draft_recovery(checkpoint)
+
+    def _schedule_reopened_draft_recovery(self, checkpoint: Mapping[str, Any]) -> None:
+        """Recover one exact Draft left between Broker acceptance and local save."""
+        task_id = checkpoint.get("task_id")
+        digest = checkpoint.get("render_input_sha256")
+        if (not task_id or task_id == getattr(self, "_hmb_reopened_draft_recovery_id", "")
+                or not digest or checkpoint.get("draft_action") != DRAFT_ACTION_PREVIEW
+                or checkpoint.get("task_identity") != "broker_task" or checkpoint.get("terminal")
+                or checkpoint.get("stage") not in {"accepted", "refresh", "remote_succeeded"}
+                or self._generation_run_active.is_set() or self._generation_refresh_running
+                or self._uses_local_kling() or self._uses_managed_seedance() or _my_box_node.is_selected(self)
+                or not self._draft_mode_supported()
+                or self._draft_source_key(dict(checkpoint)) != self._draft_source_key()
+                or not self._matches_render_digest(digest)
+                or task_id != self._authoritative_existing_generation_id()
+                or not self._runtime_node_is_live(require_registered=True)):
+            return
+        try:
+            event_loop = getattr(GriptapeNodes.EventManager(), "event_loop", None)
+        except (AttributeError, RuntimeError):
+            return
+        if event_loop is None or not event_loop.is_running():
+            return
+        self._hmb_reopened_draft_recovery_id = task_id
+        revision = checkpoint.get("revision")
+
+        def recover() -> None:
+            # Recheck after the value-set transaction. A Shot switch or a
+            # newer task should never retarget an already queued refresh.
+            with self._draft_workflow_context():
+                if self._runtime_node_is_live(require_registered=True):
+                    current = self._generation_recovery_state()
+                    if (current.get("task_id") == task_id and current.get("revision") == revision
+                            and current.get("stage") == checkpoint["stage"] and not current.get("terminal")
+                            and self._draft_source_key(dict(current)) == self._draft_source_key()
+                            and self._matches_render_digest(digest)
+                            and task_id == self._authoritative_existing_generation_id()):
+                        self._on_refresh_clicked(None, None)
+                        return
+            if self._hmb_reopened_draft_recovery_id == task_id:
+                self._hmb_reopened_draft_recovery_id = ""
+
+        try:
+            event_loop.call_soon_threadsafe(recover)
+        except RuntimeError:
+            self._hmb_reopened_draft_recovery_id = ""
 
     def _generation_recovery_blocks_new_submission(self) -> bool:
         checkpoint = self._generation_recovery_state()
@@ -6587,12 +6641,6 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             return state["final_can_prepare"] and resolution in state["prepare_final_resolutions"]
         return bool(state["final_available"])
 
-    def _draft_command_matches(self, job_id: str, resolution: str = "1080p") -> bool:
-        with self._draft_workflow_context():
-            if not self._runtime_node_is_live(require_registered=True):
-                return False
-            return self._draft_ui_allows_final(self._draft_ui_state(), job_id, resolution)
-
     def _on_finalize_draft_clicked(self, _button: Any, _details: Any, *, action_id: str = "",
                                    expected_draft_job_id: str = "", final_resolution: str = "1080p") -> Any:
         """Capture one exact completed Draft and dispatch only this Generator."""
@@ -6635,6 +6683,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                                              response=_details, altered_workflow_state=False)
                 self._hmb_draft_finalize_pending = True
                 self._hmb_draft_pending_source = {**deepcopy(source), "final_resolution": final_resolution}
+                self._hmb_draft_final_error = None
                 reserved_here = True
             self._sync_render_edit_lock(self._generation_recovery_state())
             clear = getattr(self, "clear_cancellation", None)
@@ -6695,18 +6744,20 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                                "project_id", "project_name", "broker_server_url", "render_input_sha256", "created_at_ms")
             if any(current.get(field) != source.get(field) for field in identity_fields):
                 raise ValueError("The completed Draft changed before Finalization started.")
+            verified_status = None
             if check_status:
                 source = self._bound_draft_final_source(current)
                 watcher = getattr(self, "_hmb_draft_final_status_future", None)
                 if watcher is not None and not watcher.done():
                     watcher.cancel()
-                status = await self._query_draft_final_server_state(source)
+                status = await self._query_draft_final_for_command(source)
                 target = _draft_final_target_state(status, final_resolution)
                 if target.get("state") != "available" or target.get("eligible") is not True:
                     raise ValueError("이 Draft 해상도의 Final을 실행할 수 없습니다. 새 렌더는 등록되지 않았습니다.")
                 current = self._draft_source_record()
                 if any(current.get(field) != source.get(field) for field in identity_fields):
                     raise ValueError("The completed Draft changed before Finalization started.")
+                verified_status = (self._hmb_draft_final_status_cache["identity"], time.monotonic(), status)
             if not self._runtime_node_is_live(require_registered=True) or self.is_cancellation_requested:
                 raise ValueError("Finalization was cancelled before execution.")
             self._assert_draft_final_flow_idle()
@@ -6726,11 +6777,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                           _hmb_generation_origin=deepcopy(source.get("generation_origin", {})))
             self._hmb_draft_final_context = {"source": source, "params": params,
                 "client_request_id": _seedance_draft_final_request_id(source["draft_job_id"]),
-                "action_id": action_id}
+                "action_id": action_id, "verified_status": verified_status}
             await self.aprocess()
         except Exception as exc:
-            logger.warning("%s Finalization was not started: %s", self.name, str(exc))
-            self._set_status_results(was_successful=False, result_details=str(exc))
+            message = self._safe_exception_message(exc)
+            logger.warning("%s Finalization was not started: %s", self.name, message)
+            self._hmb_draft_final_error = (source.get("draft_job_id"), f"Final 접수 실패 · {message}", action_id)
+            self._set_status_results(was_successful=False, result_details=message)
         finally:
             self._hmb_draft_final_context = None
             self._hmb_draft_finalize_task = None
@@ -9129,8 +9182,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 self._hmb_pending_generation_command_action = "open_gallery"
                 self._hmb_pending_gallery_origin = self._selected_broker_server_url()
             elif (normalized["action"] == "finalize_draft" and action_id and action_id not in processed_ids
-                    and self._draft_command_matches(normalized.get("expected_draft_job_id", ""),
-                                                    normalized.get("final_resolution", "1080p"))):
+                    and self._runtime_node_is_live(require_registered=True)
+                    and normalized.get("expected_draft_job_id") == self._draft_source_record().get("draft_job_id")):
                 self._hmb_pending_generation_command_id = action_id
                 self._hmb_pending_generation_command_action = "finalize_draft"
             elif (normalized["action"] == "refresh_draft_final_status" and action_id and action_id not in processed_ids
@@ -9452,8 +9505,11 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 elif command_action == "finalize_draft":
                     expected = value.get("expected_draft_job_id") if isinstance(value, dict) else ""
                     if isinstance(value, dict) and value.get("action_id") == action_id:
-                        self._on_finalize_draft_clicked(None, None, action_id=action_id, expected_draft_job_id=expected,
-                                                       final_resolution=value.get("final_resolution", "1080p"))
+                        result = self._on_finalize_draft_clicked(None, None, action_id=action_id, expected_draft_job_id=expected,
+                                                                final_resolution=value.get("final_resolution", "1080p"))
+                        if not result.success:
+                            self._hmb_draft_final_error = (expected, f"Final 접수 실패 · {result.details}", action_id)
+                            self._sync_seedance_shot_widget(emit_change=True)
                 elif command_action == "cancel_draft_final":
                     expected = value.get("expected_draft_job_id") if isinstance(value, dict) else ""
                     self._cancel_draft_final(str(expected or ""))
@@ -13043,12 +13099,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "owner_user_id": owner_user_id or state.get("owner_user_id"), "received_at": time.monotonic()}
         return True
 
-    async def _query_draft_final_server_state(self, source: dict[str, Any], *, bridge: Any = None) -> dict[str, Any]:
+    async def _query_draft_final_server_state(self, source: dict[str, Any], *, bridge: Any = None,
+                                             timeout: float = _DRAFT_FINAL_STATUS_TIMEOUT) -> dict[str, Any]:
         identity = self._draft_final_status_identity(source)
         if bridge is None:
             bridge = self._get_broker_bridge(server_url=source["broker_server_url"])
         try:
-            state = await asyncio.wait_for(asyncio.to_thread(bridge.get_draft_final_state, source, timeout=5.0), 7.0)
+            state = await asyncio.wait_for(asyncio.to_thread(bridge.get_draft_final_state, source, timeout=timeout), timeout + 2)
             if not self._apply_draft_final_server_state(source, identity, state):
                 raise _BrokerProtocolError("The Draft or Broker account changed while checking Final status.")
         except Exception as exc:
@@ -13056,6 +13113,23 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 self._apply_draft_final_server_state(source, identity, _draft_final_lookup_failure(source, exc))
             raise
         return deepcopy(self._hmb_draft_final_status_cache["value"])
+
+    async def _query_draft_final_for_command(self, source: dict[str, Any], *, bridge: Any = None) -> dict[str, Any]:
+        identity = self._draft_final_status_identity(source)
+        for attempt in range(2):
+            self._bound_draft_final_source(source)
+            if (self._draft_source_record().get("draft_job_id") != source["draft_job_id"]
+                    or self._draft_final_status_identity(source) != identity):
+                raise _DraftFinalPreflightError("조회 중 Draft 또는 Broker 계정이 변경됐습니다.")
+            try:
+                return await self._query_draft_final_server_state(source, bridge=bridge, timeout=_DRAFT_FINAL_COMMAND_TIMEOUT)
+            except (TimeoutError, _BrokerError) as exc:
+                if not (isinstance(exc, (TimeoutError, _BrokerUnavailableError))
+                        or getattr(exc, "status_code", None) in {502, 503, 504}):
+                    raise
+                if attempt:
+                    raise _DraftFinalPreflightError("브로커 응답 시간 초과로 Final 렌더를 제출하지 못했습니다.") from exc
+                await asyncio.sleep(0.5)  # Read-only retry for this exact Draft, before any create request.
 
     def _schedule_draft_final_status_sync(self, source: dict[str, Any], identity: tuple[str, ...]) -> bool:
         if getattr(self, "_web_owner", None) is not None:
@@ -13347,6 +13421,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         elif supported:
             reason = "Complete a 480p Draft to enable Final."
         pending = getattr(self, "_hmb_draft_pending_source", {}) or {}
+        accepted_final = (checkpoint.get("draft_action") == DRAFT_ACTION_FINAL
+            and checkpoint.get("task_identity") == "broker_task"
+            and checkpoint.get("draft_final_resolution") == pending.get("final_resolution")
+            and (checkpoint.get("draft_source") or {}).get("draft_job_id") == pending.get("draft_job_id"))
+        final_error = getattr(self, "_hmb_draft_final_error", None)
+        if final_error and final_error[0] != source.get("draft_job_id"):
+            final_error = None
         selected_final = source.get("final_resolution") if source_completed else None
         if final_busy and source_completed and pending.get("draft_job_id") == source["draft_job_id"]:
             selected_final = pending.get("final_resolution") or selected_final
@@ -13361,12 +13442,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             "final_can_prepare": bool(prepare_final_resolutions),
             "prepare_final_resolutions": prepare_final_resolutions,
             "final_preparing": (final_busy and self._hmb_draft_finalize_pending
-                                and getattr(self, "_hmb_draft_final_context", None) is None),
+                                and not accepted_final),
             "effective_resolution": (selected_final or "1080p") if final_busy or action == DRAFT_ACTION_FINAL else "480p" if action == DRAFT_ACTION_PREVIEW and supported else resolution,
             "source_completed": source_completed, "final_resolution": selected_final,
             **({"finals_by_resolution": target_states} if target_states is not None else {}),
             "busy": busy, "final_busy": final_busy, "active_action": active_action,
             "cancel_available": bool(self._hmb_draft_finalize_pending and self._active_draft_job_id()),
+            **({"final_error": final_error[1], "final_error_action_id": final_error[2]} if final_error else {}),
             "active_job_id": self._active_draft_job_id(), "reason": "Generator is busy." if busy else reason,
             "final_state": final_state, "final_visible": bool(source)
                 and (final_available or final_state not in _DRAFT_FINAL_HIDDEN_STATES)
@@ -19028,7 +19110,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         draft_final_identity = None
         expected_stock_draft_source = None
         if draft_final and not resume_generation_id and not isinstance(self, _HMBWebRerenderExecution):
-            state = await self._query_draft_final_server_state(draft_source, bridge=bridge)
+            context = self._active_draft_final_context() or {}
+            verified = context.get("verified_status")
+            if (verified and time.monotonic() - verified[1] <= _DRAFT_FINAL_SYNC_SECONDS
+                    and verified[0] == self._draft_final_status_identity(draft_source)):
+                state = verified[2]
+            else:
+                state = await self._query_draft_final_for_command(draft_source, bridge=bridge)
             target = _draft_final_target_state(state, params["resolution"])
             already_used = draft_source.get("final_request_id") or draft_source.get("final_job_id") or draft_source.get("final_jobs")
             if ((already_used and not state.get("finals_by_resolution"))
@@ -20166,13 +20254,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                 # A picker edit accepted before Run can finish asynchronously.
                 # Lock the requested Shot after its sources settle and before inference.
                 requested = getattr(self, "_hmb_requested_edit_shot", None)
-                if requested and not self._hmb_running_edit_shot:
+                if requested and not self._hmb_running_edit_shot and not self._draft_final_requested():
                     current = self._shot_identity()
                     if any(current[key] != requested[key] for key in ("channel_uuid", "shot_uuid")):
                         raise ValueError("The selected Shot changed during render preparation.")
                     self._hmb_running_edit_shot = requested
                     self._sync_render_edit_lock(self._generation_recovery_state())
-                    if not self._draft_final_requested() and not self.get_parameter_value("resume_generation_id"):
+                    if not self.get_parameter_value("resume_generation_id"):
                         _shot_routing.reset_render_source_markers(self, requested["channel_uuid"], requested["shot_uuid"])
             except Exception as exc:
                 self._hmb_local_preflight_failure = self._safe_exception_message(exc)
@@ -20326,6 +20414,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             if not self._runtime_node_is_live(require_registered=True):
                 return
             details = f"FAILURE: {safe_message}"
+            final_context = self._active_draft_final_context()
+            if final_context and isinstance(exc, _DraftFinalPreflightError):
+                self._hmb_draft_final_error = (final_context["source"]["draft_job_id"],
+                                               f"Final 접수 실패 · {safe_message}", final_context["action_id"])
             if isinstance(exc, SeedanceImageLimitError) and not generation_id:
                 details = safe_message.removeprefix(f"[{exc.code}] ")
             self._set_status_results(was_successful=False, result_details=details)

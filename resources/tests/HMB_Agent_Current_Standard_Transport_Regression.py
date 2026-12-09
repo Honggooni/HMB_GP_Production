@@ -200,6 +200,40 @@ class NativeTransport(unittest.TestCase):
         self.assertFalse(any(rule in str(self.node.parameter_output_values)
             for rule in self.node._hmb_policy_rules + self.node._hmb_binding_rules))
 
+    def test_signed_v93_switches_only_final_prose_in_the_native_request(self):
+        node = self.node
+        node._hmb_execution_project_id = "superwings12"
+        original = node._hmb_policy_rules + node._hmb_binding_rules
+        self.assertTrue(node._hmb_has_v93_language_policy())
+        node._hmb_runtime_output_language = "ko"
+        self.run_native()
+        self.assert_bound()
+        korean_inputs = [m for m in self.captured[0]["messages"] if m["role"] == "user"]
+        self.captured.clear()
+        node._hmb_native_calls_this_process = 0  # The next shot execution gets its own native call gate.
+        node._hmb_runtime_output_language = "en"
+        self.run_native()
+        self.assertEqual(len(self.captured), 1)
+        english_request = self.captured[0]
+        self.assertEqual([m for m in english_request["messages"] if m["role"] == "user"], korean_inputs)
+        projected = node._hmb_runtime_rulesets([])
+        effective = projected[0]["rules"] + projected[1]["rules"]
+        changed = {n for n, (before, after) in enumerate(zip(original, effective, strict=True)) if after != before}
+        self.assertEqual(len(changed), 2)
+        self.assertEqual(sum(before.count("Korean") - after.count("Korean")
+                             for before, after in zip(original, effective, strict=True)), 5)
+        self.assertEqual([after.replace("English", "Korean") for before, after in zip(original, effective, strict=True)
+                          if before != after], [rule for n, rule in enumerate(original) if n in changed])
+        request = json.dumps(english_request, ensure_ascii=False)
+        for rule in effective:
+            self.assertTrue(json.dumps(rule, ensure_ascii=False)[1:-1] in request)
+        self.assertIn(hmb._agent_output_language_instruction("en"), request)
+        self.assertEqual(node._hmb_policy_rules + node._hmb_binding_rules, original)
+        projected_rule = effective[min(changed)]
+        node.parameter_output_values["output"] = projected_rule
+        node._secure_hmb_outputs()
+        self.assertNotIn(projected_rule, node.parameter_output_values["output"])
+
     def test_korean_five_prompt_fields_analysis_and_exact_dialogue_reach_native_request(self):
         fields = {
             "PROJECT_STYLE_LOOK": "슈퍼윙스의 기존 디자인과 따뜻한 노을빛을 유지하세요.",
@@ -260,6 +294,42 @@ class NativeTransport(unittest.TestCase):
         self.assertIn("Direct native input", body)
         self.assertIn("Keep caller-owned rule.", body)
         self.assertNotIn("private-project-scope", body)
+
+    def test_only_output_language_reaches_native_request_without_changing_the_prompt(self):
+        self.node._clear_hmb_runtime_policy()
+        self.node.set_parameter_value(hmb._AGENT_WIDGET_PARAMETER, {"execution_mode": "only"})
+        root_names = [element.name for element in self.node.root_ui_element.children]
+        language_index = root_names.index("output_language")
+        self.assertEqual(root_names[language_index - 1:language_index + 2],
+                         ["rulesets", "output_language", "output_schema"])
+        options = self.node.root_ui_element.children[language_index].ui_options
+        self.assertIs(options["expandable"], False)
+        self.assertIs(options["resizable"], False)
+        for key in ("height", "min_height", "max_height", "widget_height", "default_height",
+                    "preferred_height", "initial_height"):
+            self.assertEqual(options[key], 38)
+        original_prompt = f"Keep @image1, @video1 and the exact literal {LITERAL}"
+        self.values["prompt"] = original_prompt
+        self.values["additional_context"] = None
+        for language in ("en", "ko"):
+            with self.subTest(language=language):
+                self.captured.clear()
+                self.node.set_parameter_value("output_language", language)
+                with mock.patch.object(self.node, "_load_hmb_rules", side_effect=AssertionError("Shot policy accessed")):
+                    asyncio.run(self.node.aprocess())
+                self.assertEqual(len(self.captured), 1)
+                request = self.captured[0]
+                sent_prompt = [message["content"] for message in request["messages"] if message["role"] == "user"][-1]
+                self.assertEqual(sent_prompt, original_prompt)
+                instruction = hmb._agent_output_language_instruction(language)
+                previous = hmb._agent_output_language_instruction("ko" if language == "en" else "en")
+                body = json.dumps(request, ensure_ascii=False)
+                self.assertEqual(body.count(json.dumps(instruction, ensure_ascii=False)[1:-1]), 1)
+                self.assertNotIn(json.dumps(previous, ensure_ascii=False)[1:-1], body)
+                self.assertIn("Keep caller-owned rule.", body)
+                self.assertEqual(self.values["prompt"], original_prompt)
+                self.assertNotIn("HMB final prose output language",
+                                 str(self.node.parameter_output_values.get("agent")))
 
     def test_only_selection_replay_and_return_to_shot(self):
         node = hmb.HMBAgentLibrary(name="Replay Only")

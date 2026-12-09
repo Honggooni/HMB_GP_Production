@@ -70,6 +70,50 @@ try{
  assert.deepEqual(remount,{header:true,rows:true,fields:true,input:true,repaired_height:'42px'});
  receipt.cases.push('Repeated widget factory calls retain header/row/native identities; host geometry corrections still run when presentation is unchanged');
  await page.evaluate(()=>{headerHandle.cleanup();otherHandle.cleanup();handles.forEach(handle=>handle.cleanup());});
+ await page.evaluate(()=>{
+  const only=document.createElement('section');only.className='react-flow__node';
+  only.style.cssText='display:flex;flex-direction:column';
+  only.innerHTML='<div data-parameter-name="rulesets"></div><div data-parameter-name="output_language" id="language" style="height:240px;min-height:240px;flex:1"></div><div data-parameter-name="output_schema"></div>';
+  document.body.append(only);
+  window.language=only.querySelector('#language');window.languageWrites=[];
+  let value='';let acknowledge=null;
+  const onChange=next=>new Promise(resolve=>{languageWrites.push(next);acknowledge=()=>{value=next;handle.update(props());resolve();};});
+  const props=(disabled=false)=>({parameterName:'output_language',value,disabled,onChange});
+  let handle=widget.default(language,props());
+  window.ackLanguage=()=>acknowledge();window.lockLanguage=disabled=>handle.update(props(disabled));
+  window.remountLanguage=()=>{handle=widget.default(language,props());};window.disposeLanguage=()=>handle.cleanup();
+ });
+ const language=page.locator('#language');
+ const korean=language.getByRole('radio',{name:'한국어'}),english=language.getByRole('radio',{name:'English'});
+ const checked=language.locator('[role="radio"][aria-checked="true"]');
+ assert.equal(await checked.count(),1);
+ assert.equal(await checked.textContent(),'한국어');
+ const layout=await language.evaluate(element=>({before:element.previousElementSibling.dataset.parameterName,
+   after:element.nextElementSibling.dataset.parameterName,height:element.getBoundingClientRect().height,
+   gap:element.nextElementSibling.getBoundingClientRect().top-element.querySelector('[role="radiogroup"]').getBoundingClientRect().bottom,
+   widths:[...element.querySelectorAll('button')].map(button=>button.getBoundingClientRect().width)}));
+ assert.equal(layout.before,'rulesets');assert.equal(layout.after,'output_schema');assert.ok(Math.abs(layout.widths[0]-layout.widths[1])<1);
+ assert.equal(layout.height,38);assert.ok(layout.gap>=0&&layout.gap<=4);
+ const selectedColor='rgb(189, 140, 255)';
+ assert.equal(await korean.evaluate(button=>getComputedStyle(button).backgroundColor),selectedColor);
+ await korean.click();await english.click();
+ assert.deepEqual(await page.evaluate(()=>languageWrites),['ko'],'the visual default can be explicitly saved and pending input cannot overtake it');
+ await page.evaluate(()=>ackLanguage());
+ await english.click();
+ assert.equal(await checked.count(),1);assert.equal(await checked.textContent(),'English');
+ await page.mouse.move(1,1);
+ assert.equal(await english.evaluate(button=>getComputedStyle(button).backgroundColor),selectedColor);
+ assert.notEqual(await korean.evaluate(button=>getComputedStyle(button).backgroundColor),selectedColor);
+ await page.evaluate(()=>{ackLanguage();language.style.setProperty('height','240px','important');remountLanguage();});
+ assert.equal(await language.evaluate(element=>element.getBoundingClientRect().height),38);
+ await english.press('ArrowLeft');await page.evaluate(()=>ackLanguage());
+ assert.equal(await checked.count(),1);assert.equal(await checked.textContent(),'한국어');
+ assert.deepEqual(await page.evaluate(()=>languageWrites),['ko','en','ko']);
+ await korean.click();await page.evaluate(()=>lockLanguage(true));
+ assert.equal(await korean.isDisabled(),true);assert.equal(await english.isDisabled(),true);
+ assert.equal(await checked.count(),1);assert.deepEqual(await page.evaluate(()=>languageWrites),['ko','en','ko']);
+ await page.evaluate(()=>disposeLanguage());
+ receipt.cases.push('Output language highlights exactly one option in bright purple and restores the compact row after a host resize while preserving keyboard and render locks');
  assert.deepEqual(errors,[]);assert.equal(receipt.external_requests,0);receipt.passed=true;
  console.log(`HMB Agent stable accordion header: PASS (${receipt.cases.length} cases; original Widget; external/model/render/live calls 0)`);
 }finally{await browser.close();fs.writeFileSync(path.join(out,'agent-stable-accordion-header.json'),JSON.stringify(receipt,null,2)+'\n');}

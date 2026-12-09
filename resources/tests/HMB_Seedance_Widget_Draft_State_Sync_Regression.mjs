@@ -791,6 +791,77 @@ try {
       });
     }
   }
+  await check("Final preparation stays colored and Stop stays colored and usable after Broker acceptance", async () => {
+    const observed = await page.evaluate(async snapshot => {
+      const state = modernDraftFixtureState(snapshot);
+      const f = createFixture(state);
+      const field = document.createElement("div");
+      field.setAttribute("data-parameter-name", "prompt");
+      f.container.closest(".react-flow__node").append(field);
+      const palette = () => {
+        const root = f.container.querySelector(".hmb-seedance-shot");
+        const target = f.container.querySelector('[data-hmb-seedance-final-target="1080p"]');
+        const stop = f.button();
+        return { lock: root.dataset.lockedShot, fieldInert: field.inert, fieldFilter: getComputedStyle(field).filter,
+          headerFilter: getComputedStyle(root).filter, backdropFilter: getComputedStyle(root, "::before").filter,
+          targetFilter: getComputedStyle(target).filter, target: target.textContent, stop: stop.textContent,
+          stopVisible: !stop.hidden, stopDisabled: stop.disabled, stopFilter: getComputedStyle(stop).filter,
+          stopColor: getComputedStyle(stop).backgroundColor };
+      };
+      f.container.querySelector('[data-hmb-seedance-final-target="1080p"]').click();
+      const clicked = palette();
+      await flushFrames(); await flushFrames();
+      const preparing = { ...state, draft: { ...state.draft, busy: true, final_busy: true, final_preparing: true,
+        cancel_available: true, active_job_id: state.draft.job_id, final_resolution: "1080p" }};
+      f.update(preparing);
+      const whilePreparing = palette();
+      f.update({ ...preparing, shot_edit_locks:[state.shot], shot_edit_fields:["prompt"],
+        draft: {...preparing.draft, final_preparing:false, final_task_id:"job-accepted"} });
+      const accepted = palette();
+      f.button().click();
+      await flushFrames(); await flushFrames();
+      f.update({ ...state, draft: {...state.draft, final_error:"Final 접수 실패 · 브로커 응답 시간 초과"} });
+      return {clicked, whilePreparing, accepted, commands:f.commands, failed:view(f).error};
+    }, modernDraft());
+    assert.equal(observed.clicked.lock,"false");
+    assert.equal(observed.clicked.targetFilter,"none");
+    assert.equal(observed.whilePreparing.target,"준비 중…");
+    assert.equal(observed.whilePreparing.lock,"false");
+    assert.equal(observed.whilePreparing.fieldInert,false);
+    assert.equal(observed.accepted.lock,"true");
+    assert.equal(observed.accepted.fieldInert,true);
+    assert.equal(observed.accepted.fieldFilter,"grayscale(1)");
+    assert.equal(observed.accepted.headerFilter,"none");
+    assert.equal(observed.accepted.backdropFilter,"grayscale(1)");
+    for (const stage of [observed.whilePreparing, observed.accepted]) {
+      assert.equal(stage.stop,"Final 중지");
+      assert.equal(stage.stopVisible,true);
+      assert.equal(stage.stopDisabled,false);
+      assert.equal(stage.stopFilter,"none");
+      assert.equal(stage.stopColor,"rgb(130, 42, 66)");
+    }
+    assert.deepEqual(observed.commands.map(command=>command.action),["finalize_draft","cancel_draft_final"]);
+    assert.equal(observed.failed,"Final 접수 실패 · 브로커 응답 시간 초과");
+  });
+  await check("a matching Final rejection clears only that command's preparation", async () => {
+    const observed = await page.evaluate(async snapshot => {
+      const state = modernDraftFixtureState(snapshot);
+      const f = createFixture(state);
+      f.container.querySelector('[data-hmb-seedance-final-target="1080p"]').click();
+      await flushFrames(); await flushFrames();
+      const actionId = f.commands[0].action_id;
+      const error = { final_error: "Final 접수 실패 · 워크플로 실행 중" };
+      f.update({...state,draft:{...state.draft,...error,final_error_action_id:"older-action"}});
+      const stale = inspectFinalTarget(f,"1080p");
+      f.update({...state,draft:{...state.draft,...error,final_error_action_id:actionId}});
+      return { stale, current:inspectFinalTarget(f,"1080p"), error:view(f).error, requests:f.commands.length };
+    }, modernDraft());
+    assert.equal(observed.stale.text,"준비 중…");
+    assert.equal(observed.current.text,"1080p Final");
+    assert.equal(observed.current.disabled,false);
+    assert.equal(observed.error,"Final 접수 실패 · 워크플로 실행 중");
+    assert.equal(observed.requests,1);
+  });
   await check("definite terminal Drafts and pre-dispatch shot changes cannot submit Finals", async () => {
     const observed = await page.evaluate(async cases => {
       const terminal = cases.map(phase => {

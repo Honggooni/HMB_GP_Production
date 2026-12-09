@@ -7,7 +7,7 @@ synthetic. Tests never contact a server, create a render or open user media.
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -88,6 +88,38 @@ class SavedTaskRefreshTests(unittest.TestCase):
     def tearDown(self):
         while base.TEMPORARIES:
             base.TEMPORARIES.pop().cleanup()
+
+    def test_reopen_recovers_an_exact_accepted_draft_once(self):
+        node, _ = self.make_node(stage='accepted')
+        checkpoint = {**node._generation_recovery_state(), 'draft_action': t.DRAFT_ACTION_PREVIEW,
+                      'stage': 'accepted', 'status': 'queued', 'render_input_sha256': 'test-digest'}
+        node._generation_recovery_state = lambda: checkpoint
+        node._authoritative_existing_generation_id = lambda: checkpoint['task_id']
+        node._draft_source_key = lambda source=None: 'other-shot' if source and source.get('other_shot') else 'shot'
+        node._matches_render_digest = mock.Mock(return_value=True)
+        node._on_refresh_clicked = mock.Mock()
+        node._draft_workflow_context = nullcontext
+        node._runtime_node_is_live = lambda **_: True
+        node._uses_local_kling = lambda: False
+        node._uses_managed_seedance = lambda: False
+        loop = mock.Mock()
+        with (mock.patch.object(t.GriptapeNodes, 'EventManager', create=True,
+                               return_value=SimpleNamespace(event_loop=loop)),
+              mock.patch.object(t._my_box_node, 'is_selected', return_value=False)):
+            node._schedule_reopened_draft_recovery(checkpoint)
+            node._schedule_reopened_draft_recovery(checkpoint)
+            loop.call_soon_threadsafe.assert_called_once()
+            node._on_refresh_clicked.assert_not_called()
+            loop.call_soon_threadsafe.call_args.args[0]()
+            node._on_refresh_clicked.assert_called_once_with(None, None)
+            node._hmb_reopened_draft_recovery_id = ''
+            node._schedule_reopened_draft_recovery(checkpoint)
+            checkpoint['other_shot'] = True
+            loop.call_soon_threadsafe.call_args.args[0]()
+            self.assertEqual(node._on_refresh_clicked.call_count, 1)
+            self.assertEqual(node._hmb_reopened_draft_recovery_id, '')
+            node._schedule_reopened_draft_recovery(checkpoint)
+            self.assertEqual(loop.call_soon_threadsafe.call_count, 2)
 
     def make_node(self, *, job_id=JOB, stage='local_succeeded', shot=True,
                   include_source=True):

@@ -89,7 +89,20 @@ _AGENT_EXECUTION_RESULT_PARAMETER = "HMB_AGENT_EXECUTION_RESULT"
 _AGENT_SHOT_STORE_PARAMETER = "HMB_AGENT_SHOT_STATES"
 _AGENT_SHOT_STORE_SCHEMA = "hmb-agent-shot-states"
 _AGENT_SHOT_ROW_PREFIX = "HMB_AGENT_SHOT_ROW_"
-_AGENT_NATIVE_SETTING_KEYS = ("model_provider", "model", "agent", "include_details", "output_schema", "additional_context", "agent_memory", "prompt")
+_AGENT_OUTPUT_LANGUAGE = "output_language"
+_AGENT_OUTPUT_LANGUAGE_HEIGHT = 38
+_AGENT_OUTPUT_LANGUAGE_RULESET = "HMB final prose output language"
+_AGENT_OUTPUT_LANGUAGES = {"ko": "Korean", "en": "English"}
+_AGENT_V93_CONTRACT_SHA256 = "5bda7bac135cfd795a8e1bfd0dffbea3e825f065900509691382b56175b7144a"
+# Exact signed lines and the zero-based language mentions that direct final prose.
+# Other mentions describe authored Korean source material and must stay intact.
+_AGENT_V93_OUTPUT_LANGUAGE_LINES = {
+    "3c04dd08d6ae6f47b8449a4a04410261f8da6dc6f6156c1d2379caf9ff07c20f": {0},
+    "46a42493dcd9741bb29af6066eff649725bb1289e4eb27447b37b865446df500": {0, 1, 3},
+    "849d4d14a9407e212376a9f9cf31b5496e6e6aa45ef953192369e390d1e2bc88": {0},
+}
+_AGENT_NATIVE_SETTING_KEYS = ("model_provider", "model", "agent", "include_details", "output_schema",
+                             "additional_context", "agent_memory", "prompt", _AGENT_OUTPUT_LANGUAGE)
 _AGENT_EXECUTION_FAILED_WARNING = "HMB_AGENT_EXECUTION_FAILED_WARNING"
 _AGENT_CREATED_WARNING = "HMB_AGENT_CREATED_WARNING"
 _AGENT_PROJECT_POLICY_ABSENT_WARNING = "HMB_AGENT_PROJECT_POLICY_ABSENT_WARNING"
@@ -589,6 +602,33 @@ def _parameter_by_name(node: Any, name: str) -> Any:
         )
     except Exception:
         return None
+
+
+def _ensure_agent_output_language(node: Any) -> None:
+    if _parameter_exists(node, _AGENT_OUTPUT_LANGUAGE) or Widget is None:
+        return
+    height = _AGENT_OUTPUT_LANGUAGE_HEIGHT
+    node.add_parameter(Parameter(
+        name=_AGENT_OUTPUT_LANGUAGE,
+        type="str",
+        default_value="",
+        allowed_modes={ParameterMode.PROPERTY},
+        tooltip="최종 출력 본문의 언어를 선택합니다.",
+        ui_options={"is_full_width": True, "hide_label": True, "hide_handles": True,
+                    "height": height, "min_height": height, "max_height": height,
+                    "widget_height": height, "default_height": height,
+                    "preferred_height": height, "initial_height": height,
+                    "expandable": False, "resizable": False, "compact": True},
+        traits={Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)},
+    ))
+    if callable(getattr(node, "move_element_to_position", None)):
+        for schema_name in ("output_schema", "schema", "output"):
+            try:
+                index = node.get_element_index(schema_name)
+            except ValueError:
+                continue
+            node.move_element_to_position(_AGENT_OUTPUT_LANGUAGE, index)
+            break
 
 
 def _configure_native_output_ports(node: Any) -> None:
@@ -1288,6 +1328,64 @@ def _prompt_text_sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _agent_output_language(value: Any) -> str:
+    return value if isinstance(value, str) and value in _AGENT_OUTPUT_LANGUAGES else ""
+
+
+def _agent_output_language_instruction(value: Any) -> str:
+    language = _AGENT_OUTPUT_LANGUAGES.get(_agent_output_language(value))
+    if not language:
+        return ""
+    return (f"Write ordinary final-response prose in {language}. Keep the requested content and format, "
+            "including schema keys, reference tokens, identifiers, dialogue, and literal screen text.")
+
+
+def _agent_v93_english_rules(project: list[str], shot: list[str]) -> tuple[list[str], list[str]]:
+    """Adapt only the final prose language when projecting the signed v9.3 rules."""
+    remaining = dict(_AGENT_V93_OUTPUT_LANGUAGE_LINES)
+
+    def translate(rule: str) -> str:
+        lines = rule.splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            mentions = remaining.pop(_prompt_text_sha256(line.strip()), None)
+            if mentions is None:
+                continue
+            first, *parts = line.split("Korean")
+            lines[i] = first + "".join(("English" if n in mentions else "Korean") + part
+                                        for n, part in enumerate(parts))
+        return "".join(lines)
+
+    rules = ([translate(rule) for rule in project], [translate(rule) for rule in shot])
+    if remaining:
+        raise RuntimeError("서명된 v9.3 정책의 영문 출력 규칙을 확인할 수 없습니다.")
+    return rules
+
+
+def _agent_output_language_state(agent: Any, language: str, *, signed: bool = False) -> Any:
+    """Supply a per-invocation language choice without changing the chained Agent state."""
+    language = _agent_output_language(language)
+    if not language and not signed:
+        return agent
+    rulesets = getattr(agent, "rulesets", None)
+    if not isinstance(rulesets, (list, tuple)):
+        if not language:
+            return agent
+        raise RuntimeError("The native Agent cannot receive the selected output language.")
+    retained = []
+    for ruleset in rulesets:
+        name = ruleset.get("name") if isinstance(ruleset, dict) else getattr(ruleset, "name", None)
+        if str(name or "").strip().casefold() != _AGENT_OUTPUT_LANGUAGE_RULESET.casefold():
+            retained.append(ruleset)
+    if not language and len(retained) == len(rulesets):
+        return agent
+    if language:
+        rule = _AGENT_OUTPUT_LANGUAGES[language] if signed else _agent_output_language_instruction(language)
+        retained.append({"name": _AGENT_OUTPUT_LANGUAGE_RULESET, "rules": [rule]})
+    invocation = copy.copy(agent)
+    invocation.rulesets = retained
+    return invocation
+
+
 def _with_english_agent_output_contract(final_prompt: Any) -> str:
     """Append one private output-language rule to the model-bound prompt."""
 
@@ -1764,8 +1862,8 @@ def _exact_policy_fragments(*documents: Any) -> tuple[str, ...]:
     return tuple(sorted(fragments, key=len, reverse=True))
 
 
-def _sw_policy_sentences(documents: tuple[str, str]) -> frozenset[str]:
-    """Collect long complete sentences verbatim from the two signed documents."""
+def _sw_policy_sentences(documents: tuple[str, ...]) -> frozenset[str]:
+    """Collect long complete sentences verbatim from private policy text."""
     sentences = set()
     for document in documents:
         for line in document.splitlines():
@@ -2118,6 +2216,7 @@ class HMBAgentLibrary(_BaseAgent):
         _ensure_hmb_policy_warning(self)
         _ensure_hmb_topology_warning(self)
         _ensure_agent_widget(self)
+        _ensure_agent_output_language(self)
         self._ensure_hmb_execution_result()
         self._ensure_hmb_shot_store()
         self._ensure_agent_shot_rows()
@@ -2626,6 +2725,7 @@ class HMBAgentLibrary(_BaseAgent):
             captured = self._hmb_shot_slots.get(self._hmb_active_slot_key)
             template = copy.deepcopy(captured) if isinstance(captured, dict) else self._hmb_native_slot_snapshot()
             template.setdefault("values", {}).update(prompt="", agent=None, agent_memory={}, tools=[], rulesets=[])
+            template["values"].pop(_AGENT_OUTPUT_LANGUAGE, None)
             template["children"] = {}
             template["outputs"] = {"output": "", "logs": "", "agent": None}
             template["result"] = {}
@@ -2647,10 +2747,13 @@ class HMBAgentLibrary(_BaseAgent):
             for key in _AGENT_NATIVE_SETTING_KEYS:
                 # Read after the preceding setter: a real provider change can
                 # replace model defaults which the desired Shot must restore.
-                if (key in slot.get("values", {}) and not _hmb_native_values_equal(
-                        self._native_parameter_value(key, None), slot["values"][key])):
-                    self._hmb_preserve_native_model_value(key, slot["values"][key])
-                    super().set_parameter_value(key, copy.deepcopy(slot["values"][key]))
+                values = slot.get("values", {})
+                if key not in values and key != _AGENT_OUTPUT_LANGUAGE:
+                    continue
+                value = _agent_output_language(values.get(key)) if key == _AGENT_OUTPUT_LANGUAGE else values[key]
+                if not _hmb_native_values_equal(self._native_parameter_value(key, None), value):
+                    self._hmb_preserve_native_model_value(key, value)
+                    super().set_parameter_value(key, copy.deepcopy(value))
             for key in ("tools", "rulesets"):
                 parameter = _parameter_by_name(self, key)
                 desired = slot.get("values", {}).get(key, [])
@@ -2949,8 +3052,14 @@ class HMBAgentLibrary(_BaseAgent):
     @staticmethod
     def _hmb_authored_model_settings(slot):
         # Managed execution replaces the native prompt with the verified Shot document.
-        return {"values": {k: v for k, v in slot.get("values", {}).items() if k != "prompt"},
-                "children": slot.get("children", {})}
+        values = {k: v for k, v in slot.get("values", {}).items() if k not in {"prompt", _AGENT_OUTPUT_LANGUAGE}}
+        language = _agent_output_language(slot.get("values", {}).get(_AGENT_OUTPUT_LANGUAGE))
+        if language:
+            values[_AGENT_OUTPUT_LANGUAGE] = language
+        return {"values": values, "children": slot.get("children", {})}
+
+    def _hmb_selected_output_language(self) -> str:
+        return _agent_output_language(self._native_parameter_value(_AGENT_OUTPUT_LANGUAGE, ""))
 
     def _hmb_notify_shot_preview(self, *, channel_uuid="", shot_uuid=""):
         """Refresh connected Generator presentations through the output index.
@@ -3706,7 +3815,8 @@ class HMBAgentLibrary(_BaseAgent):
                     # This presentation cache never enters routing/Run APIs.
                     catalog = saved
                     routing_pending = True
-            if self._hmb_native_only_enabled():
+            only = self._hmb_native_only_enabled()
+            if only:
                 catalog = {}
             rows = {int(item["number"]): item for item in catalog.get("shots", []) if isinstance(item, dict)}
             from _hmb_shot_routing import shot_edit_locks
@@ -3719,13 +3829,21 @@ class HMBAgentLibrary(_BaseAgent):
                 for option in ("height", "min_height", "max_height", "widget_height", "default_height", "preferred_height", "initial_height"):
                     if (getattr(header_parameter, "ui_options", {}) or {}).get(option) != header_height:
                         header_parameter.update_ui_options_key(option, header_height)
-            expanded = self._hmb_native_only_enabled() or manual_pending or bool(selected_uuid and getattr(self, "_hmb_shot_editor_expanded", True))
+            expanded = only or manual_pending or bool(selected_uuid and getattr(self, "_hmb_shot_editor_expanded", True))
+            language_supported = only
+            if expanded and not only and not manual_pending:
+                try:
+                    language_supported = self._hmb_selected_project()["project_id"] == "superwings12"
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    pass
             body = list(self._hmb_native_editor_elements)
             if not expanded and not self._hmb_native_editor_collapsed:
                 self._hmb_native_editor_visibility = {str(item.name): bool((getattr(item, "ui_options", {}) or {}).get("hide", getattr(item, "hide", False))) for item in body}
             for item in body:
                 options = dict(getattr(item, "ui_options", {}) or {})
                 hidden = True if not expanded else self._hmb_native_editor_visibility.get(str(item.name), options.get("hide", False))
+                if item.name == _AGENT_OUTPUT_LANGUAGE:
+                    hidden = not expanded or not language_supported
                 if bool(options.get("hide", False)) != bool(hidden):
                     updater = getattr(item, "update_ui_options_key", None)
                     if callable(updater):
@@ -6202,6 +6320,8 @@ class HMBAgentLibrary(_BaseAgent):
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
         normalized_name = self._publication_parameter_name(name)
+        if normalized_name == _AGENT_OUTPUT_LANGUAGE:
+            value = _agent_output_language(value)
         if normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and isinstance(value, dict):
             if (getattr(self, "_hmb_waiting_for_first_image_catalog", False)
                     and (kwargs.get("initial_setup") or not any(getattr(self, flag, False) for flag in (
@@ -6654,9 +6774,10 @@ class HMBAgentLibrary(_BaseAgent):
             project_name, shot_name = self._hmb_ruleset_names
             if not project_name or not shot_name or project_name == shot_name:
                 raise RuntimeError("HMBAgentLibrary sealed rule scope is unavailable.")
+            project, shot = self._hmb_execution_policy_rules()
             added_rulesets = [
-                {"name": project_name, "rules": list(self._hmb_policy_rules)},
-                {"name": shot_name, "rules": list(self._hmb_binding_rules)},
+                {"name": project_name, "rules": project},
+                {"name": shot_name, "rules": shot},
             ]
         if caller_rulesets in (None, ""):
             merged_rulesets = []
@@ -6666,6 +6787,17 @@ class HMBAgentLibrary(_BaseAgent):
             merged_rulesets = [caller_rulesets]
         merged_rulesets.extend(added_rulesets)
         return merged_rulesets
+
+    def _hmb_has_v93_language_policy(self) -> bool:
+        return (getattr(self, "_hmb_execution_project_id", "") == "superwings12"
+                and getattr(self, "_hmb_policy_identity", {}).get("contract_sha256") == _AGENT_V93_CONTRACT_SHA256)
+
+    def _hmb_execution_policy_rules(self) -> tuple[list[str], list[str]]:
+        project = list(getattr(self, "_hmb_policy_rules", ()))
+        shot = list(getattr(self, "_hmb_binding_rules", ()))
+        if getattr(self, "_hmb_runtime_output_language", "") == "en" and self._hmb_has_v93_language_policy():
+            return _agent_v93_english_rules(project, shot)
+        return project, shot
 
     def get_parameter_value(self, name: str):
         """Swap only the authenticated prompt; preserve Standard Agent values."""
@@ -6730,6 +6862,7 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_ruleset_names = ("", "")
         self._hmb_policy_identity = {}
         self._hmb_execution_project_id = ""
+        self._hmb_runtime_output_language = ""
         self._hmb_text_only_fields = {}
         self._hmb_runtime_prompt = ""
         self._hmb_native_prompt_read_active = False
@@ -6981,6 +7114,18 @@ class HMBAgentLibrary(_BaseAgent):
             # Import-only/test fallback. Official Griptape always supplies the
             # native processor; never emulate a second, HMB-specific model path.
             return agent
+        language = getattr(self, "_hmb_runtime_output_language", "")
+        if hmb_request and getattr(self, "_hmb_execution_project_id", "") == "superwings12":
+            language_policy = any(_AGENT_OUTPUT_LANGUAGE_RULESET in text
+                                  for text in getattr(self, "_hmb_binding_rules", ()))
+            if language_policy:
+                agent = _agent_output_language_state(agent, language, signed=True)
+            elif language == "en":
+                if not self._hmb_has_v93_language_policy():
+                    raise RuntimeError("이 프로젝트의 서명된 정책에서 영문 출력 선택을 지원하지 않습니다.")
+                agent = _agent_output_language_state(agent, language)
+        elif not hmb_request and language:
+            agent = _agent_output_language_state(agent, language)
         if hmb_request:
             self._set_hmb_execution_stage("media_prepare")
             if not web_revision:
@@ -7206,10 +7351,15 @@ class HMBAgentLibrary(_BaseAgent):
         )
         self._hmb_last_sanitizer_status = "sanitizer_error"
         try:
+            documents = (getattr(self, "_hmb_policy", ""), getattr(self, "_hmb_binding", ""))
+            if getattr(self, "_hmb_runtime_output_language", "") == "en" and self._hmb_has_v93_language_policy():
+                project_rules, shot_rules = self._hmb_execution_policy_rules()
+                policy_fragments += _exact_policy_fragments("", "", project_rules, shot_rules)
+                documents += (*project_rules, *shot_rules)
             public_fragments = policy_fragments
             if (getattr(self, "_hmb_execution_project_id", "") == "superwings12"
                     and getattr(self, "_hmb_policy_identity", {}).get("project_id") == "superwings12"):
-                sentences = _sw_policy_sentences((self._hmb_policy, self._hmb_binding))
+                sentences = _sw_policy_sentences(documents)
                 authored = _paired_screen_text_lines(getattr(self, "_hmb_runtime_prompt", ""))
                 public_fragments += tuple(sentences.difference(authored))
                 policy_fragments += tuple(sentences)
@@ -7274,7 +7424,11 @@ class HMBAgentLibrary(_BaseAgent):
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
         if self._hmb_native_only_enabled():
-            return (yield from super().process())
+            self._hmb_runtime_output_language = self._hmb_selected_output_language()
+            try:
+                return (yield from super().process())
+            finally:
+                self._hmb_runtime_output_language = ""
         origin = getattr(self, "_hmb_timing_origin", None)
         self._hmb_timing_started = origin if isinstance(origin, (int, float)) else time.monotonic()
         self._hmb_timing_finished = None
@@ -7337,6 +7491,9 @@ class HMBAgentLibrary(_BaseAgent):
             self._set_hmb_execution_stage("policy_verify")
             selected_project = self._hmb_selected_project()
             self._hmb_execution_project_id = selected_project["project_id"]
+            self._hmb_runtime_output_language = (
+                self._hmb_selected_output_language() if self._hmb_execution_project_id == "superwings12" else ""
+            )
             self._hmb_run_project_identity = {key: selected_project[key] for key in ("project_id", "project_name")}
             # Detect genuine absence before claiming any project's session.
             # A present invalid DAT or failed/closed authorization stays blocked,

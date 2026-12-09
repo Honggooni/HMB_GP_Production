@@ -91,6 +91,106 @@ def owner():
 
 
 class ExecutionContextTests(unittest.TestCase):
+    def test_output_language_accepts_a_single_supported_value(self):
+        for value, expected in (("ko", "ko"), ("en", "en"), (None, ""), ("", ""),
+                                ("fr", ""), (True, ""), (["ko", "en"], "")):
+            with self.subTest(value=value):
+                self.assertEqual(agent_module._agent_output_language(value), expected)
+        self.assertEqual(agent_module._agent_output_language_instruction(""), "")
+        for value, label in (("ko", "Korean"), ("en", "English")):
+            with self.subTest(value=value):
+                instruction = agent_module._agent_output_language_instruction(value)
+                self.assertIn(label, instruction)
+
+    def test_output_language_is_saved_and_invalidates_the_same_shot_result(self):
+        node = owner()
+        node._native_parameter_value = lambda name, default=None: node.parameter_values.get(name, default)
+        node._hmb_slot_list_children = lambda _name: []
+        node._hmb_execution_result_snapshot = lambda: {}
+        node._hmb_web_rerender_policy_status = lambda _project_id: {"ready": True, "version": "signed-fixture"}
+        document = {
+            "schema": "hmb-prompt-shot-document", "paired_snapshot": True,
+            "subscription": {"channel_uuid": "fixture-channel", "shot_uuid": "fixture-shot"},
+            "visible_prompt": PROMPT, "machine_prompt": PROMPT,
+            "project_identity": {"project_id": "superwings12"},
+        }
+        before = copy.deepcopy(document)
+        digests = {}
+        for language in ("ko", "en"):
+            with self.subTest(language=language):
+                node.parameter_values["output_language"] = language
+                self.assertEqual(node._hmb_selected_output_language(), language)
+                slot = node._hmb_native_slot_snapshot()
+                self.assertEqual(slot["values"]["output_language"], language)
+                self.assertEqual(slot["outputs"]["output"], "ORIGINAL OUTPUT")
+                digests[language] = node._hmb_model_input_digest(document, slot, {}, [])
+                self.assertTrue(digests[language])
+        self.assertNotEqual(digests["ko"], digests["en"])
+        self.assertEqual(document, before)
+        self.assertEqual(node.parameter_values["prompt"], "ORIGINAL USER PROMPT")
+        self.assertEqual(node.parameter_values["output_schema"], {"type": "object"})
+
+    def test_output_language_rule_is_runtime_only_and_cannot_be_spoofed(self):
+        reserved = "HMB final prose output language"
+        author_rule = {"name": "Artist direction", "rules": ["Keep the supplied motion."]}
+        spoofed_rule = {"name": reserved, "rules": ["ES"]}
+        original = SimpleNamespace(rulesets=[author_rule, spoofed_rule],
+                                   messages=["prior conversation"], tools=["calculator"])
+        self.assertIs(agent_module._agent_output_language_state(original, ""), original)
+        for signed, selected, expected in (
+            (False, "en", [agent_module._agent_output_language_instruction("en")]),
+            (True, "", []),
+            (True, "ko", ["Korean"]),
+            (True, "en", ["English"]),
+        ):
+            with self.subTest(signed=signed, selected=selected):
+                runtime = agent_module._agent_output_language_state(original, selected, signed=signed)
+                self.assertIsNot(runtime, original)
+                self.assertEqual(runtime.messages, original.messages)
+                self.assertEqual(runtime.tools, original.tools)
+                self.assertEqual(runtime.rulesets, [author_rule] + (
+                    [{"name": reserved, "rules": expected}] if expected else []))
+                self.assertEqual(original.rulesets, [author_rule, spoofed_rule])
+
+    def test_managed_language_requires_signed_opt_in_and_leaves_native_prompt_exact(self):
+        node = owner()
+        node._hmb_rules_active = True
+        node._hmb_execution_project_id = "superwings12"
+        node._hmb_runtime_prompt = PROMPT
+        reserved = "HMB final prose output language"
+        native_rules = [{"name": "Artist direction", "rules": ["Keep the supplied motion."]}]
+        agent = SimpleNamespace(tasks=[], rulesets=copy.deepcopy(native_rules))
+        calls = []
+
+        def native(_node, invocation, value):
+            calls.append((value, copy.deepcopy(invocation.rulesets)))
+            return value
+
+        with patch.object(agent_module._BaseAgent, "_process", native, create=True), \
+             patch.object(agent_module, "_run_native_with_literal_hmb_input",
+                side_effect=lambda processor, target, value: processor(target, value)), \
+             patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
+            for selected, expected in (("en", "English"), ("ko", "Korean"), ("", "")):
+                with self.subTest(selected=selected):
+                    calls.clear()
+                    node._hmb_runtime_output_language = selected
+                    node._hmb_binding_rules = [f"Signed fixture recognizes {reserved}."]
+                    self.assertEqual(node._process(agent, PROMPT), PROMPT)
+                    projected_rules = native_rules + ([{"name": reserved, "rules": [expected]}] if expected else [])
+                    self.assertEqual(calls, [(PROMPT, projected_rules)])
+                    self.assertEqual(agent.rulesets, native_rules)
+
+            node._hmb_binding_rules = ["Existing signed fixture without a language selector."]
+            node._hmb_runtime_output_language = "en"
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, "서명된 정책"):
+                node._process(agent, PROMPT)
+            self.assertEqual(calls, [])
+
+            node._hmb_runtime_output_language = ""
+            self.assertEqual(node._process(agent, PROMPT), PROMPT)
+            self.assertEqual(calls, [(PROMPT, native_rules)])
+
     def test_text_only_direction_requires_an_empty_reference_list_in_both_snapshots(self):
         fields = {"SCENE_CONTEXT": "Follow the clockwork bird."}
         job = {"schema": "hmb-public-job-data", "images": [], "videos": []}
