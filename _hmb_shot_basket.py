@@ -61,6 +61,7 @@ class _Session:
     staged_videos: dict[tuple, dict[str, dict]] = field(default_factory=dict)
     browsing: set[tuple] = field(default_factory=set)
     flow_map_ids: dict = field(default_factory=dict)
+    flow_map_projection: tuple | None = None
     flow_window: Any = None
 
 

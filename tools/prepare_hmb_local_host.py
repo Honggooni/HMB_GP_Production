@@ -39,6 +39,7 @@ HOST_FILES = (Path(LAUNCHER), Path(LAUNCH_HELPER), Path(EXECUTABLE), Path("resou
               EDITOR / "index-editor.html", BUNDLE / "python/python.exe", BUNDLE / ".distributions",
               BUNDLE / ".engine-version", BUNDLE / ".editor-version", BUNDLE / ".version")
 DESKTOP_0320_PACKAGE_SHA256 = "a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04"
+DESKTOP_0330_PACKAGE_SHA256 = "e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6"
 RECOVERY_INVENTORY = "hmb-recovery-inventory.json"
 RECOVERY_STOCK_ENTRY = "hmb-recovery-stock-entry.html"
 RECOVERY_HELPER = "hmb_desktop_recovery.py"
@@ -239,15 +240,15 @@ def launch():
 
 def reviewed_package(package):
     from hmb_review_upstream import DESKTOP, DESKTOP_SHA256
-    from restore_rodong_local_editor import EDITOR_1320
+    from restore_rodong_local_editor import EDITOR_1320, EDITOR_1330, EDITOR_1350
 
     fingerprint = digest(package)
     if fingerprint == DESKTOP_SHA256:
         return DESKTOP, "0.106.0", "0.113.0", "0.132.0", fingerprint, EDITOR_1320
     if fingerprint == DESKTOP_0320_PACKAGE_SHA256:
-        from restore_rodong_local_editor import EDITOR_1330
-
         return "0.32.0", "0.107.0", "0.115.0", "0.133.0", fingerprint, EDITOR_1330
+    if fingerprint == DESKTOP_0330_PACKAGE_SHA256:
+        return "0.33.0", "0.109.0", "0.117.0", "0.135.0", fingerprint, EDITOR_1350
     raise ValueError("Desktop package differs from the reviewed official Windows release.")
 
 
@@ -310,7 +311,7 @@ def prepare(package: Path, parent: Path) -> Path:
         if hashlib.sha256(overlay).hexdigest() != profile.overlay_digest:
             raise ValueError("HMB editor overlay differs from the reviewed build.")
         stock_entry = html.read_bytes()
-        recovery_files = stage_stock_recovery(pending, stock_entry) if desktop == "0.32.0" else {}
+        recovery_files = stage_stock_recovery(pending, stock_entry) if desktop in {"0.32.0", "0.33.0"} else {}
         (editor / "assets" / profile.overlay).write_bytes(overlay)
         html.write_bytes(entry_for_overlay(stock_entry, profile.overlay))
         (pending / LAUNCHER).write_bytes(LAUNCH_BYTES)

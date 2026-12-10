@@ -12,7 +12,9 @@ Desktop 호환성은 실제 SDK·Engine·Editor 및 Standard Library 조합으�
 
 Windows 시작 메뉴의 **HMB Griptape Local**은 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.cmd`를 연다. `all`은 이 바로가기로 실행할 수 있는 승인된 HMB 라이브러리 버전을 가리킨다. 런처는 현재 라이브러리를 설치 영수증과 대조하고, 공식 Desktop의 셸·엔진·편집기·HMB 편집기 확장의 지문을 승인된 호스트와 비교한다. 지문이 일치하면 공식 설치의 `current` 폴더에서 Desktop을 실행한다. Desktop 0.31.0은 이 위치를 기준으로 상위 폴더의 업데이트 관리자를 찾는다. Desktop 업데이트 비활성 설정은 이 프로세스에서만 적용된다.
 
-Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 런처를 등록한다. 승인된 Griptape에서 HMB 편집기를 표시한 채 공식 업데이트를 확인할 수 있다. 적용 대기 패키지가 있으면 업데이트 시작 시 공식 편집기를 사용한다. 버전이나 바이너리 지문이 달라진 설치는 보존하고 새 버전 검증을 알린다. 새 버전용 편집기와 HMB 라이브러리 검증을 마친 뒤 같은 바로가기에 등록한다. 승인된 버전 복구가 필요하면 런처의 `--restore-approved`를 사용한다.
+Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 런처를 등록한다. 검증 대상은 Desktop 0.32.0과 0.33.0이다. 승인된 Desktop에서는 HMB 편집기를 사용하고, 새 Stable Desktop의 파일이 공식 업데이트 캐시와 일치하면 같은 바로가기에서 해당 버전의 공식 편집기와 승인된 HMB 라이브러리를 실행한다. 새 버전용 HMB 편집기 확장 검증을 마치면 같은 바로가기에 등록한다. 승인된 버전 복구가 필요하면 런처의 `--restore-approved`를 사용한다.
+
+대기 다운로드를 다시 받으려면 작업을 저장하고 Desktop을 Quit한 뒤 Local 실행기 폴더의 `Reset-Desktop-Download.cmd`를 실행한다. 이 명령은 현재 버전보다 새 Stable 업데이트 다운로드를 보관 폴더로 옮긴다. 이후 Desktop의 공식 업데이트에서 다시 다운로드할 수 있다.
 
 승인된 Desktop을 HMB 바로가기로 실행할 때 사용자 설정에서 HMB 등록이 빠졌으면 복구 확인창을 표시한다. 확인하면 검증된 로컬 매니페스트의 등록 항목을 복원하고, 취소하면 다음 실행 때 다시 묻는다. 시작 후 엔진에서 등록 목록, 매니페스트 경로, 노드 목록을 대조한다. 파일이 누락됐거나 등록 후 엔진 로딩에 실패하면 확인창에 해당 상태를 표시한다. 오류 대체 노드로 열린 워크플로는 저장을 피하고 HMB가 정상 로드된 뒤 기존 파일을 다시 연다.
 
@@ -32,7 +34,7 @@ Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 �
 
 Team은 Windows 관리자 정책으로 Griptape 업데이트를 보류한다. Local에서 검증한 HMB 버전 하나를 기존 Griptape와 배포 대상 Griptape에서 각각 검사한다. 이전 Griptape에서는 라이브러리만 갱신한 뒤 저장본과 연결을 연다. 새 Griptape에서는 해당 버전에서 HMB 라이브러리를 적용해 동일한 저장본을 연다. Team이 적용하는 Griptape 상한은 Local이 이 검사를 완료하고 승인 기록에 넣은 정확한 Desktop 버전이다. Team 적용 시 공식 설치 패키지와 HMB Git 커밋을 승인 기록에 맞춰 대조한다.
 
-예를 들어 승인 조합이 Desktop 0.31.0과 0.36.0이면, Team은 0.31.0에서 승인 HMB만 갱신하거나 0.36.0까지 함께 갱신할 수 있다. 공식 피드에 0.37.0이 공개돼도 상한은 0.36.0이다. 다음 조합은 0.36.0과 0.37.0 양쪽에서 승인한다. 이미 새 Desktop이 설치된 경우, 해당 버전이 승인 기록에 있으면 HMB를 갱신한다. 승인 기록 밖의 Desktop은 그대로 보존하고 호환성 확인을 알린다.
+Team v1.0.59의 조합은 Desktop 0.32.0과 0.33.0이다. Desktop 0.32.0에서 Team 라이브러리가 먼저 갱신된 뒤, 업데이트를 보류해 둔 PC는 `tools/Set-GriptapeUpdateHold.ps1 -AllowReviewedUpgrade`를 실행해 0.33.0 공식 알림을 열 수 있다. 관리자가 설정한 보류 정책은 관리자 권한에서 변경한다. 도구는 공개 Team 태그의 커밋과 현재 공식 Stable의 최신 패키지가 일치할 때만 보류를 해제한다. 후속 버전 배포를 기다릴 때는 업데이트 보류를 다시 적용한다. 공식 목록이 지나간 버전은 관리 업데이트에 승인된 패키지를 지정해 적용한다.
 
 팀원 PC의 관리 업데이트는 `tools/hmb_team_managed_update.py`에 Local 승인 기록과 승인 SHA-256, Team 릴리스 매니페스트, 설치된 HMB·Standard 폴더를 전달해 실행한다. `--desktop-package`를 생략하면 승인된 현재 Desktop을 유지하고 HMB만 갱신한다. 지정하면 승인 상한과 해시가 일치하는 공식 패키지를 적용한다. 관리 업데이트 도중 실패하면 이번 적용이 시작되기 전 설치로 복구한다.
 

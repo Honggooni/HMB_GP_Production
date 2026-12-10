@@ -910,129 +910,7 @@ function hmbSoundNativeContract(container,props={}) {
 }
 
 // HMB_NATIVE_STOCK_SAFETY_V1_BEGIN
-// Public DOM capture only. Never inspect React internals, replay Delete, or
-// pretend a disk/Git update installed the native editor safety contract.
-function hmbAcquireNativeStockSafety(container) {
-  const doc = container?.ownerDocument, win = doc?.defaultView;
-  if (!doc?.documentElement || !win?.addEventListener || !doc.createElement) return null;
-  const key = "__HMB_NATIVE_STOCK_SAFETY_V1__";
-  let shared = doc[key];
-  if (!shared) {
-    const owners = new Set(), identities = new Set();
-    let parents = new WeakSet(), awaitingMount = false;
-    let contextNode = null, notice = null, noticeTimer = null, disposed = false;
-    const nativeReady = () => doc.documentElement.getAttribute("data-hmb-native-deletion-guard") === "engine-preflight"
-      && doc.documentElement.getAttribute("data-hmb-native-deletion-protection-version") === "2";
-    const rootOf = value => value?.closest?.(".react-flow__node[data-id]") || null;
-    const currentRoot = owner => owner.container?.isConnected ? rootOf(owner.container) : null;
-    const trackParents = element => {
-      for (let parent = element?.parentNode; parent && !parents.has(parent); parent = parent.parentNode) {
-        parents.add(parent);
-      }
-    };
-    const roots = () => {
-      parents = new WeakSet();
-      awaitingMount = false;
-      for (const owner of owners) {
-        owner.node = currentRoot(owner);
-        if (owner.node) identities.add(owner.node);
-        if (owner.container.isConnected) trackParents(owner.container);
-        else awaitingMount = true;
-      }
-      // A stock fold/virtualized widget unmount is not a node deletion. Keep
-      // its exact outer DOM identity until that node actually leaves the view.
-      for (const node of identities) {
-        if (!node.isConnected) identities.delete(node);
-        else trackParents(node);
-      }
-      return identities;
-    };
-    const isEditing = target => Boolean(target?.closest?.("input,textarea,select,[contenteditable='true'],[contenteditable=''],[role='textbox'],.CodeMirror,.cm-editor"));
-    const canvasOf = node => node?.closest?.(".react-flow");
-    const managed = () => {
-      const current = roots();
-      if (!current.size) return false;
-      const selected = Array.from(doc.querySelectorAll(".react-flow__node.selected,.react-flow__node[aria-selected='true'],.react-flow__node[data-selected='true']"));
-      if (selected.some(node => current.has(node))) return true;
-      // Native group ownership is not a public DOM contract. Do not guess its
-      // children; an unpatched group in an HMB canvas waits for safe installation.
-      return selected.some(node => node.classList.contains("react-flow__node-GroupNode")
-        && Array.from(current).some(child => canvasOf(child) && canvasOf(child) === canvasOf(node)));
-    };
-    const ownedTarget = target => roots().has(rootOf(target));
-    const internalTarget = target => Boolean(target?.closest?.("[data-hmb-native-node-type]"))
-      && !target.closest("[data-hmb-native-identity],[data-hmb-native-actions]");
-    const deleteControl = target => {
-      const button = target?.closest?.("button,[role='menuitem']");
-      if (!button || internalTarget(button)) return null;
-      const label = `${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""} ${button.textContent || ""}`.trim();
-      const nodeMenu = /^Delete Node(?:\s|$)/i.test(label);
-      const trash = Boolean(button.querySelector("svg.lucide-trash,svg.lucide-trash-2,[data-lucide='trash'],[data-lucide='trash-2']"));
-      if (!nodeMenu && !(trash && button.closest(".react-flow"))) return null;
-      return { button, nodeMenu };
-    };
-    const dismiss = () => { win.clearTimeout(noticeTimer); notice?.remove(); notice = null; };
-    const show = () => {
-      if (disposed || nativeReady()) return;
-      if (notice?.isConnected) { notice.querySelector("button")?.focus(); return; }
-      notice = doc.createElement("section");
-      notice.setAttribute("data-hmb-native-safety-notice", "required");
-      notice.setAttribute("role", "alert");
-      Object.assign(notice.style, { position: "fixed", zIndex: "2147483647", right: "20px", bottom: "64px", maxWidth: "420px", padding: "18px", border: "1px solid #b89458", borderRadius: "18px", background: "#151c29", color: "#f8fafc", font: "13px/1.6 system-ui,sans-serif", boxShadow: "0 8px 32px #0008" });
-      const title = doc.createElement("strong"); title.textContent = "HMB 노드 삭제를 중단했습니다";
-      const text = doc.createElement("p");
-      text.textContent = "현재 화면에서 연결 상태를 확인할 수 없습니다. 작업을 저장하고 Griptape를 다시 시작한 뒤 확인하세요.";
-      const close = doc.createElement("button"); close.type = "button"; close.textContent = "확인";
-      Object.assign(close.style, { border: "1px solid #64748b", borderRadius: "999px", background: "#243044", color: "#f8fafc", padding: "6px 18px", cursor: "pointer" });
-      close.addEventListener("click", dismiss); notice.append(title, text, close); doc.body.append(notice); close.focus();
-      noticeTimer = win.setTimeout(dismiss, 8000);
-    };
-    const stop = event => { event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); show(); };
-    const keydown = event => {
-      if (disposed || nativeReady() || isEditing(event.target)) return;
-      if (["Delete", "Backspace"].includes(event.key) && managed()) stop(event);
-    };
-    const click = event => {
-      if (disposed || nativeReady()) return;
-      const action = deleteControl(event.target);
-      if (action && (ownedTarget(action.button) || managed()
-          || action.nodeMenu && contextNode?.isConnected && roots().has(contextNode))) stop(event);
-      else if (!event.target?.closest?.("[data-hmb-native-safety-notice]")) { contextNode = null; dismiss(); }
-    };
-    const contextmenu = event => { contextNode = rootOf(event.target); };
-    const dispose = () => {
-      if (disposed) return;
-      disposed = true; observer?.disconnect(); dismiss(); contextNode = null;
-      win.removeEventListener("keydown", keydown, true); win.removeEventListener("click", click, true); win.removeEventListener("contextmenu", contextmenu, true);
-      if (doc[key] === shared) delete doc[key];
-    };
-    const sync = () => {
-      if (disposed) return;
-      const retained = roots();
-      if (!owners.size && !retained.size) { dispose(); return; }
-      if (nativeReady() || !retained.size) dismiss();
-    };
-    // Card and prompt edits occur below the widget host and cannot move its
-    // outer node. Still observe reparenting, folds, native markers and late mounts.
-    const observer = typeof win.MutationObserver === "function" ? new win.MutationObserver(records => {
-      if (awaitingMount || records.some(record => record.type === "attributes" || parents.has(record.target))) sync();
-    }) : null;
-    observer?.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-hmb-native-deletion-guard", "data-hmb-native-deletion-protection-version", "data-id"], childList: true, subtree: true });
-    win.addEventListener("keydown", keydown, true); win.addEventListener("click", click, true); win.addEventListener("contextmenu", contextmenu, true);
-    shared = { owners, sync, refresh(owner) {
-      if (currentRoot(owner) !== owner.node) sync();
-    }, release(owner) {
-      owner.active = false; owners.delete(owner);
-      sync();
-    } };
-    doc[key] = shared;
-  }
-  const owner = { container, active: true };
-  shared.owners.add(owner);
-  shared.sync();
-  return { refresh() { if (owner.active) (shared.refresh || shared.sync)(owner); }, cleanup() { if (owner.active) shared.release(owner); } };
-}
-
+// Stock edit actions are owned by Griptape and the engine. Widgets only manage scrolling.
 // Griptape loads each widget as a separate module. One selection per editor
 // document also covers stock parameter fields rendered beside an HMB widget.
 function hmbAcquireCanvasWheel(container) {
@@ -1263,16 +1141,12 @@ function hmbAcquireCanvasWheel(container) {
 
 function hmbNativeStockSafetyContract(container, props, mount) {
   const previous = container?.__hmbNativeStockSafety;
-  const lease = previous?.active ? previous.lease : hmbAcquireNativeStockSafety(container);
   // The stock WidgetLoader adds nowheel to the entire widget host. Leave
   // wheel ownership to each HMB widget's concrete scroll surfaces instead.
   const canvasHost = container?.matches?.(".widget-container") && container.closest?.(".react-flow__node") ? container : null;
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
-  let handle;
-  try { handle = mount(container, props); }
-  catch (error) { if (!previous?.active) lease?.cleanup(); throw error; }
-  lease?.refresh();
-  if (!lease) return handle;
+  const handle = mount(container, props);
+  if (!canvasHost) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
@@ -1280,13 +1154,12 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
   const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
-  const state = { active: true, lease, handle, restoreWheelClass, releaseWheel, proxy: null };
+  const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {
       if (!state.active) return;
       handle?.update?.(next);
       allowCanvasWheel();
-      lease.refresh();
     },
     cleanup() {
       if (!state.active) return;
@@ -1294,7 +1167,6 @@ function hmbNativeStockSafetyContract(container, props, mount) {
       try { if (typeof handle === "function") handle(); else handle?.cleanup?.(); }
       finally {
         releaseWheel?.();
-        lease.cleanup();
         if (container.__hmbNativeStockSafety === state) {
           if (restoreWheelClass) canvasHost?.classList.add("nowheel");
           delete container.__hmbNativeStockSafety;

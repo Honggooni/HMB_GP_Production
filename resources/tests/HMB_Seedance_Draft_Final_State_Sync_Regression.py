@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 import importlib.util
 import io
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -114,7 +116,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         self.assertEqual(node._draft_source_record()["final_jobs"], {"1080p": CHILD})
         node._hmb_draft_final_status_cache["received_at"] -= 60
         self.assertEqual(node._draft_ui_state(), state)
-        node._schedule_draft_final_status_sync.assert_called()
+        node._schedule_draft_final_status_sync.assert_not_called()
         self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
 
     def test_new_completed_draft_arms_both_verified_resolutions(self):
@@ -183,7 +185,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         node = Node()
         node.opener.reply.update(prompt="PRIVATE", submit_payload={"prompt": "PRIVATE"}, token="SECRET")
         result = node.query()
-        self.assertEqual(node.opener.calls, [("GET", f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution=1080p",
+        self.assertEqual(node.opener.calls, [("GET", f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution=both",
                                             t._DRAFT_FINAL_STATUS_TIMEOUT)])
         self.assertTrue(result["eligible"])
         self.assertFalse({"prompt", "token", "submit_payload"} & result.keys())
@@ -232,7 +234,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             node._sync_render_edit_lock({**accepted, "status": "succeeded", "stage": "local_succeeded"})
             self.assertFalse(lock.call_args.args[1])
 
-    def test_separate_resolution_queries_restore_the_other_target_and_validate_both_replies(self):
+    def test_paired_read_preserves_the_other_target_and_validates_both_replies(self):
         state_path = f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution="
         for finished, remaining in (("1080p", "4k"), ("4k", "1080p")):
             node = Node()
@@ -242,12 +244,12 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             rows[finished].update(state="completed", eligible=False, consumed=True,
                                   child_task_id=CHILD, child_status="completed")
             def reply(request):
-                self.assertIn(request.selector, [state_path + quality for quality in keys])
-                return rows[request.selector.split("=")[-1]]
+                self.assertEqual(request.selector, state_path + "both")
+                return {"schema": "hmb-draft-final-scalar-pair-v1", "states": rows}
             node.opener.reply = reply
             with self.subTest(finished=finished):
                 result = node.query()
-                self.assertEqual([path for _, path, _ in node.opener.calls], [state_path + q for q in keys])
+                self.assertEqual([path for _, path, _ in node.opener.calls], [state_path + "both"])
                 self.assertEqual({q: row["idempotency_key"] for q, row in result["finals_by_resolution"].items()}, keys)
                 self.assertEqual(node._draft_ui_state()["finals_by_resolution"], {finished: "completed", remaining: "available"})
                 self.assertTrue(node._draft_ui_state()["final_available"])
@@ -260,9 +262,27 @@ class DraftFinalStateSyncTests(unittest.TestCase):
                         self.assertFalse(node._draft_ui_state()["final_available"])
                         self.assertEqual(node._draft_source_record()["final_jobs"], {finished: CHILD})
 
+    def test_legacy_broker_falls_back_and_caches_only_unsupported_pair_query(self):
+        node = Node()
+        state_path = f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution="
+
+        def legacy(request):
+            target = request.selector.split("=")[-1]
+            if target == "both":
+                return urllib.error.HTTPError(request.full_url, 400, "Unsupported query", {}, io.BytesIO(b"{}"))
+            return projection(node.source, resolution=target,
+                idempotency_key=t._seedance_draft_final_request_id(JOB, target, version=1))
+
+        with mock.patch.object(t, "_DRAFT_FINAL_SCALAR_ENDPOINTS", {}):
+            node.opener.reply = legacy
+            self.assertTrue(node.bridge.get_draft_final_state(node.source)["eligible"])
+            self.assertTrue(node.bridge.get_draft_final_state(node.source)["eligible"])
+        self.assertEqual([path for _, path, _ in node.opener.calls],
+                         [state_path + target for target in ("both", "1080p", "4k", "1080p", "4k")])
+
     def test_account_change_between_resolution_reads_stops_the_second_request(self):
         node = Node()
-        first_path = f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution=1080p"
+        first_path = f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution=both"
 
         def change_account_after_first_read(request):
             self.assertEqual(request.selector, first_path)
@@ -273,6 +293,41 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         with self.assertRaises(t._BrokerAuthenticationError):
             node.bridge.get_draft_final_state(node.source)
         self.assertEqual([(method, path) for method, path, _ in node.opener.calls], [("GET", first_path)])
+
+    def test_concurrent_same_draft_reads_share_one_http_request_and_next_read_is_fresh(self):
+        node = Node()
+        peer = Node()
+        peer.bridge._opener = node.opener
+        entered, joining, release = threading.Event(), threading.Event(), threading.Event()
+
+        class ObservedFlight(Future):
+            def result(self, timeout=None):
+                if not self.done():
+                    joining.set()
+                return super().result(timeout)
+
+        def hold_read(_request):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError("Blocked synthetic read")
+            return projection(node.source)
+
+        node.opener.reply = hold_read
+        with mock.patch.object(t, "Future", ObservedFlight), ThreadPoolExecutor(max_workers=2) as pool:
+            leader = pool.submit(node.bridge.get_draft_final_state, node.source)
+            try:
+                self.assertTrue(entered.wait(2))
+                follower = pool.submit(peer.bridge.get_draft_final_state, node.source)
+                self.assertTrue(joining.wait(2))
+            finally:
+                release.set()
+            first, second = leader.result(3), follower.result(3)
+            self.assertEqual(first, second)
+            self.assertIsNot(first, second)
+        self.assertEqual(len(node.opener.calls), 1)
+        self.assertEqual(peer.opener.calls, [])
+        node.query()
+        self.assertEqual(len(node.opener.calls), 2)
 
     def test_resolution_scoped_receipts_survive_reload_and_reject_conflicts(self):
         node = Node()
@@ -424,7 +479,10 @@ class DraftFinalStateSyncTests(unittest.TestCase):
                         node.bridge._server_url = "http://127.0.0.1:8089"
                     return result
                 node.opener.reply = late
-                if change in {"account", "source", "origin"}:
+                if change == "account":
+                    with self.assertRaises(t._BrokerAuthenticationError):
+                        node.query()
+                elif change in {"source", "origin"}:
                     with self.assertRaises(t._BrokerProtocolError):
                         node.query()
                 elif change == "project":
@@ -500,116 +558,67 @@ class DraftFinalStateSyncTests(unittest.TestCase):
         self.assertEqual(node._draft_ui_state()["final_state"], "unknown")
         self.assertFalse(node._draft_ui_state()["final_available"])
 
-    def test_expired_cache_disables_without_inline_http_and_refreshes_in_background(self):
+    def test_expired_cache_requests_ui_watch_without_scheduling_any_http(self):
         node = Node()
         node.query()
         calls = len(node.opener.calls)
-        node._hmb_draft_final_status_cache["received_at"] -= 30
+        node._hmb_draft_final_status_cache["received_at"] -= t._DRAFT_FINAL_STATUS_DISPLAY_SECONDS + 1
         ui = node._draft_ui_state()
         self.assertEqual(ui["final_state"], "checking")
         self.assertFalse(ui["final_available"])
         self.assertEqual(len(node.opener.calls), calls)
-        node._schedule_draft_final_status_sync.assert_called()
+        node._schedule_draft_final_status_sync.assert_not_called()
 
-    def test_background_watch_is_bounded_read_only_and_stops_on_consumption(self):
+    def test_one_command_reads_once_and_completed_receipt_disarms_widget(self):
         async def scenario():
             node = Node()
             identity = node._draft_final_status_identity(node.source)
-            count = 0
-            def response(request):
-                nonlocal count
-                count += 1
-                return projection(node.source) if count == 1 else projection(node.source, "completed",
-                    consumed=True, child_task_id=CHILD, child_status="completed")
-            node.opener.reply = response
-            sleep = mock.AsyncMock()
-            with mock.patch.object(t.asyncio, "sleep", sleep):
-                await node._poll_draft_final_server_state(node.source, identity)
-            self.assertEqual(count, 2)
-            sleep.assert_awaited_once_with(t._DRAFT_FINAL_SYNC_SECONDS)
+            await node._refresh_draft_final_server_state(node.source, identity)
+            self.assertEqual(len(node.opener.calls), 1)
+            self.assertTrue(node._draft_ui_state()["status_watch"])
+            node.opener.reply = projection(node.source, "completed",
+                consumed=True, child_task_id=CHILD, child_status="completed")
+            await node._refresh_draft_final_server_state(node.source, identity)
+            self.assertEqual(len(node.opener.calls), 2)
             self.assertEqual(node._sync_seedance_shot_widget.call_count, 2)
             self.assertFalse(node._draft_ui_state()["final_visible"])
+            self.assertFalse(node._draft_ui_state().get("status_watch", False))
         asyncio.run(scenario())
 
-    def test_failed_background_get_locks_existing_draft_without_clearing_key_or_repeating_create(self):
-        async def scenario():
+    def test_denied_read_does_not_fall_back_or_clear_credential_and_next_command_recovers(self):
+        async def scenario(status):
             node = Node()
             node._store_draft_source({**node.source, "final_request_id": t._seedance_draft_final_request_id(JOB)})
             identity = node._draft_final_status_identity(node.source)
-            node.opener.reply = urllib.error.URLError("synthetic timeout")
-            polling = asyncio.create_task(node._poll_draft_final_server_state(node.source, identity))
-            for _ in range(100):
-                if getattr(node, "_hmb_draft_final_status_wake", None):
-                    break
-                await asyncio.sleep(.01)
+            node.bridge._clear_access_token = mock.Mock()
+            node.opener.reply = lambda request: urllib.error.HTTPError(
+                request.full_url, status, "Denied", {}, io.BytesIO(b"{}"))
+            await node._refresh_draft_final_server_state(node.source, identity)
             self.assertEqual(node._hmb_draft_final_status_cache["value"]["state"], "unknown")
+            self.assertFalse(node._draft_ui_state()["final_available"])
             self.assertEqual(len(node.opener.calls), 1)
             self.assertEqual(node._draft_source_record()["final_request_id"], t._seedance_draft_final_request_id(JOB))
-            self.assertIn("자동", node._hmb_draft_final_status_cache["value"]["status_reason"])
-            node.opener.reply = projection(node.source, "completed", consumed=True,
-                child_task_id=CHILD, child_status="completed")
-            node._hmb_draft_final_status_wake[2].set()
-            await asyncio.wait_for(polling, 2)
+            node.bridge._clear_access_token.assert_not_called()
+            node.opener.reply = projection(node.source, "completed",
+                consumed=True, child_task_id=CHILD, child_status="completed")
+            await node._refresh_draft_final_server_state(node.source, identity)
             self.assertEqual([call[0] for call in node.opener.calls], ["GET", "GET"])
             self.assertEqual(node._draft_ui_state()["final_state"], "completed")
-        asyncio.run(scenario())
+        for status in (401, 403, 404):
+            with self.subTest(status=status):
+                asyncio.run(scenario(status))
 
-    def test_denied_background_get_retries_automatically_and_only_arms_verified_final(self):
-        async def scenario(status):
-            node = Node()
-            identity = node._draft_final_status_identity(node.source)
-            states = []
-            node._sync_seedance_shot_widget.side_effect = lambda **_kw: states.append(node._draft_ui_state())
-
-            def reply(request):
-                if len(node.opener.calls) < 3:
-                    return urllib.error.HTTPError(request.full_url, status, "Denied", {}, io.BytesIO(b"{}"))
-                return projection(node.source)
-
-            node.opener.reply = reply
-            polling = asyncio.create_task(node._poll_draft_final_server_state(node.source, identity))
-            try:
-                async with asyncio.timeout(2):
-                    while len(states) < 3:
-                        await asyncio.sleep(.002)
-                self.assertEqual([state["final_available"] for state in states[:3]], [False, False, True])
-                self.assertTrue(all(verb == "GET" for verb, _path, _timeout in node.opener.calls))
-                self.assertEqual(node._draft_source_record()["draft_job_id"], JOB)
-            finally:
-                polling.cancel()
-                await asyncio.gather(polling, return_exceptions=True)
-
-        with mock.patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", .01), \
-                mock.patch.object(t, "_DRAFT_FINAL_AUTH_RETRY_MAX_SECONDS", .025):
-            for status in (401, 403, 404):
-                with self.subTest(status=status):
-                    asyncio.run(scenario(status))
-
-    def test_credential_change_retires_denied_watcher_and_starts_current_account_check(self):
+    def test_credential_change_retires_the_old_refresh_command(self):
         async def scenario():
             node = Node()
             old_identity = node._draft_final_status_identity(node.source)
-            node.opener.reply = lambda request: urllib.error.HTTPError(
-                request.full_url, 403, "Denied", {}, io.BytesIO(b"{}"))
-            node._sync_seedance_shot_widget.side_effect = lambda **_kw: node._draft_ui_state()
-            polling = asyncio.create_task(node._poll_draft_final_server_state(node.source, old_identity))
-            try:
-                async with asyncio.timeout(2):
-                    while not getattr(node, "_hmb_draft_final_status_wake", None):
-                        await asyncio.sleep(.002)
-                node.credential = "offline-account-B"
-                await asyncio.wait_for(polling, timeout=2)
-                self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
-                new_identity = node._draft_final_status_identity(node.source)
-                self.assertNotEqual(old_identity, new_identity)
-                node._schedule_draft_final_status_sync.assert_called_with(node.source, new_identity)
-                self.assertFalse(node._draft_ui_state()["final_available"])
-            finally:
-                polling.cancel()
-                await asyncio.gather(polling, return_exceptions=True)
-
-        with mock.patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", .02):
-            asyncio.run(scenario())
+            node.credential = "offline-account-B"
+            await node._refresh_draft_final_server_state(node.source, old_identity)
+            self.assertEqual(node.opener.calls, [])
+            self.assertFalse(node._draft_ui_state()["final_available"])
+            await node._refresh_draft_final_server_state(node.source, node._draft_final_status_identity(node.source))
+            self.assertEqual([call[0] for call in node.opener.calls], ["GET"])
+        asyncio.run(scenario())
 
     def test_result_refresh_republishes_verified_final_after_releasing_busy_state(self):
         async def scenario():
@@ -633,16 +642,13 @@ class DraftFinalStateSyncTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
-    def test_unscheduled_lookup_uses_only_a_fresh_authenticated_reply(self):
+    def test_display_cache_stays_stable_between_unchanged_visible_reads(self):
         node = Node()
         node.query()
-        node._schedule_draft_final_status_sync.return_value = False
+        node._hmb_draft_final_status_cache["received_at"] -= 180
         self.assertTrue(node._draft_ui_state()["final_available"])
-        node._hmb_draft_final_status_cache["received_at"] -= t._DRAFT_FINAL_SYNC_SECONDS + 6
-        ui = node._draft_ui_state()
-        self.assertEqual(ui["final_state"], "unavailable")
-        self.assertFalse(ui["final_available"])
-        self.assertIn("엔진", ui["reason"])
+        self.assertEqual(len(node.opener.calls), 1)
+        node._schedule_draft_final_status_sync.assert_not_called()
 
     def test_unrelated_preview_busy_hides_old_final_and_has_no_native_cancel(self):
         node = Node()

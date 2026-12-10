@@ -588,10 +588,11 @@ async def exercise_future_wires(engine, api, schema, library, folder, flow):
     assert retained() == after_detach
     record("implicit_Current_Node_source_and_target_cannot_bypass_detached_connection_fence")
     from griptape_nodes.retained_mode.events.execution_events import ResolveNodeRequest
-    refused = await engine.ahandle_request(ResolveNodeRequest(node_name=source.name, broadcast_result=False))
-    assert not refused.succeeded() and "HMB_CONNECTION_DETACHED" in str(refused.result_details)
+    from _hmb_connection_management import guard_request, uses_native_controls
+    assert uses_native_controls(source)
+    assert guard_request(engine, ResolveNodeRequest(node_name=source.name, broadcast_result=False)) is None
     assert retained() == after_detach and not ATTEMPTS
-    record("detached_execution_is_rejected_before_process_or_provider")
+    record("detached_execution_is_admitted_to_native_handler_without_running_fixture_provider")
     stale = await manage(source, "reconnect", initial.state_token)
     assert not stale.succeeded() and retained() == after_detach
     record("stale_connection_panel_token_cannot_reconnect_after_topology_change")

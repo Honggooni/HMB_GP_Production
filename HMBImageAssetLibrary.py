@@ -11659,13 +11659,14 @@ class HMBImageAssetLibrary(DataNode):
         return None
 
     @staticmethod
-    def _hmb_source_shot_key(state, channel, shot):
+    def _hmb_source_shot_key(state, channel, shot, *, selected=None):
         routing = state.get("shot_routing") or {}
         row = next((r for r in routing.get("shots", ()) if r.get("shot_uuid") == shot), None)
         if not row or routing.get("channel_uuid") != channel:
             return None
         order = tuple(row.get("selected_source_uids", ()))
-        selected = {a.get("source_uid"): a for a in state.get("assets", ()) if a.get("selected")}
+        if selected is None:
+            selected = {a.get("source_uid"): a for a in state.get("assets", ()) if a.get("selected")}
         fields = _PROJECT_RESOLUTION_KEY_FIELDS
         hierarchy = state.get("shot_hierarchy") or {}
         members = hierarchy.get("members") or ()
@@ -11678,15 +11679,21 @@ class HMBImageAssetLibrary(DataNode):
                 tuple(tuple(selected.get(uid, {}).get(k) for k in fields) for uid in order),
                 row.get("number"), row.get("name_is_custom"), relation)
 
+    def _hmb_source_shot_keys(self, state, scopes):
+        selected = {asset.get("source_uid"): asset for asset in state.get("assets", ()) if asset.get("selected")}
+        return {scope: self._hmb_source_shot_key(state, *scope, selected=selected) for scope in scopes}
+
     def _assert_locked_sources_preserved(self, previous, candidate):
         locks = _hmb_shot_routing.shot_edit_locks(self)
         if not locks:
             return
         previous = _parse_mapping(previous)
-        for lock in locks:
-            channel, shot = lock["channel_uuid"], lock["shot_uuid"]
-            before = self._hmb_source_shot_key(previous, channel, shot)
-            after = self._hmb_source_shot_key(candidate, channel, shot)
+        scopes = [(lock["channel_uuid"], lock["shot_uuid"]) for lock in locks]
+        before_keys = self._hmb_source_shot_keys(previous, scopes)
+        after_keys = self._hmb_source_shot_keys(candidate, scopes)
+        for channel, shot in scopes:
+            before = before_keys[channel, shot]
+            after = after_keys[channel, shot]
             registration = candidate.get("asset_registration_request") or {}
             edits_selected = before and (candidate.get("disconnect_import_uid") in before[2]
                 or (registration.get("action") in {"edit", "delete"}

@@ -22,8 +22,9 @@ for(const [index,text] of sources.entries()){
   &&text.includes('function hmbAcquireCanvasWheel(')
   &&/return hmbNativeStockSafetyContract\(container,\s*props,\s*(?:gallery \? mountImageGenerationGallery : )?(?:hmbNativeStockSafetyImplementation|hmbSoundNativeContract)\)/.test(text),names[index]);
  assert.equal(block(text),block(sources[0]),names[index]);
+ assert.doesNotMatch(text,/hmbAcquireNativeStockSafety|HMB 노드 삭제를 중단했습니다/);
 }
-const source=sources[0]+'\nexport {hmbAcquireNativeStockSafety,hmbNativeStockSafetyContract};';
+const source=sources[0]+'\nexport {hmbNativeStockSafetyContract};';
 const browser=await playwright.chromium.launch({executablePath:process.env.HMB_WIDGET_TEST_BROWSER||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
 const cases=[],errors=[],report={schema:'hmb-native-stock-deletion-safety/v1',passed:false,cases,paid_calls:0,live_app_calls:0,external_requests:0,source_sha256:names.map((name,i)=>({file:name,sha256:createHash('sha256').update(sources[i]).digest('hex')}))};
 const newEditorPath=process.env.HMB_STOCK_EDITOR_0130_SOURCE;
@@ -33,7 +34,7 @@ report.editor_source_sha256=createHash('sha256').update(bytes).digest('hex');
 const patch2=report.editor_source_sha256==='8433f4e108e2416707c6877354234607aaa2cb8b4e15fe080856fdd656771d17';
 const patch3=report.editor_source_sha256==='b0c4f9d4c8d78243b5f1d505187d1c5e49119854912a2e516be03170590fc4fc';
 const editor132=report.editor_source_sha256==='547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4';
-const editor133=report.editor_source_sha256==='c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9';
+const editor133=['c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9','0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a'].includes(report.editor_source_sha256);
 const scopedEditor=editor132||editor133;
 if(newEditor&&!patch2&&!patch3&&!scopedEditor)assert.equal(report.editor_source_sha256,'841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const stock=bytes.toString('utf8');
@@ -47,13 +48,13 @@ const fb=stock.indexOf(editor133?',D=r(`SetNodeMetadataResultSuccess`':editor132
 assert.ok(fa>0&&fb>fa);const failure=stock.slice(fa+2,fb);
 try{
  const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));await page.route('**/*',r=>{report.external_requests++;return r.abort();});
- await page.setContent(`<main class="react-flow"><div class="react-flow__node selected" data-id="HMB_A"><button data-trash><svg class="lucide lucide-trash"></svg></button><div data-widget><button data-inner-trash><svg class="lucide lucide-trash"></svg></button><input data-input value="keep text"></div></div><div class="react-flow__node" data-id="Standard"><button data-standard-trash><svg class="lucide lucide-trash"></svg></button></div><div class="react-flow__node react-flow__node-GroupNode" data-id="Group"></div><div class="react-flow__panel"><button data-batch><svg class="lucide lucide-trash"></svg></button></div></main><div data-menu><button>Delete Node <span>Del</span></button></div><aside><button data-setting-delete><svg class="lucide lucide-trash"></svg>Delete secret</button></aside>`);
+ await page.setContent(`<main class="react-flow"><div class="react-flow__node selected" data-id="HMB_A"><button data-trash><svg class="lucide lucide-trash"></svg></button><div class="widget-container" data-widget><button data-inner-trash><svg class="lucide lucide-trash"></svg></button><input data-input value="keep text"></div></div><div class="react-flow__node" data-id="Standard"><button data-standard-trash><svg class="lucide lucide-trash"></svg></button></div><div class="react-flow__node react-flow__node-GroupNode" data-id="Group"></div><div class="react-flow__panel"><button data-batch><svg class="lucide lucide-trash"></svg></button></div></main><div data-menu><button>Delete Node <span>Del</span></button></div><aside><button data-setting-delete><svg class="lucide lucide-trash"></svg>Delete secret</button></aside>`);
  await page.evaluate(async source=>{
   window.safety=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(source))));
   window.counts={native:0,inner:0,setting:0,keys:0};window.node=document.querySelector('[data-id=HMB_A]');window.container=node.querySelector('[data-widget]');container.setAttribute('data-hmb-native-node-type','HMBImageAssetLibrary');
   window.guardListeners={add:[],remove:[]};
   for(const [method,key]of [['addEventListener','add'],['removeEventListener','remove']]){const original=window[method];window[method]=function(type,listener,options){if(options===true&&['keydown','click','contextmenu'].includes(type))guardListeners[key].push(type);return Reflect.apply(original,this,[type,listener,options]);};}
-  window.lease=safety.hmbAcquireNativeStockSafety(container);lease.refresh();
+  window.lease=safety.hmbNativeStockSafetyContract(container,{},()=>({}));
   for(const sel of ['[data-trash]','[data-standard-trash]','[data-batch]','[data-menu] button'])document.querySelector(sel).addEventListener('click',()=>{counts.native++;});
   document.querySelector('[data-inner-trash]').addEventListener('click',()=>counts.inner++);document.querySelector('[data-setting-delete]').addEventListener('click',()=>counts.setting++);window.addEventListener('keydown',()=>counts.keys++);
  },source);
@@ -149,24 +150,34 @@ try{
    report.delete_confirmation_centering={helper_sha256:createHash('sha256').update(modal).digest('hex'),cases:centerCases};
   }finally{await centerPage.close();}
  });
- await check('no_permanent_status_or_layout_mutation',async()=>{assert.equal(await page.locator('[data-hmb-native-safety-status],[data-hmb-native-safety-notice]').count(),0);assert.equal(await page.locator('[data-id=HMB_A]').count(),1);});
- for(const [name,sel]of [['native_trash','[data-trash]'],['trash_svg_target','[data-trash] svg'],['batch_trash','[data-batch]']])await check(name+'_captured_before_native_callback',async()=>{await page.locator(sel).click();assert.equal(await page.evaluate(()=>counts.native),0);assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),1);const notice=await page.locator('[data-hmb-native-safety-notice]').textContent();for(const phrase of ['삭제를 중단','연결 상태','작업을 저장','다시 시작'])assert.ok(notice.includes(phrase),phrase);assert.doesNotMatch(notice,/ZIP|Install_HMB|\.ps1|적용 완료|업데이트 완료|설치 완료|연결된 노드는 계속 보호/i);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('Delete_Backspace_and_repeats_are_blocked',async()=>{const result=await page.evaluate(()=>{for(const key of ['Delete','Backspace','Delete']){const e=new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true});window.dispatchEvent(e);if(!e.defaultPrevented)throw Error('Missing key capture');}return counts.keys;});assert.equal(result,0);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('input_text_deletion_kept',async()=>{await page.locator('[data-input]').focus();await page.keyboard.press('End');await page.keyboard.press('Backspace');assert.equal(await page.locator('[data-input]').inputValue(),'keep tex');assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),0);});
- await check('internal_asset_or_shot_delete_and_settings_untouched',async()=>{await page.locator('[data-inner-trash]').click();await page.locator('[data-setting-delete]').click();assert.deepEqual(await page.evaluate(()=>[counts.inner,counts.setting,counts.native]),[1,1,0]);});
- await check('unselected_HMB_context_menu_and_keyboard_button_activation_protected',async()=>{await page.evaluate(()=>node.classList.remove('selected'));await page.locator('[data-trash]').click({button:'right'});await page.locator('[data-menu] button').focus();await page.keyboard.press('Enter');assert.equal(await page.evaluate(()=>counts.native),0);assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),1);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('external_node_only_selection_normal_delete',async()=>{await page.evaluate(()=>{document.querySelector('[data-id=Standard]').classList.add('selected');});await page.locator('[data-standard-trash]').click();assert.equal(await page.evaluate(()=>counts.native),1);});
- await check('mixed_selection_is_all_or_none',async()=>{await page.evaluate(()=>node.classList.add('selected'));await page.locator('[data-batch]').click();assert.equal(await page.evaluate(()=>counts.native),1);assert.equal(await page.locator('[data-id]').count(),3);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('HMB_canvas_group_ownership_unknown_waits_for_native_restart',async()=>{await page.evaluate(()=>{for(const n of document.querySelectorAll('.selected'))n.classList.remove('selected');document.querySelector('[data-id=Group]').classList.add('selected');});await page.locator('[data-batch]').click();assert.equal(await page.evaluate(()=>counts.native),1);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('old_native_marker_without_version_cannot_bypass_safety',async()=>{await page.evaluate(()=>document.documentElement.setAttribute('data-hmb-native-deletion-guard','engine-preflight'));await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),1);assert.equal(await page.locator('[data-hmb-native-safety-status]').count(),0);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('old_native_protection_version_cannot_bypass_safety',async()=>{await page.evaluate(()=>document.documentElement.setAttribute('data-hmb-native-deletion-protection-version','1'));await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),1);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('native_marker_hands_off_without_replayed_delete',async()=>{await page.evaluate(()=>{document.documentElement.setAttribute('data-hmb-native-deletion-protection-version','2');});await page.waitForFunction(()=>!document.querySelector('[data-hmb-native-safety-status]'));await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),2);assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),0);});
- await check('marker_removed_hot_Git_reload_restores_failclosed',async()=>{await page.evaluate(()=>{document.documentElement.removeAttribute('data-hmb-native-deletion-guard');node.classList.add('selected');});assert.equal(await page.locator('[data-hmb-native-safety-status]').count(),0);await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),2);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('leases_share_one_global_status_capture_and_cleanup_preserves_other_owner',async()=>{assert.deepEqual(await page.evaluate(()=>{window.second=safety.hmbAcquireNativeStockSafety(container);second.refresh();lease.cleanup();return[document.querySelectorAll('[data-hmb-native-safety-status]').length,document.__HMB_NATIVE_STOCK_SAFETY_V1__.owners.size,guardListeners.add.length,guardListeners.remove.length]}),[0,1,3,0]);await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),2);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('all_widgets_unmounted_by_stock_fold_keeps_outer_node_protected',async()=>{await page.evaluate(()=>{second.cleanup();container.remove();});await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),2);assert.equal(await page.locator('[data-hmb-native-safety-status]').count(),0);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('offscreen_or_hidden_outer_identity_without_widgets_still_protects_Delete',async()=>{assert.equal(await page.evaluate(()=>{node.style.display='none';const event=new KeyboardEvent('keydown',{key:'Delete',bubbles:true,cancelable:true});window.dispatchEvent(event);node.style.display='';return event.defaultPrevented;}),true);assert.equal(await page.evaluate(()=>counts.native),2);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('native_rename_while_widget_unmounted_preserves_same_outer_identity_protection',async()=>{await page.evaluate(()=>node.setAttribute('data-id','Renamed_HMB'));await page.locator('[data-trash]').click();assert.equal(await page.evaluate(()=>counts.native),2);await page.getByRole('button',{name:'확인',exact:true}).click();});
- await check('actual_outer_node_removed_releases_last_capture_observer_and_status',async()=>{await page.evaluate(()=>node.remove());await page.waitForFunction(()=>document.__HMB_NATIVE_STOCK_SAFETY_V1__===undefined);assert.equal(await page.locator('[data-hmb-native-safety-status]').count(),0);assert.deepEqual(await page.evaluate(()=>guardListeners.remove.slice().sort()),['click','contextmenu','keydown']);await page.locator('[data-standard-trash]').click();assert.equal(await page.evaluate(()=>counts.native),3);});
+ await check('stock_keyboard_trash_context_menu_and_mixed_selection_own_deletion',async()=>{
+  for(const sel of ['[data-trash]','[data-trash] svg','[data-menu] button','[data-batch]','[data-standard-trash]'])await page.locator(sel).click();
+  assert.equal(await page.evaluate(()=>counts.native),5);
+  await page.evaluate(()=>{
+   for(const key of ['Delete','Backspace']){
+    const event=new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true});
+    node.dispatchEvent(event);
+    if(event.defaultPrevented)throw Error('Native delete was intercepted');
+   }
+  });
+  assert.equal(await page.evaluate(()=>counts.keys),2);
+  await page.locator('[data-input]').focus();await page.keyboard.press('End');await page.keyboard.press('Backspace');
+  assert.equal(await page.locator('[data-input]').inputValue(),'keep tex');
+  assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),0);
+  assert.deepEqual(await page.evaluate(()=>guardListeners.add),[]);
+ });
+ await check('unavailable_HMB_preflight_releases_native_action',async()=>{
+  const adapter=fs.readFileSync(path.join(root,'resources/editor/hmb-rodong-editor-0130.js'),'utf8');
+  const body=adapter.slice(adapter.indexOf('function hmb130ConnectionError('),adapter.indexOf('function Hmb130ConnectionManager('));
+  const applied=await page.evaluate(async body=>{
+   const guard=Function('yn','z','$D',`let hmbNativeStudioFlowEpoch=1; ${body};return hmb130GuardRemovals;`)(
+    {request:async()=>({protection_ready:false})},{error(){throw Error('Unexpected custom restriction');}},()=>false);
+   const node={id:'saved-HMB',data:{node_type:'HMBImageAssetLibrary'}},applied=[];
+   guard([{type:'remove',id:node.id}],[node],changes=>applied.push(...changes));
+   await new Promise(resolve=>setTimeout(resolve,0));return applied;
+  },body);
+  assert.deepEqual(applied,[{type:'remove',id:'saved-HMB'}]);
+ });
  await check('exact_pristine_stock_callback_reproduces_optimistic_remove_before_failure',async()=>{
   const actual=await page.evaluate(({callback,failure,newEditor,patch2,patch3,scopedEditor,editor133})=>{
    window.makeStock=()=>{
@@ -189,7 +200,8 @@ try{
       c:changes=>env.C(changes.getByType('remove')),
     });
     if(editor133)Object.assign(env,{
-      r:Object.assign((_name,fn)=>fn,{current:nodes}), $Zt:row=>row.id,Gh:()=>false,Hh:()=>false,
+      r:Object.assign((_name,fn)=>fn,{current:nodes}), $Zt:row=>row.id,t$t:row=>row.id,
+      Gh:()=>false,Hh:()=>false,Kh:()=>false,Uh:()=>false,
     });
     const nativeCallback=Function('env',`with(env){return (${callback});}`)(env);
     const handler=scopedEditor?rows=>nativeCallback({getByType:type=>rows.filter(row=>row.type===type)}):nativeCallback;
@@ -200,17 +212,9 @@ try{
   },{callback,failure,newEditor,patch2,patch3,scopedEditor,editor133});
   assert.deepEqual(actual,{removed:true,sent:'DeleteNodeRequest',clears:['ExactHMB','pending-edits']});
  });
- await check('capture_prevents_exact_stock_callback_and_cache_mutation_before_request',async()=>{
-  await page.evaluate(()=>{
-   window.exact=makeStock();window.exactNode=document.createElement('div');exactNode.className='react-flow__node selected';exactNode.setAttribute('data-id','ExactHMB');
-   exactNode.innerHTML='<button data-exact-trash><svg class="lucide lucide-trash"></svg></button><div data-exact-widget></div>';document.querySelector('.react-flow').append(exactNode);
-   exactNode.querySelector('button').addEventListener('click',()=>exact.handler([{type:'remove',id:'ExactHMB'}]));window.exactLease=safety.hmbAcquireNativeStockSafety(exactNode.querySelector('[data-exact-widget]'));exactLease.refresh();
-  });
-  await page.locator('[data-exact-trash]').click();assert.deepEqual(await page.evaluate(()=>({nodes:exact.nodes.length,calls:exact.calls.length,clears:exact.clears.length})),{nodes:1,calls:0,clears:0});
-  await page.getByRole('button',{name:'확인',exact:true}).click();await page.evaluate(()=>{exactLease.cleanup();exactNode.remove();});await page.waitForFunction(()=>!document.__HMB_NATIVE_STOCK_SAFETY_V1__);
- });
  await check('local_standalone_wrappers_preserve_props_handle_identity_final_flush_and_hot_mount',async()=>{
   const result=await page.evaluate(async sources=>{
+   lease.cleanup();
    const results=[];
    for(let i=0;i<sources.length;i++){
     const mod=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(sources[i]+'\nexport {hmbNativeStockSafetyContract};'))));
@@ -223,40 +227,14 @@ try{
     const wheelAfterUpdate=!container.classList.contains('nowheel');
     first.cleanup();first.cleanup();
     const wheelRestored=container.classList.contains('nowheel');
-    const retained=document.__HMB_NATIVE_STOCK_SAFETY_V1__?.owners.size===0;
-    const rebound=mod.hmbNativeStockSafetyContract(container,original,mount);const hotOwners=document.__HMB_NATIVE_STOCK_SAFETY_V1__.owners.size;rebound.cleanup();outer.remove();
+    const retained=Boolean(document.__HMB_CANVAS_WHEEL_SELECTION_V1__);
+    const rebound=mod.hmbNativeStockSafetyContract(container,original,mount);const hotOwners=Boolean(document.__HMB_CANVAS_WHEEL_SELECTION_V1__);rebound.cleanup();outer.remove();
     await new Promise(resolve=>setTimeout(resolve,0));
-    results.push({same:first===again,updates,cleanups,exact,retained,hotOwners,wheelScoped,wheelAfterUpdate,wheelRestored,unchanged:JSON.stringify(original)===serialized,released:!document.__HMB_NATIVE_STOCK_SAFETY_V1__});
+    results.push({same:first===again,updates,cleanups,exact,retained,hotOwners,wheelScoped,wheelAfterUpdate,wheelRestored,unchanged:JSON.stringify(original)===serialized,released:!document.__HMB_CANVAS_WHEEL_SELECTION_V1__});
    }
    return results;
   },sources);
-  assert.equal(result.length,names.length);for(const row of result)assert.deepEqual(row,{same:true,updates:1,cleanups:2,exact:true,retained:true,hotOwners:1,wheelScoped:true,wheelAfterUpdate:true,wheelRestored:true,unchanged:true,released:true});
- });
- await check('measurement_widget_without_native_outer_node_does_not_create_a_status',async()=>{
-  const result=await page.evaluate(()=>{const c=document.createElement('div');document.body.append(c);const l=safety.hmbAcquireNativeStockSafety(c);l.refresh();const count=document.querySelectorAll('[data-hmb-native-safety-status]').length;l.cleanup();c.remove();return{count,released:!document.__HMB_NATIVE_STOCK_SAFETY_V1__};});assert.deepEqual(result,{count:0,released:true});
- });
- await check('late_mount_and_reparent_preserve_folded_node_deletion_protection',async()=>{
-  const moved = await page.evaluate(async () => {
-   const region = document.createElement('section');
-   const first = document.createElement('div'), second = document.createElement('div');
-   for (const [index,node] of [first,second].entries()) {
-    node.className = 'react-flow__node'; node.dataset.id = 'late-'+index;
-   }
-   const host = document.createElement('div');
-   const temporary = safety.hmbAcquireNativeStockSafety(host);
-   first.append(host); region.append(first,second); document.body.append(region);
-   await Promise.resolve();
-   second.append(host);
-   await Promise.resolve();
-   host.remove(); temporary.cleanup(); first.remove();
-   second.classList.add('selected');
-   const key = new KeyboardEvent('keydown',{key:'Delete',bubbles:true,cancelable:true});
-   second.dispatchEvent(key);
-   region.remove();
-   await Promise.resolve();
-   return {protected:key.defaultPrevented, released:!document.__HMB_NATIVE_STOCK_SAFETY_V1__};
-  });
-  assert.deepEqual(moved,{protected:true,released:true});
+  assert.equal(result.length,names.length);for(const row of result)assert.deepEqual(row,{same:true,updates:1,cleanups:2,exact:true,retained:false,hotOwners:true,wheelScoped:true,wheelAfterUpdate:true,wheelRestored:true,unchanged:true,released:true});
  });
  await check('editing_one_widget_does_not_reinspect_sibling_nodes',async()=>{
   const bench = await browser.newPage();
@@ -264,10 +242,14 @@ try{
    report.widget_churn = await bench.evaluate(async source => {
     const mod = await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(source))));
     const nodes = [], hosts = [], handles = [];
+    const canvas = document.createElement('main');
+    canvas.className = 'react-flow';
+    document.body.append(canvas);
     for (let i = 0; i < 50; i++) {
      const node = document.createElement('div'), host = document.createElement('section');
      node.className = 'react-flow__node'; node.dataset.id = 'n'+i;
-     node.append(host); document.body.append(node);
+     host.className = 'widget-container';
+     node.append(host); canvas.append(node);
      nodes.push(node); hosts.push(host);
      handles.push(mod.hmbNativeStockSafetyContract(host, {}, () => ({update(value) {
       host.replaceChildren(Object.assign(document.createElement('div'), {textContent:String(value)}));
@@ -299,7 +281,7 @@ try{
     await Promise.resolve();
     return {owners:hosts.length, batches:times.length, updates_per_batch:iterations,
       ...counts, median_ms:[...times].sort((a,b)=>a-b)[4],
-      released:!document.__HMB_NATIVE_STOCK_SAFETY_V1__};
+      released:!document.__HMB_CANVAS_WHEEL_SELECTION_V1__};
    },source);
    assert.equal(report.widget_churn.released,true);
    assert.equal(report.widget_churn.siblingOwnerReads,0);

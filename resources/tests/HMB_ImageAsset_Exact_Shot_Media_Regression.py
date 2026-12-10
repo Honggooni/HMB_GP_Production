@@ -237,4 +237,24 @@ with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_nam
 print("IMAGEASSET_SCALAR_SUBSCRIPTION "+json.dumps(dict(catalog_rows=1000,reads=100,
     accepted_baseline_normalizations=0,read_total_ms=round(hot_ms,3),partial_native_fallback=True)))
 
+class CountedCatalog(list):
+    visits = 0
+
+    def __iter__(self):
+        for value in super().__iter__():
+            self.visits += 1
+            yield value
+
+
+batch = deepcopy(large)
+batch["assets"] = CountedCatalog(batch["assets"])
+scopes = [(channel, row["shot_uuid"]) for row in batch["shot_routing"]["shots"]]
+hot._hmb_source_checks = {scope: hot._hmb_source_shot_key(batch, *scope) for scope in scopes}
+mutated = batch["shot_routing"]["shots"][0]
+mutated["name"] += " revised"
+batch["assets"].visits = 0
+flags = router.source_shot_status_fields(hot, batch, committed=True)
+assert batch["assets"].visits == 1000
+assert [(row["channel_uuid"], row["shot_uuid"]) for row in flags["verified_shots"]] == scopes[1:]
+
 print("HMB_IMAGEASSET_EXACT_SHOT_MEDIA=PASS (five UUIDs, explicit empty, own failure, foreign isolation, cache-only and monotonic full/scoped hashes)")

@@ -367,6 +367,26 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertFalse({"provider", "project_id", "project_name", "shot", "shot_name", "agent", "api_key"} & names)
         self.assertFalse(self.backend.created)
         self.assertEqual(self.backend.capability_calls, 0)
+        resolution = self.node.get_parameter_by_name("image_size")
+        ratio = self.node.get_parameter_by_name("ratio")
+        self.assertEqual(resolution.ui_options.get("simple_dropdown"), ["1K", "2K", "4K", "8K"])
+        self.assertIn("1:8", ratio.ui_options.get("simple_dropdown"))
+        self.assertEqual(self.node.get_parameter_value("ratio"), "16:9")
+        self.assertEqual(self.node.get_parameter_value("image_size"), "1K")
+        self.node.set_parameter_value("image_size", "8K")
+        self.node.set_parameter_value("ratio", "1:1")
+        self.node.set_parameter_value("image_model", SEEDREAM_LABEL)
+        self.assertEqual(resolution.ui_options.get("simple_dropdown"), ["1K", "1.5K", "2K"])
+        self.assertIn("21:9", ratio.ui_options.get("simple_dropdown"))
+        self.assertNotIn("1:8", ratio.ui_options.get("simple_dropdown"))
+        self.assertEqual(self.node.get_parameter_value("ratio"), "16:9")
+        self.assertEqual(self.node.get_parameter_value("image_size"), "2K")
+        self.node.set_parameter_value("image_size", "1.5K")
+        self.node.set_parameter_value("image_model", NANO_LABEL)
+        self.assertEqual(self.node.get_parameter_value("image_size"), "8K")
+        self.assertEqual(self.node.get_parameter_value("ratio"), "1:1")
+        self.assertEqual(self.backend.capability_calls, 0)
+        self.node.set_parameter_value("image_size", "2K")
         self.authored()
         self.run_node(action="connect")
         self.assertEqual(self.backend.account_calls, 1)
@@ -1712,6 +1732,41 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.capability_calls, calls, "Page/model switching repeated capability discovery")
         self.assertFalse(self.backend.created)
 
+    def test_model_switch_publishes_resolution_choices_and_value_to_the_editor(self):
+        resolution = self.node.get_parameter_by_name("image_size")
+        self.node.set_parameter_value("image_size", "8K")
+        with mock.patch.object(resolution, "track_change", wraps=resolution.track_change) as track:
+            self.send(SetParameterValueRequest(node_name=self.node.name, parameter_name="image_model", value=SEEDREAM_LABEL))
+            updates = [call.args[1]["simple_dropdown"] for call in track.call_args_list if call.args[0] == "ui_options"]
+            self.assertEqual(updates, [["1K", "1.5K", "2K"]])
+            self.assertIn(mock.call("value", "2K"), track.call_args_list)
+            track.reset_mock()
+            self.send(SetParameterValueRequest(node_name=self.node.name, parameter_name="image_model", value=NANO_LABEL))
+            updates = [call.args[1]["simple_dropdown"] for call in track.call_args_list if call.args[0] == "ui_options"]
+            self.assertEqual(updates, [["1K", "2K", "4K", "8K"]])
+            self.assertIn(mock.call("value", "8K"), track.call_args_list)
+
+    def test_reopen_old_catalogue_repairs_resolutions_and_uses_live_broker_on_run(self):
+        self.backend.capabilities = option_capabilities()
+        self.run_node(action="connect")
+        self.node.set_parameter_value("image_size", "4K")
+        self.node.set_parameter_value("image_model", SEEDREAM_LABEL)
+        self.node.set_parameter_value("image_size", "4K")
+        self.node.set_parameter_value("ratio", "1:8")
+        reopened = self.reopen_options_node(self.node)
+        self.assertEqual(reopened._choices["image_size"].choices, ["1K", "1.5K", "2K"])
+        self.assertEqual(reopened.get_parameter_value("image_size"), "2K")
+        self.assertEqual(reopened.get_parameter_value("ratio"), "16:9")
+        reopened.set_parameter_value("image_model", NANO_LABEL)
+        self.assertEqual(reopened._choices["image_size"].choices, ["1K", "2K", "4K", "8K"])
+        self.assertEqual(reopened.get_parameter_value("image_size"), "4K")
+        self.assertEqual(self.backend.capability_calls, 1)
+        reopened.set_parameter_value("prompt", "Verify the resolution preflight.")
+        reopened.set_parameter_value("image_size", "8K")
+        self.run_node(reopened)
+        self.assertFalse(self.backend.created)
+        self.assertIn("8K", reopened.get_parameter_value("result_details") or "")
+
     def test_legacy_hydration_without_new_cache_preserves_authored_model_core(self):
         # A workflow saved before image_model_settings existed replays only its
         # old native fields. Constructor defaults must not masquerade as saved
@@ -1861,7 +1916,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         advertised["additional_models"] = [advertised["models"].pop(0)]
         self.backend.capabilities = protocol.parse_capabilities(advertised)
         self.authored()
-        self.assertEqual(self.node._choices["image_size"].choices, [])
+        self.assertEqual(self.node._choices["image_size"].choices, ["1K", "2K", "4K", "8K"])
         self.run_node(action="connect")
         self.assertEqual(self.node._choices["image_size"].choices, ["1K", "2K", "4K"])
         self.assertEqual(self.node._choices["ratio"].choices, model["aspect_ratios"])

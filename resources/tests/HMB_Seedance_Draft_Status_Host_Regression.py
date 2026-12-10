@@ -1,4 +1,4 @@
-"""Native SDK completed Draft save/reopen and automatic GET-only status recovery."""
+"""Native SDK completed Draft save/reopen and visible-widget GET-only recovery."""
 import asyncio
 from contextlib import ExitStack
 import json
@@ -32,22 +32,33 @@ async def exercise(engine, phase, out):
     origin = "https://sdk-fixture.invalid"
     project = t.resolve_project("katuri8", default_legacy=False)
     resolutions = {"1080p": "available", "4k": "available"}
-    endpoints = {f"/api/v1/reviews/tasks/{job}/draft-final?resolution={r}": r for r in resolutions}
+    endpoint = f"/api/v1/reviews/tasks/{job}/draft-final?resolution=both"
     calls = []
     offline = False
+    sequence = 0
 
     def read(method, path, **kwargs):
-        if method != "GET" or path not in endpoints:
+        if (method, path) != ("GET", endpoint):
             host.deny()
-        quality = endpoints[path]
-        calls.append(quality)
+        calls.append("both")
         if offline:
             raise TimeoutError("Simulated status timeout")
-        return dict(schema="hmb-review-draft-final-v1", state_schema="hmb-draft-final-state-v1",
+        rows = {quality: dict(schema="hmb-review-draft-final-v1", state_schema="hmb-draft-final-state-v1",
                     state="available", is_draft=True, eligible=True, consumed=False, source_task_id=job,
                     resolution=quality, owner_user_id=7, project_id=project["project_id"], project_name=project["project_name"],
                     child_task_id=None, child_status=None, checked_at=int(time.time()), expires_at=created_at + 1123200,
-                    idempotency_key=t._seedance_draft_final_request_id(job, quality, version=1))
+                    idempotency_key=t._seedance_draft_final_request_id(job, quality, version=1)) for quality in resolutions}
+        return {"schema": "hmb-draft-final-scalar-pair-v1", "states": rows}
+
+    async def widget_read():
+        nonlocal sequence
+        sequence += 1
+        await host.asend(engine, SetParameterValueRequest(node_name=node.name,
+            parameter_name=t.SEEDANCE_REFRESH_COMMAND_PARAMETER,
+            value={"schema": t.SEEDANCE_REFRESH_COMMAND_SCHEMA, "version": t.SEEDANCE_REFRESH_COMMAND_VERSION,
+                   "action": "refresh_draft_final_status", "action_id": f"offline-status-{phase}-{sequence}",
+                   "issued_at_ms": int(time.time() * 1000), "expected_draft_job_id": job}))
+        await asyncio.wrap_future(node._hmb_draft_final_status_future)
 
     async def require_state(state):
         async with asyncio.timeout(5):
@@ -80,7 +91,6 @@ async def exercise(engine, phase, out):
         guards.enter_context(patch.object(t.HMBSeedanceGeneration, "_get_broker_bridge", return_value=bridge))
         guards.enter_context(patch.object(t.HMBSeedanceGeneration, "_selected_broker_server_url", return_value=origin))
         guards.enter_context(patch.object(t.HMBSeedanceGeneration, "_process_generation", host.deny))
-        guards.enter_context(patch.object(t, "_DRAFT_FINAL_SYNC_SECONDS", 0.2))
         guards.enter_context(patch.object(t._HMBAIBrokerBridge, "_request_json", host.deny))
         guards.enter_context(patch.object(bridge, "_load_access_token", return_value="synthetic-token"))
         guards.enter_context(patch.object(bridge, "_request_json", side_effect=read))
@@ -132,28 +142,31 @@ async def exercise(engine, phase, out):
         await clear_watch()
         with engine.bind_workflow(NO_WORKFLOW):
             node._sync_seedance_shot_widget(emit_change=True)
+        checking = await require_state("checking")
+        assert checking.get("status_watch") and calls == [], (checking, calls)
+        await widget_read()
         available = await require_state("available")
         assert available["final_available"] and available["finals_by_resolution"] == resolutions
-        assert calls == list(resolutions), calls
-        host.record("detached_callback_queries_each_final_quality", phase=phase, read_only_gets=list(calls))
+        assert calls == ["both"], calls
+        host.record("only_the_widget_command_queries_both_final_qualities", phase=phase, read_only_gets=list(calls))
         await clear_watch()
         offline = True
-        with engine.bind_workflow(NO_WORKFLOW):
-            node._sync_seedance_shot_widget(emit_change=True)
+        await widget_read()
         assert not (await require_state("unknown"))["final_available"]
         offline = False
         calls.clear()
+        await widget_read()
         available = await require_state("available")
-        assert available["final_available"] and calls == list(resolutions), (available, calls)
+        assert available["final_available"] and calls == ["both"], (available, calls)
         assert node._draft_source_record()["draft_job_id"] == job
-        host.record("automatic_status_retry_wakes_same_draft_without_render", phase=phase, read_only_gets=list(calls))
+        host.record("next_widget_command_recovers_same_draft_without_render", phase=phase, read_only_gets=list(calls))
         await clear_watch()
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3:
         phase, out = sys.argv[1], Path(sys.argv[2])
-        expected = ("detached_callback_queries_each_final_quality", "automatic_status_retry_wakes_same_draft_without_render")
+        expected = ("only_the_widget_command_queries_both_final_qualities", "next_widget_command_recovers_same_draft_without_render")
         if phase == "save":
             # Several older SDK probes register their callback after importing the harness.
             with patch.object(host, "exercise", exercise):
@@ -166,4 +179,4 @@ if __name__ == "__main__":
                 subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), case, tmp], check=True, timeout=90)
                 result = json.loads((Path(tmp) / (case + "-result.json")).read_bytes())
                 assert result["passed"] and not result["external_or_live_socket_attempts"] and not result["forbidden_execution_attempts"]
-        print("PASS Native SDK Draft save and cold reopen: detached status, automatic GET-only retry, no paid calls.")
+        print("PASS Native SDK Draft save and cold reopen: passive snapshot, paired widget GET and recovery, no paid calls.")

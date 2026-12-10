@@ -17,6 +17,7 @@ const stockHash=sha(stockPath);
 const profile={
   '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4':{editor:'0132',engine:'0.106.0'},
   'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9':{editor:'0133',engine:'0.107.0'},
+  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a':{editor:'0135',engine:'0.109.0'},
 }[stockHash];
 assert.ok(profile,'Rodong test requires a reviewed stock editor');
 const evidence=process.env.HMB_LIFECYCLE_REPORT_DIR;

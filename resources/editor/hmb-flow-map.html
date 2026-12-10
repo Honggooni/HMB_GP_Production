@@ -171,7 +171,7 @@
         path.setAttribute('marker-end','url(#pic-arr-proposed)');
       }
       const title=svgEl('title');title.textContent=s.label+' · '+e.from+' → '+e.to+(e.planned?' · 제안 연결':'');path.append(title);g.append(path);
-      if(supply)g.append(svgEl('path',{d:path.getAttribute('d'),'data-flow-dot':e.from,
+      if(supply)g.append(svgEl('path',{d:path.getAttribute('d'),'data-flow-dot':e.from,'data-dot-for':e.id,
         pathLength:1000,stroke:'#FFFFFF','stroke-width':3.1,'stroke-opacity':.85,
         'stroke-dasharray':'0.8 999.2','pointer-events':'none','aria-hidden':true}));
     }
@@ -268,7 +268,7 @@
   }
   function transform(){if(svg)svg.querySelector('[data-camera]')?.setAttribute('transform',`translate(${dx} ${dy}) scale(${zoom})`);}
   function draw(f){
-    const root=svgEl('svg',{xmlns:NS,viewBox:`0 0 ${W} ${H}`,preserveAspectRatio:'xMidYMid meet','data-picture-graph':'1',role:'img','aria-label':'HMB 11개 라이브러리와 5개의 샷 경로',class:'picStage',style:'font-family:Malgun Gothic, Segoe UI, sans-serif'});
+    const root=svgEl('svg',{xmlns:NS,viewBox:`0 0 ${W} ${H}`,preserveAspectRatio:'xMidYMid meet','data-picture-graph':'1','data-show-all':f===null,role:'img','aria-label':'HMB 11개 라이브러리와 5개의 샷 경로',class:'picStage',style:'font-family:Malgun Gothic, Segoe UI, sans-serif'});
     const defs=svgEl('defs');colors.forEach((color,i)=>defs.append(svgEl('marker',{id:'pic-arr-'+i,viewBox:'0 0 8 8',refX:'9',refY:'4',markerWidth:4,markerHeight:4,orient:'auto'},[svgEl('path',{d:'M0 0L8 4L0 8Z',fill:color})])));
     defs.append(svgEl('marker',{id:'pic-arr-proposed',viewBox:'0 0 8 8',refX:8,refY:4,markerWidth:4,markerHeight:4,orient:'auto'},[svgEl('path',{d:'M1 1L7 4L1 7',fill:'none',stroke:'#b4d1b2','stroke-width':1.5})]));
     defs.append(svgEl('marker',{id:'pic-arr-shared',viewBox:'0 0 8 8',refX:8,refY:4,markerWidth:4,markerHeight:4,orient:'auto'},[svgEl('path',{d:'M1 1L7 4L1 7',fill:'none',stroke:'#98a7ae','stroke-width':1.5})]));
@@ -288,8 +288,8 @@
     `;
     for(const source of supplies.keys())motion.textContent+=
       `[data-supply="${source}"][data-received="true"] ~ [data-supply="${source}"][data-received="true"] + [data-flow-dot]{display:none}`;
-    if(f===null)for(const source of supplies.keys())motion.textContent+=
-      `[data-pic-lane]:has(>path[data-supply="${source}"][data-received="true"]) ~ [data-pic-lane] > [data-flow-dot="${source}"]{display:none}`;
+    for(const source of supplies.keys())motion.textContent+=
+      `[data-show-all="true"] [data-pic-lane]:has(>path[data-supply="${source}"][data-received="true"]) ~ [data-pic-lane] > [data-flow-dot="${source}"]{display:none}`;
     root.append(defs,motion);
     const camera=svgEl('g',{'data-camera':'1'});root.append(camera);
     const ids=indices(f);
@@ -302,23 +302,28 @@
     return root;
   }
   function setFilter(f){
+    const previousFilter=filter;
+    const previousFocus=focused;
     filter=f;focused=null;
-    redraw();notify();
+    if(model.live)patchPicture(model,previousFilter,previousFocus);
+    else redraw();
+    notify();
   }
   function notify(){window.dispatchEvent(new Event('hmb-flow-picture-changed'));}
   function setHeader(){
     const pins=header.querySelector('.picPins');pins.replaceChildren();
     pins.append(button('전체',()=>setFilter(null),{'aria-pressed':String(filter===null)}));
-    model.shots.forEach((s,i)=>{
-      const active=activeShot(s);
-      const status=active?(s.busy?'렌더 중 · 편집 잠김':''):'활성 라이브러리 없음';
-      const b=button(String(i+1).padStart(2,'0'),()=>setFilter(s.uuid),{'aria-pressed':String(active&&filter===s.uuid),'aria-label':s.label+(status?' · '+status:'')});
-      b.disabled=!active;b.dataset.renderLocked=String(active&&s.busy);
-      if(status)b.title=status;
-      if(active&&s.busy){b.prepend(padlock(12))}
-      else{const dot=document.createElement('i');dot.className='picDot';dot.style.setProperty('--picColor',colors[i]);b.prepend(dot)}
-      pins.append(b);
-    });
+    model.shots.forEach((s,i)=>pins.append(shotButton(s,i)));
+  }
+  function shotButton(s,i){
+    const active=activeShot(s);
+    const status=active?(s.busy?'렌더 중 · 편집 잠김':''):'활성 라이브러리 없음';
+    const b=button(String(i+1).padStart(2,'0'),()=>setFilter(s.uuid),{'aria-pressed':String(active&&filter===s.uuid),'aria-label':s.label+(status?' · '+status:'')});
+    b.disabled=!active;b.dataset.renderLocked=String(active&&s.busy);
+    if(status)b.title=status;
+    if(active&&s.busy){b.prepend(padlock(12))}
+    else{const dot=document.createElement('i');dot.className='picDot';dot.style.setProperty('--picColor',colors[i]);b.prepend(dot)}
+    return b;
   }
   function redraw(){
     if(!host)return;setHeader();const next=draw(filter);svg.replaceWith(next);svg=next;transform();
@@ -371,14 +376,105 @@
     },{passive:false});
   }
   function paint(m,a){
-    const changed=previousView!==m.view||!model||model.live!==m.live;
+    const previous=model;
+    const previousFilter=filter;
+    const changed=previousView!==m.view||!previous||previous.live!==m.live;
     model=m;actions=a;if(!host)setup();
     if(changed){filter=m.view===4?m.shots[4]?.uuid||null:[2,3,5,6,7,8,9].includes(m.view)?m.shots[m.selectedShotIndex]?.uuid||null:null;
       focused=({2:'image',3:'pre',5:'agent',6:'prompt',7:'prompt',8:'prompt',9:'picker'})[m.view]||null;
       zoom=1;dx=dy=0;
     }
-    if(filter!==null&&!model.shots.some(s=>s.uuid===filter&&activeShot(s)))filter=null;
-    previousView=m.view;redraw();
+    const filterLost=filter!==null&&!model.shots.some(s=>s.uuid===filter&&activeShot(s));
+    if(filterLost)filter=null;
+    previousView=m.view;
+    if(changed||!m.live)redraw();
+    else patchPicture(previous,previousFilter);
+  }
+  function updateLane(lane,next){
+    const key=node=>node.hasAttribute('data-edge-id')
+      ? 'edge:'+node.getAttribute('data-edge-id')
+      : 'dot:'+node.getAttribute('data-dot-for');
+    const existing=new Map(Array.from(lane.children,node=>[key(node),node]));
+    let cursor=lane.firstChild;
+    for(const row of Array.from(next.children)){
+      const current=existing.get(key(row));
+      const keep=current?.isEqualNode(row)?current:row;
+      if(current&&keep!==current){
+        if(current===cursor)cursor=current.nextSibling;
+        current.remove();
+      }
+      if(keep!==cursor)lane.insertBefore(keep,cursor);
+      cursor=keep.nextSibling;
+    }
+    while(cursor){const next=cursor.nextSibling;cursor.remove();cursor=next;}
+  }
+  function patchPicture(previous,previousFilter=filter,previousFocus=focused){
+    const camera=svg.querySelector('[data-camera]');
+    const pins=header.querySelector('.picPins');
+    const shown=indices(filter);
+    const signalChanges=[];
+    const cards=new Set();
+    const filterChanged=previousFilter!==filter;
+    if(filterChanged){
+      svg.setAttribute('data-show-all',String(filter===null));
+      pins.firstElementChild.setAttribute('aria-pressed',String(filter===null));
+      for(const row of layout)cards.add(row[0]);
+    }else if(previousFocus!==focused&&previousFocus)cards.add(previousFocus);
+    const oldKinds=new Set(previous.instances.map(n=>n.kind));
+    const newKinds=new Set(model.instances.map(n=>n.kind));
+    for(const kind of new Set([...oldKinds,...newKinds]))if(oldKinds.has(kind)!==newKinds.has(kind))cards.add(kind);
+    const routeShape=e=>[e.id,e.fromId,e.toId,e.sourcePort,e.targetPort,e.mediaSupply,e.planned];
+    const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+    for(let i=0;i<model.shots.length;i++){
+      const before=previous.shots[i],after=model.shots[i];
+      const lane=camera.querySelector('[data-pic-lane="'+i+'"]');
+      const stateChanged=before.uuid!==after.uuid||before.busy!==after.busy;
+      if(stateChanged){
+        lane.setAttribute('data-shot-uuid',after.uuid);
+        lane.setAttribute('data-render-locked',String(after.busy));
+      }
+      if(stateChanged||filterChanged){
+        lane.setAttribute('display',shown.includes(i)?'inline':'none');
+      }
+      if(stateChanged||before.label!==after.label||activeShot(before)!==activeShot(after)){
+        pins.children[i+1].replaceWith(shotButton(after,i));
+      }else if(filterChanged&&(after.uuid===filter||after.uuid===previousFilter)){
+        pins.children[i+1].setAttribute('aria-pressed',String(activeShot(after)&&after.uuid===filter));
+      }
+      if(stateChanged||!equal(before.nodes,after.nodes)||!equal(before.slots,after.slots)){
+        for(const kind of [...before.slots,...after.slots])cards.add(kind);
+      }
+      if(before.label!==after.label||!equal(before.edges.map(routeShape),after.edges.map(routeShape))){
+        updateLane(lane,drawLane(i,shown.includes(i)));
+        const media=e=>e.mediaSupply===true;
+        if(!equal(before.edges.filter(media).map(routeShape),after.edges.filter(media).map(routeShape))){
+          cards.add('generator');
+          for(const edge of [...before.edges.filter(media),...after.edges.filter(media)])cards.add(edge.from);
+        }
+      }else if(after.edges.some((edge,index)=>edge.sent!==before.edges[index].sent||edge.received!==before.edges[index].received)){
+        signalChanges.push(i);
+      }
+    }
+    patch(model,signalChanges);
+    if(filterChanged||!equal(previous.sharedEdges,model.sharedEdges)){
+      const group=camera.querySelector('[data-shared-edges]');
+      if(filter===null&&model.sharedEdges?.length){
+        const updated=drawShared();
+        if(!group)camera.prepend(updated);
+        else if(!group.isEqualNode(updated))group.replaceWith(updated);
+      }else group?.remove();
+    }
+    if(filterChanged||!equal(previous.disconnected,model.disconnected)){
+      const cuts=camera.querySelector('[data-cuts]');
+      const updated=cutGroup(filter);
+      if(!cuts.isEqualNode(updated))cuts.replaceWith(updated);
+    }
+    for(const row of layout){
+      if(!cards.has(row[0]))continue;
+      const current=camera.querySelector('[data-kind="'+row[0]+'"]');
+      const updated=tile(row,filter);
+      if(!current.isEqualNode(updated))current.replaceWith(updated);
+    }
   }
   function patch(m,dirty){
     model=m;

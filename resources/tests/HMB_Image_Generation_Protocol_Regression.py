@@ -153,7 +153,7 @@ def job_for(invocation=INVOCATION, status="queued"):
 
 class FakeResponse:
     def __init__(self, url, content=PNG):
-        self.url, self.content = url, content
+        self.url, self.stream = url, io.BytesIO(content)
     def __enter__(self):
         return self
     def __exit__(self, *_args):
@@ -161,7 +161,7 @@ class FakeResponse:
     def geturl(self):
         return self.url
     def read(self, count):
-        return self.content[:count]
+        return self.stream.read(count)
 
 
 class FakeBridge:
@@ -541,6 +541,50 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-images-") as folder:
     bad["results"][1]["url"] = "https://other.invalid/api/assets/" + "z" * 43
     rejects(lambda: native_transport.save_result(bad, Path(folder) / "image.png", result_index=1), "IMAGE_RESULT_UNTRUSTED")
     check(len(native_bridge.downloads) == before)
+
+nb3_raw = copy.deepcopy(native_raw)
+nb3 = nb3_raw["models"][0]
+nb3["model_id"] = images.NANO_BANANA_3_ID
+nb3["image_sizes"] = ["1K", "2K", "4K"]
+nb3_options = native_options | {"model_id": images.NANO_BANANA_3_ID, "ratio": "1:1", "image_size": "8K"}
+rejects(lambda: images.prepare_invocation(images.parse_capabilities(nb3_raw), **nb3_options), "IMAGE_OPTION_UNSUPPORTED")
+nb3["native_contract"]["large_output_sizes"] = {"8K": {"max_result_bytes": images.MAX_NB3_8K_RESULT_BYTES}}
+large_bridge = FakeBridge()
+large_bridge.capabilities_result = nb3_raw
+large_transport = images.ImageGenerationBroker(large_bridge)
+large_caps = large_transport.capabilities()
+check(large_caps.models[0].image_sizes == ("1K", "2K", "4K", "8K"))
+check(nb3["image_sizes"] == ["1K", "2K", "4K"])
+invalid_8k_profile = copy.deepcopy(nb3_raw)
+invalid_8k_profile["models"][0]["native_contract"]["large_output_sizes"]["8K"]["max_result_bytes"] += 1
+check("8K" not in images.parse_capabilities(invalid_8k_profile).models[0].image_sizes)
+large_invocation = images.prepare_invocation(large_caps, **nb3_options)
+check(large_invocation.payload()["image_size"] == "8K")
+large_job = job_for(large_invocation, status="succeeded")
+large_job.update(provider_request_contract=images.GOOGLE_NATIVE_CONTRACT, ratio="1:1", image_size="8K")
+large_png = image_bytes(size=(8192, 8192))
+large_job["result"].update(sha256=hashlib.sha256(large_png).hexdigest(), bytes=len(large_png), width=8192, height=8192)
+large_bridge.result = large_job
+check(large_transport.create(large_invocation)["image_size"] == "8K")
+rejects(lambda: images.validate_job(large_job | {"image_size": "4K"}, invocation=large_invocation), "IMAGE_IDENTITY_MISMATCH")
+with tempfile.TemporaryDirectory(prefix="hmb-8k-image-") as folder:
+    destination = Path(folder) / "original.png"
+    destination.write_bytes(PNG)
+    with mock.patch.object(large_bridge._opener, "open",
+            side_effect=lambda request, timeout: FakeResponse(request.full_url, large_png)):
+        saved = large_transport.save_result(large_job, destination)
+        check((saved.width, saved.height) == (8192, 8192) and saved.path.read_bytes() == large_png)
+        check(destination.read_bytes() == PNG and saved.path.name == "original_v002.png")
+        images.validate_saved_result(saved.path, large_job, 0)
+        with mock.patch.object(images, "MAX_NB3_8K_RESULT_BYTES", len(large_png) - 1):
+            rejects(lambda: large_transport.save_result(large_job, destination), "IMAGE_LIMIT")
+        wrong_result = copy.deepcopy(large_job)
+        wrong_result["result"]["sha256"] = hashlib.sha256(PNG).hexdigest()
+        rejects(lambda: large_transport.save_result(wrong_result, destination), "INVALID_IMAGE")
+        wrong_result["result"].update(large_job["result"], width=8191)
+        rejects(lambda: large_transport.save_result(wrong_result, destination), "INVALID_IMAGE")
+    rejects(lambda: large_transport.save_result(large_job, destination), "IMAGE_DOWNLOAD_FAILED")
+    check(sorted(path.name for path in Path(folder).iterdir()) == ["original.png", "original_v002.png"])
 
 # Native reference count/order and WebP compression match the installed
 # Standard strategy. Direct Broker request budget is additionally enforced.

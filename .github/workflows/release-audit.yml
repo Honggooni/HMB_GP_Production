@@ -234,7 +234,7 @@ jobs:
           node resources/tests/HMB_Native_Stock_Deletion_Safety_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/stock-editor-0130.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node resources/tests/HMB_Widget_Selected_Wheel_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/wheel-0130.json"
-      - name: Check reviewed Desktop Editor overlays and integrated headers through 0.31.0
+      - name: Check legacy Editor fixture coverage
         shell: pwsh
         run: |
           $editors = @(
@@ -263,6 +263,32 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             node resources/tests/HMB_Widget_Selected_Wheel_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/wheel-$($editor.version).json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Check Windows Desktop 0.32.0 and 0.33.0 editors
+        shell: pwsh
+        run: |
+          $desktopProfiles = @(
+            @{ desktop='0.32.0'; editor='0.133.0'; sha='a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04'; bundle='index-C7qo75yz.js' }
+            @{ desktop='0.33.0'; editor='0.135.0'; sha='e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6'; bundle='index-z_ZCd69v.js' }
+          )
+          foreach ($profile in $desktopProfiles) {
+            $name = "ai.griptape.nodes.desktop-$($profile.desktop)-win-x64-stable-full.nupkg"
+            $package = Join-Path $env:RUNNER_TEMP $name
+            $fixtures = Join-Path $env:RUNNER_TEMP "editor-$($profile.editor)"
+            Invoke-WebRequest -Uri "https://downloads.griptapenodes.com/stable/$name" -OutFile $package -MaximumRetryCount 2
+            if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ine $profile.sha) { throw "Desktop $($profile.desktop) package hash mismatch." }
+            python .github/scripts/prepare_editor_fixture.py $package $fixtures $profile.editor $profile.bundle
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:HMB_STOCK_EDITOR_0130_SOURCE = Join-Path $fixtures "assets/$($profile.bundle)"
+            $env:HMB_HEADER_0130_CANDIDATE = Join-Path $fixtures 'overlay.js'
+            $env:HMB_LIFECYCLE_REPORT_DIR = Join-Path $env:RUNNER_TEMP 'hmb-coverage/rodong'
+            node resources/tests/HMB_Editor_0132_Rodong_Launch_Regression.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node resources/tests/HMB_Editor_0130_Integrated_Header_Regression.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node resources/tests/HMB_Native_Stock_Deletion_Safety_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/stock-editor-$($profile.editor).json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item Env:HMB_LIFECYCLE_REPORT_DIR
           }
       - name: JavaScript widget regressions with required browser coverage
         if: ${{ !cancelled() && steps.editor_fixture.outcome == 'success' }}

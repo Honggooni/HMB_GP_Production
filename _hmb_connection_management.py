@@ -51,6 +51,15 @@ def is_detached(node: Any) -> bool:
     return _state(node).get("detached") is True
 
 
+def uses_native_controls(node: Any) -> bool:
+    if is_detached(node):
+        return True
+    from griptape_nodes.retained_mode import engine as sdk_engine
+
+    return (getattr(sdk_engine, "has_current_engine", lambda: False)()
+            and getattr(sdk_engine.current_engine(), "_hmb_basic_editor", False) is True)
+
+
 def _kind(node: Any) -> str:
     from _hmb_shot_routing import _subscription_for
     sub = _subscription_for(node)
@@ -774,7 +783,7 @@ def manage(engine: Any, node_name: str, operation: str, expected_state_token: st
 
 
 def guard_request(engine: Any, request: Any) -> Any:
-    if _INTERNAL.get():
+    if _INTERNAL.get() or getattr(engine, "_hmb_basic_editor", False):
         return None
     kind = type(request).__name__
     if kind == "CreateConnectionRequest":
@@ -790,7 +799,11 @@ def guard_request(engine: Any, request: Any) -> Any:
             target = engine.node_manager.get_node_by_name(target_name)
         except (KeyError, ValueError):
             return None
-        if relationship_suspended(source, target, source_parameter=request.source_parameter_name, target_parameter=request.target_parameter_name):
+        manual_detached = not request.initial_setup and (is_detached(source) or is_detached(target))
+        if not manual_detached and relationship_suspended(
+            source, target, source_parameter=request.source_parameter_name,
+            target_parameter=request.target_parameter_name,
+        ):
             from griptape_nodes.retained_mode.events.connection_events import CreateConnectionResultFailure
             return CreateConnectionResultFailure(result_details="[HMB_CONNECTION_DETACHED] 연결 관리에서 원래 연결을 다시 연결하세요. 샷과 결과는 유지됩니다.")
     elif kind == "ResolveNodeRequest":
@@ -798,7 +811,7 @@ def guard_request(engine: Any, request: Any) -> Any:
             node = engine.node_manager.get_node_by_name(request.node_name)
         except (KeyError, ValueError):
             return None
-        if is_detached(node) or target_has_suspended_role(node):
+        if not is_detached(node) and target_has_suspended_role(node):
             from griptape_nodes.retained_mode.events.execution_events import ResolveNodeResultFailure
             error = ValueError("[HMB_CONNECTION_DETACHED] 연결이 해제되어 있습니다. 연결 관리에서 다시 연결한 뒤 실행하세요.")
             return ResolveNodeResultFailure(validation_exceptions=[error], result_details=str(error))
@@ -807,7 +820,7 @@ def guard_request(engine: Any, request: Any) -> Any:
 
 def _leased_port_removal(engine: Any, request: Any) -> bool:
     """Protect actual detached wire endpoints and their containers, not nodes."""
-    if _INTERNAL.get() or type(request).__name__ != "RemoveParameterFromNodeRequest":
+    if _INTERNAL.get() or getattr(engine, "_hmb_basic_editor", False) or type(request).__name__ != "RemoveParameterFromNodeRequest":
         return False
     name = request.node_name
     if not name:

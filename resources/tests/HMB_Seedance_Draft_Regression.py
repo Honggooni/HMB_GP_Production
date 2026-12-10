@@ -77,7 +77,7 @@ class FakeBridge:
     def _load_access_token(self):
         return "synthetic-offline-account"
 
-    def get_draft_final_state(self, source, *, timeout=5):
+    def get_draft_final_state(self, source, *, timeout=5, expected_auth_digest=""):
         self.draft_state_calls.append(source["draft_job_id"])
         return t._seedance_draft_final_state_value({
             "schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
@@ -425,10 +425,14 @@ class DraftTests(unittest.TestCase):
             if advertised is not None:
                 profile["draft_final_resolutions"] = advertised
             bridge = t._HMBAIBrokerBridge(server_url=ORIGIN)
+            bridge._load_access_token = lambda: "synthetic-offline-account"
             def wire(method, path, **kwargs):
                 if (method, path) == ("GET", t.BROKER_SEEDANCE_CAPABILITIES_PATH + "?draft=1"):
                     return deepcopy(response)
                 state_path = f"/api/v1/reviews/tasks/{JOB}/draft-final?resolution="
+                if method == "GET" and path == state_path + "both":
+                    return {"schema": "hmb-draft-final-scalar-pair-v1",
+                            "states": {target: wire("GET", state_path + target) for target in t.DRAFT_FINAL_RESOLUTIONS}}
                 if method == "GET" and path in (state_path + "1080p", state_path + "4k"):
                     quality = path.split("=")[-1]
                     return {"schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
@@ -447,7 +451,7 @@ class DraftTests(unittest.TestCase):
                     with self.assertRaises(t._BrokerProtocolError):
                         bridge.generate_seedance(payload, timeout=1)
                 self.assertEqual([call.args[0] for call in request.call_args_list],
-                                 ["GET", "GET", "GET", "POST"] if accepted else ["GET"])
+                                 ["GET", "GET", "POST"] if accepted else ["GET"])
                 if accepted:
                     self.assertEqual(request.call_args.kwargs["payload"], payload)
                     self.assertEqual(request.call_args.kwargs["idempotency_key"], payload["client_request_id"])

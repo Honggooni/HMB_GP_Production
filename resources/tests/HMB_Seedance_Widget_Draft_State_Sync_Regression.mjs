@@ -893,6 +893,74 @@ try {
     assert.deepEqual(observed.authored,[]);
   });
 
+  await check("Draft polling follows widget visibility, unchanged backoff, a new state, and cleanup", async () => {
+    const result = await page.evaluate(() => {
+      const f = createFixture();
+      const base = widget.hmbSeedanceShotState(f.props(makeState(1, {status_watch: true})));
+      let show, disconnected = false;
+      const doc = new EventTarget();
+      doc.hidden = true;
+      doc.defaultView = {IntersectionObserver: class {
+        constructor(callback) { show = isIntersecting => callback([{target: anchor, isIntersecting}]); }
+        observe() {}
+        disconnect() { disconnected = true; }
+      }};
+      const anchor = {ownerDocument: doc, isConnected: true, closest: () => f.node};
+      const original = [Date.now, window.setTimeout, window.clearTimeout];
+      const clock = new Map();
+      let elapsed = 0;
+      let ticket = 0;
+      Date.now = () => 100_000 + elapsed;
+      window.setTimeout = (callback, wait) => { clock.set(++ticket, [callback, wait]); return ticket; };
+      window.clearTimeout = id => clock.delete(id);
+      const tick = () => {
+        const [id, [callback, wait]] = [...clock][0];
+        clock.delete(id);
+        elapsed += wait;
+        callback();
+        return wait;
+      };
+      const watch = widget.hmbSeedanceWatchDraftStatus(anchor);
+      try {
+        watch.update(base);
+        show(true);
+        const whileHidden = clock.size;
+        doc.hidden = false;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        const initial = tick();
+        const backoff = [];
+        for (let i = 0; i < 5; i++) {
+          watch.update({...base, draft: {...base.draft}});
+          backoff.push(tick());
+        }
+        watch.update({...base, draft: {...base.draft, final_state: "running"}});
+        const changed = tick();
+        show(false);
+        const offscreen = clock.size;
+        show(true);
+        const revisited = tick();
+        watch.update({...base, draft: {...base.draft, status_watch: false, final_state: "completed"}});
+        const completed = clock.size;
+        watch.update(base);
+        watch.cleanup();
+        return {initial, backoff, changed, revisited, offscreen, whileHidden, completed, disconnected,
+          remaining: clock.size, commands: f.commands.map(c => [c.action, c.expected_draft_job_id])};
+      } finally {
+        watch.cleanup();
+        [Date.now, window.setTimeout, window.clearTimeout] = original;
+      }
+    });
+    assert.equal(result.whileHidden, 0);
+    assert.equal(result.initial, 0);
+    assert.deepEqual(result.backoff, [30_000, 60_000, 120_000, 180_000, 180_000]);
+    assert.equal(result.changed, 30_000);
+    assert.equal(result.offscreen, 0);
+    assert.equal(result.revisited, 0);
+    assert.equal(result.completed, 0);
+    assert.equal(result.remaining, 0);
+    assert.equal(result.disconnected, true);
+    assert.deepEqual(result.commands, Array.from({length: 8}, () => ["refresh_draft_final_status", "job-" + "2".padStart(32, "0")]));
+  });
   assert.deepEqual(errors, []); assert.equal(receipt.external_requests, 0);
   receipt.passed = true;
 } catch (error) {

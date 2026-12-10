@@ -136,7 +136,22 @@ try{
   await page.evaluate(()=>controller.update(props({...initialPickerState,shot_edit_locks:[firstScope],verified_shots:[],picker_shot_status_revision:3})));
   assert.equal(await firstRow.locator('.picker-shot-lock').count(),1);
   assert.equal(await firstRow.locator('[data-hmb-shot-check="true"]').count(),0,'A render lock alone does not verify an input');
-  await page.evaluate(()=>controller.update(props({...initialPickerState,shot_edit_locks:[firstScope],verified_shots:[firstScope],picker_shot_status_revision:4})));
+  const badgeTargets = await page.evaluate(()=>{
+    const feed=revision=>controller.update({...props(initialPickerState),ui_options:{
+      picker_shot_status:{...leasePacket,shot_edit_locks:[firstScope],
+        verified_shots:revision===4?[firstScope]:[],picker_shot_status_revision:revision}}});
+    feed(3);
+    const observer=new MutationObserver(()=>{});
+    observer.observe(document.querySelector("#widget"),{subtree:true,childList:true,attributes:true,characterData:true});
+    feed(4);
+    const records=observer.takeRecords();
+    observer.disconnect();
+    return {count:records.length, unrelated:records.filter(record=>
+      record.target.closest?.("[data-picker-shot-row]")?.getAttribute("data-picker-shot-row")
+        !==initialPickerState.picker_shots[0].workspace_uuid).length};
+  });
+  assert.ok(badgeTargets.count>0);
+  assert.equal(badgeTargets.unrelated,0,"A badge-only update must not touch the other Shot or the media panel");
   assert.match(await firstRow.innerText(),/로동중\.\.\. 수정불가/);
   assert.equal(await firstRow.locator('[data-picker-shot-load]').isDisabled(),true);
   await page.evaluate(()=>controller.update(props({...initialPickerState,state_revision:10})));

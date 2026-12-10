@@ -178,11 +178,11 @@ class RouteOpener:
             assert request.data is None
             source_id = parsed.path.split("/")[-2]
             assert source_id == base.JOB
+            assert parsed.query == "resolution=both"
             if self.final_state_by_resolution is not None:
-                assert parsed.query in ("resolution=1080p", "resolution=4k")
-                result = self.final_state_by_resolution(parsed.query.partition("=")[2])
+                result = {"schema": "hmb-draft-final-scalar-pair-v1",
+                          "states": {target: self.final_state_by_resolution(target) for target in t.DRAFT_FINAL_RESOLUTIONS}}
             else:
-                assert parsed.query == "resolution=1080p"
                 now = int(time.time())
                 result = {"schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
                     "source_task_id": source_id, "state": "available", "is_draft": True,
@@ -1095,7 +1095,7 @@ class CapabilityRoutingTests(unittest.TestCase):
                 self.assertEqual(len(set(children.values())), 2)
                 self.assertEqual(build.await_count, 2)
                 state_prefix = "/api/v1/reviews/tasks/" + base.JOB + "/draft-final?resolution="
-                self.assertEqual(opener.state_paths, [state_prefix + "1080p", state_prefix + "4k"] * 2)
+                self.assertEqual(opener.state_paths, [state_prefix + "both"] * 2)
                 self.assertNotIn(STOCK_DRAFT_PATH, opener.capability_paths)
 
     def test_stock_required_settings_check_project_and_cloud_before_upload(self):
@@ -1310,7 +1310,7 @@ class CapabilityRoutingTests(unittest.TestCase):
             self.assertRaises(t._DraftFinalPreflightError),
         ):
             bridge.generate_seedance(stock_ark_final_flat("1080p"), timeout=5, draft_final_identity=owner)
-        self.assertEqual(len(opener.state_paths), 2)
+        self.assertEqual(len(opener.state_paths), 1)
         build.assert_not_awaited()
         self.assertEqual(opener.posts, [])
 
@@ -1362,7 +1362,7 @@ class CapabilityRoutingTests(unittest.TestCase):
             self.assertEqual(set(opener.capability_paths), {DRAFT_PATH})
             self.assertGreater(len(opener.state_paths), state_gets_before_click)
             self.assertEqual(set(opener.state_paths), {
-                "/api/v1/reviews/tasks/" + base.JOB + "/draft-final?resolution=1080p"})
+                "/api/v1/reviews/tasks/" + base.JOB + "/draft-final?resolution=both"})
             self.assertEqual(opener.posts[0]["body"], {"provider": "volcengine_ark",
                 "model": t.SEEDANCE_2_5_MODEL_ID, "draft_job_id": base.JOB,
                 "resolution": "1080p", "output_format": "mov", **base.PROJECT,

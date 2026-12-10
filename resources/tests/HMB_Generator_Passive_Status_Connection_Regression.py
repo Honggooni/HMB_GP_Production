@@ -33,13 +33,13 @@ def observer_type():
     owner = next(row for row in tree.body if isinstance(row, ast.ClassDef)
                  and row.name == "HMBSeedanceGeneration")
     names = {"_draft_workflow_context", "_draft_final_server_snapshot", "_schedule_draft_final_status_sync",
-             "_poll_draft_final_server_state"}
+             "_refresh_draft_final_server_state"}
     methods = [deepcopy(row) for row in owner.body
                if isinstance(row, (ast.FunctionDef, ast.AsyncFunctionDef)) and row.name in names]
     assert len(methods) == len(names)
     constants = [deepcopy(row) for row in tree.body if isinstance(row, ast.Assign)
                  and any(isinstance(target, ast.Name) and target.id in
-                         {"_DRAFT_FINAL_HIDDEN_STATES", "_DRAFT_FINAL_SYNC_SECONDS"}
+                         {"_DRAFT_FINAL_HIDDEN_STATES", "_DRAFT_FINAL_STATUS_DISPLAY_SECONDS"}
                          for target in row.targets)]
     assert len(constants) == 2
     settled = deepcopy(next(row for row in tree.body if isinstance(row, ast.FunctionDef)
@@ -133,12 +133,12 @@ class SavedDraftConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.status = status
         result = self.observer._draft_final_server_snapshot(deepcopy(self.source))
         self.assertEqual(result["state"], "checking")
-        for _ in range(100):
-            if self.polls:
-                break
-            await asyncio.sleep(.001)
-        self.assertGreater(self.polls, 0)
-        self.assertFalse(self.observer._hmb_draft_final_status_future.done())
+        await asyncio.sleep(0)
+        self.assertEqual(self.polls, 0)
+        self.assertTrue(self.observer._schedule_draft_final_status_sync(
+            self.source, self.observer._draft_final_status_identity(self.source)))
+        await asyncio.wrap_future(self.observer._hmb_draft_final_status_future)
+        self.assertEqual(self.polls, 1)
         self.assertFalse(self.observer._generation_run_active.is_set())
         self.assertFalse(self.observer._generation_refresh_running)
 

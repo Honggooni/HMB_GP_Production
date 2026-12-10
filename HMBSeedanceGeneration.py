@@ -26,6 +26,7 @@ import urllib.request
 import webbrowser
 import weakref
 from collections.abc import Generator, Iterator
+from concurrent.futures import Future
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from copy import copy, deepcopy
 from ctypes import wintypes
@@ -1193,7 +1194,10 @@ _DRAFT_FINAL_HIDDEN_STATES = frozenset({"completed", "consumed", "expired", "not
 _DRAFT_FINAL_SYNC_SECONDS = 10.0
 _DRAFT_FINAL_STATUS_TIMEOUT = 20.0
 _DRAFT_FINAL_COMMAND_TIMEOUT = 30.0
-_DRAFT_FINAL_AUTH_RETRY_MAX_SECONDS = 60.0
+_DRAFT_FINAL_STATUS_DISPLAY_SECONDS = 205.0
+_DRAFT_FINAL_READ_LOCK = threading.Lock()
+_DRAFT_FINAL_READS: dict[tuple[str, ...], Future] = {}
+_DRAFT_FINAL_SCALAR_ENDPOINTS: dict[str, float] = {}
 
 
 def _draft_final_lookup_reason(error: Exception) -> str:
@@ -1299,6 +1303,16 @@ def _draft_final_scoped_state(parent: dict[str, Any], rows: dict[str, dict[str, 
     if available_sources and any(source != available_sources[0] for source in available_sources[1:]):
         raise _BrokerProtocolError("The Stock Draft source changed between resolution checks.")
     return {**parent, "finals_by_resolution": rows}
+
+
+def _draft_final_scalar_pair(first: dict[str, Any], read_second: Callable[[], dict[str, Any]],
+                             source: dict[str, Any]) -> dict[str, Any]:
+    full_hd = _seedance_draft_final_state_value(first, source, resolution="1080p", scalar_target=True)
+    second = read_second()
+    ultra_hd = _seedance_draft_final_state_value(second, source, resolution="4k", scalar_target=True)
+    if first["is_draft"] != second["is_draft"]:
+        raise _BrokerProtocolError("The Draft source changed between resolution checks.")
+    return _draft_final_scoped_state(full_hd, {"1080p": full_hd, "4k": ultra_hd})
 
 
 def _draft_final_target_state(state: dict[str, Any], resolution: str) -> dict[str, Any]:
@@ -1673,6 +1687,7 @@ def _seedance_draft_ui_value(value: Any = None) -> dict[str, Any]:
                if source.get("final_error") else {}),
             "reason": str(source.get("reason") or "")[:400],
             **({"source_completed": source["source_completed"]} if type(source.get("source_completed")) is bool else {}),
+            **({"status_watch": True} if source.get("status_watch") is True else {}),
             **({"finals_by_resolution": {key: state for key, state in source["finals_by_resolution"].items()
                                          if key in DRAFT_FINAL_RESOLUTIONS and isinstance(state, str)
                                          and state in _DRAFT_FINAL_SERVER_STATES}}
@@ -2538,40 +2553,92 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         record = _seedance_draft_source_value(source)
         if not record or record["broker_server_url"] != self.server_url:
             raise _BrokerProtocolError("Draft status has no exact Broker source binding.")
+        identity = hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest()
+        if expected_auth_digest and identity != expected_auth_digest:
+            raise _BrokerAuthenticationError("The Broker account changed before checking Draft Final status.")
+        key = (self.server_url, record["project_id"], record["project_name"], record["draft_job_id"], identity)
+        with _DRAFT_FINAL_READ_LOCK:
+            flight = _DRAFT_FINAL_READS.get(key)
+            owns_read = flight is None or flight.done()
+            if owns_read:
+                flight = _DRAFT_FINAL_READS[key] = Future()
+        if owns_read:
+            try:
+                flight.set_result(self._read_draft_final_state(record, timeout, identity))
+            except BaseException as exc:
+                flight.set_exception(exc)
+            finally:
+                with _DRAFT_FINAL_READ_LOCK:
+                    if _DRAFT_FINAL_READS.get(key) is flight:
+                        del _DRAFT_FINAL_READS[key]
+        result = flight.result(timeout=timeout)
+        if hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest() != identity:
+            raise _BrokerAuthenticationError("The Broker account changed while checking Draft Final status.")
+        return deepcopy(result)
+
+    def _read_draft_final_state(self, record: dict[str, Any], timeout: float, auth_digest: str) -> dict[str, Any]:
         # This advisory request must not clear a saved credential on a 401.
         # It never performs refresh, reservation, submission, or media download.
         readonly = copy(self)
         readonly._clear_access_token = lambda: None
         load_token = readonly._load_access_token
-        first_token = None
 
         def same_account_token() -> str:
-            nonlocal first_token
             current = load_token()
-            if expected_auth_digest and hashlib.sha256(current.encode("utf-8")).hexdigest() != expected_auth_digest:
-                raise _BrokerAuthenticationError("The Broker account changed before the Draft Final resolution check.")
-            if first_token is None:
-                first_token = current
-            elif current != first_token:
-                raise _BrokerAuthenticationError("The Broker account changed between Draft Final resolution checks.")
+            if hashlib.sha256(current.encode("utf-8")).hexdigest() != auth_digest:
+                raise _BrokerAuthenticationError("The Broker account changed during the Draft Final resolution check.")
             return current
 
         readonly._load_access_token = same_account_token
-        route = self._review_task_path(record["draft_job_id"]) + "/draft-final?resolution="
+        route = self._review_task_path(record["draft_job_id"]) + "/draft-final"
         deadline = time.monotonic() + timeout
-        first = readonly._request_json("GET", route + "1080p", payload=None, timeout=timeout)
+        request_started = False
+
+        def read(query: str = "") -> dict[str, Any]:
+            nonlocal request_started
+            remaining = deadline - time.monotonic() if request_started else timeout
+            if remaining <= 0:
+                raise _BrokerProtocolError("Draft Final resolution checks timed out.")
+            request_started = True
+            return readonly._request_json("GET", route + query, payload=None, timeout=remaining)
+
+        with _DRAFT_FINAL_READ_LOCK:
+            scalar_only = _DRAFT_FINAL_SCALAR_ENDPOINTS.get(self.server_url, 0) > time.monotonic()
+        fallback = False
+        if not scalar_only:
+            try:
+                first = read("?resolution=both")
+            except _BrokerError as exc:
+                if exc.status_code != 400:
+                    raise
+                fallback = True
+            else:
+                if first.get("schema") == "hmb-draft-final-scalar-pair-v1":
+                    rows = first.get("states")
+                    if not isinstance(rows, dict) or set(rows) != set(DRAFT_FINAL_RESOLUTIONS):
+                        raise _BrokerProtocolError("Invalid paired Draft Final response.")
+                    return _draft_final_scalar_pair(rows["1080p"], lambda: rows["4k"], record)
+                # Older servers can ignore the resolution and return a source-wide receipt.
+                if "finals_by_resolution" in first or "resolution" not in first:
+                    return _seedance_draft_final_state_value(first, record)
+                return _draft_final_scalar_pair(first, lambda: read("?resolution=4k"), record)
+
+        try:
+            first = read("?resolution=1080p")
+        except _BrokerError as exc:
+            if exc.status_code != 400:
+                raise
+            first = read()
         if "finals_by_resolution" in first or "resolution" not in first:
-            # A complete v2 map or an older, source-wide receipt.
-            return _seedance_draft_final_state_value(first, record)
-        full_hd = _seedance_draft_final_state_value(first, record, resolution="1080p", scalar_target=True)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _BrokerProtocolError("Draft Final resolution checks timed out.")
-        second = readonly._request_json("GET", route + "4k", payload=None, timeout=remaining)
-        ultra_hd = _seedance_draft_final_state_value(second, record, resolution="4k", scalar_target=True)
-        if first["is_draft"] != second["is_draft"]:
-            raise _BrokerProtocolError("The Draft source changed between resolution checks.")
-        return _draft_final_scoped_state(full_hd, {"1080p": full_hd, "4k": ultra_hd})
+            result = _seedance_draft_final_state_value(first, record)
+        else:
+            result = _draft_final_scalar_pair(first, lambda: read("?resolution=4k"), record)
+        if fallback:
+            with _DRAFT_FINAL_READ_LOCK:
+                if len(_DRAFT_FINAL_SCALAR_ENDPOINTS) >= 32:
+                    _DRAFT_FINAL_SCALAR_ENDPOINTS.pop(next(iter(_DRAFT_FINAL_SCALAR_ENDPOINTS)))
+                _DRAFT_FINAL_SCALAR_ENDPOINTS[self.server_url] = time.monotonic() + 300
+        return result
 
     def put_task_casecard(self, task_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
         if evidence.get("schema") != _review.SCHEMA or evidence.get("version") != 1:
@@ -7342,6 +7409,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         return "shot" if mode == "shot" else "only"
 
     def _hmb_seedance_routing_mode(self) -> str:
+        from _hmb_connection_management import uses_native_controls
+
+        if uses_native_controls(self):
+            return "only"
         intent = self._hmb_seedance_mode_intent()
         if intent.get("mode") == "only":
             return "only"
@@ -9493,13 +9564,10 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     source = self._draft_source_record()
                     if (isinstance(value, dict) and value.get("action_id") == action_id and source
                             and source["draft_job_id"] == value.get("expected_draft_job_id")):
-                        wake = getattr(self, "_hmb_draft_final_status_wake", None)
-                        if wake and wake[0] == source["draft_job_id"] and not wake[1].is_closed():
-                            wake[1].call_soon_threadsafe(wake[2].set)
-                        else:
-                            with suppress(_BrokerError, AttributeError, RuntimeError):
-                                identity = self._draft_final_status_identity(source)
-                                self._schedule_draft_final_status_sync(source, identity)
+                        with suppress(_BrokerError, AttributeError, RuntimeError):
+                            identity = self._draft_final_status_identity(source)
+                            if self._schedule_draft_final_status_sync(source, identity):
+                                return result
                         self._sync_seedance_shot_widget(emit_change=True)
                 elif command_action == "finalize_draft":
                     expected = value.get("expected_draft_job_id") if isinstance(value, dict) else ""
@@ -13104,7 +13172,8 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         if bridge is None:
             bridge = self._get_broker_bridge(server_url=source["broker_server_url"])
         try:
-            state = await asyncio.wait_for(asyncio.to_thread(bridge.get_draft_final_state, source, timeout=timeout), timeout + 2)
+            state = await asyncio.wait_for(asyncio.to_thread(
+                bridge.get_draft_final_state, source, timeout=timeout, expected_auth_digest=identity[-1]), timeout + 2)
             if not self._apply_draft_final_server_state(source, identity, state):
                 raise _BrokerProtocolError("The Draft or Broker account changed while checking Final status.")
         except Exception as exc:
@@ -13150,10 +13219,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
             loop = manager.event_loop
             if loop is None or not loop.is_running():
                 return False
-            # A retained widget callback may run with no workflow bound. The
-            # polling task inherits the source's workflow on the owning loop.
+            # A widget command may arrive with no workflow bound.
             with self._draft_workflow_context():
-                task = self._poll_draft_final_server_state(deepcopy(source), identity)
+                task = self._refresh_draft_final_server_state(deepcopy(source), identity)
                 try:
                     self._hmb_draft_final_status_future = asyncio.run_coroutine_threadsafe(task, loop)
                 except RuntimeError:
@@ -13164,52 +13232,17 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         except (RuntimeError, AttributeError):
             return False
 
-    async def _poll_draft_final_server_state(self, source: dict[str, Any], identity: tuple[str, ...]) -> None:
-        task = asyncio.current_task()
-        auth_retry_delay = _DRAFT_FINAL_SYNC_SECONDS
-        while self._runtime_node_is_live(require_registered=True) and not task.cancelling():
-            try:
-                if (self._draft_source_record().get("draft_job_id") != source["draft_job_id"]
-                        or source.get("render_input_sha256") and not self._matches_render_digest(source["render_input_sha256"])):
-                    return
-                if self._draft_final_status_identity(source) != identity:
-                    # The retained widget starts a watcher for the new account.
-                    # Never reuse or publish the retired account's eligibility.
-                    with suppress(Exception):
-                        self._sync_seedance_shot_widget(emit_change=True)
-                    return
-                state = await self._query_draft_final_server_state(source)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                state = _draft_final_lookup_failure(source, exc)
-                with suppress(Exception):
-                    if not self._apply_draft_final_server_state(source, identity, state):
-                        self._sync_seedance_shot_widget(emit_change=True)
-                        return
-            # A completed lookup can race cancellation of asyncio.wait_for
-            # on older supported engines. Never re-arm a cancelled poller.
-            if task.cancelling():
-                return
+    async def _refresh_draft_final_server_state(self, source: dict[str, Any], identity: tuple[str, ...]) -> None:
+        if (not self._runtime_node_is_live(require_registered=True)
+                or self._draft_source_record().get("draft_job_id") != source["draft_job_id"]
+                or source.get("render_input_sha256") and not self._matches_render_digest(source["render_input_sha256"])):
+            return
+        with suppress(Exception):
+            if self._draft_final_status_identity(source) == identity:
+                await self._query_draft_final_server_state(source)
+        if not asyncio.current_task().cancelling() and self._runtime_node_is_live(require_registered=True):
             with suppress(Exception):
                 self._sync_seedance_shot_widget(emit_change=True)
-            if _draft_final_settled(state):
-                return
-            if not state.get("lookup_requires_user"):
-                auth_retry_delay = _DRAFT_FINAL_SYNC_SECONDS
-            if state.get("state") == "unknown":
-                wake = (source["draft_job_id"], asyncio.get_running_loop(), asyncio.Event())
-                self._hmb_draft_final_status_wake = wake
-                try:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(wake[2].wait(), timeout=auth_retry_delay)
-                    if state.get("lookup_requires_user"):
-                        auth_retry_delay = min(auth_retry_delay * 2, _DRAFT_FINAL_AUTH_RETRY_MAX_SECONDS)
-                finally:
-                    if self._hmb_draft_final_status_wake is wake:
-                        self._hmb_draft_final_status_wake = None
-            else:
-                await asyncio.sleep(_DRAFT_FINAL_SYNC_SECONDS)
 
     def _draft_final_server_snapshot(self, source: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -13220,18 +13253,9 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         cached = getattr(self, "_hmb_draft_final_status_cache", {})
         if cached.get("identity") == identity:
             value = cached.get("value", {})
-            if _draft_final_settled(value):
+            if (_draft_final_settled(value) or value.get("lookup_requires_user")
+                    or time.monotonic() - cached.get("received_at", 0) <= _DRAFT_FINAL_STATUS_DISPLAY_SECONDS):
                 return deepcopy(value)
-        preparing = getattr(self, "_hmb_draft_finalize_pending", False)
-        scheduled = preparing or self._schedule_draft_final_status_sync(source, identity)
-        if cached.get("identity") == identity:
-            value = cached.get("value", {})
-            if (value.get("lookup_requires_user")
-                    or time.monotonic() - cached.get("received_at", 0) <= _DRAFT_FINAL_SYNC_SECONDS + 5):
-                return deepcopy(value)
-        if scheduled is False:
-            return {"state": "unavailable", "eligible": False, "child_task_id": None,
-                    "status_reason": "Griptape 엔진에서 이 Draft의 상태 조회를 시작할 수 없습니다. 엔진 연결 후 다시 조회하세요."}
         return {"state": "checking", "eligible": False, "child_task_id": None}
 
     def _bound_draft_final_source(self, source: dict[str, Any] | None = None, *,
@@ -13351,6 +13375,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
         final_state = "unavailable"
         final_task_id = ""
         source_completed = False
+        status_watch = False
         target_states = None
         prepare_final_resolutions = []
         if supported and source:
@@ -13417,6 +13442,13 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                     except ValueError:
                         continue
                     prepare_final_resolutions.append(target)
+            # The widget can request advisory state from a saved receipt even
+            # when this detached callback cannot resolve the connected Shot.
+            status_watch = bool((source_completed or source.get("completed") is True)
+                                and not verifying and not busy
+                                and final_state not in {"expired", "not_draft"}
+                                and not _draft_final_settled(server)
+                                and not all(target in saved_jobs for target in DRAFT_FINAL_RESOLUTIONS))
         elif supported:
             reason = "Complete a 480p Draft to enable Final."
         pending = getattr(self, "_hmb_draft_pending_source", {}) or {}
@@ -13444,6 +13476,7 @@ class HMBSeedanceGeneration(SuccessFailureNode):
                                 and not accepted_final),
             "effective_resolution": (selected_final or "1080p") if final_busy or action == DRAFT_ACTION_FINAL else "480p" if action == DRAFT_ACTION_PREVIEW and supported else resolution,
             "source_completed": source_completed, "final_resolution": selected_final,
+            "status_watch": status_watch,
             **({"finals_by_resolution": target_states} if target_states is not None else {}),
             "busy": busy, "final_busy": final_busy, "active_action": active_action,
             "cancel_available": bool(self._hmb_draft_finalize_pending and self._active_draft_job_id()),

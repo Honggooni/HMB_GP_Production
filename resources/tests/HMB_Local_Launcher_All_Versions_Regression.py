@@ -350,6 +350,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
             launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
         old_env, queued_env = [call.kwargs["env"] for call in start.call_args_list]
+        self.assertEqual([call.kwargs["cwd"] for call in start.call_args_list], [self.vendor, self.vendor])
         self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", old_env)
         self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", queued_env)
         self.assertEqual(old_env["GRIPTAPE_NODES_EDITOR_DIST"], str(editor))
@@ -368,9 +369,62 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             self.assertEqual(launcher.run_interactive(), 0)
             with self.assertRaises(launcher.LocalDesktopReviewRequired):
                 launcher.run_interactive(verify_only=True)
-        notify.assert_called_once_with(str(mismatch))
+        notify.assert_called_once()
+        self.assertIn(str(mismatch), notify.call_args.args[0])
         restore.assert_not_called()
         start.assert_not_called()
+
+    def test_newer_local_stable_desktop_launches_with_its_verified_stock_editor(self):
+        entry = f"{launcher.EDITOR}/index-editor.html"
+        bundle = f"{launcher.EDITOR}/assets/index-stock.js"
+        (self.current / "sq.version").write_text("<package><metadata><version>0.33.0</version></metadata></package>", encoding="utf-8")
+        (self.current / entry).write_text('<script src="./assets/index-stock.js"></script>', encoding="utf-8")
+        (self.current / bundle).write_bytes(b"official stock editor")
+        packages = self.vendor / "packages"
+        packages.mkdir()
+        package = packages / "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-full.nupkg"
+        with ZipFile(package, "w") as output:
+            for name in (*launcher.CANONICAL_FILES, "sq.version", launcher.VELOPACK_ADDON, bundle):
+                output.write(self.current / name, f"lib/app/{name}")
+        binding = {"desktop_version": "0.32.0"}
+        self.assertEqual(launcher.verify_updated_local_stock(binding), self.current)
+        identity = ("1.0.58", {"mode": "all", "private_editor": True, "local_updates": True,
+                               "canonical_host": binding}, self.gold, self.interpreter, {})
+        with (mock.patch.object(launcher, "reviewed_selection", return_value=identity),
+              mock.patch.object(launcher, "approved_helper", return_value=self.desktop_entry),
+              mock.patch.object(launcher, "verify_private_editor", side_effect=launcher.DesktopUpgradeRequired("Desktop changed")),
+              mock.patch.object(launcher, "approved_registration", return_value=None),
+              mock.patch.object(launcher, "launch_current", return_value=0) as start):
+            self.assertEqual(launcher.run_selected(), 0)
+            start.assert_called_once_with(self.current, self.desktop_entry, None, local_updates=True, registration=None)
+        (self.current / bundle).write_bytes(b"other editor")
+        with self.assertRaisesRegex(ValueError, "differs from the Stable package"):
+            launcher.verify_updated_local_stock(binding)
+
+    def test_local_reset_preserves_current_package_and_moves_newer_downloads(self):
+        (self.current / "sq.version").write_text("<package><metadata><version>0.32.0</version></metadata></package>", encoding="utf-8")
+        packages = self.vendor / "packages"
+        packages.mkdir()
+        previous = "ai.griptape.nodes.desktop-0.32.0-win-x64-stable-full.nupkg"
+        pending = "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-full.nupkg"
+        incomplete = "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-delta.nupkg.partial"
+        for name in (previous, pending, incomplete, ".velopack_lock"):
+            (packages / name).write_text(name, encoding="ascii")
+        selection = {"local_updates": True, "canonical_host": {}}
+        identity = ("1.0.58", selection, self.gold, self.interpreter, {})
+        check_closed = mock.Mock()
+        with (mock.patch.object(launcher, "reviewed_selection", return_value=identity),
+              mock.patch.object(launcher, "approved_helper", return_value=self.desktop_entry),
+              mock.patch.object(launcher.runpy, "run_path", return_value={"ensure_desktop_closed": check_closed})):
+            result = launcher.reset_local_update_downloads()
+            self.assertEqual(check_closed.call_count, 2)
+            self.assertEqual(set(result["reset_downloads"]), {pending, incomplete})
+            self.assertEqual({path.name for path in packages.iterdir()}, {previous, ".velopack_lock"})
+            self.assertEqual((Path(result["backup"]) / pending).read_text(), pending)
+            self.assertEqual(launcher.reset_local_update_downloads()["reset_downloads"], [])
+            selection["local_updates"] = False
+            with self.assertRaisesRegex(ValueError, "Local update launcher"):
+                launcher.reset_local_update_downloads()
 
     def test_legacy_pinned_mode_still_requires_the_selected_release(self):
         first_archive, _, _ = self.install_fixture("1.0.16")

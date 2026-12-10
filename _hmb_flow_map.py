@@ -68,8 +68,10 @@ def _media_key(source, kind, channel, shot):
         key = source._hmb_source_shot_key(state, channel, shot)
         return key if key and key[1] else None
     state = getattr(source, "_state_sound", None) or {}
-    if (getattr(source, "_sound_preparing", False) or getattr(source, "_sound_preparation_error", "")
-            or state.get("channel_uuid") != channel) or not any(
+    pending_scope = getattr(source, "_sound_pending_scope", None)
+    pending = pending_scope in (None, (channel, shot)) and (
+        getattr(source, "_sound_preparing", False) or getattr(source, "_sound_preparation_error", ""))
+    if (pending or state.get("channel_uuid") != channel) or not any(
         t.get("enabled") and t.get("path") and t.get("purpose") in {"reference", "both"}
         and (t.get("channel_uuid"), t.get("shot_uuid")) == (channel, shot) for t in state.get("tracks", ())
     ):
@@ -84,7 +86,8 @@ def _publication(source, kind, port):
     return (id(state), state.get("revision"), state.get("generation"), id(published),
             published.get("generation") if isinstance(published, dict) else None,
             bool(getattr(source, "_hmb_shot_readiness_waiting", False)),
-            bool(getattr(source, "_sound_preparing", False) or getattr(source, "_sound_preparation_error", "")))
+            bool(getattr(source, "_sound_preparing", False) or getattr(source, "_sound_preparation_error", "")),
+            getattr(source, "_sound_pending_scope", None))
 
 
 def record_generator_media_read(target, identity, direct, effective):
@@ -275,7 +278,12 @@ def flow_map_response(flow, session, request):
                                    "sourcePort": "", "targetPort": "", "observed": False})
     # A physical connection alone proves neither shot ownership nor a read at its receiver.
     graph["sharedEdges"] = [edge for edge in endpoints if edge["id"] not in scoped]
-    revision = hashlib.sha256(json.dumps(graph, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+    cached = getattr(session, "flow_map_projection", None)
+    if cached is not None and cached[0] == graph:
+        revision = cached[1]
+    else:
+        revision = hashlib.sha256(json.dumps(graph, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+        session.flow_map_projection = graph, revision
     result["revision"] = revision
     if revision != request.get("revision"):
         result["snapshot"] = graph

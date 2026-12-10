@@ -8,6 +8,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
+from weakref import ref
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root))
@@ -108,7 +109,37 @@ def run(work):
             child.wait(timeout=6)
 
 
+def sound_receipts_stay_scoped():
+    channel, first, second = "channel", "shot-one", "shot-two"
+    source = SimpleNamespace(
+        _state_sound={"channel_uuid": channel, "tracks": [
+            {"channel_uuid": channel, "shot_uuid": second, "enabled": True,
+             "purpose": "reference", "path": "fixture.wav"}]},
+        _sound_pending_scope=None, _sound_preparing=False,
+        parameter_output_values={"SHOT_SOUND_OUT": {"generation": 1}},
+        _hmb_source_shot_key=lambda state, channel, shot: (channel, shot, "unchanged"),
+    )
+    target = SimpleNamespace()
+    class Edge:
+        source_node, target_node = source, target
+        source_parameter = SimpleNamespace(name="SHOT_SOUND_OUT")
+        target_parameter = SimpleNamespace(name="SHOT_SOUND_IN")
+
+    edge = Edge()
+    key = projection._media_key(source, "sound", channel, second)
+    target._hmb_flow_media_reads = {
+        "SHOT_SOUND_IN": (ref(edge), channel, second, key, projection._publication(source, "sound", "SHOT_SOUND_OUT"))
+    }
+    assert projection._media_received(edge, "sound", channel, second)
+    source._sound_preparing = True
+    source._sound_pending_scope = (channel, first)
+    assert projection._media_received(edge, "sound", channel, second)
+    source._sound_pending_scope = (channel, second)
+    assert not projection._media_received(edge, "sound", channel, second)
+
+
 if __name__ == "__main__":
+    sound_receipts_stay_scoped()
     if sys.platform == "win32":
         with TemporaryDirectory() as tmp:
             run(Path(tmp))

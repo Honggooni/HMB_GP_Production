@@ -232,6 +232,18 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("c71235a0557e28e9638dc560119026be038e9d1dadc433d2af2bd7d1efe09239",
+     "ddc6acad08fc2f4284eaba8b41b95536f353100b8ef67e7f252d182f5f56ee4a"),
+    ("4fabaaa5541ff52aa8596dbd76d796a1c08dbd133a1045d83130c9ac081dc986",
+     "87f632fd83eeb2ac115fcd7aa605f267c6dca56306384b873915b644af1e2be0"),
+    ("b627d00959d56108167e155a40aea21b28aed6af115d48fbde7d2a07242eede1",
+     "90ab5e1464e69c2bda2907c84846fb53dd2154fd7a632c29b44fddd6d7f21fc0"),
+    ("79e53aa9d07cca95d01f9b072fa2e17c17d329014253a4c3a9d8095754071973",
+     "7ce9b8f826bef9c1890048fd24ad4bcb2a4974300843b7cace9e0819512380b0"),
+    ("05289844681c377496c2581a936694578b8051be35247af998421f7a248de2ba",
+     "3495f4749e0ef04aef04e51d45b92c76e79e44bd88aa027233fdb38c63bd6a7f"),  # 0.133.0
+    ("757e028ff83f76d0b674c6b91dcf2c8815c83fcebf82305ecdf4afebb456086e",
+     "c1f6c754358d63eac9e1b80dd7fff8a75075bd9356accfe3c3205bf77fcd11a0"),  # 0.135.0
     ("4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7",
      "264d321cc609569da6ee379bb5ec5421f8d477dee761ef00c7a5489058ef03ff"),  # 0.130.0
     ("40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3",
@@ -421,6 +433,15 @@ def _hmb_coordinate_native_editor_update(owner: Any, engine: Any, library_data: 
         runtime = _hmb_native_editor_runtime_fingerprint()
         identity = (str(root), tuple(sorted(hashes.items())), runtime)
         external_editor = _hmb_native_editor_external_root()
+        # An official Desktop may still be displaying its Griptape editor
+        # while an approved HMB overlay is being prepared for its next start.
+        vendor = Path(os.environ.get("LOCALAPPDATA", "")) / "ai.griptape.nodes.desktop/current"
+        engine._hmb_basic_editor = bool(external_editor is None
+            and Path(sys.executable).resolve().is_relative_to(vendor.resolve())
+            and runtime[2] in {
+                "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
+                "0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a",
+            })
         if external_editor is not None:
             ready = (Path(runtime[0]).parent.parent == external_editor
                      and runtime[1:] in _HMB_EDITOR_0130_OUTPUTS)
@@ -1760,6 +1781,8 @@ class _DeletionLifetimeGate:
             return self._check_deletion(engine, manager, request)
 
     def _check_deletion(self, engine: Any, manager: Any, request: Any) -> Any:
+        if getattr(engine, "_hmb_basic_editor", False):
+            return None
         # A trusted consolidation transaction transfers retained identities
         # before removing obsolete instances. Request flags never grant this.
         try:

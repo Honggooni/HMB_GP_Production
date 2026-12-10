@@ -4,15 +4,11 @@ function hmb130HeaderItems(nodeType, library, nativeItems) {
 }
 
 const hmb130PendingRefreshes = new Map();
-async function hmb130RefreshConnections(nodeName) {
+async function hmb130RefreshConnections(nodeName, nativeReset) {
   const root = [...document.querySelectorAll(".react-flow__node[data-id]")]
     .find(candidate => candidate.getAttribute("data-id") === nodeName);
   if (!root?.querySelector("[data-hmb-flow-map-button]")) {
-    z.error("HMB 연결 UI를 사용할 수 없습니다", {
-      description:"작업을 저장한 뒤 HMB 라이브러리를 재설치하고 Griptape를 다시 시작하세요.",
-      style:{color:"#f87171"},
-    });
-    return;
+    return nativeReset?.();
   }
   const selector = root.querySelector(".hmb-seedance-shot__select");
   if (selector && !selector.disabled && selector.value === "__hmb_shot_only__") {
@@ -28,9 +24,9 @@ async function hmb130RefreshConnections(nodeName) {
     const status = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(
       "HMBGetNodeConnectionsRequest", node, {timeoutMs:10000}), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
-    if (status.detached || !status.can_refresh) {
-      const title = status.detached ? "연결이 해제되어 있습니다" : "다시 적용할 연결을 확인하세요";
-      z.warning(title, {description:status.details || "HMB Flow에서 연결을 확인하세요.", style:{color:"#facc15"}});
+    if (status.detached) return nativeReset?.();
+    if (!status.can_refresh) {
+      z.warning("다시 적용할 연결을 확인하세요", {description:status.details || "HMB Flow에서 연결을 확인하세요.", style:{color:"#facc15"}});
       return;
     }
     const refreshed = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(

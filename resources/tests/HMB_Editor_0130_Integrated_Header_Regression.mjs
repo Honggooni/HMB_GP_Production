@@ -12,7 +12,8 @@ const editorSourceHash = sha(stockBytes);
 const patch2 = editorSourceHash === '8433f4e108e2416707c6877354234607aaa2cb8b4e15fe080856fdd656771d17';
 const patch3 = editorSourceHash === 'b0c4f9d4c8d78243b5f1d505187d1c5e49119854912a2e516be03170590fc4fc';
 const editor132 = editorSourceHash === '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4';
-const editor133 = editorSourceHash === 'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9';
+const editor135 = editorSourceHash === '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a';
+const editor133 = editor135 || editorSourceHash === 'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9';
 assert.ok(editor133 || editor132 || patch3 || patch2 || editorSourceHash === '841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const candidate = candidateBytes.toString('utf8');
 // Exercise the actual native label formatter from each supported overlay.
@@ -50,15 +51,15 @@ const basketEnd = candidate.indexOf('\n})();',basketStart);
 assert.ok(basketStart>=0&&basketEnd>basketStart,'Missing bundled HMB Flow controller');
 const basketSource = candidate.slice(basketStart,basketEnd+'\n})();'.length);
 if (editor132 || editor133) {
-  const docs = editor133 ? 'E.showNodeDocsButton!==!1&&(0,Z.jsx)(tke,' : 'T.showNodeDocsButton!==!1&&(0,Z.jsx)(yOe,';
+  const docs = editor135 ? 'E.showNodeDocsButton!==!1&&(0,Z.jsx)(Wke,' : editor133 ? 'E.showNodeDocsButton!==!1&&(0,Z.jsx)(tke,' : 'T.showNodeDocsButton!==!1&&(0,Z.jsx)(yOe,';
   assert.ok(stockBytes.toString('utf8').includes(docs));
   assert.ok(!candidate.includes(docs), 'Node header still mounts Open docs');
-  const actions = editor133 ? '_e.map(e=>ye(e)),re?' : 'ge.map(e=>ve(e)),ne?';
+  const actions = editor135 ? '_e.map(e=>ye(e)),K?' : editor133 ? '_e.map(e=>ye(e)),re?' : 'ge.map(e=>ve(e)),ne?';
   assert.ok(candidate.includes('children:[hmb130ConnectionIcon(e,hmbLibrary),' + actions),
     'An empty slot was left between the header actions and the status');
 
-  const workflowStore = editor133 ? 'oO' : 'nO';
-  const engineClient = editor133 ? 'nt' : 'Nt';
+  const workflowStore = editor135 ? 'KO' : editor133 ? 'oO' : 'nO';
+  const engineClient = editor135 ? 'De' : editor133 ? 'nt' : 'Nt';
   const carrier = 'HMB_IMAGE_ASSET_THUMBNAIL_PATCH';
   const requestStart = candidate.indexOf('function hmb132Request(');
   const requestEnd = candidate.indexOf('\n}', requestStart) + 2;
@@ -69,7 +70,7 @@ if (editor132 || editor133) {
   const callbackEnd = candidate.indexOf('},[f,hmbWidgetScope]),g=', widgetStart);
   assert.ok(widgetStart >= 0 && callbackEnd > widgetStart, 'Missing ImageAsset native change admission');
   const callback = candidate.slice(widgetStart + 'h=(0,Y.useCallback)('.length, callbackEnd + 1);
-  const resolveChange = callback.match(/\b([\w$]+)\(e,t\.value,m\.current\)/)[1];
+  const resolveChange = callback.match(/(?:^|[^\w$])([\w$]+)\(e,t\.value,m\.current\)/)[1];
   let state = {workflowId:'original', workflowReady:true, isOpeningWorkflow:false, isRestoringWorkflow:false};
   const scope = {workflowId:'original', disposed:false};
   const outgoing = [], widgetChanges = [], target = {};
@@ -128,23 +129,28 @@ if (editor133) {
   }
 }
 const helperStart = candidate.indexOf('function hmbNativeOpenFlowMap(');
-const helperEnd = candidate.indexOf(editor133 ? 'function AKn(){' : editor132 ? 'function DBn(){' : patch3 ? 'function EFn(){' : patch2 ? 'function CFn(){' : 'function hFn(){', helperStart);
+const helperEnd = candidate.indexOf(editor135 ? 'function dXn(){' : editor133 ? 'function AKn(){' : editor132 ? 'function DBn(){' : patch3 ? 'function EFn(){' : patch2 ? 'function CFn(){' : 'function hFn(){', helperStart);
 assert.ok(helperStart > 0 && helperEnd > helperStart);
-const engineFile = editor133 ? 'EngineContext-CgeTbYd4.js' : editor132 ? 'EngineContext-D-bkzERZ.js' : patch3 ? 'EngineContext-Dn3QR2Uz.js' : 'EngineContext-B0JaCG1N.js';
+const engineFile = editor135 ? 'EngineContext-11UKcWTI.js' : editor133 ? 'EngineContext-CgeTbYd4.js' : editor132 ? 'EngineContext-D-bkzERZ.js' : patch3 ? 'EngineContext-Dn3QR2Uz.js' : 'EngineContext-B0JaCG1N.js';
 const dependencies = new Map(Object.entries({
-  'react-Cwox1F5v.js':editor133 ? '75402e251c1c48d61f32cf23335006f37da987d3cefb3ae72f5b4cc3fcd0fe64' : editor132 ? 'b634f2b5dcdeed26c869f67f077f88051df6da9ce5de3a32a96f0820ec01ae3f' : patch3 ? 'fda3fe1ed97f70bc23018eac1c326c8a9f77ebaba073d2202928751b92d76d16' : patch2 ? 'aae8144f8b0ba979cc255ad06f3b408c81bab69bf96667fedeeb15f81ace14af' : '0922625a90900001152ac5899de0daf62230d0c18bc54979e9cccb50dad13750',
+  'react-Cwox1F5v.js':editor135 ? '75be53fee0f1e0ebc02de27ba95f29533fa94716244aec8565e44c48535c2238' : editor133 ? '75402e251c1c48d61f32cf23335006f37da987d3cefb3ae72f5b4cc3fcd0fe64' : editor132 ? 'b634f2b5dcdeed26c869f67f077f88051df6da9ce5de3a32a96f0820ec01ae3f' : patch3 ? 'fda3fe1ed97f70bc23018eac1c326c8a9f77ebaba073d2202928751b92d76d16' : patch2 ? 'aae8144f8b0ba979cc255ad06f3b408c81bab69bf96667fedeeb15f81ace14af' : '0922625a90900001152ac5899de0daf62230d0c18bc54979e9cccb50dad13750',
   'rolldown-runtime-DSDNlrLa.js':'9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69',
-  [engineFile]:editor133 ? '167b5a6a85b307727c16f36749505d7ef1f51b7646c66f886c240b0bdf5d7167' : editor132 ? '9397d0eb000091df7cff271b54a5c306dc3924dbdfaa36be32d3f88842ed2f71' : patch3 ? '23363c57131e015d00833ea9f86f2c1995cc714f56994fb899ceacdb57899a17' : patch2 ? '6ea1e20cb6cb2c728f44bf8bb50253bd55e5f99a68ea5b805b2b474d9b647d06' : '0eac023d9df0796c79a038ea8c37415fc7c97afb979bc7aa58bc730d1672e5e6',
+  [engineFile]:editor135 ? 'a8c1f81a2c05a83beefa2b60bb52de591439f39180ed47a7470319cf1b49ccb4' : editor133 ? '167b5a6a85b307727c16f36749505d7ef1f51b7646c66f886c240b0bdf5d7167' : editor132 ? '9397d0eb000091df7cff271b54a5c306dc3924dbdfaa36be32d3f88842ed2f71' : patch3 ? '23363c57131e015d00833ea9f86f2c1995cc714f56994fb899ceacdb57899a17' : patch2 ? '6ea1e20cb6cb2c728f44bf8bb50253bd55e5f99a68ea5b805b2b474d9b647d06' : '0eac023d9df0796c79a038ea8c37415fc7c97afb979bc7aa58bc730d1672e5e6',
 }).map(([name,hash])=>{
   const bytes=fs.readFileSync(path.join(path.dirname(stockPath),name));
   assert.equal(sha(bytes),hash,`Unexpected Editor dependency: ${name}`);
   return [name,bytes];
 }));
 const stock = stockBytes.toString('utf8');
-const reactStart=stock.indexOf(editor133 ? 'var to=n((e=>{' : editor132 ? 'var Xa=n((e=>{' : patch3 ? 'var Ha=i((e=>{' : 'var Fa=i((e=>{');
-const reactEnd=stock.indexOf(editor133 ? ',ao=/^(?:' : editor132 ? ',$a=/^(?:' : patch3 ? ',Ka=/^(?:' : ',za=/^(?:',reactStart);
+const reactStart=stock.indexOf(editor135 ? 'var no=n((e=>{' : editor133 ? 'var to=n((e=>{' : editor132 ? 'var Xa=n((e=>{' : patch3 ? 'var Ha=i((e=>{' : 'var Fa=i((e=>{');
+const reactEnd=stock.indexOf(editor135 ? ',oo=/^(?:' : editor133 ? ',ao=/^(?:' : editor132 ? ',$a=/^(?:' : patch3 ? ',Ka=/^(?:' : ',za=/^(?:',reactStart);
 assert.ok(reactStart>=0&&reactEnd>reactStart,'Missing Editor React renderer');
-const runtime = editor133 ? [
+const runtime = editor135 ? [
+  'import {a as e,t as n} from "./rolldown-runtime-DSDNlrLa.js";',
+  'import {t as Mr} from "./react-Cwox1F5v.js";',
+  `import {Ci as g,wi as mr,yi as wr} from "./${engineFile}";`,
+  stock.slice(reactStart,reactEnd) + ';const Z=wr(),Gm=e(g(),1),w=ao;',
+].join('\n') : editor133 ? [
   'import {a as e,t as n} from "./rolldown-runtime-DSDNlrLa.js";',
   'import {t as jr} from "./react-Cwox1F5v.js";',
   `import {Ci as g,Si as Pe,vi as lr} from "./${engineFile}";`,
@@ -171,7 +177,7 @@ function hmb130SoundScope(){return window.soundScope;}
 window.resetToasts=[];
 const fO={getState:()=>({setIsSaved(){}})}, NE=fO, rD=fO, z=Object.fromEntries(
   ['success','warning','error'].map(level=>[level,(title,options)=>resetToasts.push({level,title,options})])), Rn=z;
-const nO={setState(){}}, oO=nO, hmb132Toast=z, hmb133Toast=z;
+const nO={setState(){}}, oO=nO, KO=nO, hmb132Toast=z, hmb133Toast=z;
 function hmb130ConnectionError(error){return error.message;}
 async function hmb130ConnectionRequest(type, payload){
   requests.push({type,payload});
@@ -503,8 +509,7 @@ try {
   assert.equal(await page.evaluate(()=>requests.filter(row=>row.payload.operation==='refresh').length),11);
   await gen.evaluate(root=>root.querySelector('[data-hmb-flow-map-button]').removeAttribute('data-hmb-flow-map-button'));
   await gen.getByRole('button',{name:'reset',exact:true}).click();
-  assert.ok(await page.evaluate(()=>resetToasts.some(toast=>toast.level==='error'
-    && toast.options.style.color==='#f87171'&&toast.options.description.includes('재설치'))));
+  assert.equal(await page.evaluate(()=>stockResets),2);
   const sound=page.locator('[data-id="HMBSoundLibrary"] [data-kind="visible"]');
   const requestSound=()=>sound.evaluate(container=>{
     window.soundReplies??=0;

@@ -1,6 +1,6 @@
 # HMB GP Production
 
-Team **v1.0.57**은 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB 노드 라이브러리입니다.
+Team **v1.0.59**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB 노드 라이브러리입니다.
 
 - Super Wings RULESETS v9.3과 샷별 Sound Library 구간을 지원합니다. Prompt 창의 하단 크기 조절과 스크롤바 표시를 수정했습니다.
 - Kling HDR은 영상 스트림과 색 정보를 보존해 MOV로 저장합니다. 공급자가 종료한 429 작업의 원인을 표시하고, 실제 저장 실패는 같은 작업 ID로 복구할 수 있습니다.
@@ -19,7 +19,7 @@ Team **v1.0.57**은 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB �
 
 ## 팀원용 최초 설치
 
-1. Griptape Desktop과 Standard 라이브러리를 준비합니다. Desktop 0.31.0에는 SDK 0.106.0, Engine 0.113.0과 Editor 0.132.0이 포함됩니다.
+1. Griptape Desktop 0.32.0 또는 0.33.0과 Standard 라이브러리를 준비합니다. Desktop 0.32.0은 Editor 0.133.0을, Desktop 0.33.0은 Editor 0.135.0을 사용합니다.
 2. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
 3. 재시작 후 통합 헤더, 연결 관리, 로동마트 및 ‘로동 작업 계속’ 이미지가 표시되는지 확인합니다. 운영 서버를 사용하는 기능에는 팀원 본인의 인증이 필요합니다.
 
@@ -29,10 +29,10 @@ Team **v1.0.57**은 Griptape Desktop **0.31.0과 0.32.0**을 지원하는 HMB �
 
 Team 업데이트는 Git으로 배포합니다. GitHub Releases의 기존 v1.0.31은 마지막 Runtime ZIP입니다.
 
-Griptape Desktop의 자동 업데이트 차단은 팀 PC에 Windows 정책을 적용한 뒤 작동합니다. GitHub에서 HMB 라이브러리를 업데이트하는 절차와 별개입니다.
+팀 PC에 Desktop 업데이트 보류가 적용된 경우 다음 순서로 0.33.0을 엽니다.
 
-1. 열려 있는 작업을 저장하고 Griptape Desktop을 완전히 종료합니다.
-2. 관리자는 팀 PC에 [자동 업데이트 차단 스크립트](tools/Set-GriptapeUpdateHold.ps1)를 관리자 권한으로 배포합니다.
-3. Griptape를 다시 실행해 시작 로그에 `app updates disabled`가 표시되는지 확인합니다.
+1. HMB Git 라이브러리를 Team v1.0.59까지 갱신하고 작업을 저장한 뒤 Griptape를 완전히 종료합니다.
+2. 관리자는 `tools/Set-GriptapeUpdateHold.ps1 -AllowReviewedUpgrade`를 실행합니다. 이 명령은 설치된 Team 커밋과 공식 Stable 0.33.0 패키지의 지문을 확인합니다. [업데이트 설정 도구](tools/Set-GriptapeUpdateHold.ps1)
+3. 팀원은 Griptape를 열고 0.33.0 알림의 **Download & Restart**를 사용합니다. 업데이트 후 로동마트와 워크플로가 열리는지 확인합니다.
 
 자세한 배포 절차와 확인 범위는 [Griptape Desktop 업데이트 검증](docs/GRIPTAPE_UPGRADE_ROLLOUT.md)에 있습니다.

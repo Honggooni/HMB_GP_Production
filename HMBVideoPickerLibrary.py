@@ -16798,25 +16798,30 @@ class HMBVideoPickerLibrary(DataNode):
         return row
 
     def _assert_locked_shots_unchanged(self, previous, updated):
-        for lock in _shot_routing.shot_edit_locks(self):
-            channel, shot = lock["channel_uuid"], lock["shot_uuid"]
+        scopes = [(lock["channel_uuid"], lock["shot_uuid"]) for lock in _shot_routing.shot_edit_locks(self)]
+        if not scopes:
+            return
+        before = self._hmb_source_shot_keys(previous, scopes)
+        after = self._hmb_source_shot_keys(updated, scopes)
+        for channel, shot in scopes:
             row = self._picker_source_row(previous, channel, shot)
             if row is None:
                 continue
             new_row = self._picker_source_row(updated, channel, shot) or {}
             if (tuple(row.get("video_asset_uids", ())) != tuple(new_row.get("video_asset_uids", ()))
-                    or self._hmb_source_shot_key(previous, channel, shot) != self._hmb_source_shot_key(updated, channel, shot)):
+                    or before[channel, shot] != after[channel, shot]):
                 _shot_routing.assert_shot_editable(self, channel, shot)
 
     def _hmb_current_source_shot_key(self, channel, shot):
         return self._hmb_source_shot_key(self._picker_state(), channel, shot)
 
-    def _hmb_source_shot_key(self, state, channel, shot):
+    def _hmb_source_shot_key(self, state, channel, shot, *, by_uid=None):
         row = self._picker_source_row(state, channel, shot)
         if row is None:
             return None
         order = tuple(_picker_representative_video_uids(row.get("selected_video_uids", []), row.get("preview_video_uid", "")))
-        by_uid = {v.get("video_uid") or v.get("source_uid"): v for v in state.get("videos", ())}
+        if by_uid is None:
+            by_uid = {v.get("video_uid") or v.get("source_uid"): v for v in state.get("videos", ())}
         # Global projected selection flags and preview navigation belong to
         # the displayed workspace. Only the ordered target media are inputs.
         fields = ("video_path", "project_video_path", "video_url", "name", "media_signature", "media_kind",
@@ -16833,13 +16838,29 @@ class HMBVideoPickerLibrary(DataNode):
             return tuple(video.get(k) for k in fields), frame_metadata, markers
         return row.get("name"), order, tuple(media_key(uid) for uid in order)
 
+    def _hmb_source_shot_keys(self, state, scopes):
+        by_uid = {video.get("video_uid") or video.get("source_uid"): video for video in state.get("videos", ())}
+        return {scope: self._hmb_source_shot_key(state, *scope, by_uid=by_uid) for scope in scopes}
+
     def _hmb_shot_edit_locks_changed(self):
         if getattr(self, "workflow", None) and not getattr(self, "_hmb_node_deleted", False):
-            state = self._picker_state()
+            state = getattr(self, "_hmb_authoritative_state", None)
+            raw = _picker_state_object(_raw_parameter_value(self, WIDGET_STATE_PARAMETER))
+            if (not isinstance(state, dict)
+                    or _state_nonnegative_int(raw.get("state_revision")) > _state_nonnegative_int(state.get("state_revision"))):
+                state = self._picker_state()
             flags = _shot_routing.source_shot_status_fields(self, state, require_render=True)
+            previous = getattr(self, "_hmb_picker_shot_status", {}).get("picker_shot_status_revision", 0)
             revision = self._retain_picker_shot_status(state, flags)
-            _shot_routing.publish_source_widget_view(self, WIDGET_STATE_PARAMETER,
-                {**state, **flags, "picker_shot_status_revision": revision})
+            if revision != previous:
+                publish_changes = getattr(self, "emit_parameter_changes", None)
+                if callable(publish_changes):
+                    # The host sends the changed UI options and keeps the
+                    # media value intact for mounted and newly opened widgets.
+                    publish_changes()
+                else:
+                    _shot_routing.publish_source_widget_view(self, WIDGET_STATE_PARAMETER,
+                        {**state, **flags, "picker_shot_status_revision": revision})
 
     def _retain_picker_shot_status(self, state, flags):
         """Keep read-only row status available to newly mounted widget instances."""

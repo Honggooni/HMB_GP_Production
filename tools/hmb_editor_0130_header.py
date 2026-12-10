@@ -1,5 +1,6 @@
 """Shared HMB header transformation for the pinned Editor 0.130 bundle."""
 from pathlib import Path
+import re
 
 
 HEADER_SOURCE = Path(__file__).resolve().parents[1] / "resources/editor/hmb-header-0130.js"
@@ -12,10 +13,10 @@ def integrate_header(source, replace_once, *, artwork=False):
         f"hmbArtworkRef={art},hmbHeaderSlots=hmbUse130IntegratedHeader(hmbHeaderHost,e,t,hmbLibrary,v,hmbArtworkRef);"
         "let{settings:C}")
     source = replace_once(source, 'let e=C.nodeHeaderItems||[`lock`,`run`,`startFlow`];return fIe.filter',
-                          'let e=hmb130HeaderItems(t,hmbLibrary,C.nodeHeaderItems);return fIe.filter')
-    source = replace_once(source, '},[C.nodeHeaderItems,W]),ge=', '},[C.nodeHeaderItems,W,t,hmbLibrary]),ge=')
+                          'let e=hmb130HeaderItems(t,hmbHeaderSlots?hmbLibrary:null,C.nodeHeaderItems);return fIe.filter')
+    source = replace_once(source, '},[C.nodeHeaderItems,W]),ge=', '},[C.nodeHeaderItems,W,t,hmbLibrary,hmbHeaderSlots]),ge=')
     source = replace_once(source, 'onClick:e=>{e.preventDefault(),e.stopPropagation(),m()},style:U,type:`button`,children:(0,Z.jsx)(UT',
-                          'onClick:hmbEvent=>{hmbEvent.preventDefault(),hmbEvent.stopPropagation(),hmbLibrary===`HMB_GP_Production`?hmb130RefreshConnections(hmbHeaderNodeName):m()},style:U,type:`button`,children:(0,Z.jsx)(UT')
+                          'onClick:hmbEvent=>{hmbEvent.preventDefault(),hmbEvent.stopPropagation(),hmbLibrary===`HMB_GP_Production`?hmb130RefreshConnections(hmbHeaderNodeName,m):m()},style:U,type:`button`,children:(0,Z.jsx)(UT')
     source = replace_once(source, '[_,G,te,u,c,l,d,f,p,m,h,H,U,ee,pe,ue,de,fe,me,ge])',
                           '[_,G,te,u,c,l,d,f,p,m,h,H,U,ee,pe,ue,de,fe,me,ge,hmbLibrary,hmbHeaderNodeName])')
     source = replace_once(source, "ye=mIe(t,!!ve.backgroundColor,N);return(0,Z.jsxs)(`div`,",
@@ -27,8 +28,22 @@ def integrate_header(source, replace_once, *, artwork=False):
     return replace_once(source, 'nodeName:e})]})})]})};function xIe', 'nodeName:e})]})})]}))};function xIe')
 
 
-def integrate_header_0133(source, replace_once):
-    """Mount the same HMB header actions in the reviewed Editor 0.133 node renderer."""
+def integrate_header_0133(source, replace_once, *, editor_1350=False):
+    """Mount HMB header actions in the Editor 0.133 and 0.135 node renderers."""
+    if editor_1350:
+        replace_anchor = replace_once
+        symbols = {"Kt": "pt", "NBe": "lHe", "gT": "BD", "FBe": "dHe", "Wh": "Gh",
+                   "tke": "Wke", "HBe": "vHe", "Eh": "Dh", "VBe": "_He"}
+        pattern = re.compile(r"(?<![\w$])(" + "|".join(symbols) + r")(?![\w$])")
+
+        def translate(fragment):
+            fragment = fragment.replace("[v,K,re,", "[v,ne,K,").replace("style:W}),re?", "style:W}),K?")
+            fragment = fragment.replace("_e.map(e=>ye(e)),re?", "_e.map(e=>ye(e)),K?")
+            return pattern.sub(lambda match: symbols[match.group()], fragment)
+
+        def replace_once(source, old, new):
+            return replace_anchor(source, translate(old), translate(new))
+
     source = replace_once(
         source, "onDoubleClick:x,children:S,color:C})=>{let w=Kt()",
         "onDoubleClick:x,children:S,color:C,hmbLibrary})=>{const hmbHeaderNodeName=e,hmbHeaderHost=Y.useRef(null),"
@@ -37,15 +52,15 @@ def integrate_header_0133(source, replace_once):
     )
     source = replace_once(
         source, "let e=E.nodeHeaderItems||[`lock`,`run`,`startFlow`];return NBe.filter",
-        "let e=hmb130HeaderItems(t,hmbLibrary,E.nodeHeaderItems);return NBe.filter",
+        "let e=hmb130HeaderItems(t,hmbHeaderSlots?hmbLibrary:null,E.nodeHeaderItems);return NBe.filter",
     )
     source = replace_once(
-        source, "},[E.nodeHeaderItems,te]),ve=", "},[E.nodeHeaderItems,te,t,hmbLibrary]),ve=",
+        source, "},[E.nodeHeaderItems,te]),ve=", "},[E.nodeHeaderItems,te,t,hmbLibrary,hmbHeaderSlots]),ve=",
     )
     source = replace_once(
         source, "onClick:e=>{e.preventDefault(),e.stopPropagation(),h()},style:W,type:`button`,children:(0,Z.jsx)(gT",
         "onClick:event=>{event.preventDefault(),event.stopPropagation(),hmbLibrary===`HMB_GP_Production`?"
-        "hmb130RefreshConnections(hmbHeaderNodeName):h()},style:W,type:`button`,children:(0,Z.jsx)(gT",
+        "hmb130RefreshConnections(hmbHeaderNodeName,h):h()},style:W,type:`button`,children:(0,Z.jsx)(gT",
     )
     source = replace_once(
         source, "[v,K,re,d,l,u,f,p,m,h,g,U,W,G,he,fe,pe,me,ge,ve])",

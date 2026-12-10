@@ -1429,7 +1429,7 @@ def message(blocked: dict[str, list[str]]) -> str:
 
 def guard_request(engine: Any, request: Any) -> Any:
     kind = type(request).__name__
-    if kind not in _DESTRUCTIVE:
+    if kind not in _DESTRUCTIVE or getattr(engine, "_hmb_basic_editor", False):
         return None
     # The lifetime hook must not authorize normal dispatch if its re-entrant
     # companion was removed, replaced, or could not be verified. Standard-only
@@ -1465,6 +1465,7 @@ def guard_request(engine: Any, request: Any) -> Any:
     try:
         scope = _scope(engine, request)
         blocked = connected_targets(engine, scope)
+        from _hmb_connection_management import is_detached
         ungrouped = (_subflow_ungrouped(engine, scope)
                      if kind in {"DeleteNodeRequest", "ResetNodeToDefaultsRequest"} else {})
         if kind in {"DeleteFlowRequest", "ClearAllObjectStateRequest", "DeleteWorkflowRequest"}:
@@ -1473,7 +1474,8 @@ def guard_request(engine: Any, request: Any) -> Any:
                 return result_type(result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 워크플로 전체 전환은 편집기의 닫기를 사용하세요.")
         if kind == "DeleteNodeRequest":
             retained = _retained_nodes(engine)
-            known = {n: _library_kind(retained[n]) for n in scope if n in retained and _library_kind(retained[n])}
+            known = {n: _library_kind(retained[n]) for n in scope
+                     if n in retained and not is_detached(retained[n]) and _library_kind(retained[n])}
             fixed = [n for n, k in known.items() if k in _FIXED]
             if fixed:
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다. " + ", ".join(fixed))
@@ -1491,9 +1493,9 @@ def guard_request(engine: Any, request: Any) -> Any:
         hmb_reset = False
         if kind == "ResetNodeToDefaultsRequest":
             retained = _retained_nodes(engine)
-            if any(_library_kind(retained.get(name)) in _FIXED for name in scope):
+            if any(_library_kind(retained.get(name)) in _FIXED and not is_detached(retained[name]) for name in scope):
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다.")
-            hmb_reset = any(name in retained and _is_hmb(retained[name]) for name in scope)
+            hmb_reset = any(name in retained and _is_hmb(retained[name]) and not is_detached(retained[name]) for name in scope)
     except Exception:
         return result_type(result_details=(
             "[HMB_DELETE_CHECK_FAILED] 연결 상태를 확인하지 못해 삭제를 중단했습니다. "
@@ -1659,10 +1661,12 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                 plans = {}
                 refusal = ""
                 parents = {name: _parent(current, node) for name, node in retained.items()}
+                from _hmb_connection_management import is_detached
+
                 for name in sorted(hmb):
                     node = retained[name]
                     kind = _library_kind(node)
-                    if not kind:
+                    if not kind or is_detached(node):
                         continue
                     if kind in _FIXED:
                         refusal = "기본 라이브러리 " + name + "는 새로고침만 할 수 있습니다."

@@ -24,7 +24,6 @@ sys.path.insert(0, str(ROOT))
 
 async def scenario(engine, folder):
     import HMBVideoPickerLibrary as picker
-    from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import DeleteNodeRequest
     from griptape_nodes.retained_mode.events.flow_events import CreateFlowRequest
 
@@ -38,9 +37,7 @@ async def scenario(engine, folder):
 
     async def node():
         nonlocal flow
-        result = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name=f'PickerSnapshotPolling{len(created) + 1}'))
-        assert result.succeeded(), str(result.result_details)
-        workflow = engine.open_workflows.get(result.workflow_id)
+        workflow = engine.current_workflow()
         created_flow = engine.handle_request(CreateFlowRequest(parent_flow_name=None, flow_name=f'PollingCase{len(created) + 1}'))
         assert created_flow.succeeded(), str(created_flow.result_details)
         flow = engine.flow_manager.get_flow_by_name_in(workflow, created_flow.flow_name)
@@ -93,6 +90,43 @@ async def scenario(engine, folder):
     records = []
     try:
         current = await node()
+        current.emit_parameter_changes()
+        parameter = picker.WIDGET_STATE_PARAMETER
+        scope = {"channel_uuid": current._hmb_picker_publisher_uuid, "shot_uuid": "fixture-shot"}
+        before = copy.deepcopy(current.get_parameter_value(parameter))
+        with mock.patch.object(picker._shot_routing, "source_shot_status_fields",
+                return_value={"shot_edit_locks": [scope], "verified_shots": [scope]}), \
+                mock.patch.object(engine.event_manager, "put_event") as events:
+            current._hmb_shot_edit_locks_changed()
+            current._hmb_shot_edit_locks_changed()
+        changes = [call.args[0].wrapped_event.payload for call in events.call_args_list]
+        assert len(changes) == 1, changes
+        details = changes[0].element_details
+        assert details["name"] == parameter and "value" not in details
+        assert details["ui_options"]["picker_shot_status"]["shot_edit_locks"] == [scope]
+        assert current.get_parameter_value(parameter) == before
+        records.append(dict(case="shot_status_sends_options_only_once", media_value_unchanged=True))
+
+        class CountedRows(list):
+            visits = 0
+
+            def __iter__(self):
+                for row in super().__iter__():
+                    self.visits += 1
+                    yield row
+
+        shot_ids = [f"shot-{index}" for index in range(5)]
+        rows = CountedRows({"video_uid": f"v-{i}", "video_path": f"fixture-{i}.mov"} for i in range(120))
+        key_state = {"channel_uuid": scope["channel_uuid"], "videos": rows, "picker_shots": [
+            {"bound_shot_uuid": shot, "selected_video_uids": [f"v-{i}"]} for i, shot in enumerate(shot_ids)]}
+        scopes = [(scope["channel_uuid"], shot) for shot in shot_ids]
+        keys = current._hmb_source_shot_keys(key_state, scopes)
+        assert rows.visits == 120
+        rows[1]["video_path"] = "replacement.mov"
+        rows.visits = 0
+        different = current._hmb_source_shot_keys(key_state, scopes)
+        assert rows.visits == 120 and [scope for scope in scopes if keys[scope] != different[scope]] == [scopes[1]]
+        records.append(dict(case="five_picker_shot_receipts_share_one_index", media_rows_visited=rows.visits))
         probes = []
 
         def slow_prepare(state):
@@ -192,6 +226,7 @@ async def scenario(engine, folder):
 
 def main():
     from griptape_nodes.retained_mode.engine import engine_scope
+    from hmb_host_workflow import run_in_fixture_workflow
     with tempfile.TemporaryDirectory(prefix='hmb-picker-snapshot-polling-') as directory:
         folder = Path(directory)
         variables = {name: str(folder / name) for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'LOCALAPPDATA', 'APPDATA', 'GTN_CONFIG_WORKSPACE_DIRECTORY')}
@@ -199,7 +234,7 @@ def main():
             try:
                 logging.disable(logging.CRITICAL)
                 with engine_scope() as engine:
-                    records = asyncio.run(scenario(engine, folder))
+                    records = asyncio.run(run_in_fixture_workflow(engine, "PickerSnapshotPolling", scenario, folder))
             finally:
                 logging.shutdown()
     print('HMB_VIDEOPICKER_SNAPSHOT_POLLING_HOST=PASS ' + json.dumps(dict(cases=records, paid_calls=0, user_graph_requests=0), sort_keys=True))

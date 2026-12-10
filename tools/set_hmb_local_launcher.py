@@ -10,15 +10,16 @@ import re
 import runpy
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from xml.etree import ElementTree
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 PRODUCT = "HMB_GP_Production"
 RECEIPT = ".hmb-install-receipt.json"
 STABLE = "Start-HMB.cmd"
+RESET_UPDATE = "Reset-Desktop-Download.cmd"
 MARKER = b"@rem HMB approved Local release launcher\r\n"
 RUNNER = "verify_and_start.py"
 SPEC = "release.json"
@@ -27,6 +28,9 @@ REGISTRATION_HELPER = "hmb_library_registration.py"
 MANIFEST = f"{PRODUCT}/release-manifest.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RELEASE_VERSION = re.compile(r"\d+\.\d+\.\d+")
+STABLE_DOWNLOAD = re.compile(
+    r"ai\.griptape\.nodes\.desktop-(\d+\.\d+\.\d+)-win-x64-stable-(?:full|delta)\.nupkg(?:\.partial)?"
+)
 RECEIPT_INVENTORIES = ("runtime_files", "editor_support_files")
 DESKTOP_EXE = "griptape-nodes-desktop.exe"
 ENGINE = "resources/engine-bundle"
@@ -308,6 +312,79 @@ def verify_private_editor(binding, receipt, gold):
     return vendor / "current", (gold / EDITOR).parent
 
 
+def verify_updated_local_stock(binding: dict) -> Path:
+    """Use a newer Stable Desktop's own editor while its HMB overlay is reviewed."""
+    vendor = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop"
+    current = vendor / "current"
+    approved = binding.get("desktop_version", "")
+    active = desktop_version(current)
+    if (not RELEASE_VERSION.fullmatch(approved) or not RELEASE_VERSION.fullmatch(active)
+            or tuple(map(int, active.split("."))) <= tuple(map(int, approved.split(".")))):
+        raise ValueError("The installed Desktop is not a newer Stable version.")
+
+    package = vendor / "packages" / f"ai.griptape.nodes.desktop-{active}-win-x64-stable-full.nupkg"
+    if package.resolve() != package or not package.is_file() or current.resolve() != current:
+        raise ValueError("The newer Stable Desktop's local update package is unavailable.")
+    with ZipFile(package) as archive:
+        with archive.open(f"lib/app/{EDITOR}/index-editor.html") as stream:
+            entry = stream.read(1024 * 1024 + 1)
+        if len(entry) > 1024 * 1024:
+            raise ValueError("The stock editor entry is larger than expected.")
+        bundle = re.search(rb'\./assets/(index-[A-Za-z0-9_-]+\.js)', entry)
+        if bundle is None:
+            raise ValueError("The update package does not identify its stock editor bundle.")
+        bundle_path = f"{EDITOR}/assets/{bundle.group(1).decode('ascii')}"
+        for name in (*CANONICAL_FILES, "sq.version", VELOPACK_ADDON, bundle_path):
+            installed = current / name
+            if installed.resolve() != installed or not installed.is_file():
+                raise ValueError(f"The updated Desktop file is unavailable: {name}")
+            with archive.open(f"lib/app/{name}") as stock:
+                if file_digest(stock, "sha256").hexdigest() != digest(installed):
+                    raise ValueError(f"The installed Desktop differs from the Stable package: {name}")
+    return current
+
+
+def reset_local_update_downloads() -> dict:
+    """Move only newer Stable downloads aside so Desktop can fetch them again."""
+    _, selection, gold, interpreter, _ = reviewed_selection()
+    if selection.get("local_updates") is not True:
+        raise ValueError("Download reset is available on the Local update launcher.")
+    helper = approved_helper(selection["canonical_host"], gold, interpreter)
+    check_closed = runpy.run_path(str(helper))["ensure_desktop_closed"]
+    check_closed()
+    current = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop/current"
+    packages = current.parent / "packages"
+    active = desktop_version(current)
+    if not RELEASE_VERSION.fullmatch(active) or packages.resolve() != packages or current.resolve() != current:
+        raise ValueError("Cannot verify the installed Desktop and its download cache.")
+    installed = tuple(map(int, active.split(".")))
+    candidates = []
+    for path in sorted(packages.iterdir()) if packages.is_dir() else ():
+        match = STABLE_DOWNLOAD.fullmatch(path.name)
+        if match and tuple(map(int, match[1].split("."))) > installed:
+            if path.resolve() != path or not path.is_file():
+                raise ValueError(f"The cached download is not a regular file: {path.name}")
+            candidates.append(path)
+    if not candidates:
+        return {"installed_desktop": active, "reset_downloads": []}
+    backups = gold.parent.parent / "desktop-update-downloads"
+    if backups.resolve() != backups:
+        raise ValueError("The download backup directory is redirected.")
+    backups.mkdir(exist_ok=True)
+    backup = Path(mkdtemp(dir=backups, prefix="reset-"))
+    check_closed()
+    moved = []
+    try:
+        for path in candidates:
+            os.replace(path, backup / path.name)
+            moved.append(path)
+    except OSError:
+        for path in reversed(moved):
+            os.rename(backup / path.name, path)
+        raise
+    return {"installed_desktop": active, "reset_downloads": [path.name for path in moved], "backup": str(backup)}
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -411,18 +488,20 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
     else:
         env["GTN_DESKTOP_DISABLE_UPDATES"] = "1"
         env["GRIPTAPE_NODES_EDITOR_DIST"] = str(editor_dist or (current / EDITOR).parent)
+    # In Local, inherited working directories must stay outside the directory Velopack replaces.
+    working_dir = current.parent if local_updates else current
     if registration is None:
-        subprocess.Popen([str(current / DESKTOP_EXE)], cwd=current, env=env)
+        subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
         return 0
     library, manifest_sha, tools = registration
     try:
         with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
             if status["status"] == "cancelled":
                 return 0
-            subprocess.Popen([str(current / DESKTOP_EXE)], cwd=current, env=env)
+            subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
     except (OSError, ValueError, RuntimeError) as error:
         raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
-    if editor_dist is not None:
+    if editor_dist is not None or local_updates:
         verify_running_hmb_library(library, env)
     return 0
 
@@ -500,12 +579,11 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
         raise ValueError("The selected private launcher differs from its receipt.")
     if registration_helper is not None:
         checked_registration_helper(target, selection["library_registration_sha256"])
-    batch = MARKER + (
-        '@echo off\r\nsetlocal\r\n'
+    command = (
         f'"%~dp0hosts\\{gold.name}\\resources\\engine-bundle\\python\\python.exe" -I -B '
-        f'"%~dp0launchers\\{target.name}\\{RUNNER}"\r\n'
-        'if not errorlevel 1 exit /b 0\r\npause\r\nexit /b 1\r\n'
-    ).encode("ascii")
+        f'"%~dp0launchers\\{target.name}\\{RUNNER}"'
+    )
+    batch = MARKER + f"@echo off\r\nsetlocal\r\n{command}\r\nif not errorlevel 1 exit /b 0\r\npause\r\nexit /b 1\r\n".encode("ascii")
     with NamedTemporaryFile(dir=home, prefix=".select-", delete=False) as output:
         temporary = Path(output.name)
         output.write(batch)
@@ -513,6 +591,11 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
         os.replace(temporary, stable)
     finally:
         temporary.unlink(missing_ok=True)
+    if local_updates:
+        reset = home / RESET_UPDATE
+        if reset.resolve() != reset or reset.exists() and not reset.read_bytes().startswith(MARKER):
+            raise ValueError("The existing Desktop download reset command is not owned by HMB.")
+        reset.write_bytes(MARKER + f"@echo off\r\nsetlocal\r\n{command} --reset-update-download\r\npause\r\n".encode("ascii"))
     return stable
 
 
@@ -604,20 +687,25 @@ def run_selected(*, verify_only=False):
                 current, editor_dist = verify_private_editor(binding, receipt, gold)
             else:
                 current, editor_dist = verify_current_desktop(binding, receipt), None
-            registration = approved_registration(selection, receipt)
-            if not verify_only:
-                return launch_current(current, helper, editor_dist, local_updates=local_updates, registration=registration)
-            if registration is not None:
-                library, manifest_sha, tools = registration
-                try:
-                    status = tools["get_hmb_registration_status"](library, manifest_sha)
-                except (OSError, ValueError, RuntimeError) as error:
-                    raise LibraryRegistrationError(str(error)) from error
-                print(f"HMB library registration: {status['status']}.")
         except DesktopUpgradeRequired as error:
-            if local_updates:
-                raise LocalDesktopReviewRequired(str(error)) from error
-            raise
+            if not local_updates:
+                raise
+            try:
+                current = verify_updated_local_stock(binding)
+            except (BadZipFile, OSError, ValueError, KeyError) as stock_error:
+                raise LocalDesktopReviewRequired(f"{error}\n{stock_error}") from stock_error
+            editor_dist = None
+            print(f"Local Stable Desktop {desktop_version(current)} uses its official editor.")
+        registration = approved_registration(selection, receipt)
+        if not verify_only:
+            return launch_current(current, helper, editor_dist, local_updates=local_updates, registration=registration)
+        if registration is not None:
+            library, manifest_sha, tools = registration
+            try:
+                status = tools["get_hmb_registration_status"](library, manifest_sha)
+            except (OSError, ValueError, RuntimeError) as error:
+                raise LibraryRegistrationError(str(error)) from error
+            print(f"HMB library registration: {status['status']}.")
     if verify_only:
         print(f"Verified HMB Local {version}, launcher mode {selection.get('mode', 'pinned')}.")
         return 0
@@ -659,8 +747,12 @@ if __name__ == "__main__":
         actions = parser.add_mutually_exclusive_group()
         actions.add_argument("--verify-only", action="store_true")
         actions.add_argument("--restore-approved", action="store_true")
+        actions.add_argument("--reset-update-download", action="store_true")
         args = parser.parse_args()
         try:
+            if args.reset_update_download:
+                print(json.dumps(reset_local_update_downloads(), ensure_ascii=False))
+                sys.exit(0)
             if args.restore_approved:
                 recover_selected_desktop()
             sys.exit(run_interactive(verify_only=args.verify_only))

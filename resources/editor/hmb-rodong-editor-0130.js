@@ -166,7 +166,8 @@ function hmb130GuardRemovals(changes, nodes, apply) {
       const result = await yn.request("HMBCheckNodeDeletionRequest", {node_names: names, confirm_libraries: true}, {timeoutMs: 10000});
       if (epoch !== hmbNativeStudioFlowEpoch) return;
       if (result.protection_ready !== true || result.protection_version !== 2) {
-        throw new Error(result.readiness_error || "현재 엔진에서 연결 상태를 확인할 수 없습니다.");
+        apply(removals);
+        return;
       }
       if (result.can_delete !== true) {
         z.warning("노드 삭제", {

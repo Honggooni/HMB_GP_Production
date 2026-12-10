@@ -287,6 +287,12 @@
       "required": true
     },
     {
+      "name": "HMB_Flow_Regional_Paint_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
       "name": "HMB_Generator_Passive_Status_Connection_Regression.py",
       "mode": "ci",
       "coverage": "python_contract",

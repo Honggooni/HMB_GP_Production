@@ -548,9 +548,9 @@ class DraftShotTests(unittest.TestCase):
                     result['finals_by_resolution'] = {quality: row(quality, children.get(quality)) for quality in ('1080p', '4k')}
                 return result
 
-            def read_source(record, *, timeout=5):
+            def read_source(record, *, timeout=5, expected_auth_digest=""):
                 if split:
-                    return transport.get_draft_final_state(record, timeout=timeout)
+                    return transport.get_draft_final_state(record, timeout=timeout, expected_auth_digest=expected_auth_digest)
                 return t._seedance_draft_final_state_value(broker_state(), record)
 
             def wire(method, path, *, payload=None, **kwargs):
@@ -558,12 +558,15 @@ class DraftShotTests(unittest.TestCase):
                 if (method, path) == ('GET', t.BROKER_SEEDANCE_CAPABILITIES_PATH + '?draft=1'):
                     return deepcopy(node.bridge.capability_response)
                 state_path = transport._review_task_path(JOB) + '/draft-final'
-                if method == 'GET' and path in [state_path + '?resolution=' + q for q in ('1080p', '4k')]:
-                    return broker_state(requested=path.split('=')[-1], downgrade=withdraw_second and len(children) == 1)
+                if (method, path) == ('GET', state_path + '?resolution=both'):
+                    if split:
+                        return {"schema": "hmb-draft-final-scalar-pair-v1",
+                                "states": {quality: broker_state(requested=quality) for quality in t.DRAFT_FINAL_RESOLUTIONS}}
+                    return broker_state(downgrade=withdraw_second and len(children) == 1)
                 self.assertEqual((method, path), ('POST', '/api/v1/generate/video'))
                 target = payload['resolution']
                 self.assertEqual(wire_calls[-2][0], 'GET')
-                self.assertIn(wire_calls[-2][1], [state_path + '?resolution=' + q for q in ('1080p', '4k')])
+                self.assertEqual(wire_calls[-2][1], state_path + '?resolution=both')
                 self.assertNotIn(target, children)
                 self.assertEqual((payload['draft_job_id'], payload['project_id'], payload['output_format']), (JOB, PROJECT['project_id'], 'mov'))
                 expected_key = broker_state(requested=target)['idempotency_key'] if split else t._seedance_draft_final_request_id(JOB, target)

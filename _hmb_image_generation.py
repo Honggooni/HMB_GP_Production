@@ -7,6 +7,7 @@ after the server advertises this exact contract and its registered models.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace, field
 import hashlib
@@ -16,7 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 from urllib.parse import quote
 import urllib.error
 import urllib.request
@@ -34,6 +35,9 @@ NANO_BANANA_3_ID = "gemini-nano-banana-3"
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_IMAGE_PIXELS = 64 * 1024 * 1024
+MAX_NB3_8K_RESULT_BYTES = 192 * 1024 * 1024
+_MIN_NB3_8K_PIXELS = 63_000_000
+_RESULT_CHUNK_BYTES = 1024 * 1024
 MAX_PROMPT_LENGTH = 32768
 MAX_RESIZE_INPUT_BYTES = 4 * MAX_IMAGE_BYTES
 JOB_SUCCESS_STATUSES = frozenset({"succeeded"})
@@ -268,12 +272,22 @@ def _with_native_google_contract(model: ImageModelCapability, raw: dict[str, Any
     checked = {"output_formats": list(formats), "defaults": dict(defaults),
         "option_schema": serialize_option_schema(revision, options),
         "max_reference_image_bytes": per_image, "max_reference_bytes": combined, "max_result_images": results}
+    image_sizes = model.image_sizes
+    if model.model_id == NANO_BANANA_3_ID:
+        # Keep 8K behind a separate media contract that old 32 MiB clients ignore.
+        image_sizes = tuple(size for size in image_sizes if size != "8K")
+        large_outputs = native.get("large_output_sizes")
+        entry = large_outputs.get("8K") if isinstance(large_outputs, dict) else None
+        limit = entry.get("max_result_bytes") if isinstance(entry, dict) else None
+        if type(limit) is int and MAX_IMAGE_BYTES < limit <= MAX_NB3_8K_RESULT_BYTES:
+            image_sizes += ("8K",)
+            checked["large_output_sizes"] = {"8K": {"max_result_bytes": limit}}
     legacy = {name: deepcopy(raw[name]) for name in ("provider", "model_id", "display_name", "enabled", "credential_ready",
         "tasks", "aspect_ratios", "image_sizes", "output_formats", "max_reference_images", "max_reference_bytes")}
     for name in ("defaults", "option_schema"):
         if name in raw:
             legacy[name] = deepcopy(raw[name])
-    return replace(model, provider_request_contract=marker, output_formats=formats,
+    return replace(model, provider_request_contract=marker, output_formats=formats, image_sizes=image_sizes,
         option_schema_revision=revision, options=options, defaults=tuple(defaults.items()),
         max_reference_bytes=combined, max_reference_image_bytes=per_image, max_result_images=results,
         _native_contract_json=json.dumps(checked, ensure_ascii=False, allow_nan=False),
@@ -382,25 +396,23 @@ class SavedImage:
     sha256: str
 
 
-def validate_image_bytes(data: bytes, *, advertised_mime: str = "", advertised_sha256: str = "",
-                         max_bytes: int = MAX_IMAGE_BYTES) -> ValidatedImage:
-    if not isinstance(data, bytes) or not data or len(data) > min(max_bytes, MAX_IMAGE_BYTES):
-        _fail("Image is empty or exceeds the byte limit.", "IMAGE_LIMIT")
+def _decode_image(stream: BinaryIO, advertised_mime: str, *, min_pixels: int = 1) -> tuple[str, int, int]:
     if advertised_mime and advertised_mime not in _MIME_FORMATS:
         _fail("Image MIME type is unsupported.", "INVALID_IMAGE")
     try:
         from PIL import Image
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
+            with Image.open(stream) as image:
                 image_format, width, height = str(image.format).lower(), image.width, image.height
                 if image_format == "jpg":
                     image_format = "jpeg"
-                if (image_format not in _MIME_FORMATS.values() or width <= 0 or height <= 0
-                        or width * height > MAX_IMAGE_PIXELS or getattr(image, "n_frames", 1) != 1):
+                if (image_format not in _MIME_FORMATS.values() or not min_pixels <= width * height <= MAX_IMAGE_PIXELS
+                        or getattr(image, "n_frames", 1) != 1):
                     _fail("Image dimensions or format are unsupported.", "INVALID_IMAGE")
                 image.verify()
-            with Image.open(io.BytesIO(data)) as image:
+            stream.seek(0)
+            with Image.open(stream) as image:
                 image.load()
     except ImageGenerationError:
         raise
@@ -409,10 +421,22 @@ def validate_image_bytes(data: bytes, *, advertised_mime: str = "", advertised_s
     mime = next(key for key, value in _MIME_FORMATS.items() if value == image_format)
     if advertised_mime and advertised_mime != mime:
         _fail("Image bytes do not match their advertised MIME type.", "INVALID_IMAGE")
-    digest = hashlib.sha256(data).hexdigest()
+    return mime, width, height
+
+
+def _verify_checksum(digest: str, advertised_sha256: str) -> None:
     if advertised_sha256 and (re.fullmatch(r"[a-fA-F0-9]{64}", advertised_sha256) is None
                               or advertised_sha256.lower() != digest):
         _fail("Image checksum did not match the Broker result.", "INVALID_IMAGE")
+
+
+def validate_image_bytes(data: bytes, *, advertised_mime: str = "", advertised_sha256: str = "",
+                         max_bytes: int = MAX_IMAGE_BYTES) -> ValidatedImage:
+    if not isinstance(data, bytes) or not data or len(data) > min(max_bytes, MAX_IMAGE_BYTES):
+        _fail("Image is empty or exceeds the byte limit.", "IMAGE_LIMIT")
+    mime, width, height = _decode_image(io.BytesIO(data), advertised_mime)
+    digest = hashlib.sha256(data).hexdigest()
+    _verify_checksum(digest, advertised_sha256)
     return ValidatedImage(data, mime, width, height, digest)
 
 
@@ -626,15 +650,21 @@ def validate_job(raw: Any, *, expected_job_id: str = "", invocation: ImageInvoca
         ("provider", invocation.provider), ("model", invocation.model_id)
     )):
         _fail("Image result belongs to a different model.", "IMAGE_IDENTITY_MISMATCH")
-    if invocation and (contract := invocation.payload().get("provider_request_contract")):
-        if raw.get("provider_request_contract") != contract:
+    if invocation:
+        payload = invocation.payload()
+        if (contract := payload.get("provider_request_contract")) and raw.get("provider_request_contract") != contract:
             _fail("Image result belongs to a different provider contract.", "IMAGE_IDENTITY_MISMATCH")
+        if (invocation.provider == "google" and invocation.model_id == NANO_BANANA_3_ID
+                and payload["image_size"] == "8K"
+                and (raw.get("image_size") != "8K" or raw.get("ratio") != payload["ratio"])):
+            _fail("Image result belongs to a different resolution or aspect ratio.", "IMAGE_IDENTITY_MISMATCH")
     if raw["status"] in JOB_SUCCESS_STATUSES:
         results = raw.get("results", [raw.get("result")])
         if (not isinstance(results, list) or not 1 <= len(results) <= 128
                 or results[0] != raw.get("result")):
             _fail("Broker returned an invalid ordered image result list.")
         urls = set()
+        large_output = _is_nb3_8k_job(raw)
         for result in results:
             if not isinstance(result, dict) or not isinstance(result.get("url"), str) or result.get("mime_type") not in _MIME_FORMATS:
                 _fail("Broker did not return a supported image result.")
@@ -643,8 +673,10 @@ def validate_job(raw: Any, *, expected_job_id: str = "", invocation: ImageInvoca
             urls.add(result["url"])
             if result.get("sha256") and (not isinstance(result["sha256"], str) or re.fullmatch(r"[a-fA-F0-9]{64}", result["sha256"]) is None):
                 _fail("Broker image result checksum is invalid.")
-            if "results" in raw and not result.get("sha256"):
+            if ("results" in raw or large_output) and not result.get("sha256"):
                 _fail("Ordered image results require individual checksums.")
+            if large_output:
+                _verify_8k_metadata(result)
         text = raw.get("text", "")
         if not isinstance(text, str) or len(text) > 65536:
             _fail("Broker returned invalid image commentary.")
@@ -657,36 +689,77 @@ def _check_alive(is_alive: Callable[[], bool] | None) -> None:
         _fail("Image generation was cancelled locally; any accepted server Task is preserved.", "IMAGE_CANCELLED")
 
 
-def save_image_atomic(image: ValidatedImage, output_path: str | Path, *,
-                      is_alive: Callable[[], bool] | None = None) -> SavedImage:
-    """Publish a complete image without replacing any existing user file."""
+def _is_nb3_8k_job(job: dict[str, Any]) -> bool:
+    return (job.get("provider") == "google" and job.get("model") == NANO_BANANA_3_ID
+            and job.get("image_size") == "8K" and job.get("provider_request_contract") == GOOGLE_NATIVE_CONTRACT)
+
+
+def _verify_8k_metadata(result: dict[str, Any]) -> None:
+    size, width, height = (result.get(name) for name in ("bytes", "width", "height"))
+    if type(size) is not int or not 0 < size <= MAX_NB3_8K_RESULT_BYTES:
+        _fail("The 8K image result has an invalid output size.", "IMAGE_LIMIT")
+    if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
+            or not _MIN_NB3_8K_PIXELS <= width * height <= MAX_IMAGE_PIXELS):
+        _fail("The 8K image result has invalid dimensions.", "INVALID_IMAGE")
+
+
+def _large_result_checksum(source: BinaryIO, result: dict[str, Any], *,
+                           destination: BinaryIO | None = None, is_alive: Callable[[], bool] | None = None) -> str:
+    if not result.get("sha256"):
+        _fail("An 8K image result requires its Broker checksum.", "INVALID_IMAGE")
+    expected_size = result["bytes"]
+    digest = hashlib.sha256()
+    count = 0
+    while True:
+        _check_alive(is_alive)
+        block = source.read(min(_RESULT_CHUNK_BYTES, expected_size - count + 1))
+        if not block:
+            break
+        count += len(block)
+        if count > expected_size:
+            _fail("The 8K download exceeds its advertised size.", "IMAGE_LIMIT")
+        digest.update(block)
+        if destination is not None:
+            destination.write(block)
+    if count != expected_size:
+        _fail("The 8K download ended before its advertised size.", "IMAGE_DOWNLOAD_FAILED")
+    checksum = digest.hexdigest()
+    _verify_checksum(checksum, result["sha256"])
+    return checksum
+
+
+def _decode_8k_result(stream: BinaryIO, result: dict[str, Any]) -> tuple[str, int, int]:
+    stream.seek(0)
+    mime, width, height = _decode_image(stream, result["mime_type"], min_pixels=_MIN_NB3_8K_PIXELS)
+    if (width, height) != (result["width"], result["height"]):
+        _fail("The 8K image dimensions do not match the Broker result.", "INVALID_IMAGE")
+    return mime, width, height
+
+
+def validate_saved_result(path: Path, job: dict[str, Any], result_index: int, *, sha256: str = "") -> None:
+    result = job.get("results", [job["result"]])[result_index]
+    with path.open("rb") as stream:
+        if _is_nb3_8k_job(job):
+            _verify_8k_metadata(result)
+            _large_result_checksum(stream, result)
+            _decode_8k_result(stream, result)
+        else:
+            validate_image_bytes(stream.read(MAX_IMAGE_BYTES + 1), advertised_mime=result["mime_type"],
+                                 advertised_sha256=result.get("sha256") or sha256)
+
+
+def _output_destination(output_path: str | Path, mime: str) -> Path:
     destination = Path(output_path).expanduser()
-    if not destination.name or destination.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
-        destination = destination.with_suffix(_EXTENSIONS[image.mime_type])
-    acceptable = {".jpg", ".jpeg"} if image.mime_type == "image/jpeg" else {_EXTENSIONS[image.mime_type]}
-    if destination.suffix.lower() not in acceptable:
-        destination = destination.with_suffix(_EXTENSIONS[image.mime_type])
-    _check_alive(is_alive)
+    acceptable = {".jpg", ".jpeg"} if mime == "image/jpeg" else {_EXTENSIONS[mime]}
+    return destination if destination.suffix.lower() in acceptable else destination.with_suffix(_EXTENSIONS[mime])
+
+
+@contextmanager
+def _image_staging_file(destination: Path):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name("." + destination.name + "." + uuid4().hex + ".tmp")
     try:
-        with temporary.open("xb") as stream:
-            stream.write(image.data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        for index in range(10000):
-            _check_alive(is_alive)
-            candidate = destination if index == 0 else destination.with_name(f"{destination.stem}_v{index + 1:03d}{destination.suffix}")
-            try:
-                # Hard-link publication is atomic and refuses existing files on
-                # NTFS and POSIX; unlike replace(), user media is never replaced.
-                os.link(temporary, candidate)
-            except FileExistsError:
-                continue
-            except OSError as exc:
-                raise ImageGenerationError("Image could not be published atomically to this folder.", code="IMAGE_SAVE_FAILED") from exc
-            return SavedImage(candidate, image.mime_type, image.width, image.height, image.sha256)
-        _fail("Image output has too many existing numbered files.", "IMAGE_SAVE_FAILED")
+        yield temporary
     finally:
         try:
             temporary.unlink(missing_ok=True)
@@ -694,6 +767,35 @@ def save_image_atomic(image: ValidatedImage, output_path: str | Path, *,
             # A completed, validated image remains successful even if a
             # filesystem scanner temporarily holds the staging link open.
             pass
+
+
+def _publish_image_file(image: SavedImage, destination: Path, is_alive: Callable[[], bool] | None) -> SavedImage:
+    for index in range(10000):
+        _check_alive(is_alive)
+        candidate = destination if index == 0 else destination.with_name(f"{destination.stem}_v{index + 1:03d}{destination.suffix}")
+        try:
+            # Hard-link publication is atomic and refuses existing files.
+            os.link(image.path, candidate)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise ImageGenerationError("Image could not be published atomically to this folder.", code="IMAGE_SAVE_FAILED") from exc
+        return replace(image, path=candidate)
+    _fail("Image output has too many existing numbered files.", "IMAGE_SAVE_FAILED")
+
+
+def save_image_atomic(image: ValidatedImage, output_path: str | Path, *,
+                      is_alive: Callable[[], bool] | None = None) -> SavedImage:
+    """Publish a complete image without replacing any existing user file."""
+    destination = _output_destination(output_path, image.mime_type)
+    _check_alive(is_alive)
+    with _image_staging_file(destination) as temporary:
+        with temporary.open("xb") as stream:
+            stream.write(image.data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        staged = SavedImage(temporary, image.mime_type, image.width, image.height, image.sha256)
+        return _publish_image_file(staged, destination, is_alive)
 
 
 def _broker_auth_failure(exc: BaseException) -> bool:
@@ -821,6 +923,19 @@ class ImageGenerationBroker:
         return validate_job(raw, expected_job_id=job_id, invocation=invocation,
                             client_request_id=client_request_id, allow_client_lookup=lookup)
 
+    @staticmethod
+    def _save_8k_result(response: BinaryIO, result: dict[str, Any], output_path: str | Path,
+                        is_alive: Callable[[], bool] | None) -> SavedImage:
+        destination = _output_destination(output_path, result["mime_type"])
+        with _image_staging_file(destination) as temporary:
+            with temporary.open("x+b") as stream:
+                checksum = _large_result_checksum(response, result, destination=stream, is_alive=is_alive)
+                stream.flush()
+                _check_alive(is_alive)
+                mime, width, height = _decode_8k_result(stream, result)
+                os.fsync(stream.fileno())
+            return _publish_image_file(SavedImage(temporary, mime, width, height, checksum), destination, is_alive)
+
     def save_result(self, job: dict[str, Any], output_path: str | Path, *,
                     is_alive: Callable[[], bool] | None = None, result_index: int = 0) -> SavedImage:
         job = validate_job(job)
@@ -840,6 +955,8 @@ class ImageGenerationBroker:
             with self._bridge._opener.open(request, timeout=300) as response:
                 if not callable(getattr(response, "geturl", None)) or response.geturl() != url:
                     _fail("Broker image response changed its origin or path.", "IMAGE_RESULT_UNTRUSTED")
+                if _is_nb3_8k_job(job):
+                    return self._save_8k_result(response, result, output_path, is_alive)
                 raw = response.read(MAX_IMAGE_BYTES + 1)
         except ImageGenerationError:
             raise

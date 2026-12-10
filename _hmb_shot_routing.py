@@ -4398,8 +4398,18 @@ def clear_source_shot_check(node, channel, shot):
 
 def invalidate_changed_source_receipts(node, state):
     receipts = getattr(node, "_hmb_source_checks", {})
+    keys = _source_keys_for_receipts(node, state, receipts)
     _revoke_source_receipts(node, {scope: token for scope, token in receipts.items()
-                                   if node._hmb_source_shot_key(state, *scope) != token})
+                                   if keys.get(scope) != token})
+
+
+def _source_keys_for_receipts(node, state, receipts):
+    if not receipts:
+        return {}
+    batch = getattr(node, "_hmb_source_shot_keys", None)
+    if callable(batch) and len(receipts) > 1:
+        return batch(state, receipts)
+    return {scope: node._hmb_source_shot_key(state, *scope) for scope in receipts}
 
 
 def source_shot_status_fields(node, state, *, committed=False, require_render=False):
@@ -4407,8 +4417,9 @@ def source_shot_status_fields(node, state, *, committed=False, require_render=Fa
     markers = getattr(node, "_hmb_render_source_markers", {})
     checked = []
     outdated = {}
+    keys = _source_keys_for_receipts(node, state, receipts)
     for (channel, shot), token in receipts.items():
-        if node._hmb_source_shot_key(state, channel, shot) == token:
+        if keys.get((channel, shot)) == token:
             marker = markers.get((channel, shot))
             if not require_render or (marker is not None and marker[0] == token and marker[1].active):
                 checked.append({"channel_uuid": channel, "shot_uuid": shot})

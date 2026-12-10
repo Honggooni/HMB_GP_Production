@@ -53,7 +53,7 @@ except ImportError:
 import _hmb_broker_config as broker_config
 from _hmb_image_generation import (
     ImageGenerationBroker, ImageGenerationError, JOB_FAILURE_STATUSES,
-    JOB_PENDING_STATUSES, MAX_IMAGE_BYTES, prepare_invocation, validate_image_bytes,
+    JOB_PENDING_STATUSES, prepare_invocation, validate_saved_result,
     BUILTIN_IMAGE_MODEL_PROFILES, CAPABILITIES_SCHEMA, model_defaults, parse_capabilities,
     serialize_option_schema, serialize_option_spec,
     GOOGLE_NATIVE_CONTRACT, NANO_BANANA_21_ID, NANO_BANANA_3_ID, image_job_failure_message,
@@ -74,6 +74,19 @@ _NANO_BANANA_3_LABEL = "nano banana3"
 _SEEDREAM_55_KEY = "volcengine_ark/doubao-seedream-5-5-261028"
 _SEEDREAM_55_LABEL = "Seedream 5.5"
 _IMAGE_MODEL_KEYS = (_NANO_BANANA_3_KEY, _SEEDREAM_55_KEY)
+# Verified production choices for authoring when no live catalogue is loaded.
+# Saved catalogues can predate 8K. Run still validates against the live Broker.
+_OFFLINE_IMAGE_SETTINGS = {
+    _NANO_BANANA_3_KEY: {
+        "ratio": ("16:9", ("1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3",
+                          "4:5", "5:4", "8:1", "9:16", "16:9", "21:9")),
+        "image_size": ("1K", ("1K", "2K", "4K", "8K")),
+    },
+    _SEEDREAM_55_KEY: {
+        "ratio": ("16:9", ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9")),
+        "image_size": ("2K", ("1K", "1.5K", "2K")),
+    },
+}
 _IMAGE_TASKS = {"Auto": None, "Text to Image": "text-to-image", "Image to Image": "image-to-image"}
 _FIXED_MODEL_LABELS = {key: item.display_name for key, item in _BUILTIN_PROFILES.items()}
 _FIXED_MODEL_LABELS[f"google/{NANO_BANANA_21_ID}"] = "Nano Banana 2.1"
@@ -604,6 +617,8 @@ class HMBImageGeneration(SuccessFailureNode):
             raise ImageGenerationError("The saved image output path is invalid.")
         if raw.get("provider_request_contract", "") not in {"", GOOGLE_NATIVE_CONTRACT}:
             raise ImageGenerationError("The saved image provider contract is invalid.")
+        if raw.get("image_size", "") not in ("", "8K"):
+            raise ImageGenerationError("The saved image resolution is invalid.")
         if "result_count" in raw and (type(raw["result_count"]) is not int or not 1 <= raw["result_count"] <= 128):
             raise ImageGenerationError("The saved image result count is invalid.")
         entries = raw.get("saved_images", [])
@@ -730,9 +745,8 @@ class HMBImageGeneration(SuccessFailureNode):
         values = list(values)
         parameter = self.get_parameter_by_name(name)
         if self._choices[name].choices != values or parameter.ui_options.get("simple_dropdown") != values:
-            self._choices[name].choices = values
-            # Updating a trait's Python list alone does not notify the editor.
-            # Keep authored values, including saved future options, untouched.
+            # The setter updates the Options trait and compares the rendered
+            # choices before and after. Pre-mutating the trait hides the change.
             parameter.update_ui_options({"simple_dropdown": values, "allow_custom": True})
 
     def _model_profile(self, key: str) -> Any:
@@ -796,8 +810,11 @@ class HMBImageGeneration(SuccessFailureNode):
                 self.parameter_values[name] = deepcopy(value)
                 self.publish_update_to_parameter(name, deepcopy(value))
             else:
-                super().set_parameter_value(name, deepcopy(value), initial_setup=True,
-                    emit_change=not getattr(self, "_hydrating_model_settings", False))
+                super().set_parameter_value(name, deepcopy(value), initial_setup=True, emit_change=False)
+                if not getattr(self, "_hydrating_model_settings", False):
+                    # Initial setup bypasses hooks and emits no value event.
+                    # Queue the real value with the pending dropdown options.
+                    self.get_parameter_by_name(name).track_change("value", self.get_parameter_value(name))
 
     @staticmethod
     def _option_parameter_name(model_key: str, spec: Any) -> str:
@@ -899,33 +916,36 @@ class HMBImageGeneration(SuccessFailureNode):
         self._restoring_model_settings = True
         try:
             profile = self._model_profile(key)
+            available = {}
+            defaults = {}
+            if profile is not None:
+                available.update(task=profile.tasks, ratio=profile.aspect_ratios,
+                                 image_size=profile.image_sizes, output_format=profile.output_formats)
+                defaults.update(model_defaults(profile))
+            if self._advertised_model(self._capabilities, key) is None:
+                for name, (default, choices) in _OFFLINE_IMAGE_SETTINGS.get(key, {}).items():
+                    available[name] = choices
+                    defaults[name] = default
             fresh = key not in self._model_views
             view = self._model_views.setdefault(key, {"core": {}, "options": {}, "auto_image_resize": True})
+            core = view["core"]
             if fresh:
-                defaults = model_defaults(profile) if profile is not None else {}
-                available = {"task": profile.tasks, "ratio": profile.aspect_ratios,
-                    "image_size": profile.image_sizes, "output_format": profile.output_formats} if profile else {}
-                view["core"] = {name: defaults.get(name, self.get_parameter_value(name)
-                    if not available or self.get_parameter_value(name) in available[name] else available[name][0])
-                    for name in _CORE_SETTINGS}
-                if key in _IMAGE_MODEL_KEYS and profile is None:
-                    view["core"].update(ratio="", image_size="", output_format="png")
+                for name in _CORE_SETTINGS:
+                    choices = available.get(name, ())
+                    current = self.get_parameter_value(name)
+                    core[name] = defaults.get(name, current if not choices or current in choices else choices[0])
+                if profile is None and key in _IMAGE_MODEL_KEYS:
+                    core["output_format"] = "png"
             if profile is not None:
-                for name, values in (("task", profile.tasks), ("ratio", profile.aspect_ratios),
-                                     ("image_size", profile.image_sizes), ("output_format", profile.output_formats)):
-                    self._set_choices(name, values)
-            if key in _IMAGE_MODEL_KEYS:
-                core = view["core"]
-                if profile is None:
-                    self._set_choices("ratio", [])
-                    self._set_choices("image_size", [])
-                else:
-                    defaults = model_defaults(profile)
-                    for name, choices in (("ratio", profile.aspect_ratios), ("image_size", profile.image_sizes)):
-                        if not core.get(name):
-                            core[name] = defaults.get(name, choices[0])
-                if key == _SEEDREAM_55_KEY:
-                    self._set_choices("output_format", ["png"])
+                self._set_choices("task", profile.tasks)
+                self._set_choices("output_format", profile.output_formats)
+            for name in ("ratio", "image_size"):
+                choices = available.get(name, ())
+                self._set_choices(name, choices)
+                if choices and key in _IMAGE_MODEL_KEYS and core.get(name) not in choices:
+                    core[name] = defaults.get(name, choices[0])
+            if key == _SEEDREAM_55_KEY:
+                self._set_choices("output_format", ["png"])
             for name, value in view.get("core", {}).items():
                 self._write_ui_value(name, value)
             self._write_ui_value("auto_image_resize", view.get("auto_image_resize", True))
@@ -1505,13 +1525,15 @@ class HMBImageGeneration(SuccessFailureNode):
         defaults = model_defaults(model)
         inputs.update(output_format=output, ratio=inputs["ratio"] or defaults.get("ratio", model.aspect_ratios[0]),
             image_size=inputs["image_size"] or defaults.get("image_size", model.image_sizes[0]))
+        if key == _NANO_BANANA_3_KEY and inputs["image_size"] == "8K" and "8K" not in model.image_sizes:
+            raise ImageGenerationError("현재 브로커에서 nano banana3의 8K를 사용할 수 없습니다. "
+                "해상도 목록에서 지원되는 값을 선택하세요.", code="IMAGE_OPTION_UNSUPPORTED")
         if output == "native":
             inputs["provider_request_contract"] = GOOGLE_NATIVE_CONTRACT
         return inputs
 
     @staticmethod
     def _cached_image(checkpoint: dict[str, Any], job: dict[str, Any], result_index: int = 0) -> Path | None:
-        results = job.get("results", [job["result"]])
         entry = next((item for item in checkpoint.get("saved_images", [])
             if isinstance(item, dict) and item.get("index") == result_index), None)
         if entry is None and result_index == checkpoint.get("saved_index", 0):
@@ -1522,11 +1544,9 @@ class HMBImageGeneration(SuccessFailureNode):
         if not isinstance(path, str) or not path or len(path) > 4096:
             return None
         try:
-            with Path(path).open("rb") as stream:
-                raw = stream.read(MAX_IMAGE_BYTES + 1)
-            validate_image_bytes(raw, advertised_mime=results[result_index]["mime_type"],
-                advertised_sha256=results[result_index].get("sha256") or entry.get("sha256", ""))
-            return Path(path)
+            saved = Path(path)
+            validate_saved_result(saved, job, result_index, sha256=entry.get("sha256", ""))
+            return saved
         except (OSError, ValueError, ImageGenerationError):
             return None
 
@@ -1540,6 +1560,8 @@ class HMBImageGeneration(SuccessFailureNode):
             raise ImageGenerationError("The retrieved image Task ID does not match.")
         if (contract := checkpoint.get("provider_request_contract")) and job.get("provider_request_contract") != contract:
             raise ImageGenerationError("The retrieved image provider contract does not match.")
+        if checkpoint.get("image_size") == "8K" and job.get("image_size") != "8K":
+            raise ImageGenerationError("The retrieved image resolution does not match.")
 
     async def _save_completed_images(self, broker: Any, checkpoint: dict[str, Any],
                                      job: dict[str, Any], operation: _ImageOperation) -> None:
@@ -1687,6 +1709,8 @@ class HMBImageGeneration(SuccessFailureNode):
                     "status": "submitting", "output_path": output}
                 if invocation.payload().get("provider_request_contract"):
                     checkpoint["provider_request_contract"] = invocation.payload()["provider_request_contract"]
+                if frozen_inputs["image_size"] == "8K":
+                    checkpoint["image_size"] = "8K"
                 if getattr(caps, "_queue_admission", None) is not None:
                     checkpoint["queue_only_headers"] = json.loads(invocation._queue_headers_json)
                 self._store_checkpoint(checkpoint, operation)

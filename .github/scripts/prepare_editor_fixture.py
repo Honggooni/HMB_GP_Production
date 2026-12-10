@@ -12,6 +12,8 @@ from restore_rodong_local_editor import editor_profile
 def prepare(wheel: Path, target: Path, version: str, bundle: str) -> None:
     target.mkdir(parents=True, exist_ok=False)
     prefix = "griptape_nodes_editor_dist/editor/"
+    if wheel.suffix == ".nupkg":
+        prefix = "lib/app/resources/engine-bundle/python/Lib/site-packages/" + prefix
     with ZipFile(wheel) as archive:
         for member in archive.infolist():
             if member.filename.startswith(prefix) and not member.is_dir():

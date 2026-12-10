@@ -2810,6 +2810,11 @@ class HMBAgentLibrary(_BaseAgent):
     def _hmb_native_only_enabled(self):
         return getattr(self, "_hmb_explicit_only", False) is True
 
+    def _hmb_uses_native_execution(self):
+        from _hmb_connection_management import uses_native_controls
+
+        return self._hmb_native_only_enabled() or uses_native_controls(self)
+
     def _hmb_shot_manager_paused_for(self, *, channel_uuid, shot_uuid):
         return bool(getattr(self, "_hmb_manual_rebind", {}).get("required"))
 
@@ -4698,7 +4703,7 @@ class HMBAgentLibrary(_BaseAgent):
                 gate.release()
 
     async def aprocess(self) -> None:
-        if self._hmb_native_only_enabled():
+        if self._hmb_uses_native_execution():
             gate = await _acquire_agent_execution_gate(self)
             try:
                 await self._hmb_aprocess_native_only()
@@ -7426,8 +7431,10 @@ class HMBAgentLibrary(_BaseAgent):
         """Run the native Agent for a verified, registered Prompt Shot."""
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
-        if self._hmb_native_only_enabled():
-            self._hmb_runtime_output_language = self._hmb_selected_output_language()
+        if self._hmb_uses_native_execution():
+            from _hmb_connection_management import uses_native_controls
+
+            self._hmb_runtime_output_language = "" if uses_native_controls(self) else self._hmb_selected_output_language()
             try:
                 return (yield from super().process())
             finally:
