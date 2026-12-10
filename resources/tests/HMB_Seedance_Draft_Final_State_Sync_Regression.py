@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest import mock
 import urllib.error
@@ -173,6 +173,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             _set_status_results=mock.Mock(),
             get_parameter_value=lambda _name: "",
         )
+        node._selected_model_is_seedance = MethodType(t.HMBSeedanceGeneration._selected_model_is_seedance, node)
         with mock.patch.object(t._my_box_node, "is_selected", return_value=True):
             asyncio.run(t.HMBSeedanceGeneration._aprocess_impl(node))
             private.run.assert_not_awaited()
