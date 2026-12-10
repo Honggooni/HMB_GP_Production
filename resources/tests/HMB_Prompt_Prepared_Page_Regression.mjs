@@ -30,7 +30,7 @@ for (const [name, probe] of [
   source = source.replace(declaration, `${declaration}\nif (globalThis.__pageProbe) { globalThis.__pageProbe.${name}++; ${name === 'normalize' ? 'globalThis.__pageStacks.push(new Error().stack);' : ''} }`);
 }
 for (const [name, declaration] of [
-  ['status', 'export function hmbApplyPromptShotRunState(container, channel, options = {}) {'],
+  ['status', 'export function hmbApplyPromptShotRunState(container, channel, options = {}, previousStatus = null) {'],
   ['disabled', 'function hmbApplyPromptDisabledFeedback(container, disabled) {'],
 ]) {
   assert.ok(source.includes(declaration));
@@ -420,13 +420,13 @@ try {
       const tab = host.querySelector(`[data-prompt-shot="${shots[4].shot_uuid}"]`);
       const prior = active();
       const beforeLock = publications;
-      const status = (revision, locks) => ({
+      const status = (revision, locks, completed = []) => ({
         ...props(latest), value: JSON.stringify({ schema: 'hmb-prompt-shot-status',
-          status: { shot_status_revision: revision, shot_edit_locks: locks, completed_prompt_shots: [] },
+          status: { shot_status_revision: revision, shot_edit_locks: locks, completed_prompt_shots: completed },
           document: latest }),
       });
       tab.click();
-      controller.update(status(9, [{ channel_uuid: channel, shot_uuid: shots[4].shot_uuid }]));
+      controller.update(status(2, [{ channel_uuid: channel, shot_uuid: shots[4].shot_uuid }]));
       await frames(); await frames();
       if (active() !== prior || publications !== beforeLock) throw Error('A queued Shot passed a newly received lock');
       tab.click();
@@ -434,6 +434,32 @@ try {
       if (active() !== shots[4].shot_uuid || !host.querySelector(`[data-text-key="${key}"]`).inert) {
         throw Error('An explicitly selected locked Shot lost its read-only editor');
       }
+      const currentEditor=host.querySelector('.prompt-shot-content');
+      const lockedField=currentEditor.querySelector(`[data-text-key="${key}"]`);
+      const activeLock={channel_uuid:channel,shot_uuid:shots[4].shot_uuid};
+      const otherLock={channel_uuid:channel,shot_uuid:shots[0].shot_uuid};
+      const otherTab=host.querySelector(`[data-prompt-shot="${otherLock.shot_uuid}"]`);
+      const otherCheck=channel+'/'+otherLock.shot_uuid;
+      const nativeQuery=currentEditor.querySelectorAll;
+      let controlScans=0;
+      currentEditor.querySelectorAll=function(selector){
+        if(selector==='input,select,textarea,button,[contenteditable=true]'||selector==='[data-hmb-shot-inert]')controlScans++;
+        return nativeQuery.call(this,selector);
+      };
+      const beforeStatus=publications;
+      try {
+        controller.update(status(3,[activeLock,otherLock],[otherCheck]));
+        if (!otherTab.hasAttribute('data-render-locked') || !otherTab.hasAttribute('data-stage-completed')) throw Error('Another Shot did not receive its lock and completion.');
+        controller.update(status(4,[activeLock,otherLock]));
+        controller.update(status(3,[]));
+        if (controlScans || otherTab.hasAttribute('data-stage-completed') || !lockedField.inert) throw Error('An unrelated or older receipt touched the locked visible editor.');
+        const foreignLock={...activeLock,channel_uuid:'33333333-3333-4333-8333-333333333333'};
+        controller.update(status(5,[foreignLock,otherLock]));
+        if(controlScans!==1 || lockedField.inert)throw Error('Same shot ID in another channel prevented a real unlock.');
+        controller.update(status(6,[activeLock]));
+        if(controlScans!==2 || !lockedField.inert || otherTab.hasAttribute('data-render-locked'))throw Error('Missing real relock or other Shot release.');
+        if(publications!==beforeStatus || !currentEditor.isConnected)throw Error('A status receipt republished or replaced the current editor.');
+      } finally {delete currentEditor.querySelectorAll;}
       controller.update(status(10, []));
       const visibleEditor = host.querySelector('.prompt-shot-content');
       const replayField = host.querySelector(`[data-text-key="${key}"]`);

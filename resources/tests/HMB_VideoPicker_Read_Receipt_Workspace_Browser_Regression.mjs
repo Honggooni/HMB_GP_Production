@@ -152,6 +152,21 @@ try{
   });
   assert.ok(badgeTargets.count>0);
   assert.equal(badgeTargets.unrelated,0,"A badge-only update must not touch the other Shot or the media panel");
+  const otherShotLockUpdates=await page.evaluate(()=>{
+    const other=initialPickerState.picker_shots[1];
+    const scope={channel_uuid:firstScope.channel_uuid,shot_uuid:other.bound_shot_uuid};
+    const row=document.querySelector('[data-picker-shot-row="'+other.workspace_uuid+'"]');
+    const observer=new MutationObserver(()=>{});
+    observer.observe(row,{attributes:true,attributeFilter:['data-render-locked']});
+    try {
+      return [true,false].map((locked,index)=>{
+        controller.update({...props(initialPickerState),ui_options:{picker_shot_status:{...leasePacket,
+          shot_edit_locks:locked?[firstScope,scope]:[firstScope],picker_shot_status_revision:5+index}}});
+        return [observer.takeRecords().length,row.dataset.renderLocked,row.querySelector('[data-picker-shot-load]').disabled];
+      });
+    } finally {observer.disconnect();}
+  });
+  assert.deepEqual(otherShotLockUpdates,[[1,'true',true],[1,'false',false]],'Apply each other-shot lock transition once');
   assert.match(await firstRow.innerText(),/로동중\.\.\. 수정불가/);
   assert.equal(await firstRow.locator('[data-picker-shot-load]').isDisabled(),true);
   await page.evaluate(()=>controller.update(props({...initialPickerState,state_revision:10})));

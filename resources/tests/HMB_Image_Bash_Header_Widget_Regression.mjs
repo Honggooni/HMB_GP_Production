@@ -84,6 +84,31 @@ try {
  assert.equal(await page.locator('#injected').count(),0);assert.equal(await page.evaluate(()=>Boolean(window.injection)),false);
  assert.equal(await select.locator('option').count(),3);
  assert.equal(await select.inputValue(),'Library A');
+ const sourceLayout = await page.evaluate(()=>{
+   const node=document.getElementById('node'),header=node.querySelector('[data-hmb-image-bash-header]');
+   const select=header.querySelector('[data-bash-source]'),mark=header.querySelector('.hmb-image-bash-header__mark');
+   const originalStyle=node.getAttribute('style'), rows=[];
+   try {
+     for(const width of [800,440,360,300,800]){
+       node.style.width=width+'px';
+       const box=header.getBoundingClientRect(),field=select.getBoundingClientRect(),style=getComputedStyle(select);
+       const metrics=document.createElement('canvas').getContext('2d');
+       metrics.font=style.font;
+       const usable=field.width-['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth']
+         .reduce((sum,key)=>sum+parseFloat(style[key]),0);
+       rows.push({width,headerHeight:box.height,fieldWidth:field.width,fullLabel:usable>=metrics.measureText(select.options[0].textContent).width,
+         fieldInBounds:field.left>=box.left&&field.right<=box.right,markVisible:getComputedStyle(mark).display!=='none'});
+     }
+   } finally {node.setAttribute('style',originalStyle);}
+   return rows;
+ });
+ for(const row of sourceLayout){
+   assert.equal(row.headerHeight,64);
+   assert.ok(row.fullLabel&&row.fieldInBounds,'The complete bind label fits the stock widget at '+row.width+'px');
+   assert.equal(row.markVisible,row.width>520);
+ }
+ assert.equal(sourceLayout[0].fieldWidth,230);
+ assert.deepEqual(sourceLayout.at(-1),sourceLayout[0],'Widening restores the default header geometry');
  await select.evaluate(element=>{
   window.nativeSelectWrites={value:0,disabled:0};
   for(const key of ['value','disabled']){

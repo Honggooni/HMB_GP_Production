@@ -17089,6 +17089,7 @@ function hmbNativeUiImplementation(container, props) {
     latestRawPickerValue = nextRawValue;
     const previousStatus = container.__hmbPickerShotStatus;
     nextProps = hmbPickerShotStatusProps(container, nextProps || {}, latestPickerBackendRevision);
+    let paintPendingShotLocks;
     // An ACK belongs to the raw backend receipt, not the protected media
     // projection below (which may keep state_writer="widget" for a newer
     // selection in another Shot). Consume only this runtime's receipt.
@@ -17107,15 +17108,18 @@ function hmbNativeUiImplementation(container, props) {
           }
           const currentStatus = container.__hmbPickerShotStatus;
           const statusOnly = sameValue && previousStatus?.revision !== currentStatus?.revision
-            && props.disabled === nextProps.disabled
-            && JSON.stringify(live.shot_edit_locks) === JSON.stringify(view.shot_edit_locks);
-          if (statusOnly) {
+            && props.disabled === nextProps.disabled;
+          if (statusOnly && JSON.stringify(live.shot_edit_locks) === JSON.stringify(view.shot_edit_locks)) {
             if (container.__hmbAuthoritativePickerState) Object.assign(container.__hmbAuthoritativePickerState, view);
             hmbPatchPickerVerifiedBadges(container, live, {...live,...view});
             props = nextProps;
             return;
           }
-          hmbPatchVideoPickerShotWorkspace(container,{...live,...view},TEXT[live.language] || TEXT.ko);
+          const paintLocks = () => hmbPatchVideoPickerShotWorkspace(container,{...live,...view},TEXT[live.language] || TEXT.ko);
+          // The ordinary regional update applies the new locks with the current
+          // interaction state. Paint here only if that update is bypassed.
+          if (statusOnly) paintPendingShotLocks = paintLocks;
+          else paintLocks();
         }
       }
       hmbReconcilePickerCommandAcknowledgements(container, receipt);
@@ -17129,7 +17133,10 @@ function hmbNativeUiImplementation(container, props) {
           && ["", "READY", "EMPTY"].includes(clean(receipt.status)) && !clean(receipt.operation_kind)
           && !hmbPickerHasActiveScene(receipt);
         if (revision < latestPickerBackendRevision && blankScene
-          && hmbPickerHasActiveScene(currentWidgetState(false))) return;
+          && hmbPickerHasActiveScene(currentWidgetState(false))) {
+          paintPendingShotLocks?.();
+          return;
+        }
         latestPickerBackendRevision = Math.max(latestPickerBackendRevision, revision);
       }
     }
@@ -17159,6 +17166,7 @@ function hmbNativeUiImplementation(container, props) {
       // suppressMatchingEcho means the optimistic DOM already represents this
       // exact functional value. Accept transport metadata/revision only; a
       // second cards/log/media patch is redundant and causes visible blinking.
+      paintPendingShotLocks?.();
       acceptMatchingPickerStateEchoWithoutDom(nextProps || {});
       return;
     }

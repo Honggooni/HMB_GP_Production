@@ -191,6 +191,38 @@ try{
   assert.deepEqual(selectionCatalog,{schema:'hmb-image-asset-edit-v1',scan:9,title:'Newest catalog',selected:true,writes:1});
   assert.deepEqual(registrationCatalog,{schema:'hmb-image-asset-edit-v1',scan:9,draft:'Keep this registration draft',writes:1});
   await page.evaluate(state=>window.boot(state),state);
+  const toolbarSizes=await page.evaluate(()=>{
+    const node=document.querySelector('.react-flow__node'),original=node.style.width;
+    const toolbar=node.querySelector('.toolbar'),search=toolbar.querySelector('[data-search]');
+    const filter=toolbar.querySelector('.filter-chip'),status=toolbar.querySelector('.toolbar-status');
+    const samples=[];
+    try{
+      for(const width of [1220,900,450,390,360,300,1220]){
+        node.style.width=width+'px';
+        const field=search.getBoundingClientRect(),box=toolbar.getBoundingClientRect();
+        const controls=[...toolbar.children].map(element=>element.getBoundingClientRect());
+        const headerButtons=['[data-project-set]','[data-project-reload]'].map(selector=>{
+          const button=node.querySelector(selector),rect=button.getBoundingClientRect();
+          const center=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+          return {width:rect.width,height:rect.height,hit:button.contains(center)};
+        });
+        samples.push({width,search:field.width,fit:controls.every(r=>r.left>=box.left&&r.right<=box.right+1),
+          headerButtons,projectWidth:node.querySelector('[data-project-select]').getBoundingClientRect().width,
+          secondRow:status.getBoundingClientRect().top>=field.bottom&&filter.getBoundingClientRect().top>=field.bottom,
+          toolbarHeight:box.height});
+      }
+    }finally{node.style.width=original;}
+    return samples;
+  });
+  for(const sample of toolbarSizes){
+    assert.ok(sample.fit&&sample.search>110,'Narrow ImageAsset must retain a usable search and visible filters at '+sample.width+'px');
+    assert.equal(sample.secondRow,sample.width<=450);
+    assert.ok(sample.projectWidth>=90,'The current project needs a legible selection at '+sample.width+'px');
+    for(const button of sample.headerButtons){
+      assert.deepEqual(button,{width:31,height:31,hit:true},'Project settings and refresh need full click targets at '+sample.width+'px');
+    }
+  }
+  assert.deepEqual(toolbarSizes[0],toolbarSizes.at(-1),'Widening restores the original toolbar');
   assert.equal(await page.locator('[data-asset-key]').count(),0);
   assert.equal(await page.locator('[data-folder-prompt]').count(),1);
   assert.equal(await page.evaluate(()=>window.root.__hmbImageAssetLatestState.assets.length),5000);

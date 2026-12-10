@@ -7479,7 +7479,7 @@ function hmbPromptShotStatusChanged(previous, next) {
     || !same(previous.completed_prompt_shots, next.completed_prompt_shots, (before, after) => before === after);
 }
 
-export function hmbApplyPromptShotRunState(container, channel, options = {}) {
+export function hmbApplyPromptShotRunState(container, channel, options = {}, previousStatus = null) {
   const locks = new Set((options.shot_edit_locks || []).filter(item => item.channel_uuid === channel).map(item => item.shot_uuid));
   const complete = new Set(options.completed_prompt_shots || []);
   for (const tab of container.querySelectorAll("[data-prompt-shot]")) {
@@ -7506,7 +7506,14 @@ export function hmbApplyPromptShotRunState(container, channel, options = {}) {
     } else label?.remove();
   }
   for (const editor of container.querySelectorAll(".prompt-shot-content")) {
-    const locked = locks.has(editor.getAttribute("data-shot-editor"));
+    const shot = editor.getAttribute("data-shot-editor");
+    const locked = locks.has(shot);
+    if (previousStatus) {
+      // A status-only receipt reuses the same editor. A new or reattached
+      // editor goes through the full control pass even if its lock is unchanged.
+      const wasLocked = (previousStatus.shot_edit_locks || []).some(item => item.channel_uuid === channel && item.shot_uuid === shot);
+      if (wasLocked === locked && editor.hasAttribute("data-render-locked") === locked) continue;
+    }
     editor.toggleAttribute("data-render-locked", locked);
     for (const el of editor.querySelectorAll(locked ? "input,select,textarea,button,[contenteditable=true]" : "[data-hmb-shot-inert]")) {
       if (locked && !el.inert) {
@@ -9820,8 +9827,8 @@ function hmbNativeUiImplementation(container, props) {
         hmbFlushImmediateStateCommit(container, props, state);
       }
     });
-  const applyShotRunState = () => {
-    hmbApplyPromptShotRunState(container, state.shot?.channel_uuid, shotRunOptions);
+  const applyShotRunState = (previousStatus = null) => {
+    hmbApplyPromptShotRunState(container, state.shot?.channel_uuid, shotRunOptions, previousStatus);
     expandedEditors.refresh();
   };
   hmbRememberPromptRevisionState(container, state, state.disabled, false);
@@ -11600,11 +11607,12 @@ function hmbNativeUiImplementation(container, props) {
     const status = readPromptShotStatus(nextProps.value);
     const nextOptions = status?.options || nextProps.ui_options || {};
     if ((nextOptions.shot_status_revision || 0) >= (shotRunOptions.shot_status_revision || 0)) {
-      const statusChanged = hmbPromptShotStatusChanged(shotRunOptions, nextOptions);
+      const previousOptions = shotRunOptions;
+      const statusChanged = hmbPromptShotStatusChanged(previousOptions, nextOptions);
       shotRunOptions = nextOptions;
       // Host replays frequently allocate fresh arrays with the same lock and
       // completion state. Retain the newer watermark without touching controls.
-      if (statusChanged) applyShotRunState();
+      if (statusChanged) applyShotRunState(status ? previousOptions : null);
     }
     if (status) return;
     const value = nextProps.value;

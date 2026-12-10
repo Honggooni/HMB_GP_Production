@@ -85,7 +85,15 @@ export function hmbRenderImageBashHeader(input = {}) {
 .hmb-image-bash-header__remote{flex:0 0 auto;color:#a7b3c6;font-size:8px;font-weight:850;letter-spacing:.08em}
 .react-flow__edge[${IMAGE_EDGE}="true"] .react-flow__edge-path{stroke:#ef4444!important}
 .react-flow__edge[${CONTEXT_EDGE}="true"]{display:none!important}
-@container(max-width:520px){.hmb-image-bash-header__row{gap:7px;padding:8px}.hmb-image-bash-header__source{flex-basis:140px;width:140px}.hmb-image-bash-header__count{padding:5px}.hmb-image-bash-header__identity{min-width:95px}.hmb-image-bash-header__title{font-size:12px}.hmb-image-bash-header__mark{display:none}}
+.hmb-image-bash-header{container-type:inline-size}
+@container(max-width:520px){
+  .hmb-image-bash-header__row{gap:7px;padding:8px}
+  .hmb-image-bash-header__source{flex:0 1 152px;width:152px;padding:0 18px 0 6px}
+  .hmb-image-bash-header__count{padding:5px}
+  .hmb-image-bash-header__identity{min-width:0}
+  .hmb-image-bash-header__title{font-size:12px;overflow:hidden;text-overflow:ellipsis}
+  .hmb-image-bash-header__mark{display:none}
+}
 .hmb-image-bash-header [data-hmb-native-identity],.hmb-image-bash-header [data-hmb-native-actions]{display:none;min-width:0}
 .hmb-image-bash-header[data-hmb-native-header=active]{border:0;border-radius:0;overflow:visible}
 .hmb-image-bash-header[data-hmb-native-header=active] :is(.hmb-image-bash-header__mark,.hmb-image-bash-header__title){display:none}

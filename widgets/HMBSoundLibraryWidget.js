@@ -724,7 +724,24 @@ function hmbSoundImplementation(container, props = {}) {
       }else{ui.folder=folder;paint();}
       return;
     }
-    if(button.hasAttribute("data-role-filter")){ui.role=ui.role===button.dataset.roleFilter?"":button.dataset.roleFilter;if(!Object.hasOwn(state,"catalog_folder"))ui.folder="";ui.limit=80;paint();return;}
+    if(button.hasAttribute("data-role-filter")){
+      const panel=root();
+      ui.role=ui.role===button.dataset.roleFilter?"":button.dataset.roleFilter;
+      panel.querySelector("[data-role-filter].active")?.classList.remove("active");
+      button.classList.toggle("active",Boolean(ui.role));
+      if(ui.folder&&!Object.hasOwn(state,"catalog_folder")){
+        ui.folder="";
+        const previousFolder=panel.querySelector("[data-folder].active");
+        previousFolder?.classList.remove("active");
+        previousFolder?.setAttribute("aria-pressed","false");
+        const allFolders=panel.querySelector('[data-folder=""]');
+        allFolders?.classList.add("active");
+        allFolders?.setAttribute("aria-pressed","true");
+      }
+      ui.limit=80;
+      paintSearchResults();
+      return;
+    }
     if(button.hasAttribute("data-more")){ui.limit+=80;paint();return;}
     if(button.hasAttribute("data-shot")){if(button.dataset.shot!==state.shot.shot_uuid)command("shot",{shot_uuid:button.dataset.shot});return;}
     if(button.dataset.action){command(button.dataset.action,button.dataset.action==="refresh"?{project_id:state.project_id}:{});return;}
