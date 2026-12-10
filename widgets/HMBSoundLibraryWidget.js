@@ -337,7 +337,20 @@ const shotColors = ['#F472B6', '#3B82F6', '#10B981', '#8B5CF6', '#EAB308'];
 const shotColor = shot => shotColors[Number(shot?.number) - 1] || shotColors[0];
 const assetLabel = (name, chosen) => name + (chosen ? " · 연결됨" : " · 선택한 샷에 연결");
 
+const soundExpandedFrame = '[data-hmb-sound-frame][data-sound-view="expanded"]';
+const soundNativeSpacer = '.min-h-0.grow.shrink-0.basis-0[aria-hidden="true"]';
+const soundNativeMeasurer = '.absolute.left-0.right-0.pointer-events-none[style*="hidden"]';
+const soundNativeRow = '.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition])'
+  + ' .relative.flex.flex-col.h-full > .flex-shrink-0.overflow-hidden'
+  + `:has([data-parameter-name="HMB_SOUND_UI_STATE"] ${soundExpandedFrame})`
+  + `:has(~ ${soundNativeSpacer} + ${soundNativeMeasurer})`;
+
 const style = `
+/* Give the expanded sound panel the height reserved by the native spacer. */
+${soundNativeRow}{flex:1 1 auto!important;min-height:0}
+${soundNativeRow} ~ ${soundNativeSpacer}{flex:0 0 0!important}
+${soundNativeRow} div:has(${soundExpandedFrame}){height:100%!important;min-height:0;box-sizing:border-box}
+${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:0!important}
 [data-parameter-name="HMB_SOUND_READBACK"]{display:none!important}
 .hmb-sound [data-render-locked="true"]{filter:grayscale(1)!important}
 .hmb-sound :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
@@ -390,12 +403,14 @@ function render(state, ui, pending) {
   const active=activeSoundShot(state,rows),selected=active?state.tracks.filter(t=>sameShot(t,active)):[];
   const results=renderSoundResults(state,ui,active,selected,busy);
   const scoped = Object.hasOwn(state,"catalog_folder");
-  const hasAll = !scoped || state.catalog_folder === "";
-  const folderButton = (folder, label, count, depth=0) => `<button data-folder="${escape(folder)}" class="${ui.folder===folder?'active':''}" style="padding-left:${8+depth*12}px" ${scoped&&(busy||!state.project_root)?'disabled':''}>${folderIcon}<span>${escape(label)}</span><b>${count}</b></button>`;
-  const tree=`${folderButton("", "전체 사운드", hasAll ? state.assets.length : "—")}<small>폴더</small>${hmbSoundFolders(state).map(([folder,count])=>{
+  const hasCatalog = !scoped || typeof state.catalog_folder === "string";
+  const hasAll = !scoped || state.catalog_folder === "" && state.error_code !== "SOUND_FOLDER_UNAVAILABLE";
+  const countBadge = count => count == null ? "" : `<b>${count}</b>`;
+  const folderButton = (folder, label, count, depth=0) => `<button data-folder="${escape(folder)}" class="${ui.folder===folder?'active':''}" aria-pressed="${ui.folder===folder}" style="padding-left:${8+depth*12}px" ${scoped&&(busy||!state.project_root)?'disabled':''}>${folderIcon}<span>${escape(label)}</span>${countBadge(count)}</button>`;
+  const tree=`${folderButton("", "전체 사운드", hasAll ? state.assets.length : null)}<small>폴더</small>${hmbSoundFolders(state).map(([folder,count])=>{
     const label=(folder.startsWith('site:') && !folder.includes('/') && state.site_settings?.links?.find(link=>link.id===folder.slice(5))?.label) || folder.split('/').at(-1);
-    return folderButton(folder,label,hasAll||state.catalog_folder===folder?count:"—",folder.split('/').length-1);
-  }).join("")}<small>종류별 보기</small>${roles.map(role=>`<button data-role-filter="${role}" class="${ui.role===role?'active':''}"><span>${labels[role]}</span><b>${state.catalog_folder===null?"—":state.assets.filter(a=>a.role===role).length}</b></button>`).join("")}`;
+    return folderButton(folder,label,hasAll||state.catalog_folder===folder?count:null,folder.split('/').length-1);
+  }).join("")}<small>현재 목록의 종류</small>${roles.map(role=>`<button data-role-filter="${role}" class="${ui.role===role?'active':''}"><span>${labels[role]}</span>${countBadge(hasCatalog?state.assets.filter(a=>a.role===role).length:null)}</button>`).join("")}`;
   const shots=rows.map(row=>{
     const tracks=state.tracks.filter(t=>sameShot(t,row)),isActive=active===row;
     const locked = !!soundShotStatus(state,row);
@@ -406,7 +421,7 @@ function render(state, ui, pending) {
       return `<article class="hs-bound" data-instance="${escape(t.instance_id)}"><button class="hs-preview" data-preview-track="${escape(t.instance_id)}" aria-label="${escape(t.name)} 재생" aria-pressed="false" ${trackPreview(state,t)?'':'disabled'}>${playIcon}</button><div><span class="hs-bound-name" title="${escape(t.name)}">${escape(t.name)}</span><input type="range" min="${start}" max="${end||1}" step="0.01" value="${start}" data-scrub="${escape(t.instance_id)}" aria-label="${escape(t.name)} 재생 위치" ${trackPreview(state,t)?'':'disabled'}><span class="hs-time" data-time="${escape(t.instance_id)}">0:00 / ${seconds(Math.max(0,end-start))}</span></div><button class="hs-remove" data-remove="${escape(t.instance_id)}" aria-label="${escape(t.name)} 연결 해제" ${busy||soundShotStatus(state,row)?'disabled':''}>×</button></article>`;
     }).join("")}</div>`:isActive?'<div class="hs-row-empty">사운드 카드를 선택해 이 샷에 연결하세요.</div>':''}</section>`;
   }).join("");
-  return `<style>${style}</style><div class="hmb-sound nodrag nopan" data-hmb-node-type="HMBSoundLibrary" data-hmb-sound-widget style="--active-shot-color:${shotColor(active)}"><header class="hs-head group" data-sound-toggle-surface="header"><span class="hs-mark hs-brand">${wave('sound')}</span><div class="hs-heading hs-brand"><strong>HMB Sound Library</strong><small>사운드 에셋 · ${escape(active?.name||'샷 선택')}</small></div><div data-hmb-native-identity></div><div data-hmb-native-actions></div><div class="hs-actions nodrag"><button type="button" data-action="site-settings" aria-label="프로젝트 Add" title="프로젝트 Add">S</button><button type="button" data-action="refresh" aria-label="사운드 폴더 다시 읽기" title="사운드 폴더 다시 읽기" ${!ui.syncNotice&&(busy||!state.project_root)?'disabled':''}>${scanFolderIcon}</button><button data-action="cancel" ${busy?'':'hidden'}>준비 취소</button></div></header><div class="hs-main"><aside class="hs-panel hs-tree"><div class="hs-panel-title">사운드 폴더<span>${state.assets.length}</span></div><div class="hs-folder-list nowheel">${tree}</div></aside><section class="hs-panel hs-browser"><div class="hs-filter"><input data-search placeholder="⌕  사운드 검색" aria-label="사운드 검색" value="${escape(ui.search)}"><b>${selected.length} 선택 / ${results.count}개</b></div><div class="hs-catalog nowheel">${results.content}</div></section></div><div class="hs-shot-stack nowheel" aria-label="ImageAsset 샷 사운드">${shots||'<div class="hs-empty">ImageAsset의 샷을 연결하세요.</div>'}</div><div class="hs-status" role="status" data-error="${Boolean(state.error_code)}">${escape(ui.syncNotice||ui.commandNotice||ui.mediaNotice||(pending?'사운드 작업 적용 중…':state.status||'준비됨'))}${state.error_code?' · '+escape(state.error_code):''}</div></div>`;
+  return `<style>${style}</style><div class="hmb-sound nodrag nopan" data-hmb-node-type="HMBSoundLibrary" data-hmb-sound-widget style="--active-shot-color:${shotColor(active)}"><header class="hs-head group" data-sound-toggle-surface="header"><span class="hs-mark hs-brand">${wave('sound')}</span><div class="hs-heading hs-brand"><strong>HMB Sound Library</strong><small>사운드 에셋 · ${escape(active?.name||'샷 선택')}</small></div><div data-hmb-native-identity></div><div data-hmb-native-actions></div><div class="hs-actions nodrag"><button type="button" data-action="site-settings" aria-label="프로젝트 Add" title="프로젝트 Add">S</button><button type="button" data-action="refresh" aria-label="사운드 폴더 다시 읽기" title="사운드 폴더 다시 읽기" ${!ui.syncNotice&&(busy||!state.project_root)?'disabled':''}>${scanFolderIcon}</button><button data-action="cancel" ${busy?'':'hidden'}>준비 취소</button></div></header><div class="hs-main"><aside class="hs-panel hs-tree"><div class="hs-panel-title">사운드 폴더${hasCatalog?`<span title="현재 조회한 음원 수">${state.assets.length}개</span>`:""}</div><div class="hs-folder-list nowheel">${tree}</div></aside><section class="hs-panel hs-browser"><div class="hs-filter"><input data-search placeholder="⌕  사운드 검색" aria-label="사운드 검색" value="${escape(ui.search)}"><b>${selected.length} 선택 / ${results.count}개</b></div><div class="hs-catalog nowheel">${results.content}</div></section></div><div class="hs-shot-stack nowheel" aria-label="ImageAsset 샷 사운드">${shots||'<div class="hs-empty">ImageAsset의 샷을 연결하세요.</div>'}</div><div class="hs-status" role="status" data-error="${Boolean(state.error_code)}">${escape(ui.syncNotice||ui.commandNotice||ui.mediaNotice||(pending?'사운드 작업 적용 중…':state.status||'준비됨'))}${state.error_code?' · '+escape(state.error_code):''}</div></div>`;
 }
 function hmbSoundImplementation(container, props = {}) {
   if (!container) return {update(){},cleanup(){}};
@@ -421,7 +436,7 @@ function hmbSoundImplementation(container, props = {}) {
   let syncFloor=initial.gap||null;
   const readTarget=()=>syncFloor?.stream_id||transport?.stream_id||"";
   const doc=container.ownerDocument||globalThis.document;
-  const ui={search:"",role:"",folder:"",limit:80,mediaNotice:"",commandNotice:"",syncNotice:"",nativeHeader:false,compact:false};
+  const ui={search:"",role:"",folder:Object.hasOwn(state,"catalog_folder")?state.catalog_folder:"",limit:80,mediaNotice:"",commandNotice:"",syncNotice:"",nativeHeader:false,compact:false};
   const frame=doc.createElement("div");frame.style.cssText="height:100%;min-height:500px";
   frame.setAttribute("data-hmb-sound-frame", "");
   const initialNoDrag=container.classList.contains("nodrag");

@@ -57,6 +57,9 @@ try{
  });
  assert.equal(await scopedPage.locator('.hs-asset').count(),0);
  assert.equal(await scopedPage.locator('audio').getAttribute('src'),null);
+ assert.equal(await scopedPage.locator('[data-folder]').count(),3);
+ assert.equal(await scopedPage.locator('[data-folder] b, [data-role-filter] b').count(),0,'Unvisited folders and roles have no count');
+ assert.equal(await scopedPage.evaluate(()=>window.commands.length),0);
  await scopedPage.locator('[data-folder="Dialogue"]').click();
  const browse=await scopedPage.evaluate(()=>window.commands[0].__hmb_sound_command);
  assert.deepEqual([browse.action,browse.folder],['browse','Dialogue']);
@@ -66,8 +69,59 @@ try{
    window.controller.update(window.props());
  },browse.id);
  assert.equal(await scopedPage.locator('.hs-asset').count(),1);
- assert.equal(await scopedPage.locator('[data-folder="Dialogue/Take 2"] b').innerText(),'—');
+ assert.equal(await scopedPage.locator('[data-folder="Dialogue"] b').innerText(),'1');
+ assert.equal(await scopedPage.locator('[data-folder="Dialogue/Take 2"] b, [data-folder="Music"] b, [data-folder=""] b').count(),0);
  assert.equal(await scopedPage.locator('[data-folder="Dialogue"]').getAttribute('class'),'active');
+ assert.equal(await scopedPage.evaluate(()=>window.commands.length),1,'Choosing one folder does not request its children or the whole project');
+ await scopedPage.locator('[data-folder=""]').click();
+ const browseAll=await scopedPage.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
+ assert.deepEqual([browseAll.action,browseAll.folder],['browse','']);
+ await scopedPage.evaluate(id=>{
+   const take={...window.dialogueAssets[0],relative_path:'Dialogue/Take 2/voice.wav',source_uid:'sound-2'};
+   window.state={...window.state,ack_command_id:id,catalog_folder:'',assets:[...window.dialogueAssets,take]};
+   window.controller.update(window.props());
+ },browseAll.id);
+ for(const [folder,count] of [['','2'],['Dialogue','2'],['Dialogue/Take 2','1'],['Music','0']]){
+   assert.equal(await scopedPage.locator(`[data-folder="${folder}"] b`).innerText(),count);
+ }
+ assert.equal(await scopedPage.evaluate(()=>window.commands.length),2);
+ // .133/.135 give excess node height to a spacer below the native parameter rows.
+ await scopedPage.addStyleTag({content:`
+   .node-content{height:calc(100% - 46px)}.node-body{position:relative}
+   .h-full{height:100%}.flex{display:flex}.flex-col{flex-direction:column}
+   .flex-shrink-0,.shrink-0{flex-shrink:0}.overflow-hidden{overflow:hidden}
+   .grow{flex-grow:1}.basis-0{flex-basis:0}.min-h-0{min-height:0}.absolute{position:absolute}
+ `});
+ await scopedPage.evaluate(async()=>{
+   const node=document.querySelector('.react-flow__node'),mount=document.querySelector('#widget');
+   node.style.height='900px';mount.style.height='620px';
+   node.innerHTML=`<header style="height:46px">Flow In</header><section class="node-content">
+     <div class="node-body relative flex flex-col h-full">
+       <div class="flex-shrink-0 overflow-hidden" style="height:620px"><div id="sound-param" data-parameter-name="HMB_SOUND_UI_STATE"><div class="flex flex-col h-full"></div></div></div>
+       <div id="sibling" class="flex-shrink-0 overflow-hidden" style="height:34px">Other native parameter</div>
+       <div id="spacer" aria-hidden="true" class="min-h-0 grow shrink-0 basis-0"></div>
+       <div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden"><div data-parameter-name="HMB_SOUND_UI_STATE"><div id="measure" style="height:40px;overflow:hidden"></div></div></div>
+     </div></section>`;
+   document.querySelector('#sound-param > div').append(mount);
+   const product=await import('/widget.js');
+   window.measurement=product.default(document.querySelector('#measure'),window.props());
+ });
+ const allocation=()=>scopedPage.evaluate(()=>Object.fromEntries(
+   ['.react-flow__node','#widget .hmb-sound','#spacer','#sibling','#measure'].map(s=>[s,document.querySelector(s).offsetHeight])
+ ));
+ const expanded={'.react-flow__node':900,'#widget .hmb-sound':820,'#spacer':0,'#sibling':34,'#measure':40};
+ assert.deepEqual(await allocation(),expanded,'Expanded Sound takes unused height and preserves native sibling and measurement rows.');
+ const layoutHeader=scopedPage.locator('#widget [data-sound-toggle-surface="header"]');
+ await layoutHeader.dblclick({position:{x:45,y:20}});
+ const compact=await allocation();
+ assert.equal(await scopedPage.locator('#widget .hmb-sound').getAttribute('data-sound-view'),'compact');
+ assert.ok(compact['.react-flow__node']<expanded['.react-flow__node']-200);
+ assert.equal(compact['#sibling'],34);assert.equal(compact['#measure'],40);
+ await layoutHeader.dblclick({position:{x:45,y:20}});
+ assert.deepEqual(await allocation(),expanded,'Reopening restores the saved node height without a black spacer.');
+ await scopedPage.locator('#sound-param').evaluate(el=>el.dataset.parameterName='OTHER_PARAMETER');
+ assert.deepEqual(await allocation(),{...expanded,'#widget .hmb-sound':620,'#spacer':200},'Other native parameters retain the stock allocator.');
+ await scopedPage.evaluate(()=>window.measurement.cleanup());
  await scopedPage.close();
  await page.evaluate(()=>{window.state={...window.state,folders:['새 폴더/빈 폴더','Music']};window.controller.update(window.props());});
  assert.equal(await page.locator('[data-folder="새 폴더/빈 폴더"] span').innerText(),'빈 폴더');
