@@ -1000,4 +1000,20 @@ assert.doesNotMatch(source, /select\.value === "Ignore \/ Unused"/);
 assert.ok(!widget.primaryVideoTypeChoices().includes("Ignore / Unused"), "Ignore is not a visible taxonomy field.");
 assert.match(source, /const removedSlot = Number\([\s\S]{0,180}?hmbSuppressPickerVideoSlot\(state, removedSlot\)/);
 
+{
+  const clip = {start_seconds: 2, in_seconds: 0, out_seconds: 2, prompt: '@image1 says "@image2".',
+    speaker_bindings: [{kind: "image", source_id: "stable-jett", color: ""}]};
+  const reorder = widget.normalizeState({images: [{asset_source_uid: "stable-jett"}, {asset_source_uid: "stable-dizzy"}]});
+  reorder.text.SCENE_CONTEXT = "표지에 ‘@image1’가 적혀 있다. 초점은 @image1.";
+  reorder.text.PRESERVED_TEXT = "[On-screen Text] @image1";
+  reorder.sound_overlays = {sample: {ranges: [clip]}};
+  reorder.sound_sources = [{instance_id: "sample", ranges: [clip]}];
+  assert(widget.moveImageRowWithoutReset(reorder, 0, 1));
+  assert.equal(reorder.text.SCENE_CONTEXT, "표지에 ‘@image1’가 적혀 있다. 초점은 @image2.");
+  assert.equal(reorder.text.PRESERVED_TEXT, "[On-screen Text] @image1");
+  assert.equal(clip.prompt, '@image2 says "@image2".');
+  assert.equal(clip.speaker_bindings[0].source_id, "stable-jett");
+  assert(widget.moveImageRowWithoutReset(reorder, 1, 0));
+  assert.equal(clip.prompt, '@image1 says "@image2".');
+}
 console.log("HMB Prompt local structure regression checks passed.");

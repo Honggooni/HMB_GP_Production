@@ -1165,6 +1165,7 @@ async def exercise(engine, phase, out):
         guards.enter_context(mock.patch.object(t._HMBAIBrokerBridge, "_request_json", deny))
         guards.enter_context(mock.patch.object(t.HMBSeedanceGeneration, "_process_generation", deny))
         if phase == "reopen":
+            guards.enter_context(mock.patch.object(engine, "_hmb_basic_editor", True, create=True))
             result = await asend(engine, RunWorkflowWithCurrentStateRequest(file_path=str(saved)))
             assert str(getattr(result.status, "name", result.status)) == "GOOD", str(result.status)
             if getattr(result, "open_workflow", None) is not None:
@@ -1228,6 +1229,7 @@ async def exercise(engine, phase, out):
                     assert not node._hmb_shot_channel_subscription()["enabled"]
                 record("cold_natural_restore_settled_exact_mode", node=node.name,
                        mode=node._hmb_seedance_execution_mode(), manual_hook_calls=0)
+            record("stock_editor_reopen_preserves_authored_only_and_exact_shot_routes")
             await check_only_image_source_preflight(engine, t, images, loaders, schema, out, phase)
             return
 

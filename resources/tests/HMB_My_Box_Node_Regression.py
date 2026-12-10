@@ -234,7 +234,7 @@ class MyBoxNodeTests(unittest.TestCase):
             mock.patch.object(urllib.request.OpenerDirector,'open',forbidden),
             mock.patch.object(target._broker_transport,'_broker_load_token',forbidden),
             mock.patch.object(target._broker_config,'load_broker_base_url',side_effect=lambda:self.origin),
-            mock.patch('_hmb_kling_publication_media.remux_private_video_to_mov', side_effect=self.remux_fixture),
+            mock.patch('_hmb_video_delivery.remux_private_video_to_mov', side_effect=self.remux_fixture),
             mock.patch.object(target,'_validate_decodable_mp4_file',side_effect=self.verify_staged_bytes)]
         for patch in self.patches: patch.start(); self.addCleanup(patch.stop)
         logging.disable(logging.CRITICAL); self.addCleanup(logging.shutdown)

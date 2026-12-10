@@ -138,7 +138,33 @@ def sound_receipts_stay_scoped():
     assert not projection._media_received(edge, "sound", channel, second)
 
 
+def optional_view_cannot_interrupt_generator():
+    class UnavailableWorkflow:
+        lookups = 0
+
+        @property
+        def workflow(self):
+            self.lookups += 1
+            raise RuntimeError("closed SDK context")
+
+    node = UnavailableWorkflow()
+    projection.record_generator_media_read(node, {}, {}, {})
+    assert node._hmb_flow_media_reads == {} and node.lookups == 0
+    node._hmb_flow_media_reads = {"SHOT_SOUND_IN": ("previous",)}
+    projection.record_generator_media_read(node, {}, {}, {})
+    assert node._hmb_flow_media_reads == {} and node.lookups == 1
+
+    def fail(_node):
+        raise RuntimeError("observer disposed")
+
+    workflow = SimpleNamespace(closed=False, _hmb_flow_observer=SimpleNamespace(changed_node=fail))
+    node = SimpleNamespace(workflow=workflow, _hmb_flow_media_reads={"SHOT_ASSET_IN": ("previous",)})
+    projection.record_generator_media_read(node, {}, {}, {})
+    assert node._hmb_flow_media_reads == {}
+
+
 if __name__ == "__main__":
+    optional_view_cannot_interrupt_generator()
     sound_receipts_stay_scoped()
     if sys.platform == "win32":
         with TemporaryDirectory() as tmp:

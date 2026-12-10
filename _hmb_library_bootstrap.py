@@ -144,7 +144,7 @@ def _hmb_native_editor_plain_path(path: Path) -> Path:
     return absolute
 
 
-def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Path, dict[str, str], dict[str, Any]]:
+def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Path, dict[str, str], dict[str, Any] | None]:
     """Only the registered Documents installation may spawn the fixed updater.
 
     Developer checkouts and SDK fixtures exit before opening support files or
@@ -166,6 +166,16 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
     info = lookup(_LIBRARY_NAME)
     if info is None or _hmb_native_editor_plain_path(Path(info.library_path)) != manifest:
         raise LookupError("registered_library_path_changed")
+    receipt = _hmb_native_editor_plain_path(root / ".hmb-install-receipt.json")
+    if receipt.is_file():
+        if receipt.stat().st_size > 1024 * 1024:
+            raise ValueError("native_install_receipt_oversized")
+        installed = json.loads(receipt.read_text(encoding="utf-8-sig"))
+        if (isinstance(installed, dict) and installed.get("schema") == "hmb-install-receipt"
+                and installed.get("editor_integration") == "LibraryOnly"):
+            # Suppress writes only. The receipt never establishes the identity
+            # of the running renderer or grants permission to edit/delete nodes.
+            return root, Path(sys.executable), {}, None
     paths = {
         "manifest": manifest, "bootstrap": _hmb_native_editor_plain_path(Path(__file__)),
         "descriptor": _hmb_native_editor_plain_path(root / "resources/editor/native-editor-patch.json"),
@@ -224,7 +234,7 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
     if not isinstance(candidate, str) or len(candidate) != 64 or any(c not in "0123456789abcdef" for c in candidate):
         raise ValueError("native_support_candidate_hash_invalid")
     python = Path(sys.executable).resolve(strict=True)
-    if sys.version_info[:2] != (3, 12) or python.is_relative_to(root) or not python.is_file():
+    if python.is_relative_to(root) or not python.is_file():
         raise ValueError("native_support_external_python_required")
     return root, python, hashes, descriptor
 
@@ -240,10 +250,10 @@ _HMB_EDITOR_0130_OUTPUTS = {
      "90ab5e1464e69c2bda2907c84846fb53dd2154fd7a632c29b44fddd6d7f21fc0"),
     ("79e53aa9d07cca95d01f9b072fa2e17c17d329014253a4c3a9d8095754071973",
      "7ce9b8f826bef9c1890048fd24ad4bcb2a4974300843b7cace9e0819512380b0"),
-    ("05289844681c377496c2581a936694578b8051be35247af998421f7a248de2ba",
-     "3495f4749e0ef04aef04e51d45b92c76e79e44bd88aa027233fdb38c63bd6a7f"),  # 0.133.0
-    ("757e028ff83f76d0b674c6b91dcf2c8815c83fcebf82305ecdf4afebb456086e",
-     "c1f6c754358d63eac9e1b80dd7fff8a75075bd9356accfe3c3205bf77fcd11a0"),  # 0.135.0
+    ("c76fc739e72da77f4efd968ad42aaf8d79b8384c11bc52cd541eb318d37e0614",
+     "81c88f16114020ef76519c6f92b5fd9c5294619adb7db20516308c8736905666"),  # 0.133.0
+    ("a4bafb33be5b9b256a3e6460f5a8796a374b65b40249fbec06911eba7848a81e",
+     "b33c9da4aa14ce435b8f263659fa58cbc1b381c3678c829fe1f58341fe6d596c"),  # 0.135.0
     ("4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7",
      "264d321cc609569da6ee379bb5ec5421f8d477dee761ef00c7a5489058ef03ff"),  # 0.130.0
     ("40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3",
@@ -359,6 +369,43 @@ def _hmb_native_editor_state() -> Any:
     return state
 
 
+def _hmb_native_editor_is_packaged_stock(runtime: tuple[str, str, str], vendor: Path) -> bool:
+    """Match the active entry and its asset against the installed editor wheel."""
+    import base64
+    import csv
+    import io
+
+    packages = vendor / "resources/engine-bundle/python/Lib/site-packages"
+    package_name = "griptape_nodes_editor_dist"
+    editor = packages / package_name / "editor"
+    bundle = Path(runtime[0])
+    if bundle.parent != editor / "assets":
+        return False
+    try:
+        records = tuple(packages.glob(f"{package_name}-*.dist-info/RECORD"))
+        if len(records) != 1:
+            return False
+        record = _hmb_native_editor_plain_path(records[0])
+        if not record.is_file() or record.stat().st_size > 4 * 1024 * 1024:
+            return False
+        expected = {
+            (editor / "index-editor.html").relative_to(packages).as_posix(): runtime[1],
+            bundle.relative_to(packages).as_posix(): runtime[2],
+        }
+        matches = set()
+        for row in csv.reader(io.StringIO(record.read_text(encoding="utf-8"))):
+            if row and row[0] in expected:
+                if len(row) != 3 or row[0] in matches:
+                    return False
+                digest = base64.urlsafe_b64encode(bytes.fromhex(expected[row[0]])).decode("ascii").rstrip("=")
+                if row[1] != "sha256=" + digest:
+                    return False
+                matches.add(row[0])
+        return matches == expected.keys()
+    except (OSError, ValueError, csv.Error):
+        return False
+
+
 def _hmb_native_editor_summary(status: str, reason: str, *, restart_required: bool = False) -> dict[str, Any]:
     return {"schema": "hmb-native-editor-git-override", "version": 1, "status": status,
         "reason": reason, "disk_ready": False, "restart_required": restart_required, "renderer_verified": False}
@@ -428,20 +475,26 @@ def _hmb_coordinate_native_editor_update(owner: Any, engine: Any, library_data: 
     renderer switched code. A cold app restart clears old Python/JS generations.
     """
     try:
-        root, python, hashes, descriptor = _hmb_native_editor_sources(engine, library_data)
-        state = _hmb_native_editor_state()
-        runtime = _hmb_native_editor_runtime_fingerprint()
-        identity = (str(root), tuple(sorted(hashes.items())), runtime)
         external_editor = _hmb_native_editor_external_root()
-        # An official Desktop may still be displaying its Griptape editor
-        # while an approved HMB overlay is being prepared for its next start.
-        vendor = Path(os.environ.get("LOCALAPPDATA", "")) / "ai.griptape.nodes.desktop/current"
-        engine._hmb_basic_editor = bool(external_editor is None
-            and Path(sys.executable).resolve().is_relative_to(vendor.resolve())
-            and runtime[2] in {
-                "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
-                "0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a",
-            })
+        runtime = None
+        local = os.environ.get("LOCALAPPDATA")
+        # A registered HMB checkout can use the stock host even when its
+        # location or missing overlay files make the disk updater ineligible.
+        if (local and external_editor is None and getattr(library_data, "name", None) == _LIBRARY_NAME
+                and getattr(getattr(engine, "library_manager", None), "is_worker", None) is False):
+            vendor = Path(local) / "ai.griptape.nodes.desktop/current"
+            if Path(sys.executable).resolve().is_relative_to(vendor.resolve()):
+                runtime = _hmb_native_editor_runtime_fingerprint()
+                if _hmb_native_editor_is_packaged_stock(runtime, vendor):
+                    engine._hmb_basic_editor = True
+        root, python, hashes, descriptor = _hmb_native_editor_sources(engine, library_data)
+        runtime = runtime or _hmb_native_editor_runtime_fingerprint()
+        identity = (str(root), tuple(sorted(hashes.items())), runtime)
+        if descriptor is None:
+            summary = _hmb_native_editor_summary("library_only", "editor_integration_not_requested")
+            owner._hmb_native_editor_update_identity = engine._hmb_native_editor_update_identity = identity
+            _hmb_native_editor_publish(owner, engine, identity, summary)
+            return summary
         if external_editor is not None:
             ready = (Path(runtime[0]).parent.parent == external_editor
                      and runtime[1:] in _HMB_EDITOR_0130_OUTPUTS)
@@ -464,6 +517,9 @@ def _hmb_coordinate_native_editor_update(owner: Any, engine: Any, library_data: 
             owner._hmb_native_editor_update_identity = engine._hmb_native_editor_update_identity = identity
             _hmb_native_editor_publish(owner, engine, identity, summary)
             return summary
+        if sys.version_info[:2] != (3, 12):
+            raise LookupError("native_editor_updater_requires_python_312")
+        state = _hmb_native_editor_state()
     except LookupError as exc:
         summary = _hmb_native_editor_summary("unsupported", str(exc))
         owner._hmb_native_editor_update_identity = None
@@ -2418,6 +2474,36 @@ class _Registration:
 
 
 class HMBProductionLibrary(AdvancedNodeLibrary):
+    def _connect_team_git_update(self, engine: Any) -> None:
+        if os.name != "nt" or getattr(self, "_hmb_team_git_hook", None) is not None:
+            return
+        from griptape_nodes.retained_mode.events.library_events import UpdateLibraryRequest, UpdateLibraryResultSuccess
+
+        manager = engine.event_manager
+
+        async def completed(request: Any, result: Any) -> None:
+            if (request.library_name != _LIBRARY_NAME or not isinstance(result, UpdateLibraryResultSuccess)
+                    or getattr(self, "_hmb_team_git_hook", None) is None):
+                return
+            root = Path(__file__).resolve().parent
+            if root != _hmb_native_editor_documents_path() / "GriptapeNodes/libraries" / _LIBRARY_NAME:
+                return
+            info = engine.library_manager.get_library_info_by_library_name(_LIBRARY_NAME)
+            if (not info or Path(info.library_path).resolve() != root / "griptape-nodes-library.json"
+                    or not (root / ".git").exists()):
+                return
+            # Load the Team Git utility only for the installed checkout's completed
+            # update. A normal library load, Update Check or workflow never starts it.
+            path = root / "tools/hmb_team_git_offer.py"
+            spec = importlib.util.spec_from_file_location("_hmb_team_git_offer", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                await asyncio.to_thread(module.launch, root)
+
+        manager.add_post_dispatch_hook(UpdateLibraryRequest, completed)
+        self._hmb_team_git_hook = (manager, UpdateLibraryRequest, completed)
+
     def __init__(self) -> None:
         self._registrations: set[_Registration] = set()
         # The SDK may log and continue after a before-load hook throws. Arm
@@ -2547,6 +2633,8 @@ class HMBProductionLibrary(AdvancedNodeLibrary):
         engine = current_engine() if callable(current_engine) else None
         if getattr(getattr(engine, "library_manager", None), "is_worker", None) is not False:
             return
+        with _optional_host_feature("Team Git Update notification"):
+            self._connect_team_git_update(engine)
         if getattr(self, "_hmb_image_warmup_stop", None) is not None:
             return
         stop = threading.Event()
@@ -2564,6 +2652,11 @@ class HMBProductionLibrary(AdvancedNodeLibrary):
             logging.getLogger(__name__).warning("[HMB_SOUND_CATALOG_STARTUP] %s", exc)
 
     def before_library_unregistered(self, _library_data: Any, _library: Any) -> None:
+        hook = getattr(self, "_hmb_team_git_hook", None)
+        if hook is not None:
+            self._hmb_team_git_hook = None
+            with _optional_host_feature("release Team Git Update notification"):
+                hook[0].remove_post_dispatch_hook(hook[1], hook[2])
         stop = getattr(self, "_hmb_image_warmup_stop", None)
         if stop is not None:
             stop.set()

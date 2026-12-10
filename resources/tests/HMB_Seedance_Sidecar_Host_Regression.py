@@ -71,7 +71,7 @@ def check_competing_directory_versions(workspace, owner, content):
             resolved.clear()
             saved = asyncio.run(Node._atomic_publish_completed_video(destination, content, "mp4"))
             assert resolved == [(owner, index) for index in range(1, 21)], "Publication repeated a scan or lost the output's workflow"
-            assert writes == [owner, owner], "Staging did not use the connected output's workflow"
+            assert writes == [owner], "A filename collision must reuse the verified video from the owning workflow"
             assert Path(saved.resolve()) == path(20) and saved.read_bytes() == content
     assert path(18).read_bytes() == b"concurrent version" and path(19).read_bytes() == b"existing version"
     assert not list(workspace.rglob("*.partial*")) and not list(workspace.rglob("*.output-probe"))
@@ -96,7 +96,7 @@ def main() -> None:
                 from griptape_nodes.retained_mode.events.app_events import AppInitializationComplete
                 from griptape_nodes.retained_mode.file_metadata.sidecar_metadata import SituationMetadata, _resolve_sidecar_path
                 from HMBSeedanceGeneration import HMBSeedanceGeneration
-                from _hmb_kling_publication_media import _probe_movie, _review_media_tools, is_delivery_mov
+                from _hmb_video_delivery import _probe_movie, _review_media_tools, is_delivery_mov
                 from _hmb_video_tools import _find_ffmpeg
                 ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(
                     display_name="Offline publication", flow_name="OfflinePublication"))

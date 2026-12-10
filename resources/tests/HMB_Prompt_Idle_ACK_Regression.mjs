@@ -54,6 +54,15 @@ try {
       deliver({...incoming,source_sync_revision:incoming.source_sync_revision+1});
     }});
     controller=w.default(host,props(latest));await frame();await frame();
+    const flowRow=document.createElement('div'),link=document.createElement('button');
+    flowRow.dataset.parameterName='hmb_prompt_flow_view';link.setAttribute('data-hmb-flow-map-button','Synthetic Prompt');
+    host.before(flowRow);
+    check(getComputedStyle(flowRow).display!=='none','Stock Prompt lost its SDK Flow button');
+    flowRow.before(link);
+    check(getComputedStyle(flowRow).display==='none','Managed Prompt has two Flow buttons');
+    link.remove();
+    check(getComputedStyle(flowRow).display!=='none','Removing the native link did not restore the SDK Flow button');
+    flowRow.remove();
     const select=async index=>{host.querySelector(`[data-prompt-shot="${shots[index].shot_uuid}"]`).click();await frame();await frame();};
 
     await select(1);await wait(1150);
@@ -134,7 +143,43 @@ try {
     const currentField=host.querySelector(`[data-text-key="${key}"]`);currentField.value='unload must not publish';currentField.dispatchEvent(new Event('input',{bubbles:true}));
     controller.cleanup();disposed=true;for(const t of timers)clearTimeout(t);await wait(350);
     check(publications.length===beforeCleanup,'Deleted lifecycle published a pending draft');
-    return {checks:['same-UI source ACK settles','idle clocks stable','dirty draft preserved','real edit increments once','crossed merge keeps UI clock','repair settles','new ACK cancels obsolete automatic repair','exact repair dedup keeps later user edit','five documents and literals preserved','root/clip sizing retained','gesture classes retained','disabled authority retained','cleanup cancels publication'],publications:publications.length};
+
+    // A stock widget can mount before the editor supplies its writer. A real
+    // input event while disconnected must survive the retained-props update.
+    const recoveryHost = document.createElement('div');
+    host.parentElement.append(recoveryHost);
+    const original = JSON.stringify(w.normalizeState({text: {SCENE_CONTEXT: 'Original'}}));
+    const draftController = w.default(recoveryHost, {value: original, disabled: false});
+    const draftField = recoveryHost.querySelector('[data-text-key="SCENE_CONTEXT"]');
+    const draftText = '일시적으로 끊긴 편집 연결에서 입력한 문장';
+    draftField.value = draftText;
+    draftField.dispatchEvent(new Event('input', {bubbles: true}));
+    await wait(100);
+    check(recoveryHost.querySelector('[data-prompt-publication-status]').textContent === '에디터 저장 연결을 사용할 수 없습니다', 'Unavailable writer was reported as a successful save');
+    check(recoveryHost.__hmbPromptLibraryDirtyText?.size === 1, 'Disconnected input lost its draft');
+    const recovered = [];
+    draftController.update({value: original, disabled: false, onChange: value => recovered.push(JSON.parse(value).text.SCENE_CONTEXT)});
+    await wait(160);
+    check(recovered.length === 1 && recovered[0] === draftText, `Reconnect did not publish the preserved draft exactly once: ${JSON.stringify({recovered, value: draftField.value, stale: recoveryHost.__hmbPromptLastConsumedEchoWasStale, dirty: recoveryHost.__hmbPromptLibraryDirtyText?.size, pending: recoveryHost.__hmbPromptLibraryCommitPending, error: recoveryHost.__hmbPromptLibraryLastPublishError})}`);
+    check(!recoveryHost.querySelector('[data-prompt-publication-status]').textContent, 'Reconnect left a stale save error');
+    draftController.cleanup();
+    const ownedValue = (owner, text) => JSON.stringify(w.normalizeState({
+      image_asset: {shot_catalog_routing: {channel_uuid: owner, publisher_instance_uuid: owner, generation: 1, metadata_sha256: 'a'.repeat(64)}},
+      text: {SCENE_CONTEXT: text},
+    }));
+    const replacementController = w.default(recoveryHost, {value: ownedValue('first', 'first project')});
+    const firstField = recoveryHost.querySelector('[data-text-key="SCENE_CONTEXT"]');
+    firstField.focus();
+    firstField.value = 'draft belongs to first project';
+    firstField.dispatchEvent(new Event('input', {bubbles: true}));
+    await wait(100);
+    const replacementWrites = [];
+    replacementController.update({value: ownedValue('second', 'replacement project'), onChange: value => replacementWrites.push(value)});
+    await wait(160);
+    check(!replacementWrites.length && recoveryHost.querySelector('[data-text-key="SCENE_CONTEXT"]').value === 'replacement project', 'A disconnected draft leaked to a replacement workflow');
+    replacementController.cleanup();
+    recoveryHost.remove();
+    return {checks:['same-UI source ACK settles','idle clocks stable','dirty draft preserved','real edit increments once','crossed merge keeps UI clock','repair settles','new ACK cancels obsolete automatic repair','exact repair dedup keeps later user edit','five documents and literals preserved','root/clip sizing retained','gesture classes retained','disabled authority retained','cleanup cancels publication','disconnected input remains a draft','stock writer recovery publishes once','replacement workflow owns its own edits','stock Flow entry follows native link presence'],publications:publications.length};
   });
   assert.deepEqual(errors,[]);
   const report={scope:'Isolated Chromium actual widget + delayed synthetic ACK; no live editor/engine/provider',source_sha256:crypto.createHash('sha256').update(source).digest('hex'),...result};

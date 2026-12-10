@@ -28,8 +28,142 @@ def integrate_header(source, replace_once, *, artwork=False):
     return replace_once(source, 'nodeName:e})]})})]})};function xIe', 'nodeName:e})]})})]}))};function xIe')
 
 
+def localize_libraries_ko(source, replace_once, *, editor_1350):
+    """Keep the native manager intact and localize labels owned by the HMB row."""
+    start = source.index(",len=({libraries:e" if editor_1350 else ",f7t=({libraries:e")
+    end = source.index(",uen=({isOpen:e" if editor_1350 else ",p7t=({isOpen:e", start)
+    row = source[start:end]
+    row_owner = "hmbOwnsLibrary(e.name)"
+    name_owner = "hmbOwnsLibrary(e)"
+
+    def labels(component, owner, entries):
+        for english, korean in entries.items():
+            original = f"`{english}`"
+            if original not in component:
+                raise ValueError(f"Missing pinned library manager label: {english}")
+            component = component.replace(original, f"({owner}?`{korean}`:{original})")
+        return component
+
+    age = "G9t" if editor_1350 else "I2"
+    row_age = age + "(e.targetCommitAgeHours,e.minimumReleaseAgeHours)"
+    toast_age = age + "(t.target_commit_age_hours,t.minimum_release_age_hours)"
+    row = labels(row, row_owner, {
+        "Up to date": "최신 버전", "Update": "업데이트", "Update available": "업데이트 가능",
+        "Checking...": "확인 중...", "Updating...": "업데이트 중...", "Reset": "초기화", "Resetting...": "초기화 중...",
+        "Save": "저장", "Cancel": "취소", "Install Dependencies": "필수 패키지 설치", "Installing...": "설치 중...",
+        "Check for Updates": "업데이트 확인", "Show details": "자세히 보기", "Collapse": "접기",
+        "Git repository": "Git 저장소", "Local library": "로컬 라이브러리",
+        "Branch/tag/commit": "브랜치/태그/커밋", "Switching...": "전환 중...", "Click to change branch/tag/commit": "브랜치, 태그 또는 커밋 변경",
+        "(unknown)": "(알 수 없음)", "Update to ${e.latestVersion}": "${e.latestVersion} 버전으로 업데이트",
+        "Update from ${e.currentVersion} to ${e.latestVersion}": "${e.currentVersion} → ${e.latestVersion} 업데이트",
+        "Update from ${y(e.localCommit)} to ${y(e.remoteCommit)}": "${y(e.localCommit)} → ${y(e.remoteCommit)} 업데이트",
+        "to ${e.latestVersion} ": "${e.latestVersion} ",
+        "Update ${t}is held until the release is old enough (${" + row_age + "}). New releases must age before they can be applied.":
+            "${t}업데이트는 배포 대기 기간이 지나면 적용할 수 있습니다. ${hmbLibraryDiagnosticKo(" + row_age + ")}",
+        "Duplicate": "중복", "Not loaded: another copy of this library is already loaded from ": "다른 경로에서 이 라이브러리를 이미 불러왔습니다. ",
+        "Pending refresh": "새로고침 대기",
+        "Registered in configuration but not loaded yet. Refresh libraries to load it.": "설정에 등록되어 있습니다. 라이브러리를 새로고침하면 불러옵니다.",
+        "Open": "열기", "Open ": "열기 · ", "Open: ${e.filePath}": "열기 · ${e.filePath}", " nodes": "개 노드",
+        "Remote:": "원격 저장소", "Ref:": "브랜치/태그/커밋", "Local: ": "로컬 ", "Remote: ": "원격 ", "Commit: ": "커밋 ",
+    })
+    row = replace_once(row, "buttonText:" + row_age,
+                       "buttonText:(" + row_owner + "?hmbLibraryDiagnosticKo(" + row_age + "):" + row_age + ")")
+    row = replace_once(row, "e.map(e=>{let a=e.filePath||e.name",
+                       "e.map(e=>{const hmbRow=" + row_owner + ";let a=e.filePath||e.name")
+    for attribute in ("label", "tagline", "tooltip"):
+        row = row.replace("children:t." + attribute + "}", "children:hmbRow?hmbLibraryDiagnosticKo(t." + attribute + "):t." + attribute + "}")
+    row = replace_once(row, "icon:g.icon,label:g.label,subject:e.name",
+                       "icon:g.icon,hmbLibraryKo:hmbRow,label:hmbRow?hmbLibraryDiagnosticKo(g.label):g.label,subject:e.name")
+    row = replace_once(row, "children:g.summary", "children:hmbRow?hmbLibraryDiagnosticKo(g.summary):g.summary")
+    renderer = "q9t" if editor_1350 else "X5t"
+    row = replace_once(row, renderer + ",{text:e})", renderer + ",{text:hmbRow?hmbLibraryDiagnosticKo(e):e})")
+    row = replace_once(row, "children:[`• `,e]},t)", "children:[`• `,hmbRow?hmbLibraryDiagnosticKo(e):e]},t)")
+    source = source[:start] + row + source[end:]
+
+    # Scope the native shared controls through explicit optional props. The raw copyText still belongs to the SDK.
+    source = replace_once(source, "copyText:s,icon:i,onClose:m,role:`group`", "hmbLibraryKo:e.hmbLibraryKo,copyText:s,icon:i,onClose:m,role:`group`")
+    source = replace_once(source, "subject:r,copyText:i,onClose:a,footer:o,children:s,className:c,...l",
+                          "subject:r,copyText:i,onClose:a,footer:o,children:s,className:c,hmbLibraryKo,...l")
+    source = replace_once(source, "label:n===`error`?`Copy full error`:`Copy details`",
+                          "label:hmbLibraryKo?(n===`error`?`오류 원문 복사`:`상세 내용 복사`):(n===`error`?`Copy full error`:`Copy details`)")
+    source = replace_once(source, "i,n===`error`?`Error copied`:`Details copied`",
+                          "i,hmbLibraryKo?(n===`error`?`오류 원문을 복사했습니다.`:`상세 내용을 복사했습니다.`):(n===`error`?`Error copied`:`Details copied`)")
+    source = replace_once(source, "label:`Close`,onClick:a", "label:hmbLibraryKo?`닫기`:`Close`,onClick:a")
+    source = replace_once(source, "actionLabel:l=`Overwrite`,actionInProgressLabel:u=`Overwriting...`",
+                          "actionLabel:l=`Overwrite`,actionInProgressLabel:u=`Overwriting...`,cancelLabel:hmbCancelLabel=`Cancel`")
+    cancel = "let d=a||c,f=(0,Z.jsx)(J,{disabled:d,onClick:i,variant:`outline`,children:"
+    source = replace_once(source, cancel + "`Cancel`", cancel + "hmbCancelLabel")
+    start = source.index("function hen({libraryName:e" if editor_1350 else "function _7t({libraryName:e")
+    end = source.index("}var ", start) + 1
+    reset = labels(source[start:end], name_owner, {
+        "Reset Library": "라이브러리 초기화", "Reset": "초기화", "Resetting...": "초기화 중...",
+        "Its files and settings are kept. Packages are downloaded again, so this can take a while.":
+            "라이브러리 파일과 설정은 유지됩니다. 패키지를 다시 다운로드하므로 시간이 걸릴 수 있습니다.",
+        "The engine has already loaded this library's packages, so the reset finishes the next time the engine restarts. You need to restart the engine afterwards.":
+            "엔진에서 이 라이브러리의 패키지를 사용 중입니다. 작업을 저장하고 엔진을 다시 시작하면 초기화가 완료됩니다.",
+        "Resetting ": "라이브러리 ", " deletes and rebuilds its Python environments (its ": "의 파이썬 환경 폴더 ",
+        " and ": " 및 ", "folders).": "폴더를 삭제한 뒤 다시 만듭니다.",
+    })
+    reset = replace_once(reset, "handleCancel:n,handleOverwrite:t", "cancelLabel:hmbOwnsLibrary(e)?`취소`:void 0,handleCancel:n,handleOverwrite:t")
+    source = source[:start] + reset + source[end:]
+    start = source.index("var ven=(e,t=``" if editor_1350 else "var b7t=(e,t=``", start)
+    end = source.index("resetRequiresRestart:", start)
+    error = "_O" if editor_1350 else "gD"
+    notices = labels(source[start:end], name_owner, {
+        "Update available for ${e}: ${t.latest_version}": "${e} 업데이트 가능 · ${t.latest_version}",
+        "${e} is up to date": "${e}은(는) 최신 버전입니다.",
+        "Updated ${e} from ${n.old_version} to ${n.new_version}": "${e} 업데이트 완료 · ${n.old_version} → ${n.new_version}",
+        "Update for ${e} is held until the release is old enough. Check back later.": "${e}의 새 버전은 배포 대기 기간이 지나면 업데이트할 수 있습니다.",
+        "Update for ${e} (${t.latest_version}) is held until the release is old enough (${" + toast_age + "}).":
+            "${e} (${t.latest_version}) 업데이트는 배포 대기 기간이 지나면 적용할 수 있습니다. ${hmbLibraryDiagnosticKo(" + toast_age + ")}",
+        "Switched ${e} to ref: ${t}": "${e}의 브랜치/태그/커밋을 ${t}(으)로 변경했습니다.",
+        "Successfully installed dependencies for ${e}": "${e}의 필수 패키지를 설치했습니다.",
+        "Failed to install dependencies for ${e}": "${e}의 필수 패키지를 설치하지 못했습니다.",
+        "${e} will finish resetting when the engine next restarts. Restart the engine to finish.": "${e} 초기화를 마치려면 작업을 저장하고 엔진을 다시 시작하세요.",
+        "Reset ${e}. Its Python environments were rebuilt.": "${e} 초기화가 완료되었습니다. 파이썬 환경을 다시 구성했습니다.",
+        "Failed to reset ${e}: ${" + error + "(t)}": "${e} 초기화 실패 · ${" + error + "(t)}",
+    })
+    source = source[:start] + notices + source[end:]
+    # The SDK emits this diagnosis with a list of package/version triplets followed by an optional documentation URL.
+    diagnostic = r"""
+function hmbOwnsLibrary(name){return name==="HMB_GP_Production";}
+function hmbLibraryDiagnosticKo(text){
+    switch(text){
+        case "Problems": return "문제 있음";
+        case "Failed to load": return "불러오기 실패";
+        case "This library loaded, but the engine reported problems with it.": return "라이브러리를 불러왔지만 엔진에서 문제를 발견했습니다.";
+        case "This library did not load.": return "라이브러리를 불러오지 못했습니다.";
+        case "This library did not load. Reset rebuilds its Python environments if they are the cause.": return "라이브러리를 불러오지 못했습니다. 파이썬 환경 문제라면 초기화하여 환경을 다시 구성할 수 있습니다.";
+        case "This library is deprecated and no longer maintained. You can remove it.": return "지원이 종료된 라이브러리입니다. 더 이상 유지보수되지 않으며 삭제할 수 있습니다.";
+        case "Deprecated": return "지원 종료";
+        case "No Longer Maintained": return "유지보수 종료";
+        case "This is deprecated and no longer maintained. It may be removed in a future release.": return "지원이 종료되어 더 이상 유지보수되지 않습니다. 이후 버전에서 제거될 수 있습니다.";
+        case "held until the release is old enough": return "배포 대기 기간 중";
+        case "ready in under an hour": return "1시간 이내 업데이트 가능";
+    }
+    if(typeof text!=="string")return text;
+    const ready=/^ready in ~(\d+) (hour|hours|day|days)$/.exec(text);
+    if(ready)return "약 "+ready[1]+(ready[2].startsWith("hour")?"시간":"일")+" 후 업데이트 가능";
+    if(/^Encountered \d+ deprecated nodes:/.test(text))return text
+        .replace(/^Encountered (\d+) deprecated nodes:/,"지원이 종료된 노드 $1개")
+        .replace(/^  Nodes that may be removed in future versions:$/gm,"  이후 버전에서 제거될 수 있는 노드")
+        .replace(/^  Nodes to be removed in version (.+):$/gm,"  $1 버전에서 제거 예정인 노드");
+    const lead="Installs components older than the ones Griptape Nodes runs on: ";
+    const explanation=". This library still works, but Griptape Nodes uses those older versions in place of its own, so features unrelated to this library may break. If they are left over from an earlier install, resetting the library rebuilds its environment without them. If they come back after a reset, the library requires them.";
+    if(!text.startsWith(lead))return text;
+    const end=text.indexOf(explanation,lead.length);
+    if(end<0)return text;
+    const packages=text.slice(lead.length,end).split(", ").map(entry=>entry.replace(/^(\S+) (\S+) instead of (\S+)$/,"$1 $2 (엔진 $3)"));
+    const more=text.slice(end+explanation.length).replace(/^(\s*)More: /,"$1자세히 보기 · ");
+    return "엔진보다 낮은 버전의 패키지가 설치되어 있습니다. "+packages.join(", ")+"\n\n이 라이브러리는 작동하지만 Griptape Nodes도 이 버전을 사용하므로 다른 기능에 문제가 생길 수 있습니다. 이전 설치에서 남은 패키지라면 라이브러리를 초기화해 제거할 수 있습니다. 초기화 후에도 같은 경고가 나타나면 이 라이브러리에 해당 버전이 필요합니다."+more;
+}
+"""
+    return source + "\n" + diagnostic
+
+
 def integrate_header_0133(source, replace_once, *, editor_1350=False):
     """Mount HMB header actions in the Editor 0.133 and 0.135 node renderers."""
+    source = localize_libraries_ko(source, replace_once, editor_1350=editor_1350)
     if editor_1350:
         replace_anchor = replace_once
         symbols = {"Kt": "pt", "NBe": "lHe", "gT": "BD", "FBe": "dHe", "Wh": "Gh",

@@ -93,7 +93,10 @@ _AGENT_OUTPUT_LANGUAGE = "output_language"
 _AGENT_OUTPUT_LANGUAGE_HEIGHT = 38
 _AGENT_OUTPUT_LANGUAGE_RULESET = "HMB final prose output language"
 _AGENT_OUTPUT_LANGUAGES = {"ko": "Korean", "en": "English"}
-_AGENT_V93_CONTRACT_SHA256 = "5bda7bac135cfd795a8e1bfd0dffbea3e825f065900509691382b56175b7144a"
+_AGENT_V93_LANGUAGE_CONTRACTS = (
+    "5bda7bac135cfd795a8e1bfd0dffbea3e825f065900509691382b56175b7144a",
+    "2d28c4b7adfc5243f661ae65fee12b907c0d054945c74ba5c9095646a6fe437f",
+)
 # Exact signed lines and the zero-based language mentions that direct final prose.
 # Other mentions describe authored Korean source material and must stay intact.
 _AGENT_V93_OUTPUT_LANGUAGE_LINES = {
@@ -1500,7 +1503,8 @@ def _sw_retarget_and_wrap(fields: dict) -> tuple[bool, bool]:
 
 def _paired_prompt_directions(machine: str) -> tuple[dict, dict]:
     """Read job and authored text sections from a host-verified Prompt envelope."""
-    lines = machine.splitlines()
+    # JSON may contain literal Unicode line separators inside quoted screen text.
+    lines = [line.removesuffix("\r") for line in machine.split("\n")]
     job_header, field_header = "HMB JOB DATA (JSON):", "USER DESCRIPTION DATA (JSON):"
     if lines.count(job_header) != 1 or lines.count(field_header) != 1:
         return {}, {}
@@ -1512,6 +1516,63 @@ def _paired_prompt_directions(machine: str) -> tuple[dict, dict]:
     if not isinstance(job, dict) or job.get("schema") != "hmb-public-job-data" or not isinstance(fields, dict):
         return {}, {}
     return job, fields
+
+
+def _with_shot_field_sources(prompt: str, machine: str, *, generator_model: str = "") -> str:
+    """Describe the five source choices for this verified shot without editing its paired data."""
+    job, fields = _paired_prompt_directions(machine)
+    if not job:
+        return prompt
+    lines = [
+        "Write concise production directions in the selected output language and the Generator's existing format. "
+        "Cover the five areas below in natural prose. An authored change applies to its named subject, property and "
+        "shot interval. Inherit other details from their assigned sources. Distinguish what the artist asked for, "
+        "what a selected analysis reports and what is visible in supplied media. Do not describe unseen details."
+    ]
+    areas = (
+        ("PROJECT_STYLE_LOOK", "Colour and look", "Describe the project's applicable rendering qualities. Match assigned appearance sheets and retain the original lighting for unspecified details."),
+        ("SCENE_CONTEXT", "Staging and camera", "Preserve the original blocking, framing, camera movement and timing wherever the shot gives those cues."),
+        ("EMOTION_INTENT", "Acting and emotion", "Carry the original performance and expression through the remaining beats without inventing a new emotion."),
+        ("VIDEO_VFX", "Effects", "Keep established effects and execute effects assigned in any field or selected visual reference, within their specified timing. Sound-effect playback alone adds no visual effect."),
+        ("PRESERVED_TEXT", "Dialogue and on-screen text", "Keep supplied dialogue, transcripts and screen text verbatim. Do not guess untranscribed words or invent lines or lettering."),
+    )
+    field_sources = job.get("analysis_field_sources")
+    for key, area, inherited in areas:
+        value = fields.get(key)
+        authored = f"Apply the artist's {key} direction. " if isinstance(value, str) and value.strip() else ""
+        source = field_sources.get(key) if isinstance(field_sources, dict) else None
+        if isinstance(source, dict) and source.get("source") == "analysis":
+            authored = f"The {key} text is a selected analysis observation. "
+        elif isinstance(source, dict) and source.get("source") == "artist_then_analysis":
+            count = source.get("analysis_suffix_lines")
+            if type(count) is int and count > 0:
+                suffix = "line" if count == 1 else "lines"
+                authored = (f"Apply the artist's opening {key} text to its specified scope. "
+                            f"Read the final {count} {suffix} of that field as selected analysis. ")
+        lines.append(f"{area} — {authored}{inherited}")
+    tracks = job.get("audios")
+    if isinstance(tracks, list) and tracks:
+        from _hmb_sound import effective_sound_lipsync
+
+        spoken = [str(index) for index, row in enumerate(tracks, 1) if isinstance(row, dict) and effective_sound_lipsync(row)]
+        if spoken:
+            lines[-1] += (f" For dialogue entries {', '.join(spoken)}, preserve each assigned utterance, its named "
+                          "speaker and overlapping shot intervals by default, including when the transcript is blank "
+                          "or a legacy lip-sync checkbox is unset or false. An authored no-speech or no-mouth-motion "
+                          "direction applies only to the named speaker, requested action and specified interval. "
+                          "Keep concurrent speakers and speech outside that restriction. Use supplied dialogue "
+                          "as a transcript for words and pronunciation. Never dub the line a second time. "
+                          "Keep source in/out distinct from shot placement. Do not assign an unspecified speaker.")
+            if generator_model == "kling-4.0":
+                lines[-1] += (" Describe the assigned mouth performance and timing in prose only. This generator "
+                              "does not receive these separate recordings. Do not emit audio-slot tokens.")
+            else:
+                lines[-1] += (" Where the original recording is delivered as a generation reference, synchronize "
+                              "the speaker's mouth with its actual speech, timing, pauses and breaths. Otherwise use "
+                              "only the supplied speaker and timing in prose and omit unsupported audio-slot tokens "
+                              "and claims of hearing the track.")
+        lines[-1] += " Delivery-mix-only audio, music and sound effects do not direct mouth animation."
+    return str(prompt) + "\n\n" + "\n".join(lines)
 
 
 def _sw_text_only_fields(machine: str, media: dict) -> dict:
@@ -2811,9 +2872,17 @@ class HMBAgentLibrary(_BaseAgent):
         return getattr(self, "_hmb_explicit_only", False) is True
 
     def _hmb_uses_native_execution(self):
-        from _hmb_connection_management import uses_native_controls
+        from _hmb_connection_management import is_detached, uses_native_controls
 
-        return self._hmb_native_only_enabled() or uses_native_controls(self)
+        if self._hmb_native_only_enabled() or is_detached(self):
+            return True
+        if not uses_native_controls(self):
+            return False
+        # Shot identity and the selected output language belong to the node.
+        # Keep unresolved saved bindings on the managed validation path.
+        return not (self._hmb_shot_channel_subscription().get("enabled")
+                    or getattr(self, "_hmb_manual_rebind", {}).get("required")
+                    or getattr(self, "_hmb_active_slot_key", "__hmb_only__") != "__hmb_only__")
 
     def _hmb_shot_manager_paused_for(self, *, channel_uuid, shot_uuid):
         return bool(getattr(self, "_hmb_manual_rebind", {}).get("required"))
@@ -6798,7 +6867,7 @@ class HMBAgentLibrary(_BaseAgent):
 
     def _hmb_has_v93_language_policy(self) -> bool:
         return (getattr(self, "_hmb_execution_project_id", "") == "superwings12"
-                and getattr(self, "_hmb_policy_identity", {}).get("contract_sha256") == _AGENT_V93_CONTRACT_SHA256)
+                and getattr(self, "_hmb_policy_identity", {}).get("contract_sha256") in _AGENT_V93_LANGUAGE_CONTRACTS)
 
     def _hmb_execution_policy_rules(self) -> tuple[list[str], list[str]]:
         project = list(getattr(self, "_hmb_policy_rules", ()))
@@ -7149,6 +7218,9 @@ class HMBAgentLibrary(_BaseAgent):
                 return agent
             source = getattr(self, _VERIFIED_PROMPT_SOURCE_ATTRIBUTE, None)
             machine = str(getattr(self, "_hmb_runtime_prompt", "") or "")
+            settings = {}
+            if isinstance(source, _HMBAgentShotSource):
+                settings = source._hmb_agent_generation_context(machine) or {}
             observation_begin = getattr(self, "_begin_hmb_reference_observation", None)
             observation_run = observation_begin(machine) if callable(observation_begin) else ""
             opted_originals = []
@@ -7159,6 +7231,16 @@ class HMBAgentLibrary(_BaseAgent):
 
                 scope = self._hmb_shot_channel_subscription()
                 if scope.get("enabled"):
+                    if (getattr(self, "_hmb_execution_project_id", "") == "superwings12"
+                            and getattr(self, "_hmb_policy_identity", {}).get("project_id") == "superwings12"):
+                        if isinstance(source, _FrozenHMBPromptShotSource):
+                            settings = source._hmb_agent_generation_context(machine) or {}
+                        model = settings.get("common", {}).get("model_id", "")
+                        generator = getattr(getattr(self, "_hmb_shot_generator", None), "name", None)
+                        if generator:
+                            model = next((row["model_id"] for row in settings.get("sources", [])
+                                          if row.get("generator") == generator and row.get("model_id")), model)
+                        prompt = _with_shot_field_sources(prompt, machine, generator_model=model)
                     owner = source
                     if isinstance(source, _FrozenHMBPromptShotSource):
                         owner = source._owner
@@ -7172,7 +7254,6 @@ class HMBAgentLibrary(_BaseAgent):
                     prompt = with_analysis_context(prompt, analysis)
             # Preserve the Generator's receipt for the authored audio-output setting.
             if isinstance(source, _HMBAgentShotSource):
-                settings = source._hmb_agent_generation_context(machine) or {}
                 self._hmb_run_audio_outputs = {row["generator"]: row["generate_audio"]
                     for row in settings.get("sources", []) if type(row.get("generate_audio")) is bool}
         if hmb_request:
@@ -7432,9 +7513,9 @@ class HMBAgentLibrary(_BaseAgent):
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
         if self._hmb_uses_native_execution():
-            from _hmb_connection_management import uses_native_controls
+            from _hmb_connection_management import is_detached
 
-            self._hmb_runtime_output_language = "" if uses_native_controls(self) else self._hmb_selected_output_language()
+            self._hmb_runtime_output_language = "" if is_detached(self) else self._hmb_selected_output_language()
             try:
                 return (yield from super().process())
             finally:

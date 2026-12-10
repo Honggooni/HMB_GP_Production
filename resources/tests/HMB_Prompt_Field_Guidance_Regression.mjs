@@ -246,7 +246,10 @@ assert.match(source, /Existing \[Lip-sync Speech\] entries remain compatible and
 assert.match(source, /it does not activate a media operation/);
 assert.match(source, /VIDEO ACTION \/ LIP-SYNC \/ VFX/);
 assert.match(source, /video_vfx: "VFX"/);
-assert.match(source, /VIDEO_VFX: \["영상 작업 \/ 립싱크 \/ VFX", ""\]/);
+assert.match(source, /VFX", "비워 두면 원본과 다른 칸·참조에서 지정한 시각 효과를 따릅니다/);
+assert.match(source, /생성 참고 대사 음원은 체크 없이도 지정한 화자·구간에 립싱크합니다/);
+assert.match(source, /전사로 사용해 단어·발음만 보정.*원음의 화자·타이밍·쉼.*한 번만 들립니다/);
+assert.match(source, /무발화 지시는 해당 화자·구간에만 적용.*믹스 전용 음원·음악·효과음은 입동작에서 제외/);
 assert.doesNotMatch(source, /operational shot direction: named target or emitter/);
 assert.doesNotMatch(source, /대상·에미터, 입력 영상·오디오/);
 assert.doesNotMatch(source, /HMB_PROMPT_QA_COVERAGE/);

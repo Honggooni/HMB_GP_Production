@@ -335,15 +335,36 @@ try {
       f.widget.hmbFlushImageAssetSelectionCommit(f.container);
       const value=f.container.__hmbImageAssetLatestState;
       const scope={channel_uuid:value.shot_routing.channel_uuid,shot_uuid:value.shot_routing.active_shot_uuid};
-      const update=locked=>f.controller.update({onChange:f.onChange,value:JSON.stringify({
+      const update=(locked,verified=true,channel=scope.channel_uuid)=>f.controller.update({onChange:f.onChange,value:JSON.stringify({
         schema:"hmb-image-shot-status",widget_runtime_lease:value.widget_runtime_lease,
-        channel_uuid:scope.channel_uuid,shot_edit_locks:locked?[scope]:[],verified_shots:[scope]})});
-      update(true);
+        channel_uuid:channel,shot_edit_locks:locked?[scope]:[],verified_shots:verified?[scope]:[]})});
       const panel=()=>f.container.querySelector(".shot-panel.active");
+      const sibling=f.container.querySelector(".shot-panel:not(.active)");
+      if (!sibling || !panel().querySelector("[data-selected-key]")) throw Error("Two shots and selected cards are required.");
+      const watch=element=>{
+        const observer=new MutationObserver(()=>{});
+        observer.observe(element,{attributes:true,childList:true,subtree:true});
+        return observer;
+      };
+      const activeChanges=watch(panel()), siblingChanges=watch(sibling);
+      update(true,true,"other-channel");
+      if (activeChanges.takeRecords().length || siblingChanges.takeRecords().length) throw Error("Foreign channel changed a shot.");
+      update(false,true);
+      const check=panel().querySelector("[data-hmb-shot-check]");
+      const checkChanges=activeChanges.takeRecords();
+      if (check.dataset.hmbShotCheck!=="true" || !checkChanges.length
+          || checkChanges.some(record=>record.target!==check) || siblingChanges.takeRecords().length) {
+        throw Error("Verification must update only the selected shot check.");
+      }
+      update(false,true);
+      if (activeChanges.takeRecords().length || siblingChanges.takeRecords().length) throw Error("Repeated status rewrote a shot.");
+      update(true);
       if (!panel().querySelector("[data-shot-lock]") || !panel().querySelector('[data-hmb-shot-check="true"]')
           || !panel().querySelector("[data-shot-rename]").disabled || panel().querySelector("[data-shot-tab]").disabled
-          || panel().querySelector('[data-selected-key][draggable="true"]'))
+          || panel().querySelector('[data-selected-key][draggable="true"]') || siblingChanges.takeRecords().length)
         throw Error("Locked Shot still allows edits or hides navigation/verified status");
+      activeChanges.disconnect();
+      siblingChanges.disconnect();
       const checkHeader = () => {
         const host=f.container.querySelector("[data-hmb-native-actions]");
         host.closest(".hmb-image-assets").dataset.hmbNativeHeader="active";
@@ -366,6 +387,9 @@ try {
       f.widget.hmbSetImageAssetLibraryCompact(f.container,false,{geometry:false});
       if (panel().querySelector("[data-shot-lock]") || panel().querySelector("[data-shot-rename]").disabled
           || !panel().querySelector('[data-hmb-shot-check="true"]')) throw Error("Release failed to restore Shot editing");
+      update(true,false);
+      if (!panel().querySelector("[data-shot-lock]") || !panel().querySelector('[data-hmb-shot-check="false"]')
+          || panel().querySelector('[data-selected-key][draggable="true"]')) throw Error("Re-lock failed after verification was cleared.");
     });
     await page.evaluate(() => { selectionFixture.observer.disconnect(); selectionFixture.controller.cleanup(); selectionFixture.prompt.cleanup(); });
     await page.close();

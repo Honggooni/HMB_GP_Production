@@ -328,6 +328,17 @@ class NativeEditorCoordinator(unittest.TestCase):
         self.data.name='Foreign'
         self.assertEqual(self.run_coordinator()['reason'],'not_hmb_library')
         self.assertEqual(self.calls,[])
+    def test_library_only_keeps_stock_widgets_without_scheduling_an_editor_write(self):
+        (self.root / ".hmb-install-receipt.json").write_text(json.dumps({
+            "schema": "hmb-install-receipt", "version": 1, "editor_integration": "LibraryOnly",
+        }), encoding="utf-8")
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("Overlay should not be read")):
+            result = self.run_coordinator()
+        self.assertEqual(result["status"], "library_only")
+        self.assertFalse(result["restart_required"])
+        self.assertFalse(result["renderer_verified"])
+        self.assertFalse(getattr(self.engine, "_hmb_basic_editor", False), "An install preference cannot classify a renderer")
+        self.assertEqual(self.calls, [])
     def test_reviewed_adapter_is_integrity_checked_and_part_of_worker_identity(self):
         adapter=self.root/'tools/hmb_native_semantic_adapter.py'
         adapter.write_text('# private reviewed adapter\n','utf-8')
@@ -419,8 +430,8 @@ class NativeEditorCoordinator(unittest.TestCase):
             'EDITOR_1302': '4fabaaa5541ff52aa8596dbd76d796a1c08dbd133a1045d83130c9ac081dc986',
             'EDITOR_1303': 'b627d00959d56108167e155a40aea21b28aed6af115d48fbde7d2a07242eede1',
             'EDITOR_1320': '79e53aa9d07cca95d01f9b072fa2e17c17d329014253a4c3a9d8095754071973',
-            'EDITOR_1330': '05289844681c377496c2581a936694578b8051be35247af998421f7a248de2ba',
-            'EDITOR_1350': '757e028ff83f76d0b674c6b91dcf2c8815c83fcebf82305ecdf4afebb456086e',
+            'EDITOR_1330': 'c76fc739e72da77f4efd968ad42aaf8d79b8384c11bc52cd541eb318d37e0614',
+            'EDITOR_1350': 'a4bafb33be5b9b256a3e6460f5a8796a374b65b40249fbec06911eba7848a81e',
         }
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())
@@ -572,6 +583,58 @@ class NativeEditorCoordinator(unittest.TestCase):
             html.write_text('<script src="./assets/index-first.js"></script><script src="./assets/index-second.js"></script>')
             with self.assertRaisesRegex(ValueError,'ambiguous'):
                 self.ns['_hmb_native_editor_runtime_fingerprint']()
+
+    def test_stock_identity_matches_wheel_entry_and_bundle_on_new_desktop(self):
+        import base64
+        vendor = self.root / "official-desktop"
+        packages = vendor / "resources/engine-bundle/python/Lib/site-packages"
+        editor = packages / "griptape_nodes_editor_dist/editor"
+        bundle = editor / "assets/index-new-build.js"
+        entry = editor / "index-editor.html"
+        bundle.parent.mkdir(parents=True)
+        bundle.write_bytes(b"stock JS fixture")
+        entry.write_bytes(b'<script src="./assets/index-new-build.js"></script>')
+        record = packages / "griptape_nodes_editor_dist-9.9.9.dist-info/RECORD"
+        record.parent.mkdir()
+        def wheel_entry(path):
+            data = path.read_bytes()
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            return f"{path.relative_to(packages).as_posix()},sha256={digest},{len(data)}\n"
+        rows = wheel_entry(entry) + wheel_entry(bundle)
+        record.write_text(rows, encoding="utf-8")
+        check = self.ns['_hmb_native_editor_is_packaged_stock']
+        runtime = (str(bundle), *(hashlib.sha256(path.read_bytes()).hexdigest() for path in (entry, bundle)))
+        self.assertTrue(check(runtime, vendor))
+        self.assertFalse(check((str(bundle), "0"*64, runtime[2]), vendor))
+        self.assertFalse(check((str(bundle), runtime[1], "0"*64), vendor))
+        record.write_text(rows + wheel_entry(entry), encoding="utf-8")
+        self.assertFalse(check(runtime, vendor))
+        record.unlink()
+        self.assertFalse(check(runtime, vendor))
+
+    def test_new_host_python_identifies_stock_without_starting_an_overlay_update(self):
+        local = self.documents.parent / "local"
+        vendor = local / "ai.griptape.nodes.desktop/current"
+        python = vendor / "resources/engine-bundle/python/python.exe"
+        python.parent.mkdir(parents=True)
+        python.touch()
+        with (mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local)}),
+              mock.patch.object(sys, "executable", str(python)),
+              mock.patch.object(sys, "version_info", (3, 13)),
+              mock.patch.dict(self.ns, {"_hmb_native_editor_is_packaged_stock": lambda *args: True})):
+            result = self.run_coordinator()
+            self.assertTrue(self.engine._hmb_basic_editor)
+            self.assertEqual(result["reason"], "native_editor_updater_requires_python_312")
+            self.assertEqual(self.calls, [])
+            with mock.patch.dict(self.ns, {"_hmb_native_editor_is_packaged_stock": lambda *args: False}):
+                self.run_coordinator()
+            self.assertTrue(self.engine._hmb_basic_editor, "An on-disk update cannot switch the running renderer")
+
+            del self.engine._hmb_basic_editor
+            self.ns["__file__"] = str(SOURCE)
+            self.assertEqual(self.run_coordinator()["reason"], "not_installed_library")
+            self.assertTrue(self.engine._hmb_basic_editor)
+            self.assertEqual(self.calls, [])
 
     def test_external_editor_override_uses_its_own_hashes_and_never_patches_vendor(self):
         node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)

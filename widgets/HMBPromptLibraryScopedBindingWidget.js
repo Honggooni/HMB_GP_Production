@@ -366,6 +366,10 @@ const MANUAL_VIDEO_CONTEXT_IMAGE_FIELDS = Object.freeze([
 ]);
 
 const HMB_UI_KO = {
+  "Editor save connection unavailable": "에디터 저장 연결을 사용할 수 없습니다",
+  "Save failed · retrying…": "저장 실패 · 다시 시도 중…",
+  "Save failed": "저장 실패",
+  "Save failed · previous state restored": "저장 실패 · 이전 상태를 복원했습니다",
   surface_2d: "2D표현",
   surface_2d_hint: "캐릭터 입 전용: 그래픽 형태는 유지하고 얼굴 곡면·원근·조명에 통합합니다. 구강의 입체 깊이는 만들지 않습니다. 해제하면 기존 시트 기준을 따릅니다.",
   image_source_binding: "이미지 소스 연결",
@@ -590,6 +594,51 @@ function optionLabel(value, state) {
 function localizedTextField(key, label, placeholder, state) {
   if (uiLanguage(state) !== "ko") return [label, placeholder];
   return HMB_TEXT_KO[key] || [label, placeholder];
+}
+
+// Display hints for a bound Super Wings shot. These never enter the authored text.
+const SUPER_WINGS_FIELD_HELP = {
+  PROJECT_STYLE_LOOK: {
+    ko: ["컬러 룩", "지정 시트의 색과 원본 장면의 조명을 따릅니다. 바꿀 색이나 조명이 있으면 입력하세요."],
+    en: ["Color Look", "Follow the assigned sheets’ colors and the original scene lighting. Enter any intended changes."],
+  },
+  SCENE_CONTEXT: {
+    ko: ["장면 연출", "원본의 카메라와 장면 진행을 따릅니다. 바꿀 구도나 동작이 있으면 입력하세요."],
+    en: ["Scene Direction", "Follow the original camera and sequence of events. Enter any intended framing or action changes."],
+  },
+  EMOTION_INTENT: {
+    ko: ["캐릭터 연기·감정", "원본의 연기와 감정을 따릅니다. 새 감정이 필요하면 대상과 변화를 입력하세요."],
+    en: ["Character Performance & Emotion", "Follow the original performance and emotion. For a new emotion, specify the character and change."],
+  },
+  PRESERVED_TEXT: {
+    ko: ["대사·보존 문구", "원문 대사와 화면 글자를 보존합니다. 생성 참고 대사 음원은 체크 없이도 지정한 화자·구간에 립싱크합니다. 입력한 대사는 전사로 사용해 단어·발음만 보정합니다. 원음의 화자·타이밍·쉼을 살려 같은 대사는 한 번만 들립니다. 무발화 지시는 해당 화자·구간에만 적용합니다. 믹스 전용 음원·음악·효과음은 입동작에서 제외합니다."],
+    en: ["Dialogue & Preserved Text", "Preserve the original dialogue and on-screen text. Generation-reference speech drives lip-sync for its assigned speaker and range, even with the box unchecked. Enter a transcript to correct words or pronunciation. Keep the original speaker, timing and pauses without doubling the line. A silence cue applies only to its named speaker and range. Mix-only audio, music and sound effects do not drive lip-sync."],
+  },
+  VIDEO_VFX: {
+    ko: ["VFX", "비워 두면 원본과 다른 칸·참조에서 지정한 시각 효과를 따릅니다. 새 효과는 직접 지정하세요. 효과음은 사운드 구간에서 설정합니다."],
+    en: ["VFX", "When blank, follow the original and visual effects specified in other fields or references. Specify new effects here and sound effects in the sound ranges."],
+  },
+};
+
+function hasSuperWingsProject(state) {
+  return state.image_asset?.enabled && state.image_asset.project_id === "superwings12"
+    && !state.manual_rebind?.required;
+}
+
+function superWingsFieldHelpApplies(state) {
+  return hasSuperWingsProject(state) && hmbPromptVerifiedShotCatalog(state).some(shot =>
+      shot.shot_uuid === state.shot?.shot_uuid && shot.channel_uuid === state.shot.channel_uuid);
+}
+
+function fieldSourceLabel(state, key, value) {
+  if (!value) return "";
+  const generated = state.analysis_generated_text?.[key];
+  const korean = uiLanguage(state) === "ko";
+  if (value === generated) return korean ? "자동 분석" : "Automatic analysis";
+  if (generated && value.endsWith("\n\n" + generated)) {
+    return korean ? "사용자 입력 뒤에 자동 분석" : "Artist input followed by analysis";
+  }
+  return korean ? "사용자 입력" : "Artist input";
 }
 
 function defaultImage(slot) {
@@ -4251,13 +4300,13 @@ function hmbRestoreSourceScroll(container, deferInitial = false) {
 export function hmbInstallPromptInteractionIsolation(container, listeners, installGlobal = true) {
   if (!container || typeof container.querySelectorAll !== "function" || !Array.isArray(listeners)) return;
   const canvasPanRoots = [
-    container,
     container.querySelector?.(".hmb-dashboard-clip"),
     container.querySelector?.(".hmb-dashboard"),
   ].filter(Boolean);
   // Keep nodrag on the widget host so an interior gesture cannot move the
   // node itself. Node selection and resize activation belong to the native
   // purple title bar only.
+  container.classList?.remove("nopan");
   canvasPanRoots.forEach((element) => element.classList?.remove("nopan", "nowheel"));
   const interactionSelector = [
     "input",
@@ -5221,7 +5270,9 @@ function hmbPromptRevisionDisposition(container, nextProps, incomingState) {
     const pendingEdit = pending && !pending.cancelled;
     try {
       if (pendingEdit || typeof snapshot !== "string" || snapshot !== nextProps.value) {
-        const currentMatches = !pendingEdit && typeof snapshot === "string"
+        // A navigation checkpoint owns its serialized body and archived document
+        // strings. Its identity is stable until the next checkpoint is created.
+        const currentMatches = !pendingEdit && (typeof snapshot === "string" || typeof snapshot?.body === "string")
           ? hmbPromptSerializedSnapshotMatches(container, snapshot, incomingState)
           : hmbPromptCanonicalStatesEqual(
             pendingEdit ? normalizeState(pending.state) : hmbReadPromptPaintedValue(snapshot),
@@ -5333,7 +5384,7 @@ function hmbSetPromptPublicationStatus(container, message = "", detail = "") {
   return true;
 }
 
-function hmbReportPromptPublicationFailure(container, error, publicationToken) {
+function hmbReportPromptPublicationFailure(container, error, publicationToken, status) {
   const message = String(error?.message || error || "Prompt state publication failed");
   if (container) {
     container.__hmbPromptLibraryLastPublishError = {
@@ -5342,13 +5393,14 @@ function hmbReportPromptPublicationFailure(container, error, publicationToken) {
       at: Date.now(),
     };
   }
-  hmbSetPromptPublicationStatus(container, "Save failed · retrying…", error);
+  hmbSetPromptPublicationStatus(container, status, error);
   try { console?.error?.("[HMBPromptLibrary] state publication failed", error); } catch (_e) {}
 }
 
 function hmbPublishPromptStateValue(
   container,
   props,
+  state,
   value,
   registerEcho = false,
   retryBudget = 1,
@@ -5358,9 +5410,10 @@ function hmbPublishPromptStateValue(
   hmbClearPromptTransportRetry(container);
   const publicationToken = ++hmbPromptPublicationSequence;
   const dirtySnapshot = hmbPromptDirtySnapshot(container);
+  const canPublish = typeof props?.onChange === "function";
   if (container) container.__hmbPromptLibraryPublicationOwner = publicationToken;
   hmbClearPromptDirtyText(container);
-  if (registerEcho) {
+  if (canPublish && registerEcho) {
     hmbRegisterPendingPromptStateEcho(
       container,
       value,
@@ -5372,13 +5425,17 @@ function hmbPublishPromptStateValue(
     // Even a superseded failure owns its exact echo entry. Removing that token
     // cannot disturb a newer publication and prevents a failed stale payload
     // from being mistaken for a later authoritative host echo.
-    if (registerEcho) hmbRemovePendingPromptStateEcho(container, publicationToken);
+    if (canPublish && registerEcho) hmbRemovePendingPromptStateEcho(container, publicationToken);
     if (!container || container.__hmbPromptLibraryPublicationOwner !== publicationToken) {
       return false;
     }
     hmbRestorePromptDirtySnapshot(container, dirtySnapshot);
-    hmbReportPromptPublicationFailure(container, error, publicationToken);
-    if (retryBudget > 0 && typeof setTimeout === "function") {
+    const willRetry = canPublish && retryBudget > 0 && typeof setTimeout === "function";
+    const status = canPublish
+      ? uiText(state, willRetry ? "Save failed · retrying…" : "Save failed")
+      : uiText(state, "Editor save connection unavailable");
+    hmbReportPromptPublicationFailure(container, error, publicationToken, status);
+    if (willRetry) {
       const timer = setTimeout(() => {
         if (container.__hmbPromptLibraryTransportRetryTimer !== timer) return;
         container.__hmbPromptLibraryTransportRetryTimer = null;
@@ -5389,6 +5446,7 @@ function hmbPublishPromptStateValue(
         hmbPublishPromptStateValue(
           container,
           props,
+          state,
           value,
           registerEcho,
           retryBudget - 1,
@@ -5409,7 +5467,7 @@ function hmbPublishPromptStateValue(
     }
     return true;
   };
-  if (!props || typeof props.onChange !== "function") return succeed();
+  if (!canPublish) return fail(new Error(uiText(state, "Editor save connection unavailable")));
   try {
     const result = props.onChange(transportValue);
     if (result && typeof result.then === "function") {
@@ -5439,6 +5497,8 @@ export function hmbEmitLocalPromptState(container, props, state, onFinalFailure 
     ));
   hmbClearPromptInteractionCommit(container);
   const revisionBaseline = {
+    stateUiEditRevision: state?.[UI_EDIT_REVISION_KEY],
+    latestLocalValue: container?.__hmbPromptLatestLocalStateValue,
     currentUiEditRevision: container?.__hmbPromptCurrentUiEditRevision,
     latestLocalUiEditRevision: container?.__hmbPromptLatestLocalUiEditRevision,
     currentSourceSyncRevision: container?.__hmbPromptCurrentSourceSyncRevision,
@@ -5502,10 +5562,12 @@ export function hmbEmitLocalPromptState(container, props, state, onFinalFailure 
     if (state && typeof state === "object") {
       state[UI_EDIT_REVISION_KEY] = normalizeUiEditRevision(
         revisionBaseline.currentUiEditRevision
-          ?? state[UI_EDIT_REVISION_KEY],
+          ?? revisionBaseline.stateUiEditRevision,
       );
     }
     if (container) {
+      container.__hmbPromptLatestLocalStateValue = revisionBaseline.latestLocalValue;
+      delete container.__hmbPromptNavigationEcho;
       container.__hmbPromptCurrentUiEditRevision = normalizeUiEditRevision(
         revisionBaseline.currentUiEditRevision,
       );
@@ -5526,6 +5588,7 @@ export function hmbEmitLocalPromptState(container, props, state, onFinalFailure 
   return hmbPublishPromptStateValue(
     container,
     props,
+    normalized,
     serialized,
     true,
     1,
@@ -5594,7 +5657,7 @@ export function hmbCommitLocalPromptStructure(container, props, state, remount, 
     }
     hmbSetPromptPublicationStatus(
       container,
-      "Save failed · previous state restored",
+      uiText(rollbackState, "Save failed · previous state restored"),
       container.__hmbPromptLibraryLastPublishError?.message || "Prompt state publication failed",
     );
     container.__hmbPromptCurrentUiEditRevision = normalizeUiEditRevision(
@@ -6128,18 +6191,24 @@ function renderImageActions(item, state, index, imageCount) {
   return `<div class="source-actions image-actions"><button class="clear-source" ${rowManaged ? "disabled" : ""} title="${escapeHtml(deleteLabel)}" aria-label="${escapeHtml(deleteLabel)}">X</button><span class="image-order-controls"><button class="move-image-up" ${canMoveUp ? "" : "disabled"} title="${escapeHtml(orderTitle)}" aria-label="${escapeHtml(orderTitle)}">▲</button><button class="move-image-down" ${canMoveDown ? "" : "disabled"} title="${escapeHtml(downLabel)}" aria-label="${escapeHtml(downLabel)}">▼</button></span><button class="remove-color-pick" ${canRemove ? "" : "disabled"} title="${escapeHtml(uiText(state, "remove_color_pick", "Remove Color Pick"))}" aria-label="${escapeHtml(uiText(state, "remove_color_pick", "Remove Color Pick"))}">-</button><button class="add-color-pick" ${canAdd ? "" : "disabled"} title="${escapeHtml(uiText(state, "add_color_pick", "Add Color Pick"))}" aria-label="${escapeHtml(uiText(state, "add_color_pick", "Add Color Pick"))}">+</button></div>`;
 }
 
+// Keep in sync with _hmb_common._PROMPT_LITERAL_SPANS.
+const HMB_PROMPT_LITERAL_SPANS = /(^[ \t]*\[On-screen Text\][^\r\n]*|“[^“”]*”|‘(?:[a-z]’(?=[a-z])|[^‘’])*’|「[^「」]*」|『[^『』]*』|«[^«»]*»|"(?:\\.|[^"\\\r\n])*"|(?<![a-z0-9_])'(?:\\.|[a-z]'(?=[a-z])|[^'\\\r\n])*')/gim;
+
 function remapSourceReferences(value, slotMap, kind) {
   const source = String(value == null ? "" : value);
-  if (!source || !(slotMap instanceof Map) || !slotMap.size) return source;
+  if (!source.includes("@") || !(slotMap instanceof Map) || !slotMap.size) return source;
   const references = kind === "video" ? /@video(\d+)(?!\d)/gi : /@image(\d+)(?!\d)/gi;
-  return source.replace(references, (token, rawSlot) => {
+  const replace = (token, rawSlot) => {
     const slot = Number(rawSlot);
     if (!slotMap.has(slot)) return token;
     const nextSlot = Number(slotMap.get(slot) || 0);
     // Preserve a removed reference without allowing it to bind to a promoted
     // row that later inherits the old slot number.
     return nextSlot > 0 ? `@${kind}${nextSlot}` : `[deselected ${kind} source #${slot}]`;
-  });
+  };
+  if (kind !== "image") return source.replace(references, replace);
+  return source.split(HMB_PROMPT_LITERAL_SPANS)
+    .map((part, index) => index % 2 ? part : part.replace(references, replace)).join("");
 }
 
 function remapSourceReferencesInTextFields(state, slotMap, kind) {
@@ -6150,6 +6219,16 @@ function remapSourceReferencesInTextFields(state, slotMap, kind) {
       if (key === "PRESERVED_TEXT") return;
       text[key] = remapSourceReferences(text[key], slotMap, kind);
     });
+  }
+  if (kind === "image") {
+    const seenClips = new Set();
+    for (const row of [...Object.values(state.sound_overlays || {}), ...(state.sound_sources || [])]) {
+      for (const clip of row.ranges || []) {
+        if (typeof clip.prompt !== "string" || seenClips.has(clip)) continue;
+        clip.prompt = remapSourceReferences(clip.prompt, slotMap, kind);
+        seenClips.add(clip);
+      }
+    }
   }
   (Array.isArray(state.videos) ? state.videos : []).forEach((item) => {
     if (!item || typeof item !== "object") return;
@@ -6740,11 +6819,13 @@ function hmbPromptPencilMarkup(key, title, state) {
     </button>`;
 }
 
-function textField(key, label, value, placeholder, state) {
-  const localized = localizedTextField(key, label, placeholder, state);
+function textField(key, label, value, placeholder, state, showProjectHelp) {
+  const localized = showProjectHelp ? SUPER_WINGS_FIELD_HELP[key][uiLanguage(state)]
+    : localizedTextField(key, label, placeholder, state);
   const maxChars = key === "VIDEO_VFX" ? MAX_VIDEO_VFX_CHARS : MAX_DESCRIPTION_CHARS;
   const title = escapeHtml(localized[0]);
-  return `<div class="text-field"><div class="text-field-heading"><span>${title}</span>
+  const origin = showProjectHelp ? `<small data-prompt-field-source>${fieldSourceLabel(state, key, value)}</small>` : "";
+  return `<div class="text-field"><div class="text-field-heading"><span${showProjectHelp ? ` title="${escapeHtml(localized[1])}"` : ""}>${title}</span>${origin}
     ${hmbPromptPencilMarkup(key, localized[0], state)}</div>
     <textarea data-text-key="${key}" aria-label="${title}" maxlength="${maxChars}" ${hmbTextareaAttrs(state, hmbTextareaKey("text", key, "value"))} rows="2" placeholder="${escapeHtml(localized[1])}">${escapeHtml(value)}</textarea></div>`;
 }
@@ -7361,7 +7442,10 @@ function renderPromptShotRows(state, editorMarkup = "") {
   const hasActiveShot = catalog.some((shot) => (
     shot.shot_uuid === selected.shot_uuid && shot.channel_uuid === selected.channel_uuid
   ));
-  const fallback = hasActiveShot ? "" : `<section class="prompt-shot-section" data-shot-uuid="" data-prompt-editor-fallback="${escapeHtml(selected.shot_uuid)}">${!catalog.length ? `<div class="prompt-shot-empty" role="status">${escapeHtml(uiLanguage(state) === "ko" ? "샷 연결 대기 중 · 헤더의 체인 아이콘을 눌러 HMB Flow에서 ImageAsset 연결을 확인하세요." : "Waiting for a Shot connection. Open HMB Flow from the header's chain icon to check the ImageAsset connection.")}</div>` : ""}${editorMarkup ? `<div class="prompt-shot-content" data-shot-editor="${escapeHtml(selected.shot_uuid)}">${editorMarkup}</div>` : ""}</section>`;
+  const emptyMessage = uiLanguage(state) === "ko"
+    ? "ImageAsset 연결 대기 중 · 같은 워크플로의 HMB ImageAsset Library에서 사용할 샷을 확인하세요."
+    : "Waiting for an ImageAsset connection. Check the Shot in this workflow’s HMB ImageAsset Library.";
+  const fallback = hasActiveShot ? "" : `<section class="prompt-shot-section" data-shot-uuid="" data-prompt-editor-fallback="${escapeHtml(selected.shot_uuid)}">${!catalog.length ? `<div class="prompt-shot-empty" role="status">${escapeHtml(emptyMessage)}</div>` : ""}${editorMarkup ? `<div class="prompt-shot-content" data-shot-editor="${escapeHtml(selected.shot_uuid)}">${editorMarkup}</div>` : ""}</section>`;
   return `<div class="prompt-shot-list nodrag"${catalog.length ? ' role="tablist" aria-label="Prompt Shots"' : ""}>${catalog.map((shot) => {
     const active = hasActiveShot && shot.shot_uuid === selected.shot_uuid;
     const expanded = active;
@@ -7718,8 +7802,9 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
   const renderTargetOptions = hmbRenderImageTargetOptions(images, state, deferredTargets);
   const renderColorOptions = hmbRenderColorPickOptions(state, deferredColorMarkup);
   const videos = state.videos || [];
-  const groupBFields = TEXT_FIELDS.filter((x) => x[3] === "image").map(([key, label, ph]) => textField(key, label, state.text[key], ph, state)).join("");
-  const groupDFields = TEXT_FIELDS.filter((x) => x[3] === "video").map(([key, label, ph]) => textField(key, label, state.text[key], ph, state)).join("");
+  const showProjectHelp = superWingsFieldHelpApplies(state);
+  const groupBFields = TEXT_FIELDS.filter((x) => x[3] === "image").map(([key, label, ph]) => textField(key, label, state.text[key], ph, state, showProjectHelp)).join("");
+  const groupDFields = TEXT_FIELDS.filter((x) => x[3] === "video").map(([key, label, ph]) => textField(key, label, state.text[key], ph, state, showProjectHelp)).join("");
   const hImageSources = groupHeightStyle(state, "imageSources");
   const hImageText = groupHeightStyle(state, "imageText");
   const hVideoSources = groupHeightStyle(state, "videoSources");
@@ -7737,6 +7822,8 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
   return `${includeStyle ? `<style>
       .text-field-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
       .text-field .text-field-heading>span{margin:0}
+      .text-field-heading [data-prompt-field-source]{margin-left:auto;color:#b5c2d7;font-size:.76em;font-weight:normal}
+      .text-field-heading [data-prompt-field-source]:empty{display:none}
       .prompt-expand-text{display:grid;place-items:center;width:24px;height:24px;flex:0 0 24px;padding:0;box-sizing:border-box;
         border:1px solid #34455f;border-radius:6px;background:#141e30;color:#a9c7fa;cursor:pointer}
       .prompt-expand-text:hover,.prompt-expand-text:focus-visible,.prompt-expand-text[aria-expanded="true"]{color:#e1efff;border-color:#7aa2e9;outline:none}
@@ -8154,9 +8241,8 @@ function hmbApplyDashboardHostSizing(container, state, measuredHosts = null) {
     }
     changed = hmbSetPromptLayoutStyles(container, {width:"100%",minWidth:"0px",maxWidth:"100%",height:`${available}px`,minHeight:"0px",maxHeight:`${available}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
     const noDrag = container.__hmbPromptNativeHeaderActive !== true;
-    if (container.classList?.contains?.("nodrag") !== noDrag || container.classList?.contains?.("nowheel")) changed = true;
+    if (container.classList?.contains?.("nodrag") !== noDrag) changed = true;
     container.classList?.toggle("nodrag", noDrag);
-    container.classList?.remove("nowheel");
     for (const element of [container.querySelector?.(".hmb-dashboard-clip"),container.querySelector?.(".hmb-dashboard")]) {
       changed = hmbSetPromptLayoutStyles(element,{width:"100%",height:"100%",minWidth:"0px",minHeight:"0px",maxWidth:"100%",maxHeight:"100%",overflow:"hidden",boxSizing:"border-box"}) || changed;
     }
@@ -8178,7 +8264,6 @@ function hmbApplyDashboardHostSizing(container, state, measuredHosts = null) {
     container.style.maxWidth = "none";
     applyMinimum(container);
     container.classList.toggle("nodrag", container.__hmbPromptNativeHeaderActive !== true);
-    container.classList.remove("nowheel");
     hmbLocalHostAncestors(container).forEach(applyMinimum);
     const clip = container.querySelector(".hmb-dashboard-clip");
     if (clip && clip.style) {
@@ -9474,10 +9559,13 @@ function hmbPromptFullDashboardMarkup(state) {
   if (HMB_PROMPT_SCOPED_STYLE_MARKUP) {
     return HMB_PROMPT_SCOPED_STYLE_MARKUP + render(state, false);
   }
-  const markup = hmbScopeWidgetStyleMarkup(
+  const dashboard = hmbScopeWidgetStyleMarkup(
     render(state, true),
     ".hmb-dashboard",
   );
+  // The SDK owns the fallback button row. Hide it only on a node whose managed
+  // header already exposes the original Flow button; CSS follows React remounts.
+  const markup = dashboard.replace("</style>", '.react-flow__node:has([data-hmb-flow-map-button]) [data-parameter-name="hmb_prompt_flow_view"]{display:none!important}</style>');
   const style = markup.match(/^<style>[\s\S]*?<\/style>/)?.[0] || "";
   if (style) HMB_PROMPT_SCOPED_STYLE_MARKUP = style;
   return markup;
@@ -10099,6 +10187,10 @@ function hmbNativeUiImplementation(container, props) {
     preparedViews.clear();
   };
   const invalidateChangedPreparedViews = (nextState) => {
+    if (Boolean(hasSuperWingsProject(state)) !== Boolean(hasSuperWingsProject(nextState))) {
+      clearPreparedViews();
+      return;
+    }
     const currentUuids = new Set(hmbPromptVerifiedShotCatalog(nextState).map((shot) => shot.shot_uuid));
     for (const [uuid, entry] of preparedViews) {
       if (entry.value !== nextState.shot_documents?.[entry.documentKey]
@@ -11226,8 +11318,13 @@ function hmbNativeUiImplementation(container, props) {
 
     container.querySelectorAll("[data-text-key]").forEach((field) => {
       const key = field.getAttribute("data-text-key");
+      const sourceLabel = field.closest(".text-field")?.querySelector("[data-prompt-field-source]");
       const inputHandler = () => {
         state.text[key] = field.value;
+        if (sourceLabel) {
+          const label = fieldSourceLabel(state, key, field.value);
+          if (sourceLabel.textContent !== label) sourceLabel.textContent = label;
+        }
         expandedEditors.syncInput(key, field.value);
         hmbRememberPromptDirtyTextControl(container, field, state);
         hmbScheduleImmediateStateCommit(container, props, state);
@@ -11339,6 +11436,16 @@ function hmbNativeUiImplementation(container, props) {
   };
   const applyPropsNow = (nextProps = {}) => {
     const hadPendingAuthoredEdit = hmbPromptHasPendingAuthoredEdit(container);
+    // The editor may reattach its writer with the same saved value while the
+    // widget still holds unpublished text. This specific replay restores the
+    // transport, even though revision arbitration would discard its old text.
+    if (typeof props?.onChange !== "function" && typeof nextProps.onChange === "function"
+      && !nextProps.disabled && !props?.disabled && typeof nextProps.value === "string"
+      && nextProps.value === props?.value && container.__hmbPromptLibraryDirtyText?.size) {
+      props = nextProps;
+      hmbScheduleImmediateStateCommit(container, props, state);
+      return;
+    }
     const navigationEcho = container.__hmbPromptNavigationEcho;
     if (navigationEcho && nextProps.value === navigationEcho.value
       && state === navigationEcho.state
@@ -11386,6 +11493,13 @@ function hmbNativeUiImplementation(container, props) {
       hmbReleasePromptCompositionLatch(container);
       hmbFlushPromptInteractionCommit(container);
       hmbFlushImmediateStateCommit(container, props, state);
+      // A rejected flush belongs to the departing workflow. Its pending
+      // draft, async completion and retry cannot use the replacement writer.
+      hmbInvalidatePromptPublication(container);
+      hmbClearImmediateStateCommit(container);
+      hmbClearPendingPromptStateEchoes(container);
+      delete container.__hmbPromptLibraryLastPublishError;
+      hmbSetPromptPublicationStatus(container);
       hmbClearPromptDirtyText(container);
       hmbClearTextEditingState(container);
       container.__hmbPromptLibraryControlFocus = null;
@@ -11441,6 +11555,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     const shotRegionOnly = Boolean(
       !publisherChanged && !disabledChanged
+      && Boolean(superWingsFieldHelpApplies(state)) === Boolean(superWingsFieldHelpApplies(nextState))
       && (!state.multi_shot_enabled || hmbPromptDocumentKey(state.shot) === hmbPromptDocumentKey(nextState.shot))
       && hmbPromptNonShotNormalizedFingerprint(normalizedCurrentState)
         === hmbPromptNonShotNormalizedFingerprint(normalizedNextState)
@@ -11891,12 +12006,13 @@ function hmbAcquireCanvasWheel(container) {
       // A cloned field inherits attributes, but only the original owns the wheel.
       for (const record of records) {
         for (const added of record.addedNodes) {
-          if (added.nodeType !== 1) continue;
-          if (added !== frame && added.hasAttribute("data-hmb-scroll-frame")) {
+          if (added.nodeType !== 1 || added === frame || !root.contains(added)) continue;
+          if (added.hasAttribute("data-hmb-scroll-frame")) {
             added.remove();
             continue;
           }
-          if (added !== surface) added.removeAttribute(activeScroll);
+          if (added !== surface && added.hasAttribute(activeScroll)) added.removeAttribute(activeScroll);
+          if (!added.firstElementChild) continue;
           for (const copy of added.querySelectorAll(`${activeSelector},[data-hmb-scroll-frame]`)) {
             if (copy.hasAttribute("data-hmb-scroll-frame")) {
               if (copy !== frame) copy.remove();
@@ -11947,7 +12063,12 @@ function hmbAcquireCanvasWheel(container) {
       .map(a => JSON.stringify([a.name,a.value])).sort().join(",");
     const afterClick = event => {
       const current = selected;
-      if (event.button !== 0 || !current?.surface.contains(event.target)) return;
+      if (event.button !== 0 || !current) return;
+      if (event.target?.matches?.(".react-flow__pane") && event.target.closest(".react-flow") === current.root.closest(".react-flow")) {
+        clear();
+        return;
+      }
+      if (!current.surface.contains(event.target)) return;
       const action = actionAt(event.target), identity = actionKey(action);
       if (!identity) return;
       const shotAt = el => actionKey(el.closest("[data-shot-row],[data-workspace-uuid],[data-shot-uuid]"));
@@ -12023,13 +12144,14 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
   const handle = mount(container, props);
   if (!canvasHost) return handle;
+  const releaseWheel = previous?.active ? previous.releaseWheel : hmbAcquireCanvasWheel(container);
+  if (!releaseWheel) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
   allowCanvasWheel();
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
-  const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
   const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {

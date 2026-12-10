@@ -136,6 +136,23 @@ try {
   assert.equal(await page.evaluate(()=>window.writes.length),beforeApplyStatus.writes,'Output or restore status does not issue another header command');
  }
  await page.evaluate(state=>window.render(state),beforeApplyStatus.state);
+ const quietHeader=await page.evaluate(async()=>{
+  const header=document.querySelector('[data-hmb-image-bash-header]');
+  const graph=document.querySelector('.react-flow__nodes');
+  const query=graph.querySelector;
+  let graphSearches=0,changes=0;
+  const observer=new MutationObserver(records=>{changes+=records.length;});
+  for(const selector of ['[data-bash-count]','[data-bash-status]','[data-bash-retry]']){
+   observer.observe(header.querySelector(selector),{attributes:true,childList:true,subtree:true,characterData:true});
+  }
+  graph.querySelector=function(selector){if(selector==='.react-flow__edges')graphSearches++;return query.call(this,selector);};
+  try{
+   for(let i=0;i<50;i++)window.render(window.current);
+   await Promise.resolve();
+   return {changes,graphSearches};
+  }finally{observer.disconnect();delete graph.querySelector;}
+ });
+ assert.deepEqual(quietHeader,{changes:0,graphSearches:0},'50 identical host echoes require no status/card DOM edits or graph searches');
  const autoRefresh=await page.evaluate(async()=>{
   const pause=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   const create=(id,visibility='visible')=>{const carrier=document.createElement('div');carrier.id=id;carrier.style.visibility=visibility;document.getElementById('node').append(carrier);return carrier;};
@@ -218,12 +235,36 @@ try {
  // Exact route markers track native SVG replacement and in-place endpoint
  // updates. Foreign edges with similar IDs or the wrong label stay untouched.
  await page.evaluate(route=>window.render({...window.current,bound_source:'Library A',route}),route);
+ const irrelevantEdgeScans=await page.evaluate(async()=>{
+  const layer=document.querySelector('.react-flow__edges'),edge=document.querySelector('#foreign-edge');
+  const query=layer.querySelectorAll;
+  let scans=0;
+  layer.querySelectorAll=function(selector){if(selector.includes('.react-flow__edge'))scans++;return query.call(this,selector);};
+  try{
+   for(let i=0;i<100;i++){
+    const shape=document.createElementNS(edge.namespaceURI,'circle');edge.append(shape);shape.remove();
+   }
+   edge.setAttribute('data-id',edge.getAttribute('data-id')+'-revised');
+   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+   return scans;
+  }finally{delete layer.querySelectorAll;}
+ });
+ assert.equal(irrelevantEdgeScans,0,'An edited edge and its shapes do not require a complete layer scan');
  await page.evaluate(imageId=>{const edge=document.getElementById('image-edge').cloneNode(true);edge.id='late-image';edge.setAttribute('data-id',imageId+'-late');edge.removeAttribute('data-hmb-image-bash-image-edge');document.querySelector('.react-flow__edges').append(edge);},imageId);
  await page.waitForFunction(()=>document.getElementById('late-image').getAttribute('data-hmb-image-bash-image-edge')==='true');
  assert.equal(await stroke('late-image'),'rgb(239, 68, 68)');
  await page.locator('#late-image').evaluate(node=>node.setAttribute('aria-label','Edge from Wrong to BashNode'));
  await page.waitForFunction(()=>!document.getElementById('late-image').hasAttribute('data-hmb-image-bash-image-edge'));
  assert.equal(await stroke('late-image'),'rgb(22, 33, 44)');
+ const detached=await page.evaluate(async()=>{
+  const layer=document.querySelector('.react-flow__edges');
+  const group=document.createElementNS(layer.namespaceURI,'g'),edge=document.getElementById('context-edge').cloneNode(true);
+  const key='data-hmb-image-bash-context-edge';edge.id='nested-context';edge.setAttribute(key,'original');
+  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  group.append(edge);layer.append(group);await frame();const added=edge.getAttribute(key);
+  group.remove();await frame();return [added,edge.getAttribute(key)];
+ });
+ assert.deepEqual(detached,['true','original'],'A nested edge is marked on insert and releases its original value on detach');
  await page.evaluate(()=>window.render({...window.current,route:{...window.current.route,connected:false}}));
  assert.equal(await page.locator('#context-edge').evaluate(node=>getComputedStyle(node).display),'inline');
  assert.equal(await page.locator('#image-edge').getAttribute('data-hmb-image-bash-image-edge'),'previous');
@@ -250,6 +291,8 @@ try {
  console.log(JSON.stringify({status:'PASS',scope:'offline Chromium product widget',persistent_64px_header:true,
   bind_unbind_refresh:true,latest_callback_unique_commands:true,locked_guard:true,escaping:true,
   exact_route_edges_only:true,mutation_reconcile:true,shared_carrier_cleanup:true,
+  status_echoes:50,unchanged_header_mutations:quietHeader.changes,unchanged_graph_searches:quietHeader.graphSearches,
+  unrelated_full_edge_scans:irrelevantEdgeScans,
   one_visible_post_hydration_refresh:true,measurement_no_commands:true,
   automatic_apply_restore_status_no_extra_command:true,live_griptape_verified:false}));
 } finally {

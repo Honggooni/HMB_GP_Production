@@ -194,18 +194,29 @@ real_node.set_parameter_value(
 captured = {}
 
 
+def capture_shot_prompt(node, runtime_prompt):
+    # This fixture is a verified, bound Super Wings shot with five empty fields.
+    # Standard merges caller context before HMB appends the field directions.
+    caller_prompt = machine_prompt + "\nCALLER_CONTEXT_MUST_RUN"
+    expected = module._with_shot_field_sources(caller_prompt, machine_prompt)
+    captured["prompt_exact"] = runtime_prompt == expected
+    captured["paired_snapshot_exact"] = node._hmb_runtime_prompt == machine_prompt
+    assert runtime_prompt.startswith(caller_prompt + "\n\n")
+    directions = runtime_prompt[len(caller_prompt) + 2:].splitlines()
+    assert [line.split(" — ", 1)[0] for line in directions[1:]] == [
+        "Colour and look", "Staging and camera", "Acting and emotion", "Effects",
+        "Dialogue and on-screen text",
+    ]
+    captured["caller_context_present"] = runtime_prompt.count("CALLER_CONTEXT_MUST_RUN") == 1
+    captured["english_output_contract_count"] = runtime_prompt.count(module._AGENT_ENGLISH_OUTPUT_CONTRACT)
+
+
 def non_billable_model_step(self, agent, prompt, *native_args):
     if current_native:
         from pydantic_ai.models.test import TestModel
         from _hmb_native_agent.llm.models import override_model
         rulesets = list(agent.rulesets or [])
-        runtime_prompt = str(prompt)
-        captured["prompt_exact"] = runtime_prompt == (
-            self._hmb_runtime_prompt + "\nCALLER_CONTEXT_MUST_RUN"
-        )
-        captured["paired_snapshot_exact"] = self._hmb_runtime_prompt == machine_prompt
-        captured["caller_context_present"] = "CALLER_CONTEXT_MUST_RUN" in runtime_prompt
-        captured["english_output_contract_count"] = runtime_prompt.count(module._AGENT_ENGLISH_OUTPUT_CONTRACT)
+        capture_shot_prompt(self, str(prompt))
         captured["rule_counts"] = [len(ruleset["rules"]) for ruleset in rulesets]
         captured["ruleset_names"] = [ruleset["name"] for ruleset in rulesets]
         captured["caller_rule_present_during_native_call"] = "CALLER_RULE_MUST_RUN" in rulesets[0]["rules"]
@@ -220,16 +231,7 @@ def non_billable_model_step(self, agent, prompt, *native_args):
     rulesets = list(agent.rulesets or [])
     task = agent.tasks[0]
     prompt_value = getattr(prompt, "value", prompt)
-    runtime_prompt = str(prompt_value)
-    captured["prompt_exact"] = runtime_prompt == (
-        self._hmb_runtime_prompt
-        + "\nCALLER_CONTEXT_MUST_RUN"
-    )
-    captured["paired_snapshot_exact"] = self._hmb_runtime_prompt == machine_prompt
-    captured["caller_context_present"] = "CALLER_CONTEXT_MUST_RUN" in runtime_prompt
-    captured["english_output_contract_count"] = runtime_prompt.count(
-        module._AGENT_ENGLISH_OUTPUT_CONTRACT
-    )
+    capture_shot_prompt(self, str(prompt_value))
     captured["rule_counts"] = [len(ruleset.rules or []) for ruleset in rulesets]
     captured["ruleset_names"] = [str(ruleset.name or "") for ruleset in rulesets]
     captured["caller_rule_present_during_native_call"] = any(

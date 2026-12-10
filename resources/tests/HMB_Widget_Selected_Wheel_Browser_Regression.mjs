@@ -98,6 +98,24 @@ async function installFixture(page, widget) {
       value.image_asset = {enabled:true,order_managed:true,selected_assets:16,
         ordered_source_uids:value.images.map(row => row.asset_source_uid)};
     }
+    // A future shell or detached inspector can use the public SDK widget
+    // while retaining a different native canvas. Its wheel class stays owned
+    // by that shell for the widget's entire lifetime.
+    const inspectorNode = document.createElement('section');
+    inspectorNode.className = 'react-flow__node';
+    inspectorNode.dataset.id = name + 'Inspector';
+    const inspectorHost = document.createElement('div');
+    inspectorHost.className = host.className;
+    inspectorNode.append(inspectorHost);
+    document.querySelector('aside').append(inspectorNode);
+    const inspectorProps = {nodeName:inspectorNode.dataset.id, value, onChange(){}};
+    const inspector = module.default(inspectorHost, inspectorProps);
+    const nativeOnMount = inspectorHost.classList.contains('nowheel');
+    inspector.update?.(inspectorProps);
+    const nativeOnUpdate = inspectorHost.classList.contains('nowheel');
+    inspector.cleanup?.();
+    window.unrecognizedCanvasPreserved = nativeOnMount && nativeOnUpdate && inspectorHost.classList.contains('nowheel');
+    inspectorNode.remove();
     window.controller = module.default(host, {nodeName:name, value, onChange(){}});
     window.wheel = (element, init={}) => {
       window.calls.length = 0;
@@ -282,6 +300,21 @@ async function verifyWidget(page, widget, result) {
     press(first);
     const onlyFirst = wheel(first).length === 0 && wheel(second).length === 1;
     const markedFirst = scrollHighlightIs(first) && geometry === box(first);
+    const unrelated = document.createElement('div');
+    blank.append(unrelated);
+    await afterPaint();
+    let leafScans = 0;
+    const leaves = Array.from({length:256}, () => {
+      const leaf = document.createElement('span');
+      leaf.querySelectorAll = selector => {
+        leafScans++;
+        return Element.prototype.querySelectorAll.call(leaf, selector);
+      };
+      return leaf;
+    });
+    unrelated.replaceChildren(...leaves);
+    await afterPaint();
+    unrelated.remove();
     const duplicate = first.cloneNode(true);
     duplicate.removeAttribute('id');
     first.after(duplicate);
@@ -296,6 +329,9 @@ async function verifyWidget(page, widget, result) {
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     const escape = wheel(second).length === 1;
     const escapeCleared = scrollHighlightIs(null);
+    press(first);
+    document.querySelector('.react-flow__pane').click();
+    const canvasClickCleared = scrollHighlightIs(null);
     press(first);
     press(blank);
     const outside = wheel(first).length === 1;
@@ -320,7 +356,10 @@ async function verifyWidget(page, widget, result) {
     const detachedCleared = scrollHighlightIs(null) && !first.hasAttribute('data-hmb-active-scroll');
     const isolation = wheel(document.querySelector('#standard')).length === 0 &&
       wheel(document.querySelector('#inspector')).length === 0;
-    return {checks:{background, every_visible_control_zooms:blocked.length === 0, unselected_delta_and_anchor:forwarded, number_unchanged:numeric, only_selected:onlyFirst,
+    return {checks:{background, unrecognized_canvas_keeps_native_wheel:window.unrecognizedCanvasPreserved,
+      unrelated_leaf_updates_have_no_descendant_scans:leafScans === 0,
+      first_widget_always_releases_selection_on_canvas_click:canvasClickCleared,
+      every_visible_control_zooms:blocked.length === 0, unselected_delta_and_anchor:forwarded, number_unchanged:numeric, only_selected:onlyFirst,
       middle_pan:middle, transfer, escape, click_outside:outside, replaced_owner:detached, other_surfaces:isolation,
       hover_without_highlight:hoverUnmarked, selected_viewport_outline_without_reflow:markedFirst,
       cloned_sibling_cannot_inherit_outline:duplicateUnmarked,

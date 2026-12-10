@@ -391,7 +391,7 @@ assert.match(assetSource, /class="hmb-image-assets nodrag"/, "Asset interior ges
 assert.doesNotMatch(assetSource, /class="hmb-image-assets nodrag nowheel"/, "Asset must not broadly disable Griptape wheel zoom.");
 assert.match(assetSource, /const strip = event\.target\?\.closest\?\.\("\.tray-scroll,\[data-compact-shot-assets\]"\);\s*if \(!strip \|\|/, "Asset horizontal scrolling is limited to card strips.");
 assert.match(assetSource, /export function hmbPrepareImageAssetCanvasGestures\(container\)/, "Asset must expose Prompt-style persistent-host wheel cleanup.");
-assert.match(assetSource, /canvasPanRoots\.forEach\(\(element\) => \{\s*element\.classList\?\.remove\("nopan", "nowheel"\);\s*element\.classList\?\.add\("nodrag"\);/, "Asset remounts must clear stale pan/wheel blockers from both host and dashboard.");
+assert.match(assetSource, /dashboard\?\.classList\?\.remove\("nopan", "nowheel"\)/, "Asset remounts clear stale wheel blockers on their dashboard. The shared router owns the SDK host.");
 assert.match(assetSource, /const markup = hmbScopeWidgetStyleMarkup\(render\([\s\S]*?container\.__hmbImageAssetRegistrationDraft \|\| null,[\s\S]*?\), "\.hmb-image-assets"\);[\s\S]*?hmbPatchImageAssetMarkup\(container, markup\);[\s\S]*?hmbPrepareImageAssetCanvasGestures\(container\);/, "Every Asset structural update must retain-patch scoped local registration state, apply modal isolation when needed, and restore canvas wheel behavior.");
 assert.match(assetSource, /container\.__hmbImageAssetApplyProps/, "Asset must reuse one mounted controller across host refreshes.");
 assert.match(assetSource, /if \(currentValue === nextValue\) return;/, "An identical Asset state update must not rebuild the dashboard.");
@@ -916,7 +916,7 @@ assert.match(
 );
 assert.match(
   agentSource,
-  /for \(const name of \["nopan","nowheel"\]\) if \(container\.classList\?\.contains\(name\)\) container\.classList\.remove\(name\);\s*const nativeActive = container\.__hmbAgentNativeHeaderActive === true;\s*container\.classList\?\.toggle\("nodrag", !nativeActive\);/,
+  /if \(container\.classList\?\.contains\("nopan"\)\) container\.classList\.remove\("nopan"\);\s*const nativeActive = container\.__hmbAgentNativeHeaderActive === true;\s*container\.classList\?\.toggle\("nodrag", !nativeActive\);/,
   "Agent's persistent host must clear stale blockers and permit dragging only through its active native header.",
 );
 assert.match(
@@ -1596,7 +1596,7 @@ assert.match(
 );
 assert.match(
   videoSource,
-  /container\.classList\?\.remove\("nodrag", "nopan", "nowheel"\);/,
+  /container\.classList\?\.remove\("nodrag", "nopan"\);/,
   "Picker must clear stale canvas-gesture blockers from its persistent host.",
 );
 assert.match(videoSource, /clip\?\.classList\?\.add\("nodrag"\);/);
@@ -1607,7 +1607,7 @@ assert.doesNotMatch(
 );
 assert.match(
   promptSource,
-  /const canvasPanRoots = \[\s*container,\s*container\.querySelector\?\.\("\.hmb-dashboard-clip"\),\s*container\.querySelector\?\.\("\.hmb-dashboard"\),\s*\]\.filter\(Boolean\);/,
+  /const canvasPanRoots = \[\s*container\.querySelector\?\.\("\.hmb-dashboard-clip"\),\s*container\.querySelector\?\.\("\.hmb-dashboard"\),\s*\]\.filter\(Boolean\);/,
   "Prompt must identify the persistent roots whose stale pan/wheel guards need clearing.",
 );
 assert.match(

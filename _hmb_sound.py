@@ -574,7 +574,7 @@ def public_sound_ranges(clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for i, clip in enumerate(clips, 1)]
 
 
-def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
+def normalize_sound_snapshot(value: Any, *, for_execution: bool = False) -> dict[str, Any]:
     if value is None or value == {} or value == "":
         return {}
     if not isinstance(value, dict) or value.get("schema") != SCHEMA or type(value.get("version")) is not int or value["version"] != VERSION:
@@ -647,8 +647,10 @@ def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
             "name": _text(row.get("name"), 512), "role": role, "purpose": purpose, "transcript": _text(row.get("transcript"), 20000, literal=True),
             "target": _text(row.get("target"), 512), "in_seconds": begin, "out_seconds": end, "start_seconds": start,
             "gain_db": _number(row.get("gain_db"), low=-60, high=12), "enabled": _boolean(row.get("enabled"), True),
-            "loop": _boolean(row.get("loop"), False), "lipsync": _boolean(row.get("lipsync"), False), "duration_seconds": duration,
+            "loop": _boolean(row.get("loop"), False), "lipsync": _boolean(None if row.get("lipsync") == "" else row.get("lipsync"), False), "duration_seconds": duration,
             "channel_uuid": row_channel, "shot_uuid": shot})
+        if for_execution:
+            output[-1]["lipsync"] = effective_sound_lipsync(output[-1])
         if "prompt" in row:
             output[-1]["prompt"] = _text(row["prompt"], 20000, literal=True)
         if "ranges" in row:
@@ -662,8 +664,17 @@ def normalize_sound_snapshot(value: Any) -> dict[str, Any]:
         **({"preparation_error": preparation_error} if preparation_error else {})}
 
 
+def effective_sound_lipsync(track: dict[str, Any]) -> bool:
+    """Reference dialogue follows its recording regardless of the old checkbox."""
+    return (track.get("enabled", True) is True
+            and track.get("audio_sub_type", "Apply") == "Apply"
+            and track.get("role", DEFAULT_ROLE) == "Dialogue"
+            and track.get("purpose", "both") in ("reference", "both")
+            and not str(track.get("audio", "")).casefold().startswith("@mix"))
+
+
 def resolve_sound_tracks(snapshot: Any, *, channel_uuid: str = "", shot_uuid: str = "", project_id: str = "") -> list[dict[str, Any]]:
-    normalized = normalize_sound_snapshot(snapshot)
+    normalized = normalize_sound_snapshot(snapshot, for_execution=True)
     if not normalized:
         return []
     if normalized.get("preparing") is True:
@@ -692,7 +703,7 @@ def resolve_sound_tracks(snapshot: Any, *, channel_uuid: str = "", shot_uuid: st
 
 def public_sound_directions(snapshot: Any, *, channel_uuid: str = "", shot_uuid: str = "") -> list[dict[str, Any]]:
     """Public authored intent only: never expose local paths, hashes or policy."""
-    normalized = normalize_sound_snapshot(snapshot)
+    normalized = normalize_sound_snapshot(snapshot, for_execution=True)
     result, reference_index, mix_index = [], 0, 0
     for row in normalized.get("tracks", []):
         if not row["enabled"] or row["channel_uuid"] != channel_uuid or row["shot_uuid"] != shot_uuid:

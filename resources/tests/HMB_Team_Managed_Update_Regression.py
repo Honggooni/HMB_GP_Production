@@ -1,15 +1,17 @@
 """Managed Team Git and official Desktop update transactions in disposable folders."""
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -18,6 +20,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import hmb_team_managed_update as update
+import hmb_team_desktop_compatibility as compat
 
 
 CORE = (update.recovery.EXECUTABLE, "resources/app.asar", "resources/engine-bundle/python/python.exe")
@@ -246,6 +249,127 @@ class ManagedTeamUpdate(unittest.TestCase):
             download.assert_not_called()
         self.assertEqual(fixture.desktop(), OLD)
 
+    def git_offer_fixture(self):
+        fixture = self.sandbox()
+        fixture.standard = fixture.standard.rename(fixture.library.with_name("griptape-nodes-library-standard"))
+        fixture.approval.update(schema=compat.SCHEMA, channel=compat.CHANNEL)
+        fixture.approval["release"].update(local_runtime_fingerprint_sha256="6"*64, runtime_source_sha256="7"*64)
+        profiles = fixture.approval["profiles"]
+        for role, key in zip(compat.ROLES, (("0.106.0", "0.132.0"), ("0.109.0", "0.135.0")), strict=True):
+            engine, editor_hashes = compat.REVIEWED_HOSTS[key]
+            profiles[role].update(sdk=key[0], editor=key[1], engine=engine, editor_fixture_sha256=editor_hashes,
+                                  preflight_sha256="8"*64, desktop_evidence_sha256="9"*64)
+        profiles["previous_stable"].update(desktop_package_sha256="a" * 64, preflight_sha256="b" * 64,
+                                           desktop_evidence_sha256="c" * 64)
+        raw = json.dumps(fixture.approval).encode()
+        pin = sha256(raw).hexdigest()
+        record, manifest = update.git_offer.enrollment_files(fixture.program_data, pin)
+        write_file(record, raw)
+        write_file(manifest, fixture.manifest.read_bytes())
+        enrollment = (Path(sys.executable).resolve(), pin, fixture.program_data)
+        setting = self.enterContext(patch.object(update.git_offer, "machine_enrollment", return_value=enrollment))
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=str(fixture.local),
+                                     GTN_ENGINE_CONFIG_DIR=str(fixture.config.parent)))
+        self.enterContext(patch.object(update, "standard_identity", return_value=fixture.standard_proof))
+        self.enterContext(patch.object(update.host, "__file__", str(fixture.helper)))
+        def inspect(root):
+            version = update.recovery._stock_version(root / "sq.version")
+            matches = [profile for profile in profiles.values() if profile["desktop_version"] == version]
+            return dict(matches[0], compiled_overlay_sha256=matches[0]["overlay_sha256"])
+        self.enterContext(patch.object(update, "inspect_candidate", side_effect=inspect))
+        return fixture, setting, record
+
+    def test_git_update_checks_machine_pin_checkout_policy_audit_and_cancel_before_wait(self):
+        fixture, setting, record = self.git_offer_fixture()
+        offer = lambda: update.offer_after_git_update(fixture.library, fixture.current)
+        with (patch.object(update, "_confirm_desktop_upgrade", return_value=False) as confirm,
+              patch.object(update, "_wait_for_open_desktop") as wait,
+              patch.object(update, "_download_approved_desktop") as download,
+              patch.object(update.host, "ensure_desktop_closed") as closed,
+              patch.object(update, "_require_passed_audit") as audit):
+            enrollment = setting.return_value
+            setting.return_value = None
+            self.assertEqual(offer()["status"], "team_not_enrolled")
+            setting.return_value = enrollment
+            with self.assertRaisesRegex(ValueError, "Install HMB Team"):
+                offer()
+            raw = record.read_bytes()
+            record.write_bytes(raw + b" ")
+            with self.assertRaisesRegex(ValueError, "administrator's pin"):
+                offer()
+            record.write_bytes(raw)
+            fixture.git("switch", "--detach", fixture.new)
+            policy = fixture.policy.read_bytes()
+            fixture.policy.write_text('{"disableUpdates":false}')
+            with self.assertRaisesRegex(ValueError, "administrator Griptape"):
+                offer()
+            fixture.policy.write_bytes(policy)
+            audit.side_effect = ValueError("no completed audit")
+            with self.assertRaisesRegex(ValueError, "no completed audit"):
+                offer()
+            confirm.assert_not_called()
+            audit.side_effect = None
+            self.assertEqual(offer()["status"], "desktop_upgrade_declined")
+            self.assertEqual(offer()["status"], "desktop_already_offered")
+            confirm.assert_called_once_with("1.0.37", CAP, download=True, after_git=True)
+            closed.assert_not_called()
+            wait.assert_not_called()
+            download.assert_not_called()
+
+    def test_git_update_confirm_then_quit_then_download_and_install(self):
+        fixture, _, _ = self.git_offer_fixture()
+        fixture.git("switch", "--detach", fixture.new)
+        events = []
+        def checked_closed():
+            self.assertIn("quit", events)
+        with (patch.object(update.host, "ensure_desktop_closed", side_effect=checked_closed),
+              patch.object(update, "_require_passed_audit", side_effect=lambda *_: events.append("audit")),
+              patch.object(update, "_confirm_desktop_upgrade", side_effect=lambda *a, **k: events.append("prompt") or True),
+              patch.object(update, "_wait_for_open_desktop", side_effect=lambda *_: events.append("quit")),
+              patch.object(update, "_download_approved_desktop", side_effect=lambda *_: events.append("download") or fixture.package)):
+            result = update.offer_after_git_update(fixture.library, fixture.current)
+        self.assertEqual(events, ["audit", "prompt", "quit", "download"])
+        self.assertEqual((result["status"], fixture.desktop()), ("desktop_and_hmb_updated", CAP))
+        self.assertEqual(fixture.workflow.read_bytes(), b"existing use")
+        self.assertTrue(json.loads(fixture.policy.read_bytes())["disableUpdates"])
+
+    def test_git_update_revoked_while_waiting_for_quit(self):
+        fixture, setting, _ = self.git_offer_fixture()
+        fixture.git("switch", "--detach", fixture.new)
+        with (patch.object(update, "_require_passed_audit"),
+              patch.object(update, "_confirm_desktop_upgrade", return_value=True),
+              patch.object(update, "_report_git_offer_error") as message,
+              patch.object(update, "_wait_for_open_desktop", side_effect=lambda *_: setattr(setting, "return_value", None)),
+              patch.object(update, "_download_approved_desktop") as download):
+            with self.assertRaisesRegex(ValueError, "approval changed"):
+                update.offer_after_git_update(fixture.library, fixture.current)
+            download.assert_not_called()
+            message.assert_called_once()
+
+    def test_git_update_without_windows_or_machine_enrollment_does_not_launch(self):
+        with (patch.object(update.git_offer, "os", SimpleNamespace(name="posix")),
+              patch.object(update.git_offer, "_start_in_desktop_shell") as launch):
+            update.git_offer.launch(ROOT)
+            launch.assert_not_called()
+        with (patch.object(update.git_offer, "machine_enrollment", return_value=None),
+              patch.object(update.git_offer, "_start_in_desktop_shell") as launch):
+            update.git_offer.launch(ROOT)
+            launch.assert_not_called()
+
+    def test_git_update_handoff_requires_it_files_and_passes_no_approval_on_the_command_line(self):
+        fixture, _, record = self.git_offer_fixture()
+        write_file(fixture.library / "tools/hmb_team_managed_update.py", b"# fixture")
+        with patch.object(update.git_offer, "_start_in_desktop_shell") as launch:
+            update.git_offer.launch(fixture.library)
+            exe, arguments, cwd = launch.call_args.args
+            self.assertEqual(exe, Path(sys.executable).resolve())
+            self.assertEqual(arguments[-3:], ["--after-git-update", "--library", str(fixture.library)])
+            self.assertNotIn("--approval-sha256", arguments)
+            self.assertEqual(cwd, fixture.library)
+            record.unlink()
+            update.git_offer.launch(fixture.library)
+            self.assertEqual(launch.call_count, 1)
+
     def test_offer_decline_and_accept_under_permanent_machine_hold(self):
         fixture = self.sandbox()
         fixture.run()
@@ -332,20 +456,70 @@ class ManagedTeamUpdate(unittest.TestCase):
             update._download_approved_desktop(target, directory)
 
     @unittest.skipUnless(os.name == "nt", "Windows Team CLI")
-    def test_combined_command_offers_after_hmb_update(self):
+    def test_default_and_explicit_managed_command_offer_after_hmb_update(self):
         fixture = self.sandbox()
-        args = ["hmb_team_managed_update.py", "--offer-after-hmb-update", "--approval", str(fixture.manifest),
+        args = ["hmb_team_managed_update.py", "--approval", str(fixture.manifest),
                 "--approval-sha256", "4" * 64, "--team-manifest", str(fixture.manifest),
                 "--library", str(fixture.library), "--standard", str(fixture.standard)]
-        with (patch.object(sys, "argv", args), patch.object(update, "load_team_compatibility", return_value=fixture.approval),
+        for mode in ([], ["--offer-after-hmb-update"]):
+            with (self.subTest(mode=mode), patch.object(sys, "argv", args + mode),
+                  patch.object(update, "load_team_compatibility", return_value=fixture.approval),
+                  patch.dict(os.environ, LOCALAPPDATA=str(fixture.local), ProgramData=str(fixture.program_data)),
+                  patch.object(update, "_wait_for_open_desktop") as wait,
+                  patch.object(update, "apply", return_value={"status": "hmb_updated"}) as apply,
+                  patch.object(update, "offer_desktop_upgrade", side_effect=lambda *_: {
+                      "status": "desktop_upgrade_declined" if apply.called else "incorrect_order"}),
+                  redirect_stdout(StringIO()) as output):
+                update.main()
+            wait.assert_called_once_with(fixture.current)
+            self.assertEqual(json.loads(output.getvalue()), {"status": "hmb_updated",
+                             "desktop_offer": {"status": "desktop_upgrade_declined"}})
+
+    @unittest.skipUnless(os.name == "nt", "Windows Team CLI")
+    def test_managed_git_offer_verifies_checkout_after_normal_quit(self):
+        fixture = self.sandbox()
+        args = ["hmb_team_managed_update.py", "--offer-desktop-upgrade", "--approval", str(fixture.manifest),
+                "--approval-sha256", "4" * 64, "--team-manifest", str(fixture.manifest),
+                "--library", str(fixture.library), "--standard", str(fixture.standard)]
+        def finish_git_update(current):
+            self.assertEqual(current, fixture.current)
+            self.assertNotEqual(fixture.head(), fixture.new)
+            fixture.git("switch", "--detach", fixture.new)
+
+        with (patch.object(sys, "argv", args),
+              patch.object(update, "load_team_compatibility", return_value=fixture.approval),
               patch.dict(os.environ, LOCALAPPDATA=str(fixture.local), ProgramData=str(fixture.program_data)),
-              patch.object(update, "apply", return_value={"status": "hmb_updated"}) as apply,
-              patch.object(update, "offer_desktop_upgrade", side_effect=lambda *_: {
-                  "status": "desktop_upgrade_declined" if apply.called else "incorrect_order"}),
+              patch.object(update, "_wait_for_open_desktop", side_effect=finish_git_update),
+              patch.object(update, "inspect_candidate", side_effect=fixture.inspect),
+              patch.object(update, "standard_identity", return_value=fixture.standard_proof),
+              patch.object(update.host, "ensure_desktop_closed"),
+              patch.object(update, "_require_passed_audit") as audit,
+              patch.object(update, "_confirm_desktop_upgrade", return_value=False) as confirm,
+              patch.object(update, "apply") as write,
               redirect_stdout(StringIO()) as output):
             update.main()
-        self.assertEqual(json.loads(output.getvalue()), {"status": "hmb_updated",
-                         "desktop_offer": {"status": "desktop_upgrade_declined"}})
+        self.assertEqual(json.loads(output.getvalue())["status"], "desktop_upgrade_declined")
+        audit.assert_called_once_with(fixture.new)
+        confirm.assert_called_once_with("1.0.37", CAP, download=True)
+        write.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows process exit event")
+    def test_native_exit_wait_times_out_without_closing_the_process(self):
+        fixture = self.sandbox()
+        name = f"hmb-team-wait-{os.getpid()}.exe"
+        executable = fixture.current / name
+        shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+        with subprocess.Popen([str(executable), "/d", "/q", "/c", "set /p HMB_FIXTURE_INPUT="],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as process:
+            try:
+                with (patch.object(update.recovery, "EXECUTABLE", name),
+                      patch.object(update, "DESKTOP_EXIT_WAIT_SECONDS", 1),
+                      patch.object(update.host, "ensure_desktop_closed", side_effect=RuntimeError("running")),
+                      redirect_stderr(StringIO()), self.assertRaises(TimeoutError)):
+                    update._wait_for_open_desktop(fixture.current)
+                self.assertIsNone(process.poll())
+            finally:
+                process.stdin.close()
 
     def test_paired_leap_installs_exact_cap_and_preserves_future_download(self):
         fixture = self.sandbox()

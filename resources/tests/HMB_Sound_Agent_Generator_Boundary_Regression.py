@@ -108,6 +108,10 @@ class GeneratorSoundBoundary(unittest.TestCase):
              "@image_1의 외형과 @video_1의 동작을 유지한다. @image1_notes는 그대로 둔다."),
             ("Match @image1 for appearance and @video1 for movement. Keep @image1_notes unchanged.",
              "Match @image_1 for appearance and @video_1 for movement. Keep @image1_notes unchanged."),
+            ("표지에는 ‘@image9’와 \"@video1\"을 적고 @image1의 외형과 @video1의 동작을 유지한다.",
+             "표지에는 ‘@image9’와 \"@video1\"을 적고 @image_1의 외형과 @video_1의 동작을 유지한다."),
+            ("[On-screen Text] @image9\nMatch @image1 and @video1.",
+             "[On-screen Text] @image9\nMatch @image_1 and @video_1."),
         ):
             with self.subTest(prompt=prompt):
                 self.params["prompt"] = prompt
@@ -121,6 +125,10 @@ class GeneratorSoundBoundary(unittest.TestCase):
                              reference_images=["example.png"], video_references=["example.mov"])
                 self.assertEqual(self.node._local_kling_stock_values(value)["prompt"], kling_prompt)
                 self.assertEqual(value["prompt"], prompt)
+
+        value["prompt"] = "Use @image9 as a reference."
+        with self.assertRaisesRegex(ValueError, r"Kling 참조 @image9의 원본 입력"):
+            self.node._local_kling_stock_values(value)
 
     def test_kling_hdr_preflights_the_mov_delivery_before_submission(self):
         original = self.root / "kling.mp4"
@@ -215,10 +223,14 @@ class GeneratorSoundBoundary(unittest.TestCase):
             self.resolve()
 
     def test_mix_only_and_disabled_tracks_are_not_model_references(self):
-        self.snapshot["tracks"][0]["purpose"] = "mix"
+        self.snapshot["tracks"][0].update(purpose="mix", target="", lipsync=True)
         value = self.resolve()
         self.assertEqual(value["reference_audio"], [])
         self.assertEqual(len(value["_hmb_sound_tracks"]), 1)
+        self.assertFalse(value["_hmb_sound_tracks"][0]["lipsync"])
+        self.assertFalse(value["_hmb_sound_snapshot"]["tracks"][0]["lipsync"])
+        self.assertTrue(self.snapshot["tracks"][0]["lipsync"])
+        self.assertEqual(self.node._kling_output_sound_tracks(value)[0]["path"], str(self.path.resolve()))
         self.snapshot["tracks"][0]["enabled"] = False
         self.assertEqual(self.resolve()["_hmb_sound_tracks"], [])
 
@@ -230,6 +242,43 @@ class GeneratorSoundBoundary(unittest.TestCase):
         resolved = self.resolve()
         self.assertEqual(resolved["reference_audio"], [str(self.path.resolve())])
         self.assertEqual([row["instance_id"] for row in resolved["_hmb_sound_tracks"]], ["music-mix", "dialogue-reference"])
+
+    def test_kling_reference_only_reports_native_limit_without_adding_a_mix(self):
+        self.snapshot["tracks"][0].update(purpose="reference", lipsync=True)
+        self.params.update(model_id=fixture.target.KLING_4_MODEL_ID, kling_audio_source="sound_library")
+        value = self.resolve()
+        self.assertEqual(value["reference_audio"], [])
+        with self.assertRaisesRegex(ValueError, "Kling 4.0.*생성 참조"):
+            self.node._validate_local_kling_inputs(value)
+        self.assertEqual(self.snapshot["tracks"][0]["purpose"], "reference")
+
+    def test_agent_duration_matches_the_selected_model_submission(self):
+        target = fixture.target
+        self.install_prompt_authority(self.snapshot)
+        read = self.node.get_parameter_value
+        self.node.get_parameter_value = lambda key: self.params[key] if key in self.params else read(key)
+        self.params.update(kling_audio_source="stock", kling_audio="off")
+        with patch.object(self.node, "_preflight_broker_media_size"), \
+             patch.object(self.node, "_prepare_image_payload_reference", side_effect=lambda _key, _slot, source, **_: source), \
+             patch.object(self.node, "_prepare_media_reference", side_effect=lambda _kind, source: source):
+            for model in (target.KLING_4_MODEL_ID, target.SEEDANCE_2_5_MODEL_ID):
+                for authored_task in (target.TASK_REFERENCE_TO_VIDEO, target.TASK_VIDEO_EDITING):
+                    for seconds in (3, 4, 5, 30, -1):
+                        with self.subTest(model=model, task=authored_task, seconds=seconds):
+                            self.params.update(model_id=model, duration=seconds, task=authored_task)
+                            context = self.node._hmb_agent_generation_settings()
+                            resolved = self.resolve()
+                            if model == target.KLING_4_MODEL_ID:
+                                actual = self.node._local_kling_stock_values(resolved)["duration"]
+                                expected = seconds if seconds >= 3 else 5
+                            else:
+                                actual = self.node._build_broker_payload(resolved)["duration_seconds"]
+                                expected = -1 if authored_task == target.TASK_VIDEO_EDITING else (5 if seconds == 3 else seconds)
+                            self.assertEqual((resolved["duration"], actual), (expected, expected))
+                            self.assertEqual(context["duration_seconds"], expected if expected > 0 else None)
+                            self.assertEqual(context["duration_mode"], "explicit" if expected > 0 else "provider_smart")
+                            self.assertEqual(context["task"], resolved[target.TASK_PARAMETER])
+                            self.assertEqual(self.params["duration"], seconds)
 
     def test_real_broker_payload_maps_audio_reference_without_sending_finishing_contract(self):
         value = self.resolve()
@@ -379,6 +428,14 @@ class GeneratorSoundBoundary(unittest.TestCase):
         self.assertEqual(captured["snapshot"], value["_hmb_sound_snapshot"])
         self.assertEqual(captured["tracks"][0]["purpose"], "mix")
         self.assertEqual(captured["tracks"][0]["start_seconds"], .75)
+        legacy = deepcopy(captured)
+        legacy["snapshot"]["tracks"][0]["lipsync"] = legacy["tracks"][0]["lipsync"] = True
+        with patch.object(self.node, "_hmb_completed_sound_entries", return_value={legacy["generation_id"]: legacy}):
+            self.assertEqual(self.node._hmb_sound_finishing_snapshot(), captured)
+            self.assertTrue(legacy["tracks"][0]["lipsync"])
+            legacy["tracks"][0]["start_seconds"] += 1
+            with self.assertRaisesRegex(RuntimeError, "invalid"):
+                self.node._hmb_sound_finishing_snapshot()
 
     def test_prompt_clip_targets_keep_one_original_and_preserve_finishing_timing(self):
         effective = deepcopy(self.snapshot)

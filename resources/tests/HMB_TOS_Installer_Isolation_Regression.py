@@ -350,7 +350,7 @@ class InstallerTransaction(unittest.TestCase):
                   for row in sorted(rows, key=lambda row: row["path"])]
         return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def run_install(self, failure="none", *, background=False):
+    def run_install(self, failure="none", *, background=False, editor_integration=None):
         quote = lambda value: "'" + str(value).replace("'", "''") + "'"
         harness = self.base / ("fixture-run-" + failure + ".ps1")
         prefix = "\n".join([
@@ -407,6 +407,7 @@ try {
 ''' + "& " + quote(self.source / "Install_HMB_GP_Production.ps1") + " -SourceRoot " + quote(self.source)
                            + " -TargetRoot " + quote(self.target) + " -RollbackRoot " + quote(self.rollback)
                            + " -EnginePython " + quote(self.engine_python)
+                           + (" -EditorIntegration " + quote(editor_integration) if editor_integration else "")
                            + "\n} catch { Write-Output $_.Exception.Message; exit 17 }\n", encoding="utf-8-sig")
         arguments = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)]
         if background:
@@ -461,6 +462,18 @@ try {
         self.assert_preserved_failure("dependencies", "INJECTED dependency preparation failure")
         self.assertEqual(len(list(self.rollback.glob("failed-new-*"))), 1)
 
+    def test_changed_dependency_contract_keeps_the_old_environment_only_in_rollback(self):
+        (self.target / "griptape-nodes-library.json").write_text(json.dumps({
+            "metadata": {"dependencies": {"pip_dependencies": ["httpx==0.28.1"]}}
+        }), encoding="utf-8")
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.target / ".venv/Scripts/keep.bin").exists())
+        self.assertEqual([path.read_bytes() for path in self.rollback.glob("*/.venv/Scripts/keep.bin")],
+                         [b"existing environment retained"])
+        self.assertEqual((self.target / ".venv-tos/Scripts/keep.bin").read_bytes(),
+                         b"existing isolated environment retained")
+
     def test_unknown_native_editor_fails_before_runtime_move(self):
         self.native.write_bytes(b"foreign native editor")
         result = self.run_install()
@@ -479,6 +492,42 @@ try {
         self.assertEqual(receipt["edit_environment"], {"status": "ready", "dependencies": 9})
         self.assertTrue(receipt["native_editor_patch"]["already_current"])
         self.assertFalse(receipt["native_editor_patch"]["changed"])
+
+    def test_library_only_update_and_reinstall_leave_unrecognized_editor_intact(self):
+        self.native.write_bytes(b"new stock renderer outside the HMB overlay profiles")
+        for mode in ("LibraryOnly", None):
+            result = self.run_install(editor_integration=mode)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            receipt = json.loads((self.target / ".hmb-install-receipt.json").read_text("utf-8-sig"))
+            self.assertEqual(receipt["editor_integration"], "LibraryOnly")
+            self.assertFalse(receipt["native_editor_patch"]["changed"])
+            self.assertEqual(len(receipt["runtime_files"]), len(self.runtime))
+            self.assertFalse(self.native_state.exists())
+            self.assertEqual(self.native.read_bytes(), b"new stock renderer outside the HMB overlay profiles")
+            self.assertEqual((self.target / "user-data/workflow.json").read_bytes(),
+                             b'{"shot_id":"shot-uuid","image_binding":"asset-uid","video_binding":"picker-uid"}')
+
+    def test_unreadable_previous_receipt_preserves_editor_and_workflow(self):
+        receipt_path = self.target / ".hmb-install-receipt.json"
+        receipt_path.write_bytes(b"{not a complete receipt")
+        self.native.write_bytes(b"unrecognized editor")
+        workflow = self.target / "user-data/workflow.json"
+        original_workflow = workflow.read_bytes()
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt = json.loads(receipt_path.read_text("utf-8-sig"))
+        self.assertEqual(receipt["editor_integration"], "LibraryOnly")
+        self.assertFalse(receipt["native_editor_patch"]["changed"])
+        self.assertEqual(self.native.read_bytes(), b"unrecognized editor")
+        self.assertEqual(workflow.read_bytes(), original_workflow)
+
+    def test_library_only_still_requires_the_host_sdk(self):
+        self.sdk_engine.write_text("def unsupported_old_engine(): pass\n")
+        result = self.run_install(editor_integration="LibraryOnly")
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+        self.assertIn("Missing engine.current_engine", result.stderr)
+        self.assertEqual(self.inventory(self.target), self.before)
+        self.assertFalse(self.native_state.exists())
 
     def test_concurrent_second_installer_is_blocked_before_any_move(self):
         first = self.run_install("pause_before_move", background=True)

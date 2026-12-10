@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from uuid import uuid4
 from weakref import ref
@@ -92,6 +93,22 @@ def _publication(source, kind, port):
 
 def record_generator_media_read(target, identity, direct, effective):
     """Record positive reads of these physical sources during the actual Generator input check."""
+    previous = getattr(target, "_hmb_flow_media_reads", None)
+    _record_generator_media_read(target, identity, direct, effective)
+    try:
+        if (previous or {}) == target._hmb_flow_media_reads:
+            return
+        workflow = getattr(target, "workflow", None)
+        if workflow is not None and not getattr(workflow, "closed", False):
+            observer = getattr(workflow, "_hmb_flow_observer", None)
+            if observer is not None:
+                observer.changed_node(target)
+    except Exception:
+        # A closing viewer or stale SDK object cannot fail Generator preflight.
+        logging.getLogger(__name__).debug("Could not notify the optional HMB Flow viewer", exc_info=True)
+
+
+def _record_generator_media_read(target, identity, direct, effective):
     channel, shot = identity.get("channel_uuid"), identity.get("shot_uuid")
     records = {}
     target._hmb_flow_media_reads = records
@@ -151,6 +168,53 @@ def _physical_edges(flow, nodes):
                 if (edge is not None and edge.source_node is node
                         and flow.nodes.get(edge.target_node.name) is edge.target_node):
                     yield edge
+
+
+def _memberships(node, kind):
+    parts = _manager_shot_subscriptions(node, _MANAGERS[kind]) if kind in _MANAGERS else ()
+    if not parts and kind not in {"pre", "post", "bash", "igen"}:
+        part = _subscription_for(node)
+        parts = (part,) if part and part.enabled else ()
+    return parts
+
+
+def node_view_key(node, flow, shots):
+    """Only the current node's contribution to the diagram, excluding editor/media payloads."""
+    from _hmb_connection_management import FENCES, STATE
+
+    kind = _kind(node)
+    if not kind:
+        return None
+    memberships = tuple((part.channel_uuid, part.shot_uuid if kind not in _CHANNEL_WIDE else "")
+                        for part in _memberships(node, kind) if part.enabled)
+    roster = ()
+    if kind == "image":
+        catalog = getattr(node, "_hmb_shot_routing_cache", None) or {}
+        roster = (catalog.get("channel_uuid"), tuple((s.get("shot_uuid"), s.get("name")) for s in catalog.get("shots", ())))
+    elif kind == "picker":
+        state = getattr(node, "_hmb_latest_widget_state", None) or {}
+        if not state.get("channel_uuid"):
+            roster = tuple((s.get("workspace_uuid"), s.get("number"), s.get("name")) for s in state.get("picker_shots", ()))
+    links = getattr(node, "_hmb_shot_receiver_links", {})
+    receipts = tuple((identifier, tuple(scope for scope in shots if link.receipts.get(scope)
+                     and link.receipts[scope] == getattr(node, "_hmb_source_checks", {}).get(scope)))
+                     for identifier, link in tuple(links.items()) if link.active)
+    supplies = ()
+    if kind in _CHANNEL_WIDE:
+        supplies = tuple((id(edge), _media_received(edge, kind, channel, shot))
+                         for edge in _physical_edges(flow, [node])
+                         if (edge.target_parameter.name in _MEDIA_PORTS and _kind(edge.target_node) == "generator")
+                         for channel, shot in shots)
+    analysis = ()
+    if kind in {"pre", "post"}:
+        with node._lock:
+            analysis = tuple((slot.get("origin"), slot.get("kind"), bool(slot.get("result") or slot.get("analysis_pending")),
+                              bool(slot.get("send_agent")), bool(slot.get("results_only"))) for channel, shot in shots
+                             for slot in [node._slots.get(channel + "\x1f" + shot) or {}])
+    media = tuple(getattr(node, "_hmb_flow_media_reads", {}).items())
+    metadata = getattr(node, "metadata", {}) or {}
+    return (kind, memberships, roster, receipts, supplies, analysis, media, getattr(node, "_hmb_render_edit_lock", None),
+            repr(metadata.get(STATE)), repr(metadata.get(FENCES)))
 
 
 def _analysis_bindings(nodes, wires, selected, channel, uid):
@@ -242,10 +306,7 @@ def flow_map_response(flow, session, request):
     members = {uid: set() for uid in channels}
     for node in nodes:
         kind = _kind(node)
-        parts = _manager_shot_subscriptions(node, _MANAGERS[kind]) if kind in _MANAGERS else ()
-        if not parts and kind not in {"pre", "post", "bash", "igen"}:
-            part = _subscription_for(node)
-            parts = (part,) if part and part.enabled else ()
+        parts = _memberships(node, kind)
         for uid, channel in channels.items():
             if any(p.enabled and p.channel_uuid == channel and (kind in _CHANNEL_WIDE or p.shot_uuid == uid) for p in parts):
                 members[uid].add(id(node))

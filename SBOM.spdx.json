@@ -2,8 +2,8 @@
   "SPDXID": "SPDXRef-DOCUMENT",
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
-  "name": "HMB_GP_Production-1.0.59",
-  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.59",
+  "name": "HMB_GP_Production-1.0.61",
+  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.61",
   "creationInfo": {
     "created": "2026-08-05T00:00:00Z",
     "creators": [
@@ -15,7 +15,7 @@
     {
       "SPDXID": "SPDXRef-HMB-GP-Production",
       "name": "hmb-gp-production",
-      "versionInfo": "1.0.59",
+      "versionInfo": "1.0.61",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "LicenseRef-HMB-Internal-1.0",
@@ -78,8 +78,9 @@
     {
       "SPDXID": "SPDXRef-httpx",
       "name": "httpx",
-      "versionInfo": "0.28.1",
-      "downloadLocation": "https://pypi.org/project/httpx/0.28.1/",
+      "versionInfo": "NOASSERTION",
+      "downloadLocation": "https://pypi.org/project/httpx/",
+      "comment": "Declared editor requirement: httpx>=0.29,<1. The host resolves the installed version.",
       "filesAnalyzed": false,
       "licenseConcluded": "BSD-3-Clause",
       "licenseDeclared": "BSD-3-Clause",

@@ -285,6 +285,37 @@ const markTransportDirty = (container, value = "Unsaved transport value") => {
   );
 };
 try {
+  for (const [language, expectedStatus] of [
+    ["ko", "에디터 저장 연결을 사용할 수 없습니다"],
+    ["en", "Editor save connection unavailable"],
+  ]) {
+    const status = { textContent: "", setAttribute() {} };
+    const disconnected = {
+      querySelector(selector) { return selector === "[data-prompt-publication-status]" ? status : null; },
+    };
+    const draft = widget.normalizeState({
+      ui: { language },
+      text: { SCENE_CONTEXT: "Draft written before editor reconnects" },
+    });
+    markTransportDirty(disconnected, draft.text.SCENE_CONTEXT);
+    let rollbacks = 0;
+    assert.equal(widget.hmbEmitLocalPromptState(disconnected, {}, draft, () => { rollbacks += 1; }), false);
+    assert.equal(status.textContent, expectedStatus);
+    assert.equal(rollbacks, 1);
+    assert.equal(disconnected.__hmbPromptLibraryDirtyText.size, 1);
+    assert.equal(disconnected.__hmbPromptLibraryCommitPending, true);
+    assert.equal(disconnected.__hmbPromptPendingLocalValues, undefined);
+    assert.ok(!disconnected.__hmbPromptLibraryTransportRetryTimer);
+    const recovered = [];
+    widget.hmbFlushImmediateStateCommit(disconnected, {
+      onChange(value) { recovered.push(JSON.parse(value).text.SCENE_CONTEXT); },
+    }, draft);
+    assert.deepEqual(recovered, ["Draft written before editor reconnects"]);
+    assert.equal(disconnected.__hmbPromptLibraryDirtyText, undefined);
+    assert.equal(disconnected.__hmbPromptLibraryLastPublishError, undefined);
+    assert.equal(status.textContent, "");
+    clearTimeout(disconnected.__hmbPromptPendingLocalTimer);
+  }
   const syncFailureContainer = {};
   markTransportDirty(syncFailureContainer);
   assert.doesNotThrow(() => {

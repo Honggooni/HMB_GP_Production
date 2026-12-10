@@ -15,7 +15,28 @@ import zlib
 from ctypes import wintypes
 from functools import cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+
+# A quoted caption may literally say "@image1"; an unquoted slot outside
+# that caption still follows its sheet. Mirror these spans in the Prompt widget.
+_PROMPT_LITERAL_SPANS = re.compile(
+    r"""(^[ \t]*\[On-screen Text\][^\r\n]*|“[^“”]*”|‘(?:[a-z]’(?=[a-z])|[^‘’])*’|"""
+    r"""「[^「」]*」|『[^『』]*』|«[^«»]*»|"(?:\\.|[^"\\\r\n])*"|"""
+    r"""(?<![a-z0-9_])'(?:\\.|[a-z]'(?=[a-z])|[^'\\\r\n])*')""",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def substitute_prompt_references(
+    text: str, pattern: str | re.Pattern[str], replace: Callable[[re.Match[str]], str],
+) -> str:
+    """Rewrite media addresses in directions and preserve explicitly literal text."""
+    if "@" not in text:
+        return text
+    token = re.compile(pattern)
+    parts = _PROMPT_LITERAL_SPANS.split(text)
+    return "".join(part if i % 2 else token.sub(replace, part) for i, part in enumerate(parts))
 
 def _load_project_identity_module() -> Any:
     """Support direct file loading without depending on the caller's sys.path."""

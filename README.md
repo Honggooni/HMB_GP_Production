@@ -1,10 +1,13 @@
 # HMB GP Production
 
-Team **v1.0.59**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB 노드 라이브러리입니다.
+Team **v1.0.61**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB 노드 라이브러리입니다.
 
 - Super Wings RULESETS v9.3과 샷별 Sound Library 구간을 지원합니다. Prompt 창의 하단 크기 조절과 스크롤바 표시를 수정했습니다.
 - Kling HDR은 영상 스트림과 색 정보를 보존해 MOV로 저장합니다. 공급자가 종료한 429 작업의 원인을 표시하고, 실제 저장 실패는 같은 작업 ID로 복구할 수 있습니다.
 - Reset 상태는 연결 결과에 따라 구분합니다. Only에서 바인딩 가능한 샷을 확인할 수 있고, HMB Flow에서 활성 노드가 없는 샷은 회색으로 표시합니다.
+- Seedance와 Kling의 결과는 로컬에서 변환·검증한 뒤 완성 MOV를 공유 폴더에 저장합니다. 공유 저장에 실패하면 기존 작업의 저장을 다시 시도할 수 있습니다.
+- 시트 순서가 바뀌면 음원 구간에 연결된 참조 번호가 함께 바뀝니다. 인용한 화면 글자는 보존합니다. Kling 실행 길이는 Agent와 영상 요청에 동일하게 전달하며, 검증된 Depth는 Mask를 선택 해제해도 공간 정렬에 계속 사용됩니다.
+- Griptape 엔진보다 낮은 HTTPX와 Pydantic AI를 설치하던 의존성 고정을 수정했습니다. HMB 관리형 편집기에서 라이브러리 상태, 초기화와 재시작 안내를 한국어로 표시합니다.
 
 ## 샷 실행과 재시도
 
@@ -16,6 +19,12 @@ Team **v1.0.59**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB �
 - 480p Draft가 완료되면 `1080p Final`과 `4K Final`이 나타납니다. 해상도를 누르면 `준비 중…`을 표시하고 해당 Draft의 제출 조건을 확인합니다. 설정이나 해상도를 바꾸면 일반 실행이 열리고, 원래 샷 입력과 Draft 설정으로 돌아오면 사용 가능한 기존 Draft의 Final 버튼이 다시 표시됩니다. Only 모드에서 탐색기로 원본을 덮어썼다면 해당 파일을 다시 선택하세요.
 - 브로커 연결이 끊기면 같은 작업 ID를 먼저 조회합니다. 최종 실패가 확인되면 사유를 표시하고 종료합니다.
 - 새 브로커에서는 480p Draft 생성 후 13일이 되기 전까지 Final을 신청할 수 있습니다. 원본별 만료 시각을 우선하며, 기간 확장을 지원하지 않는 브로커에서는 기존 7일을 적용합니다.
+
+## 영상 렌더러 코드
+
+저장된 워크플로의 `HMBSeedanceGeneration` 노드 식별자와 공용 화면을 그대로 사용합니다. Kling은 `_hmb_kling_generation.py`와 `_hmb_kling_native.py`에서 생성과 복구를 담당합니다. Seedance의 BytePlus 실행은 `_hmb_seedance_managed.py`에 있으며, 기존 Seedance 전용 FN AI Broker 경로는 기존 노드에서 호출합니다.
+
+새 모델은 별도 모듈에서 공급자 요청, 작업 ID, 상태 변환과 복구를 구현하고 공용 노드에 모델별 실행·조회 경로를 명시적으로 연결합니다. 기본 Griptape 작업 연결과 검증된 MOV 저장은 공용 함수를 재사용합니다. 모델 변경 후 조회에서 다른 모델의 작업 ID가 사용되지 않는지 회귀 검사에 포함합니다.
 
 ## 팀원용 최초 설치
 
@@ -29,8 +38,8 @@ Team **v1.0.59**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB �
 
 Team 업데이트는 Git으로 배포합니다. GitHub Releases의 기존 v1.0.31은 마지막 Runtime ZIP입니다.
 
-팀 PC는 Griptape의 공식 자동 업데이트를 계속 보류합니다. Team v1.0.59가 설치되고 해당 `main` 커밋의 배포 감사가 통과하면 HMB 업데이트 도구가 검증된 공식 Desktop 0.33.0을 제안합니다. 설치 확인을 누르면 해당 패키지만 다운로드하고 SHA-256을 대조해 설치합니다.
+팀 PC는 Griptape의 공식 자동 업데이트를 계속 보류합니다. Team v1.0.61이 설치되고 해당 `main` 커밋의 배포 감사가 통과하면 HMB 업데이트 도구가 검증된 공식 Desktop 0.33.0을 제안합니다. 설치 확인을 누르면 해당 패키지만 다운로드하고 SHA-256을 대조해 설치합니다.
 
-Git Update로 먼저 갱신한 팀원은 `--offer-desktop-upgrade`로 설치 확인창을 엽니다. 관리 업데이트로 갱신할 때는 `--offer-after-hmb-update`를 사용하면 HMB 적용 직후 확인창을 엽니다. Local 검증 PC는 기존 Griptape 공식 업데이트를 사용합니다.
+관리자가 해당 릴리스의 승인 파일과 고정 해시를 배치한 Team PC에서는 HMB의 Git Update가 성공한 뒤 승인된 Griptape 설치 안내가 뜹니다. 예를 선택하고 작업을 저장한 뒤 15분 안에 Quit하면 공식 패키지를 검증하고 설치합니다. Local 검증 PC는 Griptape 공식 업데이트를 사용합니다. [Team PC 설정과 업데이트](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)
 
 자세한 배포 절차와 확인 범위는 [Griptape Desktop 업데이트 검증](docs/GRIPTAPE_UPGRADE_ROLLOUT.md)에 있습니다.

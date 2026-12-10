@@ -16,6 +16,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import set_hmb_local_launcher as launcher
+from prepare_hmb_local_host import verify_protocol
 
 
 def encoded_json(value):
@@ -71,6 +72,27 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
                 r"resources\engine-bundle\python\python.exe": digest(self.interpreter.read_bytes()),
             },
         }))
+
+    @unittest.skipUnless(os.name == "nt", "Windows protocol association")
+    def test_vendor_protocol_accepts_same_file_with_different_path_casing(self):
+        import winreg
+
+        stub = self.vendor / launcher.DESKTOP_EXE
+        registered = f'"{str(stub).swapcase()}" "%1"'
+
+        def open_key(_hive, key, **_options):
+            if key.endswith("UserChoice"):
+                raise FileNotFoundError(key)
+            entry = mock.MagicMock()
+            entry.__enter__.return_value = key
+            return entry
+
+        with (mock.patch.object(winreg, "OpenKey", side_effect=open_key),
+              mock.patch.object(winreg, "QueryValueEx", side_effect=lambda _key, name: ("" if name else registered, 1))):
+            verify_protocol(self.vendor)
+            registered = f'"{stub}" --additional-flag "%1"'
+            with self.assertRaisesRegex(ValueError, "gtn: default is different"):
+                verify_protocol(self.vendor)
 
     def install_fixture(self, version):
         """Install a minimal local release with the official manifest/receipt layout."""

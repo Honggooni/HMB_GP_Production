@@ -10,17 +10,27 @@ function hmbInstallNativeHeaderBridge(container, nodeType, selector) {
   const oldContainerNoDrag = Boolean(container.classList?.contains?.("nodrag"));
   const oldMarker = container.getAttribute?.("data-hmb-color-lut-widget");
   const oldType = container.getAttribute?.("data-hmb-native-node-type");
-  const roots = new Map();
+  let currentRoot = null, originalNoDrag = false;
   let active = false, disposed = false;
   const noDrag = (element, value) => { if (Boolean(element?.classList?.contains?.("nodrag")) === value) return; if (value) element?.classList?.add?.("nodrag"); else element?.classList?.remove?.("nodrag"); };
+  const releaseRoot = () => {
+    if (!currentRoot) return;
+    currentRoot.removeAttribute?.("data-hmb-native-header");
+    noDrag(currentRoot, originalNoDrag);
+    currentRoot = null;
+  };
   const refresh = () => {
     if (disposed) return;
     const root = container.querySelector?.(selector);
+    if (root !== currentRoot) {
+      releaseRoot();
+      currentRoot = root;
+      originalNoDrag = Boolean(root?.classList?.contains?.("nodrag"));
+    }
     if (root) {
-      if (!roots.has(root)) roots.set(root, Boolean(root.classList?.contains?.("nodrag")));
       const status = active ? "active" : "fallback";
       if (root.getAttribute?.("data-hmb-native-header") !== status) root.setAttribute?.("data-hmb-native-header", status);
-      noDrag(root, active ? false : roots.get(root));
+      noDrag(root, active ? false : originalNoDrag);
     }
     noDrag(container, active ? false : oldContainerNoDrag);
   };
@@ -36,7 +46,7 @@ function hmbInstallNativeHeaderBridge(container, nodeType, selector) {
     announce("retire"); disposed = true; active = false;
     container.removeEventListener?.("hmb-color-lut-header-state", state);
     noDrag(container, oldContainerNoDrag);
-    for (const [root, old] of roots) { root.removeAttribute?.("data-hmb-native-header"); noDrag(root, old); }
+    releaseRoot();
     if (oldMarker === null || oldMarker === undefined) container.removeAttribute?.("data-hmb-color-lut-widget");
     else container.setAttribute?.("data-hmb-color-lut-widget", oldMarker);
     if (oldType === null || oldType === undefined) container.removeAttribute?.("data-hmb-native-node-type");
@@ -168,6 +178,12 @@ function localOriginalPreview(value) {
   return { source, url };
 }
 
+const SAVE_FAILURE_GUIDANCE = new Map([
+  ["share_unavailable", "출력 폴더의 네트워크 연결과 공유 경로를 확인한 후 다시 저장하세요."],
+  ["permission_denied", "출력 폴더의 쓰기 권한을 확인한 후 다시 저장하세요."],
+  ["destination_error", "출력 폴더의 경로와 남은 공간을 확인한 후 다시 저장하세요."],
+]);
+
 export function hmbSeedanceGenerationPreview(value) {
   const candidate = value && typeof value === "object" && !Array.isArray(value)
     ? (value.generation && typeof value.generation === "object" ? value.generation : value)
@@ -203,6 +219,15 @@ export function hmbSeedanceGenerationPreview(value) {
     has_existing_video: candidate.has_existing_video === true,
     media_revision: boundedInteger(candidate.media_revision),
   };
+  const saveFailure = candidate.save_failure;
+  if (normalized.phase === "failed" && action === "refresh_existing" && normalized.job_id
+    && SAVE_FAILURE_GUIDANCE.has(saveFailure?.kind)) {
+    const code = saveFailure.winerror;
+    normalized.save_failure = {
+      kind: saveFailure.kind,
+      winerror: Number.isInteger(code) && code > 0 && code <= 65535 ? code : null,
+    };
+  }
   const localPreview = localOriginalPreview(candidate.local_preview);
   if (localPreview) normalized.local_preview = localPreview;
   const publication = candidate.publication;
@@ -279,6 +304,16 @@ export function hmbSeedancePreviewPresentation(value, options = {}) {
         tone: "warning",
       };
     case "failed":
+      if (generation.save_failure) {
+        const { kind, winerror } = generation.save_failure;
+        const guidance = SAVE_FAILURE_GUIDANCE.get(kind);
+        return {
+          ...base,
+          title: "영상 저장 실패",
+          detail: winerror ? `${guidance} (Windows 오류 ${winerror})` : guidance,
+          tone: "error",
+        };
+      }
       return {
         ...base,
         title: "영상 생성에 실패했습니다",
@@ -1363,7 +1398,7 @@ function compactHost(container) {
     ["flex", "0 0 64px"], ["flex-basis", "64px"], ["overflow", "hidden"],
     ["box-sizing", "border-box"],
   ]) container.style.setProperty(name, value, "important");
-  container.classList?.remove("nopan", "nowheel");
+  container.classList?.remove("nopan");
   container.classList?.add("nodrag");
 }
 
@@ -2139,14 +2174,17 @@ export function hmbSeedanceWatchDraftStatus(container) {
     && container.checkVisibility?.({checkOpacity: true, checkVisibilityCSS: true}) !== false;
   const refreshTimer = () => {
     clear();
-    if (disposed) return;
+    if (disposed || !scope) {
+      wasVisible = false;
+      return;
+    }
     const shown = visible();
     if (shown && !wasVisible) {
       readAt = null;
       delay = minDelay;
     }
     wasVisible = shown;
-    if (!shown || !scope) return;
+    if (!shown) return;
     const due = readAt === null ? 0 : Math.max(0, readAt + delay - Date.now());
     timer = setTimeout(read, due);
   };
@@ -2187,13 +2225,16 @@ export function hmbSeedanceWatchDraftStatus(container) {
       latestState = state;
       const draft = state.draft;
       const nextScope = draft.status_watch && draft.job_id && !draft.busy ? draftScope(state) : "";
-      const nextProjection = JSON.stringify([draft.final_state, draft.final_task_id, draft.finals_by_resolution]);
+      if (!scope && !nextScope) return;
+      const nextProjection = nextScope ? JSON.stringify([draft.final_state, draft.final_task_id, draft.finals_by_resolution]) : "";
       if (scope !== nextScope) {
         scope = nextScope;
         readAt = null;
         delay = minDelay;
       } else if (projection !== nextProjection) {
         delay = minDelay;
+      } else if (timer !== undefined) {
+        return;
       }
       projection = nextProjection;
       refreshTimer();
@@ -2561,7 +2602,8 @@ function previewActionPending(container, generation) {
   if (!pending) return false;
   const changed = generation.job_id !== pending.job_id
     || generation.phase !== pending.phase
-    || generation.media_revision !== pending.media_revision;
+    || generation.media_revision !== pending.media_revision
+    || generation.action !== "refresh_existing";
   if (changed) {
     clearTimeout(container.__hmbSeedancePreviewActionTimeout);
     delete container.__hmbSeedancePreviewActionTimeout;
@@ -3201,15 +3243,18 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   const detail = overlay.querySelector?.(".hmb-seedance-preview-overlay__detail");
   const elapsed = overlay.querySelector?.(".hmb-seedance-preview-overlay__elapsed");
   const action = overlay.querySelector?.("[data-hmb-seedance-preview-action]");
-  const actionError = text(container.__hmbSeedancePreviewActionError, 240);
+  const actionError = presentation.action === "refresh_existing" && text(container.__hmbSeedancePreviewActionError, 240);
+  const saving = Boolean(generation.save_failure);
+  const pendingTitle = saving ? "기존 결과 저장 재시도 요청 중…" : "기존 작업 결과 확인 중…";
+  const pendingDetail = saving ? "완료된 작업의 영상 저장을 요청하고 있습니다." : "새 작업을 만들지 않고 기존 작업만 확인합니다.";
   setElementText(
     title,
-    pending ? "기존 작업 결과 확인 중…" : presentation.title,
+    pending ? pendingTitle : presentation.title,
   );
   setElementText(
     detail,
     actionError
-      || (pending ? "새 작업을 만들지 않고 기존 작업만 확인합니다." : presentation.detail),
+      || (pending ? pendingDetail : presentation.detail),
   );
   syncPreviewElapsedClock(container, elapsed, state, generation, presentation, pending);
   if (action) {
@@ -3218,7 +3263,9 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
     }
     action.disabled = pending;
     action.setAttribute?.("aria-busy", pending ? "true" : "false");
-    setElementText(action, pending ? "기존 작업 확인 중…" : "기존 작업 결과 확인");
+    const readyLabel = saving ? "기존 결과 저장 재시도" : "기존 작업 결과 확인";
+    const pendingLabel = saving ? "저장 재시도 요청 중…" : "기존 작업 확인 중…";
+    setElementText(action, pending ? pendingLabel : readyLabel);
     if (!action.__hmbSeedancePreviewActionBound) {
       action.__hmbSeedancePreviewActionBound = true;
       action.addEventListener?.("pointerdown", (event) => event.stopPropagation?.());
@@ -4152,12 +4199,13 @@ function hmbAcquireCanvasWheel(container) {
       // A cloned field inherits attributes, but only the original owns the wheel.
       for (const record of records) {
         for (const added of record.addedNodes) {
-          if (added.nodeType !== 1) continue;
-          if (added !== frame && added.hasAttribute("data-hmb-scroll-frame")) {
+          if (added.nodeType !== 1 || added === frame || !root.contains(added)) continue;
+          if (added.hasAttribute("data-hmb-scroll-frame")) {
             added.remove();
             continue;
           }
-          if (added !== surface) added.removeAttribute(activeScroll);
+          if (added !== surface && added.hasAttribute(activeScroll)) added.removeAttribute(activeScroll);
+          if (!added.firstElementChild) continue;
           for (const copy of added.querySelectorAll(`${activeSelector},[data-hmb-scroll-frame]`)) {
             if (copy.hasAttribute("data-hmb-scroll-frame")) {
               if (copy !== frame) copy.remove();
@@ -4208,7 +4256,12 @@ function hmbAcquireCanvasWheel(container) {
       .map(a => JSON.stringify([a.name,a.value])).sort().join(",");
     const afterClick = event => {
       const current = selected;
-      if (event.button !== 0 || !current?.surface.contains(event.target)) return;
+      if (event.button !== 0 || !current) return;
+      if (event.target?.matches?.(".react-flow__pane") && event.target.closest(".react-flow") === current.root.closest(".react-flow")) {
+        clear();
+        return;
+      }
+      if (!current.surface.contains(event.target)) return;
       const action = actionAt(event.target), identity = actionKey(action);
       if (!identity) return;
       const shotAt = el => actionKey(el.closest("[data-shot-row],[data-workspace-uuid],[data-shot-uuid]"));
@@ -4284,13 +4337,14 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
   const handle = mount(container, props);
   if (!canvasHost) return handle;
+  const releaseWheel = previous?.active ? previous.releaseWheel : hmbAcquireCanvasWheel(container);
+  if (!releaseWheel) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
   allowCanvasWheel();
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
-  const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
   const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {

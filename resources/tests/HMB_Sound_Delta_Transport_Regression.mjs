@@ -17,6 +17,14 @@ const delta=(sequence,base,values={},extra={})=>({schema:'hmb-sound-ui-patch',ve
 let current=reduce(hmbSoundState({}),null,full(1));
 assert.equal(current.kind,'full');
 assert.equal(current.state.assets.length,5000);
+let metadataAssetReads=0;
+const monitored={...current.state,assets:new Proxy(current.state.assets,{get(target,key){
+ if(typeof key==='string'&&/^\d+$/.test(key))metadataAssetReads++;
+ return Reflect.get(target,key);
+}})};
+const metadataOnly=reduce(monitored,current.transport,delta(2,1,{status:'Ready to preview'}));
+assert.equal(metadataAssetReads,0,'A status delta must not examine any of the 5,000 previously validated assets');
+assert.equal(metadataOnly.state.assets,monitored.assets);
 let next=reduce(current.state,current.transport,delta(2,1,{status:'Changed'}));
 assert.equal(next.kind,'delta');assert.equal(next.state.status,'Changed');assert.equal(next.state.assets.length,5000);
 assert.equal(reduce(next.state,next.transport,delta(2,1,{status:'duplicate'})).kind,'ignored');
@@ -57,6 +65,15 @@ const executablePath=process.env.HMB_COLOR_LUT_TEST_BROWSER||'C:\\Program Files\
 assert.ok(fs.existsSync(executablePath),'Actual browser required; unavailable is not a passing skip');
 const source=fs.readFileSync(new URL('../../widgets/HMBSoundLibraryWidget.js',import.meta.url));
 const nativeBundle=process.env.HMB_SOUND_TEST_EDITOR_BUNDLE;
+const stockBundle=process.env.HMB_SOUND_STOCK_EDITOR_BUNDLE;
+let stockReply='(response,node,param)=>{const modal=response.data.open_modal;window.dispatchEvent(new CustomEvent("openModal:"+modal.modal_type,{detail:{node_name:node,parameter_name:param,...modal}}));}';
+if(stockBundle){
+ const editor=fs.readFileSync(stockBundle,'utf8');
+ assert.match(editor,/request\(`SendNodeMessageRequest`,\{node_name:\w+,optional_element_name:\w+,message_type:\w+,message:\w+\}\)/);
+ const dispatch=editor.match(/let a=t\.open_modal\|\|e\.open_modal;if\(a\)\{let e=`openModal:[^;]+;window\.dispatchEvent\(new CustomEvent\(e,\{detail:\{node_name:a\.node_name\|\|r,parameter_name:a\.parameter_name\|\|i,\.\.\.a\}\}\)\)\}/);
+ assert.ok(dispatch,'Stock button must support a scoped response callback');
+ stockReply='(e,r,i)=>{let t=e.data||e;'+dispatch[0]+'}';
+}
 const nativeSource=fs.readFileSync(nativeBundle||new URL('../editor/hmb-color-lut-native-header.js',import.meta.url),'utf8');
 const nativeRead=nativeSource.slice(nativeSource.indexOf('function hmbBindNativeSoundSnapshot('),nativeSource.indexOf('function hmbUseColorLUTNativeHeader('));
 assert.ok(nativeRead.includes('HMBGetSoundUISnapshotRequest'));
@@ -66,6 +83,7 @@ const html=`<!doctype html><html data-hmb-native-deletion-guard="engine-prefligh
 import mount from '/widget.js';
 window.state=${JSON.stringify(state)};window.seq=1;window.stream='stream-1';window.requests=[];window.reads=[];window.owners={};window.bridges={};window.disabled=false;window.autoSync=true;window.fastTimers=false;window.session='session-A';
 const nativeTimeout=window.setTimeout.bind(window);window.setTimeout=(fn,ms,...args)=>nativeTimeout(fn,window.fastTimers&&[1500,3000,4500,12000].includes(ms)?Math.ceil(ms/30):ms,...args);
+window.stockReply=${stockReply};
 window.full=()=>({...window.state,__hmb_sound_transport:{schema:'hmb-sound-ui-transport',version:1,stream_id:window.stream,catalog_key:'catalog-1',sequence:window.seq,mode:'full'}});
 window.props=(id,value)=>({value,disabled:window.disabled,onChange:request=>window.requests.push({id,value:request})});
 let hmbNativeStudioFlowEpoch=1;window.nextFlow=()=>hmbNativeStudioFlowEpoch++;
@@ -92,6 +110,13 @@ try{
  await page.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
  assert.equal(await page.locator('#a [data-asset]').count(),80,'Large catalog keeps original bounded rendering');
+ const statusCardWrites=await page.evaluate(()=>{
+   const observer=new MutationObserver(()=>{});
+   observer.observe(document.querySelector('#a .hs-catalog'),{attributes:true,childList:true,subtree:true});
+   window.delta({status:'Metadata only'});
+   const writes=observer.takeRecords().length;observer.disconnect();return writes;
+ });
+ assert.equal(statusCardWrites,0,'A footer status update must not repaint visible catalog cards');
  await page.locator('#b [data-preview-track="clip"]').click();
  await page.waitForFunction(()=>{const a=document.querySelector('#b audio');return !a.paused&&a.readyState>=2&&a.currentTime>.01;});
  await page.evaluate(()=>{window.audio=document.querySelector('#b audio');window.audio.currentTime=2;});
@@ -206,6 +231,42 @@ try{
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent.includes('새로고침으로 다시 확인'));
  assert.deepEqual(await page.evaluate(()=>[window.requests.length,window.reads.length]),[0,0]);
  await page.evaluate(()=>window.owners.a.cleanup());
+ // On stock Griptape, use the scoped native node-message result only when a
+ // baseline is missing. The hidden transport is never a parameter write.
+ const stock=await page.evaluate(async()=>{
+   const {default:mount}=await import('/widget.js'), container=document.getElementById('a');
+   const lease='a'.repeat(32), parameter='HMB_SOUND_READBACK';
+   const row=document.createElement('div'), button=document.createElement('button');
+   row.dataset.parameterName=parameter;row.dataset.paramNode='a';button.innerHTML='<i class="hmb-sound-readback-icon hmb-sound-lease-'+lease+'"></i>';
+   row.append(button);container.parentElement.append(row);
+   let clicks=0,writes=0;
+   button.onclick=()=>{clicks++;button.disabled=true;};
+   const props=value=>({value,nodeName:'a',parameterName:'HMB_SOUND_UI_STATE',onChange:()=>{writes++;}});
+   const full=(sequence,status)=>({...window.full(),status,busy:false,project_root:'C:/fixture/Ai_Ct_audio',__hmb_sound_transport:{...window.full().__hmb_sound_transport,sequence}});
+   const delta=sequence=>({schema:'hmb-sound-ui-patch',version:1,__hmb_sound_transport:{...full(sequence,'').__hmb_sound_transport,mode:'delta',base_sequence:sequence-1},values:{},removed:[]});
+   const status=()=>container.querySelector('[role=status]')?.textContent;
+   const reply=(sequence,overrides={})=>window.stockReply({data:{open_modal:{
+     modal_type:'hmb-sound-readback-'+lease,read_id:'stock-request-'+sequence,snapshot:full(sequence,'stock recovered'),...overrides}}},'a',parameter);
+   let owner=mount(container,props(full(1,'ready'))); const hidden=getComputedStyle(row).display==='none';
+   owner.update(props(delta(2)));await Promise.resolve();const ordinaryClicks=clicks;
+   owner.update(props(delta(4)));await Promise.resolve();const firstClick=clicks;
+   reply(4,{node_name:'b'});reply(4,{parameter_name:'HMB_SOUND_READBACK_other'});reply(4,{read_id:''});reply(4,{modal_type:'hmb-sound-readback-'+'b'.repeat(32)});reply(3);
+   const fenced=status().includes('다시 연결');
+   await new Promise(r=>setTimeout(r,70));const joined=clicks===firstClick;
+   button.disabled=false;reply(4);const recovered=status()==='stock recovered';
+   reply(8,{snapshot:full(8,'duplicate reply')});const duplicateIgnored=status()==='stock recovered';
+   const beforeTimeoutClicks=clicks;
+   container.querySelector('[data-action="refresh"]').click();
+   await new Promise(r=>setTimeout(r,450));
+   button.disabled=false;reply(4);
+   const droppedAckReadOnce=clicks===beforeTimeoutClicks+1&&writes===1&&status().includes('변경 완료를 확인하지 못했습니다');
+   owner.update(props(delta(7)));await Promise.resolve();owner.cleanup();reply(7);
+   owner=mount(container,props(full(8,'new view')));reply(7);const disposedIgnored=status()==='new view';
+   button.disabled=false;owner.update(props(delta(10)));await Promise.resolve();container.parentElement.removeChild(row);
+   reply(10);const detachedIgnored=status().includes('다시 연결');owner.cleanup();
+   return {hidden,ordinaryClicks,firstClick,fenced,joined,recovered,duplicateIgnored,droppedAckReadOnce,disposedIgnored,detachedIgnored,writes};
+ });
+ assert.deepEqual(stock,{hidden:true,ordinaryClicks:0,firstClick:1,fenced:true,joined:true,recovered:true,duplicateIgnored:true,droppedAckReadOnce:true,disposedIgnored:true,detachedIgnored:true,writes:1});
  await page.evaluate(async()=>{
    const {default:mount}=await import('/widget.js');
    const scope={channel_uuid:"channel-a",shot_uuid:"shot-a"};
@@ -231,5 +292,5 @@ try{
  await page.evaluate(()=>window.delta({verified_shots:[]},['b']));
  assert.equal(await running.locator('[data-hmb-shot-check="false"]').count(),1);
  await page.evaluate(()=>window.owners.a.cleanup());
- console.log(JSON.stringify({pass:true,pureReducer:true,actualChrome:true,twoMounts:true,nativeFullEcho:true,localAudioPreserved:true,boundedRecovery:3,commandBytes:JSON.stringify(command).length,assets:5000,cleanupNoRetry:true,nativeReadonlyBridge:true,lockedReadonlyRecovery:true,propertyWritesAfterRead:0,noBridgeNoWrite:true,observedSequenceFloor:true,missedNewStreamFull:true,compiledEditor:!!nativeBundle,bridgeFences:fences}));
+ console.log(JSON.stringify({pass:true,pureReducer:true,actualChrome:true,twoMounts:true,nativeFullEcho:true,localAudioPreserved:true,boundedRecovery:3,commandBytes:JSON.stringify(command).length,assets:5000,cleanupNoRetry:true,nativeReadonlyBridge:true,lockedReadonlyRecovery:true,propertyWritesAfterRead:0,noBridgeNoWrite:true,observedSequenceFloor:true,missedNewStreamFull:true,metadataAssetReads,stock,stockButtonBundle:!!stockBundle,compiledEditor:!!nativeBundle,bridgeFences:fences}));
 }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}

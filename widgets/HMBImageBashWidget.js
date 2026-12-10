@@ -150,26 +150,33 @@ function watchTopology(container, notify) {
   if (!layer || typeof win?.MutationObserver !== "function") return () => {};
   let shared = TOPOLOGY_LAYERS.get(layer);
   if (!shared) {
-    shared = { layer, win, entries: new Map(), active: true, scheduled: null, nodes: [], assetNodes: new Set() };
-    const snapshot = () => {
-      const rows = Array.from(layer.children).filter(element => element.matches?.(".react-flow__node[data-id]"))
-      .map(element => ({ element, id: element.getAttribute("data-id"),
-        asset: Boolean(element.querySelector('[data-hmb-native-node-type="HMBImageAssetLibrary"]')),
-        workspaces: Array.from(new Set(Array.from(element.querySelectorAll("[data-image-bash-panel]"),
-          row => row.getAttribute("data-image-bash-panel")))).sort().join("\u001f") }));
-      shared.assetNodes = new Set(rows.filter(row => row.asset || row.workspaces).map(row => row.element));
-      return rows;
+    shared = { entries: new Map(), active: true, scheduled: null };
+    const marker = '[data-hmb-native-node-type="HMBImageAssetLibrary"],[data-image-bash-panel]';
+    const nodes = new Map(), dirty = new Set();
+    const refreshNode = element => {
+      if (element.parentElement !== layer || !element.matches(".react-flow__node[data-id]")) return nodes.delete(element);
+      const members = element.querySelectorAll(marker);
+      const workspaces = new Set();
+      let asset = false;
+      for (const member of members) {
+        if (member.getAttribute("data-hmb-native-node-type") === "HMBImageAssetLibrary") asset = true;
+        if (member.hasAttribute("data-image-bash-panel")) workspaces.add(member.getAttribute("data-image-bash-panel"));
+      }
+      const signature = JSON.stringify([element.getAttribute("data-id"), asset, [...workspaces].sort()]);
+      if (nodes.get(element) === signature) return false;
+      nodes.set(element, signature);
+      return true;
     };
-    shared.nodes = snapshot();
+    for (const element of layer.children) refreshNode(element);
     const schedule = () => {
-      if (!shared.active || shared.scheduled !== null) return;
+      if (!dirty.size || !shared.active || shared.scheduled !== null) return;
       shared.scheduled = win.requestAnimationFrame(() => {
         shared.scheduled = null;
         if (!shared.active) return;
-        const next = snapshot(), before = shared.nodes;
-        if (next.length === before.length && next.every((row, index) => row.element === before[index].element
-          && row.id === before[index].id && row.asset === before[index].asset && row.workspaces === before[index].workspaces)) return;
-        shared.nodes = next;
+        let changed = false;
+        for (const element of dirty) if (refreshNode(element)) changed = true;
+        dirty.clear();
+        if (!changed) return;
         // Measurement/footer clones may share this native node. Only its one
         // visible surviving owner may send a metadata-only Refresh.
         const owners = new Map();
@@ -178,14 +185,27 @@ function watchTopology(container, notify) {
       });
     };
     shared.observer = new win.MutationObserver(records => {
-      if (records.some(record => {
-        if (record.type === "attributes") return record.oldValue !== record.target.getAttribute(record.attributeName)
-          && (record.attributeName !== "data-hmb-native-node-type"
-            || record.oldValue === "HMBImageAssetLibrary" || record.target.getAttribute(record.attributeName) === "HMBImageAssetLibrary");
-        if (record.target === layer) return true;
+      for (const record of records) {
+        if (record.target === layer && record.type === "childList") {
+          for (const element of [...record.removedNodes, ...record.addedNodes]) {
+            if (nodes.has(element) || element.matches?.(".react-flow__node[data-id]")) dirty.add(element);
+          }
+          continue;
+        }
         const owner = record.target.closest?.(".react-flow__node");
-        return shared.assetNodes.has(owner);
-      })) schedule();
+        if (owner?.parentElement !== layer || dirty.has(owner)) continue;
+        if (record.type === "attributes") {
+          const value = record.target.getAttribute(record.attributeName);
+          if (value === record.oldValue || (record.attributeName === "data-id" && owner !== record.target)) continue;
+          if (record.attributeName === "data-hmb-native-node-type" && value !== "HMBImageAssetLibrary"
+              && record.oldValue !== "HMBImageAssetLibrary") continue;
+          dirty.add(owner);
+        } else if ([...record.addedNodes, ...record.removedNodes].some(element =>
+          element.matches?.(marker) || (element.childElementCount && element.querySelector(marker)))) {
+          dirty.add(owner);
+        }
+      }
+      schedule();
     });
     shared.observer.observe(layer, { childList: true, subtree: true, attributes: true, attributeOldValue: true,
       attributeFilter: ["data-id", "data-image-bash-panel", "data-hmb-native-node-type"] });
@@ -216,26 +236,50 @@ function restoreEdge(edge, owned) {
   else edge.setAttribute(owned.attribute, owned.prior);
 }
 
-function scanEdges(controller) {
-  if (!controller.active) return;
-  const wanted = new Map(), routes = Array.from(controller.entries.values());
-  for (const edge of controller.layer.querySelectorAll(".react-flow__edge[data-id][aria-label]")) {
-    if (routes.some(route => hmbImageBashEdgeMatches(edge, route, "images"))) wanted.set(edge, IMAGE_EDGE);
-    else if (routes.some(route => hmbImageBashEdgeMatches(edge, route, "context"))) wanted.set(edge, CONTEXT_EDGE);
-  }
-  for (const [edge, owned] of controller.marked) if (wanted.get(edge) !== owned.attribute) {
-    restoreEdge(edge, owned); controller.marked.delete(edge);
-  }
-  for (const [edge, attribute] of wanted) {
-    if (!controller.marked.has(edge)) controller.marked.set(edge, { attribute, prior: edge.getAttribute(attribute) });
-    if (edge.getAttribute(attribute) !== "true") edge.setAttribute(attribute, "true");
+const EDGE_SELECTOR = ".react-flow__edge[data-id][aria-label]";
+function reconcileEdges(controller, edges) {
+  const routes = Array.from(controller.entries.values());
+  for (const edge of edges) {
+    let attribute = null;
+    if (controller.layer.contains(edge) && edge.matches(EDGE_SELECTOR)) {
+      if (routes.some(route => hmbImageBashEdgeMatches(edge, route, "images"))) attribute = IMAGE_EDGE;
+      else if (routes.some(route => hmbImageBashEdgeMatches(edge, route, "context"))) attribute = CONTEXT_EDGE;
+    }
+    const owned = controller.marked.get(edge);
+    if (owned && attribute !== owned.attribute) {
+      restoreEdge(edge, owned);
+      controller.marked.delete(edge);
+    }
+    if (attribute) {
+      if (!controller.marked.has(edge)) controller.marked.set(edge, { attribute, prior: edge.getAttribute(attribute) });
+      if (edge.getAttribute(attribute) !== "true") edge.setAttribute(attribute, "true");
+    }
   }
 }
 
-function scheduleEdges(controller) {
-  if (!controller.active || controller.scheduled !== null) return;
-  const run = () => { controller.scheduled = null; scanEdges(controller); };
-  controller.scheduled = controller.win.requestAnimationFrame(run);
+function scanEdges(controller) {
+  reconcileEdges(controller, new Set([...controller.marked.keys(), ...controller.layer.querySelectorAll(EDGE_SELECTOR)]));
+}
+
+function queueEdgeChanges(controller, records) {
+  const candidates = `.react-flow__edge,[${IMAGE_EDGE}],[${CONTEXT_EDGE}]`;
+  for (const record of records) {
+    if (record.type === "attributes") {
+      if (controller.marked.has(record.target) || record.target.matches(".react-flow__edge")) controller.dirty.add(record.target);
+      continue;
+    }
+    for (const element of [...record.removedNodes, ...record.addedNodes]) {
+      if (element.matches?.(candidates)) controller.dirty.add(element);
+      if (element.childElementCount) for (const edge of element.querySelectorAll(candidates)) controller.dirty.add(edge);
+    }
+  }
+  if (controller.dirty.size && controller.scheduled === null) {
+    controller.scheduled = controller.win.requestAnimationFrame(() => {
+      controller.scheduled = null;
+      reconcileEdges(controller, controller.dirty);
+      controller.dirty.clear();
+    });
+  }
 }
 
 function releaseEdges(container) {
@@ -245,7 +289,7 @@ function releaseEdges(container) {
   if (!controller) return;
   controller.entries.delete(container);
   if (controller.entries.size) { scanEdges(controller); return; }
-  controller.active = false; controller.observer?.disconnect();
+  controller.observer?.disconnect();
   if (controller.scheduled !== null) controller.win.cancelAnimationFrame(controller.scheduled);
   for (const [edge, owned] of controller.marked) restoreEdge(edge, owned);
   controller.marked.clear(); EDGE_LAYERS.delete(layer);
@@ -253,22 +297,28 @@ function releaseEdges(container) {
 
 function syncEdges(container, value) {
   const route = hmbImageBashHeaderRoute(value), node = container.closest?.(".react-flow__node");
-  const layer = route.connected && node?.getAttribute("data-id") === route.target_node_name ? edgeLayer(container) : null;
+  let layer = null;
+  if (route.connected && node?.getAttribute("data-id") === route.target_node_name) {
+    const existing = container.__hmbImageBashEdgeLayer;
+    layer = existing?.isConnected && existing.parentElement === node.parentElement?.parentElement
+      ? existing : edgeLayer(container);
+  }
   if (container.__hmbImageBashEdgeLayer !== layer) releaseEdges(container);
   if (!layer) return;
   let controller = EDGE_LAYERS.get(layer);
   if (!controller) {
     const win = layer.ownerDocument.defaultView;
-    controller = { layer, win, entries: new Map(), marked: new Map(), scheduled: null, observer: null, active: true };
+    controller = { layer, win, entries: new Map(), marked: new Map(), dirty: new Set(), scheduled: null, observer: null };
     if (typeof win.MutationObserver === "function") {
-      controller.observer = new win.MutationObserver(() => scheduleEdges(controller));
+      controller.observer = new win.MutationObserver(records => queueEdgeChanges(controller, records));
       controller.observer.observe(layer, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-id", "aria-label"] });
     }
     EDGE_LAYERS.set(layer, controller);
   }
   const old = controller.entries.get(container);
+  if (old?.source_node_name === route.source_node_name && old.target_node_name === route.target_node_name) return;
   controller.entries.set(container, route); container.__hmbImageBashEdgeLayer = layer;
-  if (!old || JSON.stringify(old) !== JSON.stringify(route)) scanEdges(controller);
+  scanEdges(controller);
 }
 
 function hmbNativeStockSafetyImplementation(container, props = {}) {
@@ -311,12 +361,17 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     if (select.value !== state.bound_source) select.value = state.bound_source;
     if (select.disabled !== disabled()) select.disabled = disabled();
     const preparation=state.preparation,busy=preparation.phase==="preparing";
-    status.textContent = message || (busy?"작업 준비 중 · 이미지 원본을 확인합니다":preparation.phase==="error"?preparation.error||"소스 확인 필요 · 다시 시도하세요":state.status) || (state.bound_source ? "이미지 라이브러리 연결됨" : "이미지 라이브러리를 연결하세요");
-    status.title = status.textContent;
-    count.textContent = `이미지 ${preparation.requested_count??state.image_count}${busy?" · 준비 중":""}`;
-    count.setAttribute("data-loading",String(busy));
-    header.setAttribute("aria-busy",String(busy));header.setAttribute("data-bash-preparation",preparation.phase);
-    retry.hidden=preparation.phase!=="error";retry.disabled=disabled()||!state.route.connected;
+    const summary = message || (busy?"작업 준비 중 · 이미지 원본을 확인합니다":preparation.phase==="error"?preparation.error||"소스 확인 필요 · 다시 시도하세요":state.status) || (state.bound_source ? "이미지 라이브러리 연결됨" : "이미지 라이브러리를 연결하세요");
+    if (status.textContent !== summary) status.textContent = summary;
+    if (status.title !== summary) status.title = summary;
+    const quantity = `이미지 ${preparation.requested_count??state.image_count}${busy?" · 준비 중":""}`;
+    if (count.textContent !== quantity) count.textContent = quantity;
+    if (count.dataset.loading !== String(busy)) count.dataset.loading = String(busy);
+    if (header.getAttribute("aria-busy") !== String(busy)) header.setAttribute("aria-busy",String(busy));
+    if (header.dataset.bashPreparation !== preparation.phase) header.dataset.bashPreparation = preparation.phase;
+    const hideRetry = preparation.phase !== "error", disableRetry = disabled() || !state.route.connected;
+    if (retry.hidden !== hideRetry) retry.hidden = hideRetry;
+    if (retry.disabled !== disableRetry) retry.disabled = disableRetry;
     syncEdges(container, state.route);
   };
   const dispatch = (operation, source) => {
@@ -806,12 +861,13 @@ function hmbAcquireCanvasWheel(container) {
       // A cloned field inherits attributes, but only the original owns the wheel.
       for (const record of records) {
         for (const added of record.addedNodes) {
-          if (added.nodeType !== 1) continue;
-          if (added !== frame && added.hasAttribute("data-hmb-scroll-frame")) {
+          if (added.nodeType !== 1 || added === frame || !root.contains(added)) continue;
+          if (added.hasAttribute("data-hmb-scroll-frame")) {
             added.remove();
             continue;
           }
-          if (added !== surface) added.removeAttribute(activeScroll);
+          if (added !== surface && added.hasAttribute(activeScroll)) added.removeAttribute(activeScroll);
+          if (!added.firstElementChild) continue;
           for (const copy of added.querySelectorAll(`${activeSelector},[data-hmb-scroll-frame]`)) {
             if (copy.hasAttribute("data-hmb-scroll-frame")) {
               if (copy !== frame) copy.remove();
@@ -862,7 +918,12 @@ function hmbAcquireCanvasWheel(container) {
       .map(a => JSON.stringify([a.name,a.value])).sort().join(",");
     const afterClick = event => {
       const current = selected;
-      if (event.button !== 0 || !current?.surface.contains(event.target)) return;
+      if (event.button !== 0 || !current) return;
+      if (event.target?.matches?.(".react-flow__pane") && event.target.closest(".react-flow") === current.root.closest(".react-flow")) {
+        clear();
+        return;
+      }
+      if (!current.surface.contains(event.target)) return;
       const action = actionAt(event.target), identity = actionKey(action);
       if (!identity) return;
       const shotAt = el => actionKey(el.closest("[data-shot-row],[data-workspace-uuid],[data-shot-uuid]"));
@@ -938,13 +999,14 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
   const handle = mount(container, props);
   if (!canvasHost) return handle;
+  const releaseWheel = previous?.active ? previous.releaseWheel : hmbAcquireCanvasWheel(container);
+  if (!releaseWheel) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
   allowCanvasWheel();
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
-  const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
   const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {

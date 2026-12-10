@@ -35,13 +35,15 @@ class AbsentStandard:
         return None
 
 
-async def exercise_sdk(engine, library_path, stack):
+async def exercise_sdk(engine, library_path, stack, *, stock_editor):
     import _hmb_project
     import _hmb_library_bootstrap as bootstrap
     from griptape_nodes.exe_types.core_types import Parameter
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
-    from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+    from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest, EnsureWorkflowAndFlowRequest
+    from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes.retained_mode.events.workflow_events import RunWorkflowFromScratchRequest, SaveWorkflowFileFromSerializedFlowRequest
     from griptape_nodes.traits.widget import Widget
     from HMB_Desktop031_Workflow_Envelope_Host_Regression import check_basket_envelopes, draft_final
 
@@ -62,8 +64,8 @@ async def exercise_sdk(engine, library_path, stack):
     # and writes to the user's installed editor are outside this fixture.
     stack.enter_context(patch.object(bootstrap._Registration, "start_web_worker", return_value=None))
     stack.enter_context(patch.object(bootstrap, "_hmb_coordinate_native_editor_update", return_value=None))
-    owner = bootstrap.HMBProductionLibrary.__new__(bootstrap.HMBProductionLibrary)
-    owner._registrations = set()
+    stack.enter_context(patch.object(bootstrap, "_hmb_coordinate_environment_repair", return_value={}))
+    owner = bootstrap.HMBProductionLibrary()
     owner.before_library_nodes_loaded(schema, library)
     engine.event_manager.initialize_queue()
     stack.callback(owner.before_library_unregistered, schema, library)
@@ -73,6 +75,9 @@ async def exercise_sdk(engine, library_path, stack):
         return await engine.ahandle_request(request, result_context={"open_workflow_id": workflow} if workflow else {})
 
     await check_basket_envelopes(engine, send, projects)
+    # The basket fixture above explicitly verifies managed-editor deletion
+    # protection. Exercise Draft and all node/widget parameters in stock mode.
+    stack.enter_context(patch.object(engine, "_hmb_basic_editor", stock_editor, create=True))
     test_tabs = []
     for label in ("Independent Draft", "Independent shot"):
         tab = await send(EnsureWorkflowAndFlowRequest(flow_name=label))
@@ -120,7 +125,28 @@ async def exercise_sdk(engine, library_path, stack):
         "options": {"widget": bridge, "library": schema.name}, "value": picker.get_parameter_value(command.name),
         "binding": "registered legacy module, explicit mount"})
     assert "HMBImageLoaderWidget" in registered_names and len(registered_names - {"HMBImageLoaderWidget"}) == 13
+    serialized = await send(SerializeFlowToCommandsRequest(flow_name="Independent library"), runtime.workflow_id)
+    assert serialized.succeeded(), serialized.result_details
+    saved = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "portable_nodes.py"
+    written = await send(SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=serialized.serialized_flow_commands,
+        file_path=str(saved), file_name=saved.stem, display_name="Portable nodes"), runtime.workflow_id)
+    assert written.succeeded(), written.result_details
+    closed = await send(CloseWorkflowRequest(workflow_id=runtime.workflow_id), test_tabs[0].workflow_id)
+    assert closed.succeeded() and engine.open_workflows.find(runtime.workflow_id) is None, closed.result_details
+    reopened = await send(RunWorkflowFromScratchRequest(file_path=str(saved)))
+    assert reopened.succeeded(), reopened.result_details
+    restored = engine.open_workflows.get(reopened.workflow_id)
+    assert restored is not runtime
+    with engine.bind_workflow(restored):
+        for name, cls in classes.items():
+            assert type(engine.node_manager.get_node_by_name_in(restored, name)) is cls, name
+        generator = engine.node_manager.get_node_by_name_in(restored, "HMBSeedanceGeneration")
+        references = ["asset://Studio-still_1", "https://assets.example.net/frame.png"]
+        prepared = generator._prepare_video_references_for_run(
+            {"_hmb_stock_mixed_references": True, "reference_images": references}, cloud_driver=None)
+        assert prepared["reference_images"] == references
     return {"nodes": node_names, "widgets": widgets, "basket_create_reopen": True,
+        "saved_reopened_nodes": node_names, "offline_mixed_reference_preflight": True,
         "offline_draft_final_requests": 1, "offline_bound_shot_requests": 1}
 
 
@@ -129,8 +155,10 @@ def main():
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--desktop", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--stage-overlay", type=Path, help="Reviewed candidate overlay for a stock staging editor")
-    parser.add_argument("--expected-version", default="0.9.46")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage-overlay", type=Path, help="Reviewed candidate overlay for a stock staging editor")
+    mode.add_argument("--stock-only", action="store_true", help="Exercise the official stock bundle without any HMB editor overlay")
+    parser.add_argument("--expected-version", help="Require this HMB library version")
     args = parser.parse_args()
     root, desktop, output = (item.resolve() for item in (args.library, args.desktop, args.out))
     output.mkdir(parents=True, exist_ok=True)
@@ -139,7 +167,9 @@ def main():
     sys.path[:0] = [str(root), str(TESTS)]
     manifest = root / "griptape-nodes-library.json"
     data = json.loads(manifest.read_bytes())
-    assert data["metadata"]["library_version"] == args.expected_version
+    version = data["metadata"]["library_version"]
+    if args.expected_version:
+        assert version == args.expected_version
     assert (root / "_hmb_native_agent/UPSTREAM.json").is_file()
     sys.dont_write_bytecode = True
     # Keep actual Electron/Chrome user variables available only for Playwright;
@@ -162,7 +192,7 @@ def main():
         stack.enter_context(patch.object(socket, "create_connection", side_effect=AssertionError("Network forbidden")))
         from griptape_nodes.retained_mode.engine import engine_scope
         with engine_scope() as engine:
-            result = asyncio.run(exercise_sdk(engine, root, stack))
+            result = asyncio.run(exercise_sdk(engine, root, stack, stock_editor=args.stock_only))
         assert not guard.attempts, guard.attempts
         assert not any(k.split(".", 1)[0] == "griptape_nodes_library" for k in sys.modules)
         assert all(Path(module.__file__).resolve().is_relative_to(root) for name, module in sys.modules.items()
@@ -171,35 +201,45 @@ def main():
     sdk = output / "sdk.json"
     sdk.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    from restore_rodong_local_editor import EDITOR_1320, entry_for_overlay, stock_entry_from_active
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from restore_rodong_local_editor import editor_profile, entry_for_overlay, stock_entry_from_active
     editor = python.parent / "Lib/site-packages/griptape_nodes_editor_dist/editor"
-    stock = editor / "assets" / EDITOR_1320.bundle
-    assert fingerprint(stock) == EDITOR_1320.stock_digest
     entry = (editor / "index-editor.html").read_bytes()
-    if args.stage_overlay:
+    profile = editor_profile(entry)
+    stock = editor / "assets" / profile.bundle
+    assert fingerprint(stock) == profile.stock_digest
+    overlay = None
+    if args.stock_only:
+        baseline = stock_entry_from_active(entry, profile.overlay)
+    elif args.stage_overlay:
         overlay = args.stage_overlay.resolve()
     else:
         active = re.search(rb'<script type="module" crossorigin src="\./assets/(index-hmb-rodong-[a-f0-9]+\.js)">', entry)
         assert active, "HMB editor entry is not active"
         overlay = editor / "assets" / active.group(1).decode("ascii")
-    expected_name = "index-hmb-rodong-" + fingerprint(overlay)[:16] + ".js"
-    baseline = stock_entry_from_active(entry, expected_name)
-    assert sha256(baseline).hexdigest() == EDITOR_1320.entry_digest
-    if not args.stage_overlay:
-        assert overlay.name == expected_name and entry == entry_for_overlay(baseline, expected_name)
+    if overlay:
+        expected_name = "index-hmb-rodong-" + fingerprint(overlay)[:16] + ".js"
+        baseline = stock_entry_from_active(entry, expected_name)
+        if not args.stage_overlay:
+            assert overlay.name == expected_name and entry == entry_for_overlay(baseline, expected_name)
+    assert sha256(baseline).hexdigest() == profile.entry_digest
     stock_entry = output / "reviewed-stock-entry.html"
     stock_entry.write_bytes(baseline)
-    browser_env.update(HMB_STOCK_EDITOR_0130_SOURCE=str(stock), HMB_HEADER_0130_CANDIDATE=str(overlay),
+    browser_env.update(HMB_STOCK_EDITOR_0130_SOURCE=str(stock),
         HMB_LIFECYCLE_REPORT_DIR=str(output), HMB_REVIEWED_STOCK_ENTRY=str(stock_entry),
         HMB_INDEPENDENT_LIBRARY=str(root), HMB_INDEPENDENT_SDK_DATA=str(sdk))
     node = shutil.which("node")
     assert node, "Node.js is required for the isolated Chromium checks"
-    for test in ("_hmb_independent_widget_container.mjs", "HMB_Editor_0130_Integrated_Header_Regression.mjs",
-                 "HMB_Editor_0132_Rodong_Launch_Regression.mjs"):
+    tests = ["_hmb_independent_widget_container.mjs"]
+    if overlay:
+        browser_env["HMB_HEADER_0130_CANDIDATE"] = str(overlay)
+        tests.extend(("HMB_Editor_0130_Integrated_Header_Regression.mjs", "HMB_Editor_0132_Rodong_Launch_Regression.mjs"))
+    for test in tests:
         subprocess.run([node, str(TESTS / test)], check=True, cwd=output, env=browser_env, timeout=90)
-    proof = {"passed": True, "library": str(root), "version": args.expected_version, "manifest_sha256": fingerprint(manifest),
+    proof = {"passed": True, "library": str(root), "version": version, "manifest_sha256": fingerprint(manifest),
         "nodes": len(result["nodes"]), "widgets": len(data["widgets"]), "external_standard_imports": guard.attempts,
-        "active_installed_overlay": not bool(args.stage_overlay), "overlay_sha256": fingerprint(overlay),
+        "stock_editor_sha256": fingerprint(stock), "stock_only": args.stock_only,
+        "active_installed_overlay": bool(overlay and not args.stage_overlay), "overlay_sha256": fingerprint(overlay) if overlay else None,
         "surface": "Isolated installed SDK and headless official Editor components; separate in-memory Desktop bridge"}
     (output / "summary.json").write_text(json.dumps(proof, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(proof))

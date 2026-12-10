@@ -15,7 +15,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-import _hmb_kling_publication_media as media
+import _hmb_video_delivery as media
+from _hmb_kling_publication_media import build_publication_media
 from _hmb_color_lut import ColorLUTError
 
 
@@ -56,7 +57,7 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
     def mix(self, name, *, include_audio, tracks, source=None):
         source = source or self.raw
         output = self.work / f"{name}.mov"
-        media.export_kling_mov(source, output, include_audio=include_audio, sound_tracks=tracks)
+        media.export_delivery_mov(source, output, include_audio=include_audio, sound_tracks=tracks)
         video, audio, container = media._probe_movie(self.ffprobe, output)
         source_video, _, source_container = media._probe_movie(self.ffprobe, source)
         self.assertTrue(media._is_main10(video))
@@ -95,14 +96,30 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
             self.assertGreater(self.amplitude(samples, 880, start), .025)
         for start in (.08, .65, 1.30):
             self.assertLess(self.amplitude(samples, 880, start), .005)
-        review = media.build_publication_media(output, self.work / "audio-review")
+        review = build_publication_media(output, self.work / "audio-review")
         self.assertTrue(review["thumbnail"].is_file())
         preview_samples = self.decoded_audio(review["preview"])
         self.assertGreater(self.amplitude(preview_samples, 880, .34), .02)
 
+    def test_mux_and_probe_work_when_output_denies_temporary_directories(self):
+        share = self.work / "folder allowing files only"
+        share.mkdir()
+        original = tempfile.mkdtemp
+        def files_only(*args, **kwargs):
+            parent = kwargs.get("dir", args[2] if len(args) > 2 else None)
+            if parent and Path(parent).is_relative_to(share):
+                raise OSError("UNC temporary directory creation denied")
+            return original(*args, **kwargs)
+        with (mock.patch.object(tempfile, "mkdtemp", side_effect=files_only),
+              mock.patch.object(media, "_probe_movie", wraps=media._probe_movie) as probe):
+            path = media.export_delivery_mov(self.raw, share / "delivery.mov", include_audio=False)
+        self.assertTrue(path.is_file())
+        self.assertTrue(all(not call.args[1].is_relative_to(share) for call in probe.call_args_list))
+        self.assertEqual(list(share.iterdir()), [path])
+
     def test_no_local_selection_and_audio_off_exports_a_silent_mov(self):
         output = self.work / "no-audio.mov"
-        media.export_kling_mov(self.raw, output, include_audio=False, sound_tracks=[])
+        media.export_delivery_mov(self.raw, output, include_audio=False, sound_tracks=[])
         video, audio, container = media._probe_movie(self.ffprobe, output)
         source_video, source_audio, source_container = media._probe_movie(self.ffprobe, self.raw)
         self.assertTrue(source_audio)
@@ -182,14 +199,14 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
                     self.assertEqual(len(mixed_audio), 1)
                     self.assertEqual(source_digest, self.run_ffmpeg("-i", str(mixed), "-map", "0:v:0",
                         "-c:v", "copy", "-f", "streamhash", "-"))
-                review = media.build_publication_media(native, self.work / f"{transfer}-review")
+                review = build_publication_media(native, self.work / f"{transfer}-review")
                 proxy, _, _ = media._probe_movie(self.ffprobe, review["preview"])
                 self.assertEqual(proxy["color_transfer"], "bt709")
                 self.assertTrue(review["thumbnail"].is_file())
 
     def test_off_excludes_provider_audio_but_keeps_looping_bed_and_remuxes_main10_frames(self):
         master = self.work / "main10.mov"
-        media.export_kling_mov(self.raw, master, include_audio=True)
+        media.export_delivery_mov(self.raw, master, include_audio=True)
         track = self.sound_track()
         track.pop("ranges")
         track.update(in_seconds=.1, out_seconds=.3, start_seconds=.25, loop=True)
@@ -209,7 +226,7 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
         track = self.sound_track()
         track["media_signature"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "selected bytes"):
-            media.export_kling_mov(self.raw, destination, include_audio=False, sound_tracks=[track])
+            media.export_delivery_mov(self.raw, destination, include_audio=False, sound_tracks=[track])
         self.assertFalse(destination.exists())
 
     def test_mixed_audio_stops_at_video_end_and_rejects_a_start_outside_video(self):
@@ -223,7 +240,7 @@ class KlingSoundMixMediaRegression(unittest.TestCase):
         track["ranges"][0]["start_seconds"] = 1.5
         destination = self.work / "start-at-video-end.mov"
         with self.assertRaises(ColorLUTError):
-            media.export_kling_mov(self.raw, destination, include_audio=False, sound_tracks=[track])
+            media.export_delivery_mov(self.raw, destination, include_audio=False, sound_tracks=[track])
         self.assertFalse(destination.exists())
         self.assertEqual(sha256(self.raw.read_bytes()).hexdigest(), self.raw_sha)
 

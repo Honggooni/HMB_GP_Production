@@ -142,6 +142,7 @@ BROWSER_CHECKS = (
 )
 
 WORKFLOW_SCOPED_CHECKS = (
+    ("HMB_Team_Git_Offer_Host_Regression.py", {}),
     ("HMB_Desktop031_Workflow_Envelope_Host_Regression.py", {}),
     ("HMB_Seedance_Standalone_Host_Regression.py", {}),
     ("HMB_Agent_Model_Identity_Host_Regression.py", {}),

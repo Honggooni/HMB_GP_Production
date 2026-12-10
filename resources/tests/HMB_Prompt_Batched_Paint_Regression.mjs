@@ -74,6 +74,23 @@ assert.equal(widget.hmbConsumePendingPromptStateEcho(retained,{value:JSON.string
 assert.equal(retained.__hmbPromptLastConsumedEchoWasStale,true,'Equal revisions cannot replace an inactive document.');
 assert.equal(widget.hmbConsumePendingPromptStateEcho(retained,{value:JSON.stringify(state,null,2)},state,{}),false);
 assert.equal(retained.__hmbPromptLastConsumedEchoWasStale,false,'Different transport formatting is not a stale document.');
+const {shot_documents:documents,...body}=state;
+const splitRetained={...retained,__hmbPromptLatestLocalStateValue:undefined,
+  __hmbPromptLastPaintedValue:{body:JSON.stringify(body),documents:{...documents}}};
+globalThis.__hmbPaintNormalizeCalls=0;
+const delayed=JSON.stringify(stale);
+for (let i=0;i<10;i++) {
+  assert.equal(widget.hmbConsumePendingPromptStateEcho(splitRetained,{value:delayed},state,{}),true);
+  assert.equal(splitRetained.__hmbPromptLastConsumedEchoWasStale,true);
+}
+assert.equal(globalThis.__hmbPaintNormalizeCalls,11,'Ten delayed echoes read one shared navigation checkpoint.');
+const revisedArchive=JSON.stringify(incompatibleArchive);
+assert.equal(widget.hmbConsumePendingPromptStateEcho(splitRetained,{value:revisedArchive},state,{}),true);
+splitRetained.__hmbPromptLastPaintedValue={body:JSON.stringify(body),documents:{...incompatibleArchive.shot_documents}};
+assert.equal(widget.hmbConsumePendingPromptStateEcho(splitRetained,{value:revisedArchive},state,{}),false,
+  'A replacement checkpoint must adopt the new archived shot.');
+assert.equal(widget.hmbConsumePendingPromptStateEcho(splitRetained,{value:JSON.stringify(state)},state,{}),true,
+  'The previous archive must now be stale.');
 delete globalThis.__hmbPaintNormalizeCalls;
 const priorRows=widget.normalizeState({images:Array.from({length:50},(_,index)=>({
  slot:index+1,label:`Manual ${index}`,present:true,manual:true,

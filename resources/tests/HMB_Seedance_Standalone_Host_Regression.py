@@ -56,7 +56,9 @@ async def exercise(engine, work, view):
     with patch.object(builtins, "__import__", no_optional_driver):
         import HMBSeedanceGeneration as generator
     assert Path(generator.__file__).resolve() == ROOT / "HMBSeedanceGeneration.py"
-    assert generator.HMBSeedanceGeneration.__bases__ == (SuccessFailureNode,)
+    bases = generator.HMBSeedanceGeneration.__bases__
+    assert bases[0] is SuccessFailureNode
+    assert all(Path(sys.modules[base.__module__].__file__).resolve().parent == ROOT for base in bases[1:])
     assert generator.GriptapeCloudStorageDriver is None
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_bytes())
     entry = next(entry for entry in schema.nodes if entry.class_name == "HMBSeedanceGeneration")

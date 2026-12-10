@@ -11606,7 +11606,7 @@ export function hmbInstallPickerInteractionIsolation(container, cleanupList) {
   // relocating the node. Broad `nopan` / `nowheel` guards must not survive a
   // remount: open-hand background areas should use Griptape's native
   // grab-to-pan and wheel-to-zoom behavior.
-  container.classList?.remove("nodrag", "nopan", "nowheel");
+  container.classList?.remove("nodrag", "nopan");
   clip?.classList?.remove("nopan", "nowheel");
   clip?.classList?.add("nodrag");
   picker?.classList?.remove("nodrag", "nopan", "nowheel");
@@ -17451,12 +17451,13 @@ function hmbAcquireCanvasWheel(container) {
       // A cloned field inherits attributes, but only the original owns the wheel.
       for (const record of records) {
         for (const added of record.addedNodes) {
-          if (added.nodeType !== 1) continue;
-          if (added !== frame && added.hasAttribute("data-hmb-scroll-frame")) {
+          if (added.nodeType !== 1 || added === frame || !root.contains(added)) continue;
+          if (added.hasAttribute("data-hmb-scroll-frame")) {
             added.remove();
             continue;
           }
-          if (added !== surface) added.removeAttribute(activeScroll);
+          if (added !== surface && added.hasAttribute(activeScroll)) added.removeAttribute(activeScroll);
+          if (!added.firstElementChild) continue;
           for (const copy of added.querySelectorAll(`${activeSelector},[data-hmb-scroll-frame]`)) {
             if (copy.hasAttribute("data-hmb-scroll-frame")) {
               if (copy !== frame) copy.remove();
@@ -17507,7 +17508,12 @@ function hmbAcquireCanvasWheel(container) {
       .map(a => JSON.stringify([a.name,a.value])).sort().join(",");
     const afterClick = event => {
       const current = selected;
-      if (event.button !== 0 || !current?.surface.contains(event.target)) return;
+      if (event.button !== 0 || !current) return;
+      if (event.target?.matches?.(".react-flow__pane") && event.target.closest(".react-flow") === current.root.closest(".react-flow")) {
+        clear();
+        return;
+      }
+      if (!current.surface.contains(event.target)) return;
       const action = actionAt(event.target), identity = actionKey(action);
       if (!identity) return;
       const shotAt = el => actionKey(el.closest("[data-shot-row],[data-workspace-uuid],[data-shot-uuid]"));
@@ -17583,13 +17589,14 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
   const handle = mount(container, props);
   if (!canvasHost) return handle;
+  const releaseWheel = previous?.active ? previous.releaseWheel : hmbAcquireCanvasWheel(container);
+  if (!releaseWheel) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
   allowCanvasWheel();
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
-  const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
   const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {

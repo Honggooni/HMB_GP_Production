@@ -2590,29 +2590,38 @@ function imageShotBadge(state, shotUuid) {
 }
 
 function applyImageShotStatus(container, state, value) {
+  const previous = {shot_routing:state.shot_routing, shot_edit_locks:state.shot_edit_locks, verified_shots:state.verified_shots};
   Object.assign(state, {shot_edit_locks:value.shot_edit_locks, verified_shots:value.verified_shots});
-  const panels = [...container.querySelectorAll("[data-shot-panel],[data-compact-shot-row]")];
   const detached = container.__hmbImageAssetExpandedElement;
-  if (detached && !container.contains(detached)) panels.push(...detached.querySelectorAll("[data-shot-panel]"));
-  for (const panel of panels) {
-    const uuid = panel.dataset.shotUuid || panel.dataset.compactShotRow;
-    const locked = !!imageShotStatus(state, uuid);
-    panel.dataset.renderLocked = String(locked);
-    const number = panel.querySelector("[data-hmb-shot-check]");
-    if (number) {
-      const verified = imageShotStatus(state, uuid, "verified_shots");
-      number.dataset.hmbShotCheck = String(verified);
-      number.title = verified ? "검증 완료" : "";
+  for (const {shot_uuid:uuid} of state.shot_routing.shots) {
+    const locked = imageShotStatus(state, uuid);
+    const verified = imageShotStatus(state, uuid, "verified_shots");
+    const lockChanged = locked !== imageShotStatus(previous, uuid);
+    const checkChanged = verified !== imageShotStatus(previous, uuid, "verified_shots");
+    if (!lockChanged && !checkChanged) continue;
+    const selector = `[data-shot-panel][data-shot-uuid="${uuid}"],[data-compact-shot-row="${uuid}"]`;
+    const panels = [...container.querySelectorAll(selector)];
+    if (detached && !container.contains(detached)) panels.push(...detached.querySelectorAll(selector));
+    for (const panel of panels) {
+      if (checkChanged) {
+        const number = panel.querySelector("[data-hmb-shot-check]");
+        if (number) {
+          number.dataset.hmbShotCheck = String(verified);
+          number.title = verified ? "검증 완료" : "";
+        }
+      }
+      if (!lockChanged) continue;
+      panel.dataset.renderLocked = String(locked);
+      const badge = panel.querySelector("[data-shot-badges]");
+      if (badge) badge.outerHTML = imageShotBadge(state, uuid);
+      const rename = panel.querySelector("[data-shot-rename]");
+      if (rename) rename.disabled = !hmbImageAssetShotCanRename(state, uuid);
+      const remove = panel.querySelector("[data-shot-delete]");
+      if (remove) remove.disabled = locked || state.shot_routing.shots.length <= 1
+        || !!state.shot_hierarchy?.members?.some(row => row.gp_shot_uuid === uuid);
+      for (const button of panel.querySelectorAll("[data-remove-selected],[data-dismiss-shot-link]")) button.disabled = locked;
+      for (const card of panel.querySelectorAll("[data-selected-key],[data-compact-asset-key]")) card.draggable = !locked;
     }
-    const badge = panel.querySelector("[data-shot-badges]");
-    if (badge) badge.outerHTML = imageShotBadge(state, uuid);
-    const rename = panel.querySelector("[data-shot-rename]");
-    if (rename) rename.disabled = !hmbImageAssetShotCanRename(state, uuid);
-    const remove = panel.querySelector("[data-shot-delete]");
-    if (remove) remove.disabled = locked || state.shot_routing.shots.length <= 1
-      || !!state.shot_hierarchy?.members?.some(row => row.gp_shot_uuid === uuid);
-    for (const button of panel.querySelectorAll("[data-remove-selected],[data-dismiss-shot-link]")) button.disabled = locked;
-    for (const card of panel.querySelectorAll("[data-selected-key],[data-compact-asset-key]")) card.draggable = !locked;
   }
 }
 export function hmbDeleteImageAssetShot(state, shotUuid) {
@@ -7840,14 +7849,11 @@ function hmbSetImageAssetLibraryCompactGroup(container, compactMode) {
 export function hmbPrepareImageAssetCanvasGestures(container) {
   if (!container) return;
   container.querySelectorAll?.(".tree,.shot-stack,.tray-scroll,[data-compact-shot-assets]")?.forEach(element => element.classList?.add("nowheel"));
-  const canvasPanRoots = [
-    container,
-    container.querySelector?.(".hmb-image-assets"),
-  ].filter(Boolean);
-  canvasPanRoots.forEach((element) => {
-    element.classList?.remove("nopan", "nowheel");
-    element.classList?.add("nodrag");
-  });
+  container.classList?.remove("nopan");
+  container.classList?.add("nodrag");
+  const dashboard = container.querySelector?.(".hmb-image-assets");
+  dashboard?.classList?.remove("nopan", "nowheel");
+  dashboard?.classList?.add("nodrag");
 }
 
 function hmbImageAssetWheelPixels(event, viewportHeight) {
@@ -11094,12 +11100,13 @@ function hmbAcquireCanvasWheel(container) {
       // A cloned field inherits attributes, but only the original owns the wheel.
       for (const record of records) {
         for (const added of record.addedNodes) {
-          if (added.nodeType !== 1) continue;
-          if (added !== frame && added.hasAttribute("data-hmb-scroll-frame")) {
+          if (added.nodeType !== 1 || added === frame || !root.contains(added)) continue;
+          if (added.hasAttribute("data-hmb-scroll-frame")) {
             added.remove();
             continue;
           }
-          if (added !== surface) added.removeAttribute(activeScroll);
+          if (added !== surface && added.hasAttribute(activeScroll)) added.removeAttribute(activeScroll);
+          if (!added.firstElementChild) continue;
           for (const copy of added.querySelectorAll(`${activeSelector},[data-hmb-scroll-frame]`)) {
             if (copy.hasAttribute("data-hmb-scroll-frame")) {
               if (copy !== frame) copy.remove();
@@ -11151,8 +11158,7 @@ function hmbAcquireCanvasWheel(container) {
     const afterClick = event => {
       const current = selected;
       if (event.button !== 0 || !current) return;
-      const pane = event.target;
-      if (pane?.matches?.(".react-flow__pane") && pane.closest(".react-flow") === current.root.closest(".react-flow")) {
+      if (event.target?.matches?.(".react-flow__pane") && event.target.closest(".react-flow") === current.root.closest(".react-flow")) {
         clear();
         return;
       }
@@ -11232,13 +11238,14 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
   const handle = mount(container, props);
   if (!canvasHost) return handle;
+  const releaseWheel = previous?.active ? previous.releaseWheel : hmbAcquireCanvasWheel(container);
+  if (!releaseWheel) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
   allowCanvasWheel();
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
-  const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
   const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {

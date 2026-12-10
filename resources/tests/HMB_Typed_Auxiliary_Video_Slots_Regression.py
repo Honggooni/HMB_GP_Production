@@ -483,6 +483,63 @@ assert typed_payload["videos"][0]["source_video_uid"] == (
 )
 
 
+def depth_selection(picker_state, selected_uids, previous=None):
+    state = copy.deepcopy(picker_state)
+    state["picker_shots"][0]["selected_video_uids"] = selected_uids
+    packet, media = picker._build_synchronized_video_outputs(state)
+    assert [v["video_uid"] for v in packet["videos"]] == selected_uids
+    assert len(media) == len(selected_uids)
+    applied = prompt._apply_picker_payload(
+        previous or prompt._default_widget_state(), packet, connected=True
+    )
+    lines = prompt._build_data_only_prompt_package(applied).splitlines()
+    job = json.loads(lines[lines.index(prompt.PUBLIC_JOB_CONTRACT_HEADER) + 1])
+    return applied, {v["identity"]["video_uid"]: v for v in job["videos"] if v.get("identity")}
+
+
+# Deselecting a Mask changes addresses, not the origin of a validated Depth.
+# Reselecting restores the saved link even after another Mask occupied @video1.
+for dcc in ("maya", "blender"):
+    mask, depth, other = primary_video(), depth_video(2), primary_video("other")
+    other["video_slot"] = 3
+    if dcc == "blender":
+        for m in (mask, other):
+            m.update(media_kind=picker.BLENDER_MASK_MEDIA_KIND, video_role=picker.BLENDER_MASK_MEDIA_KIND)
+        depth.update(media_kind=picker.BLENDER_DEPTH_MEDIA_KIND, video_role="blender_depth_companion",
+                     depth_profile=picker.BLENDER_DEPTH_PROFILE)
+    else:
+        mask.pop("video_role")  # legacy Maya capture with an explicit Mask kind
+    ext = "blend" if dcc == "blender" else "mb"
+    state = picker._parse_state({"scene_path": f"C:/fixture/shot.{ext}", "videos": [mask, depth, other]})
+    mask_uid, depth_uid, other_uid = (v["video_uid"] for v in (mask, depth, other))
+    paired, _ = depth_selection(state, [mask_uid, depth_uid])
+    for previous in (None, paired):
+        standalone_state, catalog = depth_selection(state, [depth_uid], previous)
+        assert list(catalog) == [depth_uid]
+        assert catalog[depth_uid]["source_type"] == picker.DEPTH_SOURCE_TYPE
+        assert catalog[depth_uid]["control_role"] == picker.DEPTH_CONTROL_ROLE
+        assert catalog[depth_uid]["companion"]["source_slot"] == 0
+        assert not catalog[depth_uid]["companion"].get("source_uid")
+    displaced, catalog = depth_selection(state, [other_uid, depth_uid], standalone_state)
+    assert catalog[depth_uid]["companion"]["source_slot"] == 0
+    _, catalog = depth_selection(state, [depth_uid, other_uid, mask_uid], displaced)
+    assert catalog[depth_uid]["companion"]["source_uid"] == mask_uid
+    assert catalog[depth_uid]["companion"]["source_slot"] == 3
+    for change in (
+        {"source_video_uid": "missing", "companion_video_uid": "missing"},
+        {"bundle_run_id": "older-run", "pair_run_id": "older-run"},
+        {"depth_profile": "old-profile"},
+        {"source_video_uid": "missing", "companion_video_uid": "missing", "media_kind": "",
+         "video_role": "", "generation_role": "", "depth_profile": "", "pair_run_id": "", "bundle_run_id": ""},
+    ):
+        invalid = copy.deepcopy(state)
+        next(v for v in invalid["videos"] if v["video_uid"] == depth_uid).update(change)
+        _, catalog = depth_selection(invalid, [depth_uid], paired)
+        assert mask_uid not in catalog
+        assert catalog.get(depth_uid, {}).get("source_type") != picker.DEPTH_SOURCE_TYPE
+        assert not (catalog.get(depth_uid, {}).get("companion") or {}).get("validated")
+
+
 # Prompt recognition remains type/provenance based in every auxiliary slot.
 # Applying PICKER_OUT assigns the self-scoped type and role at the actual slot.
 for slot in AUXILIARY_SLOTS:

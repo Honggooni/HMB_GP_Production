@@ -408,6 +408,74 @@ assert.equal(
   "A native video source mutation must resynchronize the preview.",
 );
 
+const storageFailure = generation("failed", {
+  action: "refresh_existing",
+  save_failure: { kind: "share_unavailable", winerror: 59 },
+});
+for (const [kind, message] of [
+  ["share_unavailable", /네트워크 연결/], ["permission_denied", /쓰기 권한/], ["destination_error", /경로와 남은 공간/],
+]) {
+  const presentation = widget.hmbSeedancePreviewPresentation({
+    ...storageFailure, save_failure: { kind, winerror: null },
+  }, { visibleVideo: true });
+  assert.match(presentation.detail, message);
+  assert.doesNotMatch(presentation.detail, /Windows 오류/);
+  assert.equal(presentation.mode, "badge");
+  assert.equal(presentation.busy, false);
+}
+for (const invalid of [
+  { phase: "running" }, { phase: "succeeded" }, { action: "none" }, { job_id: "" },
+  { save_failure: { kind: "unknown", winerror: 59 } },
+]) {
+  assert.equal(widget.hmbSeedanceGenerationPreview({ ...storageFailure, ...invalid }).save_failure, undefined);
+}
+for (const mode of ["only", "shot"]) {
+  const current = previewFixture();
+  const requests = [];
+  const bridge = installCommandBridge(current, value => requests.push(value));
+  const channel = "10000000-0000-4000-8000-000000000001";
+  const shot = { shot_uuid: "10000000-0000-4000-8000-000000000002", number: 1, name: "Test shot", revision: 1 };
+  const props = { value: {
+    schema: "hmb-seedance-shot-ui", schema_version: 2, generation: storageFailure,
+    shot_catalog: { schema: "hmb-shot-routing-catalog", version: 1, channel_uuid: channel,
+      publisher_instance_uuid: "10000000-0000-4000-8000-000000000003",
+      generation: 1, metadata_sha256: "a".repeat(64), shots: [shot] },
+    shot: { ...shot, channel_uuid: channel },
+    requested_mode: mode, execution_mode: mode, execution_mode_revision: 1,
+    execution_mode_state_revision: 1, execution_mode_instance: "b".repeat(32),
+  } };
+  current.container.__hmbSeedanceLatestProps = props;
+  const state = widget.hmbSeedanceShotState(props);
+  assert.equal(state.shot.name, mode === "only" ? "Only" : shot.name);
+  widget.hmbSeedanceSyncPreviewOverlay(current.container, state);
+  const panel = current.region.querySelector(".hmb-seedance-preview-overlay");
+  const title = panel.querySelector(".hmb-seedance-preview-overlay__title");
+  const detail = panel.querySelector(".hmb-seedance-preview-overlay__detail");
+  const action = panel.querySelector("[data-hmb-seedance-preview-action]");
+  assert.equal(title.textContent, "영상 저장 실패");
+  assert.match(detail.textContent, /네트워크.*Windows 오류 59/);
+  assert.equal(action.textContent, "기존 결과 저장 재시도");
+  assert.equal(panel.getAttribute("aria-busy"), "false");
+  assert.equal(current.container.__hmbSeedancePreviewElapsedClock, undefined);
+  assert.equal(requests.length, 0, "Reopening the node must not poll or resubmit.");
+  action.fire("click");
+  action.fire("click");
+  await Promise.resolve();
+  assert.equal(title.textContent, "기존 결과 저장 재시도 요청 중…");
+  assert.equal(action.disabled, true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(requests.length, 1);
+  assertRefreshCommand(requests[0]);
+  props.value.generation = generation("failed", { guidance: "그립테이프 공급자 요청 제한 (429)" });
+  widget.hmbSeedanceSyncPreviewOverlay(current.container, widget.hmbSeedanceShotState(props));
+  assert.equal(title.textContent, "영상 생성에 실패했습니다");
+  assert.match(detail.textContent, /공급자 요청 제한.*429/);
+  assert.equal(panel.getAttribute("aria-busy"), "false");
+  assert.equal(action.style.display, "none");
+  widget.hmbSeedanceCleanupPreviewOverlay(current.container);
+  bridge.cleanup();
+}
+
 const fixture = previewFixture();
 assert.equal(widget.hmbSeedanceFindPreviewRegion(fixture.container), fixture.region);
 assert.equal(

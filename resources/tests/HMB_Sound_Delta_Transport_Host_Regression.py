@@ -154,6 +154,55 @@ class SoundDeltaTransport(fixture.SoundNodeRegression):
         self.assertEqual(outputs, {name: self.node.parameter_output_values[name] for name in target.OUTPUTS})
         self.assertEqual(self.retained(), state_before)
 
+    def test_stock_button_reads_exact_live_node_without_publishing_or_authoring(self):
+        from uuid import uuid4
+        from griptape_nodes.retained_mode.events.node_events import SendNodeMessageRequest
+        from griptape_nodes.exe_types.core_types import NodeMessagePayload
+
+        self.publish(full=True)
+        parameter_name = target.READBACK
+        button = self.node.get_parameter_by_name(parameter_name)
+        lease = button.to_dict()["ui_options"]["icon_class"].split("hmb-sound-lease-")[1]
+        self.assertEqual(len(lease), 32)
+        self.assertNotIn(lease, repr(button.save_dict()))
+        self.assertFalse(button.serializable)
+        self.assertTrue(button.exclude_from_metadata)
+        state_before = self.retained()
+        outputs = {name: copy.deepcopy(self.node.parameter_output_values[name]) for name in target.OUTPUTS}
+        workflow = self.engine.current_workflow()
+        with mock.patch.object(self.node, "_scan_sound_context", side_effect=AssertionError("Read scanned media")), \
+             mock.patch.object(self.node, "_publish", side_effect=AssertionError("Read republished state")), \
+             mock.patch.object(self.engine.event_manager, "put_event") as events:
+            def read(name):
+                return self.engine.event_manager.handle_request(SendNodeMessageRequest(node_name=self.node.name,
+                    optional_element_name=name, message_type="on_click",
+                    message=NodeMessagePayload(data={"button_details": {}}), broadcast_result=False),
+                    result_context={"request_id": str(uuid4()), "open_workflow_id": workflow.workflow_id}).get_result()
+
+            reply = read(parameter_name)
+            self.assertTrue(reply.succeeded(), reply.result_details)
+            self.assertFalse(reply.altered_workflow_state)
+            receipt = reply.response.data["open_modal"]
+            self.assertEqual(receipt["modal_type"], "hmb-sound-readback-" + lease)
+            self.assertTrue(receipt["read_id"])
+            self.assertEqual(receipt["snapshot"], self.node._hmb_sound_ui_read_snapshot(self.node._ui_stream))
+            self.assertNotEqual(read(parameter_name).response.data["open_modal"]["read_id"], receipt["read_id"])
+            wrong = read("HMB_SOUND_READBACK_missing")
+            self.assertFalse(wrong.succeeded())
+            self.assertFalse(wrong.altered_workflow_state)
+            self.node._hmb_node_deleted = True
+            try:
+                self.assertFalse(read(parameter_name).succeeded())
+            finally:
+                self.node._hmb_node_deleted = False
+        events.assert_not_called()
+        self.assertEqual(self.retained(), state_before)
+        self.assertEqual({name: self.node.parameter_output_values[name] for name in target.OUTPUTS}, outputs)
+        saved = workflow.handle_request(fixture.SerializeFlowToCommandsRequest(flow_name=self.flow.name))
+        self.assertTrue(saved.succeeded(), saved.result_details)
+        self.assertNotIn(lease, repr(saved.serialized_flow_commands),
+            "A reopened workflow must use its fresh runtime's read lease")
+
     def test_cache_invalidates_inplace_asset_change_and_endpoint_change(self):
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
         manager = mock.Mock(static_server_base_url="http://127.0.0.1:1111")

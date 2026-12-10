@@ -107,7 +107,9 @@ try {
   assert.equal(await unboundSelector.locator("option").textContent(), "Connect an ImageAsset Shot");
   await page.evaluate((value) => window.start(value), { ...unbound, multi_shot_enabled: true });
   assert.equal(await page.locator(".prompt-shot-empty").count(), 1);
-  assert.match(await page.locator(".prompt-shot-empty").textContent(), /ImageAsset 연결/);
+  assert.match(await page.locator(".prompt-shot-empty").textContent(), /같은 워크플로의 HMB ImageAsset Library/);
+  await page.evaluate(() => window.updateSibling("shot"));
+  assert.match(await page.locator(".prompt-shot-empty").textContent(), /this workflow’s HMB ImageAsset Library/);
   console.log("PASS unbound Prompt: connection guidance in both layouts, no Only option");
 
   const cases = [

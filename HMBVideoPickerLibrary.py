@@ -10169,6 +10169,32 @@ def _select_synchronized_video_media(
     return remote_reference if _is_remote_video_reference(remote_reference) else ""
 
 
+def _active_shot_media_history(state: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    active_uuid = state.get("active_picker_shot_uuid")
+    for shot in state.get("picker_shots", []):
+        if active_uuid and shot.get("workspace_uuid") == active_uuid:
+            owned = set(shot.get("video_asset_uids", []))
+            return {row["video_uid"]: row for row in state["videos"] if row.get("video_uid") in owned}
+    return {}
+
+
+def _depth_shares_deselected_mask_capture(depth: dict, mask: dict) -> bool:
+    if not mask or mask.get("selected"):
+        return False
+    capture = _clean(depth.get("bundle_run_id") or depth.get("pair_run_id"))
+    if not capture or capture != _clean(mask.get("bundle_run_id") or mask.get("pair_run_id")):
+        return False
+    mask_role = _clean(mask.get("video_role"))
+    depth_contract = (depth.get("media_kind"), depth.get("video_role"), depth.get("depth_profile"))
+    if depth_contract == (DEPTH_MEDIA_KIND, "maya_depth_companion", DEPTH_PLAYBLAST_PROFILE):
+        # Older Maya captures can omit video_role on the correctly typed Mask.
+        return mask.get("media_kind") == MASK_MEDIA_KIND and mask_role in {"", MASK_MEDIA_KIND}
+    return (
+        depth_contract == (BLENDER_DEPTH_MEDIA_KIND, "blender_depth_companion", BLENDER_DEPTH_PROFILE)
+        and mask.get("media_kind") == BLENDER_MASK_MEDIA_KIND and mask_role == BLENDER_MASK_MEDIA_KIND
+    )
+
+
 def _build_synchronized_video_outputs(
     state: Dict[str, Any],
     *,
@@ -10218,6 +10244,7 @@ def _build_synchronized_video_outputs(
         for slot, (item, _media) in enumerate(resolved, start=1)
     }
     mask_uid_by_bundle: Dict[str, str] = {}
+    shot_history: Optional[Dict[str, Dict[str, Any]]] = None
     for item, _media in resolved:
         if _clean(item.get("generation_role")) != "mask" and _clean(
             item.get("media_kind")
@@ -10331,6 +10358,13 @@ def _build_synchronized_video_outputs(
             "depth",
             "motion_guide",
         }:
+            if companion_uid and not companion_slot and item.get("media_kind") in {DEPTH_MEDIA_KIND, BLENDER_DEPTH_MEDIA_KIND}:
+                if shot_history is None:
+                    shot_history = _active_shot_media_history(normalized)
+                if uid in shot_history and _depth_shares_deselected_mask_capture(item, shot_history.get(companion_uid, {})):
+                    # The paired Mask is deliberately unselected. Keep the saved UID for reselection,
+                    # but publish the Depth alone, without a source address in this selection.
+                    companion_uid = ""
             video_payload["companion_video_uid"] = companion_uid
             video_payload["source_video_uid"] = companion_uid
             video_payload["companion_of_video_slot"] = companion_slot

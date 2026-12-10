@@ -62,6 +62,9 @@ cases = [
     ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0, "duration": -1}, (5, "explicit", "16:9", "1080p")),
     ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0_FAST, "resolution": "1080p"}, (8, "explicit", "16:9", "1080p")),
     ({"duration": True, "ratio": "invalid", "resolution": "invalid"}, (5, "explicit", "adaptive", "480p")),
+    ({"model_id": generator.MODEL_NAME_KLING_4, "duration": 3}, (3, "explicit", "16:9", "1080p")),
+    ({"model_id": generator.MODEL_NAME_KLING_4, generator.TASK_PARAMETER: generator.TASK_VIDEO_EDITING,
+      "duration": 30}, (30, "explicit", "16:9", "1080p")),
 ]
 for overrides, expected in cases:
     node = make_generator(**overrides)
@@ -84,7 +87,7 @@ draft_settings = draft_node._hmb_agent_generation_settings()
 assert draft_settings["generate_audio"] is False
 assert draft_settings["output_format"] == "mov"
 assert draft_settings["draft_action"] == generator.DRAFT_ACTION_PREVIEW
-assert draft_settings["return_last_frame"] is True
+assert draft_settings["return_last_frame"] is False  # Draft 480p cannot supply a final frame.
 assert draft_settings["resolution"] == "480p" and draft_node.values == draft_before
 legacy_model = make_generator(model_id=generator.MODEL_NAME_SEEDANCE_2_0,
                               output_format="mov", return_last_frame=True,
@@ -101,7 +104,7 @@ normalization_count = 0
 for model, task, duration, ratio, resolution in itertools.product(
     generator.MODEL_RESOLUTIONS,
     generator.TASK_STORAGE_CHOICES,
-    (-1, 4, 8, 16, 30, 0, True, None),
+    (-1, 3, 4, 5, 8, 16, 30, 0, True, None),
     ("adaptive", "16:9", "invalid"),
     ("4k", "1080p", "720p", "invalid"),
 ):
@@ -121,8 +124,6 @@ for model, task, duration, ratio, resolution in itertools.product(
     )
     generator.HMBSeedanceGeneration._synchronize_model_resolution(native)
     effective_duration = native.values["duration"]
-    if effective_duration not in generator.DURATION_STORAGE_CHOICES:
-        effective_duration = 5
     assert observed["duration_seconds"] == (effective_duration if effective_duration > 0 else None)
     assert observed["resolution"] == native.values["resolution"]
     assert observed["aspect_ratio"] == native.values["ratio"]
@@ -157,6 +158,7 @@ source._hmb_current_shot_videos = ["C:/selected/preview.mp4"]
 machine = current_pair(refresh_sources=False)[2]
 
 render_a = make_generator()
+short_kling = make_generator("Kling Shot", model_id=generator.MODEL_NAME_KLING_4, duration=3)
 render_b = make_generator("Render B", duration=12, ratio="9:16")
 other_shot = make_generator("Other Shot", duration=20)
 other_shot._hmb_shot_channel_subscription = lambda: subscription(shot="shot-2")
@@ -168,6 +170,13 @@ unavailable = make_generator("Unavailable")
 unavailable._hmb_agent_generation_settings = lambda: (_ for _ in ()).throw(RuntimeError("unavailable"))
 
 get_context = lambda expected=machine: prompt.HMBPromptLibrary._hmb_agent_generation_context(source, expected)
+with patch.object(routing, "_same_flow_nodes", return_value=("flow-1", [short_kling])):
+    short_context = get_context()
+    assert short_context["common"]["duration_seconds"] == 3
+    assert short_context["sources"][0]["model_id"] == generator.KLING_4_MODEL_ID
+    short_kling.values["duration"] = 5
+    revised = get_context()
+    assert revised["common"]["duration_seconds"] == 5 and revised["settings_sha256"] != short_context["settings_sha256"]
 with patch.object(routing, "_same_flow_nodes", return_value=("flow-1", [render_a, other_shot, other_channel, deleted, unavailable])):
     first = get_context()
     assert len(first["sources"]) == 1
@@ -194,7 +203,8 @@ with patch.object(routing, "_same_flow_nodes", return_value=("flow-1", [render_b
     assert "duration_seconds" not in multiple["common"]
     assert [row["generator"] for row in multiple["sources"]] == ["Render A", "Render B"]
 
-with patch.object(routing, "_same_flow_nodes", return_value=("flow-1", [render_a, draft_node])):
+normal = make_generator("Normal", resolution="1080p", output_format="mp4", return_last_frame=True)
+with patch.object(routing, "_same_flow_nodes", return_value=("flow-1", [normal, draft_node])):
     differing = get_context()
     assert {"resolution", "output_format", "draft_action", "return_last_frame"} <= set(differing["conflicting_fields"])
     assert differing["common"]["generate_audio"] is False
@@ -385,4 +395,4 @@ assert finish._beauty_brightness_clause(1.25) in compiled
 assert "monochrome character-surface color response" in compiled
 assert "camera movement" in compiled and "camera motion" in combined
 assert "soft-focus" in compiled
-print(f"PASS: {normalization_count} actual-normalizer comparisons + 7 specified cases; neutral typed publishers/read-only/exact registered identity, fresh/same-Shot settings, conflict isolation, exact media/Range binding, user Beauty controls")
+print(f"PASS: {normalization_count} actual-normalizer comparisons + {len(cases)} specified cases; neutral typed publishers/read-only/exact registered identity, fresh/same-Shot settings, conflict isolation, exact media/Range binding, user Beauty controls")

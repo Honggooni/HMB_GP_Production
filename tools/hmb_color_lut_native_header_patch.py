@@ -1271,8 +1271,8 @@ def _git_override_apply_active_unlocked() -> dict:
 
 
 EDITOR_0130_OVERLAY_INPUTS = {
-    "tools/hmb_editor_0130_header.py": "69df1f13ead3bb963bdd019c511bf2cd5f5bf8a4b3ca1781d75b6387228b1bcb",
-    "tools/restore_rodong_local_editor.py": "1a60c87d2f6bc98d220ce7c3927a04bf87aee9397ee8c3deb0d99a3e1d360da8",
+    "tools/hmb_editor_0130_header.py": "bcdd3d4163aeb5e03706719437e4a79756334e9631977e496306c5f785854ffa",
+    "tools/restore_rodong_local_editor.py": "af3aeb02a74a426414be7baca88d266a9608b8b56980b3d719ef61c9514b6d74",
     "tools/hmb_rodong_editor_0130.py": "03f11d646e2093c079f5c06affa0af8f18f36bd4b23b72e21c0a0046ce99fc0c",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
     "resources/editor/hmb-header-0130.js": "ec7428ca7d7dafbb4c00c5ad4919ae5bc43ab71120c2cf8f15c26c80142c5b52",
@@ -1352,7 +1352,7 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=REPORT_DIR / "candidate.json")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--rollback", type=Path)
-    parser.add_argument("--release-action", choices=("prepare", "apply", "rollback"))
+    parser.add_argument("--release-action", choices=("sdk-check", "prepare", "apply", "rollback"))
     parser.add_argument("--release-plan", type=Path)
     parser.add_argument("--apply-git-override", action="store_true")
     args = parser.parse_args()
@@ -1368,7 +1368,11 @@ def main() -> None:
     if args.release_action:
         if args.apply or args.rollback or args.source != DEFAULT_SOURCE:
             raise ValueError("Release installation cannot be combined with prototype target options.")
-        if args.release_action == "prepare":
+        if args.release_action == "sdk-check":
+            if args.release_plan:
+                raise ValueError("The read-only SDK check does not use an install plan.")
+            result = _release_sdk_preflight()
+        elif args.release_action == "prepare":
             if args.release_plan:
                 raise ValueError("Prepare creates its own bounded native editor plan.")
             result = prepare_release_install()

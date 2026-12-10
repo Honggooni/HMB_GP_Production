@@ -93,6 +93,8 @@ assert len(diagnostics.RUNTIME_FILE_PATHS) == len(set(diagnostics.RUNTIME_FILE_P
 assert set(diagnostics.RUNTIME_FILE_PATHS) == set(runtime_install_files)
 distribution_only_files = tuple(packager.DISTRIBUTION_ONLY_FILES)
 assert {"_hmb_kling_publication_media.py", "_hmb_local_render_report.py"}.issubset(runtime_install_files)
+assert {"_hmb_kling_generation.py", "_hmb_kling_native.py", "_hmb_native_video_transport.py",
+        "_hmb_video_delivery.py"}.issubset(runtime_install_files)
 assert distribution_only_files == DISTRIBUTION_ONLY_FILES
 assert source_files == (*runtime_install_files, *distribution_only_files)
 assert not EXCLUDED_PACKAGE_FILES.intersection(source_files)

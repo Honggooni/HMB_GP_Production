@@ -380,6 +380,25 @@ assert (
     == "Use [deselected image source #2] silhouette"
 )
 
+# A bound speaker is identified by source UID; only real addresses in its
+# authored range note follow the image. Quotes and preserved words stay literal.
+clip = {"start_seconds": 2, "in_seconds": 0, "out_seconds": 2,
+        "speaker_bindings": [{"kind": "image", "source_id": "stable-jett", "color": ""}],
+        "prompt": '@image1 says "@image2".'}
+reorder_state = prompt._default_widget_state()
+reorder_state["text"]["SCENE_CONTEXT"] = "표지에 ‘@image1’가 적혀 있다. 초점은 @image1."
+reorder_state["text"]["PRESERVED_TEXT"] = "[On-screen Text] @image1"
+reorder_state["sound_sources"] = [{"ranges": [clip]}]
+reorder_state["sound_overlays"] = {"sample": {"ranges": [clip]}}
+prompt._remap_image_source_references_in_state(reorder_state, {1: 2, 2: 1})
+assert reorder_state["text"]["SCENE_CONTEXT"] == "표지에 ‘@image1’가 적혀 있다. 초점은 @image2."
+assert reorder_state["text"]["PRESERVED_TEXT"] == "[On-screen Text] @image1"
+assert clip["prompt"] == '@image2 says "@image2".'
+assert clip["speaker_bindings"][0]["source_id"] == "stable-jett"
+assert prompt._remap_image_source_references(
+    "Jett's @image1 reads 'Dizzy said @image1'.\n[On-screen Text] @image1\nFocus @image1.", {1: 3}
+) == "Jett's @image3 reads 'Dizzy said @image1'.\n[On-screen Text] @image1\nFocus @image3."
+
 # Unknown derived wire values are released because current Main/Sub is the
 # authoring contract. Blank Main/Sub and independent custom/Target fields are
 # serialized exactly as authored rather than filled or semantically rewritten.

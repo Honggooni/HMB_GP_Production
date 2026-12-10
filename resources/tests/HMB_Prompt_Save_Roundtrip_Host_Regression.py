@@ -151,6 +151,7 @@ async def exercise(engine, directory):
         for row in SHOTS:
             state = prompts._select_prompt_shot_document(state, row)
             state["text"].update(korean_shot_fields(row["number"]))
+            state["analysis_generated_text"] = {"EMOTION_INTENT": state["text"]["EMOTION_INTENT"]}
             state["images"][0]["label"] = f"Authored image {row['number']}"
             state["images"][0]["color_picks"] = ["Red" if row["number"] % 2 else "Blue"]
             state["videos"][0]["keep_out"] = f"OFF 0 literal boundary {row['number']}"
@@ -313,6 +314,7 @@ async def exercise(engine, directory):
         for row in SHOTS:
             view = prompts._select_prompt_shot_document(deepcopy(expected_prompt), row)
             assert view["text"] == korean_shot_fields(row["number"])
+            assert view["analysis_generated_text"] == {"EMOTION_INTENT": view["text"]["EMOTION_INTENT"]}
             assert view["videos"][0]["keep_out"] == f"OFF 0 literal boundary {row['number']}"
             assert view["images"][0]["color_picks"] == ["Red" if row["number"] % 2 else "Blue"]
         assert not ATTEMPTS, ATTEMPTS

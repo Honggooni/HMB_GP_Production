@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 from io import BytesIO
 import json
@@ -19,6 +20,7 @@ from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import hmb_desktop_recovery as recovery
+import hmb_team_git_offer as git_offer
 from hmb_griptape_update_preflight import inspect_candidate, standard_identity
 from hmb_library_registration import ensure_hmb_registration
 from hmb_team_desktop_compatibility import CHANNEL, PACKAGE_ID, VERSION, load_team_compatibility
@@ -29,6 +31,7 @@ import prepare_hmb_local_host as host
 AUDIT_URL = "https://api.github.com/repos/Honggooni/HMB_GP_Production/actions/workflows/release-audit.yml/runs"
 STABLE_URL = "https://downloads.griptapenodes.com/stable/"
 MAX_DESKTOP_PACKAGE_BYTES = 2 * 1024 * 1024 * 1024
+DESKTOP_EXIT_WAIT_SECONDS = 15 * 60
 
 
 def _require_machine_hold(program_data: Path) -> None:
@@ -413,21 +416,68 @@ def _download_approved_desktop(target: dict, directory: Path) -> Path:
     return package
 
 
-def _confirm_desktop_upgrade(team_version: str, desktop_version: str, *, download: bool) -> bool:
+def _confirm_desktop_upgrade(team_version: str, desktop_version: str, *, download: bool, after_git: bool = False) -> bool:
     from ctypes import windll
 
     action = "다운로드하고 설치할까요?" if download else "설치할까요?"
+    quit_notice = ("\n\n예를 선택한 뒤 작업을 저장하고 15분 안에 Desktop에서 Quit해 주세요. "
+                   "정상 종료를 확인하면 설치를 시작합니다." if after_git else "")
     return windll.user32.MessageBoxW(None,
         f"HMB Team v{team_version} 설치와 배포 검사를 확인했습니다.\n\n"
-        f"승인된 공식 Griptape Desktop {desktop_version}을 {action}",
+        f"승인된 공식 Griptape Desktop {desktop_version}을 {action}{quit_notice}",
         "HMB · Griptape 업데이트", 0x00010124) == 6  # Yes/No, default No and foreground.
 
 
+def _wait_for_open_desktop(current: Path) -> None:
+    """Wait for this user's existing Desktop to quit, without closing it or polling."""
+    try:
+        host.ensure_desktop_closed()
+        return
+    except RuntimeError:
+        pass
+    if Path(sys.executable).resolve().is_relative_to(current):
+        raise ValueError("Start the Team update from Python outside the running Desktop.")
+    print("작업을 저장하고 Griptape Desktop에서 Quit하면 Team 업데이트 검사를 계속합니다. "
+          "15분이 지나면 이번 대기를 종료합니다.", file=sys.stderr, flush=True)
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = """
+$ErrorActionPreference = 'Stop'
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$expected = $env:HMB_TEAM_WAIT_EXECUTABLE
+$name = [IO.Path]::GetFileNameWithoutExtension($expected)
+foreach ($desktop in [Diagnostics.Process]::GetProcessesByName($name)) {
+    try {
+        if ($desktop.SessionId -ne $session -or $desktop.HasExited) { continue }
+        if ($desktop.MainModule.FileName -ine $expected) { exit 2 }
+        $remaining = [int]([int]$env:HMB_TEAM_WAIT_MILLISECONDS - $deadline.ElapsedMilliseconds)
+        if ($remaining -le 0 -or -not $desktop.WaitForExit($remaining)) { exit 3 }
+    } catch [System.InvalidOperationException] {
+        if (-not $desktop.HasExited) { throw }
+    } finally { $desktop.Dispose() }
+}
+"""
+    result = subprocess.run(
+        [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "HMB_TEAM_WAIT_EXECUTABLE": str(current / recovery.EXECUTABLE),
+             "HMB_TEAM_WAIT_MILLISECONDS": str(DESKTOP_EXIT_WAIT_SECONDS * 1000)},
+        stdin=subprocess.DEVNULL, timeout=DESKTOP_EXIT_WAIT_SECONDS + 15,
+    )
+    if result.returncode == 3:
+        raise TimeoutError("Griptape Desktop is still open. The Team update wait expired.")
+    if result.returncode:
+        raise RuntimeError("The running Desktop did not match the current user's approved installation.")
+    # A different instance or session may have started during the wait.
+    host.ensure_desktop_closed()
+
+
 def offer_desktop_upgrade(approval: dict, manifest: Path, library: Path, current: Path,
-                          program_data: Path, standard: Path, *, desktop_package: Path | None = None) -> dict:
+                          program_data: Path, standard: Path, *, desktop_package: Path | None = None,
+                          git_offer_receipt: Path | None = None, check_enrollment=None) -> dict:
     """Offer only the reviewed Desktop for an already installed and audited Team release."""
     _require_machine_hold(program_data)
-    host.ensure_desktop_closed()
+    if git_offer_receipt is None:
+        host.ensure_desktop_closed()
     release = approval["release"]
     profiles = approval["profiles"]
     target = profiles["candidate_latest"]
@@ -444,15 +494,78 @@ def offer_desktop_upgrade(approval: dict, manifest: Path, library: Path, current
     if Path(sys.executable).resolve().is_relative_to(current):
         raise ValueError("Run the managed update from Python outside the Desktop tree being replaced.")
     _require_passed_audit(commit)
-    if not _confirm_desktop_upgrade(release["team_version"], version, download=desktop_package is None):
+    prompt_options = {"download": desktop_package is None}
+    if git_offer_receipt is not None:
+        check_enrollment()
+        with git_offer_receipt.open("x", encoding="utf-8") as receipt:
+            json.dump({"team_commit": commit, "desktop": version}, receipt)
+        prompt_options["after_git"] = True
+    if not _confirm_desktop_upgrade(release["team_version"], version, **prompt_options):
         return {"status": "desktop_upgrade_declined", "desktop": before["desktop_version"]}
-    if desktop_package is not None:
-        return apply(approval, manifest, library, current, program_data, standard,
-                     desktop_package=desktop_package, require_installed_team=True)
-    with TemporaryDirectory(prefix="hmb-team-desktop-download-") as temporary:
-        package = _download_approved_desktop(target, Path(temporary))
-        return apply(approval, manifest, library, current, program_data, standard,
-                     desktop_package=package, require_installed_team=True)
+    try:
+        if git_offer_receipt is not None:
+            _wait_for_open_desktop(current)
+            check_enrollment()
+            _require_machine_hold(program_data)
+            if _clean_git_head(library) != commit:
+                raise ValueError("The installed HMB Team commit changed while awaiting normal Quit.")
+        if desktop_package is not None:
+            return apply(approval, manifest, library, current, program_data, standard,
+                         desktop_package=desktop_package, require_installed_team=True)
+        with TemporaryDirectory(prefix="hmb-team-desktop-download-") as temporary:
+            package = _download_approved_desktop(target, Path(temporary))
+            if check_enrollment is not None:
+                check_enrollment()
+            return apply(approval, manifest, library, current, program_data, standard,
+                         desktop_package=package, require_installed_team=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        if git_offer_receipt is not None:
+            _report_git_offer_error(error)
+        raise
+
+
+def _report_git_offer_error(error: Exception) -> None:
+    from ctypes import windll
+
+    message = ("15분 동안 Desktop 종료를 확인하지 못해 이번 설치 대기를 끝냈습니다."
+               if isinstance(error, TimeoutError) else
+               f"승인된 Desktop 업데이트를 마치지 못했습니다.\n{error}")
+    windll.user32.MessageBoxW(None, message, "HMB · Griptape 업데이트", 0x00010030)
+
+
+def offer_after_git_update(library: Path, current: Path) -> dict:
+    enrollment = git_offer.machine_enrollment()
+    if enrollment is None:
+        return {"status": "team_not_enrolled"}
+    python, pin, program_data = enrollment
+    if Path(sys.executable).resolve() != python:
+        raise ValueError("Use the external interpreter provisioned by the Team administrator.")
+    approval_file, manifest = git_offer.enrollment_files(program_data, pin)
+    _require_machine_hold(program_data)
+    info = recovery._path_info(approval_file)
+    if info.st_size > 1024 * 1024:
+        raise ValueError("The Team approval exceeds its size limit.")
+    approval = load_team_compatibility(approval_file, pin)
+    release = approval["release"]
+    version = approval["max_team_desktop_version"]
+    receipts = Path(os.environ["LOCALAPPDATA"]) / "HMB_GP_Production/team-desktop-offers"
+    receipts.mkdir(parents=True, exist_ok=True)
+    recovery._path_info(receipts, directory=True)
+    receipt = receipts / f"{release['team_commit']}-{version}.json"
+
+    def check_enrollment():
+        if (git_offer.machine_enrollment() != enrollment
+                or load_team_compatibility(approval_file, pin) != approval):
+            raise ValueError("The administrator's Team approval changed. Check the current release.")
+
+    # Separate from the Desktop installation lock. The OS releases this lock if
+    # the child exits. A per-release receipt also suppresses subsequent offers.
+    with recovery._exclusive_recovery(receipts):
+        if recovery._path_info(receipt, missing=True) is not None:
+            return {"status": "desktop_already_offered", "desktop": version}
+        return offer_desktop_upgrade(approval, manifest, library, current, program_data,
+                                     library.with_name("griptape-nodes-library-standard"),
+                                     git_offer_receipt=receipt, check_enrollment=check_enrollment)
 
 
 def main() -> None:
@@ -463,6 +576,8 @@ def main() -> None:
     parser.add_argument("--library", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--standard", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--after-git-update", action="store_true",
+                      help="Use the administrator's enrollment after the native HMB Git Update success event.")
     mode.add_argument("--desktop-package", type=Path,
                       help="Offer the approved Desktop with an existing copy of the exact official package.")
     mode.add_argument("--repair-registration", action="store_true",
@@ -472,11 +587,27 @@ def main() -> None:
     mode.add_argument("--offer-desktop-upgrade", action="store_true",
                       help="Offer the approved Desktop only after confirming the installed Team release and main audit.")
     mode.add_argument("--offer-after-hmb-update", action="store_true",
-                      help="Apply the approved HMB update and then offer the approved Desktop.")
+                      help="Apply the approved HMB update and then offer the approved Desktop (default).")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("The managed Team updater supports Windows only.")
     current = Path(os.environ["LOCALAPPDATA"]).absolute() / recovery.VENDOR / "current"
+    if args.after_git_update:
+        log_dir = current.parents[1] / "HMB_GP_Production/team-desktop-offers"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        recovery._path_info(log_dir, directory=True)
+        log_file = log_dir / "managed-update.log"
+        recovery._path_info(log_file, missing=True)
+        with log_file.open("a", encoding="utf-8") as log:
+            stamp = datetime.now(timezone.utc).isoformat()
+            try:
+                result = offer_after_git_update(args.library.absolute(), current)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                print(json.dumps({"at": stamp, "status": "desktop_offer_unavailable", "reason": str(error)},
+                                 ensure_ascii=False), file=log)
+                raise
+            print(json.dumps({"at": stamp, **result}, ensure_ascii=False), file=log)
+        return
     program_data = Path(os.environ["ProgramData"]).absolute()
     if args.quarantine_pending_desktop:
         print(json.dumps(quarantine_pending_desktop(current, program_data), ensure_ascii=False, indent=2))
@@ -487,12 +618,16 @@ def main() -> None:
     library = args.library.absolute()
     standard = args.standard.absolute() if args.standard else library.with_name("griptape-nodes-library-standard")
     paths = (args.team_manifest.absolute(), library, current, program_data, standard)
+    if not args.repair_registration:
+        _require_machine_hold(program_data)
+        _runtime_inventory(paths[0], approval["release"])
+        _wait_for_open_desktop(current)
     if args.offer_desktop_upgrade or args.desktop_package:
         result = offer_desktop_upgrade(approval, *paths,
                                        desktop_package=args.desktop_package.absolute() if args.desktop_package else None)
     else:
         result = apply(approval, *paths, repair_registration=args.repair_registration)
-        if args.offer_after_hmb_update and result["status"] == "hmb_updated":
+        if result["status"] == "hmb_updated":
             try:
                 result["desktop_offer"] = offer_desktop_upgrade(approval, *paths)
             except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:

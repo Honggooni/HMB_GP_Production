@@ -147,6 +147,129 @@ async def exercise(engine, phase, out):
         await exercise_basket(engine, phase, out, modules)
 
 
+async def check_prompt_flow_view(engine, prompt, shot_id, out):
+    import _hmb_flow_map as projection
+    import _hmb_flow_window as viewer
+    from _hmb_shot_basket import _session, handle_workspace_request
+    from griptape_nodes.retained_mode.events.context_events import OpenWorkflowRequest, CloseWorkflowRequest
+    from griptape_nodes.retained_mode.events.execution_events import ParameterValueUpdateEvent
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest, SendNodeMessageRequest
+    from griptape_nodes.retained_mode.events.object_events import RenameObjectRequest
+
+    session = _session(engine)
+    capture = out / "prompt-flow-snapshots.jsonl"
+    program = ("import sys\nwith open(sys.argv[1],'wb') as out:\n"
+               " print('{\"ready\":true}',flush=True)\n"
+               " for line in sys.stdin.buffer:\n  out.write(line);out.flush()\n")
+
+    def start():
+        return subprocess.Popen([sys.executable, "-u", "-c", program, str(capture)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def click():
+        result = harness.send(engine, SendNodeMessageRequest(node_name=prompt.name,
+            optional_element_name="hmb_prompt_flow_view", message_type="on_click", message=None))
+        assert result.response.label == "HMB Flow" and result.altered_workflow_state is False
+
+    async def snapshots():
+        packets = capture.read_bytes().splitlines() if capture.is_file() else []
+        return [packet["snapshot"] for line in packets if (packet := json.loads(line)).get("snapshot")]
+
+    with mock.patch.object(viewer, "_start_viewer", side_effect=start) as launch, \
+            mock.patch.object(projection, "flow_map_response", wraps=projection.flow_map_response) as reads:
+        graph = engine.context_manager.get_current_flow()
+        assert session.flow_window is None and reads.call_count == 0
+        assert not prompt.get_parameter_by_name("hmb_prompt_flow_view").serializable
+        before = (tuple(graph.nodes), retained_edges(engine), prompt.get_parameter_value("HMB_UI_STATE"))
+        click()
+        assert before == (tuple(graph.nodes), retained_edges(engine), prompt.get_parameter_value("HMB_UI_STATE"))
+        window = session.flow_window
+        try:
+            projected = await wait_for(snapshots, bool)
+            assert shot_id in {row["uuid"] for row in projected[0]["shots"]}
+            assert prompt.name in {row["label"] for row in projected[0]["instances"]}
+            click()
+            assert window is session.flow_window and launch.call_count == 1
+            assert len(await snapshots()) == 1
+            observer = window.observer
+            await asyncio.sleep(.2)
+            initial = reads.call_count
+            await asyncio.sleep(1.3)
+            assert reads.call_count == initial and not observer.armed and observer.timer is None
+            assert initial == 1
+            # Repeated display-only updates do not project or transmit the graph.
+            for index in range(20):
+                event = ParameterValueUpdateEvent(node_name=prompt.name, parameter_name="HMB_UI_STATE",
+                                                 data_type="str", value=str(index))
+                engine.event_manager.put_event(prompt.execution_event(event))
+            await asyncio.sleep(.18)
+            assert reads.call_count == initial and len(await snapshots()) == 1
+
+            # A real second open workflow can contain the same HMBPrompt name.
+            other = await harness.asend(engine, OpenWorkflowRequest(display_name="Different Flow fixture", create_flow=True))
+            other_id = other.open_workflow.workflow_id
+            with engine.bind_workflow(engine.open_workflows.get(other_id)):
+                harness.send(engine, CreateNodeRequest(node_type="HMBPromptLibrary", node_name=prompt.name,
+                    specific_library_name="HMB_GP_Production", initial_setup=True, create_error_proxy_on_failure=False))
+                harness.send(engine, RenameObjectRequest(object_name=prompt.name, requested_name="Other Flow only"))
+            await harness.asend(engine, CloseWorkflowRequest(workflow_id=other_id))
+            await asyncio.sleep(.2)
+            assert reads.call_count == initial and window.state() == "ready"
+
+            # Engine-side lock transitions are asynchronous HMB publications,
+            # including when there is no browser SetParameterValue request.
+            from _hmb_shot_routing import set_shot_edit_lock
+            shot = next(item for item in projected[0]["shots"] if item["uuid"] == shot_id)
+            generator = next(node for node in graph.nodes.values() if type(node).__name__ == "HMBSeedanceGeneration")
+            def has_lock(frames, expected):
+                return frames and any(s["uuid"] == shot_id and s["busy"] == expected for s in frames[-1]["shots"])
+            set_shot_edit_lock(generator, {"channel_uuid": shot["channel"], "shot_uuid": shot_id})
+            try:
+                await wait_for(snapshots, lambda frames: has_lock(frames, True), timeout=5)
+            finally:
+                set_shot_edit_lock(generator, None)
+            await wait_for(snapshots, lambda frames: has_lock(frames, False), timeout=5)
+            before_edit = reads.call_count
+
+            # A burst of actual SDK edits must appear in a single fresh projection.
+            original = prompt.name
+            renamed = original + " (Flow fixture)"
+            intermediate = original + " (intermediate)"
+            harness.send(engine, RenameObjectRequest(object_name=original, requested_name=intermediate))
+            harness.send(engine, RenameObjectRequest(object_name=intermediate, requested_name=renamed))
+            try:
+                projected = await wait_for(snapshots, lambda frames: frames and
+                    renamed in {row["label"] for row in frames[-1]["instances"]}, timeout=5)
+                assert reads.call_count == before_edit + 1 and len(projected) == 4
+            finally:
+                harness.send(engine, RenameObjectRequest(object_name=renamed, requested_name=original))
+        finally:
+            window.close()
+        count = reads.call_count
+        await asyncio.sleep(1.1)
+        assert reads.call_count == count and window.state() == "closed"
+        assert not observer.active and not observer.listeners and not getattr(prompt.workflow, "_hmb_flow_observer", None)
+        # Keep the managed icon's open/poll/close contract, including unchanged
+        # heartbeats. Only its initial observed projection needs the full graph.
+        capture = out / "managed-flow-snapshots.jsonl"
+        info = dict(action="flow_map", workflow_name=engine.context_manager.get_current_workflow_name(),
+                    flow_name=graph.name, view_id=str(uuid4()))
+        managed = lambda op: handle_workspace_request(engine, {**info, "native_view": op})["native_view"]
+        assert managed("open") in {"starting", "ready"}
+        try:
+            assert (await wait_for(snapshots, bool))[0]["shots"]
+            managed_start = reads.call_count
+            for _ in range(10):
+                assert managed("poll") == "ready"
+            assert reads.call_count == managed_start == count + 1
+        finally:
+            assert managed("close") == "closed"
+        harness.record("read_only_sdk_prompt_flow_button", snapshot_count=len(projected), shot_id=shot_id,
+                       open_projections=initial, idle_projections=0, unchanged_ui_projections=0,
+                       other_workflow_projections=0, edit_burst_projections=1, closed_listeners=0,
+                       managed_heartbeat_projections=0, lock_and_unlock_snapshots=2)
+
+
 async def exercise_basket(engine, phase, out, modules):
     logging.disable(logging.NOTSET)
     basket_log = logging.getLogger("_hmb_shot_basket")
@@ -360,6 +483,7 @@ async def exercise_basket(engine, phase, out, modules):
         assert status["project_id"].casefold() == PROJECT_ID
         nodes = active_nodes()
         harness.record("native_empty_launcher_discovers_project_and_creates_six_nodes", flow=flow_name, shot_id=shot_id)
+        await check_prompt_flow_view(engine, nodes["prompt"], shot_id, out)
 
         first = media_id(await catalog(flow_name, shot_id, "image", "basket-cyan"), "basket-cyan")
         second = media_id(await catalog(flow_name, shot_id, "image", "basket-magenta"), "basket-magenta")
@@ -474,7 +598,7 @@ def main():
         harness.exercise = exercise
         harness.PRODUCTS = (*[f"{name}.py" for name in NODE_MODULES.values()],
                             "_hmb_shot_basket.py", "_hmb_shot_routing.py", "_hmb_library_bootstrap.py",
-                            "_hmb_workflow_migration.py")
+                            "_hmb_workflow_migration.py", "_hmb_flow_map.py", "_hmb_flow_window.py")
         expected = ("native_workflow_saved_without_executing_the_graph" if args.phase == "save"
                     else "cold_native_open_retains_shot_media_order_nodes_and_routes")
         harness.run_phase(args.phase, out, expected_cases=(expected,))

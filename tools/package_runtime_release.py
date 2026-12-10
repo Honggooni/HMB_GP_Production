@@ -18,8 +18,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.59"
-RELEASE_VERSION = "1.0.59"
+RELEASE_LABEL = "v1.0.61"
+RELEASE_VERSION = "1.0.61"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -107,8 +107,12 @@ RUNTIME_INSTALL_FILES = (
     "_hmb_broker_transport.py",
     "_hmb_managed_tos.py",
     "_hmb_seedance_managed.py",
+    "_hmb_kling_generation.py",
+    "_hmb_kling_native.py",
+    "_hmb_native_video_transport.py",
     "_hmb_local_render_report.py",
     "_hmb_kling_publication_media.py",
+    "_hmb_video_delivery.py",
     "_hmb_seedance_stock_request.py",
     "_hmb_build_diagnostics.py",
     "_hmb_library_bootstrap.py",
@@ -209,7 +213,7 @@ CANONICAL_LF_SOURCE_FILES = {
     if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 127 or len(DISTRIBUTION_ONLY_FILES) != 22:
+if len(RUNTIME_INSTALL_FILES) != 131 or len(DISTRIBUTION_ONLY_FILES) != 22:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
@@ -271,8 +275,9 @@ STANDARD_AGENT_MODEL_CATALOG_SHA256 = (
     "c4d6afd6633ff27fa30557b2b9be281c4c89fb9c6b41f376aa3cc572823e63a2"
 )
 EXPECTED_EDITOR_DEPENDENCIES = frozenset((
-    "httpx==0.28.1", "imageio-ffmpeg==0.6.0", "Pillow>=12.3.0,<14",
-    "pydantic-ai-slim[anthropic,bedrock,cohere,mcp,openai]>=2.66.0,<=2.71.0", "dateparser==1.4.1", "asteval==1.0.9", "ddgs==9.14.4", "exa-py==2.15.0", "trafilatura==2.1.0",
+    "httpx>=0.29,<1", "imageio-ffmpeg==0.6.0", "Pillow>=12.3.0,<14",
+    "anthropic>=1.15,<3", "boto3>=1.42.63,<2", "cohere>=5.20.6,<8",
+    "dateparser==1.4.1", "asteval==1.0.9", "ddgs==9.14.4", "exa-py==2.15.0", "trafilatura==2.1.0",
 ))
 REVIEW_MEDIA_SHA256 = {
     "resources/media-tools/win64/ffmpeg.exe": "b3a2c9930af7512cc657972ab42775fb7b4c9eb99d5b5044ce440a4c87fd7619",

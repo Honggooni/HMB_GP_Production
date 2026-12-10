@@ -406,7 +406,10 @@ async def exercise(engine, phase, out):
             assert multi._state_sound["shot"] == folders["shot"]
             restored = helper.resolve_sound_tracks(multi._snapshot(), channel_uuid=folders["shot"]["channel_uuid"],
                                                    shot_uuid=folders["shot"]["shot_uuid"])
-            assert len(restored) == 4 and restored == folders["tracks"]
+            assert multi._snapshot()["tracks"] == folders["tracks"]
+            assert len(restored) == 4 and restored == [
+                {**track, "lipsync": helper.effective_sound_lipsync(track)} for track in folders["tracks"]
+            ]
             roots = [multi_audio, *(Path(link["root"]) for link in profile["links"])]
             assert all({p.name for p in root.iterdir()} == {"voice.wav"} for root in roots)
             harness.record("cold_sdk_reopen_keeps_four_sound_folders_and_shot_track_ids", sources=len(restored))

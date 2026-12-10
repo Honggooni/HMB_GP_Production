@@ -32,12 +32,36 @@ def send(engine, request):
     return result
 
 
+async def verify_native_submission_boundary(native, payload):
+    import httpx
+    from _hmb_seedance_managed import run_stock
+
+    response = httpx.Response(413, request=httpx.Request("POST", "https://fixture.invalid/video"))
+    submit = AsyncMock(side_effect=httpx.HTTPStatusError("too large", request=response.request, response=response))
+
+    async def submit_once():
+        await native._submit_generation(payload, {}, native._get_catalog_model_id())
+
+    marks = []
+    with patch.object(native, "aprocess", new=submit_once), patch.object(native, "_submit_generation", new=submit):
+        try:
+            await run_stock(native, lambda state, job: marks.append((state, job)), progress=lambda *_: None)
+        except httpx.HTTPStatusError:
+            pass
+        else:
+            raise AssertionError("The native Seedance rejection must reach the caller")
+    submit.assert_awaited_once()
+    assert submit.await_args.args[0] is payload
+    assert marks == [("submitting", ""), ("submission_unknown", "")], marks
+
+
 async def exercise(engine):
     import httpx
     import HMBImageAssetLibrary as images
     import HMBSeedanceGeneration as hmb
+    import _hmb_kling_native as kling_native
     from _hmb_seedance_managed import BYTEPLUS_USE_TOKEN, CHECKPOINT, DRAFT_INPUT, DRAFT_OUTPUT, stock_node
-    from _hmb_kling_publication_media import _probe_movie, _review_media_tools, is_delivery_mov
+    from _hmb_video_delivery import _probe_movie, _review_media_tools, is_delivery_mov
     from _hmb_video_tools import _find_ffmpeg
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
@@ -66,6 +90,9 @@ async def exercise(engine):
             guards.enter_context(patch.object(hmb._shot_routing, name, return_value=False))
         for name in ("_ensure_broker_connected", "_prepare_video_references_for_run", "_capture_imageasset_project_selection"):
             guards.enter_context(patch.object(hmb.HMBSeedanceGeneration, name, side_effect=deny))
+        # A failure in the Kling adapter must leave Seedance submission and recovery usable.
+        for name in ("stock_node", "run_stock", "proxy_id"):
+            guards.enter_context(patch.object(kling_native, name, side_effect=deny))
 
         created = send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration", node_name="Generator",
             specific_library_name="HMB_GP_Production", initial_setup=True, create_error_proxy_on_failure=False))
@@ -94,6 +121,7 @@ async def exercise(engine):
         params = owner._get_parameters_for_start_validation()
         values = owner._managed_stock_values(params)
         native = stock_node(owner, values)
+        await verify_native_submission_boundary(native, await native._build_payload())
         assert type(native) is standard.Seedance25VideoGeneration and not native._is_byok_enabled()
         assert native._get_parameters()["mode"] == "Draft"
         assert native._get_parameters()["return_last_frame"] is False
@@ -178,8 +206,8 @@ async def exercise(engine):
             "text", "reference_image", "reference_image", "reference_video", "reference_audio",
         ]
         assert payload["content"][0]["text"] == values["prompt"]
-        delivery = owner._kling_saved_media(owner.parameter_output_values["VIDEO_OUT"])
-        assert delivery and delivery.suffix == ".mov" and delivery != source_fixture
+        delivery = owner._saved_video_path(owner.parameter_output_values["VIDEO_OUT"])
+        assert delivery and delivery.suffix == ".mov" and delivery != source_fixture, owner.parameter_output_values.get("result_details")
         movie, _, container = _probe_movie(_review_media_tools()[1], delivery)
         assert is_delivery_mov(movie, container)
         assert owner.parameter_output_values[DRAFT_OUTPUT] == DRAFT_ID

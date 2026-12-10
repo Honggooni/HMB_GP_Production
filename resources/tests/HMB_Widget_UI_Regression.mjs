@@ -109,7 +109,7 @@ assetWidget.hmbPrepareImageAssetCanvasGestures(assetGestureContainer);
 for (const element of [assetGestureContainer, assetGestureRoot]) {
   assert.ok(element.classList.contains("nodrag"));
   assert.equal(element.classList.contains("nopan"), false);
-  assert.equal(element.classList.contains("nowheel"), false);
+  assert.equal(element.classList.contains("nowheel"), element === assetGestureContainer);
   assert.equal(element.handler("wheel"), undefined);
 }
 
@@ -207,7 +207,7 @@ assert.doesNotMatch(agentGestureContainer.innerHTML,
 for (const element of [agentGestureContainer, agentGestureRoot]) {
   assert.ok(element.classList.contains("nodrag"), "Agent gesture surfaces prevent whole-node dragging.");
   assert.equal(element.classList.contains("nopan"), false, "Agent gesture surfaces pass canvas panning through.");
-  assert.equal(element.classList.contains("nowheel"), false, "Agent gesture surfaces pass wheel zoom through.");
+  assert.equal(element.classList.contains("nowheel"), element === agentGestureContainer, "Only the wheel router can change its host class.");
   for (const eventName of ["mousedown", "click", "dblclick", "wheel"]) {
     assert.equal(
       element.handler(eventName),
@@ -227,7 +227,7 @@ agentWidget.hmbPrepareAgentCanvasGestures(agentGestureContainer);
 for (const element of [agentGestureContainer, agentGestureRoot]) {
   assert.equal(element.classList.contains("nodrag"), false, "An active native Agent header retains host dragging.");
   assert.equal(element.classList.contains("nopan"), false);
-  assert.equal(element.classList.contains("nowheel"), false);
+  assert.equal(element.classList.contains("nowheel"), element === agentGestureContainer);
 }
 agentGestureContainer.__hmbAgentNativeHeaderActive = false;
 agentWidget.hmbPrepareAgentCanvasGestures(agentGestureContainer);
@@ -388,7 +388,7 @@ const pickerGuardCleanup = [];
 picker.hmbInstallPickerInteractionIsolation(pickerGuardContainer, pickerGuardCleanup);
 assert.equal(pickerGuardContainer.classList.contains("nodrag"), false);
 assert.equal(pickerGuardContainer.classList.contains("nopan"), false);
-assert.equal(pickerGuardContainer.classList.contains("nowheel"), false);
+assert.equal(pickerGuardContainer.classList.contains("nowheel"), true);
 assert.ok(pickerGuardClip.classList.contains("nodrag"), "Picker clip prevents whole-node dragging.");
 assert.equal(pickerGuardClip.classList.contains("nopan"), false);
 assert.equal(pickerGuardClip.classList.contains("nowheel"), false);
@@ -964,7 +964,7 @@ let prevented = 0;
 for (const element of [promptContainer, promptGuardClip, promptGuardDashboard]) {
   assert.ok(element.classList.contains("nodrag"), "Prompt roots continue to prevent whole-node dragging.");
   assert.equal(element.classList.contains("nopan"), false, "Prompt background must pass drag-pan gestures.");
-  assert.equal(element.classList.contains("nowheel"), false, "Prompt background must pass wheel zoom.");
+  assert.equal(element.classList.contains("nowheel"), element === promptContainer, "Prompt only owns the wheel class of its own controls.");
 }
 assert.equal(
   typeof promptContainer.handler("pointerdown"),

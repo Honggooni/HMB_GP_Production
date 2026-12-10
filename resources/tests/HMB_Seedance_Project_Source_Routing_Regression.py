@@ -344,7 +344,7 @@ class ProjectSourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             existing = Path(directory) / first.name
             existing.write_bytes(b'previous render')
-            isolated = t._SeedanceResolvedOutputDestination(destination, str(existing), use_resolved_name=True)
+            isolated = t.ResolvedVideoOutputDestination(destination, str(existing), use_resolved_name=True)
             candidate = native._preflight_output_destination(isolated)
             self.assertEqual(candidate, existing.with_name(second.name))
             self.assertEqual(existing.read_bytes(), b'previous render')

@@ -102,13 +102,12 @@ def stage_runtime(gold, desktop):
 
 
 def verify_protocol(desktop):
-    """Mirror Electron's Windows command comparison without changing any registry key."""
+    """Verify the Windows association points at the official desktop launcher."""
     import winreg
 
     stub = desktop / EXECUTABLE
     if not stub.is_file() or stub.resolve() != stub:
         raise ValueError("The original Griptape protocol launcher is unavailable")
-    command = f'"{stub}" "%1"'
     for root, scheme, access in (
             (winreg.HKEY_CURRENT_USER, r"Software\Classes\gtn", winreg.KEY_ALL_ACCESS),
             (winreg.HKEY_CLASSES_ROOT, "gtn", winreg.KEY_READ)):
@@ -117,7 +116,11 @@ def verify_protocol(desktop):
         with winreg.OpenKey(root, scheme, access=access) as key:
             winreg.QueryValueEx(key, "URL Protocol")
         with winreg.OpenKey(root, scheme + r"\shell\open\command", access=access) as key:
-            if winreg.QueryValueEx(key, "")[0] != command:
+            registered = winreg.QueryValueEx(key, "")[0]
+            command = re.fullmatch(r'"([^"]+)" "%1"', registered) if isinstance(registered, str) else None
+            # The official installer can store different capitalization for the same Windows path.
+            if (command is None or os.path.normcase(command[1]) != os.path.normcase(str(stub))
+                    or not Path(command[1]).samefile(stub)):
                 raise ValueError("The gtn: default is different. Use the existing Desktop shortcut.")
     choice = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\gtn\UserChoice"
     try:

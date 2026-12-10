@@ -905,7 +905,9 @@ try {
         observe() {}
         disconnect() { disconnected = true; }
       }};
-      const anchor = {ownerDocument: doc, isConnected: true, closest: () => f.node};
+      let layoutReads = 0;
+      const anchor = {ownerDocument: doc, isConnected: true, closest: () => f.node,
+        checkVisibility: () => { layoutReads++; return true; }};
       const original = [Date.now, window.setTimeout, window.clearTimeout];
       const clock = new Map();
       let elapsed = 0;
@@ -922,12 +924,23 @@ try {
       };
       const watch = widget.hmbSeedanceWatchDraftStatus(anchor);
       try {
+        const idle = {...base, draft: {...base.draft, status_watch: false}};
+        doc.hidden = false;
+        show(true);
+        for (let i = 0; i < 100; i++) watch.update(idle);
+        const idleLayoutReads = layoutReads;
+        doc.hidden = true;
         watch.update(base);
         show(true);
         const whileHidden = clock.size;
         doc.hidden = false;
         doc.dispatchEvent(new Event("visibilitychange"));
         const initial = tick();
+        const scheduledTicket = ticket;
+        const beforeEcho = layoutReads;
+        for (let i = 0; i < 100; i++) watch.update({...base, draft: {...base.draft}});
+        const echoLayoutReads = layoutReads - beforeEcho;
+        const reschedules = ticket - scheduledTicket;
         const backoff = [];
         for (let i = 0; i < 5; i++) {
           watch.update({...base, draft: {...base.draft}});
@@ -944,6 +957,7 @@ try {
         watch.update(base);
         watch.cleanup();
         return {initial, backoff, changed, revisited, offscreen, whileHidden, completed, disconnected,
+          idleLayoutReads, echoLayoutReads, reschedules,
           remaining: clock.size, commands: f.commands.map(c => [c.action, c.expected_draft_job_id])};
       } finally {
         watch.cleanup();
@@ -951,6 +965,9 @@ try {
       }
     });
     assert.equal(result.whileHidden, 0);
+    assert.equal(result.idleLayoutReads, 0);
+    assert.equal(result.echoLayoutReads, 0);
+    assert.equal(result.reschedules, 0);
     assert.equal(result.initial, 0);
     assert.deepEqual(result.backoff, [30_000, 60_000, 120_000, 180_000, 180_000]);
     assert.equal(result.changed, 30_000);

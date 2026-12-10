@@ -13,7 +13,7 @@ from pathlib import Path
 import socket
 import sys
 from tempfile import mkdtemp
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -34,6 +34,7 @@ async def exercise(engine):
     import HMBImageLoader as loader_module
     import HMBSeedanceGeneration as video
     from HMB_Seedance_Execution_Mode_Host_Regression import register, select, send
+    from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -45,7 +46,6 @@ async def exercise(engine):
                                "HMBSeedanceGeneration": video})
     kling_available = hasattr(video.HMBSeedanceGeneration, "_local_kling_stock_values")
     if kling_available:
-        from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
         from griptape_nodes_library.video.kling_omni_video_generation import KlingOmniVideoGeneration
 
         standard = LibrarySchema.model_validate_json((STANDARD / "griptape_nodes_library.json").read_bytes())
@@ -80,6 +80,7 @@ async def exercise(engine):
         slot = send(engine, AddParameterToNodeRequest(node_name=target.name,
                     parent_container_name="reference_images")).parameter_name
         edge(loader, port, target, slot)
+        return slot
 
     def model(slot, name):
         node = create("HMBSeedanceGeneration", name)
@@ -139,8 +140,18 @@ async def exercise(engine):
         hashes = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in originals.items()}
         for port in ("IMAGE_OUT", "path"):
             only = model(True, f"Only {port}")
-            wire_loader(dropped, port, only)
+            slot = wire_loader(dropped, port, only)
             await only._await_connected_hmb_image_loaders()
+            if port == "path":
+                # A real HMB path must not trigger lazy loading the unrelated
+                # Standard LoadImage when replaying an Only-mode workflow.
+                with patch.object(LibraryRegistry, "get_library", wraps=LibraryRegistry.get_library) as lookup:
+                    assert only._only_native_path_loader(slot, "LoadImage") is None
+                    native_binding = only._only_reference_image_loader(
+                        {"_hmb_generation_mode": "only", video.TASK_PARAMETER: video.TASK_REFERENCE_TO_VIDEO},
+                        1, str(originals["Dropped.png"]), ports=("path",))
+                    assert native_binding is None
+                    assert all(call.args != ("Griptape Nodes Library",) for call in lookup.call_args_list)
             resolved = only._resolve_exact_shot_generation_inputs(only._get_parameters())
             admitted = only._registered_image_inputs(resolved)
             assert admitted["reference_images"] == [str(originals["Dropped.png"])]
@@ -168,7 +179,7 @@ async def exercise(engine):
                 (path.read_bytes(), path.name) for path in prepared]
 
             if kling_available:
-                from _hmb_seedance_managed import stock_node
+                from _hmb_kling_native import stock_node
                 from griptape_nodes.exe_types.param_components.artifact_url import public_artifact_url_parameter
 
                 shot_node.set_parameter_value("model_id", "Kling 4.0")
@@ -176,11 +187,12 @@ async def exercise(engine):
                 kling_resolved = shot_node._resolve_exact_shot_generation_inputs(shot_node._get_parameters())
                 settings = shot_node._local_kling_stock_values(kling_resolved)
                 with patch.object(public_artifact_url_parameter, "resolve_cloud_credential", return_value="fixture-token"):
-                    native = stock_node(shot_node, settings, kling=True)
+                    native = stock_node(shot_node, settings)
                 payload = await native._build_payload()
                 references = [row for row in payload["contents"] if row["type"] == "refer_image"]
                 assert [row["id"] for row in references] == ["image_1", "image_2"]
                 assert [base64.b64decode(row["url"]) for row in references] == [path.read_bytes() for path in prepared]
+                await verify_kling_payload_limit(native, payload)
 
             wire_loader(unauthorized, port, shot_node)
             try:
@@ -197,6 +209,43 @@ async def exercise(engine):
 
 def deny(*args, **kwargs):
     raise AssertionError("External access is forbidden for the SDK reference fixture")
+
+
+async def verify_kling_payload_limit(native, payload):
+    import httpx
+    import _hmb_kling_native as kling
+    from griptape_nodes.exe_types.param_components.artifact_url import public_artifact_url_parameter
+    from griptape_nodes_library.media import public_urls
+
+    assert await kling._fit_kling_request(native, payload, []) is payload
+    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    temporary_url = "https://fixture.invalid/reference.png"
+    response = httpx.Response(413, request=httpx.Request("POST", "https://fixture.invalid/video"))
+    submit = AsyncMock(side_effect=httpx.HTTPStatusError("too large", request=response.request, response=response))
+
+    async def submit_once():
+        await native._submit_generation(payload, {}, native._get_catalog_model_id())
+
+    marks = []
+    with (patch.object(kling, "_KLING_REQUEST_LIMIT", size - 1),
+          patch.object(public_artifact_url_parameter, "resolve_cloud_credential", return_value="fixture-token"),
+          patch.object(public_urls.PublicListItemUrl, "aget_public_url_for_parameter", new=AsyncMock(return_value=temporary_url)),
+          patch.object(public_urls, "adelete_uploaded_artifacts", new_callable=AsyncMock) as cleanup,
+          patch.object(native, "aprocess", new=submit_once),
+          patch.object(native, "_submit_generation", new=submit)):
+        try:
+            await kling.run_stock(native, lambda state, job: marks.append((state, job)), progress=lambda *_: None)
+        except httpx.HTTPStatusError:
+            pass
+        else:
+            raise AssertionError("An explicit Kling HTTP 413 must reach the caller")
+    submit.assert_awaited_once()
+    actual = submit.await_args.args[0]
+    assert len(actual["contents"]) == len(payload["contents"])
+    assert any(row.get("url") == temporary_url for row in actual["contents"])
+    assert all(row.get("url") != temporary_url for row in payload["contents"])
+    assert marks == [("submitting", ""), ("failed", "")], marks
+    cleanup.assert_awaited_once()
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ from _hmb_sound import (
 
 UI = "HMB_SOUND_UI_STATE"
 COMMAND = "HMB_SOUND_COMMAND"
+READBACK = "HMB_SOUND_READBACK"
 CATALOG_IN = "SHOT_ASSET_IN"
 OUTPUTS = ("SOUND_OUT", "SHOT_SOUND_OUT")
 SOUND_START_WIDTH = 1470
@@ -43,6 +44,44 @@ SOUND_WIDGET_WIDTH = 1430
 SOUND_WIDGET_HEIGHT = 620
 _HIDDEN_OUTPUT_UI = {"hide": True, "hide_property": True, "hide_label": True, "hide_handles": True}
 _SOUND_UI_REGISTRATION_LOCK = threading.RLock()
+
+
+def _add_sound_snapshot_button(node) -> None:
+    """Expose a scoped, non-authoring read through the stock editor's node messages."""
+    try:
+        from griptape_nodes.exe_types.core_types import NodeMessagePayload, NodeMessageResult
+        from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
+        from griptape_nodes.retained_mode.managers.event_manager import current_request_id
+    except ImportError:
+        return
+
+    lease = uuid4().hex
+
+    class SoundReadButton(ParameterButton):
+        @ParameterButton.ui_options.getter
+        def ui_options(self):
+            # Only the live renderer gets this identity. Griptape compares
+            # authored options and trait state when saving/cloning a workflow.
+            marker = "hmb-sound-readback-icon hmb-sound-lease-" + lease
+            return {**super().ui_options, "icon_class": marker, "loading_icon": "loader", "loading_icon_class": marker}
+
+    def read(_button, _details):
+        request_id = current_request_id()
+        if not request_id or node._hmb_node_deleted:
+            return NodeMessageResult(success=False, details="Sound UI read expired.", altered_workflow_state=False)
+        try:
+            snapshot = node._hmb_sound_ui_read_snapshot("")
+        except ValueError:
+            return NodeMessageResult(success=False, details="Sound UI owner changed.", altered_workflow_state=False)
+        # The native button dispatches this named result only in the requesting
+        # window. It does not publish any parameter or open a stock dialog.
+        result = {"modal_type": "hmb-sound-readback-" + lease, "read_id": str(request_id), "snapshot": snapshot}
+        return NodeMessageResult(success=True, details="Sound UI snapshot read.", altered_workflow_state=False,
+            response=NodeMessagePayload(data={"open_modal": result}))
+
+    node.add_parameter(SoundReadButton(name=READBACK, label="사운드 상태 확인", ui_options={"className": "hidden"},
+        icon="refresh-cw", icon_class="hmb-sound-readback-icon", on_click=read, hide_label=True,
+        serializable=False, exclude_from_metadata=True, allow_input=False, allow_output=False))
 
 
 def _register_sound_ui_reader(node: HMBSoundLibrary) -> None:
@@ -204,6 +243,7 @@ class HMBSoundLibrary(DataNode):
             allowed_modes=_mode("PROPERTY"), ui_options={"display_name": "HMB Sound Library", "is_full_width": True,
                 "width": SOUND_WIDGET_WIDTH, "height": SOUND_WIDGET_HEIGHT,
                 "min_width": 760, "min_height": 500, "expandable": True, "resizable": True})
+        _add_sound_snapshot_button(self)
         _add_parameter(self, name=COMMAND, type="str", input_types=["str"], default_value="",
             allow_input=False, allow_output=False, allow_property=True, allowed_modes=_mode("PROPERTY"),
             ui_options={"hide": True, "hide_property": True, "hide_handles": True})

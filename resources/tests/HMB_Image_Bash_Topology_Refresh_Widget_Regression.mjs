@@ -54,7 +54,22 @@ try{
  assert.deepEqual(await options(),['이미지 라이브러리 연결','Library B']);before=await count();
  await page.evaluate(()=>{const n=window.layer.querySelector('[data-id="Library C"]');const row=document.createElement('section');row.setAttribute('data-image-bash-panel','workspace-c');n.append(row);});await page.evaluate(()=>window.pause());
  assert.deepEqual(await options(),['이미지 라이브러리 연결','Library B','Library C']);assert.equal(await count(),before+1);
- before=await count();await page.evaluate(()=>{const n=window.layer.querySelector('[data-id="Library B"]');for(let i=0;i<100;i++){const card=document.createElement('i');n.append(card);card.remove();}n.dataset.id='Library B';});await page.evaluate(()=>window.pause());
+ before=await count();
+ const unrelatedScans=await page.evaluate(async()=>{
+  const source=window.layer.querySelector('[data-id="Library B"]'),other=window.bash;
+  let scans=0;
+  for(const node of [source,other]){
+   const query=node.querySelectorAll;
+   node.querySelectorAll=function(selector){if(selector.includes('data-image-bash-panel'))scans++;return query.call(this,selector);};
+  }
+  try{
+   for(let i=0;i<100;i++){const card=document.createElement('i');source.append(card);card.remove();}
+   source.dataset.id='Library B';
+   await window.pause();
+   return scans;
+  }finally{delete source.querySelectorAll;delete other.querySelectorAll;}
+ });
+ assert.equal(unrelatedScans,0,'100 card changes should not scan any complete node for workspaces');
  assert.equal(await count(),before,'Thumbnail/card and same-value mutations do not republish choices');
  // Replacing the wrapper with the same displayed name is still a new object.
  before=await count();await page.evaluate(()=>{window.layer.querySelector('[data-id="Library B"]').remove();window.addSource('Library B','workspace-b','instance-b-new');});await page.evaluate(()=>window.pause());
@@ -89,5 +104,6 @@ try{
   source_delete_before_focus:true,source_create_workspace_mount:true,same_name_new_object_lease:true,
   unbind_carries_current_object_lease:true,
   irrelevant_mutations_no_refresh:true,pending_refresh_trailing_topology:true,shared_visible_owner_cleanup:true,
+  card_mutations:100,whole_node_membership_scans:unrelatedScans,
   measurement_opacity_clone_no_commands:true,dirty_scene_unchanged:true,provider_calls:0,live_application_calls:0}));
 }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}

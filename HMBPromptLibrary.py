@@ -82,6 +82,11 @@ try:
 except Exception:
     Widget = None  # type: ignore
 
+try:
+    from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
+except ImportError:
+    ParameterButton = None
+
 
 # Manual and remote Shot authoring share the same fifty-image capacity.
 # Generator/provider-specific media limits remain downstream.
@@ -6131,7 +6136,7 @@ def _remap_image_source_references(value: Any, slot_map: Dict[int, int]) -> str:
         # cannot silently bind to a different source.
         return f"@image{next_slot}" if next_slot > 0 else f"[deselected image source #{slot}]"
 
-    return re.sub(r"@image(\d+)(?!\d)", replace, source, flags=re.IGNORECASE)
+    return _hmb.substitute_prompt_references(source, re.compile(r"@image(\d+)(?!\d)", re.IGNORECASE), replace)
 
 
 def _remap_image_source_references_in_state(
@@ -6145,6 +6150,14 @@ def _remap_image_source_references_in_state(
             for key, value in text.items():
                 if key != "PRESERVED_TEXT":
                     text[key] = _remap_image_source_references(value, slot_map)
+    # An edited range can be shared by its saved overlay and the visible track.
+    # Remap each physical range once, including dormant overlays for this shot.
+    seen_clips = set()
+    for row in (*state.get("sound_overlays", {}).values(), *state.get("sound_sources", [])):
+        for clip in row.get("ranges", []):
+            if isinstance(clip.get("prompt"), str) and id(clip) not in seen_clips:
+                clip["prompt"] = _remap_image_source_references(clip["prompt"], slot_map)
+                seen_clips.add(id(clip))
     videos = state.get("videos")
     if isinstance(videos, list):
         for item in videos:
@@ -8669,9 +8682,17 @@ def _apply_picker_payload(state: Dict[str, Any], payload: Dict[str, Any], connec
             )
         )
     )
+    # A complete Picker selection can lose all its structured rows when their
+    # provenance is rejected. Deactivate the previous selection in that case
+    # so its Mask/Depth authority cannot be published for different media.
+    packed_selection_rejected = (
+        uid_order_managed and bool(rejected_video_contract_errors)
+        and payload_schema == "hmb-prompt-library-picker-binding"
+        and payload.get("media_ready") is True and bool(payload.get("selection_id"))
+    )
     authoritative_empty_uid_selection = bool(
         uid_selection_contract
-        and declared_selected_video_count <= 0
+        and (declared_selected_video_count <= 0 or packed_selection_rejected)
         and not payload_videos
         and not legacy_video_path
     )
@@ -10203,6 +10224,25 @@ def _public_user_description_data(
     return payload
 
 
+def _shot_analysis_field_sources(state: Dict[str, Any], fields: Dict[str, str]) -> dict:
+    generated = state.get("analysis_generated_text")
+    if (not generated or not _image_asset_connection_enabled(state)
+            or state["image_asset"].get("project_id") != "superwings12" or state.get("manual_rebind", {}).get("required")):
+        return {}
+    shot = state["shot"]
+    if not any(row["channel_uuid"] == shot["channel_uuid"] and row["shot_uuid"] == shot["shot_uuid"]
+               for row in _verified_prompt_shot_catalog(state)):
+        return {}
+    result = {}
+    for key, suffix in generated.items():
+        value = fields.get(key, "")
+        if value == suffix:
+            result[key] = {"source": "analysis"}
+        elif value.endswith("\n\n" + suffix):
+            result[key] = {"source": "artist_then_analysis", "analysis_suffix_lines": suffix.count("\n") + 1}
+    return result
+
+
 @lru_cache(maxsize=1)
 def _solid_marker_hex_codes() -> Dict[str, str]:
     """Use the Picker's nominal swatches, independent of shaded video pixels."""
@@ -10305,9 +10345,11 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
         for row in sound_rows:
             record = {key: copy.deepcopy(row[key]) for key in
                       ("audio", "name", *_PROMPT_SOUND_FIELDS) if key in row and key != "ranges"}
-            if "prompt" in record:
-                record.pop("transcript", None)  # A free-form instruction is not verbatim dialogue.
-            range_mode = _sound_range_mode(state["sound_overlays"].get(row["instance_id"], {}), row)
+            record["lipsync"] = _hmb_sound.effective_sound_lipsync(row)
+            overlay = state["sound_overlays"].get(row["instance_id"], {})
+            if "prompt" in record and not record["prompt"] and "transcript" not in overlay:
+                record.pop("transcript", None)  # An explicit clear in the legacy shared input.
+            range_mode = _sound_range_mode(overlay, row)
             if range_mode:
                 record["target"] = ""
             speakers, clip_speakers = _resolved_sound_speakers(state, row, speaker_sources)
@@ -10333,6 +10375,8 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
         excluded_video_slots,
     )
     user_data = _public_user_description_data(state, text)
+    if field_sources := _shot_analysis_field_sources(state, user_data):
+        job_data["analysis_field_sources"] = field_sources
     return "\n".join([
         "HMB_GP_Production",
         PUBLIC_JOB_CONTRACT_HEADER,
@@ -10957,6 +11001,10 @@ class HMBPromptLibrary(DataNode):
         _add_shot_picker_input(self)
         self._ensure_prompt_output()
         add_group(self, "A_HMB_PROMPT_LIBRARY_DASHBOARD", "HMB_GP_Production", collapsed=False)
+        if ParameterButton is not None:
+            self.add_parameter(ParameterButton(name="hmb_prompt_flow_view", label="HMB Flow", icon="workflow",
+                tooltip="현재 워크플로의 샷과 라이브러리 연결을 봅니다.", hide_label=True,
+                serializable=False, on_click=self._open_flow_view))
         _add_widget_state_parameter(self)
         self._accept_widget_state_baseline(
             _get_parameter_raw(self, WIDGET_PARAMETER_NAME)
@@ -10972,6 +11020,23 @@ class HMBPromptLibrary(DataNode):
             schedule_post_registration_reconcile(self)
         except Exception as exc:
             _diagnostic_exception("Initial Shot routing schedule failed", exc)
+
+    def _open_flow_view(self, _button, details):
+        from griptape_nodes.exe_types.core_types import NodeMessageResult
+        from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+        from _hmb_flow_window import open_prompt_view
+        from _hmb_shot_basket import BasketError
+
+        try:
+            open_prompt_view(GriptapeNodes.get_instance(), self)
+        except BasketError as exc:
+            return NodeMessageResult(success=False, details=str(exc), response=details, altered_workflow_state=False)
+        except Exception as exc:
+            _diagnostic_exception("Prompt Flow window failed", exc)
+            return NodeMessageResult(success=False, details="현재 워크플로의 HMB Flow를 열 수 없습니다.",
+                                     response=details, altered_workflow_state=False)
+        return NodeMessageResult(success=True, details="HMB Flow 창을 열고 있습니다.",
+                                 response=details, altered_workflow_state=False)
 
     @staticmethod
     def _state_has_persisted_shot_routing(value: Any) -> bool:
@@ -11395,7 +11460,7 @@ class HMBPromptLibrary(DataNode):
                 selected_tracks.append(row)
         _, common_prompt = _common_sound_prompt(state, selected_tracks)
         _apply_sound_range_cues(snapshot, shot, selected_tracks, common_prompt)
-        return _hmb_sound.normalize_sound_snapshot(snapshot)
+        return _hmb_sound.normalize_sound_snapshot(snapshot, for_execution=True)
 
     def _apply_sound_source(self, state: Dict[str, Any]) -> Dict[str, Any]:
         snapshot = self._sound_snapshot_for_state(state)

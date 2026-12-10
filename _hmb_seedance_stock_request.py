@@ -9,6 +9,8 @@ from collections.abc import Mapping
 import re
 from urllib.parse import urlsplit
 
+from _hmb_seedance_managed import is_provider_asset_url, is_public_reference_url
+
 from griptape_nodes_library.video.seedance_2_5_video_generation import (
     GenerationMode,
     Seedance25VideoGeneration,
@@ -44,15 +46,6 @@ _PRIVATE_DRAFT_ID = re.compile(r"job-mybox-[a-f0-9]{32}")
 _ARK_DRAFT_ID = re.compile(r"cgt-[0-9]{14}-[a-z0-9]{1,32}")
 _CLOUD_PROOF = re.compile(r"hmb-v1=([a-f0-9]{64}):([1-9][0-9]{0,9})")
 _CLOUD_HOST = re.compile(r"[a-z0-9]{3,24}\.blob\.core\.windows\.net")
-_PROVIDER_ASSET = re.compile(r"asset://[A-Za-z0-9][A-Za-z0-9._-]*")
-_PUBLIC_DNS_HOST = re.compile(
-    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z"
-)
-_NON_PUBLIC_DNS_SUFFIXES = frozenset({
-    "alt", "arpa", "corp", "example", "home", "internal", "intranet", "invalid",
-    "lan", "local", "localhost", "onion", "test",
-})
 _LEGACY_STOCK_FIELDS = {
     "quality": "resolution",
     "resolution": "resolution",
@@ -91,26 +84,6 @@ class PreparedStockSeedance(Seedance25VideoGeneration):
 
     async def _prepare_frame_url_async(self, frame_input, *, frame_label):
         return getattr(frame_input, "value", frame_input)
-
-
-def is_public_reference_url(value: str) -> bool:
-    if any(ch.isspace() or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        return False
-    try:
-        parts = urlsplit(value)
-        host = parts.hostname
-        if (parts.scheme != "https" or not host or parts.fragment
-                or parts.netloc.lower() not in (host, host + ":443")):
-            return False
-        ascii_host = host.encode("idna").decode("ascii")
-    except (UnicodeError, ValueError):
-        return False
-    return (_PUBLIC_DNS_HOST.fullmatch(ascii_host) is not None
-            and ascii_host.rsplit(".", 1)[-1] not in _NON_PUBLIC_DNS_SUFFIXES)
-
-
-def is_provider_asset_url(value: str) -> bool:
-    return _PROVIDER_ASSET.fullmatch(value) is not None
 
 
 def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mixed: bool, *, allow_tos: bool = True) -> tuple[str, tuple[str, int] | None]:

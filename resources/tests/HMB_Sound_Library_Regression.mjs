@@ -85,6 +85,8 @@ try{
  await page.locator('audio').evaluate(a=>a.pause());
  await page.locator('[data-detail="clip-1"]').click();
  assert.equal(await page.locator('[data-detail-drawer] [data-field="transcript"]').inputValue(),track.transcript);
+ assert.equal(await page.locator('[data-detail-drawer] [data-field="lipsync"]').count(),0);
+ assert.match(await page.locator('[data-detail-drawer] [data-auto-speech]').textContent(),/녹음에 맞춰 립싱크/);
  assert.equal(await page.locator('[data-detail-drawer] script,literal').count(),0,'Names and lyrics remain literal escaped text.');
  await page.locator('[data-field="role"]').selectOption('SFX');
  assert.equal(await page.evaluate(()=>window.commands.length),1);
@@ -185,6 +187,20 @@ try{
  assert.equal(await page.locator('[data-instance="bound-0"]').evaluate(n=>n.classList.contains('playing')),true);
  assert.equal(await page.locator('[data-scrub="bound-0"]').getAttribute('min'),'1');
  assert.equal(await page.locator('[data-scrub="bound-0"]').getAttribute('max'),'4');
+ const progressCost=await page.evaluate(()=>{
+   const frame=document.querySelector('[data-hmb-sound-frame]'),audio=document.querySelector('audio');
+   const observer=new MutationObserver(()=>{}),query=frame.querySelectorAll;
+   let scans=0;
+   for(const card of frame.querySelectorAll('[data-asset],[data-instance]:not([data-instance="bound-0"])')){
+     observer.observe(card,{childList:true,subtree:true,attributes:true,characterData:true});
+   }
+   frame.querySelectorAll=function(selector){scans++;return query.call(this,selector);};
+   try{
+     for(let tick=0;tick<20;tick++)audio.dispatchEvent(new Event('timeupdate'));
+     return {scans,unrelatedMutations:observer.takeRecords().length};
+   }finally{delete frame.querySelectorAll;observer.disconnect();}
+ });
+ assert.deepEqual(progressCost,{scans:0,unrelatedMutations:0},'Playback ticks update only the playing card');
  await page.evaluate(()=>{window.sameAudio=document.querySelector('audio');window.beforeTime=window.sameAudio.currentTime;window.state={...window.state,revision:window.state.revision+1,status:'status echo'};window.controller.update(window.props());});
  assert.equal(await page.locator('audio').evaluate(a=>a===window.sameAudio&&!a.paused&&a.currentTime>=window.beforeTime),true,'Metadata update never restarts or replaces playing audio.');
  await page.locator('[data-preview-track="bound-1"]').click();
@@ -333,5 +349,5 @@ try{
  await page.evaluate(()=>window.controller.cleanup());
  assert.equal(await page.evaluate(()=>window.cleanupAudio.paused&&!window.cleanupAudio.getAttribute('src')&&!window.cleanupAudio.isConnected),true);
  assert.deepEqual(await page.evaluate(()=>window.nativeEvents),[['ready','widget'],['retire','widget']]);
- console.log(JSON.stringify({result:'PASS',realBrowser:true,design:'A',sourceShotCounts:[1,3,5],audioCap:false,atomicShotAdd:true,previewMutations:0,segmentInOut:true,singlePlayer:true,pendingBeforeTransport:true,oldEchoBlocked:true,cancelAvailable:true,syncThrowRetry:true,nativeDisabled:true,mediaDOMPreserved:true,removedPreviewReleased:true,stockSafetyFallback:true,defaultGeometry,defaultScreenshot,screenshot}));
+ console.log(JSON.stringify({result:'PASS',realBrowser:true,design:'A',sourceShotCounts:[1,3,5],audioCap:false,atomicShotAdd:true,previewMutations:0,playbackTicks:20,progressCost,segmentInOut:true,singlePlayer:true,pendingBeforeTransport:true,oldEchoBlocked:true,cancelAvailable:true,syncThrowRetry:true,nativeDisabled:true,mediaDOMPreserved:true,removedPreviewReleased:true,stockSafetyFallback:true,defaultGeometry,defaultScreenshot,screenshot}));
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}

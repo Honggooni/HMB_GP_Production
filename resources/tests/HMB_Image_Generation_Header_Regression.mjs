@@ -612,7 +612,11 @@ try {
     "The known gallery parameter cannot dispatch a native click while its widget is mounting");
   const initialRequests = await page.evaluate(() => {
     const fixture = managedGeneration;
+    // A stock editor may virtualize the separate native button or change its
+    // row markup. The registered gallery still owns its SDK command.
+    nativeGenerate.parentElement.remove();
     fixture.gallery = headerModule.default(fixture.carrier,fixture.wrap(fixture.snapshot()));
+    if (fixture.button.hidden || fixture.button.disabled) throw Error("Gallery command is missing without a native row");
     for (let i = 0; i < 6; ++i) fixture.button.click();
     return {requests:fixture.requests,disabled:fixture.button.disabled,nativeClicks:nativeGenerationClicks};
   });
@@ -667,6 +671,26 @@ try {
     fixture.push({gallery_revision:7,active_job_count:5,jobs:[{id:request,state:"generating"}]});
     return {recovery,onlyCurrentRuntime:fixture.cards().length===0 && !fixture.button.disabled,nativeClicks:nativeGenerationClicks};
   },ids),{recovery:true,onlyCurrentRuntime:true,nativeClicks:4});
+  const rowQueries = await page.evaluate(async () => {
+    const host = document.querySelector("#host"), original = host.querySelector;
+    let scans = 0;
+    host.querySelector = function(selector) {
+      if (selector.includes('data-parameter-name')) scans++;
+      return original.call(this,selector);
+    };
+    try {
+      for(let i=0;i<50;i++) {
+        const tile=document.createElement("button");
+        managedGeneration.carrier.append(tile);
+        tile.disabled=true;
+        tile.remove();
+        await Promise.resolve();
+      }
+      return scans;
+    } finally { delete host.querySelector; }
+  });
+  assert.equal(rowQueries,0,"Gallery-only repaints must not rescan the node for native parameter rows");
+  await page.evaluate(() => { window.nativeGenerate=attachNativeGenerate(); });
   await page.evaluate(() => { managedGeneration.gallery.cleanup(); managedGeneration.carrier.remove(); });
   report.widget_commands += 6;
   report.cases.push("five immediate and ordered cards before acknowledgment, sixth click blocked, exact reconciliation over delayed responses, failure, timeout, recovery and runtime restart");

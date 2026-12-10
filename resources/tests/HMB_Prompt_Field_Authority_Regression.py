@@ -39,7 +39,7 @@ def prompt_sections(payload: str):
 
 assert "prompt_guidance" not in prompt._default_widget_state()
 
-# All 31 non-empty combinations remain independent typed fields. This protects
+# All combinations remain independent typed fields. This protects
 # the renewed descriptions from becoming a field merge or an accidental task.
 field_values = {
     "PROJECT_STYLE_LOOK": "Project-wide painterly render language",
@@ -52,7 +52,7 @@ field_values = {
     ),
 }
 field_names = list(prompt.TEXT_FIELD_NAMES)
-for mask in range(1, 1 << len(field_names)):
+for mask in range(1 << len(field_names)):
     state = prompt._default_widget_state()
     expected = {}
     for index, key in enumerate(field_names):
@@ -65,6 +65,15 @@ for mask in range(1, 1 << len(field_names)):
     assert "prompt_guidance" not in package
     assert "qa_coverage_not_provider_attention" not in package
     assert "HMB QA" not in package
+    request = agent._with_shot_field_sources(package, package)
+    assert request.startswith(package + "\n\n")
+    brief = request[len(package):]
+    areas = ("Colour and look", "Staging and camera", "Acting and emotion", "Effects", "Dialogue and on-screen text")
+    assert [line.split(" — ", 1)[0] for line in brief.splitlines() if " — " in line] == list(areas)
+    for key in field_names:
+        assert (f"Apply the artist's {key} direction." in brief) == (key in expected)
+    assert all(value not in brief for value in expected.values())
+    assert "each assigned utterance" not in brief
 
 # Current authored VFX and per-video Keep Out text are opaque values. Retired
 # compatibility fields must neither append labeled prose nor merge/deduplicate
@@ -170,5 +179,5 @@ assert "_assert_public_job_data_contract(machine_prompt)" not in agent_source
 
 print(
     "HMB Prompt field authority regression: PASS "
-    "(31 field combinations, exact transcript, no QA display state, opaque Agent transport)"
+    "(32 field combinations, independent sources, exact transcript and unchanged Prompt snapshot)"
 )

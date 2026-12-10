@@ -178,6 +178,37 @@ class PromptSoundRegression(unittest.TestCase):
         self.assertNotIn("media_signature", machine)
         self.assertNotIn(str(self.root), machine)
 
+    def test_saved_lipsync_flag_is_effective_only_for_reference_dialogue(self):
+        self.snapshot["tracks"][0].update(purpose="mix", lipsync=True, role="Dialogue", target="")
+        self.snapshot["tracks"][1].update(purpose="reference", lipsync=True, role="SFX", target="", name="Boom")
+        original = deepcopy(self.snapshot)
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            projected = self.node._apply_sound_source(deepcopy(self.state))
+            private = self.node._hmb_sound_snapshot_for(CHANNEL, SHOTS[0]["shot_uuid"])
+        self.assertEqual([row["lipsync"] for row in private["tracks"][:2]], [False, False])
+        for row in projected["sound_sources"]:
+            row["lipsync"] = True  # Restore a Prompt document from before the fix.
+        data = self.job_data(projected)
+        self.assertEqual([(row["audio"], row["lipsync"]) for row in data["audios"]], [("@mix1", False), ("@audio1", False)])
+        self.assertEqual(self.snapshot, original)
+        self.assertEqual(projected["text"]["VIDEO_VFX"], self.state["text"]["VIDEO_VFX"])
+
+    def test_legacy_empty_reference_dialogue_uses_the_recording(self):
+        for legacy in ("missing", None, "", False, True):
+            with self.subTest(legacy=legacy):
+                source = self.snapshot["tracks"][0]
+                source["lipsync"] = legacy
+                if legacy == "missing":
+                    del source["lipsync"]
+                original = deepcopy(self.snapshot)
+                captured = sound.normalize_sound_snapshot(self.snapshot, for_execution=True)
+                self.assertTrue(captured["tracks"][0]["lipsync"])
+                with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+                    projected = self.node._apply_sound_source(deepcopy(self.state))
+                    projected["sound_sources"][0].pop("lipsync", None)
+                    self.assertTrue(self.job_data(projected)["audios"][0]["lipsync"])
+                self.assertEqual(self.snapshot, original)
+
     def speaker_reference_state(self):
         state = deepcopy(self.state)
         sheet = {"label": "Hero sheet.png", "asset_source_uid": "sheet-id",
@@ -448,8 +479,15 @@ class PromptSoundRegression(unittest.TestCase):
             saved = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
             projected = self.node._apply_sound_source(saved)
             audio = self.job_data(projected)["audios"][0]
-            self.assertFalse(audio["lipsync"])
+            self.assertTrue(audio["lipsync"], "A legacy unchecked box must not suppress recorded speech.")
             self.assertEqual(audio["prompt"], '작게 말한다. “2초부터 4초까지”는 대사 예시다.')
+            with_lipsync = deepcopy(saved)
+            with_lipsync["sound_overlays"]["track-1"]["lipsync"] = True
+            on_audio = self.job_data(self.node._apply_sound_source(with_lipsync))["audios"][0]
+            self.assertTrue(on_audio["lipsync"])
+            self.assertEqual(on_audio["ranges"], audio["ranges"])
+            self.assertEqual([(clip["start_seconds"], clip["start_seconds"] + clip["out_seconds"] - clip["in_seconds"])
+                              for clip in on_audio["ranges"]], [(2, 4), (3, 4)])
             first, second = audio["ranges"]
             self.assertEqual(first["speaker_reference"], {"source": "@image1"})
             self.assertEqual(first["prompt"], "차분하게.")
@@ -457,6 +495,17 @@ class PromptSoundRegression(unittest.TestCase):
             self.assertEqual(second["speaker_reference"], {"source": "@image2"})
             self.assertEqual(second["timed_directions"], ["디지가 3초부터 4초까지 대답한다."])
             self.assertEqual([first["start_seconds"], second["start_seconds"]], [2, 3])
+            silent_jett = deepcopy(saved)
+            silent_jett["sound_overlays"]["track-1"].update(
+                prompt="제트 2-4초 대사 안함. 디지 3-4초 대답한다.", transcript="준비됐어!")
+            exception = self.job_data(self.node._apply_sound_source(silent_jett))["audios"][0]
+            self.assertTrue(exception["lipsync"])
+            self.assertEqual(exception["transcript"], "준비됐어!")
+            self.assertEqual([(r["speaker_reference"], r["timed_directions"]) for r in exception["ranges"]],
+                             [({"source": "@image1"}, ["제트 2-4초 대사 안함."]),
+                              ({"source": "@image2"}, ["디지 3-4초 대답한다."])])
+            self.assertEqual([(r["in_seconds"], r["out_seconds"], r["start_seconds"]) for r in exception["ranges"]],
+                             [(0, 2, 2), (2, 3, 3)])
             range_only = deepcopy(projected)
             range_only["sound_sources"] = [deepcopy(projected["sound_sources"][0])]
             range_only["sound_sources"][0]["prompt"] = "제트가 2–4초에 말한다."
@@ -484,7 +533,7 @@ class PromptSoundRegression(unittest.TestCase):
             self.assertEqual(model["audios"][0]["transcript"], self.snapshot["tracks"][0]["transcript"])
             self.assertNotIn("prompt", model["audios"][0])
             self.assertEqual(model["audios"][1]["prompt"], "  second track direction\nOFF  ")
-            self.assertNotIn("transcript", model["audios"][1])
+            self.assertEqual(model["audios"][1]["transcript"], self.snapshot["tracks"][1]["transcript"])
 
             self.snapshot["tracks"].reverse()
             state["sound_overlays"]["track-1"] = {"prompt": ""}
@@ -492,6 +541,9 @@ class PromptSoundRegression(unittest.TestCase):
             self.assertNotIn("sound_direction", model)
             self.assertEqual(model["audios"][1]["prompt"], "")
             self.assertNotIn("transcript", model["audios"][1])
+            state["sound_overlays"]["track-1"]["transcript"] = "교정된 원문"
+            self.assertEqual(self.job_data(self.node._apply_sound_source(deepcopy(state)))["audios"][1]["transcript"],
+                             "교정된 원문")
 
             state["sound_prompt"] = "  Shot direction {0}\n"
             state["sound_overlays"].pop("track-1")

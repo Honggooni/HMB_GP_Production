@@ -10,6 +10,8 @@ param(
             'HMB_GP_Production\install-rollback'
     ),
     [switch]$PrepareTosRuntime,
+    [ValidateSet('Managed', 'LibraryOnly')]
+    [string]$EditorIntegration,
     [string]$EnginePython = (
         Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) `
             'ai.griptape.nodes.desktop\current\resources\engine-bundle\python\python.exe'
@@ -121,11 +123,19 @@ async def prepare():
         result = await dependencies.install_library_dependencies_request(
             InstallLibraryDependenciesRequest(library_file_path=str(manifest))
         )
-    if not isinstance(result, InstallLibraryDependenciesResultSuccess):
-        raise RuntimeError('Griptape could not prepare the library dependencies. Check package index access and disk space.')
+        if not isinstance(result, InstallLibraryDependenciesResultSuccess):
+            raise RuntimeError('Griptape could not prepare the library dependencies. Check package index access and disk space.')
+        inspect_environment = getattr(dependencies, 'shadowed_engine_packages', None)
+        older = await inspect_environment('HMB_GP_Production', str(manifest)) if inspect_environment else None
+        if older:
+            detail = ', '.join(
+                f'{item.name} {item.library_version} (engine {item.engine_version})' for item in older
+            )
+            raise RuntimeError(f'The HMB environment installed packages older than the engine: {detail}')
     if not (manifest.parent / '.venv/pyvenv.cfg').is_file():
         raise RuntimeError('Griptape did not create the library virtual environment.')
-    return {'status': 'ready', 'dependencies': result.dependencies_installed}
+    return {'status': 'ready', 'dependencies': result.dependencies_installed,
+            'older_engine_packages': [] if older is not None else None}
 
 with tempfile.TemporaryDirectory(prefix='hmb-library-install-', ignore_cleanup_errors=True) as directory:
     # Give the SDK a clean profile so it reads only this release's manifest.
@@ -236,7 +246,7 @@ function Register-HmbLocalLauncherRelease {
 }
 
 function Invoke-HmbNativeEditorPatch {
-    param([ValidateSet('prepare', 'apply', 'rollback')][string]$Action, [string]$Plan)
+    param([ValidateSet('sdk-check', 'prepare', 'apply', 'rollback')][string]$Action, [string]$Plan)
     $python = Get-HmbFullPath -Path $EnginePython
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
         throw 'The bundled Griptape Python is required to verify and install the native editor UI.'
@@ -324,9 +334,9 @@ if ($records.Count -ne [int]$manifest.file_count) {
     throw 'HMB release manifest file_count does not match its file list.'
 }
 if (
-    [int]$manifest.install_file_count -ne 127 -or
+    [int]$manifest.install_file_count -ne 131 -or
     [int]$manifest.distribution_file_count -ne 22 -or
-    $records.Count -ne 149
+    $records.Count -ne 153
 ) {
     throw 'HMB release manifest install/distribution boundary mismatch.'
 }
@@ -478,6 +488,20 @@ if ($hadExistingTarget) {
     $candidateVenv = Join-Path $target '.venv'
     if (Test-Path -LiteralPath $candidateVenv -PathType Container) {
         $preservedVenv = Join-Path $rollback '.venv'
+        $oldDeclaration = Join-Path $target 'griptape-nodes-library.json'
+        if (Test-Path -LiteralPath $oldDeclaration -PathType Leaf) {
+            # uv pip install leaves unrequested packages in an existing environment.
+            # Rebuild when the dependency declaration changes; the old venv stays in rollback.
+            try {
+                $oldDependencies = (Get-Content -LiteralPath $oldDeclaration -Raw -Encoding UTF8 |
+                    ConvertFrom-Json).metadata.dependencies | ConvertTo-Json -Depth 8 -Compress
+                $newDependencies = (Get-Content -LiteralPath (Join-Path $source 'griptape-nodes-library.json') -Raw -Encoding UTF8 |
+                    ConvertFrom-Json).metadata.dependencies | ConvertTo-Json -Depth 8 -Compress
+                if ($oldDependencies -cne $newDependencies) { $preservedVenv = $null }
+            } catch {
+                $preservedVenv = $null
+            }
+        }
     }
     $candidateTosVenv = Join-Path $target '.venv-tos'
     if (Test-Path -LiteralPath $candidateTosVenv -PathType Container) {
@@ -495,9 +519,29 @@ if ($hadExistingTarget) {
     } | ForEach-Object { [string]$_.Name })
 }
 
-# Validate the editor before the first runtime move. Unsupported app versions,
-# modified bundles or a running desktop leave the existing library untouched.
-$nativeEditorPlan = Invoke-HmbNativeEditorPatch -Action 'prepare'
+# Keep the established installation mode across library updates.
+if (-not $EditorIntegration) {
+    $EditorIntegration = 'Managed'
+    $priorReceipt = Join-Path $target '.hmb-install-receipt.json'
+    if (Test-Path -LiteralPath $priorReceipt -PathType Leaf) {
+        try {
+            if ((Get-Item -LiteralPath $priorReceipt).Length -gt 1MB) { throw 'Oversized install receipt.' }
+            $prior = Get-Content -LiteralPath $priorReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
+            $priorMode = $prior.PSObject.Properties['editor_integration']
+            if ($priorMode -and $priorMode.Value -ceq 'LibraryOnly') { $EditorIntegration = 'LibraryOnly' }
+        } catch {
+            # Recover the node library without writing an editor of unknown ownership.
+            $EditorIntegration = 'LibraryOnly'
+            Write-Warning 'Could not read the old install receipt. Preserving the current Desktop editor.'
+        }
+    }
+}
+if ($EditorIntegration -eq 'LibraryOnly') {
+    $sdk = Invoke-HmbNativeEditorPatch -Action 'sdk-check'
+    $nativeEditorResult = [pscustomobject]@{ status = 'library_only'; changed = $false; sdk = $sdk }
+} else {
+    $nativeEditorPlan = Invoke-HmbNativeEditorPatch -Action 'prepare'
+}
 try {
     if ($hadExistingTarget) {
         Move-Item -LiteralPath $target -Destination $rollback
@@ -558,9 +602,11 @@ try {
     }
     $environmentMigration = Repair-HmbTosIsolation -LibraryRoot $target `
         -PrepareRuntime $PrepareTosRuntime.IsPresent `
-        -CleanLegacyEnvironment $needsTosMigration
+        -CleanLegacyEnvironment ($needsTosMigration -and [bool]$preservedVenv)
     $editEnvironment = Initialize-HmbEditEnvironment -LibraryRoot $target
-    $nativeEditorResult = Invoke-HmbNativeEditorPatch -Action 'apply' -Plan $nativeEditorPlan.plan
+    if ($nativeEditorPlan) {
+        $nativeEditorResult = Invoke-HmbNativeEditorPatch -Action 'apply' -Plan $nativeEditorPlan.plan
+    }
     $receipt = [ordered]@{
         schema = 'hmb-install-receipt'; version = 1
         release_version = [string]$manifest.release_version
@@ -579,6 +625,7 @@ try {
         preserved_user_members = @($relocatedUserMembers)
         isolated_tos_migration = $environmentMigration
         edit_environment = $editEnvironment
+        editor_integration = $EditorIntegration
         native_editor_patch = $nativeEditorResult
     }
     $receiptPath = Join-Path $target '.hmb-install-receipt.json'

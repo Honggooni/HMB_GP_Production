@@ -174,6 +174,148 @@ class SavedTaskRefreshTests(unittest.TestCase):
     def authoring(self, node):
         return {key: deepcopy(node.get_parameter_value(key)) for key in AUTHORED}
 
+    def restore_unwritten_draft(self, *, legacy_details='', shot=True):
+        node, path = self.make_node(stage='remote_succeeded', shot=shot, include_source=False)
+        path.unlink()
+        node._hmb_last_success_video = None
+        node._publish_generation_preview = mock.Mock(
+            wraps=t.HMBSeedanceGeneration._publish_generation_preview.__get__(node))
+        node.parameter_output_values.update(VIDEO_OUT=None, video_url=None, was_successful=False)
+        node.parameter_values['was_successful'] = False
+        node.parameter_values['result_details'] = legacy_details
+        node.parameter_output_values['result_details'] = legacy_details
+        node._hmb_generation_preview_state = t._seedance_generation_preview_value({
+            'phase': 'failed', 'job_id': JOB, 'action': 'refresh_existing'})
+        return node, path
+
+    def assert_save_retry_preview(self, node, kind, code):
+        node._restore_generation_recovery_preview()
+        preview = node._generation_preview_for_widget()
+        self.assertEqual((preview['phase'], preview['job_id'], preview['action']),
+                         ('failed', JOB, 'refresh_existing'))
+        self.assertEqual(preview['save_failure'], {'kind': kind, 'winerror': code})
+        self.assertEqual(node.parameter_output_values['generation_status'], 'succeeded')
+        self.assertEqual(node._generation_recovery_state()['stage'], 'remote_succeeded')
+        self.assertEqual(node.bridge.posts, [])
+
+    def test_legacy_team_share_failure_reopens_and_retries_one_existing_result(self):
+        detail = (f"FAILURE: [WinError 59] Network error: 'fixture/.hmb-kling-media-test'\n"
+                  f"Existing task ID: {JOB}.")
+        node, path = self.restore_unwritten_draft(legacy_details=detail)
+        authoring = self.authoring(node)
+        self.assert_save_retry_preview(node, 'share_unavailable', 59)
+        self.assert_save_retry_preview(node, 'share_unavailable', 59)
+        self.assertEqual(node.bridge.refresh_ids, [])
+        self.assertFalse(path.exists())
+
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+            self.assertTrue(normalize_delivery)
+            self.assertEqual(Path(destination.resolve()), path)
+            path.write_bytes(content)
+            return SimpleNamespace(location=str(path), name=path.name, resolve=lambda: str(path))
+
+        async def click():
+            scheduled = []
+            submit = asyncio.run_coroutine_threadsafe
+
+            def capture(coro, loop):
+                scheduled.append(submit(coro, loop))
+                return scheduled[-1]
+
+            manager = SimpleNamespace(event_loop=asyncio.get_running_loop())
+            with (mock.patch.object(t.GriptapeNodes, 'EventManager', create=True, return_value=manager),
+                  mock.patch.object(asyncio, 'run_coroutine_threadsafe', side_effect=capture)):
+                self.assertTrue(node._on_refresh_clicked(None, None).success)
+                self.assertTrue(node._on_refresh_clicked(None, None).success)
+                self.assertEqual(len(scheduled), 1)
+                await asyncio.wrap_future(scheduled[0])
+
+        node._atomic_publish_completed_video.side_effect = publish
+        asyncio.run(click())
+        self.assert_success(node, JOB)
+        self.assertEqual(node.bridge.refresh_ids, [JOB])
+        self.assertEqual(node.bridge.posts, [])
+        node._atomic_publish_completed_video.assert_awaited_once()
+        self.assertEqual(self.authoring(node), authoring)
+        self.assertEqual(path.read_bytes(), MOV)
+        self.assertNotIn('save_failure', node._generation_preview_for_widget())
+        self.assertNotIn('save_failure', node._generation_recovery_state())
+
+    def test_legacy_details_require_same_task_and_destination_evidence(self):
+        for detail in (
+            f"FAILURE: [WinError 59] Network error: 'fixture/.hmb-kling-media-test'\nExisting task ID: {OTHER}.",
+            f"FAILURE: [WinError 59] Read failed during provider lookup.\nExisting task ID: {JOB}.",
+            f"FAILURE: Provider error (429).\nExisting task ID: {JOB}.",
+        ):
+            with self.subTest(details=detail):
+                node, _ = self.restore_unwritten_draft(legacy_details=detail)
+                node._restore_generation_recovery_preview()
+                self.assertNotIn('save_failure', node._generation_preview_for_widget())
+                self.assertEqual(node.bridge.refresh_ids, [])
+                self.assertEqual(node.bridge.posts, [])
+
+    def test_new_destination_failure_persists_in_checkpoint_and_reopens(self):
+        node, _ = self.restore_unwritten_draft(shot=False)
+        error = PermissionError('Synthetic output write denied')
+        error.winerror = 5
+        node._atomic_publish_completed_video.side_effect = t._VideoDestinationError(error)
+        asyncio.run(node._refresh_async())
+        self.assertEqual(node.bridge.refresh_ids, [JOB])
+        self.assert_save_retry_preview(node, 'permission_denied', 5)
+        saved = deepcopy(node.get_parameter_value(t.SEEDANCE_RECOVERY_PARAMETER))
+        self.assertEqual(saved['save_failure'], {'kind': 'permission_denied', 'winerror': 5})
+        restored, _ = self.restore_unwritten_draft(shot=False)
+        restored.set_parameter_value(t.SEEDANCE_RECOVERY_PARAMETER, saved, initial_setup=True)
+        self.assert_save_retry_preview(restored, 'permission_denied', 5)
+        self.assertEqual(restored.bridge.refresh_ids, [])
+
+    def test_lost_rename_reply_reuses_only_same_task_destination_and_bytes(self):
+        node, path = self.restore_unwritten_draft()
+        encoded = path.with_name('encoded-fixture.mov')
+        encoded.write_bytes(MOV)
+        digest = hashlib.sha256(MOV).hexdigest()
+        node_type = type(node)
+        if getattr(sys.modules['griptape_nodes.retained_mode.griptape_nodes'], '_hmb_clean_ci_stub', False):
+            # The minimal CI File has only resolve(); the shipped SDK also exposes location and name.
+            node.destination._map_to_macro_file = lambda file: SimpleNamespace(
+                resolve=file.resolve, location=file.resolve(), name=Path(file.resolve()).name)
+
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+            self.assertTrue(normalize_delivery)
+            return await node_type._publish_verified_video(destination, encoded, output_format, digest)
+
+        async def commit_then_lose_reply(commit, *arguments):
+            if commit != node_type._publish_output_without_overwrite:
+                return commit(*arguments)
+            sibling, candidate = arguments
+            self.assertEqual(candidate, path)
+            commit(sibling, candidate)
+            exc = OSError('Synthetic network reply lost after filesystem commit')
+            exc.winerror = 59
+            raise exc
+
+        node._atomic_publish_completed_video.side_effect = publish
+        with (mock.patch.object(node_type, '_await_filesystem_commit', side_effect=commit_then_lose_reply),
+              mock.patch.object(node_type, '_video_matches_media', return_value=False)):
+            asyncio.run(node._refresh_async())
+        self.assert_save_retry_preview(node, 'share_unavailable', 59)
+        pending = node._generation_recovery_state()['pending_delivery']
+        self.assertEqual(pending, {'path': str(path), 'sha256': digest, 'generation_id': JOB})
+        for changed in ({'generation_id': OTHER}, {'sha256': 'f' * 64}, {'path': str(encoded)}):
+            with self.subTest(changed=changed):
+                self.assertIsNone(node._recover_pending_delivery(
+                    node.destination, 'mov', JOB, {**pending, **changed}))
+        before = file_identity(path)
+        asyncio.run(node._refresh_async())
+        self.assert_success(node, JOB)
+        self.assertEqual(node.bridge.refresh_ids, [JOB, JOB])
+        self.assertEqual(node.bridge.posts, [])
+        node._download_broker_video.assert_awaited_once()
+        node._atomic_publish_completed_video.assert_awaited_once()
+        self.assertEqual(file_identity(path), before)
+        self.assertEqual(set(path.parent.iterdir()), {path, encoded})
+        self.assertNotIn('pending_delivery', node._generation_recovery_state())
+
     def assert_success(self, node, job_id):
         self.assertTrue(node._set_status_results.called,
                         node._publish_generation_preview.call_args_list)
@@ -584,7 +726,7 @@ class SavedTaskRefreshTests(unittest.TestCase):
         asyncio.run(node._refresh_async())
         result = node._set_status_results.call_args.kwargs
         self.assertIs(result['was_successful'], False, result)
-        self.assertIn('PermissionError', result['result_details'])
+        self.assertIn('쓰기 권한', result['result_details'])
         self.assertNotIn('connection is currently unavailable', result['result_details'])
         self.assertIn(JOB, result['result_details'])
         self.assertEqual(node.bridge.posts, [])

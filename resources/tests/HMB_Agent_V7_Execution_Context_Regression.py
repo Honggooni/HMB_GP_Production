@@ -91,6 +91,26 @@ def owner():
 
 
 class ExecutionContextTests(unittest.TestCase):
+    def test_stock_editor_preserves_managed_shots_and_authored_only_language(self):
+        node = owner()
+        node._hmb_shot_channel_subscription = lambda: {"enabled": True}
+        with patch("_hmb_connection_management.uses_native_controls", return_value=True):
+            self.assertFalse(node._hmb_uses_native_execution())
+            node._hmb_shot_channel_subscription = lambda: {"enabled": False}
+            node._hmb_manual_rebind = {"required": True}
+            self.assertFalse(node._hmb_uses_native_execution())
+            node._hmb_manual_rebind = {}
+            self.assertTrue(node._hmb_uses_native_execution())
+            node._hmb_explicit_only = True
+            for language in ("en", "ko"):
+                node._hmb_selected_output_language = lambda: language
+                with patch.object(agent_module._BaseAgent, "process",
+                        lambda self: iter([self._hmb_runtime_output_language]), create=True):
+                    self.assertEqual(list(node.process()), [language])
+                    self.assertEqual(node._hmb_runtime_output_language, "")
+                    with patch("_hmb_connection_management.is_detached", return_value=True):
+                        self.assertEqual(list(node.process()), [""])
+
     def test_output_language_accepts_a_single_supported_value(self):
         for value, expected in (("ko", "ko"), ("en", "en"), (None, ""), ("", ""),
                                 ("fr", ""), (True, ""), (["ko", "en"], "")):
@@ -101,6 +121,20 @@ class ExecutionContextTests(unittest.TestCase):
             with self.subTest(value=value):
                 instruction = agent_module._agent_output_language_instruction(value)
                 self.assertIn(label, instruction)
+
+    def test_v93_language_switch_is_scoped_to_the_two_signed_superwings_contracts(self):
+        node = owner()
+        for contract in ("5bda7bac135cfd795a8e1bfd0dffbea3e825f065900509691382b56175b7144a",
+                         "2d28c4b7adfc5243f661ae65fee12b907c0d054945c74ba5c9095646a6fe437f"):
+            node._hmb_policy_identity = {"contract_sha256": contract}
+            node._hmb_execution_project_id = "superwings12"
+            self.assertTrue(node._hmb_has_v93_language_policy())
+            node._hmb_execution_project_id = "katuri8"
+            self.assertFalse(node._hmb_has_v93_language_policy())
+        node._hmb_execution_project_id = "superwings12"
+        for unknown in (None, [], "0" * 64):
+            node._hmb_policy_identity = {"contract_sha256": unknown}
+            self.assertFalse(node._hmb_has_v93_language_policy())
 
     def test_output_language_is_saved_and_invalidates_the_same_shot_result(self):
         node = owner()

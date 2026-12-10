@@ -200,6 +200,99 @@ class NativeTransport(unittest.TestCase):
         self.assertFalse(any(rule in str(self.node.parameter_output_values)
             for rule in self.node._hmb_policy_rules + self.node._hmb_binding_rules))
 
+    def test_five_area_shot_request_and_sound_ranges_in_native_transport(self):
+        from HMBSeedanceGeneration import SEEDANCE_2_5_MODEL_ID
+
+        scope = {"enabled": True, "channel_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                 "shot_uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "shot_number": 1, "shot_name": "Fixture"}
+        self.node._hmb_shot_channel_subscription = lambda: scope
+        self.node._hmb_revalidate_prompt_manager_owner = lambda: setattr(
+            self.node, hmb._VERIFIED_PROMPT_SOURCE_ATTRIBUTE, self.source)
+        state = prompt_module._default_widget_state()
+        shot = {**scope, "number": 1, "name": "Fixture", "selected_source_uids": []}
+        scene = "Hold the original camera from 2 to 4 seconds; a blue flash at 3."
+        restriction = "제트는 2–4초에 대사하지 마라. 디지는 3–4초에 그대로 말한다."
+        state["text"]["EMOTION_INTENT"] = "Hold Jett's existing look of concentration."
+        prompt_module._merge_analysis_generated_text(state, {
+            "PROJECT_STYLE_LOOK": "The selected frame has warm light.",
+            "EMOTION_INTENT": "The report suggests a smile.\nIts reading is uncertain.",
+            "PRESERVED_TEXT": "Unedited reading",})
+        literal = '  [Screen] {{OPEN}}\u2028B\n[Dizzy] "준비됐어!"  '
+        state["text"]["PRESERVED_TEXT"] = literal
+        tracks = [
+            {"audio": "@audio1", "enabled": True, "role": "Dialogue", "purpose": "reference", "lipsync": False,
+             "ranges": [{"in_seconds": 0.5, "out_seconds": 2.5, "start_seconds": 2, "speaker_reference": {"source": "@image1"}}]},
+            {"audio": "@audio2", "enabled": True, "role": "Dialogue", "purpose": "both",
+             "ranges": [{"in_seconds": 8, "out_seconds": 9, "start_seconds": 3, "speaker_reference": {"source": "@image2"}}]},
+            {"audio": "@audio3", "enabled": True, "role": "SFX", "purpose": "mix", "lipsync": False},
+        ]
+        inactive_tracks = [dict(tracks[0], enabled=False), dict(tracks[1], purpose="mix"),
+                           dict(tracks[2], purpose="reference", lipsync=True)]
+        for bound, project, language, model, audio, spoken in (
+            (True, "superwings12", "ko", SEEDANCE_2_5_MODEL_ID, tracks, True),
+            (True, "superwings12", "en", SEEDANCE_2_5_MODEL_ID, tracks, True),
+            (True, "superwings12", "en", "kling-4.0", tracks, True),
+            (True, "superwings12", "en", "kling-4.0", [], False),
+            (True, "superwings12", "en", SEEDANCE_2_5_MODEL_ID, inactive_tracks, False),
+            (False, "superwings12", "ko", "kling-4.0", tracks, False), (True, "katuri8", "", "", tracks, False),
+        ):
+            with self.subTest(bound=bound, project=project, language=language):
+                scope["enabled"] = bound
+                self.node._hmb_execution_project_id = project
+                self.node._hmb_runtime_output_language = language
+                state["text"]["SCENE_CONTEXT"] = scene if language == "en" and model == SEEDANCE_2_5_MODEL_ID else scene + "\n" + restriction
+                state["shot"] = shot if bound else {}
+                state["image_asset"] = {"enabled": bound, "project_id": project, "shot_catalog": [shot],
+                    "shot_catalog_routing": {"channel_uuid": scope["channel_uuid"], "publisher_instance_uuid": scope["channel_uuid"],
+                                             "generation": 1, "metadata_sha256": "a" * 64}}
+                state["text"]["PRESERVED_TEXT"] = "" if model == "kling-4.0" and spoken else literal
+                envelope = prompt_module._build_data_only_prompt_package(state)
+                job, _ = hmb._paired_prompt_directions(envelope)
+                lines = envelope.split("\n")
+                speakers = [{"image": "@image1", "target_id": "Jett"}, {"image": "@image2", "target_id": "Dizzy"}]
+                lines[2] = json.dumps(dict(job, images=speakers, audios=audio), ensure_ascii=False, separators=(",", ":"))
+                machine = "\n".join(lines)
+                self.node._hmb_runtime_prompt = machine
+                doc = {"schema": "hmb-prompt-shot-document", "version": 1, "subscription": scope,
+                       "visible_prompt": "human view", "machine_prompt": machine, "paired_snapshot": {"machine_prompt": machine},
+                       "generation_context": {"common": {"model_id": model}}}
+                source = hmb._HMBAgentShotSource(self.source, doc, scope)
+                self.node._hmb_revalidate_prompt_manager_owner = lambda: setattr(
+                    self.node, hmb._VERIFIED_PROMPT_SOURCE_ATTRIBUTE, source)
+                self.node._hmb_native_calls_this_process = 0
+                self.captured.clear()
+                self.assertEqual(self.run_native().output, FINAL)
+                texts = [m["content"] for m in self.captured[0]["messages"] if m["role"] == "user"][-1]
+                text = texts if isinstance(texts, str) else "\n".join(p["text"] for p in texts if p["type"] == "text")
+                self.assertIn(machine, text)
+                sent_job, fields = hmb._paired_prompt_directions(text)
+                self.assertEqual(sent_job["audios"], audio)
+                self.assertEqual(sent_job["images"], speakers)
+                self.assertEqual(fields["SCENE_CONTEXT"], state["text"]["SCENE_CONTEXT"])
+                self.assertEqual(fields.get("PRESERVED_TEXT", ""), state["text"]["PRESERVED_TEXT"])
+                expected = bound and project == "superwings12"
+                self.assertEqual(sent_job.get("analysis_field_sources", {}), {
+                    "PROJECT_STYLE_LOOK": {"source": "analysis"},
+                    "EMOTION_INTENT": {"source": "artist_then_analysis", "analysis_suffix_lines": 2}} if expected else {})
+                if expected:
+                    self.assertIn("The PROJECT_STYLE_LOOK text is a selected analysis observation.", text)
+                    self.assertIn("Apply the artist's SCENE_CONTEXT direction.", text)
+                    self.assertIn("Read the final 2 lines of that field as selected analysis.", text)
+                    self.assertEqual("Apply the artist's PRESERVED_TEXT direction." in text, bool(state["text"]["PRESERVED_TEXT"]))
+                self.assertEqual("Staging and camera —" in text, expected)
+                self.assertEqual("For dialogue entries 1, 2, preserve" in text, spoken)
+                self.assertEqual("does not receive these separate recordings" in text, spoken and model == "kling-4.0")
+                self.assertEqual("synchronize the speaker's mouth with its actual speech" in text, spoken and model != "kling-4.0")
+                self.assertEqual("each assigned utterance" in text, spoken)
+                if spoken:
+                    self.assertIn("only to the named speaker, requested action and specified interval", text)
+                    self.assertIn("Keep concurrent speakers and speech outside that restriction.", text)
+                    self.assertIn("transcript for words and pronunciation. Never dub the line a second time.", text)
+                    self.assertEqual("actual speech, timing, pauses and breaths" in text, model != "kling-4.0")
+                self.assertEqual("Delivery-mix-only audio, music and sound effects do not direct mouth animation" in text, bool(expected and audio))
+                self.assertNotIn("Apply the artist's VIDEO_VFX direction.", text)
+                self.assertIn("@image1", self.node.parameter_output_values["output"])
+
     def test_signed_v93_switches_only_final_prose_in_the_native_request(self):
         node = self.node
         node._hmb_execution_project_id = "superwings12"

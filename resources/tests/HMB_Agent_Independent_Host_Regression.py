@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack
 import importlib.abc
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,8 @@ async def exercise(engine, work):
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
     from griptape_nodes.retained_mode.events.object_events import ClearAllObjectStateRequest
     from griptape_nodes.retained_mode.events.workflow_events import RunWorkflowFromScratchRequest, SaveWorkflowFileFromSerializedFlowRequest
+    from griptape_nodes.utils.version_utils import engine_package_versions
+    from packaging.requirements import Requirement
     import HMBAgentLibrary as hmb
     from _hmb_native_agent.agents.agent import Agent
     from _hmb_native_agent.llm.agent_state import AgentState
@@ -41,6 +44,15 @@ async def exercise(engine, work):
     state = AgentState(model=cloud_model_config("test-model"))
     assert _uses_native_user_content(state) and AgentState.from_wire(json.dumps(state.to_wire())).to_wire() == state.to_wire()
     schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_bytes())
+    dependencies = {
+        req.name: req for req in map(Requirement, schema.metadata.dependencies.pip_dependencies)
+    }
+    stock = engine_package_versions()
+    assert stock["httpx"] in dependencies["httpx"].specifier
+    assert {"pydantic-ai-slim", "pydantic-graph"}.isdisjoint(dependencies)
+    assert {"anthropic", "boto3", "cohere"}.issubset(dependencies)
+    for name in ("pydantic-ai-slim", "pydantic-graph"):
+        assert importlib.metadata.version(name) == stock[name], name
     entry = next(node for node in schema.nodes if node.class_name == "HMBAgentLibrary")
     library = LibraryRegistry.generate_new_library(schema)
     library.register_lazy_node_type(entry.class_name, entry.metadata, lambda: hmb.HMBAgentLibrary)

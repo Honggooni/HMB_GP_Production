@@ -41,7 +41,8 @@ try {
   await page.route('**/*',route=>route.request().url().startsWith(origin)?route.continue():route.abort());
   await page.goto(origin);await page.waitForFunction(()=>window.runtimeReady);
   await page.evaluate(async({code,kind})=>{
-   window.kind=kind;window.widget=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(code+(code.includes('function hmbNativeUiContract(')?'\nexport {hmbNativeUiContract};':'')))));
+   const probeExports=['hmbNativeUiContract','hmbInstallNativeHeaderBridge'].filter(name=>code.includes('function '+name+'('));
+   window.kind=kind;window.widget=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(code+'\nexport {'+probeExports.join(',')+'};'))));
    window.types=['HMBImageAssetLibrary','HMBVideoPickerLibrary','HMBAgentLibrary','HMBPromptLibrary','HMBFinishLookLibrary','HMBSeedanceGeneration','HMBImageGeneration'];
    window.roots=['.hmb-image-assets','.hmbvp','.hmb-agent-dashboard','.hmb-dashboard','.hmb-finish-look','.hmb-seedance-shot','.hmb-image-generation-header'];
    window.heads=['.top','.top','.agent-topbar','.topbar','.hmb-finish-look__topbar','.hmb-seedance-shot__row','.hmb-image-generation-header__row'];
@@ -94,6 +95,24 @@ try {
    nativeRoot.render(portalView());[a,b].forEach(f=>setActive(f,true));
   },{code:sources[kind],kind});
   await page.waitForFunction(()=>document.querySelectorAll('[data-native-action]').length===6);
+  if(kind>=4){
+   const released=await page.evaluate(()=>{
+    const host=document.createElement('div');
+    const createCard=()=>{const card=document.createElement('div');card.className='fixture-card nodrag';return card;};
+    let card=createCard();host.append(card);
+    const bridge=widget.hmbInstallNativeHeaderBridge(host,types[kind],'.fixture-card');
+    setActive({container:host},true);
+    for(let i=0;i<250;i++){
+     const next=createCard();card.replaceWith(next);bridge.refresh();
+     if(card.hasAttribute('data-hmb-native-header') || !card.classList.contains('nodrag')
+         ||next.getAttribute('data-hmb-native-header')!=='active' || next.classList.contains('nodrag'))return false;
+     card=next;
+    }
+    bridge.cleanup();
+    return !card.hasAttribute('data-hmb-native-header') && card.classList.contains('nodrag');
+   });
+   assert.equal(released,true,'Each replaced header is released before the widget unmounts');report.checks++;
+  }
   const initial=await page.evaluate(()=>({types:[a,b].map(f=>f.container.getAttribute('data-hmb-native-node-type')),
    counts:[a,b].map(f=>f.container.querySelectorAll('[data-hmb-native-identity],[data-hmb-native-actions]').length),
    ready:[a,b].map(f=>events.filter(e=>e.kind==='ready'&&e.container===f.container).length),

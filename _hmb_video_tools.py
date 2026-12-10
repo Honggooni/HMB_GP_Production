@@ -3,7 +3,10 @@ from __future__ import annotations
 """Shared local media engine; independent of node/UI and Prompt routing."""
 
 import copy
+from contextlib import contextmanager
+from hashlib import file_digest
 import json
+import logging
 import math
 import os
 import re
@@ -20,6 +23,99 @@ from _hmb_project import relocate_production_projects_path, resolve_project_driv
 
 MAX_PROCESS_LOG_CHARS = 32_000
 VIDEO_PROCESS_TIMEOUT_SECONDS = 600.0
+
+
+class ResolvedVideoOutputDestination:
+    """Freeze the effective save path while retaining the SDK file policy."""
+
+    def __init__(self, destination: Any, location: str, *, use_resolved_name: bool = False) -> None:
+        self._destination = destination
+        self.location = location
+        self._use_resolved_name = use_resolved_name
+
+    def resolve(self) -> str:
+        return self.location
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_file" and self._use_resolved_name:
+            return None
+        return getattr(self._destination, name)
+
+
+def video_recovery_uuid(value: Any) -> str:
+    text = str(value or "").strip().casefold()
+    return text if re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        text,
+    ) else ""
+
+
+def local_video_recovery_root() -> Path:
+    root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+    return root / "HMB_GP_Production" / "generation-recovery"
+
+
+@contextmanager
+def local_video_workspace():
+    """Stage muxing and media validation on a local volume, including with redirected TEMP."""
+    candidates = [Path(tempfile.gettempdir())]
+    if os.name == "nt":
+        import ctypes
+        if os.environ.get("LOCALAPPDATA"):
+            candidates.append(Path(os.environ["LOCALAPPDATA"]) / "Temp")
+        candidates = [path for path in candidates if path.is_absolute()
+                      and ctypes.windll.kernel32.GetDriveTypeW(str(path.resolve().anchor)) in (2, 3, 6)]
+    for base in candidates:
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            temp = tempfile.TemporaryDirectory(prefix="hmb-video-delivery-", dir=base)
+            break
+        except OSError:
+            if base == candidates[-1]:
+                raise
+    else:
+        raise OSError("No local temporary volume is available for video delivery.")
+    try:
+        yield Path(temp.name)
+    finally:
+        try:
+            temp.cleanup()
+        except OSError as error:
+            logging.getLogger(__name__).warning("Local video staging cleanup failed: %s", error)
+
+
+@contextmanager
+def verified_delivery_sibling(source: Path, destination: Path, fingerprint: str):
+    """Place completed bytes beside the final path for a same-filesystem atomic commit."""
+    sibling = destination.with_name(f".hmb-video-{uuid.uuid4().hex}.partial{destination.suffix}")
+    owned = False
+    try:
+        # Local hard linking avoids extra full-media reads/writes. A remote
+        # destination needs just a file, never a working directory or FFmpeg.
+        if source.stat().st_dev == destination.parent.stat().st_dev:
+            try:
+                os.link(source, sibling)
+                owned = True
+            except FileExistsError:
+                raise
+            except OSError:
+                pass  # The volume may not support hard links.
+        if not owned:
+            with source.open("rb") as original, sibling.open("xb") as output:
+                owned = True
+                shutil.copyfileobj(original, output, length=1024 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+            with sibling.open("rb") as copied:
+                if file_digest(copied, "sha256").hexdigest() != fingerprint:
+                    raise OSError("The destination copy differs from the verified local video.")
+        yield sibling
+    finally:
+        if owned:
+            try:
+                sibling.unlink(missing_ok=True)
+            except OSError as error:
+                logging.getLogger(__name__).warning("Video transfer file cleanup failed: %s", error)
 
 class VideoToolError(ValueError):
     """A requested media operation could not be completed safely."""

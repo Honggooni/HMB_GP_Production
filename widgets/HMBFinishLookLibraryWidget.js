@@ -10,17 +10,27 @@ function hmbInstallNativeHeaderBridge(container, nodeType, selector) {
   const oldContainerNoDrag = Boolean(container.classList?.contains?.("nodrag"));
   const oldMarker = container.getAttribute?.("data-hmb-color-lut-widget");
   const oldType = container.getAttribute?.("data-hmb-native-node-type");
-  const roots = new Map();
+  let currentRoot = null, originalNoDrag = false;
   let active = false, disposed = false;
   const noDrag = (element, value) => { if (Boolean(element?.classList?.contains?.("nodrag")) === value) return; if (value) element?.classList?.add?.("nodrag"); else element?.classList?.remove?.("nodrag"); };
+  const releaseRoot = () => {
+    if (!currentRoot) return;
+    currentRoot.removeAttribute?.("data-hmb-native-header");
+    noDrag(currentRoot, originalNoDrag);
+    currentRoot = null;
+  };
   const refresh = () => {
     if (disposed) return;
     const root = container.querySelector?.(selector);
+    if (root !== currentRoot) {
+      releaseRoot();
+      currentRoot = root;
+      originalNoDrag = Boolean(root?.classList?.contains?.("nodrag"));
+    }
     if (root) {
-      if (!roots.has(root)) roots.set(root, Boolean(root.classList?.contains?.("nodrag")));
       const status = active ? "active" : "fallback";
       if (root.getAttribute?.("data-hmb-native-header") !== status) root.setAttribute?.("data-hmb-native-header", status);
-      noDrag(root, active ? false : roots.get(root));
+      noDrag(root, active ? false : originalNoDrag);
     }
     noDrag(container, active ? false : oldContainerNoDrag);
   };
@@ -36,7 +46,7 @@ function hmbInstallNativeHeaderBridge(container, nodeType, selector) {
     announce("retire"); disposed = true; active = false;
     container.removeEventListener?.("hmb-color-lut-header-state", state);
     noDrag(container, oldContainerNoDrag);
-    for (const [root, old] of roots) { root.removeAttribute?.("data-hmb-native-header"); noDrag(root, old); }
+    releaseRoot();
     if (oldMarker === null || oldMarker === undefined) container.removeAttribute?.("data-hmb-color-lut-widget");
     else container.setAttribute?.("data-hmb-color-lut-widget", oldMarker);
     if (oldType === null || oldType === undefined) container.removeAttribute?.("data-hmb-native-node-type");
@@ -1682,12 +1692,13 @@ function hmbAcquireCanvasWheel(container) {
       // A cloned field inherits attributes, but only the original owns the wheel.
       for (const record of records) {
         for (const added of record.addedNodes) {
-          if (added.nodeType !== 1) continue;
-          if (added !== frame && added.hasAttribute("data-hmb-scroll-frame")) {
+          if (added.nodeType !== 1 || added === frame || !root.contains(added)) continue;
+          if (added.hasAttribute("data-hmb-scroll-frame")) {
             added.remove();
             continue;
           }
-          if (added !== surface) added.removeAttribute(activeScroll);
+          if (added !== surface && added.hasAttribute(activeScroll)) added.removeAttribute(activeScroll);
+          if (!added.firstElementChild) continue;
           for (const copy of added.querySelectorAll(`${activeSelector},[data-hmb-scroll-frame]`)) {
             if (copy.hasAttribute("data-hmb-scroll-frame")) {
               if (copy !== frame) copy.remove();
@@ -1738,7 +1749,12 @@ function hmbAcquireCanvasWheel(container) {
       .map(a => JSON.stringify([a.name,a.value])).sort().join(",");
     const afterClick = event => {
       const current = selected;
-      if (event.button !== 0 || !current?.surface.contains(event.target)) return;
+      if (event.button !== 0 || !current) return;
+      if (event.target?.matches?.(".react-flow__pane") && event.target.closest(".react-flow") === current.root.closest(".react-flow")) {
+        clear();
+        return;
+      }
+      if (!current.surface.contains(event.target)) return;
       const action = actionAt(event.target), identity = actionKey(action);
       if (!identity) return;
       const shotAt = el => actionKey(el.closest("[data-shot-row],[data-workspace-uuid],[data-shot-uuid]"));
@@ -1814,13 +1830,14 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   const restoreWheelClass = previous?.active ? previous.restoreWheelClass : canvasHost?.classList.contains("nowheel");
   const handle = mount(container, props);
   if (!canvasHost) return handle;
+  const releaseWheel = previous?.active ? previous.releaseWheel : hmbAcquireCanvasWheel(container);
+  if (!releaseWheel) return handle;
   const allowCanvasWheel = () => {
     if (canvasHost?.classList.contains("nowheel")) canvasHost.classList.remove("nowheel");
   };
   allowCanvasWheel();
   if (previous?.active && previous.handle === handle) return previous.proxy;
   if (previous) previous.active = false;
-  const releaseWheel = previous?.releaseWheel || hmbAcquireCanvasWheel(container);
   const state = { active: true, handle, restoreWheelClass, releaseWheel, proxy: null };
   state.proxy = {
     update(next) {
