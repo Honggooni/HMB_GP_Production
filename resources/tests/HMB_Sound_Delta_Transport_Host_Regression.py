@@ -116,7 +116,7 @@ class SoundDeltaTransport(fixture.SoundNodeRegression):
         state_before = self.retained()
         request = PayloadRegistry.get_type("HMBGetSoundUISnapshotRequest")
         with mock.patch.object(target, "set_output", side_effect=AssertionError("UI recovery must not edit outputs")), \
-             mock.patch.object(target, "scan_sound_project", side_effect=AssertionError("UI recovery must not scan media")), \
+             mock.patch.object(self.node, "_scan_sound_context", side_effect=AssertionError("UI recovery must not scan media")), \
              mock.patch.object(self.node, "_publish", side_effect=AssertionError("UI recovery must not publish")), \
              mock.patch.object(self.engine.event_manager, "put_event") as events:
             workflow = self.engine.current_workflow()
@@ -227,13 +227,16 @@ def restore(path):
         assert case.node._state_sound["tracks"] == fixture.helper.normalize_sound_snapshot({
             "schema": fixture.helper.SCHEMA, "version": 1, **{key: saved["property"][key]
             for key in ("project_id", "project_root", "project_uid", "channel_uuid", "revision", "tracks")}})["tracks"]
-        assert len(case.node._state_sound["assets"]) == len(saved["property"]["assets"])
+        assert saved["property"]["assets"], "The previous session had a loaded folder catalog"
+        assert case.node._state_sound["assets"] == []
+        assert case.node._state_sound["catalog_folder"] is None
         assert "__hmb_sound_command" not in case.node.get_parameter_value(target.UI)
         assert "__hmb_sound_transport" not in case.node.get_parameter_value(target.UI)
         request = PayloadRegistry.get_type("HMBGetSoundUISnapshotRequest")
         result = case.engine.current_workflow().handle_request(request(node_name=case.node.name, broadcast_result=False))
         assert result.succeeded() and result.altered_workflow_state is False, result.result_details
         assert result.snapshot["__hmb_sound_transport"]["sequence"] == 0
+        assert result.snapshot["assets"] == []
         assert result.snapshot["tracks"][0]["transcript"] == "authored fixture words"
         assert result.snapshot["tracks"][0]["gain_db"] == -3 and result.snapshot["tracks"][0]["enabled"] is False
         assert case.node._ui_sequence == 0 and case.node._ui_previous is None and case.node._ui_catalog_cache is None

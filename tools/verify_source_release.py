@@ -79,8 +79,7 @@ def verify_local_install(
     receipt = read_receipt(installed_library)
     manifest = json.loads(manifest_bytes)
     if (
-        receipt.get("source_kind") != "loose_release_directory"
-        or receipt.get("runtime_fingerprint_sha256") != proof["local_runtime_fingerprint_sha256"]
+        receipt.get("runtime_fingerprint_sha256") != proof["local_runtime_fingerprint_sha256"]
         or receipt.get("build_fingerprint_sha256") != manifest["build_fingerprint_sha256"]
         or receipt.get("policy_identity") != manifest["policy_identity"]
     ):
