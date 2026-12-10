@@ -129,15 +129,27 @@ try{
  assert.equal(await page.evaluate(()=>window.audio===document.querySelector('#b audio')&&!window.audio.paused&&window.audio.currentTime>=2),true);
  await page.waitForTimeout(100);
  assert.equal(await page.evaluate(()=>window.reads.length),1,'Successful read must not create a synchronization loop');
- await page.locator('#a [data-detail="clip"]').click();await page.locator('#a [data-duplicate="clip"]').click();
+ await page.evaluate(()=>window.delta({tracks:[...window.state.tracks,{
+   ...window.state.tracks[0],instance_id:'spare',source_uid:'source-1',relative_path:'SFX/source-1.wav',
+ }]}));
+ const removeSpare=page.locator('#a [data-remove="spare"]');
+ const removeClip=page.locator('#a [data-remove="clip"]');
+ await removeSpare.click();
  const command=await page.evaluate(()=>window.requests.at(-1).value);
  assert.deepEqual(Object.keys(command),['__hmb_sound_command']);assert.ok(JSON.stringify(command).length<512,'5000-asset catalog must not be sent upstream with an edit');
- assert.equal(command.__hmb_sound_command.action,'duplicate');
+ assert.equal(command.__hmb_sound_command.action,'remove');
+ assert.equal(command.__hmb_sound_command.instance_id,'spare');
  await page.evaluate(()=>{window.seq++;for(const [id,owner]of Object.entries(window.owners))owner.update(window.props(id,window.full()));});
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),true,'Unrelated full refresh does not acknowledge an in-flight edit');
- await page.evaluate(()=>{const id=window.requests.at(-1).value.__hmb_sound_command.id;window.delta({revision:2,ack_command_id:id,tracks:[...window.state.tracks,{...window.state.tracks[0],instance_id:'copy'}]});for(const [key,owner]of Object.entries(window.owners))owner.update(window.props(key,structuredClone(window.state)));});
- assert.equal(await page.locator('#a [data-instance]').count(),2);assert.equal(await page.locator('#b [data-instance]').count(),2);
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),false);
+ assert.equal(await removeSpare.isDisabled(),true,'Unrelated full refresh does not acknowledge an in-flight edit');
+ await page.evaluate(()=>{
+   const {id,instance_id}=window.requests.at(-1).value.__hmb_sound_command;
+   window.delta({revision:2,ack_command_id:id,tracks:window.state.tracks.filter(t=>t.instance_id!==instance_id)});
+   for(const [key,owner]of Object.entries(window.owners))owner.update(window.props(key,structuredClone(window.state)));
+ });
+ for(const mount of ['#a','#b']){
+   assert.deepEqual(await page.locator(mount+' [data-instance]').evaluateAll(rows=>rows.map(row=>row.dataset.instance)),['clip']);
+ }
+ assert.equal(await removeClip.isEnabled(),true);
  // A saved workflow status echo must not block cards, even when no read
  // response or later ordered packet arrives. Real state changes still recover.
  const readsBeforeStatusEcho=await page.evaluate(()=>window.reads.length);
@@ -145,24 +157,24 @@ try{
    window.rejectSync=true;
    window.owners.a.update(window.props('a',{...window.state,status:'plain echo from different delivery order'}));
  });
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),false);
+ assert.equal(await removeClip.isEnabled(),true);
  assert.equal(await page.evaluate(()=>window.reads.length),readsBeforeStatusEcho);
  await page.evaluate(()=>window.owners.a.update(window.props('a',{...window.state,busy:true})));
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent.includes('다시 연결하는 중'));
  await page.evaluate(()=>window.delta({status:'ordered update received'}));
  assert.equal(await page.locator('#a [role=status]').textContent(),'ordered update received');
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),false);
+ assert.equal(await removeClip.isEnabled(),true);
  await page.evaluate(()=>{window.rejectSync=false;});
  // A locked widget can recover through the same read-only path.
  await page.evaluate(()=>{window.disabled=true;window.delta({status:'locked gap'},['a']);window.delta({status:'locked read succeeded'});});
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent==='locked read succeeded');
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),true);
+ assert.equal(await removeClip.isDisabled(),true);
  const beforeLocked=await page.evaluate(()=>window.reads.length);
  // An unavailable session/backend stops at the retry limit. Unlock can retry.
  await page.evaluate(()=>{window.disabled=true;window.fastTimers=true;window.rejectSync=true;window.delta({status:'one omitted'},['a']);window.lastGap=window.delta({status:'locked recovered'});});
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent.includes('새로고침으로 다시 확인'));
  assert.equal(await page.evaluate(()=>window.reads.length),beforeLocked+3);
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),true);
+ assert.equal(await removeClip.isDisabled(),true);
  assert.equal(await page.evaluate(()=>window.reads.at(-1).type),'HMBGetSoundUISnapshotRequest');
  await page.evaluate(()=>{window.disabled=false;window.rejectSync=false;for(const [id,owner]of Object.entries(window.owners))owner.update(window.props(id,window.lastGap));});
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent==='locked recovered');
@@ -170,13 +182,13 @@ try{
  // Lost authoring acknowledgement is queried, never resubmitted; a full
  // same-revision state permits a visible uncertain outcome rather than deadlock.
  await page.evaluate(()=>{window.disabled=false;window.fastTimers=true;window.delta({status:'ready for dropped command'});});
- await page.locator('#a [data-duplicate="clip"]').click();
+ await removeClip.click();
  const beforeTimeout=await page.evaluate(()=>({writes:window.requests.length,reads:window.reads.length}));
  await page.waitForFunction(()=>document.querySelector('#a [role=status]').textContent.includes('변경 완료를 확인하지 못했습니다'));
  assert.equal(await page.evaluate(()=>window.requests.length),beforeTimeout.writes);
  assert.equal(await page.evaluate(()=>window.reads.length),beforeTimeout.reads+1);
- assert.equal(await page.locator('#a [data-duplicate="clip"]').isDisabled(),false);
- assert.equal(await page.locator('#a [data-instance]').count(),2,'Uncertain command is not replayed or assumed successful');
+ assert.equal(await removeClip.isEnabled(),true);
+ assert.equal(await page.locator('#a [data-instance="clip"]').count(),1,'Uncertain removal is not replayed or assumed successful');
  // A read issued before a newer observed gap cannot falsely complete recovery.
  await page.evaluate(async()=>{const {default:mount}=await import('/widget.js');window.owners.a.cleanup();window.owners.a=mount(document.getElementById('a'),window.props('a',window.full()));window.bindRead('a');});
  await page.evaluate(()=>{window.fastTimers=false;window.holdRead=true;window.delta({status:'first missing'},['a']);window.delta({status:'held older reply'});});
@@ -218,7 +230,7 @@ try{
  assert.equal(await page.locator('#a [data-action=refresh]').isDisabled(),false);
  assert.equal(await page.evaluate(()=>window.requests.length),0);
  await page.evaluate(()=>{window.autoSync=true;});await page.locator('#a [data-action=refresh]').click();
- await page.waitForFunction(()=>document.querySelectorAll('#a [data-instance]').length===2);
+ await page.waitForFunction(()=>document.querySelector('#a [data-instance="clip"]')!==null);
  assert.equal(await page.evaluate(()=>window.reads.length),4);
  await page.evaluate(()=>{window.autoSync=false;window.delta({},['a']);window.delta({status:'cleanup while retry pending'});});
  await page.waitForFunction(()=>window.reads.length===5);
