@@ -23,15 +23,18 @@ if ($AllowReviewedUpgrade) {
     $changes = git -C $TeamLibrary status --porcelain --untracked-files=no
     if ($LASTEXITCODE -ne 0 -or $changes) { throw 'The Team library must match its installed release.' }
     $remote = 'https://github.com/Honggooni/HMB_GP_Production.git'
-    $ref = "refs/tags/v$version"
-    $published = git ls-remote --exit-code --tags $remote $ref ($ref + '^{}')
-    if ($LASTEXITCODE -ne 0 -or $head -cnotin @($published | ForEach-Object { ($_ -split '\s+')[0] })) {
-        throw 'The current Team library does not match the published release.'
+    $published = git ls-remote --exit-code --heads $remote 'refs/heads/main'
+    if ($LASTEXITCODE -ne 0 -or $head -cne (($published -split '\s+')[0])) {
+        throw 'Update the Team library from the published main branch first.'
     }
     $desktopRoot = Join-Path $env:LOCALAPPDATA 'ai.griptape.nodes.desktop/current'
     $desktop = (Get-Item -LiteralPath (Join-Path $desktopRoot 'griptape-nodes-desktop.exe')).VersionInfo.ProductVersion
     if ($desktop -eq '0.33.0') { Write-Output 'Griptape Desktop 0.33.0 is already installed.'; return }
     if ($desktop -ne '0.32.0') { throw 'This Team update is for Desktop 0.32.0.' }
+    $auditUri = 'https://api.github.com/repos/Honggooni/HMB_GP_Production/actions/workflows/release-audit.yml/runs'
+    $runs = Invoke-RestMethod -Uri "$($auditUri)?branch=main&event=push&head_sha=$head&status=success&per_page=1" -TimeoutSec 20
+    $passedAudit = $runs.workflow_runs | Where-Object { $_.head_sha -ceq $head -and $_.conclusion -eq 'success' } | Select-Object -First 1
+    if (-not $passedAudit) { throw 'The installed Team commit has not completed its release audit.' }
     $feed = Invoke-RestMethod -Uri 'https://downloads.griptapenodes.com/stable/releases.win-x64-stable.json' -TimeoutSec 20
     $latest = $feed.Assets | Where-Object { $_.PackageId -eq 'ai.griptape.nodes.desktop' -and $_.Type -eq 'Full' -and $_.Version -match '^\d+\.\d+\.\d+$' } |
         Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1

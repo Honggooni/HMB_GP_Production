@@ -34,7 +34,7 @@ Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 �
 
 Team은 Windows 관리자 정책으로 Griptape 업데이트를 보류한다. Local에서 검증한 HMB 버전 하나를 기존 Griptape와 배포 대상 Griptape에서 각각 검사한다. 이전 Griptape에서는 라이브러리만 갱신한 뒤 저장본과 연결을 연다. 새 Griptape에서는 해당 버전에서 HMB 라이브러리를 적용해 동일한 저장본을 연다. Team이 적용하는 Griptape 상한은 Local이 이 검사를 완료하고 승인 기록에 넣은 정확한 Desktop 버전이다. Team 적용 시 공식 설치 패키지와 HMB Git 커밋을 승인 기록에 맞춰 대조한다.
 
-Team v1.0.59의 조합은 Desktop 0.32.0과 0.33.0이다. Desktop 0.32.0에서 Team 라이브러리가 먼저 갱신된 뒤, 업데이트를 보류해 둔 PC는 `tools/Set-GriptapeUpdateHold.ps1 -AllowReviewedUpgrade`를 실행해 0.33.0 공식 알림을 열 수 있다. 관리자가 설정한 보류 정책은 관리자 권한에서 변경한다. 도구는 공개 Team 태그의 커밋과 현재 공식 Stable의 최신 패키지가 일치할 때만 보류를 해제한다. 후속 버전 배포를 기다릴 때는 업데이트 보류를 다시 적용한다. 공식 목록이 지나간 버전은 관리 업데이트에 승인된 패키지를 지정해 적용한다.
+Team v1.0.59의 조합은 Desktop 0.32.0과 0.33.0이다. Desktop 0.32.0에서 Team 라이브러리가 먼저 갱신된 뒤, 업데이트를 보류해 둔 PC는 `tools/Set-GriptapeUpdateHold.ps1 -AllowReviewedUpgrade`를 실행해 0.33.0 공식 알림을 열 수 있다. 관리자가 설정한 보류 정책은 관리자 권한에서 변경한다. 도구는 설치된 main 커밋의 배포 감사가 통과했고 공식 Stable에서 검증한 0.33.0이 최신일 때 보류를 해제한다. 후속 버전 배포를 기다릴 때는 업데이트 보류를 다시 적용한다. 공식 목록이 지나간 버전은 관리 업데이트에 승인된 패키지를 지정해 적용한다.
 
 팀원 PC의 관리 업데이트는 `tools/hmb_team_managed_update.py`에 Local 승인 기록과 승인 SHA-256, Team 릴리스 매니페스트, 설치된 HMB·Standard 폴더를 전달해 실행한다. `--desktop-package`를 생략하면 승인된 현재 Desktop을 유지하고 HMB만 갱신한다. 지정하면 승인 상한과 해시가 일치하는 공식 패키지를 적용한다. 관리 업데이트 도중 실패하면 이번 적용이 시작되기 전 설치로 복구한다.
 
