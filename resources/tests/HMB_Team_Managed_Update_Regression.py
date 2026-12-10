@@ -1,7 +1,9 @@
 """Managed Team Git and official Desktop update transactions in disposable folders."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from hashlib import sha256
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -154,12 +156,18 @@ class Fixture:
         profile = self.profile(version)
         return {**profile, "compiled_overlay_sha256": profile["overlay_sha256"]}
 
-    def run(self, package=None, *, repair_registration=False):
+    def run(self, package=None, *, repair_registration=False, offer=False, quarantine=False):
         with (patch.dict(os.environ, LOCALAPPDATA=str(self.local), GTN_ENGINE_CONFIG_DIR=str(self.config.parent)),
               patch.object(update, "inspect_candidate", side_effect=self.inspect),
               patch.object(update, "standard_identity", return_value=self.standard_proof),
               patch.object(update.host, "__file__", str(self.helper)),
               patch.object(update.host, "ensure_desktop_closed")):
+            if quarantine:
+                return update.quarantine_pending_desktop(self.current, self.program_data)
+            if offer:
+                return update.offer_desktop_upgrade(self.approval, self.manifest, self.library,
+                                                    self.current, self.program_data, self.standard,
+                                                    desktop_package=package)
             return update.apply(self.approval, self.manifest, self.library, self.current, self.program_data,
                                 self.standard, desktop_package=package, repair_registration=repair_registration)
 
@@ -204,6 +212,140 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assert_registration_restored(fixture)
         for path in (fixture.user_data, fixture.shared, fixture.library / "cache/durable.txt", fixture.library / "private.txt"):
             self.assertTrue(path.is_file())
+
+    def test_team_enrollment_preserves_pending_cache_outside_startup(self):
+        fixture = self.sandbox()
+        original = fixture.pending.read_bytes()
+        fixture.policy.write_bytes(b'\xef\xbb\xbf{"disableUpdates":true}')
+        with self.assertRaisesRegex(ValueError, "not valid UTF-8 JSON"):
+            fixture.run(quarantine=True)
+        self.assertTrue(fixture.pending.exists())
+        fixture.policy.write_bytes(b'{"disableUpdates":true,"studioSetting":17}')
+        result = fixture.run(quarantine=True)
+        self.assertEqual(result["status"], "team_desktop_hold_ready")
+        self.assertEqual((Path(result["backup"]) / fixture.pending.name).read_bytes(), original)
+        self.assertFalse(fixture.pending.exists())
+        self.assertEqual(fixture.run(quarantine=True)["held_packages"], [])
+        self.assertEqual(fixture.desktop(), OLD)
+        self.assertEqual(fixture.head(), fixture.old)
+        self.assertEqual(fixture.policy.read_bytes(), b'{"disableUpdates":true,"studioSetting":17}')
+
+    def test_offer_waits_for_exact_installed_hmb_and_audit(self):
+        fixture = self.sandbox()
+        with (patch.object(update, "_require_passed_audit", side_effect=ValueError("no completed audit")) as audit,
+              patch.object(update, "_confirm_desktop_upgrade") as confirm,
+              patch.object(update, "_download_approved_desktop") as download):
+            with self.assertRaisesRegex(ValueError, "Install HMB Team v1.0.37"):
+                fixture.run(offer=True)
+            audit.assert_not_called()
+            fixture.run()
+            with self.assertRaisesRegex(ValueError, "no completed audit"):
+                fixture.run(offer=True)
+            audit.assert_called_once_with(fixture.new)
+            confirm.assert_not_called()
+            download.assert_not_called()
+        self.assertEqual(fixture.desktop(), OLD)
+
+    def test_offer_decline_and_accept_under_permanent_machine_hold(self):
+        fixture = self.sandbox()
+        fixture.run()
+        with (patch.object(update, "_require_passed_audit") as audit,
+              patch.object(update, "_confirm_desktop_upgrade", side_effect=[False, True]) as confirm,
+              patch.object(update, "_download_approved_desktop", return_value=fixture.package) as download):
+            declined = fixture.run(offer=True)
+            self.assertEqual(declined["status"], "desktop_upgrade_declined")
+            self.assertEqual(fixture.desktop(), OLD)
+            download.assert_not_called()
+            result = fixture.run(offer=True)
+            self.assertEqual(result["status"], "desktop_and_hmb_updated")
+            self.assertEqual(fixture.desktop(), CAP)
+            self.assertEqual(fixture.run(offer=True)["status"], "desktop_already_current")
+        self.assertEqual([call.args for call in audit.call_args_list], [(fixture.new,), (fixture.new,)])
+        self.assertEqual([call.args for call in confirm.call_args_list], [("1.0.37", CAP), ("1.0.37", CAP)])
+        self.assertEqual(download.call_args.args[0], fixture.approval["profiles"]["candidate_latest"])
+        self.assertEqual(download.call_count, 1)
+        self.assertEqual(fixture.head(), fixture.new)
+        self.assertEqual(fixture.policy.read_bytes(), b'{"disableUpdates":true,"studioSetting":17}')
+        self.assert_registration_restored(fixture)
+
+    def test_offer_rechecks_team_checkout_after_download(self):
+        fixture = self.sandbox()
+        fixture.run()
+
+        def concurrent_checkout(*_):
+            fixture.git("switch", "--detach", fixture.old)
+            return fixture.package
+
+        with (patch.object(update, "_require_passed_audit"),
+              patch.object(update, "_confirm_desktop_upgrade", return_value=True),
+              patch.object(update, "_download_approved_desktop", side_effect=concurrent_checkout)):
+            with self.assertRaisesRegex(ValueError, "installed HMB Team commit changed"):
+                fixture.run(offer=True)
+        self.assertEqual(fixture.desktop(), OLD)
+        self.assertEqual(fixture.head(), fixture.old)
+
+    def test_supplied_package_requires_installed_audited_hmb_and_confirmation(self):
+        fixture = self.sandbox()
+        with (patch.object(update, "_require_passed_audit", side_effect=[ValueError("wrong audit"), None]) as audit,
+              patch.object(update, "_confirm_desktop_upgrade", return_value=True) as confirm,
+              patch.object(update, "_download_approved_desktop") as download):
+            with self.assertRaisesRegex(ValueError, "approved commit first"):
+                fixture.run(fixture.package, offer=True)
+            audit.assert_not_called()
+            fixture.run()
+            with self.assertRaisesRegex(ValueError, "wrong audit"):
+                fixture.run(fixture.package, offer=True)
+            confirm.assert_not_called()
+            self.assertEqual(fixture.run(fixture.package, offer=True)["status"], "desktop_and_hmb_updated")
+            confirm.assert_called_once_with("1.0.37", CAP, download=False)
+            download.assert_not_called()
+        self.assertEqual(fixture.desktop(), CAP)
+        self.assertEqual(fixture.head(), fixture.new)
+
+    def test_audit_and_download_are_exact(self):
+        commit = "7" * 40
+        passed = {"head_sha": commit, "head_branch": "main", "event": "push",
+                  "status": "completed", "conclusion": "success"}
+        for run in (passed, {**passed, "head_sha": "8" * 40}, {**passed, "event": "pull_request"},
+                    {**passed, "status": "in_progress"}, {**passed, "conclusion": "failure"}):
+            with self.subTest(run=run), patch.object(update, "urlopen", return_value=BytesIO(
+                    json.dumps({"workflow_runs": [run]}).encode())) as open_url:
+                if run == passed:
+                    update._require_passed_audit(commit)
+                else:
+                    with self.assertRaisesRegex(ValueError, "has not passed"):
+                        update._require_passed_audit(commit)
+                query = open_url.call_args.args[0].full_url
+                self.assertIn(f"head_sha={commit}", query)
+                self.assertIn("branch=main&event=push", query)
+
+        fixture = self.sandbox()
+        target = fixture.approval["profiles"]["candidate_latest"]
+        directory = fixture.package.parent
+        with patch.object(update, "urlopen", return_value=BytesIO(fixture.package.read_bytes())) as open_url:
+            actual = update._download_approved_desktop(target, directory)
+        self.assertEqual(open_url.call_args.args[0], update.STABLE_URL + actual.name)
+        self.assertEqual(actual.name, f"{update.PACKAGE_ID}-{CAP}-{update.CHANNEL}-full.nupkg")
+        actual.unlink()
+        with (patch.object(update, "urlopen", return_value=BytesIO(b"wrong bytes")),
+              self.assertRaisesRegex(ValueError, "does not match the approved package SHA-256")):
+            update._download_approved_desktop(target, directory)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Team CLI")
+    def test_combined_command_offers_after_hmb_update(self):
+        fixture = self.sandbox()
+        args = ["hmb_team_managed_update.py", "--offer-after-hmb-update", "--approval", str(fixture.manifest),
+                "--approval-sha256", "4" * 64, "--team-manifest", str(fixture.manifest),
+                "--library", str(fixture.library), "--standard", str(fixture.standard)]
+        with (patch.object(sys, "argv", args), patch.object(update, "load_team_compatibility", return_value=fixture.approval),
+              patch.dict(os.environ, LOCALAPPDATA=str(fixture.local), ProgramData=str(fixture.program_data)),
+              patch.object(update, "apply", return_value={"status": "hmb_updated"}) as apply,
+              patch.object(update, "offer_desktop_upgrade", side_effect=lambda *_: {
+                  "status": "desktop_upgrade_declined" if apply.called else "incorrect_order"}),
+              redirect_stdout(StringIO()) as output):
+            update.main()
+        self.assertEqual(json.loads(output.getvalue()), {"status": "hmb_updated",
+                         "desktop_offer": {"status": "desktop_upgrade_declined"}})
 
     def test_paired_leap_installs_exact_cap_and_preserves_future_download(self):
         fixture = self.sandbox()

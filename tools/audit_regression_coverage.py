@@ -7,6 +7,7 @@ test passing. Required browser checks cannot silently exit zero after SKIP.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -14,11 +15,13 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ".github/hmb-regression-coverage.json"
 COVERAGE_TYPES = {"python_contract", "javascript_contract", "host_browser", "installed_sdk", "native_maya", "native_blender"}
+REVIEWED_DESKTOP_VERSIONS = ("0.32.0", "0.33.0")
 # A status occupies a complete result line (or the final browser clause).
 # Narrative checks such as "required browser skip fails" are passing-test
 # descriptions, not runtime availability outcomes.
@@ -55,7 +58,8 @@ def validate_registry(root: Path = ROOT, registry: str = REGISTRY) -> list[dict[
                 or name in seen or row.get("coverage") not in COVERAGE_TYPES
                 or row.get("mode") not in {"ci", "manual"} or type(row.get("required")) is not bool):
             raise ValueError(f"Invalid or duplicate coverage entry: {name}")
-        if "sdk" in row and (row["sdk"] != "desktop_031" or row["coverage"] != "installed_sdk"):
+        if "sdk" in row and (row["sdk"] != "reviewed_desktop" or row["coverage"] != "installed_sdk"
+                or row["mode"] != "ci" or not row["required"] or not name.endswith(".py")):
             raise ValueError(f"Invalid SDK selection: {name}")
         if row["mode"] == "manual" and not str(row.get("reason") or "").strip():
             raise ValueError(f"Manual coverage needs a reason: {name}")
@@ -92,14 +96,33 @@ def run_registered(root: Path, rows: list[dict[str, Any]], language: str,
     _configure_console()
     suffixes = (".py",) if language == "python" else (".mjs", ".cjs")
     selected = [row for row in rows if row["name"].endswith(suffixes)]
-    results = [{"name": row["name"], "coverage": row["coverage"], "status": "not_run",
-                "reason": row.get("reason", "not_started"), "required": row["required"]} for row in selected]
-    for index, row in enumerate(selected):
+    desktop_root = os.environ.get("HMB_REVIEWED_DESKTOP_ROOT")
+    reviewed_standard_root = os.environ.get("HMB_REVIEWED_STANDARD_LIBRARY_ROOT")
+    results = []
+    runs = [
+        (row, desktop)
+        for row in selected
+        for desktop in (REVIEWED_DESKTOP_VERSIONS if row.get("sdk") == "reviewed_desktop" else (None,))
+    ]
+    for row, desktop in runs:
+        result = {"name": row["name"], "coverage": row["coverage"], "status": "not_run",
+                  "reason": row.get("reason", "not_started"), "required": row["required"]}
+        results.append(result)
         if row["mode"] == "manual":
             continue
         python = os.environ.get("HMB_RELEASE_SDK_PYTHON", sys.executable) if row["coverage"] == "installed_sdk" else sys.executable
-        if row.get("sdk") == "desktop_031":
-            python = os.environ.get("HMB_CURRENT_DESKTOP_PYTHON", python)
+        if desktop is not None:
+            result["desktop_version"] = desktop
+            desktop_python = Path(desktop_root) / desktop / "python/python.exe" if desktop_root else None
+            if desktop_python is None or not desktop_python.is_file():
+                result.update(status="failed", reason="reviewed_desktop_sdk_unavailable")
+                print(f"HMB_COVERAGE {row['coverage']} failed {row['name']} Desktop {desktop}: SDK not prepared", flush=True)
+                continue
+            if not reviewed_standard_root or not Path(reviewed_standard_root).is_dir():
+                result.update(status="failed", reason="reviewed_standard_library_unavailable")
+                print(f"HMB_COVERAGE {row['coverage']} failed {row['name']} Desktop {desktop}: Standard Library not prepared", flush=True)
+                continue
+            python = str(desktop_python)
         command = [python if language == "python" else node, str(root / "resources/tests" / row["name"])]
         start = time.monotonic()
         try:
@@ -107,21 +130,33 @@ def run_registered(root: Path, rows: list[dict[str, Any]], language: str,
             # .venv; their worker must use the interpreter selected here.
             child_env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
                              HMB_REGRESSION_PYTHON=python, HMB_TEST_PYTHON=python)
-            if row.get("sdk") == "desktop_031" and "HMB_STANDARD_LIBRARY_ROOT" in child_env:
-                child_env["HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"] = child_env["HMB_STANDARD_LIBRARY_ROOT"]
-            completed = subprocess.run(command, cwd=root, text=True, encoding="utf-8", errors="replace",
-                                       capture_output=True, timeout=900, env=child_env)
+            with ExitStack() as cleanup:
+                if desktop is not None:
+                    profile = Path(cleanup.enter_context(TemporaryDirectory(prefix="hmb-desktop-audit-")))
+                    for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR",
+                                "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+                        directory = profile / key.lower()
+                        directory.mkdir()
+                        child_env[key] = str(directory)
+                    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+                    child_env["HMB_STANDARD_LIBRARY_ROOT"] = reviewed_standard_root
+                    child_env["HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"] = reviewed_standard_root
+                    if "HMB_REVIEWED_STANDARD_DEPENDENCIES" in child_env:
+                        child_env["PYTHONPATH"] = child_env["HMB_REVIEWED_STANDARD_DEPENDENCIES"]
+                completed = subprocess.run(command, cwd=root, text=True, encoding="utf-8", errors="replace",
+                                           capture_output=True, timeout=900, env=child_env)
             output = completed.stdout + completed.stderr
             # Existing scripts remain the source of detailed failure output.
             # The machine-readable receipt contains only bounded status data.
             print(output, end="" if output.endswith("\n") else "\n", flush=True)
             status, reason = classify_result(row, completed.returncode, output)
-            results[index]["unittest_skipped"] = sum(int(n) for n in re.findall(r"(?m)^OK \(skipped=(\d+)\)\s*$", output))
+            result["unittest_skipped"] = sum(int(n) for n in re.findall(r"(?m)^OK \(skipped=(\d+)\)\s*$", output))
             code = completed.returncode
         except (OSError, subprocess.TimeoutExpired) as error:
             status, reason, code = "failed", type(error).__name__, -1
-        results[index].update(status=status, reason=reason, exit_code=code, elapsed_seconds=round(time.monotonic() - start, 3))
-        print(f"HMB_COVERAGE {row['coverage']} {status} {row['name']}", flush=True)
+        result.update(status=status, reason=reason, exit_code=code, elapsed_seconds=round(time.monotonic() - start, 3))
+        desktop_label = f" Desktop {desktop}" if desktop is not None else ""
+        print(f"HMB_COVERAGE {row['coverage']} {status} {row['name']}{desktop_label}", flush=True)
     for row in selected:
         for extension in row.get("manual_extensions", []):
             results.append({"name": row["name"], "coverage": extension["coverage"], "status": "not_run",

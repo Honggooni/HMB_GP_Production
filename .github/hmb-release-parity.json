@@ -1,8 +1,8 @@
 {
-  "canonical_source_sha256": "ecfceb2dcb06f2a9236d0162a0b8048141436973b00315dc604ab4a3be742a10",
-  "local_manifest_sha256": "283fc985131ed6e26545b6fadecd17dba44cac37d73718fe3491dba4fe768f85",
+  "canonical_source_sha256": "f6fdd7f77680d725bad10cde9cd34e564db651f8ac7d1f16168e28e00514cb9c",
+  "local_manifest_sha256": "8224c0d08a29044718a9db921cd29755c01dece31b999e2ed7b1c2f5fc32766a",
   "local_release_label": "v1.0.60",
-  "local_runtime_fingerprint_sha256": "ad4f280c3be8cb81ef0c78f571d5d83f59326f7503f444876510cb83cac72629",
+  "local_runtime_fingerprint_sha256": "5d03885eddfef6b05b0e0b6f939467d65a11fa8969bb7699abde1a27a7c2c53c",
   "local_version": "1.0.60",
   "schema": "hmb-source-release-pair-parity",
   "team_release_label": "v1.0.59",

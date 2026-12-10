@@ -122,11 +122,12 @@ try{
  assert.equal(await page.evaluate(()=>window.ownedAudio.paused),true);
  await page.evaluate(()=>{window.deleteEvents=0;document.addEventListener('keydown',event=>{if(event.key==='Delete')window.deleteEvents++;});document.activeElement?.blur();});
  await page.keyboard.press('Delete');
- assert.equal(await page.evaluate(()=>window.deleteEvents),0,'Stock editor without a verified guard must keep Sound node deletion gated.');
- assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),1);
+ assert.equal(await page.evaluate(()=>window.deleteEvents),1,'The Sound widget passes Delete through to the stock editor.');
+ assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),0);
  await page.evaluate(()=>{document.documentElement.setAttribute('data-hmb-native-deletion-guard','engine-preflight');document.documentElement.setAttribute('data-hmb-native-deletion-protection-version','2');document.activeElement?.blur();});
  await page.keyboard.press('Delete');
- assert.equal(await page.evaluate(()=>window.deleteEvents),1,'Verified native guard remains the deletion authority.');
+ assert.equal(await page.evaluate(()=>window.deleteEvents),2,'The Sound widget also passes Delete through with engine protection active.');
+ assert.equal(await page.locator('[data-hmb-native-safety-notice]').count(),0);
  assert.deepEqual(errors,[]);
  // The approved A design follows the actual source catalog: 1, 3 or 5 UUID
  // rows, no invented +Shot, and no accidental limit of five audio cards.

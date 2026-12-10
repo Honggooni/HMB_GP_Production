@@ -157,6 +157,7 @@ async def exercise_basket(engine, phase, out, modules):
     from griptape_nodes.retained_mode import engine as sdk_engine
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
     from griptape_nodes.retained_mode.events.payload_registry import PayloadRegistry
     from griptape_nodes.retained_mode.events.workflow_events import (
         RunWorkflowWithCurrentStateRequest, SaveWorkflowFileFromSerializedFlowRequest,
@@ -192,6 +193,15 @@ async def exercise_basket(engine, phase, out, modules):
     async def catalog(flow_name, shot_id, kind, name):
         return await wait_for(lambda: request("catalog", flow_name=flow_name, shot_uuid=shot_id, kind=kind, query=name),
                               lambda data: any(name in item["name"].casefold() for item in data.get("items", [])))
+
+    async def wait_for_sound_folder(node, folder):
+        async def read():
+            with node._lock:
+                state = node._state_sound
+                return {key: state[key] for key in ("busy", "catalog_folder", "folders", "assets", "error_code")}
+
+        return await wait_for(read, lambda state: not state["busy"] and state["catalog_folder"] == folder
+                              and "SFX" in state["folders"] and not state["error_code"])
 
     def active_nodes():
         flow = engine.context_manager.get_current_flow()
@@ -290,7 +300,10 @@ async def exercise_basket(engine, phase, out, modules):
             assert status["shots"] == expected["shots"]
             nodes = active_nodes()
             assert {kind: node.name for kind, node in nodes.items()} == expected["nodes"]
-            await verify_selection(nodes, flow_name, expected["shot_id"], expected["selection"])
+            await verify_selection(nodes, flow_name, expected["shot_id"],
+                                   {kind: ids for kind, ids in expected["selection"].items() if kind != "sound"})
+            sound_browser = await wait_for_sound_folder(nodes["sound"], None)
+            assert not sound_browser["assets"], sound_browser
             await wait_for(lambda: request("status", flow_name=flow_name),
                            lambda _: nodes["generator"]._current_remote_prompt_route()["connected"])
             assert verify_routes(nodes, expected["shot_id"]) == [tuple(edge) for edge in expected["edges"]]
@@ -353,6 +366,16 @@ async def exercise_basket(engine, phase, out, modules):
         unregistered = await request("catalog", flow_name=flow_name, shot_uuid=shot_id,
                                      kind="image", query="basket-unregistered")
         assert unregistered["status"] == "ready" and not unregistered["items"], unregistered
+        sound_node = nodes["sound"]
+        sound_browser = await wait_for_sound_folder(sound_node, None)
+        assert not sound_browser["assets"], sound_browser
+        with mock.patch.object(modules["sound"], "browse_sound_folder", wraps=modules["sound"].browse_sound_folder) as browse:
+            command = {"id": str(uuid4()), "action": "browse", "folder": "SFX"}
+            await harness.asend(engine, SetParameterValueRequest(node_name=sound_node.name,
+                parameter_name=modules["sound"].UI, value={"__hmb_sound_command": command}))
+            await wait_for_sound_folder(sound_node, "SFX")
+            browse.assert_called_once()
+            assert browse.call_args.args[1] == "SFX", browse.call_args
         sound = media_id(await catalog(flow_name, shot_id, "sound", "basket-tick"), "basket-tick")
         from _hmb_video_tools import _find_ffmpeg
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes

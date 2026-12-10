@@ -136,6 +136,22 @@ jobs:
             griptape_nodes_library/utils
             griptape_nodes_library/video
           persist-credentials: false
+      - name: Check out the reviewed Standard nodes for Desktop 0.32.0 and 0.33.0
+        uses: actions/checkout@v4
+        with:
+          repository: griptape-ai/griptape-nodes-library-standard
+          ref: 4d369eb2f5431e3fc76583fe1e692d9da5f7e306
+          path: .tmp/standard-library-reviewed
+          sparse-checkout: |
+            griptape_nodes_library/agents
+            griptape_nodes_library/assets
+            griptape_nodes_library/image
+            griptape_nodes_library/llm
+            griptape_nodes_library/media
+            griptape_nodes_library/proxy
+            griptape_nodes_library/utils
+            griptape_nodes_library/video
+          persist-credentials: false
       - name: Prepare the Desktop SDK in an isolated regression interpreter
         shell: pwsh
         run: |
@@ -145,18 +161,13 @@ jobs:
           $sdkPython = Join-Path $sdkRoot 'Scripts/python.exe'
           & $sdkPython -m pip install "griptape-nodes==0.104.3" "griptape-nodes-engine==0.108.1" "griptape==1.13.0" "Pillow==13.0.0" "numpy==2.5.5" "dateparser==1.4.1"
           if ($LASTEXITCODE -ne 0) { throw 'Could not install the tested Desktop SDK.' }
+          # The Standard Agent imports dateparser. Keep its missing dependencies separate from the official bundled SDK.
+          $standardDependencies = Join-Path $env:RUNNER_TEMP 'hmb-reviewed-standard-dependencies'
+          python -m pip install --target $standardDependencies --no-deps "dateparser==1.4.1" "python-dateutil==4.0.0" "pytz==2026.6" "tzlocal==5.4.5" "tzdata==2026.6"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage the Standard Library regression dependencies.' }
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_RELEASE_SDK_PYTHON=$sdkPython"
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_STANDARD_LIBRARY_ROOT=$(Join-Path $PWD '.tmp/standard-library')"
-      - name: Prepare Desktop 0.31 for workflow-scoped execution checks
-        shell: pwsh
-        run: |
-          $currentSdk = Join-Path $env:RUNNER_TEMP 'hmb-desktop-031'
-          python -m venv $currentSdk
-          if ($LASTEXITCODE -ne 0) { throw 'Could not create the Desktop 0.31 environment.' }
-          $currentPython = Join-Path $currentSdk 'Scripts/python.exe'
-          & $currentPython -m pip install "griptape-nodes==0.106.0" "griptape-nodes-engine==0.113.0" "griptape==1.13.0" "Pillow==13.0.0" "numpy==2.5.5" "dateparser==1.4.1"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install the Desktop 0.31 SDK.' }
-          Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_CURRENT_DESKTOP_PYTHON=$currentPython"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_REVIEWED_STANDARD_DEPENDENCIES=$standardDependencies"
       - name: Install pinned media probe for real stream-copy regressions
         shell: pwsh
         run: |
@@ -264,7 +275,7 @@ jobs:
             node resources/tests/HMB_Widget_Selected_Wheel_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/wheel-$($editor.version).json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Check Windows Desktop 0.32.0 and 0.33.0 editors
+      - name: Check Windows Desktop 0.32.0 and 0.33.0 editors and prepare their engines
         shell: pwsh
         run: |
           $desktopProfiles = @(
@@ -275,9 +286,10 @@ jobs:
             $name = "ai.griptape.nodes.desktop-$($profile.desktop)-win-x64-stable-full.nupkg"
             $package = Join-Path $env:RUNNER_TEMP $name
             $fixtures = Join-Path $env:RUNNER_TEMP "editor-$($profile.editor)"
+            $engine = Join-Path $env:RUNNER_TEMP "hmb-reviewed-desktops/$($profile.desktop)"
             Invoke-WebRequest -Uri "https://downloads.griptapenodes.com/stable/$name" -OutFile $package -MaximumRetryCount 2
             if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ine $profile.sha) { throw "Desktop $($profile.desktop) package hash mismatch." }
-            python .github/scripts/prepare_editor_fixture.py $package $fixtures $profile.editor $profile.bundle
+            python .github/scripts/prepare_editor_fixture.py $package $fixtures $profile.editor $profile.bundle --engine-output $engine
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $env:HMB_STOCK_EDITOR_0130_SOURCE = Join-Path $fixtures "assets/$($profile.bundle)"
             $env:HMB_HEADER_0130_CANDIDATE = Join-Path $fixtures 'overlay.js'
@@ -299,6 +311,8 @@ jobs:
         shell: pwsh
         env:
           HMB_IMAGE_PROJECTS_ROOT: ${{ github.workspace }}
+          HMB_REVIEWED_DESKTOP_ROOT: ${{ runner.temp }}/hmb-reviewed-desktops
+          HMB_REVIEWED_STANDARD_LIBRARY_ROOT: ${{ github.workspace }}/.tmp/standard-library-reviewed
         run: python tools/audit_regression_coverage.py --run python --report "${{ runner.temp }}/hmb-coverage/python.json"
       - name: Verify current engine Pillow major without changing the minimum-version suite
         shell: pwsh

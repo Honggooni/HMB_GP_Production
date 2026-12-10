@@ -54,10 +54,15 @@ def is_detached(node: Any) -> bool:
 def uses_native_controls(node: Any) -> bool:
     if is_detached(node):
         return True
-    from griptape_nodes.retained_mode import engine as sdk_engine
+    try:
+        from griptape_nodes.retained_mode import engine as sdk_engine
+    except ImportError:
+        return False
 
-    return (getattr(sdk_engine, "has_current_engine", lambda: False)()
-            and getattr(sdk_engine.current_engine(), "_hmb_basic_editor", False) is True)
+    has_current_engine = getattr(sdk_engine, "has_current_engine", None)
+    if not callable(has_current_engine) or not has_current_engine():
+        return False
+    return getattr(sdk_engine.current_engine(), "_hmb_basic_editor", False) is True
 
 
 def _kind(node: Any) -> str:

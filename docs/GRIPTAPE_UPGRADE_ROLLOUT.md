@@ -34,9 +34,23 @@ Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 �
 
 Team은 Windows 관리자 정책으로 Griptape 업데이트를 보류한다. Local에서 검증한 HMB 버전 하나를 기존 Griptape와 배포 대상 Griptape에서 각각 검사한다. 이전 Griptape에서는 라이브러리만 갱신한 뒤 저장본과 연결을 연다. 새 Griptape에서는 해당 버전에서 HMB 라이브러리를 적용해 동일한 저장본을 연다. Team이 적용하는 Griptape 상한은 Local이 이 검사를 완료하고 승인 기록에 넣은 정확한 Desktop 버전이다. Team 적용 시 공식 설치 패키지와 HMB Git 커밋을 승인 기록에 맞춰 대조한다.
 
-Team v1.0.59의 조합은 Desktop 0.32.0과 0.33.0이다. Desktop 0.32.0에서 Team 라이브러리가 먼저 갱신된 뒤, 업데이트를 보류해 둔 PC는 `tools/Set-GriptapeUpdateHold.ps1 -AllowReviewedUpgrade`를 실행해 0.33.0 공식 알림을 열 수 있다. 관리자가 설정한 보류 정책은 관리자 권한에서 변경한다. 도구는 설치된 main 커밋의 배포 감사가 통과했고 공식 Stable에서 검증한 0.33.0이 최신일 때 보류를 해제한다. 후속 버전 배포를 기다릴 때는 업데이트 보류를 다시 적용한다. 공식 목록이 지나간 버전은 관리 업데이트에 승인된 패키지를 지정해 적용한다.
+### Team PC 설정과 업데이트
 
-팀원 PC의 관리 업데이트는 `tools/hmb_team_managed_update.py`에 Local 승인 기록과 승인 SHA-256, Team 릴리스 매니페스트, 설치된 HMB·Standard 폴더를 전달해 실행한다. `--desktop-package`를 생략하면 승인된 현재 Desktop을 유지하고 HMB만 갱신한다. 지정하면 승인 상한과 해시가 일치하는 공식 패키지를 적용한다. 관리 업데이트 도중 실패하면 이번 적용이 시작되기 전 설치로 복구한다.
+Team v1.0.59의 Desktop 조합은 0.32.0과 0.33.0이다. 팀 PC 관리자는 첫 실행 전에 `tools/Set-GriptapeUpdateHold.ps1`을 관리자 권한으로 실행한다. 이 스크립트는 Griptape의 컴퓨터 정책을 적용해 이후 버전의 공식 자동 업데이트도 계속 보류하고, 현재 Windows 사용자에게 이미 내려받은 대기 패키지를 시작 캐시 밖에 보관한다. 관리자와 작업자가 다른 Windows 계정을 사용하면, 실제 작업자가 Griptape를 열기 전에 아래 명령으로 자신의 캐시를 확인한다. Local 검증 PC에는 Team 정책을 적용하지 않는다.
+
+```powershell
+python tools/hmb_team_managed_update.py --quarantine-pending-desktop
+```
+
+Griptape 안에서 Git Update로 HMB부터 갱신한 팀원은 작업을 저장하고 Desktop을 완전히 종료한 뒤, 팀에서 받은 승인 파일·SHA-256·Team 매니페스트로 설치 확인창을 연다. 같은 명령을 팀 전용 바로가기에 등록해 사용할 수 있다. Desktop 설치 트리 외부의 Python을 사용한다.
+
+```powershell
+python tools/hmb_team_managed_update.py --offer-desktop-upgrade --approval <승인파일> --approval-sha256 <승인SHA256> --team-manifest <Team매니페스트>
+```
+
+`--offer-after-hmb-update`는 관리 업데이트로 HMB를 먼저 설치하고 성공한 뒤 같은 확인창을 연다. 도구는 설치된 HMB 파일과 승인된 Git 커밋, `main`에 푸시된 해당 커밋의 배포 감사 성공, Standard 및 Desktop 호환성을 확인한다. 팀원이 설치를 선택하면 승인된 공식 Stable 패키지의 지정 버전만 다운로드하고 SHA-256을 확인한 뒤 관리 설치를 실행한다. 공식 업데이트 보류는 설치 후에도 유지한다. Griptape의 Git Update는 이미 실행 중인 공식 Desktop 배너나 Windows 정책을 바꾸지 않는다. 정책이 아직 없는 팀 PC는 관리자 설정부터 적용한다.
+
+팀 PC의 기본 관리 업데이트는 승인된 현재 Desktop을 유지하고 HMB만 갱신한다. 공식 패키지를 이미 보관한 경우 `--desktop-package <패키지>`를 사용한다. 먼저 같은 HMB 설치·감사를 확인하고, 팀원이 동의하면 승인된 버전과 해시가 일치하는 패키지를 적용한다. 관리 설치 도중 실패하면 이번 적용이 시작되기 전 설치로 복구한다.
 
 Team 관리 업데이트는 Git 파일을 검증한 뒤 HMB의 사용자 설정 등록도 확인한다. 승인된 HMB 파일이 이미 설치돼 있고 시작 등록만 빠졌다면, Desktop을 종료하고 같은 인수에 `--repair-registration`을 추가한다. 이 모드는 설치 파일의 해시를 검증해 등록을 복원하며 Desktop, 대기 업데이트, Git 작업 트리와 저장본을 유지한다. 오래된 HMB 파일이 설치돼 있다면 승인 커밋을 확보한 뒤 일반 관리 업데이트를 사용한다. 의도적으로 비활성화한 설정이나 다른 HMB 경로는 기존 값을 보존하고 오류를 표시한다.
 

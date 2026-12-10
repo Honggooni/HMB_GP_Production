@@ -247,11 +247,7 @@ async def exercise(engine, phase, out):
                         assert "cancelled for this shot" in outcome["details"].casefold(), observation
                     elif "waiting" in name:
                         assert outcome["routing_mode"] == "waiting" and outcome["mode"] == "only", observation
-                        if concurrent:
-                            assert outcome["status"] == "skipped" and outcome["details"].startswith("SKIPPED:"), observation
-                            assert "프로젝트와 CGT 샷을 선택하세요." in outcome["details"], observation
-                        else:
-                            assert outcome["details"] == t.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED, observation
+                        assert outcome["details"] == t.PRODUCTION_SHOT_CATALOG_WAITING, observation
                     else:
                         assert outcome["status"] == "skipped" and outcome["details"].startswith("SKIPPED:"), observation
                         reason = ("execution_expires_after" if "model_option" in name

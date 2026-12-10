@@ -389,8 +389,9 @@ class NativeEditorCoordinator(unittest.TestCase):
     def test_embedded_release_pairs_are_current_only_after_matching_cli_and_disk_readback(self):
         release=self.copy_release_support()
         adapter=runpy.run_path(str(ROOT/'tools/restore_rodong_local_editor.py'))
-        # The historical approved overlays keep their own entry and bundle pair.
-        expected = (
+        prior_1330 = ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
+                      '5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb')
+        historical = (
             ('EDITOR_1300', '4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7',
              '264d321cc609569da6ee379bb5ec5421f8d477dee761ef00c7a5489058ef03ff'),
             ('EDITOR_1302', '40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3',
@@ -401,19 +402,28 @@ class NativeEditorCoordinator(unittest.TestCase):
              '6ac6fc46972d7868266589bd024db1794bc24d4e9997a515ba0372e2de09a954'),
             ('EDITOR_1320', '7e371d960aed78e9b3e48887cba91bed151020a26f944ad69e3dd452f30cbd7c',
              'efdecee94766f9f56cc0ba82ae0a59e863602cc91b15758b641ec7f4627ab60a'),
-            ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
-             '5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb'),
+            prior_1330,
             ('EDITOR_1300', 'c4cf14d382c2e3a4aec68fc52c5de6663d18d0bd3c3d2134f88f5131c0ab07a9',
-             adapter['EDITOR_1300'].overlay_digest),
+             'f33a4447356bc7dfd495075e2a18c062c56b8a3cbc3e94c440cb8b9cb4f1755a'),
             ('EDITOR_1302', '81ebe613efce50b66a90d7553ffbf9e2c3c42dbbfc0c3c7f263b0ab249980b03',
-             adapter['EDITOR_1302'].overlay_digest),
+             '311be89fe9c504a54f121f212050280c94f1dbdabbf5f2756ebf6c29682b38e6'),
             ('EDITOR_1303', 'fc50ca36002a5a9236aa3d4895ab82c1efd0b1a2dcbb291ae996c1f3e1417299',
-             adapter['EDITOR_1303'].overlay_digest),
+             '82077ecd496bcb4bb7fb49d5c4fb013819054a377dbf2463da2bd0545b91a3a5'),
             ('EDITOR_1320', '066816a83f936bc0c8945b63c90b931a873abaa3875c69bde49b08d4de1047f5',
-             adapter['EDITOR_1320'].overlay_digest),
+             '8e2db249dd42a2428e77e8521390f435b5401cd8510ee61e8996066c647b0c4a'),
             ('EDITOR_1330', 'da9a8c9423bd49063f0c6fadd0dfc5483eedfd9d2ed2d8cbe8400017052365e7',
-             adapter['EDITOR_1330'].overlay_digest),
+             '365b0f77090e8112d1696bfc66996162bb3a0ffc91bc7835f1f08de41869bae9'),
         )
+        current_entry_sha256 = {
+            'EDITOR_1300': 'c71235a0557e28e9638dc560119026be038e9d1dadc433d2af2bd7d1efe09239',
+            'EDITOR_1302': '4fabaaa5541ff52aa8596dbd76d796a1c08dbd133a1045d83130c9ac081dc986',
+            'EDITOR_1303': 'b627d00959d56108167e155a40aea21b28aed6af115d48fbde7d2a07242eede1',
+            'EDITOR_1320': '79e53aa9d07cca95d01f9b072fa2e17c17d329014253a4c3a9d8095754071973',
+            'EDITOR_1330': '05289844681c377496c2581a936694578b8051be35247af998421f7a248de2ba',
+            'EDITOR_1350': '757e028ff83f76d0b674c6b91dcf2c8815c83fcebf82305ecdf4afebb456086e',
+        }
+        expected = historical + tuple((name, entry, adapter[name].overlay_digest)
+                                      for name, entry in current_entry_sha256.items())
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
             {(entry, overlay) for _, entry, overlay in expected})
         child=self.child_function()
@@ -449,7 +459,7 @@ class NativeEditorCoordinator(unittest.TestCase):
                     self.assertEqual(self.run_coordinator()['status'],'current')
             old_pair=('2fa27383826cec99c81d4784643aa658d5ab797821cd7410ab84406540c7a586',
                 '6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f')
-            _, prior_entry, prior_overlay = expected[5]
+            _, prior_entry, prior_overlay = prior_1330
             for html,js in (old_pair,(old_pair[0],overlay),(entry,old_pair[1]),
                             (prior_entry,overlay),(entry,prior_overlay)):
                 self.runtime=(target,html,js)

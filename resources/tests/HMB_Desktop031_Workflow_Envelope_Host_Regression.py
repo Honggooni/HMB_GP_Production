@@ -583,10 +583,10 @@ async def exercise(engine, patches):
             assert allowed.succeeded(), (name, allowed.result_details)
             assert engine.current_workflow_or_none() is caller
         with engine.bind_workflow(engine.open_workflows.get(a)):
-            denied = await send(ResolveNodeRequest(node_name=name), b)
-            assert not denied.succeeded() and "HMB_CONNECTION_DETACHED" in str(denied.result_details)
+            native = await send(ResolveNodeRequest(node_name=name), b)
+            assert native.succeeded(), (name, native.result_details)
             assert engine.current_workflow().workflow_id == a
-    assert calls == [(name, a) for name in run_names], calls
+    assert calls == [(name, workflow) for name in run_names for workflow in (a, b)], calls
     missing = await send(ResolveNodeRequest(node_name="No such node"), a)
     assert not missing.succeeded() and "does not exist" in str(missing.result_details)
     closed = await send(ResolveNodeRequest(node_name=run_names[0]), "not-an-open-workflow")
@@ -617,8 +617,11 @@ async def exercise(engine, patches):
     native = engine.node_manager.get_node_by_name_in(engine.open_workflows.get(a), "Native Agent")
     assert type(native) is native_cls
     assert list(agent._model_access.model_choices) == list(native._model_access.model_choices)
-    for key in ("model", "model_provider"):
-        assert agent.get_parameter_value(key) == native.get_parameter_value(key)
+    assert agent.get_parameter_value("model_provider") == native.get_parameter_value("model_provider")
+    for instance, agent_cls in ((agent, pinned), (native, native_cls)):
+        expected = sys.modules[agent_cls.__module__].DEFAULT_MODEL
+        selected = instance.get_parameter_value("model")
+        assert selected == expected, (agent_cls.__module__, selected, expected)
     generator = nodes["HMBSeedanceGeneration"]
     edge = {"source_node_name": native.name, "source_parameter_name": "output",
             "target_node_name": generator.name, "target_parameter_name": "prompt"}

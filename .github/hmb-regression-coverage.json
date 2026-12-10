@@ -7,14 +7,14 @@
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_Seedance_Standalone_Host_Regression.py",
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_Broker_Transport_Isolation_Regression.py",
@@ -40,7 +40,7 @@
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_VideoPicker_Selected_Probe_Regression.py",
@@ -322,7 +322,7 @@
       "name": "HMB_Connected_Deletion_Guard_Host_Regression.py",
       "mode": "ci",
       "coverage": "installed_sdk",
-      "sdk": "desktop_031",
+      "sdk": "reviewed_desktop",
       "required": true
     },
     {
@@ -438,7 +438,7 @@
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_Seedance_Native_Local_Preview_Replay_Host_Regression.py",
@@ -656,7 +656,7 @@
       "name": "HMB_Seedance_BytePlus_Token_Host_Regression.py",
       "mode": "ci",
       "coverage": "installed_sdk",
-      "sdk": "desktop_031",
+      "sdk": "reviewed_desktop",
       "required": true
     },
     {
@@ -2125,7 +2125,7 @@
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_Regression_Coverage_Inventory_Regression.py",
@@ -2430,7 +2430,7 @@
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_VideoPicker_Blender_Cross_Shot_Mask_Regression.py",
@@ -3455,7 +3455,7 @@
       "mode": "ci",
       "coverage": "installed_sdk",
       "required": true,
-      "sdk": "desktop_031"
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_Workflow_Standalone_Legacy_Host_Regression.py",

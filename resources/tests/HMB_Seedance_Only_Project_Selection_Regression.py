@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 import sys
 import threading
-import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -78,24 +77,6 @@ class OnlyProjectOpener(transport_fixture.RouteOpener):
 
     def open(self, request, timeout):
         parsed = urlsplit(request.full_url)
-        if (request.get_method() == "GET" and parsed.path.startswith("/api/v1/reviews/tasks/")
-                and parsed.path.endswith("/draft-final")):
-            assert parsed.query == "resolution=1080p"
-            assert request.data is None
-            assert request.get_header("Authorization") == "Bearer " + transport_fixture.SYNTHETIC_TOKEN
-            source_id = parsed.path.split("/")[-2]
-            self.calls.append({"method": "GET", "path": parsed.path,
-                               "body": None, "idempotency_key": ""})
-            now = int(time.time())
-            state = {"schema": "hmb-review-draft-final-v1", "state_schema": "hmb-draft-final-state-v1",
-                "source_task_id": source_id, "state": "available", "is_draft": True, "eligible": True,
-                "consumed": False, "checked_at": now, "expires_at": now + 604800,
-                "owner_user_id": 1, "idempotency_key": t._seedance_draft_final_request_id(source_id),
-                "child_task_id": None, "child_status": None, **base.PROJECT}
-            response = io.BytesIO(json.dumps(state).encode())
-            response.status = 200
-            response.geturl = lambda: request.full_url
-            return response
         if request.get_method() == "GET" and parsed.path == REVIEW_CAPABILITIES_PATH:
             assert not parsed.query
             assert request.data is None
@@ -606,10 +587,13 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                 self.assertEqual(node.transport.project_capability_calls, 0)
                 self.assertEqual(len(node.saved), 1)
                 if operation == "final":
+                    self.assertIn(f"/api/v1/reviews/tasks/{base.JOB}/draft-final?resolution=both",
+                                  node.transport.state_paths)
                     self.assertEqual(len(node.bridge.posts), 1)
                     self.assertEqual({key: node.bridge.posts[0][key] for key in base.PROJECT}, base.PROJECT)
                     self.assertNotIn("project_selection_schema", node.bridge.posts[0])
                 else:
+                    self.assertEqual(node.transport.state_paths, [])
                     self.assertEqual(node.bridge.posts, [])
                     self.assertTrue(node.saved[0][1].endswith("original-draft.mov"))
 

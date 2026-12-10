@@ -19,8 +19,8 @@ Team **v1.0.59**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB �
 
 ## 팀원용 최초 설치
 
-1. Griptape Desktop 0.32.0 또는 0.33.0과 Standard 라이브러리를 준비합니다. Desktop 0.32.0은 Editor 0.133.0을, Desktop 0.33.0은 Editor 0.135.0을 사용합니다.
-2. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
+1. 팀 PC 관리자는 Griptape Desktop을 열기 전에 `tools/Set-GriptapeUpdateHold.ps1`을 실행합니다. 이미 내려받은 대기 패키지는 시작 캐시 밖에 보관합니다. [팀 PC 설정](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)
+2. Griptape Desktop 0.32.0 또는 0.33.0과 Standard 라이브러리를 준비합니다. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
 3. 재시작 후 통합 헤더, 연결 관리, 로동마트 및 ‘로동 작업 계속’ 이미지가 표시되는지 확인합니다. 운영 서버를 사용하는 기능에는 팀원 본인의 인증이 필요합니다.
 
 ## 팀 PC 업데이트 안내
@@ -29,10 +29,8 @@ Team **v1.0.59**는 Griptape Desktop **0.32.0과 0.33.0**을 지원하는 HMB �
 
 Team 업데이트는 Git으로 배포합니다. GitHub Releases의 기존 v1.0.31은 마지막 Runtime ZIP입니다.
 
-팀 PC에 Desktop 업데이트 보류가 적용된 경우 다음 순서로 0.33.0을 엽니다.
+팀 PC는 Griptape의 공식 자동 업데이트를 계속 보류합니다. Team v1.0.59가 설치되고 해당 `main` 커밋의 배포 감사가 통과하면 HMB 업데이트 도구가 검증된 공식 Desktop 0.33.0을 제안합니다. 설치 확인을 누르면 해당 패키지만 다운로드하고 SHA-256을 대조해 설치합니다.
 
-1. HMB Git 라이브러리를 Team v1.0.59까지 갱신하고 작업을 저장한 뒤 Griptape를 완전히 종료합니다.
-2. 관리자는 `tools/Set-GriptapeUpdateHold.ps1 -AllowReviewedUpgrade`를 실행합니다. 이 명령은 설치된 Team 커밋과 공식 Stable 0.33.0 패키지의 지문을 확인합니다. [업데이트 설정 도구](tools/Set-GriptapeUpdateHold.ps1)
-3. 팀원은 Griptape를 열고 0.33.0 알림의 **Download & Restart**를 사용합니다. 업데이트 후 로동마트와 워크플로가 열리는지 확인합니다.
+Git Update로 먼저 갱신한 팀원은 `--offer-desktop-upgrade`로 설치 확인창을 엽니다. 관리 업데이트로 갱신할 때는 `--offer-after-hmb-update`를 사용하면 HMB 적용 직후 확인창을 엽니다. Local 검증 PC는 기존 Griptape 공식 업데이트를 사용합니다.
 
 자세한 배포 절차와 확인 범위는 [Griptape Desktop 업데이트 검증](docs/GRIPTAPE_UPGRADE_ROLLOUT.md)에 있습니다.
