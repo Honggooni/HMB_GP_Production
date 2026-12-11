@@ -345,6 +345,14 @@ const soundNativeRow = '.react-flow__node:not([data-hmb-native-icon-layout],[dat
   + `:has([data-parameter-name="HMB_SOUND_UI_STATE"] ${soundExpandedFrame})`
   + `:has(~ ${soundNativeSpacer} + ${soundNativeMeasurer})`;
 
+// The compact host sizing rule examines ancestors. Keep it outside the active
+// document while expanded so unrelated nodes do not match it during modal focus changes.
+const soundCompactFrameStyle = `
+[data-hmb-sound-frame][data-sound-view=compact],
+.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]):has([data-hmb-sound-frame][data-sound-view=compact]),
+.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]) :has([data-hmb-sound-frame][data-sound-view=compact]){height:auto!important;min-height:0!important;max-height:none!important}
+`;
+
 const style = `
 /* Give the expanded sound panel the height reserved by the native spacer. */
 ${soundNativeRow}{flex:1 1 auto!important;min-height:0}
@@ -375,9 +383,6 @@ ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:
 .hmb-sound[data-sound-view=compact]{height:auto;min-height:0}
 .hmb-sound[data-sound-view=compact] .hs-main{display:none}
 .hmb-sound[data-sound-view=compact] .hs-shot-stack{max-height:min(390px,48vh);padding-top:8px}
-[data-hmb-sound-frame][data-sound-view=compact],
-.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]):has([data-hmb-sound-frame][data-sound-view=compact]),
-.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]) :has([data-hmb-sound-frame][data-sound-view=compact]){height:auto!important;min-height:0!important;max-height:none!important}
 .hmb-sound .hs-shot-head [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}.hmb-sound .hs-shot-head [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
 `;
 function renderSoundResults(state, ui, active, selected, busy) {
@@ -451,7 +456,14 @@ function hmbSoundImplementation(container, props = {}) {
     panel?.classList.toggle("nodrag",!ui.nativeHeader);
     container.classList.toggle("nodrag",!ui.nativeHeader);
   };
+  const compactSizing=doc.createElement("style");
+  compactSizing.textContent=soundCompactFrameStyle;
   const applyView=()=>{
+    if(ui.compact){
+      if(compactSizing.parentNode!==container)container.appendChild(compactSizing);
+    }else if(compactSizing.parentNode){
+      compactSizing.remove();
+    }
     const view=ui.compact?"compact":"expanded";
     frame.dataset.soundView=view;
     root()?.setAttribute("data-sound-view",view);

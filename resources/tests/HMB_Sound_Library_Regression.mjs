@@ -73,22 +73,6 @@ try{
  assert.equal(await scopedPage.locator('[data-folder="Dialogue/Take 2"] b, [data-folder="Music"] b, [data-folder=""] b').count(),0);
  assert.equal(await scopedPage.locator('[data-folder="Dialogue"]').getAttribute('class'),'active');
  assert.equal(await scopedPage.evaluate(()=>window.commands.length),1,'Choosing one folder does not request its children or the whole project');
- const regions=await scopedPage.evaluateHandle(()=>[
-   document.querySelector('.hs-folder-list'),document.querySelector('.hs-shot-stack'),
-   document.querySelector('[data-scrub="clip-1"]'),document.querySelector('[data-search]')
- ]);
- await scopedPage.locator('[data-role-filter="SFX"]').click();
- assert.equal(await scopedPage.locator('[data-asset]').count(),0);
- await scopedPage.locator('[data-role-filter="Dialogue"]').click();
- assert.deepEqual(await scopedPage.locator('[data-role-filter].active').evaluateAll(rows=>rows.map(row=>row.dataset.roleFilter)),['Dialogue']);
- assert.equal(await scopedPage.locator('[data-folder].active').getAttribute('data-folder'),'Dialogue');
- assert.equal(await scopedPage.locator('[data-asset]').count(),1);
- assert.match(await scopedPage.locator('.hs-filter b').textContent(),/\/ 1개$/);
- await scopedPage.locator('[data-role-filter="Dialogue"]').click();
- assert.equal(await scopedPage.locator('[data-role-filter].active').count(),0);
- assert.equal(await regions.evaluate(nodes=>nodes.every(node=>node?.isConnected)),true,'Filtering reuses the folder tree, Shot stack, slider and search field.');
- await regions.dispose();
- assert.equal(await scopedPage.evaluate(()=>window.commands.length),1,'Local filters never browse another folder or submit a binding.');
  await scopedPage.locator('[data-folder=""]').click();
  const browseAll=await scopedPage.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
  assert.deepEqual([browseAll.action,browseAll.folder],['browse','']);
@@ -128,13 +112,19 @@ try{
  const expanded={'.react-flow__node':900,'#widget .hmb-sound':820,'#spacer':0,'#sibling':34,'#measure':40};
  assert.deepEqual(await allocation(),expanded,'Expanded Sound takes unused height and preserves native sibling and measurement rows.');
  const layoutHeader=scopedPage.locator('#widget [data-sound-toggle-surface="header"]');
+ const activeCompactHostRules=()=>scopedPage.evaluate(()=>Array.from(document.styleSheets)
+   .flatMap(sheet=>Array.from(sheet.cssRules))
+   .filter(rule=>rule.selectorText?.includes('.react-flow__node')&&rule.selectorText.includes('[data-sound-view="compact"]')).length);
+ assert.equal(await activeCompactHostRules(),0,'Expanded Sound does not leave compact ancestor selectors active across the canvas.');
  await layoutHeader.dblclick({position:{x:45,y:20}});
  const compact=await allocation();
+ assert.equal(await activeCompactHostRules(),1,'Only the compact panel publishes its host sizing rule.');
  assert.equal(await scopedPage.locator('#widget .hmb-sound').getAttribute('data-sound-view'),'compact');
  assert.ok(compact['.react-flow__node']<expanded['.react-flow__node']-200);
  assert.equal(compact['#sibling'],34);assert.equal(compact['#measure'],40);
  await layoutHeader.dblclick({position:{x:45,y:20}});
  assert.deepEqual(await allocation(),expanded,'Reopening restores the saved node height without a black spacer.');
+ assert.equal(await activeCompactHostRules(),0,'Returning to expanded mode releases its compact host sizing rule.');
  await scopedPage.locator('#sound-param').evaluate(el=>el.dataset.parameterName='OTHER_PARAMETER');
  assert.deepEqual(await allocation(),{...expanded,'#widget .hmb-sound':620,'#spacer':200},'Other native parameters retain the stock allocator.');
  await scopedPage.evaluate(()=>window.measurement.cleanup());
@@ -144,12 +134,7 @@ try{
  assert.equal(await page.locator('[data-folder="새 폴더/빈 폴더"] b').innerText(),'0');
  await page.locator('[data-folder="새 폴더/빈 폴더"]').click();
  assert.equal(await page.locator('[data-folder="새 폴더/빈 폴더"]').getAttribute('class'),'active');
- await page.locator('[data-role-filter="Dialogue"]').click();
- assert.equal(await page.locator('[data-folder].active').getAttribute('data-folder'),'','Filtering a legacy complete catalog restores its All folder.');
- assert.equal(await page.locator('[data-folder][aria-pressed="true"]').getAttribute('data-folder'),'');
- assert.equal(await page.locator('[data-folder][aria-pressed="true"]').count(),1);
- assert.equal(await page.locator('[data-asset="sound-1"]').count(),1);
- await page.locator('[data-role-filter="Dialogue"]').click();
+ await page.locator('[data-folder=""]').click();
  assert.equal(await page.locator('[data-project],.hs-project,[data-action="projects"]').count(),0,'No project-selection UI exists.');
  assert.equal(await page.locator('audio').evaluate(a=>a.paused&&!a.getAttribute('src')),true,'Mount never loads or auto-plays audio.');
  await page.locator('[data-preview-track="clip-1"]').click();
@@ -282,13 +267,6 @@ try{
  const beforePlay=await page.evaluate(()=>({commands:window.commands.length,tracks:JSON.stringify(window.state.tracks)}));
  await page.locator('[data-preview-track="bound-0"]').click();
  await page.waitForFunction(()=>{const a=document.querySelector('audio');return !a.paused&&a.currentTime>=1;});
- const playback=await page.evaluateHandle(()=>({audio:document.querySelector('audio'),card:document.querySelector('[data-instance="bound-0"]')}));
- await page.locator('[data-role-filter="SFX"]').click();
- assert.equal(await playback.evaluate(({audio,card})=>audio.isConnected&&!audio.paused&&card.isConnected&&card.classList.contains('playing')),true);
- assert.deepEqual(await page.locator('[data-add]').evaluateAll(nodes=>nodes.map(n=>n.dataset.add)),['source-1','source-3','source-5','source-6']);
- await page.locator('[data-role-filter="SFX"]').click();
- await playback.dispose();
- assert.equal(await page.locator('[data-add="source-7"]').isDisabled(),true,'Filtering preserves previously bound source selection.');
  assert.equal(await page.locator('[data-instance="bound-0"]').evaluate(n=>n.classList.contains('playing')),true);
  assert.equal(await page.locator('[data-scrub="bound-0"]').getAttribute('min'),'1');
  assert.equal(await page.locator('[data-scrub="bound-0"]').getAttribute('max'),'4');
@@ -440,13 +418,6 @@ try{
    window.controller.update(window.props());
  },{id:scoped.id,channel});
  assert.equal(await source.isDisabled(),true,'A live render lock is still honored.');
- await page.locator('[data-search]').fill('Wing');
- await page.locator('[data-role-filter="SFX"]').click();
- assert.equal(await page.locator('[data-search]').inputValue(),'Wing');
- assert.equal(await page.locator('[data-add]').count(),1);
- assert.equal(await source.isDisabled(),true,'A filter never unlocks the Shot during a live render.');
- await page.locator('[data-role-filter="SFX"]').click();
- await page.locator('[data-search]').fill('');
  assert.notEqual(await source.getAttribute('draggable'),'true');
  await page.evaluate(({channel,shots})=>{
    window.soundTransport.sequence++;

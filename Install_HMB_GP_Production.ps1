@@ -335,8 +335,8 @@ if ($records.Count -ne [int]$manifest.file_count) {
 }
 if (
     [int]$manifest.install_file_count -ne 131 -or
-    [int]$manifest.distribution_file_count -ne 25 -or
-    $records.Count -ne 156
+    [int]$manifest.distribution_file_count -ne 22 -or
+    $records.Count -ne 153
 ) {
     throw 'HMB release manifest install/distribution boundary mismatch.'
 }
@@ -389,9 +389,6 @@ $expectedDistributionOnlyMembers = @(
     'SBOM.spdx.json',
     'tools\hmb_color_lut_native_header_patch.py',
     'tools\hmb_native_semantic_adapter.py',
-    'tools\hmb_rodong_mart_local.py',
-    'tools\hmb_rodong_mart_bridge.py',
-    'tools\Open-HMB-Rodong-Mart.cmd',
     'resources\editor\hmb-color-lut-native-header.js',
     'resources\editor\hmb-shot-basket.js',
     'resources\editor\hmb-rodong-mart-launcher.webp',

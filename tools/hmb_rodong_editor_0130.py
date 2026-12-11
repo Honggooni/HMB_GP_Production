@@ -572,18 +572,31 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "hmb130GuardRemovals(hmbSet.toArray(),r.current,changes=>hmbApply(new hmbSet.constructor(changes)))},t[2]=h,t[3]=m,t[4]=_")
     source = integrate_header_0133(source, replace_once, editor_1350=editor_1350)
 
+    # A connected editor may keep the old Workflows dialog open until the new
+    # engine finishes restoring tabs. Let the stock empty-workspace decision
+    # authorize the welcome each time, including after reconnecting.
     patch("{isOpen:g,close:_,open:v}=q$(),{isOpen:y,close:b,activeTab:x}",
-          "{isOpen:g,close:_,open:v}=q$(),hmbMart=hmbUseMartStartup(v,l,g,n,_),{isOpen:y,close:b,activeTab:x}")
+          "{isOpen:g,close:_,open:v}=q$(),[hmbEmpty,hmbSetEmpty]=Y.useState(!1),"
+          "hmbReady=hmbEmpty&&!n&&!a&&!o&&!s&&l===`connected`,"
+          "hmbMart=hmbUseMartStartup(v,l,g&&hmbReady,n,_),"
+          "hmbShowMart=hmbMart.visible&&(hmbMart.entering||hmbMart.awaitingWorkflow||hmbReady),"
+          "{isOpen:y,close:b,activeTab:x}")
+    patch("let{workflowToOpen:e,isOpeningWorkflow:t,isRestoringWorkflow:r}=oO.getState();n||e||t||r||l!==`connected`||h.startsWith",
+          "let{workflowToOpen:e,isOpeningWorkflow:t,isRestoringWorkflow:r}=oO.getState();"
+          "if(n||e||t||r||l!==`connected`){"
+          "if(hmbEmpty&&g&&hmbMart.visible&&!hmbMart.entering&&!hmbMart.awaitingWorkflow)_();"
+          "hmbSetEmpty(!1);return}h.startsWith")
+    patch("||v()},[n,a,o,s,l,h,v])","||(hmbSetEmpty(!0),v())},[n,a,o,s,l,h,v])")
     patch("he=(0,Y.useCallback)(async()=>{try{let e=await H2(),n=q$.getState().lastPath",
           "he=(0,Y.useCallback)(async hmbBeforeOpen=>{try{let e=await H2(),n=q$.getState().lastPath")
     patch("await V2(t,e,i)}catch(e){console.error(`Failed to create workflow:`",
           "const created=await V2(t,e,i);if(typeof hmbBeforeOpen===`function`)hmbBeforeOpen(created.workflowName);"
           "return created.workflowName}catch(e){console.error(`Failed to create workflow:`")
     patch("(0,Z.jsxs)(W7t,{children:[r?(0,Z.jsx)(DKn,{}):null,",
-          "(0,Z.jsxs)(W7t,{children:[hmbMart.visible&&(hmbMart.entering||hmbMart.awaitingWorkflow||(!n&&l===`connected`))?"
+          "(0,Z.jsxs)(W7t,{children:[hmbShowMart?"
           "Z.jsx(hmbMartStartup,{onDismiss:hmbMart.dismiss,onEnter:()=>hmbMart.enter(he)}):null,r?(0,Z.jsx)(DKn,{}):null,")
     patch("g?(0,Z.jsx)(fHn,{onClose:_}):null",
-          "g&&!hmbMart.visible?(0,Z.jsx)(fHn,{onClose:_,onRodong:!n?hmbMart.reopen:void 0}):null")
+          "g&&!hmbShowMart&&!(hmbEmpty&&hmbMart.visible)?(0,Z.jsx)(fHn,{onClose:_,onRodong:hmbReady?hmbMart.reopen:void 0}):null")
     patch("function fHn({onClose:e}={})", "function fHn({onClose:e,onRodong:hmbOnRodong}={})")
     patch('(0,Z.jsx)(`div`,{className:`mb-4`,children:(0,Z.jsx)(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`})})',
           'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`}),'

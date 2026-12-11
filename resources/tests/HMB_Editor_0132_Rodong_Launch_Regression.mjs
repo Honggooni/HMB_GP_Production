@@ -29,6 +29,21 @@ function parentBridge(engineVersion) {
   window.calls=[];
   const workflow={workflow_id:'00000000-0000-4000-8000-000000000132',name:'workflow_1',display_name:'workflow_1',is_saved:false};
   let open=false;
+  // Hold the real editor's restore request until the test releases it.
+  let holdRestore=false;
+  const pendingRestore=[];
+  window.delayRestoredTab=()=>{open=true;holdRestore=true;};
+  window.releaseRestoredTab=()=>{
+    holdRestore=false;
+    for(const reply of pendingRestore.splice(0))reply();
+  };
+  window.fixtureConnect=connected=>{
+    const editor=document.querySelector('iframe').contentWindow;
+    editor.postMessage({type:'CONNECTION_STATE',isConnected:connected},origin);
+    editor.postMessage({type:'SESSION_STATE',sessionId:'fixture-session',connectionState:connected?'connected':'disconnected',
+      isBeating:connected,engineVersion,engineReady:connected,engineGeneration:1,engineRunId:'fixture-run',
+      engineOs:'windows',responseTopic:'fixture-response'},origin);
+  };
   let basketPending=false;
   function result(type,args) {
     switch(type) {
@@ -70,8 +85,10 @@ function parentBridge(engineVersion) {
       if(!req) return;
       const type=req.request_type, args=req.request??req.payload??{};
       calls.push({type,args,raw:req});
-      send({type:'WS_EVENT',subscriptionId:req.request_id,eventType:'RequestSuccess',data:result(type,args),
+      const reply=()=>send({type:'WS_EVENT',subscriptionId:req.request_id,eventType:'RequestSuccess',data:result(type,args),
         request:req,resultType:'success',openWorkflowId:req.open_workflow_id});
+      if(holdRestore && type==='ListOpenWorkflowsRequest')pendingRestore.push(reply);
+      else reply();
     }
   });
 }
@@ -139,10 +156,33 @@ try{
   assert.equal(prepared[0].raw.open_workflow_id,'00000000-0000-4000-8000-000000000132');
   assert.equal(prepared[0].args.payload.flow_name,'main');
   assert.equal(prepared[0].args.payload.workflow_name,'workflow_1');
+  if(profile.editor==='0133' || profile.editor==='0135'){
+    await page.reload();
+    await startup.waitFor();
+    await page.evaluate(()=>{window.delayRestoredTab();window.fixtureConnect(false);});
+    await startup.waitFor({state:'hidden'});
+    const initialLists=await page.evaluate(()=>calls.filter(c=>c.type==='ListOpenWorkflowsRequest').length);
+    await page.evaluate(()=>window.fixtureConnect(true));
+    await page.waitForFunction(seen=>calls.filter(c=>c.type==='ListOpenWorkflowsRequest').length>seen,initialLists);
+    await frame.locator('body').evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+    assert.equal(await startup.count(),0,'The previous welcome must stay closed while restored tabs are unknown.');
+    await page.evaluate(()=>window.releaseRestoredTab());
+    await frame.getByText('workflow_1',{exact:true}).first().waitFor();
+    assert.equal(await startup.count(),0);
+    const manager=frame.getByRole('heading',{name:'Workflows',exact:true});
+    assert.equal(await manager.isVisible(),false,'The restored workflow must stay visible.');
+    assert.equal(await page.evaluate(()=>calls.some(c=>c.type==='OpenWorkflowRequest'||
+      (c.type==='HMBShotBasketRequest' && c.args.action==='prepare'))),false);
+    await frame.getByText('File',{exact:true}).first().click();
+    await frame.getByRole('menuitem',{name:/^Open\.\.\./}).click();
+    await manager.waitFor();
+    assert.equal(await startup.count(),0,'An explicit Open on the restored tab opens the stock workflow manager.');
+  }
   assert.deepEqual(errors,[]);
   if(evidence)fs.writeFileSync(path.join(evidence,`rodong-launch-${profile.editor}.json`),JSON.stringify({
     passed:true,stock_sha256:stockHash,candidate_sha256:sha(overlayPath),
     surface:'Complete Desktop Editor in Chromium with an in-memory parent and engine',
+    reconnect_restore_checked:profile.editor==='0133'||profile.editor==='0135',
     stock_workflows_lacks_launcher:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
     open_workflow_requests:1,prepare_requests:1,prepare_workflow_id:prepared[0].raw.open_workflow_id,
     create_requests:1,accepted_pending_reached_cgt:true,

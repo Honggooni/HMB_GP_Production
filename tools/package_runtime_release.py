@@ -194,9 +194,6 @@ DISTRIBUTION_ONLY_FILES = (
     "SBOM.spdx.json",
     "tools/hmb_color_lut_native_header_patch.py",
     "tools/hmb_native_semantic_adapter.py",
-    "tools/hmb_rodong_mart_local.py",
-    "tools/hmb_rodong_mart_bridge.py",
-    "tools/Open-HMB-Rodong-Mart.cmd",
     "resources/editor/hmb-color-lut-native-header.js",
     "resources/editor/hmb-shot-basket.js",
     "resources/editor/hmb-rodong-mart-launcher.webp",
@@ -209,7 +206,6 @@ SOURCE_FILES = (*RUNTIME_INSTALL_FILES, *DISTRIBUTION_ONLY_FILES)
 CANONICAL_CRLF_SOURCE_FILES = {
     PurePosixPath("Install_HMB_GP_Production.ps1"),
     PurePosixPath("resources/editor/flow-window/Start-HmbFlowWindow.ps1"),
-    PurePosixPath("tools/Open-HMB-Rodong-Mart.cmd"),
 }
 CANONICAL_LF_SOURCE_FILES = {
     PurePosixPath(relative)
@@ -217,7 +213,7 @@ CANONICAL_LF_SOURCE_FILES = {
     if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 131 or len(DISTRIBUTION_ONLY_FILES) != 25:
+if len(RUNTIME_INSTALL_FILES) != 131 or len(DISTRIBUTION_ONLY_FILES) != 22:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
