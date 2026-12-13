@@ -29,7 +29,7 @@ def load_module(name, path):
 with mock.patch.dict(sys.modules, {"maya": types.ModuleType("maya"), "maya.cmds": types.ModuleType("maya.cmds")}):
     runner = load_module("hmb_geometry_budget_runner", ROOT / "resources/maya/HMB_Maya_Background_Preview.py")
 picker = load_module("hmb_geometry_budget_picker", ROOT / "HMBVideoPickerLibrary.py")
-LIMIT = 20_000_000
+LIMIT = 30_000_000
 LEVEL_TWO_QUADS = LIMIT // 16
 POLICY = "hmb_smooth_preview_geometry_budget_v1"
 ERROR = "smooth_preview_geometry_budget_exceeded"
