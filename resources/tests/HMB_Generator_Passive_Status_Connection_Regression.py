@@ -33,15 +33,15 @@ def observer_type():
     owner = next(row for row in tree.body if isinstance(row, ast.ClassDef)
                  and row.name == "HMBSeedanceGeneration")
     names = {"_draft_workflow_context", "_draft_final_server_snapshot", "_schedule_draft_final_status_sync",
-             "_refresh_draft_final_server_state"}
+             "_refresh_draft_final_server_state", "_watch_draft_final_changes"}
     methods = [deepcopy(row) for row in owner.body
                if isinstance(row, (ast.FunctionDef, ast.AsyncFunctionDef)) and row.name in names]
     assert len(methods) == len(names)
     constants = [deepcopy(row) for row in tree.body if isinstance(row, ast.Assign)
                  and any(isinstance(target, ast.Name) and target.id in
-                         {"_DRAFT_FINAL_HIDDEN_STATES", "_DRAFT_FINAL_STATUS_DISPLAY_SECONDS"}
+                         {"_DRAFT_FINAL_HIDDEN_STATES", "_DRAFT_FINAL_STATUS_DISPLAY_SECONDS", "_DRAFT_FINAL_WATCH_LEASE"}
                          for target in row.targets)]
-    assert len(constants) == 2
+    assert len(constants) == 3
     settled = deepcopy(next(row for row in tree.body if isinstance(row, ast.FunctionDef)
                             and row.name == "_draft_final_settled"))
     shell = deepcopy(owner)
@@ -153,6 +153,34 @@ class SavedDraftConnectionTests(unittest.IsolatedAsyncioTestCase):
         await self.start_observer("unknown")
         self.assertTrue(self.describe("Agent")["can_disconnect"])
         self.assertTrue(self.describe("Generator")["can_disconnect"])
+
+    async def test_pending_web_change_wait_is_passive_and_shared(self):
+        entered, finish = asyncio.Event(), asyncio.Event()
+        identity = self.observer._draft_final_status_identity(self.source)
+
+        async def read(_source):
+            value = {"state": "available", "revision": "a" * 64}
+            self.observer._hmb_draft_final_status_cache = {"identity": identity, "value": value}
+            return value
+
+        async def wait_change(source, scope, revision):
+            self.assertEqual((source, scope, revision), (self.source, identity, "a" * 64))
+            entered.set()
+            await finish.wait()
+            return None
+
+        self.observer._query_draft_final_server_state = read
+        self.observer._get_broker_bridge = lambda **kw: SimpleNamespace(wait_draft_final_change=wait_change)
+        self.assertTrue(self.observer._schedule_draft_final_status_sync(self.source, identity))
+        await asyncio.wait_for(entered.wait(), 2)
+        future = self.observer._hmb_draft_final_status_future
+        self.assertTrue(self.observer._schedule_draft_final_status_sync(self.source, identity))
+        self.assertIs(future, self.observer._hmb_draft_final_status_future)
+        self.assertFalse(future.done())
+        for name in self.nodes:
+            self.assertTrue(self.describe(name)["can_disconnect"])
+        finish.set()
+        await asyncio.wrap_future(future)
 
     async def test_actual_Final_dispatch_and_run_ownership_still_block_connected_peers(self):
         await self.start_observer()

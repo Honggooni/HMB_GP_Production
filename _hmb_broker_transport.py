@@ -1269,6 +1269,10 @@ class _HMBAIBrokerBridge:
                     raise
                 last_rejection = exc
                 _broker_note_native_interval_rejection()
+                # A web client may claim this Draft during cooldown. Require a
+                # fresh Final status check instead of replaying its create.
+                if getattr(request, "_hmb_draft_final", False):
+                    raise
                 pause = delay + AI_BROKER_INTERVAL_RETRY_MARGIN_SECONDS
                 if (attempt + 1 >= AI_BROKER_INTERVAL_RETRY_MAX_ATTEMPTS
                         or time.monotonic() - started + pause > AI_BROKER_INTERVAL_RETRY_MAX_SECONDS):
@@ -1353,6 +1357,8 @@ class _HMBAIBrokerBridge:
             headers=headers,
             method=method.upper(),
         )
+        if submission and path == "/api/v1/generate/video" and payload and payload.get("draft_job_id"):
+            request._hmb_draft_final = True  # Local only, including Stock envelopes.
         try:
             open_request = self._open_create_request if (submission and method.upper() == "POST"
                                                         and path == "/api/v1/generate/video") else self._opener.open

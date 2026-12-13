@@ -42,6 +42,96 @@ def expected_proof(content: bytes) -> str:
     return f"#hmb-v1={hashlib.sha256(content).hexdigest()}:{len(content)}"
 
 
+def check_saved_manual_reference_slots():
+    node = object.__new__(seedance.HMBSeedanceGeneration)
+    videos = {f"reference_video_{i}": f"saved-{i}.mp4" for i in range(1, 4)}
+    values = {
+        "model_id": seedance.SEEDANCE_2_5_MODEL_ID,
+        seedance.TASK_PARAMETER: seedance.TASK_REFERENCE_TO_VIDEO,
+        "first_frame": "old-first.png", "last_frame": "old-last.png", **videos,
+    }
+    lists = {"reference_images": [], seedance.VIDEO_REFERENCES_PARAMETER: [], "reference_audio": []}
+    node.get_parameter_value = values.get
+    node._draft_only_mode = lambda: True
+    node._get_list_input = lists.__getitem__
+    node._list_input_is_authoritative = lambda name: False
+    paths = node._selected_manual_reference_paths()
+    labels = node._selected_manual_reference_paths(slot_labels=True)
+    assert {labels[key]: path for key, path in paths.items()} == videos
+    values["reference_video_1"] = None
+    assert list(node._selected_manual_reference_paths(slot_labels=True).values()) == [
+        "reference_video_2", "reference_video_3",
+    ]
+    node._list_input_is_authoritative = lambda name: True
+    assert not node._selected_manual_reference_paths()
+    lists[seedance.VIDEO_REFERENCES_PARAMETER] = ["current.mp4"]
+    assert list(node._selected_manual_reference_paths().values()) == ["current.mp4"]
+    values[seedance.TASK_PARAMETER] = seedance.TASK_FIRST_LAST_FRAME
+    assert list(node._selected_manual_reference_paths().values()) == ["old-first.png", "old-last.png"]
+    values[seedance.TASK_PARAMETER] = seedance.TASK_TEXT_ONLY
+    assert not node._selected_manual_reference_paths()
+
+
+check_saved_manual_reference_slots()
+
+
+def check_only_kling_ignores_saved_seedance_service():
+    node = object.__new__(seedance.HMBSeedanceGeneration)
+    service = "local_video_upload_service"
+    values = {
+        seedance.TASK_PARAMETER: seedance.TASK_TEXT_ONLY, "prompt": "Only route fixture",
+        "resolution": "1080p", "duration": 5, "kling_audio_source": "stock",
+    }
+    node.get_parameter_value = values.get
+    node.set_parameter_value = mock.Mock(side_effect=AssertionError("Validation edited the saved node"))
+    node._synchronize_model_resolution = lambda: seedance.MODEL_ID_ALIASES[values["model_id"]]
+    node._active_draft_final_context = lambda: None
+    node._draft_source_record = lambda: {}
+    node._get_list_input = lambda name: []
+    node._list_input_is_authoritative = lambda name: True
+    node._hmb_seedance_execution_mode = lambda: "only"
+    node._hmb_shot_channel_subscription = lambda: {"enabled": False}
+    node._shot_identity = lambda: {}
+    node._manual_agent_prompt_source = lambda: None
+    node._resolve_exact_shot_sound = lambda *args: ({}, [], {})
+    node._private_destination_selected = lambda: False
+    node._require_production_shot_code = lambda **kwargs: "e201s001c001__"
+    node._only_browsed_shot_project = lambda: "superwings12"
+    selection = {"project": {"project_id": "superwings12"}}
+    capture = node._capture_imageasset_project_selection = mock.Mock(return_value=selection)
+
+    for saved in seedance.LOCAL_VIDEO_UPLOAD_SERVICES:
+        values.update(model_id=seedance.MODEL_NAME_KLING_4, local_video_upload_service=saved)
+        preview = node._hmb_preflight_parameters(bound=False)
+        runtime = node._get_parameters()
+        assert preview[service] == runtime[service] == seedance.LOCAL_VIDEO_UPLOAD_GRIPTAPE, saved
+        # Also cover an already prepared copy from before the model switch.
+        for params in (preview, runtime, {**runtime, service: saved}):
+            capture.reset_mock()
+            resolved = node._resolve_exact_shot_generation_inputs(params)
+            capture.assert_called_once_with()
+            assert resolved["_hmb_imageasset_project_selection"] == selection
+            assert node._require_local_kling_shot(resolved) == ("e201s001c001__", {})
+
+        # Switch the same node back. Only managed Seedance may skip project selection.
+        assert values[service] == saved
+        values["model_id"] = seedance.MODEL_NAME_SEEDANCE_2_5
+        runtime = node._get_parameters()
+        assert node._hmb_preflight_parameters(bound=False)[service] == runtime[service] == saved
+        capture.reset_mock()
+        resolved = node._resolve_exact_shot_generation_inputs(runtime)
+        if saved == seedance._managed_seedance.BYTEPLUS_USE_TOKEN:
+            capture.assert_not_called()
+            assert "project_id" not in resolved
+        else:
+            capture.assert_called_once_with()
+            assert resolved["project_id"] == "superwings12"
+        assert values[service] == saved
+
+
+check_only_kling_ignores_saved_seedance_service()
+
+
 def check_seedance_reference_video_originals():
     from _hmb_video_tools import _find_ffmpeg, probe_video
 

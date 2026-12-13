@@ -401,11 +401,13 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
         "eye_fallback_shading_engine_count": 1, "eye_fallback_shape_count": 1,
         "eye_fallback_material_count": 1, "eye_fallback_texture_connection_count": 2,
         "eye_unavailable_plugin_dependency_count": 1,
+        "eye_loaded_plugin_nodes": [],
         "eye_unavailable_plugin_nodes": [copy.deepcopy(unavailable_dependency)],
         "eye_fallback_records": [{
             "shading_engine": "eyeSG", "source_shader_plug": "EyeMat.outColor",
             "native_shader": "HMB_Original_EyeFallback_Lambert1",
             "affected_shapes": ["|Hero|EyeShape"], "reason": "unavailable_plugin_dependency",
+            "set_pass": "original", "native_only_verified": True, "loaded_plugin_nodes": [],
             "unavailable_plugin_nodes": [copy.deepcopy(unavailable_dependency)],
             "color_mode": "native_texture", "color_source": "EyeColor.outColor",
             "color_value": [0.15, 0.35, 0.7], "texture_connection_count": 2,
@@ -413,6 +415,17 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
     })
     sidecar_path.write_text(json.dumps(fallback_sidecar, ensure_ascii=False, indent=2), encoding="utf-8")
     assert picker._original_preview_cache_is_valid(scene_path, state, video_path, sidecar_path)
+    for field, invalid_value in (
+        ("set_pass", "mask"), ("native_only_verified", False), ("loaded_plugin_nodes", None),
+    ):
+        invalid_record_sidecar = copy.deepcopy(fallback_sidecar)
+        record = invalid_record_sidecar["original_material_override_report"]["eye_fallback_records"][0]
+        if invalid_value is None:
+            record.pop(field)
+        else:
+            record[field] = invalid_value
+        sidecar_path.write_text(json.dumps(invalid_record_sidecar), encoding="utf-8")
+        assert not picker._original_preview_cache_is_valid(scene_path, state, video_path, sidecar_path), field
     for field, invalid_value in (
         ("eye_fallback_policy", "unverified"), ("eye_fallback_applied", False),
         ("eye_fallback_verified", False), ("restore_ok", False),

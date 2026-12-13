@@ -5218,6 +5218,22 @@ def _prompt_page_only_write(previous: Any, incoming: Any) -> bool:
                for item in _verified_prompt_shot_catalog(before)):
         return False
     expected = _select_prompt_shot_document(copy.deepcopy(before), selected)
+    # A canonical page turn advances only the UI revision. Replay that one
+    # field and the normal page archive, then compare the entire serialized
+    # request (including every dormant Shot). No dict equality: False and 0
+    # must stay distinct. All other writes retain the full semantic checks.
+    revision = after.get(UI_EDIT_REVISION_KEY)
+    if (type(previous) is str and type(incoming) is str and before.get("multi_shot_enabled") is True
+            and type(revision) is int and expected[UI_EDIT_REVISION_KEY] < revision <= MAX_SOURCE_SYNC_REVISION):
+        projected = expected.copy()
+        projected[UI_EDIT_REVISION_KEY] = revision
+        if _json_dumps(_store_prompt_shot_document(projected)) == incoming:
+            try:
+                incoming.encode("utf-8")
+            except UnicodeEncodeError:
+                pass  # Let the existing fingerprint validation handle malformed text.
+            else:
+                return True
     if _prompt_authoring_sync_fingerprint(expected) != _prompt_authoring_sync_fingerprint(after):
         return False
     _store_prompt_shot_document(expected)
@@ -13661,10 +13677,12 @@ class HMBPromptLibrary(DataNode):
         incoming = value if isinstance(value, dict) else _parse_state(value)
         if not isinstance(incoming, dict) or not incoming:
             return value
-        state = _normalize_state(copy.deepcopy(incoming))
+        # JSON parsing already produced a private document for this write.
+        state = _normalize_state(copy.deepcopy(incoming) if isinstance(value, dict) else incoming)
+        baseline = self._current_state()
         if state.get("multi_shot_enabled"):
-            state["shot_documents"] = {**_normalize_prompt_shot_documents(self._current_state().get("shot_documents")), **state["shot_documents"]}
-        current = _normalize_shot_selection(self._current_state().get("shot"))
+            state["shot_documents"] = {**_normalize_prompt_shot_documents(baseline.get("shot_documents")), **state["shot_documents"]}
+        current = _normalize_shot_selection(baseline.get("shot"))
         image_asset = (
             state.get("image_asset")
             if isinstance(state.get("image_asset"), dict)

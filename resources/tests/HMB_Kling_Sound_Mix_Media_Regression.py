@@ -1,23 +1,237 @@
-"""Offline codec and waveform checks for Kling MOVs with local Sound tracks."""
+"""Offline Kling delivery, Sound mix and post-save publication checks."""
 
 from array import array
+import asyncio
+import base64
+from functools import partial
 from hashlib import sha256
+from io import BytesIO
 import math
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
+
+from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import _hmb_video_delivery as media
+import _hmb_kling_generation as kling
+import _hmb_local_render_report as report
 from _hmb_kling_publication_media import build_publication_media
 from _hmb_color_lut import ColorLUTError
+
+
+class KlingSourcePublicationRegression(unittest.TestCase):
+    server = "https://fixture.invalid/gateway"
+    task_id = "job-" + "b" * 32
+    generation = "kling-synthetic"
+    shot = {"number": 2, "shot_uuid": "11111111-1111-4111-8111-111111111111",
+            "channel_uuid": "22222222-2222-4222-8222-222222222222",
+            "source_node_instance_id": "33333333-3333-4333-8333-333333333333"}
+
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="hmb-kling-card-"))).resolve()
+        self.saved = self.work / "saved.mov"
+        self.key = report.event_key_for_generation("kling-4.0", self.generation)
+        self.event = self.work / (self.key + ".json")
+        self.node = kling.KlingGenerationMixin()
+        self.node.get_parameter_value = {"broker_server_url": self.server}.get
+        self.node._only_review_shot_name = lambda name: {"name": name}
+        self.bridge = mock.MagicMock(server_url=self.server)
+        self.bridge._reference_principal_scope.return_value.__enter__.return_value = "a" * 64
+        self.bridge._load_access_token.return_value = "fixture-session"
+        self.bridge._opener.open.side_effect = self.respond
+        self.seal = mock.Mock(return_value=b"sealed-fixture")
+        # Drive both workers synchronously, retaining the actual journals, account
+        # checks, multipart metadata, receipt lookup, PUT and response validation.
+        self.enterContext(mock.patch.multiple(report, _sessions={}, _sealed_session=self.seal,
+            _HMBAIBrokerBridge=mock.Mock(return_value=self.bridge), _broker_load_token=self.bridge._load_access_token,
+            load_broker_base_url=lambda: self.server, _outbox=lambda: self.work,
+            resume_pending_reports=mock.Mock(), _wake_source_job=report._source_job))
+        self.requests = []
+        self.receipt = {"schema": "hmb-local-generation-event-result", "version": 1, "status": "completed",
+                        "settlement_eligible": False, "generation_id": self.generation, "task_id": self.task_id,
+                        "publication_status": "published", "export_sha256": sha256(b"saved movie").hexdigest()}
+        self.put_status = 201
+        self.change_observation = False
+
+    def respond(self, request, *, timeout):
+        self.requests.append(request)
+        reply = self.receipt
+        if request.method == "PUT":
+            if self.put_status == 409:
+                raise HTTPError(request.full_url, 409, "conflict", {}, BytesIO())
+            card = json.loads(request.data)
+            if self.change_observation:
+                card["agent_observation"]["status"] = "unexpected"
+            reply = {"created": self.put_status == 201, "task_id": self.task_id, "casecard": card}
+        response = BytesIO(json.dumps(reply).encode())
+        response.status = self.put_status if request.method == "PUT" else 200
+        response.geturl = lambda: request.full_url
+        return response
+
+    def queue_saved_render(self, *, only=False, audio_name="mix.wav"):
+        checkpoint = {"sound_mix": [{"path": "private/" + audio_name, "media_signature": "c" * 64},
+                                    {"path": "private/off.wav", "enabled": False, "media_signature": "d" * 64}]}
+        self.node._pin_local_kling_report(checkpoint, {"project_id": "superwings12"},
+                                          "e201s001c001__", {} if only else self.shot)
+        image = BytesIO()
+        Image.new("RGB", (256, 180), "blue").save(image, format="PNG")
+        encoded = base64.b64encode(image.getvalue()).decode()
+        clip = b"\x00\x00\x00\x20ftypisom-test-clip"
+        url = "https://fixture.invalid/clip.mp4?private"
+        payload = {"contents": [{"type": "prompt", "text": "private prompt"},
+                                {"type": "refer_image", "id": "image_1", "url": encoded},
+                                {"type": "base_video", "id": "video_1", "url": url},
+                                {"type": "feature_video", "id": "video_2", "url": url + "-unverified"}],
+                   "settings": {"duration": 5, "aspect_ratio": "16:9"}}
+        submit = mock.AsyncMock(return_value=self.generation)
+        native = SimpleNamespace(get_parameter_value={"model_name": "kling-4.0"}.get,
+                                 _reference_image_inputs=lambda: ["private/frame.png"], _submit_generation=submit)
+
+        class VideoHelper:
+            _node = native
+            gtc_file_path = Path("private/clip.mp4")
+
+            def _get_url_to_publish(self):
+                return self.gtc_file_path
+
+            async def _run_off_loop(self, call):
+                return call()
+
+        def upload_file(**kwargs):
+            return url
+
+        async def run():
+            helper = native._public_video_url_parameter = VideoHelper()
+            with kling._observe_kling_sources(native, checkpoint, captured):
+                await helper._run_off_loop(partial(upload_file, path=helper.gtc_file_path, file_content=clip))
+                await native._submit_generation(payload, {}, "kling-4.0")
+
+        captured = {}
+        asyncio.run(run())
+        submit.assert_awaited_once_with(payload, {}, "kling-4.0")
+        self.assertIs(native._submit_generation, submit)
+        self.bridge._request_json.assert_not_called()
+        self.bridge._load_access_token.assert_not_called()
+        self.assertEqual(self.requests, [])
+        self.saved.write_bytes(b"saved movie")
+        checkpoint["saved_output_sha256"] = self.receipt["export_sha256"]
+        queued = self.node._enqueue_local_kling_report(checkpoint, self.generation, self.saved, captured.get(self.generation))
+        if not queued:
+            self.assertIsNone(queued)
+            self.assertEqual(checkpoint["report_unavailable_reason"], "report_account_unverified")
+            self.assertFalse(self.event.exists())
+            return
+        self.assertEqual(report.source_report_status(self.key)["state"], "pending")
+        self.assertEqual(self.requests, [])
+        folder = self.event.with_suffix(".media")
+        folder.mkdir()
+        (folder / "preview.mp4").write_bytes(b"preview")
+        (folder / "thumbnail.jpg").write_bytes(b"thumbnail")
+        self.expected = [("image", "frame.png", sha256(image.getvalue()).hexdigest()),
+                         ("video", "clip.mp4", sha256(clip).hexdigest()), ("audio", "mix.wav", "c" * 64)]
+        self.encoded = encoded
+
+    def check_delivery(self, *, only=False, state="sent", reason=""):
+        self.queue_saved_render(only=only)
+        self.assertIsNone(report._attempt(self.event))
+        self.assertIsNone(report._attempt(self.event))
+        self.assertEqual(report.source_report_status(self.key), {"state": state, "reason": reason})
+        self.assertEqual(report._read_journal(self.event)["state"], "sent")
+        self.assertEqual(self.saved.read_bytes(), b"saved movie")
+        self.assertEqual([r.method for r in self.requests], ["POST", "GET", "PUT"])
+        post, lookup, put = self.requests
+        self.assertEqual(post.full_url, self.server + report._EVENT_PATH)
+        self.assertIn(b'"version":2', post.data.metadata_part)
+        self.assertNotIn(b"references", post.data.metadata_part)
+        self.assertEqual(lookup.full_url, post.full_url + "/" + self.key)
+        self.assertEqual(put.full_url, self.server + "/api/v1/reviews/tasks/" + self.task_id + "/casecard")
+        self.assertEqual(put.get_header("Idempotency-key"), sha256(put.data).hexdigest())
+        card = json.loads(put.data)
+        self.assertEqual((card["schema"], card["version"]), ("hmb-generation-casecard", 1))
+        self.assertEqual(card["shot"]["name"], "e201s001c001__")
+        self.assertEqual(card["shot"].get("shot_uuid"), "" if only else self.shot["shot_uuid"])
+        self.assertEqual(card["client_prompt_sha256"], sha256(b"private prompt").hexdigest())
+        self.assertEqual([(r["role"], r["file_name"], r["content_sha256"]) for r in card["references"]], self.expected)
+        poster = base64.b64decode(card["references"][0]["thumbnail_jpeg"], validate=True)
+        self.assertLessEqual(len(poster), 8192)
+        with Image.open(BytesIO(poster)) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertLessEqual(max(image.size), 160)
+        for value in (b"private", b"https:", b"fixture-session", self.encoded.encode(), b"off.wav"):
+            self.assertNotIn(value, put.data)
+
+    def test_shot_source_card_after_publication(self):
+        self.check_delivery()
+
+    def test_only_source_card_accepts_identical_receipt(self):
+        self.put_status = 200
+        self.check_delivery(only=True)
+
+    def test_aiff_local_name_and_compatible_v1_audio_evidence(self):
+        self.queue_saved_render(audio_name="dialogue.AIFF")
+        local = report._read_journal(report._source_path(self.event))["evidence"]
+        self.assertEqual(local["references"][-1]["file_name"], "dialogue.AIFF")
+        self.assertIsNone(report._attempt(self.event))
+        self.assertEqual(report.source_report_status(self.key)["state"], "sent")
+        self.assertEqual([r.method for r in self.requests], ["POST", "GET", "PUT"])
+        wire = json.loads(self.requests[-1].data)["references"]
+        self.assertEqual(wire[:-1], local["references"][:-1])
+        self.assertEqual(wire[-1], {k: v for k, v in local["references"][-1].items() if k != "file_name"})
+        self.assertEqual((wire[-1]["role"], wire[-1]["content_sha256"]), ("audio", "c" * 64))
+
+    def test_conflict_holds_sources_without_replacing_or_reposting_video(self):
+        self.put_status = 409
+        self.check_delivery(state="held", reason="sources_conflict")
+
+    def test_nonempty_observation_in_receipt_is_rejected(self):
+        self.change_observation = True
+        self.check_delivery(state="held", reason="sources_invalid_card")
+
+    def test_source_card_cannot_move_to_another_project_generation_or_shot(self):
+        self.queue_saved_render()
+        metadata = report._read_journal(self.event)["metadata"]
+        card = report._read_journal(report._source_path(self.event))["evidence"]
+        for change in ({"project_id": "katuri8"}, {"generation_id": "other"},
+                       {"hmb_shot": {**metadata["hmb_shot"], "number": 3}}):
+            with self.subTest(change=change), self.assertRaises(report._ReportFailure):
+                report._source_body(card, metadata | change)
+        self.assertEqual(self.requests, [])
+
+    def test_unreadable_local_session_still_allows_submission_and_save(self):
+        self.seal.side_effect = PermissionError("fixture")
+        with self.assertLogs(kling.logger, level="WARNING"):
+            self.queue_saved_render()
+        self.assertEqual(self.saved.read_bytes(), b"saved movie")
+        self.assertFalse(self.event.exists())
+        self.assertEqual(self.requests, [])
+
+    def test_changed_session_before_publication_never_contacts_broker(self):
+        self.queue_saved_render()
+        self.seal.return_value = b"changed"
+        report._attempt(self.event)
+        self.assertEqual(report._read_journal(self.event)["last_error"], "report_account_changed")
+        self.assertEqual(self.saved.read_bytes(), b"saved movie")
+        self.bridge._request_json.assert_not_called()
+        self.assertEqual(self.requests, [])
+
+    def test_account_switch_after_video_blocks_source_transfer(self):
+        self.queue_saved_render()
+        self.bridge._reference_principal_scope.return_value.__enter__.side_effect = ["a" * 64, "b" * 64]
+        self.assertIsNone(report._attempt(self.event))
+        self.assertEqual(report._read_journal(self.event)["state"], "sent")
+        self.assertEqual(report.source_report_status(self.key), {"state": "held", "reason": "report_account_changed"})
+        self.assertEqual([r.method for r in self.requests], ["POST"])
 
 
 class KlingSoundMixMediaRegression(unittest.TestCase):

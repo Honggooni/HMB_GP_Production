@@ -437,8 +437,10 @@ def original_connections(fake: FakeMaterialCmds) -> dict[str, str]:
 
 # The fake Maya foundation above is retained for portable SG-membership tests.
 # No old per-material/color/alpha/renderer-fallback expectations remain.
-PROFILE = "maya-midgray-solid-studio-v9-set-viewport"
+PROFILE = "maya-midgray-solid-studio-v11-native-set"
+MASK_PROFILE = "mask_authored_set_material_pass_v9_native"
 assert runner.ORIGINAL_MATERIAL_OVERRIDE_PROFILE == PROFILE
+assert runner.MASK_MATERIAL_PASS_PROFILE == MASK_PROFILE
 
 
 class MidgrayCmds(FakeMaterialCmds):
@@ -567,6 +569,7 @@ class EyeMidgrayCmds(MidgrayCmds):
         self.fail_membership_restore = fail_membership_restore
         self.split_moves = 0
         self.assignment_calls = []
+        self.viewport_copies = set()
         self.alias_paths = {}
         self.object_sets = {"AIPicker_SET": [self.EYE_LEFT_OWNER, self.EYE_RIGHT_OWNER]}
         self.set_query_count = 0
@@ -624,7 +627,8 @@ class EyeMidgrayCmds(MidgrayCmds):
                 self.attr_types.setdefault(plug, "double3")
 
     def _guard_authored_read(self, node, operation):
-        if str(node).split(".", 1)[0] not in self.eye_nodes:
+        owner = str(node).split(".", 1)[0]
+        if owner not in self.eye_nodes and owner not in self.viewport_copies:
             super()._guard_authored_read(node, operation)
 
     def ls(self, *nodes, **kwargs):
@@ -658,6 +662,8 @@ class EyeMidgrayCmds(MidgrayCmds):
         assert self.node_types[node] not in ("mesh", "transform", "shadingEngine")
         self.counter += 1
         clone = name.rstrip("#") + str(self.counter)
+        if name == "HMB_SetViewportGraph#":
+            self.viewport_copies.add(clone)
         self.node_types[clone] = self.node_types[node]
         for mapping in (self.attr_types, self.values, self.connections):
             for plug, value in list(mapping.items()):
@@ -760,6 +766,9 @@ class EyeMidgrayCmds(MidgrayCmds):
 
     def delete(self, node):
         self.members.pop(node, None)
+        if node in self.viewport_copies:
+            self.viewport_copies.remove(node)
+            return FakeMaterialCmds.delete(self, node)
         return super().delete(node)
 
     def snapshot(self):
@@ -787,6 +796,485 @@ def add_surface(fake, path, kind="mesh"):
         fake.node_types["|" + "|".join(segments[:index])] = "transform"
     fake.node_types[path] = kind
     return path
+
+
+def check_set_viewport_still(mask, shader, surface_input, utility, color_input, control):
+    # The same Set graph must work in both passes, regardless of shader type.
+    with mock.patch.object(Path, "write_bytes"):
+        fake = EyeMidgrayCmds(Path("virtual-eye"))
+    fake.eye_nodes.update(("EyePlacement", "EyeDriver"))
+    fake.node_types.update({"EyeMat": shader, "EyePlacement": "place2dTexture", "EyeDriver": "animCurveUU"})
+    surface = "EyeMat." + surface_input
+    fake.attr_types.update({"EyeMat.outColor": "double3", surface: "double3", "EyeDriver.output": "double",
+                            "EyeColor.uvCoord": "float2", "EyePlacement.outUV": "float2"})
+    fake.values.update({"EyeColor.fileTextureName": "virtual-eye/color.JPEG" if utility else "virtual-eye/color.jpg",
+                        "EyeColor.useFrameExtension": False, "EyeColor.uvTilingMode": 0,
+                        "EyeColor.colorSpace": "sRGB"})
+    fake.connections = {
+        surface: "EyeColor.outColor", "EyeColor.uvCoord": "EyePlacement.outUV",
+        "EyeMat.transparency": "EyeAlpha.outColor",  # Unrelated PNG branch.
+    }
+    if utility:
+        fake.eye_nodes.add("EyeAdjust")
+        fake.node_types["EyeAdjust"] = utility
+        utility_output = "outValue" if utility == "gammaCorrect" else "outColor"
+        fake.attr_types.update({"EyeAdjust." + utility_output: "double3", "EyeAdjust." + control: "double",
+                                "EyeAdjust." + color_input: "double3"})
+        fake.connections.update({surface: "EyeAdjust." + utility_output, "EyeAdjust." + color_input: "EyeColor.outColor",
+                                 "EyeAdjust." + control: "EyeDriver.output"})
+    source = "EyeMat.outColor"
+    mode = ("Mask" if mask else "Original", shader, utility or "direct")
+
+    def check_graph(expect_clone):
+        # Use a fresh controller per graph so a cached replacement cannot hide
+        # changes to the file, its drivers or the path to the surface.
+        controller = runner._OriginalLambertOverrideController(
+            {"original_material_override_profile": PROFILE}, material_pass_only=mask,
+        )
+        before = fake.authored_eye_snapshot()
+        assert bool(controller._eye_still_path("EyeColor")) == expect_clone, mode
+
+        def temporary_png(node, attribute):
+            # Mock only the Maya JPEG conversion, retaining the live UV input.
+            if not controller._eye_still_path(node):
+                return ""
+            assert (node, attribute) == ("EyeColor", "outColor")
+            if node not in controller.eye_still_cache:
+                png, = fake.duplicate(node, inputConnections=True, name="HMB_Original_CachedStill#")
+                fake.setAttr(png + ".fileTextureName", "virtual-eye/cache.png", type="string")
+                controller.eye_still_cache[node] = png
+                controller.created_nodes.append(png)
+            return controller.eye_still_cache[node] + "." + attribute
+
+        with mock.patch.object(controller, "_eye_static_file", side_effect=temporary_png), \
+                mock.patch.object(fake, "duplicate", wraps=fake.duplicate) as duplicate:
+            external = shader == "RedshiftArchitectural"
+            if external:
+                # Never duplicate the renderer surface. Only the native path
+                # from its diffuse input to the fixed still can be copied.
+                material = controller._create_eye_fallback_shader("EyeMat", source)
+                assert material == controller._create_eye_fallback_shader("EyeMat", source)
+                assert fake.node_types[material] == "lambert" and material != "EyeMat"
+                assert fake.connections[material + ".transparency"] == "EyeAlpha.outColor"
+                mapped = material + ".outColor"
+            else:
+                mapped = controller._set_viewport_source(source)
+                assert controller._set_viewport_source(source) == mapped, mode
+        assert fake.authored_eye_snapshot() == before, mode
+        if not expect_clone:
+            if external:
+                assert controller.created_nodes == [material], mode
+                assert fake.connections[material + ".color"] == fake.connections[surface], mode
+            else:
+                assert mapped == source and not controller.created_nodes, mode
+            duplicate.assert_not_called()
+            return
+
+        # Clone only the path to the fixed JPEG, once. The shader, correction
+        # controls, PNG transparency and UV graph retain their authored behavior.
+        expected = ["EyeColor"] + ([] if external else ["EyeMat"]) + (["EyeAdjust"] if utility else [])
+        assert sorted(call.args[0] for call in duplicate.call_args_list) == sorted(expected), mode
+        assert all(call.kwargs["inputConnections"] is True for call in duplicate.call_args_list)
+        material, output = mapped.split(".", 1)
+        assert output == "outColor" and material != "EyeMat"
+        assert fake.node_types[material] == ("lambert" if external else shader)
+        assert fake.connections[material + ".transparency"] == "EyeAlpha.outColor"
+        png = controller.eye_still_cache["EyeColor"]
+        assert fake.connections[png + ".uvCoord"] == "EyePlacement.outUV"
+        assert fake.values[png + ".colorSpace"] == "sRGB"
+        color = fake.connections[material + (".color" if external else "." + surface_input)]
+        clones = [material, png]
+        if utility:
+            adjust, output = color.split(".", 1)
+            assert output == utility_output and adjust != "EyeAdjust" and fake.node_types[adjust] == utility
+            assert fake.connections[adjust + "." + control] == "EyeDriver.output"
+            color = fake.connections[adjust + "." + color_input]
+            clones.append(adjust)
+        assert color == png + ".outColor" and sorted(controller.created_nodes) == sorted(clones), mode
+
+    with mock.patch.object(runner, "cmds", fake), mock.patch.object(runner.os.path, "isfile", return_value=False) as exists:
+        check_graph(False)
+        exists.return_value = True
+        for field, value in (("uvTilingMode", 3), ("useFrameExtension", True),
+                             ("fileTextureName", "virtual-eye/color.png")):
+            with mock.patch.dict(fake.values, {"EyeColor." + field: value}):
+                check_graph(False)
+        for field in ("fileTextureName", "colorSpace", "useFrameExtension", "uvTilingMode"):
+            with mock.patch.dict(fake.connections, {"EyeColor." + field: "EyeDriver.output"}):
+                check_graph(False)
+        check_graph(True)
+
+
+def check_set_viewport_boundaries(mask):
+    with mock.patch.object(Path, "write_bytes"):
+        fake = EyeMidgrayCmds(Path("virtual-eye"))
+    fake.values["EyeColor.fileTextureName"] = "virtual-eye/fixed.jpg"
+    fake.connections["EyeMat.color"] = "EyeAlpha.outColor"  # Actual color comes from a PNG.
+    fake.node_types["EyeRig"] = "transform"
+    fake.attr_types.update({"EyeMat.cachedFile": "message", "EyeColor.message": "message",
+                            "EyeMat.diffuse": "double", "EyeRig.weight": "double", "EyeRig.control": "double"})
+    group, source = "eyeOnlySG", "EyeMat.outColor"
+    target = group + ".surfaceShader"
+
+    def controller():
+        return runner._OriginalLambertOverrideController(
+            {"original_material_override_profile": PROFILE}, material_pass_only=mask,
+        )
+
+    with mock.patch.object(runner, "cmds", fake), mock.patch.object(runner.os.path, "isfile", return_value=True):
+        # A JPEG reached only through metadata or a rig must neither trigger
+        # graph duplication nor fail the final check on the effective surface.
+        for links in ({"EyeMat.cachedFile": "EyeColor.message"},
+                      {"EyeMat.diffuse": "EyeRig.weight", "EyeRig.control": "EyeColor.outAlpha"}):
+            with mock.patch.dict(fake.connections, links):
+                current = controller()
+                before = fake.snapshot()
+                assert current._set_viewport_source(source) == source
+                current._apply_set_surface(group)
+                assert not current.created_nodes and fake.snapshot() == before
+
+        # An assigned Lambert is insufficient when its actual color still
+        # comes from a renderer. Simulate a missed conversion in the planner.
+        for kind in ("aiStandardSurface", "RedshiftColorCorrection", "unknown"):
+            with mock.patch.dict(fake.node_types, {"EyeCorrection": kind}), \
+                    mock.patch.dict(fake.connections, {"EyeMat.color": "EyeCorrection.outColor"}), \
+                    mock.patch.object(fake, "eye_nodes", fake.eye_nodes | {"EyeCorrection"}):
+                before = fake.snapshot()
+                try:
+                    controller()._apply_set_surface(group)
+                except RuntimeError as exc:
+                    assert "External shader" in str(exc) and source in str(exc)
+                else:
+                    raise AssertionError(("Renderer dependency exposed through native shader", kind))
+                assert fake.snapshot() == before
+
+        # Simulate a missed replacement. A live JPEG on the data path must
+        # still prevent capture even if the planned graph was never applied.
+        fake.connections["EyeMat.color"] = "EyeColor.outColor"
+        try:
+            controller()._apply_set_surface(group)
+        except RuntimeError as exc:
+            assert "JPEG" in str(exc) and "EyeColor" in str(exc)
+        else:
+            raise AssertionError("An exposed Set JPEG was accepted.")
+
+        # Refusing to reconnect the authored shader leaves a live temporary
+        # surface. Keep its PNG available until restoration actually succeeds.
+        current = controller()
+        before = fake.snapshot()
+        png, = fake.duplicate("EyeColor", inputConnections=True, name="HMB_Original_CachedStill#")
+        shader, = fake.duplicate("EyeMat", inputConnections=True, name="HMB_Original_CachedSurface#")
+        fake.setAttr(png + ".fileTextureName", "virtual-eye/cache.png", type="string")
+        fake.connectAttr(png + ".outColor", shader + ".color", force=True)
+        current.created_nodes.extend((png, shader))
+        current.eye_still_dir = directory = mock.Mock()
+        current.eye_still_cache["EyeColor"] = png
+        current.eye_connection_snapshot[target] = [source]
+        current.set_viewport_surfaces[group] = shader + ".outColor"
+        current._apply_set_surface(group)
+        fake.fail_restore_target = target
+        try:
+            current.finish()
+        except RuntimeError as exc:
+            assert target in str(exc)
+        else:
+            raise AssertionError("The failed Set surface restoration went unnoticed.")
+        assert current.report["temporary_nodes_retained_on_restore_failure"]
+        assert fake.connections[target] == shader + ".outColor" and fake.objExists(png)
+        directory.cleanup.assert_not_called()
+        assert current.eye_still_dir is directory
+        fake.fail_restore_target = ""
+        current.finish()
+        directory.cleanup.assert_called_once_with()
+        assert fake.snapshot() == before
+
+
+class PluginSetCmds(EyeMidgrayCmds):
+    """VRayMtl exercises discovery by registered provider, independent of prefixes."""
+
+    def pluginInfo(self, plugin=None, query=False, listPlugins=False, dependNode=False):
+        assert query
+        if listPlugins:
+            return ["vrayformaya"]
+        assert dependNode and plugin == "vrayformaya"
+        return ["VRayMtl"]
+
+    def attributeQuery(self, attribute, node="", **kwargs):
+        if kwargs.get("usedAsColor"):
+            assert (node, attribute) == ("EyeBump", "outNormal")
+            return False
+        return super().attributeQuery(attribute, node=node, **kwargs)
+
+
+def check_native_set_pass(folder, mask, shader, attr, *, correction=False, fail_restore=False):
+    fake = PluginSetCmds(folder)
+    fake.node_types["EyeMat"] = shader
+    # Two pass sets and two SGs share one surface. Keep the body in the
+    # independent split fixtures so this check isolates the material path.
+    configure_pass_sets(fake, {"AIPicker_SET": [fake.EYE_LEFT_OWNER], "hero:AIPickerM_SET": [fake.EYE_RIGHT_OWNER]})
+    fake.members["sharedEyeBodySG"] = list(fake.EYE_MEMBERS)
+    target = "EyeMat." + attr
+    for table in (fake.attr_types, fake.values, fake.connections):
+        table.pop("EyeMat.diffuse", None)
+        if attr != "color" and "EyeMat.color" in table:
+            table[target] = table.pop("EyeMat.color")
+    fake.attr_types["EyeMat.outColor"] = "double3"
+    fake.eye_nodes.add("EyePlacement")
+    fake.node_types["EyePlacement"] = "place2dTexture"
+    fake.attr_types.update({"EyePlacement.outUV": "float2", "EyeColor.uvCoord": "float2"})
+    fake.connections["EyeColor.uvCoord"] = "EyePlacement.outUV"
+    if correction:
+        # Redshift correction beneath a native blend. Distinct live inputs
+        # expose dropped driver links even if their sampled values look right.
+        nodes = {"EyeBlend": "blendColors", "EyeMix": "animCurveUU", "EyeHue": "animCurveUU",
+                 "EyeCorrection": "unknown" if shader == "unknown" else "RedshiftColorCorrection"}
+        fake.eye_nodes.update(nodes)
+        fake.node_types.update(nodes)
+        fake.connections.update({target: "EyeBlend.output", "EyeBlend.blender": "EyeMix.output",
+                                 "EyeBlend.color1": "EyeCorrection.outColor", "EyeBlend.color2": "EyeAlpha.outColor",
+                                 "EyeCorrection.input": "EyeColor.outColor", "EyeCorrection.hue": "EyeHue.output"})
+        fake.attr_types.update({plug: "double3" for plug in ("EyeBlend.output", "EyeBlend.color1", "EyeBlend.color2",
+                                                           "EyeCorrection.outColor", "EyeCorrection.input")})
+        fake.attr_types.update({plug: "double" for plug in ("EyeMix.output", "EyeHue.output", "EyeBlend.blender",
+                                                          "EyeCorrection.updatedMode", "EyeCorrection.hue")})
+        fake.values.update({"EyeCorrection.hue": 32.0, "EyeCorrection.updatedMode": 1.0,
+                            "EyeCorrection.input": [(0.15, 0.35, 0.7)], "EyeBlend.blender": 0.25})
+    runner.cmds = fake
+    shapes = [fake.EYE_LEFT, fake.EYE_RIGHT]
+    assert runner._original_pass_set_shapes() == runner._mask_pass_set_shapes() == set(shapes)
+    job = {"_viewport_quality_scope_shapes": shapes, "_mask_material_pass_shapes": shapes,
+           "original_material_override_profile": "" if mask else PROFILE}
+    controller = runner._OriginalLambertOverrideController(job, material_pass_only=mask)
+    before = fake.snapshot()
+    report = controller.apply()
+    mode = ("mask" if mask else "original", shader, correction)
+    assert report["profile"] == (MASK_PROFILE if mask else PROFILE), mode
+    assert report["eye_fallback_applied"] and report["eye_fallback_verified"], mode
+    assert report["eye_fallback_shading_engine_count"] == report["eye_fallback_shape_count"] == 2
+    assert report["eye_fallback_material_count"] == 1
+    assert report["eye_fallback_texture_connection_count"] == 4
+    assert fake.members == before[1] and fake.object_sets == before[5]
+    records = report["eye_fallback_records"]
+    assert {r["shading_engine"] for r in records} == {"eyeOnlySG", "sharedEyeBodySG"}
+    assert len(records) == 2
+    native = records[0]["native_shader"]
+    assert native != "EyeMat" and fake.node_types[native] == "lambert"
+    assert fake.connections[native + ".transparency"] == "EyeAlpha.outColor"
+    assert fake.connections["EyeColor.uvCoord"] == "EyePlacement.outUV"
+    color = fake.connections[native + ".color"]
+    # Audit the actual wiring independently of the runner's provider detector.
+    pending, visited = [native], set()
+    while pending:
+        node = pending.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        assert fake.node_types[node] in {
+            "lambert", "file", "place2dTexture", "blendColors", "animCurveUU", "rgbToHsv",
+            "hsvToRgb", "multDoubleLinear", "addDoubleLinear", "condition", "bump2d",
+        }, (mode, node, fake.node_types[node])
+        pending.extend(src.split(".", 1)[0] for dest, src in fake.connections.items() if dest.startswith(node + "."))
+    assert {"EyeColor", "EyePlacement", "EyeAlpha"} <= visited
+    if correction:
+        assert {"EyeHue", "EyeMix"} <= visited
+    for record in records:
+        assert record["native_shader"] == native and record["source_shader_plug"] == "EyeMat.outColor"
+        assert record["color_mode"] == "native_texture" and record["color_source"] == color
+        assert record["texture_connection_count"] == 2
+        sg = record["shading_engine"]
+        assert fake.connections[sg + ".surfaceShader"] == native + ".outColor"
+        assert sg + ".displacementShader" not in fake.connections
+        dependency = runner._original_plugin_dependency_report(fake.connections[sg + ".surfaceShader"])
+        assert dependency == {"loaded_plugin_nodes": [], "unavailable_plugin_nodes": []}, mode
+        assert record["native_only_verified"] is True and record["set_pass"] == mode[0], mode
+        expected = ({"EyeMat"} if shader != "lambert" else set()) | ({"EyeCorrection"} if correction else set())
+        if shader == "unknown":
+            assert record["reason"] == "unavailable_plugin_dependency"
+            assert {item["node"] for item in record["unavailable_plugin_nodes"]} == expected
+        else:
+            assert record["reason"] == "maya_native_set_surface" and record["unavailable_plugin_nodes"] == []
+            assert {item["node"] for item in record["loaded_plugin_nodes"]} == expected
+            if shader == "VRayMtl":
+                assert record["loaded_plugin_nodes"][0]["plugin"] == "vrayformaya"
+    if correction:
+        blend, output = color.split(".")
+        assert blend != "EyeBlend" and fake.node_types[blend] == "blendColors" and output == "output"
+        assert fake.connections[blend + ".blender"] == "EyeMix.output"
+        assert fake.connections[blend + ".color2"] == "EyeAlpha.outColor"
+        rgb, output = fake.connections[blend + ".color1"].split(".")
+        assert fake.node_types[rgb] == "hsvToRgb" and output == "outRgb"
+        hsv, output = fake.connections[rgb + ".inHsvB"].split(".")
+        assert fake.node_types[hsv] == "rgbToHsv" and output == "outHsvV"
+        assert fake.connections[hsv + ".inRgb"] == "EyeColor.outColor"
+        assert fake.connections[rgb + ".inHsvG"] == hsv + ".outHsvS"
+        wrap = fake.connections[rgb + ".inHsvR"].split(".")[0]
+        shift = fake.connections[wrap + ".firstTerm"].split(".")[0]
+        scale = fake.connections[shift + ".input2"].split(".")[0]
+        assert fake.node_types[wrap] == "condition" and fake.values[wrap + ".secondTerm"] == 360.0
+        assert fake.node_types[shift] == "addDoubleLinear" and fake.node_types[scale] == "multDoubleLinear"
+        assert fake.connections[shift + ".input1"] == hsv + ".outHsvH"
+        assert fake.connections[scale + ".input1"] == "EyeHue.output"
+        assert fake.values[scale + ".input2"] == 1.0
+    else:
+        assert color == "EyeColor.outColor", mode
+    for destination, incoming in before[2].items():
+        if destination.split(".", 1)[0] in fake.eye_nodes:
+            assert fake.connections[destination] == incoming
+    if fail_restore:
+        fake.fail_restore_target = "eyeOnlySG.surfaceShader"
+        try:
+            controller.finish()
+        except RuntimeError as exc:
+            assert "restore" in str(exc).lower()
+        else:
+            raise AssertionError(("Failed native Set restoration was accepted", mode))
+        assert not controller.report["restore_ok"] and not controller.report["eye_materials_preserved"]
+        assert controller.report["temporary_nodes_retained_on_restore_failure"] and fake.objExists(native)
+        assert fake.connections[fake.fail_restore_target] == native + ".outColor"
+        return
+    result = controller.finish()
+    assert result["restore_ok"] and result["eye_materials_preserved"] and result["eye_assignments_preserved"]
+    assert fake.snapshot() == before and not fake.viewport_copies, mode
+    return result
+
+
+def check_native_set_proof(proof, mask):
+    validate = picker._mask_material_report_is_valid if mask else picker._original_material_report_is_valid
+    proof.update({key: marker_options[key] for key in ("default_lighting_verified", "textured_render_mode_verified")}
+                 if mask else eye_options)
+    assert validate(proof, allow_legacy=False)
+    unavailable = proof["eye_fallback_records"][0]["reason"] == "unavailable_plugin_dependency"
+    node_field = "unavailable_plugin_nodes" if unavailable else "loaded_plugin_nodes"
+    wrong_reason = "maya_native_set_surface" if unavailable else "unavailable_plugin_dependency"
+    for field in ("native_only_verified", "set_pass"):
+        invalid = copy.deepcopy(proof)
+        del invalid["eye_fallback_records"][-1][field]
+        assert not validate(invalid, allow_legacy=False), field
+    for field, value in (("native_only_verified", False), ("native_only_verified", 1),
+                         ("set_pass", "original" if mask else "mask"), (node_field, []),
+                         ("native_shader", "EyeMat"), ("reason", wrong_reason),
+                         ("reason", "mask_viewport_redshift_eye" if mask else "original_viewport_redshift_eye")):
+        invalid = copy.deepcopy(proof)
+        invalid["eye_fallback_records"][0][field] = value
+        assert not validate(invalid, allow_legacy=False), (field, value)
+
+
+def check_short_rgb_input(folder, mask):
+    """An unloaded .mb material can expose only abbreviated destination names."""
+    fake = PluginSetCmds(folder)
+    runner.cmds = fake
+    fake.node_types.update({"EyeMat": "unknown", "EyeBlend": "blendColors", "EyeMix": "animCurveUU"})
+    fake.eye_nodes.update(("EyeBlend", "EyeMix"))
+    for table in (fake.attr_types, fake.values, fake.connections):
+        for plug in ("EyeMat.color", "EyeMat.diffuse"):
+            table.pop(plug, None)
+    fake.attr_types.update({
+        "EyeMat.dfc": "double3", "EyeMat.spcl": "double3", "EyeMat.outColor": "double3", "EyeColor.oc": "float3",
+        "EyeMat.nrm": "float3", "EyeBump.outNormal": "float3",
+        "EyeMat.metadata": "message", "EyeMat.owner": "message", "EyeNormal.message": "message",
+        "EyeMat.weight": "double", "EyeMix.output": "double", "EyeBlend.output": "float3",
+        "EyeBlend.blender": "double", "EyeBlend.color1": "float3", "EyeBlend.color2": "float3",
+    })
+    # An RGB-looking message connection, a scalar .output and the existing
+    # transparency/normal branches must never compete for the color input.
+    fake.connections.update({
+        "EyeMat.metadata": "EyeNormal.outColor", "EyeMat.owner": "EyeNormal.message", "EyeMat.nrm": "EyeBump.outNormal",
+        "EyeMat.weight": "EyeMix.output", "EyeBlend.blender": "EyeMix.output",
+        "EyeBlend.color1": "EyeColor.outColor", "EyeBlend.color2": "EyeAlpha.outColor",
+    })
+    configure_pass_sets(fake, {"hero:AIPickerM_SET" if mask else "hero:AIPicker_SET": [fake.EYE_LEFT_OWNER]})
+    for links, expected in (
+        ({"EyeMat.dfc": "EyeColor.outColor"}, "EyeColor.outColor"),
+        ({"EyeMat.dfc": "EyeColor.oc"}, "EyeColor.oc"),
+        ({"EyeMat.dfc": "EyeBlend.output"}, "EyeBlend.output"),
+        ({}, ""),
+        ({"EyeMat.dfc": "EyeColor.outColor", "EyeMat.spcl": "EyeBlend.output"}, ""),
+        ({"EyeMat.dfc": "EyeBlend.output", "EyeMat.spcl": "EyeColor.outColor"}, ""),
+        ({"EyeMat.dfc": "EyeColor.outColor", "EyeMat.spcl": "EyeNormal.outColor"}, ""),
+    ):
+        with mock.patch.dict(fake.connections, links):
+            before = fake.snapshot()
+            selected = runner._external_color_input("EyeMat")
+            if expected:
+                assert (selected["plug"], selected["source"]) == ("EyeMat.dfc", expected)
+            else:
+                assert not selected, (mask, links, selected)
+            job = {"_viewport_quality_scope_shapes": [fake.EYE_LEFT], "_mask_material_pass_shapes": [fake.EYE_LEFT],
+                   "original_material_override_profile": "" if mask else PROFILE}
+            controller = runner._OriginalLambertOverrideController(job, material_pass_only=mask)
+            record, = controller.apply()["eye_fallback_records"]
+            assert record["reason"] == "unavailable_plugin_dependency"
+            assert record["native_only_verified"] is True and record["set_pass"] == ("mask" if mask else "original")
+            assert record["color_source"] == expected
+            shader = record["native_shader"]
+            assert fake.node_types[shader] == "lambert" and fake.connections["eyeOnlySG.surfaceShader"] == shader + ".outColor"
+            assert fake.connections[shader + ".transparency"] == "EyeAlpha.outColor"
+            if expected:
+                assert record["color_mode"] == "native_texture" and fake.connections[shader + ".color"] == expected
+                if expected == "EyeBlend.output":
+                    assert fake.connections["EyeBlend.blender"] == "EyeMix.output"
+                    assert fake.connections["EyeBlend.color1"] == "EyeColor.outColor"
+                    assert fake.connections["EyeBlend.color2"] == "EyeAlpha.outColor"
+            else:
+                assert record["color_mode"] == "maya_default" and shader + ".color" not in fake.connections
+                assert fake.values[shader + ".color"] == [(0.5, 0.5, 0.5)]
+            proof = controller.finish()
+            assert proof["restore_ok"] and fake.snapshot() == before
+            check_native_set_proof(proof, mask)
+
+
+def check_material_member_paths():
+    # Maya allPaths can return every instance even for a parent-qualified
+    # member. Apply the same path rules to sets and shadingEngine faces.
+    with mock.patch.object(Path, "write_bytes"):
+        fake = EyeMidgrayCmds(Path("virtual-eye"))
+    first = add_surface(fake, "|shot|unitA|face|rig:owner|rig:shape")
+    second = add_surface(fake, "|shot|unitB|face|rig:owner|rig:shape")
+    similar = add_surface(fake, "|shot|otherunitA|face|rig:owner|rig:shape")
+    shadow = add_surface(fake, "|outer" + first)
+    member_shape = runner._OriginalLambertOverrideController._member_shape
+    with mock.patch.object(runner, "cmds", fake):
+        for as_shape in (False, True):
+            a, b, near, nested = [
+                path if as_shape else path.rsplit("|", 1)[0] for path in (first, second, similar, shadow)
+            ]
+            partial = a.removeprefix("|shot|")
+            for owner, candidates, expected in (
+                (a, [a, b, nested], first),                         # Absolute, not a suffix.
+                (partial, [a, b, near], first),                     # Parent at a DAG boundary.
+                (b.removeprefix("|shot|"), [a, b], second),         # Never default to the first.
+                (partial, [near], None),                            # Similar parent text only.
+                ("|" + partial, [a], None),                         # Missing absolute root.
+                (partial, [a, nested], None),                       # Same suffix under two roots.
+                (a.rsplit("|", 1)[1], [a, b], None),                # Ambiguous bare leaf.
+            ):
+                fake.alias_paths[owner] = candidates
+                member = owner + ".f[0:3]"
+                configure_pass_sets(fake, {"AIPickerM_SET" if as_shape else "AIPicker_SET": [owner]})
+                before = fake.snapshot()
+                if expected:
+                    for resolve in (runner._original_pass_set_shapes, runner._mask_pass_set_shapes):
+                        assert resolve() == {expected}, owner
+                    assert member_shape(member) == expected, owner
+                    assert not runner._original_eye_shape(second if expected == first else first)
+                else:
+                    for resolve in (runner._original_pass_set_shapes, runner._mask_pass_set_shapes,
+                                    lambda member=member: member_shape(member)):
+                        try:
+                            resolve()
+                        except RuntimeError as exc:
+                            assert owner in str(exc), (owner, exc)
+                        else:
+                            raise AssertionError("Unsafe instance path accepted: " + owner)
+                assert fake.snapshot() == before
+
+
+check_material_member_paths()
+for mask_only in (False, True):
+    check_set_viewport_boundaries(mask_only)
+    for shader_type, color_plug in (("RedshiftArchitectural", "diffuse"), ("lambert", "color")):
+        for adjustment in (("", "", ""), ("remapHsv", "color", "inputMin"), ("gammaCorrect", "value", "gammaX")):
+            check_set_viewport_still(mask_only, shader_type, color_plug, *adjustment)
 
 
 # Original material preservation is governed solely by the two exact pass SETs.
@@ -1469,6 +1957,19 @@ picker = importlib.util.module_from_spec(picker_spec)
 sys.modules[picker_spec.name] = picker
 picker_spec.loader.exec_module(picker)
 assert picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE == PROFILE
+assert picker.MASK_MATERIAL_PASS_PROFILE == MASK_PROFILE
+with tempfile.TemporaryDirectory(prefix="hmb-maya-native-set-") as native_dir:
+    for mask in (False, True):
+        check_short_rgb_input(Path(native_dir), mask)
+        for shader, attr in (("RedshiftArchitectural", "diffuse"), ("RedshiftMaterial", "diffuse_color"),
+                             ("RedshiftStandardMaterial", "base_color"), ("aiStandardSurface", "baseColor"),
+                             ("VRayMtl", "diffuseColor"), ("unknown", "color")):
+            proof = check_native_set_pass(Path(native_dir), mask, shader, attr)
+            check_native_set_proof(proof, mask)
+        for shader, attr in (("RedshiftMaterial", "diffuse_color"), ("lambert", "color"), ("unknown", "color")):
+            proof = check_native_set_pass(Path(native_dir), mask, shader, attr, correction=True)
+            check_native_set_proof(proof, mask)
+        check_native_set_pass(Path(native_dir), mask, "RedshiftArchitectural", "diffuse", fail_restore=True)
 valid_report = {
     **restored,
     "default_lighting_verified": True,
@@ -1630,4 +2131,4 @@ with tempfile.TemporaryDirectory(prefix="hmb-aipicker-cache-") as cache_dir:
         assert cache_video.read_bytes() == original_cache_bytes
         assert cache_sidecar.read_text(encoding="utf-8") == serialized
 
-print("HMB VideoPicker neutral-body/AIPicker_SET authored-material Original regression passed.")
+print("HMB VideoPicker neutral body, pass sets, native Original/Mask surfaces and exact restoration passed.")

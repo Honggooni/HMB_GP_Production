@@ -1,4 +1,4 @@
-"""Offline, click-only Maya/Blender original-file suggestions for multi-shot Browse."""
+"""Offline Maya auto-READ after naming, plus manual Maya/Blender Browse."""
 from __future__ import annotations
 
 import copy
@@ -12,6 +12,154 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import HMBVideoPickerLibrary as picker
+
+
+def auto_sources(root: Path) -> None:
+    """A newer Blender file or a similarly named Maya file cannot win the match."""
+    name = "e205s109c001__"
+    source = root / name / "source"
+    choose = picker._picker_auto_maya_source
+    assert choose(source, name) == "" and not source.exists()
+    source.mkdir(parents=True)
+    assert choose(source, name) == "" and not list(source.iterdir())
+    for path in (source / "e205s109c002__.mb", source / (name + "_old.ma"),
+                 source / "20260231" / (name + ".mb"), source / "20261213" / (name + ".blend")):
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"synthetic")
+    assert choose(source, name) == ""
+    direct = source / (name + ".ma")
+    direct.touch()
+    assert choose(source, name) == ""
+    direct.write_bytes(b"synthetic")
+    assert choose(source, name) == direct.as_posix()
+    assert choose(source, "e205s109c002__") == ""
+    with patch.object(picker.os, "scandir", side_effect=PermissionError()):
+        assert choose(source, name) == ""
+    for stamp, extension in (("20261212", ".mb"), ("20261207", ".ma")):
+        path = source / stamp / (name + extension)
+        path.parent.mkdir()
+        path.write_bytes(b"synthetic")
+    latest = source / "20261212" / (name + ".mb")
+    assert choose(source, name) == latest.as_posix()
+    latest.with_suffix(".ma").write_bytes(b"synthetic")
+    assert choose(source, name) == ""  # No silent fallback to an older version.
+
+
+def auto_reads(root: Path) -> None:
+    """Only the named representative may reach the real READ queue boundary."""
+    routing = picker._shot_routing
+    channel = str(uuid.uuid4())
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    names = [f"e205s{i:03}c001__" for i in (107, 108, 109)]
+    # 01 is a child of 03. 02 is an unrelated single. Each has its own Maya file.
+    binding = routing.normalize_shot_hierarchy({
+        "schema": routing.SHOT_HIERARCHY_SCHEMA, "version": 1, "binding_id": str(uuid.uuid4()),
+        "revision": 1, "project_identity": "p:/projects/ai_ct_image/superwings12",
+        "channel_uuid": channel, "cgt_account_id": None,
+        "members": [{"member_id": "manual:" + uid, "manual_uuid": uid, "origin": "manual",
+                     "gp_shot_uuid": uid, "source_name": name, "canonical_name": name,
+                     "parent_id": "manual:" + ids[2] if i == 1 else None, "selection_order": i,
+                     "cgt_task_id": None, "artist": None, "status": None}
+                    for i, (uid, name) in enumerate(zip(ids, names), 1)],
+    })
+    labels = routing.hierarchy_derived_names(binding)
+    assert labels[ids[2]] == "e205_s109c001-s107c001__"
+    project = root / "superwings12" / "pipelines" / "shot" / "ai_shot"
+    files = [project / name / "source" / "20261207" / (name + ".mb") for name in names]
+    for path in files:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"synthetic")
+    publisher_id = str(uuid.uuid4())
+    shots = [{"shot_uuid": uid, "number": i, "name": labels[uid], "revision": 1}
+             for i, uid in enumerate(ids, 1)]
+    publisher = SimpleNamespace(
+        name="NamedShots", _hmb_shot_hierarchy_snapshot=Mock(return_value=binding),
+        _hmb_project_identity=lambda: {"project_folder": "superwings12"},
+        _hmb_shot_routing_catalog=lambda: {"channel_uuid": channel, "publisher_instance_uuid": publisher_id,
+                                           "shots": copy.deepcopy(shots)},
+        _hmb_shot_channel_subscription=lambda: {
+            "schema": routing.SUBSCRIPTION_SCHEMA, "version": routing.SUBSCRIPTION_VERSION,
+            "participant_kind": routing.KIND_IMAGE_ASSET, "enabled": True, "channel_uuid": channel,
+            "shot_uuid": "", "shot_number": 0, "shot_name": "",
+        },
+    )
+    workspaces = [picker._picker_workspace_uuid_for_bound_shot(uid) for uid in ids]
+    state = picker._parse_state({
+        "channel_uuid": channel, "shot_publisher_instance_uuid": publisher_id,
+        "maya_available": True, "maya_executable": "C:/test/mayabatch.exe",
+        "shot_selections": shots,
+        "picker_shots": [picker._new_picker_workspace_row(i, bound_shot_uuid=uid, workspace_uuid=workspace)
+                         for i, (uid, workspace) in enumerate(zip(ids, workspaces), 1)],
+        "active_picker_shot_uuid": workspaces[0],
+    })
+    node = picker.HMBVideoPickerLibrary(name="NamedShotReadFixture")
+    node._picker_state = lambda: copy.deepcopy(state)
+    node._write_state = Mock()
+    node._schedule_action_worker = lambda action, action_id, target: target()
+    node._queue_picker_read = Mock()
+    node._start_ui_operation = Mock(side_effect=AssertionError("Auto READ bypassed the queue"))
+    manual = (root / "manual.blend").as_posix()
+
+    with patch.object(picker, "PRODUCTION_PROJECTS_ROOT", str(root)), \
+            patch.object(routing, "_same_flow_nodes", return_value=(object(), [publisher, node])), \
+            patch.object(routing, "assert_shot_editable"), \
+            patch.object(picker, "_choose_maya_scene_file", side_effect=AssertionError("unexpected dialog")) as dialog:
+        def expect(requested, expected, *, owner=channel):
+            node._queue_picker_read.reset_mock()
+            node._hmb_auto_read_named_shots(owner, requested)
+            commands = [call.args[0] for call in node._queue_picker_read.call_args_list]
+            assert all(c["action"] == "read_scene" and c["runtime_instance_id"] == node._hmb_runtime_instance_id
+                       and c["action_id"] for c in commands)
+            assert len({c["action_id"] for c in commands}) == len(commands)
+            assert [(c["payload"]["picker_shot_uuid"], Path(c["payload"]["scene_path"])) for c in commands] == [
+                (workspaces[i], files[i]) for i in expected
+            ], commands
+            return commands
+
+        expect(tuple(ids), [], owner=str(uuid.uuid4()))
+        expect((workspaces[2], str(uuid.uuid4())), [])
+        expect((ids[0],), [])  # A child cannot trigger its parent on its own.
+        with patch.dict(state, shot_publisher_instance_uuid=str(uuid.uuid4())):
+            expect((ids[2],), [])
+        with patch.dict(shots[2], name="e205s999c001__"):
+            expect((ids[2],), [])  # The publisher has renamed this Shot since dispatch.
+        with patch.dict(state, picker_scene_owner_uuid=workspaces[0],
+                        picker_scene_states={workspaces[2]: {"scene_draft_path": manual}}):
+            expect((ids[2],), [])
+        with patch.dict(state, picker_scene_owner_uuid=workspaces[2],
+                        active_picker_shot_uuid=workspaces[2], scene_path=(root / "selected.ma").as_posix()):
+            expect((ids[2],), [])
+        expect(tuple(ids), [1, 2])  # Two independent representatives, one command each.
+        command, = expect((ids[0], ids[2]), [2])
+        assert "_auto_source" not in picker._parse_picker_command(command)
+        choose = picker._picker_auto_maya_source
+
+        def select_during_scan(source, name):
+            state["picker_scene_owner_uuid"] = workspaces[0]
+            state["picker_scene_states"] = {workspaces[2]: {"scene_draft_path": manual}}
+            return choose(source, name)
+
+        with patch.dict(state), patch.object(picker, "_picker_auto_maya_source", side_effect=select_during_scan) as scan:
+            expect((ids[2],), [])
+            scan.assert_called_once()
+            # A READ already queued before the manual selection must also yield.
+            with patch.object(node, "_handle_picker_command") as dispatch:
+                picker.HMBVideoPickerLibrary._queue_picker_read(node, command)
+                dispatch.assert_not_called()
+                assert node._hmb_read_requests[workspaces[2]]["status"] == "cancelled"
+        with patch.object(picker, "_picker_auto_maya_source", return_value=""):
+            expect((ids[2],), [])
+        with patch.object(publisher, "_hmb_shot_hierarchy_snapshot", return_value={}):
+            expect((ids[1],), [1])
+            short = names[1].removesuffix("__")
+            with patch.dict(shots[1], name=short), patch.dict(state["shot_selections"][1], name=short):
+                expect((ids[1],), [1])
+            for label, expected in (("e205_s108c001-s109c001__", [1]),
+                                    ("e205_s108c001-bad__", []), ("../e205s108c001__", [])):
+                with patch.dict(shots[1], name=label), patch.dict(state["shot_selections"][1], name=label):
+                    expect((ids[1],), expected)
+        node._start_ui_operation.assert_not_called()
+        dialog.assert_not_called()
 
 
 def run(root: Path) -> None:
@@ -193,5 +341,8 @@ def run(root: Path) -> None:
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="hmb-shot-source-") as temporary:
-        run(Path(temporary))
-    print("PASS: five shot sources, direct/date exact matches, manual fallback, cancel and stale guard, no READ")
+        root = Path(temporary).resolve()
+        run(root)
+        auto_sources(root / "matches")
+        auto_reads(root / "naming")
+    print("PASS: manual Browse without READ, named-shot Maya auto-READ, exact source ranking and Shot isolation")

@@ -40,6 +40,112 @@ def empty_mask_material_report():
     }
 
 
+def check_native_surface_reports(original, mask):
+    def plugin(node, kind, provider=""):
+        return {"node": node, "node_type": kind, "state": "loaded_plugin", "plugin": provider, "real_class": ""}
+
+    custom = plugin("external", "studioSurface", "studioRenderer")
+    material = plugin("external", "RedshiftMaterial")
+    correction = plugin("adjust", "RedshiftColorCorrection")
+    for role, template, validate, previous in (
+        ("original", original, picker._original_material_report_is_valid, "maya-midgray-solid-studio-v10-set-viewport"),
+        ("mask", mask, picker._mask_material_report_is_valid, "mask_authored_set_material_pass_v8"),
+    ):
+        other = "mask" if role == "original" else "original"
+        record = {
+            "reason": "maya_native_set_surface", "set_pass": role, "native_only_verified": True,
+            "shading_engine": "surfaceSG", "source_shader_plug": "external.outColor", "native_shader": "native",
+            "loaded_plugin_nodes": [custom], "unavailable_plugin_nodes": [], "affected_shapes": ["|rig|mesh"],
+            "color_mode": "native_texture", "color_source": "file.outColor", "color_value": [.5] * 3,
+            "texture_connection_count": 1,
+        }
+        report = template | {
+            "inspected_shading_engine_count": 1, "contributing_shading_engine_count": 1,
+            "preserved_eye_shape_count": 1, "preserved_eye_shading_engine_count": 1,
+            "material_pass_shape_count": 1, "material_pass_scoped_shape_count": 1, "eye_textures_enabled": True,
+            "solid_render_mode_verified": False, "textured_render_mode_verified": True,
+            "eye_fallback_applied": True, "eye_fallback_verified": True, "eye_loaded_plugin_nodes": [custom],
+            "eye_fallback_records": [record], "eye_fallback_shape_count": 1, "eye_fallback_material_count": 1,
+            "eye_fallback_shading_engine_count": 1, "eye_fallback_texture_connection_count": 1,
+        }
+        assert validate(report, allow_legacy=False), role
+        for bad in ({"native_only_verified": False}, {"native_only_verified": 1}, {"set_pass": other},
+                    {"loaded_plugin_nodes": []}, {"loaded_plugin_nodes": [custom, custom]},
+                    {"loaded_plugin_nodes": [custom | {"plugin": "different"}]},
+                    {"reason": role + "_viewport_redshift_eye"}):
+            assert not validate(report | {"eye_fallback_records": [record | bad]}), (role, bad)
+        for key in ("set_pass", "native_only_verified", "loaded_plugin_nodes"):
+            incomplete = dict(record)
+            incomplete.pop(key)
+            assert not validate(report | {"eye_fallback_records": [incomplete]}), key
+        assert not validate(report | {"eye_loaded_plugin_nodes": []})
+        assert not validate(report | {"eye_loaded_plugin_nodes": [custom, correction]})
+        assert not validate(report | {"eye_loaded_plugin_nodes": [custom, custom]})
+        assert not validate(template | {"eye_loaded_plugin_nodes": [custom]})
+        assert not validate(report | {"profile": previous}, allow_legacy=True)
+        for node, valid in ((material, True), (plugin("external", "lambert"), False),
+                            (plugin("external", "rsMaterial"), True), (plugin("external", "aiStandardSurface"), True),
+                            (plugin("external", "RSMaterial"), True), (custom | {"node_type": "unknown"}, False),
+                            (plugin("external", "aimConstraint"), False), (plugin("external", "rsample"), False),
+                            (custom | {"state": "unavailable"}, False), (custom | {"node_type": ""}, False)):
+            proof = report | {"eye_loaded_plugin_nodes": [node],
+                              "eye_fallback_records": [record | {"loaded_plugin_nodes": [node]}]}
+            assert validate(proof, allow_legacy=False) is valid, (role, node)
+
+        # Mixed and missing dependencies use the same native verification.
+        missing = custom | {"node": "missing", "node_type": "unknown", "state": "unavailable"}
+        missing_record = record | {"reason": "unavailable_plugin_dependency", "loaded_plugin_nodes": [],
+                                   "unavailable_plugin_nodes": [missing], "source_shader_plug": "missing.outColor"}
+        missing_report = report | {"eye_fallback_records": [missing_record], "eye_loaded_plugin_nodes": [],
+                                   "eye_unavailable_plugin_nodes": [missing], "eye_unavailable_plugin_dependency_count": 1}
+        for loaded in ([], [custom]):
+            mixed = missing_record | {"loaded_plugin_nodes": loaded}
+            proof = missing_report | {"eye_loaded_plugin_nodes": loaded, "eye_fallback_records": [mixed]}
+            assert validate(proof, allow_legacy=False)
+            for change in ({"native_only_verified": False}, {"set_pass": other}, {"reason": "maya_native_set_surface"}):
+                assert not validate(proof | {"eye_fallback_records": [mixed | change]})
+        historical = {k: v for k, v in missing_record.items() if k not in ("native_only_verified", "set_pass")}
+        assert validate(missing_report | {"profile": previous, "eye_fallback_records": [historical]}, allow_legacy=True)
+        assert not validate(missing_report | {"eye_fallback_records": [historical]})
+        conflict = missing | {"node": "external"}
+        contradictory = record | {"reason": "unavailable_plugin_dependency", "unavailable_plugin_nodes": [conflict]}
+        assert not validate(report | {"eye_unavailable_plugin_nodes": [conflict],
+                                      "eye_unavailable_plugin_dependency_count": 1,
+                                      "eye_fallback_records": [contradictory]})
+        shared = missing_report | {"eye_loaded_plugin_nodes": [custom],
+                                   "eye_fallback_records": [record, missing_record | {"shading_engine": "otherSG"}],
+                                   "inspected_shading_engine_count": 2, "contributing_shading_engine_count": 2,
+                                   "preserved_eye_shading_engine_count": 2, "eye_fallback_shading_engine_count": 2,
+                                   "eye_fallback_texture_connection_count": 2}
+        assert validate(shared, allow_legacy=False)
+        assert not validate(shared | {"eye_loaded_plugin_nodes": []})
+        assert not validate(shared | {"eye_unavailable_plugin_nodes": []})
+        assert not validate(shared | {"inspected_shading_engine_count": 3, "contributing_shading_engine_count": 3,
+                                      "preserved_eye_shading_engine_count": 3, "set_viewport_surfaces": ["otherSG"]})
+
+        loaded = [material, correction]
+        old_record = {k: v for k, v in record.items() if k not in ("native_only_verified", "set_pass")}
+        old_record |= {"reason": role + "_viewport_redshift_eye", "loaded_plugin_nodes": loaded}
+        old = report | {"profile": previous, "eye_loaded_plugin_nodes": loaded, "eye_fallback_records": [old_record]}
+        assert validate(old, allow_legacy=True)
+        assert not validate(old, allow_legacy=False)
+        assert not validate(old | {"profile": report["profile"]}, allow_legacy=True)
+        if role == "mask":
+            source = {"mask_material_pass_report": old}
+            try:
+                picker._validate_mask_material_pass_confirmation(source, source)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("An old Mask proof was reused for a new capture.")
+            blend = {"color1": "external.outColor", "color2": "external.oc", "blender": ""}
+            blended = old_record | {"source_shader_plug": "blend.output", "source_shader_node_type": "blendColors",
+                                    "redshift_blend_inputs": blend}
+            assert validate(old | {"eye_fallback_records": [blended]}, allow_legacy=True)
+            invalid = blended | {"redshift_blend_inputs": blend | {"color1": "missing.outColor"}}
+            assert not validate(old | {"eye_fallback_records": [invalid]}, allow_legacy=True)
+
+
 def main():
     empty = empty_mask_material_report()
     assert picker._mask_material_report_is_valid(empty)
@@ -48,6 +154,17 @@ def main():
         "contributing_shading_engine_count": 1, "inspected_shading_engine_count": 1,
         "eye_textures_enabled": True, "marker_assignment_eligible_shape_count": 128}
     assert picker._mask_material_report_is_valid(nonempty)
+    split = nonempty | {"split_shading_engine_count": 1, "split_body_member_count": 1}
+    assert picker._mask_material_report_is_valid(split | {"set_viewport_surfaces": ["rig:jpegSG"]})
+    assert not picker._mask_material_report_is_valid(split | {"profile": "mask_authored_set_material_pass_v8",
+                                                              "set_viewport_surfaces": ["rig:jpegSG"]}, allow_legacy=True)
+    for surfaces in (None, "sg", [], [""], [1], ["mesh.outColor"], ["sg", "sg"], ["a", "b"]):
+        assert not picker._mask_material_report_is_valid(split | {"set_viewport_surfaces": surfaces}), surfaces
+    pair = split | {"preserved_eye_shading_engine_count": 2, "inspected_shading_engine_count": 2,
+                    "contributing_shading_engine_count": 2, "split_shading_engine_count": 2, "split_body_member_count": 2}
+    assert picker._mask_material_report_is_valid(pair | {"set_viewport_surfaces": ["a", "b"]})
+    for surfaces in (["a"], ["a", "a"], ["b", "a"]):
+        assert not picker._mask_material_report_is_valid(pair | {"set_viewport_surfaces": surfaces})
     assert not picker._original_material_report_is_valid(nonempty)
     for key, value in (
         ("material_pass_source", "AIPicker_SET"), ("material_pass_source", "AIPickerM_SET_extra"),
@@ -86,6 +203,7 @@ def main():
         "authored_materials_ignored": True, "textures_ignored": True,
         "authored_material_ignore_scope": "non_eye_surfaces", "opaque_surface_verified": True}
     assert picker._original_material_report_is_valid(original, allow_legacy=False)
+    check_native_surface_reports(original, nonempty)
     legacy = copy.deepcopy(original); legacy["material_pass_source"] = "AIPicker_SET"; legacy.pop("material_pass_sources")
     assert picker._original_material_report_is_valid(legacy)
     assert not picker._original_material_report_is_valid(legacy, allow_legacy=False)
@@ -101,6 +219,12 @@ def main():
                     "source_fps": 24, "native_read_ready": True,
                     **{name + "_enabled": name == role for name in ("mask", "original", "depth", "motion_guide")}})
                 baseline = picker._operation_input_digest(kind, scene, state)
+                for key, previous, affected in (
+                    ("MASK_MATERIAL_PASS_PROFILE", "mask_authored_set_material_pass_v8", "mask"),
+                    ("ORIGINAL_MATERIAL_OVERRIDE_PROFILE", "maya-midgray-solid-studio-v10-set-viewport", "original"),
+                ):
+                    with mock.patch.object(picker, key, previous):
+                        assert (picker._operation_input_digest(kind, scene, state) != baseline) is (role == affected)
                 with (mock.patch.object(picker, "MASK_MATERIAL_PASS_PROFILE", "mask_authored_set_material_pass_v1"),
                       mock.patch.object(picker, "MASK_MATERIAL_PASS_SOURCES", ("AIPickerM_SET",))):
                     changed = picker._operation_input_digest(kind, scene, state)

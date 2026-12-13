@@ -91,9 +91,10 @@ except Exception:
 MAYA_RUNNER = _THIS_DIR / "resources" / "maya" / "HMB_Maya_Background_Preview.py"
 BLENDER_RUNNER = _THIS_DIR / "resources" / "blender" / "HMB_Blender_Background_Preview.py"
 MARKER_CATALOG_PATH = _THIS_DIR / "resources" / "picker" / "HMB_Marker_Catalog.json"
-ORIGINAL_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v7"
+PICKER_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
+ORIGINAL_MATERIAL_PASS_SOURCES = MASK_MATERIAL_PASS_SOURCES = PICKER_MATERIAL_PASS_SOURCES
+MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v9_native"
+_LEGACY_MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v8"
 WIDGET_NAME = "HMBVideoPickerLibraryWidget"
 WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 
@@ -144,9 +145,8 @@ PROXY_H264_PROFILE = "high"
 PROXY_H264_LEVEL = "4.2"
 FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
-ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
-    "maya-midgray-solid-studio-v9-set-viewport"
-)
+ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v11-native-set"
+_LEGACY_ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v10-set-viewport"
 ORIGINAL_EYE_FALLBACK_POLICY = (
     "maya_default_shader_for_unavailable_eye_dependencies_v1"
 )
@@ -12361,29 +12361,74 @@ def _open_path_in_file_browser(path: Path) -> None:
     subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _picker_shot_source(node: Any, state: Dict[str, Any], workspace_uuid: str) -> Optional[Path]:
+def _picker_shot_source(
+    node: Any, state: Dict[str, Any], workspace_uuid: str, *, automatic: bool = False,
+) -> Optional[Path]:
     """Resolve the captured member, never the combined label or a global project."""
     channel = _uuid_text(state.get("channel_uuid"))
     if not channel or not workspace_uuid:
         return None
     rows = [row for row in state.get("picker_shots", ()) if row.get("workspace_uuid") == workspace_uuid]
     shot_uuid = _uuid_text(rows[0].get("bound_shot_uuid")) if len(rows) == 1 else ""
-    if not shot_uuid or not any(row.get("shot_uuid") == shot_uuid for row in state.get("shot_selections", ())):
+    selections = [row for row in state.get("shot_selections", ()) if row.get("shot_uuid") == shot_uuid]
+    if not shot_uuid or len(selections) != 1:
         return None
     try:
-        binding = _shot_routing.capture_shot_hierarchy(node, channel, shot_uuid)
-        if not binding or binding.get("channel_uuid") != channel:
+        live_project = None
+        name = selections[0].get("name")
+        if automatic:
+            # A plain name edit need not create a CGT hierarchy. Confirm the live
+            # ImageAsset owner, never a Picker alias or a path supplied by JS.
+            flow, nodes = _shot_routing._same_flow_nodes(node)
+            publishers = [candidate for candidate in nodes
+                          if (sub := _shot_routing._subscription_for(candidate)) is not None
+                          and sub.enabled and sub.kind == _shot_routing.KIND_IMAGE_ASSET
+                          and sub.channel_uuid == channel]
+            if not flow or len(publishers) != 1:
+                return None
+            publisher = publishers[0]
+            catalog = publisher._hmb_shot_routing_catalog()
+            if (catalog["channel_uuid"] != channel or not state.get("shot_publisher_instance_uuid")
+                    or catalog["publisher_instance_uuid"] != state["shot_publisher_instance_uuid"]
+                    or [s["name"] for s in catalog["shots"] if s["shot_uuid"] == shot_uuid] != [name]):
+                return None
+            live_project = project_from_asset_payload(publisher._hmb_project_identity(), default_legacy=False)
+            binding = publisher._hmb_shot_hierarchy_snapshot(channel, shot_uuid)
+        else:
+            binding = _shot_routing.capture_shot_hierarchy(node, channel, shot_uuid)
+            if not binding:
+                return None
+        typed = not binding
+        if binding:
+            if binding["channel_uuid"] != channel:
+                return None
+            members = [m for m in binding["members"] if m["gp_shot_uuid"] == shot_uuid]
+            if len(members) != 1 or (automatic and members[0]["parent_id"] is not None):
+                return None
+            typed = members[0].get("origin") == "manual"
+            parsed = _shot_routing.hierarchy_parse_name(members[0]["source_name"])
+            if parsed["canonical_name"] != members[0]["canonical_name"]:
+                return None
+            project = project_from_asset_payload({"project_root": binding["project_identity"]}, default_legacy=False)
+            if automatic and live_project != project:
+                return None
+        else:
+            project = live_project
+            parsed = _shot_routing.hierarchy_parse_name(name)
+        # A typed production label may omit the suffix or list the representative
+        # first. Never change the authored label or infer a CGT relationship.
+        if automatic and typed and not parsed["episode"]:
+            match = re.fullmatch(
+                r"(e[0-9]{3,})(?:_?(s[0-9]{3,}c[0-9]{3,})|_(s[0-9]{3,}c[0-9]{3,})(?:-s[0-9]{3,}c[0-9]{3,}){1,4})(?:__)?",
+                parsed["canonical_name"].lower(),
+            )
+            if match:
+                parsed = _shot_routing.hierarchy_parse_name(match[1] + (match[2] or match[3]) + "__")
+        if not parsed["episode"]:
             return None
-        members = [m for m in binding["members"] if m["gp_shot_uuid"] == shot_uuid]
-        if len(members) != 1:
-            return None
-        parsed = _shot_routing.hierarchy_parse_name(members[0]["source_name"])
         shot = parsed["canonical_name"]
-        if not parsed["episode"] or shot != members[0]["canonical_name"]:
-            return None
-        project = project_from_asset_payload({"project_root": binding["project_identity"]}, default_legacy=False)
         return Path(PRODUCTION_PROJECTS_ROOT) / project["project_folder"] / "pipelines" / "shot" / "ai_shot" / shot / "source"
-    except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+    except (AttributeError, ValueError, KeyError, TypeError, RuntimeError, OSError):
         return None
 
 
@@ -12424,6 +12469,20 @@ def _picker_shot_scene_matches(source: Optional[Path]) -> Optional[List[Path]]:
         # A denied or partial listing cannot establish a unique candidate.
         return None
     return sorted(matches, key=lambda item: (item.parent != source, item.parent.name, item.name), reverse=True)
+
+
+def _picker_auto_maya_source(source: Path, shot_name: str) -> str:
+    """Use one exact Maya original in the newest matching date, then source itself."""
+    if source.parent.name != shot_name:
+        return ""
+    matches = [item for item in _picker_shot_scene_matches(source) or ()
+               if item.suffix.lower() in {".ma", ".mb"}]
+    if not matches or (len(matches) > 1 and matches[0].parent == matches[1].parent):
+        return ""
+    try:
+        return matches[0].as_posix() if matches[0].stat().st_size else ""
+    except OSError:
+        return ""
 
 
 def _center_shot_scene_dialog(dialog: Any) -> None:
@@ -13752,7 +13811,7 @@ def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> D
 def _original_eye_fallback_report_is_valid(
     source: Dict[str, Any], counts: Dict[str, int],
 ) -> bool:
-    """Require explicit evidence for any VP2 eye-material substitution."""
+    """Validate native Set substitutions and separately admit older VP2 evidence."""
     if (
         source.get("eye_fallback_policy") != ORIGINAL_EYE_FALLBACK_POLICY
         or not isinstance(source.get("eye_fallback_applied"), bool)
@@ -13765,10 +13824,27 @@ def _original_eye_fallback_report_is_valid(
         "eye_fallback_shading_engine_count", "eye_fallback_shape_count",
         "eye_fallback_material_count", "eye_fallback_texture_connection_count",
     )
+    profile = source.get("profile")
+    native_profile = profile in (ORIGINAL_MATERIAL_OVERRIDE_PROFILE, MASK_MATERIAL_PASS_PROFILE)
+    mask = profile in (MASK_MATERIAL_PASS_PROFILE, _LEGACY_MASK_MATERIAL_PASS_PROFILE)
+    # A shared Mask SG can be split to protect a fixed JPEG even when the
+    # authored shader is native and needs no plug-in replacement.
+    surfaces = source.get("set_viewport_surfaces", []) if native_profile else []
+    if (not isinstance(surfaces, list)
+            or any(not isinstance(name, str) or not name.strip() or "." in name for name in surfaces)):
+        return False
+    surface_names = set(surfaces)
+    if surfaces != sorted(surface_names):
+        return False
+    replaced = counts["eye_fallback_shading_engine_count"] + len(surfaces)
+    if (replaced > counts["preserved_eye_shading_engine_count"]
+            or (mask and counts["split_shading_engine_count"] > replaced)):
+        return False
     if not source["eye_fallback_applied"]:
         return bool(
             source["eye_fallback_verified"] is False
             and not records
+            and (not native_profile or source.get("eye_loaded_plugin_nodes", []) == [])
             and not counts["eye_unavailable_plugin_dependency_count"]
             and source.get("eye_unavailable_plugin_nodes", []) == []
             and all(counts[key] == 0 for key in fallback_count_keys)
@@ -13800,6 +13876,8 @@ def _original_eye_fallback_report_is_valid(
             result[item["node"]] = item
         return result
 
+    declared = plugin_records(source.get("eye_loaded_plugin_nodes", []), "loaded_plugin")
+    loaded_nodes: Dict[str, Dict[str, Any]] = {}
     shading_engines: set[str] = set()
     materials: set[str] = set()
     shapes: set[str] = set()
@@ -13839,11 +13917,28 @@ def _original_eye_fallback_report_is_valid(
         if dependencies is None or record["native_shader"] in dependencies:
             return False
         reason = record.get("reason")
-        if reason in {"mask_viewport_redshift_eye", "original_viewport_redshift_eye"}:
+        if native_profile:
             loaded = plugin_records(record.get("loaded_plugin_nodes"), "loaded_plugin")
-            declared = plugin_records(source.get("eye_loaded_plugin_nodes"), "loaded_plugin")
+            expected_reason = "unavailable_plugin_dependency" if dependencies else "maya_native_set_surface"
+            if (reason != expected_reason or record.get("set_pass") != ("mask" if mask else "original")
+                    or record.get("native_only_verified") is not True or record["shading_engine"] in surface_names
+                    or declared is None or loaded is None or not (loaded or dependencies)
+                    or record["native_shader"] in declared):
+                return False
+            # A registered Maya plug-in may use arbitrary node type names.
+            # Known renderer types can also be identified without a provider string.
+            for node, item in loaded.items():
+                kind = _clean(item["node_type"])
+                lower = kind.lower()
+                known = lower.startswith("redshift") or (lower.startswith(("ai", "rs")) and kind[2:3].isupper())
+                if (declared.get(node) != item or lower in ("", "unknown", "unknowndag", "unknowntransform")
+                        or not (known or _clean(item["plugin"]))):
+                    return False
+            loaded_nodes.update(loaded)
+        elif reason in ("mask_viewport_redshift_eye", "original_viewport_redshift_eye"):
+            loaded = plugin_records(record.get("loaded_plugin_nodes"), "loaded_plugin")
             is_mask = reason == "mask_viewport_redshift_eye"
-            expected_profile = MASK_MATERIAL_PASS_PROFILE if is_mask else ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+            expected_profile = _LEGACY_MASK_MATERIAL_PASS_PROFILE if is_mask else _LEGACY_ORIGINAL_MATERIAL_OVERRIDE_PROFILE
             if (source.get("profile") != expected_profile or dependencies
                     or not loaded or not declared or any(declared.get(k) != v for k, v in loaded.items())
                     or not any(v["node_type"].casefold() == "redshiftcolorcorrection" for v in loaded.values())):
@@ -13891,6 +13986,7 @@ def _original_eye_fallback_report_is_valid(
         and texture_connections == counts["eye_fallback_texture_connection_count"]
         and len(unavailable_nodes) == counts["eye_unavailable_plugin_dependency_count"]
         and declared_unavailable == unavailable_nodes
+        and (not native_profile or (declared == loaded_nodes and loaded_nodes.keys().isdisjoint(unavailable_nodes)))
     )
 
 
@@ -13906,17 +14002,16 @@ def _material_pass_report_sources_are_valid(
 
 def _material_pass_report_is_valid(
     report: Any, *, expected_sources: tuple[str, ...], expected_profile: str,
-    allow_legacy_original: bool = False,
+    allow_legacy: bool = False,
 ) -> bool:
-    """Accept a fully restored authored-material pass for exact set names.
-
-    The versioned profile invalidates gray-eye and pre-fallback caches. Authored
-    eyes remain intact when usable; unavailable plug-ins need a verified native
-    eye fallback, followed by exact original connection and assignment restore.
-    """
+    """Allow previous profiles only when inspecting saved results, never new captures."""
     source = report if isinstance(report, dict) else {}
+    is_mask = expected_profile == MASK_MATERIAL_PASS_PROFILE
+    legacy_profile = _LEGACY_MASK_MATERIAL_PASS_PROFILE if is_mask else _LEGACY_ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+    if source.get("profile") != expected_profile and not (allow_legacy and source.get("profile") == legacy_profile):
+        return False
     if not _material_pass_report_sources_are_valid(
-        source, expected_sources, allow_legacy_original=allow_legacy_original,
+        source, expected_sources, allow_legacy_original=allow_legacy and not is_mask,
     ):
         return False
     for key in ("material_pass_shape_count", "material_pass_scoped_shape_count"):
@@ -13961,7 +14056,6 @@ def _material_pass_report_is_valid(
         }
     except (TypeError, ValueError):
         return False
-    is_mask = expected_profile == MASK_MATERIAL_PASS_PROFILE
     coverage = source.get("static_transmission", {})
     if not isinstance(coverage, dict):
         return False
@@ -14021,9 +14115,7 @@ def _material_pass_report_is_valid(
         ):
             return False
     return bool(
-        _clean(source.get("profile"))
-        == expected_profile
-        and source.get("requested") is True
+        source.get("requested") is True
         and _clean(source.get("status")) == "restored"
         and source.get("restore_ok") is True
         and source.get("shading_group_membership_preserved") is True
@@ -14057,8 +14149,7 @@ def _material_pass_report_is_valid(
         and _original_eye_fallback_report_is_valid(source, counts)
         and counts["temporary_lambert_count"]
         == (0 if is_mask else len(set(spatial.values())) + int(counts["swapped_shading_engine_count"] + counts["split_shading_engine_count"] > 0))
-        and (not is_mask or (counts["swapped_shading_engine_count"] == 0
-                            and counts["split_shading_engine_count"] <= counts["eye_fallback_shading_engine_count"]))
+        and (not is_mask or counts["swapped_shading_engine_count"] == 0)
         and counts["texture_connection_count"] == 0
         and counts["transparency_transfer_count"] == len(coverage) + len(spatial)
         and counts["emission_transfer_count"] == 0
@@ -14070,15 +14161,16 @@ def _original_material_report_is_valid(report: Any, *, allow_legacy: bool = True
     return _material_pass_report_is_valid(
         report, expected_sources=ORIGINAL_MATERIAL_PASS_SOURCES,
         expected_profile=ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
-        allow_legacy_original=allow_legacy,
+        allow_legacy=allow_legacy,
     )
 
 
 
-def _mask_material_report_is_valid(report: Any) -> bool:
+def _mask_material_report_is_valid(report: Any, *, allow_legacy: bool = False) -> bool:
     return _material_pass_report_is_valid(
         report, expected_sources=MASK_MATERIAL_PASS_SOURCES,
         expected_profile=MASK_MATERIAL_PASS_PROFILE,
+        allow_legacy=allow_legacy,
     )
 
 
@@ -14095,7 +14187,7 @@ def _validate_mask_material_pass_confirmation(result: Any, sidecar: Any) -> Dict
     result = result if isinstance(result, dict) else {}
     sidecar = sidecar if isinstance(sidecar, dict) else {}
     report = result.get("mask_material_pass_report")
-    if (not _mask_material_report_is_valid(report)
+    if (not _mask_material_report_is_valid(report, allow_legacy=False)
             or sidecar.get("mask_material_pass_report") != report):
         raise RuntimeError("Mask did not verify AIPicker_SET and AIPickerM_SET authored materials and shader restoration.")
     return copy.deepcopy(report)
@@ -14419,6 +14511,7 @@ def _operation_input_digest(kind: str, scene_text: Any, state: Dict[str, Any], s
             )
     if kind_text in {"run_video", "render_snapshot"} and _picker_scene_engine(scene_text) == "maya":
         if normalized.get("original_enabled"):
+            payload["original_material_override_profile"] = ORIGINAL_MATERIAL_OVERRIDE_PROFILE
             payload["original_material_pass_sources"] = list(ORIGINAL_MATERIAL_PASS_SOURCES)
         if normalized.get("mask_enabled"):
             payload.update(_mask_material_pass_job_fields())
@@ -20850,6 +20943,71 @@ class HMBVideoPickerLibrary(DataNode):
                     state["pending_action_id"] = ""
                 self._write_state(state)
 
+    def _named_shot_source(self, state: Dict[str, Any], workspace: str) -> Optional[Path]:
+        """Check the live binding and protect an existing, including offline, scene."""
+        if (self._hmb_node_deleted or not state.get("maya_available") or state.get("pending_action")
+                or workspace in self._hmb_pending_scene_selections):
+            return None
+        projected = _activate_picker_workspace_projection(state, workspace)
+        if not projected:
+            return None
+        saved = (state.get("picker_scene_states") or {}).get(workspace) or {}
+        for scene in (projected, saved):
+            if (any(scene.get(key) for key in _PICKER_SCENE_PATH_FIELDS)
+                    or scene.get("native_read_ready") or scene.get("native_metadata")
+                    or scene.get("outliner_nodes") or scene.get("smooth_preview_overrides")
+                    or any(slot.get("bindings") for slot in scene.get("slot_assignments", ()))):
+                return None
+        if (projected.get("active_snapshot_uid") or projected.get("snapshot_path")
+                or any(item.get("picker_shot_uuid") == workspace for item in state.get("snapshots", ()))):
+            return None
+        return _picker_shot_source(self, state, workspace, automatic=True)
+
+    def _hmb_auto_read_named_shots(self, channel_uuid: str, shot_uuids: Sequence[str]) -> None:
+        """Called only for an explicit ImageAsset naming commit, never on catalog restore."""
+        state = self._picker_state()
+        if not channel_uuid or state.get("channel_uuid") != channel_uuid:
+            return
+        generation = self._hmb_lifecycle_generation
+        publisher = state.get("shot_publisher_instance_uuid")
+        targets = []
+        for row in state["picker_shots"]:
+            workspace, shot = row["workspace_uuid"], row.get("bound_shot_uuid")
+            if shot and shot in shot_uuids:
+                source = self._named_shot_source(state, workspace)
+                if source:
+                    targets.append((workspace, shot, source))
+
+        def load() -> None:
+            for workspace, shot, source in targets:
+                if self._hmb_node_deleted or generation != self._hmb_lifecycle_generation:
+                    return
+                try:
+                    path = _picker_auto_maya_source(source, source.parent.name)
+                    if not path:
+                        continue
+                    current = self._picker_state()
+                    if (generation != self._hmb_lifecycle_generation
+                            or current.get("channel_uuid") != channel_uuid
+                            or current.get("shot_publisher_instance_uuid") != publisher
+                            or not any(r["workspace_uuid"] == workspace and r.get("bound_shot_uuid") == shot
+                                       for r in current["picker_shots"])
+                            or self._named_shot_source(current, workspace) != source):
+                        continue
+                    _shot_routing.assert_shot_editable(self, channel_uuid, shot)
+                    # This private guard is never parsed from a widget command or persisted.
+                    self._queue_picker_read({
+                        "action": "read_scene", "action_id": uuid.uuid4().hex,
+                        "runtime_instance_id": self._hmb_runtime_instance_id,
+                        "payload": {"picker_shot_uuid": workspace, "scene_path": path},
+                        "_auto_source": (generation, channel_uuid, publisher, shot, source),
+                    })
+                except Exception as exc:
+                    _diagnostic_exception("Automatic Maya READ skipped; manual Browse remains available", exc)
+
+        if targets:
+            self._schedule_action_worker("named_shot_read", uuid.uuid4().hex, load)
+
     def _queue_picker_read(self, command: Dict[str, Any]) -> None:
         """Accept Shot-local READs before I/O; one existing worker drains the FIFO."""
         payload = dict(command.get("payload") or {})
@@ -20874,6 +21032,11 @@ class HMBVideoPickerLibrary(DataNode):
                    "bound_shot_uuid": _uuid_text(row.get("bound_shot_uuid")),
                    "lifecycle_generation": int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)}
             previous = self._hmb_read_requests.get(workspace_uuid, {})
+            guard = command.get("_auto_source")
+            if guard and (previous.get("status") in {"queued", "running"}
+                          or (self._hmb_process_lock.locked() or self._hmb_pending_operation_id)
+                          and not self._hmb_read_queue_running):
+                return
             if previous.get("status") in {"queued", "running"}:
                 # A repeated click acknowledges the existing job, never starts
                 # a second mutable scene session for the same Shot.
@@ -20916,9 +21079,14 @@ class HMBVideoPickerLibrary(DataNode):
                 current = self._picker_state()
                 target = next((item for item in current["picker_shots"]
                                if item["workspace_uuid"] == current_job["workspace_uuid"]), None)
+                guard = current_job["command"].get("_auto_source")
                 if (target is None or current_job["lifecycle_generation"] != int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)
                         or _uuid_text(current.get("channel_uuid")) != current_job["channel_uuid"]
-                        or _uuid_text(target.get("bound_shot_uuid")) != current_job["bound_shot_uuid"]):
+                        or _uuid_text(target.get("bound_shot_uuid")) != current_job["bound_shot_uuid"]
+                        or guard and guard != (
+                            self._hmb_lifecycle_generation, current.get("channel_uuid"),
+                            current.get("shot_publisher_instance_uuid"), target.get("bound_shot_uuid"),
+                            self._named_shot_source(current, current_job["workspace_uuid"]))):
                     self._publish_picker_read_receipt(current_job, "cancelled", "Shot binding changed before READ started; files and outputs were preserved.")
                     continue
                 self._publish_picker_read_receipt(current_job, "running", "Checking this Shot's scene before the background scan.")

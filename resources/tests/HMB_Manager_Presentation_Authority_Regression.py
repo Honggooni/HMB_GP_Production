@@ -62,6 +62,31 @@ class ManagerPresentationAuthority(unittest.TestCase):
                 self.assertNotEqual(routing._subscription_fingerprint(node), old)
                 self.assertFalse(routing._subscription_is_authoritative(routing._subscription_for(node)))
 
+    def test_new_lower_uuid_keeps_existing_manager_and_routes_new_shot(self):
+        for kind in self.kinds:
+            with self.subTest(kind=kind):
+                node = Node(kind, kind, manager=True)
+                node.rows = [SHOTS[0]]
+                old = self.remember(node)
+                new = ("00000000-0000-4000-8000-000000000013", 2, "Added shot")
+                node.rows.append(new)
+                node.active = 1
+                manager = routing._subscription_for(node)
+                self.assertEqual(routing._subscription_fingerprint(node), old)
+                self.assertTrue(routing._subscription_is_authoritative(manager))
+                peers = [manager]
+                if kind == routing.KIND_AGENT:
+                    prompt = Node('Prompt', routing.KIND_PROMPT, manager=True)
+                    prompt.rows = list(node.rows)
+                    peers.append(routing._subscription_for(prompt))
+                selected, duplicate = routing._single(peers, kind=kind,
+                    channel_uuid=CHANNEL, shot_uuid=new[0])
+                self.assertFalse(duplicate)
+                self.assertEqual(selected.shot_uuid, new[0])
+                node.active = 0
+                node.rows = [new]
+                self.assertFalse(routing._subscription_is_authoritative(routing._subscription_for(node)))
+
     def test_legacy_individual_selection_remains_part_of_authority(self):
         for kind in self.kinds:
             with self.subTest(kind=kind):

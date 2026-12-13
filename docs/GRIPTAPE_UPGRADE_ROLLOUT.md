@@ -38,7 +38,7 @@ Team은 Windows 관리자 정책으로 Griptape 업데이트를 보류한다. Lo
 
 ### Team PC 설정과 업데이트
 
-Team v1.0.67의 Desktop 조합은 0.32.0과 0.33.0이다. 팀 PC 관리자는 첫 실행 전에 `tools/Set-GriptapeUpdateHold.ps1`을 관리자 권한으로 실행한다. 이 스크립트는 Griptape의 컴퓨터 정책을 적용해 이후 버전의 공식 자동 업데이트도 계속 보류하고, 현재 Windows 사용자에게 이미 내려받은 대기 패키지를 시작 캐시 밖에 보관한다. 관리자와 작업자가 다른 Windows 계정을 사용하면, 실제 작업자가 Griptape를 열기 전에 아래 명령으로 자신의 캐시를 확인한다. Local 검증 PC에는 Team 정책을 적용하지 않는다.
+Team v1.0.71의 Desktop 조합은 0.32.0과 0.33.0이다. 팀 PC 관리자는 첫 실행 전에 `tools/Set-GriptapeUpdateHold.ps1`을 관리자 권한으로 실행한다. 이 스크립트는 Griptape의 컴퓨터 정책을 적용해 이후 버전의 공식 자동 업데이트도 계속 보류하고, 현재 Windows 사용자에게 이미 내려받은 대기 패키지를 시작 캐시 밖에 보관한다. 관리자와 작업자가 다른 Windows 계정을 사용하면, 실제 작업자가 Griptape를 열기 전에 아래 명령으로 자신의 캐시를 확인한다. Local 검증 PC에는 Team 정책을 적용하지 않는다.
 
 ```powershell
 python tools/hmb_team_managed_update.py --quarantine-pending-desktop

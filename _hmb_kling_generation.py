@@ -51,6 +51,49 @@ KLING_4_REMOTE_REQUIRED = "Kling 4.0은 My Box를 끄고 Only 또는 연결된 �
 LOCAL_PUBLICATION_STAGES = frozenset({"thumbnail", "preview", "uploading", "waiting", "failed"})
 
 
+@contextmanager
+def _observe_kling_sources(native, checkpoint, captured):
+    """Passively observe one detached stock node. Never retry or transform its request."""
+    from contextlib import ExitStack
+    scope = checkpoint.get("report")
+    cleanup = ExitStack()
+    try:
+        if scope:
+            from _hmb_kling_publication_media import observe_kling_uploads, snapshot_kling_inputs
+            project_id = scope["project_id"]
+            mix = checkpoint.get("sound_mix", ())
+            uploads = cleanup.enter_context(observe_kling_uploads(native))
+            submit = native._submit_generation
+            own = vars(native)
+            explicit = "_submit_generation" in own
+
+            async def capture(payload, headers, model_id):
+                gid = await submit(payload, headers, model_id)
+                with suppress(Exception):
+                    if not captured and isinstance(gid, str) and gid.strip():
+                        captured[gid.strip()] = None
+                        captured[gid.strip()] = snapshot_kling_inputs(payload, native=native, project_id=project_id,
+                                                                      uploads=uploads, sound_mix=mix)
+                return gid
+
+            def restore():
+                if own.get("_submit_generation") is capture:
+                    if explicit:
+                        own["_submit_generation"] = submit
+                    else:
+                        own.pop("_submit_generation", None)
+            cleanup.callback(restore)
+            native._submit_generation = capture
+    except Exception as exc:
+        logger.debug("Kling input observer unavailable (%s).", type(exc).__name__)
+    try:
+        yield
+    finally:
+        with suppress(Exception):
+            cleanup.close()
+
+
+
 class KlingGenerationMixin:
     """Run the native Kling model and preserve its submission and delivery checkpoint."""
 
@@ -248,8 +291,33 @@ class KlingGenerationMixin:
             raise ValueError("현재 프로젝트에서 샷 번호를 다시 선택하세요.")
         return code, origin
 
+    def _pin_local_kling_report(self, checkpoint, params, shot_code, origin):
+        """Use already verified node memory only. Never log in or defer ownership to the saving account."""
+        reason = "report_scope_unavailable"
+        try:
+            if origin:
+                scope = {"shot_name": shot_code, "shot_uuid": origin["shot_uuid"], "channel_uuid": origin["channel_uuid"],
+                         "shot_number": origin["number"], "source_node_instance_id": origin["source_node_instance_id"]}
+            else:
+                only_shot = self._only_review_shot_name(shot_code)
+                scope = {"only_shot_name": only_shot["name"]} if only_shot else {}
+            if scope:
+                project_id = resolve_project(params["project_id"], default_legacy=False)["project_id"]
+                reason = "report_account_unverified"
+                from _hmb_local_render_report import capture_report_session
+
+                bridge = getattr(self, "_broker_bridge_instance", None)
+                session = capture_report_session(self.get_parameter_value("broker_server_url"), bridge)
+                if session and bridge is getattr(self, "_broker_bridge_instance", None):
+                    checkpoint["report"] = {**session, "project_id": project_id, **scope}
+                    return
+        except Exception as exc:
+            logger.warning("Kling publication scope unavailable (%s).", type(exc).__name__)
+        checkpoint.update(report_unavailable=True, report_unavailable_reason=reason)
+
     @staticmethod
-    def _enqueue_local_kling_report(checkpoint: dict[str, Any], generation_id: str, saved: File) -> bool | None:
+    def _enqueue_local_kling_report(checkpoint: dict[str, Any], generation_id: str, saved: File,
+                                    source_snapshot=None) -> bool | None:
         report = checkpoint.get("report")
         original_sha256 = checkpoint.get("saved_output_sha256")
         if not isinstance(report, dict) or not isinstance(original_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", original_sha256):
@@ -267,7 +335,8 @@ class KlingGenerationMixin:
                 key: report[key] for key in ("shot_name", "shot_uuid", "channel_uuid", "shot_number", "source_node_instance_id")
             }
             enqueue_completed_render(
-                broker_url=report["broker_url"], actor_fingerprint=report["actor_fingerprint"],
+                broker_url=report["broker_url"], actor_fingerprint=report.get("actor_fingerprint", ""),
+                report_session=report.get("report_session"), source_snapshot=source_snapshot,
                 generator=KLING_4_MODEL_ID, generation_id=generation_id, project_id=report["project_id"],
                 local_path=path, expected_original_sha256=original_sha256, **scope,
             )
@@ -594,8 +663,6 @@ class KlingGenerationMixin:
             sound_mix = self._kling_output_sound_tracks(params)
             shot_code, origin = self._require_local_kling_shot(params)
             native = self._validate_local_kling_inputs(params)
-            project_id = resolve_project(params["project_id"], default_legacy=False)["project_id"]
-            broker_url = self._selected_broker_server_url()
             checkpoint = {
                 "origin": origin, "status": "preparing",
                 "dynamic_range": native.get_parameter_value("dynamic_range") or KLING_4_DEFAULT_DYNAMIC_RANGE,
@@ -608,20 +675,7 @@ class KlingGenerationMixin:
             self._pin_kling_output(destination, checkpoint)
             raw = self._kling_raw_media(checkpoint)
             await self._run_blocking_generation_stage(self._preflight_kling_mov_export, raw.parent)
-            if origin:
-                scope = {"shot_name": shot_code, "shot_uuid": origin["shot_uuid"], "channel_uuid": origin["channel_uuid"],
-                         "shot_number": origin["number"], "source_node_instance_id": origin["source_node_instance_id"]}
-            else:
-                only_shot = self._only_review_shot_name(shot_code)
-                scope = {"only_shot_name": only_shot["name"]} if only_shot else {}
-            if scope:
-                from _hmb_local_render_report import capture_report_actor
-
-                actor = await asyncio.to_thread(capture_report_actor, broker_url)
-                checkpoint["report"] = {"broker_url": broker_url, "actor_fingerprint": actor,
-                                        "project_id": project_id, **scope}
-            else:
-                checkpoint["report_unavailable"] = True
+            self._pin_local_kling_report(checkpoint, params, shot_code, origin)
             if not self._runtime_node_is_live(require_registered=True):
                 return
             if self.is_cancellation_requested:
@@ -630,7 +684,6 @@ class KlingGenerationMixin:
                 raise ValueError("The selected Shot or model changed during Kling preparation.")
             if isinstance(selection := params.get("_hmb_imageasset_project_selection"), dict):
                 self._assert_imageasset_project_selection(selection)
-            self._resume_local_kling_reports()
             self._hmb_pending_sound = {}  # A Kling Sound mix is saved into the MOV itself.
             self._set_safe_defaults()
             self._begin_generation_preview()
@@ -651,6 +704,7 @@ class KlingGenerationMixin:
             } else "none"
             self._set_generation_status(status, generation_id=generation_id, preview_action=action)
 
+        source_inputs = {}
         outputs = native.parameter_output_values if native is not None else {}
         completion_error = ""
         provider_failure: dict[str, Any] = {}
@@ -662,10 +716,17 @@ class KlingGenerationMixin:
                     if refresh:
                         await native._refresh_async()
                     else:
-                        await _kling_native.run_stock(
-                            native, mark, route=MODEL_NAME_KLING_4, progress=self._publish_stock_generation_progress,
-                        )
+                        with _observe_kling_sources(native, checkpoint, source_inputs):
+                            await _kling_native.run_stock(
+                                native, mark, route=MODEL_NAME_KLING_4, progress=self._publish_stock_generation_progress,
+                            )
             generation_id = str(outputs.get("generation_id") or checkpoint.get("generation_id") or "")
+            if source_inputs and generation_id not in source_inputs:
+                # An inconsistent native result is still a local video, but has
+                # no trustworthy binding to this submission or its evidence.
+                checkpoint.pop("report", None)
+                checkpoint.update(report_unavailable=True, report_unavailable_reason="report_generation_mismatch")
+                source_inputs.clear()
             if saved is None and (native is None or native._execution_succeeded):
                 if (raw is None or not generation_id or not raw.is_file()
                         or (native is not None and self._saved_video_path(outputs.get("video_url")) != raw)):
@@ -718,18 +779,28 @@ class KlingGenerationMixin:
                     self._hmb_generation_media_revision = min(2_147_483_647, self._hmb_generation_media_revision + 1)
                 mark("succeeded", generation_id, local_saved=True)
                 self._record_completed_video_source(checkpoint.get("origin"), generation_id, saved)
-                if not legacy:
-                    self._watch_local_kling_publication(checkpoint, generation_id)
+                if not legacy and checkpoint.get("report"):
+                    with suppress(Exception):
+                        self._watch_local_kling_publication(checkpoint, generation_id)
             if raw is not None:
                 with suppress(OSError):
                     raw.unlink()
-            reported = None if legacy else await self._run_blocking_generation_stage(
-                self._enqueue_local_kling_report, checkpoint, generation_id, saved,
-            )
+            reported = None
+            if not legacy and checkpoint.get("report"):
+                try:
+                    reported = await self._run_blocking_generation_stage(
+                        self._enqueue_local_kling_report, checkpoint, generation_id, saved,
+                        source_inputs.pop(generation_id, None),
+                    )
+                except Exception as exc:
+                    logger.warning("Kling publication scheduling failed (%s).", type(exc).__name__)
+                    reported = False
             if self._runtime_node_is_live(require_registered=True):
                 details = f"Kling 영상을 저장했습니다. {saved.name}"
                 if reported is False:
                     details += " 로동의 흔적 게시를 예약하지 못했습니다. 같은 결과를 다시 불러오면 재시도합니다."
+                elif checkpoint.get("report_unavailable_reason") == "report_account_unverified":
+                    details += " 렌더 시작 시 FN 계정을 확인하지 못해 자동으로 게시하지 않았습니다. 저장된 영상은 수동으로 보고할 수 있습니다."
                 elif checkpoint.get("report_unavailable"):
                     details += " 로동의 흔적 게시 정보를 확인하지 못했습니다. 저장된 영상은 수동으로 보고할 수 있습니다."
                 self._set_status_results(was_successful=True, result_details=details)

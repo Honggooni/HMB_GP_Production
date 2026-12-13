@@ -5114,6 +5114,26 @@ def _shot_routing_catalog_identity(
     )
 
 
+def _manual_shot_name_changes(previous: dict, current: dict, *, hierarchy_edit: bool) -> tuple[str, ...]:
+    """Only authored names count. Grouping and detaching also change display names."""
+    old, new = previous.get("shot_routing") or {}, current["shot_routing"]
+    if (any(old.get(k) != new[k] for k in ("publisher_instance_uuid", "channel_uuid"))
+            or new["generation"] <= old.get("generation", 0)
+            or current[UI_EDIT_REVISION_KEY] <= previous.get(UI_EDIT_REVISION_KEY, 0)):
+        return ()
+    before = {m["gp_shot_uuid"]: m["source_name"] for m in (previous.get("shot_hierarchy") or {}).get("members", ())}
+    members = (current.get("shot_hierarchy") or {}).get("members", ())
+    if hierarchy_edit:
+        return tuple(m["gp_shot_uuid"] for m in members if m["origin"] == "manual" and m["parent_id"] is None
+                     and before.get(m["gp_shot_uuid"]) != m["source_name"])
+    bound = set(before) | {m["gp_shot_uuid"] for m in members}
+    prior = {s["shot_uuid"]: s for s in old.get("shots", ())}
+    return tuple(s["shot_uuid"] for s in new["shots"] if s["name_is_custom"]
+                 and s["shot_uuid"] not in bound and s["shot_uuid"] in prior
+                 and s["name"] != prior[s["shot_uuid"]]["name"]
+                 and s["revision"] > prior[s["shot_uuid"]]["revision"])
+
+
 def _normalize_asset_refresh_review(value: Any) -> Dict[str, Any]:
     """Presentation only: cleanup authority is never restored from widget JSON."""
     source = _parse_mapping(value)
@@ -9790,6 +9810,7 @@ def _build_shot_routing_snapshot(
 def _apply_shot_routing_state_facts(
     state: Dict[str, Any],
     snapshot: Dict[str, Any],
+    publisher: Any = None,
 ) -> None:
     """Copy only compact counts/hashes from a private runtime snapshot."""
     routing_state = state.get("shot_routing")
@@ -9797,6 +9818,16 @@ def _apply_shot_routing_state_facts(
         return
     generation = _non_negative_int(snapshot.get("generation"))
     routing_state["generation"] = max(1, generation)
+    # Only reuse the current publisher's private, immutable snapshot. Every
+    # publication (including a forced refresh) creates a new snapshot object.
+    shots = routing_state.get("shots", [])
+    cached = getattr(publisher, "_hmb_shot_routing_facts", None)
+    if cached and cached[0] is snapshot and cached[1] == generation:
+        facts = cached[2]
+        if all(isinstance(row, dict) and _clean(row.get("shot_uuid")) in facts for row in shots):
+            for row in shots:
+                row["media_count"], row["metadata_sha256"], row["media_sha256"] = facts[_clean(row["shot_uuid"])]
+            return
     snapshot_shots = {
         item["shot_uuid"]: item
         for item in snapshot.get("shots", [])
@@ -9810,7 +9841,8 @@ def _apply_shot_routing_state_facts(
     snapshot_media = snapshot.get("media_by_source_uid")
     if not isinstance(snapshot_media, dict):
         snapshot_media = {}
-    for shot in routing_state.get("shots", []):
+    facts = {}
+    for shot in shots:
         if not isinstance(shot, dict):
             continue
         resolved_shot = snapshot_shots.get(_clean(shot.get("shot_uuid")))
@@ -9846,6 +9878,10 @@ def _apply_shot_routing_state_facts(
                 )
             }
         )
+        if resolved_shot is not None:
+            facts[resolved_shot["shot_uuid"]] = (shot["media_count"], shot["metadata_sha256"], shot["media_sha256"])
+    if publisher is not None and getattr(publisher, "_hmb_shot_routing_cache", None) is snapshot:
+        publisher._hmb_shot_routing_facts = (snapshot, generation, facts)
 
 
 _OUTPUT_FINGERPRINT_ASSET_FIELDS = (
@@ -11121,6 +11157,7 @@ class HMBImageAssetLibrary(DataNode):
         self._hmb_shot_routing_generation = 0
         self._hmb_last_reconciled_shot_catalog_identity = ""
         self._hmb_reserved_shot_catalog_identity = ""
+        self._hmb_pending_named_shots = None
         self._ensure_parameters()
         self._accept_widget_state_baseline(
             _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
@@ -11470,6 +11507,7 @@ class HMBImageAssetLibrary(DataNode):
         }:
             self._hmb_fresh_registration_scan_key = ""
         if initial_setup and param_name == WIDGET_STATE_PARAMETER:
+            self._hmb_pending_named_shots = None
             self._forget_cgt_path_restore()
             self._hmb_publication_cursor_restore_pending = True
             self._accept_widget_state_baseline(value)
@@ -11784,7 +11822,7 @@ class HMBImageAssetLibrary(DataNode):
             == getattr(self, "_hmb_shot_routing_input_identity", "")
             and isinstance(cached_snapshot, dict)
         ):
-            _apply_shot_routing_state_facts(state, cached_snapshot)
+            _apply_shot_routing_state_facts(state, cached_snapshot, self)
             return cached_snapshot
         if cached_only:
             # Readiness must never resolve a network project on the engine
@@ -11856,7 +11894,7 @@ class HMBImageAssetLibrary(DataNode):
         self._hmb_shot_routing_generation = generation
         self._hmb_shot_routing_cache = snapshot
         self._hmb_render_shot_media_digests = (snapshot, {})
-        _apply_shot_routing_state_facts(state, snapshot)
+        _apply_shot_routing_state_facts(state, snapshot, self)
         return snapshot
 
     @property
@@ -12542,6 +12580,7 @@ class HMBImageAssetLibrary(DataNode):
                 ) == identity
             ):
                 self._hmb_reserved_shot_catalog_identity = ""
+                self._hmb_pending_named_shots = None
         except Exception as exc:
             if _clean(
                 getattr(
@@ -12551,7 +12590,54 @@ class HMBImageAssetLibrary(DataNode):
                 )
             ) == identity:
                 self._hmb_reserved_shot_catalog_identity = ""
+                self._hmb_pending_named_shots = None
             _diagnostic_exception("Shot routing reconciliation failed", exc)
+
+    def _queue_named_shots(self, state: dict, shot_uuids: tuple[str, ...]) -> None:
+        """Remember the live commit only in memory, across a pending project scan."""
+        if not shot_uuids or not state or getattr(self, "_hmb_node_deleted", False):
+            return
+        token = _shot_routing_catalog_identity(state, normalized=True)
+        ready = token == getattr(self, "_hmb_last_reconciled_shot_catalog_identity", "")
+        if not (ready or token == getattr(self, "_hmb_reserved_shot_catalog_identity", "")
+                or state.get("scan_busy") or state.get("thumbnail_busy")
+                or (getattr(self, "_hmb_selection_resolution_work", None) or {}).get("active")):
+            return
+        routing = state["shot_routing"]
+        scope = (_hmb_shot_routing.hierarchy_project_key(state), routing["publisher_instance_uuid"], routing["channel_uuid"])
+        names = {s["shot_uuid"]: s["name"] for s in routing["shots"] if s["shot_uuid"] in shot_uuids}
+        pending = getattr(self, "_hmb_pending_named_shots", None)
+        if pending and pending[0] == scope:
+            names = {**pending[1], **names}
+        self._hmb_pending_named_shots = (scope, names)
+        # A synchronous router can already have acknowledged the exact catalog.
+        if ready:
+            self._deliver_named_shots(state)
+
+    def _deliver_named_shots(self, state: dict) -> None:
+        pending, self._hmb_pending_named_shots = getattr(self, "_hmb_pending_named_shots", None), None
+        if not pending or state.get("error"):
+            return
+        scope, names = pending
+        routing = state["shot_routing"]
+        channel = routing["channel_uuid"]
+        if scope != (_hmb_shot_routing.hierarchy_project_key(state), routing["publisher_instance_uuid"], channel):
+            return
+        current = {s["shot_uuid"]: s["name"] for s in routing["shots"]}
+        shots = tuple(uid for uid, name in names.items() if current.get(uid) == name)
+        if not shots:
+            return
+        try:
+            _, nodes = _hmb_shot_routing._same_flow_nodes(self)
+            for node in nodes:
+                read = getattr(node, "_hmb_auto_read_named_shots", None)
+                if callable(read) and not getattr(node, "_hmb_node_deleted", False):
+                    try:
+                        read(channel, shots)
+                    except Exception as exc:
+                        _diagnostic_warning("Picker could not accept confirmed Shot names", exc)
+        except Exception as exc:
+            _diagnostic_warning("Could not locate Pickers in this flow", exc)
 
     def _hmb_shot_routing_reconcile_finished(
         self,
@@ -12578,10 +12664,13 @@ class HMBImageAssetLibrary(DataNode):
             acknowledgement.get("completed") is not True
             or _clean(acknowledgement.get("code")) != "ready"
         ):
+            self._hmb_pending_named_shots = None
             return
-        current_identity = _shot_routing_catalog_identity(self._current_state(), normalized=True)
+        state = self._current_state()
+        current_identity = _shot_routing_catalog_identity(state, normalized=True)
         if current_identity == token:
             self._hmb_last_reconciled_shot_catalog_identity = token
+            self._deliver_named_shots(state)
             from _hmb_analysis_delivery import schedule_analysis_refresh
             schedule_analysis_refresh(self)
 
@@ -13028,6 +13117,9 @@ class HMBImageAssetLibrary(DataNode):
             if not manual_name_only or not name_changed:
                 raise ValueError("CGT 샷은 본인 작업을 다시 검증한 뒤 확정해야 합니다.")
         prepared[UI_EDIT_REVISION_KEY] = raw.get(UI_EDIT_REVISION_KEY, base.get(UI_EDIT_REVISION_KEY, 0))
+        lease = self._workspace_assignment()
+        if lease is not None:
+            lease["shot_hierarchy_edit"] = True
         return prepared
 
     def _accept_normalized_widget_state_baseline(
@@ -14013,7 +14105,7 @@ class HMBImageAssetLibrary(DataNode):
             return
         if _non_negative_int(current_routing.get("generation")) > _non_negative_int(snapshot.get("generation")):
             return
-        _apply_shot_routing_state_facts(current, snapshot)
+        _apply_shot_routing_state_facts(current, snapshot, self)
         serialized = _json_text(current)
         previous_syncing = bool(getattr(self, "_hmb_state_syncing", False))
         self._hmb_state_syncing = True
@@ -16905,13 +16997,17 @@ class HMBImageAssetLibrary(DataNode):
                         member["status"] = statuses[member["cgt_task_id"]]
                 failure = "APPLY_FAILED"
                 try:
-                    self._publish_state(prepared)
+                    committed = self._publish_state(prepared)
                 except Exception:
                     # A local publication failure must not strand a partially
                     # accepted name/binding snapshot or trigger another CGT read.
                     self._publish_state(current)
                     raise
                 outcome = "committed"
+                self._queue_named_shots(committed, tuple(
+                    member["gp_shot_uuid"] for member in prepared["shot_hierarchy"]["members"]
+                    if member["parent_id"] is None
+                ))
                 try:
                     if not request.get("bind_only"):
                         self._queue_cgt_work_start(request, current, prepared)
@@ -17266,6 +17362,11 @@ class HMBImageAssetLibrary(DataNode):
                 assignment = self._widget_initial_assignment(WIDGET_STATE_PARAMETER)
                 if external_state and assignment is None:
                     self._assert_locked_sources_preserved(self._hmb_last_accepted_widget_state, normalized)
+                    lease = self._workspace_assignment()
+                    if lease is not None and not lease.get("is_output"):
+                        lease["named_shots"] = _manual_shot_name_changes(
+                            accepted, normalized, hierarchy_edit=bool(lease.get("shot_hierarchy_edit")),
+                        )
                 if assignment is not None:
                     assignment["allowed"].add(_widget_assignment_digest(normalized))
                 self._accept_normalized_widget_state_baseline(normalized)
@@ -17370,7 +17471,10 @@ class HMBImageAssetLibrary(DataNode):
                 if not self._hmb_state_syncing and not self._hmb_restoring_widget_state:
                     if value != self._hmb_last_accepted_widget_state:
                         self._accept_widget_state_baseline(value)
-                self._apply_widget_state(value)
+                committed = self._apply_widget_state(value)
+                lease = self._workspace_assignment()
+                if lease is not None:
+                    self._queue_named_shots(committed, lease.pop("named_shots", ()))
                 self._hmb_publish_shot_link_notice_changes()
                 command = clean_state.get("image_bash_workspace_request")
                 if command:
@@ -17452,6 +17556,7 @@ class HMBImageAssetLibrary(DataNode):
         return result
 
     def after_deserialize(self, *args: Any, **kwargs: Any) -> Any:
+        self._hmb_pending_named_shots = None
         self._forget_cgt_path_restore()
         self._hmb_publication_cursor_restore_pending = True
         self._hmb_refresh_authority = None
@@ -17596,6 +17701,7 @@ class HMBImageAssetLibrary(DataNode):
                     self._hmb_catalog_search_index_epoch = None
             _release_import_child_removal_observers(self)
             self._hmb_reserved_shot_catalog_identity = ""
+            self._hmb_pending_named_shots = None
             self._hmb_fresh_registration_scan_key = ""
             release = getattr(
                 _hmb_shot_routing,

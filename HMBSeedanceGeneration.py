@@ -1272,6 +1272,11 @@ _DRAFT_FINAL_COMMAND_TIMEOUT = 30.0
 _DRAFT_FINAL_STATUS_DISPLAY_SECONDS = 205.0
 _DRAFT_FINAL_READ_LOCK = threading.Lock()
 _DRAFT_FINAL_READS: dict[tuple[str, ...], Future] = {}
+_DRAFT_FINAL_WAITS: dict[tuple[str, ...], tuple[str, Future]] = {}
+# The visible widget renews its request at most 180 s apart. A detached
+# workflow must not own a permanent connection to the Broker.
+_DRAFT_FINAL_WATCH_LEASE = 190.0
+_DRAFT_FINAL_WAIT_SECONDS = 15
 _DRAFT_FINAL_SCALAR_ENDPOINTS: dict[str, float] = {}
 
 
@@ -1294,6 +1299,25 @@ def _draft_final_lookup_failure(source: dict[str, Any], error: Exception) -> dic
             "status_reason": _draft_final_lookup_reason(error),
             "lookup_requires_user": (isinstance(error, _BrokerAuthenticationError)
                                      or getattr(error, "status_code", None) in (401, 403, 404))}
+
+
+def _draft_final_retry_delay(error: Exception) -> float:
+    if isinstance(error, _DraftFinalPreflightError) and isinstance(error.__cause__, _BrokerError):
+        error = error.__cause__
+    if getattr(error, "status_code", None) not in {429, 503}:
+        return 0.0
+    response = error.__cause__
+    if not isinstance(response, urllib.error.HTTPError):
+        return 0.0
+    delay = (response.headers or {}).get("Retry-After", "")
+    if not isinstance(delay, str) or not delay:
+        return 0.0
+    if re.fullmatch("[0-9]{1,9}", delay):
+        return float(delay)
+    from email.utils import parsedate_to_datetime
+    with suppress(ValueError, OverflowError, TypeError):
+        return max(0.0, parsedate_to_datetime(delay).timestamp() - time.time())
+    return 0.0
 
 
 def _only_disables_draft_final(node: Any) -> bool:
@@ -2509,6 +2533,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                         code = detail.get("error_code")
                         if exc.code == 503 and code == "submission_preparing" and detail.get("resubmit_allowed") is False:
                             exc._hmb_submission_preparing = True
+                            exc._hmb_preparing_without_job = "job_id" not in detail
                         if exc.code == 409 and code == "prior_submission_attempt":
                             task_id = detail.get("job_id")
                             if isinstance(task_id, str) and re.fullmatch(r"job-[0-9a-f]{32}", task_id):
@@ -2657,7 +2682,53 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             raise _BrokerAuthenticationError("The Broker account changed while checking Draft Final status.")
         return deepcopy(result)
 
-    def _read_draft_final_state(self, record: dict[str, Any], timeout: float, auth_digest: str) -> dict[str, Any]:
+    async def wait_draft_final_change(self, record: dict[str, Any], identity: tuple[str, ...],
+                                      revision: str) -> dict[str, Any] | None:
+        """Share one read-only wait per authenticated Draft, apart from preflight GETs."""
+        if (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+                or self.server_url != record["broker_server_url"]
+                or identity[:-1] != (self.server_url, record["project_id"], record["project_name"], record["draft_job_id"])):
+            raise _BrokerProtocolError("Invalid Draft status watch binding.")
+
+        def worker() -> None:
+            try:
+                result = self._read_draft_final_state(record, _DRAFT_FINAL_STATUS_TIMEOUT, identity[-1], since=revision)
+                flight.set_result(result)
+            except Exception as exc:
+                flight.set_exception(exc)
+            finally:
+                with _DRAFT_FINAL_READ_LOCK:
+                    if _DRAFT_FINAL_WAITS.get(identity) == (revision, flight):
+                        del _DRAFT_FINAL_WAITS[identity]
+
+        with _DRAFT_FINAL_READ_LOCK:
+            existing = _DRAFT_FINAL_WAITS.get(identity)
+            if existing and not existing[1].done():
+                watched, flight = existing
+            else:
+                # Long waits never occupy the engine's media or command executor.
+                if len(_DRAFT_FINAL_WAITS) >= 16:
+                    return None
+                watched, flight = revision, Future()
+                _DRAFT_FINAL_WAITS[identity] = (revision, flight)
+                try:
+                    threading.Thread(target=worker, name="HMB-Draft-Final", daemon=True).start()
+                except RuntimeError:
+                    del _DRAFT_FINAL_WAITS[identity]
+                    raise
+        # Cancelling a node must not cancel a shared read for another widget.
+        pending = asyncio.wrap_future(flight)
+        pending.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        result = await asyncio.shield(pending)
+        if hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest() != identity[-1]:
+            raise _BrokerAuthenticationError("The Broker account changed during the Draft status watch.")
+        if watched != revision:
+            # A peer subscribed with a different cursor. Do not replay its older snapshot.
+            return await asyncio.to_thread(self.get_draft_final_state, record, expected_auth_digest=identity[-1])
+        return deepcopy(result)
+
+    def _read_draft_final_state(self, record: dict[str, Any], timeout: float, auth_digest: str,
+                                *, since: str = "") -> dict[str, Any]:
         # This advisory request must not clear a saved credential on a 401.
         # It never performs refresh, reservation, submission, or media download.
         readonly = copy(self)
@@ -2686,19 +2757,29 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         with _DRAFT_FINAL_READ_LOCK:
             scalar_only = _DRAFT_FINAL_SCALAR_ENDPOINTS.get(self.server_url, 0) > time.monotonic()
         fallback = False
-        if not scalar_only:
+        if since or not scalar_only:
             try:
-                first = read("?resolution=both")
+                query = "?resolution=both"
+                if since:
+                    query += "&" + urlencode({"since": since, "wait": _DRAFT_FINAL_WAIT_SECONDS})
+                first = read(query)
             except _BrokerError as exc:
                 if exc.status_code != 400:
                     raise
+                if since:
+                    # A rollback can remove wait support while leaving paired GET intact.
+                    return self._read_draft_final_state(record, timeout, auth_digest)
                 fallback = True
             else:
                 if first.get("schema") == "hmb-draft-final-scalar-pair-v1":
                     rows = first.get("states")
                     if not isinstance(rows, dict) or set(rows) != set(DRAFT_FINAL_RESOLUTIONS):
                         raise _BrokerProtocolError("Invalid paired Draft Final response.")
-                    return _draft_final_scalar_pair(rows["1080p"], lambda: rows["4k"], record)
+                    state = _draft_final_scalar_pair(rows["1080p"], lambda: rows["4k"], record)
+                    revision = first.get("revision")
+                    if isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{64}", revision):
+                        state["revision"] = revision
+                    return state
                 # Older servers can ignore the resolution and return a source-wide receipt.
                 if "finals_by_resolution" in first or "resolution" not in first:
                     return _seedance_draft_final_state_value(first, record)
@@ -11344,7 +11425,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         only_guard = getattr(self, "_assert_only_mode_inputs", None)
         if callable(only_guard):
             only_guard()
-        if not self._draft_only_mode() or params.get("local_video_upload_service") != _managed_seedance.BYTEPLUS_USE_TOKEN:
+        # Only managed Seedance can run without a project. A restored Only
+        # node can still carry its hidden Seedance service after switching models.
+        if (not self._draft_only_mode() or params.get("model_id") != SEEDANCE_2_5_MODEL_ID
+                or params.get("local_video_upload_service") != _managed_seedance.BYTEPLUS_USE_TOKEN):
             selection = self._capture_imageasset_project_selection()
             params = {**params, **selection["project"], "_hmb_imageasset_project_selection": selection}
         subscription = self._hmb_shot_channel_subscription()
@@ -12104,6 +12188,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         params["priority"] = 0
         if model == KLING_4_MODEL_ID:
             params["resume_generation_id"] = str(read(KLING_4_RESUME, "")).strip()
+            params["local_video_upload_service"] = LOCAL_VIDEO_UPLOAD_GRIPTAPE
         if str(read("model_id", "")).strip() in RETIRED_SEEDANCE_MODEL_VALUES:
             params["draft_action"] = DRAFT_ACTION_OFF
         params.update(model_id=model, task=task, prompt=str(read("prompt", "")),
@@ -12689,7 +12774,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "generation_timeout_seconds"
             ),
             "auto_publish_local_videos": True,
-            "local_video_upload_service": self.get_parameter_value("local_video_upload_service") or LOCAL_VIDEO_UPLOAD_TOS,
+            "local_video_upload_service": (LOCAL_VIDEO_UPLOAD_GRIPTAPE if model_id == KLING_4_MODEL_ID
+                                           else self.get_parameter_value("local_video_upload_service") or LOCAL_VIDEO_UPLOAD_TOS),
             "tos_region": str(
                 self.get_parameter_value("tos_region") or DEFAULT_TOS_REGION
             ).strip(),
@@ -12803,10 +12889,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             fields = ("reference_images", VIDEO_REFERENCES_PARAMETER, "reference_audio")
         paths = {}
         for field in fields:
-            values = self._get_list_input(field) if field in _MANUAL_REFERENCE_FIELDS[:3] else self.get_parameter_value(field)
+            values = self._get_list_input(field) if field in _NATIVE_REFERENCE_LISTS else self.get_parameter_value(field)
             legacy_video_slots = field == VIDEO_REFERENCES_PARAMETER and not values and not self._list_input_is_authoritative(field)
             if legacy_video_slots:
-                values = [self.get_parameter_value(name) for name in _MANUAL_REFERENCE_FIELDS[5:]]
+                # Match _get_parameters even when other reference types are added.
+                values = [
+                    self.get_parameter_value(f"reference_video_{index}")
+                    for index in range(1, LEGACY_VIDEO_REFERENCE_SLOTS + 1)
+                ]
             if not slot_labels:
                 paths.update(self._local_reference_paths(values))
                 continue
@@ -13372,6 +13462,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     async def _query_draft_final_server_state(self, source: dict[str, Any], *, bridge: Any = None,
                                              timeout: float = _DRAFT_FINAL_STATUS_TIMEOUT) -> dict[str, Any]:
         identity = self._draft_final_status_identity(source)
+        paused = getattr(self, "_hmb_draft_final_read_pause", None)
+        if paused and paused[0] == identity and time.monotonic() < paused[1]:
+            raise _DraftFinalPreflightError("브로커의 재조회 대기 시간입니다. 잠시 후 다시 확인하세요.")
         if bridge is None:
             bridge = self._get_broker_bridge(server_url=source["broker_server_url"])
         try:
@@ -13380,6 +13473,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if not self._apply_draft_final_server_state(source, identity, state):
                 raise _BrokerProtocolError("The Draft or Broker account changed while checking Final status.")
         except Exception as exc:
+            if delay := _draft_final_retry_delay(exc):
+                self._hmb_draft_final_read_pause = (identity, time.monotonic() + delay)
             with suppress(Exception):
                 self._apply_draft_final_server_state(source, identity, _draft_final_lookup_failure(source, exc))
             raise
@@ -13398,7 +13493,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 if not (isinstance(exc, (TimeoutError, _BrokerUnavailableError))
                         or getattr(exc, "status_code", None) in {502, 503, 504}):
                     raise
-                if attempt:
+                if attempt or _draft_final_retry_delay(exc):
                     raise _DraftFinalPreflightError("브로커 응답 시간 초과로 Final 렌더를 제출하지 못했습니다.") from exc
                 await asyncio.sleep(0.5)  # Read-only retry for this exact Draft, before any create request.
 
@@ -13412,6 +13507,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 return False
         elif not self._runtime_node_is_live(require_registered=True):
             return False
+        paused = getattr(self, "_hmb_draft_final_read_pause", None)
+        if paused and paused[0] == identity and time.monotonic() < paused[1]:
+            return False
+        self._hmb_draft_final_watch_until = time.monotonic() + _DRAFT_FINAL_WATCH_LEASE
         future = getattr(self, "_hmb_draft_final_status_future", None)
         if future is not None and not future.done():
             if getattr(self, "_hmb_draft_final_status_scope", ()) == identity:
@@ -13440,12 +13539,60 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 or self._draft_source_record().get("draft_job_id") != source["draft_job_id"]
                 or source.get("render_input_sha256") and not self._matches_render_digest(source["render_input_sha256"])):
             return
-        with suppress(Exception):
+        state = {}
+        try:
             if self._draft_final_status_identity(source) == identity:
-                await self._query_draft_final_server_state(source)
+                state = await self._query_draft_final_server_state(source)
+        except Exception as exc:
+            if delay := _draft_final_retry_delay(exc):
+                self._hmb_draft_final_read_pause = (identity, time.monotonic() + delay)
         if not asyncio.current_task().cancelling() and self._runtime_node_is_live(require_registered=True):
             with suppress(Exception):
                 self._sync_seedance_shot_widget(emit_change=True)
+        if state.get("revision"):
+            await self._watch_draft_final_changes(source, identity, state)
+
+    async def _watch_draft_final_changes(self, source: dict[str, Any], identity: tuple[str, ...],
+                                         state: dict[str, Any]) -> None:
+        def still_current() -> bool:
+            cache = getattr(self, "_hmb_draft_final_status_cache", {})
+            return (not asyncio.current_task().cancelling()
+                    and self._runtime_node_is_live(require_registered=True)
+                    and self._draft_source_record().get("draft_job_id") == source["draft_job_id"]
+                    and not getattr(self, "_hmb_draft_finalize_pending", False)
+                    and cache.get("identity") == identity
+                    and cache.get("value", {}).get("revision") == state["revision"]
+                    and (not source.get("render_input_sha256") or self._matches_render_digest(source["render_input_sha256"]))
+                    and self._draft_final_status_identity(source) == identity)
+
+        while (state.get("revision") and not _draft_final_settled(state)
+               and time.monotonic() < getattr(self, "_hmb_draft_final_watch_until", 0)):
+            try:
+                if not still_current():
+                    return
+                bridge = self._get_broker_bridge(server_url=source["broker_server_url"])
+                started = time.monotonic()
+                updated = await bridge.wait_draft_final_change(source, identity, state["revision"])
+                if updated is None or not still_current():
+                    return
+                if not self._apply_draft_final_server_state(source, identity, updated):
+                    return
+                if updated.get("revision") != state["revision"]:
+                    self._sync_seedance_shot_widget(emit_change=True)
+                elif time.monotonic() - started < 1:
+                    # A proxy ignoring the wait parameters must not cause a tight loop.
+                    return
+                state = updated
+            except Exception as exc:
+                # The next visible-widget refresh can recover a failed subscription.
+                # Never submit a render or clear credentials from this path.
+                if delay := _draft_final_retry_delay(exc):
+                    self._hmb_draft_final_read_pause = (identity, time.monotonic() + delay)
+                with suppress(Exception):
+                    if still_current() and self._apply_draft_final_server_state(
+                            source, identity, _draft_final_lookup_failure(source, exc)):
+                        self._sync_seedance_shot_widget(emit_change=True)
+                return
 
     def _draft_final_server_snapshot(self, source: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -13633,7 +13780,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 if final_available:
                     reason = ""
             if (source_completed and not busy
-                    and final_state not in {"source_pending", "not_draft", "expired", "reserved", "running"}):
+                    and final_state not in {"source_pending", "not_draft", "expired", "reserved", "running", "unknown"}
+                    and not any(row["state"] in {"source_pending", "not_draft", "reserved", "running", "unknown"}
+                                for row in server.get("finals_by_resolution", {}).values())):
                 for target in DRAFT_FINAL_RESOLUTIONS:
                     if (target_states or {}).get(target, final_state) in _DRAFT_FINAL_HIDDEN_STATES | {
                         "reserved", "running", "source_pending",
@@ -15997,6 +16146,35 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._observe_reference_lease(response, bridge=bridge, origin=origin,
             requested_id=requested_id, identifier=identifier)
 
+    async def _recheck_draft_final_alias(self, bridge: Any, origin: str, alias: str, exc: _BrokerError) -> bool:
+        """A temporary or missing Final alias needs the parent Draft, never a new submission."""
+        if not alias.startswith("hmb-draft-final-") or not (
+            exc.status_code == 404 or _broker_submission_is_preparing(exc, origin, task_id=alias)
+        ):
+            return False
+        saved = self._generation_recovery_state()
+        source = _seedance_draft_source_value(saved.get("draft_source"))
+        if (saved.get("task_identity") != "client_request" or saved.get("task_id") != alias
+                or saved.get("draft_action") != DRAFT_ACTION_FINAL or source.get("final_request_id") != alias
+                or source.get("broker_server_url") != origin):
+            return False
+        # A missing alias does not prove rejection. Keep the saved receipt
+        # while reconciling both resolutions under the current Shot and owner.
+        with suppress(Exception):
+            identity = self._draft_final_status_identity(source)
+            delay = _draft_final_retry_delay(exc)
+            if delay:
+                self._hmb_draft_final_read_pause = (identity, time.monotonic() + delay)
+                if delay > 30:
+                    return True
+                await asyncio.sleep(delay)
+            if (self._runtime_node_is_live(require_registered=True)
+                    and self._draft_source_record().get("final_request_id") == alias
+                    and self._draft_final_status_identity(source) == identity):
+                self._bound_draft_final_source(source, allow_unverified_refs=True)
+                await self._query_draft_final_server_state(source, bridge=bridge)
+        return True
+
     async def _recover_gateway_timed_out_submission(
         self, bridge: Any, broker_origin: str, client_request_id: str, *,
         preparing_only: bool = False, expected_job_id: str = "",
@@ -16011,6 +16189,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             try:
                 response = await asyncio.to_thread(bridge.refresh_job, client_request_id, timeout=timeout)
             except _BrokerError as exc:
+                if await self._recheck_draft_final_alias(bridge, broker_origin, client_request_id, exc):
+                    return None
                 if preparing_only:
                     transient = _broker_submission_is_preparing(exc, broker_origin, task_id=client_request_id)
                 else:
@@ -17195,6 +17375,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
             def note_started() -> None:
                 nonlocal submission_started
+                final_identity = kwargs.get("draft_final_identity")
+                if final_identity:
+                    # Verify after the HTTP slot wait, once per actual POST.
+                    try:
+                        token = function.__self__._load_access_token()
+                        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                    except Exception as exc:
+                        raise _DraftFinalPreflightError("Final 제출 직전 계정을 확인할 수 없습니다.") from exc
+                    if not token or digest != final_identity[1]:
+                        raise _DraftFinalPreflightError("대기 중 브로커 계정이 변경되어 Final 제출을 취소했습니다.")
                 with start_state_lock:
                     check_before_http()
                     submission_started = True
@@ -17967,18 +18157,19 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             # Refresh retrieves status for this authoritative job only.  In
             # particular, an uncertain submission never replays
             # generate_seedance (the create-task request) here.
-            try:
-                response = await asyncio.to_thread(bridge.refresh_job, generation_id, timeout=300)
-            except _BrokerError as exc:
-                preparing = _broker_submission_is_preparing(exc, broker_origin, task_id=generation_id)
-                if exc.status_code not in {503, 504} and not preparing:
-                    raise
-                if preparing or exc.status_code == 503:
-                    await self._sleep(2.0)
+            for refresh_timeout in (300, 6.0):
                 if (not self._runtime_node_is_live(require_registered=True)
                         or self._authoritative_existing_generation_id() != generation_id):
                     return
-                response = await asyncio.to_thread(bridge.refresh_job, generation_id, timeout=6.0)
+                try:
+                    response = await asyncio.to_thread(bridge.refresh_job, generation_id, timeout=refresh_timeout)
+                    break
+                except _BrokerError as exc:
+                    if (await self._recheck_draft_final_alias(bridge, broker_origin, generation_id, exc)
+                            or refresh_timeout == 6.0 or exc.status_code not in {503, 504}):
+                        raise
+                    if exc.status_code == 503:
+                        await self._sleep(2.0)
             if not self._runtime_node_is_live(require_registered=True):
                 return
             if self._authoritative_existing_generation_id() != generation_id:
@@ -18952,8 +19143,17 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     reason="agent_result_changed_at_submission_gate",
                 )
                 raise
-            except _DraftFinalPreflightError:
+            except _DraftFinalPreflightError as exc:
                 await self._discard_unsent_generation_checkpoint(reason="draft_final_capability_changed_before_submission")
+                if draft_final_identity and draft_source:
+                    # A web claim may have won during the last preflight.
+                    with suppress(Exception):
+                        identity = self._draft_final_status_identity(draft_source)
+                        if identity[-1] == draft_final_identity[1]:
+                            if delay := _draft_final_retry_delay(exc):
+                                self._hmb_draft_final_read_pause = (identity, time.monotonic() + delay)
+                            self._apply_draft_final_server_state(
+                                draft_source, identity, _draft_final_lookup_failure(draft_source, exc))
                 raise
             except _StockDraftPreflightError:
                 await self._discard_unsent_generation_checkpoint(reason="stock_generation_preflight_failed")
@@ -18975,6 +19175,27 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 if not self._runtime_node_is_live(require_registered=True):
                     return
                 recovered_task = None
+                reconcile_final = False
+                retry_delay = 0.0
+                if draft_final and draft_source and draft_final_identity:
+                    # A competing client can own a temporary reservation with
+                    # no durable job yet. Never refresh its provisional alias.
+                    preparing_final = (
+                        _broker_submission_is_preparing(exc, broker_origin)
+                        and getattr(exc.__cause__, "_hmb_preparing_without_job", False) is True
+                    )
+                    if preparing_final:
+                        exc.submission_outcome_unknown = False
+                    reconcile_final = preparing_final or exc.status_code == 409
+                    retry_delay = max(1.0 if preparing_final else 0.0, _draft_final_retry_delay(exc))
+                    with suppress(Exception):
+                        identity = self._draft_final_status_identity(draft_source)
+                        if identity[-1] == draft_final_identity[1]:
+                            if reconcile_final or exc.status_code in {429, 503} or exc.submission_outcome_unknown:
+                                if retry_delay:
+                                    self._hmb_draft_final_read_pause = (identity, time.monotonic() + retry_delay)
+                                self._apply_draft_final_server_state(
+                                    draft_source, identity, _draft_final_lookup_failure(draft_source, exc))
                 prior_task_id = _broker_prior_submission_task(exc, broker_origin)
                 if prior_task_id:
                     # A competing attempt may still need the same uploaded objects.
@@ -19047,6 +19268,17 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         required=False,
                         reason="definitive_submission_rejection",
                     )
+                    # Release our local intent first so it cannot overwrite
+                    # a child discovered by the authoritative, read-only GET.
+                    # Longer backoffs are handled by the regular status watch.
+                    if reconcile_final and retry_delay <= 30:
+                        if retry_delay:
+                            await asyncio.sleep(retry_delay)
+                        with suppress(Exception):
+                            if (self._runtime_node_is_live(require_registered=True)
+                                    and self._draft_source_record().get("draft_job_id") == draft_source["draft_job_id"]
+                                    and self._draft_final_status_identity(draft_source)[-1] == draft_final_identity[1]):
+                                await self._query_draft_final_server_state(draft_source, bridge=bridge)
                 if recovered_task is None:
                     raise
                 task = recovered_task

@@ -305,6 +305,15 @@ with tempfile.TemporaryDirectory(prefix="hmb-image-results-") as temporary:
     job = job_for(status="succeeded")
     saved = transport.save_result(job, output)
     check(saved.path.read_bytes() == PNG)
+    # A legacy job can omit the digest. Reuse the hash of the verified stream
+    # even if the path changes before the result is added to the checkpoint.
+    legacy_job = copy.deepcopy(job)
+    expected = legacy_job["result"].pop("sha256")
+    with mock.patch.object(Path, "open", return_value=io.BytesIO(PNG)) as opened:
+        check(images.validate_saved_result(saved.path, legacy_job, 0) == expected)
+        opened.assert_called_once_with("rb")
+    check(images.validate_saved_result(saved.path, legacy_job, 0, sha256=expected) == expected)
+    rejects(lambda: images.validate_saved_result(saved.path, legacy_job, 0, sha256="0" * 64), "INVALID_IMAGE")
     check(bridge.downloads[-1].get_header("Authorization") == "Bearer test-token-not-provider-key")
     check(bridge.downloads[-1].full_url.startswith(bridge.server_url + "/api/assets/"))
     for url in ("https://evil.example/api/assets/" + "a" * 43,
@@ -535,6 +544,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-images-") as folder:
             saved = native_transport.save_result(native_job, Path(folder) / "image.png", result_index=index)
         check(saved.path.read_bytes() == raw)
         check(saved.path.suffix == (".png", ".jpg", ".webp")[index])
+        check(images.validate_saved_result(saved.path, native_job, index) == hashlib.sha256(raw).hexdigest())
     rejects(lambda: native_transport.save_result(native_job, Path(folder) / "image.png", result_index=3), "IMAGE_IDENTITY_MISMATCH")
     before = len(native_bridge.downloads)
     bad = copy.deepcopy(native_job)
@@ -575,11 +585,12 @@ with tempfile.TemporaryDirectory(prefix="hmb-8k-image-") as folder:
         saved = large_transport.save_result(large_job, destination)
         check((saved.width, saved.height) == (8192, 8192) and saved.path.read_bytes() == large_png)
         check(destination.read_bytes() == PNG and saved.path.name == "original_v002.png")
-        images.validate_saved_result(saved.path, large_job, 0)
+        check(images.validate_saved_result(saved.path, large_job, 0) == large_job["result"]["sha256"])
         with mock.patch.object(images, "MAX_NB3_8K_RESULT_BYTES", len(large_png) - 1):
             rejects(lambda: large_transport.save_result(large_job, destination), "IMAGE_LIMIT")
         wrong_result = copy.deepcopy(large_job)
         wrong_result["result"]["sha256"] = hashlib.sha256(PNG).hexdigest()
+        rejects(lambda: images.validate_saved_result(saved.path, wrong_result, 0), "INVALID_IMAGE")
         rejects(lambda: large_transport.save_result(wrong_result, destination), "INVALID_IMAGE")
         wrong_result["result"].update(large_job["result"], width=8191)
         rejects(lambda: large_transport.save_result(wrong_result, destination), "INVALID_IMAGE")

@@ -65,6 +65,37 @@ class SoundLUTEngineRegression(unittest.TestCase):
         samples = array.array("f", raw)[round(start * 48000):round(end * 48000)]
         return math.sqrt(sum(value * value for value in samples) / len(samples))
 
+    def test_mixing_keeps_original_audio_on_its_own_restricted_input(self):
+        options = ("-format_whitelist", "mov", "-protocol_whitelist", "file,pipe")
+        probe = {"duration": 1.25, "start_time": .5, "audio_streams": [{}, {}]}
+        tracks = [self.track(), self.track(start_seconds=.15)]
+        args = engine._mix_audio_inputs(self.source, options, probe, tracks, "preserve")
+        self.assertEqual(args[-9:-2], [*options, "-noautorotate", "-i", str(self.source)])
+        self.assertEqual(args.count("-i"), 3)
+        self.assertEqual(args[-2], "-filter_complex")
+        self.assertNotIn("[0:a:", args[-1])
+        for index in range(2):
+            self.assertIn(f"[3:a:{index}]aresample=48000:async=1:first_pts=24000", args[-1])
+            self.assertIn(f"[{index + 1}:a:0]asetpts", args[-1])
+        for policy, streams in (("mute", [{}]), ("preserve", [])):
+            args = engine._mix_audio_inputs(self.source, options, dict(probe, audio_streams=streams), tracks, policy)
+            self.assertEqual(args.count("-i"), 2)
+            self.assertNotIn(str(self.source), args)
+            self.assertNotIn("[original", args[-1])
+        self.assertEqual(engine._mix_audio_inputs(self.source, options, probe, [], "mute"), [])
+
+    def test_explicit_ranges_override_inactive_legacy_start_only(self):
+        clip = dict(in_seconds=.1, out_seconds=.3, start_seconds=.4)
+        saved = self.track(start_seconds=5, ranges=[clip])
+        rendered = self.export("legacy-start.mov", sound_tracks=[saved], original_audio="mute")
+        self.assertLess(self.rms(rendered["path"], .06, .18), .001)
+        self.assertGreater(self.rms(rendered["path"], .46, .54), .01)
+        self.assertEqual(saved["start_seconds"], 5)
+        for invalid in (self.track(start_seconds=5), self.track(ranges=[]),
+                        self.track(ranges=[clip, dict(clip, start_seconds=1.25)])):
+            with self.subTest(invalid=invalid), self.assertRaises(engine.ColorLUTError):
+                engine._prepare_sound_tracks([invalid], 1.25)
+
     def test_trim_start_gain_and_loop_preserve_complete_video(self):
         muted = self.export("muted.mov", sound_tracks=[self.track()], original_audio="mute")
         looped = self.export("looped.mov", sound_tracks=[self.track(loop=True)], original_audio="mute")

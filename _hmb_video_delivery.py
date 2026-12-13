@@ -11,7 +11,7 @@ import subprocess
 from typing import Any, Mapping, Sequence
 
 from _hmb_color_lut import (
-    _mix_audio_filter,
+    _mix_audio_inputs,
     _prepare_sound_tracks,
     _publish_exclusive,
     _review_media_tools,
@@ -210,14 +210,13 @@ def export_delivery_mov(
     sound_inputs = []
     timestamps = ["-copyts", "-avoid_negative_ts", "disabled"] if preserve_hdr else []
     if tracks:
-        for track in tracks:
-            sound_inputs.extend(["-protocol_whitelist", "file,pipe", "-i", track["path"]])
         # Keep source PTS through the filter. Only the mixed samples are encoded
         # when the video is already suitable for a frame-preserving remux.
         start = _number(video.get("start_time", source_container.get("start_time")))
-        graph = _mix_audio_filter({"duration": float(source_duration), "start_time": float(start),
-                                   "audio_streams": audio}, tracks, "preserve" if audio else "mute")
-        sound_inputs.extend(["-filter_complex", graph])
+        sound_inputs = _mix_audio_inputs(
+            source, _FORMATS, {"duration": float(source_duration), "start_time": float(start),
+                               "audio_streams": audio}, tracks, "preserve" if audio else "mute",
+        )
         timestamps = ["-copyts", "-avoid_negative_ts", "disabled", "-movie_timescale", "48000"]
         sound = ["-map", "[mixed_audio]", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"]
     elif audio:

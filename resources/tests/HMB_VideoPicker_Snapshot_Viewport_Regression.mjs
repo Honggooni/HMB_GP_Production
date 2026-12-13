@@ -8,7 +8,7 @@ const widgetPath = new URL(
 );
 const widgetSource = fs.readFileSync(widgetPath, "utf8");
 const widget = await import(
-  `data:text/javascript;base64,${Buffer.from(widgetSource).toString("base64")}`
+  `data:text/javascript;base64,${Buffer.from(widgetSource + "\nexport { hmbPatchPickerLabel };").toString("base64")}`
 );
 
 
@@ -247,9 +247,25 @@ assert.match(mainTransportSource, /mediaController\.togglePlayback\(\)/);
 assert.match(mainTransportSource, /commit\(nextState, \{ suppressMatchingEcho: true \}\)/);
 assert.match(
   widgetSource,
-  /playToggle\.textContent = playing \? "Ⅱ" : "▶"/,
+  /hmbPatchPickerLabel\(playToggle, playing \? "Ⅱ" : "▶"\)/,
   "The single central transport must switch between play and pause glyphs.",
 );
+let glyph = "▶";
+let writes = 0;
+const labelNode = {
+  nodeType: 3,
+  set data(value) { writes += 1; glyph = value; },
+};
+const transport = {
+  firstChild: labelNode,
+  lastChild: labelNode,
+  get textContent() { return glyph; },
+};
+for (const value of ["Ⅱ", "Ⅱ", "▶", "▶"]) {
+  widget.hmbPatchPickerLabel(transport, value);
+  assert.equal(transport.textContent, value);
+}
+assert.equal(writes, 2, "Redundant playback events must leave the existing text node alone.");
 
 const cardPlaybackStart = widgetSource.indexOf(
   "const playInPreview = (event, button) =>",

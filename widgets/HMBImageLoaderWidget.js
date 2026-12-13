@@ -35,8 +35,13 @@ function decorateLoaderNode(container) {
     const observer = new node.ownerDocument.defaultView.MutationObserver(sync);
     observer.observe(node, {subtree: true, childList: true, characterData: true});
     sync();
+    // Keep the broad output-child selector out of :has() invalidation on
+    // sibling canvas nodes. This marker belongs to the shared node lease.
+    const marked = node.hasAttribute("data-hmb-loader-node");
+    if (!marked) node.setAttribute("data-hmb-loader-node", "");
     lease = {count: 0, cleanup() {
       observer.disconnect();
+      if (!marked && node.getAttribute("data-hmb-loader-node") === "") node.removeAttribute("data-hmb-loader-node");
       footer?.removeAttribute("data-hmb-loader-empty-footer");
       restoreOutput();
     }};
@@ -138,7 +143,7 @@ export default function HMBImageLoaderWidget(container, props) {
         height:0!important;margin-bottom:0!important}
       .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]{
         height:0!important;min-height:0!important;margin:0!important;padding:0!important}
-      .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]>
+      .react-flow__node${container.closest(".react-flow__node") ? "[data-hmb-loader-node]" : ":has(.hmb-image-loader)"} [data-param-node][data-parameter-name="IMAGE_OUT"]>
         :not(.handle-container){display:none}
       .react-flow__node:has(.hmb-image-loader) [data-param-node][data-parameter-name="IMAGE_OUT"]
         .react-flow__handle.source[data-handleid="IMAGE_OUT"]{

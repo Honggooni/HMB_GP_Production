@@ -565,9 +565,12 @@ def _prepare_sound_tracks(tracks: Any, video_duration: float) -> list[dict[str, 
             if not math.isfinite(number):
                 raise ColorLUTError("Audio Mix timing and gain must be finite numbers.")
             values[key] = number
+        # Explicit ranges replace the single timeline position, which an older
+        # save can retain from a longer shot. Validate every active clip below.
         if (values["in_seconds"] < 0 or values["out_seconds"] <= values["in_seconds"]
                 or values["out_seconds"] > duration + .025 or values["start_seconds"] < 0
-                or values["start_seconds"] >= video_duration or not -60 <= values["gain_db"] <= 24):
+                or ("ranges" not in raw and values["start_seconds"] >= video_duration)
+                or not -60 <= values["gain_db"] <= 24):
             raise ColorLUTError("Audio Mix requires a valid sound trim, a start inside the video, and gain between -60 and 24 dB.")
         if "loop" in raw and not isinstance(raw["loop"], bool):
             raise ColorLUTError("Audio Mix loop must be a boolean.")
@@ -590,7 +593,25 @@ def _prepare_sound_tracks(tracks: Any, video_duration: float) -> list[dict[str, 
     return prepared
 
 
-def _mix_audio_filter(probe: Mapping[str, Any], tracks: Sequence[Mapping[str, Any]], original_audio: str) -> str:
+def _mix_audio_inputs(source: Path, source_options: Sequence[str], probe: Mapping[str, Any],
+                      tracks: Sequence[Mapping[str, Any]], original_audio: str) -> list[str]:
+    """Keep the video and its original audio on independent FFmpeg input queues."""
+    inputs = []
+    for track in tracks:
+        inputs.extend(["-protocol_whitelist", "file,pipe", "-i", track["path"]])
+    # With both video and audio on input 0, mixed audio can stall the demuxer
+    # while the video encoder is waiting for more frames. Preserve the same
+    # clock and input restrictions. Appending keeps all user clip indices stable.
+    original_index = 0
+    if tracks and original_audio == "preserve" and probe.get("audio_streams"):
+        original_index = len(tracks) + 1
+        inputs.extend([*source_options, "-noautorotate", "-i", str(source)])
+    graph = _mix_audio_filter(probe, tracks, original_audio, original_index)
+    return [*inputs, "-filter_complex", graph] if graph else []
+
+
+def _mix_audio_filter(probe: Mapping[str, Any], tracks: Sequence[Mapping[str, Any]], original_audio: str,
+                      original_index: int = 0) -> str:
     """A finite stereo mix on the video's clock; it never controls video EOF."""
     duration = float(probe["duration"])
     start = float(probe.get("start_time") or 0)
@@ -599,7 +620,7 @@ def _mix_audio_filter(probe: Mapping[str, Any], tracks: Sequence[Mapping[str, An
     if original_audio == "preserve":
         for index, stream in enumerate(probe.get("audio_streams") or []):
             label = f"original{index}"
-            graph.append(f"[0:a:{index}]aresample=48000:async=1:first_pts={round(start * 48000)},"
+            graph.append(f"[{original_index}:a:{index}]aresample=48000:async=1:first_pts={round(start * 48000)},"
                          f"asetpts=N/SR/TB,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
                          f"apad=whole_len={samples},atrim=duration={duration:.9f}[{label}]")
             labels.append(f"[{label}]")
@@ -735,14 +756,13 @@ def export_video(source_path: Any, output_path: str | Path, settings: Any, codec
             if not video_copy:
                 write_cube(work / "grade.cube", normalized)
             audio, audio_mode = _audio_options(source_probe, codec) if not mixing else (["-an"], "none")
+            source_options = ("-protocol_whitelist", "file,pipe")
             command = [_find_ffmpeg(), "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-nostats", "-n", "-copyts",
-                       "-protocol_whitelist", "file,pipe", "-noautorotate", "-i", str(source)]
-            for track in tracks:
-                command += ["-protocol_whitelist", "file,pipe", "-i", track["path"]]
+                       *source_options, "-noautorotate", "-i", str(source)]
             if mixing:
-                graph = _mix_audio_filter(source_probe, tracks, original_audio)
-                if graph:
-                    command += ["-filter_complex", graph]
+                mix_inputs = _mix_audio_inputs(source, source_options, source_probe, tracks, original_audio)
+                if mix_inputs:
+                    command += mix_inputs
                     audio, audio_mode = ["-map", "[mixed_audio]", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"], "mix_aac_320k"
             command += ["-map", f"0:{source_probe['video_stream_index']}", *audio, "-map_metadata", "0", "-map_chapters", "0",
                         "-fps_mode", "passthrough", "-avoid_negative_ts", "disabled"]

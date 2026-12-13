@@ -16,6 +16,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import stat
 import threading
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -377,11 +378,11 @@ class HMBImageGeneration(SuccessFailureNode):
                 return artifact  # Never publish personal media to a cloud driver.
             resolved = strip_windows_long_path_prefix(File(relocate_production_projects_path(source)).resolve())
             path = resolve_project_drive_path(Path(resolved), strict=True)
-            if not path.is_file():
+            details = path.stat()
+            if not stat.S_ISREG(details.st_mode):
                 return artifact
             identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size,
                                      stat.st_mtime_ns, stat.st_ctime_ns)
-            details = path.stat()
             before = identity(details)
             url = local_original_preview_url(driver, path, details)
             if not url or before != identity(path.stat()) or self._deleted:
@@ -424,8 +425,8 @@ class HMBImageGeneration(SuccessFailureNode):
             ident, path = entry.get("id"), entry.get("path")
             if (isinstance(ident, str) and _IDENTIFIER.fullmatch(ident) and isinstance(path, str)
                     and 0 < len(path) <= 4096 and not re.search(r"[\x00-\x1f\x7f]", path)
-                    and Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}):
-                entries[ident] = {"id": ident, "path": path, "name": Path(path).name}
+                    and (file_path := Path(path)).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}):
+                entries[ident] = {"id": ident, "path": path, "name": file_path.name}
         return list(entries.values())
 
     @staticmethod
@@ -1550,7 +1551,7 @@ class HMBImageGeneration(SuccessFailureNode):
         return inputs
 
     @staticmethod
-    def _cached_image(checkpoint: dict[str, Any], job: dict[str, Any], result_index: int = 0) -> Path | None:
+    def _cached_image(checkpoint: dict[str, Any], job: dict[str, Any], result_index: int = 0) -> tuple[Path, str] | None:
         entry = next((item for item in checkpoint.get("saved_images", [])
             if isinstance(item, dict) and item.get("index") == result_index), None)
         if entry is None and result_index == checkpoint.get("saved_index", 0):
@@ -1562,8 +1563,8 @@ class HMBImageGeneration(SuccessFailureNode):
             return None
         try:
             saved = Path(path)
-            validate_saved_result(saved, job, result_index, sha256=entry.get("sha256", ""))
-            return saved
+            digest = validate_saved_result(saved, job, result_index, sha256=entry.get("sha256", ""))
+            return saved, digest
         except (OSError, ValueError, ImageGenerationError):
             return None
 
@@ -1591,9 +1592,7 @@ class HMBImageGeneration(SuccessFailureNode):
             existing = await asyncio.to_thread(self._cached_image, checkpoint, job, index)
             try:
                 if existing is not None:
-                    path, digest = existing, result.get("sha256")
-                    if not digest:
-                        digest = await asyncio.to_thread(lambda: hashlib.sha256(path.read_bytes()).hexdigest())
+                    path, digest = existing
                 else:
                     saved = await asyncio.to_thread(broker.save_result, job, Path(checkpoint["output_path"]),
                         is_alive=lambda: self._is_live(token), result_index=index)

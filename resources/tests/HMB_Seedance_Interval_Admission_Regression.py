@@ -115,13 +115,55 @@ class IntervalAdmission(unittest.TestCase):
         self.assertEqual(self.server.requests[0][1:], self.server.requests[1][1:])
         self.assertEqual(len(self.server.accepted), 1)
 
-    def test_legacy_interval_final_retries_same_sparse_wire_and_key(self):
-        self.server.mode = "interval_once"
-        self.submit(final=True)
+    def test_interval_final_never_replays_sparse_wire_or_key(self):
+        payload = {**self.payload(final=True), **base.PROJECT}
+        for mode in ("interval_once", "typed_once"):
+            with self.subTest(mode=mode):
+                self.server.mode = mode
+                self.server.requests.clear()
+                with self.assertRaises(t._BrokerError) as raised:
+                    self.bridge.generate_seedance(payload, timeout=5)
+                self.assertEqual(raised.exception.status_code, 429)
+                self.assertFalse(raised.exception.submission_outcome_unknown)
+                self.assertNotIn("retry limit", str(raised.exception))
+                self.assertEqual(len(self.server.requests), 1)
+                _, raw, key = self.server.requests[0]
+                self.assertEqual(json.loads(raw), payload)
+                self.assertNotIn("prompt", payload)
+                self.assertEqual(key, payload["client_request_id"])
+                self.assertFalse(self.server.accepted)
+
+    def test_typed_interval_stock_final_never_replays_outer_draft_id(self):
+        parent = self.payload(final=True)["draft_job_id"]
+        key = t._seedance_draft_final_request_id(parent, "4k")
+        payload = {**base.PROJECT, "draft_job_id": parent, "client_request_id": key,
+                   "seedance_stock_request": {"payload": {"resolution": "4k"}, "cloud_proofs": []}}
+        self.server.mode = "typed_once"
+        with self.assertRaises(t._BrokerError) as raised:
+            self.bridge._request_json("POST", "/api/v1/generate/video", payload=payload,
+                                      timeout=5, submission=True, idempotency_key=key)
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual((json.loads(self.server.requests[0][1]), self.server.requests[0][2]), (payload, key))
+        self.assertFalse(self.server.accepted)
+
+    def test_interval_preserves_normal_video_retry_and_image_single_attempt(self):
+        self.server.mode = "typed_once"
+        normal = self.payload()
+        normal.pop("draft")
+        normal["resolution"] = normal["quality"] = "720p"
+        self.bridge.generate_seedance(normal, timeout=5)
         self.assertEqual(len(self.server.requests), 2)
         self.assertEqual(self.server.requests[0][1:], self.server.requests[1][1:])
-        self.assertNotIn("prompt", json.loads(self.server.requests[1][1]))
-        self.assertEqual(len(self.server.accepted), 1)
+        self.server.requests.clear()
+        key = "job-" + "e" * 32
+        with self.assertRaises(t._BrokerError) as raised:
+            self.bridge._request_json("POST", "/api/v1/generate/image",
+                                      payload={"client_request_id": key, "prompt": "test"},
+                                      timeout=5, submission=True, idempotency_key=key)
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertNotIn(key, self.server.accepted)
 
     def test_typed_contract_requires_all_proof_fields(self):
         self.server.mode = "typed_once"; self.submit()

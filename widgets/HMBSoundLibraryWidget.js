@@ -395,7 +395,7 @@ ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:
 .hmb-sound .hs-mark .hs-wave{width:100%;height:35px;stroke-width:1.5}
 .hmb-sound .hs-art{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none}
 .hmb-sound .hs-art .hs-wave{position:absolute;width:100%;height:100%;color:var(--pink);stroke-width:1.8;opacity:.18;mask-image:linear-gradient(transparent,#000 35% 65%,transparent)}
-.hmb-sound .hs-art:has([aria-pressed=true]) .hs-wave{color:var(--cyan)}
+.hmb-sound .hs-art:has([data-hmb-sound-playing]) .hs-wave{color:var(--cyan)}
 .hmb-sound .hs-art .hs-preview{position:relative;z-index:2;width:30px;height:30px;pointer-events:auto;border-color:#667f9b;color:#e3f1ff;background:#0c1929}
 .hmb-sound .hs-art .hs-preview svg{width:18px;height:18px;pointer-events:none}
 .hmb-sound .hs-art .hs-preview:not(:disabled):hover{border-color:var(--cyan)}
@@ -523,6 +523,9 @@ function hmbSoundImplementation(container, props = {}) {
     if(!button||button.getAttribute("aria-pressed")===String(playing))return;
     button.setAttribute("aria-pressed",String(playing));
     if(button.hasAttribute("data-preview-asset")){
+      // Keep play semantics accessible. Scope wave feedback to this sound
+      // control so unrelated aria-pressed changes do not restyle the graph.
+      button.toggleAttribute("data-hmb-sound-playing",playing);
       button.title=playing?"중지":"전체 재생";
       const name=button.closest("[data-asset]").querySelector(".hs-asset-name").textContent;
       button.setAttribute("aria-label",`${name} ${button.title}`);

@@ -35,14 +35,15 @@ _PRIVATE_NAME = re.compile(
 )
 
 
-def _review_filename(value: Any) -> str:
+def _review_filename(value: Any, *, local_audio: bool = False) -> str:
     if (not isinstance(value, str) or not 1 <= len(value) <= 255 or value != value.strip()
             or any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xd800 <= ord(c) <= 0xdfff or
                    0x200b <= ord(c) <= 0x200f or 0x202a <= ord(c) <= 0x202e or
                    0x2066 <= ord(c) <= 0x2069 for c in value)
             or any(c in value for c in '/\\:?#<>"|') or ".." in value or _PRIVATE_NAME.search(value)
-            or not re.search(r"\.(?:png|jpe?g|webp|gif|bmp|tiff?|exr|heic|"
-                             r"mp4|mov|mkv|webm|avi|m4v|wav|mp3|m4a|aac|flac|ogg)$", value, re.I)):
+            or not (re.search(r"\.(?:png|jpe?g|webp|gif|bmp|tiff?|exr|heic|"
+                              r"mp4|mov|mkv|webm|avi|m4v|wav|mp3|m4a|aac|flac|ogg)$", value, re.I)
+                    or (local_audio and value.lower().endswith((".aif", ".aiff"))))):
         return ""
     return value
 
@@ -83,7 +84,7 @@ def _public_number(value: Any) -> int | float | None:
     return value if type(value) in {int, float} and abs(value) <= 10**15 and math.isfinite(value) else None
 
 
-def public_evidence(record: dict[str, Any]) -> dict[str, Any]:
+def public_evidence(record: dict[str, Any], *, local_audio_names: bool = False) -> dict[str, Any]:
     """Supplemental evidence only. Broker stored prompt stays authoritative.
 
     This projection never carries a local path, source URL, credential, prompt
@@ -123,7 +124,7 @@ def public_evidence(record: dict[str, Any]) -> dict[str, Any]:
             display = frozen[position]
         if isinstance(display, dict) and all(display.get(key) == row.get(key) for key in
                                             ("role", "index", "source_identity_sha256", "content_sha256")):
-            name = _review_filename(display.get("file_name"))
+            name = _review_filename(display.get("file_name"), local_audio=local_audio_names and row.get("role") == "audio")
             if name:
                 reference["file_name"] = name
             jpeg = display.get("thumbnail_jpeg")

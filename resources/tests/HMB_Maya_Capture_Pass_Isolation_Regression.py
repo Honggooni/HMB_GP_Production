@@ -7,10 +7,12 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import types
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -82,6 +84,8 @@ def mocked_capture(cmds, calls, *, open_mode=None, fail_role="", wrong_role="", 
     def snapshot(job, shapes):
         calls.append("authored_alpha")
         job["_authored_cutout_report"] = {"policy": "authored_alpha", "shape_count": len(shapes)}
+        job["_authored_cutout_snapshot"] = {}
+        return job["_authored_cutout_snapshot"]
 
     def assigned_scope(_bindings, _job):
         calls.append("assigned_scope")
@@ -91,6 +95,7 @@ def mocked_capture(cmds, calls, *, open_mode=None, fail_role="", wrong_role="", 
         assert hidden_paths == ["|EyeOff"]
         assert scope["policy"] == "assigned_and_eye_visible"
         calls.append("auxiliary_scope")
+        job["_render_scope_shapes"] = ["|Hero|meshShape", "|Other|shared", "|Other|card"]
         job["_auxiliary_render_scope_report"] = {"policy": "authored_visible_and_eye_visible"}
 
     def marker_shaders(_bindings, job):
@@ -249,6 +254,83 @@ for prior in ("parallel", "serial", "off"):
                     assert calls.index("auxiliary_scope") < calls.index("depth")
                 elif role == "motion_guide":
                     assert "auxiliary_scope" not in calls  # Assigned motion keeps its original scope.
+
+
+# Depth releases the assignment layer. Reuse a converted source on a newly
+# visible shape, convert the other once, and clean up even on conversion error.
+snapshot = runner._ensure_authored_cutout_snapshot
+for fail_conversion in (False, True):
+    with tempfile.TemporaryDirectory(prefix="hmb_depth_alpha_") as directory:
+        path, job = make_job(Path(directory), capture_pass="depth")
+        cmds, calls = EvaluationCmds(), []
+        captured = []
+
+        def authored(shape, **kwargs):
+            captured.append(shape)
+            source = "second.opacity" if shape == "|Other|card" else "first.outTransparency"
+            return {"shape": shape, "alpha_driven": True, "source_plug": source}
+
+        def convert(source):
+            if source == "second.opacity":
+                assert "auxiliary_scope" in calls
+                if fail_conversion:
+                    raise RuntimeError("synthetic alpha conversion failure")
+                return "nativeB.outTransparency"
+            assert source == "first.outTransparency" and "auxiliary_scope" not in calls
+            return "nativeA.outTransparency"
+
+        with mocked_capture(cmds, calls), contextlib.redirect_stderr(io.StringIO()), mock.patch.multiple(
+            runner, _ensure_authored_cutout_snapshot=snapshot, _shape_authored_cutout_record=authored,
+            _long_names=list, _OriginalLambertOverrideController=mock.DEFAULT,
+        ) as patches:
+            controller = patches["_OriginalLambertOverrideController"].return_value
+            controller._native_coverage_source.side_effect = convert
+            with mock.patch.object(runner, "_render_depth_pass", wraps=runner._render_depth_pass) as render:
+                if fail_conversion:
+                    try:
+                        runner.run(str(path))
+                    except RuntimeError as exc:
+                        assert "synthetic alpha conversion failure" in str(exc), str(exc)
+                    else:
+                        raise AssertionError("Failed conversion reached Depth")
+                    render.assert_not_called()
+                    assert not Path(job["depth_sidecar_path"]).exists()
+                else:
+                    assert runner.run(str(path))["ok"]
+                    render.assert_called_once()
+                    data = json.loads(json.dumps(render.call_args.kwargs["job"]))
+                    records = data["_authored_cutout_snapshot"]
+                    assert [records[s]["source_plug"] for s in data["_render_scope_shapes"]] == [
+                        "nativeA.outTransparency", "nativeA.outTransparency", "nativeB.outTransparency",
+                    ]
+            assert sorted(captured) == ["|Hero|meshShape", "|Other|card", "|Other|shared"]
+            patches["_OriginalLambertOverrideController"].assert_called_once()
+            assert controller._native_coverage_source.call_count == 2
+            controller.finish.assert_called_once_with()
+
+
+# A late external graph must be rejected before any Depth shader is created.
+for provider_type in ("unknown", "thirdPartySurface"):
+    shape = "|Other|late"
+    graph = types.SimpleNamespace(
+        nodeType=lambda n: "lambert" if n == "cover" else provider_type,
+        listConnections=lambda n, **kw: ["external.outColor"] if n == "cover" else [],
+        getAttr=lambda *args, **kw: "float3",
+    )
+    with mock.patch.multiple(
+        runner, cmds=graph, _material_providers={"thirdPartySurface": "externalProvider"},
+        _depth_range=lambda *a, **kw: {}, _all_depth_renderable_shapes=lambda job: [shape],
+        _long_names=list, _create_depth_grayscale_buckets=mock.DEFAULT,
+    ) as patches:
+        try:
+            runner._apply_depth_shader("camera", {"_authored_cutout_snapshot": {
+                shape: {"shape": shape, "alpha_driven": True, "source_plug": "cover.outTransparency"}
+            }})
+        except RuntimeError as exc:
+            assert "Depth cutout still depends on an external shader" in str(exc), str(exc)
+        else:
+            raise AssertionError("External alpha reached Depth")
+        patches["_create_depth_grayscale_buckets"].assert_not_called()
 
 
 # Missing bindings retain the authored-visible fallback for isolated Motion.

@@ -638,8 +638,17 @@ def _subscription_for(node: Any) -> ShotSubscription | None:
             and _is_shot_manager(node)):
         rows = _manager_shot_subscriptions(node, normalized.kind)
         if rows:
-            # A cosmetic tab switch must not invalidate same-flow hydration
-            # authority. Actual targets resolve their own declared row below.
+            # Prompt can receive an added row before the routing pass. A lower
+            # UUID must not displace a still-valid manager and block hydration.
+            # Exact targets continue to resolve their own declared row below.
+            try:
+                with _ROUTING_LOCK:
+                    previous = _AUTHORITATIVE_FINGERPRINTS.get(node)
+            except TypeError:  # A non-weak-referenceable adapter cannot own a stored fingerprint.
+                previous = None
+            for row in rows:
+                if previous == (row.kind, row.enabled, row.channel_uuid, row.shot_uuid):
+                    return row
             return min(rows, key=lambda item: item.shot_uuid)
     return normalized
 

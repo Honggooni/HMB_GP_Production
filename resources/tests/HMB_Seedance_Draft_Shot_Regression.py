@@ -1,6 +1,6 @@
 """Offline Shot/Only Draft finalization using actual host methods and synthetic boundaries.
 
-No Broker/provider transport, uploads, user workflows or user media are used.
+No live Broker/provider requests, uploads, user workflows or user media are used.
 The installed-SDK runner records whether real Griptape modules were imported.
 """
 from __future__ import annotations
@@ -9,12 +9,15 @@ import asyncio
 from contextlib import ExitStack
 from copy import deepcopy
 import importlib.util
+import io
+import json
 from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import urllib.error
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -137,6 +140,64 @@ async def await_final_idle(node):
         if time.monotonic() >= deadline:
             raise AssertionError('Cancelled Final did not release its host execution ownership')
         await asyncio.sleep(.005)
+
+
+class DraftFinalWire:
+    """Real Final transport with an in-memory HTTP boundary and synthetic credentials."""
+    child = 'job-' + 'b' * 32
+    create = '/api/v1/generate/video'
+
+    def __init__(self, status, confirmed=None, *, preparing=False, fail_read=False):
+        self.status, self.confirmed = status, confirmed
+        self.preparing, self.fail_read = preparing, fail_read
+        self.calls, self.times = [], []
+        self.token = 'synthetic-offline-account'
+        self.created_for = None
+        self.node = node = Node()
+        forbid_upstream_work(node)
+        # Do not inject a synthetic GET on store. Observe only the production code's reads.
+        node._store_draft_source = t.HMBSeedanceGeneration._store_draft_source.__get__(node)
+        node.bridge.capability_response['models'][t.SEEDANCE_2_5_MODEL_ID]['draft_final_resolutions'] = ['1080p', '4k']
+        transport = t._HMBAIBrokerBridge(opener=self, server_url=ORIGIN)
+        transport._load_access_token = node.bridge._load_access_token = lambda: self.token
+        transport.queue_admission = mock.Mock(return_value=None)
+        node.bridge.get_draft_final_state = transport.get_draft_final_state
+        node.bridge.generate_seedance = transport.generate_seedance
+        node.bridge.refresh_job = transport.refresh_job
+        self.pair = transport._review_task_path(JOB) + '/draft-final?resolution=both'
+
+    def open(self, request, *, timeout):
+        self.calls.append((request.method, request.selector))
+        self.times.append(time.monotonic())
+        if request.method == 'POST':
+            if request.selector == self.create:
+                self.created_for = json.loads(request.data)['draft_job_id']
+            body = {'error_code': 'submission_preparing', 'resubmit_allowed': False} if self.preparing else {}
+            headers = {'Content-Type': 'application/json'}
+            if self.status == 503:
+                headers['Retry-After'] = '1'
+            raise urllib.error.HTTPError(request.full_url, self.status, 'Synthetic rejection',
+                                         headers, io.BytesIO(json.dumps(body).encode()))
+        if request.selector == self.pair:
+            if self.fail_read:
+                raise urllib.error.HTTPError(request.full_url, 403, 'Forbidden', {}, io.BytesIO(b'{}'))
+            states = {}
+            for quality in ('1080p', '4k'):
+                done = quality == self.confirmed and any(m == 'POST' for m, _ in self.calls)
+                states[quality] = {'schema': 'hmb-review-draft-final-v1', 'state_schema': 'hmb-draft-final-state-v1',
+                    'source_task_id': JOB, 'is_draft': True, **PROJECT, 'owner_user_id': 7, 'resolution': quality,
+                    'state': 'completed' if done else 'available', 'eligible': not done, 'consumed': done,
+                    'checked_at': int(time.time()), 'expires_at': int(time.time()) + 604800,
+                    'child_task_id': self.child if done else None, 'child_status': 'succeeded' if done else None,
+                    'idempotency_key': t._seedance_draft_final_request_id(JOB, quality, version=1)}
+            data = {'schema': 'hmb-draft-final-scalar-pair-v1', 'states': states}
+        elif request.selector == t.BROKER_SEEDANCE_CAPABILITIES_PATH + '?draft=1':
+            data = self.node.bridge.capability_response
+        else:
+            raise AssertionError(self.calls)
+        reply = io.BytesIO(json.dumps(data).encode())
+        reply.geturl = lambda: request.full_url
+        return reply
 
 
 class DraftShotTests(unittest.TestCase):
@@ -907,6 +968,95 @@ class DraftShotTests(unittest.TestCase):
         for status_code in (400, 422):
             with self.subTest(status_code=status_code):
                 asyncio.run(scenario(status_code))
+
+    def test_final_preparing_without_job_or_conflict_rechecks_only_the_original_draft(self):
+        async def scenario(status, confirmed, *, preparing=False):
+            wire = DraftFinalWire(status, confirmed, preparing=preparing)
+            node = wire.node
+            source = completed_source(node)
+            node._store_draft_source(source)
+            with run_boundaries(node):
+                await node._run_draft_final(source, 'preparing-final', check_status=True)
+            self.assertEqual([path for method, path in wire.calls if method == 'POST'], [wire.create], wire.calls)
+            self.assertEqual(wire.created_for, JOB)
+            index = wire.calls.index(('POST', wire.create))
+            self.assertGreater(index, 0)
+            self.assertEqual(wire.calls[index-1], ('GET', wire.pair))
+            record = node._draft_source_record()
+            self.assertEqual(record['draft_job_id'], JOB)
+            if status == 503 and not preparing:
+                self.assertIn('final_request_id', record)
+                self.assertFalse(node._draft_ui_state()['final_available'])
+                self.assertEqual(node._generation_recovery_state()['status'], 'submission_unknown')
+                return
+            self.assertEqual(wire.calls[index+1:], [('GET', wire.pair)])
+            if preparing:
+                self.assertGreaterEqual(wire.times[index+1] - wire.times[index], .99)
+            self.assertNotIn('final_request_id', record)
+            self.assertNotEqual(node._generation_recovery_state().get('status'), 'submission_unknown')
+            self.assertEqual(record.get('final_jobs', {}), {confirmed: wire.child} if confirmed else {})
+            state = node._draft_ui_state()
+            self.assertTrue(state['final_available'], state)
+            self.assertEqual(set(state['prepare_final_resolutions']), {'1080p', '4k'} - {confirmed})
+
+        for status in (503, 409):
+            for confirmed in (None, '1080p', '4k'):
+                with self.subTest(status=status, confirmed=confirmed):
+                    asyncio.run(scenario(status, confirmed, preparing=status == 503))
+        with self.subTest(status=503, preparing=False):
+            asyncio.run(scenario(503, None))
+
+    def test_saved_final_alias_rechecks_parent_once_and_keeps_the_key_if_unconfirmed(self):
+        async def scenario(status, fail_read):
+            wire = DraftFinalWire(status, '1080p', preparing=status == 503, fail_read=fail_read)
+            node = wire.node
+            alias = t._seedance_draft_final_request_id(JOB)
+            source = completed_source(node, final_request_id=alias, final_resolution='1080p')
+            node._store_draft_source(source)
+            params = dict(base.params(t.DRAFT_ACTION_FINAL), resolution='1080p', _hmb_broker_server_url=ORIGIN,
+                          _hmb_draft_source=source, _hmb_generation_origin=source['generation_origin'])
+            with run_boundaries(node):
+                node._set_generation_recovery_checkpoint(stage='pre_submit', task_id=alias,
+                    task_identity='client_request', status='submitting', params=params)
+                saved = node._set_generation_recovery_checkpoint(stage='submission_unknown', task_id=alias,
+                    task_identity='client_request', status='submission_unknown', params=params)
+                self.assertEqual(saved['draft_source']['final_request_id'], alias)
+                self.assertEqual(saved['draft_action'], t.DRAFT_ACTION_FINAL)
+                await node._refresh_async()
+            self.assertEqual(wire.calls, [('POST', f'/api/v1/jobs/{alias}/refresh'), ('GET', wire.pair)])
+            if status == 503:
+                self.assertGreaterEqual(wire.times[1] - wire.times[0], .99)
+            record = node._draft_source_record()
+            if fail_read:
+                self.assertEqual(node._generation_recovery_state()['task_id'], alias)
+                self.assertEqual(record['final_request_id'], alias)
+                self.assertFalse(node._draft_ui_state()['final_available'])
+            else:
+                self.assertEqual(record['final_jobs'], {'1080p': wire.child})
+        for status in (404, 503):
+            for fail_read in (False, True):
+                with self.subTest(status=status, fail_read=fail_read):
+                    asyncio.run(scenario(status, fail_read))
+
+    def test_account_switch_while_waiting_for_final_http_slot_prevents_create(self):
+        wire = DraftFinalWire(409)
+        node = wire.node
+        source = completed_source(node)
+        node._store_draft_source(source)
+        wait = t._broker_transport._broker_wait_for_http_submission
+
+        def switch_account(request, origin, **kwargs):
+            wire.token = 'other-synthetic-account'
+            return wait(request, origin, **kwargs)
+
+        with run_boundaries(node), mock.patch.object(t._broker_transport, '_broker_wait_for_http_submission',
+                                                    side_effect=switch_account) as gate:
+            asyncio.run(node._run_draft_final(source, 'account-switch', check_status=True))
+        gate.assert_called_once()
+        self.assertEqual(gate.call_args.args[0].selector, wire.create)
+        self.assertIn(('GET', wire.pair), wire.calls)
+        self.assertFalse(any(method == 'POST' for method, _ in wire.calls))
+        self.assertNotIn('final_request_id', node._draft_source_record())
 
     def test_after_post_unknown_retains_final_intent_and_never_automatically_resubmits(self):
         async def scenario():

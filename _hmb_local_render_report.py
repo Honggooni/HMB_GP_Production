@@ -16,10 +16,12 @@ from urllib.error import HTTPError
 from urllib.request import Request
 from uuid import UUID, uuid4
 
-from _hmb_broker_config import join_broker_url, normalize_broker_base_url
+from _hmb_broker_config import join_broker_url, normalize_broker_base_url, load_broker_base_url
 from _hmb_broker_transport import (
-    _HMBAIBrokerBridge, _broker_read_json, _broker_require_exact_response_url,
+    AI_BROKER_INTERNAL_ORIGIN, _HMBAIBrokerBridge, _broker_load_token, _broker_token_path,
+    _broker_read_json, _broker_require_exact_response_url,
 )
+from _hmb_common import _agent_policy_token_paths, _read_agent_policy_token_blob
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +44,10 @@ _wake = threading.Event()
 _worker = None
 _status_lock = threading.RLock()
 _status_subscribers = {}
+# Only a random lookup ID may enter a checkpoint. Never persist login data
+# or credential digests. A lost proof cannot be replaced by a newer login.
+_session_lock = threading.Lock()
+_sessions = {}
 
 
 class _ReportFailure(RuntimeError):
@@ -75,20 +81,83 @@ def _identity(value):
     return [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns]
 
 
-def _verified_broker(broker_url, actor=None):
-    bridge = _HMBAIBrokerBridge(server_url=broker_url)
-    reply = bridge._request_json("GET", "/api/me", payload=None, timeout=8)
+def _sealed_session(origin):
+    # Same bounded, read-only credential source as the transport. Do not
+    # run legacy migration, unlock DPAPI or visit a remote profile here.
+    paths = (_agent_policy_token_paths() if origin == AI_BROKER_INTERNAL_ORIGIN
+             else (_broker_token_path(server_url=origin),))
+    if any(not p.is_absolute() or p.as_posix().startswith("//") for p in paths):
+        raise _ReportFailure("report_account_unverified")
+    return hashlib.sha256(_read_agent_policy_token_blob(paths)).digest()
+
+
+def capture_report_session(broker_url, bridge=None):
+    """Pin protected local session evidence only, without contacting the Broker."""
+    origin = normalize_broker_base_url(broker_url)
+    actor = expected = ""
+    if bridge is not None:
+        if bridge.server_url != origin or not bridge._reference_auth_lock.acquire(blocking=False):
+            return None
+        try:
+            with bridge._reference_principal_scope() as principal:
+                if principal:
+                    actor, expected = principal, bridge._reference_auth_digest
+                    if not _HASH.fullmatch(actor) or not _HASH.fullmatch(expected):
+                        return None
+        finally:
+            bridge._reference_auth_lock.release()
+    sealed = _sealed_session(origin)
+    session = uuid4().hex
+    if not _session_lock.acquire(blocking=False):
+        return None
+    try:
+        if len(_sessions) >= 256:
+            _sessions.pop(next(iter(_sessions)))
+        _sessions[session] = (origin, actor, expected, sealed)
+    finally:
+        _session_lock.release()
+    return {"broker_url": origin, "actor_fingerprint": actor, "report_session": session}
+
+
+def _verified_broker(broker_url, actor, *, report_session=None):
+    origin = normalize_broker_base_url(broker_url)
+    if report_session is None and (not isinstance(actor, str) or not _HASH.fullmatch(actor)):
+        raise _ReportFailure("report_account_unverified")
+    if load_broker_base_url() != origin:
+        raise _ReportFailure("report_account_changed", retry=True)
+    expected = ""
+    if report_session is not None:
+        with _session_lock:
+            proof = _sessions.get(report_session)
+        if not proof or proof[:2] != (origin, actor):
+            raise _ReportFailure("report_account_unverified")
+        if _sealed_session(origin) != proof[3]:
+            raise _ReportFailure("report_account_changed", retry=True)
+        expected = hashlib.sha256(_broker_load_token(server_url=origin).encode("utf-8")).hexdigest()
+        if (proof[2] and proof[2] != expected) or _sealed_session(origin) != proof[3]:
+            raise _ReportFailure("report_account_changed", retry=True)
+    bridge = _HMBAIBrokerBridge(server_url=origin)
+    reply = bridge._request_json("GET", "/api/me", payload=None, timeout=8, expected_auth_digest=expected)
     with bridge._reference_auth_lock:
         bearer = bridge._load_access_token()
         with bridge._reference_principal_scope(reply) as principal:
-            if not _HASH.fullmatch(principal or "") or (actor is not None and actor != principal):
+            if not _HASH.fullmatch(principal or ""):
+                raise _ReportFailure("report_account_unverified", retry=True)
+            if actor and actor != principal:
                 raise _ReportFailure("report_account_changed", retry=True)
     return bridge, bearer, principal
 
 
-def capture_report_actor(broker_url):
-    """Freeze the authenticated report recipient before paying for a native generation."""
-    return _verified_broker(normalize_broker_base_url(broker_url))[2]
+# On Windows a concurrent reader can prevent os.replace. Keep only
+# filesystem access serialized. No network, image work or JSON parsing
+# runs while this lock is held.
+_journal_access = threading.RLock()
+
+
+def _read_journal(path):
+    with _journal_access:
+        raw = path.read_bytes()
+    return json.loads(raw)
 
 
 def _write(path, event):
@@ -98,7 +167,8 @@ def _write(path, event):
             json.dump(event, stream, ensure_ascii=False, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        with _journal_access:
+            os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -171,10 +241,13 @@ def _claim(path):
 
 def enqueue_completed_render(*, broker_url, actor_fingerprint, generator, generation_id, project_id,
                              local_path, shot_name=None, shot_number=None, shot_uuid=None, channel_uuid=None,
-                             source_node_instance_id=None, only_shot_name=None, expected_original_sha256=None):
+                             source_node_instance_id=None, only_shot_name=None, expected_original_sha256=None,
+                             report_session=None, source_snapshot=None):
     """Queue only a completed local video; never submit a new generation."""
     if (generator not in _ROUTES or not _GENERATION.fullmatch(generation_id)
-            or not _HASH.fullmatch(actor_fingerprint) or not _PROJECT.fullmatch(project_id)
+            or not (_HASH.fullmatch(actor_fingerprint) or (actor_fingerprint == "" and report_session is not None))
+            or (report_session is not None and not re.fullmatch(r"[a-f0-9]{32}", report_session))
+            or not _PROJECT.fullmatch(project_id)
             or (expected_original_sha256 is not None and not _HASH.fullmatch(expected_original_sha256))):
         raise ValueError("Invalid Local render report scope.")
     if only_shot_name is not None:
@@ -207,14 +280,19 @@ def enqueue_completed_render(*, broker_url, actor_fingerprint, generator, genera
     directory = _outbox()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (key + ".json")
+    capture_id = None
     with _claim(path) as owned:
         if owned and not path.exists():
+            if source_snapshot is not None:
+                capture_id = uuid4().hex
             _write_status(path, {"schema": 1, "event_key": key, "broker_url": origin, "actor": actor_fingerprint,
+                          **({"report_session": report_session} if report_session is not None else {}),
+                          **({"source_capture_id": capture_id} if capture_id else {}),
                           "source_path": str(source), "source_identity": _identity(info),
                           "expected_original_sha256": expected_original_sha256,
                           "metadata": stream_metadata, "state": "pending", "attempts": 0, "next_attempt": 0})
         elif owned:
-            previous = json.loads(path.read_text("utf-8"))
+            previous = _read_journal(path)
             if (previous.get("state") == "held" and previous.get("last_error") == "report_media_preparation_failed"
                     and previous.get("event_key") == key and previous.get("actor") == actor_fingerprint
                     and previous.get("broker_url") == origin and previous.get("source_path") == str(source)
@@ -226,6 +304,8 @@ def enqueue_completed_render(*, broker_url, actor_fingerprint, generator, genera
                 _write_status(path, previous)
         if not owned and not path.exists():
             raise _ReportFailure("report_outbox_busy", retry=True)
+    if capture_id:
+        _wake_source_job(path, source_snapshot, capture_id)
     resume_pending_reports()
     return key
 
@@ -273,6 +353,10 @@ class _MultipartPublication:
 
 
 def _request(bridge, bearer, path, *, body=None, boundary="", key=""):
+    # Encoding can outlast a login. Never replace the verified bearer with
+    # a newer one, or send the old one after the active account changed.
+    if load_broker_base_url() != bridge.server_url or _broker_load_token(server_url=bridge.server_url) != bearer:
+        raise _ReportFailure("report_account_changed", retry=True)
     headers = {"Authorization": "Bearer " + bearer, "Accept": "application/json"}
     if body is not None:
         headers.update({
@@ -390,7 +474,7 @@ def recover_held_report_device_identity(event_key, *, expected_actor_fingerprint
     with _claim(path) as owned:
         if not owned:
             raise _ReportFailure("report_outbox_busy", retry=True)
-        event = json.loads(path.read_text("utf-8"))
+        event = _read_journal(path)
         metadata = event["metadata"]
         if (event.get("schema") != 1 or event.get("event_key") != event_key or event.get("state") != "held"
                 or event.get("last_error") != "report_media_changed" or event.get("actor") != expected_actor_fingerprint
@@ -460,7 +544,18 @@ def _send(path, event):
             or key != _event_key(metadata["model"], metadata["generation_id"]) or path.stem != key
             or metadata.get("version") not in (1, 2)):
         raise _ReportFailure("report_invalid_event")
-    bridge, bearer, _actor = _verified_broker(event["broker_url"], event["actor"])
+    if "report_session" in event:
+        session = event["report_session"]
+        if not isinstance(session, str) or not re.fullmatch(r"[a-f0-9]{32}", session):
+            raise _ReportFailure("report_account_unverified")
+        bridge, bearer, actor = _verified_broker(event["broker_url"], event["actor"], report_session=session)
+        event["actor"] = actor
+        event.pop("report_session")
+        _write(path, event)
+        with _session_lock:
+            _sessions.pop(session, None)
+    else:
+        bridge, bearer, _actor = _verified_broker(event["broker_url"], event["actor"])
     if "export_sha256" in metadata:
         existing = _request(bridge, bearer, f"{_EVENT_PATH}/{key}")
         if existing is not None:
@@ -504,7 +599,7 @@ def _attempt(path):
         if not owned:
             return time.time() + 10
         try:
-            event = json.loads(path.read_text("utf-8"))
+            event = _read_journal(path)
             if event["schema"] != 1:
                 return None
             if event["state"] == "held" and event.get("last_error") == "report_shot_not_assigned":
@@ -514,6 +609,8 @@ def _attempt(path):
                 event.pop("last_error", None)
                 _write_status(path, event)
             if event["state"] != "pending":
+                if event["state"] == "sent" and event.get("source_capture_id"):
+                    _wake_source_job(path)
                 return None
             if event["next_attempt"] > time.time():
                 return event["next_attempt"]
@@ -534,6 +631,8 @@ def _attempt(path):
             event.pop("last_error", None)
             event.pop("stage", None)
             _write_status(path, event)
+            if event.get("source_capture_id"):
+                _wake_source_job(path)
             _release_derivatives(path)
             return None
         event["last_error"] = reason
@@ -586,7 +685,7 @@ def report_status(event_key):
     if not isinstance(event_key, str) or not _HASH.fullmatch(event_key):
         return {}
     try:
-        event = json.loads((_outbox() / (event_key + ".json")).read_text("utf-8"))
+        event = _read_journal(_outbox() / (event_key + ".json"))
         if event.get("schema") != 1 or event.get("event_key") != event_key:
             return {}
         return _status(event)
@@ -617,3 +716,205 @@ def subscribe_report_status(event_key, callback):
                     _status_subscribers.pop(event_key, None)
 
     return unsubscribe
+
+
+
+# Supplemental, post-save evidence has its own journal. Never put it in the
+# generation event, its receipt, provider request, session or workflow.
+_CARD_LIMIT = 1 << 20
+
+
+def _source_path(report):
+    return report.with_name(report.stem + ".sources.json")
+
+
+def _source_scope(report, event):
+    m = event["metadata"]
+    if (event["schema"] != 1 or m["version"] != 2 or m["model"] != "kling-4.0"
+            or m["provider"] != _ROUTES["kling-4.0"]
+            or not re.fullmatch("[a-f0-9]{32}", event["source_capture_id"])
+            or not _HASH.fullmatch(event["expected_original_sha256"])
+            or not _PROJECT.fullmatch(m["project_id"]) or not _HASH.fullmatch(report.stem)
+            or report.stem != event["event_key"]
+            or report.stem != event_key_for_generation(m["model"], m["generation_id"])
+            or normalize_broker_base_url(event["broker_url"]) != event["broker_url"]):
+        raise _ReportFailure("sources_invalid_scope")
+    return [report.stem, event["broker_url"], event["source_capture_id"], event["expected_original_sha256"],
+            m["project_id"], m["generation_id"], m["hmb_shot"]]
+
+
+def _source_body(card, metadata, *, local_audio_names=False):
+    import _hmb_review as review
+    def encode(data):
+        return json.dumps(data, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf8")
+    body = encode(card)
+    blank = review.public_evidence({"inputs": {"project_id": metadata["project_id"]}, "agent_observation": {}})
+    if (len(body) > _CARD_LIMIT or not isinstance(card, dict) or card.get("version") != 1
+            or card.get("schema") != review.SCHEMA or not _HASH.fullmatch(card.get("client_prompt_sha256", ""))
+            or card.get("project_id") != metadata["project_id"]
+            or card.get("case_id") != hashlib.sha256(metadata["generation_id"].encode()).hexdigest()
+            or not _HASH.fullmatch(card.get("input_evidence_sha256", ""))
+            or encode(review.public_evidence(card, local_audio_names=local_audio_names)) != body
+            or card.get("agent_observation") != blank["agent_observation"] or card.get("build") != blank["build"]
+            or card.get("settings", {}).get("model_id") != metadata["model"]
+            or set(card["settings"]) - {"model_id", "resolution", "ratio", "duration"}):
+        raise _ReportFailure("sources_invalid_card")
+    shot = metadata["hmb_shot"]
+    for field in ("shot_uuid", "channel_uuid", "source_node_instance_id", "number", "name"):
+        if (card["shot"].get(field) or None) != shot.get(field):
+            raise _ReportFailure("sources_shot_mismatch")
+    seen = set()
+    for row in card["references"]:
+        tag = row["role"], row["index"]
+        if (tag[0] not in {"first_frame", "last_frame", "image", "video", "audio"}
+                or type(tag[1]) is not int or tag[1] < 0 or tag in seen or not _HASH.fullmatch(row["content_sha256"])
+                or row["source_identity_sha256"] != row["content_sha256"] or row["content_status"] != "full_sha256"
+                or row["kind"] not in {"inline", "local"}):
+            raise _ReportFailure("sources_invalid_reference")
+        seen.add(tag)
+    return body
+
+
+def _put_source_card(event, task_id, body):
+    # This call has no render endpoint. Pin /me, the v2 receipt read and
+    # this PUT to the same credential, even if the desktop account changes.
+    bridge, bearer, actor = _verified_broker(event["broker_url"], event["actor"])
+    if actor != event["actor"]:
+        raise _ReportFailure("report_account_changed")
+    key = event["event_key"]
+    current = _request(bridge, bearer, f"{_EVENT_PATH}/{key}")
+    if current is None or _receipt(current, event["metadata"])["task_id"] != task_id:
+        raise _ReportFailure("sources_receipt_mismatch")
+    if (not bearer or load_broker_base_url() != event["broker_url"]
+            or bridge.server_url != event["broker_url"] or bridge._load_access_token() != bearer):
+        raise _ReportFailure("report_account_changed")
+    digest = hashlib.sha256(body).hexdigest()
+    url = join_broker_url(bridge.server_url, f"/api/v1/reviews/tasks/{task_id}/casecard")
+    req = Request(url, data=body, method="PUT", headers={
+        "Authorization": "Bearer " + bearer, "Content-Type": "application/json",
+        "Accept": "application/json", "Idempotency-Key": digest,
+    })
+    try:
+        with bridge._opener.open(req, timeout=5) as response:
+            _broker_require_exact_response_url(response, url)
+            if response.status not in (200, 201):
+                raise _ReportFailure("sources_response_status")
+            reply = _broker_read_json(response, max_bytes=2 * _CARD_LIMIT)
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        if code == 409:
+            raise _ReportFailure("sources_conflict") from None
+        raise _ReportFailure(f"sources_http_{code}", retry=code in {408, 429} or 500 <= code <= 599) from None
+    if (not isinstance(reply, dict) or type(reply.get("created")) is not bool
+            or reply.get("task_id", task_id) != task_id or "casecard" not in reply
+            or _source_body(reply["casecard"], event["metadata"]) != body):
+        raise _ReportFailure("sources_receipt_mismatch")
+
+
+def _send_source_card(report):
+    import _hmb_review as review
+    path = _source_path(report)
+    with _claim(path) as owned:
+        if not owned or not path.is_file() or path.is_symlink() or path.stat().st_size > 2 * _CARD_LIMIT:
+            return
+        source = _read_journal(path)
+        if source.get("schema") != 1 or source.get("state") != "pending":
+            return
+        event = _read_journal(report)
+        if event["state"] != "sent":
+            return
+        try:
+            scope = _source_scope(report, event)
+            receipt = event["receipt"]
+            task_id = receipt["task_id"]
+            if (not _HASH.fullmatch(event["actor"]) or "report_session" in event
+                    or source["scope"] != review._digest(scope) or not re.fullmatch(r"job-[a-f0-9]{32}", task_id)
+                    or receipt.get("publication_status") != "published" or receipt.get("status") != "completed"
+                    or event["metadata"]["export_sha256"] != event["expected_original_sha256"]
+                    or source.get("task_id", task_id) != task_id):
+                raise _ReportFailure("sources_unverified_recipient")
+            card = source["evidence"]
+            body = _source_body(card, event["metadata"], local_audio_names=True)
+            if hashlib.sha256(body).hexdigest() != source["digest"]:
+                raise _ReportFailure("sources_content_changed")
+            # Casecard v1 rejects AIFF filenames. Keep the verified local name in
+            # the pending journal, and send the audio role, index and hash as usual.
+            if any(row.get("file_name", "").lower().endswith((".aif", ".aiff")) for row in card["references"]):
+                body = _source_body(review.public_evidence(card), event["metadata"])
+            source["task_id"] = task_id
+            _put_source_card(event, task_id, body)
+        except _ReportFailure as exc:
+            reason, retry = str(exc), exc.retry and str(exc) != "report_account_changed"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            reason, retry = "sources_invalid_card", False
+        except Exception:
+            reason, retry = "sources_transport_failed", True
+        else:
+            source.update(state="sent", reason="")
+            source.pop("evidence", None)
+            _write(path, source)
+            return
+        source.update(reason=reason, state="pending" if retry else "held")
+        _write(path, source)
+
+
+def _source_job(report, snapshot=None, expected=None):
+    """Freeze only after save. If v2 is still running, its acknowledgement wakes delivery."""
+    try:
+        path = _source_path(report)
+        if snapshot is not None:
+            import _hmb_review as review
+            from _hmb_kling_publication_media import capture_kling_evidence
+            event = _read_journal(report)
+            scope = _source_scope(report, event)
+            if event["source_capture_id"] != expected:
+                return
+            meta = event["metadata"]
+            origin = meta["hmb_shot"]
+            source = {"schema": 1, "scope": review._digest(scope)}
+            try:
+                card = capture_kling_evidence(snapshot, generation_id=meta["generation_id"],
+                                              project_id=meta["project_id"], origin=origin)
+                if not card:
+                    raise _ReportFailure("sources_unavailable")
+                body = _source_body(card, meta, local_audio_names=True)
+                source.update(state="pending", evidence=card, digest=hashlib.sha256(body).hexdigest())
+            except Exception:
+                source.update(state="held", reason="sources_unavailable")
+            finally:
+                snapshot = None
+            with _claim(path) as owned:
+                if not owned or path.exists():
+                    return
+                _write(path, source)
+        _send_source_card(report)
+    except Exception as error:
+        _LOGGER.warning("Kling source record unavailable (%s).", type(error).__name__)
+
+
+def _wake_source_job(report, snapshot=None, expected=None):
+    # Independent of the v2 worker and its retry policy. No source retry
+    # may ever resubmit a generation, upload a video or change its status.
+    try:
+        if snapshot is not None or source_report_status(report.stem).get("state") == "pending":
+            threading.Thread(target=_source_job, args=(report, snapshot, expected),
+                             name="HMB Kling source publication", daemon=True).start()
+    except Exception as error:
+        _LOGGER.warning("Kling source publication deferred (%s).", type(error).__name__)
+
+
+def source_report_status(key):
+    """Expose only state and a bounded reason. Empty means no captured source record."""
+    if isinstance(key, str) and _HASH.fullmatch(key):
+        try:
+            path = _source_path(_outbox() / (key + ".json"))
+            if path.is_symlink() or path.stat().st_size > 2 * _CARD_LIMIT:
+                return {}
+            source = _read_journal(path)
+            reason = source.get("reason", "")
+            if source["state"] in ("sent", "held", "pending") and re.fullmatch(r"[a-z0-9_]{0,64}", reason):
+                return {"state": source["state"], "reason": reason}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return {}

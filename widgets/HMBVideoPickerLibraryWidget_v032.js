@@ -7383,6 +7383,19 @@ export function hmbEnforceVideoPickerLoadSurfaces(
   };
 }
 
+// Repeated shot publications and media events can describe the same control.
+// Compare live DOM values so external edits and language changes still win.
+function hmbPatchPickerLabel(element, text) {
+  if (!element || element.textContent === text) return;
+  const node = element.firstChild;
+  if (text && node?.nodeType === 3 && node === element.lastChild) node.data = text;
+  else element.textContent = text;
+}
+
+function hmbPatchPickerAttribute(element, name, value) {
+  if (element && element.getAttribute?.(name) !== value) element.setAttribute?.(name, value);
+}
+
 export function hmbSyncVideoPickerPlayButtonState(
   container,
   activeUid = "",
@@ -7399,12 +7412,9 @@ export function hmbSyncVideoPickerPlayButtonState(
     const active = !!playing && !!resolvedActiveUid && uid === resolvedActiveUid;
     const title = clean(button.getAttribute?.("data-video-title"));
     const actionLabel = active ? (copy.pauseVideo || "Pause") : (copy.playVideo || "Play");
-    button.textContent = active ? "Ⅱ" : "▶";
-    button.setAttribute?.("aria-pressed", active ? "true" : "false");
-    button.setAttribute?.(
-      "aria-label",
-      `${title ? `${title}: ` : ""}${actionLabel}`,
-    );
+    hmbPatchPickerLabel(button, active ? "Ⅱ" : "▶");
+    hmbPatchPickerAttribute(button, "aria-pressed", String(active));
+    hmbPatchPickerAttribute(button, "aria-label", `${title ? `${title}: ` : ""}${actionLabel}`);
     button.closest?.(".video-asset-thumb,.compact-shot-thumb")
       ?.classList?.toggle?.("is-playing", active);
     if (active) activeCount += 1;
@@ -10469,8 +10479,8 @@ function hmbApplyVideoPickerCompactPoster(thumb, dataUrl) {
     pending.removeAttribute?.("data-pending-compact-poster");
   }
   if (pending && !ready) return true;
-  poster.hidden = !ready;
-  if (placeholder) placeholder.hidden = ready;
+  if (poster.hidden !== !ready) poster.hidden = !ready;
+  if (placeholder && placeholder.hidden !== ready) placeholder.hidden = ready;
   thumb.classList?.toggle?.("thumbnail-ready", ready);
   if (ready) thumb.removeAttribute?.("data-compact-thumbnail-failure");
   return true;
@@ -11105,8 +11115,8 @@ export function hmbPatchVideoPickerShotWorkspace(
       existing.delete(workspaceUuid);
       orderedRows.push(row);
       const rowLocked = !!pickerShotStatus(state, shot);
-      row.setAttribute?.("data-render-locked", String(rowLocked));
-      row.setAttribute?.("data-picker-shot-bound", String(!!state.channel_uuid));
+      hmbPatchPickerAttribute(row, "data-render-locked", String(rowLocked));
+      hmbPatchPickerAttribute(row, "data-picker-shot-bound", String(!!state.channel_uuid));
       const badge = row.querySelector?.("[data-picker-shot-badges]");
       const badgeMarkup = pickerShotBadge(state, shot);
       if (badge && badge.innerHTML !== badgeMarkup) badge.innerHTML = badgeMarkup;
@@ -11115,10 +11125,10 @@ export function hmbPatchVideoPickerShotWorkspace(
       row.style?.setProperty?.("--local-shot-deep", palette.deep);
       row.style?.setProperty?.("--shot-accent", palette.accent);
       row.style?.setProperty?.("--shot-rgb", palette.rgb.join(","));
-      row.setAttribute?.("aria-current", active ? "true" : "false");
+      hmbPatchPickerAttribute(row, "aria-current", String(active));
       const activate = row.querySelector?.("[data-picker-shot-activate]");
-      activate?.setAttribute?.("data-picker-shot-activate", workspaceUuid);
-      activate?.setAttribute?.("aria-pressed", active ? "true" : "false");
+      hmbPatchPickerAttribute(activate, "data-picker-shot-activate", workspaceUuid);
+      hmbPatchPickerAttribute(activate, "aria-pressed", String(active));
       // Page buttons are optimistic and generation-keyed. A prior page echo
       // may still be in flight, but that must not impose a 1.5s click delay.
       if (activate) activate.disabled = false;
@@ -11126,11 +11136,11 @@ export function hmbPatchVideoPickerShotWorkspace(
       if (number) {
         const checked = pickerShotStatus(state, shot, "verified_shots");
         const label = checked ? shot.name + " · 검증 완료" : shot.name;
-        number.textContent = String(shot.number).padStart(2, "0");
-        number.setAttribute?.("data-hmb-shot-check", String(checked));
-        number.setAttribute?.("title", label);
-        number.setAttribute?.("aria-label", label);
-        activate?.setAttribute?.("aria-label", label);
+        hmbPatchPickerLabel(number, String(shot.number).padStart(2, "0"));
+        hmbPatchPickerAttribute(number, "data-hmb-shot-check", String(checked));
+        hmbPatchPickerAttribute(number, "title", label);
+        hmbPatchPickerAttribute(number, "aria-label", label);
+        hmbPatchPickerAttribute(activate, "aria-label", label);
       }
       if (mode === "expanded") return;
       const activeRenameInput = row.querySelector?.("[data-picker-shot-rename-input]");
@@ -11150,12 +11160,12 @@ export function hmbPatchVideoPickerShotWorkspace(
       const countText = `${assetCount}/${HMB_PICKER_MAX_ASSETS_PER_SHOT}`;
       if (count && count.textContent !== countText) count.textContent = countText;
       const rename = row.querySelector?.("[data-picker-shot-rename]");
-      rename?.setAttribute?.("data-picker-shot-rename", workspaceUuid);
-      rename?.setAttribute?.("aria-label", `Rename ${shot.name}`);
+      hmbPatchPickerAttribute(rename, "data-picker-shot-rename", workspaceUuid);
+      hmbPatchPickerAttribute(rename, "aria-label", `Rename ${shot.name}`);
       if (rename) rename.disabled = locked || rowLocked || !!activeRenameInput;
       const remove = row.querySelector?.("[data-picker-shot-delete]");
-      remove?.setAttribute?.("data-picker-shot-delete", workspaceUuid);
-      remove?.setAttribute?.("aria-label", `Delete ${shot.name}`);
+      hmbPatchPickerAttribute(remove, "data-picker-shot-delete", workspaceUuid);
+      hmbPatchPickerAttribute(remove, "aria-label", `Delete ${shot.name}`);
       if (remove) remove.disabled = true;
       const desiredVideos = hmbVideoPickerWorkspaceVideos(state, shot, catalogByUid);
       const compactAssets = row.querySelector?.("[data-compact-shot-assets]");
@@ -11264,15 +11274,15 @@ export function hmbPatchVideoPickerShotWorkspace(
   }
   const activeControls = container?.querySelector?.("[data-picker-active-shot-controls]");
   if (activeControls && active) {
-    activeControls.setAttribute?.("data-picker-active-shot-controls", active.workspace_uuid);
+    hmbPatchPickerAttribute(activeControls, "data-picker-active-shot-controls", active.workspace_uuid);
     const activeInput = activeControls.querySelector?.("[data-picker-shot-rename-input]");
     const activeName = activeControls.querySelector?.("[data-picker-shot-name]");
-    if (!activeInput && activeName) activeName.textContent = active.name;
+    if (!activeInput) hmbPatchPickerLabel(activeName, active.name);
     const activeRename = activeControls.querySelector?.("[data-picker-shot-rename]");
-    activeRename?.setAttribute?.("data-picker-shot-rename", active.workspace_uuid);
+    hmbPatchPickerAttribute(activeRename, "data-picker-shot-rename", active.workspace_uuid);
     if (activeRename) activeRename.disabled = locked || pickerShotStatus(state, active) || !!activeInput;
     const activeDelete = activeControls.querySelector?.("[data-picker-shot-delete]");
-    activeDelete?.setAttribute?.("data-picker-shot-delete", active.workspace_uuid);
+    hmbPatchPickerAttribute(activeDelete, "data-picker-shot-delete", active.workspace_uuid);
     if (activeDelete) activeDelete.disabled = true;
   }
   const expandedActiveName = container?.querySelector?.("[data-video-assets-toolbar] [data-picker-shot-name]");
@@ -11283,15 +11293,15 @@ export function hmbPatchVideoPickerShotWorkspace(
     expandedActiveName.textContent = sourceName;
   }
   const orderHint = container?.querySelector?.(".video-order-hint");
-  if (orderHint) orderHint.textContent = sourceBrowsing
+  if (orderHint) hmbPatchPickerLabel(orderHint, sourceBrowsing
     ? (state.language === "en" ? "Drag video cards into the tool one at a time. Click names to select/deselect."
       : "영상 카드를 한 개씩 도구 영역에 드래그하세요. 이름 클릭: 선택/해제.")
-    : tr.dragVideoOrder;
+    : tr.dragVideoOrder);
   const add = container?.querySelector?.("[data-picker-shot-add]");
   if (add) add.disabled = true;
   for (const load of container?.querySelectorAll?.("#import-video-button,[data-picker-shot-load]") || []) {
     if (mode === "expanded" && load.closest?.("[data-video-assets-toolbar]")) {
-      load.setAttribute?.("data-picker-shot-load", sourceState.active_picker_shot_uuid);
+      hmbPatchPickerAttribute(load, "data-picker-shot-load", sourceState.active_picker_shot_uuid);
     }
     const owner = hmbUuid(load.getAttribute?.("data-picker-shot-load"));
     const targetShot = owner
@@ -11601,7 +11611,7 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
           ? clean(container.__hmbPickerToolsPreview.asset?.video_uid) : descriptor.videoUid
       )
       && isPlaying;
-    button.setAttribute?.("aria-pressed", active ? "true" : "false");
+    hmbPatchPickerAttribute(button, "aria-pressed", String(active));
     button.closest?.(".video-asset-thumb")?.classList?.toggle?.("is-playing", active);
   }
   const viewportLabel = container.querySelector?.(".viewport-title small");
@@ -11787,10 +11797,11 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     const tr = text();
     const playToggle = container.querySelector?.("#video-play-toggle");
     if (playToggle) {
-      playToggle.textContent = playing ? "Ⅱ" : "▶";
-      playToggle.title = playing ? (tr.pauseVideo || "Pause") : (tr.playVideo || "Play");
-      playToggle.setAttribute?.("aria-label", playToggle.title);
-      playToggle.setAttribute?.("aria-pressed", playing ? "true" : "false");
+      const label = playing ? (tr.pauseVideo || "Pause") : (tr.playVideo || "Play");
+      hmbPatchPickerLabel(playToggle, playing ? "Ⅱ" : "▶");
+      if (playToggle.title !== label) playToggle.title = label;
+      hmbPatchPickerAttribute(playToggle, "aria-label", label);
+      hmbPatchPickerAttribute(playToggle, "aria-pressed", String(playing));
     }
     hmbSyncVideoPickerPlayButtonState(container, preview.videoUid, playing, tr);
     return playing;
@@ -12302,12 +12313,13 @@ export function hmbRenderPickerOutlinerLocal(container, state, tr, locked = fals
     ? clean(activeElement?.closest?.("[data-group-path]")?.getAttribute?.("data-group-path"))
     : "";
   const restoreFocusPath = clean(options.focusPath || activePath);
-  const scrollTop = Number(scroll.scrollTop || 0);
-  const scrollLeft = Number(scroll.scrollLeft || 0);
+  const layout = options.layout?.outline?.element === scroll ? options.layout.outline : null;
+  const scrollTop = layout?.top ?? Number(scroll.scrollTop || 0);
+  const scrollLeft = layout?.left ?? Number(scroll.scrollLeft || 0);
   const template = ownerDocument.createElement("template");
   template.innerHTML = outlinerHtml(state, selectedBindings(state, 1), tr, locked, {
     scrollTop,
-    viewportHeight: Number(scroll.clientHeight || 0),
+    viewportHeight: layout?.height ?? Number(scroll.clientHeight || 0),
     forcePath: clean(options.forcePath || restoreFocusPath),
   });
   if (!template.content) return false;
@@ -12316,8 +12328,12 @@ export function hmbRenderPickerOutlinerLocal(container, state, tr, locked = fals
   } else {
     hmbMorphPickerChildren(scroll, template.content);
   }
-  scroll.scrollTop = scrollTop;
-  scroll.scrollLeft = scrollLeft;
+  const restoreScroll = () => {
+    scroll.scrollTop = scrollTop;
+    scroll.scrollLeft = scrollLeft;
+  };
+  if (layout && !restoreFocusPath) options.layout.restore.push(restoreScroll);
+  else restoreScroll();
   hmbMarkPickerDynamicControls(scroll);
   if (restoreFocusPath) {
     Array.from(scroll.querySelectorAll?.("[data-group-path]") || [])
@@ -12884,7 +12900,27 @@ function hmbRestorePickerViewState(container, snapshot) {
   }
 }
 
-function hmbRenderPickerActivityLog(logView, state, tr, clearButton) {
+// Collect both existing scroll positions before patching a different shot.
+// Restore in the same synchronous event after updating both panels. This
+// avoids flushing style for every read and never schedules a stale write.
+function hmbMeasurePickerLog(logView) {
+  if (!logView) return null;
+  const followEnd = hmbPickerScrollNearEnd(logView);
+  const scrollTop = Number(logView.scrollTop || 0);
+  const scrollLeft = Number(logView.scrollLeft || 0);
+  return { element: logView, followEnd, scrollTop, scrollLeft };
+}
+
+function hmbMeasurePickerWorkspace(container) {
+  const read = element => element && ({
+    element, top: Number(element.scrollTop || 0), left: Number(element.scrollLeft || 0),
+    height: Number(element.clientHeight || 0),
+  });
+  const log = hmbMeasurePickerLog(container.querySelector?.("#activity-log-view"));
+  return { log, outline: read(container.querySelector?.(".outliner-scroll")), restore: [] };
+}
+
+function hmbRenderPickerActivityLog(logView, state, tr, clearButton, layout = null) {
   if (!logView) return false;
   const rows = hmbActivityLogRowsForDisplay(state);
   if (clearButton && clearButton.disabled !== !rows.length) clearButton.disabled = !rows.length;
@@ -12893,12 +12929,15 @@ function hmbRenderPickerActivityLog(logView, state, tr, clearButton) {
     rows,
   ]);
   if (clean(logView.__hmbPickerActivityLogSignature) === signature) return false;
-  const followEnd = hmbPickerScrollNearEnd(logView);
-  const scrollTop = Number(logView.scrollTop || 0);
-  const scrollLeft = Number(logView.scrollLeft || 0);
+  const log = layout?.log?.element === logView ? layout.log : null;
+  const { followEnd, scrollTop, scrollLeft } = log || hmbMeasurePickerLog(logView);
   logView.innerHTML = hmbActivityLogHtml(state, tr);
-  logView.scrollTop = followEnd ? logView.scrollHeight : scrollTop;
-  logView.scrollLeft = scrollLeft;
+  const restoreScroll = () => {
+    logView.scrollTop = followEnd ? logView.scrollHeight : scrollTop;
+    logView.scrollLeft = scrollLeft;
+  };
+  if (log) layout.restore.push(restoreScroll);
+  else restoreScroll();
   logView.__hmbPickerActivityLogSignature = signature;
   return true;
 }
@@ -14510,7 +14549,7 @@ function hmbNativeUiImplementation(container, props) {
   };
 
   let syncMaskCopy = () => {};
-  const applyImmediateCommandUi = (next) => {
+  const applyImmediateCommandUi = (next, layout = null) => {
     hmbProjectPickerReadRequest(container, next);
     const readError = container.__hmbPickerReadErrors?.get(hmbPickerReadRequestKey(next?.runtime_instance_id, next?.active_picker_shot_uuid));
     const readStatus = next?.read_requests_by_shot?.[clean(next?.active_picker_shot_uuid)];
@@ -14579,7 +14618,7 @@ function hmbNativeUiImplementation(container, props) {
     );
     updateActivityProgress(next, availability.operationBusy);
     updateElapsedClock(next);
-    hmbRenderPickerActivityLog(container.querySelector("#activity-log-view"), next, tr, container.querySelector("#clear-activity-log"));
+    hmbRenderPickerActivityLog(container.querySelector("#activity-log-view"), next, tr, container.querySelector("#clear-activity-log"), layout);
   };
   applyImmediateCommandUi(state);
 
@@ -15112,6 +15151,8 @@ function hmbNativeUiImplementation(container, props) {
     const nextTr = TEXT[nextState.language] || TEXT.ko;
     const locked = pickerWorkspaceInteractionLocked(nextState);
     const immediateMediaLocked = pickerLocalInteractionLocked(nextState);
+    const layout = liveExpanded && hmbUuid(container.__hmbMayaSceneDraftWorkspaceUuid) !== hmbUuid(hmbPickerSceneWorkspace(nextState))
+      ? hmbMeasurePickerWorkspace(container) : null;
     container.__hmbViewportFrame = Number(nextState.viewport_mode === "snapshot" && !hmbPickerToolsOverride(nextState, container)
       ? nextState.snapshot_frame : (nextState.preview_frame || 0));
     hmbPatchVideoPickerShotWorkspace(
@@ -15126,14 +15167,15 @@ function hmbNativeUiImplementation(container, props) {
     hmbPatchVideoPickerPreviewDom(container, nextState, nextTr, { [HMB_PICKER_NORMALIZED_PREVIEW]: true });
     const sceneChanged = patchSceneInput(nextState, true);
     if (liveExpanded && sceneChanged) {
-      applyImmediateCommandUi(nextState);
-      hmbRenderPickerOutlinerLocal(container, nextState, nextTr, immediateMediaLocked, { replaceRows: true });
+      applyImmediateCommandUi(nextState, layout);
+      hmbRenderPickerOutlinerLocal(container, nextState, nextTr, immediateMediaLocked, { replaceRows: true, layout });
       hmbPatchPickerCameraControlDom(container, nextState, nextTr, immediateMediaLocked);
       const depthRange = container.querySelector?.("#depth-distance-range");
       if (depthRange) depthRange.value = hmbNormalizeDepthSettings(nextState.depth_settings).range;
     } else if (liveExpanded) syncMaskCopy(nextState);
     mediaController?.refresh?.(nextState);
     container.__hmbPickerToolsController?.refresh?.(nextState);
+    if (layout) for (const restore of layout.restore) restore();
     if (liveExpanded) schedulePickerFit();
     else if (hmbReconcileVideoPickerCompactGeometry(container, nextState)) {
       hmbSyncVideoPickerHostMeasurement(container, nextState, false);

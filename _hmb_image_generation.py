@@ -736,16 +736,17 @@ def _decode_8k_result(stream: BinaryIO, result: dict[str, Any]) -> tuple[str, in
     return mime, width, height
 
 
-def validate_saved_result(path: Path, job: dict[str, Any], result_index: int, *, sha256: str = "") -> None:
+def validate_saved_result(path: Path, job: dict[str, Any], result_index: int, *, sha256: str = "") -> str:
+    """Return the digest of the same bytes that passed validation."""
     result = job.get("results", [job["result"]])[result_index]
     with path.open("rb") as stream:
         if _is_nb3_8k_job(job):
             _verify_8k_metadata(result)
-            _large_result_checksum(stream, result)
+            digest = _large_result_checksum(stream, result)
             _decode_8k_result(stream, result)
-        else:
-            validate_image_bytes(stream.read(MAX_IMAGE_BYTES + 1), advertised_mime=result["mime_type"],
-                                 advertised_sha256=result.get("sha256") or sha256)
+            return digest
+        return validate_image_bytes(stream.read(MAX_IMAGE_BYTES + 1), advertised_mime=result["mime_type"],
+                                    advertised_sha256=result.get("sha256") or sha256).sha256
 
 
 def _output_destination(output_path: str | Path, mime: str) -> Path:

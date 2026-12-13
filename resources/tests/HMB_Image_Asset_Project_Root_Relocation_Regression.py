@@ -7,7 +7,10 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import threading
+import time
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -294,6 +297,162 @@ with ExitStack() as offline:
     assert not hierarchy_snapshot(owner, changed)
     hierarchy_cases += 1
 print(f"ImageAsset CGT v2 five-slot cold restore, exact live authority, and foreign scope: PASS ({hierarchy_cases} cases)")
+
+
+def check_picker_read_intent():
+    """Only a live naming edit or committed CGT selection can request a scene read."""
+    confirmed = cgt_fixture(show, "superwings12")
+    binding = confirmed["shot_hierarchy"]
+    channel = binding["channel_uuid"]
+    slots = [row["gp_shot_uuid"] for row in binding["members"]]
+    initial = module._normalize_state(dict(confirmed, assets=[], projects=[], shot_hierarchy={}))
+    routes = initial["shot_routing"]
+    routes["shots"] = routes["shots"][:1]
+    first = routes["shots"][0]
+    first.update(name="Shot 1", name_is_custom=False, selected_source_uids=[])
+    assert first["shot_uuid"] == slots[0]
+    reads = []
+
+    def picker(name, *, deleted=False):
+        return SimpleNamespace(
+            name=name, _hmb_node_deleted=deleted,
+            _hmb_auto_read_named_shots=lambda channel_uuid, shot_uuids:
+                reads.append((name, channel_uuid, tuple(shot_uuids))),
+        )
+
+    def finish(token=None, code="ready"):
+        identity = token or node._hmb_reserved_shot_catalog_identity
+        assert identity
+        node._hmb_shot_routing_reconcile_finished(dict(schema="hmb-shot-routing-reconcile-ack", version=1,
+            phase="hydrated", owner_token=identity, completed=code == "ready", code=code))
+        return identity
+
+    def edit(**edits):
+        state = node._current_state()
+        packet = dict(schema=module.IMAGE_ASSET_EDIT_SCHEMA, version=1,
+                      widget_runtime_lease=node._hmb_widget_runtime_lease,
+                      scan_revision=state["scan_revision"], ui_edit_revision=state[module.UI_EDIT_REVISION_KEY] + 1,
+                      catalog_identity={key: state[key] for key in module.IMAGE_ASSET_EDIT_CATALOG_FIELDS},
+                      selected_source_uids=[], edits=edits)
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(packet))
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")))
+        stack.enter_context(patch.object(cgt, "catalog", side_effect=AssertionError("CGT read forbidden")))
+        stack.enter_context(patch("_hmb_analysis_delivery.schedule_analysis_refresh"))
+        stack.enter_context(patch.object(module, "get_site_settings", return_value={}))
+        stack.enter_context(patch.object(module, "site_profiles", return_value=[]))
+        stack.enter_context(patch.object(routing, "schedule_post_hydration_reconcile", return_value=True))
+        node = module.HMBImageAssetLibrary(name="image_picker_read_intent")
+        stack.enter_context(patch.object(routing, "_same_flow_nodes",
+            return_value=("flow", [node, picker("deleted", deleted=True), picker("picker")])))
+        node._schedule_cgt_path_restore = lambda: None
+        node._publish_widget_authority_view = lambda *_: None
+        node._queue_cgt_work_start = lambda *_: None
+        node._sync_output = lambda state, **_: state
+        node._cache_shot_routing_snapshot = lambda *_args, **_kwargs: None
+        responses = []
+        node._set_thumbnail_bridge_value = responses.append
+        initial[module.WIDGET_RUNTIME_LEASE_KEY] = node._hmb_widget_runtime_lease
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(initial), initial_setup=True)
+        finish()
+        command = dict(schema=routing.SHOT_HIERARCHY_REQUEST_SCHEMA, version=1,
+            expected_generation=routes["generation"], expected_binding_revision=0, removed_member_ids=[], binding=binding)
+        request = dict(schema=module.THUMBNAIL_BRIDGE_SCHEMA, version=1, operation="cgt_confirm", phase="request",
+            request_id=str(uuid4()), session_id=str(uuid4()), runtime_instance_id=node._thumbnail_runtime_id(initial),
+            project_identity=binding["project_identity"], hierarchy_request=command, _deadline=time.monotonic() + 30)
+        # Inject a completed worker read, including a result cancelled before commit.
+        node._hmb_cgt_lock = threading.RLock()
+        node._hmb_cgt_generation = 1
+        node._hmb_cgt_cancel = threading.Event()
+        node._hmb_cgt_session = request["session_id"]
+        reply = own_task_result(confirmed)
+        node._hmb_cgt_ready = (1, request, "superwings12", reply)
+        node._request_cgt_read(dict(request, operation="cgt_cancel"))
+        node._consume_cgt_result()
+        assert node._hmb_cgt_cancel.is_set() and not responses and not reads
+        node._hmb_cgt_ready = (2, request, "superwings12", dict(reply, account_id=str(uuid4())))
+        node._consume_cgt_result()
+        assert responses[-1]["outcome"] == "rejected" and not node._current_state()["shot_hierarchy"]
+        node._hmb_cgt_ready = (2, request, "superwings12", reply)
+        node._consume_cgt_result()
+        assert responses[-1]["outcome"] == "committed", responses[-1]
+        finish("stale")
+        assert not reads
+        complete = finish()
+        finish(complete)
+        # Slots 2, 3 and 5 are children. Slot 2 has its own child but is still a sub-cut.
+        assert reads == [("picker", channel, (slots[0], slots[3]))], reads
+
+        # Reopening an already named catalog or changing tabs must be silent.
+        reads.clear()
+        saved = node._current_state()
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(initial), initial_setup=True)
+        finish()
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(saved), initial_setup=True)
+        finish()
+        switched = copy.deepcopy(saved["shot_routing"])
+        switched["active_shot_uuid"] = slots[2]
+        edit(shot_routing=switched)
+        finish()
+        assert not reads
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(initial), initial_setup=True)
+        finish()
+        renamed = node._current_state()["shot_routing"]
+        renamed["shots"][0].update(name="e205s109c001__", name_is_custom=True,
+                                   revision=renamed["shots"][0]["revision"] + 1)
+        renamed["generation"] += 1
+        edit(shot_routing=renamed)
+        assert not reads
+        finish()
+        assert reads == [("picker", channel, (slots[0],))], reads
+
+        # A workflow restored between a rename and the router callback must
+        # not inherit a pending Auto READ, even if the saved names are identical.
+        reads.clear()
+        renamed["shots"][0]["name"] = "e205s110c002__"
+        renamed["shots"][0]["revision"] += 1
+        renamed["generation"] += 1
+        edit(shot_routing=renamed)
+        pending_state = node._current_state()
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(pending_state), initial_setup=True)
+        finish()
+        assert not reads
+
+        # The manual hierarchy dialog also requests only top-level cuts.
+        manual = copy.deepcopy(binding)
+        manual.update(cgt_scope=None, cgt_account_id=None, members=manual["members"][:2])
+        for member in manual["members"]:
+            member.update(origin="manual", member_id="manual:" + member["manual_uuid"],
+                          artist=None, status=None, cgt_task_id=None, cgt_identity=None)
+        parent, child = manual["members"]
+        child["parent_id"] = parent["member_id"]
+
+        def commit_manual():
+            state = node._current_state()
+            revision = state["shot_hierarchy"].get("revision", 0)
+            manual["revision"] = revision + 1
+            edit(shot_hierarchy_request=dict(command, binding=manual, expected_binding_revision=revision,
+                expected_generation=state["shot_routing"]["generation"]))
+
+        commit_manual()
+        finish()
+        assert reads == [("picker", channel, (slots[0],))], reads
+        reads.clear()
+        child.update(source_name="e201s012c004__", canonical_name="e201s012c004__")
+        commit_manual()
+        finish()
+        assert not reads
+        parent.update(source_name="e201s008c001__", canonical_name="e201s008c001__")
+        commit_manual()
+        finish(code="waiting")
+        node._reconcile_hmb_shot_routing()
+        finish()
+        assert not reads
+
+
+check_picker_read_intent()
+print("ImageAsset CGT commits, live name edits and silent restoration: PASS")
 
 # The process environment and both legacy shares are not catalog authorities.
 for configured in (None, old, previous, "//artist-server/custom-projects", "D:/custom-projects"):
