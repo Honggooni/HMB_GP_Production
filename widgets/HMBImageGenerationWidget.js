@@ -1298,6 +1298,9 @@ export function mountHmbPanel(container, options) {
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
 export default function HMBImageGenerationWidget(container, props) {
-  const gallery = readImageGenerationUI(props)?.kind === "gallery";
+  // A canvas remount can see an optimistic action before the engine returns
+  // its gallery snapshot. Preserve the slot role without replaying the action.
+  const gallery = readImageGenerationUI(props)?.kind === "gallery"
+    || (props && Object.hasOwn(props, "parameterName") && props.parameterName === "HMB_IMAGE_GENERATION_GALLERY");
   return hmbNativeStockSafetyContract(container, props, gallery ? mountImageGenerationGallery : hmbNativeStockSafetyImplementation);
 }

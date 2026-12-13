@@ -610,6 +610,26 @@ try {
   await page.waitForFunction(() => managedGeneration.button.disabled);
   assert.equal(await page.evaluate(() => { managedGeneration.button.click(); return nativeGenerationClicks; }),4,
     "The known gallery parameter cannot dispatch a native click while its widget is mounting");
+  assert.deepEqual(await page.evaluate(() => {
+    const fixture = managedGeneration;
+    const props = value => ({...fixture.wrap(value), parameterName:"HMB_IMAGE_GENERATION_GALLERY"});
+    const id = "b".repeat(32);
+    const echo = {schema:"hmb-image-gallery-action-v1", action:"generate", job_id:id};
+    const gallery = headerModule.default(fixture.carrier, props(echo));
+    const row = () => [fixture.carrier.querySelectorAll(".hmb-image-generation-gallery").length,
+      fixture.carrier.querySelectorAll(".hmb-image-generation-header").length, fixture.button.disabled];
+    const waiting = row();
+    fixture.button.click();
+    gallery.update(props(fixture.snapshot({jobs:[{id,state:"generating"}], active_job_count:1})));
+    const acknowledged = fixture.card(id)?.dataset.state;
+    gallery.update(props(fixture.snapshot({gallery_revision:2, completed_job_ids:[id]})));
+    const result = {waiting, acknowledged, completed:row(), jobs:fixture.cards().length,
+      images:fixture.carrier.querySelectorAll(".hmb-image-generation-gallery__item").length,
+      writes:fixture.requests.length, native:nativeGenerationClicks};
+    gallery.cleanup();
+    return result;
+  }), {waiting:[1,0,true], acknowledged:"generating", completed:[1,0,false], jobs:0, images:1, writes:0, native:4},
+  "Remounting an optimistic gallery command must not duplicate the header, replay a request, or lose its result");
   const initialRequests = await page.evaluate(() => {
     const fixture = managedGeneration;
     // A stock editor may virtualize the separate native button or change its

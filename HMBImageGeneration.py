@@ -257,28 +257,27 @@ class HMBImageGeneration(SuccessFailureNode):
 
         self.status_component = ExecutionStatusComponent(self,
             was_successful_modes={ParameterMode.PROPERTY}, result_details_modes={ParameterMode.PROPERTY},
-            parameter_group_initially_collapsed=True, result_details_tooltip="Personal image task and local-save status.")
+            parameter_group_initially_collapsed=True, result_details_tooltip="개인 이미지 생성과 로컬 저장 상태입니다.")
         status = self.status_component.get_parameter_group()
         status.add_child(ParameterString(name="resume_task_id", default_value="", allowed_modes={ParameterMode.PROPERTY},
-            tooltip="Retrieve this existing personal image Task instead of creating another image.",
-            ui_options={"display_name": "Resume Task ID", "hide_handles": True}))
+            tooltip="기존 작업 번호를 입력하면 새 이미지를 생성하지 않고 해당 작업만 조회합니다.",
+            ui_options={"display_name": "조회할 작업 번호", "hide_handles": True}))
         for name, label, value in (
-            ("generation_id", "Task ID", ""), ("generation_status", "Image Status", "not_checked"),
-            ("broker_status", "Broker", "Server image adapter / API key registration pending"),
+            ("generation_id", "작업 번호", ""), ("generation_status", "이미지 상태", "not_checked"),
+            ("broker_status", "서버 연결", "서버의 이미지 생성 지원 여부를 확인하세요."),
         ):
             status.add_child(ParameterString(name=name, default_value=value, settable=False,
                 allowed_modes={ParameterMode.PROPERTY}, ui_options={"display_name": label, "hide_handles": True}))
-        status.add_child(ParameterButton(name="broker_connect_refresh", label="Connect / Refresh Models",
+        status.add_child(ParameterButton(name="broker_connect_refresh", label="서버 연결 · 모델 새로고침",
             icon="refresh-cw", serializable=False, on_click=self._on_connect))
-        status.add_child(ParameterButton(name="generation_refresh", label="Retrieve Existing Image",
+        status.add_child(ParameterButton(name="generation_refresh", label="기존 이미지 조회",
             icon="refresh-cw", serializable=False, on_click=self._on_retrieve))
         status.add_child(ParameterString(name="image_notice", default_value=(
-            "Personal image generation · local save and image output. "
-            "No project/Shot binding or web work-management publication. "
-            "Connect / Refresh checks server support; provider keys stay on the server."),
+            "개인 이미지는 로컬에 저장하고 노드로 출력합니다. 프로젝트나 샷에 연결하거나 웹에 게시하지 않습니다. "
+            "서버 연결 · 모델 새로고침을 누르면 사용 가능한 모델을 확인합니다. API 키는 서버에서 관리합니다."),
             multiline=True, settable=False, serializable=False,
             allowed_modes={ParameterMode.PROPERTY},
-            ui_options={"display_name": "Information", "hide_handles": True}))
+            ui_options={"display_name": "안내", "hide_handles": True}))
         # Only stable recovery identity and the local path are kept here, never
         # a provider key, signed remote URL, image bytes or another user's record.
         self.add_parameter(ParameterDict(name="image_recovery", default_value={}, settable=False,
@@ -676,7 +675,7 @@ class HMBImageGeneration(SuccessFailureNode):
             if owns_status or previous.get("client_request_id") == value["client_request_id"]:
                 self.parameter_values["image_recovery"] = deepcopy(value)
             if owns_status:
-                self._publish("generation_id", value["task_id"])
+                self._publish("generation_id", "" if self._rejected_placeholder(value) else value["task_id"])
                 self._publish("generation_status", value["status"])
 
     def _apply_capabilities(self, capabilities: Any, origin: str) -> None:
@@ -696,15 +695,15 @@ class HMBImageGeneration(SuccessFailureNode):
         active = self._advertised_model(capabilities, key)
         if (active is None or self._broker_output_format(key, active) is None
                 or not queueing and (not capabilities.enabled or not active.enabled or not active.credential_ready)):
-            self._publish("broker_status", f"{_FIXED_MODEL_LABELS[key]} · Connect / Refresh로 Broker 모델 활성화와 API 키를 확인하세요.")
+            self._publish("broker_status", f"{_FIXED_MODEL_LABELS[key]} · 서버 연결 · 모델 새로고침에서 모델 사용 가능 여부를 확인하세요.")
             return
         ready = {key for model in capabilities.models if model.enabled and model.credential_ready
                  if self._broker_output_format(key := f"{model.provider}/{model.model_id}", model) is not None}
         names = ", ".join(_FIXED_MODEL_LABELS[model_key] for model_key in _IMAGE_MODEL_KEYS if model_key in ready)
-        self._publish("broker_status", f"Ready: {names}" if capabilities.enabled and names else
-            "Maintenance queue: acceptance only; generation will be revalidated after reopening"
+        self._publish("broker_status", f"사용 가능 · {names}" if capabilities.enabled and names else
+            "점검 중에는 접수만 가능합니다. 점검 종료 후 생성 가능 여부를 다시 확인합니다."
             if queueing else
-            "Image generation not ready: server adapter or provider key registration pending")
+            "이미지 생성 준비 중입니다. 서버의 모델 설정과 API 키 등록 상태를 확인하세요.")
 
     def _catalogue_model_keys(self) -> list[str]:
         return list(_IMAGE_MODEL_KEYS)
@@ -1061,6 +1060,12 @@ class HMBImageGeneration(SuccessFailureNode):
             return
         super().set_parameter_value(param_name, value, initial_setup=initial_setup,
             emit_change=emit_change, skip_before_value_set=skip_before_value_set)
+        if initial_setup and param_name in {"image_recovery", "generation_id"}:
+            # Legacy workflows may replay the old provisional ID in either order.
+            with suppress(ImageGenerationError):
+                saved = self._checkpoint()
+                if self._rejected_placeholder(saved) and self.get_parameter_value("generation_id") == saved["task_id"]:
+                    self._publish("generation_id", "")
         if initial_setup and param_name in {"image_recovery", _IMAGE_RECOVERY_TASKS}:
             with suppress(ImageGenerationError):
                 records = self._recovery_tasks()
@@ -1162,6 +1167,11 @@ class HMBImageGeneration(SuccessFailureNode):
                     self._finish_operation(operation, "interrupted", "이미지 생성 확인이 중단되었습니다.")
 
         future.add_done_callback(finished)
+
+    @staticmethod
+    def _rejected_placeholder(checkpoint: dict[str, Any]) -> bool:
+        return (checkpoint.get("status") == "rejected"
+                and checkpoint["task_id"] == checkpoint["client_request_id"])
 
     @staticmethod
     def _checkpoint_needs_retrieval(checkpoint: dict[str, Any]) -> bool:
@@ -1656,6 +1666,10 @@ class HMBImageGeneration(SuccessFailureNode):
                 with self._operation_lock:
                     if self._owns_status(operation):
                         self._clear_execution_status()
+            if action == "retrieve" and self._rejected_placeholder(checkpoint):
+                raise ImageGenerationError(
+                    "서버 접수가 거절된 요청입니다. 이 임시 번호로 조회할 이미지 작업이 없습니다. 새 요청은 보내지 않았습니다.",
+                    code="IMAGE_SUBMISSION_REJECTED")
             origin = broker_config.load_broker_base_url()
             if not origin:
                 raise ImageGenerationError("Set the shared Broker address before connecting.")
@@ -1667,7 +1681,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 if not self._is_live(token):
                     return
                 if not account.connected:
-                    self._publish("broker_status", "Broker login / approval required")
+                    self._publish("broker_status", "서버 로그인 또는 사용 승인이 필요합니다.")
                     return
                 caps = await asyncio.to_thread(broker.capabilities)
                 if self._is_live(token):
@@ -1743,9 +1757,9 @@ class HMBImageGeneration(SuccessFailureNode):
                     checkpoint["status"] = "submission_unknown"
                     self._store_checkpoint(checkpoint, operation)
                     raise ImageGenerationError(
-                        f"Image submission outcome is unknown. Task {checkpoint['task_id']} retained. "
-                        "Automatic polling stopped. Use Retrieve Existing Image to check this same Task; "
-                        "no replacement image was submitted.", code="IMAGE_SUBMISSION_UNKNOWN",
+                        f"이미지 제출 결과가 미확정입니다. 작업 번호 {checkpoint['task_id']}를 보관했습니다. "
+                        "자동 조회를 중단했습니다. 기존 이미지 조회로 같은 작업을 확인하세요. 새 요청은 보내지 않았습니다.",
+                        code="IMAGE_SUBMISSION_UNKNOWN",
                         submission_outcome_unknown=True)
                 if job["status"] == "succeeded":
                     results = job.get("results") or [job["result"]]

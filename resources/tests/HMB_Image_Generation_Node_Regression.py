@@ -30,6 +30,7 @@ sys.dont_write_bytecode = True
 
 import HMBImageGeneration as target
 import _hmb_image_generation as protocol
+from _hmb_broker_transport import _BrokerError
 from PIL import Image
 from griptape.artifacts import ImageUrlArtifact
 from griptape_nodes.exe_types.core_types import ParameterMode
@@ -485,7 +486,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.node = self.reopen_options_node(self.node)
         self.assertEqual(self.node.get_parameter_value("image_model"), label)
         self.assertEqual(self.node.get_parameter_value("model_id"), "google/" + model_id)
-        self.assertIn(f"{label} · Connect / Refresh로 Broker 모델 활성화와 API 키를 확인하세요.",
+        self.assertIn(f"{label} · 서버 연결 · 모델 새로고침에서 모델 사용 가능 여부를 확인하세요.",
             self.node.parameter_output_values["broker_status"])
 
         raw = deepcopy(LEGACY_RAW_CAPABILITIES)
@@ -512,7 +513,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.backend.capabilities = protocol.parse_capabilities(native_contract(advertised))
         self.run_node(action="connect")
         self.assertEqual(self.node.get_parameter_value("image_model"), label)
-        self.assertEqual(self.node.parameter_output_values["broker_status"], f"Ready: {label}")
+        self.assertEqual(self.node.parameter_output_values["broker_status"], f"사용 가능 · {label}")
         self.assertNotIn(model["display_name"], self.node._choices["image_model"].choices)
         self.run_node()
         self.assert_success()
@@ -646,7 +647,7 @@ class PersonalImageNodeTests(unittest.TestCase):
                 self.assertFalse(self.node._busy)
                 self.assertEqual(len(self.backend.created), 1)
                 self.assertEqual(len(self.backend.saved), 1)
-                expected = ("Ready:" if failure is None else
+                expected = ("사용 가능 ·" if failure is None else
                     "Test catalogue" if failure == "capabilities" else "Test account")
                 self.assertIn(expected, self.node.parameter_output_values.get("broker_status", ""))
 
@@ -688,6 +689,76 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(second["prompt"], "A different later prompt")
         self.assertEqual(second["model"], SEEDREAM_ID)
         self.assertEqual(second["ratio"], "16:9")
+
+    def _submit_gallery_http_error(self, status):
+        # Keep the real image Broker's create/refresh classification and job validation.
+        bridge = mock.Mock(server_url="https://broker.invalid")
+        bridge._request_json.side_effect = _BrokerError(
+            "raw-body-must-not-leak", status_code=status, submission_outcome_unknown=status >= 500)
+        broker = protocol.ImageGenerationBroker(bridge=bridge)
+        broker._capabilities = CAPABILITIES
+        broker.capabilities = mock.Mock(return_value=CAPABILITIES)
+        self.node._broker_factory = mock.Mock(return_value=broker)
+        self.authored()
+        request_id = "f" * 32
+        operation = self.node._prepare_operation("run", gallery_job_id=request_id)
+        asyncio.run(self.node._run_operation(operation))
+        bridge._request_json.assert_called_once()
+        call = bridge._request_json.call_args
+        self.assertEqual(call.args, ("POST", "/api/v1/generate/image"))
+        self.assertEqual(call.kwargs["idempotency_key"], request_id)
+        checkpoint = self.node._checkpoint()
+        self.assertEqual(checkpoint["client_request_id"], request_id)
+        self.assertEqual(checkpoint["task_id"], request_id)
+        self.assertNotIn("raw-body-must-not-leak", self.node.get_parameter_value("result_details"))
+        self.assertFalse(self.node._busy)
+        return bridge, checkpoint
+
+    def test_rejected_429_never_refreshes_provisional_id_even_after_reopen(self):
+        bridge, checkpoint = self._submit_gallery_http_error(429)
+        self.assertEqual(checkpoint["status"], "rejected")
+        self.assertEqual(self.node.parameter_output_values["generation_id"], "")
+        details = self.node.get_parameter_value("result_details")
+        self.assertIn("429", details)
+        self.assertIn("거절", details)
+        factory = self.node._broker_factory
+        for action in ("retrieve", "run"):
+            if action == "run":
+                self.node = self.reopen_options_node(self.node)
+                self.node._broker_factory = factory
+                self.node.set_parameter_value("resume_task_id", checkpoint["client_request_id"])
+            self.run_node(action=action)
+            self.assertIn("거절", self.node.get_parameter_value("result_details"))
+            self.assertEqual(self.node._checkpoint(), checkpoint)
+            self.assertFalse(self.node._busy)
+            bridge._request_json.assert_called_once()
+
+    def test_ambiguous_502_recovers_original_image_after_missing_lookup_without_resubmission(self):
+        bridge, checkpoint = self._submit_gallery_http_error(502)
+        self.assertEqual(checkpoint["status"], "submission_unknown")
+        request_id = checkpoint["client_request_id"]
+        self.assertEqual(self.node.parameter_output_values["generation_id"], request_id)
+        bridge._request_json.side_effect = _BrokerError("not_found", status_code=404)
+        self.run_node(action="retrieve")
+        self.assertIn("404", self.node.get_parameter_value("result_details"))
+        self.assertEqual(self.node._checkpoint(), checkpoint)
+        url = bridge.server_url + "/api/assets/" + "a" * 43
+        bridge._request_json.side_effect = None
+        bridge._request_json.return_value = dict(schema=protocol.JOB_SCHEMA, version=1, status="succeeded",
+            job_id="job-image-recovered", client_request_id=request_id, provider=checkpoint["provider"],
+            model=checkpoint["model_id"], provider_request_contract=checkpoint.get("provider_request_contract"),
+            persistence_scope="personal_local", publish_to_reviews=False,
+            result=dict(url=url, mime_type="image/png", sha256=hashlib.sha256(PNG).hexdigest()))
+        response = io.BytesIO(PNG)
+        response.geturl = lambda: url
+        bridge._load_access_token.return_value = "offline"
+        bridge._opener.open.return_value = response
+        self.run_node()
+        self.assert_success()
+        self.assertEqual(self.node._checkpoint()["task_id"], "job-image-recovered")
+        self.assertEqual([call.args for call in bridge._request_json.call_args_list[1:]],
+                         [("POST", f"/api/v1/jobs/{request_id}/refresh")] * 2)
+        bridge._opener.open.assert_called_once()
 
     def test_unknown_create_is_retrieved_by_the_original_identity(self):
         self.authored()
@@ -748,8 +819,8 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertFalse(self.node._execution_succeeded)
         self.assertEqual(self.node.parameter_output_values["generation_status"], "submission_unknown")
         details = self.node.get_parameter_value("result_details")
-        self.assertIn("outcome is unknown", details)
-        self.assertIn("Automatic polling stopped", details)
+        self.assertIn("제출 결과가 미확정", details)
+        self.assertIn("자동 조회를 중단", details)
         self.assertNotIn("provider-raw-body", details)
         self.assertFalse(self.backend.refreshed)
         self.assertFalse(self.backend.saved)

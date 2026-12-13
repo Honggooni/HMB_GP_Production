@@ -897,9 +897,13 @@ class ImageGenerationBroker:
                 exc.submission_outcome_unknown = True
                 raise
             unknown = bool(getattr(exc, "submission_outcome_unknown", not isinstance(getattr(exc, "status_code", None), int)))
+            if not unknown and getattr(exc, "status_code", None) == 429:
+                raise ImageGenerationError(
+                    "이미지 생성 요청이 거절됐습니다(429). 접수 한도를 확인하세요. 자동으로 다시 요청하지 않습니다.",
+                    code="IMAGE_SUBMISSION_REJECTED")
             raise ImageGenerationError(
-                "The Broker image submission was not confirmed. Retrieve the saved request ID before submitting another image."
-                if unknown else "The Broker rejected the image submission; no new image request was confirmed.",
+                "이미지 접수 여부가 불확실합니다. 새로 생성하지 말고 기존 이미지 조회로 확인하세요."
+                if unknown else "서버가 이미지 생성을 거절했습니다. 접수된 새 작업이 없습니다.",
                 code="IMAGE_SUBMISSION_UNKNOWN" if unknown else "IMAGE_SUBMISSION_REJECTED",
                 submission_outcome_unknown=unknown) from exc
 
@@ -913,6 +917,11 @@ class ImageGenerationBroker:
             raw = self._bridge._request_json("POST", "/api/v1/jobs/" + quote(job_id, safe="") + "/refresh",
                                              payload=None, timeout=timeout)
         except Exception as exc:
+            if getattr(exc, "status_code", None) == 404:
+                raise ImageGenerationError(
+                    f"작업 번호 {job_id}의 접수 기록을 찾지 못했습니다(404). "
+                    "접수 여부를 확인할 때까지 새로 생성하지 마세요. 기존 번호를 보관했습니다.",
+                    code="IMAGE_STATUS_UNAVAILABLE") from exc
             if _broker_auth_failure(exc):
                 raise ImageGenerationError(
                     f"Broker login is unavailable or expired. Connect again and retrieve the same Task {job_id}; no replacement image was submitted.",
