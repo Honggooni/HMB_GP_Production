@@ -18,6 +18,7 @@ import threading
 import tempfile
 import time
 from typing import Any
+from functools import cached_property
 
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -96,6 +97,8 @@ _AGENT_OUTPUT_LANGUAGES = {"ko": "Korean", "en": "English"}
 _AGENT_V93_LANGUAGE_CONTRACTS = (
     "5bda7bac135cfd795a8e1bfd0dffbea3e825f065900509691382b56175b7144a",
     "2d28c4b7adfc5243f661ae65fee12b907c0d054945c74ba5c9095646a6fe437f",
+    "1939f0f69ad26ff6a66e7b6e6f43c0f6a09c985cba903aa482ddf9361d6773f8",
+    "ecf55143213e8577c08ba8e059a0d50fac9bb26aff293540615bc1a3fb8fd8fa",
 )
 # Exact signed lines and the zero-based language mentions that direct final prose.
 # Other mentions describe authored Korean source material and must stay intact.
@@ -1344,7 +1347,7 @@ def _agent_output_language_instruction(value: Any) -> str:
 
 
 def _agent_v93_english_rules(project: list[str], shot: list[str]) -> tuple[list[str], list[str]]:
-    """Adapt only the final prose language when projecting the signed v9.3 rules."""
+    """Adapt only the final prose language when projecting signed Korean-default rules."""
     remaining = dict(_AGENT_V93_OUTPUT_LANGUAGE_LINES)
 
     def translate(rule: str) -> str:
@@ -1360,7 +1363,7 @@ def _agent_v93_english_rules(project: list[str], shot: list[str]) -> tuple[list[
 
     rules = ([translate(rule) for rule in project], [translate(rule) for rule in shot])
     if remaining:
-        raise RuntimeError("서명된 v9.3 정책의 영문 출력 규칙을 확인할 수 없습니다.")
+        raise RuntimeError("서명된 정책의 영문 출력 규칙을 확인할 수 없습니다.")
     return rules
 
 
@@ -1516,6 +1519,15 @@ def _paired_prompt_directions(machine: str) -> tuple[dict, dict]:
     if not isinstance(job, dict) or job.get("schema") != "hmb-public-job-data" or not isinstance(fields, dict):
         return {}, {}
     return job, fields
+
+
+def _agent_generator_model(settings: dict, generator: Any) -> str:
+    model = settings.get("common", {}).get("model_id", "")
+    name = getattr(generator, "name", None)
+    if name:
+        model = next((row["model_id"] for row in settings.get("sources", [])
+                      if row.get("generator") == name and row.get("model_id")), model)
+    return model
 
 
 def _with_shot_field_sources(prompt: str, machine: str, *, generator_model: str = "") -> str:
@@ -2098,6 +2110,37 @@ def _strip_runtime_scope_from_agent_wrapper(value: Any) -> Any:
     return scrub(value, 0)
 
 
+class _AgentEdit:
+    """One live editor's pending operations. A saved workflow never replays them."""
+
+    def __init__(self):
+        self.accepted_slot = "__hmb_only__"
+        self.pending_slot = None
+        self.running_result = None
+        self.pending_action = None
+        self.persist = self.layout = self.preview = False
+        self.waiting_for_catalog = False
+
+    def take_updates(self):
+        updates = self.persist, self.layout, self.preview
+        self.persist = self.layout = self.preview = False
+        return updates
+
+
+class _AgentPromptMirror:
+    """Current live Prompt edge and its reversible, public presentation.
+
+    The resolver clears and rechecks the live source at the execution boundary.
+    Do not use the visible text as the private prompt or as an ownership proof.
+    """
+
+    def __init__(self):
+        self.source = None
+        self.has_manager = False
+        self.active = self.hydrating = False
+        self.visible = self.previous = ""
+
+
 class HMBAgentLibrary(_BaseAgent):
     """Native Griptape Agent with temporary HMB Behavior 1 / Behavior 2 injection.
 
@@ -2118,6 +2161,90 @@ class HMBAgentLibrary(_BaseAgent):
     invalid policy blocks execution and reports the configuration error instead
     of silently falling back to a stock native execution.
     """
+
+    @cached_property
+    def _hmb_edit(self):
+        return _AgentEdit()
+
+    @cached_property
+    def _hmb_mirror(self):
+        return _AgentPromptMirror()
+
+    @property
+    def _hmb_active_slot_key(self):
+        # The native form still belongs to the old slot while the SDK is
+        # replacing HMB_AGENT_UI. Publish the new key only after projecting
+        # the form. Outside a switch the durable slot store is authoritative.
+        pending = self._hmb_edit.pending_slot
+        if pending is not None:
+            return pending
+        # An invalid replacement must not split the last accepted slot key
+        # from the last accepted settings. Both are hydrated in one pass.
+        return self._hmb_edit.accepted_slot
+
+    @_hmb_active_slot_key.setter
+    def _hmb_active_slot_key(self, key):
+        self._hmb_edit.pending_slot = key
+
+    @property
+    def _hmb_execution_result(self):
+        # The SDK clears outputs at run start. This non-settable property is
+        # serialized and survives that clear as well as initial_setup replay.
+        result = self._hmb_edit.running_result
+        if not result:
+            result = getattr(self, "parameter_values", {}).get(_AGENT_EXECUTION_RESULT_PARAMETER)
+        return result if isinstance(result, dict) else {}
+
+    @_hmb_execution_result.setter
+    def _hmb_execution_result(self, result):
+        # A transient execution facade can supply a run id without editing
+        # the retained result. Dropping that override must not erase failure.
+        self._hmb_edit.running_result = result or None
+
+    def _project_execution_result(self, result):
+        self.parameter_values[_AGENT_EXECUTION_RESULT_PARAMETER] = result
+        self._hmb_edit.running_result = None
+        self.parameter_output_values[_AGENT_EXECUTION_RESULT_PARAMETER] = copy.deepcopy(result)
+
+    @property
+    def _hmb_verified_prompt_source_node(self):
+        return self._hmb_mirror.source
+
+    @_hmb_verified_prompt_source_node.setter
+    def _hmb_verified_prompt_source_node(self, value):
+        self._hmb_mirror.source = value
+
+    @property
+    def _hmb_prompt_preview_active(self):
+        return self._hmb_mirror.active
+
+    @_hmb_prompt_preview_active.setter
+    def _hmb_prompt_preview_active(self, value):
+        self._hmb_mirror.active = value
+
+    @property
+    def _hmb_prompt_preview_value(self):
+        return self._hmb_mirror.visible
+
+    @_hmb_prompt_preview_value.setter
+    def _hmb_prompt_preview_value(self, value):
+        self._hmb_mirror.visible = value
+
+    @property
+    def _hmb_prompt_before_preview(self):
+        return self._hmb_mirror.previous
+
+    @_hmb_prompt_before_preview.setter
+    def _hmb_prompt_before_preview(self, value):
+        self._hmb_mirror.previous = value
+
+    @property
+    def _hmb_prompt_preview_hydration_pending(self):
+        return self._hmb_mirror.hydrating
+
+    @_hmb_prompt_preview_hydration_pending.setter
+    def _hmb_prompt_preview_hydration_pending(self, value):
+        self._hmb_mirror.hydrating = value
 
     def add_parameter(self, parameter):
         """Preserve native parameters; only normalize generated Behavior labels.
@@ -2150,6 +2277,8 @@ class HMBAgentLibrary(_BaseAgent):
         # the node (the lightweight regression double does not expose this
         # ordering constraint).
         self._hmb_node_deleted = False
+        self._hmb_edit = _AgentEdit()
+        self._hmb_mirror = _AgentPromptMirror()
         self._hmb_lifecycle_generation = 1
         self._hmb_delete_parent_called = False
         self._hmb_rules_active = False
@@ -2164,7 +2293,6 @@ class HMBAgentLibrary(_BaseAgent):
         # envelope to host serialization/UI refreshes. It is readable only
         # while the native Agent generator is synchronously consuming inputs.
         self._hmb_native_prompt_read_active = False
-        self._hmb_verified_prompt_source_node = None
         self._hmb_registered_prompt_source_node = None
         self._hmb_frozen_prompt_shot_source = None
         self._hmb_native_calls_this_process = 0
@@ -2185,7 +2313,6 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_scheduler_step_failed = False
         self._hmb_native_failure_stage = ""
         self._hmb_native_failure_code = ""
-        self._hmb_execution_result: dict[str, Any] = {}
         self._hmb_reference_observation: dict[str, Any] = {}
         self._hmb_reference_observation_run_id = ""
         self._hmb_shot_manager_mode = True
@@ -2196,13 +2323,9 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_row_syncing = False
         self._hmb_layout_syncing = False
         self._hmb_editor_update_depth = 0
-        self._hmb_editor_store_pending = False
-        self._hmb_editor_layout_pending = False
-        self._hmb_editor_preview_pending = False
         self._hmb_row_action_rejections = {}
         self._hmb_agent_migration_archives = {}
         self._hmb_shot_slots: dict[str, Any] = {}
-        self._hmb_active_slot_key = "__hmb_only__"
         self._hmb_slot_switching = False
         self._hmb_shot_store_syncing = False
         self._hmb_shot_execution_locks: dict[str, Any] = {}
@@ -2238,9 +2361,6 @@ class HMBAgentLibrary(_BaseAgent):
         # execution input.  These fields only mirror its public, user-readable
         # document into the native Agent prompt editor while a Shot is active.
         self._hmb_prompt_preview_syncing = False
-        self._hmb_prompt_preview_active = False
-        self._hmb_prompt_preview_value = ""
-        self._hmb_prompt_before_preview = ""
         self._hmb_model_identity_ready = False
         self._hmb_explicit_provider_change = False
         super().__init__(**kwargs)
@@ -2486,9 +2606,7 @@ class HMBAgentLibrary(_BaseAgent):
                 self.parameter_values[name] = ""
                 self.parameter_output_values[name] = ""
             self.parameter_output_values["agent"] = None
-            self._hmb_execution_result = {}
-            self.parameter_values[_AGENT_EXECUTION_RESULT_PARAMETER] = {}
-            self.parameter_output_values[_AGENT_EXECUTION_RESULT_PARAMETER] = {}
+            self._project_execution_result({})
             self._hmb_prompt_preview_active = False
             self._hmb_prompt_before_preview = str(slot["values"].get("prompt") or "")
             # Commit all authoritative local state before the shared ledger.
@@ -2614,7 +2732,8 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_shot_manager_mode = True
         self._hmb_shot_editor_expanded = raw.get("editor_expanded", True) is not False
         self._hmb_agent_migration_archives = copy.deepcopy(raw.get("migration_archives") or {})
-        self._hmb_active_slot_key = str(raw.get("active") or "__hmb_only__")
+        self._hmb_edit.accepted_slot = str(raw.get("active") or "__hmb_only__")
+        self._hmb_edit.pending_slot = None
         self._hmb_shot_results = copy.deepcopy(raw.get("results") or {})
         owner = raw.get("verified_receipt_owner")
         self._hmb_verified_receipt_owner = owner if isinstance(owner, str) and re.fullmatch(r"[0-9a-f]{32}", owner) else ""
@@ -2633,12 +2752,7 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_editor_update_depth -= 1
             try:
                 if not self._hmb_editor_update_depth:
-                    store = getattr(self, "_hmb_editor_store_pending", False)
-                    layout = getattr(self, "_hmb_editor_layout_pending", False)
-                    preview = getattr(self, "_hmb_editor_preview_pending", False)
-                    self._hmb_editor_store_pending = False
-                    self._hmb_editor_layout_pending = False
-                    self._hmb_editor_preview_pending = False
+                    store, layout, preview = self._hmb_edit.take_updates()
                     if store:
                         if getattr(self, "_hmb_editor_page_only_depth", 0):
                             # This hidden, backend-owned document is still
@@ -2659,13 +2773,13 @@ class HMBAgentLibrary(_BaseAgent):
 
     def _hmb_request_shot_store_persist(self):
         if getattr(self, "_hmb_editor_update_depth", 0):
-            self._hmb_editor_store_pending = True
+            self._hmb_edit.persist = True
         else:
             self._hmb_persist_shot_store()
 
     def _hmb_request_editor_layout(self):
         if getattr(self, "_hmb_editor_update_depth", 0):
-            self._hmb_editor_layout_pending = True
+            self._hmb_edit.layout = True
         else:
             self._hmb_layout_shot_editor()
 
@@ -2673,7 +2787,7 @@ class HMBAgentLibrary(_BaseAgent):
         if getattr(self, "_hmb_shot_store_syncing", False) or getattr(self, "_hmb_node_deleted", False):
             return
         if getattr(self, "_hmb_editor_update_depth", 0):
-            self._hmb_editor_store_pending = True
+            self._hmb_edit.persist = True
             return
         self._hmb_shot_store_syncing = True
         # A later ordinary edit/save may retry an earlier native store event.
@@ -2702,6 +2816,13 @@ class HMBAgentLibrary(_BaseAgent):
                 # preview refreshes can request persistence during one switch.
                 super().set_parameter_value(_AGENT_SHOT_STORE_PARAMETER, copy.deepcopy(value),
                     **({} if emit_change else {"emit_change": False}))
+            # A nested setter may already have opened another slot. A failed
+            # store keeps the pending key for the next ordinary save.
+            stored = self.parameter_values.get(_AGENT_SHOT_STORE_PARAMETER)
+            if isinstance(stored, dict) and stored.get("active") == value["active"]:
+                self._hmb_edit.accepted_slot = value["active"]
+            if self._hmb_edit.accepted_slot == self._hmb_edit.pending_slot:
+                self._hmb_edit.pending_slot = None
         except BaseException:
             for warnings, previous in store_warnings:
                 warnings["store"] = previous
@@ -2850,9 +2971,7 @@ class HMBAgentLibrary(_BaseAgent):
                 if key != "agent" and not _hmb_native_values_equal(self._native_parameter_value(key, None), value):
                     super().set_parameter_value(key, copy.deepcopy(value))
                 self.parameter_output_values[key] = copy.deepcopy(value)
-            self._hmb_execution_result = copy.deepcopy(slot.get("result") or {})
-            self.parameter_values[_AGENT_EXECUTION_RESULT_PARAMETER] = copy.deepcopy(self._hmb_execution_result)
-            self.parameter_output_values[_AGENT_EXECUTION_RESULT_PARAMETER] = copy.deepcopy(self._hmb_execution_result)
+            self._project_execution_result(copy.deepcopy(slot.get("result") or {}))
             self._hmb_active_slot_key = target
             self._hmb_prompt_preview_active = False
             self._hmb_prompt_preview_value = ""
@@ -3236,9 +3355,7 @@ class HMBAgentLibrary(_BaseAgent):
             # failing UI event. Subsequent page selection can project them.
             for name, value in outputs.items():
                 self.parameter_output_values[name] = copy.deepcopy(value)
-            self._hmb_execution_result = copy.deepcopy(result)
-            self.parameter_values[_AGENT_EXECUTION_RESULT_PARAMETER] = copy.deepcopy(result)
-            self.parameter_output_values[_AGENT_EXECUTION_RESULT_PARAMETER] = copy.deepcopy(result)
+            self._project_execution_result(copy.deepcopy(result))
             for name, value in outputs.items():
                 if name != "agent":
                     self._hmb_shot_publication_step(key, "display_" + name,
@@ -3450,7 +3567,7 @@ class HMBAgentLibrary(_BaseAgent):
             # Unsupported or temporarily unreadable inputs cannot authorize reuse.
             return None
 
-    def _hmb_local_shot_proof(self, owner, key, digest, record, prompt_owner, *, write=False):
+    def _hmb_local_shot_proof(self, owner, key, digest, record, prompt_owner, *, generator_model="", write=False):
         """The saved workflow supplies the record; only a real successful run writes its local proof."""
         if not owner or not re.fullmatch(r"[0-9a-f]{32}", owner) or not digest or not isinstance(record, dict):
             return False
@@ -3466,8 +3583,11 @@ class HMBAgentLibrary(_BaseAgent):
                     or result["output_sha256"] != _prompt_text_sha256(record["text"])
                     or key != self._hmb_slot_key(shot["channel_uuid"], shot["shot_uuid"])):
                 return False
-            content = json.dumps([1, owner, self.name, getattr(prompt_owner, "name", ""), key, digest, record],
-                                 ensure_ascii=False, sort_keys=True, allow_nan=False)
+            fields = [1, owner, self.name, getattr(prompt_owner, "name", ""), key, digest, record]
+            if generator_model:
+                fields[0] = 2
+                fields.append(generator_model)
+            content = json.dumps(fields, ensure_ascii=False, sort_keys=True, allow_nan=False)
             expected = _prompt_text_sha256(content).encode("ascii")
             if not write:
                 with path.open("rb") as stream:
@@ -3529,6 +3649,7 @@ class HMBAgentLibrary(_BaseAgent):
             completed_stages = vars(self).setdefault("_hmb_completed_stage_revisions", {})
             execution = _HMBAgentShotExecution._from_owner(self, prompt_owner, document, subscription, slot, generator)
             digest = None
+            generator_model = _agent_generator_model(document.get("generation_context") or {}, generator)
             scope = dict(channel_uuid=channel_uuid, shot_uuid=shot_uuid)
             from _hmb_analysis_delivery import analysis_render_input_preview
             analysis_preview = analysis_render_input_preview(prompt_owner, **scope)
@@ -3559,16 +3680,19 @@ class HMBAgentLibrary(_BaseAgent):
                 saved = self._hmb_shot_results.get(key)
                 if owner and saved and key not in self._hmb_verified_shot_inputs:
                     candidate = copy.deepcopy(saved)
-                    verified = await asyncio.to_thread(self._hmb_local_shot_proof, owner, key, digest, candidate, prompt_owner)
+                    verified = await asyncio.to_thread(self._hmb_local_shot_proof, owner, key, digest, candidate,
+                                                       prompt_owner, generator_model=generator_model)
                     self._hmb_current_run_subscription(**run_identity)
                     if preparation._hmb_shot_cancelled:
                         raise asyncio.CancelledError()
                     with self._hmb_shot_result_lock:
                         if verified and self._hmb_verified_receipt_owner == owner and self._hmb_shot_results.get(key) == candidate:
-                            self._hmb_verified_shot_inputs[key] = {"owner": prompt_owner, "digest": digest, "record": candidate}
+                            self._hmb_verified_shot_inputs[key] = {"owner": prompt_owner, "digest": digest,
+                                "generator_model": generator_model, "record": candidate}
                 with self._hmb_shot_result_lock:
                     proof = getattr(self, "_hmb_verified_shot_inputs", {}).get(key)
                     if (proof and proof["owner"] is prompt_owner and proof["digest"] == digest
+                            and proof.get("generator_model", "") == generator_model
                             and self._hmb_shot_results.get(key) == proof["record"]):
                         record = copy.deepcopy(proof["record"])
                         result = record["result"]
@@ -3632,8 +3756,11 @@ class HMBAgentLibrary(_BaseAgent):
                     if not getattr(self, "_hmb_verified_receipt_owner", ""):
                         self._hmb_verified_receipt_owner = secrets.token_hex(16)
                     receipt_owner = self._hmb_verified_receipt_owner
+                    # Renderer changes need fresh text. Keep the upstream digest
+                    # shared so another Generator's outstanding ticket stays valid.
                     self._hmb_verified_shot_inputs[key] = {
-                        "owner": prompt_owner, "digest": digest, "record": copy.deepcopy(admitted)}
+                        "owner": prompt_owner, "digest": digest, "generator_model": generator_model,
+                        "record": copy.deepcopy(admitted)}
                 else:
                     getattr(self, "_hmb_verified_shot_inputs", {}).pop(key, None)
                 self._hmb_shot_slots[key] = slot
@@ -3652,7 +3779,8 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_shot_publication_step(key, "notify",
                 lambda: self._hmb_notify_shot_preview(channel_uuid=channel_uuid, shot_uuid=shot_uuid))
             if digest:
-                await asyncio.to_thread(self._hmb_local_shot_proof, receipt_owner, key, digest, admitted, prompt_owner, write=True)
+                await asyncio.to_thread(self._hmb_local_shot_proof, receipt_owner, key, digest, admitted,
+                                        prompt_owner, generator_model=generator_model, write=True)
                 if not self._hmb_lifecycle_is_live(lifecycle_generation):
                     raise asyncio.CancelledError()
             return copy.deepcopy(record)
@@ -4439,10 +4567,7 @@ class HMBAgentLibrary(_BaseAgent):
         self._refresh_hmb_execution_result_messages()
 
     def _hmb_execution_result_snapshot(self) -> dict[str, Any]:
-        result = getattr(self, "_hmb_execution_result", None)
-        if not isinstance(result, dict) or not result:
-            result = getattr(self, "parameter_values", {}).get(_AGENT_EXECUTION_RESULT_PARAMETER)
-        return copy.deepcopy(result) if isinstance(result, dict) else {}
+        return copy.deepcopy(self._hmb_execution_result)
 
     def _hmb_native_only_execution_result_snapshot(self) -> dict[str, Any]:
         """Expose only fresh native execution state for the connected Generator."""
@@ -4549,10 +4674,8 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_reference_observation = copy.deepcopy(observation)
             result["reference_observation"] = observation
         # The host clears output values before scheduling a new run. Preserve
-        # the handled result in an instance-owned value and serializable property.
-        self._hmb_execution_result = result
-        self.parameter_values[_AGENT_EXECUTION_RESULT_PARAMETER] = dict(result)
-        self.parameter_output_values[_AGENT_EXECUTION_RESULT_PARAMETER] = dict(result)
+        # the handled result in the non-settable, serializable property.
+        self._project_execution_result(result)
         self._refresh_hmb_execution_result_messages()
 
     def _hmb_assert_web_rerender_connections(self, generator):
@@ -4770,6 +4893,12 @@ class HMBAgentLibrary(_BaseAgent):
                 execution._hmb_verified_prompt_source_node = None
             if gate_owned:
                 gate.release()
+
+    def validate_in_execution_environment(self) -> list[Exception] | None:
+        from _hmb_connection_management import validate_worker_shot
+
+        validate = getattr(super(), "validate_in_execution_environment", None)
+        return validate_worker_shot(self, _AGENT_WIDGET_PARAMETER, validate() if callable(validate) else None)
 
     async def aprocess(self) -> None:
         if self._hmb_uses_native_execution():
@@ -5268,7 +5397,7 @@ class HMBAgentLibrary(_BaseAgent):
                 if subscription and subscription.kind == KIND_IMAGE_ASSET:
                     return
         self.set_parameter_value(_AGENT_WIDGET_PARAMETER, {**current, "execution_mode": "only", "shot": {}})
-        self._hmb_waiting_for_first_image_catalog = True
+        self._hmb_edit.waiting_for_catalog = True
 
     def _hmb_post_registration_shot_discovery(self) -> None:
         """Discover an already-running Prompt Shot for a newly added Agent."""
@@ -5540,8 +5669,8 @@ class HMBAgentLibrary(_BaseAgent):
             "shots": [dict(item) for item in shots],
         }
         self._hmb_restored_shot_row_catalog = {}
-        if getattr(self, "_hmb_waiting_for_first_image_catalog", False):
-            self._hmb_waiting_for_first_image_catalog = False
+        if self._hmb_edit.waiting_for_catalog:
+            self._hmb_edit.waiting_for_catalog = False
             if not any(self._native_parameter_value(key, "") for key in ("prompt", "output", "additional_context")):
                 current_ui = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {}) or {}
                 self.set_parameter_value(_AGENT_WIDGET_PARAMETER, {**current_ui, "execution_mode": "shot"})
@@ -6094,7 +6223,7 @@ class HMBAgentLibrary(_BaseAgent):
                         return
                     value = view["visible_prompt"]
             except Exception:
-                if getattr(self, "_hmb_prompt_manager_source_hint", None) is not None:
+                if self._hmb_mirror.has_manager:
                     value = ""
         if enabled and value:
             try:
@@ -6133,7 +6262,7 @@ class HMBAgentLibrary(_BaseAgent):
                 owner = self._hmb_prompt_display_owner()
                 if owner is not source_node:
                     return False
-                self._hmb_prompt_manager_source_hint = source_node
+                self._hmb_mirror.has_manager = True
                 view = self._hmb_prompt_manager_view(source_node, subscription=selected)
                 if view is None:
                     self._hmb_prompt_preview_hydration_pending = True
@@ -6172,6 +6301,7 @@ class HMBAgentLibrary(_BaseAgent):
         if parameter_name == _AGENT_PROMPT_INPUT_PARAMETER:
             normalized = self._public_prompt_value_after_private_echo(value)
         elif parameter_name == _AGENT_WIDGET_PARAMETER:
+            self._hmb_edit.pending_action = None
             action = value.get("action") if isinstance(value, dict) else None
             if isinstance(action, dict) and action.get("kind") == "run_only":
                 if not getattr(self, "_hmb_restore_widget_write", False):
@@ -6251,7 +6381,8 @@ class HMBAgentLibrary(_BaseAgent):
             )
             normalized["shot_editor_expanded"] = value.get("shot_editor_expanded", getattr(self, "_hmb_shot_editor_expanded", True)) is not False
         if parameter_name == _AGENT_WIDGET_PARAMETER and isinstance(value, dict) and isinstance(value.get("action"), dict):
-            self._hmb_pending_shot_action = copy.deepcopy(value["action"])
+            if not getattr(self, "_hmb_restore_widget_write", False):
+                self._hmb_edit.pending_action = copy.deepcopy(value["action"])
         parent = getattr(super(), "before_value_set", None)
         if callable(parent):
             parent_value = parent(parameter, normalized)
@@ -6364,8 +6495,7 @@ class HMBAgentLibrary(_BaseAgent):
                     self._refresh_agent_shot_route()
             if getattr(self, "_hmb_ui_preview_required", True):
                 self._refresh_routed_prompt_preview()
-            action = getattr(self, "_hmb_pending_shot_action", None)
-            self._hmb_pending_shot_action = None
+            action, self._hmb_edit.pending_action = self._hmb_edit.pending_action, None
             if action is not None:
                 self._hmb_handle_shot_action(action)
             self._hmb_request_editor_layout()
@@ -6400,11 +6530,11 @@ class HMBAgentLibrary(_BaseAgent):
         if normalized_name == _AGENT_OUTPUT_LANGUAGE:
             value = _agent_output_language(value)
         if normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and isinstance(value, dict):
-            if (getattr(self, "_hmb_waiting_for_first_image_catalog", False)
+            if (self._hmb_edit.waiting_for_catalog
                     and (kwargs.get("initial_setup") or not any(getattr(self, flag, False) for flag in (
                         "_hmb_shot_catalog_syncing", "_hmb_shot_clear_syncing", "_hmb_execution_phase_syncing")))
                     and value.get("execution_mode") in {"only", "shot"}):
-                self._hmb_waiting_for_first_image_catalog = False
+                self._hmb_edit.waiting_for_catalog = False
             action = value.get("action")
             if isinstance(action, dict) and action.get("kind") == "run_only":
                 if not kwargs.get("initial_setup"):
@@ -6636,7 +6766,7 @@ class HMBAgentLibrary(_BaseAgent):
 
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
-        self._hmb_waiting_for_first_image_catalog = False
+        self._hmb_edit.waiting_for_catalog = False
         parent = getattr(super(), "after_incoming_connection", None)
         try:
             result = (
@@ -6726,7 +6856,7 @@ class HMBAgentLibrary(_BaseAgent):
         """Warn about Agent-state display without rewriting saved graph topology."""
         if bool(getattr(self, "_hmb_node_deleted", False)):
             return None
-        self._hmb_waiting_for_first_image_catalog = False
+        self._hmb_edit.waiting_for_catalog = False
         parent = getattr(super(), "after_outgoing_connection", None)
         result = (
             parent(source_parameter, target_node, target_parameter)
@@ -7235,11 +7365,7 @@ class HMBAgentLibrary(_BaseAgent):
                             and getattr(self, "_hmb_policy_identity", {}).get("project_id") == "superwings12"):
                         if isinstance(source, _FrozenHMBPromptShotSource):
                             settings = source._hmb_agent_generation_context(machine) or {}
-                        model = settings.get("common", {}).get("model_id", "")
-                        generator = getattr(getattr(self, "_hmb_shot_generator", None), "name", None)
-                        if generator:
-                            model = next((row["model_id"] for row in settings.get("sources", [])
-                                          if row.get("generator") == generator and row.get("model_id")), model)
+                        model = _agent_generator_model(settings, getattr(self, "_hmb_shot_generator", None))
                         prompt = _with_shot_field_sources(prompt, machine, generator_model=model)
                     owner = source
                     if isinstance(source, _FrozenHMBPromptShotSource):
@@ -7949,6 +8075,9 @@ class _HMBWebRerenderExecution(HMBAgentLibrary):
     def _from_owner(cls, owner, prompt, media, settings, native_settings=None):
         node = object.__new__(cls)
         node.__dict__.update(owner.__dict__)
+        # Execution copies do not inherit UI callbacks or another Shot's owner.
+        node._hmb_edit = _AgentEdit()
+        node._hmb_mirror = _AgentPromptMirror()
         for name in (
             "get_parameter_value", "get_parameter_list_value", "set_parameter_value",
             "append_value_to_parameter", "_set_visible_output", "show_message_by_name",
@@ -8134,6 +8263,9 @@ class _HMBAgentShotExecution(HMBAgentLibrary):
     def _from_owner(cls, owner, prompt_owner, document, subscription, slot, generator):
         node = object.__new__(cls)
         node.__dict__.update(owner.__dict__)
+        # Execution copies do not inherit UI callbacks or another Shot's owner.
+        node._hmb_edit = _AgentEdit()
+        node._hmb_mirror = _AgentPromptMirror()
         for name in ("get_parameter_value", "get_parameter_list_value", "set_parameter_value",
                      "append_value_to_parameter", "_set_visible_output", "show_message_by_name",
                      "hide_message_by_name", "_hmb_lifecycle_is_live"):

@@ -183,18 +183,19 @@ assert.equal(fixture.stack.style.snapshot(), stackBefore);
 const compactContentHeights = [252, 438, 624, 810, 996];
 for (const [shotIndex, contentHeight] of compactContentHeights.entries()) {
   const recognizedGeometry = allocatorFixture({ contentHeight });
-  const expectedShellHeight = 72 + contentHeight;
+  const expectedShellHeight = Math.max(360, 72 + contentHeight);
   assert.equal(
     picker.hmbApplyVideoPickerCompactGeometry(recognizedGeometry.container, contentHeight),
     expectedShellHeight,
-    `recognized Shot ${shotIndex + 1} must use exact inset plus compact content`,
+    `recognized Shot ${shotIndex + 1} must fit complete content and retain the 360px outer minimum`,
   );
   assert.equal(
     recognizedGeometry.shell.style.getPropertyValue("height"),
     `${expectedShellHeight}px`,
   );
-  assert.equal(recognizedGeometry.layoutRow.style.getPropertyValue("height"), `${contentHeight}px`);
-  assert.equal(recognizedGeometry.layoutRow.style.getPropertyValue("min-height"), `${contentHeight}px`);
+  const visibleHeight = expectedShellHeight - 72;
+  assert.equal(recognizedGeometry.layoutRow.style.getPropertyValue("height"), `${visibleHeight}px`);
+  assert.equal(recognizedGeometry.layoutRow.style.getPropertyValue("min-height"), `${visibleHeight}px`);
   assert.equal(recognizedGeometry.trailingSpacer.style.getPropertyValue("height"), "0px");
   if (shotIndex > 0) {
     assert.equal(
@@ -287,7 +288,7 @@ const geometrySource = widgetSource.slice(
 );
 assert.match(
   geometrySource,
-  /hmbApplyVideoPickerCompactTailReclaim\(container, contentHeight\)/,
+  /hmbApplyVideoPickerCompactTailReclaim\(container, frameHeight\)/,
   "every exact compact shell transaction must reclaim the same state-row tail",
 );
 const restoreSource = widgetSource.slice(

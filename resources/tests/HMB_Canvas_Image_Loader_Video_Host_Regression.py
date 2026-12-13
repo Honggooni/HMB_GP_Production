@@ -193,6 +193,11 @@ async def exercise(engine):
                 assert [row["id"] for row in references] == ["image_1", "image_2"]
                 assert [base64.b64decode(row["url"]) for row in references] == [path.read_bytes() for path in prepared]
                 await verify_kling_payload_limit(native, payload)
+                # Cross the former request-size threshold at the mock transport boundary.
+                # HMB must still pass the original Griptape payload through on the first call.
+                large = {**payload, "contents": [dict(row) for row in payload["contents"]]}
+                next(row for row in large["contents"] if row["type"] == "refer_image")["url"] = "A" * (100 * 1024**2 + 4)
+                await verify_kling_payload_limit(native, large)
 
             wire_loader(unauthorized, port, shot_node)
             try:
@@ -214,12 +219,8 @@ def deny(*args, **kwargs):
 async def verify_kling_payload_limit(native, payload):
     import httpx
     import _hmb_kling_native as kling
-    from griptape_nodes.exe_types.param_components.artifact_url import public_artifact_url_parameter
-    from griptape_nodes_library.media import public_urls
-
-    assert await kling._fit_kling_request(native, payload, []) is payload
-    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    temporary_url = "https://fixture.invalid/reference.png"
+    from copy import deepcopy
+    expected = deepcopy(payload)
     response = httpx.Response(413, request=httpx.Request("POST", "https://fixture.invalid/video"))
     submit = AsyncMock(side_effect=httpx.HTTPStatusError("too large", request=response.request, response=response))
 
@@ -227,11 +228,7 @@ async def verify_kling_payload_limit(native, payload):
         await native._submit_generation(payload, {}, native._get_catalog_model_id())
 
     marks = []
-    with (patch.object(kling, "_KLING_REQUEST_LIMIT", size - 1),
-          patch.object(public_artifact_url_parameter, "resolve_cloud_credential", return_value="fixture-token"),
-          patch.object(public_urls.PublicListItemUrl, "aget_public_url_for_parameter", new=AsyncMock(return_value=temporary_url)),
-          patch.object(public_urls, "adelete_uploaded_artifacts", new_callable=AsyncMock) as cleanup,
-          patch.object(native, "aprocess", new=submit_once),
+    with (patch.object(native, "aprocess", new=submit_once),
           patch.object(native, "_submit_generation", new=submit)):
         try:
             await kling.run_stock(native, lambda state, job: marks.append((state, job)), progress=lambda *_: None)
@@ -241,11 +238,8 @@ async def verify_kling_payload_limit(native, payload):
             raise AssertionError("An explicit Kling HTTP 413 must reach the caller")
     submit.assert_awaited_once()
     actual = submit.await_args.args[0]
-    assert len(actual["contents"]) == len(payload["contents"])
-    assert any(row.get("url") == temporary_url for row in actual["contents"])
-    assert all(row.get("url") != temporary_url for row in payload["contents"])
+    assert actual is payload and actual == expected
     assert marks == [("submitting", ""), ("failed", "")], marks
-    cleanup.assert_awaited_once()
 
 
 if __name__ == "__main__":

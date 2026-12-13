@@ -92,14 +92,14 @@ function openProjectFolderCards(container, state, options) {
   const select = find("project"), closeButton = find("close"), add = find("add"), remove = find("remove"), done = find("done");
   find("title").textContent = label("프로젝트 Add", "Project Add");
   find("project-label").textContent = label("프로젝트", "Project");
-  find("heading").textContent = sound ? label("추가한 폴더", "Added folders") : label("프로젝트 폴더", "Project folders");
+  find("heading").textContent = label("프로젝트 폴더", "Project folders");
   add.textContent = label("추가", "Add"); remove.textContent = label("삭제", "Remove");
   if (done) done.textContent = label("완료", "Done");
   closeButton.setAttribute("aria-label", label("닫기", "Close"));
   let project = memory.pending?.project_uid || memory.project, disposed = false, confirmRequest = "";
   const notice = text => { find("status").textContent = text || ""; };
   const profile = () => memory.profiles.get(project);
-  const selectedId = () => memory.selections.get(project) || "";
+  const selectedId = () => memory.selections.get(project) || (sound && project ? profile()?.selected_site_id || "hq" : "");
   const writeId = () => profile()?.write_site_id || "hq";
   function useSnapshot(snapshot) {
     // The editor may publish the local project catalog after the dialog opens.
@@ -107,7 +107,8 @@ function openProjectFolderCards(container, state, options) {
     const next = new Map();
     for (const row of [...available, {project_uid:snapshot.project_uid, project_id:snapshot.project_id, path:snapshot.project_root}]) {
       const id = String(row.project_uid || (row.project_id === snapshot.project_id && snapshot.project_uid) || row.project_id || "");
-      const path = String(row.path || row.project_root || "");
+      const path = String((sound && row.project_root) || row.path || row.project_root || "");
+      if (sound && leaf(path).toLowerCase() !== "ai_ct_audio") continue;
       if (id && path && !next.has(id)) next.set(id, {path,name:row.name || row.project_id || leaf(path)});
     }
     const changed = next.size !== projects.size || [...next].some(([id, row]) => {
@@ -128,9 +129,11 @@ function openProjectFolderCards(container, state, options) {
   function paint() {
     const grid = find("cards"); grid.replaceChildren();
     const links = profile()?.links || [];
-    const folders = !sound && project ? [
+    // The project root is a built-in card, never a removable external link.
+    const base = projects.get(project)?.path || "";
+    const folders = base ? [
       ...links,
-      {id: "hq", label: "Ai_Ct_image", root: projects.get(project)?.path || ""},
+      {id: "hq", label: sound ? leaf(base) : "Ai_Ct_image", root: base},
     ] : links;
     const pending = memory.pending;
     let selected = selectedId();
@@ -226,9 +229,6 @@ function openProjectFolderCards(container, state, options) {
 // End standalone project folder dialog.
 
 const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
-const roles = ["Dialogue", "SFX", "Ambience", "Music"];
-const labels = {Dialogue:"대사", SFX:"효과음", Ambience:"환경음", Music:"음악"};
-const colors = {Dialogue:"#22d3ee", SFX:"#f472b6", Ambience:"#2dd4bf", Music:"#a78bfa"};
 const record = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 const soundPayload = props => {let value=props?.value??props?.parameterValue??props?.data??props; if(typeof value==="string"){try{value=JSON.parse(value);}catch{value={};}}return record(value);};
 const soundFields = new Set(["schema","version","revision","project_id","project_root","project_uid","channel_uuid","shot","shot_catalog","shot_edit_locks","verified_shots","projects","project_states","assets","folders","catalog_folder","tracks","status","busy","error_code","ack_command_id","ui","site_settings","site_settings_result","site_picker_draft","site_projects","site_profiles"]);
@@ -325,8 +325,17 @@ const folderIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l
 const scanFolderIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V6h6l2 2h10v4M3 19h8"/><circle cx="16" cy="15" r="3"/><path d="m18.2 17.2 3 3"/></svg>';
 const playIcon = '<svg viewBox="0 0 20 20" aria-hidden="true"><path class="hs-play-shape" d="M7 4.5 15 10l-8 5.5z"/></svg>';
 const pauseIcon = '<svg viewBox="0 0 20 20" aria-hidden="true"><path class="hs-play-shape" d="M6 4h3v12H6zM11 4h3v12h-3z"/></svg>';
+const stopIcon = '<svg viewBox="0 0 20 20" aria-hidden="true"><rect class="hs-play-shape" x="5" y="5" width="10" height="10" rx="1.5"/></svg>';
 // Decorative audio glyph, not a measured waveform or listening claim.
-function wave(seed="") {let hash=0;for(const c of String(seed))hash=(hash*31+c.charCodeAt(0))>>>0;return `<svg class="hs-wave" viewBox="0 0 120 36" aria-hidden="true">${Array.from({length:35},(_,i)=>{const h=4+((hash >>> (i%23))+i*13)%25;return `<path d="M${4+i*3.3} ${18-h/2}v${h}"/>`;}).join("")}</svg>`;}
+function wave(seed="", stretch=false) {
+  let hash=0;
+  for(const c of String(seed))hash=(hash*31+c.charCodeAt(0))>>>0;
+  const bars=Array.from({length:35},(_,i)=>{
+    const h=4+((hash >>> (i%23))+i*13)%25;
+    return `M${(40+i*33)/10} ${18-h/2}v${h}`;
+  }).join("");
+  return `<svg class="hs-wave" viewBox="0 0 120 36" ${stretch?'preserveAspectRatio="none"':''} aria-hidden="true"><path d="${bars}"/></svg>`;
+}
 function assetIdentity(asset) {return String(asset.source_uid || asset.relative_path || "");}
 function trackPreview(state, track) {return previewURL(track.preview_url) || previewURL(state.assets.find(a=>assetIdentity(a)===String(track.source_uid || track.relative_path || ""))?.preview_url);}
 function assetPreview(state, asset) {return previewURL(asset.preview_url) || previewURL(state.tracks.find(t=>String(t.source_uid || t.relative_path || "")===assetIdentity(asset))?.preview_url);}
@@ -339,16 +348,35 @@ const assetLabel = (name, chosen) => name + (chosen ? " · 연결됨" : " · 선
 
 const soundExpandedFrame = '[data-hmb-sound-frame][data-sound-view="expanded"]';
 const soundNativeSpacer = '.min-h-0.grow.shrink-0.basis-0[aria-hidden="true"]';
-const soundNativeMeasurer = '.absolute.left-0.right-0.pointer-events-none[style*="hidden"]';
-const soundNativeRow = '.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition])'
-  + ' .relative.flex.flex-col.h-full > .flex-shrink-0.overflow-hidden'
+const soundNativeMeasurer = 'div.absolute.left-0.right-0.pointer-events-none:last-child';
+const soundNativeBranch = '.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition])'
+  + ' .relative.flex.flex-col.h-full > :is(.flex-shrink-0.overflow-hidden,.flex.flex-col.flex-shrink-0,[data-testid="node-body-scroll"])'
   + `:has([data-parameter-name="HMB_SOUND_UI_STATE"] ${soundExpandedFrame})`
   + `:has(~ ${soundNativeSpacer} + ${soundNativeMeasurer})`;
+const soundNativeRow = `:is(${soundNativeBranch}.overflow-hidden,${soundNativeBranch} .flex-shrink-0.overflow-hidden:has([data-parameter-name="HMB_SOUND_UI_STATE"] ${soundExpandedFrame}))`;
+
+const soundAuxField = ':is([data-parameter-name="HMB_SOUND_READBACK"],[data-parameter-name="HMB_SITE_FOLDER_DRAFT"])';
+const soundStack = '.react-flow__node .relative.flex.flex-col.h-full:has([data-stack-row] [data-parameter-name="HMB_SOUND_UI_STATE"] [data-hmb-sound-frame])';
+
+// The compact host sizing rule examines ancestors. Keep it outside the active
+// document while expanded so unrelated nodes do not match it during modal focus changes.
+const soundCompactFrameStyle = `
+[data-hmb-sound-frame][data-sound-view=compact],
+.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]):has([data-hmb-sound-frame][data-sound-view=compact]),
+.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]) :has([data-hmb-sound-frame][data-sound-view=compact]){height:auto!important;min-height:0!important;max-height:none!important}
+`;
 
 const style = `
-/* Give the expanded sound panel the height reserved by the native spacer. */
-${soundNativeRow}{flex:1 1 auto!important;min-height:0}
-${soundNativeRow} ~ ${soundNativeSpacer}{flex:0 0 0!important}
+/* The editor gives a hidden parameter a fallback row (40px plus spacing).
+   Collapse only the two internal rows, keeping their native buttons mounted. */
+${soundStack} [data-stack-row].flex-shrink-0:has(> ${soundAuxField}):not(:has([data-parameter-name]:not(${soundAuxField}))){display:none!important}
+${soundStack} [data-stack-row]:has(> [data-parameter-name="HMB_SOUND_UI_STATE"]):has(+ [data-stack-row] > ${soundAuxField}){margin-bottom:0!important}
+${soundStack}.bg-card.pt-2:has(> [data-testid="node-body-scroll"]){padding-bottom:8px!important}
+/* Native scroll layout wraps the visible row. Grow only its branch, never the hidden measurement copy. */
+${soundNativeBranch},${soundNativeRow}{flex:1 1 auto!important;min-height:0}
+${soundNativeBranch} ~ ${soundNativeSpacer}{flex:0 0 0!important}
+${soundNativeBranch}[data-testid="node-body-scroll"] > .overflow-y-auto{flex:1 1 auto;min-height:0}
+${soundNativeBranch}[data-testid="node-body-scroll"] > .overflow-y-auto > .flex.flex-col{min-height:100%}
 ${soundNativeRow} div:has(${soundExpandedFrame}){height:100%!important;min-height:0;box-sizing:border-box}
 ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:0!important}
 [data-parameter-name="HMB_SOUND_READBACK"]{display:none!important}
@@ -361,7 +389,20 @@ ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:
 .hmb-sound,.hmb-sound *{box-sizing:border-box;min-width:0}.hmb-sound :is(button,input,select,textarea){font:inherit;color:inherit}.hmb-sound button{cursor:pointer;border:1px solid var(--line);border-radius:6px;background:#0b1220}.hmb-sound button:disabled{opacity:.35;cursor:default}.hmb-sound button:focus-visible,.hmb-sound input:focus-visible{outline:2px solid #22d3ee;outline-offset:2px}.hmb-sound svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .hmb-sound .hs-head{height:58px;flex:0 0 58px;display:flex;align-items:center;gap:10px;padding:8px 13px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(72,35,101,.55),rgba(14,23,38,.92) 60%)}.hmb-sound .hs-mark{width:34px;height:34px;display:grid;place-items:center;border:1px solid #9a58b2;border-radius:8px;background:rgba(129,31,144,.3);color:#e6b6fb;box-shadow:inset 0 0 14px #a855f72b}.hmb-sound .hs-heading{display:flex;flex-direction:column;gap:2px}.hmb-sound .hs-heading strong{font-size:15px}.hmb-sound .hs-heading small{font-size:9px;color:#9aa8be}.hmb-sound .hs-actions{display:flex;gap:6px;margin-left:auto}.hmb-sound .hs-actions button{height:30px;min-width:30px;padding:0 9px;border-color:#3577a3;color:#93d7f8;background:linear-gradient(#12304a,#091325)}
 .hmb-sound .hs-main{display:grid;grid-template-columns:202px minmax(0,1fr);gap:8px;padding:8px;min-height:180px;flex:1 1 300px}.hmb-sound .hs-panel{min-height:0;border:1px solid var(--line);border-radius:8px;background:rgba(8,13,23,.8);overflow:hidden}.hmb-sound .hs-tree{display:flex;flex-direction:column}.hmb-sound .hs-panel-title{height:35px;flex:0 0 35px;display:flex;align-items:center;justify-content:space-between;padding:0 10px;border-bottom:1px solid var(--line);background:rgba(19,27,42,.78);font-size:10px;font-weight:800;color:#bbcbdd}.hmb-sound .hs-folder-list{padding:6px;overflow:auto}.hmb-sound .hs-tree button{width:100%;min-height:30px;margin-bottom:3px;display:flex;align-items:center;gap:7px;padding:5px 7px;text-align:left;border-color:transparent;background:transparent;color:#9dafc2;font-size:10px}.hmb-sound .hs-tree button svg{flex:0 0 15px;color:#22d3ee}.hmb-sound .hs-tree button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.hmb-sound .hs-tree button b{font-size:9px;font-weight:500;color:#8ca4ba}.hmb-sound .hs-tree button.active{border-color:#22d3ee80;color:#e4fbff;background:linear-gradient(90deg,#0891b22b,#0891b208)}.hmb-sound .hs-tree small{display:block;margin:12px 7px 6px;color:#62778d;font-size:9px}
-.hmb-sound .hs-browser{display:flex;flex-direction:column}.hmb-sound .hs-filter{height:43px;flex:0 0 43px;display:flex;align-items:center;gap:9px;padding:6px 9px;border-bottom:1px solid var(--line)}.hmb-sound .hs-filter input{height:29px;min-width:0;flex:1;padding:0 10px;background:#070c15;border:1px solid #34465b;border-radius:7px;outline:none}.hmb-sound .hs-filter b{font-size:9px;color:#63e6d4;white-space:nowrap}.hmb-sound .hs-catalog{overflow:auto;flex:1;min-height:0;padding:9px}.hmb-sound .hs-files{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:9px;align-content:start}.hmb-sound .hs-asset{position:relative;min-height:113px;padding:8px;border:1px solid #344157;border-radius:9px;background:linear-gradient(145deg,#182031,#0b101d);transition:border-color .12s,box-shadow .12s}.hmb-sound .hs-asset.selected{border-color:var(--active-shot-color);box-shadow:0 0 12px color-mix(in srgb,var(--active-shot-color) 28%,transparent)}.hmb-sound .hs-art{height:70px;display:grid;place-items:center;position:relative;color:var(--audio-color);background:radial-gradient(ellipse,#152236aa,transparent 70%);border-bottom:1px solid #33415555}.hmb-sound .hs-wave{width:100%;height:35px;stroke:currentColor;stroke-width:1.5;filter:drop-shadow(0 0 3px currentColor)}.hmb-sound .hs-art .hs-preview{position:absolute;z-index:2;right:0;bottom:4px;width:22px;height:22px;border-color:#4f657c;background:#07111dd9}.hmb-sound .hs-asset-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;margin-top:8px}.hmb-sound .hs-asset-meta{display:flex;justify-content:space-between;gap:4px;margin:4px 0 8px;color:#8ca1b8;font-size:9px}.hmb-sound .hs-asset-select{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;border:0;border-radius:inherit;background:transparent}.hmb-sound .hs-asset-select:hover:not(:disabled){box-shadow:inset 0 0 0 1px var(--active-shot-color)}.hmb-sound .hs-more{display:block;margin:12px auto 0;padding:6px 16px;color:#9be8fa}.hmb-sound .hs-empty{display:flex;align-items:center;justify-content:center;min-height:90px;color:#778da4;font-size:11px;text-align:center;line-height:1.8}
+.hmb-sound .hs-browser{display:flex;flex-direction:column}.hmb-sound .hs-filter{height:43px;flex:0 0 43px;display:flex;align-items:center;gap:9px;padding:6px 9px;border-bottom:1px solid var(--line)}.hmb-sound .hs-filter input{height:29px;min-width:0;flex:1;padding:0 10px;background:#070c15;border:1px solid #34465b;border-radius:7px;outline:none}.hmb-sound .hs-filter b{font-size:9px;color:#63e6d4;white-space:nowrap}.hmb-sound .hs-catalog{overflow:auto;flex:1;min-height:0;padding:9px}.hmb-sound .hs-files{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:9px;align-content:start}
+.hmb-sound .hs-asset{position:relative;display:flex;flex-direction:column;justify-content:space-between;height:80px;padding:6px 8px;border:1px solid #344157;border-radius:8px;background:linear-gradient(145deg,#182031,#0b101d);transition:border-color .12s,box-shadow .12s}
+.hmb-sound .hs-asset.selected{border-color:var(--active-shot-color);box-shadow:0 0 12px color-mix(in srgb,var(--active-shot-color) 28%,transparent)}
+.hmb-sound .hs-mark .hs-wave{width:100%;height:35px;stroke-width:1.5}
+.hmb-sound .hs-art{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none}
+.hmb-sound .hs-art .hs-wave{position:absolute;width:100%;height:100%;color:var(--pink);stroke-width:1.8;opacity:.18;mask-image:linear-gradient(transparent,#000 35% 65%,transparent)}
+.hmb-sound .hs-art:has([aria-pressed=true]) .hs-wave{color:var(--cyan)}
+.hmb-sound .hs-art .hs-preview{position:relative;z-index:2;width:30px;height:30px;pointer-events:auto;border-color:#667f9b;color:#e3f1ff;background:#0c1929}
+.hmb-sound .hs-art .hs-preview svg{width:18px;height:18px;pointer-events:none}
+.hmb-sound .hs-art .hs-preview:not(:disabled):hover{border-color:var(--cyan)}
+.hmb-sound .hs-asset-name,.hmb-sound .hs-asset-meta{position:relative;text-shadow:0 1px 3px #050912}
+.hmb-sound .hs-asset-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:14px;font-weight:700;color:#eff6ff}
+.hmb-sound .hs-asset-meta{display:flex;justify-content:space-between;gap:4px;font-size:10px;line-height:13px;color:#b8ccdf;font-variant-numeric:tabular-nums}
+.hmb-sound .hs-asset-select{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;border:0;border-radius:inherit;background:transparent}.hmb-sound .hs-asset-select:hover:not(:disabled){box-shadow:inset 0 0 0 1px var(--active-shot-color)}.hmb-sound .hs-more{display:block;margin:12px auto 0;padding:6px 16px;color:#9be8fa}.hmb-sound .hs-empty{display:flex;align-items:center;justify-content:center;min-height:90px;color:#778da4;font-size:11px;text-align:center;line-height:1.8}
 .hmb-sound .hs-shot-stack{flex:0 1 auto;max-height:48%;min-height:44px;overflow:auto;display:flex;flex-direction:column;gap:5px;padding:0 8px 8px}.hmb-sound .hs-shot-row{flex:0 0 auto;border:1px solid var(--shot-color);border-radius:8px;background:linear-gradient(100deg,#321c36bb,#11101d);overflow:hidden}.hmb-sound .hs-shot-row.active{border-color:var(--shot-color);background:linear-gradient(100deg,color-mix(in srgb,var(--shot-color) 18%,#08121e),#08121e)}.hmb-sound .hs-shot-head{width:100%;height:30px;display:flex;align-items:center;gap:9px;padding:0 9px;border:0;border-radius:0;background:transparent;text-align:left}.hmb-sound .hs-shot-head i{display:grid;place-items:center;min-width:24px;height:21px;padding:0 4px;border:1px solid #a65c8a;border-radius:5px;background:#7e2a5b44;color:#ffe0f1;font-size:10px;font-style:normal;font-weight:900}.hmb-sound .hs-shot-row.active .hs-shot-head i{border-color:var(--shot-color);background:color-mix(in srgb,var(--shot-color) 22%,transparent);color:var(--shot-color)}.hmb-sound .hs-shot-head strong{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.hmb-sound .hs-shot-head span{color:#dc98c7;font-size:9px}.hmb-sound .hs-shot-row.active .hs-shot-head span{color:var(--shot-color)}.hmb-sound .hs-bound-list{display:flex;gap:7px;padding:5px 7px 7px;overflow-x:auto;border-top:1px solid #50678040}.hmb-sound .hs-bound{position:relative;flex:0 0 220px;width:220px;height:68px;display:grid;grid-template-columns:31px minmax(0,1fr);gap:8px;align-items:center;padding:7px 25px 6px 8px;border:1px solid var(--shot-color);border-radius:8px;background:linear-gradient(145deg,#0c1b29,#080d17)}.hmb-sound .hs-bound.playing{border-color:var(--shot-color);box-shadow:0 0 11px #22d3ee44;background:linear-gradient(145deg,#07344a,#08121f)}.hmb-sound .hs-preview{display:grid;place-items:center;flex:0 0 auto;width:29px;height:29px;padding:0;border-radius:50%;color:#c5deed;border:1px solid #5d7890;background:#091522}.hmb-sound .hs-preview svg{width:15px;height:15px}.hmb-sound .hs-play-shape{fill:currentColor;stroke:none}.hmb-sound .playing .hs-preview,.hmb-sound .hs-preview[aria-pressed=true]{color:#04232f;background:#1fe4f2;border-color:#8cf8ff;box-shadow:0 0 8px #22d3ee66}.hmb-sound .hs-bound-name{width:100%;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 0 4px;border:0;border-radius:0;background:transparent;color:#d4e4ef;text-align:left;font-size:9px;font-weight:750}.hmb-sound .hs-bound input[type=range]{display:block;width:100%;height:11px;margin:0;padding:0;accent-color:#22d3ee;cursor:pointer}.hmb-sound .hs-time{display:block;text-align:right;font-variant-numeric:tabular-nums;color:#9bb8cd;font-size:8px;margin-top:2px}.hmb-sound .hs-remove{position:absolute;right:4px;top:3px;width:17px;height:17px;padding:0;border:0;color:#b4c7d8;font-size:15px;background:transparent}.hmb-sound .hs-row-empty{color:#67869a;font-size:10px;padding:13px}
 .hmb-sound .hs-status{height:32px;flex:0 0 32px;display:flex;align-items:center;padding:0 12px;border-top:1px solid var(--line);color:#8fa8bb;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hmb-sound .hs-status[data-error=true]{color:#fda4af}
 .hmb-sound [data-hmb-native-identity],.hmb-sound [data-hmb-native-actions]{display:none}.hmb-sound[data-hmb-native-header=active] [data-hmb-native-identity],.hmb-sound[data-hmb-native-header=active] [data-hmb-native-actions]{display:flex;align-items:center}.hmb-sound[data-hmb-native-header=active] .hs-brand{display:none}@container(max-width:820px){.hmb-sound .hs-main{grid-template-columns:150px minmax(0,1fr)}.hmb-sound .hs-files{grid-template-columns:repeat(auto-fill,minmax(118px,1fr))}.hmb-sound .hs-heading small{display:none}.hmb-sound .hs-bound{flex-basis:200px;width:200px}}
@@ -375,9 +416,6 @@ ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:
 .hmb-sound[data-sound-view=compact]{height:auto;min-height:0}
 .hmb-sound[data-sound-view=compact] .hs-main{display:none}
 .hmb-sound[data-sound-view=compact] .hs-shot-stack{max-height:min(390px,48vh);padding-top:8px}
-[data-hmb-sound-frame][data-sound-view=compact],
-.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]):has([data-hmb-sound-frame][data-sound-view=compact]),
-.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]) :has([data-hmb-sound-frame][data-sound-view=compact]){height:auto!important;min-height:0!important;max-height:none!important}
 .hmb-sound .hs-shot-head [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}.hmb-sound .hs-shot-head [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
 `;
 function renderSoundResults(state, ui, active, selected, busy) {
@@ -386,16 +424,22 @@ function renderSoundResults(state, ui, active, selected, busy) {
   }
   const search = ui.search.toLocaleLowerCase();
   const list = state.assets.filter(asset =>
-    (!ui.role || asset.role === ui.role) &&
     (!ui.folder || String(asset.relative_path || "").replaceAll("\\", "/").startsWith(ui.folder + "/")) &&
     (!search || `${asset.name} ${asset.relative_path}`.toLocaleLowerCase().includes(search))
   );
   const assets=list.slice(0,ui.limit).map(a=>{
     const id=assetIdentity(a),chosen=selected.some(t=>String(t.source_uid||t.relative_path||"")===id),url=assetPreview(state,a);
     const disabled=busy||chosen||!active||soundShotStatus(state,active);
-    return `<article class="hs-asset${chosen?' selected':''}" data-asset="${escape(id)}" style="--audio-color:${colors[a.role]||'#22d3ee'}"><div class="hs-art">${wave(id)}<button type="button" class="hs-preview" data-preview-asset="${escape(id)}" aria-label="${escape(a.name)} 미리듣기" aria-pressed="false" ${url?'':'disabled'}>${playIcon}</button></div><strong class="hs-asset-name" title="${escape(a.relative_path)}">${escape(a.name)}</strong><div class="hs-asset-meta"><span>${escape(labels[a.role]||a.role||'사운드')}</span><span>${a.duration_seconds?seconds(a.duration_seconds):escape(String(a.extension||'').replace('.','').toUpperCase())}</span></div><button type="button" class="hs-asset-select" data-add="${escape(id)}" aria-label="${escape(assetLabel(a.name,chosen))}" ${disabled?'disabled':'draggable="true"'}></button></article>`;
+    const format=String(a.extension || /\.([^./\\]+)$/.exec(a.relative_path||"")?.[1] || "").replace(/^\./,"").toUpperCase();
+    const playback=url?"전체 재생":"재생할 음원 경로가 없습니다";
+    return `<article class="hs-asset${chosen?' selected':''}" data-asset="${escape(id)}">
+      <div class="hs-art">${wave(id,true)}<button type="button" class="hs-preview" data-preview-asset="${escape(id)}" aria-label="${escape(a.name)} ${playback}" title="${playback}" aria-pressed="false" ${url?'':'disabled'}>${playIcon}</button></div>
+      <strong class="hs-asset-name">${escape(a.name)}</strong>
+      <div class="hs-asset-meta"><span>${escape(format)}</span><span>${a.duration_seconds?seconds(a.duration_seconds):''}</span></div>
+      <button type="button" class="hs-asset-select" data-add="${escape(id)}" title="${escape(a.relative_path)}" aria-label="${escape(assetLabel(a.name,chosen))}" ${disabled?'disabled':'draggable="true"'}></button>
+    </article>`;
   }).join("");
-  return {count:list.length, content:`<div class="hs-files">${assets}</div>${!list.length?'<div class="hs-empty">사운드가 없습니다.<br>대사 · 효과음 · 환경음 · 음악</div>':''}${list.length>ui.limit?'<button class="hs-more" data-more>더 보기</button>':''}`};
+  return {count:list.length, content:`<div class="hs-files">${assets}</div>${!list.length?'<div class="hs-empty">사운드가 없습니다.</div>':''}${list.length>ui.limit?'<button class="hs-more" data-more>더 보기</button>':''}`};
 }
 
 function render(state, ui, pending) {
@@ -410,7 +454,7 @@ function render(state, ui, pending) {
   const tree=`${folderButton("", "전체 사운드", hasAll ? state.assets.length : null)}<small>폴더</small>${hmbSoundFolders(state).map(([folder,count])=>{
     const label=(folder.startsWith('site:') && !folder.includes('/') && state.site_settings?.links?.find(link=>link.id===folder.slice(5))?.label) || folder.split('/').at(-1);
     return folderButton(folder,label,hasAll||state.catalog_folder===folder?count:null,folder.split('/').length-1);
-  }).join("")}<small>현재 목록의 종류</small>${roles.map(role=>`<button data-role-filter="${role}" class="${ui.role===role?'active':''}"><span>${labels[role]}</span>${countBadge(hasCatalog?state.assets.filter(a=>a.role===role).length:null)}</button>`).join("")}`;
+  }).join("")}`;
   const shots=rows.map(row=>{
     const tracks=state.tracks.filter(t=>sameShot(t,row)),isActive=active===row;
     const locked = !!soundShotStatus(state,row);
@@ -436,7 +480,7 @@ function hmbSoundImplementation(container, props = {}) {
   let syncFloor=initial.gap||null;
   const readTarget=()=>syncFloor?.stream_id||transport?.stream_id||"";
   const doc=container.ownerDocument||globalThis.document;
-  const ui={search:"",role:"",folder:Object.hasOwn(state,"catalog_folder")?state.catalog_folder:"",limit:80,mediaNotice:"",commandNotice:"",syncNotice:"",nativeHeader:false,compact:false};
+  const ui={search:"",folder:Object.hasOwn(state,"catalog_folder")?state.catalog_folder:"",limit:80,mediaNotice:"",commandNotice:"",syncNotice:"",nativeHeader:false,compact:false};
   const frame=doc.createElement("div");frame.style.cssText="height:100%;min-height:500px";
   frame.setAttribute("data-hmb-sound-frame", "");
   const initialNoDrag=container.classList.contains("nodrag");
@@ -451,7 +495,14 @@ function hmbSoundImplementation(container, props = {}) {
     panel?.classList.toggle("nodrag",!ui.nativeHeader);
     container.classList.toggle("nodrag",!ui.nativeHeader);
   };
+  const compactSizing=doc.createElement("style");
+  compactSizing.textContent=soundCompactFrameStyle;
   const applyView=()=>{
+    if(ui.compact){
+      if(compactSizing.parentNode!==container)container.appendChild(compactSizing);
+    }else if(compactSizing.parentNode){
+      compactSizing.remove();
+    }
     const view=ui.compact?"compact":"expanded";
     frame.dataset.soundView=view;
     root()?.setAttribute("data-sound-view",view);
@@ -464,14 +515,19 @@ function hmbSoundImplementation(container, props = {}) {
     const t=state.tracks.find(t=>String(t.instance_id)===id);
     return t&&hmbSoundShotRows(state).some(row=>sameShot(t,row))?{kind:"track",id,url:trackPreview(state,t),identity:String(t.source_uid||t.relative_path||"")+String(t.media_signature||""),project:state.project_uid,start:Math.max(0,Number(t.in_seconds)||0),end:t.out_seconds==null?Number(t.duration_seconds)||null:Number(t.out_seconds)}:null;
   };
-  const previewAsset=id=>{const a=state.assets.find(a=>assetIdentity(a)===id);return a?{kind:"asset",id,url:assetPreview(state,a),identity:assetIdentity(a),project:state.project_uid,start:0,end:Number(a.duration_seconds)||null}:null;};
+  const previewAsset=id=>{const a=state.assets.find(a=>assetIdentity(a)===id);return a?{kind:"asset",id,url:assetPreview(state,a),identity:assetIdentity(a),project:state.project_uid,start:0,end:null}:null;};
   const currentPreview=()=>preview?.kind==="track"?previewTrack(preview.id):preview?.kind==="asset"?previewAsset(preview.id):null;
   const bounds=()=>{const start=preview?.start||0,available=Number.isFinite(audio.duration)?audio.duration:preview?.end||0;return {start,end:Math.max(start,preview?.end==null?available:Math.min(available||preview.end,preview.end))};};
   let previewControls=null;
   function showPlayButton(button,playing){
     if(!button||button.getAttribute("aria-pressed")===String(playing))return;
     button.setAttribute("aria-pressed",String(playing));
-    button.innerHTML=playing?pauseIcon:playIcon;
+    if(button.hasAttribute("data-preview-asset")){
+      button.title=playing?"중지":"전체 재생";
+      const name=button.closest("[data-asset]").querySelector(".hs-asset-name").textContent;
+      button.setAttribute("aria-label",`${name} ${button.title}`);
+      button.innerHTML=playing?stopIcon:playIcon;
+    }else button.innerHTML=playing?pauseIcon:playIcon;
   }
   function controlsForPreview(){
     if(previewControls&&previewControls.kind===preview?.kind&&previewControls.id===preview?.id)return previewControls;
@@ -495,7 +551,7 @@ function hmbSoundImplementation(container, props = {}) {
     if(disposed)return;
     const segment=bounds();
     if(preview&&audio.readyState>=2&&Number.isFinite(audio.duration)&&pendingSeek!==null){const seek=pendingSeek;try{audio.currentTime=Math.max(segment.start,Math.min(segment.end,seek));pendingSeek=null;}catch{}}
-    if(preview&&segment.end>segment.start&&audio.currentTime>=segment.end&&!audio.paused)audio.pause();
+    if(preview?.kind==="track"&&segment.end>segment.start&&audio.currentTime>=segment.end&&!audio.paused)audio.pause();
     const controls=controlsForPreview();
     if(!controls)return;
     const playing=!audio.paused&&!audio.ended;
@@ -612,7 +668,7 @@ function hmbSoundImplementation(container, props = {}) {
     for(const el of frame.querySelectorAll(".hs-catalog,.hs-shot-stack,.hs-folder-list,.hs-bound-list")){const saved=scroll.get(el.className+":"+(el.closest("[data-shot-row]")?.dataset.shotRow||""));if(saved){el.scrollTop=saved[0];el.scrollLeft=saved[1];}}
     root()?.toggleAttribute("data-sound-sync-waiting",syncWaiting);
     if(latest.disabled)for(const control of frame.querySelectorAll("[data-add]")){control.disabled=true;control.draggable=false;}
-    if(state.busy||pending||syncWaiting)for(const control of frame.querySelectorAll("button,input,select,textarea"))if(!control.matches("[data-action=cancel],[data-action=site-settings],[data-search],[data-folder],[data-role-filter],[data-preview-track],[data-preview-asset],[data-scrub],[data-hmb-native-identity] *,[data-hmb-native-actions] *")&&!(syncWaiting&&control.matches('[data-action="refresh"]')))control.disabled=true;
+    if(state.busy||pending||syncWaiting)for(const control of frame.querySelectorAll("button,input,select,textarea"))if(!control.matches("[data-action=cancel],[data-action=site-settings],[data-search],[data-folder],[data-preview-track],[data-preview-asset],[data-scrub],[data-hmb-native-identity] *,[data-hmb-native-actions] *")&&!(syncWaiting&&control.matches('[data-action="refresh"]')))control.disabled=true;
     syncPlayback();
     const filteredCount=Number(frame.querySelector(".hs-filter b").textContent.match(/\/ (\d+)개$/)?.[1]||0);
     painted={state,shot:view.shot,busy:Boolean(state.busy||pending||syncWaiting),disabled:Boolean(latest.disabled),ui:{...ui},filteredCount};
@@ -691,8 +747,12 @@ function hmbSoundImplementation(container, props = {}) {
     if(!next?.url||disposed)return;
     ui.mediaNotice="";
     const same=preview&&preview.kind===next.kind&&preview.id===next.id&&preview.url===next.url&&preview.identity===next.identity&&preview.project===next.project;
-    if(same){if(shouldPlay&&!audio.paused){audio.pause();return;}}
-    else{playGeneration++;audio.pause();preview=next;audio.preload="auto";audio.setAttribute("src",next.url);pendingSeek=next.start;audio.load();}
+    if(same&&shouldPlay&&!audio.paused){
+      if(next.kind==="asset"){retireAudio();syncPlayback();}
+      else audio.pause();
+      return;
+    }
+    if(!same){playGeneration++;audio.pause();preview=next;audio.preload="auto";audio.setAttribute("src",next.url);pendingSeek=next.start;audio.load();}
     if(shouldPlay){
       const segment=bounds();if(same&&(audio.ended||audio.currentTime<segment.start||segment.end>segment.start&&audio.currentTime>=segment.end-.025)){pendingSeek=segment.start;syncPlayback();}
       const generation=++playGeneration;
@@ -718,13 +778,12 @@ function hmbSoundImplementation(container, props = {}) {
     if(button.hasAttribute("data-preview-asset")){choosePreview(previewAsset(button.dataset.previewAsset));return;}
     if(button.hasAttribute("data-folder")){
       const folder=button.dataset.folder;
-      ui.role="";ui.limit=80;
+      ui.limit=80;
       if(Object.hasOwn(state,"catalog_folder")){
         if(folder!==state.catalog_folder)command("browse",{folder});else paint();
       }else{ui.folder=folder;paint();}
       return;
     }
-    if(button.hasAttribute("data-role-filter")){ui.role=ui.role===button.dataset.roleFilter?"":button.dataset.roleFilter;if(!Object.hasOwn(state,"catalog_folder"))ui.folder="";ui.limit=80;paint();return;}
     if(button.hasAttribute("data-more")){ui.limit+=80;paint();return;}
     if(button.hasAttribute("data-shot")){if(button.dataset.shot!==state.shot.shot_uuid)command("shot",{shot_uuid:button.dataset.shot});return;}
     if(button.dataset.action){command(button.dataset.action,button.dataset.action==="refresh"?{project_id:state.project_id}:{});return;}
@@ -812,6 +871,13 @@ function hmbSoundImplementation(container, props = {}) {
     const incoming=received.state,epochChanged=Boolean(transport&&received.transport?.stream_id!==transport.stream_id);
     if(!received.transport&&incoming.revision<state.revision)return false;
     if(!received.transport&&!epochChanged&&pending&&incoming.ack_command_id!==pending.id&&scopeKey(incoming)===pending.scope&&incoming.revision<=pending.revision)return false;
+    if(!epochChanged&&!pending&&!syncWaiting&&!stockRead&&!container.__hmbFolderCards
+      &&container.contains(frame)&&root()&&sameSoundValue(state,incoming)){
+      // An ordered delta may still advance the transport sequence. Keep the
+      // cursor while leaving the already current cards and playback alone.
+      transport=received.transport;
+      return false;
+    }
     if(pending&&(epochChanged||incoming.ack_command_id===pending.id||scopeKey(incoming)!==pending.scope||incoming.revision>pending.revision)){
       clearTimeout(ackTimer);ackTimer=null;pending=null;
     }else if(pending?.recovering&&received.kind==="full"){
@@ -1277,6 +1343,82 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   };
   container.__hmbNativeStockSafety = state;
   return state.proxy;
+}
+// A host owns one empty DOM slot per field. No canvas, global bus or SDK is
+// required. Values keep their native JSON/object representation, including
+// false, zero and explicit clears. Only the host can advance its own sequence.
+export function attachHmbPanel(mount, container, options) {
+  const {id, field, emit, signal} = options;
+  if (!container?.replaceChildren || typeof mount !== "function" || typeof emit !== "function"
+      || typeof id !== "string" || !id.trim() || typeof field !== "string" || !field.trim()) {
+    throw new TypeError("패널 위치, 노드 ID, 입력 항목 및 이벤트 함수를 확인하세요.");
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error("이미 닫힌 패널입니다.");
+  const key = Symbol.for("hmb.panel.owner.v1");
+  container[key]?.dispose();
+  let active = true, handle, sequence = -1, pending = false;
+  const send = kind => (...args) => {
+    if (active && container[key] === panel) return emit({id, field, kind, value:args[0], args});
+  };
+  let props = {
+    nodeName:id, parameterName:field, value:options.value, ui_options:options.options ?? {},
+    disabled:!!options.disabled, onChange:send("change"), onCommand:send("command"),
+  };
+  function release(h) {
+    if (typeof h === "function") h();
+    else h?.cleanup?.();
+  }
+  const panel = {
+    update(event) {
+      if (!active || !event || container[key] !== panel || event.id !== id || event.field !== field) return false;
+      if (event.sequence !== undefined &&
+          (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence)) return false;
+      if (!["value", "disabled", "options"].some(k => Object.hasOwn(event, k))) return false;
+      const next = {...props};
+      if (Object.hasOwn(event, "value")) next.value = event.value;
+      if (Object.hasOwn(event, "disabled")) next.disabled = !!event.disabled;
+      if (Object.hasOwn(event, "options")) next.ui_options = event.options ?? {};
+      const prior = sequence, before = props;
+      if (event.sequence !== undefined) sequence = event.sequence;
+      props = next;
+      try {
+        if (handle) handle.update({...next});
+        else pending = true; // A host may echo an initial refresh synchronously.
+      } catch (error) {
+        if (props === next) { sequence = prior; props = before; }
+        throw error;
+      }
+      return true;
+    },
+    dispose() {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", panel.dispose);
+      try { release(handle); }
+      finally {
+        handle = null;
+        if (container[key] === panel) {
+          delete container[key];
+          container.replaceChildren();
+        }
+      }
+    },
+  };
+  container[key] = panel;
+  try {
+    signal?.addEventListener("abort", panel.dispose, {once:true});
+    handle = mount(container, {...props});
+    if (!active) release(handle);
+    else if (typeof handle?.update !== "function") throw new TypeError("패널 갱신 함수를 찾지 못했습니다.");
+    else if (pending) handle.update({...props});
+    return panel;
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+}
+export function mountHmbPanel(container, options) {
+  return attachHmbPanel(HMBSoundLibraryWidget, container, options);
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 export default function HMBSoundLibraryWidget(container,props={}) {

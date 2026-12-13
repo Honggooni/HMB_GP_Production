@@ -247,7 +247,7 @@ IMAGE_EXTENSIONS = frozenset(
         ".exr",
     }
 )
-ASSET_NODE_WIDTH = 1400
+ASSET_NODE_WIDTH = 1600
 ASSET_NODE_HEIGHT = 1200
 _LOGGER = logging.getLogger("griptape_nodes")
 _DIAGNOSTIC_PREFIX = "[HMB_GP_Production][HMBImageAssetLibrary]"

@@ -83,7 +83,7 @@ try {
         await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent("dblclick");
         await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="expanded"]'));
         await settle();
-        assert.notEqual(await page.evaluate(() => document.getElementById('widget').style.minHeight), '252px', 'Expanded mode must release the compact raw-host minimum.');
+        assert.notEqual(await page.evaluate(() => document.getElementById('widget').style.minHeight), '288px', 'Expanded mode must release the compact raw-host minimum.');
         await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent("dblclick");
         await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="compact"]'));
         await settle(); await record('expanded-to-compact-empty-shot-control-'+cycle);
@@ -109,7 +109,7 @@ try {
     // Model the host's outer-title collapse/unmount followed by re-expansion.
     // It reinitializes allocation without changing any authored Picker state.
     const restored = await cleanup(); cleanupRecords.push({name:prefix+'-cleanup',...restored});
-    assert.notDeepEqual({value:restored.value,priority:restored.priority},{value:'252px',priority:'important'},'Cleanup must release the owned compact minimum.');
+    assert.notDeepEqual({value:restored.value,priority:restored.priority},{value:'288px',priority:'important'},'Cleanup must release the owned compact minimum.');
     assert.equal(restored.scheduler,'undefined','Cleanup must detach the compact scheduler.');
     await page.evaluate(() => { document.getElementById("stack").style.display = "none"; });
     await settle();
@@ -126,14 +126,16 @@ try {
     await page.evaluate(()=>document.getElementById('widget').style.setProperty('min-height','19px'));
     if(refresh){
       await page.evaluate(()=>{window.current={...window.current,state_revision:2};window.controller.update({value:window.current});});await settle();
-      assert.equal(await page.evaluate(()=>document.getElementById('widget').style.minHeight),'252px');
+      assert.equal(await page.evaluate(()=>document.getElementById('widget').style.minHeight),'288px');
     }
     const retained=await cleanup();cleanupRecords.push({name:'new-host-minimum-refresh-'+refresh,...retained});
     assert.deepEqual(retained,{value:'19px',priority:'',scheduler:'undefined'},'Cleanup must preserve a newer host minimum, including after props refit.');
   }
   if (process.env.HMB_PICKER_RAW_HOST_REPORT) fs.writeFileSync(process.env.HMB_PICKER_RAW_HOST_REPORT, JSON.stringify({fixture:"installed Editor bundle wrapper classes; controlled height-only raw-host allocation, not live Editor DOM",widgetRoot:root,widgetSha256:createHash("sha256").update(source).digest("hex"),measurements,cleanupRecords,errors},null,2));
   assert.deepEqual(errors, [], "Widget transitions must not raise browser errors.");
-  assert.ok(measurements.every(row => row.view === "compact" && row.rootHeight === 252), "Empty Shot 1 must retain its complete 252px authored frame.");
+  assert.ok(measurements.every(row => row.view === "compact" && row.rootHeight === 288), "Empty Shot 1 must fill the 288px left below the 72px header.");
+  assert.ok(measurements.every(row => row.blackTailPx < 1), "The outer floor must never expose an unused lower panel.");
+  assert.ok(measurements.every(row => row.shellHeight === 360), "A short Editor header cannot pull the compact outer size below 360px.");
   const clipped = measurements.filter(row => row.clippedPx >= 1);
   assert.deepEqual(clipped, [], "A short raw widget host must not clip the compact Shot, even when its allocator row is protected.");
   console.log("Picker compact raw host browser regression: PASS (empty Shot 1, 5 expanded transitions, 10 compact props updates, late raw-host writes, outer-collapse remount, minimum ownership cleanup, scheduler and viewport).");

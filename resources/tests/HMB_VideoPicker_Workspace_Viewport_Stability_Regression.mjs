@@ -36,18 +36,19 @@ for (const exportedName of [
 }
 
 // v7 cold-mounts the compact Loader and retains expanded geometry separately.
-assert.match(pythonSource, /PICKER_START_WIDTH\s*=\s*1400/);
+assert.match(pythonSource, /PICKER_START_WIDTH\s*=\s*1600/);
 assert.match(pythonSource, /PICKER_START_HEIGHT\s*=\s*1200/);
 assert.match(pythonSource, /PICKER_NATIVE_SIZE_VERSION\s*=\s*7/);
 assert.match(pythonSource, /PICKER_COMPACT_NATIVE_HEIGHT\s*=\s*360/);
 assert.match(pythonSource, /PICKER_WIDGET_COMPACT_MOUNT_HEIGHT\s*=\s*252/);
 assert.match(pythonSource, /PICKER_WIDGET_MIN_HEIGHT\s*=\s*1151/);
+assert.match(widgetSource, /const HMB_DEFAULT_NODE_WIDTH = 1600;/);
 assert.match(widgetSource, /const HMB_EXPANDED_NODE_MIN_WIDTH = HMB_DEFAULT_NODE_WIDTH;/);
 assert.match(widgetSource, /const HMB_EXPANDED_NODE_MIN_HEIGHT = HMB_DEFAULT_NODE_HEIGHT;/);
 assert.match(
   widgetSource,
-  /\.center-stack>\.viewport-panel\{height:auto;min-height:\$\{HMB_PICKER_VIEWPORT_PANEL_MIN_HEIGHT\}px;flex:1 1 0\}\.center-stack>\.activity-section\{height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;flex:0 0 \$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;min-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;max-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px/,
-  "expanded outer-height deltas must be absorbed automatically while Activity Log stays fixed",
+  /\.center-stack>\.viewport-panel\{height:auto;min-height:\$\{HMB_PICKER_VIEWPORT_PANEL_MIN_HEIGHT\}px;flex:1 1 0\}\.center-stack>\.picker-bottom-row\{height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;flex:0 0 \$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;min-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;max-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px/,
+  "expanded outer-height deltas must be absorbed automatically while the mask copy and log row stays fixed",
 );
 assert.doesNotMatch(widgetSource, /data-resize-panel|panel-resize-handle/);
 assert.doesNotMatch(
@@ -63,7 +64,7 @@ assert.match(
 const migrationBody = pythonSource.match(
   /def _restored_picker_native_geometry\([\s\S]*?return compact_size, expanded_size, not canonical/,
 )?.[0] || "";
-assert.match(migrationBody, /expanded_size\s*=\s*raw_expanded_size\s+or\s+saved_expanded_size/);
+assert.match(migrationBody, /expanded_size\s*=\s*_normalized_picker_expanded_size\(raw_expanded_size\s+or\s+saved_expanded_size\)/);
 assert.match(
   migrationBody,
   /compact_size\s*=\s*\{[\s\S]*?"height":\s*PICKER_COMPACT_NATIVE_HEIGHT/,
@@ -150,7 +151,7 @@ function makeShell(nodeId, {
 } = {}) {
   const attributes = new Map([["data-id", nodeId]]);
   const style = fakeStyle({
-    width: "1400px",
+    width: "1600px",
     height: height > 0 ? `${height}px` : "",
     "min-height": height > 0 ? "1151px" : "",
     transform: "translate(31px, -19px)",
@@ -171,7 +172,7 @@ function makeShell(nodeId, {
         top: 100,
         bottom: 100 + currentHeight,
         height: currentHeight,
-        width: numericStyle(style, "width", 1400),
+        width: numericStyle(style, "width", 1600),
       };
     },
   };
@@ -187,7 +188,7 @@ function makeShell(nodeId, {
       return selector === ".react-flow__node" && exact ? shell : null;
     },
     getBoundingClientRect() {
-      return { top: 100 + inset, bottom: 100 + inset, height: 0, width: 1400 };
+      return { top: 100 + inset, bottom: 100 + inset, height: 0, width: numericStyle(style, "width", 1600) };
     },
   };
   return { container, shell };
@@ -224,7 +225,7 @@ assert.equal(savedExpandedColdSnapshot.properties.height.value, "1320px");
 assert.equal(savedExpandedColdSnapshot.properties.width.value, "1680px");
 assert.equal(savedExpandedColdSnapshot.measuredHeight, 1320);
 assert.equal(picker.hmbApplyVideoPickerCompactGeometry(savedExpandedColdMount.container, 252), 360);
-assert.equal(savedExpandedColdMount.shell.style.getPropertyValue("width"), "1400px");
+assert.equal(savedExpandedColdMount.shell.style.getPropertyValue("width"), "1600px");
 assert.equal(savedExpandedColdMount.shell.style.getPropertyValue("height"), "360px");
 assert.equal(
   picker.hmbRestoreVideoPickerExpandedGeometry(
@@ -235,6 +236,29 @@ assert.equal(
 );
 assert.equal(savedExpandedColdMount.shell.style.getPropertyValue("width"), "1680px");
 assert.equal(savedExpandedColdMount.shell.style.getPropertyValue("height"), "1320px");
+
+// The compact lock always uses the new width, including on an old host that
+// opens with a 1400px shell. Expansion preserves widths above the floor.
+for (const width of [null, 1400, 1525, 1600, 1875]) {
+  const {container, shell} = makeShell("compact-width-" + width, {height: 360, inset: 0});
+  shell.style.setProperty("width", "1400px");
+  const state = width ? {expanded_node_size: {width, height: 1200}} : {};
+  const snapshot = picker.hmbVideoPickerExpandedGeometryForCompactMount(container, state);
+  const restoredWidth = Math.max(width || 0, 1600) + "px";
+  assert.equal(snapshot.properties.width.value, restoredWidth);
+  for (const contentHeight of [252, 438, 252]) {
+    assert.equal(picker.hmbApplyVideoPickerCompactGeometry(container, contentHeight), contentHeight + 108);
+    for (const key of ["width", "min-width", "max-width"]) {
+      assert.equal(shell.style.getPropertyValue(key), "1600px");
+      assert.equal(shell.style.getPropertyPriority(key), "important");
+    }
+  }
+  assert.equal(picker.hmbRestoreVideoPickerExpandedGeometry(container, snapshot), true);
+  assert.equal(shell.style.getPropertyValue("width"), restoredWidth);
+  assert.equal(shell.style.getPropertyValue("min-width"), "1600px");
+  assert.equal(shell.style.getPropertyValue("max-width"), "");
+  assert.equal(shell.style.getPropertyValue("height"), "1200px");
+}
 
 const stalePriorRuntimeShell = makeShell("hot-runtime-reuse", {
   height: 1200,
@@ -299,7 +323,7 @@ assert.equal(zeroHeight.shell.style.getPropertyValue("min-height"), "1200px");
 assert.equal(zeroHeight.shell.style.getPropertyPriority("min-height"), "important");
 assert.equal(zeroHeight.shell.style.getPropertyValue("max-height"), "");
 
-// Expanded native resize is one-way from the authored 1400x1200 frame.  A
+// Expanded native resize is one-way from the authored 1600x1200 frame.  A
 // stale/smaller saved shell is repaired, while a larger user size is retained.
 const undersized = makeShell("undersized-expanded", { height: 1040, inset: 0 });
 undersized.shell.style.setProperty("width", "920px");
@@ -307,9 +331,9 @@ undersized.container.__hmbVideoPickerExpanded = true;
 const repairedFloor = picker.hmbApplyVideoPickerExpandedGeometryFloor(undersized.container);
 assert.equal(repairedFloor.widthClamped, true);
 assert.equal(repairedFloor.heightClamped, true);
-assert.equal(undersized.shell.style.getPropertyValue("width"), "1400px");
+assert.equal(undersized.shell.style.getPropertyValue("width"), "1600px");
 assert.equal(undersized.shell.style.getPropertyValue("height"), "1200px");
-assert.equal(undersized.shell.style.getPropertyValue("min-width"), "1400px");
+assert.equal(undersized.shell.style.getPropertyValue("min-width"), "1600px");
 assert.equal(undersized.shell.style.getPropertyValue("min-height"), "1200px");
 assert.equal(undersized.shell.style.getPropertyPriority("min-width"), "important");
 assert.equal(undersized.shell.style.getPropertyPriority("min-height"), "important");

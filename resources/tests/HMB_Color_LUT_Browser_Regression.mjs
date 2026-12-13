@@ -120,10 +120,13 @@ try {
   assert.ok(difference.changed > 1000); assert.equal(difference.glError, 0); assert.equal(difference.sameCanvas, true);
   await page.locator("[data-play]").click();
   await page.waitForFunction(() => window.media[0].currentTime > .15);
+  assert.equal(await page.locator(".hmb-color-lut[data-hmb-lut-playing]").count(), 1,
+    "The editor must detect playback from the detached LUT decoder.");
   await page.locator("[data-play]").click();
   const pausedAt = await page.evaluate(() => window.media[0].currentTime);
   await page.waitForTimeout(120);
   assert.equal(await page.evaluate(() => window.media[0].paused), true);
+  assert.equal(await page.locator("[data-hmb-lut-playing]").count(), 0);
   assert.equal(await page.evaluate(() => window.media[0].currentTime), pausedAt, "Paused playback must stop immediately.");
   await page.locator("[data-seek]").evaluate((el) => { el.value = "24"; el.dispatchEvent(new Event("input", { bubbles: true })); });
   await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 1) < .005);
@@ -133,6 +136,7 @@ try {
   await page.waitForFunction(() => !window.media[0].seeking && window.media[0].currentTime > 2.9);
   await page.locator('[data-play]').click();
   await page.waitForFunction(() => window.media[0].ended);
+  await page.locator("[data-hmb-lut-playing]").waitFor({state:"detached"});
   const beforeReplay = await page.evaluate(() => { window.beforeReplayDraws = window.drawCount; return { clears: window.clearCount, mediaCount: window.media.length }; });
   await page.locator('[data-play]').click();
   await page.waitForFunction(() => window.drawCount > window.beforeReplayDraws && window.media[0].currentTime < .5, null, { timeout: 10000 }).catch(async (error) => {

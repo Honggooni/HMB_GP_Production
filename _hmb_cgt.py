@@ -203,6 +203,25 @@ def catalog(project_id: str = "", *, binding: dict[str, Any] | None = None,
         return _failure("SDK_UNAVAILABLE")
 
 
+# Only the binding identity is shared. The SDK's actual login origin still
+# selects the request destination, certificate validation and trust store.
+_STUDIO_CGT_ORIGINS = (
+    "https://192.168.200.18:8383",
+    "https://cgteamwork.funnyflux.kr:443",
+    "https://cgteamwork.funnyflux.kr",
+)
+
+
+def _same_cgt_source(saved: str, snapshot: dict[str, Any]) -> bool:
+    live = snapshot.get("origin")
+    if not isinstance(saved, str) or not saved or not isinstance(live, str):
+        return False
+    return saved == live or (
+        saved in _STUDIO_CGT_ORIGINS and live in _STUDIO_CGT_ORIGINS
+        and snapshot.get("tls_verified") is True and snapshot.get("hostname_verified") is True
+    )
+
+
 def _binding_matches_account_and_project(binding: dict[str, Any], project_id: str, snapshot: dict[str, Any]) -> bool:
     scope = binding.get("cgt_scope") or {}
     project = snapshot.get("project")
@@ -210,7 +229,7 @@ def _binding_matches_account_and_project(binding: dict[str, Any], project_id: st
             and binding.get("cgt_account_id") == snapshot.get("account_id")
             and scope.get("project_id") == project.get("id")
             and scope.get("project_db") == project.get("database")
-            and scope.get("origin") == snapshot.get("origin")
+            and _same_cgt_source(scope.get("origin"), snapshot)
             and scope.get("account_id") == snapshot.get("account_id")
             and str(project.get("entity", "")).lower() == project_id.lower())
 
@@ -337,7 +356,13 @@ def _claim_native_work_start(snapshot: dict[str, Any], member: dict[str, Any], c
                 "project": _id(snapshot["project"]["id"]).lower(),
                 "task": _id(member["cgt_task_id"]).lower(),
                 "entity": _id(identity["entity_id"]).lower(), "pipeline": _id(identity["pipeline_id"]).lower()}
-    digest = hashlib.sha256(json.dumps(key_data, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    # Check pre-upgrade claims under either address. All new claims use one
+    # atomic filename even if two clients on this PC use different logins.
+    origins = _STUDIO_CGT_ORIGINS if snapshot["origin"] in _STUDIO_CGT_ORIGINS else (snapshot["origin"],)
+    digest, *legacy_digests = [
+        hashlib.sha256(json.dumps({**key_data, "origin": origin}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        for origin in origins
+    ]
 
     def ensure_directory(path: Path) -> None:
         try:
@@ -359,6 +384,12 @@ def _claim_native_work_start(snapshot: dict[str, Any], member: dict[str, Any], c
     ensure_directory(app_dir)
     receipts = app_dir / "cgt-work-start-receipts"
     ensure_directory(receipts)
+    for legacy in legacy_digests:
+        try:
+            (receipts / (legacy + ".json")).lstat()
+        except FileNotFoundError:
+            continue
+        return False
     filename = receipts / (digest + ".json")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:

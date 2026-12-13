@@ -1,7 +1,9 @@
-"""Verify one Maya binary scene per shot and READ without changing rendered media."""
+"""Verify shot-owned Maya and Blender READ state without changing rendered media."""
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -51,7 +53,8 @@ def switch(state: dict, shot: str) -> dict:
 
 def authored_scene(state: dict) -> dict:
     return {key: copy.deepcopy(state.get(key)) for key in (
-        "scene_path", "scene_request_path", "native_read_ready", "native_metadata", "selected_camera",
+        "scene_path", "scene_draft_path", "scene_request_path", "scene_engine",
+        "native_read_ready", "native_metadata", "selected_camera",
         "outliner_nodes", "selected_outliner_path", "selected_color", "slot_assignments", "slot_visibility",
         "smooth_preview_overrides",
     )}
@@ -80,14 +83,47 @@ def read_command(node: picker.HMBVideoPickerLibrary, shot: str, scene: Path, act
     })
 
 
-def run() -> None:
-    with tempfile.TemporaryDirectory(prefix="hmb-picker-binary-shots-") as directory:
+@contextmanager
+def mocked_scans(node, callback):
+    # A routing regression must fail here, never start an external DCC.
+    def dispatch(engine, path, context=None):
+        assert engine == ("blender" if Path(path).suffix == ".blend" else "maya")
+        return callback(path, context=context)
+
+    with patch.object(node, "_read_scene_mode", side_effect=partial(dispatch, "maya")), \
+            patch.object(node, "_blender_read_scene_mode", side_effect=partial(dispatch, "blender")):
+        yield
+
+
+def verify_legacy_scene(state: dict, scene: Path) -> None:
+    # A legacy save has only top-level authoring. Do not assume the first shot owns it.
+    active = SHOTS[3]
+    legacy = set_scene(switch(copy.deepcopy(state), active), scene, "LegacyActor")
+    legacy.pop("picker_scene_states", None)
+    legacy.pop("picker_scene_owner_uuid", None)
+    expected = authored_scene(legacy)
+    restored = picker._parse_state(json.dumps(legacy))
+    for target in SHOTS:
+        current = switch(restored, target)
+        if target == active:
+            assert authored_scene(current) == expected
+        else:
+            assert not any(current[key] for key in picker._PICKER_SCENE_PATH_FIELDS)
+            assert not current["native_read_ready"] and not current["outliner_nodes"]
+            assert not any(row["bindings"] for row in current["slot_assignments"])
+        restored = picker._parse_state(json.dumps(current))
+        assert rendered_media(restored) == rendered_media(state)
+    assert authored_scene(switch(restored, active)) == expected
+
+
+def run_case(extensions: tuple[str, ...]) -> None:
+    with tempfile.TemporaryDirectory(prefix="hmb-picker-shot-scenes-") as directory:
         folder = Path(directory).resolve()
-        scenes = [folder / f"Shot-{number}.mb" for number in range(1, 6)]
+        scenes = [folder / f"Shot-{number}.{ext}" for number, ext in enumerate(extensions, 1)]
         scene_a, scene_b = scenes[:2]
-        replacement = folder / "Replacement.mb"
+        replacement = folder / f"Replacement{scene_a.suffix}"
         for scene in [*scenes, replacement]:
-            scene.write_bytes(f"Maya binary fixture for mocked scan {scene.stem}".encode())
+            scene.write_bytes(f"Mocked scan fixture {scene.name}".encode())
         videos = [folder / f"render-{number}.mp4" for number in range(1, 6)]
         for video in videos:
             video.write_bytes(f"existing render {video.stem}".encode())
@@ -103,21 +139,13 @@ def run() -> None:
                 "video_path": video.as_posix(), "label": video.stem, "generation_role": "mask",
             }, picker_shot_uuid=shot)
 
-        # Saved ASCII Maya and Blender states keep the shared authoring behavior
-        # when they contain no binary scene or existing per-shot ownership.
-        for extension in ("ma", "blend"):
-            legacy = set_scene(copy.deepcopy(state), folder / f"legacy.{extension}", "LegacyActor")
-            assert authored_scene(switch(legacy, SHOTS[4])) == authored_scene(legacy)
-
-        # A saved workflow predating per-shot scene state owns its binary scene
-        # only in the saved active workspace. Its media is already shot-owned.
-        state.pop("picker_scene_states", None)
-        state.pop("picker_scene_owner_uuid", None)
+        verify_legacy_scene(state, scene_a)
         state = set_scene(state, scene_a, "ActorA")
         expected_a = authored_scene(state)
-        smooth_on = {**state, "smooth_preview_overrides": {}}
-        for operation in ("run_video", "render_snapshot", "render_original_preview"):
-            assert picker._operation_input_digest(operation, scene_a, state) != picker._operation_input_digest(operation, scene_a, smooth_on)
+        if scene_a.suffix != ".blend":
+            smooth_on = {**state, "smooth_preview_overrides": {}}
+            for operation in ("run_video", "render_snapshot", "render_original_preview"):
+                assert picker._operation_input_digest(operation, scene_a, state) != picker._operation_input_digest(operation, scene_a, smooth_on)
         expected_media = rendered_media(state)
         blank_b = switch(state, SHOTS[1])
         assert not blank_b["scene_path"] and not blank_b["native_read_ready"]
@@ -131,7 +159,7 @@ def run() -> None:
         # Reopen using the retained serialized parameter and the SDK's ordinary
         # adoption hook. Neither the old native scene parameter nor an inactive
         # workspace may overwrite the saved active owner's path.
-        node = picker.HMBVideoPickerLibrary(name="Maya binary shot scene regression")
+        node = picker.HMBVideoPickerLibrary(name="Picker shot scene regression")
         node._schedule_missing_video_thumbnail_recovery = lambda: None
         node._sync_outputs_from_state = lambda _state: None
         with patch.object(picker, "_request_parameter_value", return_value=False):
@@ -169,7 +197,7 @@ def run() -> None:
             install_test_state(node, state)
 
             # Use the normal READ command and operation reservation. Substitute
-            # only the Maya scan so the test needs neither Maya nor media codecs.
+            # only the external scan so the test needs neither DCC nor media codecs.
             reads = []
 
             def scan(scene_text, context=None):
@@ -177,7 +205,7 @@ def run() -> None:
                 node._assert_operation_current(context, "binary READ regression scan")
                 reads.append((Path(scene_text), switch(node._picker_state(), SHOTS[0])))
 
-            with patch.object(node, "_read_scene_mode", side_effect=scan):
+            with mocked_scans(node, scan):
                 for index, scene in enumerate((scene_a, replacement), 1):
                     active = switch(node._picker_state(), SHOTS[0])
                     node._write_state(set_scene(active, scene_a, "ActorA"))
@@ -211,7 +239,7 @@ def run() -> None:
                 published.append(authored_scene(authored))
 
             node._write_state(switch(node._picker_state(), SHOTS[0]))
-            with patch.object(node, "_read_scene_mode", side_effect=complete_after_navigation):
+            with mocked_scans(node, complete_after_navigation):
                 worker = threading.Thread(
                     target=read_command, args=(node, SHOTS[0], replacement, "binary-read-navigate"),
                 )
@@ -240,12 +268,13 @@ def run() -> None:
                 scene = Path(scene_text)
                 assert scene.resolve() == scenes[SHOTS.index(owner)].resolve()
                 authored = node._operation_stage_state(context)
+                assert authored["scene_engine"] == ("blender" if scene.suffix == ".blend" else "maya")
                 assert not authored["native_read_ready"] and not authored["outliner_nodes"]
                 authored = set_scene(authored, scene, f"Fresh{scene.stem}")
                 node._write_state(node._mark_operation_finished(authored))
                 expected_scenes[owner] = authored_scene(authored)
 
-            with patch.object(node, "_read_scene_mode", side_effect=complete_scan):
+            with mocked_scans(node, complete_scan):
                 for index, (shot, scene) in enumerate(zip(SHOTS, scenes), 1):
                     node._write_state(switch(node._picker_state(), shot))
                     read_command(node, shot, scene, f"binary-five-read-{index}")
@@ -256,7 +285,7 @@ def run() -> None:
                         assert authored_scene(switch(snapshot, owner)) == expected
 
             saved = node._picker_state()
-            reopened = picker.HMBVideoPickerLibrary(name="Five Maya binary scenes reopened")
+            reopened = picker.HMBVideoPickerLibrary(name="Five shot scenes reopened")
             reopened._schedule_missing_video_thumbnail_recovery = lambda: None
             reopened._sync_outputs_from_state = lambda _state: None
             install_test_state(reopened, saved)
@@ -271,7 +300,13 @@ def run() -> None:
                     assert rendered_media(changed) == expected_media
 
         assert all(sha256(path.read_bytes()).hexdigest() == expected for path, expected in source_hashes.items())
-    print("Five mocked Maya binary scans, 20 directed shot transitions, reopen, READ reset and media preservation: PASS")
+    print(f"{extensions}: five mocked scans, 20 directed shot transitions, migration, reopen, READ reset and media preservation: PASS")
+
+
+def run() -> None:
+    for extension in ("mb", "ma", "blend"):
+        run_case((extension,) * len(SHOTS))
+    run_case(("ma", "blend", "mb", "blend", "ma"))
 
 
 if __name__ == "__main__":

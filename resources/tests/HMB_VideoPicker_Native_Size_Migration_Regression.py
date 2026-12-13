@@ -37,6 +37,8 @@ default_compact_size = {
 }
 
 assert picker.PICKER_NATIVE_SIZE_VERSION == 7
+assert default_compact_size == {"width": 1600, "height": 360}
+assert default_expanded_size == {"width": 1600, "height": 1200}
 assert picker.PICKER_WIDGET_MIN_WIDTH == 760
 assert picker.PICKER_COMPACT_NATIVE_HEIGHT == 360
 assert picker.PICKER_COMPACT_NATIVE_MIN_HEIGHT == 360
@@ -62,7 +64,7 @@ assert legacy_initial == default_compact_size
 assert legacy_expanded == default_expanded_size
 assert legacy_migrated is True
 
-# v3's 1400x1200 geometry is retained only as the expanded snapshot.
+# A smaller legacy dashboard is promoted to the current expanded minimum.
 v3_initial, v3_expanded, v3_migrated = picker._restored_picker_native_geometry(
     {
         "size": {"width": 1400, "height": 1200},
@@ -70,11 +72,31 @@ v3_initial, v3_expanded, v3_migrated = picker._restored_picker_native_geometry(
     }
 )
 assert v3_initial == default_compact_size
-assert v3_expanded == {"width": 1400, "height": 1200}
+assert v3_expanded == default_expanded_size
 assert v3_migrated is True
 
+# A v7 workflow saved at the previous Loader width must re-open compact
+# and preserve each axis that exceeds the expanded minimum.
+for saved_width in (1400, 1525, 1600, 1875):
+    saved_size = {"width": saved_width, "height": 1200}
+    bounded_size = {"width": max(1600, saved_width), "height": 1200}
+    previous = {
+        "size": {"width": 1400, "height": 360},
+        picker.PICKER_EXPANDED_SIZE_METADATA_KEY: saved_size,
+        "hmb_picker_native_size_version": 7,
+    }
+    assert picker._restored_picker_native_geometry(previous) == (
+        default_compact_size, bounded_size, True
+    )
+    canonical = {**previous, "size": default_compact_size}
+    assert picker._restored_picker_native_geometry(canonical) == (
+        default_compact_size, bounded_size, saved_width < 1600
+    )
+
 # A legitimate pre-v7 user resize remains the expanded transition geometry.
-user_expanded_size = {"width": 1188.5, "height": 1151}
+assert picker._normalized_picker_expanded_size({"width": 1188.5, "height": 1151}) == default_expanded_size
+assert picker._normalized_picker_expanded_size({"width": 1188.5, "height": 1511}) == {"width": 1600, "height": 1511}
+user_expanded_size = {"width": 1840, "height": 1321}
 user_initial, preserved_expanded, user_migrated = picker._restored_picker_native_geometry(
     {
         "size": dict(user_expanded_size),
@@ -185,6 +207,10 @@ manifest = json.loads((ROOT / "griptape-nodes-library.json").read_text(encoding=
 picker_manifest = next(
     item for item in manifest["nodes"] if item["class_name"] == "HMBVideoPickerLibrary"
 )["metadata"]
+for options in (picker_manifest, picker_manifest["ui_options"]):
+    for key in ("width", "default_width", "preferred_width", "initial_width"):
+        assert options[key] == picker.PICKER_START_WIDTH
+    assert options["min_width"] == picker.PICKER_WIDGET_MIN_WIDTH
 for key in ("height", "default_height", "preferred_height", "initial_height"):
     assert picker_manifest[key] == picker.PICKER_COMPACT_NATIVE_HEIGHT
 assert picker_manifest["min_height"] == picker.PICKER_COMPACT_NATIVE_MIN_HEIGHT

@@ -524,10 +524,14 @@ def _pattern_material(marker):
 
     position = nodes.new("ShaderNodeNewGeometry")
     pattern = marker["pattern"]
-    if pattern == "direction_checker":
+    if pattern in {"direction_checker", "contrast_checker"}:
         checker = nodes.new("ShaderNodeTexChecker")
-        checker.inputs["Color1"].default_value = (1.0, 0.0, 1.0, 1.0)
-        checker.inputs["Color2"].default_value = (0.0, 1.0, 0.9, 1.0)
+        if pattern == "contrast_checker":
+            checker.inputs["Color1"].default_value = (1.0, 214 / 255, 0.0, 1.0)
+            checker.inputs["Color2"].default_value = (8 / 255, 24 / 255, 64 / 255, 1.0)
+        else:
+            checker.inputs["Color1"].default_value = (1.0, 0.0, 1.0, 1.0)
+            checker.inputs["Color2"].default_value = (0.0, 1.0, 0.9, 1.0)
         checker.inputs["Scale"].default_value = 4.0
         links.new(position.outputs["Position"], checker.inputs["Vector"])
         links.new(checker.outputs["Color"], emission.inputs["Color"])

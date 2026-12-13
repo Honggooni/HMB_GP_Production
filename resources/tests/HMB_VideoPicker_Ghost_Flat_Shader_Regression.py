@@ -28,9 +28,9 @@ runner._load_marker_catalog({
     "marker_catalog_path": str(catalog_path),
     "marker_catalog_version": catalog["version"],
 })
-assert len(runner.CHARACTER_MARKERS) == 10
-assert len(runner.BACKGROUND_MARKERS) == 11
-assert len(runner.MARKER_OPTIONS) == 21
+assert len(runner.CHARACTER_MARKERS) == 20
+assert len(runner.BACKGROUND_MARKERS) == 15
+assert len(runner.MARKER_OPTIONS) == 35
 assert runner.MARKER_COLORS["Cyan"] == (0.0, 217 / 255, 217 / 255)
 assert runner.MARKER_COLORS["Lavender"] == (184 / 255, 166 / 255, 217 / 255)
 assert runner.MARKER_COLORS["Teal"] == (0, 128 / 255, 128 / 255)
@@ -47,7 +47,8 @@ actor_rgb8 = {solid_rgb8[name] for name in runner.CHARACTER_MARKERS}
 ghost_rgb8 = {solid_rgb8[name] for name in runner.BACKGROUND_MARKERS if name in solid_rgb8}
 assert actor_rgb8.isdisjoint(ghost_rgb8), "Actor/Ghost categories share an RGB color"
 pattern_ids = set(runner.MARKER_PATTERN_IDS.values())
-assert len(pattern_ids) == 4
+assert len(pattern_ids) == 5
+assert len(ghost_rgb8) == 10
 assert set(solid_rgb8.values()).isdisjoint(pattern_ids), "Solid marker aliases a reserved Pattern ID"
 
 
@@ -184,7 +185,7 @@ for record in payload[len(actors):]:
     assert record["shading_profile"]["receives_shadows"] is False
 
 # Legacy catalogs embedded in existing jobs retain their original RGB/shaders.
-for version, actor_count, background_count in ((4, 7, 7), (5, 8, 8), (6, 10, 9)):
+for version, actor_count, background_count in ((4, 7, 7), (5, 8, 8), (6, 10, 9), (7, 10, 11)):
     legacy_path = Path(__file__).with_name("fixtures") / f"marker_catalog_v{version}.json"
     legacy_catalog = json.loads(legacy_path.read_text(encoding="utf-8"))
     runner._load_marker_catalog({"marker_catalog_path": str(legacy_path), "marker_catalog_version": version})
@@ -206,9 +207,9 @@ for version, actor_count, background_count in ((4, 7, 7), (5, 8, 8), (6, 10, 9))
 # Older retained engines wrote the then-current version into the job but used
 # the mutable installed palette path. Exercise those actual version pairs.
 paths = {version: Path(__file__).with_name('fixtures') / f'marker_catalog_v{version}.json'
-         for version in (4, 5, 6)}
-paths[7] = catalog_path
-for expected, installed in ((4, 5), (4, 6), (5, 6), (4, 7), (5, 7), (6, 7)):
+         for version in (4, 5, 6, 7)}
+paths[8] = catalog_path
+for expected, installed in ((old, new) for new in paths for old in paths if old < new):
     original = json.loads(paths[expected].read_text(encoding='utf-8'))
     active = runner._load_marker_catalog({'marker_catalog_version': expected, 'marker_catalog_path': str(paths[installed])})
     for group in ('character', 'background'):
@@ -226,7 +227,7 @@ for expected, installed in ((4, 5), (4, 6), (5, 6), (4, 7), (5, 7), (6, 7)):
 
 with TemporaryDirectory() as scratch:
     tested = TestCase()
-    for expected, installed in ((6, 5), (5, 4), (7, 6), (8, 7)):
+    for expected, installed in ((6, 5), (5, 4), (7, 6), (8, 7), (9, 8)):
         with tested.assertRaisesRegex(RuntimeError, f'expected {expected}, got {installed}'):
             runner._load_marker_catalog({'marker_catalog_version': expected, 'marker_catalog_path': str(paths[installed])})
     for group, name, field, replacement in (
@@ -237,7 +238,7 @@ with TemporaryDirectory() as scratch:
         next(row for row in changed[group] if row['name'] == name)[field] = replacement
         changed_path = Path(scratch) / 'changed.json'
         changed_path.write_text(json.dumps(changed), encoding='utf-8')
-        with tested.assertRaisesRegex(RuntimeError, 'expected 5, got 7'):
+        with tested.assertRaisesRegex(RuntimeError, 'expected 5, got 8'):
             runner._load_marker_catalog({'marker_catalog_version': 5, 'marker_catalog_path': str(changed_path)})
 
     pinned_job = {'marker_catalog_version': 5, 'marker_catalog_snapshot': json.loads(paths[5].read_text(encoding='utf-8'))}
@@ -254,4 +255,4 @@ with TemporaryDirectory() as scratch:
         with tested.assertRaisesRegex(RuntimeError, 'invalid RGB'):
             runner._load_marker_catalog(invalid_rgb)
 
-print("HMB VideoPicker Ghost flat shader: PASS (exact colors and shader assignment, v4-v7 job compatibility, changed RGB/IDs and downgrades rejected)")
+print("HMB VideoPicker Ghost flat shader: PASS (exact colors and shader assignment, v4-v8 job compatibility, changed RGB/IDs and downgrades rejected)")

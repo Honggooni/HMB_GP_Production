@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 
 from PIL import Image, ImageStat
 
@@ -28,6 +32,41 @@ def blender_binary():
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class BlenderPaletteGraphRegression(unittest.TestCase):
+    def test_palette_bindings_and_checker_nodes_without_blender(self):
+        bpy = MagicMock()
+        with patch.dict("sys.modules", {"bpy": bpy, "bpy_extras.object_utils": MagicMock(), "mathutils": MagicMock()}):
+            worker = runpy.run_path(str(WORKER))
+        catalog, markers = worker["_catalog"]({"marker_catalog_path": str(CATALOG)})
+        self.assertEqual(catalog["version"], 8)
+        self.assertEqual(len(markers), 35)
+        objects = {f"|obj{i}": SimpleNamespace(name=f"obj{i}", parent=None) for i in range(len(markers))}
+        rows = [{"full_dag_path": path, "color": color} for path, color in zip(objects, markers)]
+        bindings = worker["_bindings"]({"bindings": rows}, objects, markers)
+        self.assertEqual([item["color"] for item in bindings], list(markers))
+        checker_colors = {
+            "Direction Checker": ((1, 0, 1, 1), (0, 1, 0.9, 1)),
+            "Contrast Checker": ((1, 214 / 255, 0, 1), (8 / 255, 24 / 255, 64 / 255, 1)),
+        }
+        for item in bindings:
+            color = item["color"]
+            if item["kind"] != "solid" and color not in checker_colors:
+                continue
+            nodes = {}
+            tree = bpy.data.materials.new.return_value.node_tree
+            tree.nodes.new.side_effect = lambda kind: nodes.setdefault(kind, SimpleNamespace(
+                inputs=defaultdict(SimpleNamespace), outputs=defaultdict(SimpleNamespace)))
+            worker["_pattern_material"](item)
+            emission = nodes["ShaderNodeEmission"].inputs["Color"]
+            if color not in checker_colors:
+                self.assertEqual(emission.default_value, (*markers[color]["rgb"], 1.0))
+                continue
+            checker = nodes["ShaderNodeTexChecker"]
+            for i, expected in enumerate(checker_colors[color], 1):
+                self.assertEqual(checker.inputs[f"Color{i}"].default_value, expected)
+            tree.links.new.assert_called_with(checker.outputs["Color"], emission)
 
 
 class BlenderWorkerRegression(unittest.TestCase):
@@ -353,7 +392,7 @@ class BlenderWorkerRegression(unittest.TestCase):
             job, result, process = self._run_job(
                 directory, scene, "render", width=384, height=240,
                 apply_marker_shaders=True,
-                marker_catalog_version=7,
+                marker_catalog_version=8,
                 marker_catalog_snapshot=json.loads(CATALOG.read_text(encoding="utf-8")),
                 marker_catalog_path=str(V5_CATALOG),
                 bindings=[
@@ -384,7 +423,7 @@ class BlenderWorkerRegression(unittest.TestCase):
             self.assertEqual(markers["Teal"]["rgb"], [0.0, 128 / 255, 128 / 255])
             self.assertEqual(markers["Brown"]["rgb"], [139 / 255, 69 / 255, 19 / 255])
             self.assertEqual(markers["Olive"]["rgb"], [128 / 255, 128 / 255, 0.0])
-            self.assertEqual(sidecar["marker_catalog_version"], 7)
+            self.assertEqual(sidecar["marker_catalog_version"], 8)
             for folder, name in (("frames", "preview"), ("depth", "depth"), ("motion", "motion")):
                 for index in (0, 1):
                     frame = directory / "render" / folder / (name + ".{:06d}.png".format(index))
@@ -419,15 +458,16 @@ class BlenderWorkerRegression(unittest.TestCase):
                 shutil.copytree(directory / "snapshot", destination / "snapshot", dirs_exist_ok=True)
 
     def test_extended_solid_colors_survive_pattern_render_path(self):
-        pairs = [
-            (("Cyan", (0, 217, 217)), ("Lavender", (184, 166, 217))),
-            (("Dusty Plum", (147, 107, 168)), ("Sage", (120, 162, 143))),
+        cases = [
+            ("Sky Grid", ("Cyan", (0, 217, 217)), ("Lavender", (184, 166, 217))),
+            ("Sky Grid", ("Dusty Plum", (147, 107, 168)), ("Sage", (120, 162, 143))),
+            ("Contrast Checker", ("Azure", (0, 115, 255)), ("Peach", (255, 176, 143))),
         ]
-        for pair in pairs:
-            with self.subTest(pair=pair), tempfile.TemporaryDirectory(prefix="hmb-blender-palette-pattern-") as temporary:
-                self._check_palette_pair_with_pattern(Path(temporary), pair)
+        for pattern, *pair in cases:
+            with self.subTest(pair=pair, pattern=pattern), tempfile.TemporaryDirectory(prefix="hmb-blender-palette-pattern-") as temporary:
+                self._check_palette_pair_with_pattern(Path(temporary), pair, pattern)
 
-    def _check_palette_pair_with_pattern(self, directory, pair):
+    def _check_palette_pair_with_pattern(self, directory, pair, pattern):
         scene = self._make_scene(directory)
         job, result, process = self._run_job(
             directory, scene, "render", width=320, height=200,
@@ -435,7 +475,7 @@ class BlenderWorkerRegression(unittest.TestCase):
             bindings=[
                 {"full_dag_path": "|Cube", "color": pair[0][0], "enabled": True},
                 {"full_dag_path": "|PatternSky", "color": pair[1][0], "enabled": True},
-                {"full_dag_path": "|PatternFloor", "color": "Sky Grid", "enabled": True},
+                {"full_dag_path": "|PatternFloor", "color": pattern, "enabled": True},
             ],
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
@@ -448,6 +488,9 @@ class BlenderWorkerRegression(unittest.TestCase):
             for name, expected_rgb in pair:
                 matching = sum(max(abs(channel - expected) for channel, expected in zip(pixel, expected_rgb)) <= 2 for pixel in pixels)
                 self.assertGreater(matching, 100, name)
+            if pattern == "Contrast Checker":
+                for expected in ((8, 24, 64), (255, 214, 0)):
+                    self.assertGreater(sum(max(abs(c - e) for c, e in zip(pixel, expected)) <= 2 for pixel in pixels), 30)
 
     def test_job_palette_snapshot_survives_missing_file_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-job-palette-") as temporary:
@@ -497,7 +540,7 @@ class BlenderWorkerRegression(unittest.TestCase):
     def test_user_scissors_sample_remains_unchanged(self):
         sample = Path(os.environ.get(
             "HMB_BLEND_TEST_SCENE",
-            r"C:\Users\jh_ahn\Documents\Codex\2026-09-15\qm\outputs\scissors.blend",
+            Path.home() / "Documents/Codex/2026-09-15/qm/outputs/scissors.blend",
         ))
         if not sample.is_file():
             self.skipTest("User's read-only scissors.blend sample is not available.")

@@ -908,7 +908,8 @@ assert.deepEqual(
   "Every missing thumbnail must render exactly eight ordered leaves.",
 );
 assert.match(assetSource, /--leaf-angle:calc\(var\(--leaf-index\) \* 45deg\)/);
-assert.match(assetSource, /animation-delay:calc\(var\(--leaf-index\) \* \.125s\)/);
+assert.match(assetSource, /opacity:calc\(\.98 - var\(--leaf-index\) \* \.11\)/);
+assert.doesNotMatch(assetSource, /hmb-image-leaf-pulse|\.hmb-image-leaf-loader>i\{[^}]*animation:/);
 assert.match(
   assetSource,
   /\.hmb-image-leaf-loader\{[^}]*pointer-events:none/,
@@ -924,7 +925,7 @@ assert.match(
   /\.hmb-image-leaf-loader\{[^}]*display:block!important/,
   "The fixed-size leaf ring must not collapse as an inline span.",
 );
-assert.match(assetSource, /@media \(prefers-reduced-motion:reduce\)[\s\S]*?\.hmb-image-leaf-loader>i\{animation:none/);
+assert.match(assetSource, /@media \(prefers-reduced-motion:no-preference\)\{\.hmb-image-leaf-loader\{animation:hmb-image-leaf-turn 1s steps\(8,end\) infinite/);
 assert.doesNotMatch(assetSource, /@keyframes hmb-image-thumbnail-loading|background-position:120%/);
 
 // Exercise the real hidden bridge widget, not a hand-built request object.
@@ -2422,7 +2423,7 @@ assert.match(
   "Cleanup must discard ImageAsset revision baselines before workflow hydration.",
 );
 const shotMutationSource = installEventsSource.match(
-  /const commitShotMutation = \(mutate, paint = null\) => \{[\s\S]*?\n  \};\n  const paintActiveShotSelection/,
+  /const commitShotMutation = \(mutate, paint = null(?:, \{ activeShotOnly = false \} = \{\})?\) => \{[\s\S]*?\n  \};\n  const paintActiveShotSelection/,
 )?.[0] || "";
 assert.match(
   shotMutationSource,

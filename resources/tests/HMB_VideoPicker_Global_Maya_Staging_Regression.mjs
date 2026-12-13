@@ -30,47 +30,49 @@ const ready = {
   original_enabled: true, mask_enabled: true, depth_enabled: false, motion_guide_enabled: false,
 };
 
+// Legacy flat .ma metadata belongs to the Shot where it was loaded.
 let navigated = picker.hmbSwitchLocalPickerShot(ready, shotB);
-for (const key of ["scene_path", "scene_request_path", "scene_draft_path", "native_metadata", "native_read_ready", "selected_camera", "cameras", "outliner_nodes", "start_frame", "end_frame", "current_frame", "source_fps", "output_fps", "output_width", "output_height", "original_enabled", "mask_enabled", "depth_enabled", "motion_guide_enabled"]) {
-  assert.deepEqual(navigated[key], ready[key], `${key} is shared Maya staging, not selected media metadata.`);
-}
 assert.equal(navigated.active_picker_shot_uuid, shotB);
 assert.equal(navigated.preview_video_uid, "old-b");
 assert.equal(navigated.preview_frame, 9);
 assert.equal(navigated.slot_assignments.length, 1);
-assert.equal(navigated.slot_assignments[0].bindings[0].maya_uuid, "current-root");
-assert.deepEqual(navigated.slot_visibility, ready.slot_visibility);
-assert.equal(picker.pickerButtonAvailability(navigated).playblastEnabled, true, "READ once allows generation to a different Shot.");
+assert.deepEqual(navigated.slot_assignments[0].bindings, []);
+assert.deepEqual(navigated.slot_visibility[0].hidden_paths, []);
+assert.equal(navigated.scene_path, "");
+assert.deepEqual(navigated.native_metadata, {});
+assert.equal(picker.pickerButtonAvailability(navigated).playblastEnabled, false, "An old video is not a READ for this Shot.");
 assert.ok(navigated.picker_shots.every((row) => !Object.hasOwn(row, "authoring_context") && !Object.hasOwn(row, "scene_draft_path") && !Object.hasOwn(row, "current_frame")));
 
-// Reading a different source replaces the single input. Returning to A cannot
-// resurrect A's previous scene or infer old color bindings from A's media.
+// Reading another source on B must preserve A's authored state.
 navigated = { ...navigated, scene_path: "C:/maya/replacement.ma", scene_request_path: "C:/maya/replacement.ma", scene_draft_path: "C:/maya/replacement.ma", slot_assignments: [{ video_slot: 1, bindings: [] }], selected_color: "", slot_visibility: [{ video_slot: 1, hidden_paths: [] }] };
 const replaced = picker.hmbSwitchLocalPickerShot(navigated, shotA);
-assert.equal(replaced.scene_path, "C:/maya/replacement.ma");
-assert.deepEqual(replaced.slot_assignments, [{ video_slot: 1, bindings: [] }]);
-assert.deepEqual(replaced.slot_visibility, [{ video_slot: 1, hidden_paths: [] }]);
-assert.equal(replaced.selected_color, "");
-assert.equal(replaced.current_frame, 1024);
+for (const key of ["scene_path", "scene_request_path", "scene_draft_path", "native_metadata", "native_read_ready", "selected_camera", "cameras", "outliner_nodes", "start_frame", "end_frame", "current_frame", "source_fps", "output_fps", "output_width", "output_height", "original_enabled", "mask_enabled", "depth_enabled", "motion_guide_enabled"]) {
+  assert.deepEqual(replaced[key], ready[key], `${key} belongs to Shot A.`);
+}
+assert.equal(replaced.picker_scene_states[shotB].scene_path, "C:/maya/replacement.ma");
+assert.equal(replaced.slot_assignments[0].bindings[0].maya_uuid, "current-root");
+assert.deepEqual(replaced.slot_visibility, ready.slot_visibility);
+assert.equal(replaced.selected_color, "Green");
 assert.equal(replaced.preview_frame, 5);
 assert.deepEqual(replaced.videos.map((v) => v.video_uid), ["old-a", "old-b"]);
-assert.match(picker.hmbPickerGenerateCaption(replaced), /replacement\.ma → Shot 1/);
-const mayaLabels = new Map(["[data-picker-maya-frame-start]", "[data-picker-maya-frame-end]", "[data-picker-maya-fps]"].map((selector) => [selector, {}]));
-picker.hmbPatchPickerMayaSettingsMetadata({ querySelector(selector) { return mayaLabels.get(selector); } }, replaced);
-assert.equal(mayaLabels.get("[data-picker-maya-frame-start]").textContent, "1001");
-assert.equal(mayaLabels.get("[data-picker-maya-frame-end]").textContent, "1048");
-assert.equal(mayaLabels.get("[data-picker-maya-fps]").textContent, "24", "Maya settings cannot display the older clip's 12 fps.");
+assert.match(picker.hmbPickerGenerateCaption(replaced), /current\.ma → Shot 1/);
+const sceneInput = {};
+const sourcePanel = {querySelector(selector) { return selector === "#maya-scene-path" ? sceneInput : null; }};
+picker.hmbPatchPickerMayaSettingsMetadata(sourcePanel, replaced);
+assert.match(sceneInput.title, /1001 – 1048 · 24 FPS$/, "Source timing must not use the older clip's 12 fps.");
+picker.hmbPatchPickerMayaSettingsMetadata(sourcePanel, {...replaced, native_read_ready:false});
+assert.equal(sceneInput.title, "", "An unread scene must not retain the previous source timing.");
 
 // A user draft remains visible while its original staging echo is current.
 // A newer authoritative scene invalidates any old runtime-global cache.
 const draftContainer = {};
 picker.hmbRememberMayaSceneDraft(draftContainer, ready, "C:/maya/draft.ma");
 assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, ready), "C:/maya/draft.ma");
-assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, { ...ready, active_picker_shot_uuid: shotB }), "C:/maya/draft.ma");
-assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, replaced), "C:/maya/replacement.ma");
+assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, navigated), "C:/maya/replacement.ma");
+assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, replaced), "C:/maya/current.ma");
 assert.equal(draftContainer.__hmbMayaSceneDraftPath, undefined);
 draftContainer.__hmbMayaSceneDraftPath = "C:/maya/old.ma";
-assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, replaced), "C:/maya/replacement.ma");
+assert.equal(picker.hmbResolveMayaSceneDraftPath(draftContainer, replaced), "C:/maya/current.ma");
 
 // A legacy binary Maya scene belongs to the current Shot only. Existing
 // generated videos and preview cursors still belong to their own Shot rows.
@@ -128,10 +130,10 @@ for (const mode of ["compact", "expanded"]) {
 }
 for (let index = 0, state = whileRunning; index < 20; index += 1) {
   state = picker.hmbSwitchLocalPickerShot(state, index % 2 ? shotA : shotB);
-  assert.equal(state.scene_path, ready.scene_path);
-  assert.equal(state.current_frame, 1024);
+  assert.equal(state.scene_path, index % 2 ? ready.scene_path : "");
+  assert.equal(state.current_frame, index % 2 ? 1024 : 0);
   assert.equal(state.operation_picker_shot_uuid, shotA);
-  assert.equal(state.slot_assignments[0].bindings[0].maya_uuid, "current-root");
+  assert.equal(state.slot_assignments[0].bindings[0]?.maya_uuid, index % 2 ? "current-root" : undefined);
 }
 
 // A previous Shot's scalar Snapshot projection must not become synthetic
@@ -161,8 +163,8 @@ const anotherSnapshotShot = picker.hmbSwitchLocalPickerShot(withSnapshot, shotB)
 assert.equal(anotherSnapshotShot.active_snapshot_uid, "snapshot-b");
 assert.equal(anotherSnapshotShot.snapshot_path, snapshotB.path);
 assert.equal(anotherSnapshotShot.snapshot_frame, snapshotB.frame);
-assert.equal(anotherSnapshotShot.current_frame, ready.current_frame);
+assert.equal(anotherSnapshotShot.current_frame, 0, "An existing Shot B snapshot cannot inherit Shot A's scene frame.");
 assert.deepEqual(anotherSnapshotShot.snapshots.map((item) => [item.snapshot_uid, item.path]), [["snapshot-a", snapshotA.path], ["snapshot-b", snapshotB.path]]);
 const pendingSnapshot = picker.hmbSwitchLocalPickerShot({ ...withSnapshot, operation_kind: "render_snapshot", snapshot_request_frame: 1024 }, shotB);
 assert.equal(pendingSnapshot.snapshot_request_frame, 1024, "The captured render frame is independent of the displayed Snapshot frame.");
-console.log("PASS: legacy Maya staging, shot-owned binary scenes/reload, media ownership, stale drafts, in-flight navigation, and Snapshot projection.");
+console.log("PASS: shot-owned Maya staging, binary reload, media ownership, stale drafts, in-flight navigation, and Snapshot projection.");

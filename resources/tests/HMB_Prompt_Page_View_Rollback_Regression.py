@@ -129,7 +129,13 @@ class PromptPageViewRollback(unittest.TestCase):
         node, state = fixture()
         for name in ("_hmb_prompt_selector_projection", "_hmb_prompt_view_catalog_keys",
                      "_hmb_last_accepted_manual_rebind_pending"):
-            node.__dict__.pop(name, None)
+            # Older nodes stored these guards directly. Current nodes derive
+            # them from HMB_UI_STATE; simulate the same unindexed document.
+            if isinstance(getattr(type(node), name, None), property):
+                setattr(node, name, None)
+            else:
+                node.__dict__.pop(name, None)
+            self.assertIsNone(getattr(node, name, None))
         self.rejected(node, state)
         self.assertIsNone(node._hmb_prompt_selector_projection)
         self.assertIsNone(node._hmb_prompt_view_catalog_keys)

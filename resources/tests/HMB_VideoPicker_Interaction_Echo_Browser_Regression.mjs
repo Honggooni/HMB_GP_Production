@@ -598,7 +598,7 @@ try {
     assert.equal(backend.after,backend.before,'real backend updates must not use disposable echo shortcut');
     assertLatestViewport(result,'backend updates after Play ACK');
   },crossedEchoFixture());
-  await check('Generation progress stays in the log header while another video plays', async () => {
+  await check('Only the viewport shows playblast progress while another video plays', async () => {
     const value = fixture(true);
     // Record a short test preview entirely in this browser.
     // Separate blob URLs exercise switching between two distinct asset cards.
@@ -635,19 +635,27 @@ try {
       const headline = page.locator('#activity-progress');
       const logs = page.locator('#activity-log-view');
       const overlay = page.locator('.viewport-stage .picker-progress-overlay');
-      const toggle = page.getByRole('button', {name:'영상 위 표시'});
-      const stop = page.locator('#stop-playblast');
+      const percent = overlay.locator('[data-picker-progress-percent]');
+      const stop = page.locator('#run-video');
       assert.ok(await stop.isVisible());
-      const [generateBox,stopBox]=await Promise.all([page.locator('#run-video').boundingBox(),stop.boundingBox()]);
-      assert.ok(generateBox && stopBox && stopBox.x >= generateBox.x + generateBox.width - 1
-        && Math.abs((generateBox.y + generateBox.height / 2) - (stopBox.y + stopBox.height / 2)) <= 1,
-        'Stop stays to the right of Generate on the same row');
+      assert.equal(await page.locator('#stop-playblast, #activity-overlay-toggle').count(),0);
+      assert.equal(await stop.getAttribute('data-picker-action'),'generate');
       assert.equal(await stop.isEnabled(),false,'A request without an admitted job ID cannot be stopped');
+      assert.equal(await percent.textContent(),'12%','A measured stage renders on first mount');
       await publish({operation_id:'capture-3'});
       assert.equal(await stop.isEnabled(),true);
-      assert.equal(await toggle.getAttribute('aria-pressed'),'false');
-      assert.equal(await overlay.isVisible(),false);
-      assert.match(await headline.textContent(), /마스크.*12%/);
+      assert.equal(await stop.getAttribute('data-picker-action'),'stop');
+      assert.equal(await stop.getAttribute('data-picker-operation'),'capture-3');
+      assert.match(await stop.textContent(),/중지/);
+      assert.equal(await overlay.isVisible(),true);
+      assert.equal(await percent.textContent(),'12%');
+      assert.match(await overlay.textContent(), /마스크/);
+      assert.equal(await headline.textContent(),'');
+      assert.ok(await percent.evaluate(el => {
+        const stage=el.closest('.viewport-stage').getBoundingClientRect(), view=el.getBoundingClientRect();
+        return parseFloat(getComputedStyle(el).fontSize)>=50 && Math.abs(stage.left+stage.width/2-view.left-view.width/2)<2
+          && Math.abs(stage.top+stage.height/2-view.top-view.height/2)<stage.height*.12;
+      }));
       assert.equal(await logs.isVisible(), true);
       assert.match(await logs.textContent(), /Capture started/);
       assert.doesNotMatch(await logs.textContent(), /Worker frame detail/);
@@ -662,13 +670,9 @@ try {
         return media?.currentSrc === url && !media.paused && media.currentTime > 0;
       }, urls[1]);
       await page.evaluate(() => {
-        window.playerBeforeToggle = host.querySelector('#picker-video');
-        playerBeforeToggle.loop = true;
-        window.playTimeBeforeToggle = playerBeforeToggle.currentTime;
+        window.playerBeforeProgress = host.querySelector('#picker-video');
+        playerBeforeProgress.loop = true;
       });
-      await toggle.click();
-      assert.equal(await toggle.getAttribute('aria-pressed'),'true');
-      assert.equal(await overlay.textContent(),await headline.textContent());
       assert.equal(await overlay.isVisible(),true);
       assert.equal(await overlay.evaluate(el=>getComputedStyle(el).pointerEvents),'none');
       const observed = await page.evaluate(() => {
@@ -677,18 +681,15 @@ try {
         next.state_revision += 1;
         controller.update(props(next));
         return {headline:host.querySelector('#activity-progress').textContent,
-          same:host.querySelector('#picker-video') === media && window.playerBeforeToggle === media, stillPlaying:!media.paused,
+          same:host.querySelector('#picker-video') === media && window.playerBeforeProgress === media, stillPlaying:!media.paused,
           playheadRetained:media.currentTime >= before, fullscreenCount:host.querySelectorAll('.viewport-stage #activity-progress').length};
       });
-      assert.match(observed.headline,/마스크.*64%/);
+      assert.equal(observed.headline,'');
       assert.ok(observed.same && observed.stillPlaying && observed.playheadRetained);
       assert.equal(observed.fullscreenCount, 0);
       assert.match(await overlay.textContent(),/64%/);
-      await toggle.click();
-      assert.equal(await overlay.isVisible(),false);
-      assert.match(await headline.textContent(),/64%/);
-      assert.ok(await page.evaluate(()=>host.querySelector('#picker-video') === window.playerBeforeToggle && !window.playerBeforeToggle.paused));
-      await toggle.click();
+      assert.equal(await page.locator('.hmbvp').evaluate(el=>el.innerText.split('64%').length-1),1);
+      assert.ok(await page.evaluate(()=>host.querySelector('#picker-video') === window.playerBeforeProgress && !window.playerBeforeProgress.paused));
       async function publish(fields) {
         await page.evaluate(fields => {
           const next = {...structuredClone(window.live()), ...fields, state_writer:'python'};
@@ -696,22 +697,30 @@ try {
           controller.update(props(next));
         }, fields);
       }
+      await publish({operation_progress:{stage:'encoding',percent:0}});
+      assert.equal(await percent.textContent(),'0%');
       await publish({operation_progress:{stage:'encoding',percent:null}});
-      assert.match(await headline.textContent(), /인코딩/);
-      assert.doesNotMatch(await headline.textContent(), /%/);
+      assert.match(await overlay.textContent(), /인코딩/);
+      assert.doesNotMatch(await overlay.textContent(), /%/);
+      await publish({operation_progress:{stage:'encoding',percent:100}});
+      assert.match(await overlay.textContent(), /마무리/);
+      assert.doesNotMatch(await overlay.textContent(), /100%/);
       await publish({operation_progress:{stage:'finishing_stage',percent:null}});
-      assert.doesNotMatch(await headline.textContent(), /100%/);
+      assert.doesNotMatch(await overlay.textContent(), /100%/);
       await publish({status:'VIDEO_READY',operation_kind:'',operation_progress:{},operation_picker_shot_uuid:'',
         last_operation_seconds:15,operation_finished_at_ms:Date.now(),activity_log:[start,{...start,level:'SUCCESS',generation_event:'complete',message:'Capture complete'}]});
       assert.equal(await headline.textContent(),'작업 완료');
       assert.equal(await overlay.isVisible(),false);
       assert.match(await logs.textContent(),/SUCCESS.*Capture complete/);
-      assert.equal(await stop.isEnabled(),false,'The prior completed run cannot be cancelled');
+      assert.equal(await stop.getAttribute('data-picker-action'),'generate','The prior completed run cannot be cancelled');
+      assert.equal(await stop.getAttribute('data-picker-operation'),'');
       assert.match(await page.locator('#activity-elapsed').textContent(),/00:15/);
       assert.equal(await page.locator('#clear-activity-log').isEnabled(),true);
       await publish({operation_kind:'run_video',operation_id:'other-capture',status:'RUNNING',operation_finished_at_ms:0,
         operation_picker_shot_uuid:shots[0],operation_progress:{stage:'rendering_frames',percent:72}});
       assert.equal(await stop.isEnabled(),false,'Another Shot cannot be stopped here');
+      assert.equal(await stop.getAttribute('data-picker-action'),'generate');
+      assert.equal(await overlay.isVisible(),false);
       assert.equal(await headline.textContent(),'');
       assert.match(await page.locator('#activity-elapsed').textContent(),/00:00/);
       await publish({status:'READY',operation_kind:'',operation_id:'',operation_picker_shot_uuid:owner,
@@ -741,10 +750,11 @@ try {
         next.state_revision+=1;
         controller.update({...props(next),disabled:true});
       });
-      assert.match(await headline.textContent(),/17%/);
+      assert.equal(await percent.textContent(),'17%');
+      assert.equal(await headline.textContent(),'');
       assert.equal(await page.locator('#picker-video').evaluate((media,url)=>media.currentSrc===url&&!media.paused, urls[0]),true);
       const stopped = await page.evaluate(() => {
-        const button = host.querySelector('#stop-playblast');
+        const button = host.querySelector('#run-video[data-picker-action="stop"]');
         const player = host.querySelector('#picker-video');
         const before = player.currentTime;
         button.click();

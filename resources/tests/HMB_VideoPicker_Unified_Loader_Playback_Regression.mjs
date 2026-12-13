@@ -157,6 +157,93 @@ class FakeVideo {
   pause() { this.pauseCalls += 1; this.paused = true; }
 }
 
+// Frame callbacks track the presented frame. A seek, shot change, pause or
+// compact view must invalidate the old callback even if it was already queued.
+{
+  const video = new FakeVideo("/external/video-a.mp4");
+  video.setAttribute("data-video-uid", "video-a");
+  const pending = new Map();
+  let token = 0;
+  video.requestVideoFrameCallback = (cb) => { pending.set(++token, cb); return token; };
+  video.cancelVideoFrameCallback = (id) => pending.delete(id);
+  const field = { ownerDocument: { activeElement: null } };
+  const timedState = (uid) => {
+    const state = loaderState(uid);
+    for (const item of state.videos) {
+      item.frame_metadata = { fps: 24, start_frame: 101, end_frame: 148, frame_count: 48, has_maya_frame_range: true };
+    }
+    return state;
+  };
+  const seek = {}, frame = {}, time = {};
+  const elements = {
+    "#picker-video": video, "#video-seek": seek, "#video-frame-number": field,
+    "#frame-info-frame": frame, "#frame-info-time": time,
+  };
+  const container = {
+    __hmbVideoPickerExpanded: true,
+    querySelector(selector) { return elements[selector] || null; },
+    querySelectorAll() { return []; },
+  };
+  const controller = widget.hmbCreateVideoPickerMediaController(container, { state: timedState() });
+  const next = () => {
+    assert.equal(pending.size, 1);
+    const [[key, cb]] = pending;
+    pending.delete(key);
+    return cb;
+  };
+  assert.equal(controller.togglePlayback(), true);
+  video.dispatch("play");
+  video.dispatch("playing");
+  next()(0, { mediaTime: 0.5 });
+  assert.equal(frame.textContent, "113 / 148");
+  assert.equal(time.textContent, "00:00:00:12");
+  assert.equal(seek.value, "113");
+  assert.equal(field.value, "113");
+  video.dispatch("timeupdate");
+  assert.equal(field.value, "113");
+  field.ownerDocument.activeElement = field;
+  next()(0, { mediaTime: 1 });
+  assert.equal(field.value, "113");
+  assert.equal(seek.value, "125");
+  field.ownerDocument.activeElement = null;
+  const beforeSeek = next();
+  assert.equal(controller.seek(120), true);
+  beforeSeek(0, { mediaTime: 1.5 });
+  assert.equal(field.value, "120");
+  video.dispatch("seeked");
+  const beforeSwitch = next();
+  video.setAttribute("src", "/external/video-b.mp4");
+  video.setAttribute("data-video-uid", "video-b");
+  video.currentTime = 0;
+  controller.refresh(timedState("video-b"));
+  beforeSwitch(0, { mediaTime: 1.25 });
+  assert.equal(field.value, "101");
+  video.dispatch("playing");
+  next()(0, { mediaTime: 8 });
+  assert.equal(field.value, "148");
+  video.paused = true;
+  video.currentTime = 0.25;
+  video.dispatch("pause");
+  assert.equal(pending.size, 0);
+  assert.equal(field.value, "107");
+  video.paused = false;
+  video.dispatch("playing");
+  container.__hmbVideoPickerExpanded = false;
+  controller.refresh(timedState("video-b"));
+  assert.equal(pending.size, 0);
+  container.__hmbVideoPickerExpanded = true;
+  video.requestVideoFrameCallback = undefined;
+  controller.refresh(timedState("video-b"));
+  video.currentTime = 1.5;
+  video.dispatch("timeupdate");
+  assert.equal(field.value, "137");
+  video.requestVideoFrameCallback = (cb) => { pending.set(++token, cb); return token; };
+  video.dispatch("playing");
+  assert.equal(pending.size, 1);
+  controller.cleanup();
+  assert.equal(pending.size, 0);
+}
+
 // Compact Transport Pause must complete before any full Picker normalization or
 // host publication. DOM replacement is irrelevant: the retained player UID is
 // the media identity.

@@ -29,17 +29,30 @@ if str(_ROOT) not in sys.path:
 
 from _hmb_deletion_guard import hmb_binding_mutation
 
-from griptape.artifacts import ImageUrlArtifact
-from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterList, ParameterMode
-from griptape_nodes.exe_types.node_types import DataNode
-from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
-from griptape_nodes.files.file import File
-from griptape_nodes.traits.color_picker import ColorPicker
-from griptape_nodes.traits.options import Options
-from griptape_nodes.traits.widget import Widget
-from PIL import Image
+import _hmb_common as _hmb_runtime
 
-from _hmb_image_bash_render import render_scene
+_HAS_GRIPTAPE = _hmb_runtime.griptape_nodes_installed()
+if _HAS_GRIPTAPE:
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterList, ParameterMode
+    from griptape_nodes.exe_types.node_types import DataNode
+    from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
+    from griptape_nodes.files.file import File
+    from griptape_nodes.traits.color_picker import ColorPicker
+    from griptape_nodes.traits.options import Options
+    from griptape_nodes.traits.widget import Widget
+    from PIL import Image
+
+    from _hmb_image_bash_render import render_scene
+    _DIMENSION_MODES = {ParameterMode.INPUT, ParameterMode.PROPERTY, ParameterMode.OUTPUT}
+else:
+    DataNode = _hmb_runtime.GriptapeNodeUnavailable
+
+    def render_scene(*args: Any, **kwargs: Any) -> Any:
+        # Pillow is required only for rasterization, not scene reconciliation.
+        from _hmb_image_bash_render import render_scene as render
+        return render(*args, **kwargs)
+
 from _hmb_image_bash_state import sync_scene, scene_fingerprint, validate_png_bytes
 from _hmb_project import (
     PRODUCTION_PROJECTS_ROOT, local_original_preview_url, relocate_production_projects_path,
@@ -63,7 +76,6 @@ CANVAS_PRESETS = {
     "Instagram Portrait": (1080, 1350), "Twitter Landscape": (1600, 900),
     "Twitter Portrait": (1080, 1350), "Facebook Cover": (820, 312),
 }
-_DIMENSION_MODES = {ParameterMode.INPUT, ParameterMode.PROPERTY, ParameterMode.OUTPUT}
 _EMPTY_CANVAS = "data:image/svg+xml;base64," + base64.b64encode(
     b'<svg width="1920" height="1080" xmlns="http://www.w3.org/2000/svg"><rect width="1920" height="1080" fill="#fffffa"/></svg>'
 ).decode("ascii")
@@ -356,7 +368,10 @@ def _flatten(value: Any) -> list:
 
 def _bash_mapped_path(value: Any) -> str:
     """Retain the approved drive for originals without altering other SDK values."""
-    from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+    if _HAS_GRIPTAPE:
+        from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+    else:
+        from _hmb_project import strip_windows_long_path_prefix
 
     authored = str(value)
     mapped = relocate_production_projects_path(strip_windows_long_path_prefix(authored))
@@ -384,6 +399,8 @@ def _read_bytes(url: str) -> bytes:
         if ";base64" not in header:
             raise ValueError("Only base64 image data URLs are supported.")
         return base64.b64decode(encoded, validate=True)
+    if not _HAS_GRIPTAPE:
+        return _hmb_runtime.offline_local_path(url).read_bytes()
     file = File(_bash_mapped_path(url))
     if url.startswith(("http://localhost:", "https://localhost:")):
         from griptape_nodes.files.drivers.static_server_file_driver import StaticServerFileDriver
@@ -514,7 +531,9 @@ class HMBImageBash(DataNode):
         except (AttributeError, RuntimeError):
             # Older hosts can still prepare a source through the explicit selector.
             pass
-        self._publish_header()
+        # Griptape also builds an unregistered reference node for serialization.
+        # Neither constructor has a graph identity until registration completes.
+        self._publish_header(initializing=True)
 
     def _add_editor_parameters(self) -> None:
         with ParameterGroup(name="canvas_details", ui_options={"collapsed": True}) as details:
@@ -620,6 +639,8 @@ class HMBImageBash(DataNode):
         return token
 
     def _remote_bound_source(self, candidates: list[tuple[Any, dict]]) -> Any:
+        if not candidates:
+            return None
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
         from griptape_nodes.retained_mode.events.connection_events import ListConnectionsForNodeRequest
         result = GriptapeNodes.handle_request(ListConnectionsForNodeRequest(node_name=self.name,
@@ -706,13 +727,13 @@ class HMBImageBash(DataNode):
             "prepared_count": prepared, "error": error[:1024],
             "editor_snapshot_id": snapshot, "editor_commit": commit if isinstance(commit, str) else None}
 
-    def _publish_header(self) -> bool:
+    def _publish_header(self, *, initializing: bool = False) -> bool:
         if getattr(self, "_hmb_header_publishing", True):
             return False
         self._hmb_header_publishing = True
         try:
             sources = self._remote_sources()
-            bound = self._remote_bound_source(sources)
+            bound = None if initializing else self._remote_bound_source(sources)
             context = self.get_parameter_value("image_bash_context") or {}
             self._queue_saved_editor_readiness(context, sources, bound)
             preparation = self._editor_preparation(context, sources, bound)
@@ -2599,6 +2620,7 @@ class HMBImageBash(DataNode):
     def process(self) -> None:
         # A deliberate Run supersedes any queued Apply/restore/invalidation;
         # it performs the same current-input verification synchronously.
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         try:
             self._flush_pending_prepare()
             self._flush_pending_apply()

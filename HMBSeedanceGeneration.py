@@ -32,67 +32,84 @@ from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, closing, 
 from copy import copy, deepcopy
 from ctypes import wintypes
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, unquote, urlencode, urljoin, urlparse
 from uuid import UUID, uuid4
 
-import httpx
-from griptape.artifacts import ImageUrlArtifact
-from griptape.artifacts.video_url_artifact import VideoUrlArtifact
-try:
-    from griptape_nodes.drivers.storage.griptape_cloud_storage_driver import (
-        GriptapeCloudStorageDriver,
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import _hmb_common as _hmb_runtime
+
+_HAS_GRIPTAPE = _hmb_runtime.griptape_nodes_installed()
+if _HAS_GRIPTAPE:
+    import httpx
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape.artifacts.video_url_artifact import VideoUrlArtifact
+    try:
+        from griptape_nodes.drivers.storage.griptape_cloud_storage_driver import (
+            GriptapeCloudStorageDriver,
+        )
+    except ImportError:  # Optional transport for local reference media.
+        GriptapeCloudStorageDriver = None  # type: ignore[assignment,misc]
+    try:
+        from griptape_nodes.drivers.cloud_credentials import resolve_cloud_credential
+    except ImportError:  # Older Griptape hosts expose only GT_CLOUD_API_KEY.
+        resolve_cloud_credential = None  # type: ignore[assignment]
+    from griptape_nodes.exe_types.core_types import (
+        Parameter,
+        ParameterGroup,
+        ParameterList,
+        ParameterMode,
     )
-except ImportError:  # Optional transport for local reference media.
-    GriptapeCloudStorageDriver = None  # type: ignore[assignment,misc]
-try:
-    from griptape_nodes.drivers.cloud_credentials import resolve_cloud_credential
-except ImportError:  # Older Griptape hosts expose only GT_CLOUD_API_KEY.
-    resolve_cloud_credential = None  # type: ignore[assignment]
-from griptape_nodes.exe_types.core_types import (
-    Parameter,
-    ParameterGroup,
-    ParameterList,
-    ParameterMode,
-)
 
-try:
-    from griptape_nodes.exe_types.core_types import NodeMessageResult
-except ImportError:  # Compatibility for older hosts and lightweight test stubs.
-    @dataclass
-    class NodeMessageResult:  # type: ignore[no-redef]
-        success: bool
-        details: str
-        response: Any = None
-        altered_workflow_state: bool = True
+    try:
+        from griptape_nodes.exe_types.core_types import NodeMessageResult
+    except ImportError:  # Compatibility for older hosts and lightweight test stubs.
+        @dataclass
+        class NodeMessageResult:  # type: ignore[no-redef]
+            success: bool
+            details: str
+            response: Any = None
+            altered_workflow_state: bool = True
 
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
-from griptape_nodes.exe_types.param_components.project_file_parameter import (
-    ProjectFileParameter,
-)
-from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
-from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
-from griptape_nodes.exe_types.param_types.parameter_dict import ParameterDict
-from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
-from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
-from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
-from griptape_nodes.exe_types.param_types.parameter_video import ParameterVideo
-from griptape_nodes.files.file import File, FileLoadError
-from griptape_nodes.files.project_file import ProjectFileDestination
-from griptape_nodes.retained_mode.events.os_events import ExistingFilePolicy
-from griptape_nodes.retained_mode.events.project_events import MacroPath
-from griptape_nodes.retained_mode.file_metadata.sidecar_metadata import write_sidecar
-from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-from griptape_nodes.traits.options import Options
+    from griptape_nodes.exe_types.node_types import SuccessFailureNode
+    from griptape_nodes.exe_types.param_components.project_file_parameter import (
+        ProjectFileParameter,
+    )
+    from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
+    from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
+    from griptape_nodes.exe_types.param_types.parameter_dict import ParameterDict
+    from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
+    from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
+    from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
+    from griptape_nodes.exe_types.param_types.parameter_video import ParameterVideo
+    from griptape_nodes.files.file import File, FileLoadError
+    from griptape_nodes.files.project_file import ProjectFileDestination
+    from griptape_nodes.retained_mode.events.os_events import ExistingFilePolicy
+    from griptape_nodes.retained_mode.events.project_events import MacroPath
+    from griptape_nodes.retained_mode.file_metadata.sidecar_metadata import write_sidecar
+    from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+    from griptape_nodes.traits.options import Options
+    try:
+        from griptape_nodes.traits.widget import Widget
+    except Exception:  # Older Griptape Nodes builds keep the legacy selector alive.
+        Widget = None  # type: ignore[assignment]
+else:
+    SuccessFailureNode = _hmb_runtime.GriptapeNodeUnavailable
 
+_REFERENCE_FILE_ERRORS = (FileLoadError,) if _HAS_GRIPTAPE else (OSError,)
 _HMB_LEGACY_PROMPT_RECOVERY_METADATA = "hmb_legacy_prompt_recovery_v1"
 
 
 def _write_generation_sidecar(file_path: Path, metadata: Any, *, workflow: Any = None) -> None:
     """Use the installed host's sidecar API, without retrying a partial write."""
 
+    _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
     parameters = inspect.signature(write_sidecar).parameters
     context = {}
     if "engine" in parameters:
@@ -112,10 +129,15 @@ def _write_generation_sidecar(file_path: Path, metadata: Any, *, workflow: Any =
 
 
 def _generation_file(path: str | MacroPath, workflow: Any) -> File:
+    _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
     return File(path, workflow=workflow) if workflow is not None else File(path)
 
 
 def _generation_reference_path(value: str, workflow: Any = None) -> Path:
+    if not _HAS_GRIPTAPE:
+        if workflow is not None:
+            raise RuntimeError("워크플로 경로를 읽으려면 Griptape Nodes SDK가 필요합니다.")
+        return _hmb_runtime.offline_local_path(value)
     authored = relocate_production_projects_path(value)
     resolved = _generation_file(authored, workflow).resolve()
     return Path(relocate_production_projects_path(resolved))
@@ -141,15 +163,6 @@ async def _write_generation_png_stage(path: Path, content: bytes, workflow: Any 
         options["skip_metadata_injection"] = True
     return Path(await writer(content, **options))
 
-
-try:
-    from griptape_nodes.traits.widget import Widget
-except Exception:  # Older Griptape Nodes builds keep the legacy selector alive.
-    Widget = None  # type: ignore[assignment]
-
-_THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
 
 from _hmb_deletion_guard import hmb_binding_mutation
 from _hmb_video_tools import ResolvedVideoOutputDestination
@@ -779,7 +792,7 @@ ONLY_CGT_CUT_METADATA = "hmb_only_cgt_cut"
 ONLY_SHOT_NAME_METADATA = "hmb_only_shot_name"
 ONLY_SHOT_PROJECT_METADATA = "hmb_only_shot_project"
 KLING_BOUND_SHOT_PROJECT_METADATA = "hmb_kling_bound_shot_project"
-PRODUCTION_SHOT_CODE_REQUIRED = "영상을 생성할 때 샷 이름에 e000_s000 의 형식은 필수 입니다."
+PRODUCTION_SHOT_CODE_REQUIRED = "싱글컷은 e202s009c001__, 멀티컷은 e201_s003c002-s005c001__ 형식으로 입력하세요."
 PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED = "프로젝트 · 샷 선택을 눌러 CGT 샷을 선택하세요."
 PRODUCTION_BOUND_SHOT_CODE_REQUIRED = "ImageAsset Library에서 이 샷의 이름을 수정하세요. " + PRODUCTION_SHOT_CODE_REQUIRED
 PRODUCTION_SHOT_CATALOG_WAITING = "ImageAsset Library의 샷 연결이 확인된 후 생성할 수 있습니다."
@@ -1088,6 +1101,11 @@ def _production_shot_name(value: Any, *, allow_compact: bool = False) -> str:
     if not isinstance(value, str):
         return ""
     name = value.strip()
+    # A complete CGT single cut keeps its compact title, even when it is a
+    # child of a group. Also handle previously expanded production codes.
+    single = re.fullmatch(r"e([0-9]{3})_?s([0-9]{3})c([0-9]{3,})__", name, re.ASCII | re.IGNORECASE)
+    if single:
+        return f"e{single[1]}s{single[2]}c{single[3]}__" if _review._public_shot_name(name) == name else ""
     separator = "_?" if allow_compact else "_"
     match = re.match(rf"^[eE]([0-9]{{3}}){separator}[sS]([0-9]{{3}})(?![0-9])", name)
     if not match or re.search(r'[<>:"|*\x7f-\x9f\ud800-\udfff]|\.$', name) or _review._public_shot_name(name) != name:
@@ -1391,11 +1409,13 @@ def _draft_final_settled(state: dict[str, Any]) -> bool:
 
 class _SeedanceDraftOutputDestination:
     """A distinct no-overwrite video path for each explicit paid Draft action."""
-    _existing_file_policy = ExistingFilePolicy.FAIL
+    if _HAS_GRIPTAPE:
+        _existing_file_policy = ExistingFilePolicy.FAIL
     _append = False
     _create_parents = True
 
     def __init__(self, location: str) -> None:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         self.location = location
 
     def resolve(self) -> str:
@@ -3630,6 +3650,24 @@ class _AgentResultUnavailable(RuntimeError):
     """A handled upstream failure: do not submit a replacement render."""
 
 
+def prepare_seedance_request(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the Broker body from captured settings without executing or submitting."""
+    if params.get("resume_generation_id"):
+        raise ValueError("기존 작업을 재개할 때는 새 생성 요청을 만들 수 없습니다.")
+    return HMBSeedanceGeneration._assemble_seedance_payload(dict(params))
+
+
+def prepare_kling_request(params: Mapping[str, Any], *, private_destination: bool) -> dict[str, Any]:
+    """Prepare Standard Kling node inputs. Native validation and transport stay in Griptape."""
+    if private_destination is not False:
+        raise ValueError(KLING_4_REMOTE_REQUIRED)
+    if params.get("model_id") not in (KLING_4_MODEL_ID, MODEL_NAME_KLING_4):
+        raise ValueError("Kling 4.0 모델을 선택하세요.")
+    if params.get(KLING_4_RESUME) or params.get("resume_generation_id"):
+        raise ValueError("기존 작업을 재개할 때는 새 생성 요청을 만들 수 없습니다.")
+    return HMBSeedanceGeneration._prepare_kling_stock_values(dict(params), get_parameter=params.get)
+
+
 class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenerationMixin, KlingGenerationMixin):
     """Shared Video Generation node, including the existing Seedance execution path.
 
@@ -3703,6 +3741,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         ) = None
         self._hmb_last_saved_recovery_revision = 0
         self._hmb_recovery_journal_owner_id = ""
+        self._hmb_prompt_projection_syncing = False
         self._hmb_generation_started_monotonic: float | None = None
         self._hmb_generation_started_at_ms = 0
         self._hmb_generation_media_revision = 0
@@ -4117,6 +4156,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         )
         broker_url_kwargs: dict[str, Any] = {
             "name": BROKER_SERVER_URL_PARAMETER,
+            "hide_label": True,
             "default_value": _broker_display_server_url(),
             "tooltip": (
                 "Shared FN AI Broker address for every Generator on this Windows account. "
@@ -5360,7 +5400,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if previous != identity and _RECOVERY_JOURNAL_OWNERS.get(previous) is self:
                 _RECOVERY_JOURNAL_OWNERS.pop(previous, None)
             _RECOVERY_JOURNAL_OWNERS[identity] = self
-            self._hmb_recovery_journal_owner_id = identity
+            if previous != identity:
+                self._hmb_recovery_journal_owner_id = identity
         if changed:
             self.set_parameter_value(SEEDANCE_RECOVERY_PARAMETER, checkpoint, emit_change=False)
         return checkpoint
@@ -9143,9 +9184,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if param_name == list_name or parent_container_name == list_name:
                 authority.add(list_name)
 
+        # During initial_setup the loader owns the graph. Restore the saved
+        # list's local rows before it reconnects them, without querying edges.
         if param_name in _NATIVE_REFERENCE_LISTS and isinstance(value, (list, tuple)) and not bool(
             getattr(self, "_hmb_list_parent_syncing", False)
-        ) and not self._has_incoming_parameter_connection(param_name):
+        ) and (initial_setup or not self._has_incoming_parameter_connection(param_name)):
             container = self.get_parameter_by_name(param_name)
             if isinstance(container, ParameterList):
                 # ParameterList's public value is its ordered child sequence;
@@ -9854,6 +9897,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _create_broker_bridge(
         self, *, server_url: str | None = None,
     ) -> _HMBAIBrokerBridge:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         return _HMBAIBrokerBridge(server_url=server_url)
 
     def _get_broker_bridge(
@@ -13966,7 +14010,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             result["_hmb_only_restored_image_digests"] = restored_digests
         return result
 
-    def _validate_parameters(self, params: dict[str, Any]) -> None:
+    @classmethod
+    def _validate_parameters(cls, params: dict[str, Any]) -> None:
         poll_interval = params["poll_interval_seconds"]
         timeout = params["generation_timeout_seconds"]
         if not isinstance(poll_interval, int) or isinstance(poll_interval, bool):
@@ -13986,10 +14031,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             # Validate only the task ID and polling controls used by this path;
             # stale or incomplete TOS authoring settings must not make an
             # already-submitted result unrecoverable.
-            self._validate_task_id(resume_generation_id)
+            cls._validate_task_id(resume_generation_id)
             return
 
-        if self._validate_draft_parameters(params) == DRAFT_ACTION_FINAL:
+        if cls._validate_draft_parameters(params) == DRAFT_ACTION_FINAL:
             # Finalization sends no new prompt/media/input/duration/audio settings.
             return
 
@@ -14618,7 +14663,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
         try:
             path = _generation_reference_path(text)
-        except FileLoadError as exc:
+        except _REFERENCE_FILE_ERRORS as exc:
             raise ValueError(
                 f"Could not resolve {kind} reference in the active Griptape project: {text}"
             ) from exc
@@ -14732,7 +14777,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             # ``inputs\\shot\\playblast.mp4``. File.resolve() anchors those paths
             # to the active project workspace instead of the engine process cwd.
             path = _generation_reference_path(text)
-        except FileLoadError as exc:
+        except _REFERENCE_FILE_ERRORS as exc:
             raise ValueError(
                 f"Could not resolve {kind} reference in the active Griptape project: {text}"
             ) from exc
@@ -14788,15 +14833,21 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             ) from exc
 
     def _prepare_image_payload_reference(self, field: str, slot: int, value: Any, *, fit_seedance: bool = False) -> str:
+        return self._encode_image_payload_reference(self, field, slot, value, fit_seedance=fit_seedance)
+
+    @staticmethod
+    def _encode_image_payload_reference(
+        source: Any, field: str, slot: int, value: Any, *, fit_seedance: bool = False,
+    ) -> str:
         try:
-            reference = str(self._coerce_reference_value(value)).strip()
+            reference = str(source._coerce_reference_value(value)).strip()
             if not fit_seedance or reference.startswith(("asset://", "http://", "https://")):
-                return self._prepare_media_reference("image", value)
-            content, mime, name = self._read_image_for_cloud_upload(value, reference_ordinal=slot)
+                return source._prepare_media_reference("image", value)
+            content, mime, name = source._read_image_for_cloud_upload(value, reference_ordinal=slot)
             content, mime, _, _ = fit_validated_seedance_image_upload(content, mime, name, reference_ordinal=slot)
             return f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
         except (ValueError, OSError) as exc:
-            raise self._reference_intake_error(field, "image", slot, self._reference_display_filename(value), exc) from exc
+            raise source._reference_intake_error(field, "image", slot, source._reference_display_filename(value), exc) from exc
 
     @staticmethod
     def _get_optional_secret(name: str) -> str:
@@ -14827,6 +14878,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     @staticmethod
     def _resolve_gt_cloud_credential() -> str:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         secrets_manager = GriptapeNodes.SecretsManager()
         if callable(resolve_cloud_credential):
             try:
@@ -14847,6 +14899,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         return str(value or "").strip()
 
     def _create_gt_cloud_storage_driver(self) -> GriptapeCloudStorageDriver:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         if GriptapeCloudStorageDriver is None:
             raise RuntimeError("The optional Griptape Cloud storage driver is unavailable.")
         cloud_credential = self._resolve_gt_cloud_credential()
@@ -14989,7 +15042,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _resolve_local_video_path(value: str, *, workflow: Any = None) -> Path:
         try:
             path = _generation_reference_path(value, workflow)
-        except FileLoadError as exc:
+        except _REFERENCE_FILE_ERRORS as exc:
             raise LocalReferenceVideoError(
                 f"Could not resolve local reference video in the active project: {value}"
             ) from exc
@@ -15080,7 +15133,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
         try:
             path = _generation_reference_path(text)
-        except FileLoadError as exc:
+        except _REFERENCE_FILE_ERRORS as exc:
             raise ValueError(
                 "Could not resolve image reference in the active Griptape project: "
                 f"{text}"
@@ -15453,7 +15506,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return "PC에 미디어 검사 도구가 없습니다. 도구를 복구한 뒤 같은 파일로 다시 시도하세요."
         if isinstance(exc, subprocess.TimeoutExpired):
             return "PC에서 파일 검사 시간이 초과되었습니다. 파일을 로컬에 복사한 뒤 다시 시도하세요."
-        if isinstance(exc, (FileLoadError, FileNotFoundError, PermissionError)) or "does not exist" in str(exc):
+        if isinstance(exc, _REFERENCE_FILE_ERRORS + (FileNotFoundError, PermissionError)) or "does not exist" in str(exc):
             return "파일을 열 수 없습니다. 원본 파일의 위치와 읽기 권한을 확인한 뒤 다시 첨부하세요."
         if isinstance(exc, httpx.HTTPError) or isinstance(exc, ConnectionError):
             return "파일을 내려받지 못했습니다. 열 수 있는 원본 파일이나 새 다운로드 주소를 연결하세요."
@@ -15987,8 +16040,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         )
         return task
 
-    def _seedance_submission_prompt(self, params: dict[str, Any]) -> str:
-        submitted_prompt = self._compose_finish_look_prompt(
+    @classmethod
+    def _seedance_submission_prompt(cls, params: dict[str, Any]) -> str:
+        submitted_prompt = cls._compose_finish_look_prompt(
             params.get("prompt"),
             params.get("_hmb_finish_look_out"),
         )
@@ -16018,8 +16072,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                   "Preserve existing manually authored @audioN references and all original wording.")
         return submitted_prompt
 
-    def _public_creation_shot(self, params: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(self, _HMBWebRerenderExecution) or params.get("_hmb_generation_mode") != "shot":
+    @classmethod
+    def _public_creation_shot(cls, params: dict[str, Any]) -> dict[str, Any]:
+        if issubclass(cls, _HMBWebRerenderExecution) or params.get("_hmb_generation_mode") != "shot":
             return {}
         return _generation_submission_shot(params.get("_hmb_generation_origin"),
             production_shot_code=params.get("_hmb_production_shot_code", ""))
@@ -16034,11 +16089,23 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _build_broker_payload(self, params: dict[str, Any]) -> dict[str, Any]:
         """Map the HMB media contract to the FN AI Broker Seedance schema."""
         self._assert_operation_project_selection()
-        self._validate_parameters(params)
-        self._validate_broker_model(params.get("model_id"))
+        return self._assemble_seedance_payload(params, source=self)
+
+    @classmethod
+    def _assemble_seedance_payload(
+        cls, params: dict[str, Any], *, source: HMBSeedanceGeneration | None = None,
+    ) -> dict[str, Any]:
+        # The live adapter checks its active project above. Offline callers only
+        # supply captured inputs and the same type-level validation/encoding.
+        # Live Web/Draft adapters may customize the image reader on the instance.
+        prepare_image = (source._prepare_image_payload_reference if source is not None
+                         else partial(cls._encode_image_payload_reference, cls))
+        source = source if source is not None else cls
+        source._validate_parameters(params)
+        source._validate_broker_model(params.get("model_id"))
         if params.get("draft_action") == DRAFT_ACTION_FINAL:
-            source = _seedance_draft_source_value(params.get("_hmb_draft_source"))
-            resolved_project = (source if source.get("draft_job_id") == params["draft_job_id"] else resolve_project(params))
+            draft_source = _seedance_draft_source_value(params.get("_hmb_draft_source"))
+            resolved_project = (draft_source if draft_source.get("draft_job_id") == params["draft_job_id"] else resolve_project(params))
             project = {key: resolved_project[key] for key in ("project_id", "project_name")}
             params["_hmb_draft_project"] = dict(project)
             payload = {"provider": "volcengine_ark", "model": SEEDANCE_2_5_MODEL_ID,
@@ -16046,7 +16113,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if params.get("_hmb_stock_draft_output") is True:
                 payload.update(watermark=bool(params.get("watermark")), return_last_frame=params["return_last_frame"])
             return payload
-        submitted_prompt = self._seedance_submission_prompt(params)
+        submitted_prompt = source._seedance_submission_prompt(params)
         broker_resolution = params["resolution"]
         task = str(params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO)
         input_mode = TASK_INPUT_MODES[task]
@@ -16066,12 +16133,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             "content_filter": True,
             "execution_expires_after": params["execution_expires_after"],
         }
-        if not isinstance(self, _HMBWebRerenderExecution):
+        if not isinstance(source, _HMBWebRerenderExecution):
             captured_mode = params.get("_hmb_generation_mode")
             if type(captured_mode) is str and captured_mode in {"only", "shot"}:
                 payload[GENERATION_MODE_METADATA_FIELD] = captured_mode
                 payload[GENERATION_TASK_METADATA_FIELD] = task
-                captured_shot = self._public_creation_shot(params)
+                captured_shot = source._public_creation_shot(params)
                 if captured_mode == "only" and task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}:
                     captured_shot = _only_review_shot(params.get("_hmb_production_shot_code"))
                 if captured_shot:
@@ -16079,7 +16146,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         project = resolve_project(params)
         payload.update({key: project[key] for key in ("project_id", "project_name")})
         selection = params.get("_hmb_imageasset_project_selection")
-        if not isinstance(self, _HMBWebRerenderExecution) and isinstance(selection, dict):
+        if not isinstance(source, _HMBWebRerenderExecution) and isinstance(selection, dict):
             if (selection.get("schema") not in (PROJECT_SELECTION_SCHEMA, ONLY_PROJECT_SELECTION_SCHEMA)
                     or selection.get("project") != {key: project[key] for key in ("project_id", "project_name")}):
                 raise ValueError("The captured ImageAsset project does not match the generation request.")
@@ -16114,12 +16181,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 ("video_urls", "video", list(params["video_references"])),
                 ("audio_urls", "audio", list(params["reference_audio"])),
             )
-        self._preflight_broker_media_size(payload, reference_fields)
+        source._preflight_broker_media_size(payload, reference_fields)
         for field, kind, values in reference_fields:
             payload[field] = [
-                self._prepare_image_payload_reference(field, slot, value,
+                prepare_image(field, slot, value,
                     fit_seedance=params["model_id"] == SEEDANCE_2_5_MODEL_ID)
-                if kind == "image" else self._prepare_media_reference(kind, value)
+                if kind == "image" else source._prepare_media_reference(kind, value)
                 for slot, value in enumerate(values, 1)
             ]
         payload = {
@@ -19538,6 +19605,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         await self.engine.event_manager.aput_event(self.execution_event(AlterElementEvent(element_details=details)))
 
     async def aprocess(self) -> None:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         if not self._runtime_node_is_live(require_registered=True):
             return
         with self._generation_refresh_lock:
@@ -20372,6 +20440,7 @@ class _HMBWebRerenderExecution(HMBSeedanceGeneration):
 
     @classmethod
     def read_view(cls, owner: HMBSeedanceGeneration) -> Any:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         view = object.__new__(cls)
         view.__dict__.update(owner.__dict__)
         view._web_owner = owner

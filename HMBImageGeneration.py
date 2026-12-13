@@ -21,51 +21,58 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-from griptape.artifacts import ImageUrlArtifact
-from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterList, ParameterMode
-try:
-    from griptape_nodes.exe_types.core_types import NodeMessageResult
-except ImportError:  # Older supported hosts predate the native button result.
-    @dataclass
-    class NodeMessageResult:
-        success: bool
-        details: str
-        response: Any = None
-        altered_workflow_state: bool = True
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
-from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
-from griptape_nodes.exe_types.param_components.execution_status_component import ExecutionStatusComponent
-from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
-from griptape_nodes.exe_types.param_types.parameter_dict import ParameterDict
-from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
-from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
-from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
-from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
-from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
-from griptape_nodes.files.file import File
-from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
-from griptape_nodes.traits.options import Options
-try:
-    from griptape_nodes.traits.widget import Widget
-except ImportError:
-    Widget = None
+import _hmb_common as _hmb_runtime
+
+_HAS_GRIPTAPE = _hmb_runtime.griptape_nodes_installed()
+if _HAS_GRIPTAPE:
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterList, ParameterMode
+    try:
+        from griptape_nodes.exe_types.core_types import NodeMessageResult
+    except ImportError:  # Older supported hosts predate the native button result.
+        @dataclass
+        class NodeMessageResult:
+            success: bool
+            details: str
+            response: Any = None
+            altered_workflow_state: bool = True
+    from griptape_nodes.exe_types.node_types import SuccessFailureNode
+    from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
+    from griptape_nodes.exe_types.param_components.execution_status_component import ExecutionStatusComponent
+    from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
+    from griptape_nodes.exe_types.param_types.parameter_dict import ParameterDict
+    from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
+    from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
+    from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
+    from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
+    from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
+    from griptape_nodes.files.file import File
+    from griptape_nodes.files.path_utils import strip_windows_long_path_prefix
+    from griptape_nodes.traits.options import Options
+    try:
+        from griptape_nodes.traits.widget import Widget
+    except ImportError:
+        Widget = None
+    from _hmb_node_controls import create_image_canvas_loader
+    from _hmb_image_generation import ImageGenerationBroker
+    _PARAM_MODES = {ParameterMode.INPUT, ParameterMode.PROPERTY}
+else:
+    SuccessFailureNode = _hmb_runtime.GriptapeNodeUnavailable
 
 import _hmb_broker_config as broker_config
 from _hmb_image_generation import (
-    ImageGenerationBroker, ImageGenerationError, JOB_FAILURE_STATUSES,
+    ImageGenerationError, JOB_FAILURE_STATUSES,
     JOB_PENDING_STATUSES, prepare_invocation, validate_saved_result,
     BUILTIN_IMAGE_MODEL_PROFILES, CAPABILITIES_SCHEMA, model_defaults, parse_capabilities,
     serialize_option_schema, serialize_option_spec,
     GOOGLE_NATIVE_CONTRACT, NANO_BANANA_21_ID, NANO_BANANA_3_ID, image_job_failure_message,
 )
-from _hmb_node_controls import create_image_canvas_loader
 from _hmb_project import local_original_preview_url, relocate_production_projects_path, resolve_project_drive_path
 
 logger = logging.getLogger(__name__)
 _CHECKPOINT_SCHEMA = "hmb-personal-image-checkpoint-v1"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 _UNFINISHED = JOB_PENDING_STATUSES | {"submitting", "submission_unknown", "interrupted"}
-_PARAM_MODES = {ParameterMode.INPUT, ParameterMode.PROPERTY}
 _MODEL_SETTINGS_SCHEMA = "hmb-image-model-settings-v1"
 _CORE_SETTINGS = ("task", "ratio", "image_size", "output_format")
 _BUILTIN_PROFILES = {item.provider + "/" + item.model_id: item for item in BUILTIN_IMAGE_MODEL_PROFILES}
@@ -167,7 +174,7 @@ class HMBImageGeneration(SuccessFailureNode):
         self._gallery_revision = 0
 
         header_traits = {Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production")} if Widget is not None else set()
-        self.add_parameter(ParameterString(name=_IMAGE_UI, default_value='{"busy":false,"revision":0}',
+        self.add_parameter(ParameterString(name=_IMAGE_UI, hide_label=True, default_value='{"busy":false,"revision":0}',
             settable=False, serializable=False, allowed_modes={ParameterMode.PROPERTY},
             traits=header_traits, ui_options={"display_name": "", "hide_label": True,
                 "hide_handles": True, "is_full_width": True,
@@ -225,7 +232,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 "hide_handles": False, "hmb_blue_image_output": True},
             tooltip="Original image selected in the gallery."))
         if Widget is not None:
-            self.add_parameter(ParameterString(name=_IMAGE_GALLERY,
+            self.add_parameter(ParameterString(name=_IMAGE_GALLERY, hide_label=True,
                 # The SDK compares element defaults to a fresh node even when
                 # the parameter value itself is excluded from serialization.
                 default_value=self._gallery_value(active_job_count=0, include_runtime=False), serializable=False,
@@ -1619,6 +1626,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 self._complete_success(details)
 
     async def aprocess(self) -> None:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         await self._execute("run")
 
     async def _execute(self, action: str) -> None:

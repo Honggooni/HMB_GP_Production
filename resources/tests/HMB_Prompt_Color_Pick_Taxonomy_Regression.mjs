@@ -3,9 +3,9 @@ import fs from "node:fs";
 
 import * as prompt from "../../widgets/HMBPromptLibraryScopedBindingWidget.js";
 
-const actor = ["Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown"];
-const ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"];
-const patterns = ["Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern"];
+const actor = ["Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown", "Scarlet", "Amber", "Lime", "Jade", "Azure", "Indigo", "Fuchsia", "Rose", "Maroon", "Navy"];
+const ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage", "Powder Blue", "Peach", "Slate"];
+const patterns = ["Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker"];
 const object = [...ghost, ...patterns];
 const all = [...actor, ...object];
 const catalog = JSON.parse(fs.readFileSync(

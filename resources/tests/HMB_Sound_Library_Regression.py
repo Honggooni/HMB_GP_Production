@@ -873,17 +873,19 @@ class SoundNodeRegression(SoundLibraryRegression):
 
     def test_native_initial_geometry_preserves_saved_custom_size(self):
         from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
-        self.assertEqual(self.node.metadata["size"],{"width":1470,"height":710})
+        self.assertEqual(self.node.metadata["size"],{"width":1600,"height":710})
         widget_options = self.node.get_parameter_by_name(target.UI).ui_options
-        self.assertEqual((widget_options["width"], widget_options["height"]), (1430, 620))
-        custom={"width":1035,"height":845}
-        result=self.engine.handle_request(CreateNodeRequest(node_type="HMBSoundLibrary",node_name="Custom sized sound",
-            specific_library_name="HMB_GP_Production",initial_setup=True,metadata={"size":custom}))
-        self.assertTrue(result.succeeded(),str(result.result_details))
-        node=self.engine.node_manager.get_node_by_name(result.node_name)
-        self.assertEqual(node.metadata["size"],custom)
-        node.set_parameter_value(target.UI,copy.deepcopy(self.node._state_sound),initial_setup=True)
-        self.assertEqual(node.metadata["size"],custom)
+        self.assertEqual((widget_options["width"], widget_options["height"]), (1560, 620))
+        for width, height in ((1035, 845), (1470, 710)):
+            with self.subTest(saved_width=width):
+                custom={"width":width,"height":height}
+                result=self.engine.handle_request(CreateNodeRequest(node_type="HMBSoundLibrary",node_name=f"Saved sound {width}",
+                    specific_library_name="HMB_GP_Production",initial_setup=True,metadata={"size":custom}))
+                self.assertTrue(result.succeeded(),str(result.result_details))
+                node=self.engine.node_manager.get_node_by_name(result.node_name)
+                self.assertEqual(node.metadata["size"],{"width":width,"height":height})
+                node.set_parameter_value(target.UI,copy.deepcopy(self.node._state_sound),initial_setup=True)
+                self.assertEqual(node.metadata["size"],{"width":width,"height":height})
 
     def test_native_saved_sixtyfour_offline_sources_never_probe_on_hydration(self):
         root=Path(r"\\offline.invalid\share\showA\Ai_Ct_audio")

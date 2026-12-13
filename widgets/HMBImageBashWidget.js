@@ -85,7 +85,15 @@ export function hmbRenderImageBashHeader(input = {}) {
 .hmb-image-bash-header__remote{flex:0 0 auto;color:#a7b3c6;font-size:8px;font-weight:850;letter-spacing:.08em}
 .react-flow__edge[${IMAGE_EDGE}="true"] .react-flow__edge-path{stroke:#ef4444!important}
 .react-flow__edge[${CONTEXT_EDGE}="true"]{display:none!important}
-@container(max-width:520px){.hmb-image-bash-header__row{gap:7px;padding:8px}.hmb-image-bash-header__source{flex-basis:140px;width:140px}.hmb-image-bash-header__count{padding:5px}.hmb-image-bash-header__identity{min-width:95px}.hmb-image-bash-header__title{font-size:12px}.hmb-image-bash-header__mark{display:none}}
+.hmb-image-bash-header{container-type:inline-size}
+@container(max-width:520px){
+  .hmb-image-bash-header__row{gap:7px;padding:8px}
+  .hmb-image-bash-header__source{flex:0 1 152px;width:152px;padding:0 18px 0 6px}
+  .hmb-image-bash-header__count{padding:5px}
+  .hmb-image-bash-header__identity{min-width:0}
+  .hmb-image-bash-header__title{font-size:12px;overflow:hidden;text-overflow:ellipsis}
+  .hmb-image-bash-header__mark{display:none}
+}
 .hmb-image-bash-header [data-hmb-native-identity],.hmb-image-bash-header [data-hmb-native-actions]{display:none;min-width:0}
 .hmb-image-bash-header[data-hmb-native-header=active]{border:0;border-radius:0;overflow:visible}
 .hmb-image-bash-header[data-hmb-native-header=active] :is(.hmb-image-bash-header__mark,.hmb-image-bash-header__title){display:none}
@@ -144,6 +152,28 @@ function visibleCarrier(container) {
 // One observer per visible graph, not one observer per source or frame. It
 // watches topology/workspace membership only; ordinary shot/input/thumbnail
 // updates must never trigger a source refresh or re-read the scene.
+function bashSourceMembership(container) {
+  const layer = container.closest?.(".react-flow__node")?.parentElement;
+  const members = new Map();
+  if (!layer) return members;
+  for (const marker of layer.querySelectorAll('[data-hmb-native-node-type="HMBImageAssetLibrary"],[data-image-bash-panel]')) {
+    const owner = marker.closest(".react-flow__node[data-id]");
+    if (!owner || owner.parentElement !== layer) continue;
+    if (!members.has(owner)) members.set(owner, new Set(["node:" + owner.getAttribute("data-id")]));
+    members.get(owner).add(marker.hasAttribute("data-image-bash-panel")
+      ? "panel:" + marker.getAttribute("data-image-bash-panel") : "asset");
+  }
+  return members;
+}
+function sameBashSources(a, b) {
+  if (!a || a.size !== b.size) return false;
+  for (const [owner, keys] of a) {
+    const next = b.get(owner);
+    if (!next || next.size !== keys.size) return false;
+    for (const key of keys) if (!next.has(key)) return false;
+  }
+  return true;
+}
 function watchTopology(container, notify) {
   const node = container.closest?.(".react-flow__node"), layer = node?.parentElement;
   const win = container.ownerDocument?.defaultView;
@@ -330,6 +360,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
   let pending = false, refreshPending = false, message = "", epoch = 0, lastOptions = "";
   let initialRefreshAttempted = false, initialRefreshFrame = null, focusRefreshFrame = null;
   let topologyRefreshNeeded = false, topologyRefreshFrame = null;
+  let lastRefreshSources = null;
   const win = container.ownerDocument?.defaultView;
   const ownedStyles = new Map(), hadNoDrag = container.classList?.contains("nodrag");
   for (const [name, value] of [["height", "64px"], ["min-height", "64px"], ["max-height", "64px"],
@@ -391,6 +422,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     const finish = error => {
       if (disposed || epoch !== ticket) return;
       pending = false; refreshPending = false; message = error ? `연결 요청 실패: ${String(error?.message || error)}` : "";
+      if (background && error) lastRefreshSources = null;
       sync(); scheduleTopologyRefresh();
     };
     try {
@@ -404,14 +436,24 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     if (select.value && !source) { sync(); return; }
     dispatch(source ? "bind" : "unbind", source || state.sources.find(row => row.id === state.bound_source));
   };
-  const reload = () => dispatch("refresh", state.sources.find(row => row.id === state.bound_source));
+  const reload = (topologyOnly = false) => {
+    if (disabled() || refreshPending || typeof latestProps.onChange !== "function") return;
+    // A marker can disappear and return between the observer and the next
+    // animation frame. Keep true replacement nodes distinct even with the
+    // same display name. Focus refreshes still explicitly re-read metadata.
+    const sources = bashSourceMembership(container);
+    if (topologyOnly && sameBashSources(lastRefreshSources, sources)) return;
+    lastRefreshSources = sources;
+    initialRefreshAttempted = true;
+    dispatch("refresh", state.sources.find(row => row.id === state.bound_source));
+  };
   const retryInputs = event => {event.preventDefault();event.stopPropagation();dispatch("retry_inputs",state.sources.find(row=>row.id===state.bound_source));};
   const scheduleTopologyRefresh = () => {
     if (disposed || !topologyRefreshNeeded || topologyRefreshFrame !== null || refreshPending || disabled()) return;
     topologyRefreshFrame = win.requestAnimationFrame(() => {
       topologyRefreshFrame = null;
       if (disposed || !topologyRefreshNeeded || refreshPending || disabled() || !visibleCarrier(container)) return;
-      topologyRefreshNeeded = false; reload();
+      topologyRefreshNeeded = false; reload(true);
     });
   };
   const releaseTopology = watchTopology(container, () => { topologyRefreshNeeded = true; scheduleTopologyRefresh(); });
@@ -456,7 +498,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
       initialRefreshFrame = null;
       if(focusRefreshFrame !== null) win.cancelAnimationFrame(focusRefreshFrame);
       if(topologyRefreshFrame !== null) win.cancelAnimationFrame(topologyRefreshFrame);
-      topologyRefreshFrame = null; topologyRefreshNeeded = false;
+      topologyRefreshFrame = null; topologyRefreshNeeded = false; lastRefreshSources = null;
       select.removeEventListener("change", change); select.removeEventListener("focus", scheduleFocusRefresh); select.removeEventListener("pointerdown", scheduleFocusRefresh);
       retry.removeEventListener("click",retryInputs);
       container.removeEventListener("hmb-color-lut-header-state", nativeState);
@@ -1029,6 +1071,82 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   };
   container.__hmbNativeStockSafety = state;
   return state.proxy;
+}
+// A host owns one empty DOM slot per field. No canvas, global bus or SDK is
+// required. Values keep their native JSON/object representation, including
+// false, zero and explicit clears. Only the host can advance its own sequence.
+export function attachHmbPanel(mount, container, options) {
+  const {id, field, emit, signal} = options;
+  if (!container?.replaceChildren || typeof mount !== "function" || typeof emit !== "function"
+      || typeof id !== "string" || !id.trim() || typeof field !== "string" || !field.trim()) {
+    throw new TypeError("패널 위치, 노드 ID, 입력 항목 및 이벤트 함수를 확인하세요.");
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error("이미 닫힌 패널입니다.");
+  const key = Symbol.for("hmb.panel.owner.v1");
+  container[key]?.dispose();
+  let active = true, handle, sequence = -1, pending = false;
+  const send = kind => (...args) => {
+    if (active && container[key] === panel) return emit({id, field, kind, value:args[0], args});
+  };
+  let props = {
+    nodeName:id, parameterName:field, value:options.value, ui_options:options.options ?? {},
+    disabled:!!options.disabled, onChange:send("change"), onCommand:send("command"),
+  };
+  function release(h) {
+    if (typeof h === "function") h();
+    else h?.cleanup?.();
+  }
+  const panel = {
+    update(event) {
+      if (!active || !event || container[key] !== panel || event.id !== id || event.field !== field) return false;
+      if (event.sequence !== undefined &&
+          (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence)) return false;
+      if (!["value", "disabled", "options"].some(k => Object.hasOwn(event, k))) return false;
+      const next = {...props};
+      if (Object.hasOwn(event, "value")) next.value = event.value;
+      if (Object.hasOwn(event, "disabled")) next.disabled = !!event.disabled;
+      if (Object.hasOwn(event, "options")) next.ui_options = event.options ?? {};
+      const prior = sequence, before = props;
+      if (event.sequence !== undefined) sequence = event.sequence;
+      props = next;
+      try {
+        if (handle) handle.update({...next});
+        else pending = true; // A host may echo an initial refresh synchronously.
+      } catch (error) {
+        if (props === next) { sequence = prior; props = before; }
+        throw error;
+      }
+      return true;
+    },
+    dispose() {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", panel.dispose);
+      try { release(handle); }
+      finally {
+        handle = null;
+        if (container[key] === panel) {
+          delete container[key];
+          container.replaceChildren();
+        }
+      }
+    },
+  };
+  container[key] = panel;
+  try {
+    signal?.addEventListener("abort", panel.dispose, {once:true});
+    handle = mount(container, {...props});
+    if (!active) release(handle);
+    else if (typeof handle?.update !== "function") throw new TypeError("패널 갱신 함수를 찾지 못했습니다.");
+    else if (pending) handle.update({...props});
+    return panel;
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+}
+export function mountHmbPanel(container, options) {
+  return attachHmbPanel(HMBImageBashWidget, container, options);
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 

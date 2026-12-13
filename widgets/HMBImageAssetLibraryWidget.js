@@ -92,14 +92,14 @@ function openProjectFolderCards(container, state, options) {
   const select = find("project"), closeButton = find("close"), add = find("add"), remove = find("remove"), done = find("done");
   find("title").textContent = label("프로젝트 Add", "Project Add");
   find("project-label").textContent = label("프로젝트", "Project");
-  find("heading").textContent = sound ? label("추가한 폴더", "Added folders") : label("프로젝트 폴더", "Project folders");
+  find("heading").textContent = label("프로젝트 폴더", "Project folders");
   add.textContent = label("추가", "Add"); remove.textContent = label("삭제", "Remove");
   if (done) done.textContent = label("완료", "Done");
   closeButton.setAttribute("aria-label", label("닫기", "Close"));
   let project = memory.pending?.project_uid || memory.project, disposed = false, confirmRequest = "";
   const notice = text => { find("status").textContent = text || ""; };
   const profile = () => memory.profiles.get(project);
-  const selectedId = () => memory.selections.get(project) || "";
+  const selectedId = () => memory.selections.get(project) || (sound && project ? profile()?.selected_site_id || "hq" : "");
   const writeId = () => profile()?.write_site_id || "hq";
   function useSnapshot(snapshot) {
     // The editor may publish the local project catalog after the dialog opens.
@@ -107,7 +107,8 @@ function openProjectFolderCards(container, state, options) {
     const next = new Map();
     for (const row of [...available, {project_uid:snapshot.project_uid, project_id:snapshot.project_id, path:snapshot.project_root}]) {
       const id = String(row.project_uid || (row.project_id === snapshot.project_id && snapshot.project_uid) || row.project_id || "");
-      const path = String(row.path || row.project_root || "");
+      const path = String((sound && row.project_root) || row.path || row.project_root || "");
+      if (sound && leaf(path).toLowerCase() !== "ai_ct_audio") continue;
       if (id && path && !next.has(id)) next.set(id, {path,name:row.name || row.project_id || leaf(path)});
     }
     const changed = next.size !== projects.size || [...next].some(([id, row]) => {
@@ -128,9 +129,11 @@ function openProjectFolderCards(container, state, options) {
   function paint() {
     const grid = find("cards"); grid.replaceChildren();
     const links = profile()?.links || [];
-    const folders = !sound && project ? [
+    // The project root is a built-in card, never a removable external link.
+    const base = projects.get(project)?.path || "";
+    const folders = base ? [
       ...links,
-      {id: "hq", label: "Ai_Ct_image", root: projects.get(project)?.path || ""},
+      {id: "hq", label: sound ? leaf(base) : "Ai_Ct_image", root: base},
     ] : links;
     const pending = memory.pending;
     let selected = selectedId();
@@ -2675,7 +2678,10 @@ export function hmbDeleteImageAssetShot(state, shotUuid) {
 }
 
 export function hmbActivateImageAssetShot(state, shotUuid) {
-  const routing = ensureImageAssetShotRouting(state);
+  return activateImageAssetShot(ensureImageAssetShotRouting(state), shotUuid);
+}
+
+function activateImageAssetShot(routing, shotUuid) {
   const target = imageAssetUuid(shotUuid);
   if (!routing?.shots.some((shot) => shot.shot_uuid === target)) return false;
   if (routing.active_shot_uuid === target) return false;
@@ -2908,6 +2914,21 @@ export function hmbMergeImageAssetSelectionDelta(
   authoritative.shot_routing = local.shot_routing;
   authoritative.shot_hierarchy = local.shot_hierarchy;
   return normalizeState(authoritative);
+}
+
+function hmbMergeImageAssetActiveShot(authoritative, local) {
+  const routing = authoritative.shot_routing;
+  const desired = local.shot_routing;
+  if (
+    routing.publisher_instance_uuid !== desired.publisher_instance_uuid
+    || routing.channel_uuid !== desired.channel_uuid
+    || routing.active_shot_uuid === desired.active_shot_uuid
+    || !routing.shots.some(shot => shot.shot_uuid === desired.active_shot_uuid)
+  ) return authoritative;
+  return markCanonicalImageAssetState({
+    ...authoritative,
+    shot_routing: { ...routing, active_shot_uuid: desired.active_shot_uuid },
+  });
 }
 
 export function hmbImageAssetCanSelect(asset) {
@@ -4460,6 +4481,7 @@ export function hmbImageAssetThumbnailRequestIds(
   const workspaceAssets = hmbImageBashWorkspaceAssets(canonical).map(row => row.asset).filter(Boolean);
   const groups = [selectedAssets(canonical), workspaceAssets];
   if (options.viewportIds?.size) groups.push(visible.filter(asset => options.viewportIds.has(asset.asset_library_id)));
+  if (options.viewportAssets?.length) groups.push(options.viewportAssets);
   groups.push(visible);
   if (options.includeCatalog !== false) groups.push(canonical.assets);
   const batchSize = Math.min(IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH,
@@ -4477,6 +4499,7 @@ export function hmbImageAssetThumbnailRequestIds(
       const persistedProjectAsset = Number(asset?.import_index || 0) === 0
         && Boolean(clean(asset?.relative_path));
       if (!key || !persistedProjectAsset || options.excludeIds?.has(key) || seen.has(key) || imageSource(asset)) continue;
+      if (options.onlyViewport && !options.viewportIds?.has(key)) continue;
       seen.add(key);
       result.push(key);
       if (result.length === batchSize) return result;
@@ -4627,6 +4650,7 @@ export function hmbClearImageAssetThumbnailWatchdog(
 
 export function hmbCancelImageAssetThumbnailRequest(container) {
   if (!container) return false;
+  hmbClearImageAssetThumbnailViewportWake(container);
   hmbClearImageAssetThumbnailWatchdog(container);
   const pendingRequestId = clean(container.__hmbImageAssetThumbnailPendingRequestId);
   const inflight = container.__hmbImageAssetThumbnailInflight;
@@ -5051,6 +5075,39 @@ export function hmbRememberLoadedImageAssetThumbnail(container, state, image) {
   return true;
 }
 
+function hmbClearImageAssetThumbnailViewportWake(container) {
+  container.__hmbImageAssetThumbnailViewportWake?.observer.disconnect();
+  delete container.__hmbImageAssetThumbnailViewportWake;
+}
+
+function hmbDeferImageAssetThumbnailHydration(container, state, props, options) {
+  const canvas = container.closest?.(".react-flow[data-viewport-moving]");
+  const Observer = container.ownerDocument?.defaultView?.MutationObserver;
+  if (!canvas || !Observer) return null;
+  const contextKey = imageAssetThumbnailContextKey(state);
+  const resume = () => {
+    const current = container.__hmbImageAssetLatestState || state;
+    if (canvas.contains(container) && imageAssetThumbnailContextKey(current) === contextKey) {
+      hmbScheduleImageAssetThumbnailRequest(container, current, props, options);
+    }
+  };
+  const pending = container.__hmbImageAssetThumbnailViewportWake;
+  if (pending?.canvas === canvas) {
+    pending.resume = resume;
+    return canvas;
+  }
+  hmbClearImageAssetThumbnailViewportWake(container);
+  const observer = new Observer(() => {
+    if (canvas.hasAttribute("data-viewport-moving")) return;
+    const wake = container.__hmbImageAssetThumbnailViewportWake;
+    hmbClearImageAssetThumbnailViewportWake(container);
+    wake?.resume();
+  });
+  container.__hmbImageAssetThumbnailViewportWake = { canvas, observer, resume };
+  observer.observe(canvas, { attributes: true, attributeFilter: ["data-viewport-moving"] });
+  return canvas;
+}
+
 export function hmbScheduleImageAssetThumbnailRequest(
   container,
   state,
@@ -5066,15 +5123,18 @@ export function hmbScheduleImageAssetThumbnailRequest(
   if (imageAssetThumbnailRequestMatchesState(liveState, liveState.thumbnail_request)) {
     return false;
   }
-  const requestIds = hmbImageAssetThumbnailRequestIds(
-    liveState,
-    options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
-    options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
-    { ...options, excludeIds: tracking.requested,
-      batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
-        ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
-  );
-  if (!requestIds.length) return false;
+  const movingCanvas = hmbDeferImageAssetThumbnailHydration(container, liveState, props, options);
+  if (!movingCanvas) {
+    const requestIds = hmbImageAssetThumbnailRequestIds(
+      liveState,
+      options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
+      options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
+      { ...options, excludeIds: tracking.requested,
+        batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
+          ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
+    );
+    if (!requestIds.length) return false;
+  }
 
   const token = (Number(container.__hmbImageAssetThumbnailScheduleToken) || 0) + 1;
   container.__hmbImageAssetThumbnailScheduleToken = token;
@@ -5093,12 +5153,20 @@ export function hmbScheduleImageAssetThumbnailRequest(
       || imageAssetThumbnailRequestMatchesState(current, current.thumbnail_request)
       || container.__hmbImageAssetThumbnailPendingRequestId
     ) return;
+    const canvas = hmbDeferImageAssetThumbnailHydration(container, current, props, options);
+    const viewportIds = canvas
+      ? hmbImageAssetMovingThumbnailIds(container, canvas, options.includeWindow !== false)
+      : options.includeWindow === false ? null : hmbImageAssetViewportIds(container);
+    if (canvas && !viewportIds?.size) return;
+    const viewportAssets = canvas && container.__hmbImageAssetByLibraryId
+      ? [...viewportIds].map(key => container.__hmbImageAssetByLibraryId.get(key)).filter(Boolean)
+      : null;
     const currentIds = hmbImageAssetThumbnailRequestIds(
       current,
       options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
       options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
       { ...options, excludeIds: currentTracking.requested,
-        viewportIds: options.includeWindow === false ? null : hmbImageAssetViewportIds(container),
+        viewportIds, viewportAssets, onlyViewport: Boolean(canvas), includeCatalog: !canvas && options.includeCatalog,
         batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
           ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
     );
@@ -5199,11 +5267,46 @@ function imageAssetBrowseKey(state) {
   return JSON.stringify([imageAssetThumbnailRuntimeId(state), state.project_uid, state.project_root]);
 }
 
-function hmbImageAssetViewportIds(container) {
+function hmbImageAssetBoundsOverlap(bounds, clip) {
+  return bounds?.width > 0 && bounds.height > 0 && bounds.right > clip.left
+    && bounds.left < clip.right && bounds.bottom > clip.top && bounds.top < clip.bottom;
+}
+
+function hmbImageAssetMovingThumbnailIds(container, canvas, includeWindow) {
+  const clip = canvas.getBoundingClientRect();
+  if (!hmbImageAssetBoundsOverlap(container.getBoundingClientRect(), clip)) return null;
+  const viewportIds = (includeWindow && hmbImageAssetViewportIds(container, clip)) || new Set();
+  const selected = container.__hmbImageAssetSelectedCardByLibraryId;
+  const compact = container.__hmbImageAssetCompactCardsByLibraryId;
+  const workspace = container.__hmbImageAssetBashCardsByLibraryId;
+  const trayBounds = new Map();
+  const cardIsVisible = card => {
+    const bounds = card.getBoundingClientRect();
+    if (!hmbImageAssetBoundsOverlap(bounds, clip)) return false;
+    const tray = card.closest("[data-shot-tray],[data-compact-shot-assets],.tray-scroll");
+    if (!tray) return true;
+    if (!trayBounds.has(tray)) trayBounds.set(tray, tray.getBoundingClientRect());
+    const trayClip = trayBounds.get(tray);
+    return hmbImageAssetBoundsOverlap(trayClip, clip) && hmbImageAssetBoundsOverlap(bounds, trayClip);
+  };
+  selected?.forEach((card, key) => {
+    if (cardIsVisible(card)) viewportIds.add(key);
+  });
+  for (const index of [compact, workspace]) {
+    index?.forEach((cards, key) => {
+      if (cards.some(cardIsVisible)) viewportIds.add(key);
+    });
+  }
+  return viewportIds;
+}
+
+function hmbImageAssetViewportIds(container, clip = null) {
   const scroll = container.querySelector?.("[data-asset-scroll]");
   if (!scroll?.getBoundingClientRect) return null;
   const viewport = scroll.getBoundingClientRect();
-  if (!viewport.height) return null;
+  if (!viewport.height || (clip && !hmbImageAssetBoundsOverlap(viewport, clip))) return null;
+  const top = clip ? Math.max(viewport.top, clip.top) : viewport.top;
+  const bottom = clip ? Math.min(viewport.bottom, clip.bottom) : viewport.bottom;
   const cards = Array.from(container.__hmbImageAssetCardByLibraryId || []).filter(([, card]) => !card.hidden);
   // The CSS grid keeps cards in row order. Locate the viewport edges only when
   // a real hydration batch is about to run, without measuring the whole page.
@@ -5217,9 +5320,11 @@ function hmbImageAssetViewportIds(container) {
     }
     return first;
   };
-  const first = boundary(bounds => bounds.bottom <= viewport.top);
-  const end = boundary(bounds => bounds.top < viewport.bottom);
-  return new Set(cards.slice(first, end).map(([key]) => key));
+  const first = boundary(bounds => bounds.bottom <= top);
+  const end = boundary(bounds => bounds.top < bottom);
+  const rows = cards.slice(first, end);
+  const visible = clip ? rows.filter(([, card]) => hmbImageAssetBoundsOverlap(card.getBoundingClientRect(), clip)) : rows;
+  return new Set(visible.map(([key]) => key));
 }
 
 function imageAssetGridVisible(container, state) {
@@ -5465,7 +5570,7 @@ function hmbCreateSelectedAssetTrayEmpty(tray, state, factory = null) {
 export function hmbReconcileImageAssetSelectionTray(tray, selected, state, options = {}) {
   if (!tray) return { created: 0, removed: 0, retained: 0 };
   const ordered = Array.isArray(selected) ? selected : [];
-  const scrollLeft = Number(tray.scrollLeft || 0);
+  const scrollLeft = options.shotSwitch ? null : Number(tray.scrollLeft || 0);
   const existingCards = Array.from(tray.querySelectorAll?.("[data-selected-key]") || []);
   const cardsByKey = new Map(existingCards.map((card) => [
     clean(card.getAttribute?.("data-selected-key")),
@@ -5475,7 +5580,7 @@ export function hmbReconcileImageAssetSelectionTray(tray, selected, state, optio
   let created = 0;
   let retained = 0;
   const empty = tray.querySelector?.(".tray-empty");
-  if (ordered.length) empty?.remove?.();
+  if (ordered.length || tray.querySelector?.(".shot-link-notice")) empty?.remove?.();
   const wanted = new Set(ordered.map(asset => clean(asset.asset_library_id)));
   for (const [key, card] of cardsByKey) {
     if (wanted.has(key)) continue;
@@ -5517,7 +5622,9 @@ export function hmbReconcileImageAssetSelectionTray(tray, selected, state, optio
     );
     if (trayEmpty) tray.appendChild?.(trayEmpty);
   }
-  try { tray.scrollLeft = scrollLeft; } catch (_error) {}
+  if (scrollLeft !== null) {
+    try { tray.scrollLeft = scrollLeft; } catch (_error) {}
+  }
   return { created, removed, retained };
 }
 
@@ -5817,27 +5924,31 @@ export function hmbApplyImageAssetSelectionFeedback(container, state, options = 
     : imageAssetShotAssets(state, shot);
   const selectedCount = selected.length;
   publishShotPreview(container, state.shot_routing, shot, selected);
-  const master = selectedAssets(state);
-  publishDirectPreview(container, state, master);
-  state.status = {
-    ...(state.status || {}),
-    selected_count: master.length,
-  };
+  // Switching the active Shot leaves the master selection and its preview intact.
+  if (!options.shotSwitch) {
+    const master = selectedAssets(state);
+    publishDirectPreview(container, state, master);
+    state.status = {
+      ...(state.status || {}),
+      selected_count: master.length,
+    };
+  }
   const previousSelectedCount = Number(options.previousSelectedCount);
   const crossedSelectionLimit = Number.isFinite(previousSelectedCount) && (
     (previousSelectedCount < MAX_SHOT_IMAGES && selectedCount >= MAX_SHOT_IMAGES)
     || (previousSelectedCount >= MAX_SHOT_IMAGES && selectedCount < MAX_SHOT_IMAGES)
   );
   let cardScanCount = 0;
-  if (Array.isArray(options.changedAssets) && !crossedSelectionLimit) {
-    const cardMap = options.cardByLibraryId instanceof Map
-      ? options.cardByLibraryId
-      : container.__hmbImageAssetCardByLibraryId;
+  const cardMap = options.cardByLibraryId instanceof Map
+    ? options.cardByLibraryId
+    : container.__hmbImageAssetCardByLibraryId;
+  const updateVisibleCards = crossedSelectionLimit || options.lockChanged;
+  if (Array.isArray(options.changedAssets) && !updateVisibleCards) {
     options.changedAssets.forEach((asset) => {
       const card = cardMap?.get?.(clean(asset?.asset_library_id));
       if (card && asset) hmbApplyImageAssetCardFeedback(card, asset, selectedCount, state, shot);
     });
-  } else if (options.changedCard && options.changedAsset && !crossedSelectionLimit) {
+  } else if (options.changedCard && options.changedAsset && !updateVisibleCards) {
     hmbApplyImageAssetCardFeedback(
       options.changedCard,
       options.changedAsset,
@@ -5849,16 +5960,20 @@ export function hmbApplyImageAssetSelectionFeedback(container, state, options = 
     const assetsByLibraryId = options.assetsByLibraryId instanceof Map
       ? options.assetsByLibraryId
       : new Map(state.assets.map((asset) => [clean(asset.asset_library_id), asset]));
-    container.querySelectorAll?.("[data-asset-key]").forEach((card) => {
+    const visibleCards = options.shotSwitch && cardMap instanceof Map
+      ? cardMap
+      : hmbIndexImageAssetGrid(container);
+    visibleCards.forEach((card, key) => {
       cardScanCount += 1;
-      const asset = assetsByLibraryId.get(clean(card.getAttribute?.("data-asset-key")));
+      const asset = assetsByLibraryId.get(key);
       if (asset) hmbApplyImageAssetCardFeedback(card, asset, selectedCount, state, shot);
     });
   }
 
   const trayCount = container.querySelector?.(".shot-panel.active .shot-panel-toggle em")
     || container.querySelector?.(".tray-head em");
-  if (trayCount) trayCount.textContent = `${selectedCount}/${MAX_SHOT_IMAGES}`;
+  const countText = `${selectedCount}/${MAX_SHOT_IMAGES}`;
+  if (trayCount && trayCount.textContent !== countText) trayCount.textContent = countText;
   const tray = container.querySelector?.("[data-shot-tray]") || container.querySelector?.(".tray-scroll");
   const trayResult = hmbReconcileImageAssetSelectionTray(tray, selected, state, {
     ...options,
@@ -5870,36 +5985,64 @@ export function hmbApplyImageAssetSelectionFeedback(container, state, options = 
     if (key) selectedCardById.set(key, card);
   });
   container.__hmbImageAssetSelectedCardByLibraryId = selectedCardById;
-  const status = container.querySelector?.(".toolbar-status strong");
-  if (status && !state.error && !state.asset_registration_result?.message) {
-    const summary = hmbImageAssetDisplayStatus(state);
-    status.textContent = summary;
-    status.setAttribute?.("title", hmbImageAssetDisplayStatusTitle(state));
+  if (!options.shotSwitch && !state.error && !state.asset_registration_result?.message) {
+    const status = container.querySelector?.(".toolbar-status strong");
+    if (status) {
+      status.textContent = hmbImageAssetDisplayStatus(state);
+      status.setAttribute?.("title", hmbImageAssetDisplayStatusTitle(state));
+    }
   }
   return { cardScanCount, selectedCount, tray: trayResult };
 }
 
 export function hmbApplyImageAssetShotSwitchFeedback(container, state, options = {}) {
   if (!container || !state) return false;
-  const shot = activeImageAssetShot(state);
-  if (!shot) return false;
+  const shot = options.activeShot || activeImageAssetShot(state);
   const root = container.querySelector?.(".hmb-image-assets");
+  if (!shot || !root) return false;
+  const compact = options.compact === true;
+  const tab = compact ? "data-compact-shot-tab" : "data-shot-tab";
+  const panelSelector = compact ? "[data-compact-shot-row]" : "[data-shot-panel]";
+  const activePanel = root.querySelector?.(`[${tab}="${shot.shot_uuid}"]`)?.closest?.(panelSelector);
+  if (!activePanel) return false;
+  const previousPanel = root.querySelector?.(`${panelSelector}.active`);
+  const updatePanel = (panel, active) => {
+    if (!panel) return;
+    panel.classList?.toggle?.("active", active);
+    if (!compact) panel.classList?.toggle?.("collapsed", !active);
+    panel.querySelector?.(`[${tab}]`)?.setAttribute?.(compact ? "aria-pressed" : "aria-expanded", String(active));
+  };
+  if (previousPanel !== activePanel) {
+    updatePanel(previousPanel, false);
+    updatePanel(activePanel, true);
+  }
   const palette = hmbImageAssetShotPalette(shot.number);
-  root?.setAttribute?.("data-shot-number", String(shot.number));
-  root?.style?.setProperty?.("--active-shot-accent", palette.accent);
-  root?.style?.setProperty?.("--active-shot-rgb", palette.rgb);
+  root.setAttribute?.("data-shot-number", String(shot.number));
+  root.style?.setProperty?.("--active-shot-accent", palette.accent);
+  root.style?.setProperty?.("--active-shot-rgb", palette.rgb);
+
+  const assetsBySourceUid = options.assetsBySourceUid instanceof Map
+    ? options.assetsBySourceUid
+    : new Map(state.assets.map((asset) => [clean(asset.source_uid), asset]));
+  const selected = imageAssetShotAssets(state, shot, assetsBySourceUid).filter(asset => asset.selected);
+  if (compact) {
+    publishShotPreview(container, state.shot_routing, shot, selected);
+    container.__hmbImageAssetExpandedDirty = true;
+    return true;
+  }
 
   const tray = container.querySelector?.("[data-shot-tray]") || null;
-  let activePanel = null;
-  container.querySelectorAll?.("[data-shot-panel]").forEach((panel) => {
-    const active = clean(panel.getAttribute?.("data-shot-uuid")) === shot.shot_uuid;
-    panel.classList?.toggle?.("active", active);
-    panel.classList?.toggle?.("collapsed", !active);
-    panel.querySelector?.("[data-shot-tab]")?.setAttribute?.("aria-expanded", active ? "true" : "false");
-    if (active) activePanel = panel;
-  });
-  if (tray && activePanel && tray.parentElement !== activePanel) {
-    activePanel.appendChild?.(tray);
+  if (tray && tray.parentElement !== activePanel) {
+    if (typeof activePanel.moveBefore === "function" && activePanel.isConnected && tray.isConnected) {
+      activePanel.moveBefore(tray, null);
+    } else {
+      activePanel.appendChild?.(tray);
+    }
+    // The visible tray is reused, but link notices belong to its owning Shot.
+    tray.querySelectorAll?.(".shot-link-notice").forEach(notice => notice.remove());
+    if (shot.image_link_notices?.length) {
+      tray.insertAdjacentHTML?.("beforeend", renderShotLinkNotices(shot, state));
+    }
   }
   tray?.setAttribute?.("data-shot-tray", shot.shot_uuid);
   const previousUids = new Set(options.previousShot?.selected_source_uids || []);
@@ -5908,16 +6051,16 @@ export function hmbApplyImageAssetShotSwitchFeedback(container, state, options =
     ...[...previousUids].filter((uid) => !nextUids.has(uid)),
     ...[...nextUids].filter((uid) => !previousUids.has(uid)),
   ]);
-  const assetsBySourceUid = options.assetsBySourceUid instanceof Map
-    ? options.assetsBySourceUid
-    : new Map(state.assets.map((asset) => [clean(asset.source_uid), asset]));
   hmbApplyImageAssetSelectionFeedback(container, state, {
     assetsByLibraryId: options.assetsByLibraryId,
     cardByLibraryId: options.cardByLibraryId || container.__hmbImageAssetCardByLibraryId,
     changedAssets: [...changedUids].map((uid) => assetsBySourceUid.get(uid)).filter(Boolean),
     previousSelectedCount: previousUids.size,
-    selectedAssets: imageAssetShotAssets(state, shot),
+    selectedAssets: selected,
     activeShot: shot,
+    shotSwitch: true,
+    lockChanged: imageShotStatus(state, options.previousShot?.shot_uuid)
+      !== imageShotStatus(state, shot.shot_uuid),
   });
   return true;
 }
@@ -6902,7 +7045,7 @@ export function hmbSyncImageAssetCompactEntryState(container, state) {
 // the user's native node size. The offscreen measurement tree has no such row.
 const imageAssetExpandedRoot = '.hmb-image-assets[data-library-compact="false"]';
 const imageAssetNativeSpacer = '.min-h-0.grow.shrink-0.basis-0[aria-hidden="true"]';
-const imageAssetNativeMeasurer = '.absolute.left-0.right-0.pointer-events-none[style*="hidden"]';
+const imageAssetNativeMeasurer = 'div.absolute.left-0.right-0.pointer-events-none:last-child';
 const imageAssetExpandedRow = '.react-flow__node .relative.flex.flex-col.h-full > .flex-shrink-0.overflow-hidden'
   + `:has([data-parameter-name="HMB_IMAGE_ASSET_STATE"] ${imageAssetExpandedRoot})`
   + `:has(~ ${imageAssetNativeSpacer} + ${imageAssetNativeMeasurer})`;
@@ -6913,24 +7056,34 @@ const imageAssetNativeAllocationCss = `
   ${imageAssetExpandedRow} ${imageAssetExpandedRoot},${imageAssetExpandedRow} .library-expanded{min-height:0}
 `;
 
+function imageAssetBrowseFilterLabel(state) {
+  if (state.my_upload_only) return imageAssetText(state, "project_root");
+  if (state.selected_source_view === "user") return imageAssetText(state, "import_in");
+  if (state.selected_source_view === "default") return DEFAULT_FOLDER_LABEL;
+  return state.selected_folder_path
+    ? imageFolderDisplayPath(state, state.selected_folder_path)
+    : imageAssetText(state, "project_root");
+}
+
+function imageAssetViewportKey(state, section, folder = "") {
+  const shot = activeImageAssetShot(state);
+  return state.project_root && shot?.shot_uuid
+    ? JSON.stringify([section, state.project_root, shot.shot_uuid, folder]) : "";
+}
+
 function render(
   state,
   registrationDraft = null,
   refreshReview = null,
 ) {
   const activeShot = activeImageAssetShot(state);
-  const viewportKey = (section, folder = "") => state.project_root && activeShot?.shot_uuid
-    ? ` data-hmb-wheel-key="${escapeHtml(JSON.stringify([section, state.project_root, activeShot.shot_uuid, folder]))}"` : "";
+  const viewportKey = (section, folder = "") => {
+    const key = imageAssetViewportKey(state, section, folder);
+    return key ? ` data-hmb-wheel-key="${escapeHtml(key)}"` : "";
+  };
   const activePalette = hmbImageAssetShotPalette(activeShot?.number || 1);
   const statusText = hmbImageAssetDisplayStatus(state);
-  const selectedFolderPath = state.selected_folder_path;
-  const filterLabels = {
-    user: imageAssetText(state, "import_in"), default: DEFAULT_FOLDER_LABEL,
-  };
-  const filterLabel = state.my_upload_only ? imageAssetText(state, "project_root")
-    : filterLabels[state.selected_source_view] || (selectedFolderPath
-    ? imageFolderDisplayPath(state, selectedFolderPath)
-    : imageAssetText(state, "project_root"));
+  const filterLabel = imageAssetBrowseFilterLabel(state);
   const detailView = state.asset_view_mode === "detail";
   const viewToggleLabel = imageAssetText(state, detailView ? "image_only_view" : "details_view");
   return `
@@ -6946,7 +7099,9 @@ function render(
       .workspace{display:grid;grid-template-columns:minmax(230px,252px) minmax(0,1fr);gap:8px;min-height:0;padding:8px}.panel{min-height:0;border:1px solid var(--line);border-radius:9px;background:rgba(8,13,23,.76);overflow:hidden}.tree-panel{display:flex;flex-direction:column}.panel-title{height:35px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 10px;border-bottom:1px solid var(--line);background:rgba(19,27,42,.78);color:#bed0e3;font-size:9px;font-weight:900;letter-spacing:.07em}.panel-title>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;word-break:keep-all}.panel-title b{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--accent);font-size:8px}.tree{padding:6px;overflow:auto;scrollbar-gutter:stable}.tree-row{width:100%;min-height:30px;display:grid;grid-template-columns:13px minmax(0,1fr) auto;align-items:center;gap:5px;margin:0 0 3px;padding:5px 8px 5px calc(8px + var(--tree-depth,0) * 14px);border:1px solid transparent;border-radius:6px;background:transparent;color:#96a9bd;font-size:8px;text-align:left;cursor:pointer;transition:border-color 120ms ease,background-color 120ms ease,color 120ms ease}.tree-row i{color:#61778c;font-style:normal}.tree-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tree-row b{color:#587087}.tree-row:hover{border-color:rgba(34,211,238,.3);color:#def9ff}.tree-row.active{border-color:rgba(34,211,238,.52);background:linear-gradient(90deg,rgba(8,145,178,.2),rgba(8,145,178,.04));color:#e7fcff}.tree-row.root{min-height:35px;color:#fff;font-size:10px;font-weight:850}
       .assets-panel{display:flex;flex-direction:column}.toolbar{height:44px;display:flex;align-items:center;gap:8px;padding:7px 9px;border-bottom:1px solid var(--line)}.toolbar [data-search]{flex:1;min-width:0;height:30px;border:1px solid rgba(148,163,184,.25);border-radius:7px;background:#070c15;color:#edf5ff;padding:0 9px;font-size:9px;outline:none}.toolbar [data-search]:focus{border-color:var(--accent)}.filter-chip{max-width:260px;padding:5px 8px;border:1px solid rgba(244,114,182,.3);border-radius:99px;background:rgba(131,24,67,.1);color:#f8c6df;font-size:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;padding:9px}.asset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}.asset-card{display:grid;grid-template-columns:112px minmax(0,1fr);gap:10px;min-height:152px;padding:9px;border:1px solid rgba(148,163,184,.16);border-radius:9px;background:linear-gradient(145deg,rgba(19,27,42,.86),rgba(9,14,24,.82));cursor:pointer;outline:none;content-visibility:auto;contain-intrinsic-size:167px;transition:border-color 120ms ease,box-shadow 120ms ease,background-color 120ms ease,opacity 120ms ease}.asset-card:hover{border-color:rgba(34,211,238,.34)}.asset-card:focus-visible{box-shadow:0 0 0 2px rgba(34,211,238,.45)}.asset-card.selected{border-color:var(--asset-selection);box-shadow:inset 0 0 0 .3px rgba(244,114,182,.45),0 0 15px rgba(244,114,182,.34),0 0 4px rgba(217,70,239,.55)}.asset-card.selection-blocked{opacity:.58}.asset-card.unregistered{cursor:default}.asset-card.unregistered .asset-state{color:#f3a8ce}.asset-thumb{position:relative;width:112px;height:132px;display:grid;grid-template-rows:2fr 1fr;overflow:hidden;border:1px solid rgba(148,163,184,.2);border-radius:7px;background:#050910;color:#648198;font-size:9px;font-weight:900}.asset-thumb-media{position:relative;display:grid;place-items:center;min-height:0;overflow:hidden;border-bottom:1px solid rgba(148,163,184,.18)}.asset-thumb-media img{width:100%;height:100%;object-fit:cover}.asset-thumb-media>span{display:none}.asset-thumb.fallback .asset-thumb-media img{display:none}.asset-thumb.fallback .asset-thumb-media>span{display:block}.asset-thumb-footer{display:flex;align-items:center;justify-content:center;gap:6px;min-height:0;padding:4px 6px;background:linear-gradient(180deg,#080d16,#050810)}.asset-source-name{min-width:0;flex:1;color:#a8bdd0;font-size:8px;font-weight:800;line-height:1.25;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-extension-badge{flex:0 0 auto;max-width:48px;padding:3px 5px;border:1px solid rgba(34,211,238,.4);border-radius:5px;background:rgba(8,145,178,.1);color:var(--accent);font-family:inherit;font-size:7px;font-weight:900;line-height:1;letter-spacing:.07em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-thumb-media .asset-add{position:absolute;right:5px;bottom:5px;z-index:2}.asset-add{min-width:56px;height:25px;padding:0 13px;border:1px solid rgba(244,114,182,.7);border-radius:99px;background:rgba(131,24,67,.26);color:#ffd5eb;font-size:9px;font-weight:950;letter-spacing:.04em;cursor:pointer;box-shadow:0 0 10px rgba(244,114,182,.16)}.asset-add:hover{border-color:#f9a8d4;background:rgba(190,24,93,.32);box-shadow:0 0 13px rgba(244,114,182,.3)}.asset-content{display:flex;flex-direction:column;gap:8px}.asset-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.asset-title-copy{display:flex;flex:1;flex-direction:column;gap:2px;min-width:0}.asset-state{color:var(--accent);font-size:7px;font-weight:900}.asset-id-line{display:flex;align-items:center;gap:5px;min-width:0;color:#9bacc0;font-size:7px;font-weight:500}.asset-id-line em{flex:0 0 auto;color:#6e859c;font-size:6px;font-style:normal;font-weight:900;letter-spacing:.05em}.asset-id-line span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-meta{display:flex;flex-direction:column;gap:3px;color:#71879c;font-size:7px}.asset-meta b,.asset-meta span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-meta b{color:#bcd0e2}.empty{grid-column:1/-1;padding:30px;border:1px dashed rgba(148,163,184,.2);border-radius:8px;color:#667e94;font-size:9px;text-align:center}.warnings{max-height:64px;overflow:auto;padding:6px 9px;border-top:1px solid rgba(251,191,36,.2);background:rgba(120,53,15,.1);color:#fcd34d;font-size:7px}
       .asset-window-nav{grid-column:1/-1;display:flex;justify-content:center;gap:8px}.asset-window-more{min-width:160px;min-height:34px;border:1px solid rgba(34,211,238,.3);border-radius:8px;background:rgba(8,145,178,.1);color:#a5f3fc;font-size:9px;font-weight:850;cursor:pointer}.asset-window-more:hover,.asset-window-more:focus-visible{border-color:var(--accent);outline:none;background:rgba(8,145,178,.18)}
-      @keyframes hmb-image-leaf-pulse{0%,12.5%{opacity:1;filter:brightness(1.65);box-shadow:0 0 7px rgba(226,232,240,.42)}37.5%,100%{opacity:.2;filter:brightness(.62);box-shadow:none}}.thumbnail-loading .thumbnail-placeholder,.thumbnail-loading .asset-thumb-placeholder,.thumbnail-loading .compact-shot-placeholder{display:grid!important;width:100%;height:100%;place-items:center;background:rgba(5,9,16,.82)}.thumbnail-loading .thumbnail-placeholder{min-width:100%;min-height:100%}.hmb-image-leaf-loader{position:relative;display:block!important;pointer-events:none;width:38px!important;height:38px!important;min-width:38px!important;min-height:38px!important;background:transparent!important}.hmb-image-leaf-loader>i{--leaf-angle:calc(var(--leaf-index) * 45deg);position:absolute;left:50%;top:50%;width:6px;height:12px;margin:-6px 0 0 -3px;border-radius:90% 12% 90% 12%;background:linear-gradient(135deg,#fff 4%,#cbd5e1 48%,#64748b 100%);transform:rotate(var(--leaf-angle)) translateY(-13px) rotate(45deg);transform-origin:50% 50%;opacity:.2;animation:hmb-image-leaf-pulse 1s linear infinite;animation-delay:calc(var(--leaf-index) * .125s)}@media (prefers-reduced-motion:reduce){.hmb-image-leaf-loader>i{animation:none;opacity:.45;filter:none;box-shadow:none}.hmb-image-leaf-loader>i:first-child{opacity:.9}}
+      @keyframes hmb-image-leaf-turn{to{transform:rotate(1turn)}}
+      .thumbnail-loading .thumbnail-placeholder,.thumbnail-loading .asset-thumb-placeholder,.thumbnail-loading .compact-shot-placeholder{display:grid!important;width:100%;height:100%;place-items:center;background:rgba(5,9,16,.82)}.thumbnail-loading .thumbnail-placeholder{min-width:100%;min-height:100%}.hmb-image-leaf-loader{position:relative;display:block!important;pointer-events:none;width:38px!important;height:38px!important;min-width:38px!important;min-height:38px!important;background:transparent!important}.hmb-image-leaf-loader>i{--leaf-angle:calc(var(--leaf-index) * 45deg);position:absolute;left:50%;top:50%;width:6px;height:12px;margin:-6px 0 0 -3px;border-radius:90% 12% 90% 12%;background:linear-gradient(135deg,#fff 4%,#cbd5e1 48%,#64748b 100%);transform:rotate(var(--leaf-angle)) translateY(-13px) rotate(45deg);transform-origin:50% 50%;opacity:calc(.98 - var(--leaf-index) * .11)}
+      @media (prefers-reduced-motion:no-preference){.hmb-image-leaf-loader{animation:hmb-image-leaf-turn 1s steps(8,end) infinite}}
       .hmb-image-leaf-loader,.hmb-image-leaf-loader *{pointer-events:none}
       .thumbnail-failed .thumbnail-placeholder,.thumbnail-failed .asset-thumb-placeholder,.thumbnail-failed .compact-shot-placeholder{display:grid!important;width:100%;height:100%;place-items:center;background:rgba(5,9,16,.82)}.thumbnail-failed .thumbnail-placeholder{min-width:100%;min-height:100%}.hmb-image-thumbnail-unavailable{display:grid!important;place-items:center;width:30px!important;height:30px!important;border:1px solid rgba(248,113,113,.42);border-radius:50%;background:rgba(69,10,10,.36)!important;color:#fca5a5;font-size:15px;font-weight:950;line-height:1}.thumbnail-failed{animation:none!important}
       .shot-panel .shot-rename{width:29px;height:29px;flex:0 0 29px;padding:0;border:1px solid rgba(var(--shot-rgb),.42);border-radius:7px;background:rgba(var(--shot-rgb),.10);color:var(--shot-accent);font-size:13px;cursor:pointer}.shot-panel .shot-rename:disabled{opacity:.28;cursor:default}.shot-panel .shot-rename:hover:not(:disabled),.shot-panel .shot-rename:focus-visible{border-color:var(--shot-accent);background:rgba(var(--shot-rgb),.22);outline:none}.shot-name-input{width:min(180px,100%);height:24px;border:1px solid var(--shot-accent);border-radius:5px;background:#060b13;color:#f8fafc;padding:0 6px;font:inherit;outline:none;box-shadow:0 0 0 2px rgba(var(--shot-rgb),.2)}
@@ -7017,7 +7172,19 @@ function render(
       .project-switch{grid-template-columns:auto auto minmax(150px,260px) auto}.language-button{min-width:58px;height:31px;padding:0 11px;border:1px solid rgba(96,165,250,.5);border-radius:7px;background:linear-gradient(180deg,rgba(37,99,235,.3),rgba(15,23,42,.9));color:#93c5fd;font-size:10px;font-weight:950;cursor:pointer}.language-button:hover,.language-button:focus-visible{border-color:var(--accent);color:#fff;outline:none;box-shadow:0 0 10px rgba(34,211,238,.2)}
       @container(max-width:1100px){.status{display:none}.heading{flex-basis:170px}.heading span{display:none}.project-switch{grid-template-columns:auto auto minmax(120px,210px) auto}}
       @container(max-width:720px){.heading{display:none}.project-switch{grid-template-columns:auto minmax(120px,1fr) auto}.project-switch label{display:none}}
+      @container(max-width:620px){
+        .toolbar{display:grid;grid-template-columns:31px minmax(0,1fr) clamp(72px,25%,120px);height:auto;flex:none;gap:4px 7px}
+        .toolbar [data-search]{width:100%}
+        .toolbar .toolbar-status{grid-column:1/3;width:auto;min-width:0;height:auto}
+        .toolbar-status strong{text-align:left}
+        .toolbar .filter-chip{width:100%;justify-self:end}
+      }
       @container(max-width:920px){.workspace{grid-template-columns:1fr;grid-template-rows:minmax(150px,30%) minmax(0,1fr)}.tree-panel{display:flex}.project-switch{grid-template-columns:auto minmax(130px,1fr) auto}.project-switch label{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%)}.status{display:flex}}
+      @container(max-width:450px){
+        .top{padding-inline:8px;gap:6px}
+        .project-switch{flex:1 1 auto;grid-template-columns:max-content minmax(0,1fr) auto;gap:4px}
+        .project-action{flex:0 0 31px}
+      }
       .hmb-image-assets[data-busy="true"] .project-switch{opacity:.72}.hmb-image-assets[data-busy="true"] .project-action svg{animation:hmb-image-spin .8s linear infinite}@keyframes hmb-image-spin{to{transform:rotate(360deg)}}
       .transport-status{position:absolute;z-index:70;top:48px;left:50%;max-width:min(520px,80%);transform:translateX(-50%);padding:7px 12px;border:1px solid rgba(248,113,113,.65);border-radius:8px;background:rgba(69,10,10,.96);color:#fecaca;font-size:9px;font-weight:800;box-shadow:0 8px 24px rgba(0,0,0,.35)}.transport-status:empty{display:none}
       .library-expanded{height:100%;min-height:622px;display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}.library-expanded[hidden],.library-compact-summary[hidden]{display:none!important}.top[data-library-toggle-surface="header"]{cursor:default}.library-compact-summary{position:relative;width:100%;display:flex;flex-direction:column;gap:6px;padding:6px;background:#060912;cursor:default}.compact-shot-row{display:flex;flex-direction:column;gap:6px;padding:6px;border:1px solid rgba(var(--shot-rgb),.38);border-radius:7px;background:linear-gradient(90deg,rgba(var(--shot-rgb),.17),rgba(8,13,23,.86));color:#d9e6f3;overflow:hidden}.compact-shot-row.active{border-color:var(--shot-accent);box-shadow:inset 0 0 0 1px rgba(var(--shot-rgb),.16)}.compact-shot-head{height:28px;display:grid;grid-template-columns:34px minmax(90px,auto) minmax(120px,1fr) auto auto;align-items:center;gap:8px;padding:0 4px}.compact-shot-head small{color:var(--shot-accent);font-size:9px;font-weight:950}.compact-shot-head b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.compact-shot-head span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8ea3b8;font-size:7px}.compact-shot-head em{color:var(--shot-accent);font-size:8px;font-style:normal}.compact-shot-head i{color:#688096;font-size:7px;font-style:normal}.compact-shot-assets{height:132px;display:flex;align-items:stretch;gap:8px;padding:7px;overflow-x:auto;overflow-y:hidden;scrollbar-gutter:stable;border-top:1px solid rgba(var(--shot-rgb),.18)}.compact-shot-assets.empty{height:38px;display:grid;place-items:center}.compact-shot-empty{color:#688096;font-size:8px}.compact-shot-asset{position:relative;flex:0 0 120px;width:120px;height:118px;display:grid;grid-template-rows:81px minmax(0,1fr);gap:4px;padding:6px;border:1px solid rgba(var(--shot-rgb),.28);border-radius:8px;background:rgba(5,9,16,.82);overflow:hidden}.compact-shot-thumb{position:relative;width:106px;height:81px;display:grid;place-items:center;overflow:hidden;border-radius:6px;background:#050910}.compact-shot-thumb img{width:100%;height:100%;display:block;object-fit:cover}.compact-shot-thumb>small{position:absolute;top:3px;left:3px;min-width:22px;padding:2px 3px;border-radius:3px;background:rgba(0,0,0,.76);color:var(--shot-accent);font-size:7px;font-weight:950;text-align:center}.compact-shot-placeholder{width:100%;height:100%;background:linear-gradient(135deg,rgba(var(--shot-rgb),.17),rgba(15,23,42,.84))}.compact-shot-asset>b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#cbd8e5;font-size:7px}.hmb-image-assets[data-library-compact="true"]{height:auto!important;min-height:0!important;grid-template-rows:58px auto;background:#060912}.hmb-image-assets[data-library-compact="true"] .library-compact-summary{display:flex}
@@ -8314,7 +8481,15 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
       if (!task) throw new Error("CGT 작업이 변경되었습니다.");
       const scope = { origin: cgtState.origin, project_id: cgtState.project.id, project_db: cgtState.project.database,
         module: "shot", module_type: "task", pipeline_id: task.pipeline_id, account_id: cgtState.account_id };
-      if (draft.members.some(row => row.origin === "cgt") && Object.keys(scope).some(key => draft.cgt_scope?.[key] !== scope[key])) throw new Error("다른 CGT 계정·프로젝트·공정은 함께 연결할 수 없습니다.");
+      if (draft.members.some(row => row.origin === "cgt")) {
+        // Keep the saved scope intact when adding a shot through the other studio login.
+        // The engine verifies all assignments again against the live, authenticated origin.
+        const studioOrigins = ["https://192.168.200.18:8383", "https://cgteamwork.funnyflux.kr:443", "https://cgteamwork.funnyflux.kr"];
+        if (studioOrigins.includes(scope.origin) && studioOrigins.includes(draft.cgt_scope?.origin)) {
+          scope.origin = draft.cgt_scope.origin;
+        }
+        if (Object.keys(scope).some(key => draft.cgt_scope?.[key] !== scope[key])) throw new Error("다른 CGT 계정·프로젝트·공정은 함께 연결할 수 없습니다.");
+      }
       const parsed = hmbHierarchyParseName(task.source_name);
       const slot = dialog.querySelector("[data-hier-slot]").value;
       if (slot === "image_bash") throw new Error("HMBImageBash는 아래 추가 버튼으로 추가하세요.");
@@ -8786,9 +8961,11 @@ function installEvents(container, state, props, remount, listeners) {
   on(container, "wheel", scrollCardStrip, {passive:false});
   hmbInstallImageAssetScrollGestures(container, on);
 
-  const commitShotMutation = (mutate, paint = null) => {
+  const commitShotMutation = (mutate, paint = null, { activeShotOnly = false } = {}) => {
     const startsBurst = !container.__hmbImageAssetSelectionCommitPending;
-    const baseSelection = startsBurst ? hmbImageAssetSelectionSnapshot(state) : null;
+    const needsSelectionBase = !activeShotOnly
+      && (startsBurst || !container.__hmbImageAssetSelectionBase);
+    const baseSelection = needsSelectionBase ? hmbImageAssetSelectionSnapshot(state) : null;
     const baseAuthority = startsBurst ? imageAssetAuthorityStamp(state) : 0;
     const basePropValue = startsBurst ? props?.value : undefined;
     const baseRouting = startsBurst
@@ -8805,8 +8982,8 @@ function installEvents(container, state, props, remount, listeners) {
       : null;
     if (typeof mutate !== "function" || !mutate()) return false;
     hmbInvalidateImageAssetPublication(container);
+    if (startsBurst || needsSelectionBase) container.__hmbImageAssetSelectionBase = baseSelection;
     if (startsBurst) {
-      container.__hmbImageAssetSelectionBase = baseSelection;
       container.__hmbImageAssetSelectionBaseAuthority = baseAuthority;
       container.__hmbImageAssetSelectionBasePropValue = basePropValue;
       container.__hmbImageAssetShotRoutingBase = baseRouting;
@@ -8839,7 +9016,7 @@ function installEvents(container, state, props, remount, listeners) {
     }
     hmbScheduleImageAssetSelectionCommit(container, () => {
       const pending = container.__hmbImageAssetPendingAuthoritativeProps;
-      const baseSelection = container.__hmbImageAssetSelectionBase || [];
+      const baseSelection = container.__hmbImageAssetSelectionBase;
       const baseAuthority = Number(container.__hmbImageAssetSelectionBaseAuthority) || 0;
       const baseRouting = container.__hmbImageAssetShotRoutingBase;
       const baseCurrentScanRevision = container.__hmbImageAssetSelectionBaseCurrentScanRevision;
@@ -8857,11 +9034,9 @@ function installEvents(container, state, props, remount, listeners) {
       let publishedState = state;
       let rollbackState = null;
       if (pending) {
-        publishedState = hmbMergeImageAssetSelectionDelta(
-          pending.state,
-          baseSelection,
-          state,
-        );
+        publishedState = baseSelection
+          ? hmbMergeImageAssetSelectionDelta(pending.state, baseSelection, state)
+          : hmbMergeImageAssetActiveShot(pending.state, state);
         if (JSON.stringify(publishedState) !== JSON.stringify(state)) {
           state = remount(publishedState);
         }
@@ -8876,7 +9051,7 @@ function installEvents(container, state, props, remount, listeners) {
             );
         } else if (imageAssetAuthorityStamp(state) === baseAuthority) {
           if (baseRouting) state.shot_routing = cloneImageAssetShotRouting(baseRouting);
-          hmbRestoreImageAssetSelectionSnapshot(state, baseSelection);
+          if (baseSelection) hmbRestoreImageAssetSelectionSnapshot(state, baseSelection);
           state[IMAGE_ASSET_UI_EDIT_REVISION_KEY] = hmbNormalizeImageAssetRevision(
             baseCurrentUiEditRevision ?? state[IMAGE_ASSET_UI_EDIT_REVISION_KEY],
           );
@@ -9196,18 +9371,28 @@ function installEvents(container, state, props, remount, listeners) {
       event.preventDefault();
       event.stopPropagation();
       if (event.target?.closest?.("[data-shot-rename],[data-shot-rename-input]")) return;
+      state = container.__hmbImageAssetLatestState || state;
       if (state.image_bash_active) {
         commitImageBashMutation(candidate => { candidate.image_bash_active = false; hmbActivateImageAssetShot(candidate, shotUuid); return true; });
         return;
       }
-      const previousShot = activeImageAssetShot(state);
+      const routing = state.shot_routing;
+      const previousShot = routing.shots.find(shot => shot.shot_uuid === routing.active_shot_uuid);
+      const nextShot = routing.shots.find(shot => shot.shot_uuid === shotUuid);
+      if (!nextShot || nextShot === previousShot) return;
       commitShotMutation(
-        () => hmbActivateImageAssetShot(state, shotUuid),
-        () => container.__hmbImageAssetCompact ? hmbPatchCompactImageAssetState(container, state) : hmbApplyImageAssetShotSwitchFeedback(container, state, {
-          assetsByLibraryId,
-          assetsBySourceUid,
-          previousShot,
-        }),
+        () => activateImageAssetShot(routing, shotUuid),
+        () => {
+          const applied = hmbApplyImageAssetShotSwitchFeedback(container, state, {
+            assetsByLibraryId: container.__hmbImageAssetByLibraryId || assetsByLibraryId,
+            assetsBySourceUid: container.__hmbImageAssetBySourceUid || assetsBySourceUid,
+            activeShot: nextShot,
+            previousShot,
+            compact: container.__hmbImageAssetCompact,
+          });
+          if (!applied) state = remount(state);
+        },
+        { activeShotOnly: true },
       );
   });
   on(container, "click", event => {
@@ -9379,9 +9564,40 @@ function installEvents(container, state, props, remount, listeners) {
     }, { refresh: true });
   });
 
+  const publishBrowseChange = (patchTree) => {
+    container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
+    container.__hmbImageAssetRenderOffset = 0;
+    state = emit(props, state, container, null, { suppressMatchingEcho: true });
+    const tree = container.querySelector(".tree");
+    const scroll = container.querySelector("[data-asset-scroll]");
+    const filter = container.querySelector(".filter-chip");
+    if (!tree || !scroll || !filter || !tree.ownerDocument?.createElement) {
+      state = remount(state);
+      return;
+    }
+    container.__hmbImageAssetLatestState = state;
+    if (patchTree) {
+      const template = tree.ownerDocument.createElement("template");
+      template.innerHTML = renderFolderNode(buildFolderTree(state), state);
+      hmbPatchImageAssetChildren(tree, Array.from(template.content.childNodes));
+    }
+    const label = imageAssetBrowseFilterLabel(state);
+    if (filter.textContent !== label) filter.textContent = label;
+    const key = imageAssetViewportKey(state, "image-cards", [imageAssetCatalogView(state), imageAssetCatalogFolder(state)]);
+    if (key) scroll.setAttribute("data-hmb-wheel-key", key);
+    else scroll.removeAttribute("data-hmb-wheel-key");
+    // Paint the locally available page immediately, even when the native
+    // bridge has a newer page in flight for this folder or filter.
+    hmbReconcileImageAssetCatalog(container, state, { browseOnly: true, paintOnly: true });
+    hmbRequestImageAssetCatalogPage(container, state, 0);
+    hmbScheduleImageAssetThumbnailRequest(container, state, props, { includeWindow: true });
+  };
+
   const onTreeClick = (event) => {
     const row = event.target?.closest?.("[data-folder-key]");
     if (!row || !container.contains(row)) return;
+    if (container.__hmbImageAssetSelectionCommitPending) hmbFlushImageAssetSelectionCommit(container);
+    state = container.__hmbImageAssetLatestState || state;
     const key = clean(row.getAttribute("data-folder-key"));
     const path = normalizeRelativeFolder(row.getAttribute("data-folder-path"));
     container.__hmbImageAssetBrowseKey = imageAssetBrowseKey(state);
@@ -9393,22 +9609,18 @@ function installEvents(container, state, props, remount, listeners) {
       else expanded.add(key);
       state.expanded_folders = [...expanded];
     }
-    container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
-    container.__hmbImageAssetRenderOffset = 0;
-    state = emit(props, state, container);
-    remount(state);
+    publishBrowseChange(true);
   };
   on(container, "click", onTreeClick);
 
   const myUploadToggle = container.querySelector("[data-my-upload]");
   on(myUploadToggle, "change", () => {
+    if (container.__hmbImageAssetSelectionCommitPending) hmbFlushImageAssetSelectionCommit(container);
+    state = container.__hmbImageAssetLatestState || state;
     state.my_upload_only = myUploadToggle.checked;
     clearTimeout(container.__hmbImageAssetSearchTimer);
     delete container.__hmbImageAssetSearchTimer;
-    container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
-    container.__hmbImageAssetRenderOffset = 0;
-    state = emit(props, state, container);
-    remount(state);
+    publishBrowseChange(false);
   });
 
   const search = container.querySelector("[data-search]");
@@ -9487,8 +9699,10 @@ function installEvents(container, state, props, remount, listeners) {
     if (!activeShot) return;
     const selected = imageAssetShotAssets(state, activeShot);
     hmbInvalidateImageAssetPublication(container);
-    if (!container.__hmbImageAssetSelectionCommitPending) {
+    if (!container.__hmbImageAssetSelectionCommitPending || !container.__hmbImageAssetSelectionBase) {
       container.__hmbImageAssetSelectionBase = hmbImageAssetSelectionSnapshot(state);
+    }
+    if (!container.__hmbImageAssetSelectionCommitPending) {
       container.__hmbImageAssetSelectionBaseAuthority = imageAssetAuthorityStamp(state);
       container.__hmbImageAssetSelectionBasePropValue = props?.value;
       container.__hmbImageAssetShotRoutingBase = cloneImageAssetShotRouting(state.shot_routing);
@@ -11268,6 +11482,82 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   };
   container.__hmbNativeStockSafety = state;
   return state.proxy;
+}
+// A host owns one empty DOM slot per field. No canvas, global bus or SDK is
+// required. Values keep their native JSON/object representation, including
+// false, zero and explicit clears. Only the host can advance its own sequence.
+export function attachHmbPanel(mount, container, options) {
+  const {id, field, emit, signal} = options;
+  if (!container?.replaceChildren || typeof mount !== "function" || typeof emit !== "function"
+      || typeof id !== "string" || !id.trim() || typeof field !== "string" || !field.trim()) {
+    throw new TypeError("패널 위치, 노드 ID, 입력 항목 및 이벤트 함수를 확인하세요.");
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error("이미 닫힌 패널입니다.");
+  const key = Symbol.for("hmb.panel.owner.v1");
+  container[key]?.dispose();
+  let active = true, handle, sequence = -1, pending = false;
+  const send = kind => (...args) => {
+    if (active && container[key] === panel) return emit({id, field, kind, value:args[0], args});
+  };
+  let props = {
+    nodeName:id, parameterName:field, value:options.value, ui_options:options.options ?? {},
+    disabled:!!options.disabled, onChange:send("change"), onCommand:send("command"),
+  };
+  function release(h) {
+    if (typeof h === "function") h();
+    else h?.cleanup?.();
+  }
+  const panel = {
+    update(event) {
+      if (!active || !event || container[key] !== panel || event.id !== id || event.field !== field) return false;
+      if (event.sequence !== undefined &&
+          (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence)) return false;
+      if (!["value", "disabled", "options"].some(k => Object.hasOwn(event, k))) return false;
+      const next = {...props};
+      if (Object.hasOwn(event, "value")) next.value = event.value;
+      if (Object.hasOwn(event, "disabled")) next.disabled = !!event.disabled;
+      if (Object.hasOwn(event, "options")) next.ui_options = event.options ?? {};
+      const prior = sequence, before = props;
+      if (event.sequence !== undefined) sequence = event.sequence;
+      props = next;
+      try {
+        if (handle) handle.update({...next});
+        else pending = true; // A host may echo an initial refresh synchronously.
+      } catch (error) {
+        if (props === next) { sequence = prior; props = before; }
+        throw error;
+      }
+      return true;
+    },
+    dispose() {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", panel.dispose);
+      try { release(handle); }
+      finally {
+        handle = null;
+        if (container[key] === panel) {
+          delete container[key];
+          container.replaceChildren();
+        }
+      }
+    },
+  };
+  container[key] = panel;
+  try {
+    signal?.addEventListener("abort", panel.dispose, {once:true});
+    handle = mount(container, {...props});
+    if (!active) release(handle);
+    else if (typeof handle?.update !== "function") throw new TypeError("패널 갱신 함수를 찾지 못했습니다.");
+    else if (pending) handle.update({...props});
+    return panel;
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+}
+export function mountHmbPanel(container, options) {
+  return attachHmbPanel(HMBImageAssetLibraryWidget, container, options);
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 

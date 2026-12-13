@@ -301,15 +301,18 @@ function hmbNativeStockSafetyContract(container, props, mount) {
 
 def render(source: str) -> str:
     normalized = source.replace("\r\n", "\n")
-    shared = SAFETY_SOURCE.rstrip()
+    match = re.search(r"export default function (\w+)\(", normalized)
+    if not match:
+        raise ValueError("Missing widget entrypoint")
+    name = match.group(1)
+    panel = (ROOT / "tools" / "hmb_panel_host.mjs").read_text(encoding="utf-8")
+    entry = (f"export function mountHmbPanel(container, options) {{\n"
+             f"  return attachHmbPanel({name}, container, options);\n}}")
+    shared = SAFETY_SOURCE.rstrip().replace(END, panel.rstrip() + "\n" + entry + "\n" + END)
     if BEGIN in normalized:
         start = normalized.index(BEGIN)
         end = normalized.index(END, start) + len(END)
         return normalized[:start] + shared + normalized[end:]
-    match = re.search(r"export default function (\w+)\(", normalized)
-    if not match:
-        raise ValueError(f"Missing standalone widget entrypoint: {filename}")
-    name = match.group(1)
     normalized = normalized[:match.start()] + normalized[match.start():].replace(
         "export default function " + name + "(", "function " + IMPLEMENTATION + "(", 1)
     wrapper = (f"\nexport default function {name}(container, props) {{\n"

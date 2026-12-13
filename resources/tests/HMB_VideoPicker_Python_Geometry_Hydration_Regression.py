@@ -159,6 +159,19 @@ assert picker._reconciled_picker_expanded_state_size(
     {"expanded_node_size": dict(default_expanded)},
     {picker.PICKER_EXPANDED_SIZE_METADATA_KEY: dict(custom_expanded)},
 ) == custom_expanded
+previous_default = {"width": 1400, "height": 1200}
+assert picker._reconciled_picker_expanded_state_size(
+    {"expanded_node_size": previous_default},
+    {picker.PICKER_EXPANDED_SIZE_METADATA_KEY: dict(custom_expanded)},
+) == custom_expanded
+for saved_width in (1400, 1525, 1600, 1875):
+    saved = {"width": saved_width, "height": 1200}
+    assert picker._reconciled_picker_expanded_state_size(
+        json.dumps({"expanded_node_size": saved}), {}
+    ) == saved
+    assert picker._reconciled_picker_expanded_state_size(
+        {}, {picker.PICKER_EXPANDED_SIZE_METADATA_KEY: saved}
+    ) == saved
 assert picker._reconciled_picker_expanded_state_size(
     {"expanded_node_size": {"width": 1777, "height": 1444}},
     {picker.PICKER_EXPANDED_SIZE_METADATA_KEY: dict(custom_expanded)},

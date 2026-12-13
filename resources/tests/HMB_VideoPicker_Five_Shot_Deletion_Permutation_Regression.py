@@ -186,7 +186,7 @@ def append_shot_videos(
     return normalized
 
 
-def install_shared_maya_staging(state: Any) -> dict[str, Any]:
+def install_shot_scenes(state: Any) -> dict[str, Any]:
     normalized = picker._parse_state(state)
     rows = sorted(
         [
@@ -200,16 +200,9 @@ def install_shared_maya_staging(state: Any) -> dict[str, Any]:
         row["preview_frame"] = float(number * 10)
         row["selected_video_slot"] = number
     normalized["picker_shots"] = rows
-    # Maya is one shared input; only stored video views are Shot-local.
-    normalized.update({
-        "scene_path": "C:/maya/shared-current.ma",
-        "scene_request_path": "C:/maya/shared-current.ma",
-        "scene_draft_path": "C:/maya/shared-current.ma",
+    staging = {
         "scene_request_status": "READY",
         "native_read_ready": True,
-        "camera": "sharedCamera",
-        "selected_camera": "sharedCamera",
-        "cameras": [{"name": "sharedCamera", "full_path": "|sharedCamera"}],
         "start_frame": 1001.0,
         "end_frame": 1096.0,
         "current_frame": 1024.0,
@@ -230,11 +223,20 @@ def install_shared_maya_staging(state: Any) -> dict[str, Any]:
         "depth_enabled": True,
         "motion_guide_enabled": True,
         "status": "READY",
-    })
+    }
+    for number, row in enumerate(rows, 1):
+        assert picker._restore_picker_workspace_projection(normalized, row)
+        path = f"C:/maya/shot-{number}.ma"
+        camera = f"shotCamera{number}"
+        normalized.update(copy.deepcopy(staging))
+        normalized.update(scene_path=path, scene_request_path=path, scene_draft_path=path,
+                          camera=camera, selected_camera=camera,
+                          cameras=[{"name": camera, "full_path": f"|{camera}"}])
+        normalized = picker._parse_state(normalized)
     return normalized
 
 
-def shared_maya_semantics(state: dict[str, Any]) -> dict[str, Any]:
+def scene_semantics(state: dict[str, Any]) -> dict[str, Any]:
     return {
         key: copy.deepcopy(state.get(key))
         for key in (
@@ -332,7 +334,7 @@ with tempfile.TemporaryDirectory(
             state = node._picker_state()
             for shot_number in range(1, 6):
                 state = append_shot_videos(state, shot_number, media_root)
-            state = install_shared_maya_staging(state)
+            state = install_shot_scenes(state)
 
             # Every permutation begins by deleting its current active Shot.
             # Later transitions naturally cover both active and non-active
@@ -352,7 +354,8 @@ with tempfile.TemporaryDirectory(
             # all 5! orders produce the complete 480-transition matrix.
             for deleted_shot_uuid in deletion_order[:-1]:
                 before = node._picker_state()
-                before_maya = shared_maya_semantics(before)
+                scenes = {uid: scene_semantics(scene) for uid, scene in before["picker_scene_states"].items()}
+                assert len(scenes) == len(remaining)
                 before_rows = {
                     row["bound_shot_uuid"]: copy.deepcopy(row)
                     for row in state_rows(before)
@@ -378,11 +381,12 @@ with tempfile.TemporaryDirectory(
                     shot_catalog(survivor_uuids, generation)
                 )
                 after = node._picker_state()
-                assert shared_maya_semantics(after) == before_maya, (
-                    "Shot deletion changed the shared Maya input", deletion_order,
-                    deleted_shot_uuid,
-                    first_difference(before_maya, shared_maya_semantics(after)),
-                )
+                del scenes[before_rows[deleted_shot_uuid]["workspace_uuid"]]
+                surviving = {uid: scene_semantics(scene) for uid, scene in after["picker_scene_states"].items()}
+                assert surviving == scenes, ("Shot scene changed", deletion_order, first_difference(scenes, surviving))
+                active = after["active_picker_shot_uuid"]
+                assert after["picker_scene_owner_uuid"] == active
+                assert scene_semantics(after) == scenes[active], ("Wrong scene after deletion", deletion_order)
                 after_rows = state_rows(after)
                 assert all(
                     not any(key in row for key in (

@@ -7,12 +7,16 @@ import re
 from typing import Any
 from uuid import uuid4
 
-from httpx import HTTPStatusError
+import _hmb_common as _hmb_runtime
 
-from griptape_nodes.node_library.library_registry import LibraryRegistry, get_declared_models
-from griptape_nodes.retained_mode.managers.authorization_checkpoint import (
-    AuthorizationCheckpoint, CheckpointAction, CheckpointAttribute, CheckpointSubjectType,
-)
+_HAS_GRIPTAPE = _hmb_runtime.griptape_nodes_installed()
+if _HAS_GRIPTAPE:
+    from httpx import HTTPStatusError
+
+    from griptape_nodes.node_library.library_registry import LibraryRegistry, get_declared_models
+    from griptape_nodes.retained_mode.managers.authorization_checkpoint import (
+        AuthorizationCheckpoint, CheckpointAction, CheckpointAttribute, CheckpointSubjectType,
+    )
 
 
 PROXY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
@@ -26,6 +30,7 @@ def proxy_id(value: Any, *, route: str) -> str:
 
 
 def detached_node(owner: Any, values: Mapping[str, Any], *, class_name: str, route: str, initialize_scalars: bool):
+    _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
     with LibraryRegistry.constructing_node(throwaway=True):
         node = LibraryRegistry.create_node(
             class_name, f"{route} adapter {uuid4().hex}", specific_library_name="Griptape Nodes Library"
@@ -56,6 +61,7 @@ async def run_stock(
     # The native declaration is attributed to the retained HMB node. Enforce
     # the stock provider/family scope here as the Broker paths do not require
     # this catalog and must remain available under their existing permissions.
+    _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
     provider_model_id = node._get_catalog_model_id()
     models = [model for model in get_declared_models(node) if model.model.provider_model_id == provider_model_id]
     if len(models) != 1:

@@ -101,11 +101,11 @@ const paletteGroups = pickerModule.hmbPickerPaletteGroups({
   ].map((name) => ({ name, kind: "pattern" }))),
 });
 assert.deepEqual(paletteGroups.actor, [
-  "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
+  "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown", "Scarlet", "Amber", "Lime", "Jade", "Azure", "Indigo", "Fuchsia", "Rose", "Maroon", "Navy",
 ]);
-assert.deepEqual(paletteGroups.ghost, ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"]);
+assert.deepEqual(paletteGroups.ghost, ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage", "Powder Blue", "Peach", "Slate"]);
 assert.deepEqual(paletteGroups.object, [
-  "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern",
+  "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker",
 ]);
 
 assert.match(
@@ -152,7 +152,7 @@ for (const [name, source] of [
 assert.match(promptSource, /class="title-mark" aria-hidden="true">PL<\/span>/, "Prompt must use the rounded PL monogram.");
 assert.match(
   promptSource,
-  /imageSources: 482,[\s\S]*?imageText: 208,[\s\S]*?videoSources: 184,[\s\S]*?soundSources: 238,[\s\S]*?videoText: 181,[\s\S]*?const HMB_START_LAYOUT_CHROME_HEIGHT = 133;[\s\S]*?const HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0;[\s\S]*?HMB_START_LAYOUT_CHROME_HEIGHT \+[\s\S]*?HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;/,
+  /imageSources: 500,[\s\S]*?imageText: 230,[\s\S]*?videoSources: 200,[\s\S]*?soundSources: 260,[\s\S]*?videoText: 210,[\s\S]*?const HMB_START_LAYOUT_CHROME_HEIGHT = 133;[\s\S]*?const HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT = 0;[\s\S]*?HMB_START_LAYOUT_CHROME_HEIGHT \+[\s\S]*?HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;/,
   "Prompt opens with the reference image, video, audio and text card proportions and no native input-row overhead.",
 );
 assert.match(promptSource, /\.topbar\{height:58px;flex:0 0 58px;padding:8px 13px/);
@@ -1380,7 +1380,7 @@ assert.match(
 assert.match(videoSource, /const action = processPid > 0 \? "stop_read" : "cancel_pending";/);
 assert.match(videoSource, /Pending operation cancelled before an external process PID existed\./);
 
-assert.match(videoSource, /const HMB_DEFAULT_NODE_WIDTH = 1400;/, "Picker must start at the requested 1400px width.");
+assert.match(videoSource, /const HMB_DEFAULT_NODE_WIDTH = 1600;/, "Picker must start at the requested 1600px width.");
 assert.match(videoSource, /const HMB_DEFAULT_NODE_HEIGHT = 1200;/, "Picker must retain the 1200px expanded default height.");
 assert.match(videoSource, /const HMB_MIN_NODE_HEIGHT = 1151;/, "Picker must preserve the established manual-resize floor.");
 assert.doesNotMatch(videoSource, /class="step-nav"|\.step-nav\{|\.step\.active\{|1&nbsp;/);
@@ -1534,13 +1534,15 @@ assert.match(pickerGenerateContract, /PLAYBLAST could not be delivered/,
   "A failed command delivery still reports its error");
 assert.match(
   videoSource,
-  /\.snapshot-toolbar\{[\s\S]*?display:grid;grid-template-columns:minmax\(96px,4fr\) max-content minmax\(145px,6fr\)/,
+  /\.snapshot-toolbar\{[^}]*display:grid;grid-template-columns:3fr 3fr minmax\(112px,2fr\);align-items:center;gap:8px/,
+  "Snapshot buttons are equally wide and reserve the last quarter for the camera.",
 );
 assert.match(videoSource, /\.snapshot-toolbar>button\{[\s\S]*?white-space:nowrap;overflow:hidden;text-overflow:ellipsis/);
-assert.match(videoSource, /\.snapshot-toolbar #delete-snapshot\{width:max-content;min-width:124px/);
+assert.match(videoSource, /\.snapshot-toolbar #delete-snapshot\{width:auto;min-width:0/);
 assert.match(
   videoSource,
-  /\.snapshot-toolbar \.output-camera-inline\{width:100%;height:29px;[\s\S]*?grid-template-columns:max-content minmax\(0,1fr\)/,
+  /\.snapshot-toolbar \.output-camera-inline\{width:100%;height:29px;[^}]*grid-template-columns:max-content minmax\(0,1fr\);align-items:center/,
+  "The camera control keeps its menu accessible in the narrow column.",
 );
 assert.match(videoSource, /\.snapshot-toolbar \.output-camera-label\{white-space:nowrap;line-height:29px\}/);
 assert.match(
@@ -1552,36 +1554,29 @@ assert.match(
   /\.generate-playblast-toolbar\{[^}]*min-height:42px;flex:0 0 42px;[^}]*display:flex;[^}]*border-bottom:/,
   "Generate Playblast must occupy one dedicated 42px row immediately below Snapshot/CAM.",
 );
-assert.match(
-  videoSource,
-  /\.playblast-settings-toolbar\{[^}]*min-height:88px;flex:0 0 88px;[^}]*display:block;[^}]*padding:7px 10px;/,
-  "Playblast Settings must expand to two 29px rows and move the Viewport header down by 44px.",
+assert.doesNotMatch(videoSource, /class="(?:playblast-settings-toolbar|settings-grid-inline|settings-compact-row)"/);
+const frameStripMarkup = videoSource.slice(
+  videoSource.indexOf('<div class="frame-info-strip">'),
+  videoSource.indexOf('<div class="snapshot-toolbar">'),
 );
-assert.match(
-  videoSource,
-  /\.playblast-settings-toolbar \.settings-grid-inline\{[^}]*width:100%;height:66px;[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\);grid-template-rows:29px 29px/,
-  "Resolution and Frame Range must each occupy exactly one half of the upper Settings row.",
-);
-assert.match(
-  videoSource,
-  /\.settings-grid-inline \.settings-compact-row\{grid-column:1\/-1;grid-row:2;grid-template-columns:repeat\(3,minmax\(0,1fr\)\);/,
-  "FPS, Format, and Maya metadata must each occupy exactly one third of the lower Settings row.",
-);
-assert.equal((videoSource.match(/class="settings-primary-item"/g) || []).length, 2);
+assert.match(frameStripMarkup, /<select[^>]*id="playblast-resolution"/);
+assert.match(frameStripMarkup, /<input[^>]*id="playblast-custom-resolution"/);
+assert.match(frameStripMarkup, /frame-output-format[\s\S]*?H\.264/);
 assert.doesNotMatch(videoSource, /playblast-settings-heading|tr\.playblastSettings|PLAYBLAST SETTINGS/);
 assert.doesNotMatch(videoSource, /settings-action-inline/);
-assert.match(
-  videoSource,
-  /const fixed = \[[\s\S]*?\["\.snapshot-toolbar", 42\],[\s\S]*?\["\.generate-playblast-toolbar", 42\],[\s\S]*?\["\.playblast-settings-toolbar", 88\]/,
-  "Viewport sizing must account for the exact reordered 42 + 42 + 88px header budget.",
+const viewportSizing = videoSource.slice(
+  videoSource.indexOf("function hmbPickerViewportPanelRequiredHeight("),
+  videoSource.indexOf("function hmbPickerOutlinerPanelRequiredHeight("),
 );
+assert.match(viewportSizing, /\["\.snapshot-toolbar", 42\]/);
+assert.match(viewportSizing, /\["\.generate-playblast-toolbar", 42\]/);
+assert.match(viewportSizing, /\["\.frame-info-strip", 36\]/);
+assert.doesNotMatch(viewportSizing, /playblast-settings-toolbar/, "The deleted settings row must not reserve space.");
 assert.match(
   videoSource,
   /const HMB_RIGHT_SECTION_DEFAULT_HEIGHTS = \{ settings: 217, color: 628, log: 208 \};/,
-  "Compacted Playblast Settings must give Current Cut Videos the reclaimed 68 pixels.",
+  "Merging output settings must preserve the existing video assets and log heights.",
 );
-assert.match(videoSource, /class="settings-compact-row"/);
-assert.equal((videoSource.match(/class="settings-compact-item"/g) || []).length, 3);
 assert.match(videoSource, /querySelector\?\.\("#playblast-resolution"\)/);
 assert.match(videoSource, /value: "1280x720", width: 1280, height: 720/);
 assert.match(videoSource, /value: "1920x1080", width: 1920, height: 1080/);
@@ -1871,7 +1866,7 @@ assert.doesNotMatch(
   "Automatic fit may observe Picker-owned inner stacks only; host geometry must not feed React updates back into HMB.",
 );
 assert.match(videoSource, /export function hmbApplyVideoPickerExpandedGeometryFloor/);
-assert.match(videoSource, /const HMB_EXPANDED_NODE_MIN_WIDTH = HMB_DEFAULT_NODE_WIDTH;/);
+assert.match(videoSource, /const HMB_EXPANDED_NODE_MIN_WIDTH = 1400;/);
 assert.match(videoSource, /const HMB_EXPANDED_NODE_MIN_HEIGHT = HMB_DEFAULT_NODE_HEIGHT;/);
 assert.match(videoSource, /hmbCollapseNativeMayaLayoutRows\(container, hosts\)/);
 assert.doesNotMatch(videoSource, /transition-property:height,flex-basis/);
@@ -1942,17 +1937,15 @@ assert.ok(
     && videoSource.indexOf('<div class="frame-info-strip">')
       < videoSource.indexOf('<div class="snapshot-toolbar">')
     && videoSource.indexOf('<div class="snapshot-toolbar">')
-    < videoSource.indexOf('<div class="generate-playblast-toolbar"')
+      < videoSource.indexOf('<div class="generate-playblast-toolbar"')
     && videoSource.indexOf('<div class="generate-playblast-toolbar"')
-      < videoSource.indexOf('<div class="playblast-settings-toolbar">')
-    && videoSource.indexOf('<div class="playblast-settings-toolbar">')
       < videoSource.indexOf('<section class="picker-tools-panel '),
   "The center column must keep all mode controls below the shared viewport and transport while Current Cut Videos owns the right column.",
 );
 assert.equal((videoSource.match(/id="run-video"/g) || []).length, 1);
 assert.match(
   videoSource,
-  /class="generate-playblast-toolbar" role="group" aria-label="\$\{escapeHtml\(tr\.generate\)\}"[\s\S]*?id="run-video" aria-label="\$\{escapeHtml\(hmbPickerGenerateCaption\(state, container\)\)\}"/,
+  /class="generate-playblast-toolbar" role="group" aria-label="\$\{escapeHtml\(tr\.generate\)\}"[\s\S]*?id="run-video" aria-label="\$\{escapeHtml\(runAction\.label\)\}"/,
   "Moving Generate must preserve the existing control ID and add explicit accessible naming.",
 );
 assert.doesNotMatch(videoSource, /HMB_RIGHT_SECTION_HEIGHTS_KEY|hmbWriteRightSectionHeights/);
@@ -1965,8 +1958,8 @@ assert.ok(
 );
 assert.match(
   videoSource,
-  /\.center-stack>\.viewport-panel\{height:auto;min-height:\$\{HMB_PICKER_VIEWPORT_PANEL_MIN_HEIGHT\}px;flex:1 1 0\}\.center-stack>\.activity-section\{height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;flex:0 0 \$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;min-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;max-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px\}/,
-  "Viewport alone absorbs expanded outer-height deltas; Activity Log stays fixed at 208px.",
+  /\.center-stack>\.viewport-panel\{height:auto;min-height:\$\{HMB_PICKER_VIEWPORT_PANEL_MIN_HEIGHT\}px;flex:1 1 0\}\.center-stack>\.picker-bottom-row\{height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;flex:0 0 \$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;min-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;max-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px\}/,
+  "Viewport alone absorbs expanded outer-height deltas; the mask copy and log row stays fixed at 208px.",
 );
 assert.doesNotMatch(videoSource, /const statusHeight = hmbPickerCssHeight|class="statusbar"|\.status-message|\.status-meta/,
   "Removing the footer must also remove its reserved height and message/meta render path.");
@@ -1988,17 +1981,17 @@ assert.ok(
     < videoSource.indexOf('<div class="outliner-toolbar">'),
   "The compact actor/ghost/object palette must sit directly above the Outliner controls.",
 );
-const actorPaletteIndex = videoSource.indexOf('data-palette-kind="actor"');
-const ghostPaletteIndex = videoSource.indexOf('data-palette-kind="ghost"');
-const objectPaletteIndex = videoSource.indexOf('data-palette-kind="object"');
+const actorPaletteIndex = videoSource.indexOf('<div class="palette-grid" data-palette-kind="actor"');
+const ghostPaletteIndex = videoSource.indexOf('<div class="palette-grid" data-palette-kind="ghost"');
+const objectPaletteIndex = videoSource.indexOf('<div class="palette-grid" data-palette-kind="object"');
 assert.ok(
   actorPaletteIndex >= 0
     && actorPaletteIndex < ghostPaletteIndex
     && ghostPaletteIndex < objectPaletteIndex,
-  "Picker palette rows must render as Actor 7, Ghost 3, then Object patterns 4.",
+  "Picker palette rows must render as 20 colors, 10 ghosts and 5 patterns.",
 );
-assert.match(videoSource, /presetGhost: "Preset Ghost"/);
-assert.match(videoSource, /presetGhost: "프리셋 고스트"/);
+assert.match(videoSource, /presetGhost: "Ghost"/);
+assert.match(videoSource, /presetGhost: "고스트"/);
 assert.match(videoSource, /data-palette-kind="ghost" data-palette-scope="actor-background"/);
 assert.doesNotMatch(videoSource, /id="apply-color"|class="selected-target"|\.apply-button/);
 assert.match(

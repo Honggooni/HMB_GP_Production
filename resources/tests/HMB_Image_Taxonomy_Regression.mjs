@@ -9,9 +9,9 @@ import {
 } from "../../widgets/HMBPromptLibraryScopedBindingWidget.js";
 
 const fullPalette = [
-  "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
-  "Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage", "Direction Checker", "Sky Grid",
-  "Floor Grid", "Position Pattern",
+  "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown", "Scarlet", "Amber", "Lime", "Jade", "Azure", "Indigo", "Fuchsia", "Rose", "Maroon", "Navy",
+  "Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage", "Powder Blue", "Peach", "Slate", "Direction Checker", "Sky Grid",
+  "Floor Grid", "Position Pattern", "Contrast Checker",
 ];
 
 // Saved Main/Sub/custom/Target meaning is authoritative. Unknown or retired

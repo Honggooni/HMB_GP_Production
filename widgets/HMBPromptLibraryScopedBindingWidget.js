@@ -17,27 +17,31 @@ const FRAME_RANGE_INTENT_VERSION = 1;
 const MAX_SOURCE_SYNC_REVISION = Number.MAX_SAFE_INTEGER;
 const UI_EDIT_REVISION_KEY = "ui_edit_revision";
 const DEFAULT_ACTOR_COLOR_PICK_CHOICES = Object.freeze([
-  "Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown",
+  "Red", "Green", "Blue", "Yellow", "Orange",
+  "Purple", "Pink", "Cyan", "Teal", "Brown",
+  "Scarlet", "Amber", "Lime", "Jade", "Azure",
+  "Indigo", "Fuchsia", "Rose", "Maroon", "Navy",
 ]);
 const DEFAULT_OBJECT_COLOR_PICK_CHOICES = Object.freeze([
-  "Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage",
-  "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern",
+  "Sky Blue", "Mint", "Beige", "Lavender", "Olive",
+  "Dusty Plum", "Sage", "Powder Blue", "Peach", "Slate",
+  "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker",
 ]);
 let ACTOR_COLOR_PICK_CHOICES = [...DEFAULT_ACTOR_COLOR_PICK_CHOICES];
 let OBJECT_COLOR_PICK_CHOICES = [...DEFAULT_OBJECT_COLOR_PICK_CHOICES];
 let COLOR_PICK_CHOICES = [
   ...new Set([...ACTOR_COLOR_PICK_CHOICES, ...OBJECT_COLOR_PICK_CHOICES]),
 ];
-const HMB_DEFAULT_NODE_WIDTH = 1400;
+const HMB_DEFAULT_NODE_WIDTH = 1600;
 const HMB_MIN_NODE_WIDTH = 760;
 const HMB_HEADER_LAYOUT_VERSION = 2;
 const HMB_LEGACY_IMAGE_SOURCES_DEFAULT_HEIGHT = 542;
 const HMB_GROUP_START_HEIGHTS = Object.freeze({
-  imageSources: 482,
-  imageText: 208,
-  videoSources: 184,
-  soundSources: 238,
-  videoText: 181,
+  imageSources: 500,
+  imageText: 230,
+  videoSources: 200,
+  soundSources: 260,
+  videoText: 210,
 });
 const HMB_GROUP_MIN_HEIGHTS = Object.freeze({
   // The new minimum applies to fresh nodes; saved shells may remain smaller.
@@ -58,8 +62,8 @@ const HMB_DEFAULT_NODE_HEIGHT =
 const HMB_MIN_NODE_HEIGHT =
   Object.values(HMB_GROUP_MIN_HEIGHTS).reduce((total, height) => total + height, 0) +
   HMB_START_LAYOUT_CHROME_HEIGHT + HMB_NATIVE_ASSET_INPUT_ROW_HEIGHT;
-// Initial room for the native header, Shot tabs and shell padding.
-const HMB_START_SHELL_EXTRA_HEIGHT = 134;
+// Match the native 1600 x 1750 shell without changing saved card heights.
+const HMB_START_SHELL_EXTRA_HEIGHT = 217;
 const HMB_MANAGER_DEFAULT_NODE_HEIGHT = HMB_DEFAULT_NODE_HEIGHT + HMB_START_SHELL_EXTRA_HEIGHT;
 const HMB_RESIZE_MODE = "stacked_outer_1000";
 const HMB_GROUP_MAX_HEIGHT = 6000;
@@ -557,6 +561,20 @@ const HMB_OPTION_KO = {
   "Sky Grid": "하늘 그리드",
   "Floor Grid": "바닥 그리드",
   "Position Pattern": "위치 패턴",
+  "Scarlet": "다홍",
+  "Amber": "호박색",
+  "Lime": "라임",
+  "Jade": "비취",
+  "Azure": "아주르",
+  "Indigo": "인디고",
+  "Fuchsia": "푸크시아",
+  "Rose": "로즈",
+  "Maroon": "적갈색",
+  "Navy": "남색",
+  "Powder Blue": "파우더 블루",
+  "Peach": "피치",
+  "Slate": "슬레이트",
+  "Contrast Checker": "대비 체커",
 };
 
 const HMB_TEXT_KO = {
@@ -1926,6 +1944,9 @@ export function normalizeFrameRangeBindings(value, legacyBinding = null) {
           ? Boolean(previous.enabled)
           : true,
       origin: clean(raw.origin) || "manual",
+      ...(Number.isInteger(raw.picker_binding_index)
+          && raw.picker_binding_index >= 0 && raw.picker_binding_index < MAX_COLOR_PICKS
+        ? { picker_binding_index: raw.picker_binding_index } : {}),
       ranges: normalizeFrameRanges(raw.ranges),
       start_frame: hasStart
         ? normalizeFrameDomainEndpoint(
@@ -4222,7 +4243,7 @@ function hmbScrollDatasetKey(key) {
 
 function hmbSourceScrollbox(container, key) {
   try {
-    if (key === "managerBody") return container?.querySelector?.('[data-prompt-manager="true"] .center') || null;
+    if (key === "managerBody") return container?.querySelector?.(".hmb-dashboard .center") || null;
     return container ? container.querySelector(`.group-card[data-group-id="${key}"] .source-scrollbox`) : null;
   } catch (_e) {
     return null;
@@ -4338,7 +4359,7 @@ export function hmbInstallPromptInteractionIsolation(container, listeners, insta
   // A resized manager may need its outer viewport to reach the lower cards.
   // At its normal size the same background should send wheel events to the canvas.
   const stopOverflowingManagerWheel = (event) => {
-    const viewport = event.target?.closest?.('[data-prompt-manager="true"] .center');
+    const viewport = event.target?.closest?.(".hmb-dashboard .center");
     if (viewport && container.contains(viewport) && viewport.scrollHeight > viewport.clientHeight + 1) {
       event.stopPropagation();
     }
@@ -7479,7 +7500,7 @@ function hmbPromptShotStatusChanged(previous, next) {
     || !same(previous.completed_prompt_shots, next.completed_prompt_shots, (before, after) => before === after);
 }
 
-export function hmbApplyPromptShotRunState(container, channel, options = {}) {
+export function hmbApplyPromptShotRunState(container, channel, options = {}, previousStatus = null) {
   const locks = new Set((options.shot_edit_locks || []).filter(item => item.channel_uuid === channel).map(item => item.shot_uuid));
   const complete = new Set(options.completed_prompt_shots || []);
   for (const tab of container.querySelectorAll("[data-prompt-shot]")) {
@@ -7506,7 +7527,14 @@ export function hmbApplyPromptShotRunState(container, channel, options = {}) {
     } else label?.remove();
   }
   for (const editor of container.querySelectorAll(".prompt-shot-content")) {
-    const locked = locks.has(editor.getAttribute("data-shot-editor"));
+    const shot = editor.getAttribute("data-shot-editor");
+    const locked = locks.has(shot);
+    if (previousStatus) {
+      // A status-only receipt reuses the same editor. A new or reattached
+      // editor goes through the full control pass even if its lock is unchanged.
+      const wasLocked = (previousStatus.shot_edit_locks || []).some(item => item.channel_uuid === channel && item.shot_uuid === shot);
+      if (wasLocked === locked && editor.hasAttribute("data-render-locked") === locked) continue;
+    }
     editor.toggleAttribute("data-render-locked", locked);
     for (const el of editor.querySelectorAll(locked ? "input,select,textarea,button,[contenteditable=true]" : "[data-hmb-shot-inert]")) {
       if (locked && !el.inert) {
@@ -7904,7 +7932,7 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
       .image-surface-control .image-surface-checkbox:disabled{opacity:.35;cursor:default}
     .hmb-dashboard-clip{width:100%;height:100%;min-width:0;min-height:0;max-width:none;max-height:none;overflow:hidden;background:#050812;box-sizing:border-box;display:flex;flex-direction:column;flex:1 1 auto}
     .hmb-dashboard{--bg:#0b0f19;--panel:#0f172a;--muted:#94a3b8;--line:rgba(148,163,184,.18);--pink:#ec4899;--orange:#f97316;--cyan:#06b6d4;--green:#22c55e;--purple:#a855f7;--safe-x:16px;width:100%;height:100%;min-width:0;min-height:0;max-width:none;max-height:none;padding-left:var(--safe-x);padding-right:var(--safe-x);overflow:hidden;display:flex;flex-direction:column;flex:1 1 auto;background:radial-gradient(circle at 15% 0%,rgba(14,165,233,.16),transparent 34%),linear-gradient(180deg,#0b1120,#050812);color:#e2e8f0;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;border:1px solid rgba(148,163,184,.2);border-radius:11px;box-shadow:0 0 34px rgba(14,165,233,.12);box-sizing:border-box;resize:none;container-type:inline-size}
-    .hmb-dashboard *{box-sizing:border-box;min-width:0}.topbar{height:58px;flex:0 0 58px;padding:8px 13px;border-bottom:1px solid rgba(148,163,184,.14);background:linear-gradient(90deg,rgba(30,41,59,.92),rgba(15,23,42,.78))}.title{flex:1 1 auto;display:flex;align-items:center;gap:12px;overflow:hidden;color:#f8fafc;font-size:15px;font-weight:850;letter-spacing:.01em;white-space:nowrap;text-overflow:ellipsis}.title>span:last-child{overflow:hidden;text-overflow:ellipsis}.title-mark{flex:0 0 35px;width:35px;height:35px;display:grid;place-items:center;border:1px solid rgba(244,114,182,.5);border-radius:8px;background:linear-gradient(145deg,rgba(190,24,93,.28),rgba(88,28,135,.22));color:#f9a8d4;font-size:10px;font-weight:950;letter-spacing:.04em;box-shadow:inset 0 0 0 1px rgba(255,255,255,.035),0 0 10px rgba(168,85,247,.13)}.topbar{display:flex;align-items:center;gap:12px}.prompt-publish-status{flex:0 1 230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--hmb-status-error);font-size:9px;font-weight:800;text-align:right}.prompt-publish-status:empty{display:none}.language-select{width:auto;min-width:92px;height:28px;border-radius:7px;border:1px solid rgba(148,163,184,.28);background:#090d16;color:#e2e8f0;padding:3px 7px;font-size:11px;outline:none}.language-select:focus{border-color:rgba(34,211,238,.75)}.layout{display:grid;grid-template-columns:minmax(0,1fr);gap:0;flex:1 1 auto;min-height:0;height:100%;overflow:hidden;padding:8px}.center{min-height:0;border:1px solid var(--line);border-radius:10px;background:linear-gradient(180deg,rgba(15,23,42,.74),rgba(2,6,23,.72));padding:8px;overflow:hidden;scrollbar-gutter:auto;display:flex;flex-direction:column;gap:8px;align-content:stretch}.group-card{margin:0;border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.54);overflow:hidden;display:flex;flex-direction:column;min-height:0;max-height:none;flex:0 0 auto}.group-card h3{margin:0;padding:8px 12px;font-size:12px;letter-spacing:.04em;border-bottom:1px solid rgba(148,163,184,.14);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 0 auto}.group-card h3 b{font-size:10px;color:#94a3b8;font-weight:600}.group-body{flex:1 1 auto;min-height:0;overflow:hidden}.source-scrollbox{overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain}.source-scrollbox .source-header{position:sticky;top:0;z-index:5;background:linear-gradient(180deg,rgba(8,13,26,.98),rgba(8,13,26,.94));backdrop-filter:blur(2px)}.source-scrollbox .source-row:last-child{border-bottom:1px solid rgba(148,163,184,.1)}.group-resize-bar{flex:0 0 10px;min-height:10px;border-top:1px solid rgba(148,163,184,.16);background:linear-gradient(90deg,transparent,rgba(148,163,184,.18),transparent);cursor:ns-resize;touch-action:none;user-select:none;position:relative}.group-resize-bar::before{content:"";position:absolute;left:50%;top:3px;width:38px;height:3px;transform:translateX(-50%);border-radius:99px;background:rgba(148,163,184,.52)}.group-resize-bar:hover::before{background:#67e8f9}.keep-out-resize-shell{display:flex;flex-direction:column;width:100%;min-height:0}.keep-out-field .source-note-input{height:34px;min-height:34px;max-height:34px;resize:none;border-radius:7px 7px 0 0}.keep-out-resize-bar{height:9px;min-height:9px;border:1px solid rgba(148,163,184,.24);border-top:0;border-radius:0 0 7px 7px;background:linear-gradient(90deg,transparent,rgba(148,163,184,.18),transparent);cursor:ns-resize;touch-action:none;user-select:none;position:relative}.keep-out-resize-bar::before{content:"";position:absolute;left:50%;top:3px;width:28px;height:2px;transform:translateX(-50%);border-radius:99px;background:rgba(148,163,184,.52)}.keep-out-resize-bar:hover::before{background:#67e8f9}.image-card{border-color:rgba(236,72,153,.58)}.image-card h3{color:#fb7185}.imgtext{border-color:rgba(168,85,247,.55)}.imgtext h3{color:#c084fc}.video-card{border-color:rgba(249,115,22,.7)}.video-card h3{color:#fb923c}.vtext{border-color:rgba(59,130,246,.55)}.vtext h3{color:#60a5fa}.source-header,.source-row{display:grid;gap:8px;align-items:start}.image-header,.source-row.image{grid-template-columns:2.75rem minmax(0,.78fr) minmax(0,.95fr) minmax(0,.82fr) minmax(0,.82fr) minmax(0,.92fr) 3.6rem}.video-header,.source-row.video{grid-template-columns:2.75rem minmax(0,.84fr) minmax(0,.95fr) minmax(0,.95fr) minmax(0,1.36fr) 3rem}.source-header{min-height:22px;padding:5px 10px;color:#b6c5d2;font-size:10px;font-weight:800;border-bottom:1px solid rgba(148,163,184,.11)}.source-header span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.source-row{padding:6px 10px;border-bottom:1px solid rgba(148,163,184,.1)}.source-row:last-child{border-bottom:none}.source-num{font-weight:800;color:#f8fafc;font-size:11px;line-height:1.3;overflow:hidden;text-overflow:ellipsis}.source-num b{font-size:9px;color:#94a3b8}.source-label,.source-role,.text-field{min-width:0}.source-label input,.source-label textarea,.source-select,.source-target-input,.text-field textarea,.text-field input{width:100%;min-width:0;border-radius:7px;border:1px solid rgba(148,163,184,.24);background:#090d16;color:#e2e8f0;padding:8px;font-size:11px;outline:none}.source-label input,.source-label textarea,.text-field textarea,.text-field input,.custom-inline-input,.custom-fields-panel input{caret-color:#67e8f9}.source-label input::selection,.source-label textarea::selection,.text-field textarea::selection,.text-field input::selection,.custom-inline-input::selection,.custom-fields-panel input::selection{background:rgba(34,211,238,.34);color:#f8fafc}.source-label input:focus,.source-label textarea:focus,.source-select:focus,.source-target-input:focus,.text-field textarea:focus,.text-field input:focus{border-color:#22d3ee;box-shadow:0 0 0 1px rgba(34,211,238,.38),inset 0 0 0 1px rgba(34,211,238,.08);background:#07111b}.source-label small,.source-role small{display:block;margin-top:5px;color:#94a3b8;font-size:9px;line-height:1.25;overflow:hidden;text-overflow:ellipsis}.source-label textarea{resize:none;min-height:34px;line-height:1.35}.source-note-input{height:34px;min-height:34px;max-height:34px;resize:none}.source-status{display:flex;gap:6px;align-items:center;justify-content:flex-end}.source-actions{display:flex;gap:4px;align-items:center;justify-content:flex-end}.source-actions.image-actions{display:grid;grid-template-columns:24px 24px;grid-template-rows:28px 28px;gap:4px;align-items:center;justify-content:flex-end}.image-order-controls{display:grid;width:24px;height:28px;grid-template-rows:1fr 1fr;gap:2px}.source-actions.image-actions .image-order-controls button{width:24px;height:13px;min-height:0;padding:0;border-radius:5px;font-size:8px;line-height:1}.binding-scope-stack,.color-pick-stack{display:flex;flex-direction:column;gap:4px}.binding-scope-entry,.color-binding-entry{display:flex;flex-direction:column;gap:4px}.color-binding-entry{display:block}.binding-scope-cell select,.color-pick-cell select{height:30px;padding:5px 6px}.video-color-pick-wrap{display:grid;grid-template-columns:2rem minmax(0,1fr);gap:4px;align-items:start}.video-color-pick-wrap .image-video-index{height:30px;padding:0 2px;text-align:center;text-align-last:center;font-weight:800}.video-color-pick-wrap .image-video-index:disabled{opacity:.55;cursor:not-allowed}.binding-video-index{padding:0 2px!important;text-align:center;text-align-last:center;font-weight:800}.custom-inline-input,.custom-fields-panel input{width:100%;border-radius:7px;border:1px solid rgba(34,211,238,.28);background:#07111b;color:#dbeafe;padding:7px;font-size:10px;outline:none}.custom-inline-input:focus,.custom-fields-panel input:focus{border-color:#22d3ee}.custom-fields-panel{grid-column:2 / 7;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:6px 8px;border:1px solid rgba(34,211,238,.22);border-radius:8px;background:rgba(8,47,73,.12)}.custom-fields-panel label{display:flex;flex-direction:column;gap:4px}.custom-fields-panel span{font-size:9px;font-weight:800;color:#67e8f9}.video-custom-panel{grid-column:2 / 6}.source-row.image-add-row,.source-row.video-add-row{border-bottom:1px solid rgba(148,163,184,.1);padding-top:6px;padding-bottom:6px}.source-actions button{flex:0 0 24px;width:24px;height:28px;border-radius:7px;border:1px solid rgba(148,163,184,.22);background:#0b1220;color:#94a3b8;cursor:pointer;font-weight:800;line-height:1}.source-actions button:hover{border-color:#67e8f9;color:#67e8f9}.source-actions button.clear-source:hover{border-color:#fb7185;color:#fb7185}.source-actions button:disabled{opacity:.35;cursor:not-allowed}.clear-source{}.add-note{margin:10px;border:1px dashed rgba(148,163,184,.25);border-radius:8px;padding:9px;text-align:center;color:#94a3b8;font-size:11px}.notes{margin:0 10px 10px;color:#cbd5e1;font-size:10px;line-height:1.45}.text-grid{display:grid;grid-template-columns:1fr;align-items:stretch;align-content:stretch;gap:7px;padding:7px;height:100%;min-height:0}.imgtext .text-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.vtext .text-grid{grid-template-columns:1fr}.imgtext .group-body,.vtext .group-body{overflow:hidden;min-height:0}.text-field{display:flex;flex-direction:column;min-width:0;min-height:0}.text-field span{display:block;font-size:10px;color:#cbd5e1;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.text-field textarea{resize:none;display:block;flex:1 1 auto;height:100%;min-height:0;max-height:none}.warning{margin:10px 0 0;padding:8px;border:1px solid rgba(249,115,22,.35);border-radius:8px;color:#fed7aa;background:rgba(124,45,18,.16);font-size:10px;line-height:1.4}
+    .hmb-dashboard *{box-sizing:border-box;min-width:0}.topbar{height:58px;flex:0 0 58px;padding:8px 13px;border-bottom:1px solid rgba(148,163,184,.14);background:linear-gradient(90deg,rgba(30,41,59,.92),rgba(15,23,42,.78))}.title{flex:1 1 auto;display:flex;align-items:center;gap:12px;overflow:hidden;color:#f8fafc;font-size:15px;font-weight:850;letter-spacing:.01em;white-space:nowrap;text-overflow:ellipsis}.title>span:last-child{overflow:hidden;text-overflow:ellipsis}.title-mark{flex:0 0 35px;width:35px;height:35px;display:grid;place-items:center;border:1px solid rgba(244,114,182,.5);border-radius:8px;background:linear-gradient(145deg,rgba(190,24,93,.28),rgba(88,28,135,.22));color:#f9a8d4;font-size:10px;font-weight:950;letter-spacing:.04em;box-shadow:inset 0 0 0 1px rgba(255,255,255,.035),0 0 10px rgba(168,85,247,.13)}.topbar{display:flex;align-items:center;gap:12px}.prompt-publish-status{flex:0 1 230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--hmb-status-error);font-size:9px;font-weight:800;text-align:right}.prompt-publish-status:empty{display:none}.language-select{width:auto;min-width:92px;height:28px;border-radius:7px;border:1px solid rgba(148,163,184,.28);background:#090d16;color:#e2e8f0;padding:3px 7px;font-size:11px;outline:none}.language-select:focus{border-color:rgba(34,211,238,.75)}.layout{display:grid;grid-template-columns:minmax(0,1fr);gap:0;flex:1 1 auto;min-height:0;height:100%;overflow:hidden;padding:8px}.center{min-height:0;border:1px solid var(--line);border-radius:10px;background:linear-gradient(180deg,rgba(15,23,42,.74),rgba(2,6,23,.72));padding:8px;overflow:hidden;scrollbar-gutter:auto;display:flex;flex-direction:column;gap:8px;align-content:stretch}.group-card{margin:0;border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.54);overflow:hidden;display:flex;flex-direction:column;min-height:0;max-height:none;flex:0 0 auto}.group-card h3{margin:0;padding:8px 12px;font-size:12px;letter-spacing:.04em;border-bottom:1px solid rgba(148,163,184,.14);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 0 auto}.group-card h3 b{font-size:10px;color:#94a3b8;font-weight:600}.group-body{flex:1 1 auto;min-height:0;overflow:hidden}.source-scrollbox{overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain}.source-scrollbox .source-header{position:sticky;top:0;z-index:5;background:linear-gradient(180deg,#080d1a,#090e1b)}.source-scrollbox .source-row:last-child{border-bottom:1px solid rgba(148,163,184,.1)}.group-resize-bar{flex:0 0 10px;min-height:10px;border-top:1px solid rgba(148,163,184,.16);background:linear-gradient(90deg,transparent,rgba(148,163,184,.18),transparent);cursor:ns-resize;touch-action:none;user-select:none;position:relative}.group-resize-bar::before{content:"";position:absolute;left:50%;top:3px;width:38px;height:3px;transform:translateX(-50%);border-radius:99px;background:rgba(148,163,184,.52)}.group-resize-bar:hover::before{background:#67e8f9}.keep-out-resize-shell{display:flex;flex-direction:column;width:100%;min-height:0}.keep-out-field .source-note-input{height:34px;min-height:34px;max-height:34px;resize:none;border-radius:7px 7px 0 0}.keep-out-resize-bar{height:9px;min-height:9px;border:1px solid rgba(148,163,184,.24);border-top:0;border-radius:0 0 7px 7px;background:linear-gradient(90deg,transparent,rgba(148,163,184,.18),transparent);cursor:ns-resize;touch-action:none;user-select:none;position:relative}.keep-out-resize-bar::before{content:"";position:absolute;left:50%;top:3px;width:28px;height:2px;transform:translateX(-50%);border-radius:99px;background:rgba(148,163,184,.52)}.keep-out-resize-bar:hover::before{background:#67e8f9}.image-card{border-color:rgba(236,72,153,.58)}.image-card h3{color:#fb7185}.imgtext{border-color:rgba(168,85,247,.55)}.imgtext h3{color:#c084fc}.video-card{border-color:rgba(249,115,22,.7)}.video-card h3{color:#fb923c}.vtext{border-color:rgba(59,130,246,.55)}.vtext h3{color:#60a5fa}.source-header,.source-row{display:grid;gap:8px;align-items:start}.image-header,.source-row.image{grid-template-columns:2.75rem minmax(0,.78fr) minmax(0,.95fr) minmax(0,.82fr) minmax(0,.82fr) minmax(0,.92fr) 3.6rem}.video-header,.source-row.video{grid-template-columns:2.75rem minmax(0,.84fr) minmax(0,.95fr) minmax(0,.95fr) minmax(0,1.36fr) 3rem}.source-header{min-height:22px;padding:5px 10px;color:#b6c5d2;font-size:10px;font-weight:800;border-bottom:1px solid rgba(148,163,184,.11)}.source-header span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.source-row{padding:6px 10px;border-bottom:1px solid rgba(148,163,184,.1)}.source-row:last-child{border-bottom:none}.source-num{font-weight:800;color:#f8fafc;font-size:11px;line-height:1.3;overflow:hidden;text-overflow:ellipsis}.source-num b{font-size:9px;color:#94a3b8}.source-label,.source-role,.text-field{min-width:0}.source-label input,.source-label textarea,.source-select,.source-target-input,.text-field textarea,.text-field input{width:100%;min-width:0;border-radius:7px;border:1px solid rgba(148,163,184,.24);background:#090d16;color:#e2e8f0;padding:8px;font-size:11px;outline:none}.source-label input,.source-label textarea,.text-field textarea,.text-field input,.custom-inline-input,.custom-fields-panel input{caret-color:#67e8f9}.source-label input::selection,.source-label textarea::selection,.text-field textarea::selection,.text-field input::selection,.custom-inline-input::selection,.custom-fields-panel input::selection{background:rgba(34,211,238,.34);color:#f8fafc}.source-label input:focus,.source-label textarea:focus,.source-select:focus,.source-target-input:focus,.text-field textarea:focus,.text-field input:focus{border-color:#22d3ee;box-shadow:0 0 0 1px rgba(34,211,238,.38),inset 0 0 0 1px rgba(34,211,238,.08);background:#07111b}.source-label small,.source-role small{display:block;margin-top:5px;color:#94a3b8;font-size:9px;line-height:1.25;overflow:hidden;text-overflow:ellipsis}.source-label textarea{resize:none;min-height:34px;line-height:1.35}.source-note-input{height:34px;min-height:34px;max-height:34px;resize:none}.source-status{display:flex;gap:6px;align-items:center;justify-content:flex-end}.source-actions{display:flex;gap:4px;align-items:center;justify-content:flex-end}.source-actions.image-actions{display:grid;grid-template-columns:24px 24px;grid-template-rows:28px 28px;gap:4px;align-items:center;justify-content:flex-end}.image-order-controls{display:grid;width:24px;height:28px;grid-template-rows:1fr 1fr;gap:2px}.source-actions.image-actions .image-order-controls button{width:24px;height:13px;min-height:0;padding:0;border-radius:5px;font-size:8px;line-height:1}.binding-scope-stack,.color-pick-stack{display:flex;flex-direction:column;gap:4px}.binding-scope-entry,.color-binding-entry{display:flex;flex-direction:column;gap:4px}.color-binding-entry{display:block}.binding-scope-cell select,.color-pick-cell select{height:30px;padding:5px 6px}.video-color-pick-wrap{display:grid;grid-template-columns:2rem minmax(0,1fr);gap:4px;align-items:start}.video-color-pick-wrap .image-video-index{height:30px;padding:0 2px;text-align:center;text-align-last:center;font-weight:800}.video-color-pick-wrap .image-video-index:disabled{opacity:.55;cursor:not-allowed}.binding-video-index{padding:0 2px!important;text-align:center;text-align-last:center;font-weight:800}.custom-inline-input,.custom-fields-panel input{width:100%;border-radius:7px;border:1px solid rgba(34,211,238,.28);background:#07111b;color:#dbeafe;padding:7px;font-size:10px;outline:none}.custom-inline-input:focus,.custom-fields-panel input:focus{border-color:#22d3ee}.custom-fields-panel{grid-column:2 / 7;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:6px 8px;border:1px solid rgba(34,211,238,.22);border-radius:8px;background:rgba(8,47,73,.12)}.custom-fields-panel label{display:flex;flex-direction:column;gap:4px}.custom-fields-panel span{font-size:9px;font-weight:800;color:#67e8f9}.video-custom-panel{grid-column:2 / 6}.source-row.image-add-row,.source-row.video-add-row{border-bottom:1px solid rgba(148,163,184,.1);padding-top:6px;padding-bottom:6px}.source-actions button{flex:0 0 24px;width:24px;height:28px;border-radius:7px;border:1px solid rgba(148,163,184,.22);background:#0b1220;color:#94a3b8;cursor:pointer;font-weight:800;line-height:1}.source-actions button:hover{border-color:#67e8f9;color:#67e8f9}.source-actions button.clear-source:hover{border-color:#fb7185;color:#fb7185}.source-actions button:disabled{opacity:.35;cursor:not-allowed}.clear-source{}.add-note{margin:10px;border:1px dashed rgba(148,163,184,.25);border-radius:8px;padding:9px;text-align:center;color:#94a3b8;font-size:11px}.notes{margin:0 10px 10px;color:#cbd5e1;font-size:10px;line-height:1.45}.text-grid{display:grid;grid-template-columns:1fr;align-items:stretch;align-content:stretch;gap:7px;padding:7px;height:100%;min-height:0}.imgtext .text-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.vtext .text-grid{grid-template-columns:1fr}.imgtext .group-body,.vtext .group-body{overflow:hidden;min-height:0}.text-field{display:flex;flex-direction:column;min-width:0;min-height:0}.text-field span{display:block;font-size:10px;color:#cbd5e1;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.text-field textarea{resize:none;display:block;flex:1 1 auto;height:100%;min-height:0;max-height:none}.warning{margin:10px 0 0;padding:8px;border:1px solid rgba(249,115,22,.35);border-radius:8px;color:#fed7aa;background:rgba(124,45,18,.16);font-size:10px;line-height:1.4}
     .video-color-pick-wrap{display:block}.color-binding-entry{display:grid;grid-template-columns:2rem minmax(0,1fr);gap:4px;align-items:start}
     .topbar-controls .language-button{min-width:58px;height:28px;padding:0 11px;border:1px solid rgba(148,163,184,.24);border-radius:8px;background:#090d16;color:#e2e8f0;font-size:11px;font-weight:800;cursor:pointer}.topbar-controls .language-button:hover,.topbar-controls .language-button:focus-visible{border-color:var(--hmb-shot-accent);color:var(--hmb-shot-soft);outline:none;box-shadow:0 0 0 1px var(--hmb-shot-accent),0 0 12px var(--hmb-shot-glow)}.shot-selector-shell{flex:0 1 290px;width:290px;max-width:290px;height:30px;display:flex;align-items:center;gap:6px;padding:3px 7px;border:1px solid var(--hmb-shot-line);border-radius:8px;background:linear-gradient(180deg,rgba(var(--hmb-shot-rgb),.24),rgba(15,23,42,.88));box-shadow:0 0 12px var(--hmb-shot-glow)}.shot-selector-shell>span,.shot-selector-shell>i{flex:0 0 auto;color:var(--hmb-shot-soft);font-size:8px;font-style:normal;font-weight:900;letter-spacing:.08em}.shot-selector-shell>i{color:var(--hmb-shot-accent)}.shot-selector{flex:1 1 auto;width:100%;height:22px;padding:0 7px;border:0;border-radius:5px;background:#07101f;color:#dbeafe;font-size:10px;font-weight:800;outline:none}.shot-selector:focus-visible{box-shadow:0 0 0 1px var(--hmb-shot-accent),0 0 10px var(--hmb-shot-glow)}.shot-selector:disabled{opacity:.72}
     .source-row{transition:none}
@@ -8010,8 +8038,10 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
     .prompt-shot-list{display:flex;flex-direction:column;gap:6px;flex:0 0 auto;padding:8px 8px 0}.prompt-shot-row{--row-accent:#F472B6;--row-rgb:244,114,182;display:grid;grid-template-columns:34px minmax(90px,1fr) auto 20px;gap:10px;align-items:center;width:100%;height:44px;padding:5px 10px;border:1px solid rgba(var(--row-rgb),.4);border-radius:7px;background:linear-gradient(90deg,rgba(var(--row-rgb),.18),rgba(8,13,23,.86));color:#d9e6f3;text-align:left;cursor:pointer}.prompt-shot-row[data-prompt-shot-number="2"]{--row-accent:#3B82F6;--row-rgb:59,130,246}.prompt-shot-row[data-prompt-shot-number="3"]{--row-accent:#10B981;--row-rgb:16,185,129}.prompt-shot-row[data-prompt-shot-number="4"]{--row-accent:#8B5CF6;--row-rgb:139,92,246}.prompt-shot-row[data-prompt-shot-number="5"]{--row-accent:#EAB308;--row-rgb:234,179,8}.prompt-shot-row.active,.prompt-shot-row:focus-visible{border-color:var(--row-accent);outline:none;box-shadow:inset 0 0 0 1px rgba(var(--row-rgb),.2)}.prompt-shot-number{display:grid;place-items:center;height:30px;border:1px solid rgba(var(--row-rgb),.6);border-radius:7px;color:var(--row-accent);font-size:11px;font-weight:950}.prompt-shot-row b{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.prompt-shot-state{font-size:10px;color:var(--row-accent)}.prompt-shot-empty{height:44px;display:flex;align-items:center;padding:0 10px;color:#8fa3b8;font-size:12px}
     .hmb-dashboard[data-prompt-manager="true"] .topbar{background:linear-gradient(90deg,rgba(var(--hmb-shot-rgb),.32),rgba(var(--hmb-shot-rgb),.12) 58%,#0d1625);border-bottom:1px solid rgba(var(--hmb-shot-rgb),.7);box-shadow:inset 4px 0 var(--hmb-shot-accent)}
     .hmb-dashboard[data-prompt-manager="true"] .title-mark{background:rgba(var(--hmb-shot-rgb),.2);border-color:var(--hmb-shot-accent)}
-    .hmb-dashboard .center,.hmb-dashboard .prompt-shot-content .center{scrollbar-width:none;scrollbar-gutter:auto}
-    .hmb-dashboard .center::-webkit-scrollbar{display:none}
+    /* Keep row widths stable while resizing through the vertical overflow threshold. */
+    .hmb-dashboard .center,.hmb-dashboard .prompt-shot-content .center{overflow-y:auto;scrollbar-width:thin;scrollbar-color:#66758f #101725;scrollbar-gutter:stable;overscroll-behavior-y:contain}
+    .hmb-dashboard .center::-webkit-scrollbar{width:9px}
+    .hmb-dashboard .center::-webkit-scrollbar-thumb{background:#66758f;border-radius:6px}
     .prompt-shot-row{background:linear-gradient(90deg,rgba(var(--row-rgb),.08),rgba(8,13,23,.92));touch-action:manipulation}
     .prompt-shot-row:hover:not(:disabled){border-color:var(--row-accent);background:linear-gradient(90deg,rgba(var(--row-rgb),.22),rgba(8,13,23,.9))}
     .prompt-shot-row.active{border:2px solid var(--row-accent);padding:4px 6px;background:linear-gradient(105deg,rgba(var(--row-rgb),.42),rgba(var(--row-rgb),.16));color:#f8fafc;box-shadow:inset 3px 0 var(--row-accent),0 0 12px rgba(var(--row-rgb),.2)}
@@ -8231,15 +8261,20 @@ function hmbApplyDashboardHostSizing(container, state, measuredHosts = null) {
     // otherwise forces a full layout of the 50-row editor per wrapper.
     const {ancestors, heights} = measuredHosts || hmbMeasurePromptHostHeights(container);
     const available = heights.get(container);
+    // The visible allocator can restore its stale pre-integration height
+    // after the header moves. Use the same measured lower and upper bound
+    // for that row only. Both are recomputed on every outer resize.
+    const integrated = container.__hmbPromptNativeHeaderActive === true;
     let changed = false;
     // Serialized widget ui_options may retain an older fixed-height SDK
     // wrapper. Resize only this widget's local host chain, never the node or
     // canvas, so it cannot clip the bounded editor after a workflow restore.
     for (const ancestor of ancestors) {
       const ancestorHeight = heights.get(ancestor);
-      changed = hmbSetPromptLayoutStyles(ancestor,{height:`${ancestorHeight}px`,minHeight:"0px",maxHeight:`${ancestorHeight}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
+      const bound = integrated && ancestor.classList?.contains("flex-shrink-0");
+      changed = hmbSetPromptLayoutStyles(ancestor,{height:`${ancestorHeight}px`,minHeight:bound ? `${ancestorHeight}px` : "0px",maxHeight:`${ancestorHeight}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
     }
-    changed = hmbSetPromptLayoutStyles(container, {width:"100%",minWidth:"0px",maxWidth:"100%",height:`${available}px`,minHeight:"0px",maxHeight:`${available}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
+    changed = hmbSetPromptLayoutStyles(container, {width:"100%",minWidth:"0px",maxWidth:"100%",height:`${available}px`,minHeight:integrated ? `${available}px` : "0px",maxHeight:`${available}px`,overflow:"hidden",boxSizing:"border-box"}) || changed;
     const noDrag = container.__hmbPromptNativeHeaderActive !== true;
     if (container.classList?.contains?.("nodrag") !== noDrag) changed = true;
     container.classList?.toggle("nodrag", noDrag);
@@ -8326,6 +8361,15 @@ function hmbInstallFluidLayoutSync(container, getState) {
   let frame = 0;
   let applying = false;
   let stopped = false;
+  // The native row animates *all* properties for 300 ms. Its overflow clips
+  // the already resized dashboard on every frame of a shell resize. Preserve
+  // the row's colour feedback, but let geometry follow the current paint.
+  const hostRow = hmbLocalHostAncestors(container).find(el =>
+    el.classList?.contains("transition-all") && el.getAttribute?.("data-parameter-name") === "HMB_UI_STATE");
+  const feedback = "color, background-color, border-color, box-shadow, opacity";
+  const previousTransition = hostRow?.style.getPropertyValue("transition-property");
+  const previousPriority = hostRow?.style.getPropertyPriority("transition-property");
+  hostRow?.style.setProperty("transition-property", feedback);
   const sync = () => {
     if (stopped || applying || hmbIsGroupResizeDragging(container)) return;
     applying = true;
@@ -8359,6 +8403,10 @@ function hmbInstallFluidLayoutSync(container, getState) {
     stopped = true;
     if (container.__hmbPromptScheduleFluidLayout === apply) delete container.__hmbPromptScheduleFluidLayout;
     try { observer && observer.disconnect(); } catch (_e) {}
+    if (hostRow?.style.getPropertyValue("transition-property") === feedback) {
+      if (previousTransition) hostRow.style.setProperty("transition-property", previousTransition, previousPriority);
+      else hostRow.style.removeProperty("transition-property");
+    }
     if (frame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
     frame = 0;
     applying = false;
@@ -8767,8 +8815,8 @@ function hmbMeasureAttachedPromptHeight(container, shell) {
   const view = container.ownerDocument?.defaultView || window;
   let footer = geometry.bottom + Math.max(0, shell.offsetHeight - shell.clientHeight);
   let scroll = 0;
-  // The scroll position changes where the card is painted but not where the
-  // content ends. Sum the actual nested footer rather than the current gap.
+  // A scrolled card is painted above its natural position. Measure the full
+  // stack once at pointerdown, independent of spare space in the outer shell.
   for (let parent = lastCard.parentElement; parent && parent !== shell; parent = parent.parentElement) {
     scroll += Number(parent.scrollTop) || 0;
     if (parent === container) break;
@@ -8777,6 +8825,35 @@ function hmbMeasureAttachedPromptHeight(container, shell) {
   }
   const bottom = (lastCard.getBoundingClientRect().bottom - geometry.shellRect.top) / geometry.scale;
   return Math.ceil(bottom + scroll + footer);
+}
+
+function hmbPromptDragPreview(container) {
+  // Capture the chrome once, before changing the card. The host's React
+  // measurement branch is a sibling and must never receive preview styles.
+  const {heights} = hmbMeasurePromptHostHeights(container);
+  // React writes a stale height to the visible row until its measurement
+  // clone catches up. A temporary minimum also defeats the native maximum.
+  const saved = new Map();
+  return (growth) => {
+    if (growth <= 0) {
+      for (const [host, props] of saved) {
+        for (const [name, value, priority] of props) {
+          if (value) host.style.setProperty(name, value, priority);
+          else host.style.removeProperty(name);
+        }
+      }
+      saved.clear();
+      return;
+    }
+    for (const [host, start] of heights) {
+      if (!saved.has(host)) {
+        saved.set(host, ["min-height","transition-property"].map(name =>
+          [name, host.style.getPropertyValue(name), host.style.getPropertyPriority(name)]));
+        host.style.setProperty("transition-property", "none", "important");
+      }
+      host.style.setProperty("min-height", (start + growth) + "px", "important");
+    }
+  };
 }
 
 function hmbInstallGroupResizers(container, state, props, listeners) {
@@ -8815,14 +8892,16 @@ function hmbInstallGroupResizers(container, state, props, listeners) {
       const pointerId = event.pointerId;
       const scaleY = hmbElementVisualScaleY(card) || 1;
       const startHeight = Math.max(minHeight, hmbCurrentGroupHeight(card) || minHeight);
-      const {minHeight: minCssHeight, maxHeight: maxCssHeight} = window.getComputedStyle(nodeShell);
-      const nativeMin = minCssHeight.endsWith("px") ? Math.ceil(parseFloat(minCssHeight)) : 0;
+      const {maxHeight: maxCssHeight} = window.getComputedStyle(nodeShell);
       const nativeMax = maxCssHeight.endsWith("px")
         ? Math.min(HMB_GROUP_MAX_HEIGHT, Math.floor(parseFloat(maxCssHeight))) : HMB_GROUP_MAX_HEIGHT;
-      const attachedHeight = Math.min(nativeMax, Math.max(nativeMin, hmbMeasureAttachedPromptHeight(container, nodeShell)));
+      const attachedHeight = hmbMeasureAttachedPromptHeight(container, nodeShell);
+      const preview = hmbPromptDragPreview(container);
+      const center = card.closest(".center");
+      const scrollBefore = center?.scrollTop || 0;
       const nodeWidth = Math.round(nodeShell.offsetWidth);
-      const minDelta = Math.max(minHeight - startHeight, nativeMin - attachedHeight);
-      const maxDelta = Math.min(HMB_GROUP_MAX_HEIGHT - startHeight, nativeMax - attachedHeight);
+      const minDelta = minHeight - startHeight;
+      const maxDelta = HMB_GROUP_MAX_HEIGHT - startHeight;
       let lastHeight = startHeight;
       let lastNodeHeight = outerNodeHeightBefore;
       let dragClosed = false;
@@ -8834,11 +8913,18 @@ function hmbInstallGroupResizers(container, state, props, listeners) {
         const nextHeight = startHeight + delta;
         if (nextHeight === lastHeight) return;
         lastHeight = nextHeight;
-        lastNodeHeight = delta === 0 ? outerNodeHeightBefore : attachedHeight + delta;
         hmbApplyExactGroupFlex(card, lastHeight);
-        if (delta === 0) hmbRestorePromptInlineStyles(nodeShell, outerNodeStylesBefore);
+        // The user's outer size is the floor for this gesture. Consume spare
+        // room first. A smaller native viewport scrolls until an explicit grow.
+        const nextNodeHeight = delta > 0
+          ? Math.max(outerNodeHeightBefore, Math.min(nativeMax, attachedHeight + delta))
+          : outerNodeHeightBefore;
+        if (nextNodeHeight === lastNodeHeight) return;
+        lastNodeHeight = nextNodeHeight;
+        if (lastNodeHeight === outerNodeHeightBefore) hmbRestorePromptInlineStyles(nodeShell, outerNodeStylesBefore);
         else nodeShell.style.height = `${lastNodeHeight}px`;
-        hmbApplyDashboardHostSizing(container, state);
+        preview(lastNodeHeight - outerNodeHeightBefore);
+        if (center && lastNodeHeight === outerNodeHeightBefore) center.scrollTop = scrollBefore;
       };
 
       const move = (moveEvent) => {
@@ -8852,6 +8938,7 @@ function hmbInstallGroupResizers(container, state, props, listeners) {
       const cleanupDrag = () => {
         if (dragClosed) return false;
         dragClosed = true;
+        preview(0);
         document.removeEventListener("pointermove", move, true);
         document.removeEventListener("pointerup", up, true);
         document.removeEventListener("pointercancel", cancelDrag, true);
@@ -8871,6 +8958,7 @@ function hmbInstallGroupResizers(container, state, props, listeners) {
         hmbRestorePromptGroupLayout(container, state, groupLayoutBefore);
         hmbRestorePromptInlineStyles(nodeShell, outerNodeStylesBefore);
         hmbApplyDashboardHostSizing(container, state);
+        if (center) hmbStoreSourceScroll(container, "managerBody", scrollBefore);
         hmbRestoreSourceScroll(container);
       };
       const cancelDrag = (cancelEvent) => {
@@ -8896,9 +8984,11 @@ function hmbInstallGroupResizers(container, state, props, listeners) {
         state.ui.group_heights[groupId] = lastHeight;
         hmbStoreGroupHeight(container, groupId, lastHeight);
 
+        if (lastNodeHeight > outerNodeHeightBefore) hmbApplyDashboardHostSizing(container, state);
         hmbCaptureUiBeforeStateEmit(container, state);
-        hmbRequestPromptHostResize(container, nodeShell);
-        hmbEmitLocalPromptState(container, props, state, restore, nodeWidth > 0 && lastNodeHeight > 0
+        const grew = lastNodeHeight > outerNodeHeightBefore;
+        if (grew) hmbRequestPromptHostResize(container, nodeShell);
+        hmbEmitLocalPromptState(container, props, state, restore, nodeWidth > 0 && grew
           ? {nativeNodeResize: {width: nodeWidth, height: lastNodeHeight}} : null);
 
         hmbPromptLifecycleFrame(container, () => {
@@ -9555,17 +9645,21 @@ function hmbReplacePromptDashboardMarkup(container, markup) {
   hmbSyncPromptNativeHeaderSurface(container);
 }
 
-function hmbPromptFullDashboardMarkup(state) {
+function hmbPromptFullDashboardMarkup(state, deferredColorMarkup = null) {
   if (HMB_PROMPT_SCOPED_STYLE_MARKUP) {
-    return HMB_PROMPT_SCOPED_STYLE_MARKUP + render(state, false);
+    return HMB_PROMPT_SCOPED_STYLE_MARKUP + render(state, false, deferredColorMarkup);
   }
   const dashboard = hmbScopeWidgetStyleMarkup(
-    render(state, true),
+    render(state, true, deferredColorMarkup),
     ".hmb-dashboard",
   );
   // The SDK owns the fallback button row. Hide it only on a node whose managed
   // header already exposes the original Flow button; CSS follows React remounts.
-  const markup = dashboard.replace("</style>", '.react-flow__node:has([data-hmb-flow-map-button]) [data-parameter-name="hmb_prompt_flow_view"]{display:none!important}</style>');
+  // Isolate the form from the host's inherited grab/grabbing cursor. Recomputing
+  // thousands of option styles on each drag edge can stall an otherwise idle form.
+  const markup = dashboard.replace("</style>",
+    '.react-flow__node:has([data-hmb-flow-map-button]) [data-parameter-name="hmb_prompt_flow_view"]{display:none!important}' +
+    '.react-flow__node.draggable [data-hmb-native-node-type="HMBPromptLibrary"] .layout{cursor:grab}</style>');
   const style = markup.match(/^<style>[\s\S]*?<\/style>/)?.[0] || "";
   if (style) HMB_PROMPT_SCOPED_STYLE_MARKUP = style;
   return markup;
@@ -9802,6 +9896,9 @@ function hmbNativeUiImplementation(container, props) {
     if (!lifecycleCurrent() || event.target !== container) return;
     container.__hmbPromptNativeHeaderActive = event.detail?.active === true;
     hmbSyncPromptNativeHeaderSurface(container);
+    // Moving the header into the widget frees a row without resizing the
+    // node. Its ResizeObserver therefore won't report the new top inset.
+    container.__hmbPromptScheduleFluidLayout?.();
   };
   container.addEventListener?.("hmb-color-lut-header-state", nativeHeaderState);
   let directSources = props.ui_options?.media_preview_sources;
@@ -9820,8 +9917,8 @@ function hmbNativeUiImplementation(container, props) {
         hmbFlushImmediateStateCommit(container, props, state);
       }
     });
-  const applyShotRunState = () => {
-    hmbApplyPromptShotRunState(container, state.shot?.channel_uuid, shotRunOptions);
+  const applyShotRunState = (previousStatus = null) => {
+    hmbApplyPromptShotRunState(container, state.shot?.channel_uuid, shotRunOptions, previousStatus);
     expandedEditors.refresh();
   };
   hmbRememberPromptRevisionState(container, state, state.disabled, false);
@@ -10135,22 +10232,28 @@ function hmbNativeUiImplementation(container, props) {
     sourceOptionWarmup = editor ? { editor } : null;
     if (!editor?.querySelector(pendingOptionSelector)) return;
     const warmup = sourceOptionWarmup;
+    let pending, index = 0;
     const step = (deadline) => {
       if (warmup !== sourceOptionWarmup || !container.contains(editor)) return;
       if (deadline.timeRemaining() >= 3) {
+        // Query a dense Shot once per editor generation. Skip controls that
+        // have since been activated, replaced, or detached by a shot switch.
+        pending ??= [...editor.querySelectorAll(pendingTargetSelector), ...editor.querySelectorAll(pendingColorSelector)];
         let context = null;
-        for (let remaining = 3; remaining > 0 && deadline.timeRemaining() >= 2; remaining--) {
-          const target = editor.querySelector(pendingTargetSelector);
-          const select = target || editor.querySelector(pendingColorSelector);
-          if (!select) return;
-          if (target && !context) context = hmbImageTargetChoicesContext(state.images);
+        for (let remaining = 2; remaining > 0 && deadline.timeRemaining() >= 2; remaining--) {
+          if (index >= pending.length) return;
+          const select = pending[index++];
+          if (!editor.contains(select) || !select.matches(pendingOptionSelector)) continue;
+          if (!context && select.matches(pendingTargetSelector)) context = hmbImageTargetChoicesContext(state.images);
           fillPendingOptions(select, context);
         }
       }
-      if (editor.querySelector(pendingOptionSelector)) scheduleLifecycleIdle(step);
+      if (!pending || index < pending.length) scheduleLifecycleIdle(step);
     };
-    // Leave the first presentation and immediate input ahead of background
-    // preparation. A pointer or keyboard interaction fills its own menu now.
+    // Densely populated select menus invalidate the entire canvas layout.
+    // On the flow canvas use the delegated focus, pointer and keyboard handlers
+    // to build only the requested menu, even after the graph has gone idle.
+    if (container.closest?.(".react-flow")) return;
     scheduleLifecycleFrame(() => scheduleLifecycleFrame(() => scheduleLifecycleIdle(step)));
   };
   // Native range/resize handlers live as long as their prepared controls.
@@ -10371,18 +10474,23 @@ function hmbNativeUiImplementation(container, props) {
       container.querySelector?.(".hmb-dashboard-clip .hmb-dashboard")
       || container.querySelector?.(".hmb-dashboard"),
     );
-    if (dashboardMounted) {
-      const colorMarkup = coldShotVisit && state.images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT
-        ? new Map() : null;
-      const dynamicMarkup = render(state, false, colorMarkup);
-      if (!hmbPatchPromptDashboard(container, dynamicMarkup, replaceEditor)) {
-        hmbReplacePromptDashboardMarkup(container, hmbPromptFullDashboardMarkup(state));
-      } else if (colorMarkup) {
-        const editor = container.querySelector(".layout");
-        if (editor) colorMarkupByEditor.set(editor, colorMarkup);
+    // Dense first mounts can use the same selected-value placeholders as a
+    // cold Shot visit. Fill the exact menu on interaction or during idle time.
+    const colorMarkup = (!dashboardMounted || coldShotVisit) && state.images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT
+      ? new Map() : null;
+    if (!dashboardMounted || !hmbPatchPromptDashboard(container, render(state, false, colorMarkup), replaceEditor)) {
+      hmbReplacePromptDashboardMarkup(container, hmbPromptFullDashboardMarkup(state, colorMarkup));
+    }
+    if (colorMarkup) {
+      const editor = container.querySelector(".layout");
+      if (editor) colorMarkupByEditor.set(editor, colorMarkup);
+      // Restored bindings must have their real option list even when idle
+      // callbacks are unavailable. Empty cells and cold tab visits stay lazy.
+      if (editor && !coldShotVisit) {
+        for (const select of editor.querySelectorAll(pendingColorSelector)) {
+          if (select.value) fillPendingOptions(select);
+        }
       }
-    } else {
-      hmbReplacePromptDashboardMarkup(container, hmbPromptFullDashboardMarkup(state));
     }
     if (
       compositionWasActive
@@ -11600,11 +11708,12 @@ function hmbNativeUiImplementation(container, props) {
     const status = readPromptShotStatus(nextProps.value);
     const nextOptions = status?.options || nextProps.ui_options || {};
     if ((nextOptions.shot_status_revision || 0) >= (shotRunOptions.shot_status_revision || 0)) {
-      const statusChanged = hmbPromptShotStatusChanged(shotRunOptions, nextOptions);
+      const previousOptions = shotRunOptions;
+      const statusChanged = hmbPromptShotStatusChanged(previousOptions, nextOptions);
       shotRunOptions = nextOptions;
       // Host replays frequently allocate fresh arrays with the same lock and
       // completion state. Retain the newer watermark without touching controls.
-      if (statusChanged) applyShotRunState();
+      if (statusChanged) applyShotRunState(status ? previousOptions : null);
     }
     if (status) return;
     const value = nextProps.value;
@@ -12174,6 +12283,82 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   };
   container.__hmbNativeStockSafety = state;
   return state.proxy;
+}
+// A host owns one empty DOM slot per field. No canvas, global bus or SDK is
+// required. Values keep their native JSON/object representation, including
+// false, zero and explicit clears. Only the host can advance its own sequence.
+export function attachHmbPanel(mount, container, options) {
+  const {id, field, emit, signal} = options;
+  if (!container?.replaceChildren || typeof mount !== "function" || typeof emit !== "function"
+      || typeof id !== "string" || !id.trim() || typeof field !== "string" || !field.trim()) {
+    throw new TypeError("패널 위치, 노드 ID, 입력 항목 및 이벤트 함수를 확인하세요.");
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error("이미 닫힌 패널입니다.");
+  const key = Symbol.for("hmb.panel.owner.v1");
+  container[key]?.dispose();
+  let active = true, handle, sequence = -1, pending = false;
+  const send = kind => (...args) => {
+    if (active && container[key] === panel) return emit({id, field, kind, value:args[0], args});
+  };
+  let props = {
+    nodeName:id, parameterName:field, value:options.value, ui_options:options.options ?? {},
+    disabled:!!options.disabled, onChange:send("change"), onCommand:send("command"),
+  };
+  function release(h) {
+    if (typeof h === "function") h();
+    else h?.cleanup?.();
+  }
+  const panel = {
+    update(event) {
+      if (!active || !event || container[key] !== panel || event.id !== id || event.field !== field) return false;
+      if (event.sequence !== undefined &&
+          (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence)) return false;
+      if (!["value", "disabled", "options"].some(k => Object.hasOwn(event, k))) return false;
+      const next = {...props};
+      if (Object.hasOwn(event, "value")) next.value = event.value;
+      if (Object.hasOwn(event, "disabled")) next.disabled = !!event.disabled;
+      if (Object.hasOwn(event, "options")) next.ui_options = event.options ?? {};
+      const prior = sequence, before = props;
+      if (event.sequence !== undefined) sequence = event.sequence;
+      props = next;
+      try {
+        if (handle) handle.update({...next});
+        else pending = true; // A host may echo an initial refresh synchronously.
+      } catch (error) {
+        if (props === next) { sequence = prior; props = before; }
+        throw error;
+      }
+      return true;
+    },
+    dispose() {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", panel.dispose);
+      try { release(handle); }
+      finally {
+        handle = null;
+        if (container[key] === panel) {
+          delete container[key];
+          container.replaceChildren();
+        }
+      }
+    },
+  };
+  container[key] = panel;
+  try {
+    signal?.addEventListener("abort", panel.dispose, {once:true});
+    handle = mount(container, {...props});
+    if (!active) release(handle);
+    else if (typeof handle?.update !== "function") throw new TypeError("패널 갱신 함수를 찾지 못했습니다.");
+    else if (pending) handle.update({...props});
+    return panel;
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+}
+export function mountHmbPanel(container, options) {
+  return attachHmbPanel(HMBPromptLibraryScopedBindingWidget, container, options);
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 

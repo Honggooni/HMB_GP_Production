@@ -1,6 +1,6 @@
 {
   "schema": "hmb-marker-catalog",
-  "version": 7,
+  "version": 8,
   "character": [
     {"name": "Red", "kind": "solid", "rgb": [1.0, 0.0, 0.0]},
     {"name": "Green", "kind": "solid", "rgb": [0.0, 1.0, 0.0]},
@@ -11,7 +11,17 @@
     {"name": "Pink", "kind": "solid", "rgb": [0.91, 0.30, 0.57]},
     {"name": "Cyan", "kind": "solid", "rgb": [0.0, 0.8509803921568627, 0.8509803921568627]},
     {"name": "Teal", "kind": "solid", "rgb": [0.0, 0.5019607843137255, 0.5019607843137255]},
-    {"name": "Brown", "kind": "solid", "rgb": [0.5450980392156862, 0.27058823529411763, 0.07450980392156863]}
+    {"name": "Brown", "kind": "solid", "rgb": [0.5450980392156862, 0.27058823529411763, 0.07450980392156863]},
+    {"name": "Scarlet", "kind": "solid", "rgb": [1.0, 0.24, 0.07]},
+    {"name": "Amber", "kind": "solid", "rgb": [1.0, 0.70, 0.0]},
+    {"name": "Lime", "kind": "solid", "rgb": [0.60, 1.0, 0.0]},
+    {"name": "Jade", "kind": "solid", "rgb": [0.0, 0.69, 0.38]},
+    {"name": "Azure", "kind": "solid", "rgb": [0.0, 0.45, 1.0]},
+    {"name": "Indigo", "kind": "solid", "rgb": [0.32, 0.06, 0.71]},
+    {"name": "Fuchsia", "kind": "solid", "rgb": [0.90, 0.04, 0.83]},
+    {"name": "Rose", "kind": "solid", "rgb": [1.0, 0.04, 0.35]},
+    {"name": "Maroon", "kind": "solid", "rgb": [0.52, 0.0, 0.15]},
+    {"name": "Navy", "kind": "solid", "rgb": [0.05, 0.14, 0.46]}
   ],
   "background": [
     {"name": "Sky Blue", "kind": "solid", "rgb": [0.36, 0.72, 1.0]},
@@ -21,6 +31,9 @@
     {"name": "Olive", "kind": "solid", "rgb": [0.5019607843137255, 0.5019607843137255, 0.0]},
     {"name": "Dusty Plum", "kind": "solid", "rgb": [0.5764705882352941, 0.4196078431372549, 0.6588235294117647]},
     {"name": "Sage", "kind": "solid", "rgb": [0.47058823529411764, 0.6352941176470588, 0.5607843137254902]},
+    {"name": "Powder Blue", "kind": "solid", "rgb": [0.70, 0.87, 0.94]},
+    {"name": "Peach", "kind": "solid", "rgb": [1.0, 0.69, 0.56]},
+    {"name": "Slate", "kind": "solid", "rgb": [0.32, 0.39, 0.49]},
     {
       "name": "Direction Checker",
       "kind": "pattern",
@@ -44,6 +57,12 @@
       "kind": "pattern",
       "pattern": "position_pattern",
       "screen_space_id_rgb": [0, 255, 127]
+    },
+    {
+      "name": "Contrast Checker",
+      "kind": "pattern",
+      "pattern": "contrast_checker",
+      "screen_space_id_rgb": [255, 127, 0]
     }
   ]
 }

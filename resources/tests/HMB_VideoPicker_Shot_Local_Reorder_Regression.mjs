@@ -83,8 +83,7 @@ assert.deepEqual(
   "Reordering never mutates catalog ownership/order.",
 );
 
-// All Shots share the current Maya input. Shot navigation changes only the
-// destination media workspace; loading B replaces A for every destination.
+// Shot navigation restores both the destination's media and its scene.
 {
   const loadedShot1 = shotLocalState();
   Object.assign(loadedShot1, {
@@ -112,13 +111,13 @@ assert.deepEqual(
     slot_assignments: [{ video_slot: 1, bindings: [{ full_dag_path: "|Shot1_GRP", maya_uuid: "shot-1-root", color: "Green" }] }],
   });
   const onShot2 = widget.hmbSwitchLocalPickerShot(loadedShot1, shotB);
-  assert.equal(onShot2.native_read_ready, true);
-  assert.equal(onShot2.scene_path, "C:/maya/shot_1.ma");
-  assert.deepEqual(onShot2.outliner_nodes, loadedShot1.outliner_nodes);
-  assert.equal(onShot2.slot_assignments[0].bindings[0].color, "Green");
-  assert.equal(onShot2.current_frame, 1024);
+  assert.equal(onShot2.native_read_ready, false);
+  assert.equal(onShot2.scene_path, "");
+  assert.deepEqual(onShot2.outliner_nodes, []);
+  assert.deepEqual(onShot2.slot_assignments[0].bindings, []);
+  assert.equal(onShot2.current_frame, 0);
   assert.equal(onShot2.preview_frame, 0);
-  assert.equal(widget.pickerButtonAvailability(onShot2).playblastEnabled, true);
+  assert.equal(widget.pickerButtonAvailability(onShot2).playblastEnabled, false);
   assert.ok(onShot2.picker_shots.every((row) => !("authoring_context" in row) && !("scene_draft_path" in row)));
   assert.deepEqual(
     onShot2.picker_shots.find((row) => row.workspace_uuid === shotA).video_asset_uids,
@@ -140,10 +139,11 @@ assert.deepEqual(
   });
   const restoredShot1 = widget.hmbSwitchLocalPickerShot(onShot2, shotA);
   assert.equal(restoredShot1.native_read_ready, true);
-  assert.equal(restoredShot1.scene_path, "C:/maya/shot_2.ma");
-  assert.equal(restoredShot1.selected_outliner_uuid, "shot-2-root");
-  assert.equal(restoredShot1.selected_color, "Red");
-  assert.equal(restoredShot1.slot_assignments[0].bindings[0].color, "Red");
+  assert.equal(restoredShot1.scene_path, "C:/maya/shot_1.ma");
+  assert.equal(restoredShot1.selected_outliner_uuid, "shot-1-root");
+  assert.equal(restoredShot1.selected_color, "Green");
+  assert.equal(restoredShot1.slot_assignments[0].bindings[0].color, "Green");
+  assert.equal(restoredShot1.picker_scene_states[shotB].selected_color, "Red");
   assert.equal(restoredShot1.current_frame, 1024);
   assert.equal(restoredShot1.preview_frame, 1012);
   assert.equal(widget.pickerButtonAvailability(restoredShot1).playblastEnabled, true);

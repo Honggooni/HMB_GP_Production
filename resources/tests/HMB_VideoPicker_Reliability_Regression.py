@@ -728,7 +728,7 @@ assert next(
 
 picker_manifest = next(item for item in manifest["nodes"] if item["class_name"] == "HMBVideoPickerLibrary")
 prompt_manifest = next(item for item in manifest["nodes"] if item["class_name"] == "HMBPromptLibrary")
-assert picker_manifest["metadata"]["width"] == 1400
+assert picker_manifest["metadata"]["width"] == 1600
 assert prompt_manifest["metadata"]["width"] == prompt.PROMPT_START_WIDTH
 assert picker_manifest["metadata"]["height"] == 360
 # Both palette metadata and the constructed node must supply the same geometry.
@@ -746,7 +746,7 @@ for finish_options in (finish_manifest["metadata"], finish_manifest["metadata"][
     assert finish_options["min_height"] == 620
 for size_key in ("node_size", "default_size", "initial_size"):
     assert finish_manifest["metadata"]["ui_options"][size_key] == {"width": 980, "height": 864}
-assert picker_manifest["metadata"]["ui_options"]["initial_width"] == 1400
+assert picker_manifest["metadata"]["ui_options"]["initial_width"] == 1600
 assert picker_manifest["metadata"]["ui_options"]["initial_height"] == 360
 assert picker_manifest["metadata"]["ui_options"]["min_height"] == 360
 agent_manifest = next(item for item in manifest["nodes"] if item["class_name"] == "HMBAgentLibrary")
@@ -832,7 +832,7 @@ assert "export function hmbCollapseCommandBridgeLayoutRow(container)" in command
 assert "parentElement" not in command_widget_source
 assert "react-flow" not in command_widget_source.casefold()
 assert "hmbApplyPickerCommandRowReclaim(container)" in widget_source
-assert "const HMB_DEFAULT_NODE_WIDTH = 1400;" in widget_source
+assert "const HMB_DEFAULT_NODE_WIDTH = 1600;" in widget_source
 assert "const HMB_DEFAULT_NODE_HEIGHT = 1200;" in widget_source
 assert "const HMB_MIN_NODE_HEIGHT = 1151;" in widget_source
 assert "function hmbApplyPickerInitialNodeSizeOnce(container)" in widget_source
@@ -894,14 +894,16 @@ assert "Select at least one output: Original, Mask, Depth, or Motion Guide." in 
 # ---------------------------------------------------------------------------
 catalog_path = ROOT / "resources/picker/HMB_Marker_Catalog.json"
 catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-assert catalog["version"] == 7
+assert catalog["version"] == 8
 character = [item["name"] for item in catalog["character"]]
 background = [item["name"] for item in catalog["background"]]
 expected_actor = ["Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown"]
+expected_actor += ["Scarlet", "Amber", "Lime", "Jade", "Azure", "Indigo", "Fuchsia", "Rose", "Maroon", "Navy"]
 expected_ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"]
+expected_ghost += ["Powder Blue", "Peach", "Slate"]
 expected_object = [
     *expected_ghost,
-    "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern",
+    "Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker",
 ]
 assert character == expected_actor
 assert background == expected_object
@@ -1137,7 +1139,7 @@ assert prompt_output_parameter.ui_options["hide_handles"] is True
 assert prompt_port_node.parameter_output_values["PROMPT_OUT"] == "prompt-contract-preserved"
 state_parameter = picker._get_parameter_obj(node, picker.WIDGET_STATE_PARAMETER)
 command_parameter = picker._get_parameter_obj(node, picker.WIDGET_COMMAND_PARAMETER)
-assert picker.PICKER_START_WIDTH == 1400
+assert picker.PICKER_START_WIDTH == 1600
 assert picker.PICKER_START_HEIGHT == 1200
 assert picker.PICKER_WIDGET_START_HEIGHT == picker.PICKER_WIDGET_COMPACT_MOUNT_HEIGHT == 252
 assert picker.PICKER_WIDGET_MIN_HEIGHT == 1151
@@ -2517,7 +2519,7 @@ for index, color in enumerate(("Sky Blue", "Mint", "Beige"), start=1):
         "full_dag_path": "|SolidBackground{0}".format(index),
         "maya_uuid": "solid-background-{0}".format(index),
     })
-for index, color in enumerate(("Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern"), start=1):
+for index, color in enumerate(("Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker"), start=1):
     marker_payload_records.append({
         "color": color,
         "asset_id": "PatternBackground{0}".format(index),
@@ -2581,6 +2583,8 @@ for pattern_payload in legacy_marker_payload_probe[4:]:
 assert maya_runner._pattern_pixel("direction_checker", 0, 0, 512) == (0, 0, 0)
 assert maya_runner._pattern_pixel("direction_checker", 20, 0, 512) == (0, 0, 0)
 assert maya_runner._pattern_pixel("direction_checker", 21, 0, 512) == (255, 255, 255)
+assert maya_runner._pattern_pixel("contrast_checker", 0, 0, 512) == (8, 24, 64)
+assert maya_runner._pattern_pixel("contrast_checker", 21, 0, 512) == (255, 214, 0)
 assert maya_runner._pattern_pixel("position_pattern", 0, 0, 512) == (239, 65, 65)
 assert maya_runner._pattern_pixel("position_pattern", 511, 0, 512) == (62, 205, 119)
 assert maya_runner._pattern_pixel("position_pattern", 0, 511, 512) == (57, 104, 232)

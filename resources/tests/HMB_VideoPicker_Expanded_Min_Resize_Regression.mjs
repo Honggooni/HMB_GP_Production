@@ -43,8 +43,8 @@ assert.match(
 );
 assert.match(
   widgetSource,
-  /\.center-stack>\.activity-section\{[^\r\n]*height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;[^\r\n]*flex:0 0 \$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;[^\r\n]*min-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;[^\r\n]*max-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px[^\r\n]*\}/,
-  "Activity Log must remain fixed at 208px",
+  /\.center-stack>\.picker-bottom-row\{[^\r\n]*height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;[^\r\n]*flex:0 0 \$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;[^\r\n]*min-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px;[^\r\n]*max-height:\$\{HMB_RIGHT_SECTION_DEFAULT_HEIGHTS\.log\}px[^\r\n]*\}/,
+  "The mask copy and log row must remain fixed at 208px",
 );
 
 function fakeStyle(initial = {}) {
@@ -77,7 +77,7 @@ function makeCssMinimumMaskedShell({ width, height }) {
   const style = fakeStyle({
     width: `${width}px`,
     height: `${height}px`,
-    "min-width": "1400px",
+    "min-width": "1600px",
     "min-height": "1200px",
   });
   const renderedWidth = () => Math.max(
@@ -117,11 +117,11 @@ function makeCssMinimumMaskedShell({ width, height }) {
 
 // React Flow's native resizer may continue writing an undersized inline
 // width/height while an !important CSS minimum keeps the visible border box at
-// 1400x1200. offsetWidth/offsetHeight and getBoundingClientRect therefore look
+// 1600x1200. offsetWidth/offsetHeight and getBoundingClientRect therefore look
 // valid even though the host allocator still owns the bad inline dimensions.
 // The floor repair must inspect and normalize both representations.
 const masked = makeCssMinimumMaskedShell({ width: 820, height: 610 });
-assert.equal(masked.shell.offsetWidth, 1400);
+assert.equal(masked.shell.offsetWidth, 1600);
 assert.equal(masked.shell.offsetHeight, 1200);
 assert.equal(masked.shell.style.getPropertyValue("width"), "820px");
 assert.equal(masked.shell.style.getPropertyValue("height"), "610px");
@@ -130,7 +130,7 @@ const repaired = picker.hmbApplyVideoPickerExpandedGeometryFloor(masked.containe
 assert.ok(repaired);
 assert.equal(
   masked.shell.style.getPropertyValue("width"),
-  "1400px",
+  "1600px",
   "a CSS min-width-masked native resize must repair the React Flow inline width",
 );
 assert.equal(
@@ -138,7 +138,7 @@ assert.equal(
   "1200px",
   "a CSS min-height-masked native resize must repair the React Flow inline height",
 );
-assert.equal(masked.shell.style.getPropertyValue("min-width"), "1400px");
+assert.equal(masked.shell.style.getPropertyValue("min-width"), "1600px");
 assert.equal(masked.shell.style.getPropertyValue("min-height"), "1200px");
 assert.equal(masked.shell.style.getPropertyPriority("min-width"), "important");
 assert.equal(masked.shell.style.getPropertyPriority("min-height"), "important");

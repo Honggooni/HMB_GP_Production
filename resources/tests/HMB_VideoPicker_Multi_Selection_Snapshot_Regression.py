@@ -101,8 +101,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-multi-snapshot-") as tempora
     assert captured[0][1]["slot_assignments"] == edited["slot_assignments"]
     assert captured[0][1]["snapshot_request_frame"] == 112.0
 
-    # Shot navigation before delivery changes only the catalog destination
-    # view, not the shared Maya authoring stage. Snapshot retains click-time A.
+    # Navigation before delivery must keep Shot A's click-time scene and colors.
+    # Shot B can already have a different scene and a different color for ActorA.
     rows = []
     for number in (1, 2):
         row = copy.deepcopy(base["picker_shots"][0])
@@ -110,8 +110,17 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-multi-snapshot-") as tempora
                    bound_shot_uuid=f"10000000-0000-4000-8000-{number:012d}",
                    number=number, name=f"Shot {number}")
         rows.append(row)
-    viewing_b = picker._parse_state(dict(base, picker_shots=rows,
-                                        active_picker_shot_uuid=rows[1]["workspace_uuid"]))
+    workspace_a, workspace_b = (row["workspace_uuid"] for row in rows)
+    viewing_a = picker._parse_state(dict(base, picker_shots=rows, active_picker_shot_uuid=workspace_a))
+    viewing_b = picker._activate_picker_workspace_projection(viewing_a, workspace_b)
+    assert viewing_b is not None and not viewing_b["scene_path"] and not viewing_b["native_read_ready"]
+    scene_b = Path(temporary) / "other.ma"
+    scene_b.write_text("// independent Maya scene", encoding="utf-8")
+    viewing_b = picker._parse_state(dict(
+        viewing_b, scene_path=str(scene_b), scene_request_path=str(scene_b), scene_draft_path=str(scene_b),
+        native_read_ready=True, selected_camera="|cameraB", outliner_nodes=roots,
+        slot_assignments=[{"video_slot": 1, "bindings": [binding("ActorA", "Green", 1)]}],
+    ))
     captured.clear()
     node._hmb_pending_operation_id = ""
     node._picker_state = lambda: copy.deepcopy(viewing_b)
@@ -120,45 +129,68 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-multi-snapshot-") as tempora
         "runtime_instance_id": node._hmb_runtime_instance_id,
         "action": "render_snapshot", "action_id": "snapshot-captured-shot-a",
         "payload": {"scene_path": str(scene), "snapshot_frame": 112.0,
-                    "picker_shot_uuid": rows[0]["workspace_uuid"],
+                    "picker_shot_uuid": workspace_a,
                     "authoring_state": {"slot_assignments": base["slot_assignments"]}},
     })
-    assert captured and captured[0][1]["active_picker_shot_uuid"] == rows[1]["workspace_uuid"]
-    assert captured[0][1]["slot_assignments"] == viewing_b["slot_assignments"]
+    assert captured and captured[0][1]["active_picker_shot_uuid"] == workspace_a
+    assert Path(captured[0][1]["scene_path"]) == scene
+    assert captured[0][1]["selected_camera"] == "|camera"
+    assert captured[0][1]["slot_assignments"] == viewing_a["slot_assignments"]
     context = node._create_operation_context("render_snapshot", str(scene), captured[0][1])
-    assert context.picker_shot_uuid == rows[0]["workspace_uuid"]
+    assert context.picker_shot_uuid == workspace_a
+    assert Path(context.scene_path) == scene
     published = picker._append_snapshot_history_record(viewing_b, {
         "snapshot_uid": "snapshot-from-a", "frame": 112.0,
         "path": str(scene.parent / "snapshot-from-a.png"), "created_at_ms": 1000,
     }, picker_shot_uuid=context.picker_shot_uuid)
-    assert published["active_picker_shot_uuid"] == rows[1]["workspace_uuid"]
+    assert published["active_picker_shot_uuid"] == workspace_b
     assert published["picker_shots"][0]["active_snapshot_uid"] == "snapshot-from-a"
     assert published["picker_shots"][1]["active_snapshot_uid"] == ""
+    assert Path(published["scene_path"]) == scene_b
+    assert published["selected_camera"] == "|cameraB"
     assert published["slot_assignments"] == viewing_b["slot_assignments"]
 
-    # New global color edits after the navigation are not overwritten by a
-    # delayed Snapshot. Acknowledge/cancel only this stale command, not a node.
-    newer_b = copy.deepcopy(viewing_b)
-    newer_b["slot_assignments"][0]["bindings"][0]["color"] = "Green"
-    captured.clear()
-    written = []
-    node._hmb_pending_operation_id = ""
-    node._picker_state = lambda: copy.deepcopy(newer_b)
-    node._write_state = lambda state: written.append(copy.deepcopy(state))
-    node._handle_picker_command({
-        "schema": picker.COMMAND_SCHEMA, "version": picker.COMMAND_VERSION,
-        "runtime_instance_id": node._hmb_runtime_instance_id,
-        "action": "render_snapshot", "action_id": "snapshot-stale-old-colors",
-        "payload": {"scene_path": str(scene), "snapshot_frame": 112.0,
-                    "picker_shot_uuid": rows[0]["workspace_uuid"],
-                    "authoring_state": {"slot_assignments": base["slot_assignments"]}},
-    })
-    assert captured == [] and written
-    assert written[-1]["slot_assignments"] == newer_b["slot_assignments"]
-    assert written[-1]["active_picker_shot_uuid"] == rows[1]["workspace_uuid"]
-    assert written[-1]["backend_ack_action_id"] == "snapshot-stale-old-colors"
-    assert written[-1]["pending_action"] == written[-1]["pending_action_id"] == ""
-    assert "Current settings were preserved" in written[-1]["message"]
+    # Cancel an obsolete A command without overwriting A or switching away from B.
+    def assert_stale_snapshot_cancelled(newer_a, action_id, *, include_authoring=True):
+        newer_b = picker._activate_picker_workspace_projection(newer_a, workspace_b)
+        assert newer_b is not None and newer_b["slot_assignments"] == viewing_b["slot_assignments"]
+        captured.clear()
+        written = []
+        node._hmb_pending_operation_id = ""
+        node._picker_state = lambda: copy.deepcopy(newer_b)
+        node._write_state = lambda state: written.append(copy.deepcopy(state))
+        payload = {"scene_path": str(scene), "snapshot_frame": 112.0, "picker_shot_uuid": workspace_a}
+        if include_authoring:
+            payload["authoring_state"] = {"slot_assignments": base["slot_assignments"]}
+        node._handle_picker_command({
+            "schema": picker.COMMAND_SCHEMA, "version": picker.COMMAND_VERSION,
+            "runtime_instance_id": node._hmb_runtime_instance_id,
+            "action": "render_snapshot", "action_id": action_id, "payload": payload,
+        })
+        assert captured == [] and written, action_id
+        assert written[-1]["slot_assignments"] == newer_b["slot_assignments"]
+        assert written[-1]["active_picker_shot_uuid"] == workspace_b
+        assert written[-1]["backend_ack_action_id"] == action_id
+        assert written[-1]["pending_action"] == written[-1]["pending_action_id"] == ""
+        assert "샷" in written[-1]["message"] and "설정" in written[-1]["message"]
+        assert Path(written[-1]["scene_path"]) == scene_b
+        preserved_a = picker._activate_picker_workspace_projection(written[-1], workspace_a)
+        assert preserved_a is not None and Path(preserved_a["scene_path"]) == Path(newer_a["scene_path"])
+        assert preserved_a["slot_assignments"] == newer_a["slot_assignments"]
+
+    newer_a = picker._activate_picker_workspace_projection(viewing_b, workspace_a)
+    assert newer_a is not None
+    newer_a["slot_assignments"][0]["bindings"][0]["color"] = "Yellow"
+    assert_stale_snapshot_cancelled(newer_a, "snapshot-stale-old-colors")
+
+    # Changing only A's file is sufficient, even without an authoring payload.
+    replacement = Path(temporary) / "replacement.ma"
+    replacement.write_text("// replacement scene", encoding="utf-8")
+    replaced_a = picker._activate_picker_workspace_projection(viewing_b, workspace_a)
+    assert replaced_a is not None and replaced_a["slot_assignments"] == base["slot_assignments"]
+    replaced_a.update(scene_path=str(replacement), scene_request_path=str(replacement), scene_draft_path=str(replacement))
+    assert_stale_snapshot_cancelled(replaced_a, "snapshot-replaced-scene")
+    assert_stale_snapshot_cancelled(replaced_a, "snapshot-replaced-scene-path-only", include_authoring=False)
 
     # Mask object count and repeated palette colors are independent from the
     # five Shot workspaces. Preserve every target through saved-state cloning,
@@ -181,7 +213,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-multi-snapshot-") as tempora
     assert len(many_job) == 128
     assigned_colors = {item["color"] for item in many_job}
     assert assigned_colors == set(picker.MARKER_ORDER)
-    assert len(assigned_colors) == 21 and {"Dusty Plum", "Sage"} <= assigned_colors
+    assert len(assigned_colors) == 35 and {"Dusty Plum", "Sage", "Azure", "Slate", "Contrast Checker"} <= assigned_colors
+    picker._validate_blender_marker_bindings(many_job)
     assert len(picker._normalize_markers(many_job + copy.deepcopy(many_job), 1)) == 128
     repeated_many = copy.deepcopy(cloned_many)
     for item in repeated_many["slot_assignments"][0]["bindings"]:

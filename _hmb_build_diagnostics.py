@@ -29,6 +29,10 @@ _REVIEW_MEDIA_FILES = (
     "resources/media-tools/README.txt",
     "resources/media-tools/rebuild-review-tools.sh",
 )
+_UI_FONT_FILES = (
+    "resources/fonts/HMBHangulUI/HMBHangulUI.woff2",
+    "resources/fonts/HMBHangulUI/OFL.txt",
+)
 _FLOW_WINDOW_FILES = (
     "_hmb_flow_map.py", "_hmb_flow_window.py",
     "resources/editor/hmb-flow-map.html",
@@ -97,6 +101,7 @@ RUNTIME_FILE_PATHS = (
     "resources/maya/HMB_Maya_Background_Preview.py",
     "resources/blender/HMB_Blender_Background_Preview.py",
     "resources/picker/HMB_Marker_Catalog.json",
+    *_UI_FONT_FILES,
     *_REVIEW_MEDIA_FILES,
     "resources/cgt/server-trust.json", "resources/image_bash/compatibility.json", "resources/agent/superwings12/hmb_agent_core.dat",
     "resources/agent/Dinoster5/project.json", "resources/agent/Katuri8/project.json", "resources/agent/Katuri8/hmb_agent_core.dat",
@@ -167,14 +172,15 @@ def _expected_records(value: Any, *, historical: bool = False) -> list[dict[str,
         seen.add(name)
         rows.append({"path": name, "bytes": row["bytes"], "sha256": _sha(row["sha256"])})
     current_paths = set(RUNTIME_FILE_PATHS)
-    before_reference_preview = current_paths - {"_review_reference_thumbnail.py"}
+    before_ui_font = current_paths.difference(_UI_FONT_FILES)
+    before_reference_preview = before_ui_font - {"_review_reference_thumbnail.py"}
     before_flow_window = before_reference_preview.difference(_FLOW_WINDOW_FILES)
     before_stock_request = before_flow_window - {"_hmb_seedance_stock_request.py"}
     before_private_agent = {name for name in before_stock_request if not name.startswith("_hmb_native_agent/")}
     before_review_media = before_private_agent.difference(_REVIEW_MEDIA_FILES, {"_hmb_client_review_media.py"})
     if seen != current_paths and not (
         historical and seen in (
-            before_reference_preview, before_flow_window,
+            before_ui_font, before_reference_preview, before_flow_window,
             before_stock_request, before_private_agent, before_review_media,
             before_review_media - {"_hmb_shot_basket.py"},
         )

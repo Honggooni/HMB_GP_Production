@@ -4,9 +4,9 @@ import fs from "node:fs";
 const source = fs.readFileSync(new URL("../../widgets/HMBVideoPickerLibraryWidget_v032.js", import.meta.url), "utf8");
 const picker = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const catalog = JSON.parse(fs.readFileSync(new URL("../picker/HMB_Marker_Catalog.json", import.meta.url), "utf8"));
-const actor = ["Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown"];
-const ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"];
-const object = ["Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern"];
+const actor = ["Red", "Green", "Blue", "Yellow", "Orange", "Purple", "Pink", "Cyan", "Teal", "Brown", "Scarlet", "Amber", "Lime", "Jade", "Azure", "Indigo", "Fuchsia", "Rose", "Maroon", "Navy"];
+const ghost = ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage", "Powder Blue", "Peach", "Slate"];
+const object = ["Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker"];
 const expected = { actor, ghost, object };
 assert.deepEqual(picker.hmbPickerPaletteGroups(catalog), expected);
 assert.deepEqual(picker.hmbPickerPaletteGroups(null), expected);
@@ -14,18 +14,18 @@ assert.deepEqual(picker.hmbPickerPaletteGroups(null), expected);
 const legacyCatalog = version => JSON.parse(fs.readFileSync(
   new URL(`./fixtures/marker_catalog_v${version}.json`, import.meta.url), "utf8",
 ));
-assert.equal(catalog.version, 7);
+assert.equal(catalog.version, 8);
 const legacy = legacyCatalog(4);
-for (const [version, actorCount, backgroundCount] of [[4, 7, 7], [5, 8, 8], [6, 10, 9]]) {
+for (const [version, actorCount, backgroundCount] of [[4, 7, 7], [5, 8, 8], [6, 10, 9], [7, 10, 11]]) {
   const saved = legacyCatalog(version);
   assert.deepEqual([saved.version, saved.character.length, saved.background.length], [version, actorCount, backgroundCount]);
   const before = structuredClone(saved);
   const upgraded = picker.hmbNormalizePickerMarkerCatalog(saved);
   assert.equal(upgraded.version, catalog.version);
   assert.deepEqual(picker.hmbPickerPaletteGroups(upgraded), expected);
-  assert.equal(picker.hmbPickerMarkerLabel("Dusty Plum", "ko", saved), "더스티 플럼 · #936BA8");
-  assert.equal(picker.hmbPickerMarkerLabel("Sage", "en", saved), "Sage · #78A28F");
-  assert.equal(picker.hmbPickerMarkerLabel("Floor Grid", "ko", saved), "Floor Grid");
+  assert.equal(picker.hmbPickerMarkerLabel("Dusty Plum", "ko", saved), "더스티 플럼");
+  assert.equal(picker.hmbPickerMarkerLabel("Sage", "en", saved), "Sage");
+  assert.equal(picker.hmbPickerMarkerLabel("Floor Grid", "ko", saved), "바닥 그리드");
   assert.deepEqual(upgraded.options, [...actor, ...ghost, ...object]);
   for (const category of ["character", "background"]) {
     for (const row of before[category]) {
@@ -108,7 +108,11 @@ for (const version of [4, 5, 6]) {
 // takes a reserved exact-RGB screen-space Pattern ID.
 const solidRows = [...catalog.character, ...catalog.background.filter(row => row.kind === "solid")];
 const key = row => row.rgb.map(channel => Math.round(channel * 255)).join(",");
-assert.equal(new Set(solidRows.map(key)).size, 17);
+assert.equal(new Set(solidRows.map(key)).size, 30);
 const reserved = new Set(catalog.background.filter(row => row.kind === "pattern").map(row => row.screen_space_id_rgb.join(",")));
 assert.ok(solidRows.every(row => !reserved.has(key(row))));
-console.log("PASS: 10 Actor, 7 Ghost, 4 Pattern, archived v4/v5/v6 migration, exact RGB, repeated assignments, save/reload/clear and non-overlap.");
+console.log("PASS: 20 Actor, 10 Ghost, 5 Pattern, archived v4/v5/v6/v7 migration, exact RGB, repeated assignments, save/reload/clear and non-overlap.");
+
+for (const row of solidRows) {
+  assert.equal(picker.hmbPickerColorStyle(row.name, null), picker.hmbPickerColorStyle(row.name, catalog));
+}

@@ -172,7 +172,7 @@ async def check_production_shot_codes(engine, t, node, source, images):
     notice = t.PRODUCTION_ONLY_PLAY_SHOT_CODE_REQUIRED
     before = authored(t, node)
     assert node._shot_identity()["shot_name"] == t.SHOT_ONLY_LABEL
-    for invalid in ("", "Shot 1", "e202s079c001__", "e202_s0790", "e202_s079/folder"):
+    for invalid in ("", "Shot 1", "e202s079c001_", "e202_s0790", "e202_s079/folder"):
         assert set_production_code(engine, t, node, production_code_request(t, node, invalid)) == ""
         blocked(notice)
     old_only = production_code_request(t, node, "e202_s079")
@@ -180,6 +180,8 @@ async def check_production_shot_codes(engine, t, node, source, images):
     assert set_production_code(engine, t, node, {**old_only, "code": "e202_s090"}) == "e202_s079"
     wrong_instance = {**production_code_request(t, node, "e202_s091"), "expected_instance": "stale-editor"}
     assert set_production_code(engine, t, node, wrong_instance) == "e202_s079"
+    single = production_code_request(t, node, "e202s009c001__")
+    assert set_production_code(engine, t, node, single) == node._require_production_shot_code() == "e202s009c001__"
 
     canonical, legacy = "e202_s055", "e202s056c001-s057c003__"
     shots = [SHOTS[0], dict(SHOTS[1], name=legacy), *SHOTS[2:]]

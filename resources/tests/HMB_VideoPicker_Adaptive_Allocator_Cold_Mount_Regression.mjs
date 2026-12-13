@@ -341,7 +341,7 @@ try {
   assert.equal(
     box.style.height,
     "1200px",
-    "Expanded measurement must reserve the fixed 1400x1200 authoring floor.",
+    "Expanded measurement must reserve the fixed 1600x1200 authoring floor.",
   );
   assert.equal(shell.style.height, "360px", "Expanded measurement cannot reposition or resize the shell.");
   assert.equal(

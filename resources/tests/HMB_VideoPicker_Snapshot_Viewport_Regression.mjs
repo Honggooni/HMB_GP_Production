@@ -146,7 +146,6 @@ assert.match(widgetSource, /id="picker-video"/);
 const viewportMarkupStart = widgetSource.indexOf('class="panel viewport-panel"');
 const snapshotToolbarStart = widgetSource.indexOf('class="snapshot-toolbar"', viewportMarkupStart);
 const generateToolbarStart = widgetSource.indexOf('class="generate-playblast-toolbar"', viewportMarkupStart);
-const playblastToolbarStart = widgetSource.indexOf('class="playblast-settings-toolbar"', viewportMarkupStart);
 const viewportTitleStart = widgetSource.indexOf('class="panel-title viewport-title"', viewportMarkupStart);
 const viewportStageStart = widgetSource.indexOf('class="viewport-stage"', viewportMarkupStart);
 const frameStripStart = widgetSource.indexOf('class="frame-info-strip"', viewportMarkupStart);
@@ -159,37 +158,30 @@ assert.ok(
     && viewportStageStart < frameStripStart
     && frameStripStart < snapshotToolbarStart
     && snapshotToolbarStart < generateToolbarStart
-    && generateToolbarStart < playblastToolbarStart
-    && playblastToolbarStart < toolsPanelStart,
-  "All modes share the upper tabs, viewport and transport; Snapshot/CAM, Generate and Settings belong below the frame strip beside the alternate tools panel.",
+    && generateToolbarStart < toolsPanelStart,
+  "The frame strip belongs immediately above Snapshot/CAM and Generate, ahead of the alternate tools panel.",
 );
+const viewportMarkup = widgetSource.slice(viewportMarkupStart, toolsPanelStart);
+const frameStripMarkup = widgetSource.slice(frameStripStart, snapshotToolbarStart);
+assert.doesNotMatch(viewportMarkup, /playblast-settings-toolbar|settings-grid-inline|data-picker-engine-metadata|tr\.frameRange/);
+for (const id of ["frame-info-frame", "playblast-resolution", "playblast-custom-resolution", "frame-info-fps", "frame-info-total"]) {
+  assert.equal(viewportMarkup.split('id="' + id + '"').length - 1, 1, "Use one " + id + " in the viewport");
+  assert.ok(frameStripMarkup.includes('id="' + id + '"'), id + " must be in the frame strip");
+}
 assert.match(
-  widgetSource,
-  /\.playblast-settings-toolbar\{[^}]*min-height:88px;flex:0 0 88px;[^}]*display:block;[^}]*padding:7px 10px;/,
-  "Moving Settings below the viewport must preserve its original height and spacing.",
+  frameStripMarkup,
+  /id="frame-info-frame"[\s\S]*?id="playblast-resolution"[\s\S]*?id="frame-info-fps"[\s\S]*?frame-output-format[\s\S]*?H\.264[\s\S]*?id="frame-info-total"/,
+  "Resolution and H.264 must sit between frame, FPS and total length in the playback strip.",
 );
-assert.match(
-  widgetSource,
-  /\.playblast-settings-toolbar \.settings-grid-inline\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\);grid-template-rows:29px 29px;/,
-  "Resolution and Frame Range must receive equal halves of the upper Settings row.",
-);
-assert.match(
-  widgetSource,
-  /\.settings-grid-inline \.settings-compact-row\{grid-column:1\/-1;grid-row:2;grid-template-columns:repeat\(3,minmax\(0,1fr\)\);/,
-  "FPS, Format, and Maya must receive equal thirds of the lower Settings row.",
-);
-const playblastToolbarMarkup = widgetSource.slice(playblastToolbarStart, toolsPanelStart);
-assert.equal((playblastToolbarMarkup.match(/class="settings-primary-item"/g) || []).length, 2);
-assert.doesNotMatch(playblastToolbarMarkup, /playblast-settings-heading|tr\.playblastSettings|PLAYBLAST SETTINGS/);
 assert.equal((widgetSource.match(/id="run-video"/g) || []).length, 1);
 assert.match(
-  widgetSource.slice(generateToolbarStart, playblastToolbarStart),
-  /role="group"[^>]*aria-label="\$\{escapeHtml\(tr\.generate\)\}"[\s\S]*?id="run-video"[^>]*aria-label="\$\{escapeHtml\(hmbPickerGenerateCaption\(state, container\)\)\}"/,
+  widgetSource.slice(generateToolbarStart, toolsPanelStart),
+  /role="group"[^>]*aria-label="\$\{escapeHtml\(tr\.generate\)\}"[\s\S]*?id="run-video"[^>]*aria-label="\$\{escapeHtml\(runAction\.label\)\}"/,
   "The Generate row keeps its control identity and names the shared Maya input and destination Shot.",
 );
 assert.match(widgetSource.slice(rightStackStart, rightStackEnd), /video-assets-section/);
 assert.doesNotMatch(widgetSource.slice(rightStackStart, rightStackEnd), /playblast-settings-section/);
-assert.match(widgetSource, /const HMB_DEFAULT_NODE_WIDTH = 1400/);
+assert.match(widgetSource, /const HMB_DEFAULT_NODE_WIDTH = 1600/);
 assert.match(widgetSource, /const HMB_DEFAULT_NODE_HEIGHT = 1200/);
 assert.match(widgetSource, /data-resize-section="color"/);
 assert.doesNotMatch(widgetSource, /data-resize-panel|panel-resize-handle/);

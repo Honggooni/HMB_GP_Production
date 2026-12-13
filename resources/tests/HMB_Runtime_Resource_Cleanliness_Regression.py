@@ -22,6 +22,8 @@ RUNTIME_RESOURCES = {
     "resources/maya/HMB_Maya_Background_Preview.py",
     "resources/blender/HMB_Blender_Background_Preview.py",
     "resources/picker/HMB_Marker_Catalog.json",
+    "resources/fonts/HMBHangulUI/HMBHangulUI.woff2",
+    "resources/fonts/HMBHangulUI/OFL.txt",
     "resources/media-tools/win64/ffmpeg.exe",
     "resources/media-tools/win64/ffprobe.exe",
     "resources/media-tools/source/ffmpeg-7.1.5.tar.xz",

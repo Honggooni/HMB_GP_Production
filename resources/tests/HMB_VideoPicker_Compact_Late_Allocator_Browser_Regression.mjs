@@ -38,7 +38,7 @@ const html = `<!doctype html><meta charset="utf-8"><style>
 .flex-shrink-0{flex-shrink:0}.overflow-hidden{overflow:hidden}
 #spacer{min-height:0;flex-grow:1;flex-shrink:0;flex-basis:0}
 #measurement{position:absolute;left:0;right:0;visibility:hidden;pointer-events:none}
-#widget{width:1400px;height:252px}
+#widget{width:100%;height:252px}
 </style><div id="canvas"><div class="react-flow__viewport"><div id="shell" class="react-flow__node"><div id="chrome"></div>
 <div id="stack" class="relative flex flex-col h-full px-3 pt-2 bg-card">
 <div id="layout-row" class="flex-shrink-0 overflow-hidden" style="height:220px;min-height:17px"><div data-parameter-name="HMB_PICKER_STATE"><div><div id="widget"></div></div></div></div>
@@ -47,7 +47,7 @@ const html = `<!doctype html><meta charset="utf-8"><style>
 <script type="module">
 import mount,* as widget from '/widget.js';window.widget=widget;
 window.mountPicker=(value)=>{window.current=value;window.publications=[];window.controller=mount(document.getElementById('widget'),{value,onChange:(next)=>window.publications.push(next)});};
-window.measure=()=>{const shell=document.getElementById('shell'),row=document.getElementById('layout-row'),root=document.querySelector('.hmbvp');const r=root.getBoundingClientRect(),h=row.getBoundingClientRect(),s=shell.getBoundingClientRect();return {view:root.getAttribute('data-picker-view'),rootHeight:root.offsetHeight,rowHeight:row.offsetHeight,shellHeight:shell.offsetHeight,clippedPx:Math.max(0,r.bottom-Math.min(h.bottom,s.bottom))/.9,rowMinHeight:row.style.getPropertyValue('min-height'),rowMinPriority:row.style.getPropertyPriority('min-height'),rowInlineHeight:row.style.getPropertyValue('height'),rowHeightPriority:row.style.getPropertyPriority('height')};};
+window.measure=()=>{const shell=document.getElementById('shell'),row=document.getElementById('layout-row'),root=document.querySelector('.hmbvp');const r=root.getBoundingClientRect(),h=row.getBoundingClientRect(),s=shell.getBoundingClientRect();return {view:root.getAttribute('data-picker-view'),rootHeight:root.offsetHeight,rowHeight:row.offsetHeight,shellHeight:shell.offsetHeight,topInset:Math.round((r.top-s.top)/.9),clippedPx:Math.max(0,r.bottom-Math.min(h.bottom,s.bottom))/.9,rowMinHeight:row.style.getPropertyValue('min-height'),rowMinPriority:row.style.getPropertyPriority('min-height'),rowInlineHeight:row.style.getPropertyValue('height'),rowHeightPriority:row.style.getPropertyPriority('height')};};
 window.viewport=()=>({transform:document.querySelector('.react-flow__viewport').style.transform,computedTransform:getComputedStyle(document.querySelector('.react-flow__viewport')).transform,width:innerWidth,height:innerHeight,scrollX,scrollY});
 window.ready=true;
 </script>`;
@@ -110,7 +110,10 @@ try {
   const expectedHeight = (shotCount) => 252 + (shotCount - 1) * 186;
   const checkVisible = (metrics, shotCount, context) => {
     assert.equal(metrics.view, "compact", `${context}: compact view must remain selected.`);
-    assert.equal(metrics.rootHeight, expectedHeight(shotCount), `${context}: Shot count determines the complete authored frame.`);
+    const minimum = Math.max(360, metrics.topInset + expectedHeight(shotCount));
+    assert.ok(metrics.shellHeight >= minimum && metrics.shellHeight <= minimum + 1,
+      `${context}: retain the 360px outer minimum without capping taller Shot lists.`);
+    assert.equal(metrics.rootHeight, minimum - metrics.topInset, `${context}: the Shot rows must fill the outer minimum.`);
     assert.ok(metrics.rowHeight >= metrics.rootHeight, `${context}: allocator row ${metrics.rowHeight}px clips authored root ${metrics.rootHeight}px.`);
     assert.ok(metrics.clippedPx < 1, `${context}: bottom clipping was ${metrics.clippedPx}px.`);
   };
@@ -166,19 +169,36 @@ try {
     }
   }
 
-  for (const [shotCount, assetCount] of [[1, 2], [5, 10]]) {
-    const state = stateFor(shotCount, assetCount);
+  for (const [shotCount, assetCount, savedWidth, savedHeight] of [[1, 2, 1400, 1151], [5, 10, 1770, 1330]]) {
+    const state = {...stateFor(shotCount, assetCount), expanded_node_size:{width:savedWidth, height:savedHeight}};
+    for (const [index, shot] of state.picker_shots.entries()) {
+      shot.video_asset_uids = state.videos.slice(index * 2, index * 2 + 2).map(video => video.video_uid);
+      shot.selected_video_uids = [...shot.video_asset_uids];
+    }
     const viewport = await mount(state);
     await lateRewrite(shotCount);
-    await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent("dblclick");
-    await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="expanded"]'));
-    await settle();
-    const expanded = await measure();
-    assert.notEqual(expanded.rowMinHeight, `${expectedHeight(shotCount)}px`, "Expanded authoring must release the compact minimum.");
-    assert.ok(expanded.rowHeight > expectedHeight(shotCount), "Expanded authoring must receive its full host row.");
-    await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent("dblclick");
-    await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="compact"]'));
-    await settle(); await lateRewrite(shotCount);
+    const shellWidth = () => page.locator("#shell").evaluate(node => node.offsetWidth);
+    const content = () => page.locator('[data-picker-shot-row][data-picker-shot-layout="compact"]').evaluateAll(rows =>
+      rows.map(row => [row.dataset.pickerShotRow, ...Array.from(row.querySelectorAll(".compact-shot-asset[data-video-uid]"),
+        asset => asset.dataset.videoUid)]));
+    const expectedRows = state.picker_shots.map(shot => [shot.workspace_uuid, ...shot.video_asset_uids]);
+    for (let cycle = 0; cycle < 5; cycle++) {
+      assert.deepEqual(await content(), expectedRows, "Every compact Shot must retain its own cards.");
+      assert.equal(await shellWidth(), 1600);
+      await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent("dblclick");
+      await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="expanded"]'));
+      await settle();
+      const expanded = await measure();
+      assert.equal(await shellWidth(), Math.max(1600,savedWidth));
+      assert.equal(expanded.shellHeight, Math.max(1200,savedHeight));
+      assert.notEqual(expanded.rowMinHeight, `${expectedHeight(shotCount)}px`, "Expanded authoring must release the compact minimum.");
+      assert.ok(expanded.rowHeight > expectedHeight(shotCount), "Expanded authoring must receive its full host row.");
+      await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent("dblclick");
+      await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="compact"]'));
+      await settle(); await lateRewrite(shotCount);
+      assert.equal(await shellWidth(), 1600);
+      assert.deepEqual(await content(), expectedRows, "A round trip cannot change video ownership or order.");
+    }
     await checkObservers("Expanded -> compact lifecycle");
     assert.deepEqual(await page.evaluate(() => window.viewport()), viewport, "View transitions cannot move the canvas viewport.");
     await page.evaluate(() => window.controller.cleanup());
@@ -199,7 +219,7 @@ try {
     }, refreshProtection);
     if (refreshProtection) {
       const metrics = await measure();
-      assert.equal(metrics.rowMinHeight, "252px");
+      assert.equal(metrics.rowMinHeight, "288px");
       assert.equal(metrics.rowMinPriority, "important");
     }
     await page.evaluate(() => window.controller.cleanup());
@@ -317,7 +337,7 @@ try {
   assert.equal(await page.evaluate(() => document.getElementById("layout-row").style.minHeight), "19px");
 
   const changingViewport = await mount(stateFor(4, 10));
-  for (const [shotCount, revision] of [[5, 2], [3, 3]]) {
+  for (const [shotCount, revision] of [[5, 2], [3, 3], [1, 4], [2, 5], [5, 6], [1, 7]]) {
     const incoming = {...stateFor(shotCount, 10), state_revision:revision, state_writer:"python"};
     const immediate = await page.evaluate((value) => {
       window.controller.update({value, onChange:(next)=>window.publications.push(next)});
@@ -329,8 +349,53 @@ try {
   }
   assert.deepEqual(await page.evaluate(() => window.viewport()), changingViewport);
   await page.evaluate(() => window.controller.cleanup());
+
+  // The 360px floor leaves 65px to distribute under the short native header.
+  // Revisit the same header after larger allocations to catch feedback loops.
+  for (const count of [1, 2, 3, 4, 5]) {
+    await mount(stateFor(count, 10));
+    let revision = 10;
+    for (const inset of [43, 108, 72, 132, 43]) {
+      const dimensions = await page.evaluate(({inset, revision}) => {
+        document.getElementById("chrome").style.height = inset + "px";
+        document.getElementById("stack").style.height = "calc(100% - " + inset + "px)";
+        const value = {...window.current, state_revision: revision, project_name: "Inset " + revision};
+        window.controller.update({value});
+        const rows = [...document.querySelectorAll(".compact-shot-row")];
+        const strip = rows[0].querySelector(".compact-shot-assets");
+        const thumb = strip.querySelector(".compact-shot-thumb");
+        const card = strip.querySelector(".compact-shot-slot");
+        const box = thumb.getBoundingClientRect();
+        strip.dispatchEvent(new WheelEvent("wheel", {bubbles: true, cancelable: true, deltaY: strip.scrollWidth}));
+        const last = strip.querySelector(".compact-shot-slot:last-child").getBoundingClientRect();
+        const endVisible = last.right <= strip.getBoundingClientRect().right + 1;
+        strip.scrollLeft = 0;
+        return {
+          met: window.measure(), model: window.widget.hmbVideoPickerCompactMeasurementHeight(value),
+          heights: rows.map(row => row.offsetHeight), ratio: box.width / box.height,
+          stripHeight: strip.offsetHeight, cardHeight: card.offsetHeight, previewHeight: thumb.offsetHeight,
+          canScroll: strip.scrollWidth > strip.clientWidth, endVisible,
+          overflow: strip.scrollHeight - strip.clientHeight,
+        };
+      }, {inset, revision: ++revision});
+      checkVisible(dimensions.met, count, "Header change before paint");
+      const slack = Math.max(0, 360 - expectedHeight(count) - inset);
+      assert.equal(dimensions.model, expectedHeight(count), "Display fill cannot feed back into measurement.");
+      assert.deepEqual(dimensions.heights, Array(count).fill(180 + slack / count));
+      assert.equal(dimensions.stripHeight, 132 + slack);
+      assert.equal(dimensions.cardHeight, 113 + slack);
+      assert.equal(dimensions.previewHeight, 73 + slack);
+      assert.ok(Math.abs(dimensions.ratio - 16 / 9) < .001, "The entire preview must stay 16:9.");
+      assert.ok(dimensions.endVisible && dimensions.overflow <= 1, "The final card and label must be reachable.");
+      if (slack >= 36) assert.ok(dimensions.canScroll, "Large cards must scroll horizontally.");
+      await settle();
+      assert.equal((await measure()).shellHeight, dimensions.met.shellHeight, "Settling cannot grow the shell.");
+    }
+    await checkObservers("Compact repeated header fit");
+    await page.evaluate(() => window.controller.cleanup());
+  }
   assert.deepEqual(failures, [], "Complete widget mounts and view transitions must not produce browser errors.");
-  console.log(`Picker compact late allocator browser regression: PASS (${matrixCases} cold mount cases, zero same-height geometry reads/writes, allocator drift repair, 1-5 Shots x 0/1/2/10 videos, early/late allocator writes, expanded/compact, save/reload, minimum restoration, no host feedback or viewport changes).`);
+  console.log(`Picker compact late allocator browser regression: PASS (${matrixCases} cold mount cases, zero same-height geometry reads/writes, allocator drift repair, 1-5 Shots x 0/1/2/10 videos, early/late allocator writes, expanded/compact, save/reload, minimum restoration, 25 header fits, 16:9 cards, wheel to last card, no host feedback or viewport changes).`);
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));

@@ -209,6 +209,17 @@ class NativeStartTests(unittest.TestCase):
         self.assertEqual(sum(row.get('method') == 'update_task_status' for row in fixture.calls), 1)
         self.assertEqual(self.run_start('later')['tasks'][0]['outcome'], 'prior_write_unconfirmed')
 
+    def test_same_claim_across_studio_logins_including_old_gateway_receipt(self):
+        current = {**fixture.snapshot, 'origin': 'https://cgteamwork.funnyflux.kr:443'}
+        # Simulate a receipt created by the previous address-specific client.
+        with mock.patch.object(cgt, '_STUDIO_CGT_ORIGINS', ()):
+            self.assertTrue(cgt._claim_native_work_start(current, self.member, 'old'))
+        self.assertFalse(cgt._claim_native_work_start(fixture.snapshot, self.member, 'new'))
+        other = self.binding['members'][1]
+        self.assertTrue(cgt._claim_native_work_start(fixture.snapshot, other, 'one'))
+        self.assertFalse(cgt._claim_native_work_start(current, other, 'two'))
+        self.assertEqual(self.writes, [])
+
     def test_claim_survives_independent_child_processes(self):
         snapshot = {'origin':'https://fixture.invalid', 'account_id':fixture.account,
                     'project':{'id':fixture.project_id}}

@@ -12,13 +12,20 @@ from stat import S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
-from griptape.artifacts import ImageUrlArtifact
-from griptape_nodes.exe_types.core_types import ParameterMode
-from griptape_nodes.exe_types.node_types import DataNode
-from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
-from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
-from griptape_nodes.files.file import File, FileLoadError
-from griptape_nodes.traits.widget import Widget
+import _hmb_common as _hmb_runtime
+
+_HAS_GRIPTAPE = _hmb_runtime.griptape_nodes_installed()
+if _HAS_GRIPTAPE:
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.exe_types.core_types import ParameterMode
+    from griptape_nodes.exe_types.node_types import DataNode
+    from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
+    from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
+    from griptape_nodes.files.file import File, FileLoadError
+    from griptape_nodes.traits.widget import Widget
+else:
+    DataNode = _hmb_runtime.GriptapeNodeUnavailable
+
 from _hmb_project import (
     local_original_preview_url as _original_preview_url,
     relocate_production_projects_path,
@@ -77,6 +84,25 @@ def _catalog_preview_url(driver: Any, url: str) -> str:
     return url
 
 
+def read_local_original(source: str) -> tuple[Path, stat_result] | None:
+    """Inspect an explicit image path without catalog lookups or SDK macros."""
+    if not source or len(source) > 4096 or re.search(r"[\x00-\x1f\x7f]", source):
+        return None
+    try:
+        candidate = _hmb_runtime.offline_local_path(source)
+        if candidate.suffix.casefold() in _IMAGE_SUFFIXES:
+            return _inspect_original(candidate)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
+def _inspect_original(candidate: Path) -> tuple[Path, stat_result] | None:
+    original = resolve_project_drive_path(candidate, strict=True)
+    details = original.stat()
+    return (original, details) if S_ISREG(details.st_mode) else None
+
+
 class HMBImageLoader(DataNode):
     """Point at the dropped original while keeping the card and ports independent."""
 
@@ -93,7 +119,7 @@ class HMBImageLoader(DataNode):
             ui_options={"display_name": "Image Out", "hide_property": True, "hide_handles": False,
                 "hmb_blue_image_output": True},
             tooltip="The dropped original image."))
-        self.add_parameter(ParameterString(name=_IMAGE_LOADER_UI, default_value=_EMPTY_VIEW,
+        self.add_parameter(ParameterString(name=_IMAGE_LOADER_UI, hide_label=True, default_value=_EMPTY_VIEW,
             allowed_modes={ParameterMode.PROPERTY}, settable=False, serializable=False,
             traits={Widget(name="HMBImageLoaderWidget", library="HMB_GP_Production")},
             ui_options={"hide_label": True, "hide_handles": True, "is_full_width": True,
@@ -122,10 +148,12 @@ class HMBImageLoader(DataNode):
             self._publish_source(source, self._read_original(source))
 
     def process(self) -> None:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         source = self.get_parameter_value(IMAGE_LOADER_SOURCE) or ""
         self._publish_source(source, self._read_original(source))
 
     async def aprocess(self) -> None:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         source = self.get_parameter_value(IMAGE_LOADER_SOURCE) or ""
         generation = self._hmb_source_generation
         pending = self._hmb_source_load
@@ -244,10 +272,7 @@ class HMBImageLoader(DataNode):
                 resolved = strip_windows_long_path_prefix(File(source, workflow=self.workflow).resolve())
                 candidate = Path(relocate_production_projects_path(resolved))
             if candidate.is_absolute():
-                original = resolve_project_drive_path(candidate, strict=True)
-                details = original.stat()
-                if S_ISREG(details.st_mode):
-                    return original, details
+                return _inspect_original(candidate)
         except (FileLoadError, OSError, ValueError, RuntimeError):
             return None
         return None

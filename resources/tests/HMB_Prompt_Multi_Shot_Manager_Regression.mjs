@@ -63,6 +63,8 @@ const server = http.createServer((req, res) => {
 });
 await listenBrowserSafeLoopback(server);
 const browser = await playwright.chromium.launch({
+  ignoreDefaultArgs: ["--hide-scrollbars"],
+  args: ["--disable-features=OverlayScrollbar"],
   executablePath: process.env.HMB_PROMPT_TEST_BROWSER || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", headless: true,
 });
 let externalRequests = 0;
@@ -156,7 +158,7 @@ async function checkSectionResizing(page) {
         problems.push(`${scale}x: returning to the start must restore the original geometry without a commit`);
       }
       for (const key of groupIds) {
-        // The first gesture must fit even when the user's first move is up.
+        // Both directions must preserve an outer size with room to spare.
         const deltas = scale === 1 ? [-32, 32] : [32, -32];
         for (const cssDelta of deltas) {
           const before = await measure();
@@ -169,21 +171,34 @@ async function checkSectionResizing(page) {
               problems.push(`${label} ${phase}: wrong target or sibling height`);
             }
             if (Math.abs(after.top - before.top) > .5 || after.width !== before.width) problems.push(`${label} ${phase}: node top/width moved`);
-            if (after.padding < 4 || after.padding > 64 || !after.vfxVisible) problems.push(`${label} ${phase}: ${after.padding}px footer or clipped VFX`);
-            if (before.padding <= 64 && Math.abs(after.height - before.height - cssDelta) > 1) problems.push(`${label} ${phase}: node bottom did not follow the section`);
+            if (after.height !== before.height || Math.abs(after.padding - before.padding + cssDelta) > 1 || !after.vfxVisible)
+              problems.push(`${label} ${phase}: unexpected shell change or clipped VFX`);
           }
           if (preview.publications !== before.publications || released.publications !== before.publications + 1) {
             problems.push(`${label}: widget state must publish once at pointerup`);
           }
-          if (preview.nativeCommits !== before.nativeCommits || released.nativeCommits !== before.nativeCommits + 1 ||
-              released.lastNativeCommit?.height !== released.height || released.lastNativeCommit?.width !== released.width) {
-            problems.push(`${label}: native size request must match the released geometry and arrive only at pointerup`);
+          if (preview.nativeCommits !== before.nativeCommits || released.nativeCommits !== before.nativeCommits) {
+            problems.push(`${label}: spare space must not trigger a native resize`);
           }
         }
       }
-      // Leave a non-default size in the saved widget state to catch a restore
-      // that accidentally applies the previous gesture delta a second time.
-      const { released } = await drag("videoText", 32, scale);
+      const roomy = await measure();
+      const beyond = 2 * Math.round((roomy.padding + 48) / 2);
+      const undo = await drag("videoText", beyond, scale, true);
+      assert.ok(undo.preview.height > roomy.height && undo.preview.vfxVisible);
+      assert.deepEqual(undo.released, roomy, "Returning across the bottom edge undoes the preview without a commit");
+      const growth = await drag("videoText", beyond, scale);
+      evidence.push({ label: `${scale}x overflow`, roomy, ...growth });
+      const grown = growth.released;
+      assert.ok(grown.height > roomy.height && grown.height < roomy.height + beyond && grown.vfxVisible);
+      assert.ok(grown.padding >= 4 && grown.padding <= 64);
+      assert.equal(growth.preview.nativeCommits, roomy.nativeCommits);
+      assert.equal(grown.nativeCommits, roomy.nativeCommits + 1);
+      assert.deepEqual(grown.lastNativeCommit, {width: roomy.width, height: grown.height});
+      const { released } = await drag("videoText", -32, scale);
+      assert.equal(released.height, grown.height, "Shortening a card leaves spare space");
+      assert.equal(released.nativeCommits, grown.nativeCommits);
+      assert.ok(Math.abs(released.padding - grown.padding - 32) <= 1);
       if (screenshot && scale === 1) await page.locator("#shell").screenshot({ path: `${screenshot}-after.png` });
       const saved = await page.evaluate(() => JSON.parse(JSON.stringify(window.latest)));
       assert.equal(Object.hasOwn(saved, "__hmb_prompt_node_resize__"), false);
@@ -198,7 +213,7 @@ async function checkSectionResizing(page) {
       }
     }
     if (report) fs.writeFileSync(report, JSON.stringify({ evidence, problems, externalRequests }, null, 2) + "\n");
-    assert.deepEqual(problems, [], "All five section handles track the native shell while dragging and after release");
+    assert.deepEqual(problems, [], "All five section handles respect the user-sized native shell");
   } finally {
     await page.evaluate(() => {
       window.controller?.cleanup();
@@ -338,6 +353,22 @@ try {
     assert.equal(await page.evaluate(()=>window.changes),before,"Node resize and canvas zoom are presentation-only.");
     if(width===1100 && process.env.HMB_PROMPT_NARROW_SCREENSHOT) await page.screenshot({path:process.env.HMB_PROMPT_NARROW_SCREENSHOT,fullPage:true});
   }
+  const heightSweep = await page.evaluate(async () => {
+    const shell = document.querySelector('#shell');
+    const center = document.querySelector('.center');
+    const card = center.querySelector('[data-group-id="videoText"]');
+    shell.style.width = '1600px';
+    const rows = [];
+    for (const height of [2050, 980, 2050]) {
+      shell.style.height = height + 'px';
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      rows.push({ width: card.offsetWidth, overflow: center.scrollHeight > center.clientHeight });
+    }
+    return rows;
+  });
+  assert.deepEqual(heightSweep.map(row => row.overflow), [false, true, false]);
+  assert.ok(heightSweep[0].width > 0 && heightSweep.every(row => row.width === heightSweep[0].width),
+    'Crossing the vertical scroll threshold must not reflow every Prompt row.');
   const customSizeSurvives = await page.evaluate(() => {
     const shell=document.querySelector('#shell');shell.style.width='1120px';shell.style.height='780px';
     for(let index=0;index<10;index+=1)window.controller.update(window.props(structuredClone(window.latest)));
@@ -497,7 +528,7 @@ try {
       }
       window.controller.cleanup();return result;
     },{storedWidth,storedHeight,scale,manager});
-    const expectedWidth=storedWidth>0?storedWidth:1400,expectedHeight=storedHeight>0?storedHeight:1560;
+    const expectedWidth=storedWidth>0?storedWidth:1600,expectedHeight=storedHeight>0?storedHeight:1750;
     assert.equal(initialSize.width,expectedWidth);assert.equal(initialSize.height,expectedHeight);
     if(manager)assert.equal(initialSize.minimum,240);
     else assert.equal(initialSize.minimum,Math.min(expectedHeight,1088));
@@ -511,8 +542,8 @@ try {
     assert.equal(initialSize.publications,0,'Startup geometry and zoom cause no property/engine publication.');
     if (!storedHeight) {
       assert.deepEqual(initialSize.initialCardHeights, [
-        ["imageSources", 482], ["videoSources", 184], ["soundSources", 238],
-        ["imageText", 208], ["videoText", 181],
+        ["imageSources", 500], ["videoSources", 200], ["soundSources", 260],
+        ["imageText", 230], ["videoText", 210],
       ], "A fresh empty Prompt retains the capture's five card heights.");
       assert.equal(initialSize.initialEditorOverflow,0,'All five cards fit at the captured size and native header inset.');
       assert.deepEqual(initialSize.initialSourceOverflow,[0,0],'Fresh video and sound cards show their full initial controls.');
@@ -636,7 +667,10 @@ try {
   assert.equal(await editor(firstKey).evaluate(field => document.activeElement === field), true);
   const sourceHeight = (await inline(firstKey).boundingBox()).height;
   const initialEditorHeight = (await editor(firstKey).boundingBox()).height;
-  const screen = page.viewportSize();
+  // The fixed editor layer uses the layout viewport, excluding native scrollbars.
+  const screen = await page.evaluate(() => ({
+    width: document.documentElement.clientWidth, height: document.documentElement.clientHeight,
+  }));
   assert.ok(initialEditorHeight >= Math.min(sourceHeight * 5, screen.height - 150) - 2,
     `The default expanded editor should target five inline heights. Inline=${sourceHeight}, expanded=${initialEditorHeight}`);
   const firstGeometry = await panel(firstKey).boundingBox();

@@ -14,12 +14,13 @@ BASE_CELL_DIVISOR = 8
 SCALED_CELL_DIVISOR = BASE_CELL_DIVISOR * PATTERN_LINEAR_SCALE_DIVISOR
 MIN_CELL_PIXELS = 4
 POSITION_PATTERN_REPEATS = PATTERN_LINEAR_SCALE_DIVISOR
-PATTERN_NAMES = (
+_LEGACY_PATTERN_NAMES = (
     "direction_checker",
     "sky_grid",
     "floor_grid",
     "position_pattern",
 )
+PATTERN_NAMES = (*_LEGACY_PATTERN_NAMES, "contrast_checker")
 
 
 class ScreenSpacePatternError(RuntimeError):
@@ -131,12 +132,13 @@ def validate_pattern_catalog(
         found[pattern] = rgb
         used_rgb[rgb] = pattern
 
-    missing = [name for name in PATTERN_NAMES if name not in found]
+    required = PATTERN_NAMES if catalog.get("version") == 8 else _LEGACY_PATTERN_NAMES
+    missing = [name for name in required if name not in found]
     if missing:
         raise ScreenSpacePatternError(
             "Marker catalog is missing screen-space patterns: " + ", ".join(missing)
         )
-    return {name: found[name] for name in PATTERN_NAMES}
+    return {name: found[name] for name in PATTERN_NAMES if name in found}
 
 
 def active_patterns_from_bindings(
@@ -241,7 +243,7 @@ def _bounded_line_width(step: int, preferred: int) -> int:
     return max(1, min(preferred, max(1, step // 2)))
 
 
-def _draw_direction_checker(image: Any, image_draw: Any) -> None:
+def _draw_direction_checker(image: Any, image_draw: Any, light: tuple[int, int, int]) -> None:
     width, height = image.size
     tile = pattern_cell_size((width, height))
     draw = image_draw.Draw(image)
@@ -255,7 +257,7 @@ def _draw_direction_checker(image: Any, image_draw: Any) -> None:
                         min(width - 1, x + tile - 1),
                         min(height - 1, y + tile - 1),
                     ),
-                    fill=(255, 255, 255),
+                    fill=light,
                 )
 
 
@@ -369,9 +371,10 @@ def _draw_position_pattern(image: Any, image_draw: Any) -> None:
 
 
 def _pattern_canvas(pattern: str, size: tuple[int, int], image: Any, image_draw: Any) -> Any:
-    if pattern == "direction_checker":
-        canvas = image.new("RGB", size, (0, 0, 0))
-        _draw_direction_checker(canvas, image_draw)
+    if pattern in ("direction_checker", "contrast_checker"):
+        contrast = pattern == "contrast_checker"
+        canvas = image.new("RGB", size, (8, 24, 64) if contrast else (0, 0, 0))
+        _draw_direction_checker(canvas, image_draw, (255, 214, 0) if contrast else (255, 255, 255))
         return canvas
     if pattern == "sky_grid":
         canvas = image.new("RGB", size, (67, 155, 231))

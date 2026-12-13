@@ -1094,21 +1094,28 @@ try:
         ]
         == custom_catalog_root
     )
-    assert asset_library.ASSET_NODE_WIDTH == 1400
+    assert asset_library.ASSET_NODE_WIDTH == 1600
     assert asset_library.ASSET_NODE_HEIGHT == 1200
-    assert node.width == 1400
+    assert node.width == 1600
     assert node.height == 1200
-    assert node.metadata["size"] == {"width": 1400, "height": 1200}
+    assert node.metadata["size"] == {"width": 1600, "height": 1200}
     resized_node = asset_library.HMBImageAssetLibrary(
         name="image_asset_manual_size_restore",
         metadata={"size": {"width": 1120, "height": 880}},
     )
     assert resized_node.metadata["size"] == {"width": 1120, "height": 880}
+    assert (resized_node.width, resized_node.height) == (1120, 880)
+    previous_default = asset_library.HMBImageAssetLibrary(
+        name="image_asset_previous_default_restore",
+        metadata={"size": {"width": 1400, "height": 1200}},
+    )
+    assert previous_default.metadata["size"] == {"width": 1400, "height": 1200}
+    assert (previous_default.width, previous_default.height) == (1400, 1200)
     widget_state_parameter = asset_library._get_parameter_obj(
         node,
         asset_library.WIDGET_STATE_PARAMETER,
     )
-    assert widget_state_parameter.ui_options["width"] == 1400
+    assert widget_state_parameter.ui_options["width"] == 1600
     assert widget_state_parameter.ui_options["height"] == 1200
     asset_output_parameter = asset_library._get_parameter_obj(
         node,

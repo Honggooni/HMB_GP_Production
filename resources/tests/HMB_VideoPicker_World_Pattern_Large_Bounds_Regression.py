@@ -178,7 +178,7 @@ class LargeWorldPatternTests(unittest.TestCase):
         self.assertEqual(report["adaptive_binding_count"], 1)
 
     def test_all_patterns_handle_huge_translated_nonuniform_roots(self):
-        for pattern in ("sky_grid", "floor_grid", "direction_checker", "position_pattern"):
+        for pattern in ("sky_grid", "floor_grid", "direction_checker", "position_pattern", "contrast_checker"):
             with self.subTest(pattern=pattern):
                 row = self.plan((-1000, 2500, -9000, 2e8, 9000, 5e7), pattern, (2.0, 0.5, -3.0))
                 self.assertTrue(row["adaptive_cell_applied"])

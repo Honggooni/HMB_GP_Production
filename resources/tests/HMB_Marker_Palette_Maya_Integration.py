@@ -188,7 +188,7 @@ def main():
     mayapy = mayabatch.with_name("mayapy.exe")
     ffmpeg = picker._find_ffmpeg(mayabatch)
     assert mayapy.is_file() and ffmpeg is not None
-    assert picker.MARKER_CATALOG["version"] == 7
+    assert picker.MARKER_CATALOG["version"] == 8
     output = Path(tempfile.mkdtemp(prefix="hmb-palette-maya-", dir=ROOT / ".tmp"))
     execute([str(mayapy), "-c", BUILD_SCENE, str(output), "1" if args.mixed_pattern else "0"], output / "build.log")
     report = {"ok": True, "output_folder": str(output), "maya_binary": str(mayabatch), "mixed_pattern": args.mixed_pattern, "scenes": []}

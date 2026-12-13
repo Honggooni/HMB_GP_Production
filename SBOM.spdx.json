@@ -2,8 +2,8 @@
   "SPDXID": "SPDXRef-DOCUMENT",
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
-  "name": "HMB_GP_Production-1.0.61",
-  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.61",
+  "name": "HMB_GP_Production-1.0.67",
+  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.67",
   "creationInfo": {
     "created": "2026-08-05T00:00:00Z",
     "creators": [
@@ -15,7 +15,7 @@
     {
       "SPDXID": "SPDXRef-HMB-GP-Production",
       "name": "hmb-gp-production",
-      "versionInfo": "1.0.61",
+      "versionInfo": "1.0.67",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "LicenseRef-HMB-Internal-1.0",
@@ -98,6 +98,17 @@
       "comment": "Optional compatibility runtime for legacy TOS installations, isolated in .venv-tos. The Generator stages render inputs in Griptape Cloud."
     },
     {
+      "SPDXID": "SPDXRef-HMB-Hangul-UI",
+      "name": "HMB Hangul UI",
+      "versionInfo": "1.004",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "OFL-1.1",
+      "licenseDeclared": "OFL-1.1",
+      "copyrightText": "© 2022 Korea Copyright Commission. All rights reserved.",
+      "sourceInfo": "Derived from KCC-Ganpan at https://gongu.copyright.or.kr/gongu/wrt/wrt/view.do?menuNo=200023&wrtSn=13333397 with reduced Hangul and English letter strokes. The full license accompanies the font in resources/fonts/HMBHangulUI/OFL.txt."
+    },
+    {
       "SPDXID": "SPDXRef-Griptape-Agent-Subset",
       "name": "Griptape Nodes Library Standard - reviewed Agent implementation",
       "versionInfo": "0.91.1",
@@ -110,6 +121,11 @@
     }
   ],
   "relationships": [
+    {
+      "spdxElementId": "SPDXRef-HMB-GP-Production",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-HMB-Hangul-UI"
+    },
     {
       "spdxElementId": "SPDXRef-HMB-GP-Production",
       "relationshipType": "CONTAINS",

@@ -16,12 +16,6 @@
                 "provider_model_id": "claude-haiku-4-5",
                 "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
               },
-              "gtc_claude_haiku_5_5": {
-                "display_name": "Claude Haiku 5.5",
-                "family": "Claude 5",
-                "provider_model_id": "claude-haiku-5-5",
-                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
-              },
               "gtc_claude_sonnet_5_5": {
                 "display_name": "Claude Sonnet 5.5",
                 "family": "Claude 5",
@@ -40,6 +34,12 @@
                 "provider_model_id": "claude-opus-5",
                 "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
               },
+              "gtc_claude_haiku_5_5": {
+                "display_name": "Claude Haiku 5.5",
+                "family": "Claude 5",
+                "provider_model_id": "claude-haiku-5-5",
+                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
+              },
               "gtc_claude_sonnet_5": {
                 "display_name": "Claude Sonnet 5",
                 "family": "Claude 5",
@@ -48,14 +48,14 @@
               }
             }
           },
-          "kling": {
-            "display_name": "Kling AI",
+          "amazon": {
+            "display_name": "Amazon",
             "models": {
-              "gtc_kling_4_0": {
-                "display_name": "Kling 4.0",
-                "family": "Kling",
-                "provider_model_id": "kling-4.0",
-                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
+              "gtc_ergo_1_0": {
+                "display_name": "Amazon Ergo 1.0",
+                "family": "Ergo",
+                "provider_model_id": "ergo-1-0",
+                "key_support": "REQUIRES_GRIPTAPE_KEY"
               }
             }
           },
@@ -96,12 +96,6 @@
           "google": {
             "display_name": "Google",
             "models": {
-              "gtc_gemini_4_argon": {
-                "display_name": "Gemini 4 Argon",
-                "family": "Gemini",
-                "provider_model_id": "gemini-4-argon",
-                "key_support": "REQUIRES_GRIPTAPE_KEY"
-              },
               "gtc_gemini_3_1_pro": {
                 "display_name": "Gemini 3.1 Pro",
                 "family": "Gemini",
@@ -144,16 +138,16 @@
                 "provider_model_id": "gemini-3.6-flash",
                 "key_support": "REQUIRES_GRIPTAPE_KEY"
               },
-              "gtc_gemini_3_5_flash": {
-                "display_name": "Gemini 3.5 Flash",
-                "family": "Gemini",
-                "provider_model_id": "gemini-3.5-flash",
-                "key_support": "REQUIRES_GRIPTAPE_KEY"
-              },
               "gtc_gemini_3_5_flash_lite": {
                 "display_name": "Gemini 3.5 Flash-Lite",
                 "family": "Gemini",
                 "provider_model_id": "gemini-3.5-flash-lite",
+                "key_support": "REQUIRES_GRIPTAPE_KEY"
+              },
+              "gtc_gemini_4_argon": {
+                "display_name": "Gemini 4 Argon",
+                "family": "Gemini",
+                "provider_model_id": "gemini-4-argon",
                 "key_support": "REQUIRES_GRIPTAPE_KEY"
               }
             }
@@ -209,12 +203,6 @@
                 "provider_model_id": "gpt-5.2",
                 "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
               },
-              "gtc_gpt_5_2_chat": {
-                "display_name": "GPT-5.2 Chat",
-                "family": "GPT",
-                "provider_model_id": "gpt-5.2-chat",
-                "key_support": "REQUIRES_GRIPTAPE_KEY"
-              },
               "gtc_gpt_5_1": {
                 "display_name": "GPT-5.1",
                 "family": "GPT",
@@ -262,29 +250,16 @@
                 "family": "GPT",
                 "provider_model_id": "gpt-4o",
                 "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
-              },
-              "gtc_o4_mini": {
-                "display_name": "o4 mini",
-                "family": "o-series",
-                "provider_model_id": "o4-mini",
-                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
-              },
-              "gtc_o3": {
-                "display_name": "o3",
-                "family": "o-series",
-                "provider_model_id": "o3",
-                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
-              },
-              "gtc_o3_mini": {
-                "display_name": "o3 mini",
-                "family": "o-series",
-                "provider_model_id": "o3-mini",
-                "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
-              },
-              "gtc_o1": {
-                "display_name": "o1",
-                "family": "o-series",
-                "provider_model_id": "o1",
+              }
+            }
+          },
+          "kling": {
+            "display_name": "Kling AI",
+            "models": {
+              "gtc_kling_4_0": {
+                "display_name": "Kling 4.0",
+                "family": "Kling",
+                "provider_model_id": "kling-4.0",
                 "key_support": "SUPPORTS_CUSTOMER_KEY_OR_GRIPTAPE_KEY"
               }
             }
@@ -302,15 +277,15 @@
     ],
     "author": "HMB Pipeline",
     "description": "Funny HMB_GP_Production",
-    "library_version": "1.0.61",
+    "library_version": "1.0.67",
     "engine_version": "",
     "agent_policy_delivery": {
-      "archive_source_count": 153,
+      "archive_source_count": 155,
       "mode": "bundled_signed_dat",
       "runtime_path": "resources/agent/superwings12/hmb_agent_core.dat",
-      "policy_version": "2026-12-09.shot-fields-sound-ranges.v9.3",
-      "envelope_sha256": "cf9975f37dfd9c305c300cc00a56f0bc90dc02960783106f53e0f2d5ee1fc837",
-      "contract_sha256": "2d28c4b7adfc5243f661ae65fee12b907c0d054945c74ba5c9095646a6fe437f",
+      "policy_version": "2026-12-12.shot-marker-bindings.v9.5",
+      "envelope_sha256": "65a779138fd5ba46cde8016f39d7976d4a412fade458851aea19c40653aca60e",
+      "contract_sha256": "ecf55143213e8577c08ba8e059a0d50fac9bb26aff293540615bc1a3fb8fd8fa",
       "verification": "rsa3072_sha256_v3_contract_once_per_process",
       "default_project_id": "superwings12",
       "projects": [
@@ -572,7 +547,6 @@
               "gtc_claude_haiku_5_5",
               "gtc_claude_haiku_4_5",
               "gtc_gemini_3_6_flash",
-              "gtc_gemini_3_5_flash",
               "gtc_gemini_3_5_flash_lite",
               "gtc_gemini_3_1_pro",
               "gtc_gemini_3_1_flash_lite",
@@ -588,7 +562,6 @@
               "gtc_gpt_5_5",
               "gtc_gpt_5_4",
               "gtc_gpt_5_2",
-              "gtc_gpt_5_2_chat",
               "gtc_gpt_5_1",
               "gtc_gpt_5",
               "gtc_gpt_5_mini",
@@ -597,10 +570,7 @@
               "gtc_gpt_4_1_mini",
               "gtc_gpt_4_1_nano",
               "gtc_gpt_4o",
-              "gtc_o4_mini",
-              "gtc_o3",
-              "gtc_o3_mini",
-              "gtc_o1",
+              "gtc_ergo_1_0",
               "gtc_deepseek_v3",
               "gtc_deepseek_r1",
               "gtc_llama_3_3_70b",
@@ -671,25 +641,25 @@
         "category": "HMB_GP_Production",
         "description": "Browses project images and groups them by Shot.\nOutputs ordered assets for prompts or generators.",
         "display_name": "HMB ImageAsset Library",
-        "width": 1400,
+        "width": 1600,
         "height": 1200,
-        "default_width": 1400,
+        "default_width": 1600,
         "default_height": 1200,
-        "preferred_width": 1400,
+        "preferred_width": 1600,
         "preferred_height": 1200,
-        "initial_width": 1400,
+        "initial_width": 1600,
         "initial_height": 1200,
         "min_width": 760,
         "min_height": 560,
         "resizable": true,
         "ui_options": {
-          "width": 1400,
+          "width": 1600,
           "height": 1200,
-          "default_width": 1400,
+          "default_width": 1600,
           "default_height": 1200,
-          "preferred_width": 1400,
+          "preferred_width": 1600,
           "preferred_height": 1200,
-          "initial_width": 1400,
+          "initial_width": 1600,
           "initial_height": 1200,
           "min_width": 760,
           "min_height": 560,
@@ -854,7 +824,7 @@
         "description": "Project sound catalog, exact dialogue/lip-sync timing, Shot reference audio and Color LUT final mixing.",
         "icon": "AudioLines",
         "group": "general",
-        "width": 1470,
+        "width": 1600,
         "height": 710,
         "min_width": 760,
         "min_height": 640,
@@ -866,7 +836,7 @@
           "widget": "HMBSoundLibraryWidget"
         },
         "ui_options": {
-          "width": 1470,
+          "width": 1600,
           "height": 710,
           "min_width": 760,
           "min_height": 640,
@@ -881,24 +851,24 @@
         "category": "HMB_GP_Production",
         "description": "Authors Shot intent with optional ImageAsset, VideoPicker and Sound Library sources; audio/lip-sync and VFX remain independently authored.",
         "display_name": "HMBPrompt",
-        "width": 1400,
-        "height": 1560,
-        "default_width": 1400,
-        "default_height": 1560,
-        "initial_width": 1400,
-        "initial_height": 1560,
+        "width": 1600,
+        "height": 1750,
+        "default_width": 1600,
+        "default_height": 1750,
+        "initial_width": 1600,
+        "initial_height": 1750,
         "min_width": 760,
         "min_height": 1088,
         "resizable": true,
         "ui_options": {
-          "width": 1400,
-          "height": 1560,
-          "default_width": 1400,
-          "default_height": 1560,
-          "initial_width": 1400,
-          "initial_height": 1560,
-          "preferred_width": 1400,
-          "preferred_height": 1560,
+          "width": 1600,
+          "height": 1750,
+          "default_width": 1600,
+          "default_height": 1750,
+          "initial_width": 1600,
+          "initial_height": 1750,
+          "preferred_width": 1600,
+          "preferred_height": 1750,
           "min_width": 760,
           "min_height": 1088,
           "resizable": true
@@ -912,28 +882,28 @@
         "category": "HMB_GP_Production",
         "description": "Captures Maya .mb/.ma and Blender .blend scene snapshots and video variants in one Shot-bound picker.\nOrders videos for prompts or generators. Expanded mode includes independent concatenation and spatial crop tools.",
         "display_name": "HMB VideoPicker",
-        "width": 1400,
+        "width": 1600,
         "height": 360,
-        "default_width": 1400,
+        "default_width": 1600,
         "default_height": 360,
-        "preferred_width": 1400,
+        "preferred_width": 1600,
         "preferred_height": 360,
-        "initial_width": 1400,
+        "initial_width": 1600,
         "initial_height": 360,
         "min_width": 760,
         "min_height": 360,
         "resizable": true,
         "ui_options": {
-          "width": 1400,
+          "width": 1600,
           "height": 360,
-          "default_width": 1400,
+          "default_width": 1600,
           "default_height": 360,
           "min_width": 760,
           "min_height": 360,
           "resizable": true,
-          "preferred_width": 1400,
+          "preferred_width": 1600,
           "preferred_height": 360,
-          "initial_width": 1400,
+          "initial_width": 1600,
           "initial_height": 360
         }
       }

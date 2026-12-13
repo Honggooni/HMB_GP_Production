@@ -755,15 +755,15 @@ export function hmbSeedanceSyncShotSelect(select, state) {
   if (optionsChanged) select.innerHTML = optionMarkup(state);
   const expected = hmbSeedanceShotKey(state);
   if (String(select.value || "") !== expected) select.value = expected;
-  select.disabled = hmbSeedanceShotLocked(state);
+  setElementFlag(select, "disabled", hmbSeedanceShotLocked(state));
   return optionsChanged;
 }
 
 function hmbSeedanceSetStatus(container, message = "", detail = "") {
   const status = container?.querySelector?.(".hmb-seedance-shot__status");
   if (!status) return false;
-  status.textContent = String(message || "");
-  status.setAttribute?.("title", message ? String(detail?.message || detail || message) : "");
+  setElementText(status, message);
+  setElementAttribute(status, "title", message ? String(detail?.message || detail || message) : "");
   return true;
 }
 
@@ -1397,7 +1397,12 @@ function compactHost(container) {
     ["height", "64px"], ["min-height", "64px"], ["max-height", "64px"],
     ["flex", "0 0 64px"], ["flex-basis", "64px"], ["overflow", "hidden"],
     ["box-sizing", "border-box"],
-  ]) container.style.setProperty(name, value, "important");
+  ]) {
+    if (container.style.getPropertyValue?.(name) !== value
+      || container.style.getPropertyPriority?.(name) !== "important") {
+      container.style.setProperty(name, value, "important");
+    }
+  }
   container.classList?.remove("nopan");
   container.classList?.add("nodrag");
 }
@@ -2385,6 +2390,21 @@ function setElementText(element, value) {
   if (element && element.textContent !== next) element.textContent = next;
 }
 
+function setElementAttribute(element, name, value) {
+  if (element.getAttribute?.(name) !== value) element.setAttribute?.(name, value);
+}
+
+function setElementFlag(element, property, value) {
+  const next = Boolean(value);
+  if (element[property] !== next) element[property] = next;
+}
+
+function setElementData(element, values) {
+  for (const [key, value] of Object.entries(values)) {
+    if (element.dataset[key] !== value) element.dataset[key] = value;
+  }
+}
+
 function ensurePreviewRegionPosition(region) {
   if (!region?.style || region.getAttribute?.("data-hmb-seedance-preview-positioned") === "true") {
     return;
@@ -2807,21 +2827,22 @@ export function hmbSeedanceSyncDraftAction(container, state) {
         draft.finals_by_resolution?.[resolution]))
     : [];
   const visibleTargets = preparingTarget ? [preparingTarget] : directTargets ? options : pendingTargets;
-  group.hidden = !showFinal && !cancelling && !visibleTargets.length;
-  button.hidden = group.hidden || !cancelling && Boolean(visibleTargets.length);
-  button.disabled = button.hidden || waiting || (!cancelling && (!draftFinalTargetAvailable(draft, target, selection)
-    || container.__hmbSeedanceLatestProps?.disabled));
+  setElementFlag(group, "hidden", !showFinal && !cancelling && !visibleTargets.length);
+  setElementFlag(button, "hidden", group.hidden || !cancelling && Boolean(visibleTargets.length));
+  setElementFlag(button, "disabled", button.hidden || waiting || (!cancelling && (!draftFinalTargetAvailable(draft, target, selection)
+    || container.__hmbSeedanceLatestProps?.disabled)));
   button.toggleAttribute("data-hmb-seedance-final-stop", cancelling);
-  quality.hidden = Boolean(state.execution_mode) || !showFinal || !options.length;
-  quality.disabled = quality.hidden || waiting || cancelling || draft.busy || reserved || Boolean(scopedActive || lockedTarget)
-    || (!ended && !verifiedAvailable) || container.__hmbSeedanceLatestProps?.disabled === true;
+  setElementFlag(quality, "hidden", Boolean(state.execution_mode) || !showFinal || !options.length);
+  setElementFlag(quality, "disabled", quality.hidden || waiting || cancelling || draft.busy || reserved || Boolean(scopedActive || lockedTarget)
+    || (!ended && !verifiedAvailable) || container.__hmbSeedanceLatestProps?.disabled === true);
   if (quality.value !== target) quality.value = target;
-  button.setAttribute?.("aria-busy", waiting || (!cancelling && state.draft.final_busy) ? "true" : "false");
+  setElementAttribute(button, "aria-busy", waiting || (!cancelling && state.draft.final_busy) ? "true" : "false");
   const finalError = waiting ? "" : container.__hmbSeedanceDraftError?.message || draft.final_error;
-  button.title = finalError || (cancelling
+  const title = finalError || (cancelling
     ? "로컬 Final 조회를 중지합니다. 접수된 서버 렌더는 계속될 수 있습니다."
     : !button.disabled ? HMB_SEEDANCE_FINAL_HELP : ended && !draft.finals_by_resolution && target && target !== draft.final_resolution
     ? "브로커에서 선택한 해상도의 생성 가능 여부를 확인해야 합니다." : state.draft.reason || HMB_SEEDANCE_FINAL_HELP);
+  if (button.title !== title) button.title = title;
   const status = !ended && !verifiedAvailable ? draft.final_state : draftFinalTargetState(draft, target);
   const statusLabel = status === "completed" ? "생성 완료"
     : status === "consumed" ? "Final 접수됨"
@@ -2836,11 +2857,12 @@ export function hmbSeedanceSyncDraftAction(container, state) {
     const resolution = targetButton.dataset.hmbSeedanceFinalTarget;
     const preparing = resolution === preparingTarget;
     const available = draftFinalTargetAvailable(draft, resolution, selection);
-    targetButton.hidden = !visibleTargets.includes(resolution) || (directTargets && !available && !preparing);
-    targetButton.disabled = targetButton.hidden || !available || waiting || preparing || Boolean(container.__hmbSeedanceLatestProps?.disabled);
-    targetButton.title = finalError
+    setElementFlag(targetButton, "hidden", !visibleTargets.includes(resolution) || (directTargets && !available && !preparing));
+    setElementFlag(targetButton, "disabled", targetButton.hidden || !available || waiting || preparing || Boolean(container.__hmbSeedanceLatestProps?.disabled));
+    const targetTitle = finalError
       || (preparing ? "이 Draft의 Final 생성을 준비하고 있습니다." : !available && draft.reason) || HMB_SEEDANCE_FINAL_HELP;
-    targetButton.setAttribute("aria-busy", preparing ? "true" : "false");
+    if (targetButton.title !== targetTitle) targetButton.title = targetTitle;
+    setElementAttribute(targetButton, "aria-busy", preparing ? "true" : "false");
     setElementText(targetButton, preparing ? "준비 중…" : resolution === "4k" ? "4K Final" : "1080p Final");
   }
   return Boolean(visibleTargets.length) || !button.hidden;
@@ -3229,12 +3251,14 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   } else {
     region.removeAttribute?.("data-hmb-seedance-preview-static");
   }
-  overlay.dataset.static = staticPreview ? "true" : "false";
-  overlay.dataset.phase = presentation.phase;
-  overlay.dataset.mode = presentation.mode;
-  overlay.dataset.busy = visiblyBusy ? "true" : "false";
-  overlay.setAttribute?.("aria-busy", visiblyBusy ? "true" : "false");
-  overlay.dataset.tone = presentation.tone;
+  setElementData(overlay, {
+    static: String(staticPreview),
+    phase: presentation.phase,
+    mode: presentation.mode,
+    busy: String(visiblyBusy),
+    tone: presentation.tone,
+  });
+  setElementAttribute(overlay, "aria-busy", String(visiblyBusy));
   const shotNumber = hmbSeedancePaletteShotNumber(state);
   const theme = SHOT_THEME[shotNumber];
   overlay.style?.setProperty?.("--shot-rgb", theme.rgb);
@@ -3258,11 +3282,10 @@ export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = nul
   );
   syncPreviewElapsedClock(container, elapsed, state, generation, presentation, pending);
   if (action) {
-    if (action.style) {
-      action.style.display = presentation.action === "refresh_existing" ? "" : "none";
-    }
-    action.disabled = pending;
-    action.setAttribute?.("aria-busy", pending ? "true" : "false");
+    const display = presentation.action === "refresh_existing" ? "" : "none";
+    if (action.style && action.style.display !== display) action.style.display = display;
+    setElementFlag(action, "disabled", pending);
+    setElementAttribute(action, "aria-busy", String(pending));
     const readyLabel = saving ? "기존 결과 저장 재시도" : "기존 작업 결과 확인";
     const pendingLabel = saving ? "저장 재시도 요청 중…" : "기존 작업 확인 중…";
     setElementText(action, pending ? pendingLabel : readyLabel);
@@ -3418,9 +3441,11 @@ function refresh(container, props) {
   const state = hmbSeedanceShotState(props);
   const number = hmbSeedancePaletteShotNumber(state);
   const theme = SHOT_THEME[number];
-  root.dataset.shotNumber = String(number);
-  root.dataset.boundShot = String(Boolean(state.shot.shot_uuid));
-  root.dataset.lockedShot = String(hmbSeedanceShotLocked(state));
+  setElementData(root, {
+    shotNumber: String(number),
+    boundShot: String(Boolean(state.shot.shot_uuid)),
+    lockedShot: String(hmbSeedanceShotLocked(state)),
+  });
   const progress = root.querySelector?.(".hmb-seedance-shot__progress");
   if (progress) setElementText(progress, hmbSeedanceShotProgress(state));
   syncLockedParameterRows(container, state);
@@ -4367,6 +4392,82 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   };
   container.__hmbNativeStockSafety = state;
   return state.proxy;
+}
+// A host owns one empty DOM slot per field. No canvas, global bus or SDK is
+// required. Values keep their native JSON/object representation, including
+// false, zero and explicit clears. Only the host can advance its own sequence.
+export function attachHmbPanel(mount, container, options) {
+  const {id, field, emit, signal} = options;
+  if (!container?.replaceChildren || typeof mount !== "function" || typeof emit !== "function"
+      || typeof id !== "string" || !id.trim() || typeof field !== "string" || !field.trim()) {
+    throw new TypeError("패널 위치, 노드 ID, 입력 항목 및 이벤트 함수를 확인하세요.");
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error("이미 닫힌 패널입니다.");
+  const key = Symbol.for("hmb.panel.owner.v1");
+  container[key]?.dispose();
+  let active = true, handle, sequence = -1, pending = false;
+  const send = kind => (...args) => {
+    if (active && container[key] === panel) return emit({id, field, kind, value:args[0], args});
+  };
+  let props = {
+    nodeName:id, parameterName:field, value:options.value, ui_options:options.options ?? {},
+    disabled:!!options.disabled, onChange:send("change"), onCommand:send("command"),
+  };
+  function release(h) {
+    if (typeof h === "function") h();
+    else h?.cleanup?.();
+  }
+  const panel = {
+    update(event) {
+      if (!active || !event || container[key] !== panel || event.id !== id || event.field !== field) return false;
+      if (event.sequence !== undefined &&
+          (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence)) return false;
+      if (!["value", "disabled", "options"].some(k => Object.hasOwn(event, k))) return false;
+      const next = {...props};
+      if (Object.hasOwn(event, "value")) next.value = event.value;
+      if (Object.hasOwn(event, "disabled")) next.disabled = !!event.disabled;
+      if (Object.hasOwn(event, "options")) next.ui_options = event.options ?? {};
+      const prior = sequence, before = props;
+      if (event.sequence !== undefined) sequence = event.sequence;
+      props = next;
+      try {
+        if (handle) handle.update({...next});
+        else pending = true; // A host may echo an initial refresh synchronously.
+      } catch (error) {
+        if (props === next) { sequence = prior; props = before; }
+        throw error;
+      }
+      return true;
+    },
+    dispose() {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", panel.dispose);
+      try { release(handle); }
+      finally {
+        handle = null;
+        if (container[key] === panel) {
+          delete container[key];
+          container.replaceChildren();
+        }
+      }
+    },
+  };
+  container[key] = panel;
+  try {
+    signal?.addEventListener("abort", panel.dispose, {once:true});
+    handle = mount(container, {...props});
+    if (!active) release(handle);
+    else if (typeof handle?.update !== "function") throw new TypeError("패널 갱신 함수를 찾지 못했습니다.");
+    else if (pending) handle.update({...props});
+    return panel;
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+}
+export function mountHmbPanel(container, options) {
+  return attachHmbPanel(HMBSeedanceGenerationWidget, container, options);
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 

@@ -3916,6 +3916,74 @@
       "mode": "ci",
       "coverage": "python_contract",
       "required": true
+    },
+    {
+      "name": "HMB_Editor_Media_Resize_Regression.mjs",
+      "mode": "manual",
+      "coverage": "host_browser",
+      "required": true,
+      "reason": "Requires a matched stock Editor bundle and built Local overlay for each reviewed Desktop version to exercise the real XYFlow resize controller."
+    },
+    {
+      "name": "HMB_Node_SDK_Boundary_Regression.py",
+      "mode": "manual",
+      "coverage": "installed_sdk",
+      "required": true,
+      "reason": "Each SDK, Pillow, incomplete and standard-library profile requires a separate isolated interpreter and explicit --mode and --workspace arguments."
+    },
+    {
+      "name": "HMB_Panel_Host_Regression.mjs",
+      "mode": "ci",
+      "coverage": "javascript_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_Prompt_Delayed_Resize_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_Sound_Project_Default_Folder_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_All_Scene_Shots_Regression.mjs",
+      "mode": "ci",
+      "coverage": "javascript_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Mask_Color_Copy_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Output_Controls_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Shot_Source_Browse_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Shot_Tabs_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Single_Action_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
     }
   ]
 }

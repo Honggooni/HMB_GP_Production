@@ -178,6 +178,7 @@ assert runner.MARKER_PATTERNS == {
     "Sky Grid": "sky_grid",
     "Floor Grid": "floor_grid",
     "Position Pattern": "position_pattern",
+    "Contrast Checker": "contrast_checker",
 }
 payload_binding = [{
     "color": "Red",
@@ -246,7 +247,7 @@ try:
             "subject_root": "|Solid{0}".format(index),
             "asset_id": "Solid{0}".format(index),
         })
-    for index, color in enumerate(("Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern"), start=1):
+    for index, color in enumerate(("Direction Checker", "Sky Grid", "Floor Grid", "Position Pattern", "Contrast Checker"), start=1):
         dispatch_bindings.append({
             "color": color,
             "subject_root": "|Pattern{0}".format(index),
@@ -280,12 +281,14 @@ assert shader_calls["pattern"] == []
 # shader may only be selected by the explicit screen_space_patterns flag.
 assert [item[0] for item in shader_calls["screen_pattern"]] == [
     "HMB_Direction_Checker", "HMB_Sky_Grid", "HMB_Floor_Grid", "HMB_Position_Pattern",
+    "HMB_Contrast_Checker",
 ]
 assert [item[1] for item in shader_calls["screen_pattern"]] == [
     runner.MARKER_PATTERN_IDS["Direction Checker"],
     runner.MARKER_PATTERN_IDS["Sky Grid"],
     runner.MARKER_PATTERN_IDS["Floor Grid"],
     runner.MARKER_PATTERN_IDS["Position Pattern"],
+    runner.MARKER_PATTERN_IDS["Contrast Checker"],
 ]
 assert sum(1 for _shapes, group in shader_calls["assign"] if group == "surface:HMB_Sky_Blue_Ghost") == 2
 try:
@@ -417,6 +420,7 @@ with tempfile.TemporaryDirectory(prefix="hmb_world_pattern_graph_") as temp_dir:
     graph_root = Path(temp_dir)
     projection_contract = {
         "direction_checker": ("TriPlanar", "XYZ"),
+        "contrast_checker": ("TriPlanar", "XYZ"),
         "sky_grid": ("TriPlanar", "XYZ"),
         "floor_grid": ("Planar", "XZ"),
         "position_pattern": ("TriPlanar", "XYZ"),
@@ -456,6 +460,12 @@ with tempfile.TemporaryDirectory(prefix="hmb_world_pattern_graph_") as temp_dir:
             assert report["projector_extent_world_units"] == [45.0, 45.0, 45.0]
 
         node_types = [record[0] for record in fake.nodes]
+        if pattern in ("direction_checker", "contrast_checker"):
+            assert node_types.count("checker") == 1
+            attr = {plug: values for plug, values, _kwargs in fake.attributes}
+            contrast = pattern == "contrast_checker"
+            assert attr[name + "_Checker.color1"] == ((1.0, 214 / 255, 0) if contrast else (1.0, 1.0, 1.0))
+            assert attr[name + "_Checker.color2"] == ((8 / 255, 24 / 255, 64 / 255) if contrast else (0, 0, 0))
         assert node_types.count("projection") == 1
         assert node_types.count("place3dTexture") == 1
         assert node_types.count("place2dTexture") == 1
@@ -524,7 +534,7 @@ with tempfile.TemporaryDirectory(prefix="hmb_world_pattern_graph_") as temp_dir:
         assert repeated_snapshot == graph_snapshot
         assert repeated_report == report
 
-    assert len(graph_snapshots) == 4
+    assert len(graph_snapshots) == 5
 
 
 # A projected cutout variant must reuse the same projection output while

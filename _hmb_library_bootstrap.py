@@ -242,6 +242,10 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("00d3edcb6618a52077030ee29c60c0f7432ceeb1af4cd3ff4e58f23002eb0190",
+     "e0f59be1748750f1ce09ce2ffe6ae4d3c6c30e7df49145335506daebd970c52e"),  # 0.133.0
+    ("77ced54f4c63ea97f27268cca85e7b16b6f7e5f167c6cbbc1e494fe20855e7a6",
+     "2e58a8a7cb3b3ccf145ef72b9674dbd07c8b66a3e5aec0ea6ab48aab9ffa6e36"),  # 0.135.0
     ("c71235a0557e28e9638dc560119026be038e9d1dadc433d2af2bd7d1efe09239",
      "ddc6acad08fc2f4284eaba8b41b95536f353100b8ef67e7f252d182f5f56ee4a"),
     ("4fabaaa5541ff52aa8596dbd76d796a1c08dbd133a1045d83130c9ac081dc986",
@@ -514,6 +518,7 @@ def _hmb_coordinate_native_editor_update(owner: Any, engine: Any, library_data: 
                 "current" if ready else "unsupported",
                 "reviewed_private_editor" if ready else "private_editor_requires_repair",
                 restart_required=not ready)
+            summary["disk_ready"] = ready
             owner._hmb_native_editor_update_identity = engine._hmb_native_editor_update_identity = identity
             _hmb_native_editor_publish(owner, engine, identity, summary)
             return summary

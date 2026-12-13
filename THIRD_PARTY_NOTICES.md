@@ -1,5 +1,12 @@
 # Third-party notices
 
+HMB Hangul UI is derived from KCC-Ganpan (KCC간판체), © 2022 Korea
+Copyright Commission. Original design by Tlab and dALL. HMB reduced the
+Hangul and English letter strokes, retained the numeral outlines, and
+renamed the modified font. The font remains under the SIL Open Font License
+1.1. See [the full license](resources/fonts/HMBHangulUI/OFL.txt) and
+[the original font](https://gongu.copyright.or.kr/gongu/wrt/wrt/view.do?menuNo=200023&wrtSn=13333397).
+
 The Windows HMB Flow viewer uses Microsoft.Web.WebView2 SDK 1.0.2903.40.
 Its WinForms and Core assemblies and x64 loader are distributed with the
 original BSD-3-Clause license in `resources/editor/flow-window/LICENSE.txt`.

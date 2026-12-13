@@ -11,15 +11,19 @@ from contextlib import contextmanager, suppress
 from copy import copy, deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
-import httpx
-from griptape.artifacts.video_url_artifact import VideoUrlArtifact
-from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
-from griptape_nodes.files.file import File, FileLoadError
-from griptape_nodes.files.project_file import ProjectFileDestination
-from griptape_nodes.retained_mode.events.os_events import ExistingFilePolicy
+import _hmb_common as _hmb_runtime
+
+_HAS_GRIPTAPE = _hmb_runtime.griptape_nodes_installed()
+if _HAS_GRIPTAPE:
+    import httpx
+    from griptape.artifacts.video_url_artifact import VideoUrlArtifact
+    from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
+    from griptape_nodes.files.file import File, FileLoadError
+    from griptape_nodes.files.project_file import ProjectFileDestination
+    from griptape_nodes.retained_mode.events.os_events import ExistingFilePolicy
 
 from _hmb_project import resolve_routing_project as resolve_project
 from _hmb_video_tools import ResolvedVideoOutputDestination
@@ -275,14 +279,20 @@ class KlingGenerationMixin:
     def _local_kling_stock_values(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._private_destination_selected():
             raise ValueError(KLING_4_REMOTE_REQUIRED)
+        return self._prepare_kling_stock_values(params, get_parameter=self.get_parameter_value)
+
+    @classmethod
+    def _prepare_kling_stock_values(
+        cls, params: dict[str, Any], *, get_parameter: Callable[[str], Any],
+    ) -> dict[str, Any]:
         if params.get("reference_audio"):
             raise ValueError("Kling 4.0에는 음원 파일 참조 입력이 없습니다. 후반 작업용 음원은 믹싱 전용으로 지정하세요.")
         images = list(params["reference_images"])
         videos = list(params["video_references"])
-        if params[self._task_parameter] == self._video_editing_task and not videos:
+        if params[cls._task_parameter] == cls._video_editing_task and not videos:
             raise ValueError("Kling 4.0 Video Editing에는 첫 번째 편집 영상이 필요합니다.")
         first, last = params.get("first_frame"), params.get("last_frame")
-        prompt = self._compose_finish_look_prompt(params.get("prompt"), params.get("_hmb_finish_look_out"))
+        prompt = cls._compose_finish_look_prompt(params.get("prompt"), params.get("_hmb_finish_look_out"))
         bindings = {
             row["shot_reference"]: row["provider_reference"]
             for row in params.get("_hmb_analysis_media_bindings", ())
@@ -309,7 +319,7 @@ class KlingGenerationMixin:
         prompt = substitute_prompt_references(
             prompt, r"@(image|video)(_?)([0-9]{1,3})(?![A-Za-z0-9_])", native_reference,
         )
-        audio = params.get("kling_audio") or self.get_parameter_value("kling_audio") or KLING_4_AUDIO_OFF
+        audio = params.get("kling_audio") or get_parameter("kling_audio") or KLING_4_AUDIO_OFF
         if params.get("kling_audio_source") == "sound_library":
             audio = KLING_4_AUDIO_OFF
         if audio not in (KLING_4_AUDIO_OFF, "native", "original"):
@@ -321,7 +331,7 @@ class KlingGenerationMixin:
             return str(value) if isinstance(value, Path) else value
 
         request_range = KLING_4_DEFAULT_DYNAMIC_RANGE
-        if params["resolution"] in KLING_4_HDR_RESOLUTIONS and self.get_parameter_value("kling_dynamic_range") == "hdr":
+        if params["resolution"] in KLING_4_HDR_RESOLUTIONS and get_parameter("kling_dynamic_range") == "hdr":
             request_range = "hdr"
         return {
             "model_name": KLING_4_MODEL_ID, "prompt": prompt,
@@ -329,7 +339,7 @@ class KlingGenerationMixin:
             "reference_images": [native_source(value) for value in images],
             "reference_video": native_source(videos[0]) if videos else None,
             "additional_reference_videos": [native_source(value) for value in videos[1:]],
-            "video_refer_type": "base" if params[self._task_parameter] == self._video_editing_task else "feature",
+            "video_refer_type": "base" if params[cls._task_parameter] == cls._video_editing_task else "feature",
             "resolution": params["resolution"], "aspect_ratio": params["ratio"],
             # Installed Standard Kling exposes only native/original upstream.
             # The public MOV owns the Off choice and drops the audio track.
@@ -339,6 +349,7 @@ class KlingGenerationMixin:
         }
 
     def _validate_local_kling_inputs(self, params: dict[str, Any]):
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         import _hmb_kling_native as _kling_native
 
         if "_hmb_sound_tracks" in params:
@@ -523,6 +534,7 @@ class KlingGenerationMixin:
             native._handle_submission_error = submission_error
 
     async def _process_local_kling(self, *, refresh: bool = False) -> None:
+        _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)
         import _hmb_kling_native as _kling_native
 
         checkpoint = deepcopy(self._local_kling_checkpoint())

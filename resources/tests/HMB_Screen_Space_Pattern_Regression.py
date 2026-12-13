@@ -38,19 +38,21 @@ PATTERN_IDS = {
     "sky_grid": (1, 252, 251),
     "floor_grid": (253, 252, 1),
     "position_pattern": (127, 3, 251),
+    "contrast_checker": (255, 127, 0),
 }
 DISPLAY_NAMES = {
     "direction_checker": "Direction Checker",
     "sky_grid": "Sky Grid",
     "floor_grid": "Floor Grid",
     "position_pattern": "Position Pattern",
+    "contrast_checker": "Contrast Checker",
 }
 
 
 def _catalog() -> dict:
     return {
         "schema": "hmb-marker-catalog",
-        "version": 4,
+        "version": 8,
         "character": [
             {"name": "Red", "kind": "solid", "rgb": [1.0, 0.0, 0.0]},
         ],
@@ -101,6 +103,13 @@ def _save_rgb(path: Path, size: tuple[int, int], color: tuple[int, int, int]) ->
 
 CATALOG = _catalog()
 assert screen.validate_pattern_catalog(CATALOG) == PATTERN_IDS
+old_catalog = copy.deepcopy(CATALOG)
+old_catalog["version"] = 7
+old_catalog["background"].pop()
+assert screen.validate_pattern_catalog(old_catalog) == {
+    key: value for key, value in PATTERN_IDS.items() if key != "contrast_checker"
+}
+_assert_raises("contrast_checker", lambda: screen.validate_pattern_catalog(dict(old_catalog, version=8)))
 assert screen.active_patterns_from_bindings(
     [
         *_bindings("floor_grid", "direction_checker"),
@@ -191,14 +200,14 @@ with tempfile.TemporaryDirectory(prefix="HMB_Screen_Space_") as temporary_folder
     )
     pixels_per_frame = size[0] * size[1]
     assert all_report["expected_size"] == {"width": 80, "height": 48}
-    assert all_report["frames_seen"] == 4
-    assert all_report["frames_processed"] == 4
-    assert all_report["frames_rewritten"] == 4
+    assert all_report["frames_seen"] == 5
+    assert all_report["frames_processed"] == 5
+    assert all_report["frames_rewritten"] == 5
     assert all_report["profile"] == "hmb_screen_space_pattern_post_v2"
     assert all_report["pattern_linear_scale_divisor"] == 3
     assert all_report["pattern_cell_pixels"] == 4
     assert all_report["position_pattern_repeats"] == 3
-    assert all_report["replaced"]["total_pixels"] == pixels_per_frame * 4
+    assert all_report["replaced"]["total_pixels"] == pixels_per_frame * 5
     assert all_report["replaced"]["by_pattern"] == {
         pattern: pixels_per_frame for pattern in screen.PATTERN_NAMES
     }
@@ -208,6 +217,10 @@ with tempfile.TemporaryDirectory(prefix="HMB_Screen_Space_") as temporary_folder
         assert result.size == size
         assert result.getpixel((1, 1)) == (0, 0, 0)
         assert result.getpixel((5, 1)) == (255, 255, 255)
+
+    with Image.open(root / "contrast_checker.png") as result:
+        assert result.getpixel((1, 1)) == (8, 24, 64)
+        assert result.getpixel((5, 1)) == (255, 214, 0)
 
     with Image.open(root / "sky_grid.png") as result:
         result.load()

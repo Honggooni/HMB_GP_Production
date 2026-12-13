@@ -415,9 +415,18 @@ def confirm_site_folder(project_root, media, expected_revision, selected):
         # the existing profile. It cannot silently overwrite someone else's selection.
         if expected_revision and expected_revision != profile["revision"]:
             raise ValueError("다른 창에서 폴더 설정이 변경되었습니다. 표시된 목록을 확인하고 완료를 다시 누르세요.")
-        if media == "image" and selected == "hq":
+        if selected == "hq":
+            if media == "sound" and not expected_revision and profile["selected_site_id"]:
+                raise ValueError("저장된 사운드 폴더가 있습니다. 표시된 목록을 확인하고 완료를 다시 누르세요.")
             root = _media_root(project_root)
-            _check_directory_route(root)
+            if media == "sound" and root.name.casefold() != "ai_ct_audio":
+                raise ValueError("선택한 프로젝트의 Ai_Ct_audio 폴더를 확인하세요.")
+            try:
+                _check_directory_route(root)
+            except OSError as error:
+                if media != "sound":
+                    raise
+                raise ValueError("기본 사운드 폴더에 접근할 수 없습니다. 프로젝트 경로와 권한을 확인하세요.") from error
             return _store_profile(path, profile, profile["links"], profile["write_site_id"], "")
         if selected is None or selected == "" or not expected_revision:
             selected = profile["selected_site_id"]

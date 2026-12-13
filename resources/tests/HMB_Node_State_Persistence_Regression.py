@@ -94,11 +94,11 @@ picker._request_parameter_value = lambda *_args, **_kwargs: True
 # Simulate Griptape's load order: construct a fresh node, then assign the
 # serialized property value from the saved workflow.
 picker_node = picker.HMBVideoPickerLibrary(name="picker_state_restore")
-assert picker_node.width == 1400
+assert picker_node.width == 1600
 assert picker_node.height == picker.PICKER_COMPACT_NATIVE_HEIGHT == 360
-assert picker_node.metadata["size"] == {"width": 1400, "height": 360}
+assert picker_node.metadata["size"] == {"width": 1600, "height": 360}
 assert picker_node.metadata[picker.PICKER_EXPANDED_SIZE_METADATA_KEY] == {
-    "width": 1400,
+    "width": 1600,
     "height": 1200,
 }
 assert picker_node.metadata["hmb_picker_native_size_version"] == 7
@@ -116,7 +116,7 @@ resized_picker_node = picker.HMBVideoPickerLibrary(
     name="picker_manual_size_restore",
     metadata=copy.deepcopy(saved_picker_metadata),
 )
-assert resized_picker_node.metadata["size"] == {"width": 1400, "height": 360}
+assert resized_picker_node.metadata["size"] == {"width": 1600, "height": 360}
 assert (
     resized_picker_node.metadata[picker.PICKER_EXPANDED_SIZE_METADATA_KEY]
     == saved_picker_metadata["size"]
@@ -124,7 +124,7 @@ assert (
 assert resized_picker_node.metadata["hmb_picker_native_size_version"] == 7
 saved_picker_state = copy.deepcopy(picker_node._picker_state())
 assert saved_picker_state["expanded_node_size"] == {
-    "width": 1400,
+    "width": 1600,
     "height": 1200,
 }
 saved_picker_state.update({
@@ -487,7 +487,16 @@ assert restored_prompt_state["text"]["SCENE_CONTEXT"] == "Night exterior continu
 assert restored_prompt_state["ui"]["group_heights"]["imageSources"] == 710
 assert restored_prompt_state["ui"]["textarea_heights"]["video:1:keep_out"] == 188
 assert restored_prompt_state["ui"]["language"] == "ko"
-assert prompt_node.parameter_output_values["PROMPT_OUT"] == prompt._build_prompt_package(restored_prompt_state)
+# This serialization fixture has no registered ImageAsset. Its restored
+# authoring data remains compilable, but cannot publish a stale shot to Agent.
+assert not prompt_node._hmb_has_verified_execution_shot(restored_prompt_state)
+assert prompt_node.parameter_output_values["PROMPT_OUT"] == ""
+restored_draft = prompt._build_prompt_package(restored_prompt_state)
+assert restored_draft == prompt._build_prompt_package(saved_prompt_state)
+assert "@image1 = Hero" in restored_draft
+restored_machine = prompt._build_data_only_prompt_package(restored_prompt_state)
+assert restored_machine == prompt._build_data_only_prompt_package(saved_prompt_state)
+assert "Night exterior continuity." in restored_machine
 
 prompt_before_run = copy.deepcopy(restored_prompt_state)
 prompt_node.process()
@@ -496,6 +505,7 @@ assert prompt_after_run["images"] == prompt_before_run["images"]
 assert prompt_after_run["videos"] == prompt_before_run["videos"]
 assert prompt_after_run["text"] == prompt_before_run["text"]
 assert prompt_after_run["ui"] == prompt_before_run["ui"]
+assert prompt_node.parameter_output_values["PROMPT_OUT"] == ""
 
 
 # Griptape Reset Node replaces the node with a newly constructed instance.
@@ -509,7 +519,7 @@ assert reset_picker_state["workspace_view"] == "outliner"
 assert reset_picker_state["node_width"] == 0
 assert reset_picker_state["node_height"] == 0
 assert reset_picker_state["expanded_node_size"] == {
-    "width": 1400,
+    "width": 1600,
     "height": 1200,
 }
 assert reset_picker_state["outliner_panel_height"] == 0

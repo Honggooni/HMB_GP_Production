@@ -30,10 +30,13 @@ catalog = json.loads((ROOT / "resources/picker/HMB_Marker_Catalog.json").read_te
 actor = [item["name"] for item in catalog["character"]]
 objects = [item["name"] for item in catalog["background"]]
 colors = actor + objects
-assert catalog["version"] == 7
-assert actor[-3:] == ["Cyan", "Teal", "Brown"]
+assert catalog["version"] == 8
+assert actor[7:10] == ["Cyan", "Teal", "Brown"]
+assert actor[10:] == ["Scarlet", "Amber", "Lime", "Jade", "Azure", "Indigo", "Fuchsia", "Rose", "Maroon", "Navy"]
 assert objects[:7] == ["Sky Blue", "Mint", "Beige", "Lavender", "Olive", "Dusty Plum", "Sage"]
-assert len(colors) == 21
+assert objects[7:10] == ["Powder Blue", "Peach", "Slate"]
+assert objects[-1] == "Contrast Checker"
+assert len(colors) == 35
 
 
 def fixture(engine: str) -> tuple[dict, dict]:

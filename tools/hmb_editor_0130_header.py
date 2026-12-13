@@ -70,6 +70,8 @@ def localize_libraries_ko(source, replace_once, *, editor_1350):
                        "buttonText:(" + row_owner + "?hmbLibraryDiagnosticKo(" + row_age + "):" + row_age + ")")
     row = replace_once(row, "e.map(e=>{let a=e.filePath||e.name",
                        "e.map(e=>{const hmbRow=" + row_owner + ";let a=e.filePath||e.name")
+    row = replace_once(row, "className:c||d?`opacity-60`:void 0,children:",
+                       '"data-hmb-library-row":hmbRow?"":void 0,className:c||d?`opacity-60`:void 0,children:')
     for attribute in ("label", "tagline", "tooltip"):
         row = row.replace("children:t." + attribute + "}", "children:hmbRow?hmbLibraryDiagnosticKo(t." + attribute + "):t." + attribute + "}")
     row = replace_once(row, "icon:g.icon,label:g.label,subject:e.name",
@@ -84,6 +86,8 @@ def localize_libraries_ko(source, replace_once, *, editor_1350):
     source = replace_once(source, "copyText:s,icon:i,onClose:m,role:`group`", "hmbLibraryKo:e.hmbLibraryKo,copyText:s,icon:i,onClose:m,role:`group`")
     source = replace_once(source, "subject:r,copyText:i,onClose:a,footer:o,children:s,className:c,...l",
                           "subject:r,copyText:i,onClose:a,footer:o,children:s,className:c,hmbLibraryKo,...l")
+    source = replace_once(source, 'hmbLibraryKo,...l}){return(0,Z.jsxs)(`div`,{"aria-label":',
+                          'hmbLibraryKo,...l}){return(0,Z.jsxs)(`div`,{"data-hmb-library-row":hmbLibraryKo?"":void 0,"aria-label":')
     source = replace_once(source, "label:n===`error`?`Copy full error`:`Copy details`",
                           "label:hmbLibraryKo?(n===`error`?`오류 원문 복사`:`상세 내용 복사`):(n===`error`?`Copy full error`:`Copy details`)")
     source = replace_once(source, "i,n===`error`?`Error copied`:`Details copied`",
@@ -161,8 +165,38 @@ function hmbLibraryDiagnosticKo(text){
     return source + "\n" + diagnostic
 
 
+def integrate_media_resize(source, replace_once):
+    """Defer only the native resize commit, keeping XYFlow's own geometry and callbacks."""
+    source = replace_once(
+        source, "onResizeEnd:f,shouldResize:p}){let m=",
+        "onResizeEnd:f,shouldResize:p}){const hmbBounds=s;let hmbResize,m=",
+    )
+    source = replace_once(
+        source, "}u?.(e,{...m})}).on(`drag`,e=>{let{transform:t,snapGrid:i,",
+        "}hmbResize?.cancel?.();hmbResize=hmb130BeginResize(e.sourceEvent.currentTarget,g,m,S,hmbBounds);"
+        "u?.(e,{...m})}).on(`drag`,e=>{let{transform:t,snapGrid:i,",
+    )
+    source = replace_once(
+        source, "(h,o.controlDirection,c,o.boundaries,o.keepAspectRatio,T,b,x),",
+        "(h,o.controlDirection,c,hmbResize?.bounds??o.boundaries,o.keepAspectRatio,T,b,x),",
+    )
+    # Keep m and child positions untouched while dragging. A return to the
+    # starting point must supersede the previous pending move as well.
+    source = replace_once(
+        source, "if(!M&&!N&&!A&&!j)return;let P={prevValues:{...m},",
+        "if(hmbResize?.preview)return hmbResize.preview(O,k,E,D,hmbCommit);"
+        "return hmbCommit();function hmbCommit(){if(!M&&!N&&!A&&!j)return;let P={prevValues:{...m},",
+    )
+    return replace_once(
+        source, "(d?.(e,I),r(w,l))}).on(`end`,e=>{f?.(e,{...m}),i?.({...m})});a.call(S)",
+        "(d?.(e,I),r(w,l))}}).on(`end`,e=>{const pending=hmbResize;hmbResize=null;"
+        "if(pending?.finish?.(e.sourceEvent)===false)return;f?.(e,{...m}),i?.({...m})});a.call(S)",
+    )
+
+
 def integrate_header_0133(source, replace_once, *, editor_1350=False):
     """Mount HMB header actions in the Editor 0.133 and 0.135 node renderers."""
+    source = integrate_media_resize(source, replace_once)
     source = localize_libraries_ko(source, replace_once, editor_1350=editor_1350)
     if editor_1350:
         replace_anchor = replace_once

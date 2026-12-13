@@ -147,6 +147,35 @@ class SubmissionShotTitleTests(unittest.TestCase):
                 self.assertEqual(opener.capability_paths, [transport.CAP_PATH])
                 self.assertFalse(any("casecard" in call["path"] for call in opener.calls))
 
+    def test_cgt_shot_names_match_preview_reservation_and_review(self):
+        # A child is still a single cut when submitted on its own.
+        names = ["e201s003c002__", "e201s005c001__", "e201s014c001__", "e202s009c001__"]
+        members = [dict(member_id=str(i), gp_shot_uuid=origin(i)["shot_uuid"],
+                        parent_id="1" if i == 2 else "", source_name=name, canonical_name=name)
+                   for i, name in enumerate(names, 1)]
+        preview = t._shot_routing.hierarchy_derived_names({"members": members})
+        node = base.Node()
+        for number, expected in enumerate(["e201_s003c002-s005c001__", *names[1:]], 1):
+            with self.subTest(number=number):
+                frozen = origin(number, expected)
+                self.assertEqual(preview[frozen["shot_uuid"]], expected)
+                catalog = {"channel_uuid": CHANNEL, "shots": [frozen.copy()]}
+                with mock.patch.object(node, "_hmb_seedance_execution_mode", return_value="shot"), \
+                     mock.patch.object(node, "_shot_identity", return_value=frozen):
+                    code = node._production_shot_code(frozen, catalog=catalog)
+                self.assertEqual(code, expected)
+                self.assertEqual(t._only_shot_output_name(expected), expected)
+                _, params = build(number, name=expected, task=t.TASK_TEXT_ONLY)
+                params["_hmb_production_shot_code"] = code
+                payload = node._build_broker_payload(params)
+                payload["client_request_id"] = "job-" + str(number) * 32
+                bridge, opener = self.bridge()
+                result = bridge.generate_seedance(payload, timeout=2)
+                self.assertEqual(opener.accepted[result["id"]][FIELD], frozen)
+                inputs = node._capture_creation_review_inputs(params)
+                self.assertEqual(t._review.public_evidence({"inputs": inputs})["shot"], frozen)
+                self.assertEqual(catalog["shots"], [frozen])
+
     def test_new_casecard_and_submission_share_frozen_code_and_keep_original_catalog(self):
         node = base.Node()
         _, params = build(task=t.TASK_TEXT_ONLY)
@@ -158,7 +187,7 @@ class SubmissionShotTitleTests(unittest.TestCase):
             payload = node._build_broker_payload(params)
             inputs = node._capture_creation_review_inputs(params)
         card = t._review.public_evidence({"inputs":inputs})
-        expected = {**original, "name":"e201_s120c001__"}
+        expected = {**original, "name":"e201s120c001__"}
         self.assertEqual(payload[FIELD], expected)
         self.assertEqual(card["shot"], expected)
         self.assertEqual(params["_hmb_generation_origin"], before["_hmb_generation_origin"])

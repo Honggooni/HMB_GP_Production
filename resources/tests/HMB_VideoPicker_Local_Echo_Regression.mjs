@@ -301,7 +301,7 @@ assert.match(
 );
 assert.match(
   outputChoiceHandler,
-  /const outputAvailability = pickerButtonAvailability\([\s\S]*?next,[\s\S]*?liveDraftPath[\s\S]*?playblastButton\.disabled = pickerLocalInteractionLocked\(next\)[\s\S]*?\|\| !outputAvailability\.playblastEnabled/,
+  /const outputAvailability = pickerButtonAvailability\([\s\S]*?next,[\s\S]*?liveDraftPath[\s\S]*?hmbPatchPickerRunAction\(playblastButton, next, container, outputAvailability\)[\s\S]*?pickerAction === "generate" && pickerLocalInteractionLocked\(next\)\) playblastButton\.disabled = true/,
   "Every output toggle must immediately update only Generate Playblast while preserving the pending-operation lock.",
 );
 assert.doesNotMatch(

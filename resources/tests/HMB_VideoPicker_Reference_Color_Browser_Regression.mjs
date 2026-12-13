@@ -28,7 +28,7 @@ for (const color of palettes) {
   assert.equal(cleared.slot_assignments[0].bindings.length, 3);
 }
 
-const html = `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#111}#widget{width:1400px;min-height:1100px}</style><div id="widget"></div><script type="module">
+const html = `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#111}#widget{width:1600px;min-height:1100px}</style><div id="widget"></div><script type="module">
 import mount from '/widget.js';
 window.sent=[];window.props=value=>({value,onChange:next=>window.sent.push(next)});
 window.mount=value=>{window.controller=mount(document.getElementById('widget'),window.props(value));};window.ready=true;
@@ -59,7 +59,7 @@ try {
       const visibleHex = button.querySelector('.palette-hex');
       result.push({color, colors:colors(), title:button.title, aria:button.getAttribute('aria-label'),
         visibleHex:visibleHex?.textContent ?? null,
-        codeFits:!visibleHex || (visibleHex.getBoundingClientRect().width >= visibleHex.scrollWidth - 1),
+        swatch:getComputedStyle(button).backgroundColor, width:button.getBoundingClientRect().width, pressed:button.getAttribute("aria-pressed"),
         selectedLabel:host.querySelector('[data-selected-marker-label]').textContent});
     }
     select(rows[1].full_path);assign('Blue');
@@ -70,15 +70,17 @@ try {
   for (const row of state.result) {
     assert.deepEqual(row.colors, rows.map(()=>row.color));
     const marker = [...catalog.character, ...catalog.background].find(item => item.name === row.color);
-    const hex = marker.kind === 'solid' ? '#' + marker.rgb
-      .map(channel => Math.round(channel * 255).toString(16).padStart(2,'0')).join('').toUpperCase() : null;
-    for (const label of [row.title, row.aria, row.selectedLabel]) {
-      assert.equal(label.match(/#[0-9A-F]{6}/)?.[0] ?? null, hex, row.color);
+    assert.equal(row.visibleHex, null);
+    assert.equal(row.pressed, 'true');
+    assert.ok(row.width >= 15, row.color);
+    if (marker.kind === 'solid') {
+      assert.equal(row.swatch, 'rgb(' + marker.rgb.map(c => Math.round(255 * c)).join(', ') + ')');
     }
-    assert.equal(row.visibleHex, hex);
-    assert.ok(row.codeFits, row.color);
-    if (row.color === 'Dusty Plum') assert.equal(row.selectedLabel, '더스티 플럼 · #936BA8');
-    if (row.color === 'Sage') assert.equal(row.selectedLabel, '세이지 · #78A28F');
+    for (const label of [row.title, row.aria, row.selectedLabel]) {
+      assert.ok(label && !/#[0-9a-f]{3,8}/i.test(label), row.color);
+    }
+    if (row.color === 'Dusty Plum') assert.equal(row.selectedLabel, '더스티 플럼');
+    if (row.color === 'Sage') assert.equal(row.selectedLabel, '세이지');
   }
   assert.deepEqual(state.afterClear,[palettes.at(-1),'Blue','',palettes.at(-1)]);
   await page.waitForFunction(()=>window.sent.length>0);
@@ -129,12 +131,12 @@ try {
   assert.deepEqual(grouped.colors, ['','','',palettes.at(-1)]);
   await page.locator('[data-color="Dusty Plum"]').click();
   const readout = page.locator('[data-selected-marker-label]');
-  assert.equal(await readout.textContent(), '더스티 플럼 · #936BA8');
+  assert.equal(await readout.textContent(), '더스티 플럼');
   assert.equal(await readout.isVisible(), true);
   assert.equal(await readout.evaluate(el => {
     const box = el.getBoundingClientRect(), head = el.parentElement.getBoundingClientRect();
     return box.width >= el.scrollWidth - 1 && box.left >= head.left && box.right <= head.right + 1;
-  }), true, 'The visible HEX must fit its header at the default 1400px picker width.');
+  }), true, 'The marker name must fit its header at the default 1600px picker width.');
   assert.deepEqual(await page.locator('.outliner-row.selected .assigned-chip').evaluateAll(
     chips => chips.map(chip => chip.title)), ['Dusty Plum', 'Dusty Plum', 'Dusty Plum']);
   if(process.env.HMB_PICKER_COLOR_SCREENSHOT) await page.screenshot({path:process.env.HMB_PICKER_COLOR_SCREENSHOT});

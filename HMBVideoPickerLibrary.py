@@ -14,6 +14,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ import uuid
 import zlib
 from dataclasses import dataclass
 from contextlib import contextmanager, nullcontext, suppress
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from fractions import Fraction
 from functools import lru_cache
 from typing import Any, Collection, Dict, List, Optional, Sequence
@@ -35,7 +36,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from _hmb_deletion_guard import hmb_binding_mutation
 from _hmb_project import (
-    PRODUCTION_PROJECTS_ROOT, production_project_path_identity,
+    PRODUCTION_PROJECTS_ROOT, production_project_path_identity, project_from_asset_payload,
     relocate_production_projects_path, resolve_project_drive_path,
 )
 
@@ -92,7 +93,7 @@ BLENDER_RUNNER = _THIS_DIR / "resources" / "blender" / "HMB_Blender_Background_P
 MARKER_CATALOG_PATH = _THIS_DIR / "resources" / "picker" / "HMB_Marker_Catalog.json"
 ORIGINAL_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
 MASK_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v4"
+MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v7"
 WIDGET_NAME = "HMBVideoPickerLibraryWidget"
 WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 
@@ -144,7 +145,7 @@ PROXY_H264_LEVEL = "4.2"
 FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
-    "maya-midgray-solid-studio-v5-eye-color-correct"
+    "maya-midgray-solid-studio-v9-set-viewport"
 )
 ORIGINAL_EYE_FALLBACK_POLICY = (
     "maya_default_shader_for_unavailable_eye_dependencies_v1"
@@ -167,6 +168,7 @@ WORLD_PATTERN_REPEAT_SAFETY_POLICY = "vp2_repeat_safe_cell_v1"
 MAYA_WORLD_PATTERN_PROJECTIONS = {
     "floor_grid": ("Planar", "XZ"),
     "direction_checker": ("TriPlanar", "XYZ"),
+    "contrast_checker": ("TriPlanar", "XYZ"),
     "position_pattern": ("TriPlanar", "XYZ"),
     "sky_grid": ("TriPlanar", "XYZ"),
 }
@@ -296,7 +298,7 @@ PLAYBLAST_RESOLUTIONS = (
     (OUTPUT_WIDTH, OUTPUT_HEIGHT),
     (1920, 1080),
 )
-PICKER_START_WIDTH = 1400
+PICKER_START_WIDTH = 1600
 # Expanded mode keeps the established production canvas, but the native cold
 # mount is the compact Loader.  Advertising the expanded 1200px shell before
 # the compact body is measured leaves the host's trailing allocation visible as
@@ -773,7 +775,9 @@ def _load_marker_catalog() -> Dict[str, Any]:
     actor = [dict(item) for item in payload.get("character", []) if isinstance(item, dict)]
     object_items = [dict(item) for item in payload.get("background", []) if isinstance(item, dict)]
     names = [_clean_catalog_name(item.get("name")) for item in actor + object_items]
-    if (len(actor), len(object_items)) not in {(7, 7), (8, 8), (10, 9), (10, 11)} or len(names) != len(set(names)) or any(not name for name in names):
+    extended = payload.get("version") == 8
+    layouts = {(20, 15)} if extended else {(7, 7), (8, 8), (10, 9), (10, 11)}
+    if (len(actor), len(object_items)) not in layouts or len(names) != len(set(names)) or any(not name for name in names):
         raise RuntimeError("Invalid HMB Actor/Object palette size or duplicate or empty marker name.")
     pattern_ids = []
     for item in object_items:
@@ -796,10 +800,11 @@ def _load_marker_catalog() -> Dict[str, Any]:
                 "screen_space_id_rgb value."
             )
         pattern_ids.append(tuple(int(channel) for channel in raw_id))
-    if len(pattern_ids) != 4 or len(set(pattern_ids)) != 4:
-        raise RuntimeError(
-            "The four HMB pattern markers require four unique screen-space IDs."
-        )
+    expected_count = 5 if extended else 4
+    if len(pattern_ids) != expected_count or len(set(pattern_ids)) != expected_count:
+        raise RuntimeError(f"The {expected_count} HMB pattern markers require unique screen-space IDs.")
+    if extended:
+        _screen_space.validate_pattern_catalog(payload)
     return {
         "schema": "hmb-marker-catalog",
         "version": int(payload.get("version") or 1),
@@ -5056,17 +5061,18 @@ _PICKER_SCENE_FIELDS = (
 )
 
 
-def _is_picker_binary_scene(path: Any) -> bool:
-    return _maya_scene_path_text(path).lower().endswith(".mb")
-
-
 def _project_picker_scene(
     state: Dict[str, Any], workspace_uuid: Any, *, recover_saved_owner: bool = False,
 ) -> Optional[Dict[str, Any]]:
+    """Keep .mb, .ma and .blend authoring state with the workspace that selected it.
+
+    A legacy, unscoped scene belongs only to the saved active workspace.
+    Use the same lexical path validation as LOAD, even for an offline share.
+    """
     owner = _uuid_text(state.get("picker_scene_owner_uuid"))
     states = state.get("picker_scene_states")
     if not (owner or (isinstance(states, dict) and any(_uuid_text(key) for key in states)) or any(
-        _is_picker_binary_scene(state.get(key))
+        _maya_scene_path_text(state.get(key))
         for key in _PICKER_SCENE_PATH_FIELDS
     )):
         return None
@@ -5100,9 +5106,8 @@ def _project_picker_scene(
     return saved
 
 
-def _reset_picker_binary_scene_work(state: Dict[str, Any], scene_path: Any) -> Dict[str, Any]:
-    state = _parse_state(state)
-    smooth_preview_overrides = state["smooth_preview_overrides"]
+def _clear_picker_workspace_snapshots(state: Dict[str, Any]) -> None:
+    """Forget the current shot's old scene thumbnails without deleting files."""
     owner = _uuid_text(state.get("active_picker_shot_uuid")) or PICKER_DEFAULT_WORKSPACE_UUID
     owned_snapshot_uids = set()
     owned_video_uids = set()
@@ -5111,7 +5116,24 @@ def _reset_picker_binary_scene_work(state: Dict[str, Any], scene_path: Any) -> D
             owned_snapshot_uids.add(_clean(row.get("active_snapshot_uid")))
             owned_video_uids.update(row.get("video_asset_uids", []))
             row.update({"active_snapshot_uid": "", "viewport_mode": "video"})
-    state["picker_scene_owner_uuid"] = owner
+    def belongs_to_shot(item: Dict[str, Any]) -> bool:
+        explicit = _uuid_text(item.get("picker_shot_uuid"))
+        if explicit:
+            return explicit == owner
+        # Older records can lack an owner. Only remove them on a positive match.
+        return bool(
+            (_clean(item.get("snapshot_uid")) and _clean(item.get("snapshot_uid")) in owned_snapshot_uids)
+            or (_clean(item.get("video_uid")) and _clean(item.get("video_uid")) in owned_video_uids)
+        )
+
+    state["snapshots"] = [item for item in state.get("snapshots", []) if not belongs_to_shot(item)]
+
+
+def _reset_picker_scene_work(state: Dict[str, Any], scene_path: Any) -> Dict[str, Any]:
+    state = _parse_state(state)
+    smooth_preview_overrides = state["smooth_preview_overrides"]
+    _clear_picker_workspace_snapshots(state)
+    state["picker_scene_owner_uuid"] = _uuid_text(state.get("active_picker_shot_uuid")) or PICKER_DEFAULT_WORKSPACE_UUID
     defaults = _default_widget_state()
     for key in _PICKER_SCENE_FIELDS:
         if key in defaults:
@@ -5125,12 +5147,6 @@ def _reset_picker_binary_scene_work(state: Dict[str, Any], scene_path: Any) -> D
         "snapshot_active": False, "snapshot_video_slot": 0, "snapshot_data_uri": "",
         "snapshot_path": "", "snapshot_url": "", "snapshot_sha256": "",
         "active_snapshot_uid": "", "viewport_mode": "video", "workspace_view": "outliner",
-        "snapshots": [
-            item for item in state.get("snapshots", [])
-            if _uuid_text(item.get("picker_shot_uuid")) != owner
-            and _clean(item.get("snapshot_uid")) not in owned_snapshot_uids
-            and _clean(item.get("video_uid")) not in owned_video_uids
-        ],
     })
     return _parse_state(state)
 
@@ -6813,7 +6829,7 @@ def _picker_scene_engine(value: Any) -> str:
 
 def _validate_blender_marker_bindings(bindings: Sequence[Dict[str, Any]]) -> None:
     """Allow only marker semantics implemented by the Blender-native worker."""
-    supported_patterns = {"direction_checker", "sky_grid", "floor_grid", "position_pattern"}
+    supported_patterns = {"direction_checker", "contrast_checker", "sky_grid", "floor_grid", "position_pattern"}
     unsupported = {
         _clean(item.get("name"))
         for item in MARKER_CATALOG["background"]
@@ -7561,6 +7577,126 @@ def _normalize_assignment_bindings(value: Any, video_slot: Optional[int] = None)
         })
     bindings.sort(key=lambda item: int(item.get("picker_order") or 0))
     return bindings
+
+
+def _picker_mask_copy_index(scene: Dict[str, Any]):
+    """Use only unique names and paths from this workspace's own READ result."""
+    nodes, paths, bindings = {}, {}, {}
+
+    def label(node):
+        return _clean(node.get("name")).rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+
+    for root in scene["outliner_nodes"]:
+        for node in (root, *root.get("depth_meshes", [])):
+            path = _clean(node.get("full_path"))
+            name = label(node)
+            if name and path:
+                key = ("root" if node is root else "mesh", label(root), name)
+                nodes[key] = None if key in nodes else node
+                paths[path] = None if path in paths else key
+    slots = [row for row in scene.get("slot_assignments", []) if row.get("video_slot") == 1]
+    if len(slots) != 1:
+        raise ValueError("샷의 마스크 설정을 다시 확인하세요.")
+    for item in slots[0].get("bindings", []):
+        path = _clean(item.get("full_dag_path"))
+        bindings[path] = None if path in bindings else item
+    return nodes, paths, bindings
+
+
+def _apply_picker_mask_copy(node, state: Dict[str, Any], payload: Dict[str, Any]) -> int:
+    """Validate the reviewed paths against live scenes, then publish all changes atomically."""
+    stale = "샷이나 마스크 설정이 변경되었습니다. 기준 샷과 복제할 샷을 다시 확인하세요."
+    shots = {row["workspace_uuid"]: row for row in state["picker_shots"]}
+    scenes = state.get("picker_scene_states", {})
+    visited = set()
+
+    def validated_scene(spec):
+        if not isinstance(spec, dict):
+            raise ValueError(stale)
+        uid = _uuid_text(spec.get("workspace_uuid"))
+        shot, scene = shots.get(uid), scenes.get(uid)
+        if (not uid or uid in visited or not shot or not scene
+                or spec.get("bound_shot_uuid") != _clean(shot.get("bound_shot_uuid"))
+                or not scene.get("native_read_ready") or not scene.get("outliner_nodes")
+                or scene.get("scene_stage") not in {"OUTLINER_READY", "VIDEO_READY"}
+                or not _maya_scene_path_text(scene.get("scene_path"))
+                or spec.get("scene_path") != scene.get("scene_path")):
+            raise ValueError(stale)
+        metadata = scene.get("native_metadata") or {}
+        # READ already resolved the asset. Do not access a network drive under the state lock.
+        def path_key(path):
+            return _maya_scene_path_text(path).replace("\\", "/").lower()
+
+        if any(_clean(path) and path_key(path) != path_key(scene["scene_path"])
+               for path in (scene.get("scene_draft_path"), scene.get("scene_request_path"), metadata.get("scene_path"))):
+            raise ValueError(stale)
+        channel = state.get("channel_uuid")
+        _shot_routing.assert_shot_editable(
+            node, channel or node._hmb_picker_publisher_uuid,
+            shot.get("bound_shot_uuid") if channel else uid,
+        )
+        visited.add(uid)
+        return uid, scene
+
+    source_id, source = validated_scene(payload.get("source"))
+    targets = payload.get("targets")
+    if (payload.get("picker_shot_uuid") != source_id or not isinstance(targets, list)
+            or not 0 < len(targets) < SHOT_ROUTING_MAX_SHOTS):
+        raise ValueError(stale)
+    source_nodes, source_paths, source_bindings = _picker_mask_copy_index(source)
+    updated = {}
+    total = 0
+    for spec in targets:
+        uid, scene = validated_scene(spec)
+        nodes, paths, bindings = _picker_mask_copy_index(scene)
+        pairs = spec.get("pairs")
+        if not isinstance(pairs, list) or not 0 < len(pairs) <= len(nodes):
+            raise ValueError(stale)
+        colors = {}
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                raise ValueError(stale)
+            path, origin = _clean(pair.get("target_path")), _clean(pair.get("source_path"))
+            key = paths.get(path)
+            src, dst = source_nodes.get(key), nodes.get(key)
+            binding, previous = source_bindings.get(origin), bindings.get(path, {})
+            if (not key or not key[1] or source_paths.get(origin) != key or not src or not dst
+                    or path in colors or not binding or previous is None
+                    or pair.get("name") != key[2] or binding.get("enabled") is False or previous.get("enabled") is False
+                    or pair.get("source_uuid") != _clean(src.get("maya_uuid"))
+                    or pair.get("source_uuid") != _clean(binding.get("maya_uuid"))
+                    or pair.get("target_uuid") != _clean(dst.get("maya_uuid"))
+                    or (previous and pair.get("target_uuid") != _clean(previous.get("maya_uuid")))):
+                raise ValueError(stale)
+            color, prior = _clean(binding.get("color")), _clean(previous.get("color"))
+            if (color not in MARKER_ORDER or color == prior or pair.get("color") != color
+                    or pair.get("previous_color") != prior or (prior and payload.get("overwrite") is not True)):
+                raise ValueError(stale)
+            colors[path] = color
+
+        assignments = copy.deepcopy(scene["slot_assignments"])
+        slot = next(row for row in assignments if row["video_slot"] == 1)
+        edited = slot.setdefault("bindings", [])
+        for item in edited:
+            color = colors.pop(_clean(item.get("full_dag_path")), "")
+            if color:
+                item["color"] = color
+        for path, color in colors.items():
+            dst = nodes[paths[path]]
+            edited.append({
+                "group_name": _clean(dst["name"]), "full_dag_path": path,
+                **{field: _clean(dst.get(field)) for field in
+                   ("maya_uuid", "reference_node", "reference_file", "proxy_manager", "proxy_tag")},
+                "color": color, "enabled": True, "video_slot": 1, "picker_order": len(edited) + 1,
+            })
+        updated[uid] = {**scene, "slot_assignments": assignments}
+        total += len(pairs)
+
+    state["picker_scene_states"] = {**scenes, **updated}
+    active = state.get("picker_scene_owner_uuid")
+    if active in updated:
+        state["slot_assignments"] = updated[active]["slot_assignments"]
+    return total
 
 
 def _normalize_slot_assignments(
@@ -11715,9 +11851,34 @@ def _refresh_saved_video_media_urls(
     changed = False
     restored_count = 0
     # Multiple cards and the original preview can reference the same saved
-    # file. One restore pass needs one readability probe per reference, while
-    # each later state synchronization still performs fresh validation.
+    # file. Reuse both the readability probe and the versioned preview URL
+    # within this restore. A later restore checks the path and mtime again.
     probe_cache: Dict[str, Optional[Path]] = {}
+    url_cache: Dict[str, str] = {}
+
+    def restored_media_url(path: Path) -> str:
+        key = str(path)
+        if key not in url_cache:
+            url_cache[key] = _external_media_url(path)
+        return url_cache[key]
+
+    def restore_original_preview(preview: Dict[str, Any]) -> Optional[bool]:
+        nonlocal changed
+        reference = _clean(preview.get("original_video_path"))
+        if not reference:
+            return None
+        old_url = _clean(preview.get("original_video_url"))
+        resolved = _resolve_readable_video_reference(reference, probe_cache=probe_cache)
+        if resolved is not None:
+            refreshed_url = restored_media_url(resolved)
+            if refreshed_url and refreshed_url != old_url:
+                preview["original_video_url"] = refreshed_url
+                changed = True
+            return True
+        if _is_transient_video_preview_url(old_url):
+            preview["original_video_url"] = ""
+            changed = True
+        return False
 
     for item in videos:
         # ``thumbnail_url`` is served by the current process' static manager,
@@ -11751,7 +11912,7 @@ def _refresh_saved_video_media_urls(
                 item["video_path"] = item["import_source_path"] = source
                 changed = True
             restored_count += 1
-            refreshed_url = _external_media_url(resolved)
+            refreshed_url = restored_media_url(resolved)
             if refreshed_url and refreshed_url != _clean(item.get("video_url")):
                 item["video_url"] = refreshed_url
                 changed = True
@@ -11775,26 +11936,31 @@ def _refresh_saved_video_media_urls(
     # process-local as each card URL, so rebind it during saved-workflow
     # hydration too. This is required for Maya scenes and generated previews on
     # UNC shares, where a stale localhost port cannot be reused after restart.
-    original_reference = _clean(state.get("original_video_path"))
-    if original_reference:
-        original_resolved = _resolve_readable_video_reference(
-            original_reference, probe_cache=probe_cache
+    if restore_original_preview(state) is False:
+        warning = (
+            "Saved original preview is unavailable. Restore the file and "
+            "reload before using Original Preview."
         )
-        if original_resolved is not None:
-            refreshed_original_url = _external_media_url(original_resolved)
-            if refreshed_original_url and refreshed_original_url != _clean(
-                state.get("original_video_url")
-            ):
-                state["original_video_url"] = refreshed_original_url
-                changed = True
-        else:
-            warning = (
-                "Saved original preview is unavailable. Restore the file and "
-                "reload before using Original Preview."
-            )
-            if warning not in warnings:
-                warnings.append(warning)
-                changed = True
+        if warning not in warnings:
+            warnings.append(warning)
+            changed = True
+
+    # Binary Maya shots also store their own Original preview. Retire or
+    # rebind those process-local URLs during restore, before the user switches
+    # to the saved shot. Keep independent remote previews untouched.
+    owner = state.get("picker_scene_owner_uuid")
+    scene_states = state.get("picker_scene_states")
+    if owner and isinstance(scene_states, dict):
+        restored_scenes = dict(scene_states)
+        for workspace, saved_scene in scene_states.items():
+            if workspace == owner or not isinstance(saved_scene, dict):
+                continue
+            old_url = _clean(saved_scene.get("original_video_url"))
+            if not old_url or _is_transient_video_preview_url(old_url):
+                preview = dict(saved_scene)
+                restore_original_preview(preview)
+                restored_scenes[workspace] = preview
+        state["picker_scene_states"] = restored_scenes
 
     previous_count = int(state.get("saved_video_restore_count") or 0)
     if previous_count != restored_count:
@@ -12195,13 +12361,164 @@ def _open_path_in_file_browser(path: Path) -> None:
     subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _choose_maya_scene_file(initial_value: Any = "") -> str:
-    """Open an OS-native Maya scene dialog and return its absolute path."""
+def _picker_shot_source(node: Any, state: Dict[str, Any], workspace_uuid: str) -> Optional[Path]:
+    """Resolve the captured member, never the combined label or a global project."""
+    channel = _uuid_text(state.get("channel_uuid"))
+    if not channel or not workspace_uuid:
+        return None
+    rows = [row for row in state.get("picker_shots", ()) if row.get("workspace_uuid") == workspace_uuid]
+    shot_uuid = _uuid_text(rows[0].get("bound_shot_uuid")) if len(rows) == 1 else ""
+    if not shot_uuid or not any(row.get("shot_uuid") == shot_uuid for row in state.get("shot_selections", ())):
+        return None
+    try:
+        binding = _shot_routing.capture_shot_hierarchy(node, channel, shot_uuid)
+        if not binding or binding.get("channel_uuid") != channel:
+            return None
+        members = [m for m in binding["members"] if m["gp_shot_uuid"] == shot_uuid]
+        if len(members) != 1:
+            return None
+        parsed = _shot_routing.hierarchy_parse_name(members[0]["source_name"])
+        shot = parsed["canonical_name"]
+        if not parsed["episode"] or shot != members[0]["canonical_name"]:
+            return None
+        project = project_from_asset_payload({"project_root": binding["project_identity"]}, default_legacy=False)
+        return Path(PRODUCTION_PROJECTS_ROOT) / project["project_folder"] / "pipelines" / "shot" / "ai_shot" / shot / "source"
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+        return None
+
+
+def _picker_shot_scene_matches(source: Optional[Path]) -> Optional[List[Path]]:
+    """None means use the previous location. An empty list means browse this source manually."""
+    if source is None:
+        return None
+    shot = source.parent.name.casefold()
+    matches: List[Path] = []
+    folders = [source]
+    try:
+        shot_info = source.parent.lstat()
+        if not stat.S_ISDIR(shot_info.st_mode) or getattr(shot_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        for folder in folders:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                if folder == source:
+                    return None
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if folder == source and re.fullmatch(r"20[0-9]{6}", entry.name):
+                        try:
+                            time.strptime(entry.name, "%Y%m%d")
+                        except ValueError:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            folders.append(folder / entry.name)
+                        continue
+                    stem, ext = os.path.splitext(entry.name.casefold())
+                    if stem != shot or ext not in {".ma", ".mb", ".blend"}:
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        matches.append(folder / entry.name)
+    except OSError:
+        # A denied or partial listing cannot establish a unique candidate.
+        return None
+    return sorted(matches, key=lambda item: (item.parent != source, item.parent.name, item.name), reverse=True)
+
+
+def _center_shot_scene_dialog(dialog: Any) -> None:
+    """Tk defaults to the primary monitor when the native chooser's parent is hidden."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("bounds", wintypes.RECT),
+                        ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+        ui = ctypes.WinDLL("user32")
+        ui.GetForegroundWindow.restype = wintypes.HWND
+        ui.MonitorFromWindow.restype = wintypes.HANDLE
+        owner = wintypes.HWND(ui.GetForegroundWindow())
+        monitor = wintypes.HANDLE(ui.MonitorFromWindow(owner, 2))
+        info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+        if not monitor or not ui.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return
+
+        def place(event):
+            if event.widget is not dialog:
+                return
+            handle = wintypes.HWND(int(dialog.wm_frame(), 0))
+            rect = wintypes.RECT()
+            if ui.GetWindowRect(handle, ctypes.byref(rect)):
+                x = (info.work.left + info.work.right - (rect.right - rect.left)) // 2
+                y = (info.work.top + info.work.bottom - (rect.bottom - rect.top)) // 2
+                ui.SetWindowPos(handle, None, x, y, 0, 0, 0x0015)  # Move only.
+
+        dialog.bind("<Map>", place, add="+")
+    except (AttributeError, OSError, ValueError):
+        return  # Native Tk placement is still available.
+
+
+def _choose_shot_scene_match(root: Any, matches: Sequence[Path]) -> Optional[str]:
+    """An empty string cancels. None continues to manual Browse."""
+    import tkinter as tk
+    from tkinter import simpledialog, ttk
+
+    class SceneChoice(simpledialog.Dialog):
+        def body(self, master):
+            self.result = ""
+            _center_shot_scene_dialog(self)
+            self.attributes("-topmost", True)
+            ttk.Label(master, text="사용할 원본을 선택하세요. READ는 별도로 실행합니다.").pack(anchor="w", pady=6)
+            self.files = tk.Listbox(master, width=55, height=min(len(matches), 12), exportselection=False)
+            if len(matches) > 12:
+                scroll = ttk.Scrollbar(master, orient="vertical", command=self.files.yview)
+                self.files.configure(yscrollcommand=scroll.set)
+                scroll.pack(side="right", fill="y")
+            for path in matches:
+                self.files.insert("end", f"{path.parent.name}  /  {path.name}")
+            self.files.pack(fill="both", expand=True)
+            self.files.bind("<Double-Button-1>", self.ok)
+            return self.files
+
+        def buttonbox(self):
+            buttons = ttk.Frame(self)
+            buttons.pack(fill="x", padx=5, pady=6)
+            ttk.Button(buttons, text="직접 찾아보기", command=self.manual).pack(side="left")
+            ttk.Button(buttons, text="취소", command=self.cancel).pack(side="right")
+            ttk.Button(buttons, text="선택", command=self.ok).pack(side="right", padx=5)
+            self.bind("<Return>", self.ok)
+            self.bind("<Escape>", self.cancel)
+
+        def manual(self):
+            self.result = None
+            self.cancel()
+
+        def validate(self):
+            return bool(self.files.curselection())
+
+        def apply(self):
+            self.result = str(matches[self.files.curselection()[0]])
+
+    return SceneChoice(root, title="샷 원본 선택").result
+
+
+def _choose_maya_scene_file(initial_value: Any = "", *, matches: Sequence[Path] = ()) -> str:
+    """Open a Maya/Blender scene dialog. Even a single match needs confirmation."""
     test_selection = _clean(os.environ.get("HMB_MAYA_SCENE_TEST_SELECTION"))
     if test_selection:
         return str(_norm_path(test_selection))
     initial_path = _norm_path(initial_value) if _clean(initial_value) else None
     initial_dir = initial_path.parent if initial_path and initial_path.suffix else initial_path
+    initial_file = ""
+    if len(matches) == 1:
+        initial_dir, initial_file = matches[0].parent, matches[0].name
+    elif matches:
+        initial_dir = Path(os.path.commonpath([item.parent for item in matches]))
+    title = "샷 원본 확인 · Maya / Blender" if matches else "Maya / Blender 파일 선택"
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -12213,9 +12530,14 @@ def _choose_maya_scene_file(initial_value: Any = "") -> str:
         except Exception as exc:
             _diagnostic_exception("Native file dialog topmost configuration failed", exc)
         try:
+            if len(matches) > 1:
+                choice = _choose_shot_scene_match(root, matches)
+                if choice is not None:
+                    return choice
             selected = filedialog.askopenfilename(
                 parent=root,
-                title="Open Maya Scene",
+                title=title,
+                initialfile=initial_file,
                 initialdir=str(initial_dir) if initial_dir and initial_dir.is_dir() else None,
                 filetypes=[
                     ("Maya / Blender Scene", "*.mb *.ma *.blend"),
@@ -12229,18 +12551,24 @@ def _choose_maya_scene_file(initial_value: Any = "") -> str:
     except Exception as tkinter_exc:
         if os.name != "nt":
             raise RuntimeError(
-                f"The native Maya scene browser could not be opened: {tkinter_exc}"
+                f"Maya / Blender 파일 찾아보기를 열 수 없습니다. 파일 경로를 직접 입력하세요. {tkinter_exc}"
             ) from tkinter_exc
         initial_directory = str(initial_dir) if initial_dir and initial_dir.is_dir() else ""
         escaped_initial = initial_directory.replace("'", "''")
+        escaped_file = initial_file.replace("'", "''")
+        places = "".join(
+            "$d.CustomPlaces.Add('" + str(folder).replace("'", "''") + "'); "
+            for folder in list(dict.fromkeys(item.parent for item in matches))[:12] if folder != initial_dir
+        )
         script = (
             "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$d=New-Object System.Windows.Forms.OpenFileDialog; "
-            "$d.Title='Open Maya or Blender Scene'; "
+            f"$d.Title='{title}'; "
             "$d.Filter='Maya / Blender Scene (*.mb;*.ma;*.blend)|*.mb;*.ma;*.blend|Maya Binary (*.mb)|*.mb|Maya ASCII (*.ma)|*.ma|Blender Scene (*.blend)|*.blend'; "
             "$d.Multiselect=$false; "
             f"$d.InitialDirectory='{escaped_initial}'; "
+            f"$d.FileName='{escaped_file}'; {places}"
             "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.FileName)}"
         )
         try:
@@ -12260,7 +12588,7 @@ def _choose_maya_scene_file(initial_value: Any = "") -> str:
                 )
         except Exception as powershell_exc:
             raise RuntimeError(
-                "The native Maya scene browser could not be opened with Tk or Windows Forms: "
+                "Maya / Blender 파일 찾아보기를 열 수 없습니다. 파일 경로를 직접 입력하세요. "
                 f"{powershell_exc}"
             ) from powershell_exc
     return str(_norm_path(selected)) if _clean(selected) else ""
@@ -13424,7 +13752,7 @@ def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> D
 def _original_eye_fallback_report_is_valid(
     source: Dict[str, Any], counts: Dict[str, int],
 ) -> bool:
-    """Require explicit native fallback evidence only for unavailable eye plug-ins."""
+    """Require explicit evidence for any VP2 eye-material substitution."""
     if (
         source.get("eye_fallback_policy") != ORIGINAL_EYE_FALLBACK_POLICY
         or not isinstance(source.get("eye_fallback_applied"), bool)
@@ -13510,16 +13838,42 @@ def _original_eye_fallback_report_is_valid(
         dependencies = plugin_records(record.get("unavailable_plugin_nodes"))
         if dependencies is None or record["native_shader"] in dependencies:
             return False
-        if record.get("reason") == "mask_viewport_redshift_eye":
+        reason = record.get("reason")
+        if reason in {"mask_viewport_redshift_eye", "original_viewport_redshift_eye"}:
             loaded = plugin_records(record.get("loaded_plugin_nodes"), "loaded_plugin")
             declared = plugin_records(source.get("eye_loaded_plugin_nodes"), "loaded_plugin")
-            material = record["source_shader_plug"].split(".", 1)[0]
-            if (source.get("profile") != MASK_MATERIAL_PASS_PROFILE or dependencies
+            is_mask = reason == "mask_viewport_redshift_eye"
+            expected_profile = MASK_MATERIAL_PASS_PROFILE if is_mask else ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+            if (source.get("profile") != expected_profile or dependencies
                     or not loaded or not declared or any(declared.get(k) != v for k, v in loaded.items())
-                    or loaded.get(material, {}).get("node_type", "").casefold() != "redshiftmaterial"
                     or not any(v["node_type"].casefold() == "redshiftcolorcorrection" for v in loaded.values())):
                 return False
-        elif record.get("reason") != "unavailable_plugin_dependency" or not dependencies:
+            if is_mask:
+                material, output = record["source_shader_plug"].split(".", 1)
+                blend = record.get("redshift_blend_inputs")
+                if blend is None:
+                    if loaded.get(material, {}).get("node_type", "").casefold() != "redshiftmaterial":
+                        return False
+                else:
+                    if (record.get("source_shader_node_type") != "blendColors" or output != "output"
+                            or material in loaded or not isinstance(blend, dict)
+                            or set(blend) != {"color1", "color2", "blender"}
+                            or not isinstance(blend["blender"], str)
+                            or (blend["blender"] and not all(_clean(part) for part in blend["blender"].split(".", 1)))
+                            or (blend["blender"] and "." not in blend["blender"])):
+                        return False
+                    for slot in ("color1", "color2"):
+                        if not isinstance(blend[slot], str):
+                            return False
+                        branch, _, plug = blend[slot].partition(".")
+                        if (plug.casefold() not in {"oc", "outcolor"}
+                                or loaded.get(branch, {}).get("node_type", "").casefold() != "redshiftmaterial"):
+                            return False
+            elif not any(v["node_type"].casefold() in {
+                "redshiftarchitectural", "redshiftmaterial", "redshiftstandardmaterial",
+            } for v in loaded.values()):
+                return False
+        elif reason != "unavailable_plugin_dependency" or not dependencies:
             return False
         for node, dependency in dependencies.items():
             if node in unavailable_nodes and unavailable_nodes[node] != dependency:
@@ -13608,11 +13962,30 @@ def _material_pass_report_is_valid(
     except (TypeError, ValueError):
         return False
     is_mask = expected_profile == MASK_MATERIAL_PASS_PROFILE
+    coverage = source.get("static_transmission", {})
+    if not isinstance(coverage, dict):
+        return False
+    for key, value in coverage.items():
+        if (not isinstance(key, str) or not key.strip()
+                or not isinstance(value, (list, tuple)) or len(value) != 3
+                or any(type(v) not in (int, float) or not 0.0 < v <= 1.0 for v in value)
+                or max(value) - min(value) > 1e-6):
+            return False
+    spatial = source.get("spatial_transmission", {})
+    if (not isinstance(spatial, dict) or (is_mask and spatial)
+            or any(not isinstance(k, str) or not k.strip() or k in coverage
+                   or not isinstance(v, str) or not v.removesuffix(".outTransparency").strip()
+                   or not v.endswith(".outTransparency") for k, v in spatial.items())):
+        return False
+    if (coverage or spatial) and (not counts["preserved_eye_shape_count"]
+                     or not source.get("material_pass_scoped_shape_count")
+                     or (not is_mask and len(coverage) + len(spatial) > counts["swapped_shading_engine_count"])):
+        return False
     if is_mask:
         if any(key in source for key in ("base_color", "fill_color", "diffuse")):
             return False
         if (type(source.get("marker_assignment_eligible_shape_count")) is not int
-                or source["marker_assignment_eligible_shape_count"] < 0
+                or source["marker_assignment_eligible_shape_count"] < len(coverage)
                 or "material_pass_shape_count" not in source
                 or "material_pass_scoped_shape_count" not in source):
             return False
@@ -13665,7 +14038,7 @@ def _material_pass_report_is_valid(
         and source.get("authored_materials_ignored") is (not is_mask)
         and source.get("textures_ignored") is (not is_mask)
         and source.get("authored_material_ignore_scope") == ("none" if is_mask else "non_eye_surfaces")
-        and source.get("opaque_surface_verified") is (not is_mask)
+        and source.get("opaque_surface_verified") is (not is_mask and not coverage and not spatial)
         and not bool(
             source.get("temporary_nodes_retained_on_restore_failure")
         )
@@ -13683,11 +14056,11 @@ def _material_pass_report_is_valid(
         and counts["eye_missing_texture_dependency_count"] == 0
         and _original_eye_fallback_report_is_valid(source, counts)
         and counts["temporary_lambert_count"]
-        == (0 if is_mask else int(counts["swapped_shading_engine_count"] + counts["split_shading_engine_count"] > 0))
+        == (0 if is_mask else len(set(spatial.values())) + int(counts["swapped_shading_engine_count"] + counts["split_shading_engine_count"] > 0))
         and (not is_mask or (counts["swapped_shading_engine_count"] == 0
                             and counts["split_shading_engine_count"] <= counts["eye_fallback_shading_engine_count"]))
         and counts["texture_connection_count"] == 0
-        and counts["transparency_transfer_count"] == 0
+        and counts["transparency_transfer_count"] == len(coverage) + len(spatial)
         and counts["emission_transfer_count"] == 0
         and counts["normal_transfer_count"] == 0
     )
@@ -14614,11 +14987,11 @@ def _normalized_picker_expanded_size(value: Any) -> Dict[str, int]:
         return {}
     return {
         "width": max(
-            PICKER_WIDGET_MIN_WIDTH,
+            PICKER_START_WIDTH,
             min(6000, int(round(float(normalized["width"])))),
         ),
         "height": max(
-            PICKER_WIDGET_MIN_HEIGHT,
+            PICKER_START_HEIGHT,
             min(6000, int(round(float(normalized["height"])))),
         ),
     }
@@ -14665,6 +15038,8 @@ def _reconciled_picker_expanded_state_size(
         "width": PICKER_START_WIDTH,
         "height": PICKER_START_HEIGHT,
     }
+    # A legacy default normalizes to today's floor and cannot displace a
+    # larger saved metadata size.
     if state_size and state_size != default_size:
         return state_size
     if metadata_size != default_size:
@@ -14680,7 +15055,7 @@ def _restored_picker_native_geometry(
     v6 advertised the expanded 1200px node before the compact Loader could
     claim its 252px parameter row.  On Editor hosts with an adaptive trailing
     spacer, the unmatched outer allocation remained visible as a black panel.
-    v7 always hydrates at the stable 1400x360 compact size. A valid serialized
+    v7 always hydrates at the stable 1600x360 compact size. A valid serialized
     expanded resize is retained independently for the explicit header toggle;
     widget/media state remains owned by the serializable dict parameter.
     """
@@ -14697,7 +15072,7 @@ def _restored_picker_native_geometry(
     # A workflow saved while the full dashboard was visible has the latest
     # user resize in metadata.size. It takes precedence over the prior saved
     # expanded snapshot; compact or corrupt raw sizes never erase that snapshot.
-    expanded_size = raw_expanded_size or saved_expanded_size or {
+    expanded_size = _normalized_picker_expanded_size(raw_expanded_size or saved_expanded_size) or {
         "width": PICKER_START_WIDTH,
         "height": PICKER_START_HEIGHT,
     }
@@ -14837,7 +15212,7 @@ class HMBVideoPickerLibrary(DataNode):
         self._hmb_picker_publisher_uuid = str(uuid.uuid4())
         self._hmb_processed_action_ids: set[str] = set()
         self._hmb_active_operation: Optional[_OperationContext] = None
-        self._hmb_pending_scene_selection: Optional[tuple[str, str, str]] = None
+        self._hmb_pending_scene_selections: Dict[str, tuple[str, str]] = {}
         self._hmb_last_public_output_fingerprint = ""
         self._hmb_last_shot_output_fingerprint = ""
         self._hmb_shot_catalog_snapshot: Optional[Dict[str, Any]] = None
@@ -14973,7 +15348,7 @@ class HMBVideoPickerLibrary(DataNode):
             state["blender_version"] = ""
             state["blender_available"] = False
             _append_activity_log(state, "WARNING", "No Blender executable was detected; .blend READ requires Blender.")
-        _append_activity_log(state, "SUCCESS", "Runtime mode: Shared / Orchestrator. Isolated Worker mode is disabled for HMB_GP_Production.")
+        _append_activity_log(state, "INFO", "별도 전용 워커 없이 기본 실행 환경을 사용합니다. 그룹과 루프의 격리 실행은 편집기 설정을 따릅니다.")
         parameter = _get_parameter_obj(self, WIDGET_STATE_PARAMETER)
         widget_settable = bool(getattr(parameter, "settable", True)) if parameter is not None else False
         widget_property = bool(getattr(parameter, "allow_property", True)) if parameter is not None else False
@@ -15864,7 +16239,7 @@ class HMBVideoPickerLibrary(DataNode):
         return []
 
     def _apply_selected_view_fields(self, state: Dict[str, Any]) -> Dict[str, Any]:
-        """Project a clip into the player without changing the shared Maya stage."""
+        """Project a clip into the player without changing the shot's scene."""
         state = _parse_state(state)
         item = self._video_item_for_slot(state, int(state.get("selected_video_slot") or 1))
         if bool(state.get("original_preview_enabled")):
@@ -18051,17 +18426,21 @@ class HMBVideoPickerLibrary(DataNode):
                     self._hmb_pending_operation_id = ""
                 if self._hmb_worker_thread is threading.current_thread():
                     self._hmb_worker_thread = None
-                pending_selection = self._hmb_pending_scene_selection
-                self._hmb_pending_scene_selection = None
+                pending_selections = self._hmb_pending_scene_selections
+                self._hmb_pending_scene_selections = {}
                 self._hmb_process_lock.release()
-            if (pending_selection and not getattr(self, "_hmb_node_deleted", False)
-                    and owner_generation == int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)
-                    and not self._hmb_pending_operation_id
-                    and self._hmb_pending_scene_selection is None):
+            for workspace, selection in pending_selections.items():
+                with self._hmb_operation_control_lock:
+                    if (getattr(self, "_hmb_node_deleted", False)
+                            or owner_generation != int(getattr(self, "_hmb_lifecycle_generation", 0) or 0)):
+                        break
+                    if self._hmb_pending_operation_id or self._hmb_process_lock.locked():
+                        self._hmb_pending_scene_selections.setdefault(workspace, selection)
+                        continue
                 try:
-                    self._schedule_scene_selection(*pending_selection)
+                    self._schedule_scene_selection(*selection, workspace)
                 except Exception as exc:
-                    _diagnostic_exception("pending Maya scene selection failed", exc)
+                    _diagnostic_exception("pending Picker scene selection failed", exc)
 
     def _run_reserved_ui_operation(
         self, action: str, incoming: Dict[str, Any], action_id: str,
@@ -18113,7 +18492,7 @@ class HMBVideoPickerLibrary(DataNode):
                 for candidate in (
                     _maya_scene_path_text(incoming.get("scene_request_path")),
                     _maya_scene_path_text(incoming.get("scene_path")),
-                    self._current_scene_text(),
+                    "" if incoming.get("picker_scene_owner_uuid") else self._current_scene_text(),
                 )
                 if candidate
             ),
@@ -18123,10 +18502,8 @@ class HMBVideoPickerLibrary(DataNode):
             scene_path = _norm_path(scene_text)
             if scene_path.suffix.lower() not in {".ma", ".mb", ".blend"} or not scene_path.is_file():
                 raise FileNotFoundError(f"Select an existing Maya .mb/.ma or Blender .blend scene before {action}.")
-            if action == "read_scene" and (
-                incoming.get("picker_scene_owner_uuid") or _is_picker_binary_scene(scene_text)
-            ):
-                incoming = _reset_picker_binary_scene_work(incoming, scene_text)
+            if action == "read_scene":
+                incoming = _reset_picker_scene_work(incoming, scene_text)
             slot = max(
                 1,
                 min(
@@ -18578,6 +18955,7 @@ class HMBVideoPickerLibrary(DataNode):
             == _scene_path_key(scene_text)
         )
         if not same_scene_request:
+            _clear_picker_workspace_snapshots(state)
             state = _reconcile_picker_mesh_authoring(state, [])
             state["depth_settings"] = _normalize_depth_settings(None)
         state.update({
@@ -18626,11 +19004,6 @@ class HMBVideoPickerLibrary(DataNode):
             "active_snapshot_uid": "",
             "viewport_mode": "video",
             "snapshot_request_video_uid": "",
-            "snapshots": (
-                state.get("snapshots", [])
-                if state.get("picker_scene_owner_uuid") or _is_picker_binary_scene(scene_text)
-                else []
-            ),
             "markers": [],
             "warnings": [],
             "pending_action": "",
@@ -18758,21 +19131,22 @@ class HMBVideoPickerLibrary(DataNode):
         base = self._picker_state()
         active_workspace_uuid = _uuid_text(base.get("active_picker_shot_uuid"))
         captured_workspace_uuid = _uuid_text(workspace_uuid) or active_workspace_uuid
-        scoped = bool(base.get("picker_scene_owner_uuid") or _is_picker_binary_scene(resolved_text))
         busy_status = _clean(base.get("status")).upper() in {
             "READ_PENDING", "READING_SCENE", "RUN_PENDING", "RUNNING", "GENERATING_VIDEO",
             "SNAPSHOT_PENDING", "SNAPSHOT_RENDERING", "CANCELLING"
         }
         if busy_status or _clean(base.get("operation_kind")) or self._hmb_process_lock.locked():
-            self._hmb_pending_scene_selection = (resolved_text, _clean(source), captured_workspace_uuid)
+            # A newer choice supersedes only that same shot's earlier selection.
+            with self._hmb_operation_control_lock:
+                self._hmb_pending_scene_selections[captured_workspace_uuid] = (resolved_text, _clean(source))
             active = self._hmb_active_operation
             current_path = active.scene_path if active is not None else _maya_scene_path_text(base.get("scene_path"))
             self._store_initial_parameter_value("MAYA_SCENE", current_path)
-            _append_activity_log(base, "INFO", "The new scene is queued for the captured Shot. It will be ready to READ after the current operation finishes." if scoped else "The new Maya scene is queued. It will replace the shared stage after the current operation finishes; STOP may be used to finish waiting sooner.")
+            _append_activity_log(base, "INFO", "선택한 샷의 씬 변경을 대기열에 넣었습니다. 현재 작업이 끝나면 READ를 실행할 수 있습니다.")
             self._write_state(base)
             _diagnostic(f"scene selection queued until the current operation completes: {source}")
             return
-        if scoped and captured_workspace_uuid != active_workspace_uuid:
+        if captured_workspace_uuid != active_workspace_uuid:
             base["picker_scene_owner_uuid"] = base.get("picker_scene_owner_uuid") or active_workspace_uuid
             base = _activate_picker_workspace_projection(base, captured_workspace_uuid)
             if base is None:
@@ -18801,7 +19175,7 @@ class HMBVideoPickerLibrary(DataNode):
         else:
             prepared["scene_request_status"] = "IDLE" if not resolved_text else "FAILED"
         prepared["pending_action"] = ""
-        if scoped and captured_workspace_uuid != active_workspace_uuid:
+        if captured_workspace_uuid != active_workspace_uuid:
             prepared = _activate_picker_workspace_projection(prepared, active_workspace_uuid)
             if prepared is None:
                 return
@@ -19280,7 +19654,7 @@ class HMBVideoPickerLibrary(DataNode):
         with self._hmb_operation_control_lock:
             self._hmb_pending_operation_id = ""
             self._hmb_active_operation = None
-            self._hmb_pending_scene_selection = None
+            self._hmb_pending_scene_selections.clear()
         process = self._hmb_active_process
         self._hmb_active_process = None
         if process is not None and process.poll() is None:
@@ -20644,12 +21018,34 @@ class HMBVideoPickerLibrary(DataNode):
             return
         if action in {"cancel_pending", "cancel_operation", "stop_read"} and self._cancel_queued_picker_read(payload, action_id):
             return
+        if action == "copy_mask_colors":
+            # Respect READ -> state and catalog -> state -> operation lock ordering.
+            with self._hmb_read_queue_lock, self._hmb_catalog_state_commit(), self._hmb_operation_control_lock:
+                state = self._picker_state()
+                try:
+                    if (self._hmb_active_operation is not None or self._hmb_process_lock.locked()
+                            or self._hmb_pending_operation_id or self._hmb_read_queue_running
+                            or self._hmb_pending_scene_selections
+                            or any(item.get("status") in {"queued", "running"} for item in self._hmb_read_requests.values())
+                            or state.get("status") in {"READ_PENDING", "RUN_PENDING", "SNAPSHOT_PENDING",
+                                                       "READING_SCENE", "RUNNING", "GENERATING_VIDEO",
+                                                       "GENERATING_ORIGINAL", "SNAPSHOT_RENDERING", "CANCELLING"}):
+                        raise ValueError("대기 중이거나 진행 중인 작업을 마친 뒤 색상을 복제하세요.")
+                    count = _apply_picker_mask_copy(self, state, payload)
+                    level, message = "SUCCESS", f"마스크 색상 {count}개를 복제했습니다."
+                except ValueError as exc:
+                    level, message = "WARNING", str(exc)
+                state.update(backend_ack_action_id=action_id, pending_action="", pending_action_id="", message=message)
+                _append_activity_log(state, level, message)
+                self._write_state(state)
+            return
         if action == "video_tools":
             self._handle_video_tools_command(payload, action_id)
             return
         state = self._picker_state()
-        browse_workspace_uuid = _uuid_text(state.get("active_picker_shot_uuid"))
-        browse_scene_hint = state.get("scene_request_path") or state.get("scene_path")
+        displayed_workspace_uuid = _uuid_text(state.get("active_picker_shot_uuid"))
+        browse_workspace_uuid = displayed_workspace_uuid
+        browse_scene_hint = state.get("scene_draft_path") or state.get("scene_request_path") or state.get("scene_path")
         if action in operation_actions and (
             self._hmb_active_operation is not None or self._hmb_process_lock.locked()
             or (action != "read_scene" and self._hmb_read_queue_running)
@@ -20692,12 +21088,12 @@ class HMBVideoPickerLibrary(DataNode):
                 return
             if action == "browse_maya_scene":
                 browse_workspace_uuid = _uuid_text(requested_workspace_uuid)
-                browse_scene_hint = projected_state.get("scene_request_path") or projected_state.get("scene_path")
+                browse_scene_hint = projected_state.get("scene_draft_path") or projected_state.get("scene_request_path") or projected_state.get("scene_path")
             elif action in operation_actions:
                 # A command can arrive after its click-time Shot is no longer
                 # displayed. Capture that destination without undoing navigation.
                 if projected_state.get("picker_scene_owner_uuid") or any(
-                    _is_picker_binary_scene(payload.get(key))
+                    _maya_scene_path_text(payload.get(key))
                     for key in ("scene_path", "scene_draft_path", "scene_request_path")
                 ):
                     if not projected_state.get("picker_scene_owner_uuid"):
@@ -20723,7 +21119,6 @@ class HMBVideoPickerLibrary(DataNode):
                 "render_snapshot",
                 "delete_snapshot",
                 "render_original_preview",
-                "browse_maya_scene",
             }:
                 state["scene_request_path"] = workspace_scene_draft
 
@@ -20743,11 +21138,8 @@ class HMBVideoPickerLibrary(DataNode):
             # can yield. Maya browse is valid without a workspace UUID, while
             # video imports additionally persist their captured projection.
             self._write_state(state)
-        if action in {"run_video", "render_snapshot"} and isinstance(
-            payload.get("authoring_state"),
-            dict,
-        ):
-            authoring_state = dict(payload["authoring_state"])
+        if action in {"run_video", "render_snapshot"} and isinstance(payload.get("authoring_state"), dict):
+            authoring_state = payload["authoring_state"]
             current_authoring_state = copy.deepcopy(state)
             # WIDGET_STATE and HMB_PICKER_COMMAND are independent transports.
             # Freeze the exact authoring snapshot visible when Generate/Snapshot was
@@ -20769,32 +21161,37 @@ class HMBVideoPickerLibrary(DataNode):
                 if field in authoring_state:
                     state[field] = copy.deepcopy(authoring_state[field])
             state = _parse_state(state)
-            requested_workspace = _uuid_text(
-                current_authoring_state.get("operation_requested_picker_shot_uuid")
-            )
+        else:
+            current_authoring_state = state
+        if action == "render_snapshot":
+            requested_workspace = _uuid_text(current_authoring_state.get("operation_requested_picker_shot_uuid"))
+            # The state above already targets the clicked shot. Compare its
+            # own saved inputs, but retain the actual on-screen shot on cancel.
+            captured_scene = _maya_scene_path_text(payload.get("scene_path"))
+            current_scene = current_authoring_state.get("scene_request_path") or current_authoring_state.get("scene_path")
             if (
-                action == "render_snapshot"
-                and requested_workspace
-                and requested_workspace != _uuid_text(current_authoring_state.get("active_picker_shot_uuid"))
-                and any(
-                    state.get(field) != current_authoring_state.get(field)
-                    for field in (
-                        "selected_camera", "slot_assignments", "slot_visibility", "smooth_preview_overrides",
-                        "depth_settings", "output_width", "output_height",
+                requested_workspace and requested_workspace != displayed_workspace_uuid
+                and (
+                    (captured_scene and _scene_path_key(captured_scene) != _scene_path_key(current_scene))
+                    or any(
+                        state.get(field) != current_authoring_state.get(field)
+                        for field in (
+                            "selected_camera", "slot_assignments", "slot_visibility", "smooth_preview_overrides",
+                            "depth_settings", "output_width", "output_height", "original_enabled",
+                            "mask_enabled", "depth_enabled", "motion_guide_enabled",
+                        )
                     )
                 )
             ):
-                # Maya authoring is shared across Shots. A delayed Snapshot
-                # may retain its captured destination but must not overwrite
-                # newer colors/settings edited after the user navigated away.
-                current_authoring_state.pop("operation_requested_picker_shot_uuid", None)
-                current_authoring_state["message"] = (
-                    "Snapshot was not started because Maya settings changed after switching Shots. "
-                    "Current settings were preserved. Select the intended Shot and retry Snapshot."
+                current = self._picker_state()
+                current.update(
+                    backend_ack_action_id=action_id, pending_action="", pending_action_id="",
+                    message="샷 전환 후 요청한 샷의 파일이나 설정이 변경되어 스냅샷을 취소했습니다. 해당 샷에서 다시 실행하세요.",
                 )
-                _append_activity_log(current_authoring_state, "WARNING", current_authoring_state["message"])
-                self._write_state(current_authoring_state)
+                _append_activity_log(current, "WARNING", current["message"])
+                self._write_state(current)
                 return
+        if action in {"run_video", "render_snapshot"}:
             state["backend_ack_action_id"] = action_id
             state["pending_action"] = ""
             state["pending_action_id"] = ""
@@ -20822,7 +21219,9 @@ class HMBVideoPickerLibrary(DataNode):
                 ),
                 "",
             )
-        if scene_path:
+        # A browser hint belongs to the captured shot. Do not commit it
+        # to the displayed shot (or erase a partially typed path on cancel).
+        if scene_path and action != "browse_maya_scene":
             if action == "read_scene":
                 current_scene = state.get("native_metadata", {}).get("scene_path") or state.get("scene_path")
                 if _scene_path_key(current_scene) != _scene_path_key(scene_path):
@@ -20832,7 +21231,7 @@ class HMBVideoPickerLibrary(DataNode):
             state["scene_path"] = scene_path
             if not state.get("picker_scene_owner_uuid"):
                 self._store_initial_parameter_value("MAYA_SCENE", scene_path)
-        elif raw_scene_path_supplied:
+        elif raw_scene_path_supplied and action != "browse_maya_scene":
             # A command carrying malformed scene text is an explicit invalid
             # selection, never permission to fall back to a previous scene.
             state.update({
@@ -21208,28 +21607,35 @@ class HMBVideoPickerLibrary(DataNode):
             self._schedule_video_removal_output_sync()
             return
         if action == "browse_maya_scene":
-            selected = _choose_maya_scene_file(scene_path or browse_scene_hint)
+            hint = scene_path or browse_scene_hint
+            source = None
+            if not hint and not raw_scene_path_supplied:
+                source = _picker_shot_source(self, state, browse_workspace_uuid)
+            matches = _picker_shot_scene_matches(source)
+            if matches:
+                selected = _choose_maya_scene_file(hint, matches=matches)
+            else:
+                selected = _choose_maya_scene_file(hint if matches is None else str(source))
             if not selected:
                 state = self._picker_state()
-                state.update({
-                    "status": "READY",
-                    "message": "Maya scene selection was cancelled.",
-                })
+                state["message"] = "Maya / Blender 파일 선택을 취소했습니다."
                 self._write_state(state)
                 return
+            if source is not None:
+                current = self._picker_state()
+                target = _activate_picker_workspace_projection(current, browse_workspace_uuid)
+                if (not target or any(target.get(key) for key in ("scene_draft_path", "scene_request_path", "scene_path"))
+                        or _picker_shot_source(self, current, browse_workspace_uuid) != source):
+                    current["message"] = "찾아보는 동안 샷 연결이나 파일 입력이 바뀌어 선택을 취소했습니다. 해당 샷에서 다시 선택하세요."
+                    _append_activity_log(current, "WARNING", current["message"])
+                    self._write_state(current)
+                    return
             selected_path = _norm_path(selected)
             if selected_path.suffix.lower() not in {".ma", ".mb", ".blend"}:
-                raise ValueError(f"Select a Maya .ma/.mb or Blender .blend scene: {selected_path}")
+                raise ValueError(f"Maya .ma/.mb 또는 Blender .blend 파일을 선택하세요. {selected_path}")
             if not selected_path.is_file():
-                raise FileNotFoundError(f"Maya scene does not exist: {selected_path}")
+                raise FileNotFoundError(f"선택한 파일을 찾을 수 없습니다. {selected_path}")
             normalized_selected = str(selected_path).replace("\\", "/")
-            if not state.get("picker_scene_owner_uuid") and not _is_picker_binary_scene(normalized_selected):
-                _begin_state_sync(self)
-                try:
-                    if not _request_parameter_value(self, "MAYA_SCENE", normalized_selected, "str"):
-                        _set_parameter_value(self, "MAYA_SCENE", normalized_selected)
-                finally:
-                    _end_state_sync(self)
             self._schedule_scene_selection(normalized_selected, "widget native OS browser", browse_workspace_uuid)
             return
         raise ValueError(f"Unsupported HMB picker command: {action}")
@@ -21711,6 +22117,40 @@ class HMBVideoPickerLibrary(DataNode):
             worker.start()
         return True
 
+    def _queue_restored_output_sync(self) -> bool:
+        """Publish only the newest restored state after the loader yields."""
+        loop = _picker_running_loop()
+        workflow = getattr(self, "workflow", None)
+        engine = getattr(workflow, "engine", None)
+        bind = getattr(engine, "bind_workflow", None)
+        lookup = getattr(getattr(engine, "node_manager", None), "get_node_by_name_in", None)
+        if loop is None or not callable(bind) or not callable(lookup):
+            return False
+        if getattr(self, "_hmb_restore_output_pending", False):
+            return True
+
+        def reconcile() -> None:
+            self._hmb_restore_output_pending = False
+            if self._hmb_node_deleted or getattr(self, "workflow", None) is not workflow:
+                return
+            try:
+                with bind(workflow):
+                    if lookup(workflow, self.name) is self:
+                        self._schedule_video_removal_output_sync()
+            except (KeyError, ValueError):
+                # A workflow may close or replace its nodes before this tick.
+                return
+
+        # Carry the owning workflow, never the loader's request context,
+        # into the next-turn publication and its asynchronous media probe.
+        self._hmb_restore_output_pending = True
+        try:
+            loop.call_soon(reconcile, context=Context())
+        except (RuntimeError, TypeError):
+            self._hmb_restore_output_pending = False
+            return False
+        return True
+
     def _restore_dynamic_state(self, *, adopt_serialized: bool = False) -> None:
         """Restore only the saved state; never auto-reset it during reconnect."""
         try:
@@ -21822,7 +22262,8 @@ class HMBVideoPickerLibrary(DataNode):
                     self._write_state(raw_state)
             self._ensure_parameters()
             state = self._apply_selected_view_fields(self._picker_state())
-            self._sync_outputs_from_state(state)
+            if not adopt_serialized or not self._queue_restored_output_sync():
+                self._sync_outputs_from_state(state)
             if adopt_serialized:
                 # Never decode up to 50 restored videos on the retained-mode
                 # hydration path. The daemon performs a single batched state
@@ -22583,7 +23024,7 @@ class HMBVideoPickerLibrary(DataNode):
             "scene_stage": "OUTLINER_READY",
             "message": (
                 f"Maya Outliner loaded with {len(outliner_nodes)} selectable asset roots. "
-                "Enable Original Playblast for a neutral midgray body with AIPicker_SET and AIPickerM_SET materials, using Maya defaults when their renderer is unavailable."
+                "Enable Original Playblast for a neutral midgray body with authored eyes and AIPicker_SET or AIPickerM_SET materials, using Maya defaults when their renderer is unavailable."
             ),
             "scene_path": str(scene_path).replace("\\", "/"),
             "scene_draft_path": str(scene_path).replace("\\", "/"),
@@ -23511,7 +23952,7 @@ class HMBVideoPickerLibrary(DataNode):
                 for candidate in (
                     _maya_scene_path_text(state.get("scene_request_path")),
                     _maya_scene_path_text(state.get("scene_path")),
-                    self._current_scene_text(),
+                    "" if state.get("picker_scene_owner_uuid") else self._current_scene_text(),
                 )
                 if candidate
             ),

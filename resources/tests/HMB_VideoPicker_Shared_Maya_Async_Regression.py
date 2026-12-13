@@ -1,4 +1,4 @@
-"""Single Maya staging and captured destination under actual Picker lifecycle methods.
+"""Shot-owned Maya staging and captured destination under actual Picker lifecycle methods.
 
 Only retained-bus publication and Maya rendering are isolated: class state merge,
 before/store/after command handling, worker locks, cancellation and atomic catalog
@@ -8,9 +8,11 @@ from pathlib import Path
 import copy
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -30,7 +32,7 @@ def update_widget(node, state):
     node.after_value_set(parameter, value)
 
 
-def make_node(scene):
+def make_node(scene, owner_index=0):
     node = picker.HMBVideoPickerLibrary(name="shared_maya_async")
     node._sync_outputs_from_state = lambda _state: ""
     state = node._picker_state()
@@ -42,7 +44,7 @@ def make_node(scene):
                     "number": number, "name": f"Shot {number}"})
         rows.append(row)
     state.update({
-        "picker_shots": rows, "active_picker_shot_uuid": rows[0]["workspace_uuid"],
+        "picker_shots": rows, "active_picker_shot_uuid": rows[owner_index]["workspace_uuid"],
         "scene_path": str(scene), "scene_request_path": str(scene), "scene_draft_path": str(scene),
         "scene_stage": "OUTLINER_READY", "status": "OUTLINER_READY", "native_read_ready": True,
         "native_metadata": {"scene_path": str(scene)},
@@ -58,6 +60,22 @@ def make_node(scene):
     node._store_initial_parameter_value("MAYA_SCENE", str(scene))
     node._write_state(state)
     return node, rows
+
+
+def assert_blank(state):
+    assert not any(state.get(key) for key in picker._PICKER_SCENE_PATH_FIELDS)
+    assert not state["native_read_ready"] and not state["native_metadata"]
+    assert not state["selected_camera"] and not state["outliner_nodes"]
+    assert state["current_frame"] == 0.0
+    assert not any(row["bindings"] for row in state["slot_assignments"])
+
+
+def assert_authored(state, scene):
+    assert Path(state["scene_path"]) == scene
+    assert state["native_read_ready"] is True and Path(state["native_metadata"]["scene_path"]) == scene
+    assert state["current_frame"] == 125.0
+    assert state["selected_camera"] == "cameraA"
+    assert state["slot_assignments"][0]["bindings"][0]["color"] == "Red"
 
 
 def start_generation(node, media, request_target=None):
@@ -84,10 +102,14 @@ def start_generation(node, media, request_target=None):
                 "generated_item": generated_item}
 
     node._maya_mode = maya_stage
-    state = node._picker_state()
     if request_target:
-        state["operation_requested_picker_shot_uuid"] = request_target
-    worker = threading.Thread(target=node._start_ui_operation, args=("run_video", state))
+        # Let the real command handler resolve the click-time scene and owner.
+        command = {"runtime_instance_id": node._hmb_runtime_instance_id,
+                   "action": "run_video", "action_id": "delayed-run",
+                   "payload": {"picker_shot_uuid": request_target}}
+        worker = threading.Thread(target=node._handle_picker_command, args=(command,))
+    else:
+        worker = threading.Thread(target=node._start_ui_operation, args=("run_video", node._picker_state()))
     worker.start()
     assert entered.wait(10), node._picker_state().get("message")
     return worker, release, captured
@@ -99,7 +121,7 @@ def finish(worker, release):
     assert not worker.is_alive(), "Maya worker failed to release its lock"
 
 
-with tempfile.TemporaryDirectory(prefix="hmb-shared-maya-") as temp:
+with tempfile.TemporaryDirectory(prefix="hmb-shot-maya-") as temp, patch.dict(os.environ, {"LOCALAPPDATA": temp}):
     # Maya staging normalizes paths; Windows CI TEMP may use an 8.3 alias.
     root = Path(temp).resolve()
     scene_a, scene_b = root / "scene_A.ma", root / "scene_B.ma"
@@ -138,8 +160,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-shared-maya-") as temp:
         update_widget(node, state)
         assert node._picker_state()["active_picker_shot_uuid"] == row["workspace_uuid"]
         assert node._operation_is_current(capture["context"])
-        assert node._picker_state()["current_frame"] == 125.0
-        assert node._picker_state()["native_read_ready"] is True
+        assert_blank(node._picker_state())
+        assert_authored(node._operation_stage_state(capture["context"]), scene_a)
         assert node._picker_state()["preview_frame"] == float(row["number"] * 7)
     finish(worker, release)
     result = node._picker_state()
@@ -147,22 +169,24 @@ with tempfile.TemporaryDirectory(prefix="hmb-shared-maya-") as temp:
     assert capture["post_progress"]["active_picker_shot_uuid"] == rows[-1]["workspace_uuid"]
     assert len(result["videos"]) == 1, result.get("message")
     assert result["videos"][0]["picker_shot_uuid"] == rows[0]["workspace_uuid"]
-    assert Path(result["scene_path"]) == scene_a, result["scene_path"]
-    assert result["selected_camera"] == "cameraA"
-    assert result["slot_assignments"][0]["bindings"][0]["color"] == "Red"
-    assert result["current_frame"] == 125.0
+    assert_blank(result)
+    assert_authored(picker._activate_picker_workspace_projection(result, rows[0]["workspace_uuid"]), scene_a)
     assert result["preview_frame"] == 35.0
     assert picker._parse_state(json.dumps(result))["preview_frame"] == 35.0
     assert capture["post_progress"]["preview_frame"] == 35.0
 
     # A late command retains the click-time destination without moving the UI.
-    node, rows = make_node(scene_a)
+    node, rows = make_node(scene_a, owner_index=1)
     node._write_state(picker._activate_picker_workspace_projection(node._picker_state(), rows[-1]["workspace_uuid"]))
+    assert_blank(node._picker_state())
     worker, release, capture = start_generation(node, media, rows[1]["workspace_uuid"])
     assert capture["context"].picker_shot_uuid == rows[1]["workspace_uuid"]
+    assert_authored(capture["state"], scene_a)
     assert node._picker_state()["active_picker_shot_uuid"] == rows[-1]["workspace_uuid"]
     finish(worker, release)
     assert node._picker_state()["videos"][0]["picker_shot_uuid"] == rows[1]["workspace_uuid"]
+    assert_blank(node._picker_state())
+    assert_authored(picker._activate_picker_workspace_projection(node._picker_state(), rows[1]["workspace_uuid"]), scene_a)
 
     # New scene selection waits: no second Maya worker and no discarded A result.
     node, rows = make_node(scene_a)
@@ -203,14 +227,18 @@ with tempfile.TemporaryDirectory(prefix="hmb-shared-maya-") as temp:
     finish(worker, release)
     assert node._picker_state()["videos"] == []
 
-    # Snapshot rendering identity ignores the displayed clip and Shot, while
-    # both its Maya frame and captured association remain explicit.
+    # Snapshot identity follows the captured scene regardless of the displayed
+    # shot's preview. The blank shot's own configuration is never a substitute.
     node, rows = make_node(scene_a)
     state = node._picker_state()
     state["snapshot_frame"] = 125
     first_digest = picker._operation_input_digest("render_snapshot", str(scene_a), state, 1)
     for row in rows:
         changed = picker._activate_picker_workspace_projection(state, row["workspace_uuid"])
+        if row != rows[0]:
+            assert_blank(changed)
+            assert picker._operation_input_digest("render_snapshot", str(scene_a), changed, 1) != first_digest
+        changed = picker._activate_picker_workspace_projection(changed, rows[0]["workspace_uuid"])
         changed["preview_frame"] = 1000
         changed["snapshot_request_video_uid"] = "different-preview-association"
         assert picker._operation_input_digest("render_snapshot", str(scene_a), changed, 1) == first_digest
@@ -289,11 +317,12 @@ with tempfile.TemporaryDirectory(prefix="hmb-shared-maya-") as temp:
     assert result["active_picker_shot_uuid"] == rows[1]["workspace_uuid"]
     assert result["active_snapshot_uid"] == "snapshot-B"
     assert result["snapshot_frame"] == 150
-    assert result["current_frame"] == 125
+    assert_blank(result)
     assert result["snapshot_request_frame"] is None
     returned = picker._activate_picker_workspace_projection(result, rows[0]["workspace_uuid"])
+    assert_authored(returned, scene_a)
     assert returned["active_snapshot_uid"] == "snapshot-A"
     assert returned["snapshot_frame"] == 125
     assert len(picker._parse_state(json.dumps(returned))["snapshots"]) == 2
 
-print("HMB VideoPicker shared Maya async regression: PASS (navigation, captured target, scene queue, input cancellation, deleted target)")
+print("HMB VideoPicker shot-owned Maya async regression: PASS (navigation, captured target, scene queue, input cancellation, deleted target)")

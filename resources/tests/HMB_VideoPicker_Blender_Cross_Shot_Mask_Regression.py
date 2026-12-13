@@ -52,13 +52,15 @@ def registered_node():
 def run() -> None:
     (ROOT / ".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hmb-blender-cross-shot-mask-", dir=ROOT / ".tmp") as temp:
-        scene = Path(temp) / "placeholder.blend"
-        scene.write_bytes(b"This read-only fake scene is never opened by Blender.")
+        scene4 = Path(temp) / "shot4.blend"
+        scene5 = Path(temp) / "shot5.blend"
+        for path in (scene4, scene5):
+            path.write_bytes(b"This read-only fake scene is never opened by Blender.")
         state = picker._default_widget_state()
         state.update({
-            "scene_path": str(scene),
-            "scene_request_path": str(scene),
-            "scene_draft_path": str(scene),
+            "scene_path": str(scene5),
+            "scene_request_path": str(scene5),
+            "scene_draft_path": str(scene5),
             "mode": "blender",
             "scene_engine": "blender",
             "mask_enabled": False,
@@ -92,7 +94,10 @@ def run() -> None:
         assert shot_row(state, 5)["selected_video_uids"] == ["existing-shot5-mask"]
         state = picker._activate_picker_workspace_projection(state, shot4)
         assert state is not None
-        state.update({"mask_enabled": False, "original_enabled": False,
+        assert not state["scene_path"] and not state["scene_request_path"] and not state["scene_draft_path"]
+        state.update({"scene_path": str(scene4), "scene_request_path": str(scene4),
+                      "scene_draft_path": str(scene4), "scene_engine": "blender", "mode": "blender",
+                      "mask_enabled": False, "original_enabled": False,
                       "depth_enabled": True, "motion_guide_enabled": True})
 
         node = registered_node()
@@ -101,6 +106,7 @@ def run() -> None:
         def generated_companions(_scene_text, _video_slot, context=None, *, publish_public=True, selected_role=None):
             del publish_public
             assert context is not None and context.picker_shot_uuid == shot4
+            assert Path(_scene_text) == scene4
             assert selected_role in ("depth", "motion_guide")
             generated_item = None
             for role, kind, video_role, profile_key, profile in (
@@ -153,6 +159,9 @@ def run() -> None:
         assert [row["generation_role"] for row in result["videos"]
                 if row["picker_shot_uuid"] == shot4] == ["depth", "motion_guide"]
         assert len(shot_row(result, 4)["selected_video_uids"]) == 2
+        assert Path(result["scene_path"]) == scene4
+        restored = picker._activate_picker_workspace_projection(result, shot5)
+        assert restored is not None and Path(restored["scene_path"]) == scene5
     print("PASS: Blender Mask-off companion generation preserved the older Shot 5 Mask")
 
 

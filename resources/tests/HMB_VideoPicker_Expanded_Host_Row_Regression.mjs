@@ -606,7 +606,7 @@ assert.match(
 );
 assert.match(
   widgetSource,
-  /schedulePickerFit\(true, true\);\s*container\.__hmbVideoPickerControllerUpdate/,
+  /schedulePickerFit\(true, true\);\s*(?:let renderedPickerReceipt = null;\s*)?container\.__hmbVideoPickerControllerUpdate/,
   "the live factory must reconcile the late allocator through the shared settled fit frame",
 );
 

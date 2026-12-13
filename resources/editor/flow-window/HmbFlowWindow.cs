@@ -380,6 +380,19 @@ public sealed class HmbFlowViewer : Form
         browser.CoreWebView2.PostWebMessageAsString(message);
     }
 
+    // Keep the font outside the data: navigation URL. Otherwise the font and
+    // the HTML containing it would both be base64 encoded.
+    private static string FlowFontScript(string map)
+    {
+        var file=Path.Combine(Path.GetDirectoryName(map), "..", "fonts", "HMBHangulUI", "HMBHangulUI.woff2");
+        try {
+            var bytes=File.ReadAllBytes(file);
+            return "document.fonts.add(new FontFace('HMB Hangul UI','url(data:font/woff2;base64,"+
+                Convert.ToBase64String(bytes)+")',{weight:'400',sizeAdjust:'112%',display:'swap'}));";
+        } catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
+    }
+
     private async void Initialize()
     {
         try {
@@ -400,7 +413,7 @@ public sealed class HmbFlowViewer : Form
             core.DownloadStarting+=delegate(object s,CoreWebView2DownloadStartingEventArgs e){ e.Cancel=true; };
             core.PermissionRequested+=delegate(object s,CoreWebView2PermissionRequestedEventArgs e){ e.State=CoreWebView2PermissionState.Deny; };
             var html=File.ReadAllText(mapFile,Encoding.UTF8);
-            var csp="<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'\">";
+            var csp="<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'\">";
             var page="data:text/html;charset=utf-8;base64,"+Convert.ToBase64String(Encoding.UTF8.GetBytes(html.Replace("<head>","<head>"+csp)));
             bool firstNavigation=true;
             core.NavigationStarting+=delegate(object s,CoreWebView2NavigationStartingEventArgs e){
@@ -417,7 +430,8 @@ public sealed class HmbFlowViewer : Form
             await core.AddScriptToExecuteOnDocumentCreatedAsync(
                 "window.__HMB_FLOW_INSTALLED__=true;"+
                 "addEventListener('hmb-flow-close',e=>{e.preventDefault();chrome.webview.postMessage('hmb-flow-close')});"+
-                "chrome.webview.addEventListener('message',e=>{let m=JSON.parse(e.data);if(m.snapshot)window.HMBFlowPreview.connectLive(m.snapshot)});");
+                "chrome.webview.addEventListener('message',e=>{let m=JSON.parse(e.data);if(m.snapshot)window.HMBFlowPreview.connectLive(m.snapshot)});"+
+                FlowFontScript(mapFile));
             core.NavigationCompleted+=async delegate(object s,CoreWebView2NavigationCompletedEventArgs e){
                 if(ending || ready) return;
                 if(!e.IsSuccess) { Close(); return; }

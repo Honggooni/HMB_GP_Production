@@ -1,3 +1,86 @@
+// Keep the family private to HMB. Flow popups reuse the declaration without
+// inheriting the parent's editor rules. This module can also run in a worker.
+function hmb130InstallUiFont(doc) {
+  if (!doc?.head || doc.getElementById("hmb-ui-font-face")) return;
+  const face = doc.createElement("style");
+  face.id = "hmb-ui-font-face";
+  // A single regular face. Enlarge its glyphs once, even in deeply nested controls.
+  face.textContent = '@font-face{font-family:"HMB Hangul UI";src:url("data:font/woff2;base64,__HMB_UI_FONT_WOFF2__") format("woff2");font-weight:400;font-style:normal;size-adjust:112%;font-display:swap}';
+  const style = doc.createElement("style");
+  style.id = "hmb-ui-font-style";
+  const roots = [
+    ".react-flow__node[data-hmb-size-floor]", "[data-hmb-collapsed-header]", "[data-hmb-native-node-type]", "[data-hmb-native-identity]",
+    "[data-hmb-native-actions]", "[data-hmb-library-row]", ".hmb-shot-basket", ".hmb-flow-fallback",
+    "#hmb-flow-opening-notice", "#hmb-flow-live-status", "[data-hmb-delete-confirm]",
+    ".hmb-project-folders", "dialog[data-shot-hierarchy-dialog]", ".hmb-owned-bash", ".hmb-prompt-expanded",
+    ".hmb-seedance-cgt-dialog", ".hmb-seedance-shot-code-dialog", ".hmb-seedance-model-reset",
+    ".hmb-seedance-broker-backdrop", ".hmb-preflight-backdrop",
+  ];
+  const scope = ":where(" + roots.join(",") + ")";
+  // Layered important rules also cover the existing shot check labels and
+  // form controls with a font shorthand, without replacing icon font glyphs.
+  style.textContent = "@layer hmb-type{" + scope + "," + scope +
+    ' :where(*):not(.material-icons,.material-symbols-outlined,.fa,.fas,.far,.fab,[data-icon-font])' +
+    '{font-family:"HMB Hangul UI","Malgun Gothic",system-ui,sans-serif!important;font-weight:400!important;font-synthesis:none!important}}';
+  doc.head.append(face, style);
+}
+if (typeof document !== "undefined") hmb130InstallUiFont(document);
+
+// CSS pixels, independent of React Flow's canvas transform. Auto-sized
+// parameters keep their native content floor. Never use a saved (possibly
+// enlarged) node as its own minimum.
+const hmb130StartSize = Object.freeze({
+  HMBImageAssetLibrary:[1600,1200], HMBSoundLibrary:[1600,710],
+  HMBVideoPickerLibrary:[1600,360], HMBPromptLibrary:[1600,1750],
+  HMBColorLUTLibrary:[1220,1160], HMBFinishLookLibrary:[980,864],
+  HMBAnalysisAgent:[780,1160], HMBSeedanceGeneration:[750,1400],
+  HMBImageBash:[800,680], HMBImageLoader:[350,0],
+  HMBAgentLibrary:[600,151], HMBImageGeneration:[600,181],
+});
+const hmb130Folded = "[data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition]";
+const hmb130FloorRule = ".react-flow__node[data-hmb-size-floor]:not(" + hmb130Folded + ")";
+
+function hmb130ResizeFloor(node) {
+  const type = hmb130ResizeNodes.get(node)?.nodeType;
+  if (!type || node.matches(hmb130Folded)) return {width:0,height:0};
+  const [width, height] = hmb130StartSize[type] || [0,0];
+  if (type === "HMBVideoPickerLibrary" && node.querySelector('[data-picker-view="expanded"]'))
+    return {width,height:1200};
+  if ((type === "HMBSoundLibrary" && node.querySelector('[data-hmb-sound-frame][data-sound-view="compact"]'))
+      || (type === "HMBImageAssetLibrary" && node.hasAttribute("data-hmb-image-asset-compact")))
+    return {width,height:node.offsetHeight};
+  return {width,height};
+}
+
+function hmb130BindResizeFloor(node, type) {
+  const doc = node.ownerDocument;
+  const size = hmb130StartSize[type];
+  if (!size) return () => {};
+  // CSS also covers restoration, undo and direct host style writes. Only
+  // explicit compact views may fit their content below the expanded height.
+  if (!doc.getElementById("hmb-130-size-floors")) {
+    const style = doc.createElement("style");
+    style.id = "hmb-130-size-floors";
+    const rule = hmb130FloorRule;
+    style.textContent = rule + "{min-width:var(--hmb-floor-w)!important}" +
+      rule + ":not([data-hmb-image-asset-compact],[data-hmb-size-floor=HMBSoundLibrary])" +
+      "{min-height:var(--hmb-floor-h)!important}" +
+      rule + "[data-hmb-size-floor=HMBSoundLibrary]:not(:has([data-hmb-sound-frame][data-sound-view=compact]))" +
+      "{min-height:var(--hmb-floor-h)!important}" +
+      rule + "[data-hmb-size-floor=HMBVideoPickerLibrary]:has([data-picker-view=expanded])" +
+      "{min-height:1200px!important}";
+    doc.head.appendChild(style);
+  }
+  node.style.setProperty("--hmb-floor-w", size[0] + "px");
+  node.style.setProperty("--hmb-floor-h", size[1] ? size[1] + "px" : "auto");
+  node.setAttribute("data-hmb-size-floor",type);
+  return () => {
+    node.removeAttribute("data-hmb-size-floor");
+    node.style.removeProperty("--hmb-floor-w");
+    node.style.removeProperty("--hmb-floor-h");
+  };
+}
+
 function hmb130HeaderItems(nodeType, library, nativeItems) {
   if (library !== "HMB_GP_Production") return nativeItems || ["lock", "run", "startFlow"];
   return nodeType === "HMBSeedanceGeneration" ? ["lock", "reset", "run"] : ["lock", "reset"];
@@ -102,12 +185,95 @@ function hmb130BindCompactHeader(slots, nodeType) {
   return () => container.removeEventListener('dblclick', forward, true);
 }
 
+// Only a mounted HMB header can opt its own native XYFlow node into this
+// behavior. No document-wide drag listeners or synthetic resize events.
+const hmb130ResizeNodes = new WeakMap();
+
+function hmb130PlayingMedia(viewport) {
+  for (const media of viewport.querySelectorAll("video,audio,[data-hmb-lut-playing]")) {
+    if (!media.hasAttribute("data-hmb-lut-playing") && (media.paused || media.ended || media.error)) continue;
+    if (hmb130ResizeNodes.has(media.closest(".react-flow__node"))) return true;
+  }
+  return false;
+}
+
+function hmb130BeginResize(handle, model, start, origin, nativeBounds) {
+  const node = handle?.closest?.(".react-flow__node");
+  const owner = hmb130ResizeNodes.get(node);
+  if (!owner || node.getAttribute("data-id") !== model.id) return null;
+  owner.cancel?.();
+  const floor = hmb130ResizeFloor(node);
+  const bounds = {...nativeBounds,
+    minWidth: Math.max(nativeBounds.minWidth, floor.width),
+    minHeight: Math.max(nativeBounds.minHeight, floor.height),
+  };
+  const viewport = node.closest(".react-flow__viewport");
+  if (!viewport || !hmb130PlayingMedia(viewport)) return {bounds};
+
+  // Use flow coordinates, so snapped movement, nested nodes and zoom share
+  // exactly the same rectangle as the native commit. Only this empty outline
+  // changes while the media decoder and widget content remain in place.
+  const doc = node.ownerDocument, view = doc.defaultView;
+  const {x: left, y: top} = model.internals.positionAbsolute;
+  const zoom = start.width && node.getBoundingClientRect().width / start.width || 1;
+  const outline = doc.createElement("div");
+  outline.setAttribute("data-hmb-resize-preview", model.id);
+  outline.setAttribute("aria-hidden", "true");
+  outline.style.cssText = "position:absolute;pointer-events:none;top:0;left:0;z-index:2147483646;" +
+    "box-sizing:border-box;border-radius:6px;outline:" + 2 / zoom + "px solid #77deff";
+  let pending = null, closed = false;
+  const owned = () => node.isConnected && hmb130ResizeNodes.get(node) === owner && node.getAttribute("data-id") === model.id;
+  function cancel() {
+    if (closed) return;
+    closed = true;
+    pending = null;
+    outline.remove();
+    if (owner.cancel === cancel) owner.cancel = null;
+    view.removeEventListener("blur", cancel);
+    view.removeEventListener("keydown", escape, true);
+    view.removeEventListener("pointercancel", cancel, true);
+  }
+  function escape(event) { if (event.key === "Escape") cancel(); }
+  owner.cancel = cancel;
+  view.addEventListener("blur", cancel);
+  view.addEventListener("keydown", escape, true);
+  view.addEventListener("pointercancel", cancel, true);
+  return {
+    bounds, cancel,
+    preview(x, y, width, height, commit) {
+      if (closed || !owned()) return cancel();
+      pending = commit;
+      const dx = left + x - start.x + origin[0] * (start.width - width);
+      const dy = top + y - start.y + origin[1] * (start.height - height);
+      outline.style.transform = `translate(${dx}px,${dy}px)`;
+      outline.style.width = width + "px";
+      outline.style.height = height + "px";
+      if (!outline.isConnected) viewport.appendChild(outline);
+    },
+    finish(event) {
+      const commit = pending;
+      const active = owned();
+      cancel();
+      if (!active) return false;
+      if (event?.type !== "touchcancel") commit?.();
+      return true;
+    },
+  };
+}
+
 function hmbUse130IntegratedHeader(host, nodeName, nodeType, library, collapsed, artwork) {
   const [slots, setSlots] = Y.useState(null);
   Y.useLayoutEffect(() => {
     const node = host.current?.closest(".react-flow__node");
-    if (library !== "HMB_GP_Production" || collapsed || node?.getAttribute("data-id") !== nodeName) return;
+    if (library !== "HMB_GP_Production" || node?.getAttribute("data-id") !== nodeName) return;
+    if (collapsed) {
+      node.setAttribute("data-hmb-collapsed-header", "");
+      return () => node.removeAttribute("data-hmb-collapsed-header");
+    }
     const doc = node.ownerDocument, view = doc.defaultView;
+    const owner = {nodeType};
+    hmb130ResizeNodes.set(node, owner);
+    const releaseSize = hmb130BindResizeFloor(node, nodeType);
     let active, frame = null, retired = null;
     const discover = () => {
       frame = null;
@@ -150,6 +316,9 @@ function hmbUse130IntegratedHeader(host, nodeName, nodeType, library, collapsed,
     doc.addEventListener("hmb-color-lut-header-retire", retire);
     discover();
     return () => {
+      owner.cancel?.();
+      releaseSize();
+      if (hmb130ResizeNodes.get(node) === owner) hmb130ResizeNodes.delete(node);
       observer.disconnect();
       resize?.disconnect();
       if (frame !== null) view.cancelAnimationFrame(frame);

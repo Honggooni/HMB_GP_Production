@@ -242,6 +242,22 @@ def integrate_image_canvas_drop(source: str, digest: str) -> str:
 
 
 def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | None = None) -> bytes:
+    # Embed one reviewed font per editor, after symbol replacement. No remote
+    # font request, widget-specific copy or machine-wide installation.
+    editor = _build_editor(stock, header_source=header_source, helper=helper)
+    token = b"__HMB_UI_FONT_WOFF2__"
+    if editor.count(token) != 1:
+        raise ValueError("Missing or duplicate HMB Hangul UI font declaration")
+    font = EDITOR.parent / "fonts" / "HMBHangulUI" / "HMBHangulUI.woff2"
+    if font.is_symlink() or not font.is_file() or font.stat().st_size != 888972:
+        raise ValueError("HMB Hangul UI font is missing or has a different size")
+    payload = font.read_bytes()
+    if sha256(payload).hexdigest() != "04e741bd3991fa75264874044cea9c87a13053911a4914da6a852993bfdbea9c":
+        raise ValueError("HMB Hangul UI font differs from the release")
+    return editor.replace(token, base64.b64encode(payload), 1)
+
+
+def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> bytes:
     digest = sha256(stock).hexdigest()
     if digest not in (STOCK_SHA256, EDITOR_1302_STOCK, EDITOR_1303.stock_digest,
                       EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest):
@@ -538,8 +554,176 @@ function hmb132Request(type, payload, options, workflowId = null) {
     return source
 
 
+VIEWPORT_ZOOM_HINT = """
+function hmbUseViewportMotion(marker) {
+    const ref = Y.useRef(null);
+    const handlers = Y.useMemo(() => {
+        let root = null;
+        let startZoom = null;
+        let zoomHandled = false;
+        let releaseHint = null;
+        function end() {
+            root?.removeAttribute(marker);
+            releaseHint?.();
+            root = null;
+            startZoom = null;
+            zoomHandled = false;
+            releaseHint = null;
+        }
+        return {
+            ref,
+            onMoveStart(_event, viewport) {
+                end();
+                root = ref.current;
+                root?.setAttribute(marker, "");
+                startZoom = Number.isFinite(viewport?.zoom) ? viewport.zoom : null;
+            },
+            onMove(_event, viewport) {
+                if (!root || root !== ref.current || zoomHandled || !Number.isFinite(viewport?.zoom)) return;
+                if (startZoom === null) startZoom = viewport.zoom;
+                if (Math.abs(viewport.zoom - startZoom) < 0.00001) return;
+                const target = root.querySelector(".react-flow__viewport");
+                if (!target) return;
+                zoomHandled = true;
+                // A temporary canvas layer makes Chromium rasterize the
+                // entire HMB dashboard twice on a cold zoom. Keep the
+                // native marker, but leave layer selection to Chromium.
+                if (target.querySelector("[data-hmb-size-floor],[data-hmb-native-node-type]")) return;
+                const style = target.style;
+                const property = "will-change";
+                const prior = style.getPropertyValue(property);
+                if (prior.split(",").some(value => value.trim() === "transform")) return;
+                const priority = style.getPropertyPriority(property);
+                const hint = prior && prior !== "auto" ? prior + ", transform" : "transform";
+                style.setProperty(property, hint, priority);
+                releaseHint = () => {
+                    if (style.getPropertyValue(property) !== hint || style.getPropertyPriority(property) !== priority) return;
+                    if (prior) style.setProperty(property, prior, priority);
+                    else style.removeProperty(property);
+                };
+            },
+            onMoveEnd(event, viewport) {
+                if (Number.isFinite(viewport?.zoom)) {
+                    const canvas = ref.current?.querySelector(".react-flow__viewport");
+                    if (canvas) {
+                        const detail = canvas.hasAttribute("data-hmb-detail");
+                        if (viewport.zoom >= 0.85 && !detail) canvas.setAttribute("data-hmb-detail", "");
+                        if (viewport.zoom < 0.70 && detail) canvas.removeAttribute("data-hmb-detail");
+                    }
+                }
+
+                // A delayed completion from a layout fit has no input event.
+                // It can arrive while a newer pointer gesture is still active.
+                if (event || !viewport) end();
+            },
+        };
+    }, [marker]);
+    Y.useEffect(() => {
+        const onVisibility = () => { if (document.hidden) handlers.onMoveEnd(); };
+        window.addEventListener("blur", handlers.onMoveEnd);
+        document.addEventListener("visibilitychange", onVisibility);
+        return () => {
+            window.removeEventListener("blur", handlers.onMoveEnd);
+            document.removeEventListener("visibilitychange", onVisibility);
+            handlers.onMoveEnd();
+        };
+    }, [handlers]);
+    return handlers;
+}
+"""
+
+
+def integrate_viewport_zoom_hint(source: str, *, editor_1350: bool) -> str:
+    """Keep the stock viewport motion marker while hinting only scaling."""
+    hook, marker, root, begin, end = (
+        ("zbe", "Rbe", "er", "tr", "nr") if editor_1350 else ("ube", "lbe", "Zn", "Qn", "$n")
+    )
+    stock = (
+        f"function {hook}(){{let e=(0,X.c)(3),t=(0,Y.useRef)(null),n;"
+        f"e[0]===Symbol.for(`react.memo_cache_sentinel`)?(n=()=>t.current?.setAttribute({marker},``),e[0]=n):n=e[0];"
+        f"let r=n,i;e[1]===Symbol.for(`react.memo_cache_sentinel`)?(i=()=>t.current?.removeAttribute({marker}),e[1]=i):i=e[1];"
+        "let a=i,o;return e[2]===Symbol.for(`react.memo_cache_sentinel`)?(o={ref:t,onMoveStart:r,onMoveEnd:a},e[2]=o):o=e[2],o}"
+    )
+    source = replace_once(source, stock, VIEWPORT_ZOOM_HINT + f"function {hook}(){{return hmbUseViewportMotion({marker})}}")
+    motion = f"ref:{root},onMoveStart:{begin},onMoveEnd:{end}"
+    source = replace_once(source, "{" + motion + "}=" + hook + "()", "{" + motion + ",onMove:hmbViewportMove}=" + hook + "()")
+    return replace_once(source, "{" + motion + ",className:", "{" + motion + ",onMove:hmbViewportMove,className:")
+
+
+def integrate_hmb_resize_outline(components: str) -> str:
+    """Retain one hidden outline per viewport on the reviewed media-resize path.
+
+    Adding and removing a viewport child for each drag invalidates styles on
+    every sibling node. Release it with the last expanded HMB header.
+    """
+    bind = "function hmb130BindResizeFloor(node, type) {"
+    components = replace_once(components, bind, """
+function hmb130ParkOutline(viewport, outline) {
+  outline.removeAttribute("data-hmb-resize-preview");
+  const spare = viewport.querySelector(":scope > [data-hmb-resize-spare]");
+  if (spare && spare !== outline) {
+    outline.remove();
+    return;
+  }
+  outline.setAttribute("aria-hidden", "true");
+  outline.setAttribute("data-hmb-resize-spare", "");
+  outline.style.cssText = "display:none;pointer-events:none";
+  if (outline.parentNode !== viewport) viewport.appendChild(outline);
+}
+""" + bind)
+    mounted = '  node.setAttribute("data-hmb-size-floor",type);'
+    components = replace_once(components, mounted, mounted + """
+  const ownerView = node.closest(".react-flow__viewport");
+  if (ownerView && !ownerView.querySelector(":scope > [data-hmb-resize-spare], :scope > [data-hmb-resize-preview]")) {
+    hmb130ParkOutline(ownerView, doc.createElement("div"));
+  }""")
+    teardown = '    node.removeAttribute("data-hmb-size-floor");'
+    components = replace_once(components, teardown, teardown + """
+    if (ownerView && !ownerView.querySelector("[data-hmb-size-floor]")) {
+      ownerView.querySelector(":scope > [data-hmb-resize-spare]")?.remove();
+    }""")
+    components = replace_once(components, '  const outline = doc.createElement("div");', """
+  const outline = viewport.querySelector(":scope > [data-hmb-resize-spare]") || doc.createElement("div");
+  outline.removeAttribute("data-hmb-resize-spare");""")
+    return replace_once(components, "    pending = null;\n    outline.remove();",
+                        "    pending = null;\n    hmb130ParkOutline(viewport, outline);")
+
+
+def integrate_hmb_alignment_guides(source: str, *, editor_1350: bool) -> str:
+    """Avoid invalidating the entire graph when an alignment guide appears or disappears."""
+    name, props, nodes = (("Kbe", "horizontal:ge,vertical:ve", "St") if editor_1350 else
+                          ("_be", "horizontal:he,vertical:_e", "xt"))
+    start = name + ",{" + props
+    keep = nodes + '?.some(item=>item?.data?.metadata?.library==="HMB_GP_Production")'
+    source = replace_once(source, start + "}", start + ",hmbKeep:" + keep + "}")
+    component = "function " + name + "(e){let t=(0,X.c)(3),{horizontal:n,vertical:r}=e;"
+    source = replace_once(source, component + "if(typeof n", component + "if(!e.hmbKeep&&typeof n")
+    # Leave stock guide visibility, DPR, coordinates and pointer handling intact.
+    # No line to draw means no backing bitmap, even if the viewport moves.
+    draw = "t=e?.getContext(`2d`);if(!t||!e)return;let c=window.devicePixelRatio;e.width=i*c,e.height=a*c"
+    return replace_once(
+        source, "let e=s.current," + draw,
+        'let e=s.current;if(typeof n!=="number"&&typeof r!=="number"){'
+        'if(e&&(e.width||e.height))e.width=e.height=0;return}let ' + draw,
+    )
+
+
 def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False) -> str:
     """Port the HMB surfaces to the separately verified Desktop 0.32 editor."""
+    components = integrate_hmb_resize_outline(components)
+    # Only reuse zoom rasters in dense overview graphs. Extra layers cost
+    # more than they save in smaller graphs. Count node siblings only, even
+    # if the viewport also has edge, background or selection layers.
+    # The React Flow node already has a transform, so its contents retain
+    # their positioning and clipping. Release the hint for full-size text.
+    components = replace_once(components,
+        'style.textContent = rule + "{min-width:var(--hmb-floor-w)!important}" +',
+        'style.textContent = ".react-flow__viewport:not([data-hmb-detail]) '
+        ':is(:nth-last-child(n+9 of .react-flow__node),'
+        ':nth-last-child(9 of .react-flow__node)~.react-flow__node).react-flow__node:is('
+        '[data-hmb-size-floor=HMBVideoPickerLibrary],[data-hmb-size-floor=HMBPromptLibrary],'
+        '[data-hmb-size-floor=HMBSoundLibrary]){will-change:transform}" +\n'
+        '      rule + "{min-width:var(--hmb-floor-w)!important}" +')
     def patch(old: str, new: str) -> None:
         nonlocal source
         if editor_1350:
@@ -572,18 +756,31 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "hmb130GuardRemovals(hmbSet.toArray(),r.current,changes=>hmbApply(new hmbSet.constructor(changes)))},t[2]=h,t[3]=m,t[4]=_")
     source = integrate_header_0133(source, replace_once, editor_1350=editor_1350)
 
+    # A connected editor may keep the old Workflows dialog open until the new
+    # engine finishes restoring tabs. Let the stock empty-workspace decision
+    # authorize the welcome each time, including after reconnecting.
     patch("{isOpen:g,close:_,open:v}=q$(),{isOpen:y,close:b,activeTab:x}",
-          "{isOpen:g,close:_,open:v}=q$(),hmbMart=hmbUseMartStartup(v,l,g,n,_),{isOpen:y,close:b,activeTab:x}")
+          "{isOpen:g,close:_,open:v}=q$(),[hmbEmpty,hmbSetEmpty]=Y.useState(!1),"
+          "hmbReady=hmbEmpty&&!n&&!a&&!o&&!s&&l===`connected`,"
+          "hmbMart=hmbUseMartStartup(v,l,g&&hmbReady,n,_),"
+          "hmbShowMart=hmbMart.visible&&(hmbMart.entering||hmbMart.awaitingWorkflow||hmbReady),"
+          "{isOpen:y,close:b,activeTab:x}")
+    patch("let{workflowToOpen:e,isOpeningWorkflow:t,isRestoringWorkflow:r}=oO.getState();n||e||t||r||l!==`connected`||h.startsWith",
+          "let{workflowToOpen:e,isOpeningWorkflow:t,isRestoringWorkflow:r}=oO.getState();"
+          "if(n||e||t||r||l!==`connected`){"
+          "if(hmbEmpty&&g&&hmbMart.visible&&!hmbMart.entering&&!hmbMart.awaitingWorkflow)_();"
+          "hmbSetEmpty(!1);return}h.startsWith")
+    patch("||v()},[n,a,o,s,l,h,v])","||(hmbSetEmpty(!0),v())},[n,a,o,s,l,h,v])")
     patch("he=(0,Y.useCallback)(async()=>{try{let e=await H2(),n=q$.getState().lastPath",
           "he=(0,Y.useCallback)(async hmbBeforeOpen=>{try{let e=await H2(),n=q$.getState().lastPath")
     patch("await V2(t,e,i)}catch(e){console.error(`Failed to create workflow:`",
           "const created=await V2(t,e,i);if(typeof hmbBeforeOpen===`function`)hmbBeforeOpen(created.workflowName);"
           "return created.workflowName}catch(e){console.error(`Failed to create workflow:`")
     patch("(0,Z.jsxs)(W7t,{children:[r?(0,Z.jsx)(DKn,{}):null,",
-          "(0,Z.jsxs)(W7t,{children:[hmbMart.visible&&(hmbMart.entering||hmbMart.awaitingWorkflow||(!n&&l===`connected`))?"
+          "(0,Z.jsxs)(W7t,{children:[hmbShowMart?"
           "Z.jsx(hmbMartStartup,{onDismiss:hmbMart.dismiss,onEnter:()=>hmbMart.enter(he)}):null,r?(0,Z.jsx)(DKn,{}):null,")
     patch("g?(0,Z.jsx)(fHn,{onClose:_}):null",
-          "g&&!hmbMart.visible?(0,Z.jsx)(fHn,{onClose:_,onRodong:!n?hmbMart.reopen:void 0}):null")
+          "g&&!hmbShowMart&&!(hmbEmpty&&hmbMart.visible)?(0,Z.jsx)(fHn,{onClose:_,onRodong:hmbReady?hmbMart.reopen:void 0}):null")
     patch("function fHn({onClose:e}={})", "function fHn({onClose:e,onRodong:hmbOnRodong}={})")
     patch('(0,Z.jsx)(`div`,{className:`mb-4`,children:(0,Z.jsx)(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`})})',
           'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`}),'
@@ -595,7 +792,8 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "S(current=>Array.from(new Map([...current,...graph.nodes].map(node=>[node.id,node])).values()));"
           "O(current=>Array.from(new Map([...current,...graph.connections].map(edge=>[edge.id,edge])).values()));"
           "await y();}}),(0,Z.jsx)(X1t,{isLoading:Qt||!n,workflowReady:n,")
-    return source
+    source = integrate_hmb_alignment_guides(source, editor_1350=editor_1350)
+    return integrate_viewport_zoom_hint(source, editor_1350=editor_1350)
 
 
 def verify_installed(editor: Path) -> Path:
@@ -624,7 +822,7 @@ if __name__ == "__main__":
     editor = args.editor_dir
     if editor is None:
         package = distribution("griptape-nodes-editor-dist")
-        if package.version not in ("0.130.0", "0.130.2", "0.130.3", "0.132.0"):
+        if package.version not in ("0.130.0", "0.130.2", "0.130.3", "0.132.0", "0.133.0", "0.135.0"):
             parser.exit(1, f"Editor {package.version} needs a compatibility check before local rollout.\n")
         editor = package.locate_file("griptape_nodes_editor_dist/editor")
     try:

@@ -4,17 +4,21 @@ const source=fs.readFileSync(new URL('../../widgets/HMBVideoPickerLibraryWidget_
 const picker=await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const a='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',b='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const initial={runtime_instance_id:'r1',scene_request_path:'C:/scene.ma',active_picker_shot_uuid:b,
-  picker_shots:[{workspace_uuid:a,number:1},{workspace_uuid:b,number:2}],
+  shot_publisher_instance_uuid:'11111111-1111-4111-8111-111111111111',
+  channel_uuid:'22222222-2222-4222-8222-222222222222',
+  shot_selections:[{shot_uuid:a,number:1,name:'Shot 1'},{shot_uuid:b,number:2,name:'Shot 2'}],
+  picker_shots:[{workspace_uuid:a,bound_shot_uuid:a,number:1},{workspace_uuid:b,bound_shot_uuid:b,number:2}],
+  picker_scene_states:{[a]:{scene_request_path:'C:/scene.ma'}},picker_scene_owner_uuid:b,
   mask_enabled:true,original_enabled:false,slot_visibility:[],depth_settings:{range:'close'},language:'ko'};
-const local={...initial,active_picker_shot_uuid:a,mask_enabled:false,original_enabled:true,
+const local={...initial,active_picker_shot_uuid:a,picker_scene_owner_uuid:a,mask_enabled:false,original_enabled:true,
   slot_visibility:[{video_slot:1,hidden_paths:['|Glass']}],depth_settings:{range:'far'}};
 const host={};
 picker.hmbRememberPickerInteractionDraft(host,local,initial);
-const beforePaint=picker.hmbProtectPickerInteractionDraft(host,{...initial,status:'READING',last_action_id:'backend-ack',message:'progress'});
+const beforePaint=picker.hmbProtectPickerInteractionDraft(host,{...initial,status:'READING_SCENE',last_action_id:'backend-ack',message:'progress'});
 assert.equal(beforePaint.protected,true);
 assert.equal(beforePaint.state.active_picker_shot_uuid,a);
 assert.equal(beforePaint.state.mask_enabled,false);
-assert.equal(beforePaint.state.status,'READING');
+assert.equal(beforePaint.state.status,'READING_SCENE');
 assert.equal(beforePaint.state.last_action_id,'backend-ack');
 picker.hmbStampPickerInteractionDraft(host,{state_revision:12,state_published_at_ms:100});
 const ack={...local,state_writer:'python',state_revision:12,frontend_seen_revision:12,state_published_at_ms:100};
@@ -29,7 +33,7 @@ const rejected=picker.hmbProtectPickerInteractionDraft(host,{...ack,mask_enabled
 assert.equal(rejected.protected,false);
 assert.equal(host.__hmbPickerInteractionDraft.fields.has('mask_enabled'),false);
 // New runtime/scene and authoritative Shot deletion must not inherit UI choices.
-const sceneChanged=picker.hmbProtectPickerInteractionDraft(host,{...initial,scene_request_path:'C:/new.ma'});
+const sceneChanged=picker.hmbProtectPickerInteractionDraft(host,{...initial,picker_scene_states:{[a]:{scene_request_path:'C:/new.ma'}}});
 assert.ok(sceneChanged.state.slot_visibility.every(entry=>!entry.hidden_paths.length));
 const removed=picker.hmbProtectPickerInteractionDraft(host,{...initial,picker_shots:[{workspace_uuid:b,number:2}]});
 assert.equal(removed.state.active_picker_shot_uuid,b);
@@ -46,11 +50,7 @@ const scenes={
   [a]:{scene_path:'C:/shared.mb',scene_request_path:'C:/shared.mb',mask_enabled:true},
   [b]:{scene_path:'C:/shared.mb',scene_request_path:'C:/shared.mb',mask_enabled:true},
 };
-const scoped={...initial,...scenes[b],picker_scene_states:scenes,picker_scene_owner_uuid:b,
-  shot_publisher_instance_uuid:'11111111-1111-4111-8111-111111111111',
-  channel_uuid:'22222222-2222-4222-8222-222222222222',
-  shot_selections:[{shot_uuid:a,number:1,name:'Shot 1'},{shot_uuid:b,number:2,name:'Shot 2'}],
-  picker_shots:[{workspace_uuid:a,bound_shot_uuid:a,number:1},{workspace_uuid:b,bound_shot_uuid:b,number:2}]};
+const scoped={...initial,...scenes[b],picker_scene_states:scenes};
 const scopedHost={};
 const scopedEdit={...picker.hmbSwitchLocalPickerShot(scoped,a),mask_enabled:false};
 picker.hmbRememberPickerInteractionDraft(scopedHost,scopedEdit,scoped);

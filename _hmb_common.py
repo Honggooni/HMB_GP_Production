@@ -58,6 +58,35 @@ _project_identity = _load_project_identity_module()
 ProjectPolicyPendingError = _project_identity.ProjectPolicyPendingError
 resolve_project = _project_identity.resolve_project
 
+
+def griptape_nodes_installed() -> bool:
+    """Only an absent SDK selects offline helpers. Broken host imports must still fail."""
+    if "griptape_nodes" in sys.modules:
+        return sys.modules["griptape_nodes"] is not None
+    return importlib.util.find_spec("griptape_nodes") is not None
+
+
+def require_griptape_adapter(loaded: bool) -> None:
+    """Refuse SDK operations even when a caller bypasses the node constructor."""
+    if not loaded:
+        raise RuntimeError("이 작업에는 Griptape Nodes SDK가 필요합니다.")
+
+
+class GriptapeNodeUnavailable:
+    """Expose pure module helpers without constructing a substitute node."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"{cls.__name__} 노드를 실행하려면 Griptape Nodes SDK가 필요합니다.")
+
+
+def offline_local_path(value: str | Path) -> Path:
+    """No workflow, network address or working-directory fallback outside the host."""
+    path = Path(value)
+    if not path.is_absolute() or path.as_posix().startswith("//"):
+        raise ValueError("Griptape Nodes SDK가 없으면 로컬 파일의 절대 경로만 사용할 수 있습니다.")
+    return path
+
+
 try:
     from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterMode
     from griptape_nodes.exe_types.node_types import DataNode
@@ -290,6 +319,16 @@ ACTOR_COLOR_PICK_CHOICES = [
     "Cyan",
     "Teal",
     "Brown",
+    "Scarlet",
+    "Amber",
+    "Lime",
+    "Jade",
+    "Azure",
+    "Indigo",
+    "Fuchsia",
+    "Rose",
+    "Maroon",
+    "Navy",
 ]
 GHOST_COLOR_PICK_CHOICES = [
     "Sky Blue",
@@ -299,12 +338,16 @@ GHOST_COLOR_PICK_CHOICES = [
     "Olive",
     "Dusty Plum",
     "Sage",
+    "Powder Blue",
+    "Peach",
+    "Slate",
 ]
 PATTERN_COLOR_PICK_CHOICES = [
     "Direction Checker",
     "Sky Grid",
     "Floor Grid",
     "Position Pattern",
+    "Contrast Checker",
 ]
 OBJECT_COLOR_PICK_CHOICES = GHOST_COLOR_PICK_CHOICES + PATTERN_COLOR_PICK_CHOICES
 COLOR_PICK_CHOICES = ACTOR_COLOR_PICK_CHOICES + OBJECT_COLOR_PICK_CHOICES

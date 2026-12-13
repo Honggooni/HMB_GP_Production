@@ -159,7 +159,7 @@ assert changed_scene_state["outliner_nodes"] == []
 assert changed_scene_state["slot_assignments"] == [{"video_slot": 1, "bindings": []}]
 
 
-# Maya is one shared staging surface. Only media/navigation belongs to a Shot.
+# Each Maya workspace owns its scene, READ metadata and authored selections.
 shot_state = picker._default_widget_state()
 shot_1 = deepcopy(shot_state["picker_shots"][0])
 shot_1["bound_shot_uuid"] = "10000000-0000-4000-8000-000000000001"
@@ -204,10 +204,10 @@ on_shot_2 = picker._activate_picker_workspace_projection(
     shot_2["workspace_uuid"],
 )
 assert on_shot_2 is not None
-assert on_shot_2["native_read_ready"] is True
-assert on_shot_2["scene_path"] == "C:/maya/shot_1.ma"
-assert on_shot_2["outliner_nodes"] == shot_state["outliner_nodes"]
-assert on_shot_2["slot_assignments"] == shot_state["slot_assignments"]
+assert on_shot_2["native_read_ready"] is False
+assert not any(on_shot_2.get(key) for key in ("scene_path", "scene_request_path", "scene_draft_path", "native_metadata"))
+assert on_shot_2["outliner_nodes"] == []
+assert on_shot_2["slot_assignments"] == [{"video_slot": 1, "bindings": []}]
 assert all("authoring_context" not in row and "scene_draft_path" not in row for row in on_shot_2["picker_shots"])
 
 on_shot_2.update({
@@ -216,6 +216,7 @@ on_shot_2.update({
     "scene_request_path": "C:/maya/shot_2.ma",
     "scene_path": "C:/maya/shot_2.ma",
     "native_read_ready": True,
+    "native_metadata": {"scene_path": "C:/maya/shot_2.ma"},
     "selected_outliner_path": "|Shot2_GRP",
     "selected_outliner_name": "Shot2_GRP",
     "selected_outliner_uuid": "shot-2-root",
@@ -239,10 +240,12 @@ restored_shot_1 = picker._activate_picker_workspace_projection(
 )
 assert restored_shot_1 is not None
 assert restored_shot_1["native_read_ready"] is True
-assert restored_shot_1["scene_path"] == "C:/maya/shot_2.ma"
-assert restored_shot_1["selected_outliner_uuid"] == "shot-2-root"
-assert restored_shot_1["selected_color"] == "Red"
-assert restored_shot_1["slot_assignments"][0]["bindings"][0]["color"] == "Red"
+assert restored_shot_1["scene_path"] == "C:/maya/shot_1.ma"
+assert restored_shot_1["native_metadata"] == shot_state["native_metadata"]
+assert restored_shot_1["outliner_nodes"] == shot_state["outliner_nodes"]
+assert restored_shot_1["selected_outliner_uuid"] == "shot-1-root"
+assert restored_shot_1["selected_color"] == "Green"
+assert restored_shot_1["slot_assignments"] == shot_state["slot_assignments"]
 
 
 # A delayed browser echo from before READ cannot erase the backend's loaded
@@ -262,8 +265,15 @@ stale.update({
 })
 merged = picker.HMBVideoPickerLibrary._merge_widget_state(authoritative, stale)
 assert merged["native_read_ready"] is True
-assert merged["selected_outliner_uuid"] == "shot-2-root"
-assert merged["selected_color"] == "Red"
-assert merged["slot_assignments"][0]["bindings"][0]["color"] == "Red"
+assert merged["selected_outliner_uuid"] == "shot-1-root"
+assert merged["selected_color"] == "Green"
+assert merged["slot_assignments"][0]["bindings"][0]["color"] == "Green"
+restored_shot_2 = picker._activate_picker_workspace_projection(merged, shot_2["workspace_uuid"])
+assert restored_shot_2 is not None and restored_shot_2["native_read_ready"] is True
+assert restored_shot_2["scene_path"] == "C:/maya/shot_2.ma"
+assert restored_shot_2["native_metadata"] == on_shot_2["native_metadata"]
+assert restored_shot_2["selected_outliner_uuid"] == "shot-2-root"
+assert restored_shot_2["selected_color"] == "Red"
+assert restored_shot_2["slot_assignments"] == on_shot_2["slot_assignments"]
 
 print("HMB VideoPicker Maya Shot authoring regression: PASS")

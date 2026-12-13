@@ -18,8 +18,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.61"
-RELEASE_VERSION = "1.0.61"
+RELEASE_LABEL = "v1.0.67"
+RELEASE_VERSION = "1.0.67"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -159,6 +159,8 @@ RUNTIME_INSTALL_FILES = (
     "resources/maya/HMB_Maya_Background_Preview.py",
     "resources/blender/HMB_Blender_Background_Preview.py",
     "resources/picker/HMB_Marker_Catalog.json",
+    "resources/fonts/HMBHangulUI/HMBHangulUI.woff2",
+    "resources/fonts/HMBHangulUI/OFL.txt",
     "resources/media-tools/win64/ffmpeg.exe",
     "resources/media-tools/win64/ffprobe.exe",
     "resources/media-tools/source/ffmpeg-7.1.5.tar.xz",
@@ -213,7 +215,7 @@ CANONICAL_LF_SOURCE_FILES = {
     if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 131 or len(DISTRIBUTION_ONLY_FILES) != 22:
+if len(RUNTIME_INSTALL_FILES) != 133 or len(DISTRIBUTION_ONLY_FILES) != 22:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
@@ -270,9 +272,9 @@ COMMON_TOKEN_PATTERNS = (
 )
 STANDARD_AGENT_LIBRARY_ENV = "HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"
 STANDARD_AGENT_MANIFEST_NAME = "griptape_nodes_library.json"
-APPROVED_AGENT_MODEL_ORDER_SHA256 = "d5dd3a3b6e0bde3bff74dfdf1f12944a15c98f431b15bcdf7a64b0d6d18554aa"
+APPROVED_AGENT_MODEL_ORDER_SHA256 = "31e939bab344a34b23b18b32b99e4ac8c52c3a4475b880d37669e62b9333c498"
 STANDARD_AGENT_MODEL_CATALOG_SHA256 = (
-    "c4d6afd6633ff27fa30557b2b9be281c4c89fb9c6b41f376aa3cc572823e63a2"
+    "238491ff9acde52694ff8c7dedac83f2550ca6c4ea1011ee0c1edfb4127484db"
 )
 EXPECTED_EDITOR_DEPENDENCIES = frozenset((
     "httpx>=0.29,<1", "imageio-ffmpeg==0.6.0", "Pillow>=12.3.0,<14",
@@ -290,6 +292,10 @@ PILLOW_DECLARATION_COMMENT = (
     "Declared editor dependency: Pillow>=12.3.0,<14. No Pillow distribution "
     "is bundled; a compatible host-installed version is reused."
 )
+UI_FONT_SHA256 = {
+    "resources/fonts/HMBHangulUI/HMBHangulUI.woff2": "04e741bd3991fa75264874044cea9c87a13053911a4914da6a852993bfdbea9c",
+    "resources/fonts/HMBHangulUI/OFL.txt": "2b9fb9c5e75aba8a881032fab6d81ae19c93fd9a80cad75715c6c4850bec2f9c",
+}
 WEBVIEW2_SDK_SHA256 = {
     "resources/editor/flow-window/Microsoft.Web.WebView2.Core.dll": "88a3b62f45225a811cdb85df6dfd95c2bff9a0e43e3b04f813b125eaca56cc9f",
     "resources/editor/flow-window/Microsoft.Web.WebView2.WinForms.dll": "29fc954c3fde1749817d158f3dd5ebe9efd3b3ce9708d86092fb1e9f023a1cb0",
@@ -954,6 +960,10 @@ def validate_no_policy_artifacts_in_zip(
                 if review_component in REVIEW_MEDIA_SHA256:
                     verify_review_media_component(review_component, archive.read(info))
                     continue
+                if review_component in UI_FONT_SHA256:
+                    if digest(archive.read(info)) != UI_FONT_SHA256[review_component]:
+                        raise RuntimeError(f"UI font resource checksum mismatch: {review_component}")
+                    continue
                 agent_member = _agent_release_member(member)
                 is_bundled_agent_policy = agent_member in BUNDLED_PROJECT_POLICIES
                 if is_bundled_agent_policy:
@@ -1109,6 +1119,8 @@ def validate_sources() -> tuple[str, list[dict[str, Any]]]:
             raise RuntimeError(f"Missing or linked runtime release member: {relative}")
         data = canonical_release_source_data(member, path.read_bytes())
         verify_review_media_component(relative, data)
+        if relative in UI_FONT_SHA256 and digest(data) != UI_FONT_SHA256[relative]:
+            raise RuntimeError(f"UI font resource checksum mismatch: {relative}")
         if relative in WEBVIEW2_SDK_SHA256 and digest(data) != WEBVIEW2_SDK_SHA256[relative]:
             raise RuntimeError(f"WebView2 SDK component checksum mismatch: {relative}")
         if member in BUNDLED_PROJECT_POLICIES:

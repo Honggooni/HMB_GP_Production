@@ -142,6 +142,8 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "resources/maya/HMB_Maya_Background_Preview.py",
     "resources/blender/HMB_Blender_Background_Preview.py",
     "resources/picker/HMB_Marker_Catalog.json",
+    "resources/fonts/HMBHangulUI/HMBHangulUI.woff2",
+    "resources/fonts/HMBHangulUI/OFL.txt",
     "resources/media-tools/win64/ffmpeg.exe",
     "resources/media-tools/win64/ffprobe.exe",
     "resources/media-tools/source/ffmpeg-7.1.5.tar.xz",
@@ -453,7 +455,10 @@ finally:
         os.environ[builder.STANDARD_AGENT_LIBRARY_ENV] = saved_standard_root
 with mock.patch.object(builder, "standard_agent_manifest_candidates", side_effect=AssertionError):
     assert builder.validate_standard_agent_model_parity(manifest) is None
-review_checkout = os.environ.get("HMB_STANDARD_LIBRARY_ROOT") or saved_standard_root
+# The wired legacy SDK fixture uses an older catalog. Compare the release
+# with the Standard checkout used by the supported Desktop versions.
+review_checkout = (os.environ.get("HMB_REVIEWED_STANDARD_LIBRARY_ROOT")
+                   or os.environ.get("HMB_STANDARD_LIBRARY_ROOT") or saved_standard_root)
 review_environment = {builder.STANDARD_AGENT_LIBRARY_ENV: review_checkout} if review_checkout else {}
 with mock.patch.dict(os.environ, review_environment):
     standard_manifest_path = builder.validate_standard_agent_model_parity(manifest, compare_upstream=True)
@@ -783,6 +788,9 @@ release_version, records = builder.validate_sources()
 assert len(builder.REVIEW_MEDIA_SHA256) == 4
 for relative in builder.REVIEW_MEDIA_SHA256:
     assert_forbidden_archive(zip_bytes({f"{builder.ARCHIVE_ROOT}/{relative}": b"tampered media component"}))
+assert set(builder.UI_FONT_SHA256) == {"resources/fonts/HMBHangulUI/HMBHangulUI.woff2", "resources/fonts/HMBHangulUI/OFL.txt"}
+for relative in builder.UI_FONT_SHA256:
+    assert_forbidden_archive(zip_bytes({f"{builder.ARCHIVE_ROOT}/{relative}": b"tampered UI font component"}))
 record_paths = tuple(str(record["path"]) for record in records)
 assert record_paths == EXPECTED_SOURCE_FILES
 assert len(records) == len(EXPECTED_SOURCE_FILES)

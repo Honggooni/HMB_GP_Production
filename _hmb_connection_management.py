@@ -51,6 +51,38 @@ def is_detached(node: Any) -> bool:
     return _state(node).get("detached") is True
 
 
+def validate_worker_shot(node: Any, parameter: str, errors: list[Exception] | None) -> list[Exception] | None:
+    """A transient SDK worker receives fields but no live shot graph.
+
+    Inspect only the transported input. A disconnected graph in the editor
+    can be mid-restore, so absence of connections is never a worker signal.
+    """
+    engine = getattr(getattr(node, "workflow", None), "engine", None)
+    if getattr(getattr(engine, "library_manager", None), "is_worker", None) is not True:
+        return errors
+    if is_detached(node) or getattr(node, "_hmb_explicit_only", False) is True:
+        return errors
+    raw = getattr(node, "parameter_values", {}).get(parameter)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return errors  # Existing input validation owns malformed values.
+    if not isinstance(raw, dict) or raw.get("execution_mode") == "only":
+        return errors
+    for notice in (raw.get("manual_rebind"), getattr(node, "_hmb_manual_rebind", None)):
+        if isinstance(notice, dict) and notice.get("required") is True:
+            return errors
+    shot = raw.get("shot")
+    if not isinstance(shot, dict) or not all(isinstance(shot.get(k), str) and shot[k].strip()
+                                             for k in ("channel_uuid", "shot_uuid")):
+        return errors
+    return [*(errors or ()), RuntimeError(
+        "격리 워커에서는 샷 연결을 확인할 수 없어 실행을 중단했습니다. "
+        "그룹 또는 루프의 격리 실행을 끄고 원래 워크플로에서 이 샷을 다시 실행하세요."
+    )]
+
+
 def uses_native_controls(node: Any) -> bool:
     if is_detached(node):
         return True

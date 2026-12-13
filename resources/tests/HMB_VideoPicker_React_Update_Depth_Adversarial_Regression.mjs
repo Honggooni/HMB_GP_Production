@@ -95,7 +95,7 @@ try {
     const event = (target, type) => target.dispatchEvent(new PointerEvent(type, {bubbles:true, button:0, pointerId:1}));
     window.heightFitFrames.length = 0;
     event(resize, "pointerdown");
-    shell.style.width = "1550px";
+    shell.style.width = "1550px"; // A stale host resize below the 1600px floor.
     const dragHeights = [];
     for (let revision=2; revision<=10; revision++) {
       window.controller.update(window.pickerProps({...window.pickerState, state_revision:revision}));
@@ -181,12 +181,12 @@ try {
     const shellHeight = 1260 + (index + 2) * 16;
     return [shellHeight, shellHeight - 72];
   }), "The inner height must follow each visible native drag frame");
-  assert.deepEqual(result.dragSizes, [{width:1550, height:1420}], "Release publishes only the final native size");
+  assert.deepEqual(result.dragSizes, [{width:1600, height:1420}], "Release publishes only the final clamped native size");
   assert.equal(result.postCleanupMeasurements, 0, "No pending fit may run after cleanup");
   assert.equal(result.lateNativeHeight, 1348, "Native resize recognizes the late allocator row");
   assert.equal(result.settledLateHeight, 1348, "The settled fit repairs late allocator rewrites after cancellation");
   assert.deepEqual(result.lateSizePublications, [], "Deferred allocator repair must preserve the saved native size");
-  assert.equal(result.shellWidth, 1550);
+  assert.equal(result.shellWidth, 1600);
   assert.equal(result.shellHeight, 1420);
   assert.equal(result.rowHeight, result.widgetHeight);
   assert.equal(result.rowTail, 0);

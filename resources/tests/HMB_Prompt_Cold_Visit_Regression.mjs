@@ -480,11 +480,35 @@ try {
       return route.continue();
     });
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const flowCanvas=process.env.HMB_PROMPT_TEST_FLOW==='1';
+    if(flowCanvas)await page.evaluate(()=>document.body.classList.add('react-flow'));
     await page.evaluate(setupWidget, mode);
     const session = await page.context().newCDPSession(page);
     contexts[mode] = { page, session };
     report.measurements[mode] = { paint_samples: [], edit_samples: [],
       mount_preparation: await page.evaluate(() => window.coldPromptTest.preparationAtMount()) };
+    if(flowCanvas && mode==='after'){
+      const readMenus=()=>page.evaluate(()=>[...document.querySelectorAll(
+        '#host select[data-hmb-target-options-pending],#host select[data-hmb-color-options-pending]'
+      )].map(s=>[s.value,s.options.length]));
+      const initial=await readMenus();
+      assert.ok(initial.length>=50,'Missing dense canvas fixture');
+      await page.waitForTimeout(10000);
+      assert.deepEqual(await readMenus(),initial,'Canvas populated unopened menus in background');
+      for (const [selector,action] of [['data-hmb-target-options-pending','pointerdown'],['data-hmb-color-options-pending','focus']]){
+        const actionResult=await page.evaluate(([key,kind])=>{
+          const element=document.querySelector('#host select['+key+']:not(:disabled)');
+          if(!element)throw Error('No enabled '+key);
+          const current=element.value;
+          if(kind==='focus')element.focus({preventScroll:true});
+          else element.dispatchEvent(new PointerEvent(kind,{bubbles:true,button:0}));
+          return !element.hasAttribute(key) && element.value===current && element.options.length>1;
+        },[selector,action]);
+        assert.ok(actionResult,action+' failed to populate '+selector);
+      }
+      assert.equal((await readMenus()).length,initial.length-2);
+      report.measurements[mode].canvas_deferred_menus=initial.length;
+    }
   }
 
   for (let index = 0; index < sampleCount; index++) {

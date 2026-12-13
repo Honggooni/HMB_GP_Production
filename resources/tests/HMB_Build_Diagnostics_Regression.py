@@ -25,7 +25,8 @@ packager_spec.loader.exec_module(packager)
 # Building it from diag.RUNTIME_FILE_PATHS concealed an omitted runtime member.
 runtime_paths = tuple(packager.RUNTIME_INSTALL_FILES)
 assert set(runtime_paths) == set(diag.RUNTIME_FILE_PATHS)
-pre_reference_preview_paths = tuple(name for name in runtime_paths if name != "_review_reference_thumbnail.py")
+pre_ui_font_paths = tuple(name for name in runtime_paths if not name.startswith("resources/fonts/"))
+pre_reference_preview_paths = tuple(name for name in pre_ui_font_paths if name != "_review_reference_thumbnail.py")
 pre_flow_window_paths = tuple(
     name for name in pre_reference_preview_paths
     if name not in {"_hmb_flow_map.py", "_hmb_flow_window.py", "resources/editor/hmb-flow-map.html"}
@@ -174,7 +175,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-build-override-") as directory:
     receipt_path.write_text(json.dumps(old_receipt), encoding="utf-8")
     assert diag.get_build_diagnostics(root, verify_policy=False)["install"]["receipt_status"] == "invalid"
     manifest_path.write_text(json.dumps({"metadata":{"library_version":"1.0.25"}}), encoding="utf-8")
-    for recorded_version, historical_paths in (("1.0.15", pre_flow_window_paths), ("1.0.24", pre_reference_preview_paths)):
+    for recorded_version, historical_paths in (("1.0.15", pre_flow_window_paths), ("1.0.24", pre_reference_preview_paths),
+                                              ("1.0.24", pre_ui_font_paths)):
         historical_rows = [{"path":name,"bytes":(root / name).stat().st_size,
                             "sha256":hashlib.sha256((root / name).read_bytes()).hexdigest()}
                            for name in historical_paths]

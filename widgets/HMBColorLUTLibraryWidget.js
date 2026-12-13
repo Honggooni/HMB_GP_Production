@@ -486,10 +486,14 @@ function hmbNativeUiImplementation(container, props = {}) {
     cubeCache.delete(key); cubeCache.set(key, cube);
     if (cubeCache.size > 4) cubeCache.delete(cubeCache.keys().next().value);
   };
+  // Empty/restored panels need no GL context. Allocate only for a drawable,
+  // visible source. Never retry a lost context before the browser restores it.
+  let contextLost = false;
   const draw = () => {
     drawFrame = 0;
-    if (!canDraw() || !renderer || !video || video.readyState < 2) return;
+    if (!canDraw() || contextLost || !video || video.readyState < 2) return;
     try {
+      if (!renderer) { renderer = createRenderer(canvas); cubeKey = ""; }
       const now = renderer.fallback ? (win.performance?.now?.() ?? Date.now()) : 0;
       const adaptive = renderer.fallback && mode !== "original" && ((!video.paused && !video.ended) || now < interactiveUntil);
       if (adaptive && !fallbackBudget.due(now)) return;
@@ -541,6 +545,7 @@ function hmbNativeUiImplementation(container, props = {}) {
   };
   const clearVideo = () => {
     sourceRevision++; stopLoop(); caf(drawFrame); drawFrame = 0; cancelPendingCube(); cancelPreviewSettle(); interactiveUntil = 0; fallbackBudget.reset();
+    root.removeAttribute("data-hmb-lut-playing");
     for (const cleanup of videoCleanups.splice(0)) cleanup();
     if (video) { video.pause(); video.removeAttribute("src"); video.load(); video = null; }
     renderer?.clear(); updateFrameLabel();
@@ -557,9 +562,16 @@ function hmbNativeUiImplementation(container, props = {}) {
     bind(candidate, "loadeddata", () => { if (!current()) return; q("[data-empty]").hidden = true; localMessage = ""; updateFrameLabel(); queueDraw(); }, undefined, videoCleanups);
     bind(candidate, "loadedmetadata", () => { if (current()) updateFrameLabel(); }, undefined, videoCleanups);
     bind(candidate, "seeked", () => { if (current()) { updateFrameLabel(); queueDraw(); } }, undefined, videoCleanups);
-    bind(candidate, "play", () => { if (current()) { updateFrameLabel(); playLoop(); } }, undefined, videoCleanups);
-    bind(candidate, "pause", () => { if (current()) { stopLoop(); updateFrameLabel(); queueDraw(); } }, undefined, videoCleanups);
-    bind(candidate, "ended", () => { if (current()) { stopLoop(); updateFrameLabel(); queueDraw(); } }, undefined, videoCleanups);
+    // The LUT decoder is detached from the DOM and draws into a canvas.
+    // Expose its playback state without touching the DOM on every frame.
+    bind(candidate, "play", () => { if (current() && !candidate.paused && !candidate.ended) {
+      root.setAttribute("data-hmb-lut-playing", "true"); updateFrameLabel(); playLoop();
+    } }, undefined, videoCleanups);
+    const stopped = () => { if (current()) {
+      root.removeAttribute("data-hmb-lut-playing"); stopLoop(); updateFrameLabel(); queueDraw();
+    } };
+    bind(candidate, "pause", stopped, undefined, videoCleanups);
+    bind(candidate, "ended", stopped, undefined, videoCleanups);
     bind(candidate, "error", () => { if (current()) { pause(); q("[data-empty]").hidden = false; q("[data-empty]").textContent = textFor(state).sourceError; say(textFor(state).sourceError); } }, undefined, videoCleanups);
     candidate.src = url; candidate.load();
   };
@@ -783,11 +795,10 @@ function hmbNativeUiImplementation(container, props = {}) {
   bind(doc, "visibilitychange", () => { if (doc.hidden) { pause(); caf(drawFrame); drawFrame = 0; cancelPendingCube(); } else queueDraw(); });
   bind(container, "pointerdown", (event) => { if (!nativeHeaderTarget(event.target) && event.target?.closest?.("button,input,select,a")) event.stopPropagation?.(); });
   bind(container, "keydown", (event) => { if (!nativeHeaderTarget(event.target) && (["Backspace", "Delete"].includes(event.key) || event.target?.closest?.("button,input,select"))) event.stopPropagation?.(); });
-  bind(canvas, "webglcontextlost", (event) => { event.preventDefault(); pause(); cancelPendingCube(); renderer?.dispose(); renderer = null; say(textFor(state).previewError); });
-  bind(canvas, "webglcontextrestored", () => { try { renderer = createRenderer(canvas); cubeKey = ""; queueDraw(); } catch (error) { say(error.message || error); } });
+  bind(canvas, "webglcontextlost", (event) => { event.preventDefault(); contextLost = true; pause(); cancelPendingCube(); renderer?.dispose(); renderer = null; say(textFor(state).previewError); });
+  bind(canvas, "webglcontextrestored", () => { contextLost = false; cubeKey = ""; queueDraw(); });
   let observer = null;
   if (typeof win.IntersectionObserver === "function") { observer = new win.IntersectionObserver((entries) => { visible = entries.some((entry) => entry.isIntersecting); if (!visible) { pause(); caf(drawFrame); drawFrame = 0; cancelPendingCube(); } else queueDraw(); }); observer.observe(container); }
-  try { renderer = createRenderer(canvas); } catch (error) { say(`${textFor(state).previewError}: ${error.message || error}`); }
   const controller = {
     update(nextProps = {}) {
       if (disposed) return;
@@ -1294,6 +1305,82 @@ function hmbNativeStockSafetyContract(container, props, mount) {
   };
   container.__hmbNativeStockSafety = state;
   return state.proxy;
+}
+// A host owns one empty DOM slot per field. No canvas, global bus or SDK is
+// required. Values keep their native JSON/object representation, including
+// false, zero and explicit clears. Only the host can advance its own sequence.
+export function attachHmbPanel(mount, container, options) {
+  const {id, field, emit, signal} = options;
+  if (!container?.replaceChildren || typeof mount !== "function" || typeof emit !== "function"
+      || typeof id !== "string" || !id.trim() || typeof field !== "string" || !field.trim()) {
+    throw new TypeError("패널 위치, 노드 ID, 입력 항목 및 이벤트 함수를 확인하세요.");
+  }
+  if (signal?.aborted) throw signal.reason ?? new Error("이미 닫힌 패널입니다.");
+  const key = Symbol.for("hmb.panel.owner.v1");
+  container[key]?.dispose();
+  let active = true, handle, sequence = -1, pending = false;
+  const send = kind => (...args) => {
+    if (active && container[key] === panel) return emit({id, field, kind, value:args[0], args});
+  };
+  let props = {
+    nodeName:id, parameterName:field, value:options.value, ui_options:options.options ?? {},
+    disabled:!!options.disabled, onChange:send("change"), onCommand:send("command"),
+  };
+  function release(h) {
+    if (typeof h === "function") h();
+    else h?.cleanup?.();
+  }
+  const panel = {
+    update(event) {
+      if (!active || !event || container[key] !== panel || event.id !== id || event.field !== field) return false;
+      if (event.sequence !== undefined &&
+          (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence)) return false;
+      if (!["value", "disabled", "options"].some(k => Object.hasOwn(event, k))) return false;
+      const next = {...props};
+      if (Object.hasOwn(event, "value")) next.value = event.value;
+      if (Object.hasOwn(event, "disabled")) next.disabled = !!event.disabled;
+      if (Object.hasOwn(event, "options")) next.ui_options = event.options ?? {};
+      const prior = sequence, before = props;
+      if (event.sequence !== undefined) sequence = event.sequence;
+      props = next;
+      try {
+        if (handle) handle.update({...next});
+        else pending = true; // A host may echo an initial refresh synchronously.
+      } catch (error) {
+        if (props === next) { sequence = prior; props = before; }
+        throw error;
+      }
+      return true;
+    },
+    dispose() {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", panel.dispose);
+      try { release(handle); }
+      finally {
+        handle = null;
+        if (container[key] === panel) {
+          delete container[key];
+          container.replaceChildren();
+        }
+      }
+    },
+  };
+  container[key] = panel;
+  try {
+    signal?.addEventListener("abort", panel.dispose, {once:true});
+    handle = mount(container, {...props});
+    if (!active) release(handle);
+    else if (typeof handle?.update !== "function") throw new TypeError("패널 갱신 함수를 찾지 못했습니다.");
+    else if (pending) handle.update({...props});
+    return panel;
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+}
+export function mountHmbPanel(container, options) {
+  return attachHmbPanel(HMBColorLUTLibraryWidget, container, options);
 }
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 

@@ -73,6 +73,7 @@ assert.equal(picker.hmbPickerOutputLengthText({ language: "ko", videos: [], nati
   start_frame: 101, end_frame: 200, source_fps: 24 }), "100프레임 / 4.17초", "Maya output range is inclusive, not end-start.");
 assert.equal(picker.hmbPickerOutputLengthText({ language: "ko", videos: [] }), "0프레임 / 0초");
 assert.doesNotMatch(source, /id="frame-info-range"/);
-assert.match(source, /data-picker-maya-frame-start/);
+assert.doesNotMatch(source, /data-picker-maya-frame-start|data-picker-maya-fps/);
+assert.match(source, /id="maya-scene-path" title="\$\{escapeHtml\(hmbPickerSceneRangeHint\(state\)\)\}"/);
 assert.match(source, /id="frame-info-total"/);
 console.log("HMB VideoPicker output-length regression: PASS (cross-Shot sum, order/delete, crop isolation, auto/mixed/fractional FPS, imported metadata, missing metadata, Maya inclusive range, no state mutation)");

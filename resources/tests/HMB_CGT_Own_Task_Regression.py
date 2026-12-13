@@ -325,6 +325,26 @@ def rejected_restore(expected_status, value=legacy):
     assert not any(row['controller'] == 'task' for row in calls[start:])
 
 
+for gateway in ('https://cgteamwork.funnyflux.kr:443', 'https://cgteamwork.funnyflux.kr'):
+    external = deepcopy(binding)
+    external['cgt_scope']['origin'] = gateway
+    restored = query(external, restore_path=True)
+    assert restored['origin'] == snapshot['origin'] and restored['status'] == 'ready'
+    cgt.verify_binding(external, 'superwings12', restored)
+    live = {**snapshot, 'origin': gateway}
+    cgt.verify_binding(binding, 'superwings12', live)
+    for key in ('tls_verified', 'hostname_verified'):
+        rejected(lambda: cgt.verify_binding(binding, 'superwings12', {**live, key: False}))
+    rejected(lambda: cgt.verify_binding(binding, 'superwings12', {**live, 'tasks': live['tasks'][1:]}))
+    assert external['cgt_scope']['origin'] == gateway
+    checks += 4
+for other in ('https://cgteamwork.funnyflux.kr:8787', 'https://cgteamwork.funnyflux.kr.example',
+              'http://cgteamwork.funnyflux.kr', 'https://192.168.200.18:443'):
+    changed = deepcopy(legacy)
+    changed['cgt_scope']['origin'] = other
+    rejected_restore('SOURCE_CHANGED', changed)
+    checks += 1
+
 changed = deepcopy(legacy)
 changed['cgt_account_id'] = changed['cgt_scope']['account_id'] = guid()
 rejected_restore('SOURCE_CHANGED', changed)

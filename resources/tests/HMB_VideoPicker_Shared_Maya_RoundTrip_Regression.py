@@ -1,4 +1,4 @@
-"""Cross-language shared Maya input / Shot-owned media regression.
+"""Cross-language shot-owned Maya input and media regression.
 
 Exercises the real widget helpers and Python normalizer, not a Maya render.
 Set HMB_NODE_BINARY if node is not on PATH. --runtime-root can point at the
@@ -90,9 +90,12 @@ def current_maya_fields(value: dict) -> dict:
     }
 
 
-# Five files replace one staging input in sequence. Results stay with the
-# destination captured after selecting the Shot, regardless of old Shot data.
+# Select the owner before authoring each ASCII scene. A fresh shot cannot
+# inherit a previously selected shot's scene or READ result.
+expected_scenes = {}
 for index, workspace in enumerate(workspaces, 1):
+    state = switch_through_widget(state, workspace)
+    assert not state["scene_path"] and not state["native_read_ready"]
     scene_path = f"C:/shared-maya-contract/scene-{index}.ma"
     state.update({
         "scene_path": scene_path, "scene_draft_path": scene_path,
@@ -109,21 +112,20 @@ for index, workspace in enumerate(workspaces, 1):
         "slot_visibility": [{"video_slot": 1, "hidden_paths": []}],
     })
     state = picker._parse_state(state)
-    expected = current_maya_fields(state)
+    expected_scenes[workspace] = current_maya_fields(state)
     state = switch_through_widget(state, workspace)
-    assert current_maya_fields(state) == expected, f"Shot {index} replaced shared Maya input"
+    assert current_maya_fields(state) == expected_scenes[workspace]
     state = picker._append_video_asset(state, {
         "video_uid": f"result-{index}", "source_uid": f"result-{index}",
         "video_path": f"C:/shared-maya-contract/result-{index}.mp4",
         "label": f"Shot {index} result", "generation_role": "mask",
     }, picker_shot_uuid=workspace)
 
-expected = current_maya_fields(state)
 owned = {row["workspace_uuid"]: list(row["video_asset_uids"]) for row in state["picker_shots"]}
 for index, workspace in enumerate(workspaces, 1):
     assert owned[workspace] == [f"result-{index}"]
 
-# Every directed navigation pair keeps the last loaded (fifth) Maya file and
+# Every directed navigation pair restores the destination's Maya file and
 # all previous media, including repeated Python -> JS -> Python serialization.
 transitions = 0
 for source in workspaces:
@@ -132,13 +134,13 @@ for source in workspaces:
         if source == target:
             continue
         changed = switch_through_widget(state, target)
-        assert current_maya_fields(changed) == expected
+        assert current_maya_fields(changed) == expected_scenes[target]
         assert {row["workspace_uuid"]: list(row["video_asset_uids"]) for row in changed["picker_shots"]} == owned
         assert not any("authoring_context" in row for row in changed["picker_shots"])
         transitions += 1
 
 restored = picker._parse_state(json.dumps(state))
-assert current_maya_fields(restored) == expected
+assert current_maya_fields(restored) == expected_scenes[workspaces[4]]
 assert restored["scene_path"].endswith("scene-5.ma")
 
 # Snapshot completion and navigation must never copy a previous Shot's scalar
@@ -179,11 +181,12 @@ for source in workspaces:
         assert snapshot_semantics(changed) == expected_snapshots
         assert {row["workspace_uuid"]: row["active_snapshot_uid"] for row in changed["picker_shots"]} == expected_snapshot_pointers
         assert changed["active_snapshot_uid"] == expected_snapshot_pointers[target]
-        assert current_maya_fields(changed) == expected
+        assert current_maya_fields(changed) == expected_scenes[target]
         if not expected_snapshot_pointers[target]:
             assert changed["snapshot_path"] == ""
             assert changed["snapshot_active"] is False
         reloaded = picker._parse_state(json.dumps(changed))
+        assert current_maya_fields(reloaded) == expected_scenes[target]
         assert snapshot_semantics(reloaded) == expected_snapshots
         assert reloaded["active_snapshot_uid"] == expected_snapshot_pointers[target]
         snapshot_transitions += 1

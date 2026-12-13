@@ -148,6 +148,7 @@ try {
     const initialCommands=await page.evaluate(()=>fixture.otherCommands.slice());
     await button.click(); await assertCentered(dialog);
     const cards=dialog.locator('[data-pf-site]:not([data-pf-site="hq"])'),add=dialog.locator("[data-pf-add]"),remove=dialog.locator("[data-pf-remove]");
+    assert.equal(await dialog.locator('[data-pf-site="hq"]').count(),0,"Never invent a project root");
     assert.equal(await add.isDisabled(),true,"An empty project catalog cannot own a registration");
     await page.evaluate(()=>fixture.deliverProjects());
     await page.waitForFunction(()=>document.querySelector("[data-pf-project]")?.options.length===2);
@@ -165,13 +166,17 @@ try {
     const baseCard=dialog.locator('[data-pf-site="hq"]');
     const selectedCard=dialog.locator('[data-pf-site]:not([data-pf-site="hq"])[aria-pressed="true"]');
     async function checkBase() {
-      assert.equal(await baseCard.count(),Number(media==="image"));
+      assert.equal(await baseCard.count(),1);
       assert.equal(await dialog.locator('[data-pf-write-site]').count(),0);
-      if(media==="image") assert.equal(await baseCard.textContent(),"📁Ai_Ct_image");
+      const folder = media==="image" ? "Ai_Ct_image" : "Ai_Ct_audio";
+      assert.equal(await baseCard.textContent(),"📁"+folder);
+      assert.equal(await baseCard.getAttribute("title"),"P:/projects/"+await projects.inputValue()+"/"+folder);
     }
     await checkBase();
     assert.equal(await selectedCard.count(),0);
     await projects.selectOption("Katuri8");
+    await checkBase();
+    assert.equal(await baseCard.getAttribute("aria-pressed"),"true");
     assert.equal(await add.isEnabled(),true);
     assert.deepEqual(await page.evaluate(()=>fixture.calls),[],"Opening or switching projects must not initiate work");
     assert.deepEqual(await page.evaluate(()=>fixture.otherCommands),initialCommands,"Project selection must not refresh a library");
@@ -263,11 +268,21 @@ try {
       await button.click();await first.waitFor();
       assert.equal(await first.getAttribute("aria-pressed"),"true","A fresh widget restores the selected folder from the confirmed profile");
     }
-    if (media==="image") {
-      await baseCard.click();
-      assert.equal(await remove.isDisabled(),true,"The baseline folder cannot be removed.");
-      await first.click();
+    await baseCard.click();
+    assert.equal(await remove.isDisabled(),true,"The baseline folder cannot be removed.");
+    if (media==="sound") {
+      await done.click();
+      assert.equal(await page.evaluate(()=>fixture.calls.at(-1).selected_site_id),"hq");
+      await page.evaluate(()=>fixture.confirm());
+      await dialog.waitFor({state:"detached"});
+      await page.evaluate(()=>fixture.remount());
+      await button.click();await first.waitFor();
+      await checkBase();
+      assert.equal(await baseCard.getAttribute("aria-pressed"),"true","A confirmed default folder survives remount with links");
+      assert.equal(await cards.count(),2,"Choosing the project folder preserves the external links");
+      assert.equal(await remove.isDisabled(),true);
     }
+    await first.click();
     await page.waitForFunction(()=>!document.querySelector("[data-pf-remove]")?.disabled);
     if (media==="image") {
       const beforeUnlink=await page.evaluate(()=>{

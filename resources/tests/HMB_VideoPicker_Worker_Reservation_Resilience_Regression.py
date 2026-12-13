@@ -197,8 +197,8 @@ class WorkerReservationResilience(unittest.TestCase):
         node = case.node
         state = self.reserve(node)
         node._hmb_cancel_requested.set()
-        pending = (str(case.scene), 'private queued selection')
-        node._hmb_pending_scene_selection = pending
+        pending = (str(case.scene), 'private queued selection', case.owner)
+        node._hmb_pending_scene_selections[pending[2]] = pending[:2]
         observed = []
         def schedule(*args):
             self.assertFalse(node._hmb_process_lock.locked())
@@ -210,7 +210,26 @@ class WorkerReservationResilience(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 node._start_ui_operation('read_scene', state)
         self.assertEqual(observed, [pending])
-        self.assertIsNone(node._hmb_pending_scene_selection)
+        self.assertEqual(node._hmb_pending_scene_selections, {})
+        self.assert_released(node)
+
+    def test_busy_load_keeps_latest_selection_per_shot(self):
+        case = self.case()
+        node = case.node
+        state = self.reserve(node)
+        owners = [case.owner] + [str(uuid.uuid4()) for _ in range(4)]
+        expected = [(f'C:/scenes/cut{i}.{ext}', 'browse', owners[i])
+                    for i, ext in enumerate(('ma', 'mb', 'blend', 'ma', 'blend'))]
+        with node._hmb_process_lock:
+            node._schedule_scene_selection('C:/scenes/replaced.mb', 'browse', owners[2])
+            for selection in expected:
+                node._schedule_scene_selection(*selection)
+        observed = []
+        node._schedule_scene_selection = lambda *args: observed.append(args)
+        node._hmb_cancel_requested.set()
+        node._start_ui_operation('read_scene', state)
+        self.assertCountEqual(observed, expected)
+        self.assertEqual(node._hmb_pending_scene_selections, {})
         self.assert_released(node)
 
     def test_terminal_base_exception_releases_catalog_and_worker(self):

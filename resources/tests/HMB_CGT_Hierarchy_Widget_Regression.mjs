@@ -369,6 +369,20 @@ try{
  assert.equal(await page.locator('[data-hier-cgt-add]').evaluateAll(buttons=>buttons.every(button=>!button.disabled)),true,'Returning to a shot target restores actual task-selection eligibility');checks+=9;
  await page.locator('[data-hier-cgt-episode]').selectOption('e201');
  for(let i=0;i<5;i++){
+  if(i===1 || i===2){
+   const refreshOrigin=async origin=>{
+    await page.evaluate(value=>{window.catalog.origin=value;},origin);
+    await page.locator('[data-hier-cgt-refresh]').click();
+    await page.evaluate(()=>window.finish());
+    await page.locator('[data-hier-cgt-episode]').selectOption('e201');
+   };
+   if(i===1){
+    await refreshOrigin('https://cgteamwork.funnyflux.kr:8787');
+    await page.locator(`[data-hier-cgt-add="${tasks[i].task_id}"]`).click();
+    assert.equal(await page.locator('[data-hier-member]').count(),1,'A different HTTPS port is not an alias');checks++;
+   }
+   await refreshOrigin(i===1?'https://cgteamwork.funnyflux.kr:443':snapshot.origin);
+  }
   if(i===0)await page.locator('[data-hier-slot]').selectOption(initial.shot_routing.shots[0].shot_uuid);
   await page.locator(`[data-hier-cgt-add="${tasks[i].task_id}"]`).click();
   assert.equal(await page.locator('[data-hier-member]').count(),i+1);

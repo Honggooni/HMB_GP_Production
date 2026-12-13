@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import sys
 import time
 import traceback
@@ -45,14 +46,14 @@ SMOOTH_PREVIEW_GEOMETRY_BUDGET_FACES = 10000000
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_POLICY = "hmb_smooth_preview_geometry_budget_v1"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
-    "maya-midgray-solid-studio-v5-eye-color-correct"
+    "maya-midgray-solid-studio-v9-set-viewport"
 )
 ORIGINAL_LAMBERT_ASSIGNMENT_MODE = (
     "original_midgray_body_authored_eyes"
 )
 ORIGINAL_MATERIAL_PASS_SETS = ("AIPicker_SET", "AIPickerM_SET")
 MASK_MATERIAL_PASS_SETS = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v4"
+MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v7"
 SCREEN_SPACE_PATTERN_PROFILE = "hmb_screen_space_pattern_post_v2"
 SCREEN_SPACE_PATTERN_LINEAR_SCALE_DIVISOR = 3
 SCREEN_SPACE_PATTERN_BASE_CELL_DIVISOR = 8
@@ -228,6 +229,7 @@ _ADDITIVE_MARKER_CATALOGS = {
     5: ((4,), "1662a64f8bcbdc227cf36cdd9e482d552cb00a4ad6504f93253708b85e1ec9d0"),
     6: ((4, 5), "e082360224b0a9c8175e7dcdbfc72db2285cd6d0cd48890e0bd770e26da97aa5"),
     7: ((4, 5, 6), "deec5a761bcf7c928578e6b3262be6b409028837134452503077aa2b3f2babec"),
+    8: ((4, 5, 6, 7), "e2edce99894dd5a7ddf9e2414b68ac46e12b5dedffe26eb2994f081c8407c2aa"),
 }
 
 
@@ -285,7 +287,8 @@ def _load_marker_catalog(job):
     object_count = len(background_rows)
     names = [_clean(item.get("name")) for item in rows]
     # Older jobs may carry a previous palette layout in their frozen snapshot.
-    if (actor_count, object_count) not in ((7, 7), (8, 8), (10, 9), (10, 11)) or len(names) != len(set(names)) or any(not name for name in names):
+    layouts = ((20, 15),) if actual_version == 8 else ((7, 7), (8, 8), (10, 9), (10, 11))
+    if (actor_count, object_count) not in layouts or len(names) != len(set(names)) or any(not name for name in names):
         raise RuntimeError("Invalid HMB Actor/Object palette size or duplicate or empty marker name.")
     colors = {}
     patterns = {}
@@ -333,6 +336,10 @@ def _load_marker_catalog(job):
             raise RuntimeError("Marker has unsupported kind: {0}".format(name))
     if any(_clean(item.get("name")) not in colors for item in character_rows):
         raise RuntimeError("All Actor markers must be solid Lambert colors.")
+    if actual_version == 8 and set(patterns.values()) != {
+        "direction_checker", "contrast_checker", "sky_grid", "floor_grid", "position_pattern"
+    }:
+        raise RuntimeError("Invalid HMB v8 pattern palette.")
     MARKER_CATALOG = payload
     MARKER_COLORS = colors
     MARKER_PATTERNS = patterns
@@ -4046,6 +4053,9 @@ _ORIGINAL_RECOGNIZED_PLUGIN_PREFIXES = (
     "rs",
     "ai",
 )
+_ORIGINAL_VP2_REDSHIFT_SURFACE_TYPES = {
+    "redshiftarchitectural", "redshiftmaterial", "redshiftstandardmaterial",
+}
 
 
 class _OriginalPluginFallbackRequired(RuntimeError):
@@ -4688,11 +4698,88 @@ def _mask_pass_set_shapes():
     return _material_pass_set_shapes(MASK_MATERIAL_PASS_SETS, "Mask")
 
 
+def _picker_asset_scope(path):
+    """Use the actual Maya reference, or the top DAG assembly for local geometry."""
+    try:
+        if cmds.referenceQuery(path, isNodeReferenced=True):
+            return ("reference", cmds.referenceQuery(path, referenceNode=True))
+    except (RuntimeError, AttributeError, TypeError):
+        pass
+    return ("dag", _clean(path).lstrip("|").partition("|")[0])
+
+
+def _authored_uniform_transmission(sources, in_scope=None):
+    """Keep constant native transmission only. Never infer a shader from a name."""
+    if len(sources) != 1:
+        return None
+    material, _, output = sources[0].partition(".")
+    plug = material + ".transparency"
+    if output not in ("outColor", "oc") or not cmds.objExists(plug) or not cmds.objExists(material + ".outTransparency"):
+        return None
+    if (in_scope is not None and not in_scope()) or _original_node_type(material) not in (
+        "lambert", "blinn", "phong", "phongE", "anisotropic"
+    ):
+        return None
+    if any(_incoming_source_plugs(plug + suffix) for suffix in ("", "R", "G", "B")):
+        return None
+    values = _numeric_attr_components(_plug_value(plug))
+    if len(values) != 3 or not all(0.0 < x <= 1.0 for x in values):
+        return None
+    if max(values) - min(values) > 1e-6:
+        return None
+    return (material + ".outTransparency", tuple(values))
+
+
+def _asset_transparency_map(sources, same_asset):
+    if len(sources) != 1:
+        return ""
+    material, _, output = sources[0].partition(".")
+    if (output not in ("outColor", "oc") or not cmds.objExists(material + ".transparency")
+            or not cmds.objExists(material + ".outTransparency")
+            or not same_asset()):
+        return ""
+    info = _material_cutout_evidence(material)
+    if (info.get("alpha_driven") and info.get("evidence_kind") == "spatial_texture_alpha"
+            and info.get("source_plug") == material + ".outTransparency"):
+        return info["source_plug"]
+    return ""
+
+
+def _marker_transmission_snapshot(job, shapes):
+    """Keep the same authored cover as Original without changing Depth or Set membership."""
+    snapshot = _ensure_authored_cutout_snapshot(job, shapes)
+    members = job.get("_binding_set_members") or ()
+    if not members:
+        return snapshot
+    scopes = {_picker_asset_scope(shape) for shape in members}
+    result = {}
+    groups = {}
+    for shape in shapes:
+        record = snapshot.get(shape) or {}
+        result[shape] = record
+        assigned = record.get("shading_groups") or ()
+        if record.get("alpha_driven") or len(assigned) != 1:
+            continue
+        group = assigned[0]
+        scope = _picker_asset_scope(shape)
+        if scope not in scopes:
+            continue
+        if group not in groups:
+            groups[group] = _authored_uniform_transmission(
+                _incoming_source_plugs(group + ".surfaceShader")
+            )
+        transmission = groups[group]
+        if transmission:
+            result[shape] = dict(record, preserve_native_cover=True)
+            job.setdefault("_mask_static_transmission", {})[shape] = transmission[1]
+    return result
+
+
 def _original_eye_shape(shape, preserved_shapes=None):
-    """Legacy report interface; membership alone owns Original preservation."""
-    path = _clean(shape)
-    selected = _original_pass_set_shapes() if preserved_shapes is None else preserved_shapes
-    return path in selected
+    """Test membership in the authored Original material passes."""
+    if preserved_shapes is None:
+        preserved_shapes = _original_pass_set_shapes()
+    return _clean(shape) in preserved_shapes
 
 
 def _original_eye_dependency_error(report):
@@ -4740,7 +4827,7 @@ def _original_eye_dependency_error(report):
 
 
 class _OriginalLambertOverrideController(object):
-    """Render a neutral body while preserving AIPicker_SET materials.
+    """Render a neutral body while preserving authored eyes and explicit passes.
 
     Eye SG connections stay untouched. A shared eye/body SG is split using
     exact body memberships, then restored before publication. No scene is saved.
@@ -4758,9 +4845,15 @@ class _OriginalLambertOverrideController(object):
         self.eye_connection_snapshot = {}
         self.eye_fallback_groups = {}
         self.eye_fallback_expected_connections = {}
+        self.eye_still_cache = {}
+        self.eye_still_dir = None
+        self.saved_view = None
+        self.eye_display_shaders = {}
         self.eye_native_sources = {}
         self.eye_native_clones = {}
         self.eye_native_resolving = set()
+        self.mask_redshift_blend_inputs = {}
+        self.mask_redshift_blend_surfaces = set()
         self.eye_fallback_shaders = {}
         self.eye_fallback_shader_info = {}
         self.inactive_intermediate_members = {}
@@ -4837,6 +4930,8 @@ class _OriginalLambertOverrideController(object):
                 "authored_materials_ignored": False,
                 "textures_ignored": False,
                 "authored_material_ignore_scope": "none",
+                "static_transmission": dict(self.job.get("_mask_static_transmission") or {}),
+                "transparency_transfer_count": len(self.job.get("_mask_static_transmission") or {}),
                 "marker_assignment_eligible_shape_count": int(self.job.get("_mask_marker_assignment_eligible_shape_count") or 0),
             })
 
@@ -4944,20 +5039,19 @@ class _OriginalLambertOverrideController(object):
             set(self.job.get("_mask_material_pass_shapes") or [])
             if self.material_pass_only else _original_pass_set_shapes()
         )
-        self.material_pass_shapes_snapshot = set(preserved_shapes)
-        named_eye_shapes = [shape for shape in self.scope_shapes if _original_eye_shape(shape, preserved_shapes)]
-        self.report["material_pass_shape_count"] = len(named_eye_shapes)
-        self.report["material_pass_scoped_shape_count"] = len(named_eye_shapes)
-        named_eye_groups = set()
-        for shape in named_eye_shapes:
-            named_eye_groups.update(_shape_shading_groups(shape))
+        scoped_shapes = set(self.scope_shapes)
+        self.material_pass_shapes_snapshot = preserved_shapes
+        scoped_pass_shapes = scoped_shapes.intersection(preserved_shapes)
+        pass_groups = set()
+        for shape in scoped_pass_shapes:
+            pass_groups.update(_shape_shading_groups(shape))
         retained_shapes = set()
         retained_face_count = 0
         plan = {}
         for group in active_groups:
-            members = self.membership_snapshot[group]
-            if group not in named_eye_groups:
+            if group not in pass_groups:
                 continue
+            members = self.membership_snapshot[group]
             body_members = []
             eye_member_count = 0
             for member in members:
@@ -4983,9 +5077,7 @@ class _OriginalLambertOverrideController(object):
                 else:
                     body_members.append(member)
             if not eye_member_count:
-                if group in named_eye_groups:
-                    raise RuntimeError("Original could not resolve the authored eye memberships: " + group)
-                continue
+                raise RuntimeError("Could not resolve the authored material-pass memberships: " + group)
             plan[group] = body_members
             for attribute in ("surfaceShader", "displacementShader", "volumeShader"):
                 destination = group + "." + attribute
@@ -4993,10 +5085,13 @@ class _OriginalLambertOverrideController(object):
                     self.eye_connection_snapshot[destination] = list(_incoming_source_plugs(destination))
             if not self.eye_connection_snapshot.get(group + ".surfaceShader"):
                 raise RuntimeError("Original eye shadingEngine has no authored surface shader: " + group)
-        if named_eye_shapes and not plan:
-            raise RuntimeError("Original found eye geometry without a resolvable authored eye shadingEngine.")
+        if scoped_pass_shapes and not plan:
+            raise RuntimeError("Authored material-pass geometry has no resolvable shadingEngine.")
         self.report["preserved_eye_shape_count"] = len(retained_shapes)
         self.report["material_pass_shape_count"] = len(retained_shapes)
+        self.report["material_pass_scoped_shape_count"] = len(
+            scoped_pass_shapes if self.material_pass_only else scoped_shapes.intersection(retained_shapes)
+        )
         self.report["preserved_eye_component_count"] = retained_face_count
         self.report["preserved_eye_shading_engine_count"] = len(plan)
         self.report["eye_textures_enabled"] = bool(plan)
@@ -5009,13 +5104,10 @@ class _OriginalLambertOverrideController(object):
                 if destination.endswith(".surfaceShader"):
                     material_sources[source.split(".", 1)[0]] = source
                 plugin_report = _original_plugin_dependency_report(source)
-                # A loaded Redshift surface can render solid white in a VP2
-                # Mask even when its authored eye texture resolves correctly.
+                # A loaded Redshift surface can render solid white in VP2
+                # even when its authored eye textures resolve correctly.
                 loaded = plugin_report["loaded_plugin_nodes"]
-                if (self.material_pass_only and destination.endswith(".surfaceShader")
-                        and _original_node_type(source.split(".", 1)[0]).casefold() == "redshiftmaterial"
-                        and any(r["node_type"].casefold() == "redshiftcolorcorrection" for r in loaded)
-                        and _original_upstream_file_nodes(source)):
+                if destination.endswith(".surfaceShader") and self._eye_requires_vp2_fallback(source, loaded):
                     group = destination.rsplit(".", 1)[0]
                     self.eye_fallback_groups.setdefault(group, {}).update({r["node"]: r for r in loaded})
                 for record in plugin_report["loaded_plugin_nodes"]:
@@ -5052,6 +5144,39 @@ class _OriginalLambertOverrideController(object):
         if missing_files or texture_report.get("missing_texture_dependency_count"):
             raise RuntimeError(_original_eye_dependency_error(self.report))
         return plan
+
+    def _eye_requires_vp2_fallback(self, source, loaded):
+        loaded_types = {record["node_type"].casefold() for record in loaded}
+        if "redshiftcolorcorrection" not in loaded_types:
+            return False
+        if not self.material_pass_only:
+            # A native switch can wrap multiple Redshift surfaces.
+            return bool(loaded_types & _ORIGINAL_VP2_REDSHIFT_SURFACE_TYPES and _original_upstream_file_nodes(source))
+        node, _, attribute = source.partition(".")
+        root_type = _original_node_type(node).casefold()
+        if root_type == "redshiftmaterial":
+            return bool(_original_upstream_file_nodes(source))
+        if root_type != "blendcolors" or attribute != "output":
+            return False
+        # Only a blend of two loaded Redshift surfaces gets the Mask exception.
+        # Other pass-set shaders keep their authored behavior.
+        redshift_surfaces = {record["node"] for record in loaded if record["node_type"].casefold() == "redshiftmaterial"}
+        blend_inputs = {}
+        for channel in ("color1", "color2"):
+            incoming = _incoming_source_plugs(node + "." + channel)
+            if len(incoming) != 1:
+                return False
+            material, _, output = incoming[0].partition(".")
+            if material not in redshift_surfaces or output.casefold() not in ("oc", "outcolor"):
+                return False
+            blend_inputs[channel] = incoming[0]
+        drivers = _incoming_source_plugs(node + ".blender")
+        if len(drivers) > 1 or not _original_upstream_file_nodes(source):
+            return False
+        blend_inputs["blender"] = drivers[0] if drivers else ""
+        self.mask_redshift_blend_inputs[source] = blend_inputs
+        self.mask_redshift_blend_surfaces.update(blend_inputs[channel].split(".", 1)[0] for channel in ("color1", "color2"))
+        return True
 
     def _record_loaded_plugin_nodes(self, records):
         known = {row["node"]: row for row in self.report["eye_loaded_plugin_nodes"]}
@@ -5175,6 +5300,133 @@ class _OriginalLambertOverrideController(object):
             result = neutral + ".output"
         return result
 
+    def _prepare_set_view(self):
+        # Maya may silently replace a missing older built-in config with ACES.
+        # Recover only the exact recorded built-in combination. Never open an
+        # arbitrary OCIO file from a scene or color-transform marker/depth data.
+        path = self.job.get("scene_path")
+        if not self.eye_fallback_groups or not path or not os.path.isfile(path):
+            return
+        if not cmds.colorManagementPrefs(q=True, cmEnabled=True):
+            return
+        opts = {k: cmds.colorManagementPrefs(q=True, **{k: True})
+                for k in ("configFilePath", "renderingSpaceName", "viewTransformName")}
+        view = "sRGB gamma (legacy)"
+        space = "scene-linear Rec 709/sRGB"
+        if opts["viewTransformName"] != view or opts["renderingSpaceName"] != space:
+            if (not str(path).lower().endswith(".mb")
+                    or not opts["configFilePath"].replace(chr(92), "/").endswith("/Maya2022-default/config.ocio")):
+                return
+            # In Maya binary scenes the saved color globals are near the end.
+            # Limit reads over the asset share, ignore unrelated path strings.
+            with open(path, "rb") as handle:
+                handle.seek(max(0, os.fstat(handle.fileno()).st_size - 1048576))
+                block = handle.read(1048576)
+            at = block.rfind(b"/OCIO-configs/Maya-legacy/config.ocio")
+            if at < 0:
+                return
+            record = block[at:at+384]
+            if (b"cfp\x00 " not in block[max(0, at-256):at]
+                    or b"vtn\x00 sRGB gamma (legacy)\x00" not in record
+                    or b"dn\x00 legacy\x00" not in record
+                    or b" scene-linear Rec 709/sRGB\x00" not in record):
+                return
+            cfg = os.path.join(os.environ.get("MAYA_LOCATION", ""), "resources",
+                               "OCIO-configs", "Maya-legacy", "config.ocio")
+            if not os.path.isabs(cfg) or not os.path.isfile(cfg):
+                return
+            self.saved_view = opts
+            cmds.colorManagementPrefs(edit=True, configFilePath=cfg.replace(chr(92), "/"))
+            cmds.colorManagementPrefs(edit=True, renderingSpaceName=space)
+            cmds.colorManagementPrefs(edit=True, viewTransformName=view)
+        self.report["set_display_view"] = view
+        self.report["set_render_space"] = space
+
+    def _set_display_shader(self, shader):
+        # Match the Maya legacy sRGB view after shading, leaving alpha,
+        # animated controls and the original color-correction graph untouched.
+        if not self.report.get("set_display_view"):
+            return shader
+        if shader in self.eye_display_shaders:
+            return self.eye_display_shaders[shader]
+        display = cmds.shadingNode("surfaceShader", asShader=True, name="HMB_SetDisplay#")
+        self.created_nodes.append(display)
+        power = self._eye_utility("gammaCorrect")
+        high = self._eye_utility("multiplyDivide")
+        low = self._eye_utility("multiplyDivide")
+        offset = self._eye_utility("plusMinusAverage")
+        _original_connect(shader + ".outColor", power + ".value")
+        _original_connect(power + ".outValue", high + ".input1")
+        _original_connect(high + ".output", offset + ".input3D[0]")
+        _original_connect(shader + ".outColor", low + ".input1")
+        for c, axis in zip("RGB", "XYZ"):
+            cmds.setAttr(power + ".gamma" + axis, 2.4)
+            cmds.setAttr(high + ".input2" + axis, 1.055)
+            cmds.setAttr(low + ".input2" + axis, 12.92)
+            cmds.setAttr(offset + ".input3D[1].input3D" + axis.lower(), -0.055)
+            branch = self._eye_utility("condition")
+            cmds.setAttr(branch + ".operation", 5)
+            cmds.setAttr(branch + ".secondTerm", 0.0031308)
+            _original_connect(shader + ".outColor" + c, branch + ".firstTerm")
+            _original_connect(low + ".output" + axis, branch + ".colorIfTrueR")
+            _original_connect(offset + ".output3D" + axis.lower(), branch + ".colorIfFalseR")
+            _original_connect(branch + ".outColorR", display + ".outColor" + c)
+        _original_connect(shader + ".outTransparency", display + ".outTransparency")
+        self.eye_display_shaders[shader] = display
+        return display
+
+    def _eye_static_file(self, node, attribute):
+        # VP2 can sample a JPEG incorrectly even when Maya decodes the same
+        # source correctly. Only cache a fixed still on a disposable Set branch.
+        # Sequences, tiled files and driven filenames stay fully live.
+        if attribute not in ("outColor", "oc", "outColorR", "outColorG", "outColorB", "outAlpha", "oa"):
+            return ""
+        if _original_node_type(node) != "file" or not _original_plug_exists(node + ".fileTextureName"):
+            return ""
+        if node in self.eye_still_cache:
+            return self.eye_still_cache[node] + "." + attribute
+        path = _clean(cmds.getAttr(node + ".fileTextureName"))
+        if os.path.splitext(path)[1].lower() not in (".jpg", ".jpeg"):
+            return ""
+        for field in ("fileTextureName", "uvTilingMode", "useFrameExtension", "colorSpace"):
+            plug = node + "." + field
+            if cmds.objExists(plug) and (_incoming_source_plugs(plug)
+                    or (field in ("uvTilingMode", "useFrameExtension") and cmds.getAttr(plug))):
+                return ""
+        source = next((x for x in _original_texture_search_paths(path) if os.path.isfile(x)), "")
+        if not source:
+            return ""
+        from maya.api import OpenMaya as om
+        if self.eye_still_dir is None:
+            self.eye_still_dir = tempfile.TemporaryDirectory(prefix="hmb-set-vp2-")
+        target = os.path.join(self.eye_still_dir.name, "%d.png" % len(self.eye_still_cache))
+        image = om.MImage()
+        image.readFromFile(source)
+        image.writeToFile(target, "png")
+        check = om.MImage()
+        check.readFromFile(target)
+        if image.getSize() != check.getSize():
+            raise RuntimeError("Maya Set texture cache size mismatch: " + node)
+        import ctypes
+        w, h = image.getSize()
+        if ctypes.string_at(image.pixels(), w*h*4) != ctypes.string_at(check.pixels(), w*h*4):
+            raise RuntimeError("Maya Set texture cache pixels changed: " + node)
+        clones = cmds.duplicate(node, inputConnections=True, name="HMB_SetViewportStill#") or []
+        if len(clones) != 1:
+            raise RuntimeError("Maya Set texture cache needs one file node: " + node)
+        clone = clones[0]
+        self.created_nodes.append(clone)
+        space = cmds.getAttr(node + ".colorSpace")
+        cmds.setAttr(clone + ".fileTextureName", target.replace(os.sep, "/"), type="string")
+        cmds.setAttr(clone + ".colorSpace", space, type="string")
+        if cmds.getAttr(clone + ".colorSpace") != space:
+            raise RuntimeError("Maya Set texture color space changed: " + node)
+        self.eye_still_cache[node] = clone
+        self.report.setdefault("viewport_set_stills", {})[node] = {
+            "size": [w, h], "color_space": space, "rgba_match": True,
+        }
+        return clone + "." + attribute
+
     def _eye_native_source(self, source):
         source = _clean(source)
         if not source:
@@ -5184,17 +5436,24 @@ class _OriginalLambertOverrideController(object):
         if source in self.eye_native_resolving or len(self.eye_native_resolving) >= 64:
             return ""
         dependency = _original_plugin_dependency_report(source)
-        mask_correction = self.material_pass_only and any(
+        correction = any(
             r["node_type"].casefold() == "redshiftcolorcorrection" for r in dependency["loaded_plugin_nodes"]
         )
-        if not dependency["unavailable_plugin_nodes"] and not mask_correction:
+        node, _, attribute = source.partition(".")
+        still = self._eye_static_file(node, attribute)
+        if still:
+            self.eye_native_sources[source] = still
+            return still
+        replace_surface = node in self.mask_redshift_blend_surfaces or (
+            not self.material_pass_only and _original_node_type(node).casefold() in _ORIGINAL_VP2_REDSHIFT_SURFACE_TYPES
+        )
+        if not dependency["unavailable_plugin_nodes"] and not correction and not replace_surface:
             return _original_supported_source(source, controller=self)
         self.eye_native_resolving.add(source)
         try:
-            node, _, attribute = source.partition(".")
             if attribute in ("oc", "outColor") and _original_is_redshift_color_correction(node):
                 replacement = self._eye_native_color_correct(node)
-            elif _original_plugin_node_state(node) == "unavailable":
+            elif _original_plugin_node_state(node) == "unavailable" or replace_surface:
                 shader = self._create_eye_fallback_shader(node, source)
                 replacement = shader + (
                     ".transparency" if "transparen" in attribute.lower()
@@ -5324,6 +5583,20 @@ class _OriginalLambertOverrideController(object):
             raise RuntimeError("Eye fallback requires exactly one authored surface shader: " + group)
         source = sources[0]
         shader = self._create_eye_fallback_shader(source.split(".", 1)[0], source)
+        display = self._set_display_shader(shader)
+        blend_inputs = self.mask_redshift_blend_inputs.get(source)
+        if blend_inputs:
+            clone = self.eye_native_clones.get(source.split(".", 1)[0], "")
+            outputs = _incoming_source_plugs(shader + ".color")
+            if not clone or outputs != [clone + ".output"]:
+                raise RuntimeError("Mask could not retain the authored Redshift eye blend output: " + source)
+            for slot in ("color1", "color2"):
+                replacement = self.eye_native_sources.get(blend_inputs[slot])
+                if not replacement or replacement == blend_inputs[slot] or _incoming_source_plugs(clone + "." + slot) != [replacement]:
+                    raise RuntimeError("Mask could not convert a Redshift eye blend input: " + blend_inputs[slot])
+            blend_driver = blend_inputs["blender"]
+            if _incoming_source_plugs(clone + ".blender") != ([blend_driver] if blend_driver else []):
+                raise RuntimeError("Mask could not retain the authored eye blend driver: " + source)
         for attribute in ("surfaceShader", "displacementShader", "volumeShader"):
             destination = group + "." + attribute
             if destination not in self.eye_connection_snapshot:
@@ -5331,8 +5604,8 @@ class _OriginalLambertOverrideController(object):
             authored = self.eye_connection_snapshot[destination]
             self.connections.append((destination, list(authored)))
             if attribute == "surfaceShader":
-                _original_connect(shader + ".outColor", destination)
-                expected = [shader + ".outColor"]
+                _original_connect(display + ".outColor", destination)
+                expected = [display + ".outColor"]
             else:
                 for incoming in _incoming_source_plugs(destination):
                     cmds.disconnectAttr(incoming, destination)
@@ -5352,22 +5625,23 @@ class _OriginalLambertOverrideController(object):
                         member, self.material_pass_shapes_snapshot) != inactive_shape):
                     raise
         shapes = sorted(shapes)
-        self.report["eye_fallback_records"].append({
+        dependencies = self.eye_fallback_groups[group]
+        unavailable = [record for _, record in sorted(dependencies.items()) if record["state"] == "unavailable"]
+        viewport_reason = "mask_viewport_redshift_eye" if self.material_pass_only else "original_viewport_redshift_eye"
+        record = {
             "shading_engine": group, "source_shader_plug": source,
             "native_shader": shader, "affected_shapes": shapes,
-            "reason": ("unavailable_plugin_dependency" if any(
-                r["state"] == "unavailable" for r in self.eye_fallback_groups[group].values()
-            ) else "mask_viewport_redshift_eye"),
+            "reason": "unavailable_plugin_dependency" if unavailable else viewport_reason,
             "loaded_plugin_nodes": [
-                r for r in self.eye_fallback_groups[group].values() if r["state"] == "loaded_plugin"
+                r for r in dependencies.values() if r["state"] == "loaded_plugin"
             ],
-            "unavailable_plugin_nodes": [
-                self.eye_fallback_groups[group][node]
-                for node in sorted(self.eye_fallback_groups[group])
-                if self.eye_fallback_groups[group][node]["state"] == "unavailable"
-            ],
+            "unavailable_plugin_nodes": unavailable,
             **self.eye_fallback_shader_info[shader],
-        })
+        }
+        if blend_inputs:
+            record["source_shader_node_type"] = _original_node_type(source.split(".", 1)[0])
+            record["redshift_blend_inputs"] = blend_inputs
+        self.report["eye_fallback_records"].append(record)
         self.report["eye_fallback_applied"] = True
 
     def _finish_eye_fallback_report(self):
@@ -5386,6 +5660,18 @@ class _OriginalLambertOverrideController(object):
         )
         self.report["eye_fallback_verified"] = True
         self.report["eye_dependency_preflight_passed"] = True
+        pass_name = "Mask" if self.material_pass_only else "Original"
+        viewport_reason = "mask_viewport_redshift_eye" if self.material_pass_only else "original_viewport_redshift_eye"
+        viewport_fallback_count = sum(record["reason"] == viewport_reason for record in records)
+        if viewport_fallback_count:
+            self.report["warnings"].append(
+                "{0} used native Maya inputs for {1} Redshift eye shadingEngine(s) "
+                "during Viewport 2.0 capture. Authored shader connections are restored after capture.".format(
+                    pass_name, viewport_fallback_count,
+                )
+            )
+            if viewport_fallback_count == len(records):
+                return
         plugins = sorted(set(
             _clean(record.get("plugin"))
             for record in self.report["eye_unavailable_plugin_nodes"]
@@ -5396,7 +5682,7 @@ class _OriginalLambertOverrideController(object):
             "temporarily use Maya Lambert with available native inputs/cached colors. "
             "Original shader connections are restored after capture.".format(
                 ", ".join(plugins) or "<unknown>",
-                len(records),
+                len(records) - viewport_fallback_count,
             )
         )
 
@@ -5515,6 +5801,20 @@ class _OriginalLambertOverrideController(object):
                         cmds.delete(node)
                 except Exception as exc:
                     failures.append("{0}: {1}".format(node, exc))
+        if self.saved_view is not None:
+            try:
+                for key, value in self.saved_view.items():
+                    cmds.colorManagementPrefs(edit=True, **{key: value})
+                self.report["set_view_restored"] = True
+            except Exception as exc:
+                failures.append("Set display: " + str(exc))
+            self.saved_view = None
+        if self.eye_still_dir is not None:
+            try:
+                self.eye_still_dir.cleanup()
+            except OSError as exc:
+                failures.append("Set still cache: " + str(exc))
+            self.eye_still_dir = None
         self.report["restore_ok"] = not bool(failures)
         self.report["status"] = "restore_failed" if failures else "restored"
         if failures:
@@ -5533,6 +5833,7 @@ class _OriginalLambertOverrideController(object):
             self.report["inspected_shading_engine_count"] = len(active_groups)
             self.report["contributing_shading_engine_count"] = len(active_groups)
             eye_plan = self._eye_group_plan(active_groups)
+            self._prepare_set_view()
             if self.material_pass_only:
                 return self._apply_material_pass_only(active_groups, eye_plan)
             body_group_count = sum(group not in eye_plan or bool(eye_plan[group]) for group in active_groups)
@@ -5540,6 +5841,9 @@ class _OriginalLambertOverrideController(object):
             self.report["temporary_lambert_count"] = int(bool(shader))
             self.report["opaque_surface_verified"] = True
             source_materials = set()
+            spatial_shaders = {}
+            pass_scopes = {_picker_asset_scope(shape) for shape in self.scope_shapes
+                           if shape in self.material_pass_shapes_snapshot}
             for group in active_groups:
                 if group in eye_plan:
                     body_members = eye_plan[group]
@@ -5558,8 +5862,9 @@ class _OriginalLambertOverrideController(object):
                     if group in self.eye_fallback_groups:
                         self._apply_eye_fallback(group)
                     continue
-                # Even existing Lambert/unknown/plugin/empty surface assignments
-                # are overridden; no authored color, alpha or texture is read.
+                # A native transparent surface in the same asset can sit between
+                # the camera and the Set. Keep its actual VP2 response in both
+                # passes. Rebuilding only its alpha adds the body/marker tint.
                 for attribute in ("surfaceShader", "displacementShader", "volumeShader"):
                     destination = group + "." + attribute
                     if not cmds.objExists(destination):
@@ -5570,7 +5875,32 @@ class _OriginalLambertOverrideController(object):
                     self.connections.append((destination, sources))
                     if attribute == "surfaceShader":
                         source_materials.update(source.split(".", 1)[0] for source in sources)
-                        _original_connect(shader + ".outColor", destination)
+                        def same_asset():
+                            return bool(pass_scopes and self.membership_snapshot[group]) and all(
+                                _picker_asset_scope(self._member_shape(member)) in pass_scopes
+                                for member in self.membership_snapshot[group]
+                            )
+                        transmission = _authored_uniform_transmission(sources, same_asset) if pass_scopes else None
+                        if transmission:
+                            self.report.setdefault("static_transmission", {})[group] = transmission[1]
+                            self.report["opaque_surface_verified"] = False
+                            self.report["transparency_transfer_count"] += 1
+                            continue
+                        # Use the same authored spatial alpha as the marker pass.
+                        # Only the coverage is shared. The body stays neutral.
+                        temporary = shader
+                        alpha = _asset_transparency_map(sources, same_asset) if pass_scopes else ""
+                        if alpha:
+                            if alpha not in spatial_shaders:
+                                cover = self._create_lambert()
+                                _connect_authored_transparency(alpha, cover + ".transparency")
+                                spatial_shaders[alpha] = cover
+                                self.report["temporary_lambert_count"] += 1
+                            temporary = spatial_shaders[alpha]
+                            self.report.setdefault("spatial_transmission", {})[group] = alpha
+                            self.report["opaque_surface_verified"] = False
+                            self.report["transparency_transfer_count"] += 1
+                        _original_connect(temporary + ".outColor", destination)
                     else:
                         for source in sources:
                             cmds.disconnectAttr(source, destination)
@@ -5682,14 +6012,25 @@ def _png_chunk(tag, data):
     )
 
 
+_CHECKER_COLORS = {
+    "direction_checker": ((0, 0, 0), (255, 255, 255)),
+    "contrast_checker": ((8, 24, 64), (255, 214, 0)),
+}
+
+
+def _set_checker_colors(cmds, texture, pattern):
+    dark, light = _CHECKER_COLORS[pattern]
+    for attribute, rgb in ((".color1", light), (".color2", dark)):
+        cmds.setAttr(texture + attribute, *(channel / 255.0 for channel in rgb), type="double3")
+
+
 def _pattern_pixel(pattern, x, y, size):
-    if pattern == "direction_checker":
+    if pattern in _CHECKER_COLORS:
         tile = max(
             SCREEN_SPACE_PATTERN_MIN_CELL_PIXELS,
             size // SCREEN_SPACE_PATTERN_CELL_DIVISOR,
         )
-        dark = ((x // tile) + (y // tile)) % 2 == 0
-        return (0, 0, 0) if dark else (255, 255, 255)
+        return _CHECKER_COLORS[pattern][((x // tile) + (y // tile)) % 2]
     if pattern == "sky_grid":
         step = max(
             SCREEN_SPACE_PATTERN_MIN_CELL_PIXELS,
@@ -5813,12 +6154,11 @@ def _reference_procedural_pattern_shader(name, pattern):
     place = name + "_Place2d"
     if not cmds.objExists(place):
         place = cmds.shadingNode("place2dTexture", asUtility=True, name=place)
-    if pattern == "direction_checker":
+    if pattern in _CHECKER_COLORS:
         texture = name + "_Checker"
         if not cmds.objExists(texture):
             texture = cmds.shadingNode("checker", asTexture=True, name=texture)
-        cmds.setAttr(texture + ".color1", 1.0, 1.0, 1.0, type="double3")
-        cmds.setAttr(texture + ".color2", 0.0, 0.0, 0.0, type="double3")
+        _set_checker_colors(cmds, texture, pattern)
         if cmds.objExists(texture + ".contrast"):
             cmds.setAttr(texture + ".contrast", 1.0)
         cmds.setAttr(
@@ -5936,7 +6276,7 @@ def _write_position_pattern_tile(path, size=512):
 def _world_pattern_projection_type(pattern):
     if pattern == "floor_grid":
         return "Planar", "XZ"
-    if pattern in ("direction_checker", "position_pattern", "sky_grid"):
+    if pattern in _CHECKER_COLORS or pattern in ("position_pattern", "sky_grid"):
         return "TriPlanar", "XYZ"
     raise RuntimeError("Unsupported Maya world pattern: {0}".format(pattern))
 
@@ -6007,14 +6347,13 @@ def _world_pattern_texture(name, pattern, texture_folder):
         asUtility=True,
         name=name + "_Place2d",
     )
-    if pattern == "direction_checker":
+    if pattern in _CHECKER_COLORS:
         texture = cmds.shadingNode(
             "checker",
             asTexture=True,
             name=name + "_Checker",
         )
-        cmds.setAttr(texture + ".color1", 1.0, 1.0, 1.0, type="double3")
-        cmds.setAttr(texture + ".color2", 0.0, 0.0, 0.0, type="double3")
+        _set_checker_colors(cmds, texture, pattern)
         if cmds.objExists(texture + ".contrast"):
             cmds.setAttr(texture + ".contrast", 1.0)
     elif pattern in ("floor_grid", "sky_grid"):
@@ -6526,13 +6865,15 @@ def _assign_marker_group_preserving_cutouts(
     job,
     variant_cache,
 ):
-    snapshot = _ensure_authored_cutout_snapshot(job, shapes)
+    snapshot = _marker_transmission_snapshot(job, shapes)
     opaque_shapes = []
     cutout_by_source = {}
     for shape in shapes:
         long_names = _long_names([shape])
         key = long_names[0] if long_names else shape
         record = snapshot.get(key) or {"alpha_driven": False}
+        if record.get("preserve_native_cover"):
+            continue
         if not record.get("alpha_driven"):
             opaque_shapes.append(shape)
             continue
@@ -6585,13 +6926,15 @@ def _assign_world_pattern_preserving_cutouts(
     variant_cache,
 ):
     """Assign projected color while preserving authored alpha-card cutouts."""
-    snapshot = _ensure_authored_cutout_snapshot(job, shapes)
+    snapshot = _marker_transmission_snapshot(job, shapes)
     opaque_shapes = []
     cutout_by_source = {}
     for shape in shapes:
         long_names = _long_names([shape])
         key = long_names[0] if long_names else shape
         record = snapshot.get(key) or {"alpha_driven": False}
+        if record.get("preserve_native_cover"):
+            continue
         if not record.get("alpha_driven"):
             opaque_shapes.append(shape)
             continue
@@ -6682,6 +7025,7 @@ def _apply_marker_shaders(bindings, job):
             else _marker_renderable_shapes(raw_shapes)
         )
         selected_pass_shapes = [shape for shape in shapes if shape in material_pass_shapes]
+        job["_binding_set_members"] = selected_pass_shapes
         captured_pass_shapes.update(selected_pass_shapes)
         shapes = [shape for shape in shapes if shape not in material_pass_shapes]
         marker_eligible_shapes.update(shapes)
@@ -6837,6 +7181,7 @@ def _apply_marker_shaders(bindings, job):
     cutout_report = dict((job or {}).get("_authored_cutout_report") or {})
     cutout_report["verified_shape_path_count"] = len(set(verified_cutout_shapes))
     job["_marker_cutout_transparency"] = cutout_report
+    job.pop("_binding_set_members", None)
     job["_mask_material_pass_shapes"] = sorted(captured_pass_shapes)
     job["_mask_marker_assignment_eligible_shape_count"] = len(marker_eligible_shapes)
     if world_space_patterns:
@@ -17594,7 +17939,7 @@ def run(job_path):
             _write_progress(
                 job,
                 "preparing_original_lambert_materials",
-                "Applying a soft midgray body while preserving AIPicker_SET and AIPickerM_SET materials.",
+                "Applying a soft midgray body while preserving authored eyes and explicitly selected materials.",
             )
             try:
                 original_material_controller = (
