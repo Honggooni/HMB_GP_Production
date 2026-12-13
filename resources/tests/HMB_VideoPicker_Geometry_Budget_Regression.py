@@ -29,9 +29,15 @@ def load_module(name, path):
 with mock.patch.dict(sys.modules, {"maya": types.ModuleType("maya"), "maya.cmds": types.ModuleType("maya.cmds")}):
     runner = load_module("hmb_geometry_budget_runner", ROOT / "resources/maya/HMB_Maya_Background_Preview.py")
 picker = load_module("hmb_geometry_budget_picker", ROOT / "HMBVideoPickerLibrary.py")
-LIMIT = 10_000_000
+LIMIT = 20_000_000
+LEVEL_TWO_QUADS = LIMIT // 16
 POLICY = "hmb_smooth_preview_geometry_budget_v1"
 ERROR = "smooth_preview_geometry_budget_exceeded"
+
+
+def level_two_mesh(extra_quads=0):
+    faces = LEVEL_TWO_QUADS + extra_quads
+    return {"faces": faces, "face_vertices": faces * 4, "level": 2}
 
 
 class GeometryScene:
@@ -159,7 +165,7 @@ class GeometryBudgetTests(unittest.TestCase):
             return runner._preflight_smooth_geometry_budget(job)
 
     def test_exact_limit_allowed_and_excess_rejected_without_quality_changes(self):
-        at_limit = GeometryScene({"|Hero|shape": {"faces": 625000, "face_vertices": 2500000, "level": 2}})
+        at_limit = GeometryScene({"|Hero|shape": level_two_mesh()})
         job = {}
         report = self.preflight(at_limit, job)
         self.assertEqual(report["policy"], POLICY)
@@ -167,13 +173,22 @@ class GeometryBudgetTests(unittest.TestCase):
         self.assertTrue(report["complete"])
         self.assertEqual((report["estimated_faces"], report["budget_faces"]), (LIMIT, LIMIT))
         self.assertEqual(job["_smooth_geometry_budget_report"], report)
-        over = GeometryScene({"|Hero|shape": {"faces": 625001, "face_vertices": 2500004, "level": 2}})
+        over = GeometryScene({"|Hero|shape": level_two_mesh(1)})
         with self.assertRaises(runner._SmoothPreviewGeometryBudgetError) as caught:
             self.preflight(over)
         self.assertEqual(caught.exception.error_code, ERROR)
         self.assertEqual(caught.exception.report["estimated_faces"], LIMIT + 16)
         self.assertEqual(caught.exception.report["status"], "exceeded")
         self.assertEqual(at_limit.writes + over.writes, [])
+
+    def test_one_extra_visible_face_over_the_combined_limit_is_rejected(self):
+        scene = GeometryScene({
+            "|Hero|shape": level_two_mesh(),
+            "|Prop|shape": {"faces": 1, "face_vertices": 4, "level": 0},
+        })
+        with self.assertRaises(runner._SmoothPreviewGeometryBudgetError) as caught:
+            self.preflight(scene)
+        self.assertEqual(caught.exception.report["estimated_faces"], LIMIT + 1)
 
     def test_polygon_valence_and_authored_cutout_modes_are_counted(self):
         scene = GeometryScene({
@@ -212,12 +227,12 @@ class GeometryBudgetTests(unittest.TestCase):
 
     def test_smooth_override_budget_uses_base_mesh_with_child_override(self):
         scene = GeometryScene({
-            "|Actor|Off|shape": {"faces": 625001, "face_vertices": 2500004, "level": 2},
+            "|Actor|Off|shape": level_two_mesh(1),
             "|Actor|On|shape": {"faces": 2, "face_vertices": 8, "level": 2},
             "|Actor|Card|shape": {"faces": 1, "face_vertices": 4, "level": 3, "mode": 3, "alpha": True},
         })
         report = self.preflight(scene, {"smooth_preview_overrides": {"|Actor": False, "|Actor|On": True}})
-        self.assertEqual(report["estimated_faces"], 625001 + 32 + 1)
+        self.assertEqual(report["estimated_faces"], LEVEL_TWO_QUADS + 1 + 32 + 1)
         self.assertEqual(scene.writes, [])
 
     def test_unknown_topology_never_claims_verified_budget_and_known_excess_still_stops(self):
@@ -248,7 +263,7 @@ class GeometryBudgetTests(unittest.TestCase):
                     folder.mkdir()
                     source = folder / "scene.mb"
                     source.write_bytes(b"authored high-quality reference scene")
-                    scene = GeometryScene({"|Background|shape": {"faces": 625001, "face_vertices": 2500004}})
+                    scene = GeometryScene({"|Background|shape": level_two_mesh(1)})
                     scene.about = lambda **_kwargs: "2027"
                     frame_visits = []
                     scene.currentTime = lambda frame, **_kwargs: frame_visits.append(frame)
@@ -314,8 +329,8 @@ class GeometryBudgetTests(unittest.TestCase):
                     self.assertFalse(result["ok"])
                     self.assertEqual(result["error_code"], ERROR)
                     self.assertEqual(result["smooth_geometry_budget_report"]["estimated_faces"], LIMIT + 16)
-                    self.assertIn("10,000,016", result["error"])
-                    self.assertIn("10,000,000", result["error"])
+                    self.assertIn(f"{LIMIT + 16:,}", result["error"])
+                    self.assertIn(f"{LIMIT:,}", result["error"])
                     self.assertEqual(progress["stage"], "error")
                     self.assertEqual(progress["error_code"], ERROR)
                     self.assertEqual(progress["smooth_geometry_budget_report"], result["smooth_geometry_budget_report"])
@@ -330,7 +345,7 @@ class GeometryBudgetTests(unittest.TestCase):
             root = Path(temporary)
             scene = GeometryScene({
                 "|Hero|shape": {"faces": 10, "face_vertices": 40, "level": 1, "mode": 3},
-                "|AnimatedBackground|shape": {"faces": 625001, "face_vertices": 2500004, "level": 2, "mode": 3, "visible": False},
+                "|AnimatedBackground|shape": {**level_two_mesh(1), "mode": 3, "visible": False},
                 "|Unassigned|shape": {"faces": LIMIT, "face_vertices": LIMIT * 4, "mode": 3},
             })
             current = {"frame": 0, "images": str(root / "images"), "prefix": ""}
@@ -398,7 +413,7 @@ class GeometryBudgetTests(unittest.TestCase):
     def test_native_exit_one_preserves_typed_reason_through_shared_capture_and_ui_error(self):
         report = {"policy": POLICY, "budget_faces": LIMIT, "estimated_faces": LIMIT + 16,
                   "status": "exceeded", "complete": True}
-        error_text = "Smooth Preview geometry budget exceeded: estimated 10,000,016 vs 10,000,000 faces."
+        error_text = f"Smooth Preview geometry budget exceeded: estimated {LIMIT + 16:,} vs {LIMIT:,} faces."
         with tempfile.TemporaryDirectory(prefix="hmb-geometry-host-") as temporary, \
                 mock.patch.dict(picker.os.environ, {"LOCALAPPDATA": str(Path(temporary) / "local")}):
             root = Path(temporary)
@@ -476,7 +491,7 @@ class GeometryBudgetTests(unittest.TestCase):
         try:
             case = fixture.Scenario("geometry-budget-terminal", roles=("original", "mask", "depth"))
             report = {"policy": POLICY, "status": "exceeded", "budget_faces": LIMIT, "estimated_faces": LIMIT + 16}
-            detail = "Smooth Preview geometry budget exceeded: estimated 10,000,016 vs 10,000,000 faces."
+            detail = f"Smooth Preview geometry budget exceeded: estimated {LIMIT + 16:,} vs {LIMIT:,} faces."
             def original(_scene, *, context=None, **_kwargs):
                 case.begin("original", context)
                 raise fixture.picker._MayaNativeCaptureError(detail, ERROR, report)
