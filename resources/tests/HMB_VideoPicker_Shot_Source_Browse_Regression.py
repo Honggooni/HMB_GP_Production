@@ -127,7 +127,11 @@ def run(root: Path) -> None:
         with patch.object(picker, "_choose_maya_scene_file", return_value=str(second)) as dialog:
             browse(1)
             dialog.assert_called_once_with("", matches=matches)
-            node._schedule_scene_selection.assert_called_once_with(second.as_posix(), "widget native OS browser", workspaces[1])
+            # The selected file is resolved before scheduling, even when the
+            # dialog returned an 8.3 alias under the Windows runner's TEMP.
+            node._schedule_scene_selection.assert_called_once_with(
+                second.resolve(strict=True).as_posix(), "widget native OS browser", workspaces[1]
+            )
             node._schedule_scene_selection.reset_mock()
             def type_during_browse(*args, **kwargs):
                 state["picker_scene_owner_uuid"] = workspaces[0]

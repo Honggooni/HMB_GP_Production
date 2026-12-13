@@ -138,7 +138,9 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-multi-snapshot-") as tempora
     assert captured[0][1]["slot_assignments"] == viewing_a["slot_assignments"]
     context = node._create_operation_context("render_snapshot", str(scene), captured[0][1])
     assert context.picker_shot_uuid == workspace_a
-    assert Path(context.scene_path) == scene
+    # Operation paths expand Windows 8.3 TEMP aliases. Keep the click-time
+    # input untouched and require the canonical path of the existing A scene.
+    assert Path(context.scene_path) == scene.resolve(strict=True)
     published = picker._append_snapshot_history_record(viewing_b, {
         "snapshot_uid": "snapshot-from-a", "frame": 112.0,
         "path": str(scene.parent / "snapshot-from-a.png"), "created_at_ms": 1000,
