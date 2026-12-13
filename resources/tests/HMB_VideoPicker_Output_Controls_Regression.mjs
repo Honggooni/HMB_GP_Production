@@ -207,13 +207,15 @@ try {
     assert.deepEqual(await values(),initial);
     assert.equal(await track(),before);
   }
+  // Finish the last Space toggle before testing the DOM helper in isolation.
+  // Its deferred publication would repaint the real (idle) state over the test lock.
+  await page.waitForFunction(()=>!window.host.__hmbPickerPaintFirstState);
   await page.evaluate(()=>picker.hmbApplyPickerOutputChoicesToDom(host, {...initial,mask_enabled:false,depth_enabled:true}, true));
   assert.equal(await page.locator(".pass-choice input:disabled").count(),4);
   assert.deepEqual(await values(),[true,false,true,false]);
   await page.evaluate(()=>picker.hmbApplyPickerOutputChoicesToDom(host,initial,false));
   assert.deepEqual(await values(),initial);
   assert.equal(await page.locator(".pass-choice input:disabled").count(),0);
-  await page.waitForFunction(()=>!window.host.__hmbPickerPaintFirstState);
   const waitForSize = async (width,height) => {
     await page.waitForFunction(([w,h]) => {
       const state = window.changes.at(-1);
@@ -232,15 +234,26 @@ try {
   await waitForSize(1280,720);
   assert.ok(await custom.isHidden());
   const running = await page.evaluate(() => {
-    const last = window.host.__hmbPendingPickerState || window.host.__hmbAuthoritativePickerState || window.initial;
+    // Launch in the same browser turn as a toggle. The command must flush
+    // the pending edit and keep its lock after the backend acknowledges it.
+    host.querySelector("#motion-guide-toggle").click();
+    host.querySelector("#run-video").click();
+    const {__hmb_picker_command__: command, ...last} = window.changes.at(-1);
+    if (command?.action !== "run_video" || !command.payload.include_motion_guide
+        || !command.action_id || host.__hmbPickerPaintFirstState) {
+      throw new Error("Generate must submit the last output selection immediately");
+    }
     const value = {...window.initial, ...structuredClone(last), state_writer:"python", frontend_seen_revision:last.state_revision,
-      state_revision:last.state_revision+1, backend_ack_action_id:"test-ack", operation_kind:"run_video", operation_id:"example",
+      state_revision:last.state_revision+1, backend_ack_action_id:command.action_id, operation_kind:"run_video", operation_id:"example",
       operation_picker_shot_uuid:window.initial.active_picker_shot_uuid, status:"RUNNING", operation_started_at_ms:Date.now(),
       operation_finished_at_ms:0,operation_progress:{stage:"rendering_mask_frames",percent:42}};
     window.controller.update({value,onChange:v=>window.changes.push(v)});
     return value.operation_id;
   });
   await page.locator('[data-picker-progress-percent]').waitFor();
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  assert.equal(await page.locator(".pass-choice input:disabled").count(),4,
+    "The running operation must keep all four output options locked.");
   assert.equal(await page.locator("#run-video").getAttribute("data-picker-operation"),running);
   assert.equal(await page.locator("#run-video").getAttribute("data-picker-action"),"stop");
   assert.ok(await page.locator("#create-snapshot").isDisabled());
