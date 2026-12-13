@@ -424,14 +424,26 @@ class NativeEditorCoordinator(unittest.TestCase):
              '8e2db249dd42a2428e77e8521390f435b5401cd8510ee61e8996066c647b0c4a'),
             ('EDITOR_1330', 'da9a8c9423bd49063f0c6fadd0dfc5483eedfd9d2ed2d8cbe8400017052365e7',
              '365b0f77090e8112d1696bfc66996162bb3a0ffc91bc7835f1f08de41869bae9'),
+            ('EDITOR_1300', 'c71235a0557e28e9638dc560119026be038e9d1dadc433d2af2bd7d1efe09239',
+             'ddc6acad08fc2f4284eaba8b41b95536f353100b8ef67e7f252d182f5f56ee4a'),
+            ('EDITOR_1302', '4fabaaa5541ff52aa8596dbd76d796a1c08dbd133a1045d83130c9ac081dc986',
+             '87f632fd83eeb2ac115fcd7aa605f267c6dca56306384b873915b644af1e2be0'),
+            ('EDITOR_1303', 'b627d00959d56108167e155a40aea21b28aed6af115d48fbde7d2a07242eede1',
+             '90ab5e1464e69c2bda2907c84846fb53dd2154fd7a632c29b44fddd6d7f21fc0'),
+            ('EDITOR_1320', '79e53aa9d07cca95d01f9b072fa2e17c17d329014253a4c3a9d8095754071973',
+             '7ce9b8f826bef9c1890048fd24ad4bcb2a4974300843b7cace9e0819512380b0'),
+            ('EDITOR_1330', 'c76fc739e72da77f4efd968ad42aaf8d79b8384c11bc52cd541eb318d37e0614',
+             '81c88f16114020ef76519c6f92b5fd9c5294619adb7db20516308c8736905666'),
+            ('EDITOR_1350', 'a4bafb33be5b9b256a3e6460f5a8796a374b65b40249fbec06911eba7848a81e',
+             'b33c9da4aa14ce435b8f263659fa58cbc1b381c3678c829fe1f58341fe6d596c'),
         )
         current_entry_sha256 = {
-            'EDITOR_1300': 'c71235a0557e28e9638dc560119026be038e9d1dadc433d2af2bd7d1efe09239',
-            'EDITOR_1302': '4fabaaa5541ff52aa8596dbd76d796a1c08dbd133a1045d83130c9ac081dc986',
-            'EDITOR_1303': 'b627d00959d56108167e155a40aea21b28aed6af115d48fbde7d2a07242eede1',
-            'EDITOR_1320': '79e53aa9d07cca95d01f9b072fa2e17c17d329014253a4c3a9d8095754071973',
-            'EDITOR_1330': 'c76fc739e72da77f4efd968ad42aaf8d79b8384c11bc52cd541eb318d37e0614',
-            'EDITOR_1350': 'a4bafb33be5b9b256a3e6460f5a8796a374b65b40249fbec06911eba7848a81e',
+            'EDITOR_1300': 'd9beceaf8dbc81c1fd34b86e5ac0d281d4e88904f1fcf1011a5e141c15f335f0',
+            'EDITOR_1302': '79f58dac94a054c8523bd37b0c83087e50181c2f9e6d60f5dcb0a4b3fd197d4e',
+            'EDITOR_1303': 'dc33d95cd85ecdcf017e694c08430c64c406cae32169b9878b7b5c3c647a5f7c',
+            'EDITOR_1320': '93575f5f0fa36140bf3a12fed16abc9f93f7a0765e884404f24cf7ec9105bf0c',
+            'EDITOR_1330': '00d3edcb6618a52077030ee29c60c0f7432ceeb1af4cd3ff4e58f23002eb0190',
+            'EDITOR_1350': '77ced54f4c63ea97f27268cca85e7b16b6f7e5f167c6cbbc1e494fe20855e7a6',
         }
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())

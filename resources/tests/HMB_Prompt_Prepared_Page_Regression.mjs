@@ -30,7 +30,7 @@ for (const [name, probe] of [
   source = source.replace(declaration, `${declaration}\nif (globalThis.__pageProbe) { globalThis.__pageProbe.${name}++; ${name === 'normalize' ? 'globalThis.__pageStacks.push(new Error().stack);' : ''} }`);
 }
 for (const [name, declaration] of [
-  ['status', 'export function hmbApplyPromptShotRunState(container, channel, options = {}) {'],
+  ['status', 'export function hmbApplyPromptShotRunState(container, channel, options = {}, previousStatus = null) {'],
   ['disabled', 'function hmbApplyPromptDisabledFeedback(container, disabled) {'],
 ]) {
   assert.ok(source.includes(declaration));
@@ -615,7 +615,8 @@ try {
       await frames();
       const dashboard = visible.querySelector('.hmb-dashboard');
       const viewport = dashboard.querySelector('.center');
-      if (getComputedStyle(viewport).scrollbarWidth !== 'none' || getComputedStyle(viewport).scrollbarGutter !== 'auto') {
+      const viewportWidth = viewport.clientWidth;
+      if (getComputedStyle(viewport).scrollbarWidth !== 'thin' || getComputedStyle(viewport).scrollbarGutter !== 'stable') {
         throw Error(`The Prompt outer scrollbar can still change the layout width (${getComputedStyle(viewport).scrollbarWidth}, ${getComputedStyle(viewport).scrollbarGutter})`);
       }
       for (const height of [1580, 1350, 1600, 1400]) {
@@ -623,7 +624,7 @@ try {
           const observer = new ResizeObserver(() => {
             observer.disconnect();
             const available = widget.hmbPromptResponsiveAvailableHeight(visible);
-            if (visible.offsetHeight !== available || dashboard.offsetHeight !== available ||
+            if (viewport.clientWidth !== viewportWidth || visible.offsetHeight !== available || dashboard.offsetHeight !== available ||
                 visible.querySelector('.hmb-dashboard') !== dashboard) {
               reject(Error('A native resize left the visible Prompt behind for a frame'));
               return;

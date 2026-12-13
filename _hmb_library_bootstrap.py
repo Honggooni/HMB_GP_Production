@@ -242,6 +242,14 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("d9beceaf8dbc81c1fd34b86e5ac0d281d4e88904f1fcf1011a5e141c15f335f0",
+     "36d5fbd500f0d4159b07eb588142165f8a6f5eb2fbad77e6b3d45909304c8220"),  # 0.130.0
+    ("79f58dac94a054c8523bd37b0c83087e50181c2f9e6d60f5dcb0a4b3fd197d4e",
+     "c0b1c5e7c6771e32f3a0c3f5fb6ec5ba5d0cefbfa47cd87f5046a97515ed617e"),  # 0.130.2
+    ("dc33d95cd85ecdcf017e694c08430c64c406cae32169b9878b7b5c3c647a5f7c",
+     "aeced351c3963f0b1bd527366de30fc218eb5c87c3228f73cffa2537d83c508c"),  # 0.130.3
+    ("93575f5f0fa36140bf3a12fed16abc9f93f7a0765e884404f24cf7ec9105bf0c",
+     "c86b34d3815665e4d3c48a7ba84bf83eabaeaa5edcbc00a7bbf4067f1b74821f"),  # 0.132.0
     ("00d3edcb6618a52077030ee29c60c0f7432ceeb1af4cd3ff4e58f23002eb0190",
      "e0f59be1748750f1ce09ce2ffe6ae4d3c6c30e7df49145335506daebd970c52e"),  # 0.133.0
     ("77ced54f4c63ea97f27268cca85e7b16b6f7e5f167c6cbbc1e494fe20855e7a6",

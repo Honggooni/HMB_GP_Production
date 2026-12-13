@@ -220,12 +220,12 @@ assert.match(
 );
 assert.match(
   source,
-  /return HMB_PROMPT_SCOPED_STYLE_MARKUP \+ render\(state, false\);/,
+  /return HMB_PROMPT_SCOPED_STYLE_MARKUP \+ render\(state, false, deferredColorMarkup\);/,
   "Later full mounts must reuse the exact cached style bytes.",
 );
 assert.match(
   source,
-  /const dynamicMarkup = render\(state, false, colorMarkup\);[\s\S]*hmbPatchPromptDashboard\(container, dynamicMarkup, replaceEditor\)/,
+  /if \(!dashboardMounted \|\| !hmbPatchPromptDashboard\(container, render\(state, false, colorMarkup\), replaceEditor\)\) \{/,
   "Retained remounts must render and parse only dynamic dashboard markup.",
 );
 assert.doesNotMatch(

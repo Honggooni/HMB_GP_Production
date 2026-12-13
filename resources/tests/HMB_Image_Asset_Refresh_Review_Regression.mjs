@@ -321,6 +321,9 @@ if (playwright && fs.existsSync(executablePath)) {
       const bridge = {
         authorityProtocol: "hmb-imageasset-authority-scope-v2",
         widget_runtime_lease: window.serverView.widget_runtime_lease,
+        // Keep the node-scoped thumbnail transport. Without it the first
+        // thumbnail paint asks for the lease again, racing the refresh timer.
+        dispatch: request => window.bridgeRequests.push(request),
         get authoritySnapshot() {
           return { canonical_node_name: node.dataset.id, canonical_scope: window.widget.hmbImageAssetAuthorityScope(window.serverView) };
         },

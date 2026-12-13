@@ -495,7 +495,9 @@ assert.match(selectedCardMarkup, /class="slot"[\s\S]*?data-remove-selected[\s\S]
 assert.doesNotMatch(selectedCardMarkup, /data-move=|move_left|move_right|>‹<|>›</, "The retired one-step arrow controls must not remain in selected-card markup.");
 assert.doesNotMatch(selectedCardMarkup, /drag-handle|selected-copy/, "Compact selected cards must not render drag hints or metadata text.");
 assert.match(assetSource, /hmbToggleImageAssetShotAsset\(state, shotUuid, key, asset\),\s*paintActiveShotSelection/, "Selected-card X must remove only this Shot membership, preserve the shared source, and patch the mounted tray without rebuilding the catalog.");
-assert.match(assetSource, /const commitShotMutation = \(mutate, paint = null\) => \{[\s\S]*?baseRouting[\s\S]*?baseSelection[\s\S]*?baseLatestLocalUiEditRevision[\s\S]*?cloneImageAssetShotRouting\(baseRouting\)[\s\S]*?hmbRestoreImageAssetSelectionSnapshot[\s\S]*?__hmbImageAssetLatestLocalUiEditRevision = baseLatestLocalUiEditRevision[\s\S]*?suppressMatchingEcho: true/, "Every Shot structure action must suppress its exact echo and restore the prior Shot/membership/revision authority if the newest publication fails.");
+const shotMutation = assetSource.match(/const commitShotMutation = [\s\S]*?\r?\n  \};/)?.[0] || "";
+assert.match(shotMutation, /activeShotOnly = false[\s\S]*?const needsSelectionBase = !activeShotOnly[\s\S]*?const baseSelection = needsSelectionBase \? hmbImageAssetSelectionSnapshot\(state\)[\s\S]*?const baseRouting = startsBurst\s*\? cloneImageAssetShotRouting\(state\.shot_routing\)[\s\S]*?const baseLatestLocalUiEditRevision = startsBurst\s*\? container\.__hmbImageAssetLatestLocalUiEditRevision/, "Structural Shot edits must capture membership, routing and revision before the first mutation of a burst.");
+assert.match(shotMutation, /hmbScheduleImageAssetSelectionCommit\(container,[\s\S]*?emit\(props, publishedState, container,[\s\S]*?if \(rollbackState\)[\s\S]*?remount\(rollbackState\)[\s\S]*?else if \(imageAssetAuthorityStamp\(state\) === baseAuthority\)[\s\S]*?state\.shot_routing = cloneImageAssetShotRouting\(baseRouting\)[\s\S]*?hmbRestoreImageAssetSelectionSnapshot\(state, baseSelection\)[\s\S]*?__hmbImageAssetLatestLocalUiEditRevision =\s*baseLatestLocalUiEditRevision[\s\S]*?suppressMatchingEcho: true/, "Every Shot structure action must suppress its exact echo and restore the prior Shot/membership/revision authority if the newest publication fails.");
 assert.match(assetSource, /이 외부 이미지를 IMAGE_IMPORT_IN에서 연결 해제합니다\./, "The external X connection explanation must be available in Korean too.");
 assert.match(assetSource, /\.selected-card\{flex-basis:120px;width:120px;height:118px;grid-template-rows:23px minmax\(0,1fr\)\}/, "Selected cards must match the confirmed 120x118 blue-box footprint.");
 assert.match(assetSource, /\.selected-actions\{[^}]*display:flex;[^}]*margin-left:auto/, "The selected-card delete control must remain aligned inside the compact header after arrows are removed.");
@@ -1853,7 +1855,7 @@ assert.match(
 );
 assert.match(
   videoSource,
-  /schedulePickerFit\(true, true\);\s*container\.__hmbVideoPickerControllerUpdate/,
+  /schedulePickerFit\(true, true\);\s*let renderedPickerReceipt = null;\s*container\.__hmbVideoPickerControllerUpdate/,
   "The factory must use the shared fit frame for the bounded settled post-mount reconciliation.",
 );
 assert.doesNotMatch(videoSource, /element\.style\.setProperty\("flex", `0 0 \$\{height\}px`, "important"\)/);
@@ -1866,7 +1868,7 @@ assert.doesNotMatch(
   "Automatic fit may observe Picker-owned inner stacks only; host geometry must not feed React updates back into HMB.",
 );
 assert.match(videoSource, /export function hmbApplyVideoPickerExpandedGeometryFloor/);
-assert.match(videoSource, /const HMB_EXPANDED_NODE_MIN_WIDTH = 1400;/);
+assert.match(videoSource, /const HMB_EXPANDED_NODE_MIN_WIDTH = HMB_DEFAULT_NODE_WIDTH;/, "The expanded Picker width must stay at or above its 1600px starting width.");
 assert.match(videoSource, /const HMB_EXPANDED_NODE_MIN_HEIGHT = HMB_DEFAULT_NODE_HEIGHT;/);
 assert.match(videoSource, /hmbCollapseNativeMayaLayoutRows\(container, hosts\)/);
 assert.doesNotMatch(videoSource, /transition-property:height,flex-basis/);

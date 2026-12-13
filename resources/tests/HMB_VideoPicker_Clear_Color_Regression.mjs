@@ -75,14 +75,19 @@ let live = state, locked = false;
 const order = [];
 const handler = new Function("currentWidgetState", "pickerLocalInteractionLocked", "hmbPickerClearOutlinerColor",
   "hmbPatchPickerOutlinerFeedback", "hmbApplyPickerPaletteSelectionToDom", "schedulePickerStatePublicationAfterPaint", "container", "tr", "hmbRememberPickerOutlinerDraft",
-  handlerText + "\nreturn clearOutlinerColor;")(
+  "syncMaskCopy", handlerText + "\nreturn clearOutlinerColor;")(
   () => live, () => locked, picker.hmbPickerClearOutlinerColor,
   (_container, next) => { order.push("paint"); assert.equal(next.selected_color, ""); return true; },
   () => order.push("palette"), next => { order.push("publish"); live = next; }, {}, tr, picker.hmbRememberPickerOutlinerDraft,
+  (next, options) => {
+    assert.equal(next.selected_color, "");
+    assert.deepEqual(options, { edited: true });
+    order.push("mask-copy");
+  },
 );
 locked = true; handler("|A"); assert.deepEqual(order, []);
-locked = false; handler("|A"); assert.deepEqual(order, ["paint", "palette", "publish"]);
-handler("|A"); assert.equal(order.length, 3);
+locked = false; handler("|A"); assert.deepEqual(order, ["paint", "palette", "mask-copy", "publish"]);
+handler("|A"); assert.equal(order.length, 4);
 assert.deepEqual(live.videos, state.videos);
 
 const delegation = source.slice(source.indexOf('on(outlinerScroll, "click",'), source.indexOf('on(outlinerScroll, "keydown",'));

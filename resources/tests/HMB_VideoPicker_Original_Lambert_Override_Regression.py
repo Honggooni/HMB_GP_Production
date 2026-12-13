@@ -437,7 +437,7 @@ def original_connections(fake: FakeMaterialCmds) -> dict[str, str]:
 
 # The fake Maya foundation above is retained for portable SG-membership tests.
 # No old per-material/color/alpha/renderer-fallback expectations remain.
-PROFILE = "maya-midgray-solid-studio-v5-eye-color-correct"
+PROFILE = "maya-midgray-solid-studio-v9-set-viewport"
 assert runner.ORIGINAL_MATERIAL_OVERRIDE_PROFILE == PROFILE
 
 
@@ -1482,6 +1482,7 @@ for field, value in (
     ("profile", "maya-midgray-solid-studio-v1"),
     ("profile", "maya-midgray-solid-studio-v2"),
     ("profile", "maya-midgray-solid-studio-v3"),
+    ("profile", "maya-midgray-solid-studio-v5-eye-color-correct"),
     ("requested", False), ("status", "applied"), ("restore_ok", False),
     ("base_color", [0.4, 0.5, 0.5]), ("diffuse", 0.9),
     ("fill_color", [0.0, 0.0, 0.0]), ("soft_shading_verified", False),
