@@ -11331,6 +11331,69 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             "continue the resolved subject and camera motion and source timing."
         )
 
+    @staticmethod
+    def _surface_2d_direction(record: dict, params: dict) -> str:
+        """Address only the checked sheets from this ticket, in original shot numbering."""
+        selected = record.get("surface_2d")
+        if not selected:
+            return ""
+        sources = {row["shot_reference"]: row for row in params["_hmb_shot_image_sources"]}
+        video_routes = {row["shot_reference"]: row["provider_reference"]
+                        for row in params.get("_hmb_analysis_media_bindings") or ()}
+        analysis_videos = {row["shot_reference"] for row in params.get("_hmb_analysis_video_references") or ()}
+        ko = record.get("surface_2d_language") == "ko"
+        scopes = []
+        for item in selected:
+            token = item["image"]
+            source = sources.get(token)
+            if not source or source["analysis_excluded"] or not source["provider_reference"]:
+                continue
+            if item["source_uid"] and item["source_uid"] != source["source_uid"]:
+                raise _AgentResultUnavailable("The selected 2D mouth sheet changed. No render was submitted.")
+            intervals = []
+            for binding in item["ranges"]:
+                video = binding["video"]
+                provider = video_routes.get(video, video)
+                if (video in analysis_videos or not provider or not re.fullmatch(r"@video[1-9][0-9]*", provider)
+                        or int(provider[6:]) > len(params["video_references"])):
+                    continue
+                segments = [f'{s["start_frame"]}–{s["end_frame"]}' for s in binding["segments"] or ()
+                            if type(s.get("start_frame")) is int and type(s.get("end_frame")) is int]
+                marker = binding.get("marker_color") or ""
+                color = f" {marker}" if re.fullmatch(r"[\w #./-]{1,48}", marker) else ""
+                frames = "원본 프레임" if ko else "source frames"
+                if segments or color:
+                    intervals.append(video + color + (f" {frames} {', '.join(segments)}" if segments else ""))
+            if item["ranges"] and not intervals:
+                continue  # A withheld reference cannot expand a range to the entire Shot.
+            scopes.append(token + (" (" + ", ".join(intervals) + ")" if intervals else ""))
+        if not scopes:
+            return ""
+        targets = ", ".join(scopes)
+        if ko:
+            return (
+                f"{targets}에 배정된 캐릭터의 해당 구간에서 입에만 적용한다. "
+                "입을 크게 벌려도 얼굴 표면은 매끈하게 이어진다. 입은 얼굴 곡면에 그린 평면 2D 그래픽으로, "
+                "시트의 얇은 윤곽선과 단색 면의 모양만 바꿔 표정과 립싱크를 유지한다. "
+                "보이는 치아, 혀, 어두운 안쪽도 같은 면의 그림이다. 클로즈업과 옆모습에서도 "
+                "입의 깊이, 돌출, 테두리 반사광과 안쪽 그림자는 없다. 얼굴의 원근과 조명은 그대로 따른다."
+            )
+        return (
+            f"Apply this only to the mouths of the characters assigned to {targets} during their assigned intervals. "
+            "Keep the curved face smooth and unbroken even with the mouth wide open. Animate a flat 2D drawing "
+            "on the face by reshaping the sheet's thin outline and solid fills in sync with the performance. "
+            "Any visible teeth, tongue and dark interior are coplanar ink shapes. Zero recess, extrusion, "
+            "rim highlight or inner shadow, even in close-up and profile. Follow the face's perspective and light."
+        )
+
+    @classmethod
+    def _compose_shot_render_prompt(cls, params: dict[str, Any]) -> str:
+        prompt = cls._compose_finish_look_prompt(params.get("prompt"), params.get("_hmb_finish_look_out"))
+        if (params.get("_hmb_generation_mode") == "shot" and params.get("_hmb_surface_2d")
+                and not params.get("resume_generation_id") and params.get("draft_action") != DRAFT_ACTION_FINAL):
+            prompt += "\n\n" + params["_hmb_surface_2d"]
+        return prompt
+
     def _hmb_agent_generation_settings(self) -> dict[str, Any]:
         """Read this Shot's execution settings without changing graph or controls.
 
@@ -11442,6 +11505,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             # Only has no exact Shot finishing source. Discard a previous
             # bound-Shot transient sidecar without touching authored text.
             resolved["_hmb_finish_look_out"] = ""
+            resolved.pop("_hmb_surface_2d", None)
             # Only keeps its manually authored Reference Audio list. It never
             # inherits a previously selected Shot's transient Sound contract.
             for key in ("_hmb_sound_snapshot", "_hmb_sound_tracks", "_hmb_sound_provenance", "_hmb_sound_reference_bindings"):
@@ -11722,6 +11786,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # Finish Look sidecar is composed only at Broker payload construction,
         # after the upstream Agent has published its final text.
         resolved["_hmb_finish_look_out"] = finish_look_out
+        resolved.pop("_hmb_surface_2d", None)
         resolved[TASK_PARAMETER] = TASK_REFERENCE_TO_VIDEO
         if "duration" in resolved:
             resolved["duration"] = _bound_shot_duration(model_id, params.get(TASK_PARAMETER), resolved["duration"])
@@ -11753,6 +11818,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             media_bindings.extend(audio_bindings)
         if media_bindings:
             resolved["_hmb_analysis_media_bindings"] = media_bindings
+        managed = getattr(self, "_hmb_managed_agent_request", None)
+        if (isinstance(managed, dict) and not params.get("resume_generation_id")
+                and params.get("draft_action") != DRAFT_ACTION_FINAL
+                and all(managed.get(k) == subscription[k] for k in ("channel_uuid", "shot_uuid"))):
+            direction = HMBSeedanceGeneration._surface_2d_direction(managed["record"], resolved)
+            if direction:
+                resolved["_hmb_surface_2d"] = direction
         if len(audio) > audio_limit:
             raise ValueError(f"Selected Shot contains {len(audio)} reference audio tracks; {model_name} accepts at most {audio_limit}. No request was submitted.")
         if audio:
@@ -16249,10 +16321,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     @classmethod
     def _seedance_submission_prompt(cls, params: dict[str, Any]) -> str:
-        submitted_prompt = cls._compose_finish_look_prompt(
-            params.get("prompt"),
-            params.get("_hmb_finish_look_out"),
-        )
+        submitted_prompt = cls._compose_shot_render_prompt(params)
         if params.get("_hmb_generation_mode") == "shot" and params.get("_hmb_analysis_media_bindings"):
             submitted_prompt += ("\n\nHMB SHOT REFERENCE BINDINGS (READ-ONLY SOURCE DATA):\n"
                 + json.dumps(params["_hmb_analysis_media_bindings"], ensure_ascii=False, separators=(",", ":"))

@@ -361,7 +361,7 @@ class KlingGenerationMixin:
         if params[cls._task_parameter] == cls._video_editing_task and not videos:
             raise ValueError("Kling 4.0 Video Editing에는 첫 번째 편집 영상이 필요합니다.")
         first, last = params.get("first_frame"), params.get("last_frame")
-        prompt = cls._compose_finish_look_prompt(params.get("prompt"), params.get("_hmb_finish_look_out"))
+        prompt = cls._compose_shot_render_prompt(params)
         bindings = {
             row["shot_reference"]: row["provider_reference"]
             for row in params.get("_hmb_analysis_media_bindings", ())

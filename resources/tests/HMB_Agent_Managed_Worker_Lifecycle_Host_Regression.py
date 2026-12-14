@@ -44,6 +44,7 @@ class PromptDocuments:
         self.owner = owner
         self.order = []
         self.directions = {}
+        self.shot_images = {}
 
     def _hmb_prompt_shot_view(self, *, channel_uuid, shot_uuid):
         from HMBPromptLibrary import HMBPromptLibrary
@@ -65,6 +66,9 @@ class PromptDocuments:
             line = f"\n@image{number} = {name}"
             visible += line
             machine += line
+        if images := self.shot_images.get(shot_uuid):
+            from HMBPromptLibrary import _build_data_only_prompt_package
+            machine = _build_data_only_prompt_package(dict(images=images, text={"SCENE_CONTEXT": visible}))
         return dict(schema="hmb-prompt-shot-document", version=1,
             subscription={**subscription(row), "participant_kind": "prompt"},
             visible_prompt=visible, machine_prompt=machine,
@@ -275,11 +279,13 @@ async def exercise_workers(engine, out):
         video_path.write_bytes(b"stable video source")
         doc["image_media"] = [str(media_path)]
         doc["video_media"] = [str(video_path)]
+        from _hmb_analysis_delivery import cached_file_sha256
+        assert cached_file_sha256(media_path) == hashlib.sha256(b"ABC").hexdigest()
         slot = owner._hmb_shot_slots[active]
         with mock.patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as reads:
             original_digest = owner._hmb_model_input_digest(doc, slot, {}, [])
             assert original_digest
-            reads.reset_mock()
+            reads.assert_not_called()
             assert owner._hmb_model_input_digest(doc, slot, {}, []) == original_digest
             render_settings = {"sources": [{"generator": "G", "generate_audio": False}]}
             audio_doc = dict(doc, generation_context=render_settings)
@@ -294,13 +300,15 @@ async def exercise_workers(engine, out):
             stat = media_path.stat()
             media_path.write_bytes(b"DEF")
             os.utime(media_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            changed_digest = owner._hmb_model_input_digest(doc, slot, {}, [])
+            # Analysis checks media bytes. The managed Agent consumes the
+            # paired Prompt and analysis results, even when paths are present.
+            assert owner._hmb_model_input_digest(doc, slot, {}, []) == original_digest
+            changed_digest = owner._hmb_model_input_digest(doc, slot, {"edited_result": "changed"}, [])
             assert changed_digest and changed_digest != original_digest
+            reads.assert_not_called()
+            assert cached_file_sha256(media_path) == hashlib.sha256(b"DEF").hexdigest()
             assert [Path(call.args[0].name) for call in reads.call_args_list] == [media_path]
-            reads.reset_mock()
-            assert owner._hmb_model_input_digest(doc, slot, {"edited_result": "changed"}, []) != changed_digest
-            assert not reads.called, "Changing an analysis result reread unchanged media"
-        harness.record("only_changed_source_body_is_read_on_subsequent_agent_checks", paid_calls=0)
+        harness.record("analysis_detects_replaced_bytes_and_changed_results_invalidate_agent_reuse", paid_calls=0)
         harness.record("unchanged_verified_agent_reuse_has_private_tickets_and_changed_inputs_run_again", paid_calls=0)
         saved_store = deepcopy(owner._native_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER, {}))
         prior_order = list(source.order)
@@ -343,7 +351,24 @@ async def exercise_workers(engine, out):
             reopened._hmb_shot_results[active] = altered
             updated = await run(reopened, reopened_source, row, targets[0])
             assert inference.call_count == 1 and "reused_from_run_id" not in updated["result"]
-        harness.record("reopen_rechecks_local_receipt_input_media_run_text_policy_and_observation", paid_calls=0)
+        harness.record("reopen_rechecks_local_receipt_analysis_run_text_policy_and_observation", paid_calls=0)
+
+        owner, source = new_manager("surface-2d")
+        source.shot_images[row["shot_uuid"]] = [dict(present=True, label="Hero", asset_source_uid="hero",
+            image_main_type="Character", image_sub_type="Full Appearance", surface_2d=True)]
+        gates[row["shot_uuid"]].set()
+        with mock.patch.object(native_module, "run_agent", wraps=model_run) as inference:
+            fresh = await run(owner, source, row, targets[0])
+            reused = await run(owner, source, row, targets[0])
+            inference.assert_called_once()
+            assert reused["result"]["reused_from_run_id"] == fresh["result"]["run_id"]
+            for record in (fresh, reused):
+                ticket = owner._hmb_agent_shot_result(**scope, generator=targets[0], run_id=record["result"]["run_id"])
+                assert ticket == record and ticket["text"] == "Exact native output " + row["shot_uuid"]
+                assert isinstance(ticket["surface_2d"], list)
+                assert [(item["image"], item["source_uid"]) for item in ticket["surface_2d"]] == [("@image1", "hero")]
+        harness.record("surface_2d_survives_fresh_and_reused_tickets_without_modifying_native_text", paid_calls=0)
+
         native_calls.clear()
         owner, source = new_manager(1)
         targets = [SimpleNamespace(_hmb_node_deleted=False, is_cancellation_requested=False) for _ in harness.SHOTS]

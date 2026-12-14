@@ -583,6 +583,34 @@ try{
  assert.deepEqual(shotLock,['로동중... 수정불가',true,true,false,false,false,false,
    '로동중... 수정불가',true,false,true,false,true,checked,checked,'none',['none','none','block','block'],true,true,true,
    true,false,false,true]);
+ // Reopening a saved workflow can preserve both IDs while its publisher and
+ // status clock change. A late receipt must never lock or unlock that copy.
+ const switchedLocks=await page.evaluate(async()=>{
+   const base=structuredClone(latest),copy=structuredClone(base);
+   copy.image_asset.shot_catalog_routing.publisher_instance_uuid='44444444-4444-4444-8444-444444444444';
+   const {channel_uuid,shot_uuid}=base.shot;
+   const options=(revision,locked)=>({shot_status_revision:revision,
+     shot_edit_locks:locked?[{channel_uuid,shot_uuid}]:[],completed_prompt_shots:[]});
+   const host=document.createElement('div');document.body.append(host);
+   const mounted=widget.default(host,{...props(base),ui_options:options(35,true)});
+   const send=(document,revision,locked)=>mounted.update({...props(document),
+     value:JSON.stringify({schema:'hmb-prompt-shot-status',status:options(revision,locked),document})});
+   const settle=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+   const read=()=>[Boolean(host.querySelector('.prompt-shot-lock')),host.querySelector('.prompt-shot-content textarea')?.inert];
+   try{
+     const seen=[read()];
+     mounted.update({...props(copy),ui_options:options(19,false)});
+     await settle();seen.push(read());
+     send(base,39,true);seen.push(read());
+     send(copy,20,true);send(base,40,false);send(copy,19,false);seen.push(read());
+     send(copy,21,false);seen.push(read());
+     mounted.update({...props(base),ui_options:options(1,false)});
+     send(base,2,true);await settle();seen.push(read());
+     send(base,3,false);seen.push(read());
+     return seen;
+   }finally{mounted.cleanup();host.remove();}
+ });
+ assert.deepEqual(switchedLocks,[true,false,false,true,false,true,false].map(value=>[value,value]));
  assert.equal(external,0);assert.deepEqual(failures,[]);
  console.log('HMB Prompt Asset selection lifecycle: PASS (same UUID add/remove/reorder, five documents, Korean draft/caret, disconnected X and fresh 0-1-3 selections; 7-to-8 full editor, edit before ACK, reordered UID, cancellation and shot-switch isolation; external0)');
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}

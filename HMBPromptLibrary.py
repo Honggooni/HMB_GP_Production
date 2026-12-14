@@ -10096,12 +10096,14 @@ def _surface_2d_instruction(item: Dict[str, Any]) -> str:
     target_scope = f"Target {json.dumps(target, ensure_ascii=False)}" if target else "its assigned character"
     return (
         f"User-selected 2DSurface for {image_token}, {target_scope}, within this image connection's active range: "
-        "apply a surface-conforming graphic mouth only. Preserve the approved mouth's graphic contours, "
-        "color relationships, and stylized tooth and tongue shapes. Keep it naturally registered to the "
+        "apply a surface-conforming graphic mouth only. Explicitly carry this choice into the final direction. "
+        "The face panel stays smooth and continuous even with the mouth wide open. Animate a thin drawn "
+        "outline and flat color patches for the mouth, including any visible teeth and tongue, at exactly "
+        "the same depth as the face. Preserve the sheet's shapes and colors. Keep them registered to the "
         "curved 3D facial surface, following its perspective, orientation, occlusion, and shared "
         "scene-lighting response, not a detached or independently lit flat sticker. Do not reinterpret "
-        "it as a volumetric opening or add recessed oral depth, extruded lips, volumetric teeth or tongue, "
-        "or new internal shading that implies a 3D cavity. Lighting may follow the existing facial "
+        "it as a volumetric opening or add recessed oral depth, extruded lips, a bright bevel, a dark "
+        "inner shadow or edge highlights, even in close-up or profile. Lighting may follow the existing facial "
         "surface without creating new mouth geometry. Animate the graphic mouth shapes according to "
         "the assigned performance and lip-sync authority; do not freeze the mouth or change protected "
         "motion, timing, or camera. Keep the rest of the character's approved design, geometry, and "
@@ -11789,7 +11791,7 @@ class HMBPromptLibrary(DataNode):
             options.pop("media_preview_sources", None)
         element.ui_options = options
 
-    def _hmb_shot_edit_locks_changed(self) -> None:
+    def _hmb_shot_edit_locks_changed(self, *, restoring: bool = False) -> None:
         """Editor presentation only. Runtime locks never enter saved Shot documents."""
         from _hmb_shot_routing import publish_source_widget_view, shot_edit_locks
         element = _get_parameter_obj(self, WIDGET_PARAMETER_NAME)
@@ -11799,8 +11801,15 @@ class HMBPromptLibrary(DataNode):
         options = dict((getter() if callable(getter) else element.ui_options) or {})
         values = {"shot_edit_locks": shot_edit_locks(self),
                   "completed_prompt_shots": sorted(getattr(self, "_hmb_completed_prompt_shots", ()))}
-        if any(options.get(key, []) != value for key, value in values.items()):
-            values["shot_status_revision"] = max(0, _strict_int(options.get("shot_status_revision")) or 0) + 1
+        # A saved editor can replay its old ui_options after this instance
+        # already sent a lock. Reassert the registered flow's state once, above
+        # both revisions, even when the replay itself contains an empty list.
+        saved = max(0, _strict_int(options.get("shot_status_revision")) or 0)
+        live = getattr(self, "_hmb_shot_status_revision", 0)
+        if (saved < live or (restoring and saved > live)
+                or any(options.get(key, []) != value for key, value in values.items())):
+            values["shot_status_revision"] = max(saved, live) + 1
+            self._hmb_shot_status_revision = values["shot_status_revision"]
             element.ui_options = {**options, **values}
             # The pinned editor updates mounted widgets on value changes, but a
             # ui_options-only transition does not reach their update callback.
@@ -14436,7 +14445,7 @@ class HMBPromptLibrary(DataNode):
     def _hmb_post_hydration_state_restore(self) -> None:
         self._flush_initial_prompt_hydration()
         self._hmb_refresh_media_preview_sources()
-        self._hmb_shot_edit_locks_changed()
+        self._hmb_shot_edit_locks_changed(restoring=True)
 
     def _flush_initial_prompt_hydration(self) -> bool:
         with self._hmb_sync_lock:

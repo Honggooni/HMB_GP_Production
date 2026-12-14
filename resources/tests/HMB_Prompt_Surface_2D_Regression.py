@@ -50,6 +50,20 @@ def job(state):
 
 
 class Surface2DTests(unittest.TestCase):
+    def test_timed_and_full_length_bindings_on_the_same_sheet(self):
+        machine = prompt._build_data_only_prompt_package(state_for([character(enabled=True), character("other")]))
+        job_data, _ = agent._paired_prompt_directions(machine)
+        segments = [{"start_frame": 0, "end_frame": 8}]
+        job_data["frame_ranges"] = [dict(image="@image1", video="@video1", marker_color="Red",
+                                         enabled=True, segments=segments)]
+        job_data["images"][0]["bindings"].append(dict(video="@video1", marker_color="Video-wide"))
+        lines = machine.split("\n")
+        lines[lines.index("HMB JOB DATA (JSON):") + 1] = json.dumps(job_data)
+        selected = agent._shot_surface_2d_selections("\n".join(lines))
+        self.assertEqual([s["image"] for s in selected], ["@image1"])
+        self.assertEqual([(r["video"], r["marker_color"], r["segments"]) for r in selected[0]["ranges"]],
+                         [("@video1", "Red", segments), ("@video2", "Green", []), ("@video3", "Blue", [])])
+
     def test_default_off_is_not_a_3d_instruction(self):
         implicit = character()
         del implicit["surface_2d"]

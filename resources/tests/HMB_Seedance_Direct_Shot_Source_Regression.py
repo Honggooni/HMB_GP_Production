@@ -1616,9 +1616,11 @@ stale_only_params = {
     **authored_only,
     "prompt": authored_prompt,
     "_hmb_finish_look_out": retired_instruction,
+    "_hmb_surface_2d": "Previous Shot's 2D mouth",
 }
 stale_only = transition._resolve_exact_shot_generation_inputs(stale_only_params)
 assert stale_only["_hmb_finish_look_out"] == ""
+assert "_hmb_surface_2d" not in stale_only
 assert stale_only["prompt"] == authored_prompt
 assert stale_only_params["_hmb_finish_look_out"] == retired_instruction
 
@@ -2028,6 +2030,44 @@ assert results_only["_hmb_sound_tracks"] == ordinary_sound_tracks
 assert all(row["provider_reference"] is None or row["shot_reference"] in {"@image2", "@video2"}
     for row in results_only["_hmb_analysis_media_bindings"])
 assert mixed_analysis_node._managed_agent_input_fingerprint(results_only) != mixed_analysis_node._managed_agent_input_fingerprint(all_media)
+
+# The native text omits the mouth choice. Only the selected, delivered sheet
+# gets the direction, scoped to its own source frames after Analysis filtering.
+mouth_node = generator(analysis_image_source, analysis_video_source, agent_source=analysis_agent)
+mouth_node._hmb_preflight_kind = mixed_analysis_node._hmb_preflight_kind
+mouth_rows = [
+    dict(image="@image1", source_uid="image-b", ranges=[]),
+    dict(image="@image2", source_uid="image-a", ranges=[
+        dict(video="@video1", marker_color="Blue", segments=[dict(start_frame=7, end_frame=8)]),
+        dict(video="@video2", marker_color="Red", segments=[
+            dict(start_frame=0, end_frame=3), dict(start_frame=10, end_frame=12)]),
+    ]),
+]
+# An Analysis-only range cannot become an unrestricted mouth instruction,
+# even if the original video was delivered for analysis.
+analysis_range_only = dict(mouth_rows[1], ranges=mouth_rows[1]["ranges"][:1])
+for routed in (all_media, results_only):
+    assert not mouth_node._surface_2d_direction({"surface_2d": [analysis_range_only]}, routed)
+    assert not mouth_node._surface_2d_direction({"surface_2d": [mouth_rows[0]]}, routed)
+    direction = mouth_node._surface_2d_direction({"surface_2d": mouth_rows}, routed)
+    assert "@video2 Red" in direction and "@video1" not in direction
+
+for language, frames, cue in (("ko", "원본 프레임", "평면 2D"), ("en", "source frames", "flat 2D")):
+    mouth_node._hmb_managed_agent_request = dict(channel_uuid=CHANNEL, shot_uuid=SHOT,
+        record=dict(surface_2d=mouth_rows, surface_2d_language=language, text=authored_prompt))
+    for model in (target.SEEDANCE_2_5_MODEL_ID, target.KLING_4_MODEL_ID):
+        params = dict(valid_params(prompt=authored_prompt), model_id=model)
+        selected = mouth_node._resolve_exact_shot_generation_inputs(params)
+        if model == target.KLING_4_MODEL_ID:
+            sent = target.prepare_kling_request(selected, private_destination=False)["prompt"]
+            pair = "@image_1 (@video_1"
+        else:
+            sent = mouth_node._build_broker_payload(selected)["prompt"].split("HMB SHOT REFERENCE BINDINGS")[0]
+            pair = "@image2 (@video2"
+        assert params["prompt"] == selected["prompt"] == authored_prompt
+        assert sent.startswith(authored_prompt) and sent.count(cue) == 1
+        assert f"{pair} Red {frames} 0–3, 10–12)" in sent
+        assert sent.count("@image") == sent.count("@video") == 1 and "Blue" not in sent
 
 # An explicitly omitted Analysis-only audio source allows text-only input.
 # An ordinary empty 2.5 reference task still requires reference media.

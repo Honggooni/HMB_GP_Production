@@ -99,6 +99,7 @@ _AGENT_V93_LANGUAGE_CONTRACTS = (
     "2d28c4b7adfc5243f661ae65fee12b907c0d054945c74ba5c9095646a6fe437f",
     "1939f0f69ad26ff6a66e7b6e6f43c0f6a09c985cba903aa482ddf9361d6773f8",
     "ecf55143213e8577c08ba8e059a0d50fac9bb26aff293540615bc1a3fb8fd8fa",
+    "6148c834e6c5f087dc93aefc3adf1758b9100cab281e1424a8c77a6cb9264d11",
 )
 # Exact signed lines and the zero-based language mentions that direct final prose.
 # Other mentions describe authored Korean source material and must stay intact.
@@ -1521,6 +1522,42 @@ def _paired_prompt_directions(machine: str) -> tuple[dict, dict]:
     return job, fields
 
 
+def _shot_surface_2d_selections(machine: str) -> list[dict]:
+    """Keep the user's per-image selection on the same ticket as the native result."""
+    if not isinstance(machine, str) or '"surface_2d"' not in machine:
+        return []
+    job, _ = _paired_prompt_directions(machine)
+    selections = []
+    for row in job.get("images") or ():
+        if (not isinstance(row, dict) or row.get("surface_2d") is not True
+                or row.get("image_main_type") != "Character" or row.get("image_sub_type") == "Analysis"):
+            continue
+        image = row.get("image")
+        if not isinstance(image, str) or not re.fullmatch(r"@image[1-9][0-9]*", image):
+            continue
+        identity = row.get("identity")
+        # Only transport source addresses. Free-form instructions and the full
+        # paired document do not belong in a saved Generator receipt.
+        ranges = [
+            {k: binding.get(k) for k in ("video", "marker_color", "segments")}
+            for binding in job.get("frame_ranges") or ()
+            if isinstance(binding, dict) and binding.get("image") == image and binding.get("enabled") is True
+        ]
+        # One sheet may have timed and full-length bindings at once. A
+        # video-wide or matching range must not be widened by its own label.
+        for binding in row.get("bindings") or ():
+            if not isinstance(binding, dict) or not binding.get("marker_color"):
+                continue
+            video, marker = binding.get("video"), binding["marker_color"]
+            if any(r["video"] == video and (r["marker_color"] in ("", None, "Video-wide", marker)
+                                            or marker == "Video-wide") for r in ranges):
+                continue
+            ranges.append({"video": video, "marker_color": marker, "segments": []})
+        selections.append({"image": image, "source_uid": identity.get("source_uid", "") if isinstance(identity, dict) else "",
+                           "ranges": ranges})
+    return selections
+
+
 def _agent_generator_model(settings: dict, generator: Any) -> str:
     model = settings.get("common", {}).get("model_id", "")
     name = getattr(generator, "name", None)
@@ -1542,7 +1579,7 @@ def _with_shot_field_sources(prompt: str, machine: str, *, generator_model: str 
         "what a selected analysis reports and what is visible in supplied media. Do not describe unseen details."
     ]
     areas = (
-        ("PROJECT_STYLE_LOOK", "Colour and look", "Describe the project's applicable rendering qualities. Match assigned appearance sheets and retain the original lighting for unspecified details."),
+        ("PROJECT_STYLE_LOOK", "Colour and look", "Describe the project's applicable rendering qualities. Match assigned appearance sheets and keep the approved lighting of this shot for unspecified details, including natural responses to movement and contact."),
         ("SCENE_CONTEXT", "Staging and camera", "Preserve the original blocking, framing, camera movement and timing wherever the shot gives those cues."),
         ("EMOTION_INTENT", "Acting and emotion", "Carry the original performance and expression through the remaining beats without inventing a new emotion."),
         ("VIDEO_VFX", "Effects", "Keep established effects and execute effects assigned in any field or selected visual reference, within their specified timing. Sound-effect playback alone adds no visual effect."),
@@ -3675,6 +3712,7 @@ class HMBAgentLibrary(_BaseAgent):
                                                       originals=received_originals, receipt=analysis_receipt):
                     raise RuntimeError("The selected Shot analysis changed while the Agent received it.")
                 self._hmb_ack_received_prompt_document(prompt_owner, subscription, document, received_prompt=received)
+            surfaces = _shot_surface_2d_selections(document.get("machine_prompt"))
             if generator is not None and digest:
                 owner = getattr(self, "_hmb_verified_receipt_owner", "")
                 saved = self._hmb_shot_results.get(key)
@@ -3693,7 +3731,8 @@ class HMBAgentLibrary(_BaseAgent):
                     proof = getattr(self, "_hmb_verified_shot_inputs", {}).get(key)
                     if (proof and proof["owner"] is prompt_owner and proof["digest"] == digest
                             and proof.get("generator_model", "") == generator_model
-                            and self._hmb_shot_results.get(key) == proof["record"]):
+                            and self._hmb_shot_results.get(key) == proof["record"]
+                            and proof["record"].get("surface_2d", []) == surfaces):
                         record = copy.deepcopy(proof["record"])
                         result = record["result"]
                         result["reused_from_run_id"] = result["run_id"]
@@ -3731,6 +3770,9 @@ class HMBAgentLibrary(_BaseAgent):
                       "observation": execution._hmb_agent_reference_observation_snapshot(),
                       "policy_identity": copy.deepcopy(execution._hmb_shot_policy_identity),
                       "shot": copy.deepcopy(subscription)}
+            if surfaces:
+                record["surface_2d"] = surfaces
+                record["surface_2d_language"] = _agent_output_language(slot.get("values", {}).get(_AGENT_OUTPUT_LANGUAGE))
             if getattr(execution, "_hmb_run_audio_outputs", None) is not None:
                 record["generator_audio_outputs"] = dict(execution._hmb_run_audio_outputs)
             if result.get("status") != "succeeded":

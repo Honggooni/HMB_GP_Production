@@ -23,6 +23,31 @@ class CompileCacheHydration(unittest.TestCase):
         visible=self.visible(state);machine=self.machine(state)
         return visible,machine,target._prompt_semantic_fingerprint(state,public_prompt=visible,machine_prompt=machine)
 
+    def test_replayed_options_cannot_outlive_the_registered_render_owner(self):
+        identity = {"channel_uuid": "channel-a", "shot_uuid": "shot-a"}
+        element = target._get_parameter_obj(self.node, target.WIDGET_PARAMETER_NAME)
+        raw = target._get_parameter_raw(self.node, target.WIDGET_PARAMETER_NAME)
+        saved = {**element.ui_options, "shot_edit_locks": [], "completed_prompt_shots": [],
+                 "shot_status_revision": 19}
+        with mock.patch("_hmb_shot_routing.shot_edit_locks", return_value=[identity]) as locks:
+            element.ui_options = saved
+            self.node._hmb_post_hydration_state_restore()
+            self.assertEqual(element.ui_options["shot_edit_locks"], [identity])
+            self.assertEqual(element.ui_options["shot_status_revision"], 20)
+            # The host replays saved options as the render finishes. Both lists
+            # are already empty but the mounted widget still holds revision 20.
+            locks.return_value = []
+            element.ui_options = saved
+            self.node._hmb_post_hydration_state_restore()
+            self.node._hmb_post_hydration_state_restore()
+            self.assertEqual(element.ui_options["shot_edit_locks"], [])
+            self.assertEqual(element.ui_options["shot_status_revision"], 21)
+            element.ui_options = {**saved, "shot_edit_locks": [identity], "shot_status_revision": 35}
+            self.node._hmb_post_hydration_state_restore()
+            self.assertEqual(element.ui_options["shot_edit_locks"], [])
+            self.assertEqual(element.ui_options["shot_status_revision"], 36)
+        self.assertEqual(target._get_parameter_raw(self.node, target.WIDGET_PARAMETER_NAME), raw)
+
     def test_identical_active_input_compiles_once_and_preserves_pair(self):
         expected=self.expected(self.state)
         with mock.patch.object(target,'_build_prompt_package',wraps=self.visible) as visible,mock.patch.object(target,'_build_data_only_prompt_package',wraps=self.machine) as machine:

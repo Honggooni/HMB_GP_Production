@@ -9905,6 +9905,7 @@ function hmbNativeUiImplementation(container, props) {
   const initialStatus = readPromptShotStatus(props.value, true);
   if (initialStatus) props = {...props, value: initialStatus.document};
   let shotRunOptions = props.ui_options || {};
+  let pendingShotRun = null;
   if (initialStatus && initialStatus.options.shot_status_revision >= (shotRunOptions.shot_status_revision || 0)) {
     shotRunOptions = initialStatus.options;
   }
@@ -11615,6 +11616,12 @@ function hmbNativeUiImplementation(container, props) {
       delete container.__hmbPromptShotInteractionStates;
       clearPreparedViews();
       delete container.__hmbPromptLatestLocalUiEditRevision;
+      // A reopened workflow may keep the same channel and Shot IDs while
+      // starting a new status clock. Only adopt it with the accepted document.
+      shotRunOptions = pendingShotRun && !hmbPromptPublisherChanged(
+        pendingShotRun.routing, parsedIncoming.state.image_asset.shot_catalog_routing,
+      ) ? pendingShotRun.options : nextProps.ui_options || {};
+      pendingShotRun = null;
     }
     const hadUncommittedText = Boolean(
       container.__hmbPromptLibraryCommitPending
@@ -11707,7 +11714,18 @@ function hmbNativeUiImplementation(container, props) {
   const applyProps = (nextProps = {}) => {
     const status = readPromptShotStatus(nextProps.value);
     const nextOptions = status?.options || nextProps.ui_options || {};
-    if ((nextOptions.shot_status_revision || 0) >= (shotRunOptions.shot_status_revision || 0)) {
+    const routing = hmbPromptPropsRouting(nextProps.value);
+    if (container.__hmbPromptPreviousPublisher && routing?.channel_uuid && routing.publisher_instance_uuid
+      && !hmbPromptPublisherChanged(container.__hmbPromptPreviousPublisher, routing)) return;
+    if (hmbPromptPublisherChanged(state.image_asset.shot_catalog_routing, routing)) {
+      // A status packet cannot introduce a publisher. It may advance a
+      // replacement already queued for paint, but must not touch the live one.
+      const queued = pendingShotRun && !hmbPromptPublisherChanged(pendingShotRun.routing, routing);
+      if ((!status || queued) && (!queued ||
+        (nextOptions.shot_status_revision || 0) >= (pendingShotRun.options.shot_status_revision || 0))) {
+        pendingShotRun = {routing, options: nextOptions};
+      }
+    } else if ((nextOptions.shot_status_revision || 0) >= (shotRunOptions.shot_status_revision || 0)) {
       const previousOptions = shotRunOptions;
       const statusChanged = hmbPromptShotStatusChanged(previousOptions, nextOptions);
       shotRunOptions = nextOptions;
@@ -11723,11 +11741,6 @@ function hmbNativeUiImplementation(container, props) {
     if (directSources?.image_asset !== nextSources?.image_asset || directSources?.picker !== nextSources?.picker) {
       directSources = nextSources;
       syncMediaPreview();
-    }
-    if (container.__hmbPromptPreviousPublisher) {
-      const routing = hmbPromptPropsRouting(nextProps.value);
-      if (routing?.channel_uuid && routing.publisher_instance_uuid
-        && !hmbPromptPublisherChanged(container.__hmbPromptPreviousPublisher, routing)) return;
     }
     if (identicalPropsEcho && typeof nextProps.value === "string"
       && nextProps.value === identicalPropsEcho.value
