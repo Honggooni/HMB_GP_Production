@@ -255,11 +255,12 @@ class AlignedMediaTests(unittest.TestCase):
         value = snapshot(images=images, videos=[video("@video1", "Original Preview", self.hero),
                                                  video("@video2", "Mask", self.hero)])
         original_source = media._source
-        def fixture_source(source, kind, *, allow_verified_network=False):
+        def fixture_source(source, kind, *, allow_verified_network=False, require_shared_image=False):
             if source.startswith("//") and allow_verified_network:
                 self.assertIn(source, selected.values())
                 return self.hero, (source,)
-            return original_source(source, kind, allow_verified_network=allow_verified_network)
+            return original_source(source, kind, allow_verified_network=allow_verified_network,
+                                   require_shared_image=require_shared_image)
         pixels = self.hero.read_bytes()
         with patch.object(media, "_source", side_effect=fixture_source), \
              patch.object(media, "_decode", side_effect=lambda _source, _identity, seek, *_args: (pixels, 96, 96, seek)), \
@@ -328,23 +329,30 @@ class AuthorityAndRunTests(unittest.TestCase):
         node.parameter_values = {}
         node.parameter_output_values = {}
         cancelled = [False]
-        original = media.augment_prompt
+        begin = node._begin_hmb_reference_observation
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "source.png"
             Image.new("RGB", (16, 16), "blue").save(path)
             value = snapshot(images=[{"token": "@image1", "source": str(path), "image_main_type": "Character"}])
             setattr(node, agent_module._VERIFIED_PROMPT_SOURCE_ATTRIBUTE,
                     SimpleNamespace(_hmb_agent_reference_media=lambda _machine: value))
-            def prepare_then_cancel(*args, **kwargs):
-                prepared = original(*args, **kwargs)
+            def prepare_then_cancel(machine):
+                # Inject a real local decode report before the final lifecycle
+                # check. The native Agent itself consumes text only.
+                run_id = begin(machine)
+                reports = []
+                prepared = media.augment_prompt("authored context", value, driver_agent(), report_sink=reports.append)
                 self.assertIsInstance(prepared, ListArtifact)
+                self.assertEqual(reports[0]["coverage"][0]["media_token"], "@image1")
+                node._store_hmb_reference_observation(reports[0], run_id, 1, MACHINE_HASH)
                 cancelled[0] = True
-                return prepared
+                return run_id
             with patch.object(cls, "is_cancellation_requested", property(lambda _self: cancelled[0])), \
-                 patch.object(media, "augment_prompt", side_effect=prepare_then_cancel), \
+                 patch.object(node, "_begin_hmb_reference_observation", side_effect=prepare_then_cancel) as begin_run, \
                  patch.object(agent_module._BaseAgent, "_process", side_effect=AssertionError("cancelled native call")) as native:
                 target = driver_agent()
                 self.assertIs(node._process(target, "authored context"), target)
+                begin_run.assert_called_once_with(MACHINE)
                 self.assertEqual(native.call_count, 0)
                 report = node._hmb_agent_reference_observation_snapshot()
                 self.assertEqual(report["native_input_status"], "not_submitted")
@@ -369,20 +377,24 @@ class AuthorityAndRunTests(unittest.TestCase):
             source = SimpleNamespace(_hmb_agent_reference_media=lambda _machine: copy.deepcopy(record))
             setattr(node, agent_module._VERIFIED_PROMPT_SOURCE_ATTRIBUTE, source)
             with patch.object(cls, "is_cancellation_requested", False), \
+                 patch.object(source, "_hmb_agent_reference_media", wraps=source._hmb_agent_reference_media) as load_media, \
                  patch.object(agent_module._BaseAgent, "_process", side_effect=lambda _agent, value: value) as native, \
                  patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
                 result = node._process(driver_agent(), "unchanged authored context")
-                self.assertIsInstance(result, ListArtifact)
+                self.assertEqual(result, "unchanged authored context")
                 self.assertEqual(native.call_count, 1)
                 report = node._hmb_agent_reference_observation_snapshot()
                 self.assertEqual(report["run_id"], "native-run-one")
                 self.assertEqual(report["machine_sha256"], MACHINE_HASH)
-                self.assertEqual(report["coverage"][0]["media_token"], "@image1")
+                self.assertEqual(report["status"], "unobserved")
+                self.assertEqual(report["native_input_status"], "passed_to_native_processor")
+                self.assertEqual(report["coverage"], [])
                 record["machine_sha256"] = "0" * 64
                 result = node._process(driver_agent(), "unchanged authored context")
-                self.assertIsInstance(result, str)
+                self.assertEqual(result, "unchanged authored context")
                 self.assertEqual(node._hmb_agent_reference_observation_snapshot()["coverage"], [])
                 self.assertEqual(native.call_count, 2)
+                load_media.assert_not_called()
 
     def test_picker_pair_ids_come_only_from_exact_selected_uid(self):
         p = prompt_module

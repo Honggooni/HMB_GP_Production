@@ -776,7 +776,11 @@ const IMAGE_ASSET_UI_TEXT = {
     select_project: "Select Project",
     select_a_project: "Select a project",
     project: "PROJECT",
-    reload_projects: "Refresh project images from the shared folder",
+    reload_projects: "Choose folders to refresh",
+    refresh_current: "Current folder",
+    refresh_all: "All folders",
+    refresh_select_folder: "Select a folder first",
+    refresh_include_children: "Include subfolders",
     project_set: "Project Add",
     registered: "REG",
     unregistered: "UNREG",
@@ -869,7 +873,11 @@ const IMAGE_ASSET_UI_TEXT = {
     select_project: "프로젝트 선택",
     select_a_project: "프로젝트를 선택하세요",
     project: "프로젝트",
-    reload_projects: "새로고침 · 공유 폴더의 이미지 변경 사항 확인",
+    reload_projects: "새로고침 범위 선택",
+    refresh_current: "현재 폴더",
+    refresh_all: "전체 폴더",
+    refresh_select_folder: "먼저 폴더를 선택하세요",
+    refresh_include_children: "하위 폴더 포함",
     project_set: "프로젝트 Add",
     registered: "등록",
     unregistered: "미등록",
@@ -1126,6 +1134,12 @@ function hmbImageAssetRefreshScope(state) {
     state?.shot_routing?.channel_uuid, imageAssetProjectPathKey(state?.catalog_root),
     imageAssetProjectPathKey(state?.project_root),
   ]);
+}
+
+function imageAssetRefreshFolder(state) {
+  const folder = state.selected_folder_path;
+  return !state.error && state.project_root && !state.my_upload_only && state.selected_source_view !== "user"
+    && folder && state.folders.includes(folder) ? folder : "";
 }
 
 export function hmbSetImageAssetBusy(container, busy, message = "") {
@@ -2157,6 +2171,8 @@ function normalizeState(value) {
     ),
     scan_revision: Math.max(0, Number.parseInt(input.scan_revision || 0, 10) || 0),
     refresh_revision: Math.max(0, Number.parseInt(input.refresh_revision || 0, 10) || 0),
+    ...(selectedFolderPath && input.refresh_folder === selectedFolderPath && folders.includes(selectedFolderPath)
+      ? { refresh_folder: selectedFolderPath } : {}),
     scan_busy: Boolean(input.scan_busy),
     scan_delayed: Boolean(input.scan_busy && input.scan_delayed),
     scan_request_id: clean(input.scan_request_id).slice(0, 128),
@@ -3300,6 +3316,7 @@ export function hmbBuildImageAssetCompactEdit(state, acceptedIdentity) {
     "asset_cleanup_request", "disconnect_import_uid", "shot_routing", "shot_hierarchy", "shot_hierarchy_request",
     "image_bash_workspace", "image_bash_active", "image_bash_workspace_request", "image_bash_workspace_edit",
   ]) edits[field] = state[field];
+  if (state.refresh_folder) edits.refresh_folder = state.refresh_folder;
   if (state.site_settings_request?.request_id) edits.site_settings_request = state.site_settings_request;
   return {
     schema: IMAGE_ASSET_EDIT_SCHEMA, version: 1,
@@ -7047,7 +7064,7 @@ function renderImageAssetFixedTop(state) {
       <div class="project-switch">
         <div class="project-actions">
           <button type="button" class="project-action" data-project-set aria-label="${escapeHtml(imageAssetText(state, "project_set"))}" title="${escapeHtml(imageAssetText(state, "project_set"))}" ${imageAssetScanLoading(state) ? "disabled" : ""}>S</button>
-          <button type="button" class="project-action" data-project-reload aria-label="${escapeHtml(imageAssetText(state, "reload_projects"))}" title="${escapeHtml(imageAssetText(state, "reload_projects"))}" ${imageAssetScanLoading(state) ? "disabled" : ""}>
+          <button type="button" class="project-action" data-project-reload aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(imageAssetText(state, "reload_projects"))}" title="${escapeHtml(imageAssetText(state, "reload_projects"))}" ${imageAssetScanLoading(state) ? "disabled" : ""}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V6h6l2 2h10v4M3 19h8"/><circle cx="16" cy="15" r="3"/><path d="m18.2 17.2 3 3"/></svg>
           </button>
         </div>
@@ -7106,18 +7123,21 @@ export function hmbSyncImageAssetCompactEntryState(container, state) {
   return true;
 }
 
-// The native allocator gives unused space to a spacer after its parameter rows.
-// Let the visible ImageAsset row take that space while retaining sibling rows and
-// the user's native node size. The offscreen measurement tree has no such row.
+// The first allocation can still be a 40px row. Fill its visible branch
+// immediately, including the SDK's scroll/fixed wrappers. The offscreen
+// measurement tree is a separate absolute child, never a visible branch.
 const imageAssetExpandedRoot = '.hmb-image-assets[data-library-compact="false"]';
 const imageAssetNativeSpacer = '.min-h-0.grow.shrink-0.basis-0[aria-hidden="true"]';
-const imageAssetNativeMeasurer = 'div.absolute.left-0.right-0.pointer-events-none:last-child';
-const imageAssetExpandedRow = '.react-flow__node .relative.flex.flex-col.h-full > .flex-shrink-0.overflow-hidden'
-  + `:has([data-parameter-name="HMB_IMAGE_ASSET_STATE"] ${imageAssetExpandedRoot})`
-  + `:has(~ ${imageAssetNativeSpacer} + ${imageAssetNativeMeasurer})`;
+const imageAssetExpandedParameter = `[data-parameter-name="HMB_IMAGE_ASSET_STATE"] ${imageAssetExpandedRoot}`;
+const imageAssetExpandedBranch = '.react-flow__node:not([data-hmb-native-icon-layout],[data-hmb-native-rollup-layout],[data-hmb-native-fold-transition])'
+  + ' .relative.flex.flex-col.h-full > :is(.flex-shrink-0.overflow-hidden,.flex.flex-col.flex-shrink-0,[data-testid="node-body-scroll"])'
+  + `:has(${imageAssetExpandedParameter})`;
+const imageAssetExpandedRow = `:is(${imageAssetExpandedBranch}.overflow-hidden,${imageAssetExpandedBranch} .flex-shrink-0.overflow-hidden:has(${imageAssetExpandedParameter}))`;
 const imageAssetNativeAllocationCss = `
-  ${imageAssetExpandedRow}{flex:1 1 auto!important;min-height:0}
-  ${imageAssetExpandedRow} ~ ${imageAssetNativeSpacer}{flex:0 0 0!important}
+  ${imageAssetExpandedBranch},${imageAssetExpandedRow}{flex:1 1 auto!important;min-height:0}
+  ${imageAssetExpandedBranch} ~ ${imageAssetNativeSpacer}{flex:0 0 0!important}
+  ${imageAssetExpandedBranch}[data-testid="node-body-scroll"] > .overflow-y-auto{flex:1 1 auto;min-height:0}
+  ${imageAssetExpandedBranch}[data-testid="node-body-scroll"] > .overflow-y-auto > .flex.flex-col{height:100%}
   ${imageAssetExpandedRow} div:has(${imageAssetExpandedRoot}){height:100%!important;min-height:0;box-sizing:border-box}
   ${imageAssetExpandedRow} ${imageAssetExpandedRoot},${imageAssetExpandedRow} .library-expanded{min-height:0}
 `;
@@ -7238,6 +7258,13 @@ function render(
       .project-switch{grid-template-columns:auto auto minmax(150px,260px) auto}.language-button{min-width:58px;height:31px;padding:0 11px;border:1px solid rgba(96,165,250,.5);border-radius:7px;background:linear-gradient(180deg,rgba(37,99,235,.3),rgba(15,23,42,.9));color:#93c5fd;font-size:10px;font-weight:950;cursor:pointer}.language-button:hover,.language-button:focus-visible{border-color:var(--accent);color:#fff;outline:none;box-shadow:0 0 10px rgba(34,211,238,.2)}
       @container(max-width:1100px){.status{display:none}.heading{flex-basis:170px}.heading span{display:none}.project-switch{grid-template-columns:auto auto minmax(120px,210px) auto}}
       @container(max-width:720px){.heading{display:none}.project-switch{grid-template-columns:auto minmax(120px,1fr) auto}.project-switch label{display:none}}
+      .refresh-chooser[hidden]{display:none}
+      .refresh-chooser:not([hidden]){position:absolute;top:52px;z-index:50;display:grid;grid-template-columns:repeat(2,1fr);gap:4px;width:max-content;max-width:calc(100% - 12px);padding:5px;border:1px solid rgba(147,197,253,.38);border-radius:11px;background:var(--panel);box-shadow:0 8px 22px #0007}
+      .refresh-chooser button{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 12px;height:36px;font:inherit;font-size:13px;font-weight:700;color:var(--text);white-space:nowrap;background:rgba(148,163,184,.07);border:1px solid transparent;border-radius:7px;cursor:pointer}
+      .refresh-chooser button::after{content:"";width:12px;height:12px;flex:none;box-sizing:border-box;border:2px solid currentColor;border-radius:50%;color:#93c5fd}
+      .refresh-chooser button:is(:hover,:focus-visible):enabled{background:rgba(59,130,246,.22);border-color:#60a5fa;outline:none}
+      .refresh-chooser button:is(:hover,:focus-visible):enabled::after{color:var(--accent);background:radial-gradient(circle,currentColor 0 44%,transparent 48%)}
+      .refresh-chooser button:disabled{opacity:.4;cursor:default}
       @container(max-width:620px){
         .toolbar{display:grid;grid-template-columns:31px minmax(0,1fr) clamp(72px,25%,120px);height:auto;flex:none;gap:4px 7px}
         .toolbar [data-search]{width:100%}
@@ -7261,6 +7288,10 @@ function render(
     </style>
     <div class="hmb-image-assets nodrag" data-hmb-library="image-asset" data-library-compact="false" data-theme="P" data-shot-number="${activeShot?.number || 1}" data-asset-view="${detailView ? "detail" : "image"}" data-busy="${imageAssetScanLoading(state) ? "true" : "false"}" ${imageAssetScanLoading(state) ? 'aria-busy="true"' : ""} style="--active-shot-accent:${activePalette.accent};--active-shot-rgb:${activePalette.rgb}" tabindex="0">
       ${renderImageAssetFixedTop(state)}
+      <div class="refresh-chooser nodrag nopan nowheel" data-refresh-chooser hidden role="dialog" aria-label="${escapeHtml(imageAssetText(state, "reload_projects"))}">
+        <button type="button" data-refresh-scope="current">${escapeHtml(imageAssetText(state, "refresh_current"))}</button>
+        <button type="button" data-refresh-scope="all">${escapeHtml(imageAssetText(state, "refresh_all"))}</button>
+      </div>
       <div class="library-expanded" data-library-expanded>
       <main class="workspace">
         <aside class="panel tree-panel">
@@ -9250,6 +9281,15 @@ function installEvents(container, state, props, remount, listeners) {
       // paint. Publish through the latest callbacks/state, rather than losing
       // the click or overwriting that newer catalog with the pre-click object.
       state = container.__hmbImageAssetLatestState || state;
+      // Authority may arrive after a folder change. A stale choice must never
+      // turn a scoped refresh into a whole-project scan.
+      if (action.refresh && (action.scope !== hmbImageAssetRefreshScope(state)
+          || (action.folder && action.folder !== imageAssetRefreshFolder(state)))) {
+        delete container.__hmbImageAssetPendingSlowAction;
+        delete container.__hmbImageAssetSlowActionToken;
+        hmbSetImageAssetBusy(container, false);
+        return;
+      }
       const previous = {
         catalog_root: state.catalog_root,
         project_root: state.project_root,
@@ -9264,6 +9304,7 @@ function installEvents(container, state, props, remount, listeners) {
         selected_sub_type: state.selected_sub_type,
         selected_source_view: state.selected_source_view,
         refresh_revision: state.refresh_revision,
+        refresh_folder: state.refresh_folder,
       };
       delete container.__hmbImageAssetPendingSlowAction;
       if (pendingAction.targetProjectRoot) container.__hmbImageAssetSelectedProjectToShow = pendingAction.targetProjectRoot;
@@ -9695,17 +9736,72 @@ function installEvents(container, state, props, remount, listeners) {
       },
     });
   });
-  on(container.querySelector("[data-project-reload]"), "click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    state = container.__hmbImageAssetLatestState || state;
-    // Explicit Refresh is also the user-owned retry boundary for thumbnails
-    // that reached a terminal decode/network failure in the same catalog.
-    hmbResetImageAssetThumbnailRetryState(container, state);
-    commitSlowProjectMutation(() => {
-      state.refresh_revision = Math.max(0, Number(state.refresh_revision) || 0) + 1;
-    }, { refresh: true });
-  });
+  const reload = container.querySelector("[data-project-reload]");
+  const chooser = container.querySelector("[data-refresh-chooser]");
+  if (reload && chooser) {
+    const current = chooser.querySelector('[data-refresh-scope="current"]');
+    const all = chooser.querySelector('[data-refresh-scope="all"]');
+    let scope, selected;
+    const dismiss = (restoreFocus = false) => {
+      chooser.hidden = true;
+      reload.setAttribute("aria-expanded", "false");
+      if (restoreFocus) reload.focus({preventScroll:true});
+    };
+    on(reload, "click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!chooser.hidden) return dismiss(true);
+      state = container.__hmbImageAssetLatestState || state;
+      scope = hmbImageAssetRefreshScope(state);
+      selected = imageAssetRefreshFolder(state);
+      current.disabled = !selected;
+      current.title = selected ? selected + " · " + imageAssetText(state, "refresh_include_children")
+        : imageAssetText(state, state.error ? "refresh_all" : "refresh_select_folder");
+      current.textContent = imageAssetText(state, "refresh_current");
+      all.textContent = imageAssetText(state, "refresh_all");
+      chooser.setAttribute("aria-label", imageAssetText(state, "reload_projects"));
+      chooser.hidden = false;
+      reload.setAttribute("aria-expanded", "true");
+      // Stay directly under the trigger in both compact and zoomed canvases.
+      const root = chooser.parentElement;
+      const bounds = root.getBoundingClientRect();
+      const x = (reload.getBoundingClientRect().left - bounds.left) * root.offsetWidth / bounds.width;
+      chooser.style.left = Math.max(6, Math.min(x, root.clientWidth - chooser.offsetWidth - 6)) + "px";
+      (selected ? current : all).focus({preventScroll:true});
+    });
+    on(chooser.ownerDocument, "pointerdown", event => {
+      if (chooser.hidden) return;
+      const path = event.composedPath();
+      if (!path.includes(chooser) && !path.includes(reload)) dismiss();
+    }, true);
+    on(chooser, "focusout", event => {
+      if (!chooser.contains(event.relatedTarget) && event.relatedTarget !== reload) dismiss();
+    });
+    on(chooser, "keydown", event => {
+      if (!["Escape", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") dismiss(true);
+      else (event.key === "ArrowLeft" && !current.disabled ? current : all).focus({preventScroll:true});
+    });
+    on(chooser, "click", event => {
+      const button = event.target.closest("[data-refresh-scope]");
+      if (chooser.hidden || !button || button.disabled) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss(true);
+      state = container.__hmbImageAssetLatestState || state;
+      const folder = button === current ? selected : "";
+      if (reload.disabled || scope !== hmbImageAssetRefreshScope(state)
+          || (button === current && (!folder || folder !== imageAssetRefreshFolder(state)))) return;
+      commitSlowProjectMutation(() => {
+        hmbResetImageAssetThumbnailRetryState(container, state);
+        if (folder) state.refresh_folder = folder;
+        else delete state.refresh_folder;
+        state.refresh_revision = Math.max(0, Number(state.refresh_revision) || 0) + 1;
+      }, { refresh:true, scope, folder });
+    });
+  }
 
   const publishBrowseChange = (patchTree) => {
     container.__hmbImageAssetRenderLimit = IMAGE_ASSET_RENDER_WINDOW;
@@ -9927,7 +10023,7 @@ function installEvents(container, state, props, remount, listeners) {
         assetKey: asset.asset_library_id,
       };
       container.__hmbImageAssetRegistrationDraft = hmbCreateImageAssetRegistrationDraft(asset, state.taxonomy, state);
-      remount(state);
+      paintRegistration();
       Promise.resolve().then(() => {
         container.querySelector?.('[data-registration-field="image_name"]')?.focus?.();
       });
@@ -9963,16 +10059,69 @@ function installEvents(container, state, props, remount, listeners) {
       }
     });
   };
+  // Opening a passport must not rebuild the catalog, lose a scrolled page
+  // or reissue thumbnail requests. Only a deferred host update needs a remount.
+  let registrationLayer = null;
+  const paintRegistration = () => {
+    const expanded = container.querySelector("[data-library-expanded]");
+    const draft = container.__hmbImageAssetRegistrationDraft;
+    const template = container.ownerDocument.createElement("template");
+    template.innerHTML = renderRegistrationDialog(state, draft).trim();
+    const next = template.content.firstElementChild;
+    if (!expanded || !next || container.querySelector("[data-refresh-review-backdrop]")) {
+      state = remount(state);
+      return;
+    }
+    const current = expanded.querySelector("[data-registration-backdrop]");
+    if (current) {
+      hmbPatchImageAssetElement(current, next);
+      hmbOpenImageAssetPassport(current);
+      return;
+    }
+    const siblings = Array.from(expanded.children, element => ({
+      element, inert:element.hasAttribute("inert"), hidden:element.getAttribute("aria-hidden"),
+    }));
+    for (const {element} of siblings) {
+      element.setAttribute("inert", "");
+      element.setAttribute("aria-hidden", "true");
+    }
+    expanded.insertBefore(next, expanded.querySelector("[data-transport-status]"));
+    registrationLayer = {backdrop:next, siblings};
+    openRegistration(next);
+  };
   const closeRegistration = () => {
     const returnFocus = container.__hmbImageAssetRegistrationReturnFocus;
     const deferredProps = hmbTakeDeferredImageAssetProps(container);
     clearTimeout(container.__hmbImageAssetRegistrationDraft?.save_timer);
     delete container.__hmbImageAssetRegistrationDraft;
     delete container.__hmbImageAssetRegistrationReturnFocus;
-    remount(deferredProps ? normalizeState(deferredProps?.value) : state);
+    if (!deferredProps && registrationLayer?.backdrop.isConnected) {
+      const {backdrop, siblings} = registrationLayer;
+      registrationLayer = null;
+      for (let i = listeners.length - 1; i >= 0; i--) {
+        if (listeners[i][0] === backdrop) {
+          const [target, type, handler, options] = listeners.splice(i, 1)[0];
+          target.removeEventListener(type, handler, options);
+        }
+      }
+      backdrop.remove();
+      for (const {element, inert, hidden} of siblings) {
+        element.toggleAttribute("inert", inert);
+        if (hidden == null) element.removeAttribute("aria-hidden");
+        else element.setAttribute("aria-hidden", hidden);
+      }
+    } else {
+      state = remount(deferredProps ? normalizeState(deferredProps.value) : state);
+    }
     restoreRegistrationOpener(returnFocus);
   };
-  on(container.querySelector("[data-registration-bash-add]"), "click", event => {
+  const openRegistration = (backdrop) => {
+    hmbOpenImageAssetPassport(backdrop);
+    hmbInstallImageAssetRegistrationBackdropDismissal(backdrop, closeRegistration, on);
+  };
+  openRegistration(container.querySelector("[data-registration-backdrop]"));
+  on(container, "click", event => {
+    if (!event.target?.closest?.("[data-registration-bash-add]")) return;
     event.preventDefault(); event.stopPropagation();
     if (container.__hmbNativeUiContract?.props?.disabled) return;
     const draft = container.__hmbImageAssetRegistrationDraft;
@@ -9994,20 +10143,12 @@ function installEvents(container, state, props, remount, listeners) {
     },event);
     if (!started) { delete draft.bash_pending; state = remount(state); }
   });
-  container.querySelectorAll("[data-registration-cancel]").forEach((button) => {
-    on(button, "click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      closeRegistration();
-    });
+  on(container, "click", (event) => {
+    if (!event.target?.closest?.("[data-registration-cancel]")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeRegistration();
   });
-  const registrationBackdrop = container.querySelector("[data-registration-backdrop]");
-  hmbOpenImageAssetPassport(registrationBackdrop);
-  hmbInstallImageAssetRegistrationBackdropDismissal(
-    registrationBackdrop,
-    closeRegistration,
-    on,
-  );
   hmbInstallImageAssetRefreshReviewEvents(container, state, props, remount);
   const updateRegistrationSubmit = () => {
     const draft = container.__hmbImageAssetRegistrationDraft;
@@ -10018,17 +10159,18 @@ function installEvents(container, state, props, remount, listeners) {
     const remove = container.querySelector("[data-registration-delete]");
     if (remove) remove.disabled = Boolean(draft?.saving);
   };
-  container.querySelectorAll("[data-registration-field]").forEach((input) => {
+  on(container, "input", (event) => {
+    const input = event.target?.closest?.("[data-registration-field]");
+    if (!input) return;
     const field = clean(input.getAttribute("data-registration-field"));
-    on(input, "input", () => {
-      const draft = container.__hmbImageAssetRegistrationDraft;
-      if (!draft || !field) return;
-      draft[field] = String(input.value || "").slice(0, 256);
-      updateRegistrationSubmit();
-    });
+    const draft = container.__hmbImageAssetRegistrationDraft;
+    if (!draft || !field) return;
+    draft[field] = String(input.value || "").slice(0, 256);
+    updateRegistrationSubmit();
   });
-  const registrationFolder = container.querySelector("[data-registration-folder]");
-  on(registrationFolder, "click", (event) => {
+  on(container, "click", (event) => {
+    const registrationFolder = event.target?.closest?.("[data-registration-folder]");
+    if (!registrationFolder) return;
     const draft = container.__hmbImageAssetRegistrationDraft;
     const button = event.target.closest?.("[data-registration-folder-action]");
     if (!draft || draft.saving || !button || button.disabled) return;
@@ -10059,19 +10201,12 @@ function installEvents(container, state, props, remount, listeners) {
     focus?.focus({ preventScroll: true });
     updateRegistrationSubmit();
   });
-  const registrationMain = container.querySelector("[data-registration-main]");
-  on(registrationMain, "change", () => {
+  on(container, "change", (event) => {
+    const select = event.target?.closest?.("[data-registration-main],[data-registration-sub]");
     const draft = container.__hmbImageAssetRegistrationDraft;
-    if (!draft) return;
-    draft.image_main_type = clean(registrationMain.value);
-    remount(state);
-  });
-  const registrationSub = container.querySelector("[data-registration-sub]");
-  on(registrationSub, "change", () => {
-    const draft = container.__hmbImageAssetRegistrationDraft;
-    if (!draft) return;
-    draft.image_sub_type = clean(registrationSub.value);
-    remount(state);
+    if (!draft || !select) return;
+    draft[select.hasAttribute("data-registration-main") ? "image_main_type" : "image_sub_type"] = clean(select.value);
+    paintRegistration();
   });
   const commitRegistration = (event, action) => {
     event.preventDefault();
@@ -10160,8 +10295,10 @@ function installEvents(container, state, props, remount, listeners) {
     if (widgetLease) hmbWaitForImageAssetAuthority(container, state).then(publishRegistration).catch(failed);
     else publishRegistration();
   };
-  on(container.querySelector("[data-registration-submit]"), "click", commitRegistration);
-  on(container.querySelector("[data-registration-delete]"), "click", event => commitRegistration(event, "delete"));
+  on(container, "click", event => {
+    const button = event.target?.closest?.("[data-registration-submit],[data-registration-delete]");
+    if (button) commitRegistration(event, button.hasAttribute("data-registration-delete") ? "delete" : "save");
+  });
   on(container, "keydown", (event) => {
     if (!container.__hmbImageAssetRegistrationDraft) return;
     if (event.key === "Escape") {
@@ -10171,7 +10308,7 @@ function installEvents(container, state, props, remount, listeners) {
       return;
     }
     if (event.key !== "Tab") return;
-    const dialog = container.querySelector('[role="dialog"]');
+    const dialog = container.querySelector('[data-registration-backdrop] [role="dialog"]');
     if (!dialog) return;
     const focusable = Array.from(dialog.querySelectorAll(
       'button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
@@ -10520,7 +10657,9 @@ function hmbNativeUiImplementation(container, props) {
         || hmbImageAssetCompactRegistryHas(container)
       )
     ) {
-      hmbSetImageAssetLibraryCompact(container, true, { geometry: false });
+      // A visible remount lost the previous controller's fitted shell.
+      // Hidden measurement copies must still leave the live node untouched.
+      hmbSetImageAssetLibraryCompact(container, true);
     }
     hmbScheduleImageAssetThumbnailRequest(container, state, props, {
       includeWindow: !container.__hmbImageAssetCompact,

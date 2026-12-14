@@ -203,7 +203,11 @@ try{
  await page.locator('[data-shot-hierarchy-dialog]').waitFor();
  assert.equal(await page.locator('[data-image-bash-add]').count(),0,'Image Bash has no separate add button');
  assert.equal(await page.locator('[data-hier-slot] option[value="image_bash"]').innerText(),'HMBImageBash');
- assert.equal(await page.locator('[data-hier-slot] option').count(),7,'New shot, five existing slots and Image Bash share the same selector');checks+=3;
+ const slotValues=await page.locator('[data-hier-slot] option').evaluateAll(options=>options.map(option=>option.value));
+ const rootSlots=boundMembers.filter(member=>!member.parent_id).map(member=>member.gp_shot_uuid);
+ assert.equal(slotValues.length,6,'New shot, four root shots and Image Bash share the same selector');
+ assert.equal(slotValues.includes(boundMembers[1].gp_shot_uuid),false,'The child shot must not appear even as a disabled slot');
+ assert.deepEqual(slotValues.sort(),['new',...rootSlots,'image_bash'].sort(),'Each root shot must appear exactly once');checks+=5;
  await page.locator('[data-hier-manual-name]').fill('Preserved name draft');
  await page.locator('[data-hier-slot]').selectOption('image_bash');
  assert.equal(await page.locator('[data-hier-manual-name-field]').isVisible(),false);
@@ -214,7 +218,8 @@ try{
  assert.equal(await page.locator('[data-hier-manual-name]').isEnabled(),true);
  assert.equal(await page.locator('[data-hier-manual-name]').inputValue(),'Preserved name draft');
  assert.equal(await page.locator('[data-hier-add]').innerText(),'수동 추가');checks+=7;
- await page.locator(`[data-hier-remove="${boundMembers[1].manual_uuid}"]`).click();
+ // Remove an independent visible root to exercise the unsaved draft guard.
+ await page.locator(`[data-hier-remove="${boundMembers[2].manual_uuid}"]`).click();
  await addImageBash();
  assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),1,'An unconfirmed shot-binding draft cannot be discarded by adding Image Bash');
  assert.equal(await page.evaluate(()=>window.createRequests.length),0);

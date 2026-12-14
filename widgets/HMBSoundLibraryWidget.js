@@ -755,7 +755,12 @@ function hmbSoundImplementation(container, props = {}) {
       else audio.pause();
       return;
     }
-    if(!same){playGeneration++;audio.pause();preview=next;audio.preload="auto";audio.setAttribute("src",next.url);pendingSeek=next.start;audio.load();}
+    if(!same){
+      playGeneration++;audio.pause();preview=next;audio.preload="auto";audio.setAttribute("src",next.url);
+      // load() starts at zero. A deferred zero seek can undo a newer seek made during buffering.
+      pendingSeek=next.start>0?next.start:null;
+      audio.load();
+    }
     if(shouldPlay){
       const segment=bounds();if(same&&(audio.ended||audio.currentTime<segment.start||segment.end>segment.start&&audio.currentTime>=segment.end-.025)){pendingSeek=segment.start;syncPlayback();}
       const generation=++playGeneration;

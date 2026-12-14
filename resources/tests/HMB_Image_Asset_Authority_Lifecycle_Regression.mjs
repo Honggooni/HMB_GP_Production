@@ -59,13 +59,26 @@ try{
       ...(order==='receipt-first'?{registration_default_name:name+' e202'}:{})}]});
     const update=()=>{f.raw=JSON.stringify(f.state);f.mh.update(f.mainProps())};
     update();f.mountBridge();await f.ack();await frames();
-    const item=f.mainNode.querySelector('[data-asset-key="'+key+'"] [data-asset-add]');item.click();
+    const item=f.mainNode.querySelector('[data-asset-key="'+key+'"] [data-asset-add]');
+    const catalog=f.mainNode.__hmbImageAssetLatestState, workspace=f.mainNode.querySelector('[data-library-expanded] > main');
+    for(const mode of ['header','footer','escape']){
+     item.click();
+     const modal=f.mainNode.querySelector('[data-registration-backdrop]');
+     if(!modal||!workspace.inert)throw Error('Registration must isolate the existing catalog');
+     if(mode==='escape')modal.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+     else modal.querySelectorAll('[data-registration-cancel]')[mode==='header'?0:1].click();
+     if(modal.isConnected||workspace.inert||!item.isConnected||catalog!==f.mainNode.__hmbImageAssetLatestState||f.writes.length)
+       throw Error('Closing registration changed the catalog or posted an edit');
+    }
+    item.click();
     const nameField=f.mainNode.querySelector('[data-registration-field="image_name"]');
     const expected=order==='receipt-first'?name+' e202':name;
     if(nameField.value!==expected||f.mainNode.__hmbImageAssetLatestState.assets[0].image_name!==name)
       throw Error('Registration must use the suggested name without renaming a catalog card');
     nameField.value='Artist edit';nameField.dispatchEvent(new Event('input',{bubbles:true}));
     const type=f.mainNode.querySelector('[data-registration-main]');type.selectedIndex=1;type.dispatchEvent(new Event('change',{bubbles:true}));
+    if(!nameField.isConnected||nameField.value!=='Artist edit'||catalog!==f.mainNode.__hmbImageAssetLatestState)
+      throw Error('Changing the taxonomy discarded the edit or rebuilt the catalog');
     // Newer authoritative widget props during form editing; cached bridge
     // receipt still reflects the previous folder view/thumbnail revision.
     f.state.ui_edit_revision+=1;f.state.thumbnail_revision+=1;update();await frames();

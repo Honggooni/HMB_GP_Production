@@ -198,16 +198,21 @@ class NativeSeamTests(unittest.TestCase):
         node._hmb_verified_prompt_source_node = SimpleNamespace(
             _hmb_agent_generation_context=lambda value: {"common": {"duration_seconds": 8}},
             _hmb_agent_reference_media=lambda value: {"machine_sha256": "stale"})
+        source = node._hmb_verified_prompt_source_node
         with patch.object(hmb_agent._BaseAgent, "_process", native_process, create=True), \
              patch.object(hmb_agent, "_run_native_with_literal_hmb_input", side_effect=lambda native, target, value: native(target, value)), \
+             patch.object(source, "_hmb_agent_reference_media", wraps=source._hmb_agent_reference_media) as read_media, \
+             patch.object(source, "_hmb_agent_generation_context", wraps=source._hmb_agent_generation_context) as settings, \
              patch.object(media, "augment_prompt", side_effect=AssertionError("stale must not decode")) as decode:
             result = node._process(agent(), "native additional_context")
             self.assertEqual(len(native_calls), 1)
-            self.assertIn('"duration_seconds":8', result)
-            self.assertTrue(result.startswith("native additional_context"))
+            # An unbound source cannot contribute settings or local media.
+            self.assertEqual(result, "native additional_context")
             node._hmb_rules_active = False
             self.assertEqual(node._process(agent(), "plain native input"), "plain native input")
             self.assertEqual(len(native_calls), 2)
+            read_media.assert_not_called()
+            settings.assert_not_called()
             decode.assert_not_called()
 
 

@@ -323,11 +323,18 @@ try{
  await page.locator('[data-preview-asset="source-7"]').click();
  assert.equal(await page.locator('audio').evaluate(a=>a.paused&&a.currentTime===0&&!a.getAttribute('src')),true);
  assert.equal(await page.locator('[data-preview-asset="source-7"]').getAttribute('title'),'전체 재생');
+ // Hold the widget at HAVE_METADATA while the real audio element starts.
+ // A late canplay must not reset a seek issued while the clip was buffering.
+ await page.locator('audio').evaluate(a=>Object.defineProperty(a,'readyState',{configurable:true,value:1}));
  await page.locator('[data-preview-asset="source-7"]').press('Enter');
  await page.waitForFunction(()=>!document.querySelector('audio').paused);
  assert.ok(await page.locator('audio').evaluate(a=>a.currentTime<1));
  await page.waitForFunction(()=>document.querySelector('audio').duration===8);
- await page.locator('audio').evaluate(a=>{a.currentTime=7.8;});
+ await page.locator('audio').evaluate(a=>{
+   a.currentTime=7.8;
+   delete a.readyState;
+   a.dispatchEvent(new Event('canplay'));
+ });
  await page.waitForFunction(()=>document.querySelector('audio').ended);
  assert.equal(await page.locator('[data-preview-asset][aria-pressed="true"]').count(),0);
  await page.locator('[data-preview-asset="source-7"]').press('Enter');

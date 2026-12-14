@@ -101,12 +101,12 @@ def fake_node(initial_state: dict):
     node.get_parameter_value = lambda _name: []
     node._current_state = lambda: live["state"]
 
-    def publish(value):
-        normalized = asset_library._normalize_state(value)
-        node._accept_normalized_widget_state_baseline(normalized)
-        live["state"] = normalized
-        published.append(normalized)
-        return normalized
+    def publish(value, *, normalized=False, preserve_outputs=False):
+        snapshot = value if normalized else asset_library._normalize_state(value)
+        node._accept_normalized_widget_state_baseline(snapshot)
+        live["state"] = snapshot
+        published.append(snapshot)
+        return snapshot
 
     node._publish_state = publish
     return node, live, published
@@ -258,7 +258,8 @@ release = threading.Event()
 original_registration = asset_library._apply_asset_registration
 
 
-def slow_durable_registration(state, request_value, _media):
+def slow_durable_registration(state, request_value, _media, *, normalized=False):
+    assert normalized, "The registration worker must receive the canonical widget snapshot"
     assert request_value["request_id"] == request["request_id"]
     started.set()
     if not release.wait(timeout=2.0):
@@ -295,6 +296,18 @@ try:
 finally:
     release.set()
     asset_library._apply_asset_registration = original_registration
+
+
+# The scheduled merge receives canonical snapshots and publication validates
+# its result. Do not rebuild the entire catalog three more times in between.
+canonical_live = asset_library._normalize_state({**pending, "search": "artist edit"})
+before_merge = deepcopy(canonical_live)
+merge = asset_library._merge_async_registration_result_with_live_state
+expected_merge = merge(completed, base, canonical_live, request)
+with patch.object(asset_library, "_normalize_state", side_effect=AssertionError("redundant catalog rebuild")):
+    staged = merge(completed, base, canonical_live, request, for_publication=True)
+assert asset_library._normalize_state(staged) == expected_merge
+assert canonical_live == before_merge and staged["search"] == "artist edit"
 
 
 # Failure acknowledges only the failed intent.  The usable catalog, selection,

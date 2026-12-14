@@ -179,6 +179,11 @@ try{
   await revisionPage.locator('[data-asset-key="asset-95"] [data-asset-add]').click();
   const draftInput = revisionPage.locator('[data-registration-field="image_name"]');
   await draftInput.fill('Keep this registration draft');
+  await draftInput.press('Tab');
+  assert.equal(await revisionPage.evaluate(()=>document.activeElement.getAttribute('data-registration-field')),
+    'asset_id', 'Tab stays in Add when the refresh chooser is hidden.');
+  await revisionPage.keyboard.press('Shift+Tab');
+  assert.ok(await draftInput.evaluate(field=>field===document.activeElement));
   await revisionPage.evaluate(()=>window.deliverReorderedCatalog());
   assert.equal(await draftInput.inputValue(),'Keep this registration draft');
   await revisionPage.locator('[data-registration-submit]').click();

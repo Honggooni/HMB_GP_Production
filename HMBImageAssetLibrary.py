@@ -159,7 +159,7 @@ IMAGE_ASSET_CATALOG_SEARCH_FIELDS = (
 IMAGE_ASSET_EDIT_FIELDS = (
     "root_edit_enabled", "selected_folder_path", "expanded_folders",
     "selected_main_type", "selected_sub_type", "selected_source_view", "my_upload_only",
-    "search", "language", "asset_view_mode", "refresh_revision",
+    "search", "language", "asset_view_mode", "refresh_revision", "refresh_folder",
     "thumbnail_request", "asset_registration_request", "asset_cleanup_request", "site_settings_request",
     "disconnect_import_uid", "shot_routing", "shot_hierarchy", "shot_hierarchy_request",
     "image_bash_workspace", "image_bash_active", "image_bash_workspace_request", IMAGE_BASH_WORKSPACE_EDIT_KEY,
@@ -3076,7 +3076,9 @@ def _collect_catalog_inventory(root, previous, dirty, *, full):
                 images.append(path)
                 metadata[path] = facts
         if len(folders) < MAX_FOLDERS and len(images) < MAX_ASSETS:
-            updated[current] = (stamp, rows)
+            # Keep the directory's own stat. A parent listing may still hold
+            # older timestamps after a file is added in a nested directory.
+            updated[current] = (stamp, rows, directory)
     return sorted(folders, key=_natural_key), sorted(images, key=lambda path: str(path).casefold()), metadata, updated, visited
 
 
@@ -3500,6 +3502,17 @@ def _refresh_manifest_relative_path(record: Any) -> str:
     return relative
 
 
+def _refresh_registered_paths(records: List[Any]) -> Dict[str, tuple[str, Dict[str, Any]]]:
+    registered = {}
+    for record in records:
+        relative = _refresh_manifest_relative_path(record)
+        key = relative.casefold()
+        if key in registered:
+            raise ValueError(f"Refresh found duplicate registration paths: {relative}")
+        registered[key] = (relative, record)
+    return registered
+
+
 def _refresh_registration_is_missing(root: Path, relative: str) -> bool:
     parts = relative.split("/")
     try:
@@ -3561,13 +3574,7 @@ def _audit_project_manifest_refresh(root: Path, *, _retry: bool = True) -> Dict[
         review["manifest_path"] = source_path.as_posix() if source_path else ""
         review["manifest_digest"] = hashlib.sha256(original).hexdigest()
         review["registered_count"] = len(records)
-        registered: Dict[str, tuple[str, Dict[str, Any]]] = {}
-        for record in records:
-            relative = _refresh_manifest_relative_path(record)
-            key = relative.casefold()
-            if key in registered:
-                raise ValueError(f"Refresh found duplicate registration paths: {relative}")
-            registered[key] = (relative, record)
+        registered = _refresh_registered_paths(records)
 
         def directory_identity(facts: os.stat_result) -> tuple[int, int, int, int]:
             return (facts.st_dev, facts.st_ino, facts.st_mtime_ns, facts.st_ctime_ns)
@@ -4276,7 +4283,8 @@ def _windows_folder_change_times(folder: Path) -> dict[str, int]:
 
 
 def _scan_project_assets(project_root: Any, *, previous_scan: Dict[str, Any] | None = None,
-                         verify_all_files: bool = False) -> Dict[str, Any]:
+                         verify_all_files: bool = False, refresh_folder: str | None = None,
+                         on_additions: Callable | None = None) -> Dict[str, Any]:
     """Scan one selected project and classify image files with common taxonomy."""
     root_text = _project_root_text(project_root)
     if not root_text:
@@ -4292,6 +4300,8 @@ def _scan_project_assets(project_root: Any, *, previous_scan: Dict[str, Any] | N
             "warnings": [],
         }
     root = Path(root_text).expanduser()
+    if refresh_folder is not None:
+        _refresh_manifest_regular_stat(root)
     try:
         root = _resolve_image_path(root)
     except Exception:
@@ -4303,10 +4313,30 @@ def _scan_project_assets(project_root: Any, *, previous_scan: Dict[str, Any] | N
     project_uid = _project_uid(root)
     project_cache_uid = _project_cache_uid(root)
     manifest_signature = _asset_manifest_signature(root)
-    manifest_overrides = _read_asset_manifest(root, signature=manifest_signature)
-    folders, paths, metadata = _catalog_file_inventory(
-        root, incremental=True, full=verify_all_files or previous_scan is None,
-        manifest_signature=manifest_signature, records=manifest_overrides)
+    if refresh_folder is None:
+        manifest_overrides = _read_asset_manifest(root, signature=manifest_signature)
+        folders, paths, metadata = _catalog_file_inventory(
+            root, incremental=True, full=verify_all_files or previous_scan is None,
+            manifest_signature=manifest_signature, records=manifest_overrides)
+    else:
+        # Resolve only descendants of a previously catalogued folder. Preserve
+        # the real project root for manifest keys, file stamps and library IDs.
+        records = _refresh_manifest_document(root)[3]
+        manifest_overrides = {k: row for k, (_, row) in _refresh_registered_paths(records).items()}
+        directory = root
+        for part in refresh_folder.split("/") if refresh_folder else ():
+            if not part or part.startswith(".") or part.endswith((".", " ")) or ":" in part or "\\" in part:
+                raise ValueError("Invalid ImageAsset refresh folder.")
+            directory = directory / part
+            if not stat.S_ISDIR(_refresh_manifest_regular_stat(directory).st_mode):
+                raise NotADirectoryError(str(directory))
+        folders, paths, metadata, refreshed_entries, _ = _read_catalog_inventory(directory, {}, set(), full=True)
+        if len(folders) >= MAX_FOLDERS or len(paths) >= MAX_ASSETS:
+            raise ValueError("Folder scan incomplete. Run a full project refresh.")
+        if len({p.as_posix().casefold() for p in paths}) != len(paths):
+            raise ValueError("Refresh found case-colliding image paths.")
+        if refresh_folder:
+            folders = [f"{refresh_folder}/{name}" for name in folders]
     warnings: List[str] = []
     folder_signature = _folder_metadata_signature_from_inventory(root, folders, paths, metadata=metadata)
     previous = previous_scan or {}
@@ -4322,8 +4352,19 @@ def _scan_project_assets(project_root: Any, *, previous_scan: Dict[str, Any] | N
 
     assets: List[Dict[str, Any]] = []
     legacy_originals = _legacy_import_originals(root, paths, manifest_overrides)
+    # A NAS without independent ChangeTime needs a full byte check even for
+    # known rows. Verify newly copied originals first, in the same walk.
+    new_paths = set()
+    if on_additions and any(r.get("catalog_file_stamp") == "v2:unverified" for r in reusable.values()):
+        new_paths = {p for p in paths if p.relative_to(root).as_posix().casefold() not in reusable}
+        if new_paths:
+            paths.sort(key=lambda p: p not in new_paths)
     change_times = {}
-    for path in paths:
+    for index, path in enumerate(paths):
+        if new_paths and index == len(new_paths) and on_additions:
+            additions = [r for r in assets if r["media_signature"] and not r["registered"]]
+            if additions and _asset_manifest_signature(root) == manifest_signature:
+                on_additions(additions, folders)
         if path in legacy_originals:
             continue
         relative = path.relative_to(root)
@@ -4445,6 +4486,7 @@ def _scan_project_assets(project_root: Any, *, previous_scan: Dict[str, Any] | N
         "folders": folders,
         "assets": assets,
         "warnings": warnings,
+        **({"_refreshed_entries": refreshed_entries} if refresh_folder is not None else {}),
     }
 
 
@@ -5445,6 +5487,8 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
             UI_EDIT_REVISION_KEY: ui_edit_revision,
             "scan_revision": scan_revision,
             "refresh_revision": refresh_revision,
+            **({"refresh_folder": selected_folder_path}
+               if selected_folder_path and source.get("refresh_folder") == selected_folder_path else {}),
             "scan_busy": bool(source.get("scan_busy", False)),
             "scan_delayed": bool(source.get("scan_busy") and source.get("scan_delayed")),
             "scan_request_id": _clean(source.get("scan_request_id"))[:128],
@@ -6023,6 +6067,8 @@ def _merge_async_registration_result_with_live_state(
     registration_base: Dict[str, Any],
     live_state: Dict[str, Any],
     request_value: Any,
+    *,
+    for_publication: bool = False,
 ) -> Dict[str, Any]:
     """Apply one durable registration without rolling back later UI edits.
 
@@ -6033,8 +6079,10 @@ def _merge_async_registration_result_with_live_state(
     leaves the previously usable asset snapshot intact.
     """
 
-    scanned = _normalize_state(registration_result)
-    live = _normalize_state(live_state)
+    # The scan worker and _current_state already supplied canonical snapshots.
+    # Both completion paths normalize the merged rows in _publish_completed_catalog_scan.
+    scanned = registration_result if for_publication else _normalize_state(registration_result)
+    live = live_state if for_publication else _normalize_state(live_state)
     request = _normalize_asset_registration_request(request_value)
     merged = dict(live)
     result = _normalize_asset_registration_result(scanned.get("asset_registration_result"))
@@ -6042,19 +6090,19 @@ def _merge_async_registration_result_with_live_state(
         result = {"request_id": _clean(request.get("request_id")), "ok": False,
                   "asset_library_id": _clean(request.get("asset_library_id")), "message": scanned["error"]}
     if live.get("project_root") != scanned.get("project_root") or live.get("site_catalog_revision") != scanned.get("site_catalog_revision"):
-        return live
+        return merged
     merged["asset_registration_result"] = result
     if not result or not result.get("ok"):
         if result:
             merged["error"] = f"Asset registration: {result['message']}"
-        return _normalize_state(merged)
+        return merged if for_publication else _normalize_state(merged)
 
     # The worker owns only the registered row. A newer refresh may already
     # have added or removed other files while the shared writer was pending.
     target_id = result["asset_library_id"]
     target = next((dict(row) for row in scanned["assets"] if row["asset_library_id"] == target_id), None)
     if target is None:
-        return live
+        return dict(live)
     import_uid = request.get("source_uid") if request.get("source_kind") == "user" else None
     rows = []
     selected_order = 0
@@ -6069,7 +6117,8 @@ def _merge_async_registration_result_with_live_state(
                 rows.append(target)
                 inserted = True
         else:
-            rows.append(row)
+            # Name suggestions may update unregistered rows. Never mutate a live snapshot.
+            rows.append(dict(row) if for_publication and not row.get("registered") else row)
     if not inserted:
         rows.append(target)
     target["selected"] = bool(selected_order and target.get("registered"))
@@ -6086,7 +6135,7 @@ def _merge_async_registration_result_with_live_state(
     _suggest_registration_names(rows, writer=(live.get("site_settings") or {}).get("write_site_id") or "hq")
 
     merged["error"] = ""
-    return _normalize_state(merged)
+    return merged if for_publication else _normalize_state(merged)
 
 
 def _shared_catalog_cache_key(state: Dict[str, Any]) -> tuple[str, str, str] | None:
@@ -6514,6 +6563,175 @@ def _saved_catalog_requires_shared_recheck(facts, state, project, had_snapshot):
     current = {row["source_uid"]: row for row in facts["assets"]}
     return any(not _verified_project_relative_path(current[row["source_uid"]], facts, registrations)
                for row in selected)
+
+
+def _merge_folder_inventory(root: Path, directory: Path, entries: dict, old_signature: str) -> str:
+    """Keep the local index reusable only for a matching complete inventory.
+
+    The next cold open still compares the computed digest with a fresh walk.
+    No sibling directory is accessed here, including on timestamp-coalescing SMB.
+    """
+    def digest(inventory):
+        metadata = {path: facts for _, rows, _ in inventory.values() for path, facts in rows
+                    if stat.S_ISREG(facts.st_mode)}
+        files = list(metadata)
+        folders = [p.relative_to(root).as_posix() for p in inventory if p != root]
+        metadata.update({p: info[2] for p, info in inventory.items()})
+        return _folder_metadata_signature_from_inventory(root, folders, files, metadata=metadata)
+
+    current = _refresh_manifest_regular_stat(directory)
+    if entries[directory][0][1] != _catalog_directory_stamp(current):
+        raise OSError(f"Folder changed during refresh: {directory}")
+    with _CATALOG_INVENTORIES_LOCK:
+        memos = [memo for key, memo in _CATALOG_INVENTORIES.items() if key[0] == root]
+    signature = ""
+    for memo in memos:
+        with memo["lock"]:
+            old = memo["entries"]
+            updated = {p: row for p, row in old.items() if not p.is_relative_to(directory)}
+            if directory in old and directory.parent in updated and old_signature and digest(old) == old_signature:
+                updated.update(entries)
+                signature = digest(updated)
+            # Even without a matching baseline, retire the old subtree so the
+            # next incremental pass cannot resurrect a removed or replaced file.
+            memo["entries"] = updated
+    return signature
+
+
+def _refresh_image_folder(state: dict, catalog_root: str, folder: str,
+                          on_preview: Callable | None = None) -> dict:
+    """Replace one subtree of this engine's verified catalog, never a widget page."""
+    project = Path(_project_root_text(state.get("project_root")))
+    key = _session_catalog_key("catalog", project)
+    lock = _catalog_session_lock(key)
+    locked = lock.acquire(timeout=PROJECT_REFRESH_TIMEOUT_SECONDS)
+    if not locked:
+        raise TimeoutError("ImageAsset project read is still pending.")
+    try:
+        with _SHARED_CATALOG_CACHE_LOCK:
+            pinned = _CATALOG_READS.get(key)
+        if pinned is None or pinned.exception() is not None:
+            # A restored preview is not a complete catalog. Never broaden a folder choice.
+            raise ValueError(
+                "The project list is not ready. Choose ‘All folders’ to load it."
+                if state.get("language") == "en"
+                else "프로젝트 목록이 준비되지 않았습니다. 새로고침에서 ‘전체 폴더’를 선택하세요."
+            )
+        prior = pinned.result()
+        if (folder != state.get("selected_folder_path") or folder not in prior["folders"]
+                or not _state_project_belongs_to_catalog(prior, catalog_root)
+                or any(state.get(k) != prior.get(k) for k in ("project_uid", "project_cache_uid"))
+                or _project_cache_uid(project) != prior["project_cache_uid"]):
+            raise ValueError("폴더 또는 프로젝트가 변경되었습니다. 전체 새로고침을 실행하세요.")
+        settings = get_site_settings(project, fresh=True)
+        if settings["revision"] != prior.get("_site_catalog_revision"):
+            raise ValueError("연결 폴더가 변경되었습니다. 전체 새로고침을 실행하세요.")
+        site, relative = _site_location(folder)
+        physical = _site_root(project, settings, site)
+        prefix = folder + "/"
+        other_rows, previous = [], []
+        for row in prior["assets"]:
+            path = row["relative_path"]
+            if path.startswith(prefix):
+                previous.append({**row, "relative_path": _site_location(path)[1]})
+            else:
+                other_rows.append(row)
+        def show_copies(additions, children):
+            nonlocal locked
+            if site != "hq":
+                additions = [_site_view_row(r, prior["project_id"], prior["project_uid"], site) for r in additions]
+                children = [f"site:{site}/{f}" for f in children]
+            known = {r["source_uid"] for r in state["assets"]}
+            additions = [r for r in additions if r["source_uid"] not in known]
+            folders = sorted(set(state["folders"]).union(children), key=_natural_key)
+            if (not on_preview or not additions or len(state["assets"]) + len(additions) > MAX_ASSETS
+                    or len(folders) > MAX_FOLDERS or get_site_settings(project, fresh=True)["revision"] != settings["revision"]):
+                return
+            # Only the requesting widget sees this preview. Keep its existing
+            # Shot rows untouched and allow Add to verify the file independently.
+            preview = _normalize_state({**state, "assets": state["assets"] + additions, "folders": folders,
+                                        "scan_revision": state["scan_revision"] + 1,
+                                        "folder_signature": _site_digest("preview", uuid.uuid4().hex)})
+            lock.release()
+            locked = False
+            on_preview(preview)
+
+        scanned = _scan_project_assets(
+            physical, refresh_folder=relative,
+            previous_scan={"project_cache_uid": _project_cache_uid(physical), "assets": previous},
+            on_additions=show_copies if on_preview else None,
+        )
+        previewed = not locked
+        if previewed:
+            locked = lock.acquire(timeout=PROJECT_REFRESH_TIMEOUT_SECONDS)
+            if not locked:
+                raise TimeoutError("ImageAsset project read is still pending.")
+            with _SHARED_CATALOG_CACHE_LOCK:
+                if _CATALOG_READS.get(key) is not pinned:
+                    raise ValueError("등록 정보가 갱신되었습니다. 최신 목록에서 다시 새로고침하세요.")
+        if (get_site_settings(project, fresh=True)["revision"] != settings["revision"]
+                or _project_cache_uid(project) != prior["project_cache_uid"]
+                or _asset_manifest_signature(physical) != scanned["manifest_signature"]):
+            raise ValueError("검사 도중 등록 정보가 변경되었습니다. 새로고침 후 다시 확인하세요.")
+        rows = scanned["assets"]
+        registered = {r["relative_path"].casefold() for r in rows if r["registered"]}
+        if any(r["registered"] and r["relative_path"].casefold() not in registered for r in previous):
+            raise ValueError("등록 이미지가 누락되었습니다. 새로고침에서 ‘전체 폴더’를 선택해 확인하세요.")
+        children = scanned["folders"]
+        if site != "hq":
+            rows = [_site_view_row(r, prior["project_id"], prior["project_uid"], site) for r in rows]
+            children = [f"site:{site}/{name}" for name in children]
+        folders = [f for f in prior["folders"] if not f.startswith(prefix)] + children
+        rows = other_rows + rows
+        imports = sum(1 for r in state["assets"] if r.get("source_kind") == "user" and r.get("import_index"))
+        if len(rows) + imports > MAX_ASSETS or len(folders) > MAX_FOLDERS:
+            raise ValueError("Folder refresh would exceed the project catalog limit.")
+        # Match full-scan default names when a newly copied file collides
+        # with a sibling's stem. Never rename a registered asset or its UID.
+        local_paths = []
+        for i, row in enumerate(rows):
+            owner, path = _site_location(row["relative_path"])
+            if owner == site:
+                local_paths.append((i, Path(path)))
+        counts = Counter(path.stem.casefold() for _, path in local_paths)
+        for i, path in local_paths:
+            if not rows[i]["registered"]:
+                default = path.with_suffix("").as_posix() if counts[path.stem.casefold()] > 1 else path.stem
+                if rows[i]["asset_id"] != default:
+                    rows[i] = {**rows[i], "asset_id": default}
+        order = {"hq": 0, **{link["id"]: i for i, link in enumerate(settings["links"], 1)}}
+        rows.sort(key=lambda r: (order[_site_location(r["relative_path"])[0]], r["relative_path"].casefold()))
+        folders.sort(key=lambda f: (order[_site_location(f)[0]], _natural_key(f)))
+        warnings = prior["warnings"]
+        if site != "hq" and not relative:
+            label = _site_link(settings, site)["label"]
+            warnings = [w for w in warnings if not w.startswith(f"{label}: 등록 폴더를 확인할 수 없습니다.")]
+        snapshot = {**prior, "assets": rows, "folders": folders, "warnings": warnings}
+        if _catalog_conflicts_with_saved_selection(snapshot, state):
+            raise ValueError("샷에 연결된 이미지가 누락되었습니다. 새로고침에서 ‘전체 폴더’를 선택해 확인하세요.")
+        root = Path(scanned["project_root"])
+        reusable = not settings["links"] and scanned["manifest_signature"] == prior["manifest_signature"]
+        signature = _merge_folder_inventory(root, root / relative, scanned["_refreshed_entries"],
+                                            prior["folder_signature"] if reusable else "")
+        # Without a complete baseline, mark the local snapshot as preview only.
+        snapshot["folder_signature"] = signature or _site_digest("partial", folder, scanned["folder_signature"],
+                                                                  prior["folder_signature"])
+        if not signature:
+            snapshot["manifest_signature"] = _site_digest("partial", folder, scanned["manifest_signature"])
+        merged = _merge_scan_with_state(snapshot, state)
+        if previewed:
+            merged["scan_revision"] += 1
+        merged["site_catalog_revision"] = settings["revision"]
+        _attach_published_catalog_thumbnails(merged)
+        _prepare_catalog_scan_index(snapshot, normalized=True)
+        ready = Future()
+        ready.set_result(snapshot)
+        with _SHARED_CATALOG_CACHE_LOCK:
+            _CATALOG_READS[key] = ready
+        return merged
+    finally:
+        if locked:
+            lock.release()
 
 
 def _read_selected_image_catalog(
@@ -7854,8 +8072,12 @@ def _apply_asset_registration(
     state: Dict[str, Any],
     request_value: Any,
     import_media_by_uid: Dict[str, Any] | None = None,
+    *,
+    normalized: bool = False,
 ) -> Dict[str, Any]:
     """Serialize this client's Add with its project refresh and patch only that row."""
+    if not normalized:
+        state = _normalize_state(state)
     root = state.get("project_root")
     with _site_mutation_lock(root):
         settings = get_site_settings(root, fresh=True)
@@ -7888,6 +8110,11 @@ def _apply_asset_registration_for_site(state, request_value, import_media_by_uid
         index = next((i for i, item in enumerate(rows) if item["asset_library_id"] == library_id), len(rows))
         if index == len(rows):
             rows.append(clean_row)
+            # Add can commit from a preview before the folder scan finishes.
+            # Publish only this verified file's ancestors, never the rest of the preview.
+            folder = clean_row["relative_path"].rpartition("/")[0]
+            if folder and folder not in snapshot["folders"]:
+                snapshot["folders"] = _normalize_folder_paths(snapshot["folders"], [clean_row])
         else:
             rows[index] = clean_row
         snapshot.update(assets=rows, manifest_signature=result["manifest_signature"])
@@ -7900,10 +8127,9 @@ def _apply_asset_registration_for_site(state, request_value, import_media_by_uid
 
 
 def _commit_asset_registration(
-    state: Dict[str, Any], request_value: Any, import_media_by_uid: Dict[str, Any] | None,
+    normalized: Dict[str, Any], request_value: Any, import_media_by_uid: Dict[str, Any] | None,
 ) -> Dict[str, Any]:
-    """Commit and hydrate exactly one Add without rescanning the project."""
-    normalized = _normalize_state(state)
+    """Commit and hydrate one row from the normalized registration snapshot."""
     request = _normalize_asset_registration_request(request_value)
     if not request:
         raise ValueError("Asset registration request is incomplete.")
@@ -7996,15 +8222,12 @@ def _commit_asset_registration(
             request.get("asset_library_id"),
             allow_user_import_path=False,
         )
-        manifest_records = _read_asset_manifest(write_root)
-        current_record = manifest_records.get(relative_text.casefold())
-        if action == "add" and current_record is not None:
-            raise ValueError(
-                "This image asset is already registered and cannot be edited. "
-                "Only unregistered assets can be added."
-            )
-        if action != "add" and (not current_record or _editable_registration_revision(current_record) != request["registration_revision"]):
-            raise ValueError("등록한 계정만 수정하거나 삭제할 수 있습니다. 등록 정보가 바뀌었다면 새로고침하세요.")
+        # Add checks duplicate paths, names and IDs against the current manifest
+        # under the shared writer lock. Avoid an extra unlocked read of the share.
+        if action != "add":
+            current_record = _read_asset_manifest(write_root).get(relative_text.casefold())
+            if not current_record or _editable_registration_revision(current_record) != request["registration_revision"]:
+                raise ValueError("등록한 계정만 수정하거나 삭제할 수 있습니다. 등록 정보가 바뀌었다면 새로고침하세요.")
         verified_dimensions = _verified_image_dimensions(source_path) if action != "delete" else None
         record = _registration_record(
             request,
@@ -15370,7 +15593,7 @@ class HMBImageAssetLibrary(DataNode):
         self,
         request_key: str,
         candidate_state: Dict[str, Any],
-        scan: Callable[[], Any],
+        scan: Callable[..., Any],
         failure_state: Dict[str, Any] | None = None,
         result_merger: Callable[
             [Dict[str, Any], Dict[str, Any], Dict[str, Any]],
@@ -15383,6 +15606,7 @@ class HMBImageAssetLibrary(DataNode):
         delay_notice_seconds: float | None = None,
         keep_editable: bool = False,
         candidate_normalized: bool = False,
+        preview_additions: bool = False,
     ) -> Dict[str, Any]:
         """Publish a busy snapshot and run filesystem work off the UI thread.
 
@@ -15622,7 +15846,16 @@ class HMBImageAssetLibrary(DataNode):
                     except Exception as exc:
                         _diagnostic_warning("Local catalog preview unavailable", exc)
             try:
-                scanned = scan()
+                if preview_additions and event_loop is not None and event_loop.is_running():
+                    def offer_preview(value):
+                        try:
+                            event_loop.call_soon_threadsafe(host_context.copy().run, publish_preview, value)
+                        except RuntimeError:
+                            # A closing host can still consume the final retained result.
+                            pass
+                    scanned = scan(offer_preview)
+                else:
+                    scanned = scan()
                 if (
                     isinstance(scanned, tuple)
                     and len(scanned) == 2
@@ -15642,6 +15875,12 @@ class HMBImageAssetLibrary(DataNode):
                     host_context.copy().run(_restore_cached_catalog_thumbnails, result)
                 result["error"] = ""
             except Exception as exc:
+                # A successful Add may supersede the preview's pending read.
+                # Discard its obsolete result without reporting a failed refresh.
+                if preview_additions:
+                    with owner._hmb_scan_lock:
+                        if generation != owner._hmb_scan_generation or key != owner._hmb_scan_pending_key:
+                            return
                 result = scan_failure(exc)
                 media_by_uid = None
                 _diagnostic_exception("Background project scan failed", exc)
@@ -16272,11 +16511,17 @@ class HMBImageAssetLibrary(DataNode):
         self._hmb_refresh_authority = None
         state = dict(state)
         state["asset_refresh_review"] = {}
+        folder = state.pop("refresh_folder", "")
         token = uuid.uuid4().hex
         project_root = _project_root_text(state.get("project_root"))
         report: Dict[str, Any] = {}
 
-        def read_project() -> Any:
+        def read_project(on_preview=None) -> Any:
+            if folder:
+                if not project_root:
+                    raise ValueError("Select a project first." if state.get("language") == "en" else "프로젝트를 먼저 선택하세요.")
+                scoped = _refresh_image_folder(state, catalog_root, folder, on_preview=on_preview)
+                return self._merge_captured_imports_into_scan(scoped, import_value)
             if project_root:
                 settings = get_site_settings(project_root, fresh=True)
                 folders = []
@@ -16309,7 +16554,7 @@ class HMBImageAssetLibrary(DataNode):
                 raise ValueError("검사 중 폴더 연결이 변경되었습니다. 새로고침 후 다시 확인하세요.")
             return self._merge_captured_imports_into_scan(loaded, import_value)
 
-        def refresh() -> Any:
+        def refresh(on_preview=None) -> Any:
             # An SMB read can outlive its UI deadline. Keep at most one such
             # explicit refresh active per node until the filesystem returns.
             if not self._hmb_project_refresh_io_lock.acquire(blocking=False):
@@ -16319,13 +16564,13 @@ class HMBImageAssetLibrary(DataNode):
                     else "A previous project folder read is still pending. Check the drive connection and try again."
                 )
             try:
-                return read_project()
+                return read_project(on_preview)
             finally:
                 self._hmb_project_refresh_io_lock.release()
 
         def merge(result: Dict[str, Any], base: Dict[str, Any], live: Dict[str, Any]) -> Dict[str, Any]:
-            merged = _merge_async_scan_result_with_live_state(result, base, live)
-            if not project_root:
+            merged = _merge_async_scan_result_with_live_state(result, base, live, normalized=True)
+            if not project_root or (folder and not report and not result.get("error")):
                 return merged
             refresh_report = report
             if result.get("error"):
@@ -16348,6 +16593,7 @@ class HMBImageAssetLibrary(DataNode):
         return self._schedule_catalog_scan(
             f"refresh:{catalog_root.casefold()}:{_non_negative_int(state.get('refresh_revision'))}",
             state, refresh, failure_state=state, result_merger=merge,
+            candidate_normalized=bool(folder), preview_additions=bool(folder),
             delay_notice_seconds=PROJECT_REFRESH_TIMEOUT_SECONDS,
         )
 
@@ -16664,7 +16910,7 @@ class HMBImageAssetLibrary(DataNode):
 
             def register_and_patch() -> Any:
                 try:
-                    registered = _apply_asset_registration(state, request_snapshot, captured_import_media)
+                    registered = _apply_asset_registration(state, request_snapshot, captured_import_media, normalized=True)
                 except _RegistrationFieldConflict as exc:
                     if state.get("language") == "ko":
                         raise ValueError(exc.korean_message()) from exc
@@ -16737,12 +16983,14 @@ class HMBImageAssetLibrary(DataNode):
                 state,
                 register_and_patch,
                 failure_state=state,
+                candidate_normalized=True,
                 result_merger=lambda result, base, live: (
                     _merge_async_registration_result_with_live_state(
                         result,
                         base,
                         live,
                         request_snapshot,
+                        for_publication=True,
                     )
                 ),
                 on_published=finish_registration,
@@ -17855,6 +18103,7 @@ class HMBImageAssetLibrary(DataNode):
         self._hmb_fresh_registration_scan_key = ""
         saved_state = dict(self._current_state())
         saved_state["asset_refresh_review"] = {}
+        saved_state.pop("refresh_folder", None)
         saved_state["asset_cleanup_request"] = {}
         saved_assets: List[Dict[str, Any]] = []
         retired_thumbnail_url = False

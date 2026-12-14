@@ -150,7 +150,7 @@ try {
     const viewport = document.querySelector(".react-flow__viewport");
     let controller, hiddenController, lastOptions, activeProps;
     window.layoutWrites = [];
-    window.openImageLayout = ({ count, height, zoom, laterRow = 0, refresh = false, nativeMeasurement = false }) => {
+    window.openImageLayout = ({ count, height, zoom, laterRow = 0, refresh = false, nativeMeasurement = false, startup = "" }) => {
       hiddenController?.cleanup();
       controller?.cleanup();
       lastOptions = { count, height, zoom, laterRow, refresh, nativeMeasurement };
@@ -187,7 +187,43 @@ try {
       const props = { value: JSON.stringify(state), nodeName: "ImageAsset Geometry",
         parameterName: "HMB_IMAGE_ASSET_STATE", onChange: value => window.layoutWrites.push(value) };
       activeProps = props;
-      hiddenController = product.default(document.querySelector("#measurement-widget"), props);
+      const ruler = document.querySelector("#measurement-widget");
+      if (startup) {
+        // Before its first measurement the native stack gives the live
+        // parameter a temporary row, even on a full-size library.
+        viewport.querySelector(".react-flow__node").style.width = "1600px";
+        const row = document.querySelector("#visible-row");
+        row.dataset.stackRow = "true";
+        row.style.height = document.querySelector("#image-widget").style.height = "40px";
+        const measurement = ruler.closest(".pointer-events-none"), parent = row.parentElement;
+        const space = document.querySelector("#native-spacer");
+        let branch;
+        if (startup === "scroll" || startup === "fixed") {
+          branch = document.createElement("div");
+          row.before(branch);
+          if (startup === "scroll") {
+            branch.className = "relative flex flex-col min-h-0 flex-shrink";
+            branch.dataset.testid = "node-body-scroll";
+            branch.innerHTML = '<div class="min-h-0 overflow-y-auto overflow-x-hidden px-3" style="overflow-y:auto;overflow-x:hidden"><div class="flex flex-col"></div></div>';
+            branch.firstElementChild.firstElementChild.append(row);
+          } else {
+            branch.className = "flex flex-col flex-shrink-0 px-3";
+            branch.append(row);
+          }
+        } else {
+          measurement.remove();
+          space.remove();
+        }
+        window.finishStartup = () => {
+          if (branch) branch.replaceWith(row);
+          else {
+            parent.append(space, measurement);
+            hiddenController = product.default(ruler, props);
+          }
+          row.style.height = document.querySelector("#image-widget").style.height = "1200px";
+        };
+      }
+      hiddenController = ruler.isConnected ? product.default(ruler, props) : null;
       controller = product.default(document.querySelector("#image-widget"), props);
     };
     window.remountVisibleImageLayout = () => {
@@ -226,15 +262,16 @@ try {
       const stack = widget.querySelector(".shot-stack");
       const deskZoom = nodeRect.width / node.offsetWidth;
       const laterRow = node.querySelector("#native-output-row");
+      const ruler = node.querySelector("#measurement-widget");
       return {
         count: stack ? stack.querySelectorAll(".shot-panel").length : 0,
         width: node.offsetWidth, nodeHeight: node.offsetHeight, widgetHeight: widget.offsetHeight,
         gap: Math.round((nodeRect.bottom - (laterRow?.getBoundingClientRect().bottom ?? widgetRect.bottom)) / deskZoom),
         laterRowHeight: laterRow?.offsetHeight ?? 0,
         laterRowSpacing: laterRow ? Math.round((laterRow.getBoundingClientRect().top - widgetRect.bottom) / deskZoom) : null,
-        spacerHeight: node.querySelector("#native-spacer").offsetHeight,
-        measurableCloneHeight: node.querySelector("#measurement-widget").offsetHeight,
-        measurableCloneVisibility: getComputedStyle(node.querySelector("#measurement-widget")).visibility,
+        spacerHeight: node.querySelector("#native-spacer")?.offsetHeight ?? 0,
+        measurableCloneHeight: ruler?.offsetHeight,
+        measurableCloneVisibility: ruler && getComputedStyle(ruler).visibility,
         importRowHeight: node.querySelector(".native-input").offsetHeight,
         compactRows: widget.querySelectorAll("[data-compact-shot-row]").length,
         finalPanelVisible: Boolean(stack?.lastElementChild?.offsetHeight),
@@ -245,6 +282,27 @@ try {
   const afterLayout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
     resolve(window.measureImageLayout());
   }))));
+  for (const startup of ["scroll", "fixed", "late"]) {
+    const samples = await page.evaluate(async startup => {
+      window.openImageLayout({count:1, height:1200, zoom:0.7, laterRow:startup === "scroll" ? 0 : 38, nativeMeasurement:true, startup});
+      const frames = [window.measureImageLayout()];
+      await new Promise(requestAnimationFrame);
+      frames.push(window.measureImageLayout());
+      window.finishStartup();
+      await new Promise(requestAnimationFrame);
+      frames.push(window.measureImageLayout());
+      return frames;
+    }, startup);
+    for (const phase of samples) {
+      assert.equal(phase.gap, 11, `${startup}: preserve footer padding on first paint`);
+      if (phase.laterRowHeight) assert.equal(phase.laterRowSpacing, 6, `${startup}: fill the row before the next native parameter`);
+      assert.deepEqual([phase.width,phase.nodeHeight], [1600,1200]);
+      assert.equal(phase.widgetHeight, samples.at(-1).widgetHeight);
+      assert.equal(phase.spacerHeight, 0);
+      assert.equal(phase.writes, samples[0].writes);
+    }
+    assert.equal(samples.at(-1).measurableCloneHeight, 40);
+  }
   const geometry = [];
   for (const scenario of [
     { name: "saved-one", count: 1, height: 1468, zoom: 1 },
@@ -304,14 +362,22 @@ try {
   const libraryHeader = page.locator('#image-widget [data-library-toggle-surface="header"]');
   await libraryHeader.evaluate(header=>header.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0})));
   await page.locator('#image-widget [data-library-compact="true"]').waitFor();
-  await page.evaluate(() => window.remountVisibleImageLayout());
+  const compactBefore = await afterLayout();
+  const compactFirst = await page.evaluate(() => { window.remountVisibleImageLayout(); return window.measureImageLayout(); });
   const restoredCompact = await afterLayout();
+  for (const frame of [compactFirst, restoredCompact]) {
+    assert.equal(frame.nodeHeight, compactBefore.nodeHeight, 'Compact remount must fit its Shot rows immediately.');
+    assert.ok(Math.abs(frame.gap) <= 1, `Compact remount has a ${frame.gap}px tail`);
+  }
   assert.equal(restoredCompact.compact, 'true', 'A retained measuring row must preserve compact mode through a visible remount.');
   assert.equal(restoredCompact.compactRows, 5);
   assert.equal(restoredCompact.measurableCloneHeight, 40);
   assert.equal(await ruler.locator('.hmb-image-assets').count(), 0);
   await libraryHeader.evaluate(header=>header.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0})));
-  assert.equal((await afterLayout()).compact, 'false');
+  const restoredExpanded = await afterLayout();
+  assert.equal(restoredExpanded.compact, 'false');
+  assert.equal(restoredExpanded.nodeHeight, 1200);
+  assert.equal(restoredExpanded.gap, 11);
   await libraryHeader.evaluate(header=>header.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0})));
   assert.equal((await afterLayout()).compact, 'true');
   assert.equal(await page.evaluate(() => window.retireImageLayoutBesideIdenticallyNamedMeasurement()), false,

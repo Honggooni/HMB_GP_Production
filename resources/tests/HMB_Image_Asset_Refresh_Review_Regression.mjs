@@ -206,8 +206,10 @@ if (playwright && fs.existsSync(executablePath)) {
     page.setDefaultTimeout(6000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("http://imageasset.test/**", route => {
-      const script = new URL(route.request().url()).pathname === "/widget.js";
+    await page.route("**/*", route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== "http://imageasset.test") return route.abort();
+      const script = url.pathname === "/widget.js";
       return route.fulfill({ contentType: script ? "text/javascript" : "text/html", body: script ? widgetSource : html });
     });
     await page.goto("http://imageasset.test/");
@@ -238,7 +240,26 @@ if (playwright && fs.existsSync(executablePath)) {
       "Idle time, focus and reopening a saved widget must never poll the shared catalog.");
     assert.equal(await page.evaluate(() => window.writes.some(value => (value.edits || value).refresh_revision > 0)), false);
     const reload = page.locator("[data-project-reload]");
-    await reload.click();
+    const chooser = page.locator("[data-refresh-chooser]");
+    const currentFolder = chooser.locator('[data-refresh-scope="current"]');
+    const allFolders = chooser.locator('[data-refresh-scope="all"]');
+    const refreshRevision = () => page.evaluate(() => Math.max(0,
+      ...window.writes.map(value => Number((value.edits || value).refresh_revision) || 0)));
+    const openRefresh = async (shift = false) => {
+      const before = await refreshRevision();
+      await reload.click({ modifiers: shift ? ["Shift"] : [] });
+      await chooser.waitFor({ state: "visible" });
+      await page.clock.runFor(80);
+      assert.equal(await chooser.locator("button").count(), 2);
+      assert.equal(await allFolders.isEnabled(), true);
+      assert.equal(await refreshRevision(), before, "Opening the chooser must never start a scan, even with Shift");
+    };
+    const refreshAll = async () => {
+      await openRefresh();
+      await allFolders.click();
+      await chooser.waitFor({ state: "hidden" });
+    };
+    await refreshAll();
     await page.waitForFunction(() => window.writes.some(value => (value.edits || value).refresh_revision === 1));
     assert.equal(await reload.isDisabled(), true);
     await page.evaluate(() => {
@@ -266,7 +287,7 @@ if (playwright && fs.existsSync(executablePath)) {
     assert.doesNotMatch(await page.locator("[data-transport-status]").textContent(), /결과를 받지 못했습니다/);
     await page.evaluate(() => window.controller.update(window.props({ ...window.ack, scan_busy: false })));
     assert.doesNotMatch(await page.locator(".toolbar-status strong").textContent(), /지연 중|불러오는 중/);
-    await reload.click();
+    await refreshAll();
     await page.waitForFunction(() => window.writes.some(value => (value.edits || value).refresh_revision === 2));
     await page.evaluate(() => {
       const result = { ...window.container.__hmbImageAssetLatestState, scan_busy: false, scan_request_id: "refresh-two", refresh_revision: 2 };
@@ -274,7 +295,7 @@ if (playwright && fs.existsSync(executablePath)) {
       window.controller.update(window.props({ ...result, scan_busy: true }));
     });
     assert.equal(await reload.isEnabled(), true, "A successful retry stays idle after an out-of-order busy frame");
-    await reload.click();
+    await refreshAll();
     await page.waitForFunction(() => window.writes.some(value => (value.edits || value).refresh_revision === 3));
     await page.evaluate(() => {
       window.delayed = { ...window.container.__hmbImageAssetLatestState, scan_request_id: "slow-share",
@@ -295,7 +316,7 @@ if (playwright && fs.existsSync(executablePath)) {
     });
     assert.doesNotMatch(await status.textContent(), /지연 중|불러오는 중/);
     assert.equal(await reload.isEnabled(), true);
-    await reload.click();
+    await refreshAll();
     await page.waitForFunction(() => window.writes.some(value => value.edits?.refresh_revision === 4));
     await page.clock.fastForward(41000);
     assert.match(await page.locator("[data-transport-status]").textContent(), /새로고침 접수를 확인하지 못했습니다/);
@@ -310,6 +331,81 @@ if (playwright && fs.existsSync(executablePath)) {
       ...window.late, scan_busy: false, error: "프로젝트 공유 폴더 접근 거부",
     })));
     assert.equal(await status.textContent(), "프로젝트 공유 폴더 접근 거부", "A real scan error remains visible after a late receipt");
+    // Exercise the real folder tree and compact transport. The selected
+    // directory is the root of the requested subtree, not its first child.
+    const folder = "BG/세트 1";
+    const subtree = {
+      ...saved, folders: [folder, `${folder}/하위`], expanded_folders: ["$root", "$default", "BG"],
+      assets: saved.assets.map(asset => ({ ...asset, relative_path: `${folder}/하위/Hero.png` })),
+    };
+    const labels = async () => Promise.all([currentFolder, allFolders].map(async button => (await button.innerText()).trim()));
+    await page.evaluate(value => window.mountReview(value, false), { ...subtree, language: "ko" });
+    await page.locator(`.tree [data-folder-path="${folder}"]`).click();
+    for (const cancel of ["outside", "escape", "toggle"]) {
+      await openRefresh(cancel === "escape");
+      assert.deepEqual(await labels(), ["현재 폴더", "전체 폴더"]);
+      assert.equal(await currentFolder.isEnabled(), true);
+      if (cancel === "outside") await page.mouse.click(1170, 870);
+      else if (cancel === "escape") await page.keyboard.press("Escape");
+      else await reload.click();
+      await chooser.waitFor({ state: "hidden" });
+      await page.clock.runFor(80);
+      assert.equal(await refreshRevision(), 0, `${cancel}: cancellation must not submit a scan`);
+    }
+    for (const [revision, scope] of [[1, "current"], [2, "all"], [3, "current"], [4, "all"]]) {
+      const root = revision === 4;
+      if (root) await page.locator('.tree [data-folder-key="$root"]').click();
+      await openRefresh(revision === 1);
+      assert.equal(await currentFolder.isDisabled(), root);
+      await (scope === "current" ? currentFolder : allFolders).click();
+      await chooser.waitFor({ state: "hidden" });
+      await page.waitForFunction(rev => window.writes.some(write => write.edits?.refresh_revision === rev), revision);
+      const requests = await page.evaluate(rev => window.writes.filter(write => write.edits?.refresh_revision === rev), revision);
+      assert.equal(requests.length, 1, `${scope}: one refresh per explicit choice`);
+      const [{ schema, edits }] = requests;
+      assert.equal(schema, "hmb-image-asset-edit-v1");
+      assert.equal(edits.selected_folder_path, root ? "" : folder);
+      if (scope === "current") assert.equal(edits.refresh_folder, folder);
+      else assert.equal(Object.hasOwn(edits, "refresh_folder"), false, "All folders must clear any previous subtree");
+      await page.evaluate(rev => {
+        const ack = { ...window.container.__hmbImageAssetLatestState, scan_request_id: `scope-${rev}`, scan_busy: true };
+        window.controller.update(window.props(ack));
+        window.controller.update(window.props({ ...ack, scan_busy: false, scan_revision: rev }));
+      }, revision);
+    }
+    await page.evaluate(value => window.mountReview(value, false), {
+      ...subtree, language: "en", selected_folder_path: folder, error: "Project scan failed",
+    });
+    await openRefresh(true);
+    assert.deepEqual(await labels(), ["Current folder", "All folders"]);
+    assert.equal(await currentFolder.isDisabled(), true, "A scan error requires a full refresh despite the selected folder");
+    await allFolders.click();
+    await chooser.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => window.writes.some(write => write.edits?.refresh_revision === 1));
+    assert.equal(await page.evaluate(() => Object.hasOwn(
+      window.writes.find(write => write.edits?.refresh_revision === 1).edits, "refresh_folder")), false);
+    for (const compact of [false, true]) {
+      await page.evaluate(({ value, compact }) => {
+        window.mountReview(value, compact);
+        window.container.style.cssText = "transform-origin:0 0;transform:scale(.65)";
+      }, { value: { ...subtree, language: "ko", selected_folder_path: folder }, compact });
+      await openRefresh();
+      const [left, right, root, panel] = await Promise.all(
+        [currentFolder, allFolders, page.locator(".hmb-image-assets"), chooser].map(item => item.boundingBox()));
+      assert.equal(left.y, right.y, "Folder choices must share a row");
+      assert.ok(left.x + left.width <= right.x);
+      assert.ok(panel.x >= root.x && panel.x + panel.width <= root.x + root.width && panel.y + panel.height <= root.y + root.height);
+      await page.keyboard.press("ArrowRight");
+      assert.equal(await allFolders.evaluate(el => el === document.activeElement), true);
+      await page.keyboard.press("ArrowLeft");
+      assert.equal(await currentFolder.evaluate(el => el === document.activeElement), true);
+      await currentFolder.evaluate(el => { el.click(); el.click(); });
+      await page.clock.runFor(150);
+      const writes = await page.evaluate(() => window.writes.filter(write => write.edits?.refresh_revision));
+      assert.equal(writes.length, 1, "Repeated clicks must submit only one scan");
+      assert.equal(writes[0].edits.refresh_folder, folder);
+    }
+    console.log("HMB ImageAsset Refresh chooser: PASS (KO/EN, Shift, cancel, subtree, all, repeat, root, error, zoom and compact)");
     await page.evaluate(value => {
       const node = document.createElement("div");
       node.className = "react-flow__node";
@@ -338,7 +434,7 @@ if (playwright && fs.existsSync(executablePath)) {
       const runtime = value.shot_routing.publisher_instance_uuid;
       registry.set(runtime, { ...registry.get(runtime), forNode: (name, root) => name === node.dataset.id && root === node ? bridge : null });
     }, saved);
-    await reload.click();
+    await refreshAll();
     await page.clock.runFor(150);
     await page.waitForFunction(() => window.writes.some(value => value.edits?.refresh_revision === 1));
     await page.evaluate(() => {

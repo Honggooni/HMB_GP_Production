@@ -123,7 +123,7 @@ assert.equal(closeCount, 1, "Lost pointer capture must never leave dismissal arm
 
 assert.match(
   source,
-  /querySelectorAll\("\[data-registration-cancel\]"\)[\s\S]*?closeRegistration\(\)/,
+  /closest\?\.\("\[data-registration-cancel\]"\)[\s\S]*?closeRegistration\(\)/,
   "The X and Cancel controls must retain explicit close semantics.",
 );
 assert.match(

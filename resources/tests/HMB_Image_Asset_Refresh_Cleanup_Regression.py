@@ -61,7 +61,7 @@ def fake_node(initial_state: dict):
     node.get_parameter_value = lambda _name: []
     node._current_state = lambda: live["state"]
 
-    def publish(value):
+    def publish(value, **_kwargs):
         normalized = library._normalize_state(value)
         live["state"] = normalized
         published.append(normalized)
@@ -134,6 +134,226 @@ class RefreshCleanupRegression(unittest.TestCase):
         review = library._audit_project_manifest_refresh(self.root)
         self.assertTrue(review["safe_to_clean"], review["error"])
         return review
+
+    def test_folder_refresh_reads_only_selected_subtree_and_preserves_other_shots(self):
+        folder = "BG/e205"
+        old = self.make_image(folder + "/old.png")
+        sibling = "BG/e205-extra/Tree.png"
+        self.make_image(sibling)
+        initial = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+        hero = next(r for r in initial["assets"] if r["relative_path"] == self.keep["path"])
+        hero.update(selected=True, selection_order=1)
+        initial["shot_routing"]["shots"][0]["selected_source_uids"] = [hero["source_uid"]]
+        initial.update(selected_folder_path=folder, refresh_folder=folder, refresh_revision=1)
+        node, live, _ = fake_node(initial)
+        old.unlink()
+        copied = folder + "/shot/Tree.png"
+        self.make_image(copied)
+        outside = "BG/e205-extra/next.png"
+        self.make_image(outside)
+        before = self.snapshot()
+        with patch.object(library, "_catalog_directory_entries", wraps=library._catalog_directory_entries) as entries, \
+             patch.object(library, "_audit_project_manifest_refresh", side_effect=AssertionError) as audit:
+            node._schedule_project_manifest_refresh(live["state"], self.root.as_posix(), [])
+            result = finish_worker(node, live)
+        self.assertFalse(result["error"], result["error"])
+        audit.assert_not_called()
+        self.assertEqual({c.args[1] for c in entries.call_args_list}, {self.root / folder, self.root / folder / "shot"})
+        self.assertFalse(result.get("refresh_folder"))
+        self.assertFalse(result["asset_refresh_review"])
+        self.assertIsNone(node._hmb_refresh_authority)
+        self.assertEqual(result["selected_folder_path"], folder)
+        self.assertIn(hero["source_uid"], result["shot_routing"]["shots"][0]["selected_source_uids"])
+        self.assertEqual(self.snapshot(), before)
+        rows = {r["relative_path"]: r for r in result["assets"]}
+        self.assertNotIn(folder + "/old.png", rows)
+        self.assertNotIn(outside, rows)
+        self.assertFalse(rows[copied]["registered"])
+        self.assertIn(folder + "/shot", result["folders"])
+        pinned = library._load_project_catalog(self.root, library._default_state())
+        self.assertEqual(set(rows), {r["relative_path"] for r in pinned["assets"]})
+        full = library._load_project_catalog(self.root, result, use_shared_cache=False)
+        by_path = {r["relative_path"]: r for r in full["assets"]}
+        self.assertIn(outside, by_path)
+        for path in (sibling, copied, self.keep["path"]):
+            for field in ("asset_library_id", "asset_id", "registered", "media_signature"):
+                self.assertEqual(rows[path][field], by_path[path][field], (path, field))
+
+    def test_folder_choice_never_expands_to_all_on_restored_preview(self):
+        state = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+        state.update(selected_folder_path="Present", refresh_folder="Present", refresh_revision=1, language="ko")
+        node, live, _ = fake_node(state)
+        with patch.dict(library._CATALOG_READS, clear=True), \
+             patch.object(library, "_audit_project_manifest_refresh", side_effect=AssertionError) as audit, \
+             patch.object(library, "_load_project_catalog", side_effect=AssertionError) as load:
+            node._schedule_project_manifest_refresh(live["state"], self.root.as_posix(), [])
+            result = finish_worker(node, live)
+            audit.assert_not_called()
+            load.assert_not_called()
+        self.assertIn("전체 폴더", result["error"])
+        self.assertEqual(result["selected_folder_path"], "Present")
+        self.assertEqual(result["assets"], state["assets"])
+        self.assertFalse(result.get("refresh_folder"))
+
+    def test_folder_refresh_linked_root_and_failure_keep_last_complete_catalog(self):
+        from _hmb_image_asset_sites import _folder_identity
+        linked = self.root.parent / "Partner"
+        linked.mkdir()
+        site = _folder_identity(linked)
+        folder = f"site:{site}"
+        profile = {"revision": "fixture", "write_site_id": "hq",
+                   "links": [{"id": site, "label": "Partner", "root": linked.as_posix()}]}
+        with patch.object(library, "get_site_settings", return_value=profile):
+            state = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+            state["selected_folder_path"] = folder
+            (linked / "added.png").write_bytes(b"new")
+            with patch.object(library, "_catalog_directory_entries", wraps=library._catalog_directory_entries) as entries:
+                result = library._refresh_image_folder(state, str(self.root), folder)
+            self.assertEqual([c.args[1] for c in entries.call_args_list], [linked])
+            new = next(r for r in result["assets"] if r["relative_path"] == folder + "/added.png")
+            key = library._session_catalog_key("catalog", self.root)
+            previous = library._CATALOG_READS[key]
+            with patch.object(library, "_catalog_directory_entries", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    library._refresh_image_folder(state, str(self.root), folder)
+            self.assertIs(previous, library._CATALOG_READS[key])
+            with self.assertRaises(ValueError):
+                library._refresh_image_folder(state, str(self.root), folder + "/../escape")
+            full = library._load_project_catalog(self.root, result, use_shared_cache=False)
+            match = next(r for r in full["assets"] if r["relative_path"] == new["relative_path"])
+            self.assertEqual(new["asset_library_id"], match["asset_library_id"])
+
+    def test_add_after_scoped_refresh_registers_direct_copy_in_place(self):
+        from PIL import Image
+        state = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+        state["selected_folder_path"] = "Present"
+        copied = self.root / "Present/Direct.png"
+        Image.new("RGB", (2, 2), "blue").save(copied)
+        original = copied.read_bytes()
+        with patch.object(library, "_ASSET_THUMBNAIL_CACHE_ROOT", self.root.parent / "thumbs"), \
+             patch.object(library, "_publish_thumbnail_payload", return_value="memory://direct"), \
+             patch.object(library, "_audit_project_manifest_refresh", side_effect=AssertionError):
+            current = library._refresh_image_folder(state, str(self.root), "Present")
+            row = next(r for r in current["assets"] if r["relative_path"] == "Present/Direct.png")
+            self.assertFalse(row["registered"])
+            registered = library._apply_asset_registration(current, {
+                "request_id": uuid.uuid4().hex, "project_uid": current["project_uid"],
+                "source_kind": "project", "asset_library_id": row["asset_library_id"],
+                "relative_path": row["relative_path"], "asset_id": "Direct", "image_name": "Direct",
+                "image_main_type": "Character", "image_sub_type": "Full Appearance",
+            }, normalized=True)
+        self.assertEqual(copied.read_bytes(), original)
+        self.assertEqual(list(copied.parent.glob("Direct*")), [copied])
+        matching = [r for r in registered["assets"] if r["asset_library_id"] == row["asset_library_id"]]
+        self.assertEqual([r["registered"] for r in matching], [True])
+        records = json.loads(self.manifest.read_bytes())["assets"]
+        self.assertEqual([r["path"] for r in records].count("Present/Direct.png"), 1)
+        self.assertIn(self.missing, records)
+
+    def test_partial_refresh_cannot_retire_a_missing_registration_or_replace_the_cache(self):
+        state = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+        state["selected_folder_path"] = "Present"
+        key = library._session_catalog_key("catalog", self.root)
+        previous = library._CATALOG_READS[key]
+        with patch.object(library, "_catalog_directory_entries", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "전체 폴더"):
+                library._refresh_image_folder(state, str(self.root), "Present")
+        self.write_manifest({**self.payload, "assets": [self.keep, self.keep]})
+        with self.assertRaisesRegex(ValueError, "duplicate registration"):
+            library._refresh_image_folder(state, str(self.root), "Present")
+        self.assertIs(previous, library._CATALOG_READS[key])
+
+    def test_direct_copy_visible_before_slow_original_recheck_and_add_wins_race(self):
+        from PIL import Image
+        initial = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+        initial.update(selected_folder_path="Present", refresh_folder="Present", refresh_revision=1)
+        key = library._session_catalog_key("catalog", self.root)
+        prior = library._CATALOG_READS[key]
+        for row in prior.result()["assets"]:
+            row["catalog_file_stamp"] = "v2:unverified"
+        # Alphabetically last. A normal full pass would block on Hero first.
+        nested = "Present/Animals/Stripes"
+        (self.root / nested).mkdir(parents=True)
+        (self.root / "Present/Unconfirmed").mkdir()
+        Image.new("RGB", (3, 3), "red").save(self.root / nested / "Zebra.png")
+        node, live, published = fake_node(initial)
+        started, release = threading.Event(), threading.Event()
+        probe = library._asset_content_probe
+
+        def slow_original(path, size):
+            if path.name == "Hero.png":
+                started.set()
+                release.wait(5)
+            return probe(path, size)
+
+        async def run():
+            node._schedule_project_manifest_refresh(initial, self.root.as_posix(), [])
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.assertEqual(len(published), 2)
+                preview = live["state"]
+                self.assertFalse(preview["scan_busy"])
+                self.assertIs(library._CATALOG_READS[key], prior)
+                zebra = next(r for r in preview["assets"] if r["relative_path"] == f"{nested}/Zebra.png")
+                self.assertFalse(zebra["registered"])
+                self.assertTrue(zebra["media_signature"])
+                self.assertEqual(library._catalog_session_lock(key).acquire(blocking=False), True)
+                library._catalog_session_lock(key).release()
+                node._hmb_scan_generation += 1  # Add supersedes the preview worker.
+                result = library._apply_asset_registration(preview, {
+                    "request_id": uuid.uuid4().hex, "project_uid": preview["project_uid"],
+                    "source_kind": "project", "asset_library_id": zebra["asset_library_id"],
+                    "relative_path": zebra["relative_path"], "asset_id": "Zebra", "image_name": "Zebra",
+                    "image_main_type": "Character", "image_sub_type": "Full Appearance",
+                }, normalized=True)
+                self.assertTrue(result["asset_registration_result"]["asset_library_id"])
+            finally:
+                release.set()
+                await asyncio.to_thread(node._hmb_scan_thread.join, 4)
+            self.assertEqual(len(published), 2)
+            cached = library._CATALOG_READS[key].result()
+            self.assertTrue(any(r["relative_path"] == f"{nested}/Zebra.png" and r["registered"]
+                                for r in cached["assets"]))
+            self.assertIn("Present/Animals", cached["folders"])
+            self.assertIn(nested, cached["folders"])
+            self.assertNotIn("Present/Unconfirmed", cached["folders"])
+            self.make_image(f"{nested}/Another.png")
+            result["selected_folder_path"] = nested
+            refreshed = library._refresh_image_folder(result, str(self.root), nested)
+            self.assertTrue(any(r["relative_path"] == f"{nested}/Another.png" for r in refreshed["assets"]))
+
+        with patch.object(library, "_asset_content_probe", side_effect=slow_original), \
+             patch.object(library, "_ASSET_THUMBNAIL_CACHE_ROOT", self.root.parent / "thumbs"), \
+             patch.object(library, "_publish_thumbnail_payload", return_value="memory://zebra"):
+            asyncio.run(run())
+
+    def test_folder_copy_survives_following_incremental_scan_with_stale_directory_stamps(self):
+        with patch.object(library, "_catalog_directory_stamp", return_value=(1, 1)):
+            state = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+            state["selected_folder_path"] = "Present"
+            self.make_image("Present/new.png")
+            result = library._refresh_image_folder(state, str(self.root), "Present")
+            incremental = library._scan_project_assets(self.root, previous_scan=result)
+            self.assertIn("Present/new.png", [r["relative_path"] for r in incremental["assets"]])
+
+    def test_scoped_refresh_reuses_verified_cold_index_and_detects_same_time_replacement(self):
+        image = self.root / "Present/Hero.png"
+        with patch.object(library, "_windows_folder_change_times", return_value={}):
+            state = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+            state["selected_folder_path"] = "Present"
+            original = image.stat()
+            image.write_bytes(b"x" * original.st_size)
+            os.utime(image, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.make_image("Present/nested/new.png")
+            result = library._refresh_image_folder(state, str(self.root), "Present")
+            def signature(view):
+                return next(r["media_signature"] for r in view["assets"] if r["relative_path"] == "Present/Hero.png")
+            self.assertNotEqual(signature(result), signature(state))
+            with patch.dict(library._CATALOG_READS, clear=True), \
+                 patch.object(library, "_scan_project_assets", side_effect=AssertionError("redundant full rescan")):
+                cold = library._load_project_catalog(self.root, library._default_state())
+            self.assertEqual(signature(cold), signature(result))
+            self.assertIn("Present/nested/new.png", [r["relative_path"] for r in cold["assets"]])
 
     def test_reorganized_share_refresh_and_confirm_after_winerror_59(self):
         old = self.make_image("add/e203/Tree.png")
@@ -973,10 +1193,12 @@ class RefreshCleanupRegression(unittest.TestCase):
                 if lifecycle == "catalog-retry":
                     node._retry_catalog_scan()
                 else:
-                    node.parameters = {}
                     node._ensure_parameters = lambda: None
+                    node.set_parameter_value = lambda *_args, **_kwargs: None
                     node._schedule_post_hydration_shot_reconcile = lambda: None
-                    with patch.object(library.DataNode, "after_deserialize", create=True), patch.object(
+                    # The Desktop SDK exposes parameters as a read-only property.
+                    with patch.object(type(node), "parameters", {}, create=True), \
+                         patch.object(library.DataNode, "after_deserialize", create=True), patch.object(
                         library, "_set_parameter_value"
                     ), patch.object(library, "_read_catalog_index", return_value=None):
                         node.after_deserialize()

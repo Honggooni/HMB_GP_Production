@@ -6,6 +6,7 @@ No policy plaintext is copied into this test or emitted in successful output.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import asyncio
 import contextvars
@@ -98,10 +99,9 @@ def source_fixture(number, image_path):
     return source, render, source._compile_current_prompt_pair()[2]
 
 
-def run_native(source, renders, machine, structured=False, expected_pixels=1, custom_input=None):
+def run_native(source, renders, machine, structured=False, custom_input=None):
     if hasattr(native_module, "AgentState"):
-        return run_current_native(source, renders, machine, structured=structured,
-            expected_pixels=expected_pixels, custom_input=custom_input)
+        return run_current_native(source, renders, machine, structured=structured, custom_input=custom_input)
     node = object.__new__(agent.HMBAgentLibrary)
     node._hmb_rules_active = True
     node._hmb_native_prompt_read_active = True
@@ -157,16 +157,15 @@ def run_native(source, renders, machine, structured=False, expected_pixels=1, cu
     assert "Keep caller-owned instruction." in system
     for rule in node._hmb_policy_rules + node._hmb_binding_rules:
         assert rule in system
-    assert "Super Wings theatrical render look" in system
     assert machine in user
     assert '"zero":0' in user and '"disabled":false' in user and '"unset":""' in user
     assert "{{KEEP_ME}}" in user
     serialized_context = user.split("HMB ADDITIONAL CONTEXT DATA (JSON):\n", 1)[1].splitlines()[0]
     assert json.loads(serialized_context) == context
-    assert "HMB CURRENT GENERATOR SETTINGS" in user
+    assert "HMB CURRENT GENERATOR SETTINGS" not in user
     images = [content for message in stack.user_messages for content in message.content
               if content.__class__.__name__ == "ImageMessageContent"]
-    assert len(images) == expected_pixels
+    assert not images
     assert str(source._hmb_current_shot_images[0]) not in user
     assert values["output_schema"] == schema
     if structured:
@@ -179,7 +178,7 @@ def run_native(source, renders, machine, structured=False, expected_pixels=1, cu
     return final_text, user, images[0] if images else None
 
 
-def run_current_native(source, renders, machine, structured=False, expected_pixels=1, custom_input=None):
+def run_current_native(source, renders, machine, structured=False, custom_input=None):
     """Use current native process/runner/serialization, never obsolete symbols."""
     from HMB_Agent_Current_Standard_Transport_Regression import NativeTransport
     fixture = NativeTransport(methodName="test_current_native_text_model_bound_bytes_rules_and_literals")
@@ -192,8 +191,10 @@ def run_current_native(source, renders, machine, structured=False, expected_pixe
         fixture.structured_field = "prompt"
         if structured:
             fixture.values["output_schema"] = {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
-        with patch.object(routing, "_same_flow_nodes", return_value=("fixture-flow", renders)):
+        with patch.object(routing, "_same_flow_nodes", return_value=("fixture-flow", renders)), \
+             patch.object(source, "_hmb_agent_reference_media", wraps=source._hmb_agent_reference_media) as media_read:
             result = fixture.run_native()
+            media_read.assert_not_called()
         assert len(fixture.captured) == 1
         body = fixture.captured[0]
         assert body["model"] == VISION_MODEL_CHOICES[0]
@@ -206,14 +207,12 @@ def run_current_native(source, renders, machine, structured=False, expected_pixe
             assert json.dumps(rule, ensure_ascii=False)[1:-1] in system
         assert machine in user and "{{KEEP_ME}}" in user
         assert '"zero":0' in user and '"disabled":false' in user and '"unset":""' in user
-        assert "HMB CURRENT GENERATOR SETTINGS" in user
+        assert "HMB CURRENT GENERATOR SETTINGS" not in user
+        assert all(isinstance(m["content"], str) or all(part["type"] == "text" for part in m["content"])
+                   for m in messages)
         images = [] if isinstance(content, str) else [item for item in content if item["type"] == "image_url"]
-        assert len(images) == expected_pixels, {
-            "model_bound_images": len(images),
-            "expected_images": expected_pixels,
-            "source_media_count": len(source._hmb_agent_reference_media(machine).get("images", [])),
-            "observation": fixture.node._hmb_agent_reference_observation_snapshot(),
-        }
+        assert not images
+        assert fixture.node._hmb_agent_reference_observation_snapshot()["coverage"] == []
         assert str(source._hmb_current_shot_images[0]) not in user
         if structured:
             assert result.output == {"prompt": fixture.final_text}
@@ -239,7 +238,7 @@ class NativeChainTests(unittest.TestCase):
         source, render, machine = source_fixture(1, Path("C:/unavailable-fixture/hero.png"))
         with patch.object(socket.socket, "connect", new=local_socket_connect):
             for template in (None, "PREFIX {{ args[0] }} SUFFIX"):
-                _final, user, pixels = run_native(source, [render], machine, expected_pixels=0, custom_input=template)
+                _final, user, pixels = run_native(source, [render], machine, custom_input=template)
                 self.assertIsNone(pixels)
                 self.assertIn(machine, user)
                 if template:
@@ -332,14 +331,15 @@ class NativeChainTests(unittest.TestCase):
         self.assertIn(LITERAL, native.conversation_memory.runs[-1].input.to_text())
 
     def test_cancellation_or_deletion_during_optional_preparation_starts_no_model(self):
-        import hashlib
         for mode in ("cancel", "delete", "generation", "delete_clear_policy"):
             node = object.__new__(agent.HMBAgentLibrary)
             node._hmb_rules_active = True
             node._hmb_runtime_prompt = "machine"
             node._hmb_lifecycle_generation = 1
             cancelled = [False]
-            def getter(expected):
+            begin = node._begin_hmb_reference_observation
+            def interrupt(machine):
+                run_id = begin(machine)
                 if mode == "cancel":
                     cancelled[0] = True
                 elif mode in {"delete", "delete_clear_policy"}:
@@ -348,33 +348,43 @@ class NativeChainTests(unittest.TestCase):
                         node._hmb_rules_active = False
                 else:
                     node._hmb_lifecycle_generation = 2
-                return {"schema": "hmb-agent-reference-media", "version": 1,
-                        "machine_sha256": hashlib.sha256(b"machine").hexdigest(), "images": [], "videos": []}
-            setattr(node, agent._VERIFIED_PROMPT_SOURCE_ATTRIBUTE, SimpleNamespace(_hmb_agent_reference_media=getter))
+                return run_id
             sentinel = object()
             with patch.object(agent.HMBAgentLibrary, "is_cancellation_requested", property(lambda self: cancelled[0])), \
+                 patch.object(node, "_begin_hmb_reference_observation", side_effect=interrupt) as begin_run, \
                  patch.object(agent._BaseAgent, "_process", side_effect=AssertionError("native must not start")) as native_call:
                 self.assertIs(node._process(sentinel, "machine"), sentinel)
+                begin_run.assert_called_once_with("machine")
                 self.assertEqual(native_call.call_count, 0)
+                self.assertEqual(node._hmb_agent_reference_observation_snapshot()["native_input_status"], "not_submitted")
 
     def test_actual_native_streaming_shot_isolation_and_final_payload(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             red, blue = directory / "hero-a.png", directory / "hero-b.png"
-            Image.new("RGB", (32, 16), "red").save(red)
-            Image.new("RGB", (32, 16), "blue").save(blue)
+            Image.new("RGB", (640, 360), "red").save(red)
+            Image.new("RGB", (640, 360), "blue").save(blue)
             source_a, render_a, machine_a = source_fixture(1, red)
             source_b, render_b, machine_b = source_fixture(2, blue)
             with patch.object(socket.socket, "connect", new=local_socket_connect):
                 final_a, user_a, pixels_a = run_native(source_a, [render_a, render_b], machine_a)
                 final_b, user_b, pixels_b = run_native(source_b, [render_a, render_b], machine_b, structured=True)
-                self.assertIn('"duration_seconds":8', user_a)
-                self.assertNotIn('"duration_seconds":12', user_a)
+                # Keep same-shot duration checks at the settings boundary.
+                # The model now receives authored text and analysis only.
+                with patch.object(routing, "_same_flow_nodes", return_value=("fixture-flow", [render_a, render_b])):
+                    context_a = source_a._hmb_agent_generation_context(machine_a)
+                    context_b = source_b._hmb_agent_generation_context(machine_b)
+                self.assertEqual([v["duration_seconds"] for v in context_a["sources"]], [8])
+                self.assertEqual([v["duration_seconds"] for v in context_b["sources"]], [12])
                 self.assertIn('"target_id":"hero-1"', user_a)
                 self.assertNotIn('"target_id":"hero-2"', user_a)
-                self.assertIn('"duration_seconds":12', user_b)
-                self.assertNotIn('"duration_seconds":8', user_b)
-                self.assertNotEqual(pixels_a, pixels_b)
+                self.assertIn('"target_id":"hero-2"', user_b)
+                self.assertNotIn('"target_id":"hero-1"', user_b)
+                self.assertIsNone(pixels_a)
+                self.assertIsNone(pixels_b)
+                for text in (user_a, user_b):
+                    self.assertNotIn('"duration_seconds":8', text)
+                    self.assertNotIn('"duration_seconds":12', text)
                 node = object.__new__(generator.HMBSeedanceGeneration)
                 prepared = []
                 node._preflight_broker_media_size = lambda payload, fields: None
@@ -393,6 +403,22 @@ class NativeChainTests(unittest.TestCase):
                     "poll_interval_seconds": 1, "generation_timeout_seconds": 30,
                 }
                 beauty = finish.default_finish_look_state()
+                # Verify actual Generator image bytes per shot before checking
+                # the combined two-reference payload and Finish Look overlay.
+                for source, machine, final, context, image in (
+                    (source_a, machine_a, final_a, context_a, red),
+                    (source_b, machine_b, final_b, context_b, blue),
+                ):
+                    refs = source._hmb_agent_reference_media(machine)
+                    inputs = [row["source"] for row in refs["images"]]
+                    self.assertEqual(inputs, [str(image)])
+                    shot_params = dict(params, prompt=final, reference_images=inputs,
+                                       duration=context["common"]["duration_seconds"])
+                    payload = node._build_broker_payload(shot_params)
+                    self.assertEqual(payload["duration_seconds"], shot_params["duration"])
+                    self.assertEqual(len(payload["image_urls"]), 1)
+                    self.assertEqual(base64.b64decode(payload["image_urls"][0].split(",", 1)[1], validate=True),
+                                     image.read_bytes())
                 off = node._build_broker_payload(copy.deepcopy(params))
                 self.assertEqual(off["prompt"], final_a)
                 self.assertEqual(finish.compile_finish_look_prompt(beauty), "")
@@ -408,7 +434,8 @@ class NativeChainTests(unittest.TestCase):
                 self.assertEqual(on["prompt"].count(beauty_text), 1)
                 self.assertIn("monochrome character-surface color response", on["prompt"])
                 self.assertIn("feature placement", on["prompt"])
-                self.assertEqual(on["image_urls"], ["https://offline.invalid/hero-a.png", "https://offline.invalid/hero-b.png"])
+                self.assertEqual([base64.b64decode(url.split(",", 1)[1], validate=True) for url in on["image_urls"]],
+                                 [red.read_bytes(), blue.read_bytes()])
                 self.assertEqual(on["video_urls"], ["https://offline.invalid/original.mp4", "https://offline.invalid/mask.mp4"])
                 self.assertIs(on["generate_audio"], False)
                 self.assertIs(on["watermark"], False)
