@@ -158,6 +158,44 @@ def auto_reads(root: Path) -> None:
                                     ("e205_s108c001-bad__", []), ("../e205s108c001__", [])):
                 with patch.dict(shots[1], name=label), patch.dict(state["shot_selections"][1], name=label):
                     expect((ids[1],), expected)
+            # Reconciliation/first naming never clears an occupied workspace. Only a
+            # trusted change to a previously named shot can retire the old scene.
+            old = files[0].as_posix()
+            saved = dict(scene_path=old, scene_request_path=old, scene_draft_path=old,
+                         native_read_ready=True, native_metadata={"scene_path": old},
+                         scene_stage="OUTLINER_READY")
+            for active in (workspaces[0], workspaces[1]):
+                before = picker._parse_state(dict(state, active_picker_shot_uuid=active,
+                    picker_scene_owner_uuid=active, picker_scene_states={w: dict(saved) for w in workspaces}, **saved))
+                def commit(value):
+                    state.clear()
+                    state.update(picker._parse_state(value))
+
+                with patch.dict(state, before), patch.object(node, "_write_state", side_effect=commit):
+                    expect((ids[1],), [])
+                    node._hmb_read_requests = {w: {"status":"complete","scene_path":old} for w in workspaces}
+                    node._hmb_auto_read_named_shots(channel, (ids[1],), rebind_shot_uuids=(ids[1],))
+                    cmd = node._queue_picker_read.call_args.args[0]
+                    assert cmd["payload"]["scene_path"] == files[1].as_posix()
+                    assert cmd["payload"]["picker_shot_uuid"] == workspaces[1]
+                    assert state["active_picker_shot_uuid"] == active
+                    assert set(node._hmb_read_requests) == {workspaces[0], workspaces[2]}
+                    for w in workspaces:
+                        scene = picker._activate_picker_workspace_projection(state, w)
+                        assert scene["scene_path"] == ("" if w == workspaces[1] else old)
+                        assert bool(scene["native_read_ready"]) == (w != workspaces[1])
+                        if w == workspaces[1]:
+                            assert not scene["native_metadata"] and not scene["outliner_nodes"]
+                    assert not node._hmb_picker_read_busy()
+            for label in ("e205s999c001__", "Untitled"):
+                with patch.dict(state, before), patch.dict(shots[1], name=label), \
+                     patch.dict(state["shot_selections"][1], name=label), \
+                     patch.object(node, "_write_state", side_effect=commit):
+                    node._queue_picker_read.reset_mock()
+                    node._hmb_auto_read_named_shots(channel, (ids[1],), rebind_shot_uuids=(ids[1],))
+                    assert not state["scene_path"] and not state["native_read_ready"]
+                    node._queue_picker_read.assert_not_called()
+                    assert not node._hmb_picker_read_busy()
         node._start_ui_operation.assert_not_called()
         dialog.assert_not_called()
 

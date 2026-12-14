@@ -1145,6 +1145,7 @@ function hmbProjectPickerWorkspace(state, workspace) {
 
 export function hmbSwitchLocalPickerShot(stateValue, requestedWorkspaceUuid) {
   const state = normalize(stateValue);
+  if (hmbPickerShotReadBusy(state)) return state;
   const requested = hmbUuid(requestedWorkspaceUuid);
   const target = state.picker_shots.find((row) => row.workspace_uuid === requested);
   if (!target || requested === state.active_picker_shot_uuid) return state;
@@ -1175,7 +1176,7 @@ export function hmbPickerToolsSourceDisplayState(container, stateValue) {
 
 export function hmbPickerToolsBrowseSourceShot(container, stateValue, workspaceUuid) {
   const state = normalize(stateValue), source = hmbUuid(workspaceUuid);
-  if (hmbPickerToolsSourceBrowseEnabled(container, state)
+  if (!hmbPickerShotReadBusy(state, container) && hmbPickerToolsSourceBrowseEnabled(container, state)
     && state.picker_shots.some((row) => row.workspace_uuid === source)) {
     container.__hmbPickerToolsSourceBrowser = { owner: state.active_picker_shot_uuid, source, runtime: clean(state.runtime_instance_id) };
   }
@@ -1184,6 +1185,7 @@ export function hmbPickerToolsBrowseSourceShot(container, stateValue, workspaceU
 
 export function hmbTogglePickerSourceVideoSelection(stateValue, workspaceUuid, uid) {
   const state = normalize(stateValue), owner = state.active_picker_shot_uuid;
+  if (owner !== workspaceUuid && hmbPickerShotReadBusy(state)) return state;
   const projected = hmbSwitchLocalPickerShot(state, workspaceUuid);
   return hmbSwitchLocalPickerShot(hmbToggleVideoAssetSelection(projected, uid), owner);
 }
@@ -1196,6 +1198,7 @@ export function hmbAddLocalPickerShot(stateValue) {
 
 export function hmbRenameLocalPickerShot(stateValue, workspaceUuid, requestedName) {
   const state = normalize(stateValue);
+  if (hmbPickerShotReadBusy(state)) return state;
   const target = state.picker_shots.find((row) => row.workspace_uuid === hmbUuid(workspaceUuid));
   const name = clean(requestedName).slice(0, 128);
   if (!target || pickerShotStatus(state, target) || !name || target.name === name) return state;
@@ -2604,6 +2607,7 @@ export function hmbMoveSelectedVideoAssetInWorkspace(stateValue, workspaceUuidVa
     (row) => hmbUuid(row?.workspace_uuid) === workspaceUuid,
   );
   if (!workspace) return state;
+  if (hmbUuid(state.active_picker_shot_uuid) !== workspaceUuid && hmbPickerShotReadBusy(state)) return state;
   const workingState = hmbUuid(state.active_picker_shot_uuid) === workspaceUuid
     ? state
     : hmbSwitchLocalPickerShot(state, workspaceUuid);
@@ -3763,18 +3767,35 @@ export function hmbPickerApplyColorToSelection(stateValue, colorValue) {
   };
 }
 
-function hmbMaskCopyBusy(state, container) {
-  return pickerButtonAvailability(state).operationBusy
-    || ["READ_PENDING", "RUN_PENDING", "SNAPSHOT_PENDING"].includes(state.status)
-    || !!container?.__hmbPickerOperationSubmissionPending || !!container?.__hmbPickerReadRequests?.size
-    || !!container?.__hmbReadCommandPending || !!container?.__hmbOriginalCommandPending
+// A READ owns the workspace list, including the time before its ACK and the
+// gap between two auto-loaded shots. STOP still belongs to the individual job.
+function hmbPickerShotReadBusy(state, container) {
+  return !!container?.__hmbReadCommandPending || !!container?.__hmbPickerReadRequests?.size
+    || state.picker_read_busy === true
+    || ["READ_PENDING", "READING_SCENE"].includes(state.status)
+    || ["MAYA_READING", "BLENDER_READING"].includes(state.scene_stage)
+    || (state.operation_kind === "read_scene" && (state.status === "CANCELLING" || state.active_process_pid > 0))
     || Object.values(state.read_requests_by_shot || {}).some(item => ["queued", "running"].includes(item?.status));
+}
+
+function hmbPickerShotReadMessage(state) {
+  return state.language === "en" ? "Wait for the Picker to finish reading before changing shots."
+    : "피커에서 파일을 읽는 중입니다. 읽기가 끝나면 샷을 변경할 수 있습니다.";
+}
+
+function hmbMaskCopyBusy(state, container) {
+  return hmbPickerShotReadBusy(state, container) || pickerButtonAvailability(state).operationBusy
+    || ["RUN_PENDING", "SNAPSHOT_PENDING"].includes(state.status)
+    || !!container?.__hmbPickerOperationSubmissionPending || !!container?.__hmbOriginalCommandPending;
 }
 
 function hmbMaskCopyScene(state, row) {
   if (!row || pickerShotStatus(state, row)) return null;
   const scene = row.workspace_uuid === state.picker_scene_owner_uuid
     ? state : state.picker_scene_states?.[row.workspace_uuid];
+  const receipt = state.read_requests_by_shot?.[row.workspace_uuid];
+  if (receipt && (receipt.status !== "complete" ||
+      (receipt.scene_path && mayaScenePathKey(receipt.scene_path) !== mayaScenePathKey(scene?.scene_path)))) return null;
   if (!scene?.native_read_ready || !["OUTLINER_READY", "VIDEO_READY"].includes(scene.scene_stage)
       || !isMayaScenePath(scene.scene_path) || !scene.outliner_nodes?.length
       || [scene.scene_draft_path, scene.scene_request_path, scene.native_metadata?.scene_path]
@@ -5461,6 +5482,19 @@ function hmbPickerShotStatusProps(container, props, latestBackendRevision = 0) {
   }
   const runtime = clean(value?.runtime_instance_id);
   const channel = clean(value?.channel_uuid || value?.picker_publisher_instance_uuid);
+  // Widget edits may echo after the next READ starts or ends. Only a Python
+  // publication can advance the read lock and replace the per-shot receipts.
+  if (runtime && value.state_writer === "python" && typeof value.picker_read_busy === "boolean"
+      && Number(value.state_revision || 0) >= latestBackendRevision) {
+    container.__hmbPickerReadStatus = {
+      runtime, channel, busy:value.picker_read_busy, receipts:value.read_requests_by_shot || {},
+    };
+  }
+  const read = container.__hmbPickerReadStatus;
+  if (read && read.runtime === runtime && read.channel === channel && value.state_writer === "widget") {
+    value = { ...value, picker_read_busy:read.busy, read_requests_by_shot:read.receipts };
+    props = { ...props, value };
+  }
   if (!runtime || !channel) return props;
   let current = container.__hmbPickerShotStatus;
   if (current?.runtime_instance_id !== runtime || current.channel_uuid !== channel) current = null;
@@ -10287,7 +10321,7 @@ export function hmbPatchVideoPickerShotSelector(container, stateValue, locked = 
     });
     existing.forEach((option) => option.remove?.());
     selector.value = clean(workspace.bound_shot_uuid);
-    selector.disabled = !!locked || workspace.workspace_uuid !== activeWorkspace?.workspace_uuid;
+    selector.disabled = !!locked || hmbPickerShotReadBusy(state, container) || workspace.workspace_uuid !== activeWorkspace?.workspace_uuid;
     selector.setAttribute?.("data-picker-shot-bind", workspace.workspace_uuid);
     selector.setAttribute?.(
       "data-picker-shot-active-bind",
@@ -10997,7 +11031,7 @@ function pickerShotBadge(state, row) {
 }
 function pickerShotNumberAttributes(state, row) {
   const checked = pickerShotStatus(state, row, "verified_shots");
-  const label = escapeHtml(checked ? row.name + " · 검증 완료" : row.name);
+  const label = escapeHtml(hmbPickerShotReadBusy(state) ? hmbPickerShotReadMessage(state) : checked ? row.name + " · 검증 완료" : row.name);
   return `data-hmb-shot-check="${checked}" aria-label="${label}" title="${label}"`;
 }
 function hmbPatchPickerVerifiedBadges(container, previous, next) {
@@ -11018,7 +11052,8 @@ function hmbPatchPickerVerifiedBadges(container, previous, next) {
   }
 }
 function hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked = false) {
-  locked = locked || pickerShotStatus(state, row);
+  const reading = hmbPickerShotReadBusy(state);
+  locked = locked || reading || pickerShotStatus(state, row);
   const palette = hmbPickerShotPalette(row.number);
   const active = row.workspace_uuid === clean(state.active_picker_shot_uuid);
   const assetCount = hmbPickerWorkspaceAssetUids(row).length;
@@ -11027,7 +11062,7 @@ function hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked = false) {
   const reservedCount = assetCount + imports.filter((job) => job.status !== "failed").length;
   const selectedCount = Math.min(row.selected_video_uids.length, HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS);
   return `<article class="compact-shot-row ${active ? "active" : ""} ${hasCards ? "" : "empty"}" data-picker-shot-bound="${!!state.channel_uuid}" data-render-locked="${!!pickerShotStatus(state, row)}" data-picker-shot-row="${escapeHtml(row.workspace_uuid)}" data-shot-number="${row.number}" data-picker-shot-layout="compact" aria-current="${active ? "true" : "false"}" style="--local-shot-accent:${palette.accent};--local-shot-deep:${palette.deep};--shot-accent:${palette.accent};--shot-rgb:${palette.rgb.join(",")}">
-      <header class="compact-shot-head"><button type="button" class="picker-shot-number" data-picker-shot-activate="${escapeHtml(row.workspace_uuid)}" ${pickerShotNumberAttributes(state, row)} aria-pressed="${active ? "true" : "false"}">${String(row.number).padStart(2, "0")}</button><b class="picker-shot-name-label" data-picker-shot-name>${escapeHtml(row.name)}</b><span data-picker-shot-badges>${pickerShotBadge(state, row)}</span><span class="compact-shot-status">VIDEOS ${assetCount}/10 · USE ${selectedCount}</span><em class="picker-shot-video-count">${assetCount}/${HMB_PICKER_MAX_ASSETS_PER_SHOT}</em><button type="button" class="picker-shot-rename compact-shot-rename" data-picker-shot-rename="${escapeHtml(row.workspace_uuid)}" aria-label="${escapeHtml(`Rename ${row.name}`)}" ${locked ? "disabled" : ""}>✎</button><button type="button" class="compact-shot-load import-video-button" data-picker-shot-load="${escapeHtml(row.workspace_uuid)}" ${locked || reservedCount >= HMB_PICKER_MAX_ASSETS_PER_SHOT ? "disabled" : ""}>${escapeHtml(tr.load || tr.importVideoAsset || "LOAD")}</button></header>
+      <header class="compact-shot-head"><button type="button" class="picker-shot-number" data-picker-shot-activate="${escapeHtml(row.workspace_uuid)}" ${pickerShotNumberAttributes(state, row)} aria-pressed="${active ? "true" : "false"}" ${reading ? "disabled" : ""}>${String(row.number).padStart(2, "0")}</button><b class="picker-shot-name-label" data-picker-shot-name>${escapeHtml(row.name)}</b><span data-picker-shot-badges>${pickerShotBadge(state, row)}</span><span class="compact-shot-status">VIDEOS ${assetCount}/10 · USE ${selectedCount}</span><em class="picker-shot-video-count">${assetCount}/${HMB_PICKER_MAX_ASSETS_PER_SHOT}</em><button type="button" class="picker-shot-rename compact-shot-rename" data-picker-shot-rename="${escapeHtml(row.workspace_uuid)}" aria-label="${escapeHtml(`Rename ${row.name}`)}" ${locked ? "disabled" : ""}>✎</button><button type="button" class="compact-shot-load import-video-button" data-picker-shot-load="${escapeHtml(row.workspace_uuid)}" ${locked || reservedCount >= HMB_PICKER_MAX_ASSETS_PER_SHOT ? "disabled" : ""}>${escapeHtml(tr.load || tr.importVideoAsset || "LOAD")}</button></header>
       <div class="compact-shot-assets nowheel ${hasCards ? "" : "empty"}" data-compact-shot-assets="${escapeHtml(row.workspace_uuid)}">${hmbVideoPickerCompactVideosHtml(state, row, tr, locked)}</div>
     </article>`;
 }
@@ -11035,7 +11070,7 @@ function hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked = false) {
 function hmbVideoPickerExpandedShotButtonHtml(state, row, _tr, locked = false) {
   const palette = hmbPickerShotPalette(row.number);
   const active = row.workspace_uuid === clean(state.active_picker_shot_uuid);
-  return `<article class="picker-shot-tab ${active ? "active" : ""}" data-picker-shot-bound="${!!state.channel_uuid}" data-render-locked="${!!pickerShotStatus(state, row)}" data-picker-shot-row="${escapeHtml(row.workspace_uuid)}" data-picker-shot-layout="expanded" style="--local-shot-accent:${palette.accent};--local-shot-deep:${palette.deep}"><button type="button" class="picker-shot-activate" data-picker-shot-activate="${escapeHtml(row.workspace_uuid)}" aria-label="${escapeHtml(row.name)}" aria-pressed="${active ? "true" : "false"}" ><span class="picker-shot-number" ${pickerShotNumberAttributes(state, row)}>${String(row.number).padStart(2, "0")}</span><span data-picker-shot-badges>${pickerShotBadge(state, row)}</span></button></article>`;
+  return `<article class="picker-shot-tab ${active ? "active" : ""}" data-picker-shot-bound="${!!state.channel_uuid}" data-render-locked="${!!pickerShotStatus(state, row)}" data-picker-shot-row="${escapeHtml(row.workspace_uuid)}" data-picker-shot-layout="expanded" style="--local-shot-accent:${palette.accent};--local-shot-deep:${palette.deep}"><button type="button" class="picker-shot-activate" data-picker-shot-activate="${escapeHtml(row.workspace_uuid)}" aria-label="${escapeHtml(row.name)}" aria-pressed="${active ? "true" : "false"}" ${hmbPickerShotReadBusy(state) ? "disabled" : ""}><span class="picker-shot-number" ${pickerShotNumberAttributes(state, row)}>${String(row.number).padStart(2, "0")}</span><span data-picker-shot-badges>${pickerShotBadge(state, row)}</span></button></article>`;
 }
 
 // Workspace normalization numbers real rows consecutively. Vacant positions are
@@ -11082,6 +11117,7 @@ export function hmbPatchVideoPickerShotWorkspace(
   loadLocked = undefined,
 ) {
   const state = normalize(stateValue);
+  const reading = hmbPickerShotReadBusy(state, container);
   const sourceState = hmbPickerToolsSourceDisplayState(container, state);
   const resolvedLoadLocked = loadLocked == null
     ? pickerButtonAvailability(
@@ -11131,11 +11167,11 @@ export function hmbPatchVideoPickerShotWorkspace(
       hmbPatchPickerAttribute(activate, "aria-pressed", String(active));
       // Page buttons are optimistic and generation-keyed. A prior page echo
       // may still be in flight, but that must not impose a 1.5s click delay.
-      if (activate) activate.disabled = false;
+      if (activate) activate.disabled = reading;
       const number = row.querySelector?.(".picker-shot-number");
       if (number) {
         const checked = pickerShotStatus(state, shot, "verified_shots");
-        const label = checked ? shot.name + " · 검증 완료" : shot.name;
+        const label = reading ? hmbPickerShotReadMessage(state) : checked ? shot.name + " · 검증 완료" : shot.name;
         hmbPatchPickerLabel(number, String(shot.number).padStart(2, "0"));
         hmbPatchPickerAttribute(number, "data-hmb-shot-check", String(checked));
         hmbPatchPickerAttribute(number, "title", label);
@@ -11162,7 +11198,7 @@ export function hmbPatchVideoPickerShotWorkspace(
       const rename = row.querySelector?.("[data-picker-shot-rename]");
       hmbPatchPickerAttribute(rename, "data-picker-shot-rename", workspaceUuid);
       hmbPatchPickerAttribute(rename, "aria-label", `Rename ${shot.name}`);
-      if (rename) rename.disabled = locked || rowLocked || !!activeRenameInput;
+      if (rename) rename.disabled = reading || locked || rowLocked || !!activeRenameInput;
       const remove = row.querySelector?.("[data-picker-shot-delete]");
       hmbPatchPickerAttribute(remove, "data-picker-shot-delete", workspaceUuid);
       hmbPatchPickerAttribute(remove, "aria-label", `Delete ${shot.name}`);
@@ -11280,7 +11316,7 @@ export function hmbPatchVideoPickerShotWorkspace(
     if (!activeInput) hmbPatchPickerLabel(activeName, active.name);
     const activeRename = activeControls.querySelector?.("[data-picker-shot-rename]");
     hmbPatchPickerAttribute(activeRename, "data-picker-shot-rename", active.workspace_uuid);
-    if (activeRename) activeRename.disabled = locked || pickerShotStatus(state, active) || !!activeInput;
+    if (activeRename) activeRename.disabled = reading || locked || pickerShotStatus(state, active) || !!activeInput;
     const activeDelete = activeControls.querySelector?.("[data-picker-shot-delete]");
     hmbPatchPickerAttribute(activeDelete, "data-picker-shot-delete", active.workspace_uuid);
     if (activeDelete) activeDelete.disabled = true;
@@ -11309,7 +11345,7 @@ export function hmbPatchVideoPickerShotWorkspace(
       : active;
     const targetCount = hmbPickerWorkspaceAssetUids(targetShot).length
       + hmbPickerPendingImports(state, targetShot?.workspace_uuid, container).filter((job) => job.status !== "failed").length;
-    load.disabled = resolvedLoadLocked || pickerShotStatus(state, targetShot)
+    load.disabled = reading || resolvedLoadLocked || pickerShotStatus(state, targetShot)
       || !targetShot
       || targetCount >= HMB_PICKER_MAX_ASSETS_PER_SHOT;
   }
@@ -14602,7 +14638,18 @@ function hmbNativeUiImplementation(container, props) {
     if (browseButton) browseButton.disabled = submissionPending || availability.operationBusy;
     if (resolutionSelect) resolutionSelect.disabled = submissionPending || availability.operationBusy;
     if (resolutionInput) resolutionInput.disabled = submissionPending || availability.operationBusy;
-    if (shotSelector) shotSelector.disabled = submissionPending || availability.operationBusy;
+    const reading = hmbPickerShotReadBusy(next, container);
+    if (shotSelector) shotSelector.disabled = reading || submissionPending || availability.operationBusy;
+    for (const tab of container.querySelectorAll?.("[data-picker-shot-activate]") || []) {
+      tab.disabled = reading;
+      if (reading) tab.title = hmbPickerShotReadMessage(next);
+      else if (tab.classList?.contains("picker-shot-activate")) tab.removeAttribute("title");
+    }
+    for (const control of container.querySelectorAll?.("[data-picker-shot-rename]") || []) {
+      const row = next.picker_shots?.find(item => item.workspace_uuid === control.dataset.pickerShotRename);
+      control.disabled = reading || submissionPending || availability.operationBusy || !!pickerShotStatus(next, row)
+        || !!container.__hmbPickerWorkspacePublicationPending || !!control.parentElement?.querySelector("[data-picker-shot-rename-input]");
+    }
     for (const control of container.querySelectorAll?.("[data-camera-path]") || []) {
       control.disabled = submissionPending || availability.operationBusy;
     }
@@ -15114,6 +15161,7 @@ function hmbNativeUiImplementation(container, props) {
   let mediaController = null;
   const pickerWorkspaceInteractionLocked = (candidateState = null) => (
     pickerLocalInteractionLocked(candidateState)
+    || hmbPickerShotReadBusy(candidateState || currentWidgetState(false), container)
     || container.__hmbPickerWorkspacePublicationPending === true
   );
   const pickerStateWithLiveWorkspaceDraft = () => {
@@ -15268,6 +15316,8 @@ function hmbNativeUiImplementation(container, props) {
       || card?.closest?.("[data-picker-shot-row]")?.getAttribute?.("data-picker-shot-row"),
     );
     let liveState = currentWidgetState();
+    if (ownerWorkspaceUuid && ownerWorkspaceUuid !== liveState.active_picker_shot_uuid
+        && hmbPickerShotReadBusy(liveState, container)) return false;
     if (hmbPickerToolsSourceBrowseEnabled(container, liveState) && ownerWorkspaceUuid) {
       const nextState = hmbTogglePickerSourceVideoSelection(liveState, ownerWorkspaceUuid, uid);
       hmbApplySelectedVideoAssetOrderToDom(container, nextState, TEXT[nextState.language] || TEXT.ko,
@@ -15374,7 +15424,7 @@ function hmbNativeUiImplementation(container, props) {
     load: (event, button) => {
       event?.preventDefault?.(); event?.stopPropagation?.();
       const liveState = pickerStateWithLiveWorkspaceDraft();
-      if (pickerLocalInteractionLocked(liveState)) return;
+      if (pickerLocalInteractionLocked(liveState) || hmbPickerShotReadBusy(liveState, container)) return;
       const workspaceUuid = hmbUuid(button.getAttribute?.("data-picker-shot-load"));
       const targetShot = liveState.picker_shots.find((row) => row.workspace_uuid === workspaceUuid);
       if (!targetShot || hmbPickerWorkspaceAssetUids(targetShot).length >= HMB_PICKER_MAX_ASSETS_PER_SHOT) return;
@@ -15396,7 +15446,7 @@ function hmbNativeUiImplementation(container, props) {
     activate: (event, button) => {
       event?.preventDefault?.(); event?.stopPropagation?.();
       const liveState = pickerStateWithLiveWorkspaceDraft();
-      if (container.__hmbVideoPickerDeleted === true) return;
+      if (container.__hmbVideoPickerDeleted === true || hmbPickerShotReadBusy(liveState, container)) return;
       const workspaceUuid = hmbUuid(
         button.getAttribute?.("data-picker-shot-activate")
         || button.getAttribute?.("data-picker-shot-row"),
@@ -15732,6 +15782,7 @@ function hmbNativeUiImplementation(container, props) {
       const switchingWorkspace = !!ownerWorkspaceUuid
         && ownerWorkspaceUuid !== liveState.active_picker_shot_uuid;
       if (switchingWorkspace) {
+        if (hmbPickerShotReadBusy(liveState, container)) return;
         hmbPauseVideoPickerMedia(container);
         liveState = hmbSwitchLocalPickerShot(liveState, ownerWorkspaceUuid);
       }
@@ -16122,7 +16173,7 @@ function hmbNativeUiImplementation(container, props) {
         closeMenu();
         overwrite.checked = false;
         overwrite.disabled = busy || ready.length < 2;
-        source.disabled = busy || !selected;
+        source.disabled = busy || ready.length < 2;
         source.value = selected?.workspace_uuid || "";
         source.textContent = selected ? label(selected) : (en ? "Read a shot first" : "먼저 샷을 읽어 주세요");
         menu.innerHTML = ready.map(row => `<button type="button" data-copy-option="${escapeHtml(row.workspace_uuid)}"
@@ -17846,12 +17897,22 @@ function hmbNativeUiImplementation(container, props) {
         const blankScene = !receipt.native_read_ready && ["", "EMPTY"].includes(clean(receipt.scene_stage))
           && ["", "READY", "EMPTY"].includes(clean(receipt.status)) && !clean(receipt.operation_kind)
           && !hmbPickerHasActiveScene(receipt);
-        if (revision < latestPickerBackendRevision && blankScene
-          && hmbPickerHasActiveScene(currentWidgetState(false))) {
+        if (revision < latestPickerBackendRevision &&
+            (typeof receipt.picker_read_busy === "boolean" || (blankScene && hmbPickerHasActiveScene(currentWidgetState(false))))) {
           paintPendingShotLocks?.();
           return;
         }
         latestPickerBackendRevision = Math.max(latestPickerBackendRevision, revision);
+      }
+      // The read lock is owned by Python, even when a local draft has priority
+      // over an incoming publication for the visible shot.
+      if (typeof receipt.picker_read_busy === "boolean") {
+        for (const draft of [container.__hmbPendingPickerState, container.__hmbPickerPaintFirstState]) {
+          if (draft && draft.runtime_instance_id === receiptRuntime) {
+            draft.picker_read_busy = receipt.picker_read_busy;
+            draft.read_requests_by_shot = receipt.read_requests_by_shot || {};
+          }
+        }
       }
     }
     nextProps = { ...(nextProps || {}), value: hmbApplyOptimisticPickerSnapshotDeletions(container,

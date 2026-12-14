@@ -101,6 +101,13 @@ class ReadQueueRegression(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(3))
                 self.assertEqual(self.receipts()[SHOTS[0]]['status'], 'running')
+                current = self.node._picker_state()
+                self.assertTrue(current['picker_read_busy'])
+                echo = {**current, 'picker_read_busy': False, 'active_picker_shot_uuid': SHOTS[1]}
+                self.assertEqual(self.node._merge_render_guarded_widget_state(current, echo)['active_picker_shot_uuid'], SHOTS[0])
+                rename = copy.deepcopy(current)
+                rename['picker_shots'][0].update(name='late rename', revision=100)
+                self.assertNotEqual(self.node._merge_render_guarded_widget_state(current, rename)['picker_shots'][0]['name'], 'late rename')
                 self.assertEqual(self.node._picker_state()['backend_ack_action_id'], 'read-1')
                 timings=[]
                 for index in range(2,6):
@@ -135,6 +142,10 @@ class ReadQueueRegression(unittest.TestCase):
                 worker.join(8)
             self.assertFalse(worker.is_alive())
         self.assertEqual(read_order,[SHOTS[0],SHOTS[1],SHOTS[4]])
+        current = self.node._picker_state()
+        self.assertFalse(current['picker_read_busy'])
+        echo = {**current, 'active_picker_shot_uuid': SHOTS[1]}
+        self.assertEqual(self.node._merge_render_guarded_widget_state(current, echo)['active_picker_shot_uuid'], SHOTS[1])
         self.assertEqual([self.receipts()[shot]['status'] for shot in SHOTS],['complete','complete','cancelled','cancelled','complete'])
         self.assertFalse(self.node._hmb_read_queue_running)
         self.assertFalse(self.node._hmb_process_lock.locked())
@@ -143,11 +154,28 @@ class ReadQueueRegression(unittest.TestCase):
         for index in range(1,6):
             self.assertEqual((self.base/f'preserved-{index}.mp4').read_bytes(),f'original-{index}'.encode())
 
+    def test_complete_receipt_follows_the_resolved_scene_for_mask_copy(self):
+        # Simulate a mapped drive resolving to a different spelling without a share.
+        resolved = (self.base / "resolved" / self.scene.name).as_posix()
+        def read_resolved(scene, context=None):
+            state = self.node._picker_state_for_operation(context)
+            state.update(status='OUTLINER_READY', scene_stage='OUTLINER_READY', native_read_ready=True,
+                         scene_path=resolved, scene_draft_path=resolved, scene_request_path=resolved,
+                         native_metadata={'scene_path': resolved})
+            self.node._write_state(state)
+        with patch.object(self.node, '_read_scene_mode', side_effect=read_resolved):
+            self.node._handle_picker_command(self.command(1))
+        receipt = self.receipts()[SHOTS[0]]
+        self.assertEqual(receipt['status'], 'complete')
+        self.assertEqual(receipt['scene_path'], resolved)
+        self.assertFalse(self.node._picker_state()['picker_read_busy'])
+
     def test_missing_scene_has_failed_receipt_and_next_read_is_not_locked(self):
         missing=self.command(1)
         missing['payload']['scene_path']=str(self.base/'absent.mb')
         self.node._handle_picker_command(missing)
         self.assertEqual(self.receipts()[SHOTS[0]]['status'],'failed')
+        self.assertFalse(self.node._picker_state()['picker_read_busy'])
         self.assertFalse(self.node._hmb_read_queue_running)
         self.assertFalse(self.node._hmb_process_lock.locked())
         self.assertEqual(self.node._picker_state()['backend_ack_action_id'],'read-1')
@@ -156,12 +184,31 @@ class ReadQueueRegression(unittest.TestCase):
 
     def test_saved_receipts_and_embedded_actions_are_not_replayed(self):
         state=self.node._picker_state()
+        state['picker_read_busy']=True
         state['read_requests_by_shot']={SHOTS[0]:{'action_id':'retired','status':'queued'}}
         state[picker.WIDGET_STATE_EMBEDDED_COMMAND_FIELD]=self.command(1)
         recovered, changed=picker._recover_orphaned_runtime_state(state)
         self.assertTrue(changed)
+        self.assertNotIn('picker_read_busy',recovered)
         self.assertNotIn('read_requests_by_shot',recovered)
         self.assertNotIn(picker.WIDGET_STATE_EMBEDDED_COMMAND_FIELD,recovered)
+
+    def test_old_shot_cannot_restore_its_scene_from_a_late_generate_click(self):
+        for new_path in ('', (self.base/'renamed.mb').as_posix()):
+            state = self.node._picker_state()
+            state.update(channel_uuid=BOUND[0], picker_scene_owner_uuid=SHOTS[0],
+                         scene_path=new_path, scene_request_path=new_path, scene_draft_path=new_path,
+                         native_read_ready=bool(new_path))
+            self.node._write_state(state)
+            with patch.object(self.node, '_start_ui_operation') as start:
+                for action in ('run_video', 'render_snapshot', 'render_original_preview'):
+                    cmd = self.command(1, action + str(bool(new_path)))
+                    cmd['action'] = action
+                    cmd['payload']['include_original'] = True
+                    self.node._handle_picker_command(cmd)
+                    start.assert_not_called()
+                    self.assertEqual(self.node._picker_state()['scene_path'], new_path)
+                    self.assertEqual(self.node._picker_state()['backend_ack_action_id'], cmd['action_id'])
 
     def test_native_worker_preserves_callers_contextvars(self):
         marker=ContextVar('picker-fixture-workflow', default='lost')

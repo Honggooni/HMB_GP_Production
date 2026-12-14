@@ -94,24 +94,48 @@ for mutate in [
     rejects(lambda: routing.apply_shot_hierarchy_edit(updated, request(updated, invalid)))
     assert updated == before
 
-# A child may also own a group without losing its parent or execution slot.
+# No child can own a group, even if the prospective parent comes later in
+# selection order. Unchanged legacy saves can still be read and corrected.
 nested_members = copy.deepcopy(members)
 nested_members[2]['parent_id'] = nested_members[1]['member_id']
-nested = routing.apply_shot_hierarchy_edit(updated, request(updated, nested_members))
-assert [row['name'] for row in nested['shot_routing']['shots']] == [
+nested_request = request(updated, nested_members)
+rejects(lambda: routing.apply_shot_hierarchy_edit(updated, nested_request))
+rejects(lambda: routing.rebase_shot_hierarchy_edit(updated, dict(nested_request,
+    expected_structure=routing.shot_hierarchy_edit_structure(updated))))
+backwards = copy.deepcopy(members)
+backwards[0]['parent_id'] = backwards[3]['member_id']
+rejects(lambda: routing.apply_shot_hierarchy_edit(updated, request(updated, backwards)))
+nested = copy.deepcopy(updated)
+nested['shot_hierarchy'] = nested_request['binding']
+legacy_names = [
     'e201_s001c001-s002c001__', 'e201_s002c001-s003c001__',
     'e201_s003c001-s004c001__', 'e201s004c001__', 'e201s005c001__']
+for row, name in zip(nested['shot_routing']['shots'], legacy_names):
+    row['name'] = name
+restored_legacy = image._normalize_state(json.dumps(nested))
+assert [row['name'] for row in restored_legacy['shot_routing']['shots']] == legacy_names
 assert nested['shot_hierarchy']['members'][1]['parent_id'] == members[0]['member_id']
 assert [row['shot_uuid'] for row in nested['shot_routing']['shots']] == [row['shot_uuid'] for row in updated['shot_routing']['shots']]
 assert nested['shot_routing']['shots'][0]['selected_source_uids'] == ['fixture-source']
 assert nested['historical_unknown_task'] == updated['historical_unknown_task']
-assert image._normalize_state(json.dumps(nested))['shot_hierarchy'] == nested['shot_hierarchy']
+assert restored_legacy['shot_hierarchy'] == nested['shot_hierarchy']
+rejects(lambda: routing.apply_shot_hierarchy_edit(nested, request(nested, nested_members)))
+siblings = copy.deepcopy(nested_members)
+for item in siblings[1:]:
+    item['parent_id'] = siblings[0]['member_id']
+corrected = routing.apply_shot_hierarchy_edit(nested, dict(request(nested, siblings),
+    expected_structure=routing.shot_hierarchy_edit_structure(nested)))
+assert corrected['shot_hierarchy']['members'] == siblings
+assert [row['name'] for row in corrected['shot_routing']['shots']] == [
+    'e201_s001c001-s002c001-s003c001-s004c001-s005c001__', *[row['canonical_name'] for row in siblings[1:]]]
+assert corrected['shot_routing']['shots'][0]['selected_source_uids'] == ['fixture-source']
+assert nested['shot_hierarchy']['members'] == nested_members
 for child_index, parent_index in [(0, 3), (1, 2), (2, 3), (3, 3)]:
     invalid = copy.deepcopy(nested_members)
     invalid[child_index]['parent_id'] = invalid[parent_index]['member_id']
     rejects(lambda: routing.apply_shot_hierarchy_edit(nested, request(nested, invalid)))
 assert routing.apply_shot_hierarchy_edit(nested, request(nested, members))['shot_hierarchy']['members'] == members
-checks += 7
+checks += 11
 
 invalid = request(updated, members); invalid['expected_generation'] -= 1
 rejects(lambda: routing.apply_shot_hierarchy_edit(updated, invalid))
@@ -178,6 +202,9 @@ edit = dict(schema=image.IMAGE_ASSET_EDIT_SCHEMA, version=1, ui_edit_revision=1,
 foreign_edit = copy.deepcopy(edit)
 foreign_edit[image.WIDGET_RUNTIME_LEASE_KEY] = str(uuid4())
 rejects(lambda: host._expand_widget_edit(foreign_edit))
+forged = dict(nested, widget_runtime_lease=host._hmb_widget_runtime_lease)
+rejects(lambda: host._expand_widget_edit(forged))
+rejects(lambda: host._expand_widget_edit(dict(edit, edits={'shot_hierarchy_request':request(base, nested_members)})))
 prepared = image._normalize_state(host._expand_widget_edit(edit))
 assert prepared['shot_hierarchy']['members'] == members
 assert [row['name'] for row in prepared['shot_routing']['shots']] == expected

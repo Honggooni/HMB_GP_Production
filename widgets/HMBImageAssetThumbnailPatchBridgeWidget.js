@@ -378,14 +378,22 @@ function hmbNativeUiImplementation(container, props) {
     if (operation.startsWith("cgt_")) {
       request.session_id = clean(source.session_id);
       request.project_identity = clean(source.project_identity);
-      if (!request.session_id || !request.request_id || request.runtime_instance_id !== runtimeId
-          || (operation === "cgt_confirm" && !request.project_identity)) throw new Error("Invalid CGT dialog request.");
+      if (!request.session_id || !request.request_id || request.runtime_instance_id !== runtimeId) throw new Error("Invalid CGT dialog request.");
       const cgtProjectId = clean(source.cgt_project_id);
       if (cgtProjectId) {
         if (!/^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/.test(cgtProjectId)) throw new Error("Invalid CGT project identity.");
         request.cgt_project_id = cgtProjectId;
       }
       if (operation === "cgt_confirm") {
+        // On first project selection the current owner is empty. The engine
+        // checks the proposed destination against the authenticated catalog.
+        if (!request.project_identity) {
+          const edit = source.hierarchy_request, binding = edit?.binding;
+          if (source.bind_only || edit?.expected_structure?.project_identity !== "" || !cgtProjectId
+              || !clean(binding?.project_identity) || binding.cgt_scope?.project_id !== cgtProjectId) {
+            throw new Error("Invalid CGT project selection.");
+          }
+        }
         request.hierarchy_request = source.hierarchy_request;
         if (source.bind_only === true) request.bind_only = true;
       }

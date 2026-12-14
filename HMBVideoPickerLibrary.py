@@ -5143,11 +5143,14 @@ def _reset_picker_scene_work(state: Dict[str, Any], scene_path: Any) -> Dict[str
     path = _maya_scene_path_text(scene_path)
     state.update({
         "scene_path": path, "scene_draft_path": path, "scene_request_path": path,
-        "smooth_preview_overrides": smooth_preview_overrides,
+        "smooth_preview_overrides": smooth_preview_overrides if path else {},
         "snapshot_active": False, "snapshot_video_slot": 0, "snapshot_data_uri": "",
         "snapshot_path": "", "snapshot_url": "", "snapshot_sha256": "",
         "active_snapshot_uid": "", "viewport_mode": "video", "workspace_view": "outliner",
     })
+    if not path:
+        # A deliberate detach must not revive the previous owner's saved READ.
+        _project_picker_scene(state, state["picker_scene_owner_uuid"])
     return _parse_state(state)
 
 
@@ -7615,6 +7618,9 @@ def _apply_picker_mask_copy(node, state: Dict[str, Any], payload: Dict[str, Any]
             raise ValueError(stale)
         uid = _uuid_text(spec.get("workspace_uuid"))
         shot, scene = shots.get(uid), scenes.get(uid)
+        receipt = getattr(node, "_hmb_read_requests", {}).get(uid)
+        if receipt and receipt.get("status") != "complete":
+            raise ValueError("기준 샷과 대상 샷 모두 파일 읽기를 완료한 후 색상을 복제하세요.")
         if (not uid or uid in visited or not shot or not scene
                 or spec.get("bound_shot_uuid") != _clean(shot.get("bound_shot_uuid"))
                 or not scene.get("native_read_ready") or not scene.get("outliner_nodes")
@@ -7628,7 +7634,8 @@ def _apply_picker_mask_copy(node, state: Dict[str, Any], payload: Dict[str, Any]
             return _maya_scene_path_text(path).replace("\\", "/").lower()
 
         if any(_clean(path) and path_key(path) != path_key(scene["scene_path"])
-               for path in (scene.get("scene_draft_path"), scene.get("scene_request_path"), metadata.get("scene_path"))):
+               for path in (scene.get("scene_draft_path"), scene.get("scene_request_path"),
+                            metadata.get("scene_path"), (receipt or {}).get("scene_path"))):
             raise ValueError(stale)
         channel = state.get("channel_uuid")
         _shot_routing.assert_shot_editable(
@@ -10614,6 +10621,7 @@ def _recover_orphaned_runtime_state(value: Any) -> tuple[Dict[str, Any], bool]:
     """Remove one-shot commands and impossible busy states from an old runtime."""
     state = _parse_state(value)
     had_read_receipts = bool(state.pop("read_requests_by_shot", None))
+    had_read_receipts = bool(state.pop("picker_read_busy", False)) or had_read_receipts
     pending_action = _clean(state.get("pending_action"))
     pending_action_id = _clean(state.get("pending_action_id"))
     status = _clean(state.get("status")).upper()
@@ -12364,6 +12372,16 @@ def _open_path_in_file_browser(path: Path) -> None:
 def _picker_shot_source(
     node: Any, state: Dict[str, Any], workspace_uuid: str, *, automatic: bool = False,
 ) -> Optional[Path]:
+    identity = _picker_shot_source_identity(node, state, workspace_uuid, automatic=automatic)
+    if not identity or not identity[1]:
+        return None
+    folder, shot = identity
+    return Path(PRODUCTION_PROJECTS_ROOT) / folder / "pipelines" / "shot" / "ai_shot" / shot / "source"
+
+
+def _picker_shot_source_identity(
+    node: Any, state: Dict[str, Any], workspace_uuid: str, *, automatic: bool,
+) -> Optional[tuple[str, str]]:
     """Resolve the captured member, never the combined label or a global project."""
     channel = _uuid_text(state.get("channel_uuid"))
     if not channel or not workspace_uuid:
@@ -12415,19 +12433,9 @@ def _picker_shot_source(
         else:
             project = live_project
             parsed = _shot_routing.hierarchy_parse_name(name)
-        # A typed production label may omit the suffix or list the representative
-        # first. Never change the authored label or infer a CGT relationship.
-        if automatic and typed and not parsed["episode"]:
-            match = re.fullmatch(
-                r"(e[0-9]{3,})(?:_?(s[0-9]{3,}c[0-9]{3,})|_(s[0-9]{3,}c[0-9]{3,})(?:-s[0-9]{3,}c[0-9]{3,}){1,4})(?:__)?",
-                parsed["canonical_name"].lower(),
-            )
-            if match:
-                parsed = _shot_routing.hierarchy_parse_name(match[1] + (match[2] or match[3]) + "__")
-        if not parsed["episode"]:
-            return None
-        shot = parsed["canonical_name"]
-        return Path(PRODUCTION_PROJECTS_ROOT) / project["project_folder"] / "pipelines" / "shot" / "ai_shot" / shot / "source"
+        # Distinguish a live, explicitly renamed free-text shot from a stale owner.
+        shot = _shot_routing.picker_source_name(parsed["source_name"], typed=automatic and typed)
+        return project["project_folder"], shot
     except (AttributeError, ValueError, KeyError, TypeError, RuntimeError, OSError):
         return None
 
@@ -15279,6 +15287,7 @@ class HMBVideoPickerLibrary(DataNode):
         self._hmb_read_queue: List[Dict[str, Any]] = []
         self._hmb_read_queue_running = False
         self._hmb_read_queue_owner = None
+        self._hmb_named_read_count = 0
         self._hmb_read_requests: Dict[str, Dict[str, Any]] = {}
         # Serializes catalog authority changes and MP4 import commits. File
         # browsers may run concurrently, but no stale whole-state import may
@@ -15792,6 +15801,7 @@ class HMBVideoPickerLibrary(DataNode):
                     )
                     logged_messages.add(compact_warning)
             normalized["read_requests_by_shot"] = copy.deepcopy(self._hmb_read_requests)
+            normalized["picker_read_busy"] = self._hmb_picker_read_busy()
             current_revision = max(
                 int(getattr(self, "_hmb_state_revision", 0) or 0),
                 int(normalized.get("state_revision") or 0),
@@ -15862,6 +15872,17 @@ class HMBVideoPickerLibrary(DataNode):
             _shot_routing.invalidate_changed_source_receipts(self, normalized)
 
     def _merge_render_guarded_widget_state(self, authoritative, incoming):
+        if self._hmb_picker_read_busy():
+            # Discard the entire cross-shot echo, including its draft scene and mask edits.
+            packet = _picker_state_object(incoming)
+            target = _uuid_text(packet.get("active_picker_shot_uuid"))
+            if target and target != authoritative.get("active_picker_shot_uuid"):
+                return _parse_state(authoritative)
+            names = {r["workspace_uuid"]: r.get("name") for r in authoritative.get("picker_shots", ())}
+            if any(isinstance(row, dict) and "name" in row
+                   and row.get("name") != names.get(row.get("workspace_uuid"))
+                   for row in packet.get("picker_shots") or ()):
+                return _parse_state(authoritative)
         # A widget echo contains every row even when the user edits a different Shot.
         locked_workspaces = set()
         for lock in _shot_routing.shot_edit_locks(self):
@@ -19545,6 +19566,7 @@ class HMBVideoPickerLibrary(DataNode):
             incoming["pending_action"] = ""
             incoming["pending_action_id"] = ""
             result = _parse_state(incoming)
+            result["picker_read_busy"] = self._hmb_picker_read_busy()
             view = _shot_routing.source_shot_status_fields(self, result, require_render=True)
             revision = self._retain_picker_shot_status(result, view)
             if any(view.values()):
@@ -19741,9 +19763,12 @@ class HMBVideoPickerLibrary(DataNode):
                     exc,
                 )
         self._hmb_cancel_requested.set()
+        notify_reader_release = self._hmb_named_read_count or self._hmb_read_queue_running
         with self._hmb_read_queue_lock:
             self._hmb_read_queue.clear()
             self._hmb_read_requests = {}
+        if notify_reader_release:
+            self._publish_picker_read_busy()
         with self._hmb_operation_control_lock:
             self._hmb_pending_operation_id = ""
             self._hmb_active_operation = None
@@ -20919,6 +20944,31 @@ class HMBVideoPickerLibrary(DataNode):
                             operation=operation, status="failed", error=_compact_ui_diagnostic(str(exc), 1000))
                 self._write_state(state)
 
+    def _hmb_picker_read_busy(self, channel_uuid: str = "") -> bool:
+        """Lock-free for the publisher's commit guard, including gaps between files."""
+        if self._hmb_node_deleted or not (self._hmb_named_read_count or self._hmb_read_queue_running):
+            return False
+        return not channel_uuid or (self._hmb_authoritative_state or {}).get("channel_uuid") == channel_uuid
+
+    def _publish_picker_read_busy(self) -> None:
+        """Refresh both ends outside the queue lock. Never replay this on workflow restore."""
+        if not self._hmb_node_deleted:
+            try:
+                with self._hmb_catalog_state_commit():
+                    state = self._picker_state()
+                    if bool(state.get("picker_read_busy")) != self._hmb_picker_read_busy():
+                        self._write_state(state)
+            except Exception as exc:
+                _diagnostic_exception("Picker READ status publication failed", exc)
+        try:
+            _, nodes = _shot_routing._same_flow_nodes(self)
+            for node in nodes:
+                changed = getattr(node, "_hmb_picker_read_busy_changed", None)
+                if callable(changed):
+                    changed()
+        except Exception as exc:
+            _diagnostic_exception("ImageAsset READ status publication failed", exc)
+
     def _publish_picker_read_receipt(
         self, job: Dict[str, Any], status: str, message: str, *, acknowledge: bool = False,
     ) -> None:
@@ -20963,20 +21013,49 @@ class HMBVideoPickerLibrary(DataNode):
             return None
         return _picker_shot_source(self, state, workspace, automatic=True)
 
-    def _hmb_auto_read_named_shots(self, channel_uuid: str, shot_uuids: Sequence[str]) -> None:
+    def _detach_renamed_scene(self, state: Dict[str, Any], workspace: str) -> Dict[str, Any]:
+        """Retire just the renamed slot's scene before looking on disk, even on a miss."""
+        displayed = state["active_picker_shot_uuid"]
+        projected = _activate_picker_workspace_projection(state, workspace)
+        cleared = _reset_picker_scene_work(projected, "")
+        if displayed != workspace:
+            cleared = _activate_picker_workspace_projection(cleared, displayed)
+        else:
+            self._store_initial_parameter_value("MAYA_SCENE", "")
+            cleared.update(status="READY", scene_stage="EMPTY", scene_request_status="IDLE",
+                           message="샷 이름이 변경되었습니다. 일치하는 원본이 없으면 찾아보기에서 파일을 선택하세요.")
+        self._hmb_read_requests = {k: v for k, v in self._hmb_read_requests.items() if k != workspace}
+        self._write_state(cleared)
+        return cleared
+
+    def _hmb_auto_read_named_shots(
+        self, channel_uuid: str, shot_uuids: Sequence[str], *, rebind_shot_uuids: Sequence[str] = (),
+    ) -> None:
         """Called only for an explicit ImageAsset naming commit, never on catalog restore."""
-        state = self._picker_state()
-        if not channel_uuid or state.get("channel_uuid") != channel_uuid:
-            return
-        generation = self._hmb_lifecycle_generation
-        publisher = state.get("shot_publisher_instance_uuid")
         targets = []
-        for row in state["picker_shots"]:
-            workspace, shot = row["workspace_uuid"], row.get("bound_shot_uuid")
-            if shot and shot in shot_uuids:
+        with self._hmb_read_queue_lock, self._hmb_catalog_state_commit():
+            state = self._picker_state()
+            if not channel_uuid or state.get("channel_uuid") != channel_uuid or self._hmb_node_deleted:
+                return
+            generation = self._hmb_lifecycle_generation
+            publisher = state.get("shot_publisher_instance_uuid")
+            for row in state["picker_shots"]:
+                workspace, shot = row["workspace_uuid"], row.get("bound_shot_uuid")
+                if not shot or shot not in shot_uuids:
+                    continue
+                if shot in rebind_shot_uuids:
+                    if (self._hmb_picker_read_busy() or workspace in self._hmb_pending_scene_selections
+                            or self._hmb_process_lock.locked() or self._hmb_pending_operation_id
+                            or not _picker_shot_source_identity(self, state, workspace, automatic=True)):
+                        continue
+                    _shot_routing.assert_shot_editable(self, channel_uuid, shot)
+                    state = self._detach_renamed_scene(state, workspace)
                 source = self._named_shot_source(state, workspace)
                 if source:
                     targets.append((workspace, shot, source))
+            if not targets:
+                return
+            self._hmb_named_read_count += 1
 
         def load() -> None:
             for workspace, shot, source in targets:
@@ -21005,8 +21084,29 @@ class HMBVideoPickerLibrary(DataNode):
                 except Exception as exc:
                     _diagnostic_exception("Automatic Maya READ skipped; manual Browse remains available", exc)
 
-        if targets:
-            self._schedule_action_worker("named_shot_read", uuid.uuid4().hex, load)
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            with self._hmb_read_queue_lock:
+                if released:
+                    return
+                released = True
+                self._hmb_named_read_count -= 1
+            self._publish_picker_read_busy()
+
+        def run() -> None:
+            try:
+                self._publish_picker_read_busy()
+                load()
+            finally:
+                release()
+
+        try:
+            self._schedule_action_worker("named_shot_read", uuid.uuid4().hex, run)
+        except Exception:
+            release()
+            raise
 
     def _queue_picker_read(self, command: Dict[str, Any]) -> None:
         """Accept Shot-local READs before I/O; one existing worker drains the FIFO."""
@@ -21069,6 +21169,8 @@ class HMBVideoPickerLibrary(DataNode):
             return
         current_job = None
         try:
+            if not self._hmb_named_read_count:
+                self._publish_picker_read_busy()
             while True:
                 with self._hmb_read_queue_lock:
                     if not self._hmb_read_queue or getattr(self, "_hmb_node_deleted", False):
@@ -21096,7 +21198,12 @@ class HMBVideoPickerLibrary(DataNode):
                     stage = _clean(completed.get("scene_stage") or completed.get("status")).upper()
                     status = "cancelled" if stage in {"CANCELLED", "CANCELLING", "STALE_RESULT_DISCARD"} else (
                         "complete" if completed.get("native_read_ready") and stage not in {"FAILED", "LOAD_FAILED"} else "failed")
-                    self._publish_picker_read_receipt(current_job, status, _clean(completed.get("message")) or f"READ {status}.")
+                    # Maya can resolve a drive letter to a UNC path. Bind the receipt to
+                    # the path returned by READ without resolving the share again.
+                    receipt_job = current_job
+                    if status == "complete" and _clean(completed.get("scene_path")):
+                        receipt_job = {**current_job, "scene_path": completed["scene_path"]}
+                    self._publish_picker_read_receipt(receipt_job, status, _clean(completed.get("message")) or f"READ {status}.")
                 except Exception as exc:
                     _diagnostic_exception("Shot-local READ failed", exc)
                     self._publish_picker_read_receipt(current_job, "failed", _clean(exc) or type(exc).__name__)
@@ -21115,6 +21222,8 @@ class HMBVideoPickerLibrary(DataNode):
                         record = self._hmb_read_requests.get(pending["workspace_uuid"], {})
                         self._hmb_read_requests = {**self._hmb_read_requests, pending["workspace_uuid"]:
                             {**record, "status": "failed", "message": "The background reader stopped before this Shot started; retry READ."}}
+            if not self._hmb_named_read_count:
+                self._publish_picker_read_busy()
 
     def _cancel_queued_picker_read(self, payload: Dict[str, Any], action_id: str) -> bool:
         workspace_uuid = _uuid_text(payload.get("picker_shot_uuid") or payload.get("workspace_uuid"))
@@ -21192,7 +21301,7 @@ class HMBVideoPickerLibrary(DataNode):
                 state = self._picker_state()
                 try:
                     if (self._hmb_active_operation is not None or self._hmb_process_lock.locked()
-                            or self._hmb_pending_operation_id or self._hmb_read_queue_running
+                            or self._hmb_pending_operation_id or self._hmb_picker_read_busy()
                             or self._hmb_pending_scene_selections
                             or any(item.get("status") in {"queued", "running"} for item in self._hmb_read_requests.values())
                             or state.get("status") in {"READ_PENDING", "RUN_PENDING", "SNAPSHOT_PENDING",
@@ -21216,7 +21325,7 @@ class HMBVideoPickerLibrary(DataNode):
         browse_scene_hint = state.get("scene_draft_path") or state.get("scene_request_path") or state.get("scene_path")
         if action in operation_actions and (
             self._hmb_active_operation is not None or self._hmb_process_lock.locked()
-            or (action != "read_scene" and self._hmb_read_queue_running)
+            or (action != "read_scene" and self._hmb_picker_read_busy())
         ):
             state["backend_ack_action_id"] = action_id
             _append_activity_log(state, "WARNING", "A Maya operation is already running. Wait for it to finish or press STOP before READ or Generate.")
@@ -21387,6 +21496,17 @@ class HMBVideoPickerLibrary(DataNode):
                 ),
                 "",
             )
+        if (action in {"run_video", "render_snapshot", "render_original_preview"}
+                and state.get("channel_uuid") and state.get("picker_scene_owner_uuid") and scene_path
+                and _scene_path_key(scene_path) != _scene_path_key(current_authoring_state.get("scene_path"))):
+            # A delayed click can carry the file from before a Rodongmart rename.
+            # Never let that command replace the current READ, including a missing source.
+            current = self._picker_state()
+            current.update(backend_ack_action_id=action_id, pending_action="", pending_action_id="",
+                           message="샷의 원본 파일이 변경되었습니다. 피커에서 파일을 확인한 뒤 다시 실행하세요.")
+            _append_activity_log(current, "WARNING", current["message"])
+            self._write_state(current)
+            return
         # A browser hint belongs to the captured shot. Do not commit it
         # to the displayed shot (or erase a partially typed path on cancel).
         if scene_path and action != "browse_maya_scene":

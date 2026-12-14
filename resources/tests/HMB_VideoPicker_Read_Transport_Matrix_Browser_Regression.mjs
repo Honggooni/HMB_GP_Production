@@ -73,13 +73,20 @@ try{
     window.baseline=initial.picker_shots.map(row=>({uuid:row.workspace_uuid,bound:row.bound_shot_uuid,selected:row.selected_video_uids}));
   });
   await expand(page);
-  for(let index=0;index<5;index++){
-    if(index)await page.locator(`[data-picker-shot-activate="11111111-1111-4111-8111-00000000000${index+1}"]`).first().click();
-    assert.equal(await page.locator('#read-scene').isEnabled(),true,'Another Shot pending receipt cannot lock this Shot');
-    await page.locator('#read-scene').click();
-  }
+  await page.locator('#read-scene').click();
+  const tabs=page.locator('[data-picker-shot-activate]');
+  assert.equal(await tabs.count(),5);
+  assert.ok(await tabs.evaluateAll(rows=>rows.every(row=>row.disabled)),'All shot tabs lock before the READ ACK');
+  await tabs.nth(1).dispatchEvent('click');
+  assert.equal(await page.evaluate(()=>live().active_picker_shot_uuid===ids[0]),true);
   const pending=await page.evaluate(()=>{
-    const host=document.getElementById('widget'),requests=[...host.__hmbPickerReadRequests.values()];window.requests=requests;
+    const host=document.getElementById('widget');
+    // Simulate an existing multi-shot queue without allowing manual navigation during READ.
+    for(let i=1;i<ids.length;i++){
+      host.__hmbPendingPickerState=picker.hmbSwitchLocalPickerShot(initial,ids[i]);
+      picker.hmbClaimPickerReadRequest(host,host.__hmbPendingPickerState,'batch-'+i,'C:/same/shared.mb');
+    }
+    const requests=[...host.__hmbPickerReadRequests.values()];window.requests=requests;
     const beforeText=host.querySelector('#activity-log-view')?.textContent;
     timers.get(requests[0].timer)();
     return {requestCount:requests.length,remaining:host.__hmbPickerReadRequests.size,visibleAction:host.__hmbReadActionId,
@@ -96,6 +103,7 @@ try{
       videoCount:current.videos.length};
   });
   assert.equal(receipts.remaining,0);assert.equal(receipts.pending,false);assert.equal(receipts.errors,0);assert.equal(receipts.preserved,true);assert.equal(receipts.videoCount,5);
+  assert.ok(await tabs.evaluateAll(rows=>rows.every(row=>row.disabled)),'A queued read still locks all shots');
   await page.close();
 
   const delayedPage=await prepare();
@@ -128,6 +136,21 @@ try{
       readEnabled:!document.getElementById('read-scene').disabled,ready:live().native_read_ready};
   });
   assert.doesNotMatch(completed.message,/20초/);assert.equal(completed.readEnabled,true);assert.equal(completed.ready,true);
+  const delayedTabs=delayedPage.locator('[data-picker-shot-activate]');
+  assert.ok(await delayedTabs.nth(1).isEnabled());
+  const setBusy=(revision,busy)=>delayedPage.evaluate(({revision,busy})=>{
+    controller.update(props({...live(),state_writer:'python',state_revision:revision,state_published_at_ms:Date.now()+revision,picker_read_busy:busy}));
+  },{revision,busy});
+  await setBusy(33,true);
+  await delayedPage.evaluate(()=>controller.update(props({...live(),state_writer:'widget',state_revision:34,picker_read_busy:false})));
+  assert.ok(await delayedTabs.nth(1).isDisabled(),'A client edit cannot release the backend READ lock');
+  await setBusy(32,false);
+  assert.ok(await delayedTabs.nth(1).isDisabled(),'An older idle receipt cannot release a later READ');
+  await setBusy(34,false);
+  await delayedPage.evaluate(()=>controller.update(props({...live(),state_writer:'widget',state_revision:35,picker_read_busy:true})));
+  assert.ok(await delayedTabs.nth(1).isEnabled(),'A client echo cannot relock a completed READ');
+  await setBusy(33,true);
+  assert.ok(await delayedTabs.nth(1).isEnabled(),'An older busy receipt cannot relock a completed READ');
   await delayedPage.locator('#read-scene').click();
   assert.equal(await delayedPage.evaluate(()=>publications.filter(value=>value.__hmb_picker_command__?.action==='read_scene').length),2);
   const reopened=await delayedPage.evaluate(()=>{

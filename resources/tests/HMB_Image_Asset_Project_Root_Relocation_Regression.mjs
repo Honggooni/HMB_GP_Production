@@ -68,7 +68,7 @@ const cgtFixture = (root) => {
       cgt_identity: { entity_id: crypto.randomUUID(), task_id: task, pipeline_id: pipeline } };
   });
   members[1].parent_id = members[0].member_id;
-  members[2].parent_id = members[1].member_id;
+  members[2].parent_id = members[0].member_id;
   members[4].parent_id = members[3].member_id;
   const binding = { schema: 'hmb-shot-hierarchy', version: 2, binding_id: crypto.randomUUID(), revision: 1,
     project_identity: root.toLowerCase(), channel_uuid: state.shot_routing.channel_uuid, cgt_account_id: account,

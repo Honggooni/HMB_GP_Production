@@ -975,8 +975,11 @@ export function hmbCgtStatusMessage(status, language = "ko") {
       SOURCE_SCHEMA: "CGT 프로젝트 또는 작업 데이터 형식을 확인할 수 없습니다. 관리자에게 확인하세요.",
       OWNERSHIP_CHANGED: "조회된 작업의 담당자가 현재 CGT 계정과 일치하지 않습니다. 새로고침 후 다시 확인하세요.",
       INVALID_BINDING: "CGT 샷 연결 정보가 올바르지 않습니다. 현재 샷을 다시 선택하세요.",
-      SELECT_GP_PROJECT: "먼저 이미지 라이브러리의 프로젝트를 선택하세요.", PROJECT_UNAVAILABLE: "선택한 GP 프로젝트의 CGT 접근 권한을 확인하세요.",
+      SELECT_GP_PROJECT: "CGT 프로젝트를 선택하세요.",
+      PROJECT_UNAVAILABLE: "CGT와 연결할 이미지 어셋 프로젝트를 확인할 수 없습니다. 새로고침 후 다시 확인하세요.",
+      PROJECT_IN_USE: "현재 프로젝트에 연결된 작업이 있어 전환할 수 없습니다. 기존 작업을 확인하세요.",
       EDIT_LOCKED: "편집 잠금을 해제한 뒤 선택을 확정하세요.",
+      PICKER_READ_BUSY: "피커에서 파일을 읽는 중입니다. 읽기가 끝나면 샷을 변경할 수 있습니다.",
       SHOT_STRUCTURE_CHANGED: "샷 구성이 변경되었습니다. 창을 다시 열어 현재 구성을 확인하세요.",
       APPLY_FAILED: "선택한 샷을 저장하지 못했습니다. 현재 샷 구성을 확인하세요.",
       SOURCE_CHANGED: "CGT 계정·프로젝트·작업이 변경되었습니다. 새로고침 후 다시 선택하세요.",
@@ -997,8 +1000,11 @@ export function hmbCgtStatusMessage(status, language = "ko") {
       SOURCE_SCHEMA: "The CGT project or task data format could not be verified. Ask the administrator to check it.",
       OWNERSHIP_CHANGED: "A returned task is not assigned to the current CGT account. Refresh and check again.",
       INVALID_BINDING: "The CGT shot binding is invalid. Select the current shots again.",
-      SELECT_GP_PROJECT: "Select a project in the image library first.", PROJECT_UNAVAILABLE: "Check your CGT access to the selected GP project.",
+      SELECT_GP_PROJECT: "Select a CGT project.",
+      PROJECT_UNAVAILABLE: "Could not match the CGT project to an image asset project. Refresh and try again.",
+      PROJECT_IN_USE: "The current project has linked work. Check it before switching projects.",
       EDIT_LOCKED: "Unlock editing before confirming the selection.",
+      PICKER_READ_BUSY: "Wait for the Picker to finish reading before changing shots.",
       SHOT_STRUCTURE_CHANGED: "The Shot layout changed. Reopen the dialog to review it.",
       APPLY_FAILED: "The selected Shots could not be saved. Review the current Shot layout.",
       SOURCE_CHANGED: "The CGT account, project, or task changed. Refresh and select again.",
@@ -1335,6 +1341,9 @@ export function hmbApplyShotHierarchyEdit(state, request) {
       || binding.project_identity !== hierarchyProjectKey(state) || binding.revision !== (prior.revision || 0) + 1
       || (prior.schema && binding.binding_id !== prior.binding_id)) throw new Error("현재 프로젝트·샷 구성의 소유권이 변경되었습니다.");
   const byId = new Map(binding.members.map(row => [row.member_id, row]));
+  if (binding.members.some(row => row.parent_id !== null && byId.get(row.parent_id).parent_id !== null)) {
+    throw new Error("하위 샷은 대표로 지정할 수 없습니다. 먼저 독립 대표로 변경하세요.");
+  }
   const removed = request.removed_member_ids;
   const expectedRemoved = (prior.members || []).filter(row => !byId.has(row.member_id)).map(row => row.member_id);
   if (!Array.isArray(removed) || removed.some(key => typeof key !== "string") || new Set(removed).size !== removed.length
@@ -2116,6 +2125,8 @@ function normalizeState(value) {
     ...(catalogProjection ? {catalog_page: catalogProjection} : {}),
     ...(catalogProjection && folderCounts ? {catalog_folder_counts: folderCounts} : {}),
     shot_routing: shotRouting,
+    picker_read_busy: input.picker_read_busy === true,
+    picker_read_revision: hmbNormalizeImageAssetRevision(input.picker_read_revision),
     shot_edit_locks: Array.isArray(input.shot_edit_locks) ? input.shot_edit_locks : [],
     verified_shots: Array.isArray(input.verified_shots) ? input.verified_shots : [],
     shot_hierarchy: shotHierarchy,
@@ -2559,6 +2570,7 @@ function retireShotPreviews(container, routing, lease) {
 }
 
 export function hmbAddImageAssetShot(state) {
+  if (state.picker_read_busy) return false;
   const routing = ensureImageAssetShotRouting(state);
   if (!routing || routing.shots.length >= MAX_IMAGE_ASSET_SHOTS) return false;
   const number = routing.shots.length + 1;
@@ -2590,6 +2602,50 @@ function imageShotCheckAttributes(state, shotUuid) {
 function imageShotBadge(state, shotUuid) {
   const badge = imageShotStatus(state, shotUuid) ? '<strong data-shot-lock>로동중... 수정불가</strong>' : '';
   return '<span data-shot-badges>' + badge + '</span>';
+}
+
+// A READ locks the shot identities only. Keep the asset grid, dialog cancel
+// and all other controls available, including a guard for an already open draft.
+function patchImageShotReadLock(container, state) {
+  const busy = state.picker_read_busy === true;
+  const message = hmbCgtStatusMessage("PICKER_READ_BUSY", imageAssetLanguage(state));
+  const toggle = control => {
+    if (busy) {
+      if (!control.hasAttribute("data-hmb-read-lock")) {
+        control.dataset.hmbReadLock = control.disabled ? "disabled" : "enabled";
+        control.dataset.hmbReadTitle = control.title;
+      }
+      control.title = message;
+      control.disabled = true;
+    } else if (control.hasAttribute("data-hmb-read-lock")) {
+      control.disabled = control.dataset.hmbReadLock === "disabled";
+      control.title = control.dataset.hmbReadTitle;
+      delete control.dataset.hmbReadLock;
+      delete control.dataset.hmbReadTitle;
+    }
+  };
+  const selector = "[data-shot-add],[data-compact-shot-add],[data-shot-tab],[data-compact-shot-tab],[data-shot-rename],[data-shot-rename-input],[data-shot-delete]";
+  const expanded = container.__hmbImageAssetExpandedElement;
+  for (const root of [container, expanded && !container.contains(expanded) && expanded]) {
+    if (!root) continue;
+    if (busy) root.querySelector("[data-shot-rename-input]")?.blur();
+    for (const button of root.querySelectorAll(selector)) toggle(button);
+  }
+  const dialog = container.__hmbHierarchyDialog;
+  if (!dialog) return;
+  for (const control of dialog.querySelectorAll("[data-hier-confirm],[data-hier-cgt-add],[data-hier-parent],[data-hier-remove],[data-hier-add],[data-hier-name],[data-hier-manual-name],[data-hier-slot]")) toggle(control);
+  const notice = dialog.querySelector("[data-hier-message]");
+  if (notice && (busy || notice.textContent === message)) notice.textContent = busy ? message : "";
+}
+
+function applyImagePickerReadStatus(container, state, packet) {
+  if (typeof packet?.picker_read_busy !== "boolean") return;
+  const revision = hmbNormalizeImageAssetRevision(packet.picker_read_revision);
+  if (revision < state.picker_read_revision) return;
+  const changed = state.picker_read_busy !== packet.picker_read_busy;
+  state.picker_read_busy = packet.picker_read_busy;
+  state.picker_read_revision = revision;
+  if (changed) patchImageShotReadLock(container, state);
 }
 
 function applyImageShotStatus(container, state, value) {
@@ -2624,11 +2680,18 @@ function applyImageShotStatus(container, state, value) {
         || !!state.shot_hierarchy?.members?.some(row => row.gp_shot_uuid === uuid);
       for (const button of panel.querySelectorAll("[data-remove-selected],[data-dismiss-shot-link]")) button.disabled = locked;
       for (const card of panel.querySelectorAll("[data-selected-key],[data-compact-asset-key]")) card.draggable = !locked;
+      // A render can start or finish during READ. Restore its latest policy.
+      for (const control of [rename, remove]) {
+        if (control?.hasAttribute("data-hmb-read-lock")) {
+          control.dataset.hmbReadLock = control.disabled ? "disabled" : "enabled";
+          control.disabled = true;
+        }
+      }
     }
   }
 }
 export function hmbDeleteImageAssetShot(state, shotUuid) {
-  if (imageShotStatus(state, shotUuid)) return false;
+  if (state.picker_read_busy || imageShotStatus(state, shotUuid)) return false;
   if (state.shot_hierarchy?.members?.some(row => row.gp_shot_uuid === shotUuid)) return false;
   const routing = ensureImageAssetShotRouting(state);
   const target = imageAssetUuid(shotUuid);
@@ -2678,6 +2741,7 @@ export function hmbDeleteImageAssetShot(state, shotUuid) {
 }
 
 export function hmbActivateImageAssetShot(state, shotUuid) {
+  if (state.picker_read_busy) return false;
   return activateImageAssetShot(ensureImageAssetShotRouting(state), shotUuid);
 }
 
@@ -2690,7 +2754,7 @@ function activateImageAssetShot(routing, shotUuid) {
 }
 
 export function hmbRenameImageAssetShot(state, shotUuid, value) {
-  if (imageShotStatus(state, shotUuid)) return false;
+  if (state.picker_read_busy || imageShotStatus(state, shotUuid)) return false;
   if (state.shot_hierarchy?.members?.some(row => row.gp_shot_uuid === shotUuid)) return false;
   const routing = ensureImageAssetShotRouting(state);
   const shot = routing?.shots.find((item) => item.shot_uuid === imageAssetUuid(shotUuid));
@@ -2707,6 +2771,7 @@ export function hmbImageAssetShotCanRename(state, shotUuid) {
 }
 
 export function hmbImageAssetManualRenameRequest(state, shotUuid, value) {
+  if (state.picker_read_busy) throw new Error(hmbCgtStatusMessage("PICKER_READ_BUSY", imageAssetLanguage(state)));
   const binding = hmbValidateHierarchyRouting(state.shot_hierarchy, state.shot_routing);
   const member = binding.members?.find(row => row.gp_shot_uuid === shotUuid);
   if (!member) return null;
@@ -7021,6 +7086,7 @@ export function hmbPatchCompactImageAssetState(container, state) {
   hmbInstallImageAssetNativeHeader(container)?.sync();
   hmbSetImageAssetCompactThumbnailsActive(summary, !summary.hidden);
   container.__hmbImageAssetLatestState = state;
+  if (state.picker_read_busy) patchImageShotReadLock(container, state);
   hmbApplyCgtWorkStartNotice(container,state);
   hmbRebuildImageAssetIndexes(container, state);
   container.__hmbImageAssetExpandedDirty = true;
@@ -8313,7 +8379,8 @@ function hmbInstallShotHierarchyDragging(dialog, doc) {
 export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, commit, addImageBash = null, options = {}) {
   const root = container.querySelector?.(".hmb-image-assets");
   const doc = container.ownerDocument;
-  if (!root || !doc?.createElement || container.__hmbHierarchyDialog) return false;
+  if (!root || !doc?.createElement || container.__hmbHierarchyDialog || state.picker_read_busy) return false;
+  const reading = () => (container.__hmbImageAssetLatestState || state).picker_read_busy;
   const basketBinding = options.bindOnly === true;
   const prior = hmbShotHierarchyForDialog(state);
   const draft = prior.schema ? hmbNormalizeShotHierarchy(prior) : {
@@ -8323,6 +8390,27 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   };
   draft.revision = (prior.revision || 0) + 1;
   draft.project_identity = hierarchyProjectKey(state);
+  // A legacy file may contain deeper groups. Only edit the dialog's copy.
+  // Cancelling keeps the saved members, routing and execution names intact.
+  const savedParents = new Map(draft.members.map(row => [row.member_id, row.parent_id]));
+  const regrouped = [];
+  for (const row of draft.members) {
+    if (savedParents.get(row.parent_id)) {
+      while (savedParents.get(row.parent_id)) row.parent_id = savedParents.get(row.parent_id);
+      regrouped.push(row);
+    }
+  }
+  let repairMessage = "";
+  if (regrouped.length) {
+    try {
+      hmbHierarchyDerivedNames(draft);
+      repairMessage = "기존 중첩 샷을 최상위 대표 아래에 모았습니다. 선택 확정 시 저장됩니다.";
+    } catch {
+      // A formerly valid pair of names can exceed the limit when combined.
+      for (const row of regrouped) row.parent_id = null;
+      repairMessage = "묶음 이름이 길어 중첩 샷을 독립 대표로 표시했습니다. 구성을 확인한 뒤 선택을 확정하세요.";
+    }
+  }
   const initialGeneration = state.shot_routing.generation;
   const initialStructure = hmbShotHierarchyEditStructure(state);
   const dialog = doc.createElement("dialog");
@@ -8352,7 +8440,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     hmbPatchImageAssetElement(target, desired);
   };
   const sendCgt = (operation, command = null) => {
-    if (operation === "cgt_confirm" && !hierarchyProjectKey(state)) return false;
+    if (operation === "cgt_confirm" && !command?.binding?.project_identity) return false;
     const bridge = imageAssetBridgeForNode(container, imageAssetThumbnailRuntimeId(state));
     if (typeof bridge?.dispatch !== "function") return false;
     const requestId = newImageAssetUuid();
@@ -8410,8 +8498,9 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     container.querySelector?.(container.__hmbImageAssetCompact ? "[data-compact-shot-add]" : "[data-shot-add]")?.focus?.({ preventScroll: true });
     if (typeof options.onClose === "function") queueMicrotask(options.onClose);
   };
-  const notice = message => { dialog.querySelector("[data-hier-message]").textContent = message; };
+  const notice = message => { dialog.querySelector("[data-hier-message]").textContent = message || repairMessage; };
   const changed = action => {
+    if (reading()) return;
     try { action(); renderDraft(); } catch (error) { notice(error.message); }
   };
   const makeRequest = candidate => ({ schema: SHOT_HIERARCHY_EDIT_SCHEMA, version: 1, expected_generation: initialGeneration,
@@ -8419,6 +8508,29 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     expected_binding_revision: prior.revision || 0,
     removed_member_ids: (prior.members || []).filter(item => !candidate.members.some(row => row.member_id === item.member_id)).map(item => item.member_id),
     binding: hmbNormalizeShotHierarchy(candidate) });
+  // A provisional selection can be edited even when no image project has
+  // been resolved. Its temporary key must never cross the command bridge.
+  const draftKey = projectId => `cgt:${projectId.toLowerCase()}`;
+  const catalogTarget = () => {
+    if (cgtState.status !== "ready" || !cgtState.project || cgtState.can_bind === false) return "";
+    const original = hierarchyProjectKey(state);
+    const target = hierarchyProjectKey({ project_root: cgtState.target_project_identity }) || original;
+    return basketBinding && target !== original ? "" : target;
+  };
+  const validateDraft = (current, request) => {
+    const target = request.binding.project_identity;
+    if (!request.binding.cgt_scope || target === hierarchyProjectKey(current)) {
+      return hmbApplyShotHierarchyEdit(current, request);
+    }
+    // Rebase against the original owner first. Only the validation copy may
+    // use the proposed project. The outgoing request retains its original scope.
+    const { expected_structure, ...edit } = hmbRebaseShotHierarchyEdit(current, request);
+    const preview = { ...current, project_root: target };
+    if (!hierarchyProjectKey(current) && current.shot_hierarchy?.schema && !current.shot_hierarchy.project_identity) {
+      preview.shot_hierarchy = { ...current.shot_hierarchy, project_identity: target };
+    }
+    return hmbApplyShotHierarchyEdit(preview, edit);
+  };
   const renderCgt = () => {
     const panel = dialog.querySelector("[data-hier-cgt]");
     if (!panel) return;
@@ -8429,7 +8541,6 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     const loading = cgtState.status === "loading";
     const projects = cgtProjects;
     const project = loading ? projects.find(row => row.id === cgtProjectId) || null : cgtState.project || null;
-    const canBind = !!project && !!hierarchyProjectKey(state) && cgtState.can_bind !== false;
     const imageBashTarget = dialog.querySelector("[data-hier-slot]")?.value === "image_bash";
     const episodeOf = row => {
       if (clean(row.episode)) return clean(row.episode);
@@ -8439,10 +8550,17 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     const showTasks = ready || loading;
     const episodes = showTasks ? [...new Set(cgtState.tasks.map(episodeOf))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })) : [];
     if (ready && cgtEpisode && !episodes.includes(cgtEpisode)) cgtEpisode = "";
-    const matching = showTasks && cgtEpisode ? cgtState.tasks.filter(row => episodeOf(row) === cgtEpisode) : [];
+    const grouped = new Set(draft.members.filter(row => row.origin === "cgt" && row.parent_id)
+      .map(row => row.cgt_task_id.toLowerCase()));
+    const matching = showTasks && cgtEpisode
+      ? cgtState.tasks.filter(row => episodeOf(row) === cgtEpisode && !grouped.has(row.task_id.toLowerCase())) : [];
     cgtPage = Math.min(cgtPage, Math.max(0, Math.ceil(matching.length / 50) - 1));
     const visible = matching.slice(cgtPage * 50, (cgtPage + 1) * 50);
-    const selected = new Set(draft.members.filter(row => row.origin === "cgt").map(row => row.cgt_task_id));
+    const selected = new Set(draft.members.filter(row => row.origin === "cgt").map(row => row.cgt_task_id.toLowerCase()));
+    const catalogMessage = !ready ? hmbCgtStatusMessage(cgtState.status, imageAssetLanguage(state))
+      : !project ? "CGT 프로젝트를 선택하세요."
+      : !cgtState.tasks.length ? hmbCgtStatusMessage("empty", imageAssetLanguage(state))
+      : !cgtEpisode ? "에피소드를 선택하면 배정된 샷이 표시됩니다." : "";
     const accountSummary=dialog.querySelector("[data-hier-cgt-account]");
     if(accountSummary){
       const summary=showTasks && project && cgtState.account
@@ -8450,9 +8568,9 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
       accountSummary.textContent=summary;accountSummary.title=summary;accountSummary.hidden=!summary;
     }
     updateMarkup(panel, `<div class="hier-tools hier-project-tools"><label>프로젝트<select data-hier-cgt-project aria-label="CGT 프로젝트" ${!projects.length || cgtRequest || confirmingCgt ? "disabled" : ""}><option value="" ${!project ? "selected" : ""}>프로젝트 선택 필요</option>${projects.map(row => `<option value="${escapeHtml(row.id)}" ${row.id === project?.id ? "selected" : ""}>${escapeHtml(row.display_name || row.entity || row.name)}</option>`).join("")}${project && !projects.some(row => row.id === project.id) ? `<option value="${escapeHtml(project.id)}" selected>${escapeHtml(project.display_name || project.entity || project.name)}</option>` : ""}</select></label><label>에피소드<select data-hier-cgt-episode aria-label="CGT 에피소드" ${!ready || !project || !episodes.length || cgtRequest || confirmingCgt ? "disabled" : ""}><option value="">에피소드 선택</option>${episodes.map(episode => `<option value="${escapeHtml(episode)}" ${episode === cgtEpisode ? "selected" : ""}>${escapeHtml(episode === "__unassigned__" ? "에피소드 미지정" : episode)}</option>`).join("")}</select></label><button type="button" data-hier-cgt-refresh ${cgtRequest || confirmingCgt ? "disabled" : ""}>새로고침</button></div>
-      <div class="hier-cgt-scroll" data-hier-cgt-scroll><table class="hier-table"><thead><tr><th>Shot</th><th>Artist</th><th>Task status</th><th></th></tr></thead><tbody>${visible.map(row => `<tr data-hier-cgt-task="${escapeHtml(row.task_id)}"><td>${escapeHtml(row.source_name)}</td><td>${escapeHtml(row.artist)}</td><td>${escapeHtml(row.status)}</td><td><button type="button" data-hier-cgt-add="${escapeHtml(row.task_id)}" ${!ready || selected.has(row.task_id) || confirmingCgt || !canBind || imageBashTarget ? "disabled" : ""}>${selected.has(row.task_id) ? "선택됨" : "선택 추가"}</button></td></tr>`).join("")}</tbody></table></div>
+      <div class="hier-cgt-scroll" data-hier-cgt-scroll><table class="hier-table"><thead><tr><th>Shot</th><th>Artist</th><th>Task status</th><th></th></tr></thead><tbody>${visible.map(row => `<tr data-hier-cgt-task="${escapeHtml(row.task_id)}"><td>${escapeHtml(row.source_name)}</td><td>${escapeHtml(row.artist)}</td><td>${escapeHtml(row.status)}</td><td><button type="button" data-hier-cgt-add="${escapeHtml(row.task_id)}" ${!ready || selected.has(row.task_id.toLowerCase()) || confirmingCgt || imageBashTarget ? "disabled" : ""}>${selected.has(row.task_id.toLowerCase()) ? "선택됨" : "선택 추가"}</button></td></tr>`).join("")}</tbody></table></div>
       ${matching.length > 50 ? `<div class="hier-tools"><button type="button" data-hier-cgt-prev ${ready && cgtPage ? "" : "disabled"}>이전</button><small>${cgtPage + 1} / ${Math.ceil(matching.length / 50)}</small><button type="button" data-hier-cgt-next ${ready && (cgtPage + 1) * 50 < matching.length ? "" : "disabled"}>다음</button></div>` : ""}
-      <p class="hier-offline" data-hier-cgt-status>${escapeHtml(ready ? !project ? "CGT 프로젝트를 선택하세요." : !canBind ? !hierarchyProjectKey(state) ? "먼저 이미지 라이브러리의 프로젝트를 선택하세요. CGT 작업은 조회만 할 수 있습니다." : "현재 라이브러리와 다른 CGT 프로젝트입니다. 작업 조회만 가능하며 샷은 연결하지 않습니다." : cgtState.tasks.length ? cgtEpisode ? "선택한 에피소드의 본인 배정 작업만 표시합니다." : "에피소드를 선택하면 배정된 샷이 표시됩니다." : hmbCgtStatusMessage("empty", imageAssetLanguage(state)) : hmbCgtStatusMessage(cgtState.status, imageAssetLanguage(state)))}</p>`);
+      <p class="hier-offline" data-hier-cgt-status>${escapeHtml(catalogMessage)}</p>`);
     const cgtStatus=panel.querySelector("[data-hier-cgt-status]");
     cgtStatus?.setAttribute("data-hier-cgt-base-status",cgtStatus.textContent);
     hmbApplyCgtWorkStartNotice(container,container.__hmbImageAssetLatestState || state);
@@ -8476,7 +8594,8 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     panel.querySelector("[data-hier-cgt-next]")?.addEventListener("click", () => { cgtPage += 1; renderCgt(); }, events);
     panel.querySelectorAll("[data-hier-cgt-add]").forEach(button => button.addEventListener("click", () => changed(() => {
       if (cgtState.status !== "ready" || confirmingCgt) throw new Error("CGT 본인 작업을 먼저 확인하세요.");
-      if (!hierarchyProjectKey(state) || !cgtState.project || cgtState.can_bind === false) throw new Error("현재 라이브러리 프로젝트의 CGT 작업만 연결할 수 있습니다.");
+      if (!cgtState.project) throw new Error("CGT 프로젝트를 선택하세요.");
+      if (basketBinding && !catalogTarget()) throw new Error("현재 샷 장바구니의 프로젝트를 선택하세요.");
       const task = cgtState.tasks.find(row => row.task_id === button.dataset.hierCgtAdd);
       if (!task) throw new Error("CGT 작업이 변경되었습니다.");
       const scope = { origin: cgtState.origin, project_id: cgtState.project.id, project_db: cgtState.project.database,
@@ -8496,10 +8615,14 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
       const row = { member_id: `cgt:${task.task_id.toLowerCase()}`, origin: "cgt", manual_uuid: newImageAssetUuid(),
         source_name: parsed.source_name, canonical_name: parsed.canonical_name, gp_shot_uuid: slot === "new" ? newImageAssetUuid() : slot,
         parent_id: null, selection_order: draft.members.length + 1, cgt_task_id: task.task_id, cgt_identity: task.identity, artist: task.artist, status: task.status };
-      const next = { ...draft, version: 2, cgt_scope: scope, cgt_account_id: cgtState.account_id,
+      // Keep the first selection's destination pinned across refreshes. Adding
+      // another shot must not accept a changed path on the existing draft.
+      const next = { ...draft, project_identity: draft.cgt_scope ? draft.project_identity : catalogTarget() || draftKey(scope.project_id),
+        version: 2, cgt_scope: scope, cgt_account_id: cgtState.account_id,
         members: [...draft.members.map(item => ({ ...item, cgt_identity: item.cgt_identity || null })), row] };
-      hmbApplyShotHierarchyEdit(state, makeRequest(next)); Object.assign(draft, next);
+      validateDraft(state, makeRequest(next)); Object.assign(draft, next);
     }), events));
+    if (reading()) patchImageShotReadLock(container, container.__hmbImageAssetLatestState || state);
     disposePositioning?.reposition?.();
   };
   container.__hmbHierarchyReceive = response => {
@@ -8514,7 +8637,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
       if (response.outcome === "committed") { close(); return true; }
       const status = response.state?.status || "SOURCE_CHANGED";
       // A local edit conflict does not invalidate the authenticated catalog.
-      if (!["TIMEOUT", "EDIT_LOCKED", "SHOT_STRUCTURE_CHANGED", "APPLY_FAILED"].includes(status)) {
+      if (!["TIMEOUT", "EDIT_LOCKED", "PICKER_READ_BUSY", "PROJECT_IN_USE", "PROJECT_UNAVAILABLE", "SHOT_STRUCTURE_CHANGED", "APPLY_FAILED"].includes(status)) {
         cgtState = { status, tasks: [] };
         cgtProjects = []; cgtProjectId = ""; cgtEpisode = "";
       }
@@ -8540,7 +8663,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     const preview = dialog.querySelector("[data-hier-name-preview]");
     if (!preview) return;
     const names = hmbHierarchyDerivedNames(draft);
-    updateMarkup(preview, `<h3>예상 네이밍</h3><div class="hier-name-values" data-hier-name-values>${draft.members.map(row => `<small class="hier-output" title="${escapeHtml(names[row.gp_shot_uuid])}">${escapeHtml(names[row.gp_shot_uuid])}</small>`).join("") || "<small>샷을 선택하면 예상 실행명이 표시됩니다.</small>"}</div>`);
+    updateMarkup(preview, `<h3>예상 네이밍</h3><div class="hier-name-values" data-hier-name-values>${draft.members.filter(row => !row.parent_id).map(row => `<small class="hier-output" title="${escapeHtml(names[row.gp_shot_uuid])}">${escapeHtml(names[row.gp_shot_uuid])}</small>`).join("") || "<small>샷을 선택하면 예상 실행명이 표시됩니다.</small>"}</div>`);
   };
   const renderDraft = (manualDraft = null) => {
     draftRenderEvents?.abort();
@@ -8549,26 +8672,10 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     const scrollPositions = [".hier-body", "[data-hier-cgt-scroll]", "[data-hier-selected-scroll]"].map(selector => [selector, dialog.querySelector(selector)?.scrollTop || 0]);
     const used = new Set(draft.members.map(row => row.gp_shot_uuid));
     const roots = draft.members.filter(row => row.parent_id === null);
-    const depths = new Map();
-    const visit = (row, depth) => {
-      depths.set(row.member_id, depth);
-      return [row, ...draft.members.filter(child => child.parent_id === row.member_id).flatMap(child => visit(child, depth + 1))];
-    };
-    const ordered = roots.flatMap(row => visit(row, 0));
+    const childSlots = new Set(draft.members.filter(row => row.parent_id).map(row => row.gp_shot_uuid));
+    const expanded = new Set([...dialog.querySelectorAll("details[data-hier-children][open]")].map(el => el.dataset.hierChildren));
     const slotNumber = row => state.shot_routing.shots.find(shot => shot.shot_uuid === row.gp_shot_uuid)?.number
       || state.shot_routing.shots.length + draft.members.filter(item => !state.shot_routing.shots.some(shot => shot.shot_uuid === item.gp_shot_uuid)).indexOf(row) + 1;
-    const canParent = (candidate, row) => {
-      let current = candidate;
-      const seen = new Set();
-      while (current) {
-        if (current.member_id === row.member_id || seen.has(current.member_id)) return false;
-        seen.add(current.member_id);
-        current = draft.members.find(item => item.member_id === current.parent_id);
-      }
-      return true;
-    };
-    const representativeCount = draft.members.filter(row => row.parent_id === null
-      || draft.members.some(child => child.parent_id === row.member_id)).length;
     const sameBase = row => {
       const p = hmbHierarchyParseName(row.source_name);
       return p.shot && draft.members.some(other => {
@@ -8576,7 +8683,30 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
         return other.member_id !== row.member_id && q.episode === p.episode && q.shot === p.shot;
       });
     };
+    const memberCard = (row, hasChildren) => {
+      const number = slotNumber(row);
+      const palette = hmbImageAssetShotPalette(number);
+      const parts = hmbHierarchyParseName(row.source_name);
+      const parentOptions = hasChildren ? [] : roots.filter(parent => parent.member_id !== row.member_id);
+      const role = row.parent_id ? "하위" : "대표";
+      const locked = hasChildren ? 'disabled title="하위 샷을 먼저 독립 대표로 변경하세요."' : "";
+      return `<article class="hier-row ${row.parent_id ? "hier-child" : ""}" data-hier-member="${row.manual_uuid}" style="--shot-accent:${palette.accent};--shot-rgb:${palette.rgb}">
+        <div class="hier-row-head"><b>${String(number).padStart(2, "0")} · ${role}</b>
+          <select data-hier-parent="${row.manual_uuid}" aria-label="${escapeHtml(row.source_name)} 대표·하위 선택" ${locked}>
+            <option value="" ${row.parent_id === null ? "selected" : ""}>${hasChildren ? "묶음 대표" : "독립 대표"}</option>
+            ${parentOptions.map(parent => `<option value="${escapeHtml(parent.member_id)}" ${parent.member_id === row.parent_id ? "selected" : ""}>${String(slotNumber(parent)).padStart(2, "0")} · ${escapeHtml(parent.canonical_name)}의 하위</option>`).join("")}
+          </select>
+        </div>
+        ${parts.shot ? `<small>에피소드 ${parts.episode} · 샷 ${parts.shot} · 분리컷 ${parts.split_cut}${sameBase(row) ? " · 같은 원본 샷의 분리컷" : ""}</small>` : ""}
+        <div class="hier-name-tools" data-hier-name-tools>
+          <label>정식 이름<input data-hier-name="${row.manual_uuid}" value="${escapeHtml(row.source_name)}" autocomplete="off" ${row.origin === "cgt" ? "readonly" : ""}></label>
+          <button type="button" data-hier-remove="${row.manual_uuid}" ${locked}>선택 해제</button>
+        </div>
+      </article>`;
+    };
     updateMarkup(dialog, `<style>
+      .shot-hierarchy-dialog [data-hier-cgt-status]:empty{display:none}
+      .shot-hierarchy-dialog [data-hier-children] summary{cursor:pointer;margin:-4px 0 9px 12px;padding:6px 10px;color:#c1d2e8;background:#141d30;border-radius:6px}
       .shot-hierarchy-dialog{box-sizing:border-box;position:fixed;inset:0;margin:auto;transform:none;translate:none;width:min(1000px,94vw);max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);display:flex;flex-direction:column;padding:0;border:1px solid #9f4a79;border-radius:12px;background:#0b1020;color:#e6edf7;font:12px/1.5 system-ui,sans-serif;box-shadow:0 16px 80px #000a;overflow:hidden}
       .shot-hierarchy-dialog::backdrop{background:#050814b8}.shot-hierarchy-dialog *{box-sizing:border-box}.shot-hierarchy-dialog header,.shot-hierarchy-dialog footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:linear-gradient(100deg,#402039,#101626 70%)}
       .shot-hierarchy-dialog h2{margin:0;font-size:15px}.shot-hierarchy-dialog h3{margin:0 0 10px;font-size:13px}.shot-hierarchy-dialog p{margin:6px 0}.shot-hierarchy-dialog small{display:block;color:#9fb0c8}.shot-hierarchy-dialog button,.shot-hierarchy-dialog input,.shot-hierarchy-dialog select{font:inherit;color:inherit;background:#090e1a;border:1px solid #40506a;border-radius:6px;padding:7px 9px;min-height:32px;max-width:100%}.shot-hierarchy-dialog button{cursor:pointer}.shot-hierarchy-dialog button:disabled{opacity:.4;cursor:default}.shot-hierarchy-dialog :focus-visible{outline:2px solid #f472b6;outline-offset:2px}.shot-hierarchy-dialog .hier-primary{background:#88305f;border-color:#f472b6}.shot-hierarchy-dialog .hier-body{padding:14px 18px;overflow:auto;min-height:0}.shot-hierarchy-dialog header,.shot-hierarchy-dialog footer{flex-shrink:0}.shot-hierarchy-dialog .hier-split{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px;align-items:start}.shot-hierarchy-dialog .hier-pane{min-width:0;border:1px solid #354058;border-radius:8px;padding:12px;background:#0e1525}.shot-hierarchy-dialog .hier-row{margin:9px 0;padding:10px;border:1px solid var(--shot-accent);border-radius:7px;background:linear-gradient(100deg,rgba(var(--shot-rgb),.18),#0b1020 90%)}.shot-hierarchy-dialog .hier-child{margin-left:20px}.shot-hierarchy-dialog .hier-row input{width:100%;margin:5px 0}.shot-hierarchy-dialog .hier-tools{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.shot-hierarchy-dialog .hier-tools label{flex:1;min-width:130px}.shot-hierarchy-dialog .hier-tools select{width:100%}.shot-hierarchy-dialog .hier-project-tools{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end}.shot-hierarchy-dialog .hier-project-tools label{display:grid;gap:4px;min-width:0}.shot-hierarchy-dialog .hier-project-tools button{white-space:nowrap}.shot-hierarchy-dialog .hier-cgt-scroll{max-height:min(46vh,420px);overflow:auto;overscroll-behavior:contain}.shot-hierarchy-dialog .hier-cgt-scroll thead{position:sticky;top:0;background:#0e1525;z-index:1}.shot-hierarchy-dialog .hier-table td{padding:6px;vertical-align:top;overflow-wrap:anywhere}.shot-hierarchy-dialog .hier-table td:last-child{width:70px}.shot-hierarchy-dialog .hier-selection-list{max-height:min(44vh,420px);overflow:auto;overscroll-behavior:contain}.shot-hierarchy-dialog .hier-name-preview{margin:10px 0;padding:10px;border:1px solid #354058;border-radius:7px;background:#0b1020}.shot-hierarchy-dialog .hier-name-preview h3{margin-bottom:4px}.shot-hierarchy-dialog .hier-manual label{display:grid;gap:4px}.shot-hierarchy-dialog .hier-manual input,.shot-hierarchy-dialog .hier-manual select{width:100%}.shot-hierarchy-dialog .hier-manual{display:grid;gap:8px;margin-top:18px;padding-top:12px;border-top:1px solid #354058}.shot-hierarchy-dialog .hier-table{width:100%;border-collapse:collapse}.shot-hierarchy-dialog th{padding:6px;text-align:left;border-bottom:1px solid #354058}.shot-hierarchy-dialog .hier-offline{padding:12px 4px;color:#e6bd85}.shot-hierarchy-dialog [data-hier-message]{min-height:20px;color:#fda4af;white-space:pre-wrap}.shot-hierarchy-dialog .hier-output{overflow-wrap:anywhere;white-space:pre-wrap}.shot-hierarchy-dialog footer{flex-wrap:wrap}.shot-hierarchy-dialog .hier-actions{display:flex;gap:8px;margin-left:auto}@media(max-width:700px){.shot-hierarchy-dialog .hier-split{grid-template-columns:1fr}.shot-hierarchy-dialog .hier-child{margin-left:10px}}
@@ -8590,17 +8720,17 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     </style><header data-hier-drag-handle data-hmb-popup-header title="제목을 드래그해 이동 · 휠 클릭으로 중심 이동 · 휠 버튼을 누른 채 위아래 드래그해 확대·축소"><div><h2 id="hmb-hierarchy-title">CGT 샷 선택 · 묶음 구성</h2></div><button type="button" data-hier-cancel aria-label="취소하고 닫기">×</button></header>
     <div class="hier-body"><p data-hier-message role="status" aria-live="polite"></p><div class="hier-split">
     <section class="hier-pane" data-hier-source-pane><h3 class="hier-cgt-heading"><span>CGT 본인 작업 목록</span><small data-hier-cgt-account hidden></small></h3><div data-hier-cgt></div></section>
-    <section class="hier-pane" data-hier-selected-pane><h3>선택한 샷 · 대표 / 하위 (${draft.members.length}/5)</h3><div class="hier-name-preview" data-hier-name-preview></div><div class="hier-selection-list" data-hier-selected-scroll>${ordered.map(row => {
-      const number = slotNumber(row);
-      const palette = hmbImageAssetShotPalette(number);
-      const parts = hmbHierarchyParseName(row.source_name);
-      const hasChildren = draft.members.some(child => child.parent_id === row.member_id);
-      const parentOptions = draft.members.filter(candidate => canParent(candidate, row));
-      const role = row.parent_id ? hasChildren ? "하위 · 대표" : "하위" : "대표";
-      return `<article class="hier-row ${row.parent_id ? "hier-child" : ""}" data-hier-member="${row.manual_uuid}" style="--shot-accent:${palette.accent};--shot-rgb:${palette.rgb};--hier-depth:${depths.get(row.member_id) || 0}"><div class="hier-row-head"><b>${String(number).padStart(2, "0")} · ${role}</b><select data-hier-parent="${row.manual_uuid}" aria-label="${escapeHtml(row.source_name)} 대표·하위 선택" title="하위 샷도 다른 샷의 대표로 선택할 수 있습니다"><option value="" ${row.parent_id === null ? "selected" : ""}>독립 대표</option>${parentOptions.map(parent => `<option value="${escapeHtml(parent.member_id)}" ${parent.member_id === row.parent_id ? "selected" : ""}>${String(slotNumber(parent)).padStart(2, "0")} · ${escapeHtml(parent.canonical_name)}의 하위</option>`).join("")}</select></div>${parts.shot ? `<small>에피소드 ${parts.episode} · 샷 ${parts.shot} · 분리컷 ${parts.split_cut}${sameBase(row) ? " · 같은 원본 샷의 분리컷" : ""}</small>` : ""}<div class="hier-name-tools" data-hier-name-tools><label>정식 이름<input data-hier-name="${row.manual_uuid}" value="${escapeHtml(row.source_name)}" autocomplete="off" ${row.origin === "cgt" ? "readonly" : ""}></label><button type="button" data-hier-remove="${row.manual_uuid}" ${hasChildren ? "disabled title=\"하위를 먼저 선택 해제하세요\"" : ""}>선택 해제</button></div></article>`;
+    <section class="hier-pane" data-hier-selected-pane><h3>선택한 샷 · 대표 / 하위 (${draft.members.length}/5)</h3><div class="hier-name-preview" data-hier-name-preview></div><div class="hier-selection-list" data-hier-selected-scroll>${roots.map(row => {
+      const children = draft.members.filter(child => child.parent_id === row.member_id);
+      const card = memberCard(row, children.length > 0);
+      if (!children.length) return card;
+      return card + `<details data-hier-children="${row.manual_uuid}" ${expanded.has(row.manual_uuid) ? "open" : ""}>
+        <summary aria-label="${escapeHtml(row.source_name)} 하위 ${children.length}개 관리">하위 ${children.length}개 관리</summary>
+        ${children.map(child => memberCard(child, false)).join("")}
+      </details>`;
     }).join("")}</div>
-    <div class="hier-manual"><h3 data-hier-manual-title>수동 샷 추가</h3><label data-hier-manual-name-field>샷 이름<input data-hier-manual-name placeholder="정식 샷 코드 또는 수동 이름" autocomplete="off"></label><label>연결할 슬롯<select data-hier-slot><option value="new">새 독립 샷 추가</option>${state.shot_routing.shots.map(shot => `<option value="${shot.shot_uuid}" ${used.has(shot.shot_uuid) || imageShotStatus(state,shot.shot_uuid) ? "disabled" : ""}>${String(shot.number).padStart(2, "0")} · ${escapeHtml(shot.name)} (입력·연결 유지)</option>`).join("")}${typeof addImageBash === "function" ? '<option value="image_bash">HMBImageBash</option>' : ""}</select></label><small data-hier-slot-help>기존 슬롯을 선택하면 UUID·미디어·설정·결과를 보존하고 이름만 적용합니다.</small><button type="button" data-hier-add>수동 추가</button></div></section></div></div>
-    <footer><span>${representativeCount}개 대표 · ${draft.members.length - roots.length}개 하위</span><div class="hier-actions"><button type="button" data-hier-cancel>취소</button><button type="button" class="hier-primary" data-hier-confirm>선택 확정</button></div></footer>`);
+    <div class="hier-manual"><h3 data-hier-manual-title>수동 샷 추가</h3><label data-hier-manual-name-field>샷 이름<input data-hier-manual-name placeholder="정식 샷 코드 또는 수동 이름" autocomplete="off"></label><label>연결할 슬롯<select data-hier-slot><option value="new">새 독립 샷 추가</option>${state.shot_routing.shots.filter(shot => !childSlots.has(shot.shot_uuid)).map(shot => `<option value="${shot.shot_uuid}" ${used.has(shot.shot_uuid) || imageShotStatus(state,shot.shot_uuid) ? "disabled" : ""}>${String(shot.number).padStart(2, "0")} · ${escapeHtml(shot.name)} (입력·연결 유지)</option>`).join("")}${typeof addImageBash === "function" ? '<option value="image_bash">HMBImageBash</option>' : ""}</select></label><small data-hier-slot-help>기존 슬롯을 선택하면 UUID·미디어·설정·결과를 보존하고 이름만 적용합니다.</small><button type="button" data-hier-add>수동 추가</button></div></section></div></div>
+    <footer><span>${roots.length}개 대표 · ${draft.members.length - roots.length}개 하위</span><div class="hier-actions"><button type="button" data-hier-cancel>취소</button><button type="button" class="hier-primary" data-hier-confirm>선택 확정</button></div></footer>`);
     dialog.querySelectorAll("[data-hier-cancel]").forEach(button => button.addEventListener("click", close, events));
     const confirmImageBash = () => {
       if (confirmingCgt || hierarchyClosed || typeof addImageBash !== "function") return;
@@ -8620,9 +8750,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
           gp_shot_uuid: slot === "new" ? newImageAssetUuid() : slot, parent_id: null, selection_order: draft.members.length + 1, cgt_task_id: null, artist: null, status: null };
         if (draft.version === 2) row.cgt_identity = null;
         const next = { ...draft, members: [...draft.members, row] };
-        const request = { schema: SHOT_HIERARCHY_EDIT_SCHEMA, version: 1, expected_generation: initialGeneration, expected_binding_revision: prior.revision || 0,
-          removed_member_ids: (prior.members || []).filter(item => !next.members.some(row => row.member_id === item.member_id)).map(item => item.member_id), binding: next };
-        hmbApplyShotHierarchyEdit(state, request);
+        validateDraft(state, makeRequest(next));
         draft.members = next.members;
       });
     };
@@ -8678,7 +8806,8 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
         if (confirmingCgt || container.__hmbNativeUiContract?.props?.disabled) throw new Error("Griptape에서 편집이 잠겨 있습니다.");
         const candidate = { ...draft, members: draft.members.map(row => row.manual_uuid === select.dataset.hierParent
           ? { ...row, parent_id: select.value || null } : row) };
-        hmbApplyShotHierarchyEdit(state, makeRequest(candidate));
+        if (reading()) throw new Error(hmbCgtStatusMessage("PICKER_READ_BUSY", imageAssetLanguage(state)));
+        validateDraft(state, makeRequest(candidate));
         draft.members = candidate.members;
         const key = select.dataset.hierParent;
         renderDraft({ name: dialog.querySelector("[data-hier-manual-name]").value,
@@ -8693,11 +8822,14 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
       const row = draft.members.find(item => item.manual_uuid === button.dataset.hierRemove);
       if (draft.members.some(child => child.parent_id === row.member_id)) throw new Error("하위를 먼저 선택 해제하세요.");
       draft.members = draft.members.filter(item => item !== row).map((item, i) => ({ ...item, selection_order: i + 1 }));
-      if (draft.version === 2 && !draft.members.some(item => item.origin === "cgt")) { draft.cgt_scope = null; draft.cgt_account_id = null; }
+      if (draft.version === 2 && !draft.members.some(item => item.origin === "cgt")) {
+        draft.cgt_scope = null; draft.cgt_account_id = null; draft.project_identity = hierarchyProjectKey(state);
+      }
     }), events));
     dialog.querySelector("[data-hier-confirm]").addEventListener("click", () => {
       try {
         if (confirmingCgt) return;
+        if (reading()) throw new Error(hmbCgtStatusMessage("PICKER_READ_BUSY", imageAssetLanguage(state)));
         if (container.__hmbNativeUiContract?.props?.disabled) throw new Error("Griptape에서 편집이 잠겨 있습니다.");
         if (basketBinding && !draft.members.some(row => row.origin === "cgt")) throw new Error("CGT에서 본인에게 배정된 컷을 먼저 선택하세요.");
         // The selected workspace uses the same confirmation action even when
@@ -8718,13 +8850,21 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
           return;
         }
         // Validate edited groups against current authority before asking CGT.
-        hmbApplyShotHierarchyEdit(current, request);
-        if (candidate.members.some(row => row.origin === "cgt")) {
+        if (candidate.cgt_scope) {
+          const target = catalogTarget();
+          const projectId = candidate.cgt_scope.project_id;
+          if (!target) throw new Error(hmbCgtStatusMessage("PROJECT_UNAVAILABLE", imageAssetLanguage(state)));
+          if (cgtState.project.id !== projectId || ![target, draftKey(projectId)].includes(candidate.project_identity)) {
+            throw new Error("선택한 샷과 CGT 프로젝트가 다릅니다. 샷을 추가한 프로젝트를 다시 선택하세요.");
+          }
+          request.binding.project_identity = target;
+          validateDraft(current, request);
           confirmingCgt = true;
           if (!sendCgt("cgt_confirm", request)) { confirmingCgt = false; throw new Error("CGT 확인 연결이 준비되지 않았습니다. 새로고침하세요."); }
           renderDraft(); notice("CGT 계정·본인 배정·샷 구성을 확인하고 있습니다…");
           return;
         }
+        hmbApplyShotHierarchyEdit(current, request);
         close(); commit(request);
       } catch (error) { notice(error.message); }
     }, events);
@@ -8741,7 +8881,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   disposePositioning = hmbInstallShotHierarchyDragging(dialog, doc);
   try {
     // The modal belongs to the viewport, outside the graph node's zoom and transform.
-    renderDraft(); (doc.body || root).appendChild(dialog); dialog.showModal();
+    renderDraft(); notice(repairMessage); (doc.body || root).appendChild(dialog); dialog.showModal();
     globalThis.__hmbStylePopupHeader?.(dialog.querySelector("[data-hier-drag-handle]"), dialog);
     dialog.querySelector(basketBinding ? "[data-hier-slot]" : "[data-hier-manual-name]").focus({ preventScroll: true });
     cgtState = { ...cgtState, status: "loading", tasks: [] };
@@ -9321,6 +9461,7 @@ function installEvents(container, state, props, remount, listeners) {
   };
   const commitHierarchyRequest = request => {
     const previous = container.__hmbImageAssetLatestState || state;
+    if (previous.picker_read_busy) throw new Error(hmbCgtStatusMessage("PICKER_READ_BUSY", imageAssetLanguage(previous)));
     const candidate = hmbApplyShotHierarchyEdit(previous, request);
     candidate.shot_hierarchy_request = request;
     let failed = false;
@@ -9361,7 +9502,7 @@ function installEvents(container, state, props, remount, listeners) {
     on(button, "click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      commitShotMutation(() => hmbDeleteImageAssetShot(state, shotUuid));
+      if (!(container.__hmbImageAssetLatestState || state).picker_read_busy) commitShotMutation(() => hmbDeleteImageAssetShot(state, shotUuid));
     });
   });
   on(container, "click", (event) => {
@@ -9372,6 +9513,7 @@ function installEvents(container, state, props, remount, listeners) {
       event.stopPropagation();
       if (event.target?.closest?.("[data-shot-rename],[data-shot-rename-input]")) return;
       state = container.__hmbImageAssetLatestState || state;
+      if (state.picker_read_busy) return;
       if (state.image_bash_active) {
         commitImageBashMutation(candidate => { candidate.image_bash_active = false; hmbActivateImageAssetShot(candidate, shotUuid); return true; });
         return;
@@ -9440,6 +9582,7 @@ function installEvents(container, state, props, remount, listeners) {
     const finish = (save) => {
       if (settled) return;
       settled = true;
+      if ((container.__hmbImageAssetLatestState || state).picker_read_busy) save = false;
       const value = clean(input.value);
       const restored = ownerDocument.createElement("b");
       restored.setAttribute("data-shot-name", "");
@@ -9489,7 +9632,7 @@ function installEvents(container, state, props, remount, listeners) {
       event.stopPropagation();
       hmbFlushImageAssetSelectionCommit(container);
       state = container.__hmbImageAssetLatestState || state;
-      if (renameButton.disabled || container.__hmbNativeUiContract?.props?.disabled
+      if (state.picker_read_busy || renameButton.disabled || container.__hmbNativeUiContract?.props?.disabled
           || !hmbImageAssetShotCanRename(state, shotUuid)) return;
       const label = renameButton.closest("[data-shot-panel]")?.querySelector("[data-shot-name]");
       const shot = state.shot_routing.shots.find(row => row.shot_uuid === shotUuid);
@@ -10152,6 +10295,7 @@ function hmbNativeUiImplementation(container, props) {
     && hmbImageAssetWidgetLease(initial.document) === hmbImageAssetWidgetLease(initial)
     && initial.document.shot_routing?.channel_uuid === initial.channel_uuid ? initial.document : initial;
   let state = normalizeState(initialDocument);
+  if (initialDocument !== initial) applyImagePickerReadStatus(container, state, initial);
   container.__hmbImageAssetAuthorityCandidate = initialDocument;
   container.__hmbImageAssetWidgetLease = hmbImageAssetWidgetLease(state);
   let leaseTransition = null, leaseDisposed = false;
@@ -10355,6 +10499,7 @@ function hmbNativeUiImplementation(container, props) {
     installEvents(container, state, props, remount, listeners);
     hmbRebuildImageAssetIndexes(container, state);
     restoreImageAssetUi(container, state, uiMemory);
+    if (state.picker_read_busy) patchImageShotReadLock(container, state);
     if (hierarchyDialog && container.__hmbHierarchyDialog === hierarchyDialog) {
       if (!hierarchyDialog.isConnected) (container.ownerDocument?.body || container.querySelector(".hmb-image-assets"))?.appendChild(hierarchyDialog);
       if (!hierarchyDialog.open) hierarchyDialog.showModal?.();
@@ -10462,6 +10607,7 @@ function hmbNativeUiImplementation(container, props) {
       if (hmbImageAssetWidgetLease(rawIncoming) === hmbImageAssetWidgetLease(state)
           && rawIncoming.channel_uuid === state.shot_routing.channel_uuid
           && Array.isArray(rawIncoming.shot_edit_locks) && Array.isArray(rawIncoming.verified_shots)) {
+        applyImagePickerReadStatus(container, state, rawIncoming);
         applyImageShotStatus(container,state,rawIncoming);
       }
       return;
@@ -10605,6 +10751,12 @@ function hmbNativeUiImplementation(container, props) {
     }
     const incomingState = normalizeState(hmbImageAssetLocalPageProjection(rawIncoming,state,container));
     const staleHeldAuthority = hmbImageAssetHeldAuthorityIsNewer(container, incomingState);
+    if (hmbImageAssetWidgetLease(incomingState) === hmbImageAssetWidgetLease(state)
+        && incomingState.shot_routing.channel_uuid === state.shot_routing.channel_uuid) {
+      applyImagePickerReadStatus(container, state, rawIncoming);
+      incomingState.picker_read_busy = state.picker_read_busy;
+      incomingState.picker_read_revision = state.picker_read_revision;
+    }
     if (!Array.isArray(rawIncoming.shot_edit_locks) && hmbImageAssetWidgetLease(incomingState) === hmbImageAssetWidgetLease(state)
         && incomingState.shot_routing.channel_uuid === state.shot_routing.channel_uuid) {
       incomingState.shot_edit_locks = state.shot_edit_locks;

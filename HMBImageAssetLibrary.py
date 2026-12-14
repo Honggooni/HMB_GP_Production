@@ -5134,6 +5134,33 @@ def _manual_shot_name_changes(previous: dict, current: dict, *, hierarchy_edit: 
                  and s["revision"] > prior[s["shot_uuid"]]["revision"])
 
 
+def _authored_picker_sources(state: dict) -> dict[str, str]:
+    """A representative's own source survives grouping and display-label changes."""
+    members = {m["gp_shot_uuid"]: m for m in (state.get("shot_hierarchy") or {}).get("members", ())}
+    result = {}
+    for row in (state.get("shot_routing") or {}).get("shots", ()):
+        uid = row["shot_uuid"]
+        member = members.get(uid)
+        if not member and not row.get("name_is_custom"):
+            continue  # First naming must preserve a scene already chosen by hand.
+        result[uid] = _hmb_shot_routing.picker_source_name(
+            member["source_name"] if member else row["name"], typed=not member or member["origin"] == "manual")
+    return result
+
+
+def _picker_shot_structure(state: dict) -> tuple:
+    """Exclude image selections, transient catalog revisions and other non-shot edits."""
+    routing = state.get("shot_routing") or {}
+    return (state.get("project_id"), _hmb_shot_routing.hierarchy_project_key(state),
+            routing.get("publisher_instance_uuid"), routing.get("channel_uuid"), routing.get("active_shot_uuid"),
+            tuple((row.get("shot_uuid"), row.get("number"), row.get("name"), row.get("name_is_custom"))
+                  for row in routing.get("shots", ())), state.get("shot_hierarchy") or {})
+
+
+class _PickerReadBusy(ValueError):
+    """A live Picker owns the current shot roster until its READ finishes."""
+
+
 def _normalize_asset_refresh_review(value: Any) -> Dict[str, Any]:
     """Presentation only: cleanup authority is never restored from widget JSON."""
     source = _parse_mapping(value)
@@ -7142,6 +7169,82 @@ def _select_catalog_project(
     merged["selected_folder_path"] = ""
     merged["expanded_folders"] = ["$root", "$default"]
     return _normalize_state(merged)
+
+
+class _CgtProjectInUse(ValueError):
+    """Existing authored work cannot be reassigned by a catalog selection."""
+
+
+def _cgt_image_project(projects, entity):
+    """Use the project code, never a display alias, database or guessed folder."""
+    key = _project_identity_key(entity)
+    matches = [row for row in projects if key and _project_identity_key(row.get("project_id")) == key]
+    if len(matches) != 1 or not _clean(matches[0].get("path")):
+        return None
+    return matches[0]
+
+
+def _cgt_project_identity(row):
+    return _hmb_shot_routing.hierarchy_project_key({"project_root": row["path"]})
+
+
+def _read_cgt_image_project(target):
+    """Resolve the chosen project again on the worker, without a saved/offline fallback."""
+    catalog = _discover_shared_image_projects(PRODUCTION_PROJECTS_ROOT, refresh=True)
+    selected = _cgt_image_project(catalog["projects"], target["project_id"])
+    if (not selected or _cgt_project_identity(selected) != _cgt_project_identity(target)
+            or not _state_project_belongs_to_catalog({"project_root": selected["path"]}, PRODUCTION_PROJECTS_ROOT)):
+        raise ValueError("이미지 프로젝트 경로가 변경되었습니다.")
+    facts = _read_verified_image_catalog(catalog, selected, {}, recheck=True)
+    if (facts.get("error") or not facts.get("project_uid")
+            or facts["project_uid"] != selected["project_uid"]
+            or _project_identity_key(facts["project_id"]) != _project_identity_key(selected["project_id"])
+            or _hmb_shot_routing.hierarchy_project_key(facts) != _cgt_project_identity(selected)):
+        raise ValueError("이미지 프로젝트를 확인할 수 없습니다.")
+    return catalog, facts
+
+
+def _apply_cgt_project_edit(current, command, target, catalog_read=None):
+    """Rebase against the original project first. Publish only the final combined state."""
+    if not target:
+        return _hmb_shot_routing.apply_shot_hierarchy_edit(current, command)
+    prior = current.get("shot_hierarchy") or {}
+    rows = current["shot_routing"]["shots"]
+    if (prior.get("cgt_account_id") or (prior.get("project_identity") and prior.get("members"))
+            or current.get("scan_busy") or current.get("asset_registration_request")
+            or current.get("asset_cleanup_request") or current.get("image_bash_workspace")
+            or ((_hmb_shot_routing.hierarchy_project_key(current) or current.get("project_id"))
+                and (len(rows) > 1 or any(r.get("name_is_custom") or r.get("selected_source_uids")
+                                         or r.get("media_count") for r in rows)
+                     or any(a.get("selected") or a.get("source_kind") == "user" for a in current["assets"])))):
+        raise _CgtProjectInUse("기존 프로젝트에 작업 중인 샷이나 미디어가 있습니다.")
+    # A previously unscoped manual group adopts its first project with the
+    # confirmed edit's single revision. Keep all native slot identities.
+    projected = {**current, "project_root": target["path"], "project_id": target["project_id"],
+                 "project_uid": target["project_uid"]}
+    if prior:
+        projected["shot_hierarchy"] = dict(prior, project_identity=_cgt_project_identity(target))
+    prepared = _hmb_shot_routing.apply_shot_hierarchy_edit(
+        projected, {key: value for key, value in command.items() if key != "expected_structure"})
+    if catalog_read is None:
+        return prepared
+    catalog, facts = catalog_read
+    # Merge neutral filesystem facts into the *latest* node, not the worker's
+    # starting snapshot, so a concurrent user import cannot disappear.
+    prepared = _merge_scan_with_state(facts, {**current, "shot_routing": prepared["shot_routing"],
+                                               "shot_hierarchy": prepared["shot_hierarchy"]})
+    retained = {row["source_uid"] for row in prepared["assets"]}
+    if (any(row["selected_source_uids"] != prepared["shot_routing"]["shots"][i]["selected_source_uids"]
+            for i, row in enumerate(rows))
+            or any(a.get("source_kind") == "user" and a.get("source_uid") not in retained
+                   for a in current["assets"])):
+        raise _CgtProjectInUse("연결된 이미지를 유지할 수 없습니다.")
+    prepared.update(catalog_root=catalog["catalog_root"], projects=catalog["projects"],
+                    selected_main_type="", selected_sub_type="", selected_source_view="project",
+                    selected_folder_path="", expanded_folders=["$root", "$default"], search="",
+                    site_catalog_revision=facts.get("_site_catalog_revision", ""), cgt_work_start_notice={})
+    _attach_published_catalog_thumbnails(prepared)
+    return prepared
 
 
 def _registration_identifier(value: Any, label: str) -> str:
@@ -11469,7 +11572,12 @@ class HMBImageAssetLibrary(DataNode):
 
         parent_setter = getattr(super(), "set_parameter_value")
         if param_name == WIDGET_STATE_PARAMETER:
-            value = _json_text(self._expand_widget_edit(value))
+            expanded = self._expand_widget_edit(value)
+            if (skip_before_value_set and not initial_setup and not self._hmb_state_syncing
+                    and not self._hmb_restoring_widget_state and not self._hmb_widget_constructing):
+                self._assert_picker_shots_preserved(
+                    getattr(self, "_hmb_catalog_search_authority", None), _normalize_state(expanded))
+            value = _json_text(expanded)
         elif param_name == THUMBNAIL_PATCH_PARAMETER:
             value = self._admit_thumbnail_bridge(value)
         elif param_name == PROJECT_ROOT_PARAMETER:
@@ -11721,11 +11829,28 @@ class HMBImageAssetLibrary(DataNode):
         selected = {asset.get("source_uid"): asset for asset in state.get("assets", ()) if asset.get("selected")}
         return {scope: self._hmb_source_shot_key(state, *scope, selected=selected) for scope in scopes}
 
-    def _assert_locked_sources_preserved(self, previous, candidate):
+    def _channel_picker_read_busy(self, channel: str) -> bool:
+        if not channel or getattr(self, "_hmb_node_deleted", False):
+            return False
+        _, nodes = _hmb_shot_routing._same_flow_nodes(self)
+        for node in nodes:
+            check = getattr(node, "_hmb_picker_read_busy", None)
+            if callable(check) and not getattr(node, "_hmb_node_deleted", False) and check(channel):
+                return True
+        return False
+
+    def _assert_picker_shots_preserved(self, previous, candidate, *, confirming=False):
+        if not previous or (not confirming and _picker_shot_structure(previous) == _picker_shot_structure(candidate)):
+            return
+        if self._channel_picker_read_busy((previous.get("shot_routing") or {}).get("channel_uuid")):
+            raise _PickerReadBusy("피커가 파일을 읽는 중입니다. 읽기가 끝난 뒤 샷을 변경하세요.")
+
+    def _assert_locked_sources_preserved(self, previous, candidate, *, confirming=False):
+        previous = _parse_mapping(previous)
+        self._assert_picker_shots_preserved(previous, candidate, confirming=confirming)
         locks = _hmb_shot_routing.shot_edit_locks(self)
         if not locks:
             return
-        previous = _parse_mapping(previous)
         scopes = [(lock["channel_uuid"], lock["shot_uuid"]) for lock in locks]
         before_keys = self._hmb_source_shot_keys(previous, scopes)
         after_keys = self._hmb_source_shot_keys(candidate, scopes)
@@ -11745,14 +11870,31 @@ class HMBImageAssetLibrary(DataNode):
             if state:
                 self._publish_source_status_if_changed(state)
 
+    def _hmb_picker_read_busy_changed(self):
+        self._hmb_shot_edit_locks_changed()
+
+    def _picker_read_view(self, state):
+        # Events and paged views may arrive out of order. Only the live node
+        # owns this clock, never the saved workflow or an echoed widget edit.
+        if not hasattr(self, "_hmb_picker_view_lock"):
+            self._hmb_picker_view_lock = threading.RLock()
+        with self._hmb_picker_view_lock:
+            busy = self._channel_picker_read_busy((state.get("shot_routing") or {}).get("channel_uuid"))
+            previous, revision = getattr(self, "_hmb_picker_view", (False, 0))
+            if busy != previous:
+                revision += 1
+                self._hmb_picker_view = (busy, revision)
+            return {"picker_read_busy": busy, "picker_read_revision": revision}
+
     def _publish_source_status_if_changed(self, state, *, committed=False):
         view = _hmb_shot_routing.source_shot_status_fields(self, state, committed=committed, require_render=True)
+        view.update(self._picker_read_view(state))
         previous = getattr(self, "_hmb_last_shot_status", None)
         if view == previous or (previous is None and not any(view.values())):
             return
         # The editor can mount a second view from its most recent event alone.
         # Carry the visible page and selected sources so that view retains its
-        # owner/Shot IDs. Existing mounts only apply the two status fields.
+        # owner/Shot IDs. Existing mounts only apply the live status fields.
         _hmb_shot_routing.publish_source_widget_view(self, WIDGET_STATE_PARAMETER,
             _json_text({"schema":"hmb-image-shot-status", WIDGET_RUNTIME_LEASE_KEY:self._hmb_widget_runtime_lease,
                         "channel_uuid":state["shot_routing"]["channel_uuid"],
@@ -12593,7 +12735,8 @@ class HMBImageAssetLibrary(DataNode):
                 self._hmb_pending_named_shots = None
             _diagnostic_exception("Shot routing reconciliation failed", exc)
 
-    def _queue_named_shots(self, state: dict, shot_uuids: tuple[str, ...]) -> None:
+    def _queue_named_shots(self, state: dict, shot_uuids: tuple[str, ...], *,
+                           previous_sources: dict[str, str] | None = None) -> None:
         """Remember the live commit only in memory, across a pending project scan."""
         if not shot_uuids or not state or getattr(self, "_hmb_node_deleted", False):
             return
@@ -12606,10 +12749,14 @@ class HMBImageAssetLibrary(DataNode):
         routing = state["shot_routing"]
         scope = (_hmb_shot_routing.hierarchy_project_key(state), routing["publisher_instance_uuid"], routing["channel_uuid"])
         names = {s["shot_uuid"]: s["name"] for s in routing["shots"] if s["shot_uuid"] in shot_uuids}
+        prior = {uid: (previous_sources or {}).get(uid) for uid in names}
         pending = getattr(self, "_hmb_pending_named_shots", None)
         if pending and pending[0] == scope:
             names = {**pending[1], **names}
-        self._hmb_pending_named_shots = (scope, names)
+            # Compare against the last delivered assignment even if several
+            # edits coalesce before the router acknowledges the new catalog.
+            prior.update(pending[2])
+        self._hmb_pending_named_shots = (scope, names, prior)
         # A synchronous router can already have acknowledged the exact catalog.
         if ready:
             self._deliver_named_shots(state)
@@ -12618,7 +12765,7 @@ class HMBImageAssetLibrary(DataNode):
         pending, self._hmb_pending_named_shots = getattr(self, "_hmb_pending_named_shots", None), None
         if not pending or state.get("error"):
             return
-        scope, names = pending
+        scope, names, prior = pending
         routing = state["shot_routing"]
         channel = routing["channel_uuid"]
         if scope != (_hmb_shot_routing.hierarchy_project_key(state), routing["publisher_instance_uuid"], channel):
@@ -12628,12 +12775,17 @@ class HMBImageAssetLibrary(DataNode):
         if not shots:
             return
         try:
+            sources = _authored_picker_sources(state)
+            changed = tuple(uid for uid in shots if prior.get(uid) is not None and prior[uid] != sources.get(uid))
             _, nodes = _hmb_shot_routing._same_flow_nodes(self)
             for node in nodes:
                 read = getattr(node, "_hmb_auto_read_named_shots", None)
                 if callable(read) and not getattr(node, "_hmb_node_deleted", False):
                     try:
-                        read(channel, shots)
+                        if changed:
+                            read(channel, shots, rebind_shot_uuids=changed)
+                        else:
+                            read(channel, shots)
                     except Exception as exc:
                         _diagnostic_warning("Picker could not accept confirmed Shot names", exc)
         except Exception as exc:
@@ -12817,7 +12969,7 @@ class HMBImageAssetLibrary(DataNode):
             raw = self._canonical_workspace_edit(raw, None if privileged else raw.get(IMAGE_BASH_WORKSPACE_EDIT_KEY))
         if raw.get("schema") == STATE_SCHEMA and raw.get("shot_hierarchy_request"):
             return self._prepare_shot_hierarchy_edit(raw, raw["shot_hierarchy_request"])
-        if raw.get("schema") == STATE_SCHEMA and not privileged:
+        if not privileged and (raw.get("schema") == STATE_SCHEMA or raw.get("shot_hierarchy")):
             base = _parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", ""))
             current_routing = base.get("shot_routing") or {}
             routing = raw.get("shot_routing")
@@ -12829,6 +12981,10 @@ class HMBImageAssetLibrary(DataNode):
                     if isinstance(row, dict):
                         _retain_shot_image_link_history(row, previous.get(_uuid_text(row.get("shot_uuid"))))
             retained = base.get("shot_hierarchy") or {}
+            # Full widget writes must obey the same rule as explicit edits.
+            # Preserve an unchanged legacy binding on unrelated media changes.
+            if raw.get("shot_hierarchy") and raw["shot_hierarchy"] != retained:
+                _hmb_shot_routing.normalize_shot_hierarchy(raw["shot_hierarchy"], for_edit=True)
             if (retained.get("cgt_account_id") and raw.get("shot_hierarchy") != retained
                     and any(retained.get("project_identity") != _hmb_shot_routing.hierarchy_project_key(snapshot)
                             for snapshot in (base, raw))):
@@ -14324,6 +14480,8 @@ class HMBImageAssetLibrary(DataNode):
         if projected is not binding:
             dto["cgt_restored_project_identity"] = projected["project_identity"]
         dto.update(shot_status if shot_status is not None else _hmb_shot_routing.source_shot_status_fields(self, state, require_render=True))
+        if shot_status is None or "picker_read_busy" not in shot_status:
+            dto.update(self._picker_read_view(state))
         cached = page.get("cached_thumbnails", {})
         dto["assets"] = [
             {**row, "thumbnail_url": entry[1]}
@@ -16809,6 +16967,7 @@ class HMBImageAssetLibrary(DataNode):
                 self._hmb_cgt_cancel.set()
                 self._hmb_cgt_generation += 1
                 self._hmb_cgt_session = None
+                self._hmb_cgt_image_choice = None
                 self._hmb_cgt_pending = None
                 self._hmb_cgt_ready = None
                 self._schedule_cgt_path_restore()
@@ -16834,19 +16993,37 @@ class HMBImageAssetLibrary(DataNode):
                     failure = "SHOT_STRUCTURE_CHANGED"
                     # A media/status refresh is not an edit of the Shot forest.
                     command = _hmb_shot_routing.rebase_shot_hierarchy_edit(current, command)
-                    prepared = _hmb_shot_routing.apply_shot_hierarchy_edit(current, command)
+                    binding = command.get("binding") or {}
+                    scope_id = (binding.get("cgt_scope") or {}).get("project_id")
+                    target = None
+                    if binding.get("project_identity") != request["project_identity"] or not request["project_identity"]:
+                        failure = "PROJECT_UNAVAILABLE"
+                        # Only a target resolved for this dialog may cross project
+                        # scopes. No path from a widget becomes a scan root.
+                        choice = getattr(self, "_hmb_cgt_image_choice", None)
+                        if (request.get("bind_only") or not scope_id or not choice
+                                or choice[:3] != (request["session_id"], scope_id, binding.get("cgt_account_id"))
+                                or _cgt_project_identity(choice[3]) != binding.get("project_identity")):
+                            raise ValueError("CGT 프로젝트와 일치하는 이미지 프로젝트를 선택하세요.")
+                        target = choice[3]
+                        request = dict(request, _image_target=target)
+                    failure = "SHOT_STRUCTURE_CHANGED"
+                    prepared = _apply_cgt_project_edit(current, command, target)
                     failure = "EDIT_LOCKED"
-                    self._assert_locked_sources_preserved(current, prepared)
+                    self._assert_locked_sources_preserved(current, prepared, confirming=True)
                     failure = "SOURCE_CHANGED"
-                    scope_id = ((command.get("binding") or {}).get("cgt_scope") or {}).get("project_id")
                     if (request.get("cgt_project_id") and scope_id
                             and request["cgt_project_id"].lower() != scope_id.lower()):
                         raise ValueError("확정할 CGT 프로젝트가 선택한 샷 범위와 다릅니다.")
                     request = dict(request, hierarchy_request=command,
                                    cgt_project_id=scope_id or request.get("cgt_project_id", ""))
-                except (ValueError, TypeError, KeyError):
+                except (ValueError, TypeError, KeyError) as exc:
                     # The editor must receive a terminal response, not a native
                     # SetParameterValue failure followed by a 30-second wait.
+                    if isinstance(exc, _PickerReadBusy):
+                        failure = "PICKER_READ_BUSY"
+                    elif isinstance(exc, _CgtProjectInUse):
+                        failure = "PROJECT_IN_USE"
                     self._hmb_cgt_cancel.set()
                     self._hmb_cgt_generation += 1
                     self._hmb_cgt_pending = None
@@ -16862,6 +17039,9 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_cgt_generation += 1
             self._hmb_cgt_session = request["session_id"]
             request = dict(request, _deadline=time.monotonic() + 27)
+            if request["operation"] == "cgt_catalog":
+                self._hmb_cgt_image_choice = None
+                request["_projects"] = current.get("projects", [])
             if path_restore is not None:
                 self._hmb_cgt_restore_session = request["session_id"]
                 request["_path_restore"] = path_restore
@@ -16905,6 +17085,7 @@ class HMBImageAssetLibrary(DataNode):
                     serial, intent, project_id, cancel = job
                     command = intent.get("hierarchy_request") or {}
                     binding = command.get("binding") if intent["operation"] == "cgt_confirm" else None
+                    target = intent.get("_image_target")
                     try:
                         prepared_reader = intent.get("_prepared_reader")
                         restore = intent.get("_path_restore")
@@ -16913,9 +17094,32 @@ class HMBImageAssetLibrary(DataNode):
                                 cancel=cancel, restore_path=True)
                         elif callable(prepared_reader) and binding is None:
                             result = prepared_reader(cancel)
+                        elif target:
+                            try:
+                                intent["_catalog_read"] = _read_cgt_image_project(target)
+                            except (OSError, ValueError, RuntimeError, KeyError):
+                                result = {"status": "PROJECT_UNAVAILABLE", "tasks": [], "projects": []}
+                            else:
+                                if cancel.is_set():
+                                    continue
+                                result = _hmb_cgt.catalog(target["project_id"], binding=binding,
+                                    cgt_project_id=intent["cgt_project_id"], cancel=cancel)
                         else:
                             result = _hmb_cgt.catalog(project_id, binding=binding,
                                 cgt_project_id=intent.get("cgt_project_id") or None, cancel=cancel)
+                        # The restored roster may list only an older subset of
+                        # shows. Refresh a miss once; never resolve duplicates
+                        # by picking the first row or by guessing a path.
+                        if (intent["operation"] == "cgt_catalog" and result.get("status") == "ready"
+                                and not result.get("can_bind") and result.get("project") and not cancel.is_set()
+                                and not any(_project_identity_key(row.get("project_id"))
+                                            == _project_identity_key(result["project"].get("entity"))
+                                            for row in intent["_projects"])):
+                            try:
+                                intent["_projects"] = _discover_shared_image_projects(
+                                    PRODUCTION_PROJECTS_ROOT, refresh=True)["projects"]
+                            except (OSError, ValueError, RuntimeError):
+                                pass  # Keep the authenticated CGT list available.
                     except Exception:
                         result = {"status": "SDK_UNAVAILABLE", "tasks": [], "projects": []}
                     with owner._hmb_cgt_lock:
@@ -16984,17 +17188,27 @@ class HMBImageAssetLibrary(DataNode):
                 if bool(getattr(self, "lock", False)) or str(getattr(self, "state", "")).casefold() == "resolving":
                     raise ValueError("Griptape 편집 잠금")
                 failure = "SOURCE_CHANGED"
-                _hmb_cgt.verify_binding(command["binding"], project_id, result, refresh_status=True)
+                target = request.get("_image_target")
+                if target and (result.get("can_bind") is not True or result.get("truncated") is not False
+                               or result.get("tls_verified") is not True or result.get("hostname_verified") is not True
+                               or not request.get("_catalog_read")):
+                    raise ValueError("CGT 프로젝트를 다시 확인하세요.")
+                _hmb_cgt.verify_binding(command["binding"], target["project_id"] if target else project_id,
+                                        result, refresh_status=True)
                 failure = "SHOT_STRUCTURE_CHANGED"
-                prepared = _hmb_shot_routing.apply_shot_hierarchy_edit(current, command)
+                prepared = _apply_cgt_project_edit(current, command, target, request.get("_catalog_read"))
                 failure = "EDIT_LOCKED"
-                self._assert_locked_sources_preserved(current, prepared)
                 # Status belongs to the authenticated read. The local structural
                 # rebase above may carry the previous Wait/Work value forward.
                 statuses = {task["task_id"]: task["status"] for task in result["tasks"]}
                 for member in prepared["shot_hierarchy"]["members"]:
                     if member["origin"] == "cgt":
                         member["status"] = statuses[member["cgt_task_id"]]
+                # A Picker READ can start during the authenticated CGT lookup.
+                self._assert_locked_sources_preserved(current, prepared, confirming=True)
+                with lock:
+                    if serial != self._hmb_cgt_generation or getattr(self, "_hmb_node_deleted", False):
+                        return
                 failure = "APPLY_FAILED"
                 try:
                     committed = self._publish_state(prepared)
@@ -17004,10 +17218,17 @@ class HMBImageAssetLibrary(DataNode):
                     self._publish_state(current)
                     raise
                 outcome = "committed"
+                # The closing dialog still carries the original project. Once
+                # switched, that cancel packet cannot retire the old session.
+                with lock:
+                    if (target and serial == self._hmb_cgt_generation
+                            and self._hmb_cgt_session == request["session_id"]):
+                        self._hmb_cgt_session = None
+                        self._hmb_cgt_image_choice = None
                 self._queue_named_shots(committed, tuple(
                     member["gp_shot_uuid"] for member in prepared["shot_hierarchy"]["members"]
                     if member["parent_id"] is None
-                ))
+                ), previous_sources=_authored_picker_sources(current))
                 try:
                     if not request.get("bind_only"):
                         self._queue_cgt_work_start(request, current, prepared)
@@ -17032,8 +17253,12 @@ class HMBImageAssetLibrary(DataNode):
                 except Exception:
                     _LOGGER.exception("CGT Shot commit was saved but its widget view could not be published.")
                 result = {"status": "committed"}
-            except Exception:
+            except Exception as exc:
                 outcome = "rejected"
+                if isinstance(exc, _PickerReadBusy):
+                    failure = "PICKER_READ_BUSY"
+                elif isinstance(exc, _CgtProjectInUse):
+                    failure = "PROJECT_IN_USE"
                 if failure == "APPLY_FAILED":
                     _LOGGER.exception("Could not publish the confirmed CGT shot selection.")
                 result = {"status": failure, "tasks": [], "projects": []}
@@ -17047,6 +17272,17 @@ class HMBImageAssetLibrary(DataNode):
             result = {**result, "projects": [display_row(row) for row in result.get("projects", [])]}
             if isinstance(result.get("project"), dict):
                 result["project"] = display_row(result["project"])
+                project = result["project"]
+                if result.get("can_bind") and request["project_identity"]:
+                    result["target_project_identity"] = request["project_identity"]
+                elif (result.get("tls_verified") is True and result.get("hostname_verified") is True
+                      and result.get("account_id") and project.get("id")
+                      and _project_identity_key(project.get("entity")) != _project_identity_key(project_id)):
+                    target = _cgt_image_project(request.get("_projects", ()), project.get("entity"))
+                    if target:
+                        self._hmb_cgt_image_choice = (request["session_id"], project["id"],
+                                                      result["account_id"], target)
+                        result.update(can_bind=True, target_project_identity=_cgt_project_identity(target))
         response.update(phase="result", outcome=outcome, state=result)
         self._set_thumbnail_bridge_value(response)
 
@@ -17361,12 +17597,14 @@ class HMBImageAssetLibrary(DataNode):
                 normalized = _normalize_state(raw_state)
                 assignment = self._widget_initial_assignment(WIDGET_STATE_PARAMETER)
                 if external_state and assignment is None:
-                    self._assert_locked_sources_preserved(self._hmb_last_accepted_widget_state, normalized)
+                    self._assert_locked_sources_preserved(accepted, normalized)
                     lease = self._workspace_assignment()
                     if lease is not None and not lease.get("is_output"):
                         lease["named_shots"] = _manual_shot_name_changes(
                             accepted, normalized, hierarchy_edit=bool(lease.get("shot_hierarchy_edit")),
                         )
+                        if lease["named_shots"]:
+                            lease["previous_picker_sources"] = _authored_picker_sources(accepted)
                 if assignment is not None:
                     assignment["allowed"].add(_widget_assignment_digest(normalized))
                 self._accept_normalized_widget_state_baseline(normalized)
@@ -17470,11 +17708,19 @@ class HMBImageAssetLibrary(DataNode):
                     return result
                 if not self._hmb_state_syncing and not self._hmb_restoring_widget_state:
                     if value != self._hmb_last_accepted_widget_state:
+                        if self._widget_initial_assignment(name) is None:
+                            try:
+                                self._assert_picker_shots_preserved(
+                                    getattr(self, "_hmb_catalog_search_authority", None), _normalize_state(clean_state))
+                            except _PickerReadBusy:
+                                self._restore_accepted_widget_state()
+                                raise
                         self._accept_widget_state_baseline(value)
                 committed = self._apply_widget_state(value)
                 lease = self._workspace_assignment()
                 if lease is not None:
-                    self._queue_named_shots(committed, lease.pop("named_shots", ()))
+                    self._queue_named_shots(committed, lease.pop("named_shots", ()),
+                                            previous_sources=lease.pop("previous_picker_sources", None))
                 self._hmb_publish_shot_link_notice_changes()
                 command = clean_state.get("image_bash_workspace_request")
                 if command:

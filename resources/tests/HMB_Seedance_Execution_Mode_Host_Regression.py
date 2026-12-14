@@ -1016,6 +1016,178 @@ async def check_only_load_video_path(engine, t, node, out):
     record("only_load_video_does_not_recover_unwired_manual_path", provider_calls=0)
 
 
+def standard_media_wire(engine, node, port, target, artifact):
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+
+    kind, media = ("LoadVideo", "video") if port == "video" else ("LoadImage", "image")
+    result = send(engine, CreateNodeRequest(node_type=kind, specific_library_name="Griptape Nodes Library",
+        node_name=f"{node.name} {target}", initial_setup=True, create_error_proxy_on_failure=False))
+    loader = engine.node_manager.get_node_by_name(result.node_name)
+    child = target if target in ("first_frame", "last_frame") else node.get_parameter_by_name(target).add_child_parameter().name
+    edge = dict(source_node_name=loader.name, source_parameter_name=port,
+                target_node_name=node.name, target_parameter_name=child)
+    send(engine, CreateConnectionRequest(**edge, initial_setup=True))
+    loader.set_parameter_value("path", artifact.value, initial_setup=True)
+    loader.set_parameter_value(media, artifact, initial_setup=True)
+    loader.parameter_output_values.update(path=artifact.value, **{media: artifact})
+    node.set_parameter_value(child, loader.parameter_output_values[port], initial_setup=True)
+    return loader, edge
+
+
+async def check_only_video_edit_media(engine, t, images, node, out):
+    """Standard media outputs, not the Path ports or HMB catalog loaders."""
+    from griptape.artifacts import ImageUrlArtifact, VideoUrlArtifact
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from PIL import Image
+    from _hmb_video_tools import _find_ffmpeg
+
+    for key, value in {"model_id": t.MODEL_NAME_SEEDANCE_2_5, "mode": "Normal", "task": t.TASK_VIDEO_EDITING,
+            "prompt": "Edit @video1 using @image1.", "resolution": "1080p", "ratio": "adaptive",
+            "duration": -1, "output_format": "mov", "generate_audio": False, "output_file": "edit.mov",
+            t.ONLY_PROJECT_PARAMETER: "superwings12"}.items():
+        node.set_parameter_value(key, value, initial_setup=True)
+    assert node._hmb_seedance_execution_mode() == "only"
+    select(engine, t, node)
+    set_production_code(engine, t, node, production_code_request(t, node, "e202_s126c001-s127c001__"))
+
+    macro = "{project_dir}/staticfiles/"
+    image = t._generation_reference_path(macro + "horn_mound_ref.png", node.workflow).resolve()
+    assert image.is_relative_to(out), image
+    image.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (960, 540), "#cf845c").save(image)
+    original = image.read_bytes()
+    video = image.with_name("e202_s126c001-s127c001__.mp4")
+    subprocess.run([_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "color=c=navy:s=960x540:r=24:d=4", "-c:v", "libx264", "-preset", "ultrafast", str(video)], check=True)
+    loader, edge = standard_media_wire(engine, node, "image", "reference_images", ImageUrlArtifact(macro + image.name))
+    standard_media_wire(engine, node, "video", t.VIDEO_REFERENCES_PARAMETER, VideoUrlArtifact(macro + video.name))
+
+    def reject(params):
+        try:
+            node._registered_image_inputs(params)
+        except ValueError as exc:
+            assert "참조 이미지 1 (horn_mound_ref.png)" in str(exc), str(exc)
+        else:
+            raise AssertionError("Unverified local image passed admission")
+
+    def stage(bridge, *, entries, **kwargs):
+        (image_slot, image_type, pixels), (video_slot, video_type, movie) = entries
+        assert (image_slot, image_type, pixels) == ("image_urls", "image/png", original)
+        assert (video_slot, video_type, movie.read_bytes()) == ("video_urls", "video/mp4", video.read_bytes())
+        return ["https://offline.invalid/edit.png", "https://offline.invalid/edit.mp4"]
+
+    with (mock.patch.object(images, "DEFAULT_PROJECTS_ROOT", str(out / "empty-registry")),
+          mock.patch("_hmb_managed_tos.stage_references", side_effect=stage) as staged):
+        await node._await_manual_reference_content()
+        report = node._hmb_render_preflight_report()
+        params = node._resolve_exact_shot_generation_inputs(node._get_parameters())
+        assert params["resolution"] == "1080p" and params["duration"] == -1, report
+        assert params["_hmb_generation_mode"] == "only" and params["project_id"] == "superwings12"
+        params.update(_hmb_managed_tos_upload=True, _hmb_tos_reference_host="offline.invalid", _hmb_cloud_reference_proof_v1=True)
+        assert len(params["reference_images"]) == len(params["video_references"]) == 1
+        reject({**params, "_hmb_generation_mode": "shot"})
+        reject({**params, "task": t.TASK_FIRST_LAST_FRAME})
+        with mock.patch.object(node, "_web_owner", object(), create=True):
+            reject(params)
+        ready = node._registered_image_inputs(params)
+        assert report["scope"] == "only" and report["ok"], report
+        assert ready["reference_images"] == [str(image)]
+        assert ready["_hmb_only_restored_image_digests"] == {str(image): hashlib.sha256(original).hexdigest()}
+        loader.parameter_output_values["image"] = ImageUrlArtifact(str(image))
+        assert node._registered_image_inputs(params)["reference_images"] == [str(image)]
+        prepared = node._prepare_video_references_for_run(ready, managed_tos=(object(), "offline"))
+        assert prepared["reference_images"] == ["https://offline.invalid/edit.png"]
+        assert prepared["video_references"] == ["https://offline.invalid/edit.mp4"]
+        Image.new("RGB", (960, 540), "#004400").save(image)
+        try:
+            node._prepare_video_references_for_run(ready, managed_tos=(object(), "offline"))
+        except ValueError:
+            staged.assert_called_once()
+        else:
+            raise AssertionError("Changed image bytes passed the upload guard")
+        image.unlink()
+        reject(params)
+        image.write_bytes(original)
+        other = image.with_name("other.png")
+        Image.new("RGB", (960, 540), "#ff0044").save(other)
+        loader.set_parameter_value("path", str(other), initial_setup=True)
+        reject(params)
+        loader.set_parameter_value("path", "", initial_setup=True)
+        reject(params)
+        loader.set_parameter_value("path", macro + image.name, initial_setup=True)
+        upstream = send(engine, CreateNodeRequest(node_type="LoadImage", specific_library_name="Griptape Nodes Library",
+            node_name="Passed through Image", initial_setup=True, create_error_proxy_on_failure=False))
+        incoming = dict(source_node_name=upstream.node_name, source_parameter_name="image",
+            target_node_name=loader.name, target_parameter_name="image")
+        send(engine, CreateConnectionRequest(**incoming, initial_setup=True))
+        reject(params)
+        send(engine, DeleteConnectionRequest(**incoming))
+        send(engine, DeleteConnectionRequest(**edge))
+        reject(params)
+    record("only_video_edit_standard_image_and_video_outputs_without_catalog", provider_calls=0)
+
+
+async def check_only_first_last_media(engine, t, images, create, out):
+    from griptape.artifacts import ImageUrlArtifact
+    from griptape_nodes.retained_mode.events.connection_events import DeleteConnectionRequest
+    from PIL import Image
+
+    def reject(params, field):
+        try:
+            node._registered_image_inputs(params)
+        except ValueError as exc:
+            assert field in str(exc), str(exc)
+        else:
+            raise AssertionError(f"Unverified {field} passed admission")
+
+    frames = (out / "opening.png", out / "closing.png")
+    for path, color in zip(frames, ("navy", "orange"), strict=True):
+        Image.new("RGB", (960, 540), color).save(path)
+    for first, last in (("image", "path"), ("path", "image")):
+        node = create(f"Frames {first} then {last}")
+        for key, value in {"mode": "Normal", "task": t.TASK_FIRST_LAST_FRAME, "prompt": "Move between frames.",
+                "output_file": "frames.mov", t.ONLY_PROJECT_PARAMETER: "superwings12"}.items():
+            node.set_parameter_value(key, value, initial_setup=True)
+        select(engine, t, node)
+        set_production_code(engine, t, node, production_code_request(t, node, "e202s126c001__"))
+        standard_media_wire(engine, node, first, "first_frame", ImageUrlArtifact(str(frames[0])))
+        _, edge = standard_media_wire(engine, node, last, "last_frame", ImageUrlArtifact(str(frames[1])))
+        with mock.patch.object(images, "DEFAULT_PROJECTS_ROOT", str(out / "empty-registry")):
+            await node._await_manual_reference_content()
+            params = node._hmb_preflight_parameters(bound=False)
+            params.update(_hmb_generation_mode="only", project_id="superwings12")
+            ready = node._registered_image_inputs(params)
+            assert (ready["first_frame"], ready["last_frame"]) == tuple(map(str, frames))
+            assert ready["_hmb_only_restored_image_digests"] == {
+                str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in frames}
+            report = node._hmb_render_preflight_report()
+            assert report["scope"] == "only" and report["ok"], report
+            assert report["rows"][0]["media"] == {"images": 2, "videos": 0, "audio": 0}
+            urls = ["https://offline.invalid/opening.png", "https://offline.invalid/closing.png"]
+            ready.update(_hmb_managed_tos_upload=True, _hmb_tos_reference_host="offline.invalid",
+                         _hmb_cloud_reference_proof_v1=True)
+            with mock.patch("_hmb_managed_tos.stage_references", return_value=urls) as upload:
+                prepared = node._prepare_video_references_for_run(ready, managed_tos=(object(), "offline"))
+                upload.assert_called_once()
+                assert list(upload.call_args.kwargs["entries"]) == [
+                    ("first_frame", "image/png", frames[0].read_bytes()),
+                    ("last_frame", "image/png", frames[1].read_bytes()),
+                ]
+                assert [prepared["first_frame"], prepared["last_frame"]] == urls
+            reject({**params, "_hmb_generation_mode": "shot"}, "first_frame")
+            reject({**params, "task": t.TASK_VIDEO_EDITING}, "first_frame")
+            with mock.patch.object(node, "_web_owner", object(), create=True):
+                reject(params, "first_frame")
+            reject({**params, "first_frame": params["last_frame"], "last_frame": params["first_frame"]}, "first_frame")
+            # Identical bytes or names on the first wire do not prove a last-frame edge.
+            send(engine, DeleteConnectionRequest(**edge))
+            node.set_parameter_value("last_frame", params["first_frame"], initial_setup=True)
+            reject({**params, "last_frame": params["first_frame"]}, "last_frame")
+    record("only_first_last_standard_media_is_bound_to_the_exact_field", combinations=2, provider_calls=0)
+
+
 def check_connected_only_agent(engine, t, agents, generator):
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
@@ -1602,6 +1774,8 @@ async def exercise(engine, phase, out):
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
         await check_only_load_image_path(engine, t, images, create("Direct Load Image Path"), out)
         await check_only_load_video_path(engine, t, create("Direct Load Video Path"), out)
+        await check_only_video_edit_media(engine, t, images, create("Standard Edit Media"), out)
+        await check_only_first_last_media(engine, t, images, create, out)
 
 
 def run_phase(phase, out, *, workspace=None, exercise_flow=None, use_standard=True, expected_cases=()):

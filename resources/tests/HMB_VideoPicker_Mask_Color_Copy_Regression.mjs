@@ -60,6 +60,15 @@ assert.deepEqual(reviewed.targets.map(t => t.pairs.length), [4, 4, 3]);
 assert.equal(preview(state, true).count, 14);
 assert.equal(preview({...state, status:"RUNNING"}).count, 0);
 assert.equal(preview({...state, read_requests_by_shot:{[ids[4]]:{status:"queued"}}}).count, 0);
+assert.equal(preview({...state, picker_read_busy:true}).count, 0);
+for (const status of ["queued", "running", "failed", "cancelled"]) {
+  assert.equal(preview({...state, read_requests_by_shot:{[ids[0]]:{status}}}).count, 0);
+  assert.equal(preview({...state, read_requests_by_shot:{[ids[1]]:{status}}}).count,
+    ["queued", "running"].includes(status) ? 0 : 7);
+}
+assert.equal(preview({...state, read_requests_by_shot:{[ids[0]]:{status:"complete",scene_path:scenes[0].scene_path}}}).count, 11);
+assert.equal(preview({...state, read_requests_by_shot:{[ids[0]]:{status:"complete",scene_path:"C:/other.ma"}}}).count, 0);
+assert.equal(preview({...state, read_requests_by_shot:{[ids[1]]:{status:"complete",scene_path:"C:/other.ma"}}}).count, 7);
 assert.equal(preview({...state, shot_edit_locks:[{channel_uuid:state.channel_uuid, shot_uuid:ids[2]}]}).count, 7);
 assert.equal(preview({...state, scene_draft_path:"C:/changed.ma"}).count, 7);
 assert.equal(JSON.stringify(state), original);
@@ -90,8 +99,20 @@ def unchanged(command, aid):
 node._hmb_pending_operation_id = "queued"
 unchanged(cmd, "queued")
 node._hmb_pending_operation_id = ""
-node._hmb_read_requests = {ids[0]: {"status":"running"}}
-unchanged(cmd, "reading")
+node._hmb_named_read_count = 1
+unchanged(cmd, "next-file-pending")
+node._hmb_named_read_count = 0
+for uid in (ids[0], ids[4]):
+    for status in ("queued", "running", "failed", "cancelled"):
+        node._hmb_read_requests = {uid: {"status":status}}
+        unchanged(cmd, status + uid)
+    node._hmb_read_requests = {uid: {"status":"complete", "scene_path":"C:/other.ma"}}
+    unchanged(cmd, "old-file-" + uid)
+node._hmb_read_requests = {
+    uid: {"status":"complete", "scene_path":start["picker_scene_states"][uid]["scene_path"]}
+    for uid in ids
+}
+assert p._apply_picker_mask_copy(node, copy.deepcopy(start), cmd["payload"]) == 11
 node._hmb_read_requests = {}
 for key in ("source_uuid", "target_uuid", "name", "color", "source_path", "target_path", "previous_color"):
     bad = copy.deepcopy(cmd)
@@ -198,6 +219,25 @@ try {
   assert.ok(Math.abs(heading.y + heading.height / 2 - option.y - option.height / 2) < 4, "Keep source and overwrite on one row");
   assert.ok(dropdown.y >= Math.max(heading.y + heading.height, option.y + option.height) - 1, "Place dropdown below options");
   assert.equal(await selected.count(), 0);
+  const publishRead = (revision, busy, receipts) => page.evaluate(value=>window.controller.update({value}), {
+    ...state, state_revision:revision, state_published_at_ms:Date.now()+revision,
+    picker_read_busy:busy, read_requests_by_shot:receipts,
+  });
+  await publishRead(9, true, {});
+  assert.ok(await source.isDisabled());
+  assert.ok(await apply.isDisabled());
+  assert.equal(await targets.locator("button:enabled").count(), 0);
+  const failed = Object.fromEntries(ids.slice(1).map(id=>[id,{status:"failed"}]));
+  await publishRead(10, false, failed);
+  assert.ok(await source.isDisabled(), "Only one fully read shot cannot start a copy");
+  assert.ok(await overwrite.isDisabled());
+  assert.equal(await targets.locator("button:enabled").count(), 0);
+  await publishRead(11, false, {...failed,[ids[1]]:{status:"complete",scene_path:scenes[1].scene_path}});
+  assert.ok(await source.isEnabled());
+  await chooseSource(ids[0]);
+  assert.ok(await target(ids[1]).isEnabled());
+  assert.equal(await targets.locator("button:enabled").count(), 1);
+  await publishRead(12, false, {});
   await chooseSource(ids[0]);
   assert.equal(await targets.locator("input, select").count(), 0);
   assert.equal(await targets.locator("button").count(), 5);

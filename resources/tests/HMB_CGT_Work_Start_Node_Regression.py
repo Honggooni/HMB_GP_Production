@@ -1,6 +1,6 @@
 """Post-commit CGT lifecycle: mocked helpers, no CGT/network/subprocess writes."""
 from __future__ import annotations
-import copy, socket, subprocess, sys, threading, unittest
+import copy, socket, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 from uuid import uuid4
@@ -80,6 +80,133 @@ class CGTWorkNode(unittest.TestCase):
   self.node._request_cgt_read(copy.deepcopy(self.intent));self.drain('_hmb_cgt_thread');self.node._consume_cgt_result()
  def consume(self):
   self.drain('_hmb_cgt_work_thread');self.node._consume_cgt_work_results()
+ def project_choice(self, *, outgoing='', keep_media=False, duplicate=False, manual=False, stale_roster=False):
+  directory=tempfile.TemporaryDirectory(prefix='hmb-cgt-project-');self.addCleanup(directory.cleanup)
+  root=Path(directory.name).resolve()/'projects'
+  destination=root/'superwings12'/'Ai_Ct_image';destination.mkdir(parents=True)
+  self.enterContext(mock.patch.object(image,'PRODUCTION_PROJECTS_ROOT',root.as_posix()))
+  catalog=image._discover_project_catalog(root)
+  target=catalog['projects'][0]
+  self.target=target;self.roster=catalog
+  self.discovery=self.enterContext(mock.patch.object(image,'_discover_shared_image_projects',return_value=catalog))
+  self.image_read=self.enterContext(mock.patch.object(image,'_read_verified_image_catalog',return_value={
+   'project_root':target['path'],'project_id':target['project_id'],'project_uid':target['project_uid'],
+   'assets':[],'folders':[],'manifest_signature':'fixture','folder_signature':'fixture'}))
+  state=self.holder['state']
+  state.update(catalog_root=root.as_posix(),projects=[],project_uid=outgoing,project_id=outgoing,
+               project_root=(root/outgoing/'Ai_Ct_image').as_posix() if outgoing else '')
+  if stale_roster:
+   state['projects']=[dict(project_id=outgoing,project_uid=outgoing,name=outgoing,path=state['project_root'])]
+   state['shot_hierarchy']=dict(schema=routing.SHOT_HIERARCHY_SCHEMA,version=1,binding_id=self.binding['binding_id'],
+      revision=1,project_identity=routing.hierarchy_project_key(state),channel_uuid=self.binding['channel_uuid'],
+      cgt_account_id=None,members=[])
+   self.command['expected_binding_revision']=1
+   self.command['binding']['revision']=2
+  if keep_media:
+   state['assets'][0]['import_index']=1
+  else:
+   state['assets']=[];state['shot_routing']['shots'][0]['selected_source_uids']=[]
+  if duplicate:catalog['projects'].append(dict(target,path=(root/'other'/'Ai_Ct_image').as_posix()))
+  if manual:
+   slot=state['shot_routing']['shots'][0]
+   slot.update(name='LocalShot',name_is_custom=True)
+   local_id=guid()
+   member=dict(member_id='manual:'+local_id,origin='manual',manual_uuid=local_id,source_name='LocalShot',
+      canonical_name='LocalShot',gp_shot_uuid=slot['shot_uuid'],parent_id=None,selection_order=1,
+      artist=None,status=None,cgt_task_id=None)
+   state['shot_hierarchy']=dict(schema=routing.SHOT_HIERARCHY_SCHEMA,version=1,binding_id=self.binding['binding_id'],
+      revision=1,project_identity='',channel_uuid=self.binding['channel_uuid'],cgt_account_id=None,members=[member])
+   self.command['expected_binding_revision']=1
+   binding=self.command['binding'];binding['revision']=2
+   binding['members'][0]['gp_shot_uuid']=guid()
+   binding['members'].insert(0,dict(member,cgt_identity=None))
+   for index,row in enumerate(binding['members'],1):row['selection_order']=index
+  identity=routing.hierarchy_project_key(state)
+  self.intent.update(project_identity=identity,cgt_project_id=self.project)
+  self.command['expected_structure']=routing.shot_hierarchy_edit_structure(state)
+  self.command['binding']['project_identity']=image._cgt_project_identity(target)
+  browse=dict(self.intent,operation='cgt_catalog',request_id=guid());browse.pop('hierarchy_request')
+  self.catalogmock.return_value=dict(self.snapshot,can_bind=False)
+  self.node._request_cgt_read(browse);self.drain('_hmb_cgt_thread');self.node._consume_cgt_result()
+  self.assertEqual(self.catalogmock.call_args.args[0],outgoing)
+  self.assertFalse(self.holder['published']);self.image_read.assert_not_called()
+  self.catalogmock.return_value=copy.deepcopy(self.snapshot);self.catalogmock.reset_mock()
+  self.before=copy.deepcopy(state)
+  return self.holder['responses'][-1]['state']
+ def test_project_adoption_preserves_manual_slot_and_import(self):
+  catalog=self.project_choice(manual=True,keep_media=True)
+  self.assertTrue(catalog['can_bind'])
+  self.assertEqual(catalog['target_project_identity'],self.command['binding']['project_identity'])
+  self.commit();self.drain('_hmb_cgt_work_thread')
+  self.assertEqual(self.holder['responses'][-1]['outcome'],'committed',self.holder['responses'][-1])
+  self.assertEqual(self.catalogmock.call_args.args[0],'superwings12')
+  saved=self.holder['state']
+  self.assertEqual(saved['project_root'],self.target['path'])
+  self.assertEqual(saved['shot_hierarchy']['revision'],2)
+  self.assertEqual(saved['shot_hierarchy']['members'],self.command['binding']['members'])
+  self.assertEqual(saved['shot_routing']['shots'][0]['selected_source_uids'],['fixture-media'])
+  self.assertEqual(saved['shot_routing']['shots'][0]['name'],'LocalShot')
+  self.assertIsNone(self.node._hmb_cgt_session)
+  self.assertIsNone(self.node._hmb_cgt_image_choice)
+  self.assertEqual(self.startmock.call_count,1)
+ def test_empty_other_project_switches_only_on_confirm(self):
+  catalog=self.project_choice(outgoing='Katuri8',stale_roster=True)
+  self.assertTrue(catalog['can_bind'])
+  self.assertTrue(self.discovery.call_args.kwargs['refresh'])
+  self.assertEqual(self.holder['state']['project_id'],'Katuri8')
+  self.commit()
+  self.assertEqual(self.holder['responses'][-1]['outcome'],'committed')
+  self.assertEqual(self.holder['state']['project_id'],'superwings12')
+  self.assertEqual(len(self.holder['state']['shot_routing']['shots']),2)
+ def test_changed_project_never_relabels_existing_work(self):
+  self.project_choice(outgoing='Katuri8',keep_media=True)
+  self.commit()
+  self.assertEqual(self.holder['responses'][-1]['state']['status'],'PROJECT_IN_USE')
+  self.assertEqual(self.holder['state'],self.before);self.image_read.assert_not_called()
+  self.catalogmock.assert_not_called();self.startmock.assert_not_called()
+ def test_no_ambiguous_match_or_guessed_path(self):
+  catalog=self.project_choice(duplicate=True)
+  self.assertFalse(catalog['can_bind']);self.assertNotIn('target_project_identity',catalog)
+  self.commit()
+  self.assertEqual(self.holder['responses'][-1]['state']['status'],'PROJECT_UNAVAILABLE')
+  self.assertEqual(self.holder['state'],self.before);self.image_read.assert_not_called()
+  self.catalogmock.assert_not_called();self.startmock.assert_not_called()
+ def test_missing_target_after_catalog_is_rejected(self):
+  self.project_choice();self.roster['projects'].clear();self.commit()
+  self.assertEqual(self.holder['responses'][-1]['state']['status'],'PROJECT_UNAVAILABLE')
+  self.assertEqual(self.holder['state'],self.before);self.image_read.assert_not_called()
+  self.catalogmock.assert_not_called();self.startmock.assert_not_called()
+ def test_project_choice_cannot_be_replayed_or_retargeted(self):
+  self.project_choice()
+  original=copy.deepcopy(self.intent)
+  for field in ('session_id','cgt_project_id'):
+   self.intent=dict(original,**{field:guid()})
+   self.commit()
+   self.assertEqual(self.holder['responses'][-1]['outcome'],'rejected')
+  self.intent=original
+  self.intent['hierarchy_request']['binding']['project_identity']='c:/untrusted'
+  self.commit()
+  self.assertEqual(self.holder['responses'][-1]['state']['status'],'PROJECT_UNAVAILABLE')
+  self.assertEqual(self.holder['state'],self.before)
+  self.catalogmock.assert_not_called();self.startmock.assert_not_called();self.image_read.assert_not_called()
+ def test_permissions_and_read_lock_are_checked_again_before_switch(self):
+  self.project_choice()
+  for delta in (dict(can_bind=False),dict(account_id=guid()),dict(tasks=[]),dict(tls_verified=False)):
+   self.catalogmock.return_value=dict(self.snapshot,**delta)
+   self.commit()
+   self.assertEqual(self.holder['responses'][-1]['state']['status'],'SOURCE_CHANGED')
+   self.assertEqual(self.holder['state'],self.before)
+  self.catalogmock.return_value=copy.deepcopy(self.snapshot)
+  with mock.patch.object(self.node,'_channel_picker_read_busy',side_effect=[False,True]):
+   self.commit()
+  self.assertEqual(self.holder['responses'][-1]['state']['status'],'PICKER_READ_BUSY')
+  self.assertEqual(self.holder['state'],self.before);self.startmock.assert_not_called()
+ def test_cancelling_project_confirm_after_scan_does_not_publish(self):
+  self.project_choice()
+  self.node._request_cgt_read(copy.deepcopy(self.intent));self.drain('_hmb_cgt_thread')
+  self.node._request_cgt_read(dict(self.intent,operation='cgt_cancel'))
+  self.node._consume_cgt_result()
+  self.assertEqual(self.holder['state'],self.before);self.startmock.assert_not_called()
  def test_new_wait_only_after_successful_publish_and_duplicate_request_once(self):
   self.commit();self.drain('_hmb_cgt_work_thread')
   self.assertEqual(self.holder['responses'][-1]['outcome'],'committed');self.assertEqual(self.startmock.call_count,1)

@@ -12455,7 +12455,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             issue("sparse_existing_task", "기존 Task 조회/Final은 새 Prompt·미디어·Agent를 요구하지 않습니다.", "info")
             if params["draft_action"] == DRAFT_ACTION_FINAL:
                 issue("final_server_unverified", "Final 사용 가능 여부는 서버의 같은 Draft Task 상태 확인이 필요합니다.", "warning")
-        row["media"] = {"images": len(params["reference_images"]), "videos": len(params["video_references"]), "audio": len(params["reference_audio"])}
+        frame_count = sum(self._has_reference_value(params[field]) for field in ("first_frame", "last_frame"))
+        row["media"] = {"images": len(params["reference_images"]) + frame_count,
+                        "videos": len(params["video_references"]), "audio": len(params["reference_audio"])}
         if bound and not sparse:
             row["task"] = params[TASK_PARAMETER]
         if analysis_cache_unavailable:
@@ -12526,7 +12528,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return result
         nodes = {str(node.name): node for node in candidates if not getattr(node, "_hmb_node_deleted", False)}
         identity = self._hmb_shot_channel_subscription()
-        if self.get_parameter_value("resume_generation_id") or self.get_parameter_value("draft_action") == DRAFT_ACTION_FINAL:
+        # Use the active model's resume ID and Draft settings, just as each
+        # row does. Hidden Seedance controls can survive a switch to Kling.
+        active = self._hmb_preflight_parameters(bound=bool(identity.get("shot_uuid")))
+        if active["resume_generation_id"] or active["draft_action"] == DRAFT_ACTION_FINAL:
             result["scope"] = "existing_task"
             result["rows"] = [self._hmb_preflight_row(identity, nodes=nodes)]
         elif not identity.get("enabled"):
@@ -13867,19 +13872,27 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         return action
 
     def _only_reference_image_loader(self, params: dict[str, Any], slot: int, source: str,
-                                    ports: tuple[str, ...] = ("image", "path")) -> tuple | None:
+                                    ports: tuple[str, ...] = ("image", "path"), *,
+                                    frame: str | None = None) -> tuple | None:
         """Prove the exact same-Flow Standard Load Image edge for a populated slot."""
-        if (params.get("_hmb_generation_mode") != "only"
-                or TASK_INPUT_MODES.get(params.get(TASK_PARAMETER)) != INPUT_MODE_MULTIMODAL_REFERENCES
-                or getattr(self, "_web_owner", None) is not None):
+        if params.get("_hmb_generation_mode") != "only" or getattr(self, "_web_owner", None) is not None:
+            return None
+        task = params.get(TASK_PARAMETER)
+        if frame is not None:
+            if task != TASK_FIRST_LAST_FRAME or frame not in ("first_frame", "last_frame"):
+                return None
+        elif TASK_INPUT_MODES.get(task) != INPUT_MODE_MULTIMODAL_REFERENCES or slot < 1:
             return None
         from griptape_nodes.node_library.library_registry import LibraryRegistry
 
         try:
-            image_list = self.get_parameter_by_name("reference_images")
-            populated = [child.name for child in image_list.get_child_parameters()
-                         if self._has_reference_value(self.get_parameter_value(child.name))]
-            child_name = populated[slot - 1]
+            if frame is None:
+                image_list = self.get_parameter_by_name("reference_images")
+                populated = [child.name for child in image_list.get_child_parameters()
+                             if self._has_reference_value(self.get_parameter_value(child.name))]
+                child_name = populated[slot - 1]
+            else:
+                child_name = frame
             if str(self._coerce_reference_value(self.get_parameter_value(child_name))) != source:
                 return None
             flow_name, nodes = _shot_routing._same_flow_nodes(self)
@@ -13989,9 +14002,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         return (original, expected) if original == directory / selected.parent.name / selected.name and matches(original) else None
 
     def _only_load_image_path(self, params: dict[str, Any], slot: int, source: str, *,
-                              recover_missing: bool = False) -> tuple[str, str] | None:
-        """Read the actual tethered file on an explicitly wired Only Path input."""
-        binding = self._only_reference_image_loader(params, slot, source, ports=("path",))
+                              recover_missing: bool = False, frame: str | None = None) -> tuple[str, str] | None:
+        """Read a tethered Standard Load Image file from either output in Only mode."""
+        # Portable sibling recovery belongs to explicit Path wires. An Image
+        # wire must identify a live file or use the registered recovery path.
+        ports = ("path",) if recover_missing else ("path", "image")
+        binding = self._only_reference_image_loader(params, slot, source, ports=ports, frame=frame)
         if binding is None:
             return None
         child_name, port, loader, _ = binding
@@ -14005,6 +14021,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             path_values, image_values = loader_references("path"), loader_references("image")
             if not path_values:
                 return None
+            if port == "image":
+                from griptape_nodes.retained_mode.retained_mode import RetainedMode
+
+                # A cached artifact alone or a pass-through loader cannot
+                # establish that the user selected this file on this node.
+                if (not image_values or not self._has_reference_value(loader.get_parameter_value("path"))
+                        or any(RetainedMode.get_connections_for_parameter(field, loader.name).incoming_connections
+                               for field in ("image", "path"))):
+                    return None
             aliases = set(path_values + image_values) - {source}
             if recover_missing:
                 # The saved output can contain an old workstation's absolute
@@ -14132,8 +14157,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         return source  # The negotiated transport validates these before use.
                 if token in imports and imports[token] == source:
                     return resolve_render_import(source, workflow=getattr(self, "workflow", None))
-                if token and (direct := (self._only_load_image_path(params, index, source)
-                        or self._only_load_image_path(params, index, source, recover_missing=True))):
+                direct = self._only_load_image_path(params, index, source, frame=None if token else field)
+                if not direct and token:
+                    direct = self._only_load_image_path(params, index, source, recover_missing=True)
+                if direct:
                     path, digest = direct
                     restored_digests[path] = digest
                     return path

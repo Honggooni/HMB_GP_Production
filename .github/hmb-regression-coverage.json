@@ -3096,6 +3096,13 @@
       "required": true
     },
     {
+      "name": "HMB_Kling_Only_Media_Host_Regression.py",
+      "mode": "manual",
+      "coverage": "installed_sdk",
+      "required": false,
+      "reason": "Isolated Desktop SDK and Standard Kling payload checks for Only media and path wires, frame order and video bytes with mocked storage and no generation."
+    },
+    {
       "name": "HMB_Kling_Provider_Failure_Regression.py",
       "coverage": "python_contract",
       "mode": "ci",

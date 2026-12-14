@@ -27,14 +27,34 @@ for(let count=0;count<=5;count++) {
   assert.equal(result.shot_routing.shots.length,Math.max(1,count));assert.equal(JSON.stringify(initial),before);checks+=2;
 }
 const rows=Array.from({length:5},(_,i)=>member(i+1,i===0?slot:undefined));
-rows[1].parent_id=rows[0].member_id;rows[2].parent_id=rows[1].member_id;rows[4].parent_id=rows[3].member_id;
+rows[1].parent_id=rows[0].member_id;rows[2].parent_id=rows[0].member_id;rows[4].parent_id=rows[3].member_id;
 const result=w.hmbApplyShotHierarchyEdit(initial,request(initial,rows));
-assert.deepEqual(result.shot_routing.shots.map(row=>row.name),['e201_s001c001-s002c001__','e201_s002c001-s003c001__','e201s003c001__','e201_s004c001-s005c001__','e201s005c001__']);
+assert.deepEqual(result.shot_routing.shots.map(row=>row.name),['e201_s001c001-s002c001-s003c001__','e201s002c001__','e201s003c001__','e201_s004c001-s005c001__','e201s005c001__']);
 assert.deepEqual(w.hmbApplyShotHierarchyEdit(result,request(result,rows)),result);
 for(const change of [r=>r[0].parent_id=r[0].member_id,r=>r[0].parent_id=r[1].member_id,r=>r[0].parent_id=r[2].member_id,
+  r=>r[2].parent_id=r[1].member_id,r=>r[0].parent_id=r[3].member_id,r=>r[4].parent_id=r[1].member_id,
   r=>r[4].parent_id='missing',r=>r[4].gp_shot_uuid=r[0].gp_shot_uuid,r=>r[4].origin='cgt',r=>r[4].artist='guessed account']) {
   const bad=structuredClone(rows);change(bad);assert.throws(()=>w.hmbApplyShotHierarchyEdit(result,request(result,bad)));checks++;
 }
+// An old multi-level save is readable as authored. Only an explicit correction may change it.
+const legacy=structuredClone(result);
+legacy.shot_hierarchy.members[2].parent_id=rows[1].member_id;
+legacy.shot_routing.shots[0].name='e201_s001c001-s002c001__';
+legacy.shot_routing.shots[1].name='e201_s002c001-s003c001__';
+assert.deepEqual(w.hmbNormalizeImageAssetState(legacy).shot_hierarchy,legacy.shot_hierarchy);
+assert.deepEqual(w.hmbApplyShotHierarchyEdit(legacy,request(legacy,rows)).shot_hierarchy.members,rows);checks+=2;
+// Each historic pair fits the 128-character limit, but combining all three would lose a name.
+const longLegacy=structuredClone(legacy);
+const longMembers=longLegacy.shot_hierarchy.members.slice(0,3);
+const longNames=['A','B','C'].map(letter=>letter.repeat(50));
+longLegacy.shot_hierarchy.members=longMembers;
+longMembers.forEach((row,i)=>Object.assign(row,{source_name:longNames[i],canonical_name:longNames[i]}));
+longLegacy.shot_routing.shots=longLegacy.shot_routing.shots.slice(0,3);
+longLegacy.shot_routing.shots.forEach((row,i)=>{row.name=longNames.slice(i,i+2).join('+');});
+const longRepaired=structuredClone(longMembers);
+longRepaired[2].parent_id=null;
+assert.deepEqual(w.hmbNormalizeImageAssetState(longLegacy).shot_hierarchy,longLegacy.shot_hierarchy);
+assert.throws(()=>w.hmbHierarchyDerivedNames({members:longMembers.map((row,i)=>i===2?{...row,parent_id:longMembers[0].member_id}:row)}));checks+=2;
 assert.throws(()=>w.hmbApplyShotHierarchyEdit(initial,request(initial,Array.from({length:5},(_,i)=>member(i+1)))));
 for(const name of ['', ' a','a ','a  b','a/b','../a','x'.repeat(129),'😀'.repeat(65),'a\nb','password abc']) {
   assert.throws(()=>w.hmbHierarchyParseName(name));checks++;
@@ -116,17 +136,17 @@ try {
   // programmatic parent_id injection may stand in for the missing UI path.
   const memberKey=index=>'manual:'+ids[index];
   await page.locator(`[data-hier-parent="${ids[1]}"]`).selectOption(memberKey(0));
-  await page.locator(`[data-hier-parent="${ids[2]}"]`).selectOption(memberKey(1));
+  assert.equal(await page.locator(`[data-hier-parent] option[value="${memberKey(1)}"]`).count(),0);
+  await page.locator(`[data-hier-parent="${ids[2]}"]`).selectOption(memberKey(0));
   await page.locator(`[data-hier-parent="${ids[4]}"]`).selectOption(memberKey(3));
   assert.equal(await page.locator('.hier-child').count(),3);
-  assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/3개 대표 · 3개 하위/,'A row can count as both a child and a representative');
-  assert.equal(await page.locator(`[data-hier-parent="${ids[0]}"]`).isEnabled(),true,'A representative with children can itself move under another representative');
-  assert.equal(await page.locator(`[data-hier-parent="${ids[1]}"]`).isEnabled(),true,'A child can remain a representative of its own children');
-  const rootOptions=await page.locator(`[data-hier-parent="${ids[0]}"] option`).evaluateAll(nodes=>nodes.map(node=>node.value));
-  assert.ok(![memberKey(0),memberKey(1),memberKey(2)].some(value=>rootOptions.includes(value)),'Self and all descendants cannot become the parent');
-  assert.ok(rootOptions.includes(memberKey(3))&&rootOptions.includes(memberKey(4)),'Unrelated roots and children remain valid parents');
-  const preview=await page.locator('[data-hier-name-preview]').innerText();
-  for(const expected of result.shot_routing.shots.map(row=>row.name))assert.ok(preview.includes(expected),'Preview uses each shot and its direct children only');
+  assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/2개 대표 · 3개 하위/);
+  assert.equal(await page.locator('[data-hier-member]:visible').count(),2);
+  for(const i of [0,3])assert.ok(await page.locator(`[data-hier-parent="${ids[i]}"]`).isDisabled(),'A parent must release its children first');
+  for(const i of [1,2,4])assert.equal(await page.locator(`[data-hier-parent] option[value="${memberKey(i)}"]`).count(),0,'No child appears in any parent selector');
+  const childOptions=await page.locator(`[data-hier-parent="${ids[1]}"] option`).evaluateAll(nodes=>nodes.map(node=>node.value));
+  assert.deepEqual(childOptions,['',memberKey(0),memberKey(3)],'A child may be released or assigned directly to either root');
+  assert.deepEqual(await page.locator('[data-hier-name-preview] .hier-output').allTextContents(),[0,3].map(i=>result.shot_routing.shots[i].name));
   checks+=13;
   assert.equal(await page.locator('[data-hier-member] .hier-output').count(),0);
   const report=process.env.HMB_HIERARCHY_REPORT_DIR;
@@ -138,7 +158,7 @@ try {
   await page.evaluate(()=>{window.syncEcho=false;});checks++;
   const saved=await page.evaluate(()=>JSON.stringify(window.host));
   const committed=JSON.parse(saved).shot_hierarchy.members;
-  assert.deepEqual(committed.map(row=>row.parent_id),[null,memberKey(0),memberKey(1),null,memberKey(3)],'The actual confirmed draft persists all multi-level relations');
+  assert.deepEqual(committed.map(row=>row.parent_id),[null,memberKey(0),memberKey(0),null,memberKey(3)],'Sibling identities persist without nested groups');
   assert.equal(committed[0].gp_shot_uuid,slot,'Binding an existing first slot retains its UUID');
   assert.equal(new Set(committed.map(row=>row.gp_shot_uuid)).size,5,'Grouping keeps five independent slots');checks+=3;
   const names=JSON.parse(saved).shot_routing.shots.map(row=>row.name);
@@ -157,7 +177,7 @@ try {
   await openShots().click();assert.equal(await page.locator('[data-hier-member]').count(),5);
   assert.equal(await page.locator('.hier-child').count(),3,'Existing grouped save retains all child relationships');
   assert.equal(await page.locator(`[data-hier-parent="${ids[1]}"]`).inputValue(),memberKey(0));
-  assert.equal(await page.locator(`[data-hier-parent="${ids[2]}"]`).inputValue(),memberKey(1));
+  assert.equal(await page.locator(`[data-hier-parent="${ids[2]}"]`).inputValue(),memberKey(0));
   assert.equal(await page.locator(`[data-hier-remove="${ids[0]}"]`).isDisabled(),true,'A representative cannot be detached while its children remain');checks+=2;
   // A background catalog/selection revision preserves the same authored
   // hierarchy and permits unchanged confirmation without a redundant write.
@@ -192,6 +212,7 @@ try {
   await page.keyboard.press('Escape');
   // A rejected transport restores the complete prior native/binding state.
   await page.evaluate(()=>{window.fail=true;});await openShots().click();
+  await page.locator(`[data-hier-children="${ids[0]}"] summary`).click();
   await page.locator(`[data-hier-remove="${ids[2]}"]`).click();
   await page.locator('[data-hier-confirm]').click();await page.waitForTimeout(150);
   assert.deepEqual(await page.locator('[data-shot-name]').allTextContents(),names);
@@ -203,10 +224,28 @@ try {
   await page.locator('[data-hier-confirm]').click();
   await page.waitForFunction(count=>window.writes.length===count+1,countBeforeConfirm);
   assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),0,'One Confirm click saves the changed existing row');
-  assert.equal(await page.locator('[data-shot-name]').first().innerText(),'e201_s001c002-s002c001__');
+  assert.equal(await page.locator('[data-shot-name]').first().innerText(),'e201_s001c002-s002c001-s003c001__');
   const renamedSaved=await page.evaluate(()=>JSON.stringify(window.host));
   await page.evaluate(value=>window.openGraph(JSON.parse(value)),renamedSaved);
-  assert.equal(await page.locator('[data-shot-name]').first().innerText(),'e201_s001c002-s002c001__');
+  assert.equal(await page.locator('[data-shot-name]').first().innerText(),'e201_s001c002-s002c001-s003c001__');
+  for(const [original,repaired] of [[legacy,rows],[longLegacy,longRepaired]]){
+    await page.evaluate(value=>window.openGraph(value),original);
+    const beforeRepair=await page.evaluate(()=>JSON.stringify(window.host));
+    const expected=w.hmbHierarchyDerivedNames({members:repaired});
+    await openShots().click();
+    assert.match(await page.locator('[data-hier-message]').innerText(),original===longLegacy?/이름.*독립 대표/:/최상위 대표/);
+    assert.equal(await page.locator(`[data-hier-parent="${repaired[2].manual_uuid}"]`).inputValue(),repaired[2].parent_id||'');
+    assert.deepEqual(await page.locator('[data-hier-name-preview] .hier-output').allTextContents(),
+      repaired.filter(row=>!row.parent_id).map(row=>expected[row.gp_shot_uuid]),'The repair preview preserves every full name');
+    assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),beforeRepair,'Opening does not persist a repair');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),beforeRepair,'Cancelling preserves the exact old save');
+    await openShots().click();
+    await page.locator('[data-hier-confirm]').click();
+    await page.waitForFunction(id=>window.host.shot_hierarchy.members[2].parent_id===id,repaired[2].parent_id);
+    assert.deepEqual(await page.evaluate(()=>window.host.shot_hierarchy.members),repaired,'Explicitly confirming repairs only the nested relations');
+    assert.deepEqual(await page.evaluate(()=>window.host.shot_routing.shots.map(r=>r.name)),repaired.map(row=>expected[row.gp_shot_uuid]));checks+=7;
+  }
   for (const compact of [false,true]) {
     const locked=structuredClone(initial);
     const identity={channel_uuid:locked.shot_routing.channel_uuid,shot_uuid:slot};

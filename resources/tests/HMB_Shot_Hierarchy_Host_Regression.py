@@ -35,6 +35,8 @@ for i, shot in enumerate(native.SHOTS, 1):
         members[-1].update(member_id='cgt:' + task_id.lower(), origin='cgt', cgt_task_id=task_id,
             artist='Synthetic Artist', status='Work',
             cgt_identity=dict(entity_id=str(uuid4()).upper(), task_id=task_id, pipeline_id=cgt_pipeline))
+# A legacy save can have more than one level. Its historical receipts and
+# restored native slots must not change when the editor starts enforcing one.
 members[1]['parent_id'] = members[0]['member_id']
 members[2]['parent_id'] = members[1]['member_id']
 members[3]['parent_id'] = members[2]['member_id']
@@ -78,7 +80,8 @@ async def exercise(engine):
             self.metadata[seedance.SEEDANCE_SETUP_PENDING] = True
             resolved.add(subscription["shot_uuid"])
         return resolve(self, params)
-    with mock.patch.object(image.HMBImageAssetLibrary, '_publish_state', fixture_publish), \
+    with mock.patch.object(image, 'PRODUCTION_PROJECTS_ROOT', (Path.cwd() / 'synthetic-projects').as_posix()), \
+            mock.patch.object(image.HMBImageAssetLibrary, '_publish_state', fixture_publish), \
             mock.patch.object(seedance.HMBSeedanceGeneration, '_resolve_exact_shot_generation_inputs', resolve_saved):
         await exercise_native(engine)
     assert observations
@@ -115,6 +118,7 @@ async def exercise(engine):
         receipts.append(checkpoint)
     before = json.dumps(receipts, sort_keys=True)
     changed = deepcopy(members)
+    changed[2]['parent_id'] = None  # Explicitly repair the legacy chain into two groups.
     changed[0].update(source_name='e201s101c001__', canonical_name='e201s101c001__')
     prior = reopened['shot_hierarchy']
     edit_command = dict(schema=routing.SHOT_HIERARCHY_REQUEST_SCHEMA, version=1,
@@ -133,6 +137,7 @@ async def exercise(engine):
     else:
         edited = routing.apply_shot_hierarchy_edit(reopened, edit_command)
         assert edited['shot_routing']['shots'][0]['name'] == 'e201_s101c001-s001c002__'
+        assert edited['shot_routing']['shots'][1]['name'] == 'e201s001c002__'
     assert json.dumps(receipts, sort_keys=True) == before
     assert image._normalize_state(json.dumps(edited))['shot_hierarchy']['members'] == (members if is_cgt_fixture else changed)
     # Recreate a fresh native node from the actual serialized creation/element

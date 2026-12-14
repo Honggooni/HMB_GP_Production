@@ -125,13 +125,32 @@ def hierarchy_parse_name(value: Any) -> dict[str, str]:
                 context_episode="", episode="", shot="", split_cut="")
 
 
+def picker_source_name(value: Any, *, typed: bool) -> str:
+    """Resolve the representative Maya file name without changing the published label."""
+    try:
+        parsed = hierarchy_parse_name(value)
+    except ValueError:
+        return ""
+    if parsed["episode"]:
+        return parsed["canonical_name"]
+    if typed:
+        # Only typed names may omit the suffix or list the representative first.
+        match = re.fullmatch(
+            r"(e[0-9]{3,})(?:_?(s[0-9]{3,}c[0-9]{3,})|_(s[0-9]{3,}c[0-9]{3,})(?:-s[0-9]{3,}c[0-9]{3,}){1,4})(?:__)?",
+            parsed["canonical_name"].lower(),
+        )
+        if match:
+            return match[1] + (match[2] or match[3]) + "__"
+    return ""
+
+
 def _cgt_identity_id(value: Any) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
         raise ValueError("CGT 원본 ID가 올바르지 않습니다.")
     return value
 
 
-def normalize_shot_hierarchy(value: Any) -> dict[str, Any]:
+def normalize_shot_hierarchy(value: Any, *, for_edit: bool = False) -> dict[str, Any]:
     if value is None or value == {}:
         return {}
     fields = {"schema", "version", "binding_id", "revision", "project_identity", "channel_uuid", "cgt_account_id", "members"}
@@ -214,8 +233,10 @@ def normalize_shot_hierarchy(value: Any) -> dict[str, Any]:
         parent = item["parent_id"]
         if parent is not None and (not isinstance(parent, str) or parent not in by_id):
             raise ValueError("선택한 대표 샷이 현재 구성에 없습니다.")
-    # A Shot can remain a child while owning its own group. Each slot still
-    # has one parent; following that chain must never return to a seen Shot.
+        if for_edit and parent is not None and by_id[parent]["parent_id"] is not None:
+            raise ValueError("하위 샷은 대표로 선택할 수 없습니다. 독립 대표 샷을 선택하세요.")
+    # Saved workflows and immutable receipts can predate the one-level rule.
+    # Preserve their names and relationships until the user confirms an edit.
     for item in members:
         seen = {item["member_id"]}
         parent = item["parent_id"]
@@ -291,7 +312,7 @@ def rebase_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[s
             or request["expected_structure"] != shot_hierarchy_edit_structure(state)):
         raise ValueError("샷 구성이 변경되었습니다. 현재 구성을 확인한 뒤 다시 선택하세요.")
     command = copy.deepcopy(request)
-    binding = normalize_shot_hierarchy(command["binding"])
+    binding = normalize_shot_hierarchy(command["binding"], for_edit=True)
     if binding.get("revision") != request["expected_binding_revision"] + 1:
         raise ValueError("샷 구성 요청의 수정 번호가 올바르지 않습니다.")
     prior = state.get("shot_hierarchy") or {}
@@ -315,7 +336,7 @@ def apply_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[st
             or type(request.get("expected_binding_revision")) is not int
             or request["expected_binding_revision"] != prior.get("revision", 0)):
         raise ValueError("샷이 변경되었습니다. 창을 닫고 다시 열어 주세요.")
-    binding = normalize_shot_hierarchy(request["binding"])
+    binding = normalize_shot_hierarchy(request["binding"], for_edit=True)
     if (not binding or binding["channel_uuid"] != routing.get("channel_uuid")
             or binding["project_identity"] != hierarchy_project_key(state)
             or binding["revision"] != prior.get("revision", 0) + 1

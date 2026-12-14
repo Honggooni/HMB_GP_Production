@@ -34,7 +34,9 @@ for(const [sourceName,episode] of [['e201s080c001__','CGT Special Episode'],['e2
  const id=randomUUID().toUpperCase();tasks.push({task_id:id,identity:{entity_id:randomUUID().toUpperCase(),task_id:id,pipeline_id:pipeline},
   source_name:sourceName,...(episode===undefined?{}:{episode}),pipeline_id:pipeline,artist:'Synthetic Artist',status:'Work'});
 }
-const expectedNames=['e201_s069c001-s070c001__','e201_s070c001-s071c001__','e201s071c001__','e201_s072c001-s073c001__','e201s073c001__'];
+const expectedNames=['e201s069c001__','e201_s070c001-s071c001-s072c001__','e201s071c001__','e201s072c001__','e201s073c001__'];
+const expectedPreview=[0,1,4].map(i=>expectedNames[i]);
+const taskKey=i=>'cgt:'+tasks[i].task_id.toLowerCase();
 const snapshot={schema:'hmb-cgt-own-tasks',version:1,status:'ready',origin:'https://192.168.200.18:8383',
  account_id:account,account:'fixture-login',account_name:'Synthetic Artist',project:{id:projectId,entity:'superwings12',name:'Synthetic SW12',database:'proj_fixture_sw12',status:'Active'},tasks,
  projects:[{id:projectId,entity:'superwings12',name:'Synthetic SW12',database:'proj_fixture_sw12',status:'Active'},
@@ -44,18 +46,32 @@ const html=`<!doctype html><html><body style="background:#101420;margin:0"><arti
 import mount,* as w from '/widget.js';import bridgeMount from '/bridge.js';
 window.w=w;window.host=w.hmbNormalizeImageAssetState(${JSON.stringify(initial)});window.catalog=${JSON.stringify(snapshot)};
 window.requests=[];window.commits=[];window.localWrites=[];window.pending=null;window.rejected=false;window.syncEcho=false;window.authorityReplies=[];
-window.graphEpoch=0;
+window.graphEpoch=0;window.targetProjects={};
 window.bridgeProps=value=>({value,nodeName:'CGT Fixture',parameterName:'HMB_IMAGE_ASSET_THUMBNAIL_PATCH',
  ui_options:{widget:'HMBImageAssetThumbnailPatchBridgeWidget',library:'HMB_GP_Production'},disabled:false,onChange:window.dispatch});
 window.finish=()=>{const req=window.pending;if(!req)return;window.pending=null;let state=structuredClone(window.catalog),outcome='ready';
  if(req.operation==='cgt_catalog'&&state.status==='ready'){
-  if(req.cgt_project_id){const selected=state.projects.find(item=>item.id===req.cgt_project_id);
-   if(selected){state.project=selected;state.can_bind=Boolean(req.project_identity)&&selected.entity==='superwings12';
-    if(!state.can_bind)state.tasks=[{...state.tasks[0],source_name:'e301s001c001__'}].filter(item=>item.task_id);}}
+   if(req.cgt_project_id){const selected=state.projects.find(item=>item.id===req.cgt_project_id);
+    if(selected){
+     const mapped=window.targetProjects[selected.id];
+     state.project=selected;state.can_bind=mapped?.can_bind??(Boolean(req.project_identity)&&selected.entity==='superwings12');
+     if(mapped)state.target_project_identity=mapped.root.toLowerCase();
+     if(selected.entity!=='superwings12')state.tasks=[{...state.tasks[0],source_name:'e301s001c001__'}].filter(item=>item.task_id);}}
   else if(!req.project_identity){state.project=null;state.tasks=[];state.can_bind=false;}}
  if(req.operation==='cgt_confirm'){
   if(window.rejected){state={status:window.rejected};outcome='rejected';}
-  else{window.host=w.hmbNormalizeImageAssetState(w.hmbApplyShotHierarchyEdit(window.host,req.hierarchy_request));
+  else{
+   let base=window.host,edit=req.hierarchy_request;
+   const mapped=window.targetProjects[req.cgt_project_id];
+   if(mapped){
+    if(!mapped.can_bind||edit.binding.project_identity!==mapped.root.toLowerCase()||
+       req.project_identity!==w.hmbShotHierarchyEditStructure(base).project_identity)throw new Error('Unexpected CGT project switch');
+    // The synthetic host checks the original edit base before projecting the validated target.
+    edit=w.hmbRebaseShotHierarchyEdit(base,edit);
+    delete edit.expected_structure;
+    base=w.hmbNormalizeImageAssetState({...base,project_root:mapped.root,project_id:mapped.entity,project_uid:mapped.uid});
+   }
+   window.host=w.hmbNormalizeImageAssetState(w.hmbApplyShotHierarchyEdit(base,edit));
    window.commits.push(structuredClone(req.hierarchy_request));outcome='committed';state={status:'committed'};window.controller.update(window.props());}}
  window.bridgeController.update(window.bridgeProps({...req,phase:'result',state,outcome}));};
 window.dispatch=req=>{window.requests.push(structuredClone(req));
@@ -153,14 +169,41 @@ try{
  assert.equal(await page.locator('[data-hier-cgt-refresh]').isDisabled(),true);
  await page.evaluate(()=>window.finish());
  await page.locator('[data-hier-cgt-episode]').selectOption('e201');
- assert.equal(await page.locator('[data-hier-cgt-add]').count(),1,'CGT tasks can be browsed without attaching them to another GP project');
- assert.equal(await page.locator('[data-hier-cgt-add]').isDisabled(),true,'Browse-only tasks cannot overwrite the current GP shots');
+ assert.equal(await page.locator('[data-hier-cgt-add]').count(),1);
+ assert.ok(await page.locator('[data-hier-cgt-add]').isEnabled(),'An unverified project can still be drafted');
+ assert.doesNotMatch(await page.locator('[data-shot-hierarchy-dialog]').innerText(),/조회만 할 수 있습니다|작업 조회만 가능|본인 배정 작업만 표시/);
+ await page.locator('[data-hier-cgt-add]').click();
+ assert.equal(await page.locator('[data-hier-member]').count(),1,await page.locator('[data-hier-message]').innerText());
+ await page.locator('[data-hier-confirm]').click();
+ assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
+ assert.equal(await page.evaluate(()=>window.pending),null);
+ assert.equal(await page.evaluate(()=>window.requests.filter(r=>r.operation==='cgt_confirm').length),0,'An unverified project cannot commit');
+ await page.locator('[data-hier-remove]').click();checks+=5;
  await page.locator('[data-hier-manual-name]').fill('Manual only');
  await page.locator('[data-hier-slot]').selectOption(noProjectSlot);
  await page.locator('[data-hier-add]').click();
  assert.equal(await page.locator('[data-hier-member]').count(),1);
  assert.equal(await page.locator('[data-hier-name]').inputValue(),'Manual only');
  assert.equal(await page.locator('[data-hier-confirm]').isEnabled(),true);
+ const pickerRead=(revision,busy)=>page.evaluate(({revision,busy})=>{
+   const {widget_runtime_lease,shot_routing:{channel_uuid}}=window.host;
+   window.controller.update({...window.props(),value:JSON.stringify({schema:'hmb-image-shot-status',widget_runtime_lease,
+     channel_uuid,shot_edit_locks:[],verified_shots:[],picker_read_busy:busy,picker_read_revision:revision})});
+ },{revision,busy});
+ await pickerRead(1,true);
+ await pickerRead(0,false);
+ for(const target of ['[data-shot-add]','[data-shot-tab]','[data-hier-name]','[data-hier-confirm]']){
+   assert.ok(await page.locator(target).first().isDisabled(),target+' locked during read');
+ }
+ assert.ok(await page.locator('[data-hier-cancel]').first().isEnabled());
+ assert.match(await page.locator('[data-hier-message]').innerText(),/읽기/);
+ await page.locator('[data-hier-confirm]').dispatchEvent('click');
+ assert.equal(await page.evaluate(()=>window.localWrites.length),0);
+ await pickerRead(2,false);
+ await pickerRead(1,true);
+ assert.ok(await page.locator('[data-hier-confirm]').isEnabled());
+ assert.equal(await page.locator('[data-hier-name]').inputValue(),'Manual only');
+ checks+=9;
  if(report)await page.screenshot({path:path.join(report,'cgt-no-project-manual-synthetic.png')});
  // Editing an existing row commits on the first Confirm click. Blur/change
  // must not replace the button before that click reaches its handler.
@@ -175,6 +218,16 @@ try{
  await page.evaluate(()=>{window.syncEcho=false;});
  checks+=2;
  // The pencil edits a manually authored shot inline, never opens selection.
+ await page.locator('[data-shot-rename]').first().click();
+ await page.locator('[data-shot-rename-input]').fill('Do not commit on READ');
+ await pickerRead(3,true);
+ assert.equal(await page.evaluate(()=>window.localWrites.length),1);
+ assert.ok(await page.locator('[data-shot-rename]').first().isDisabled());
+ await page.evaluate(()=>window.controller.update(window.props()));
+ assert.ok(await page.locator('[data-shot-add]').isDisabled(),'A stale full page cannot release a newer READ lock');
+ await pickerRead(4,false);
+ assert.ok(await page.locator('[data-shot-rename]').first().isEnabled());
+ checks+=4;
  await page.locator('[data-shot-rename]').first().click();
  assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),0);
  await page.locator('[data-shot-rename-input]').fill('Manual renamed');
@@ -209,7 +262,9 @@ try{
   assert.equal(accountHeading.hidden,false,`${label}: account summary is visible in the heading`);
   assert.match(accountHeading.titleText,/fixture-login.*Synthetic Artist.*AI_Shot/);
   assert.ok(Math.abs(accountHeading.title.center-accountHeading.account.center)<2&&accountHeading.title.right<=accountHeading.account.left&&Math.abs(accountHeading.account.right-accountHeading.heading.right)<2&&accountHeading.account.width>10,`${label}: account summary aligns right on the heading line without overlap`);
-  assert.equal(await page.locator('[data-hier-parent]').count(),5,`${label}: every shot exposes its own parent selection`);
+  assert.equal(await page.locator('[data-hier-parent]').count(),5,`${label}: each selected task retains its own grouping controls`);
+  const closed=page.locator('details[data-hier-children]:not([open]) > summary');
+  if(await closed.count()) await closed.click();
   const roleHeaders=await page.locator('[data-hier-member]').evaluateAll(nodes=>nodes.map(node=>{
    const title=node.querySelector('b').getBoundingClientRect(),select=node.querySelector('[data-hier-parent]').getBoundingClientRect(),row=node.getBoundingClientRect();
    return {title:{left:title.left,right:title.right,center:title.y+title.height/2},select:{left:select.left,right:select.right,center:select.y+select.height/2,width:select.width},row:{left:row.left,right:row.right}};
@@ -233,16 +288,16 @@ try{
     nowrap:getComputedStyle(values).flexWrap,clientHeight:values.clientHeight,scrollHeight:values.scrollHeight,
     items:[...values.querySelectorAll('.hier-output')].map(item=>({text:item.textContent,title:item.title,y:item.getBoundingClientRect().y+item.getBoundingClientRect().height/2}))};
   });
-  assert.equal(preview.items.length,5,`${label}: preview retains every execution name`);
+  assert.deepEqual(preview.items.map(item=>item.text),expectedPreview,`${label}: only representatives appear in the preview`);
   assert.ok(Math.abs(preview.titleY-preview.valuesY)<4&&preview.items.every(item=>Math.abs(item.y-preview.valuesY)<3),`${label}: title and all expected names stay on one line`);
   assert.ok(['auto','scroll'].includes(preview.overflow)&&preview.nowrap==='nowrap'&&preview.scrollHeight<=preview.clientHeight+1,`${label}: expected names scroll horizontally without wrapping`);
   assert.ok(preview.items.every(item=>item.title===item.text&&item.title.length>0),`${label}: complete execution names remain available by tooltip`);
   const scrolled=await page.locator('[data-hier-name-values]').evaluate(node=>{
    const before=node.scrollLeft;node.scrollLeft=node.scrollWidth;
    const box=node.getBoundingClientRect(),last=node.lastElementChild.getBoundingClientRect();
-   const result={moved:node.scrollLeft,right:last.right,edge:box.right};node.scrollLeft=before;return result;
+    const result={overflow:node.scrollWidth>node.clientWidth,moved:node.scrollLeft,right:last.right,edge:box.right};node.scrollLeft=before;return result;
   });
-  assert.ok(scrolled.moved>0&&scrolled.right<=scrolled.edge+2,`${label}: horizontal scrolling actually reveals the fifth complete name`);
+  assert.ok((!scrolled.overflow||scrolled.moved>0)&&scrolled.right<=scrolled.edge+2,`${label}: the final representative name is reachable`);
   checks+=14;
  };
  for(const size of emptyDialogGeometryBaseline){
@@ -345,8 +400,15 @@ try{
  assert.equal(await page.locator('[data-hier-cgt-episode]').inputValue(),'','Changing CGT project resets only the episode filter');
  await page.locator('[data-hier-cgt-episode]').selectOption('e201');
  assert.equal(await page.locator('[data-hier-cgt-add]').count(),1);
- assert.equal(await page.locator('[data-hier-cgt-add]').isDisabled(),true,'A different CGT project can be browsed but cannot bind to the current GP project');
+ assert.ok(await page.locator('[data-hier-cgt-add]').isEnabled());
+ await page.locator('[data-hier-cgt-add]').click();
+ assert.equal(await page.locator('[data-hier-member]').count(),1);
+ await page.locator('[data-hier-confirm]').click();
+ assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
+ assert.equal(await page.evaluate(()=>window.pending),null);
+ await page.locator('[data-hier-remove]').click();
  assert.equal(await page.locator('[data-hier-member]').count(),0);
+ await page.locator('[data-hier-manual-name]').fill('Preserved typing');
  await page.locator('[data-hier-cgt-project]').selectOption(projectId);await page.evaluate(()=>window.finish());
  assert.equal(await page.locator('[data-hier-cgt-add]').count(),0,'No tasks appear before selecting an episode');
  assert.equal(await page.locator('[data-hier-manual-name]').inputValue(),'Preserved typing','Project browse and refresh retain the separate manual draft');checks+=6;
@@ -368,6 +430,9 @@ try{
  assert.equal(await page.locator('[data-hier-manual-name]').inputValue(),'Preserved typing');
  assert.equal(await page.locator('[data-hier-cgt-add]').evaluateAll(buttons=>buttons.every(button=>!button.disabled)),true,'Returning to a shot target restores actual task-selection eligibility');checks+=9;
  await page.locator('[data-hier-cgt-episode]').selectOption('e201');
+ const taskButton=i=>page.locator(`[data-hier-cgt-add="${tasks[i].task_id}"]`);
+ const parentSelector=id=>page.locator(`[data-hier-parent="${id}"]`);
+ const childrenOf=id=>page.locator(`details[data-hier-children="${id}"]`);
  for(let i=0;i<5;i++){
   if(i===1 || i===2){
    const refreshOrigin=async origin=>{
@@ -388,35 +453,46 @@ try{
   assert.equal(await page.locator('[data-hier-member]').count(),i+1);
   assert.equal(await page.locator(`[data-hier-cgt-add="${tasks[i].task_id}"]`).isDisabled(),true);
   if(i===1){
+   const first=await page.locator('[data-hier-member]').first().getAttribute('data-hier-member');
    const second=await page.locator('[data-hier-member]').nth(1).getAttribute('data-hier-member');
-   await page.locator(`[data-hier-parent="${second}"]`).selectOption('cgt:'+tasks[0].task_id.toLowerCase());
+   await parentSelector(second).selectOption(taskKey(0));
    assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/1개 대표 · 1개 하위/);
-   assert.ok((await page.locator('[data-hier-name-preview]').innerText()).includes(expectedNames[0]),'Selecting 069 and 070 creates the requested bundle through real UI controls');checks+=2;
+   assert.deepEqual(await page.locator('[data-hier-name-preview] .hier-output').allTextContents(),['e201_s069c001-s070c001__']);
+   assert.equal(await taskButton(1).count(),0,'A child leaves the selectable CGT task list');
+   assert.equal(await parentSelector(second).isVisible(),false);
+   assert.ok(await parentSelector(first).isDisabled());
+   await childrenOf(first).locator('summary').click();
+   await parentSelector(second).selectOption('');
+   assert.ok(await taskButton(1).isDisabled(),'An independent shot reappears as selected');
+   assert.ok(await parentSelector(first).isEnabled(),'The last child was released');
+   assert.equal(await parentSelector(first).locator(`option[value="${taskKey(1)}"]`).count(),1);checks+=7;
   }
-  if(i===2){
-   const third=await page.locator('[data-hier-member]').nth(2).getAttribute('data-hier-member');
-   await page.locator(`[data-hier-parent="${third}"]`).selectOption('cgt:'+tasks[1].task_id.toLowerCase());
-   assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/2개 대표 · 2개 하위/);checks++;
-  }
-  if(i===4){
-   const fifth=await page.locator('[data-hier-member]').nth(4).getAttribute('data-hier-member');
-   await page.locator(`[data-hier-parent="${fifth}"]`).selectOption('cgt:'+tasks[3].task_id.toLowerCase());
+  if(i===2||i===3){
+   const child=await page.locator('[data-hier-member]').nth(i).getAttribute('data-hier-member');
+   if(i===3)assert.equal(await parentSelector(child).locator(`option[value="${taskKey(2)}"]`).count(),0,'03 cannot be the parent of 04');
+   await parentSelector(child).selectOption(taskKey(1));
+   assert.equal(await taskButton(i).count(),0);
+   assert.equal(await page.locator('[data-hier-member]:visible').count(),2);checks+=2;
   }
  }
  const keys=await page.locator('[data-hier-member]').evaluateAll(rows=>rows.map(row=>row.dataset.hierMember));
  assert.equal(await page.locator('[data-hier-name]').first().getAttribute('readonly'),'');
  await page.locator(`[data-hier-cgt-add="${tasks[5].task_id}"]`).click();
  assert.match(await page.locator('[data-hier-message]').innerText(),/5개/);assert.equal(await page.locator('[data-hier-member]').count(),5);
- assert.equal(await page.locator('[data-hier-parent]').count(),5,'Every selected shot can choose a representative');
- assert.equal(await page.locator(`[data-hier-parent="${keys[0]}"]`).isEnabled(),true,'Having children does not prevent a shot itself becoming a child');
- assert.equal(await page.locator(`[data-hier-parent="${keys[1]}"]`).isEnabled(),true,'070 remains both a child of 069 and a representative of 071');
- const firstParentOptions=await page.locator(`[data-hier-parent="${keys[0]}"] option`).evaluateAll(nodes=>nodes.map(node=>node.value));
- assert.ok(tasks.slice(0,3).every(task=>!firstParentOptions.includes('cgt:'+task.task_id.toLowerCase())),'Self and transitive descendants are excluded from parent choices');
- assert.ok(firstParentOptions.includes('cgt:'+tasks[4].task_id.toLowerCase()),'An unrelated child is an eligible parent when no cycle is introduced');
+ assert.equal(await page.locator('[data-hier-member]:visible').count(),3,'The top-level list contains only independent representatives');
+ assert.ok(await parentSelector(keys[0]).isEnabled());
+ assert.ok(await parentSelector(keys[1]).isDisabled(),'02 has children and cannot become a child');
+ assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/3개 대표 · 2개 하위/);
+ assert.deepEqual(await childrenOf(keys[1]).locator('[data-hier-member]').evaluateAll(nodes=>nodes.map(n=>n.dataset.hierMember)),keys.slice(2,4));
+ for(const i of [2,3]){
+  assert.equal(await page.locator(`[data-hier-parent] option[value="${taskKey(i)}"]`).count(),0);
+  assert.equal(await taskButton(i).count(),0);
+ }
+ assert.deepEqual(await parentSelector(keys[0]).locator('option').evaluateAll(nodes=>nodes.map(n=>n.value)),['',taskKey(1),taskKey(4)]);
  assert.equal(await page.locator('[data-hier-member] .hier-output').count(),0,'Per-row execution-name repetition is removed');checks+=15;
  await assertCompactSelectedRows('Five newly selected CGT shots');
  const previewNames=await page.locator('[data-hier-name-preview]').innerText();
- assert.ok(expectedNames.every(name=>previewNames.includes(name)),'All five direct-child aggregate names are visible before confirmation');
+ assert.ok(expectedPreview.every(name=>previewNames.includes(name)),'Only the three representatives appear before confirmation');
  const retainedDraft=await page.locator('[data-hier-manual-name]').inputValue(),beforeFiltered=await page.evaluate(()=>window.requests.length);
  await page.locator('[data-hier-cgt-episode]').selectOption('e202');
  assert.equal(await page.locator('[data-hier-cgt-add]').count(),1);
@@ -427,6 +503,11 @@ try{
  await page.locator('[data-hier-cgt-project]').selectOption(snapshot.projects[1].id);await page.evaluate(()=>window.finish());
  assert.equal(await page.locator('[data-hier-member]').count(),5,'Browsing a second project never discards selected identities');
  if(report)await page.screenshot({path:path.join(report,'cgt-five-shots-synthetic.png')});
+ await page.locator('[data-hier-confirm]').click();
+ assert.equal(await page.evaluate(()=>window.pending),null,'A mismatched project cannot confirm the original draft');
+ assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
+ await page.locator('[data-hier-cgt-project]').selectOption(projectId);await page.evaluate(()=>window.finish());
+ assert.equal(await page.locator('[data-hier-member]').count(),5);checks+=3;
  await page.locator('[data-hier-confirm]').click();
  assert.equal(await page.locator('[data-hier-cancel]').first().isDisabled(),true);
  assert.equal(await page.evaluate(()=>window.host.shot_routing.shots.length),1);
@@ -439,8 +520,8 @@ try{
   'A forged Bash confirmation cannot bypass a pending CGT commit');
  assert.equal(await page.evaluate(()=>window.pending.cgt_project_id),projectId,'Confirmation uses the selected binding project, never the currently browsed project');
  const sentMembers=await page.evaluate(()=>structuredClone(window.pending.hierarchy_request.binding.members));
- const parentValues=[null,'cgt:'+tasks[0].task_id.toLowerCase(),'cgt:'+tasks[1].task_id.toLowerCase(),null,'cgt:'+tasks[3].task_id.toLowerCase()];
- assert.deepEqual(sentMembers.map(row=>row.parent_id),parentValues,'CGT confirmation carries the exact user-selected multi-level tree');
+ const parentValues=[null,null,taskKey(1),taskKey(1),null];
+ assert.deepEqual(sentMembers.map(row=>row.parent_id),parentValues,'03 and 04 are direct children of 02');
  assert.deepEqual(sentMembers.map(row=>row.cgt_identity),tasks.slice(0,5).map(row=>row.identity),'Grouping preserves authenticated CGT IDs');
  assert.deepEqual(sentMembers.map(row=>row.source_name),tasks.slice(0,5).map(row=>row.source_name),'Grouping never edits CGT source names');
  const timedOutRequest=await page.evaluate(()=>{
@@ -477,20 +558,24 @@ try{
  await openShots();await page.evaluate(()=>window.finish());
  assert.equal(await page.locator('[data-hier-cgt-episode]').inputValue(),'e201','Reopening a saved group restores its episode');
  checks++;
- assert.equal(await page.locator('.hier-child').count(),3,'Actual saved multi-level relationships remain visible');
- assert.equal(await page.locator(`[data-hier-remove="${keys[0]}"]`).isDisabled(),true,'A representative with children cannot be detached');
- assert.equal(await page.locator(`[data-hier-remove="${keys[1]}"]`).isDisabled(),true,'A child which also represents descendants cannot silently discard their parent');
+ assert.equal(await page.locator('.hier-child').count(),2);
+ assert.equal(await page.locator('.hier-child:visible').count(),0,'Saved children start collapsed');
+ assert.equal(await page.locator(`[data-hier-remove="${keys[0]}"]`).isEnabled(),true);
+ assert.equal(await page.locator(`[data-hier-remove="${keys[1]}"]`).isDisabled(),true,'A representative with children cannot be detached');
  assert.equal(await page.locator(`[data-hier-remove="${keys[2]}"]`).isEnabled(),true,'A leaf child remains explicitly detachable');
- assert.equal(await page.locator(`[data-hier-parent="${keys[1]}"]`).inputValue(),parentValues[1]);
- assert.equal(await page.locator(`[data-hier-parent="${keys[2]}"]`).inputValue(),parentValues[2]);
- assert.match(await page.locator(`[data-hier-member="${keys[1]}"] b`).innerText(),/하위 · 대표/,'The combined role is visible, not only stored in the hierarchy');checks++;
+ for(const i of [2,3]){
+  assert.equal(await parentSelector(keys[i]).inputValue(),parentValues[i]);
+  assert.equal(await taskButton(i).count(),0,'Reopening still excludes children');
+  assert.equal(await page.locator(`[data-hier-slot] option[value="${sentMembers[i].gp_shot_uuid}"]`).count(),0,'A child slot cannot be reused from the manual slot menu');
+ }
+ assert.doesNotMatch(await page.locator('[data-hier-selected-pane]').textContent(),/하위 · 대표/);checks++;
  const groupedNames=await page.locator('[data-hier-name-preview]').innerText();
- assert.ok(expectedNames.every(name=>groupedNames.includes(name)),'Each parent, including a child/parent, displays only its direct-child execution name');
+ assert.ok(expectedPreview.every(name=>groupedNames.includes(name)),'Saved groups display their representative execution names');
  await assertCompactSelectedRows('Saved CGT parent/child hierarchy');
- if(report)await page.screenshot({path:path.join(report,'cgt-multilevel-reopened-synthetic.png')});
+ if(report)await page.screenshot({path:path.join(report,'cgt-group-reopened-synthetic.png')});
  await page.setViewportSize({width:600,height:850});
  await assertCompactSelectedRows('Narrow saved CGT hierarchy');
- if(report)await page.screenshot({path:path.join(report,'cgt-multilevel-reopened-narrow-synthetic.png')});
+ if(report)await page.screenshot({path:path.join(report,'cgt-group-reopened-narrow-synthetic.png')});
  await page.setViewportSize({width:1250,height:1000});
  await page.locator('[data-hier-manual-name]').fill('Pending Bash target name');
  await page.locator('[data-hier-slot]').selectOption('image_bash');
@@ -500,7 +585,7 @@ try{
  assert.equal(await page.locator('[data-hier-manual-name-field]').isVisible(),false,'Restored Image Bash target retains its matching visibility');
  assert.equal(await page.locator('[data-hier-manual-name]').isDisabled(),true);
  assert.equal(await page.locator('[data-hier-add]').isVisible(),false);checks+=5;
- assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/4개 대표 · 4개 하위/,'An existing root with children may become a child under an unrelated child');
+ assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/2개 대표 · 3개 하위/,'An independent shot may become a child of another representative');
  assert.equal(await page.evaluate(()=>window.commits.length),1,'Changing the draft parent does not commit or contact CGT');
  await page.keyboard.press('Escape');
  assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved,'Viewing and cancelling a grouped save does not rewrite its parent relationships');checks+=5;
@@ -538,7 +623,11 @@ try{
  assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved);checks+=3;
  await page.evaluate(value=>{window.catalog.account_id=value;window.rejected='SHOT_STRUCTURE_CHANGED';},account);
  await openShots();await page.evaluate(()=>window.finish());
- await page.locator(`[data-hier-remove="${keys[2]}"]`).click();await page.locator('[data-hier-confirm]').click();
+ await childrenOf(keys[1]).locator('summary').click();
+ await page.locator(`[data-hier-remove="${keys[2]}"]`).click();
+ assert.ok(await taskButton(2).isEnabled(),'Removing a child returns it to the available CGT list');
+ assert.equal(await taskButton(3).count(),0,'Removing a sibling leaves the other child assigned');
+ await page.locator('[data-hier-confirm]').click();
  await page.evaluate(()=>window.finish());assert.match(await page.locator('[data-hier-message]').innerText(),/샷 구성이 변경/);
  assert.ok(await page.locator('[data-hier-cgt-project]').inputValue());
  assert.equal(await page.locator('[data-hier-member]').count(),4);
@@ -596,7 +685,7 @@ try{
     const visibleRows=[...tasks.querySelectorAll('tbody tr')].filter(row=>{const r=rect(row);return r.top>=clip.top-.5&&r.bottom<=clip.bottom+.5;}).length;
     const taskButtons=[...tasks.querySelectorAll('[data-hier-cgt-add]')].map(button=>({height:button.getBoundingClientRect().height/view.zoom,lines:button.scrollHeight>button.clientHeight+1,whiteSpace:getComputedStyle(button).whiteSpace}));
     if(innerWidth<=700)body.scrollTop+=selected.getBoundingClientRect().top-body.getBoundingClientRect().top;
-    const c=rect(cards),viewport=rect(body),third=cards.querySelectorAll('[data-hier-member]')[2],thirdRect=rect(third);
+    const c=rect(cards),viewport=rect(body),third=cards.querySelectorAll('[data-hier-member]:not(.hier-child)')[2],thirdRect=rect(third);
     const result={root,task_client_height:tasks.clientHeight,task_visible_height:Math.max(0,clip.bottom-clip.top),fully_visible_task_rows:visibleRows,
      third_card_height:third.offsetHeight,third_card_fully_visible:thirdRect.top>=Math.max(c.top,viewport.top)-1&&thirdRect.bottom<=Math.min(c.bottom,viewport.bottom)+1,
      task_buttons:taskButtons};
@@ -675,6 +764,96 @@ try{
  },saved);
  assert.deepEqual(rebased.ids,rebased.expected);assert(rebased.status.every(value=>value==='Work'));
  assert(rebased.rejected);assert(rebased.legacyRejected);checks+=4;
+ // Confirm project changes only through the CGT authority. A pending dialog
+ // owns the original scope until the entire host transaction succeeds.
+ const beginAssignment=async(start,target)=>{
+  const mapping={entity:target.entity,root:'P:/projects/'+target.entity,uid:randomUUID(),can_bind:true};
+  await page.evaluate(({start,target,mapping,catalog})=>{
+   window.openGraph(start);window.catalog=catalog;window.targetProjects={[target.id]:mapping};window.rejected=false;
+  },{start,target,mapping,catalog:snapshot});
+  const before=await page.evaluate(()=>({host:structuredClone(window.host),structure:window.w.hmbShotHierarchyEditStructure(window.host),
+   commits:window.commits.length,writes:window.localWrites.length}));
+  await openShots();await page.evaluate(()=>window.finish());
+  await page.locator('[data-hier-cgt-project]').selectOption(target.id);
+  const discovery=await page.evaluate(()=>structuredClone(window.pending));
+  assert.equal(discovery.cgt_project_id,target.id);
+  assert.equal(discovery.project_identity,before.structure.project_identity);
+  await page.evaluate(()=>window.finish());
+  await page.locator('[data-hier-cgt-episode]').selectOption('e201');
+  assert.doesNotMatch(await dialog.innerText(),/조회만 할 수 있습니다|작업 조회만 가능|본인 배정 작업만 표시/);
+  assert.ok(await page.locator('[data-hier-cgt-status]').isHidden(),'The populated assignment list reserves no footer for static instructions');
+  await page.locator('[data-hier-slot]').selectOption(start.shot_routing.shots[0].shot_uuid);
+  await page.locator('[data-hier-cgt-add]').first().click();
+  assert.equal(await page.locator('[data-hier-member]').count(),1);
+  assert.deepEqual(await page.evaluate(()=>window.host),before.host,'A draft cannot change the live project or slots');
+  checks+=6;
+  return {before,mapping,discovery};
+ };
+ const confirmAssignment=async({before,mapping,discovery})=>{
+  await page.locator('[data-hier-confirm]').click();
+  const req=await page.evaluate(()=>structuredClone(window.pending));
+  assert.equal(req?.operation,'cgt_confirm',await page.locator('[data-hier-message]').innerText());
+  assert.equal(req.project_identity,before.structure.project_identity);
+  assert.deepEqual(req.hierarchy_request.expected_structure,before.structure);
+  assert.equal(req.hierarchy_request.binding.project_identity,mapping.root.toLowerCase());
+  assert.equal(req.cgt_project_id,discovery.cgt_project_id);
+  assert.equal(req.hierarchy_request.binding.cgt_scope.project_id,req.cgt_project_id);
+  assert.equal(req.hierarchy_request.binding.members[0].gp_shot_uuid,before.host.shot_routing.shots[0].shot_uuid);
+  assert.deepEqual(await page.evaluate(()=>window.host),before.host,'No optimistic project change before the host confirms');
+  assert.equal(await page.evaluate(()=>window.localWrites.length),before.writes);
+  checks+=9;
+ };
+ const cancelled=await beginAssignment(noProject,snapshot.project);
+ await page.keyboard.press('Escape');
+ assert.deepEqual(await page.evaluate(()=>window.host),cancelled.before.host);
+ assert.equal(await page.evaluate(()=>window.commits.length),cancelled.before.commits);checks+=2;
+ const changedMapping=await beginAssignment(noProject,snapshot.project);
+ const beforeRefresh=await page.evaluate(()=>window.requests.filter(r=>r.operation==='cgt_confirm').length);
+ await page.locator('[data-hier-cgt-refresh]').click();
+ await page.evaluate(id=>{
+  window.targetProjects[id].root='P:/projects/sw_moved';
+  window.finish();
+ },projectId);
+ await page.locator('[data-hier-confirm]').click();
+ assert.equal(await page.evaluate(()=>window.requests.filter(r=>r.operation==='cgt_confirm').length),beforeRefresh,
+   'A refreshed target cannot silently claim a draft created for another project path');
+ assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
+ assert.deepEqual(await page.evaluate(()=>window.host),changedMapping.before.host);
+ await page.locator('[data-hier-cgt-add]:enabled').first().click();
+ assert.equal(await page.locator('[data-hier-member]').count(),2);
+ await page.locator('[data-hier-confirm]').click();
+ assert.equal(await page.evaluate(()=>window.requests.filter(r=>r.operation==='cgt_confirm').length),beforeRefresh,
+   'Adding another shot after refresh cannot change the first choice of project path');
+ assert.deepEqual(await page.evaluate(()=>window.host),changedMapping.before.host);
+ await page.keyboard.press('Escape');checks+=6;
+ for(const [start,target] of [[noProject,snapshot.project],[initial,snapshot.projects[1]]]){
+  const assignment=await beginAssignment(start,target);
+  const {before,mapping}=assignment;
+  await page.evaluate(({expired,catalog})=>{
+   window.bridgeController.update(window.bridgeProps({...expired,phase:'result',outcome:'ready',
+    state:{...catalog,can_bind:true,target_project_identity:'p:/projects/old'}}));
+  },{expired:cancelled.discovery,catalog:snapshot});
+  if(start===initial){
+   await confirmAssignment(assignment);
+   await page.evaluate(()=>{window.rejected='PROJECT_IN_USE';window.finish();window.rejected=false;});
+   assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
+   assert.deepEqual(await page.evaluate(()=>window.host),before.host,'A rejected switch keeps the original project and bindings');
+   assert.equal(await page.evaluate(()=>window.commits.length),before.commits);
+   assert.equal(await page.locator('[data-hier-member]').count(),1);checks+=4;
+  }
+  await confirmAssignment(assignment);
+  await page.evaluate(()=>window.finish());
+  await dialog.waitFor({state:'detached'});
+  assert.equal(await page.evaluate(()=>window.commits.length),before.commits+1);
+  assert.equal(await page.evaluate(()=>window.localWrites.length),before.writes);
+  const mounted=await page.evaluate(()=>document.querySelector('#widget').__hmbImageAssetLatestState);
+  assert.equal(mounted.project_root.toLowerCase(),mapping.root.toLowerCase());
+  assert.equal(mounted.project_id,mapping.entity);
+  assert.equal(mounted.shot_hierarchy.project_identity,mapping.root.toLowerCase());
+  assert.equal(mounted.shot_hierarchy.cgt_scope.project_id,target.id);
+  assert.equal(mounted.shot_routing.shots[0].shot_uuid,before.host.shot_routing.shots[0].shot_uuid);checks+=7;
+ }
+ await page.evaluate(()=>{window.targetProjects={};});
  // Actual English rendering uses fixed local copy, including an empty result.
  const englishState=await page.evaluate(()=>({...window.host,language:'en'}));
  await page.evaluate(value=>{window.openGraph(value);window.catalog={status:'SOURCE_SCHEMA',tasks:[]};},englishState);
@@ -684,7 +863,7 @@ try{
  await page.evaluate(value=>{window.catalog={...value,tasks:[]};window.finish();},snapshot);
  assert.match(await page.locator('[data-hier-cgt-status]').innerText(),/No AI_Shot tasks are assigned/);
  const englishDiagnostics=await page.evaluate(()=>['TRUST_CHANGED','INVALID_ORIGIN','READ_SCOPE_REJECTED','OWNERSHIP_CHANGED','INVALID_BINDING',
-  'ACCESS_DENIED','RATE_LIMITED','SERVER_UNAVAILABLE','CONNECTION_FAILED','REQUEST_REJECTED']
+  'ACCESS_DENIED','RATE_LIMITED','SERVER_UNAVAILABLE','CONNECTION_FAILED','REQUEST_REJECTED','PICKER_READ_BUSY']
   .map(status=>window.w.hmbCgtStatusMessage(status,'en')));
  assert(englishDiagnostics.every(value=>value.length>12&&!value.includes('could not be checked')));
  assert(!await page.evaluate(()=>window.w.hmbCgtStatusMessage('secret-provider-body','en').includes('secret-provider-body')));checks+=13;
@@ -696,4 +875,4 @@ try{
  authorityReplyCount=authorityReplies.length;assert.deepEqual(externalRequests,[],'Only the private fixture origin can receive browser requests');checks+=3;
  assert.deepEqual(errors,[]);
 }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}
-console.log(JSON.stringify({status:'PASS',checks,synthetic_cgt_tasks:tasks.length,independent_slots:5,user_driven_multilevel_grouping:true,episode_filter:true,real_product_widgets:true,readonly_authority_replies:authorityReplyCount,external_requests:externalRequests.length,live_cgt_requests:0,cgt_writes:0,paid_requests:0}));
+console.log(JSON.stringify({status:'PASS',checks,synthetic_cgt_tasks:tasks.length,independent_slots:5,user_driven_single_level_grouping:true,episode_filter:true,real_product_widgets:true,readonly_authority_replies:authorityReplyCount,external_requests:externalRequests.length,live_cgt_requests:0,cgt_writes:0,paid_requests:0}));

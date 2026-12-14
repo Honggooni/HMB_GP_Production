@@ -93,7 +93,7 @@ def cgt_fixture(root, project_id):
             parent_id=None, selection_order=index, cgt_task_id=task, artist="Fixture Artist", status="InProgress",
             cgt_identity=dict(entity_id=str(uuid4()), task_id=task, pipeline_id=pipeline)))
     members[1]["parent_id"] = members[0]["member_id"]
-    members[2]["parent_id"] = members[1]["member_id"]  # A child also owns its own group.
+    members[2]["parent_id"] = members[0]["member_id"]
     members[4]["parent_id"] = members[3]["member_id"]
     binding = dict(schema=routing.SHOT_HIERARCHY_SCHEMA, version=2, binding_id=str(uuid4()), revision=1,
         project_identity=routing.hierarchy_project_key(state), channel_uuid=state["shot_routing"]["channel_uuid"],
@@ -312,13 +312,31 @@ def check_picker_read_intent():
     first.update(name="Shot 1", name_is_custom=False, selected_source_uids=[])
     assert first["shot_uuid"] == slots[0]
     reads = []
+    rebindings = []
+    busy = {str(uuid4())}  # A different channel must not lock this one.
 
     def picker(name, *, deleted=False):
+        def dispatch(channel_uuid, shot_uuids, *, rebind_shot_uuids=()):
+            reads.append((name, channel_uuid, tuple(shot_uuids)))
+            if rebind_shot_uuids:
+                rebindings.append(tuple(rebind_shot_uuids))
         return SimpleNamespace(
             name=name, _hmb_node_deleted=deleted,
-            _hmb_auto_read_named_shots=lambda channel_uuid, shot_uuids:
-                reads.append((name, channel_uuid, tuple(shot_uuids))),
+            _hmb_picker_read_busy=lambda current: deleted or current in busy,
+            _hmb_auto_read_named_shots=dispatch,
         )
+
+    def locked(action):
+        previous = node._hmb_last_accepted_widget_state
+        busy.add(channel)
+        try:
+            action()
+        except module._PickerReadBusy:
+            assert previous == node._hmb_last_accepted_widget_state
+        else:
+            raise AssertionError("Shot edit was admitted while the Picker was reading")
+        finally:
+            busy.remove(channel)
 
     def finish(token=None, code="ready"):
         identity = token or node._hmb_reserved_shot_catalog_identity
@@ -374,14 +392,37 @@ def check_picker_read_intent():
         node._hmb_cgt_ready = (2, request, "superwings12", dict(reply, account_id=str(uuid4())))
         node._consume_cgt_result()
         assert responses[-1]["outcome"] == "rejected" and not node._current_state()["shot_hierarchy"]
-        node._hmb_cgt_ready = (2, request, "superwings12", reply)
+        # A forged CGT request cannot designate a child as another shot's
+        # representative, on initial submission or at the final commit.
+        nested = copy.deepcopy(request)
+        rows = nested["hierarchy_request"]["binding"]["members"]
+        rows[2]["parent_id"] = rows[1]["member_id"]
+        node._request_cgt_read(nested)
+        assert responses[-1]["state"]["status"] == "SHOT_STRUCTURE_CHANGED"
+        count = len(responses)
+        node._hmb_cgt_ready = (node._hmb_cgt_generation, nested, "superwings12", reply)
+        node._consume_cgt_result()
+        assert len(responses) == count + 1 and responses[-1]["outcome"] == "rejected"
+        assert not reads and not node._current_state()["shot_hierarchy"]
+        # Block an initial confirmation and a previously started request whose
+        # reply arrives after a READ has begun, without touching CGT.
+        busy.add(channel)
+        node._request_cgt_read(request)
+        assert responses[-1]["state"]["status"] == "PICKER_READ_BUSY"
+        node._hmb_cgt_ready = (node._hmb_cgt_generation, request, "superwings12", reply)
+        count = len(responses)
+        node._consume_cgt_result()
+        assert len(responses) == count + 1 and responses[-1]["state"]["status"] == "PICKER_READ_BUSY"
+        assert not reads and not node._current_state()["shot_hierarchy"]
+        busy.remove(channel)
+        node._hmb_cgt_ready = (node._hmb_cgt_generation, request, "superwings12", reply)
         node._consume_cgt_result()
         assert responses[-1]["outcome"] == "committed", responses[-1]
         finish("stale")
         assert not reads
         complete = finish()
         finish(complete)
-        # Slots 2, 3 and 5 are children. Slot 2 has its own child but is still a sub-cut.
+        # Slots 2 and 3 are siblings under 1. Slot 5 belongs to 4.
         assert reads == [("picker", channel, (slots[0], slots[3]))], reads
 
         # Reopening an already named catalog or changing tabs must be silent.
@@ -393,6 +434,23 @@ def check_picker_read_intent():
         finish()
         switched = copy.deepcopy(saved["shot_routing"])
         switched["active_shot_uuid"] = slots[2]
+        locked(lambda: edit(shot_routing=switched))
+        switched_full = dict(saved, shot_routing=switched, picker_read_busy=False)
+        locked(lambda: node.set_parameter_value(module.WIDGET_STATE_PARAMETER,
+                                                json.dumps(switched_full), skip_before_value_set=True))
+        before = node._hmb_last_accepted_widget_state
+        views = []
+        with patch.object(routing, "publish_source_widget_view", side_effect=lambda n, p, wire: views.append(json.loads(wire))):
+            busy.add(channel)
+            node._publish_source_status_if_changed(saved)
+            node._publish_source_status_if_changed(saved)
+            node._assert_picker_shots_preserved(saved, dict(saved, selected_folder_path="unrelated"))
+            busy.remove(channel)
+            node._publish_source_status_if_changed(saved)
+        assert [v["picker_read_busy"] for v in views] == [True, False]
+        assert views[1]["picker_read_revision"] > views[0]["picker_read_revision"]
+        assert all(v["picker_read_busy"] == v["document"]["picker_read_busy"] for v in views)
+        assert node._hmb_last_accepted_widget_state == before and "picker_read_busy" not in json.loads(before)
         edit(shot_routing=switched)
         finish()
         assert not reads
@@ -402,10 +460,23 @@ def check_picker_read_intent():
         renamed["shots"][0].update(name="e205s109c001__", name_is_custom=True,
                                    revision=renamed["shots"][0]["revision"] + 1)
         renamed["generation"] += 1
+        locked(lambda: edit(shot_routing=renamed))
         edit(shot_routing=renamed)
         assert not reads
         finish()
         assert reads == [("picker", channel, (slots[0],))], reads
+        assert not rebindings  # First naming preserves a preselected manual scene.
+
+        for label, must_rebind in (("e205_s109c001", False), ("e206s004c001__", True),
+                                   ("e206s005c001__", True), ("unassigned", True)):
+            rebindings.clear()
+            renamed["shots"][0]["name"] = label
+            renamed["shots"][0]["revision"] += 1
+            renamed["generation"] += 1
+            edit(shot_routing=renamed)
+            finish()
+            assert rebindings == ([(slots[0],)] if must_rebind else []), (label, rebindings)
+        rebindings.clear()
 
         # A workflow restored between a rename and the router callback must
         # not inherit a pending Auto READ, even if the saved names are identical.
@@ -435,9 +506,11 @@ def check_picker_read_intent():
             edit(shot_hierarchy_request=dict(command, binding=manual, expected_binding_revision=revision,
                 expected_generation=state["shot_routing"]["generation"]))
 
+        locked(commit_manual)
         commit_manual()
         finish()
         assert reads == [("picker", channel, (slots[0],))], reads
+        assert rebindings == [(slots[0],)]
         reads.clear()
         child.update(source_name="e201s012c004__", canonical_name="e201s012c004__")
         commit_manual()
@@ -449,6 +522,23 @@ def check_picker_read_intent():
         node._reconcile_hmb_shot_routing()
         finish()
         assert not reads
+
+        # Reassign a manually named existing slot through CGT. Only the first
+        # slot has a previous source, even though both roots can be read.
+        retarget = copy.deepcopy(initial)
+        retarget["shot_routing"]["shots"][0].update(name="e201s099c001__", name_is_custom=True)
+        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(retarget), initial_setup=True)
+        finish()
+        rebindings.clear()
+        live = node._current_state()
+        request.update(runtime_instance_id=node._thumbnail_runtime_id(live),
+                       hierarchy_request=dict(command, expected_generation=live["shot_routing"]["generation"]))
+        node._hmb_cgt_ready = (node._hmb_cgt_generation, request, "superwings12", reply)
+        node._consume_cgt_result()
+        assert responses[-1]["outcome"] == "committed"
+        finish()
+        assert reads == [("picker", channel, (slots[0], slots[3]))]
+        assert rebindings == [(slots[0],)]
 
 
 check_picker_read_intent()
