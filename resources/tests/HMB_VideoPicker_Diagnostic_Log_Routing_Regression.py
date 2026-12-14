@@ -29,8 +29,11 @@ def diagnostic_node(scene):
     """
     node = object.__new__(picker.HMBVideoPickerLibrary)
     node._hmb_state_write_lock = threading.RLock()
-    # This fixture deliberately skips __init__; mirror its empty live READ
-    # receipt store while preserving the real publication/diagnostic methods.
+    # Mirror the idle reader initialized by the SDK constructor. Keep the
+    # real publication and diagnostic methods active in this fixture.
+    node._hmb_node_deleted = False
+    node._hmb_named_read_count = 0
+    node._hmb_read_queue_running = False
     node._hmb_read_requests = {}
     node._hmb_runtime_instance_id = "diagnostic-regression"
     node._hmb_picker_publisher_uuid = str(uuid.uuid4())
