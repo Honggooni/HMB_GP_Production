@@ -704,7 +704,17 @@ class KlingGenerationMixin:
             } else "none"
             self._set_generation_status(status, generation_id=generation_id, preview_action=action)
 
+        # Keep the immutable, submitted inputs across a same-session refresh
+        # (provider timeout or MOV save failure). Never serialize the payload
+        # with the node, or reconstruct it from subsequently edited controls.
         source_inputs = {}
+        scope = checkpoint.get("report")
+        if not refresh:
+            self._hmb_kling_input_capture = (dict(scope), source_inputs) if scope else None
+        elif scope and scope.get("report_session"):
+            held = getattr(self, "_hmb_kling_input_capture", None)
+            if held and held[0] == scope and generation_id in held[1]:
+                source_inputs = held[1]
         outputs = native.parameter_output_values if native is not None else {}
         completion_error = ""
         provider_failure: dict[str, Any] = {}
@@ -790,11 +800,13 @@ class KlingGenerationMixin:
                 try:
                     reported = await self._run_blocking_generation_stage(
                         self._enqueue_local_kling_report, checkpoint, generation_id, saved,
-                        source_inputs.pop(generation_id, None),
+                        source_inputs.get(generation_id),
                     )
                 except Exception as exc:
                     logger.warning("Kling publication scheduling failed (%s).", type(exc).__name__)
                     reported = False
+            if reported is not False:
+                source_inputs.clear()
             if self._runtime_node_is_live(require_registered=True):
                 details = f"Kling 영상을 저장했습니다. {saved.name}"
                 if reported is False:
@@ -809,6 +821,7 @@ class KlingGenerationMixin:
         native_status = str(provider_failure.get("status") or outputs.get("generation_status") or "").lower()
         reason = outputs.get("result_details") or (native.get_parameter_value("result_details") if native else "")
         if native_status in KLING_4_TERMINAL_FAILURES:
+            source_inputs.clear()
             checkpoint.pop("save_failure", None)
             checkpoint.pop("pending_delivery", None)
             status = "cancelled" if native_status == "cancelled" else "failed"

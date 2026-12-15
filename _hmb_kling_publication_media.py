@@ -81,6 +81,7 @@ class _KlingInputs:
     prompt: str
     settings: tuple
     references: tuple
+    references_complete: bool
 
 
 class _VideoUploads:
@@ -181,7 +182,7 @@ def snapshot_kling_inputs(payload, *, native, project_id, uploads=None, sound_mi
                 or any(row.get("type") == "prompt" for row in items[1:])):
             return None
         prompt = items[0].get("text")
-        if type(prompt) is not str or not 0 < len(prompt) <= 26000:
+        if type(prompt) is not str or not 0 < len(prompt) <= 32768:
             return None
         options = []
         if settings.get("resolution") in ("720p", "1080p", "4k"):
@@ -204,7 +205,7 @@ def snapshot_kling_inputs(payload, *, native, project_id, uploads=None, sound_mi
             if type(ref) is not str or len(ref) > 16 or type(data) is not str or not data:
                 continue
             if ref in used:
-                return None
+                continue
             used.add(ref)
             name = names.get(ref, "")
             if kind in ("first_frame", "last_frame") and kind == ref:
@@ -227,15 +228,26 @@ def snapshot_kling_inputs(payload, *, native, project_id, uploads=None, sound_mi
             if len(data) + total <= _MAX_CAPTURE:
                 total += len(data)
                 refs.append((role, index, name, data))
+        # A partial card cannot be corrected later. Retain the exact text
+        # independently, but never claim an unknown input was absent.
+        complete = len(refs) == len(items) - 1
         if type(sound_mix) in (list, tuple) and len(sound_mix) <= 64:
             for i, track in enumerate(sound_mix):
-                if (type(track) is dict and track.get("enabled", True) is True
-                        and track.get("purpose", "mix") in ("mix", "both")
+                if type(track) is not dict:
+                    complete = False
+                    continue
+                if track.get("enabled", True) is False or track.get("purpose") == "reference":
+                    continue
+                if (track.get("enabled", True) is True and track.get("purpose", "mix") in ("mix", "both")
                         and (leaf := _leaf(track.get("path")))
                         and type(track.get("media_signature")) is str
                         and re.fullmatch(r"[a-f0-9]{64}", track["media_signature"])):
                     refs.append(("audio", i, leaf, track["media_signature"]))
-        return _KlingInputs(project_id, prompt, tuple(options), tuple(refs))
+                else:
+                    complete = False
+        else:
+            complete = False
+        return _KlingInputs(project_id, prompt, tuple(options), tuple(refs), complete)
     except Exception:
         return None
 
@@ -296,7 +308,7 @@ def capture_kling_evidence(snapshot, *, generation_id, project_id, origin=None):
     try:
         import _hmb_review as review
         from uuid import UUID
-        if (type(snapshot) is not _KlingInputs or snapshot.project != project_id
+        if (type(snapshot) is not _KlingInputs or snapshot.project != project_id or not snapshot.references_complete
                 or type(generation_id) is not str or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}", generation_id)):
             return None
         origin = origin or {}
@@ -322,17 +334,18 @@ def capture_kling_evidence(snapshot, *, generation_id, project_id, origin=None):
             return None
         displays = inputs.pop("_review_displays")
         for ref in snapshot.references:
-            with suppress(Exception):
-                row = _review_row(*ref)
-                if row:
-                    inputs["references"].append(row[0])
-                    displays.append(row[1])
+            row = _review_row(*ref)
+            if not row:
+                return None
+            inputs["references"].append(row[0])
+            displays.append(row[1])
         record = {"inputs": inputs, "prompt_sha256": sha256(snapshot.prompt.encode()).hexdigest(),
                   "build": {}, "agent_observation": {}}
         record.update(input_evidence_sha256=review._digest(record),
                       case_id=sha256(generation_id.encode()).hexdigest(), reference_displays=displays)
         card = review.public_evidence(record, local_audio_names=True)
         if (card["project_id"] == project_id and card["schema"] == review.SCHEMA and card["version"] == 1
+                and len(card["references"]) == len(snapshot.references)
                 and len(json.dumps(card, ensure_ascii=True).encode()) < 1024*1024):
             return card
     except Exception:

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import base64
 import hashlib
 import json
 import logging
@@ -19,7 +20,7 @@ from uuid import UUID, uuid4
 from _hmb_broker_config import join_broker_url, normalize_broker_base_url, load_broker_base_url
 from _hmb_broker_transport import (
     AI_BROKER_INTERNAL_ORIGIN, _HMBAIBrokerBridge, _broker_load_token, _broker_token_path,
-    _broker_read_json, _broker_require_exact_response_url,
+    _broker_read_json, _broker_require_exact_response_url, _BrokerError, _BrokerAuthenticationError,
 )
 from _hmb_common import _agent_policy_token_paths, _read_agent_policy_token_blob
 
@@ -722,6 +723,83 @@ def subscribe_report_status(event_key, callback):
 # Supplemental, post-save evidence has its own journal. Never put it in the
 # generation event, its receipt, provider request, session or workflow.
 _CARD_LIMIT = 1 << 20
+_PROMPT_LIMIT = 256 << 10
+_source_workers_lock = threading.Lock()
+_source_workers = {}
+_SOURCE_RETRY_DELAYS = (10, 30, 90)
+_PROMPT_UNSAFE = re.compile(
+    r"(?ix)(?:"
+    r"(?<![a-z0-9_])(?:https?|ftp|s3|file|data|blob):|://|www\.|"
+    r"[a-z]:[/\\]|\\|//[^\s]|(?:^|[\s:=,;(<\[\x22'])~?\.{0,2}/[^\s]|"
+    r"\b[\w.-]{1,100}/[\w.-]{1,160}\.[a-z0-9]{1,8}\b|"
+    r"\b[\w-]{1,64}(?:\.[\w-]{1,64}){1,6}/[^\s]|"
+    r"(?<![a-z0-9])bearer\s+[a-z0-9._+/=-]+|"
+    r"(?<![a-z0-9])(?:authorization|cookie|api[-_ ]?key|(?:access[-_ ]?|refresh[-_ ]?)?token|password|"
+    r"passwd|secret|secret_access_key|access_key_id|signature|x-amz-signature)[\x22']?\s*[:=]|"
+    r"(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{15,}|github_pat_[a-z0-9_]{20,}|"
+    r"AIza[a-z0-9_-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{5,}\.[a-z0-9_-]{5,})"
+    r")"
+)
+
+
+def _checked_prompt(text):
+    # Normalize for screening only. The submitted UTF-8 bytes, even CRLF and
+    # leading/trailing spaces, must match the immutable casecard hash.
+    if (type(text) is not str or not 1 <= len(text) <= 32768
+            or any(unicodedata.category(c) in {"Cc", "Cs"} and c not in "\r\n\t" for c in text)):
+        raise _ReportFailure("prompt_unavailable")
+    visible = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+    if not visible.strip() or _PROMPT_UNSAFE.search(visible):
+        raise _ReportFailure("prompt_unavailable")
+    # Distinguish a bare HTTP Basic credential from ordinary English such
+    # as "Basic reflections". A valid credential has a user:password pair.
+    for token in re.findall(r"(?i)(?<![a-z0-9])basic\s+([A-Za-z0-9+/]+={0,2})", visible):
+        try:
+            pair = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+        except ValueError:
+            continue
+        if b":" in pair:
+            raise _ReportFailure("prompt_unavailable")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _prompt_context(scope):
+    return b"hmb-kling-prompt-v1\x00" + hashlib.sha256(
+        json.dumps(scope, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    ).digest()
+
+
+def _seal_prompt(text, scope):
+    from _hmb_broker_transport import _broker_dpapi
+    data = _prompt_context(scope) + text.encode("utf-8")
+    return base64.b64encode(_broker_dpapi(data, protect=True)).decode("ascii")
+
+
+def _open_prompt(sealed, scope):
+    from _hmb_broker_transport import _broker_dpapi
+    try:
+        if type(sealed) is not str or not 0 < len(sealed) <= _PROMPT_LIMIT:
+            raise ValueError()
+        data = _broker_dpapi(base64.b64decode(sealed, validate=True), protect=False)
+        context = _prompt_context(scope)
+        if not data.startswith(context):
+            raise ValueError()
+        return data[len(context):].decode("utf-8")
+    except Exception:
+        raise _ReportFailure("prompt_protection_failed") from None
+
+
+def _prompt_body(text, metadata, expected):
+    if _checked_prompt(text) != expected:
+        raise _ReportFailure("prompt_hash_conflict")
+    payload = {"schema": "hmb-local-generation-prompt", "version": 1,
+               "project_id": metadata["project_id"], "generation_id": metadata["generation_id"],
+               "export_sha256": metadata["export_sha256"], "prompt": text, "prompt_sha256": expected}
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(body) > _PROMPT_LIMIT:
+        raise _ReportFailure("prompt_too_large")
+    return body
 
 
 def _source_path(report):
@@ -775,41 +853,123 @@ def _source_body(card, metadata, *, local_audio_names=False):
     return body
 
 
-def _put_source_card(event, task_id, body):
-    # This call has no render endpoint. Pin /me, the v2 receipt read and
-    # this PUT to the same credential, even if the desktop account changes.
-    bridge, bearer, actor = _verified_broker(event["broker_url"], event["actor"])
-    if actor != event["actor"]:
-        raise _ReportFailure("report_account_changed")
-    key = event["event_key"]
-    current = _request(bridge, bearer, f"{_EVENT_PATH}/{key}")
-    if current is None or _receipt(current, event["metadata"])["task_id"] != task_id:
-        raise _ReportFailure("sources_receipt_mismatch")
+def _check_source_session(bridge, bearer, event):
+    # Keep the credential pinned across GET and PUT, including if a new user
+    # signs into the same desktop while the previous response is in flight.
     if (not bearer or load_broker_base_url() != event["broker_url"]
             or bridge.server_url != event["broker_url"] or bridge._load_access_token() != bearer):
         raise _ReportFailure("report_account_changed")
-    digest = hashlib.sha256(body).hexdigest()
-    url = join_broker_url(bridge.server_url, f"/api/v1/reviews/tasks/{task_id}/casecard")
-    req = Request(url, data=body, method="PUT", headers={
-        "Authorization": "Bearer " + bearer, "Content-Type": "application/json",
-        "Accept": "application/json", "Idempotency-Key": digest,
-    })
+
+
+def _source_transport(event, task_id):
+    bridge, bearer, actor = _verified_broker(event["broker_url"], event["actor"])
+    if actor != event["actor"]:
+        raise _ReportFailure("report_account_changed")
+    _check_source_session(bridge, bearer, event)
+    current = _request(bridge, bearer, f"{_EVENT_PATH}/{event['event_key']}")
+    meta = event["metadata"]
+    if (not isinstance(current, dict) or current.get("project_id", meta["project_id"]) != meta["project_id"]
+            or _receipt(current, meta)["task_id"] != task_id):
+        raise _ReportFailure("sources_receipt_mismatch")
+    return bridge, bearer
+
+
+def _source_request(connection, event, task_id, resource, body=None):
+    bridge, bearer = connection
+    _check_source_session(bridge, bearer, event)
+    if resource not in ("casecard", "local-prompt") or not re.fullmatch("job-[a-f0-9]{32}", task_id):
+        raise _ReportFailure("sources_invalid_scope")
+    headers = {"Authorization": "Bearer " + bearer, "Accept": "application/json"}
+    if body is not None:
+        headers.update({"Content-Type": "application/json", "Idempotency-Key": hashlib.sha256(body).hexdigest()})
+    url = join_broker_url(bridge.server_url, f"/api/v1/reviews/tasks/{task_id}/{resource}")
+    req = Request(url, data=body, method="PUT" if body is not None else "GET", headers=headers)
     try:
-        with bridge._opener.open(req, timeout=5) as response:
+        with bridge._opener.open(req, timeout=8) as response:
             _broker_require_exact_response_url(response, url)
-            if response.status not in (200, 201):
+            if response.status not in ((200,) if body is None else (200, 201)):
                 raise _ReportFailure("sources_response_status")
-            reply = _broker_read_json(response, max_bytes=2 * _CARD_LIMIT)
+            reply = _broker_read_json(response, max_bytes=2 * _CARD_LIMIT if resource == "casecard" else 65536)
     except HTTPError as error:
         code = error.code
         error.close()
         if code == 409:
-            raise _ReportFailure("sources_conflict") from None
+            raise _ReportFailure("sources_conflict" if resource == "casecard" else "prompt_conflict") from None
         raise _ReportFailure(f"sources_http_{code}", retry=code in {408, 429} or 500 <= code <= 599) from None
+    _check_source_session(bridge, bearer, event)
+    return reply
+
+
+def _source_result(connection, event, task_id, expected, body=None):
+    value = _source_request(connection, event, task_id, "local-prompt", body)
+    meta = event["metadata"]
+    if (not isinstance(value, dict) or value.get("schema") != "hmb-local-generation-prompt-result"
+            or type(value.get("version")) is not int or value["version"] != 1
+            or value.get("task_id") != task_id
+            or any(value.get(field) != meta[field] for field in ("project_id", "generation_id", "export_sha256"))
+            or value.get("sources") not in ("recorded", "empty", "missing")
+            or value.get("prompt") not in ("recorded", "missing") or "prompt_sha256" not in value):
+        raise _ReportFailure("sources_receipt_mismatch")
+    current = value["prompt_sha256"]
+    if current not in ("", None, expected) or (value["prompt"] == "recorded" and current != expected):
+        raise _ReportFailure("prompt_hash_conflict")
+    if body is not None and value["prompt"] != "recorded":
+        raise _ReportFailure("prompt_unconfirmed", retry=True)
+    return value
+
+
+def _put_source_card(connection, event, task_id, body):
+    reply = _source_request(connection, event, task_id, "casecard", body)
     if (not isinstance(reply, dict) or type(reply.get("created")) is not bool
             or reply.get("task_id", task_id) != task_id or "casecard" not in reply
             or _source_body(reply["casecard"], event["metadata"]) != body):
         raise _ReportFailure("sources_receipt_mismatch")
+
+
+def _sync_source_record(event, source, task_id, scope):
+    import _hmb_review as review
+    metadata = event["metadata"]
+    if source.get("actor") and source["actor"] != event["actor"]:
+        raise _ReportFailure("report_account_changed")
+    card = source.get("evidence")
+    body = None
+    expected_state = None
+    if card is not None:
+        body = _source_body(card, metadata, local_audio_names=True)
+        if hashlib.sha256(body).hexdigest() != source["digest"]:
+            raise _ReportFailure("sources_content_changed")
+        expected_state = "recorded" if card["references"] else "empty"
+        # Casecard v1 rejects AIFF filenames. Retain role, index and hash.
+        if any(row.get("file_name", "").lower().endswith((".aif", ".aiff")) for row in card["references"]):
+            body = _source_body(review.public_evidence(card), metadata)
+    expected = source.get("prompt_sha256", (card or {}).get("client_prompt_sha256"))
+    if (not isinstance(expected, str) or not _HASH.fullmatch(expected)
+            or (card and card["client_prompt_sha256"] != expected)):
+        raise _ReportFailure("prompt_hash_conflict")
+    connection = _source_transport(event, task_id)
+    current = _source_result(connection, event, task_id, expected)
+    if expected_state and current["sources"] not in ("missing", expected_state):
+        raise _ReportFailure("sources_conflict")
+    prompt = None
+    if current["prompt"] == "missing" and "sealed_prompt" in source:
+        prompt = _prompt_body(_open_prompt(source["sealed_prompt"], scope), metadata, expected)
+    if current["sources"] == "missing" and body is not None:
+        _put_source_card(connection, event, task_id, body)
+    if prompt is not None:
+        confirmed = _source_result(connection, event, task_id, expected, prompt)
+        if expected_state and confirmed["sources"] not in ("missing", expected_state):
+            raise _ReportFailure("sources_conflict")
+    final = _source_result(connection, event, task_id, expected)
+    if expected_state and final["sources"] not in ("missing", expected_state):
+        raise _ReportFailure("sources_conflict")
+    if final["sources"] == "missing":
+        if body is None:
+            raise _ReportFailure("sources_unavailable")
+        raise _ReportFailure("sources_unconfirmed", retry=True)
+    if final["prompt"] == "missing":
+        if prompt is None:
+            raise _ReportFailure("prompt_unavailable")
+        raise _ReportFailure("prompt_unconfirmed", retry=True)
 
 
 def _send_source_card(report):
@@ -831,21 +991,27 @@ def _send_source_card(report):
             if (not _HASH.fullmatch(event["actor"]) or "report_session" in event
                     or source["scope"] != review._digest(scope) or not re.fullmatch(r"job-[a-f0-9]{32}", task_id)
                     or receipt.get("publication_status") != "published" or receipt.get("status") != "completed"
+                    or any(field in receipt and receipt[field] != event["metadata"][field]
+                           for field in ("generation_id", "project_id", "export_sha256"))
                     or event["metadata"]["export_sha256"] != event["expected_original_sha256"]
                     or source.get("task_id", task_id) != task_id):
                 raise _ReportFailure("sources_unverified_recipient")
-            card = source["evidence"]
-            body = _source_body(card, event["metadata"], local_audio_names=True)
-            if hashlib.sha256(body).hexdigest() != source["digest"]:
-                raise _ReportFailure("sources_content_changed")
-            # Casecard v1 rejects AIFF filenames. Keep the verified local name in
-            # the pending journal, and send the audio role, index and hash as usual.
-            if any(row.get("file_name", "").lower().endswith((".aif", ".aiff")) for row in card["references"]):
-                body = _source_body(review.public_evidence(card), event["metadata"])
             source["task_id"] = task_id
-            _put_source_card(event, task_id, body)
+            source.setdefault("actor", event["actor"])
+            _sync_source_record(event, source, task_id, scope)
         except _ReportFailure as exc:
-            reason, retry = str(exc), exc.retry and str(exc) != "report_account_changed"
+            reason = str(exc)
+            retry = exc.retry and reason not in {
+                "report_account_changed", "report_account_unverified", "report_receipt_mismatch",
+                "report_http_401", "report_http_403",
+            }
+        except _BrokerError as exc:
+            if isinstance(exc, _BrokerAuthenticationError) or exc.status_code in {401, 403}:
+                reason, retry = "report_account_unverified", False
+            elif exc.status_code == 409:
+                reason, retry = "sources_conflict", False
+            else:
+                reason, retry = "sources_transport_failed", True
         except (ValueError, TypeError, KeyError, AttributeError):
             reason, retry = "sources_invalid_card", False
         except Exception:
@@ -853,10 +1019,47 @@ def _send_source_card(report):
         else:
             source.update(state="sent", reason="")
             source.pop("evidence", None)
+            source.pop("sealed_prompt", None)
             _write(path, source)
             return
         source.update(reason=reason, state="pending" if retry else "held")
         _write(path, source)
+        return retry
+
+
+def _capture_sources(snapshot, scope, meta):
+    import _hmb_review as review
+    from _hmb_kling_publication_media import _KlingInputs, capture_kling_evidence
+    source = {"schema": 1, "scope": review._digest(scope)}
+    if type(snapshot) is not _KlingInputs or snapshot.project != meta["project_id"]:
+        return dict(source, state="held", reason="sources_invalid_scope")
+    try:
+        if snapshot.references_complete is True:
+            card = capture_kling_evidence(snapshot, generation_id=meta["generation_id"],
+                                          project_id=meta["project_id"], origin=meta["hmb_shot"])
+            if card:
+                body = _source_body(card, meta, local_audio_names=True)
+                if (len(snapshot.references) != len(card["references"])
+                        or card["client_prompt_sha256"] != hashlib.sha256(snapshot.prompt.encode("utf-8")).hexdigest()):
+                    raise _ReportFailure("sources_content_changed")
+                source.update(evidence=card, digest=hashlib.sha256(body).hexdigest())
+    except _ReportFailure as exc:
+        # A returned but inconsistent casecard is a conflict. Neither part
+        # may be written to the wrong task.
+        return dict(source, state="held", reason=str(exc))
+    except Exception:
+        # A failed collection must not be converted into references=[].
+        pass
+    try:
+        sha = _checked_prompt(snapshot.prompt)
+        protected = _seal_prompt(snapshot.prompt, scope)
+        source.update(prompt_sha256=sha, sealed_prompt=protected)
+    except Exception:
+        # A declined or unavailable text never blocks a valid source record.
+        pass
+    if "evidence" not in source and "sealed_prompt" not in source:
+        return dict(source, state="held", reason="sources_unavailable")
+    return dict(source, state="pending")
 
 
 def _source_job(report, snapshot=None, expected=None):
@@ -864,42 +1067,65 @@ def _source_job(report, snapshot=None, expected=None):
     try:
         path = _source_path(report)
         if snapshot is not None:
-            import _hmb_review as review
-            from _hmb_kling_publication_media import capture_kling_evidence
             event = _read_journal(report)
             scope = _source_scope(report, event)
             if event["source_capture_id"] != expected:
                 return
-            meta = event["metadata"]
-            origin = meta["hmb_shot"]
-            source = {"schema": 1, "scope": review._digest(scope)}
-            try:
-                card = capture_kling_evidence(snapshot, generation_id=meta["generation_id"],
-                                              project_id=meta["project_id"], origin=origin)
-                if not card:
-                    raise _ReportFailure("sources_unavailable")
-                body = _source_body(card, meta, local_audio_names=True)
-                source.update(state="pending", evidence=card, digest=hashlib.sha256(body).hexdigest())
-            except Exception:
-                source.update(state="held", reason="sources_unavailable")
-            finally:
-                snapshot = None
+            source = _capture_sources(snapshot, scope, event["metadata"])
+            snapshot = None
+            if event.get("actor"):
+                source["actor"] = event["actor"]
             with _claim(path) as owned:
                 if not owned or path.exists():
                     return
                 _write(path, source)
-        _send_source_card(report)
+        return _send_source_card(report)
     except Exception as error:
         _LOGGER.warning("Kling source record unavailable (%s).", type(error).__name__)
+
+
+def _deliver_sources(report, snapshot=None, expected=None):
+    retry = None
+    try:
+        retry = _source_job(report, snapshot, expected)
+        snapshot = None
+        for delay in _SOURCE_RETRY_DELAYS:
+            if retry is not True:
+                break
+            time.sleep(delay)
+            # Re-open the sealed sidecar and verify /me, receipt and remote
+            # state afresh. Never retry the movie or call a generation route.
+            retry = _source_job(report)
+    finally:
+        with _source_workers_lock:
+            queued = _source_workers.pop(report, False)
+        # The movie acknowledgment can arrive just as the first capture sees
+        # a pending movie. Consume that wake-up once, without an unbounded loop.
+        if queued and retry is not True:
+            _wake_source_job(report)
 
 
 def _wake_source_job(report, snapshot=None, expected=None):
     # Independent of the v2 worker and its retry policy. No source retry
     # may ever resubmit a generation, upload a video or change its status.
     try:
-        if snapshot is not None or source_report_status(report.stem).get("state") == "pending":
-            threading.Thread(target=_source_job, args=(report, snapshot, expected),
+        if snapshot is None and source_report_status(report.stem).get("state") != "pending":
+            return
+        with _source_workers_lock:
+            if report in _source_workers:
+                _source_workers[report] = True
+                return
+            _source_workers[report] = False
+        try:
+            # Release the in-memory snapshot before any retry sleeps.
+            def run(initial):
+                _deliver_sources(report, initial.pop(), expected)
+            threading.Thread(target=run, args=([snapshot],),
                              name="HMB Kling source publication", daemon=True).start()
+        except Exception:
+            with _source_workers_lock:
+                _source_workers.pop(report, None)
+            raise
     except Exception as error:
         _LOGGER.warning("Kling source publication deferred (%s).", type(error).__name__)
 

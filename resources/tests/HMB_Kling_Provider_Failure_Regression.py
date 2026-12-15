@@ -316,6 +316,55 @@ class KlingFailureTests(unittest.TestCase):
             self.run_stock(run)
             self.assert_terminal(400, "cancelled" if status == "CANCELLED" else "failed")
 
+    def _recover_publication(self, *, change_session=False, timeout=False):
+        node, native = self.node, self.native
+        scope = {"project_id": "superwings12", "report_session": "b" * 32}
+        node._pin_local_kling_report = lambda cp, *_: cp.update(report=dict(scope))
+        node._enqueue_local_kling_report = Mock(return_value=True)
+        native.get_parameter_value = {"model_name": "kling-4.0"}.get
+        native._reference_image_inputs = lambda: []
+        native._submit_generation = AsyncMock(return_value=JOB)
+        payload = {"settings": {}, "contents": [{"type": "prompt", "text": "Original final text"}]}
+
+        async def complete():
+            native.parameter_output_values.update(generation_id=JOB, generation_status="COMPLETED", video_url=self.raw)
+            native._execution_succeeded = True
+            self.raw.write_bytes(b"existing provider result")
+
+        async def run(*_, **__):
+            await native._submit_generation(payload, {}, "kling-4.0")
+            if timeout:
+                native.parameter_output_values.update(generation_id=JOB, generation_status="timed_out")
+                self.raw.unlink()
+            else:
+                await complete()
+
+        self.run_stock(run)
+        node._enqueue_local_kling_report.assert_not_called()
+        cp = self.values[target.KLING_4_CHECKPOINT]
+        self.assertNotIn("Original final text", str(cp))
+        payload["contents"][0]["text"] = "New unrelated edit"
+        if change_session:
+            cp["report"]["report_session"] = "c" * 32
+        native._refresh_async = complete
+        node._publish_delivery_mov = AsyncMock(return_value=(
+            SimpleNamespace(resolve=lambda: str(self.saved), name=self.saved.name, location=str(self.saved)), "a" * 64))
+        asyncio.run(node._process_local_kling(refresh=True))
+        native._submit_generation.assert_awaited_once()
+        self.assertEqual(self.values[target.KLING_4_CHECKPOINT]["status"], "succeeded")
+        node._enqueue_local_kling_report.assert_called_once()
+        return node._enqueue_local_kling_report.call_args.args[-1]
+
+    def test_mov_recovery_keeps_original_submitted_text(self):
+        self.assertEqual(self._recover_publication().prompt, "Original final text")
+        self.assertFalse(self.node._hmb_kling_input_capture[1])
+
+    def test_timeout_recovery_keeps_original_submitted_text(self):
+        self.assertEqual(self._recover_publication(timeout=True).prompt, "Original final text")
+
+    def test_recovery_cannot_borrow_another_report_session(self):
+        self.assertIsNone(self._recover_publication(change_session=True))
+
     def test_actual_save_failure_keeps_same_job_and_hdr_mov_recovery(self):
         async def run(*_, **__):
             self.native.parameter_output_values.update(generation_id=JOB, generation_status="COMPLETED", video_url=self.raw)
