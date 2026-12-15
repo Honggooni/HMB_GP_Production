@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 spec = importlib.util.spec_from_file_location("migration_context_fixture",
     ROOT / "resources/tests/HMB_Workflow_Consolidation_Host_Regression.py")
 base = importlib.util.module_from_spec(spec)
@@ -29,7 +29,7 @@ def context_identity(manager):
         return ((manager.get_current_workflow_id(), manager.get_current_workflow_name(),
             id(manager.get_current_flow()) if manager.has_current_flow() else None,
             id(manager.get_current_node()) if manager.has_current_node() else None,
-            id(manager.get_current_element()) if manager.has_current_element() else None),)
+            id(manager.get_current_element()) if hasattr(manager, "element") and manager.has_current_element() else None),)
     return tuple((id(workflow), workflow._name,
         tuple((id(flow), id(flow._flow), tuple((id(node), id(node.node),
             tuple(id(element) for element in node._element_stack))
@@ -44,6 +44,16 @@ async def exercise(engine, directory):
     original_structure = migration._structural_request
     calls, structures, observer_samples = [], [], []
     caller = {}
+    # New SDKs bind a workflow, flow and node without a separate element scope.
+    has_element = hasattr(engine.context_manager, "element")
+    nested_mode = "nested_other_flow_node_element" if has_element else "nested_other_flow_node"
+
+    def assert_nested_caller(manager):
+        assert manager.get_current_flow() is caller["flow"]
+        assert manager.get_current_node() is caller["node"]
+        assert manager.get_current_node().get_parameter_by_name("prompt") is caller["element"]
+        if has_element:
+            assert manager.get_current_element() is caller["element"]
 
     def observed_structure(host, flow, request, expected):
         before = context_identity(host.context_manager)
@@ -64,8 +74,9 @@ async def exercise(engine, directory):
                 override_parent_flow_name=created.flow_name, set_as_new_context=False))
             caller["node"] = host.node_manager.get_node_by_name(made.node_name)
             caller["element"] = caller["node"].get_parameter_by_name("prompt")
+            assert caller["element"] is not None
         before = context_identity(manager)
-        mode = ("empty_flow" if hasattr(manager, "_workflow_stack") else "native_current_flow") if len(calls) % 2 == 0 else "nested_other_flow_node_element"
+        mode = ("empty_flow" if hasattr(manager, "_workflow_stack") else "native_current_flow") if len(calls) % 2 == 0 else nested_mode
         record = {"mode": mode}
         async def run_current_context():
             expected = context_identity(manager)
@@ -92,6 +103,7 @@ async def exercise(engine, directory):
         # This official nested Workflow scope has no Flow or Node, while the
         # real caller's entire Workflow/Flow/Node/element stack stays below it.
         if mode == "native_current_flow":
+            assert manager.has_current_flow()
             return await run_current_context()
         scope = manager.workflow(manager.get_current_workflow_name()) if hasattr(manager, "_workflow_stack") else nullcontext()
         with scope:
@@ -104,16 +116,14 @@ async def exercise(engine, directory):
                     assert manager.get_current_workflow_name() == before[-1][1]
                     # Workflow scope itself restores the original stack below.
             else:
-                with manager.flow(flow=caller["flow"]), manager.node(node=caller["node"]), manager.element(caller["element"]):
-                    assert manager.get_current_flow() is caller["flow"]
-                    assert manager.get_current_node() is caller["node"]
-                    assert manager.get_current_element() is caller["element"]
+                with manager.flow(flow=caller["flow"]), manager.node(node=caller["node"]), ExitStack() as nested:
+                    if has_element:
+                        nested.enter_context(manager.element(caller["element"]))
+                    assert_nested_caller(manager)
                     try:
                         return await run_current_context()
                     finally:
-                        assert manager.get_current_flow() is caller["flow"]
-                        assert manager.get_current_node() is caller["node"]
-                        assert manager.get_current_element() is caller["element"]
+                        assert_nested_caller(manager)
 
     # Outer wrapper checks after the temporary Workflow itself has popped.
     async def checked_call(host, flow_name, **kwargs):
@@ -128,7 +138,7 @@ async def exercise(engine, directory):
         await base.canonical_case(engine, directory)
     assert observer_samples and len(calls) >= 8
     expected_base_mode = "empty_flow" if hasattr(engine.context_manager, "_workflow_stack") else "native_current_flow"
-    assert {row["mode"] for row in calls} == {expected_base_mode, "nested_other_flow_node_element"}
+    assert {row["mode"] for row in calls} == {expected_base_mode, nested_mode}
     assert sum(row.get("rollback") == "verified" for row in calls) >= 3
     assert {"SerializeFlowToCommandsRequest", "SerializeNodeToCommandsRequest", "DeleteNodeRequest",
         "DeserializeNodeFromCommandsRequest", "SetParameterValueRequest"}.issubset(structures)
@@ -160,8 +170,9 @@ def main():
             stack.enter_context(mock.patch.object(agents.HMBAgentLibrary, "process", base.no_execution))
             stack.enter_context(mock.patch.object(generators.HMBSeedanceGeneration, "_process_generation", base.no_execution))
             logging.disable(logging.CRITICAL)
+            from hmb_host_workflow import run_in_fixture_workflow
             with engine_scope() as engine:
-                asyncio.run(exercise(engine, temporary))
+                asyncio.run(run_in_fixture_workflow(engine, "CanonicalLegacyFive", exercise, temporary))
             assert not base.NETWORK and not base.EXECUTED
     print("HMB_WORKFLOW_MIGRATION_CONTEXT_HOST=PASS (actual SDK; no provider or live graph calls)")
 

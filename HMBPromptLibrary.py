@@ -4881,12 +4881,37 @@ _SOUND_SHOT_INTERVAL = re.compile(
     r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:초\s*부터|(?:초\s*)?[~～−–—-])\s*"
     r"(\d+(?:\.\d+)?)\s*초(?:\s*까지)?"
 )
-_SOUND_DIRECTION_SEGMENTS = re.compile(
-    r'“[^”]*”|‘[^’]*’|"[^"\r\n]*"|[^\r\n.!?。！？“‘"]+|[.!?。！？]+(?=\s|$)|.',
-    re.DOTALL,
-)
 _SOUND_QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|"[^"\r\n]*"')
 _SOUND_SOURCE_CLOCK = re.compile(r"원음|원본|source\s+(?:time|clock|in|out)", re.IGNORECASE)
+_SOUND_SENTENCE_END = re.compile(r'[\r\n]+|[.!?。！？]+(?=\s|$|[가-힣])')
+
+
+def _sound_direction_chunks(direction):
+    # Keep indices into the original text. Dialogue can contain punctuation and time codes.
+    masked = _SOUND_QUOTED_TEXT.sub(lambda hit: " " * len(hit.group()), direction)
+    start = 0
+    for boundary in _SOUND_SENTENCE_END.finditer(masked):
+        end = boundary.end()
+        yield from _sound_timed_clauses(direction[start:end], masked[start:end])
+        start = end
+    if start < len(direction):
+        yield from _sound_timed_clauses(direction[start:], masked[start:])
+
+
+def _sound_timed_clauses(text, masked):
+    # Only split independent timed instructions. Lists of times, alternatives and
+    # source-clock notes do not identify separate shot directions.
+    spans = list(_SOUND_SHOT_INTERVAL.finditer(masked))
+    if len(spans) > 1 and not _SOUND_SOURCE_CLOCK.search(masked):
+        parts = list(re.finditer(r"[^,，]*[,，]|[^,，]+$", masked))
+        if len(parts) == len(spans) and all(
+                part.start() <= span.start() and span.end() <= part.end()
+                and re.search(r"\w", masked[span.end():part.end()])
+                for part, span in zip(parts, spans)):
+            for part in parts:
+                yield text[part.start():part.end()], part.group()
+            return
+    yield text, masked
 
 
 def _bind_timed_sound_directions(record):
@@ -4895,19 +4920,9 @@ def _bind_timed_sound_directions(record):
     ranges = record.get("ranges")
     if not direction or not ranges:
         return
-    chunks = []
-    begin = 0
-    for part in _SOUND_DIRECTION_SEGMENTS.finditer(direction):
-        token = part.group()
-        if token.startswith(("\r", "\n")) or (token[0] in ".!?。！？" and
-                (part.end() == len(direction) or direction[part.end()].isspace())):
-            chunks.append(direction[begin:part.end()])
-            begin = part.end()
-    chunks.append(direction[begin:])
     remaining = []
     assigned = False
-    for chunk in chunks:
-        unquoted = _SOUND_QUOTED_TEXT.sub(" ", chunk)
+    for chunk, unquoted in _sound_direction_chunks(direction):
         intervals = _SOUND_SHOT_INTERVAL.findall(unquoted)
         if len(intervals) != 1 or _SOUND_SOURCE_CLOCK.search(unquoted):
             remaining.append(chunk)
@@ -5072,6 +5087,84 @@ def _prompt_audio_sub_type(row: Dict[str, Any]) -> str:
     if subtype in _PROMPT_AUDIO_SUB_TYPES:
         return subtype
     return "Ignore" if row.get("enabled") is False else "Apply"
+
+
+def _sound_concat_controls(state, tracks):
+    """Project the selected Shot's authored controls onto one contiguous WAV."""
+    def conflict(detail):
+        raise _hmb_sound.SoundError("SOUND_CONCAT_PROMPT_CONFLICT", f"Prompt에서 {detail} 원본 음원은 유지됩니다.")
+
+    overlays = [state["sound_overlays"].get(track["instance_id"], {}) for track in tracks]
+    rows = [{**track, **overlay} for track, overlay in zip(tracks, overlays)]
+    common = state.get("sound_prompt", state.get("sound_direction", ""))
+    if common and "prompt" in min(rows, key=lambda row: row["instance_id"]):
+        conflict("공통 음원 지시와 개별 지시를 정리한 뒤 연결하세요.")
+    # Numbered cues still refer to the old set of sources/ranges. Never let
+    # the ordinary Prompt refresh silently apply them to a different clip.
+    directions = [common, *(row.get("prompt", "") for row in rows),
+                  *(clip.get("prompt", "") for row in rows for clip in row.get("ranges", []))]
+    if any(_SOUND_RANGE_CUE.fullmatch(line.strip()) or re.search(r"@(?:audio|sound|mix)\d+", line, re.I)
+           for direction in directions for line in direction.splitlines()):
+        conflict("음원 번호와 구간 번호를 지정한 지시를 먼저 확인하세요.")
+    if not any(overlays) and not any(row.get("ranges") or "prompt" in row for row in rows):
+        return None
+
+    controls = {}
+    clips, transcripts = [], []
+    offset = 0.0
+    use_ranges = False
+    for raw, overlay, row in zip(tracks, overlays, rows):
+        if _prompt_audio_sub_type(row) != "Apply" or row["loop"] or any(overlay.get("pending_range_speaker_bindings", [])):
+            conflict("모든 음원을 적용으로 설정하고 반복 및 미완성 화자 구간을 확인하세요.")
+        shared = {key: row[key] for key in ("role", "purpose", "target", "lipsync")}
+        # The WAV already incorporates each Sound Library gain. Only a common
+        # additional gain can be represented by a single resulting track.
+        shared["gain_db"] = round(row["gain_db"] - raw["gain_db"], 9)
+        if (controls and shared != controls) or not -60 <= shared["gain_db"] <= 12:
+            conflict("음원 유형, 출력, 대상, 립싱크와 추가 음량을 동일하게 설정하세요.")
+        controls = shared
+        if row["transcript"] and not (row.get("prompt") == "" and "transcript" not in overlay):
+            transcripts.append(row["transcript"])
+        begin = raw["in_seconds"]
+        end = raw["out_seconds"] if raw["out_seconds"] is not None else raw["duration_seconds"]
+        # The decoder may remove compressed-stream padding. Rebase the source
+        # clock using the measured PCM length while retaining authored Shot time.
+        duration = raw.get("_concat_duration_seconds", end - begin)
+        range_mode = _sound_range_mode(overlay, row)
+        reset_timing = overlay.get("range_enabled") is False or row.get("ranges") == []
+        if reset_timing:
+            row.update(start_seconds=0, in_seconds=0, out_seconds=None, ranges=[])
+        ranges = row.get("ranges")
+        for item in ranges or [row]:
+            bindings = _authored_sound_bindings(item) if ranges or not range_mode else []
+            placed = bool(ranges) or ("start_seconds" in overlay and not reset_timing)
+            start = item["start_seconds"] if placed else offset
+            left = item["in_seconds"] - begin
+            right = item["out_seconds"] if item["out_seconds"] is not None else raw["duration_seconds"]
+            right = duration if right == end else right - begin
+            if not 0 <= left < right <= duration + 1e-6:
+                conflict("음원 사용 구간이 연결할 원본 범위 안에 있는지 확인하세요.")
+            clip = {"in_seconds": offset + left, "out_seconds": offset + min(duration, right), "start_seconds": start}
+            if bindings:
+                clip["speaker_bindings"] = copy.deepcopy(bindings)
+            prompts = [row["prompt"]] if "prompt" in row else []
+            if ranges and "prompt" in item:
+                prompts.append(item["prompt"])
+            if prompts:
+                clip["prompt"] = "\n".join(prompts)
+                if len(clip["prompt"]) > 20000:
+                    conflict("합칠 구간 지시를 20,000자 이내로 줄이세요.")
+            use_ranges |= bool(bindings or prompts or ranges or left or right != duration or start != offset)
+            clips.append(clip)
+        offset += duration
+    controls["transcript"] = "\n".join(transcripts)
+    if len(controls["transcript"]) > 20000:
+        conflict("합칠 대사를 20,000자 이내로 줄이세요.")
+    if use_ranges:
+        if controls["target"]:
+            conflict("구간별 화자와 기존 문자 대상을 함께 사용할 수 없습니다. 화자를 구간별로 지정하세요.")
+        controls["ranges"] = _hmb_sound.normalize_sound_ranges(clips, offset)
+    return controls
 
 
 def _normalize_sound_overlays(value: Any) -> Dict[str, Any]:
@@ -10104,8 +10197,9 @@ def _surface_2d_instruction(item: Dict[str, Any]) -> str:
         "scene-lighting response, not a detached or independently lit flat sticker. Do not reinterpret "
         "it as a volumetric opening or add recessed oral depth, extruded lips, a bright bevel, a dark "
         "inner shadow or edge highlights, even in close-up or profile. Lighting may follow the existing facial "
-        "surface without creating new mouth geometry. Animate the graphic mouth shapes according to "
-        "the assigned performance and lip-sync authority; do not freeze the mouth or change protected "
+        "surface without creating new mouth geometry. Hold the specified mouth shape throughout each "
+        "explicit mouth hold. At all other times follow the assigned performance and lip-sync authority. "
+        "Preserve protected "
         "motion, timing, or camera. Keep the rest of the character's approved design, geometry, and "
         "materials unchanged. This selection applies only to this character's mouth, not other targets."
     )
@@ -11658,6 +11752,32 @@ class HMBPromptLibrary(DataNode):
         except Exception as exc:
             raise _hmb_sound.SoundError("SOUND_CONNECTION_INVALID", "사운드 라이브러리의 실제 연결과 현재 노드를 확인하세요.") from exc
 
+    def _hmb_preflight_sound_concat(self, source, channel_uuid, shot_uuid, tracks):
+        """Read only this Shot's document. Sound owns the eventual atomic publish."""
+        # Sound can already hold its lock. A concurrent Prompt refresh acquires
+        # these in the opposite order, so never wait on it inside this check.
+        if not self._hmb_sync_lock.acquire(blocking=False):
+            raise _hmb_sound.SoundError("SOUND_PROMPT_BUSY", "Prompt 갱신이 끝난 뒤 음원을 다시 연결하세요.")
+        try:
+            if (self._hmb_node_deleted or self._hmb_manual_rebind_pending()
+                    or self._registered_sound_source() is not source):
+                raise _hmb_sound.SoundError("SOUND_CONNECTION_INVALID", "Prompt와 현재 사운드 라이브러리의 연결을 확인하세요.")
+            scope = (channel_uuid, shot_uuid)
+            if len(tracks) < 2 or any((row["channel_uuid"], row["shot_uuid"]) != scope for row in tracks):
+                raise _hmb_sound.SoundError("SOUND_SHOT_MISMATCH", "동일한 샷에 연결된 음원을 선택하세요.")
+            state = _normalize_state(self._current_state())
+            if (state["shot"]["channel_uuid"], state["shot"]["shot_uuid"]) != scope:
+                if not state.get("multi_shot_enabled"):
+                    return None
+                selected = next((row for row in _verified_prompt_shot_catalog(state)
+                                 if (row["channel_uuid"], row["shot_uuid"]) == scope), None)
+                if selected is None:
+                    return None
+                state = _select_prompt_shot_document(state, selected)
+            return _sound_concat_controls(state, tracks)
+        finally:
+            self._hmb_sync_lock.release()
+
     def _sound_snapshot_for_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
         source = self._registered_sound_source()
         if source is None:
@@ -11710,6 +11830,16 @@ class HMBPromptLibrary(DataNode):
             # Use the shared public formatter; even disabled rows remain
             # editable, while the model-bound formatter skips them below.
             rows = [row for row in snapshot["tracks"] if row["channel_uuid"] == shot["channel_uuid"] and row["shot_uuid"] == shot["shot_uuid"]]
+            # The editor serializes the first 64 overlays. Reserve an entry
+            # for each current row (including a newly joined WAV), evicting
+            # only the minimum number of retired IDs in this document.
+            overflow = len(overlays.keys() | {row["instance_id"] for row in rows}) - _hmb_sound.MAX_TRACKS
+            if overflow > 0:
+                live = {row["instance_id"] for row in snapshot["tracks"]}
+                retired = [key for key in overlays if key not in live]
+                for key in retired[:overflow]:
+                    del overlays[key]
+                state["sound_overlays"] = overlays
             enabled_rows = [row for row in rows if row["enabled"]]
             canonical = _hmb_sound.public_sound_directions(snapshot, channel_uuid=shot["channel_uuid"], shot_uuid=shot["shot_uuid"])
             by_instance = {row["instance_id"]: direction for row, direction in zip(enabled_rows, canonical)}

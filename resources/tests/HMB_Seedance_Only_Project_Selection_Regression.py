@@ -500,6 +500,50 @@ class OnlyProjectSelectionTests(unittest.TestCase):
             bridge.require_generation_project_selection("arbitrary-project-schema")
         self.assertEqual(len(opener.calls), 2)
 
+    def test_only_video_edit_rechecks_timed_out_discovery_without_replaying_creation(self):
+        for occurrence in (1, 2):
+            node = Node(values_for(t.TASK_VIDEO_EDITING))
+            graph = Graph(node)
+            node.select("superwings12")
+            def delayed(document, number):
+                if number == occurrence:
+                    return TimeoutError() if occurrence == 1 else urllib.error.URLError(TimeoutError())
+                return document
+            node.transport.project_transform = delayed
+            with graph.context(), run_boundaries(node, project_id="superwings12"):
+                asyncio.run(node._process_generation_impl())
+            self.assertEqual(node.transport.project_capability_calls, 3)
+            self.assertEqual((node.upload_calls, len(node.bridge.posts), len(node.saved)), (1, 1, 1))
+
+    def test_only_discovery_retry_cannot_switch_accounts(self):
+        opener = OnlyProjectOpener()
+        bridge = authenticated_bridge(opener)
+        def change_account(*_):
+            bridge._load_access_token.return_value = "another-fixture"
+            return TimeoutError()
+        opener.project_transform = change_account
+        with self.assertRaises(t._BrokerAuthenticationError):
+            bridge.require_generation_project_selection(ONLY_PROJECT_SELECTION_SCHEMA)
+        self.assertEqual(opener.project_capability_calls, 1)
+        self.assertFalse(bridge.posts)
+
+    def test_late_project_read_timeout_does_not_leave_an_unsent_task_locked(self):
+        node = Node(values_for(t.TASK_VIDEO_EDITING))
+        graph = Graph(node)
+        node.select("superwings12")
+        node.transport.project_transform = lambda doc, n: TimeoutError() if n in (2, 3) else doc
+        with graph.context(), run_boundaries(node, project_id="superwings12"):
+            with self.assertRaises(t._BrokerUnavailableError):
+                asyncio.run(node._process_generation_impl())
+            self.assertEqual(node.transport.project_capability_calls, 3)
+            self.assertEqual(node.upload_calls, 1)
+            self.assertFalse(node.bridge.posts)
+            self.assertFalse(node.parameter_output_values.get("generation_id"))
+            self.assertFalse(node._generation_recovery_blocks_new_submission())
+            asyncio.run(node._process_generation_impl())
+            self.assertEqual(len(node.bridge.posts), 1)
+            self.assertEqual(len(node.saved), 1)
+
     def test_missing_malformed_or_failed_only_support_never_uploads_or_submits(self):
         def support(document, value, *, missing=False):
             routing = document["project_routing"]
@@ -523,7 +567,8 @@ class OnlyProjectSelectionTests(unittest.TestCase):
                 self.assertEqual(node.upload_calls, 0)
                 self.assertEqual(node.bridge.posts, [])
                 self.assertEqual(node.saved, [])
-                self.assertEqual([call["path"] for call in node.transport.calls], ["/api/v1/maintenance-intake/capabilities", REVIEW_CAPABILITIES_PATH])
+                self.assertEqual([call["path"] for call in node.transport.calls],
+                    ["/api/v1/maintenance-intake/capabilities"] + [REVIEW_CAPABILITIES_PATH] * (2 if index == 4 else 1))
                 if index == 2:
                     node.bridge._clear_access_token.assert_called_once_with()
 

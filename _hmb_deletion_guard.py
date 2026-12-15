@@ -183,7 +183,8 @@ def request_workflow_scope(engine: Any, request: Any, context: Any):
 
 
 @contextmanager
-def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", value: Any = _NOT_PROVIDED):
+def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", value: Any = _NOT_PROVIDED,
+                     parameter_object: Any = None):
     """Reserve a retained HMB flow briefly while a binding state is changed.
 
     Constructors and standalone unit tests have no retained owner and stay
@@ -244,10 +245,23 @@ def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", val
             and permit.get("flow") == flow and engine.node_manager.get_node_by_name(name) is node)
         disconnect = _disconnect_input_reset.get()
         clearing_input = False
+        resetting_row = False
         if (disconnect is not None and disconnect["active"] and disconnect["barrier"] is barrier
                 and disconnect["thread"] == threading.get_ident() and disconnect["target"] is node
                 and operation in {"set_parameter_value", "after_value_set"}):
             clearing_input = parameter == disconnect["port"] and value is disconnect["default"]
+            # The SDK notifies the parent list synchronously inside a child reset.
+            # This is a notification, never permission to write the list or another row.
+            row = disconnect["input"]
+            parent = getattr(row, "parent_container_name", None)
+            if parent and operation == "set_parameter_value" and clearing_input:
+                resetting_row = not disconnect.get("resetting_row")
+            if (parent and operation == "after_value_set" and parameter == parent
+                    and disconnect.get("resetting_row") and parameter_object is not None):
+                clearing_input = (node.get_parameter_by_name(parent) is parameter_object
+                    and node.get_parameter_by_name(row.name) is row
+                    and any(item is row for item in parameter_object.get_child_parameters())
+                    and node.parameter_values.get(row.name, _NOT_PROVIDED) is disconnect["default"])
             # Disconnecting the managed Prompt also clears the Agent's native preview.
             if (type(node).__name__ == "HMBAgentLibrary" and disconnect["port"] == "SHOT_PROMPT_IN"
                     and getattr(node, "_hmb_prompt_preview_syncing", False)):
@@ -261,10 +275,14 @@ def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", val
                 or ((barrier.moving_flows.get(flow, 0) or active_subflow) and not own_group_change)):
             raise RuntimeError("[HMB_DELETE_IN_PROGRESS] 같은 작업의 노드 삭제가 진행 중입니다. 완료 후 다시 시도하세요.")
         barrier._increment(barrier.binding_changes, [flow])
+        if resetting_row:
+            disconnect["resetting_row"] = True
     try:
         yield
     finally:
         with barrier.lock:
+            if resetting_row:
+                disconnect["resetting_row"] = False
             barrier._decrement(barrier.binding_changes, [flow])
 
 
@@ -277,7 +295,7 @@ def hmb_binding_mutation(fn: Any) -> Any:
         first = args[0] if args else kwargs.get("param_name", kwargs.get("parameter"))
         parameter = first if isinstance(first, str) else getattr(first, "name", "")
         value = args[1] if len(args) > 1 else kwargs.get("value", _NOT_PROVIDED)
-        with binding_mutation(node, operation=fn.__name__, parameter=parameter, value=value):
+        with binding_mutation(node, operation=fn.__name__, parameter=parameter, value=value, parameter_object=first):
             return fn(node, *args, **kwargs)
     return wrapped
 
@@ -628,7 +646,7 @@ class _HandlerDeletionBarrier:
                         # The SDK clears the removed wire's input synchronously. Permit its own
                         # default write only; queued callbacks cannot inherit permission after return.
                         permit = dict(active=True, barrier=self, thread=threading.get_ident(), target=target,
-                                      port=param.name, default=param.default_value)
+                                      port=param.name, default=param.default_value, input=param)
                         token = _disconnect_input_reset.set(permit)
                         try:
                             return fn(request, *args, **kwargs)
@@ -998,14 +1016,34 @@ def _library_kind(node: Any) -> str:
 def _library_deletion_busy(node: Any, targets: list[str]) -> bool:
     from _hmb_connection_management import _busy
 
+    # An Only generator owns its local editor, not a shared Shot. Its checked
+    # deletion retires local callbacks without cancelling the provider's job.
+    # Do not use execution_mode here: it also maps *waiting* Shots to Only.
+    generator = _library_kind(node) == "seedance"
+    running = getattr(node, "_hmb_running_edit_shot", None) or {}
+    if (generator and not running.get("shot_uuid")
+            and getattr(node, "_hmb_web_rerender_active_claim", None) is None):
+        routing_mode = getattr(node, "_hmb_seedance_routing_mode", None)
+        if callable(routing_mode) and routing_mode() in {"only", "auto"}:
+            return False
+
     # The host calls cleanup before removing the node. A failed native delete
     # can leave a retired instance on the canvas. Finish its deletion when it
     # is a disconnected Generator and no live operation owns it.
     retired_generator = bool(
         not targets and getattr(node, "_hmb_node_deleted", False)
-        and _library_kind(node) == "seedance"
+        and generator
     )
     return _busy(node, allow_retired=retired_generator)
+
+
+def _confirmed_library_kind(node: Any) -> str:
+    from _hmb_connection_management import is_detached
+
+    # Unlinking a generator switches it to Only. It still needs the same
+    # single confirmation and safe release of its local input connections.
+    kind = _library_kind(node)
+    return kind if kind == "seedance" or (kind and not is_detached(node)) else ""
 
 
 def _library_deletion_plan(engine: Any, node: Any, retained: dict, parents: dict) -> tuple[dict, tuple, dict]:
@@ -1474,8 +1512,7 @@ def guard_request(engine: Any, request: Any) -> Any:
                 return result_type(result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 워크플로 전체 전환은 편집기의 닫기를 사용하세요.")
         if kind == "DeleteNodeRequest":
             retained = _retained_nodes(engine)
-            known = {n: _library_kind(retained[n]) for n in scope
-                     if n in retained and not is_detached(retained[n]) and _library_kind(retained[n])}
+            known = {n: k for n in scope if n in retained and (k := _confirmed_library_kind(retained[n]))}
             fixed = [n for n, k in known.items() if k in _FIXED]
             if fixed:
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다. " + ", ".join(fixed))
@@ -1661,12 +1698,11 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                 plans = {}
                 refusal = ""
                 parents = {name: _parent(current, node) for name, node in retained.items()}
-                from _hmb_connection_management import is_detached
 
                 for name in sorted(hmb):
                     node = retained[name]
-                    kind = _library_kind(node)
-                    if not kind or is_detached(node):
+                    kind = _confirmed_library_kind(node)
+                    if not kind:
                         continue
                     if kind in _FIXED:
                         refusal = "기본 라이브러리 " + name + "는 새로고침만 할 수 있습니다."

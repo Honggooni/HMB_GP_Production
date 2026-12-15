@@ -168,6 +168,55 @@ try {
   assert.ok(expandedFitFrames.length > 0, "The late allocator must still get a settled reconciliation.");
   assert.equal(new Set(expandedFitFrames).size, expandedFitFrames.length,
     "Expanded allocator reconciliation and the shared fit scheduler must not measure twice in one frame.");
+  const coldLog = await page.evaluate(async (value) => {
+    const lines = Array.from({ length: 60 }, (_, i) => "Render log entry " + i).join("\n");
+    const data = { ...value, activity_log_text: lines, state_writer: "python" };
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.mountPicker(data, true);
+    const host = document.getElementById("widget");
+    const log = host.querySelector("#activity-log-view");
+    const rewrites = observer.takeRecords().filter(record => record.target === log).length;
+    observer.disconnect();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const atEnd = log.scrollHeight > log.clientHeight && log.scrollHeight - log.clientHeight - log.scrollTop <= 1;
+    // The status notification can coexist with the supplied log entries.
+    const initialRows = [...log.querySelectorAll(".activity-log-message")].map(row => row.textContent)
+      .filter(text => text.startsWith("Render log entry ")).join("\n") === lines;
+    log.scrollTop = 18;
+    window.controller.update(window.props({ ...data, state_revision: 2, activity_log_text: lines + "\nLatest entry" }));
+    const keptPosition = log.scrollTop === 18 && log.textContent.includes("Latest entry");
+    log.scrollTop = log.scrollHeight;
+    window.controller.update(window.props({ ...data, state_revision: 3, activity_log_text: lines + "\nNext entry\nLast entry" }));
+    const followed = log.textContent.includes("Last entry") && log.scrollHeight - log.clientHeight - log.scrollTop <= 1;
+    return { rewrites, initialRows, atEnd, keptPosition, followed };
+  }, bound);
+  assert.deepEqual(coldLog, { rewrites: 0, initialRows: true, atEnd: true, keptPosition: true, followed: true });
+  const feedback = await page.evaluate(() => {
+    const host = document.getElementById("widget");
+    const controls = document.createElement("div");
+    controls.innerHTML = '<button data-smooth-path="a"></button><button data-visibility-path="a"></button>'
+      + '<button data-clear-color-path="a" data-has-assigned-color="true"></button>'
+      + '<button data-visibility-path="b" data-inherited-hidden="true"></button>';
+    const red = host.querySelector('[data-color="Red"]');
+    const state = { outliner_nodes: [{ name: "a", full_path: "|a" }], selected_color: "Red" };
+    const paint = busy => {
+      widget.hmbApplyPickerPaletteSelectionToDom(host, state, busy);
+      widget.hmbSetPickerVisibilityBusy(controls, busy);
+    };
+    paint(true);
+    const locked = red.disabled && [...controls.children].every(b => b.disabled);
+    const observer = new MutationObserver(() => {});
+    for (const el of [red, controls]) observer.observe(el, { attributes: true, subtree: true });
+    paint(true);
+    const repeated = observer.takeRecords().length;
+    observer.disconnect();
+    paint(false);
+    const restored = !red.disabled && red.classList.contains("active") && red.getAttribute("aria-pressed") === "true"
+      && controls.children[1].getAttribute("aria-disabled") === "false";
+    return { locked, repeated, restored, disabled: [...controls.children].map(b => b.disabled) };
+  });
+  assert.deepEqual(feedback, { locked: true, repeated: 0, restored: true, disabled: [false, false, false, true] });
   await page.evaluate(() => window.controller.cleanup());
   assert.equal(await page.evaluate(() => window.focusListeners.size), 0, "Teardown must remove all window-focus handlers.");
   await page.evaluate(() => { for (let n = 0; n < 5; n++) window.dispatchEvent(new Event("focus")); });

@@ -1359,15 +1359,36 @@ class _HMBAIBrokerBridge:
         )
         if submission and path == "/api/v1/generate/video" and payload and payload.get("draft_job_id"):
             request._hmb_draft_final = True  # Local only, including Stock envelopes.
+        # A slow read of project support must not strand the next render.
+        # Only repeat authenticated, read-only discovery, never media, job or create requests.
+        discovery = (method.upper() == "GET" and not submission and body is None
+                     and path.partition("?")[0] in {
+                         "/api/v1/reviews/capabilities", "/api/v1/maintenance-intake/capabilities",
+                         "/api/v1/generate/video/capabilities", "/api/v1/image-generation/capabilities",
+                     })
+        attempt = 1
         try:
             open_request = self._open_create_request if (submission and method.upper() == "POST"
                                                         and path == "/api/v1/generate/video") else self._opener.open
-            with open_request(request, timeout=timeout) as response:
-                _broker_require_exact_response_url(response, request.full_url)
-                result = _broker_read_json(
-                    response, max_bytes=AI_BROKER_MAX_JSON_BYTES
-                )
-                status_code = int(getattr(response, "status", 200))
+            while True:
+                try:
+                    with open_request(request, timeout=timeout if attempt == 1 else 15) as response:
+                        _broker_require_exact_response_url(response, request.full_url)
+                        result = _broker_read_json(response, max_bytes=AI_BROKER_MAX_JSON_BYTES)
+                        status_code = int(getattr(response, "status", 200))
+                    break
+                except (TimeoutError, urllib.error.URLError) as exc:
+                    if (not discovery or attempt != 1 or not 5 <= timeout <= 15
+                            or isinstance(exc, urllib.error.HTTPError)
+                            or not isinstance(getattr(exc, "reason", exc), TimeoutError)):
+                        raise
+                    _broker_log_transport_error(stage="capability_read", attempt=attempt,
+                                                exc=exc, server_url=self.server_url)
+                    with self._reference_auth_lock:
+                        if (self._load_access_token() != token or self._reference_auth_epoch != reference_auth_epoch
+                                or _broker_config.join_broker_url(self.server_url, path) != request.full_url):
+                            raise _BrokerAuthenticationError("Broker account changed during capability check.") from None
+                    attempt += 1
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
                 with suppress(Exception):
@@ -1459,13 +1480,15 @@ class _HMBAIBrokerBridge:
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
             not_started = getattr(exc, "_hmb_web_submission_not_started", False) is True
             _broker_log_transport_error(
-                stage="broker_web_prepared" if not_started else "broker_submission" if submission else "broker_request",
-                attempt=1,
+                stage="broker_web_prepared" if not_started else "broker_submission" if submission else
+                      "capability_read" if discovery else "broker_request",
+                attempt=attempt,
                 exc=exc,
                 server_url=self.server_url,
             )
             unavailable = _BrokerUnavailableError(
-                "FN AI Broker did not respond.",
+                "FN AI Broker 기능 조회에 응답이 없습니다. 연결 확인 후 같은 노드에서 다시 시도하세요."
+                if discovery else "FN AI Broker did not respond.",
                 submission_outcome_unknown=bool(submission and not not_started),
             )
             if not_started:

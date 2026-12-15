@@ -3360,6 +3360,29 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         expected_stock_draft_source: dict[str, Any] | None = None,
         stock_scope: _VerifiedStockProject | None = None,
     ) -> dict[str, Any]:
+        try:
+            request = self._prepare_seedance_submission(
+                payload, timeout=timeout, queue_only_headers=queue_only_headers,
+                draft_final_identity=draft_final_identity, expected_stock_draft_source=expected_stock_draft_source,
+                stock_scope=stock_scope,
+            )
+        except _BrokerError as exc:
+            # The durable key is saved before the final capability checks. No
+            # create can have started here, even when media is already staged.
+            exc._hmb_seedance_preflight_failed = True
+            raise
+        try:
+            return self._request_json("POST", "/api/v1/generate/video", timeout=timeout, submission=True, **request)
+        except _DraftFinalPreflightError as exc:
+            if payload.get("draft_job_id") or "expected_auth_digest" not in request:
+                raise
+            raise _StockDraftPreflightError("The Broker account changed before Stock Seedance submission.") from exc
+
+    def _prepare_seedance_submission(
+        self, payload: dict[str, Any], *, timeout: float, queue_only_headers: dict[str, str] | None,
+        draft_final_identity: tuple[int, str] | None, expected_stock_draft_source: dict[str, Any] | None,
+        stock_scope: _VerifiedStockProject | None,
+    ) -> dict[str, Any]:
         if stock_scope is not None and (
             stock_scope.bridge is not self or stock_scope.origin != self.server_url
             or hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest() != stock_scope.auth_digest
@@ -3484,10 +3507,9 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                         ) from None
             if output_flags and "seedance_stock_request" not in request_payload:
                 raise _DraftFinalPreflightError("Draft Final output options require the verified company Ark Draft.")
-            return self._request_json("POST", "/api/v1/generate/video", payload=request_payload, timeout=timeout,
-                                      submission=True,
-                                      **({"expected_auth_digest": draft_final_identity[1]} if draft_final_identity else {}),
-                                      idempotency_key=str(request_payload.get("client_request_id") or ""), **queue_kwargs)
+            return {"payload": request_payload, "idempotency_key": str(request_payload.get("client_request_id") or ""),
+                    **({"expected_auth_digest": draft_final_identity[1]} if draft_final_identity else {}),
+                    **queue_kwargs}
         if draft:
             if request_payload.get("quality") != "480p" or request_payload.get("resolution") != "480p":
                 raise _BrokerProtocolError("Draft previews require 480p.")
@@ -3608,22 +3630,10 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             )
         if "seedance_stock_request" in request_payload and task != TASK_REFERENCE_TO_VIDEO:
             prefer_async_draft = False
-        try:
-            return self._request_json(
-                "POST",
-                "/api/v1/generate/video",
-                payload=request_payload,
-                timeout=timeout,
-                submission=True,
-                idempotency_key=client_request_id,
+        return {"payload": request_payload, "idempotency_key": client_request_id,
                 **({"prefer_async_draft": True} if prefer_async_draft and client_request_id else {}),
                 **({"expected_auth_digest": stock_scope.auth_digest} if stock_scope is not None else {}),
-                **queue_kwargs,
-            )
-        except _DraftFinalPreflightError as exc:
-            if stock_scope is None:
-                raise
-            raise _StockDraftPreflightError("The Broker account changed before Stock Seedance submission.") from exc
+                **queue_kwargs}
 
     def is_trusted_broker_url(self, url: str) -> bool:
         raw_url = str(url or "")
@@ -5456,7 +5466,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self.parameter_output_values["generation_id"] = ""
         self.parameter_output_values["generation_status"] = ""
         self.parameter_output_values["provider_response"] = None
-        self._clear_generation_recovery_checkpoint()
+        # Retain the negotiated format for diagnostics, but never a resumable ID
+        # for a capability check that failed before the create transport.
+        self._clear_generation_recovery_checkpoint(keep_format=reason == "seedance_preflight_not_submitted")
         if self._runtime_node_is_live(require_registered=True):
             await self._force_save_generation_recovery_checkpoint(
                 required=False,
@@ -5916,12 +5928,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._sync_render_edit_lock(checkpoint)
         return checkpoint
 
-    def _clear_generation_recovery_checkpoint(self) -> None:
+    def _clear_generation_recovery_checkpoint(self, *, keep_format: bool = False) -> None:
         previous = _seedance_recovery_value(self.get_parameter_value(SEEDANCE_RECOVERY_PARAMETER))
         self.set_parameter_value(
             SEEDANCE_RECOVERY_PARAMETER,
             _seedance_recovery_value({
                 "journal_id": previous["journal_id"] or str(uuid4()),
+                "output_format": previous["output_format"] if keep_format else "",
                 "revision": previous["revision"] + 1,
                 "updated_at_ms": max(int(time.time() * 1000), previous["updated_at_ms"] + 1),
             }),
@@ -5960,7 +5973,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     def _assert_render_setting_editable(self, name: str) -> None:
         locks = _shot_routing.shot_edit_locks(self)
-        if not locks:
+        if not locks or self._hmb_seedance_production_code_mode() == "only":
             return
         identity = self._shot_identity()
         if {key: identity[key] for key in ("channel_uuid", "shot_uuid")} not in locks:
@@ -8107,6 +8120,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     def _hmb_hydrate_sound_source(self, _source: Any) -> None:
         self._hmb_refresh_prompt_sound_audio()
+        if (not self._hmb_node_deleted and self._has_saved_render_authoring()
+                and self._hmb_seedance_production_code_mode() == "only"):
+            self._sync_seedance_shot_widget(emit_change=True)
 
     def _hmb_refresh_prompt_sound_audio(self) -> None:
         """Project the exact current Prompt binding without changing saved controls."""
@@ -8921,13 +8937,20 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _request_model_reset(self, previous_model: str, next_model: str) -> bool:
         if getattr(self, "_hmb_applying_model_reset", False) or previous_model == MODEL_ID_ALIASES[next_model]:
             return False
-        if (self._generation_run_active.is_set() or self._generation_refresh_running
-                or self._hmb_draft_finalize_pending):
-            raise ValueError("현재 작업이 끝난 뒤 모델을 변경하세요.")
-        if self._model_reset_job_unresolved():
-            raise ValueError("진행 중인 생성 작업의 결과가 확정된 뒤 모델을 변경하세요.")
-        if not self._model_reset_has_completed_render():
+        running = (self._generation_run_active.is_set() or self._generation_refresh_running
+                   or self._hmb_draft_finalize_pending)
+        if not running and not self._model_reset_job_unresolved():
+            if not self._model_reset_has_completed_render():
+                return False
+        elif self._hmb_seedance_production_code_mode() == "only":
+            # Editing the next model must not reset a running request or
+            # discard the original provider's recovery ID.
+            self._hmb_model_reset_request = None
             return False
+        elif running:
+            raise ValueError("현재 작업이 끝난 뒤 모델을 변경하세요.")
+        else:
+            raise ValueError("진행 중인 생성 작업의 결과가 확정된 뒤 모델을 변경하세요.")
         previous_name = MODEL_DISPLAY_NAME_BY_ID[previous_model]
         if not self._hmb_model_reset_request or self._hmb_model_reset_request["to_model"] != next_model:
             self._hmb_model_reset_request = {
@@ -11341,7 +11364,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         video_routes = {row["shot_reference"]: row["provider_reference"]
                         for row in params.get("_hmb_analysis_media_bindings") or ()}
         analysis_videos = {row["shot_reference"] for row in params.get("_hmb_analysis_video_references") or ()}
-        ko = record.get("surface_2d_language") == "ko"
+        # Unset Agent languages use the signed policy's Korean default, including old tickets.
+        ko = record.get("surface_2d_language") != "en"
         scopes = []
         for item in selected:
             token = item["image"]
@@ -11374,14 +11398,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return (
                 f"{targets}에 배정된 캐릭터의 해당 구간에서 입에만 적용한다. "
                 "입을 크게 벌려도 얼굴 표면은 매끈하게 이어진다. 입은 얼굴 곡면에 그린 평면 2D 그래픽으로, "
-                "시트의 얇은 윤곽선과 단색 면의 모양만 바꿔 표정과 립싱크를 유지한다. "
+                "시트의 얇은 윤곽선과 단색 면으로만 표현한다. 입 고정 구간은 지시한 입 모양을 유지하고 "
+                "나머지 구간은 배정된 연기와 립싱크를 따른다. "
                 "보이는 치아, 혀, 어두운 안쪽도 같은 면의 그림이다. 클로즈업과 옆모습에서도 "
                 "입의 깊이, 돌출, 테두리 반사광과 안쪽 그림자는 없다. 얼굴의 원근과 조명은 그대로 따른다."
             )
         return (
             f"Apply this only to the mouths of the characters assigned to {targets} during their assigned intervals. "
-            "Keep the curved face smooth and unbroken even with the mouth wide open. Animate a flat 2D drawing "
-            "on the face by reshaping the sheet's thin outline and solid fills in sync with the performance. "
+            "Keep the curved face smooth and unbroken even with the mouth wide open. Use a flat 2D drawing "
+            "on the face with the sheet's thin outline and solid fills. Hold the specified mouth shape "
+            "throughout each explicit mouth hold. Otherwise follow the assigned performance and lip-sync. "
             "Any visible teeth, tongue and dark interior are coplanar ink shapes. Zero recess, extrusion, "
             "rim highlight or inner shadow, even in close-up and profile. Follow the face's perspective and light."
         )
@@ -13275,6 +13301,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                             }
                             media = snapshot.get("media_by_source_uid") or {}
                             values[port]["selected_references"] = {uid: media.get(uid) for uid in selected}
+        elif getattr(self, "_hmb_sound_port_registered", False):
+            # Only receives a direct library wire. Its parameter may still hold
+            # the previous publication when the source notifies us in memory.
+            kling = self._uses_local_kling()
+            if not kling or self.get_parameter_value("kling_audio_source") == "sound_library":
+                source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
+                if source is not None:
+                    sound = source._hmb_only_render_sound_inputs(use_active_shot=kling)
+                    if sound:
+                        values[SHOT_SOUND_INPUT_PARAMETER] = sound
         return _web_rerender_digest(values)
 
     def _matches_render_digest(self, saved: Any, *, draft_action: str | None = None) -> bool:
@@ -14073,15 +14109,120 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         original = self._only_resolved_loader_image(authored)
         return (original, expected) if original == directory / selected.parent.name / selected.name and matches(original) else None
 
+    def _only_snapshot_path(self, params, source: str, origin: dict) -> Path | None:
+        """Keep Picker copies within their original project and representative shot."""
+        from HMBImageAssetLibrary import PRODUCTION_PROJECTS_ROOT, _registered_source_paths, _is_reparse_point
+
+        path, physical = _registered_source_paths(source)
+        project = str(params.get("project_id") or self.get_parameter_value(ONLY_PROJECT_PARAMETER) or "")
+        name = self._production_shot_code({})
+        shot = re.match(r"^(e[0-9]{3})_?(s[0-9]{3}c[0-9]{3,})(?=__|-)", name, re.I)
+        if (not shot or not project or project.casefold() != str(origin.get("project_id")).casefold()
+                or Path(project).name != project or project in (".", "..")):
+            return None
+        code = "".join(shot.groups()) + "__"
+        root = Path(PRODUCTION_PROJECTS_ROOT)
+        folder = root / project / "pipelines" / "shot" / "ai_shot" / code / "image"
+        if (path.name != origin.get("file_name") or physical.name != path.name or not re.fullmatch(
+                re.escape(code) + r"snapshot_(original|mask|depth)_f-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?_[a-f0-9]{12}\.png",
+                path.name, re.I) or physical.parent != resolve_project_drive_path(folder, strict=True)):
+            return None
+        for parent in (folder, *folder.parents):
+            if parent == root:
+                break
+            if _is_reparse_point(parent):
+                return None
+        return physical
+
+    def _only_legacy_gallery_image(self, path: Path, digest: str) -> bool:
+        """An older Loader has no drop metadata. Require the same Flow's exact gallery file."""
+        from griptape_nodes.node_library.library_registry import LibraryRegistry
+
+        flow, nodes = _shot_routing._same_flow_nodes(self)
+        if not flow:
+            return False
+        image_type = LibraryRegistry.get_library("HMB_GP_Production").get_node_class("HMBImageGeneration")
+        for node in nodes:
+            if type(node) is not image_type:
+                continue
+            for entry in node._gallery_history():
+                if entry["name"] != path.name or self._only_resolved_loader_image(entry["path"]) != path:
+                    continue
+                # When still available, the generation receipt also pins the original bytes.
+                records, _ = node._recovery_records()
+                for record in records.values():
+                    for item in record.get("saved_images", ()):
+                        if item["path"] == entry["path"]:
+                            return item["sha256"] == digest
+                return True
+        return False
+
+    def _only_canvas_image(self, params, slot, source, *, frame=None) -> tuple[str, str] | None:
+        """Verify an actual HMB Loader edge without admitting unrelated local files or Shot inputs."""
+        if params.get("_hmb_generation_mode") != "only" or getattr(self, "_web_owner", None) is not None:
+            return None
+        try:
+            task = params.get(TASK_PARAMETER)
+            if frame is not None:
+                if task != TASK_FIRST_LAST_FRAME or frame not in ("first_frame", "last_frame"):
+                    return None
+                child = frame
+            else:
+                if slot < 1 or TASK_INPUT_MODES.get(task) != INPUT_MODE_MULTIMODAL_REFERENCES:
+                    return None
+                children = self.get_parameter_by_name("reference_images").get_child_parameters()
+                child = [c.name for c in children if self._has_reference_value(self.get_parameter_value(c.name))][slot-1]
+            edges = [edge for edge in self._connected_hmb_image_loaders(task) if edge[0] == child]
+            if len(edges) != 1:
+                return None
+            from HMBImageLoader import IMAGE_LOADER_SOURCE
+            from _hmb_node_controls import GENERATED_IMAGE_ORIGIN, PICKER_SNAPSHOT_ORIGIN
+
+            _, _, loader, port = edges[0]
+            metadata = loader.metadata or {}
+            state = loader.canvas_source_state()
+            if (state[1] not in ("ready", "preview_unavailable") or loader.canvas_catalog_reference() is not None
+                    or self._hmb_seedance_execution_mode() != "only"):
+                return None
+            if PICKER_SNAPSHOT_ORIGIN in metadata:
+                origin = metadata[PICKER_SNAPSHOT_ORIGIN]
+                if GENERATED_IMAGE_ORIGIN in metadata or not isinstance(origin, dict):
+                    return None
+                physical = self._only_snapshot_path(params, source, origin)
+            else:
+                origin = metadata.get(GENERATED_IMAGE_ORIGIN)
+                if GENERATED_IMAGE_ORIGIN in metadata and not isinstance(origin, dict):
+                    return None
+                physical = self._only_resolved_loader_image(source)
+            authored = loader.get_parameter_value(IMAGE_LOADER_SOURCE)
+            if physical is None or self._only_resolved_loader_image(authored) != physical:
+                return None
+            self._check_reference_image_size(physical.stat().st_size)
+            digest = _local_reference_file_identity(str(physical))["content_sha256"]
+            if origin is None:
+                if not self._only_legacy_gallery_image(physical, digest):
+                    return None
+            elif origin.get("file_name") != physical.name or origin.get("sha256") != digest:
+                return None
+            if (loader.canvas_source_state() != state
+                    or self._exact_incoming_source(child, port, required=False) is not loader
+                    or any(str(self._coerce_reference_value(value)) != source for value in (
+                        self.get_parameter_value(child), loader.parameter_output_values.get("path"),
+                        loader.parameter_output_values.get("IMAGE_OUT")))):
+                return None
+            return str(physical), digest
+        except (AttributeError, FileLoadError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+
     def _only_load_image_path(self, params: dict[str, Any], slot: int, source: str, *,
                               recover_missing: bool = False, frame: str | None = None) -> tuple[str, str] | None:
-        """Read a tethered Standard Load Image file from either output in Only mode."""
+        """Verify a tethered Standard or HMB image loader in Only mode."""
         # Portable sibling recovery belongs to explicit Path wires. An Image
         # wire must identify a live file or use the registered recovery path.
         ports = ("path",) if recover_missing else ("path", "image")
         binding = self._only_reference_image_loader(params, slot, source, ports=ports, frame=frame)
         if binding is None:
-            return None
+            return None if recover_missing else self._only_canvas_image(params, slot, source, frame=frame)
         child_name, port, loader, _ = binding
 
         def loader_references(field: str) -> tuple[str, ...]:
@@ -14622,11 +14763,20 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return tuple((slot, edge, loader, port, loader.canvas_source_state()[0])
                          for slot, edge, loader, port in self._connected_hmb_image_loaders(TASK_REFERENCE_TO_VIDEO))
 
+        def only_inputs() -> str:
+            return _web_rerender_digest({
+                key: self.get_parameter_value(key)
+                for key in _RENDER_AUTHORING_FIELDS | {"output_file", "last_frame_file"}
+            })
+
+        only_before_wait = ""
         while True:
             if selection is not None:
                 if self.is_cancellation_requested or not self._runtime_node_is_live(require_registered=True):
                     raise asyncio.CancelledError()
                 self._assert_imageasset_project_selection(selection)
+                if only_before_wait and only_before_wait != only_inputs():
+                    raise ValueError("소스 준비 중 Only 입력이 변경되었습니다. 변경된 설정으로 다시 실행하세요. 요청은 전송되지 않았습니다.")
                 if (shot != shot_key() or route != self.get_parameter_value("local_video_upload_service")
                         or (shot[1] and (picker is not picker_source() or canvas_loaders != canvas_sources()))):
                     raise _shot_routing._HMBSourcePreparationError("SOURCE_SHOT_IDENTITY_MISMATCH")
@@ -14645,6 +14795,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     if shot[1]:
                         picker = picker_source()
                         canvas_loaders = canvas_sources()
+                    else:
+                        # The callback may close over the previous parameters.
+                        # Never associate their result with newly edited inputs.
+                        only_before_wait = only_inputs()
                     self._publish_generation_preview("source_preparing", generation_id="")
             await asyncio.sleep(min(remaining, delay))
             delay = min(0.5, delay * 2)
@@ -18739,6 +18893,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         """Submit and poll Seedance exclusively through the FN AI Broker."""
         if not self._runtime_node_is_live(require_registered=True):
             return
+        initial_model = self.get_parameter_value("model_id")
         requested_resume_id = str(
             self.get_parameter_value("resume_generation_id") or ""
         ).strip()
@@ -18762,6 +18917,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._begin_generation_preview()
         self._set_generation_status("resolving_inputs", generation_id="")
         params = self._get_parameters()
+        if self.get_parameter_value("model_id") != initial_model:
+            raise ValueError("준비 중 모델이 변경되었습니다. 요청이 전송되지 않았습니다.")
+        output_before_connect = self.get_parameter_value("output_file")
         self._hmb_project_selection_guard = None
         draft_action = params.get("draft_action", DRAFT_ACTION_OFF)
         self._hmb_active_draft_action = draft_action
@@ -19021,6 +19179,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if type(recovery_before_run.get("return_last_frame")) is bool:
                 params["return_last_frame"] = recovery_before_run["return_last_frame"]
         else:
+            if prevalidated_destination is None and self.get_parameter_value("output_file") != output_before_connect:
+                raise ValueError("준비 중 저장 경로가 변경되었습니다. 새 설정으로 다시 실행하세요. 요청은 전송되지 않았습니다.")
             destination = (prevalidated_destination if prevalidated_destination is not None else
                            self._build_generation_output_destination(draft=draft_action != DRAFT_ACTION_OFF))
         draft_client_request_id = ""
@@ -19298,7 +19458,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     exc.submission_outcome_unknown = True
                 if isinstance(exc, _CloudReferenceCheckError):
                     exc.with_sources(cloud_display_sources)
-                if getattr(exc, "_hmb_web_submission_not_started", False) is True:
+                if (getattr(exc, "_hmb_seedance_preflight_failed", False) is True
+                        and exc.status_code is None and not exc.submission_outcome_unknown):
+                    await self._discard_unsent_generation_checkpoint(reason="seedance_preflight_not_submitted")
+                    self._set_generation_status("failed", generation_id="", preview_action="none")
+                elif getattr(exc, "_hmb_web_submission_not_started", False) is True:
                     # The web prepared handshake failed before the normal
                     # create transport. Its provisional key is not a task.
                     await self._discard_unsent_generation_checkpoint(
@@ -19978,6 +20142,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         kling = self._uses_local_kling()
         if not kling and not self._selected_model_is_seedance():
             self._set_status_results(was_successful=False, result_details=UNSUPPORTED_VIDEO_RENDERER)
+            return
+        if not kling and self._local_kling_checkpoint().get("status") in KLING_4_PENDING:
+            self._set_status_results(was_successful=False,
+                result_details="기존 Kling 작업을 Kling 4.0에서 확인한 뒤 Seedance를 실행하세요.")
             return
         if kling:
             if _my_box_node.is_selected(self):

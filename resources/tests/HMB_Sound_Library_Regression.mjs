@@ -410,6 +410,50 @@ try{
  await page.locator('[data-preview-track="bound-1"]').click();
  await page.evaluate(()=>{window.state={...window.state,revision:window.state.revision+1,tracks:window.state.tracks.map(t=>t.instance_id==='bound-1'?{...t,media_signature:'changed-original'}:t)};window.controller.update(window.props());});
  assert.equal(await page.locator('audio').evaluate(a=>a.paused&&!a.getAttribute('src')),true);
+ // Concatenation only applies to enabled, assigned clips of the current Shot.
+ const concat=page.locator('[data-action="concat"]');
+ const publish=patch=>page.evaluate(patch=>{
+   window.state={...window.state,...patch,revision:window.state.revision+1};
+   window.controller.update(window.props());
+   return window.state.revision;
+ },patch);
+ assert.equal(await concat.count(),1);
+ assert.equal(await page.locator('[data-shot-row="shot-3"] [data-action="concat"]').isDisabled(),true);
+ const activeShot={channel_uuid:channel,shot_uuid:'shot-2'};
+ const muted={...tracks[1],enabled:false};
+ await publish({channel_uuid:channel,shot:activeShot,tracks:[tracks[2],muted,bound]});
+ assert.equal(await concat.isDisabled(),true,'One enabled sound cannot concatenate with a disabled sound or another Shot.');
+ const inputs=[tracks[2],muted,bound,tracks[0]];
+ await publish({tracks:inputs,shot_edit_locks:[activeShot]});
+ assert.equal(await concat.isDisabled(),true);
+ await publish({shot_edit_locks:[],busy:true});
+ assert.equal(await concat.isDisabled(),true);
+ const revision=await publish({busy:false});
+ assert.equal(await concat.innerText(),'이어붙이기');
+ assert.equal(await concat.isEnabled(),true);
+ await page.locator('[data-preview-track="bound-2"]').click();
+ await page.waitForFunction(()=>!document.querySelector('audio').paused);
+ const previousWrites=await page.evaluate(()=>window.commands.length);
+ await concat.click();
+ assert.equal(await concat.isDisabled(),true);
+ await concat.evaluate(button=>button.click());
+ assert.equal(await page.evaluate(()=>window.commands.length),previousWrites+1);
+ const join=await page.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
+ assert.deepEqual(join,{action:'concat',id:join.id,shot_uuid:'shot-2',instance_ids:['bound-2','bound-0'],
+     context:{project_uid:'project-a',...activeShot,revision}});
+ assert.equal(await page.locator('[data-instance]').count(),4,'Do not remove source cards before server acceptance.');
+ await publish({ack_command_id:join.id,tracks:[{...tracks[2],instance_id:'combined'},muted,bound]});
+ assert.equal(await page.locator('audio').evaluate(a=>a.paused&&!a.getAttribute('src')),true);
+ assert.equal(await concat.isDisabled(),true);
+ assert.equal(await page.locator('[data-instance="bound-1"]').count(),1);
+ assert.equal(await page.locator('[data-instance="bound-shot3"]').count(),1);
+ await publish({language:'en',shot:{},shot_catalog:{channel_uuid:channel,shots:[shots[1]]},tracks:inputs});
+ assert.equal(await concat.innerText(),'Concatenate');
+ assert.equal(await concat.isEnabled(),true);
+ await concat.click();
+ const solo=await page.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
+ assert.deepEqual([solo.shot_uuid,solo.context.channel_uuid,solo.context.shot_uuid],['shot-2',channel,'']);
+ await publish({ack_command_id:solo.id,language:'ko',shot:activeShot});
  // Save a representative A layout with three bound cards in its active row.
  await page.evaluate(({shots,tracks,channel})=>{window.state={...window.state,revision:window.state.revision+1,shot_catalog:{channel_uuid:channel,shots},shot:{channel_uuid:channel,shot_uuid:'shot-2'},tracks:tracks.slice(0,3),status:'사운드 준비 완료'};window.controller.update(window.props());},{shots,tracks,channel});
  await page.locator('[data-preview-track="bound-0"]').click();

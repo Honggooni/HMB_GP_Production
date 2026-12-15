@@ -33,7 +33,7 @@ async def exercise(engine,_phase,out):
     from griptape_nodes.retained_mode.events.object_events import ClearAllObjectStateRequest
     schema=harness.register(engine,{"HMBAgentLibrary":agents})
     engine.event_manager.initialize_queue()
-    harness.send(engine,EnsureWorkflowAndFlowRequest(flow_name="AgentManualRecovery"))
+    ensured=harness.send(engine,EnsureWorkflowAndFlowRequest(flow_name="AgentManualRecovery"))
     catalog=harness.catalog(seedance)
 
     def make(number,tag,*,own=False):
@@ -67,7 +67,9 @@ async def exercise(engine,_phase,out):
             key:(original["values"].get(key),now["values"].get(key)) for key in original["values"]
             if original["values"].get(key)!=now["values"].get(key)}
 
-    with ExitStack() as guards:
+    with ExitStack() as guards, ExitStack() as workflow_context:
+        if hasattr(engine, "bind_workflow"):
+            workflow_context.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
         for name in ("schedule_post_registration_reconcile","schedule_post_hydration_reconcile"):
             guards.enter_context(mock.patch.object(routing,name,lambda *a,**k:False))
         guards.enter_context(mock.patch.object(agents.HMBAgentLibrary,"_run_native_agent_once",harness.deny))
@@ -209,6 +211,7 @@ async def exercise(engine,_phase,out):
         await harness.asend(engine,SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=serialized,
             file_name=saved.stem,file_path=str(saved),display_name="Offline pending recovery"))
         await harness.asend(engine,ClearAllObjectStateRequest(i_know_what_im_doing=True))
+        workflow_context.close()
         traces=[]
         native_refresh=agents.HMBAgentLibrary._refresh_routed_prompt_preview
         native_set=agents.HMBAgentLibrary.set_parameter_value
@@ -228,7 +231,10 @@ async def exercise(engine,_phase,out):
                     prompt_after=bool(self.parameter_values.get("prompt"))))
             return result
         with mock.patch.object(agents.HMBAgentLibrary,"_refresh_routed_prompt_preview",trace_refresh),mock.patch.object(agents.HMBAgentLibrary,"set_parameter_value",trace_set):
-            await harness.asend(engine,RunWorkflowWithCurrentStateRequest(file_path=str(saved)))
+            reopened=await harness.asend(engine,RunWorkflowWithCurrentStateRequest(file_path=str(saved)))
+        assert reopened.status.name == "GOOD", reopened.status
+        if hasattr(engine, "bind_workflow"):
+            workflow_context.enter_context(engine.bind_workflow(engine.open_workflows.get(reopened.workflow_id)))
         (out/"reopen-traces.json").write_text(json.dumps(traces,indent=2),encoding="utf-8")
         for name,original in pending:
             node=engine.node_manager.get_node_by_name(name)

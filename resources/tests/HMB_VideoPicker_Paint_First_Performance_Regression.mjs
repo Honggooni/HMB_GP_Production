@@ -191,8 +191,8 @@ const dispatchSource = source.slice(dispatchStart, dispatchEnd);
 assert.ok(dispatchStart >= 0 && dispatchEnd > dispatchStart);
 assert.match(
   dispatchSource,
-  /\["read_scene", "render_original_preview", "run_video", "render_snapshot", "video_tools", "copy_mask_colors"\]\.includes\(clean\(action\)\)\s*\? flushPickerStatePublicationBeforeCommand\(\)/,
-  "READ, Generate, Snapshot, Concatenate, Crop and mask color copy must flush a queued UI draft before command dispatch.",
+  /\["read_scene", "render_original_preview", "run_video", "render_snapshot", "snapshot_to_loader", "video_tools", "copy_mask_colors"\]\.includes\(clean\(action\)\)\s*\? flushPickerStatePublicationBeforeCommand\(\)/,
+  "READ, Generate, Snapshot, Snapshot to Loader, Concatenate, Crop and mask color copy must flush a queued UI draft before command dispatch.",
 );
 
 const flushStart = source.indexOf("const flushPickerStatePublicationBeforeCommand = () => {");

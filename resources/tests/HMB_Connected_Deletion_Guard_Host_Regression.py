@@ -301,10 +301,9 @@ async def exercise(engine, _phase, out):
                 assert not (await commit(retry_node, plan_for(retry_node))).succeeded()
             assert retry_node._hmb_node_deleted and engine.node_manager.get_node_by_name(retry_name) is retry_node
             retry_node._generation_run_active.set()
-            assert not plan_for(retry_node).can_delete
-            retry_node._generation_run_active.clear()
             retry_plan = plan_for(retry_node)
-            assert retry_plan.can_delete and (await commit(retry_node, retry_plan)).succeeded()
+            assert retry_plan.can_delete and retry_plan.confirmation
+            assert (await commit(retry_node, retry_plan)).succeeded()
             harness.record("disconnected_kling_only_can_finish_interrupted_native_delete")
             loader_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=schema.name,
                 node_name="Private Image Loader", initial_setup=True, create_error_proxy_on_failure=False)
@@ -321,6 +320,98 @@ async def exercise(engine, _phase, out):
             await harness.asend(engine, DeleteNodeRequest(node_name=loader_name))
             await harness.asend(engine, DeleteNodeRequest(node_name=consumer.name))
             harness.record("private_loader_disconnected_native_delete_needs_no_dashboard_confirmation")
+
+            # A completed generator can hold a value on a connected list row.
+            # During checked deletion the SDK clears that row and notifies its
+            # parent list before returning from the same DeleteConnectionRequest.
+            # An empty, never-read wire alone does not exercise that callback.
+            from griptape_nodes.retained_mode.events.parameter_events import AddParameterToNodeRequest
+            import HMBSeedanceGeneration as generation
+            publisher = create("Reference row publisher")
+            publisher.subscription = subscription("image_asset", harness.CHANNEL)
+            import _hmb_connection_management as connections
+            for mode in ("only", "shot", "detached", "fresh"):
+                metadata = ({connections.STATE: {"version": 1, "detached": True}} if mode == "detached" else
+                            {} if mode == "fresh" else
+                            {generation.SEEDANCE_EXECUTION_MODE_METADATA: harness.intent(generation, mode, harness.SHOTS[0])})
+                loader_name = harness.send(engine, loader_request).node_name
+                loader = engine.node_manager.get_node_by_name(loader_name)
+                gen_name = harness.send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration",
+                    specific_library_name=schema.name, node_name="Populated " + mode, initial_setup=True,
+                    metadata=metadata,
+                    create_error_proxy_on_failure=False)).node_name
+                generator = engine.node_manager.get_node_by_name(gen_name)
+                if mode == "shot":
+                    generator._hmb_reconcile_shot_routing(harness.catalog(generation))
+                assert generator._hmb_seedance_execution_mode() == ("shot" if mode == "shot" else "only"), (mode, generator._hmb_seedance_routing_mode(),
+                    generator._hmb_seedance_mode_intent(), generator._retained_shot_identity())
+                container = generator.get_parameter_by_name("reference_images")
+                row = harness.send(engine, AddParameterToNodeRequest(
+                    node_name=gen_name, parent_container_name=container.name)).parameter_name
+                sibling = harness.send(engine, AddParameterToNodeRequest(
+                    node_name=gen_name, parent_container_name=container.name)).parameter_name
+                harness.send(engine, CreateConnectionRequest(source_node_name=loader_name, source_parameter_name="IMAGE_OUT",
+                    target_node_name=gen_name, target_parameter_name=row, initial_setup=mode != "detached"))
+                generator.set_parameter_value(row, "fixture.png", initial_setup=True)
+                generator.set_parameter_value(sibling, "untouched.png", initial_setup=True)
+                assert generator.parameter_values[row] == "fixture.png"
+                before = snapshot(engine)
+                reset = await engine.ahandle_request(ResetNodeToDefaultsRequest(node_name=gen_name, broadcast_result=False))
+                assert not reset.succeeded() and "HMB_" in str(reset.result_details) and before == snapshot(engine)
+                generator._generation_run_active.set()
+                if mode == "shot":
+                    assert not plan_for(generator).can_delete
+                    generator._generation_run_active.clear()
+                else:
+                    generator._generation_refresh_running = True
+                    with mock.patch.object(generator, "_hmb_seedance_routing_mode", return_value="waiting"):
+                        assert not plan_for(generator).can_delete
+                    with mock.patch.object(generator, "_hmb_web_rerender_active_claim", object(), create=True):
+                        assert not plan_for(generator).can_delete
+                    generator._hmb_running_edit_shot = {"channel_uuid": "", "shot_uuid": ""}
+                    assert generator._hmb_seedance_routing_mode() in {"auto", "only"}
+                plan = plan_for(generator)
+                assert plan.can_delete and plan.confirmation and not (await commit(generator, plan, False)).succeeded()
+                assert before == snapshot(engine)
+                if mode != "shot":
+                    assert generator._generation_run_active.is_set()
+                    generator._generation_refresh_running = False
+                    generator._broker_action_running = True
+                notified = []
+                original_notify = generator.after_value_set
+
+                def observe_reset(parameter, value):
+                    if parameter is container:
+                        assert generator.parameter_values[row] is generator.get_parameter_by_name(row).default_value
+                        # Only the SDK notification is permitted. Writes to the
+                        # parent, another row, or the cleared row are still edits.
+                        for key, edit in ((container.name, []), (sibling, "new.png"), (row, "new.png")):
+                            try:
+                                generator.set_parameter_value(key, edit)
+                            except RuntimeError as exc:
+                                assert "HMB_DELETE_IN_PROGRESS" in str(exc)
+                            else:
+                                raise AssertionError(f"Unexpected write during disconnect: {key}")
+                        assert generator.parameter_values[sibling] == "untouched.png"
+                        notified.append(parameter)
+                    return original_notify(parameter=parameter, value=value)
+
+                with mock.patch.object(generator, "after_value_set", side_effect=observe_reset):
+                    outcome = await commit(generator, plan)
+                    assert outcome.succeeded(), outcome.result_details
+                    assert notified == [container]
+                after = snapshot(engine)
+                assert gen_name not in after["nodes"] and engine.node_manager.get_node_by_name(loader_name) is loader
+                assert after["edges"] == {e for e in before["edges"] if e[2] != gen_name}
+                assert after["workflow"] == before["workflow"] and after["flow"] == before["flow"]
+                assert generator._hmb_node_deleted and not generator._generation_run_active.is_set()
+                assert not generator._broker_action_running
+                assert guard._disconnect_input_reset.get() is None and not (await commit(generator, plan)).succeeded()
+                await harness.asend(engine, DeleteNodeRequest(node_name=loader_name))
+                harness.record(mode + "_checked_generator_delete_with_populated_reference_row")
+            publisher.subscription = None
+            await harness.asend(engine, DeleteNodeRequest(node_name=publisher.name))
+
             for class_name, kind in guard._LIBRARY_KINDS.items():
                 create_request = lambda: CreateNodeRequest(node_type=class_name, specific_library_name=schema.name,
                     node_name="Product " + kind, initial_setup=True, create_error_proxy_on_failure=False)

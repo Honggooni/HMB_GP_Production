@@ -403,6 +403,10 @@ class NativeEditorCoordinator(unittest.TestCase):
         prior_1330 = ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
                       '5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb')
         historical = (
+            ('EDITOR_1330', '00d3edcb6618a52077030ee29c60c0f7432ceeb1af4cd3ff4e58f23002eb0190',
+             'e0f59be1748750f1ce09ce2ffe6ae4d3c6c30e7df49145335506daebd970c52e'),
+            ('EDITOR_1350', '77ced54f4c63ea97f27268cca85e7b16b6f7e5f167c6cbbc1e494fe20855e7a6',
+             '2e58a8a7cb3b3ccf145ef72b9674dbd07c8b66a3e5aec0ea6ab48aab9ffa6e36'),
             ('EDITOR_1300', '4d33e7af35a15d1ddf3e2a6a866a8a38dea35cd4e7e1ea288f70b41d1e97ece7',
              '264d321cc609569da6ee379bb5ec5421f8d477dee761ef00c7a5489058ef03ff'),
             ('EDITOR_1302', '40fa2980b40c1e33a8cc7c9cfbc1004604e67db16ba0a0672af1bc3759d3eaa3',
@@ -442,8 +446,8 @@ class NativeEditorCoordinator(unittest.TestCase):
             'EDITOR_1302': '79f58dac94a054c8523bd37b0c83087e50181c2f9e6d60f5dcb0a4b3fd197d4e',
             'EDITOR_1303': 'dc33d95cd85ecdcf017e694c08430c64c406cae32169b9878b7b5c3c647a5f7c',
             'EDITOR_1320': '93575f5f0fa36140bf3a12fed16abc9f93f7a0765e884404f24cf7ec9105bf0c',
-            'EDITOR_1330': '00d3edcb6618a52077030ee29c60c0f7432ceeb1af4cd3ff4e58f23002eb0190',
-            'EDITOR_1350': '77ced54f4c63ea97f27268cca85e7b16b6f7e5f167c6cbbc1e494fe20855e7a6',
+            'EDITOR_1330': '67d15ee4190f555fea1381acf758f79c4596b1577616765a729b449a7e87a2cf',
+            'EDITOR_1350': 'ba1797e10ad27249d6db4f59d318cb86ef703eccd5186ea3fadcefbaf062b4a0',
         }
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())

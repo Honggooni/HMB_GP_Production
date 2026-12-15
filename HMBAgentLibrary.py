@@ -100,6 +100,7 @@ _AGENT_V93_LANGUAGE_CONTRACTS = (
     "1939f0f69ad26ff6a66e7b6e6f43c0f6a09c985cba903aa482ddf9361d6773f8",
     "ecf55143213e8577c08ba8e059a0d50fac9bb26aff293540615bc1a3fb8fd8fa",
     "6148c834e6c5f087dc93aefc3adf1758b9100cab281e1424a8c77a6cb9264d11",
+    "7bdd5e5a761773d94d4029e27b5c8b69654c7e541020ccff7d48e361480ad209",
 )
 # Exact signed lines and the zero-based language mentions that direct final prose.
 # Other mentions describe authored Korean source material and must stay intact.

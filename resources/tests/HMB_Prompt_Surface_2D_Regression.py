@@ -83,8 +83,9 @@ class Surface2DTests(unittest.TestCase):
         instruction = record.pop("surface_2d_instruction")
         for fragment in ("@image1", 'Target "hero"', "surface-conforming graphic mouth only",
                          "curved 3D facial surface", "shared scene-lighting response", "recessed oral depth",
-                         "lip-sync authority", "do not freeze the mouth", "not other targets"):
+                         "lip-sync authority", "explicit mouth hold", "At all other times", "not other targets"):
             self.assertIn(fragment, instruction)
+        self.assertNotIn("do not freeze the mouth", instruction)
         self.assertEqual(off_job, on_job)
         visible = prompt._build_user_readable_prompt_package(on)
         self.assertNotIn(instruction, visible)

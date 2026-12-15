@@ -77,7 +77,8 @@ def main():
                         "payload": {"picker_shot_uuid": node._picker_state()["active_picker_shot_uuid"],
                                     "sources": [{"source_path": "//server/share/server.mp4"}]},
                     }
-                    with patch.object(node, "_import_video_asset", side_effect=slow_import), \
+                    with engine.bind_workflow(workflow), \
+                            patch.object(node, "_import_video_asset", side_effect=slow_import), \
                             patch.object(picker, "_resolved_video_asset_path", return_value=None), \
                             patch.object(node, "_process_video_import_batch", side_effect=settled_batch), \
                             patch.object(threading, "excepthook", side_effect=lambda error: worker_errors.append(str(error.exc_value))):

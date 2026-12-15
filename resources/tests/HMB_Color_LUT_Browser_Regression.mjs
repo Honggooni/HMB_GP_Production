@@ -85,6 +85,33 @@ try {
   assert.equal(await page.locator('[data-wipe]').count(), 0);
   assert.equal(await page.locator('[data-action="export_lut"]').count(), 0);
   assert.equal(await page.locator('[data-project]').isDisabled(), true);
+  const echoes = await page.evaluate(async () => {
+    const root = document.querySelector('.hmb-color-lut');
+    const update = value => window.controller.update({ value, onChange: next => window.publications.push(next) });
+    const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    update(structuredClone(window.state));
+    await settle();
+    const observer = new MutationObserver(() => {});
+    observer.observe(root, { subtree: true, attributes: true, childList: true, characterData: true });
+    const before = window.drawCount;
+    for (let i = 0; i < 8; i++) update(i % 2 ? JSON.stringify(window.state) : structuredClone(window.state));
+    const writes = observer.takeRecords().length;
+    observer.disconnect();
+    await settle();
+    const redraws = window.drawCount - before;
+    // The host can change permissions in place without advancing the settings revision.
+    const state = structuredClone(window.state);
+    const selected = root.querySelector('[data-shot-selector] option:checked');
+    const label = root.querySelector('[data-text="grade"]').firstChild;
+    state.shot_edit_locks.push({ channel_uuid: state.shot.channel_uuid, shot_uuid: state.shot.shot_uuid });
+    update(state);
+    const locked = root.dataset.renderLocked;
+    state.shot_edit_locks.length = 0;
+    update(state);
+    return { writes, redraws, locked, unlocked: root.dataset.renderLocked, decoders: window.media.length,
+      retained: selected.isConnected && label.isConnected };
+  });
+  assert.deepEqual(echoes, { writes: 0, redraws: 0, locked: "true", unlocked: "false", decoders: 1, retained: true });
   const screen = await page.locator('.cl-screen').boundingBox();
   const handle = await page.locator('[data-wipe-handle]').boundingBox();
   await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
@@ -151,6 +178,7 @@ try {
   await page.locator('[data-view="compare"]').click();
   await page.locator("[data-language-toggle]").click();
   assert.equal(await page.locator("[data-language-toggle]").innerText(), "EN");
+  assert.equal(await page.locator('[data-text="grade"]').innerText(), "Project look · Shot grade");
   assert.equal(await page.locator('[data-text="manual"]').innerText(), "Set output path");
   await checkInitialLayout('Shot / en');
   await page.locator('[data-action="export"]').click();
@@ -247,7 +275,7 @@ try {
   await page.evaluate(() => window.controller.cleanup());
   assert.equal(await page.locator("#widget").innerHTML(), "");
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", initialLayouts, heightAllocations, projectSwitch, realWebGL2: true, difference, decodedPlayback: true, seekFrame: 25, capturedExport: true, retainedCanvas: true, shots: true, screenshots: [wideScreenshot, narrowScreenshot] }, null, 2));
+  console.log(JSON.stringify({ result: "PASS", echoes, initialLayouts, heightAllocations, projectSwitch, realWebGL2: true, difference, decodedPlayback: true, seekFrame: 25, capturedExport: true, retainedCanvas: true, shots: true, screenshots: [wideScreenshot, narrowScreenshot] }, null, 2));
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));

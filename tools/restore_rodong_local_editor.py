@@ -58,12 +58,12 @@ EDITOR_1320 = EditorProfile("index-BnKynVUp.js",
 EDITOR_1330 = EditorProfile("index-C7qo75yz.js",
     "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
     "6a7b428bd8475914c433ba69f8c742c0bb4777c2f8a1c171436c4a0502f5aa11",
-    "e0f59be1748750f1ce09ce2ffe6ae4d3c6c30e7df49145335506daebd970c52e")
+    "7376577159962a40c13d96f3017dd04ba9fa6f0734a0407c926daf5460243725")
 
 EDITOR_1350 = EditorProfile("index-z_ZCd69v.js",
     "0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a",
     "9baab603272e77ea2d314748a6e030cf24d0b79dd7e68b429373c3c091a79079",
-    "2e58a8a7cb3b3ccf145ef72b9674dbd07c8b66a3e5aec0ea6ab48aab9ffa6e36")
+    "f1264c1d558e2f82db481f0ffbe4469839e1f469e0eaeb7bf51b1b39854c8f89")
 
 
 def editor_profile(entry: bytes) -> EditorProfile:
@@ -98,6 +98,8 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
         EDITOR_1303: ("index-hmb-rodong-90ab5e1464e69c2b.js", "index-hmb-rodong-1a27b33444b1ef61.js", "index-hmb-rodong-8222efb9b3c15cd7.js", "index-hmb-rodong-0a1390d5cab79ed8.js", "index-hmb-rodong-70c5bbe168ef614e.js", "index-hmb-rodong-26d46472a8057ac1.js", "index-hmb-rodong-7ef8c2d8e3ffe9a2.js", "index-hmb-rodong-da826b36da55d752.js", "index-hmb-rodong-3ea8a24881e664ee.js", "index-hmb-rodong-57605ad8fcf6f66e.js", "index-hmb-rodong-196484594708e896.js", "index-hmb-rodong-2ab9d9ef348e691c.js", "index-hmb-rodong-5321ea7b71a735af.js", "index-hmb-rodong-aca8b7a3768a7963.js", "index-hmb-rodong-19ffa1631d33cc31.js", "index-hmb-rodong-38cbcd43a1959b4f.js",),
     }[profile]
     prior_release = {
+        EDITOR_1350: "2e58a8a7cb3b3ccf",
+        EDITOR_1330: "e0f59be1748750f1",
         EDITOR_1300: "f33a4447356bc7df",
         EDITOR_1302: "311be89fe9c504a5",
         EDITOR_1303: "82077ecd496bcb4b",

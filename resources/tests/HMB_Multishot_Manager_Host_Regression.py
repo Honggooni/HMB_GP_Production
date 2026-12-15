@@ -40,7 +40,7 @@ if not HOST:
 CHANNEL = "11111111-1111-4111-8111-111111111111"
 PUBLISHER = "22222222-2222-4222-8222-222222222222"
 SHOTS = [dict(shot_uuid=f"33333333-3333-4333-8333-{i:012d}", number=i,
-              name=f"Authored asset {i}", revision=1,
+              name=f"e201s{i:03d}c001__", revision=1,
               selected_source_uids=[f"import:manager-image-{i}"]) for i in range(1, 6)]
 PROJECT = {"project_id": "katuri8", "project_name": "까투리8"}
 
@@ -228,6 +228,11 @@ async def exercise(engine):
         stack.enter_context(mock.patch.object(seedance_module.HMBSeedanceGeneration, "_process_generation", generation_fixture))
         stack.enter_context(mock.patch.object(seedance_module._HMBAIBrokerBridge, "account_snapshot", no_network))
 
+        # Use one private catalog for both retained setup and DAG execution.
+        catalog_root = Path.cwd() / "synthetic-projects"
+        catalog_root.mkdir(parents=True, exist_ok=True)
+        stack.enter_context(mock.patch.object(image_module, "DEFAULT_PROJECTS_ROOT", catalog_root))
+        stack.enter_context(mock.patch.object(image_module, "PRODUCTION_PROJECTS_ROOT", catalog_root.as_posix()))
         source = image_module.HMBImageAssetLibrary(name="offline_manager_image")
         source._hmb_initial_catalog_scan_pending = False
         source._hmb_hydration_adopted = True
@@ -235,7 +240,7 @@ async def exercise(engine):
         # canonical authored state rather than the broad routing snapshot.
         # Author that real state as well as the media-free discovery fixture;
         # keep the scoped validation/materialization implementation unmocked.
-        project_root = Path.cwd() / "synthetic-projects" / "Katuri8"
+        project_root = catalog_root / "Katuri8"
         project_root.mkdir(parents=True, exist_ok=True)
         (project_root / "hmb_image_assets.json").write_text('{"assets": []}', encoding="utf-8")
         from PIL import Image
@@ -780,7 +785,7 @@ async def exercise(engine):
             agent_module._hmb._decode_signed_agent_policy_envelope(
                 agent_module._hmb._read_agent_policy_envelope()))["final_policy_version"]
         PROJECT.update(project_id="superwings12", project_name="슈퍼윙즈12")
-        project_root = Path.cwd() / "synthetic-projects" / "superwings12"
+        project_root = catalog_root / "superwings12"
         project_root.mkdir(parents=True, exist_ok=True)
         (project_root / "hmb_image_assets.json").write_text('{"assets": []}', encoding="utf-8")
         authored_routing = deepcopy(source._current_state()["shot_routing"])

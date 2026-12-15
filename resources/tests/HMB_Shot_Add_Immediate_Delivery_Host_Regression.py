@@ -44,7 +44,7 @@ async def exercise(engine, modules, project_state, order, label, replacement=Non
             LibraryRegistry, "unregister_library", side_effect=lambda *a, **k: cleanup.append((a, k))):
         await ORIGINAL_SCENARIO(engine, modules, project_state, order, label, replacement)
     nodes = captured["nodes"]
-    images, _, prompts, agents, _finishes, _generators = (modules[k] for k in base.KINDS)
+    images, _, prompts, agents, _finishes, seedance = (modules[k] for k in base.KINDS)
     source, picker, prompt, agent, finish = (nodes[k] for k in base.KINDS[:5])
     generators = nodes[base.KINDS[5]]
     full_shots = deepcopy(source._current_state()["shot_routing"]["shots"])
@@ -180,14 +180,29 @@ async def exercise(engine, modules, project_state, order, label, replacement=Non
                             shot_uuid=new_uuid)
                         assert replacement_output is None or replacement_output["text"] == "", (
                             "output_reused_for_new_UUID", replacement_output)
-                        for node in generators:
-                            if exact_bindings[node.name] == victim["shot_uuid"]:
-                                assert node._hmb_seedance_execution_mode() == "waiting"
-                                assert node._hmb_seedance_requested_shot_identity()["shot_uuid"] == victim["shot_uuid"]
+                        # Only controls remain available while routing waits for
+                        # the exact UUID. Neither entry point may start a new job.
+                        owner, = (node for node in generators if exact_bindings[node.name] == victim["shot_uuid"])
+                        assert owner._hmb_seedance_routing_mode() == "waiting"
+                        assert owner._hmb_seedance_execution_mode() == "only"
+                        assert not owner._hmb_shot_channel_subscription()["shot_uuid"]
+                        assert not owner._shot_identity()["shot_uuid"]
+                        requested = owner._hmb_seedance_requested_shot_identity()
+                        assert (requested["channel_uuid"], requested["shot_uuid"]) == (base.CHANNEL, victim["shot_uuid"])
+                        for from_play in (False, True):
+                            try:
+                                owner._require_production_shot_code(from_play=from_play)
+                            except ValueError as exc:
+                                assert str(exc) == seedance.PRODUCTION_SHOT_CATALOG_WAITING
+                            else:
+                                raise AssertionError(("replacement_allowed_generation", owner.name, from_play))
                     if len(rows)==5:
                         for node in generators:
                             if exact_bindings[node.name] not in available_ids:
                                 continue
+                            assert node._hmb_seedance_routing_mode() == "shot"
+                            assert node._hmb_seedance_execution_mode() == "shot"
+                            assert node._shot_identity()["shot_uuid"] == exact_bindings[node.name]
                             expected_text = original_outputs[exact_bindings[node.name]]
                             actual_text = node._get_raw_parameter_value("prompt")
                             assert actual_text == expected_text, (node.name, expected_text, actual_text)

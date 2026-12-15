@@ -1471,6 +1471,8 @@ class CapabilityRoutingTests(unittest.TestCase):
                 self.assertEqual(node.saved, [])
                 self.assertEqual(node.media_snapshots[0]["output_format"], expected)
                 self.assertEqual(node._generation_recovery_state()["output_format"], expected)
+                self.assertFalse(node._generation_recovery_state()["task_id"])
+                self.assertFalse(node._generation_recovery_blocks_new_submission())
                 self.assertEqual(node.get_parameter_value("output_format"), "mov")
                 METRICS["late_loss_no_submit_cases"] += 1
 

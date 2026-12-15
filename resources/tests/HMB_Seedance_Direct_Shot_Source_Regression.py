@@ -2052,9 +2052,12 @@ for routed in (all_media, results_only):
     direction = mouth_node._surface_2d_direction({"surface_2d": mouth_rows}, routed)
     assert "@video2 Red" in direction and "@video1" not in direction
 
-for language, frames, cue in (("ko", "원본 프레임", "평면 2D"), ("en", "source frames", "flat 2D")):
-    mouth_node._hmb_managed_agent_request = dict(channel_uuid=CHANNEL, shot_uuid=SHOT,
-        record=dict(surface_2d=mouth_rows, surface_2d_language=language, text=authored_prompt))
+for language, frames, cue in ((None, "원본 프레임", "평면 2D"), ("", "원본 프레임", "평면 2D"),
+                              ("ko", "원본 프레임", "평면 2D"), ("en", "source frames", "flat 2D")):
+    record = dict(surface_2d=mouth_rows, text=authored_prompt)
+    if language is not None:
+        record["surface_2d_language"] = language
+    mouth_node._hmb_managed_agent_request = dict(channel_uuid=CHANNEL, shot_uuid=SHOT, record=record)
     for model in (target.SEEDANCE_2_5_MODEL_ID, target.KLING_4_MODEL_ID):
         params = dict(valid_params(prompt=authored_prompt), model_id=model)
         selected = mouth_node._resolve_exact_shot_generation_inputs(params)
@@ -2066,6 +2069,9 @@ for language, frames, cue in (("ko", "원본 프레임", "평면 2D"), ("en", "s
             pair = "@image2 (@video2"
         assert params["prompt"] == selected["prompt"] == authored_prompt
         assert sent.startswith(authored_prompt) and sent.count(cue) == 1
+        hold = "explicit mouth hold" if language == "en" else "입 고정 구간"
+        resume = "Otherwise follow" if language == "en" else "나머지 구간"
+        assert sent.count(hold) == sent.count(resume) == 1 and sent.index(hold) < sent.index(resume)
         assert f"{pair} Red {frames} 0–3, 10–12)" in sent
         assert sent.count("@image") == sent.count("@video") == 1 and "Blue" not in sent
 

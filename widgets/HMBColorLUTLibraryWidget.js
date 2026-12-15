@@ -305,7 +305,8 @@ const stageLabel = (s, key) => {
   if (!step) return textFor(s).neutral;
   return `${step > 0 ? "+" : "−"}${Math.abs(step)} ${textFor(s).stage}`;
 };
-const shotMarkup = (s) => hmbColorLUTShotOptions(s).map((option) => `<option value="${escape(option.key)}"${option.selected ? " selected" : ""}>${escape(option.only ? "Only" : `${String(option.number).padStart(2, "0")} · ${option.name}`)}</option>`).join("");
+// Match the browser's innerHTML serialization so an unchanged list keeps its option nodes.
+const shotMarkup = (s) => hmbColorLUTShotOptions(s).map((option) => `<option value="${escape(option.key)}"${option.selected ? ' selected=""' : ""}>${escape(option.only ? "Only" : `${String(option.number).padStart(2, "0")} · ${option.name}`)}</option>`).join("");
 
 export function hmbRenderColorLUTWidget(input = {}) {
   const s = hmbColorLUTState(input), t = textFor(s), accent = hmbColorLUTShotAccent(s);
@@ -468,7 +469,13 @@ function hmbNativeUiImplementation(container, props = {}) {
     container.classList?.toggle("nodrag", !active);
   });
   const canDraw = () => !disposed && visible && !doc?.hidden;
-  const say = (message) => { localMessage = String(message || ""); if (q("[data-status]")) q("[data-status]").textContent = localMessage || state.status.message || textFor(state).ready; };
+  let hostPaintKey = null;
+  const say = (message) => {
+    hostPaintKey = null;
+    localMessage = String(message || "");
+    const status = q("[data-status]");
+    if (status) status.textContent = localMessage || state.status.message || textFor(state).ready;
+  };
   const updateFrameLabel = () => {
     const fps = state.source.fps || 24, duration = Number.isFinite(video?.duration) ? video.duration : state.source.duration || 0;
     const total = Math.max(1, Math.ceil(duration * fps)), frame = Math.min(total - 1, Math.max(0, Math.round((video?.currentTime || 0) * fps)));
@@ -575,15 +582,27 @@ function hmbNativeUiImplementation(container, props = {}) {
     bind(candidate, "error", () => { if (current()) { pause(); q("[data-empty]").hidden = false; q("[data-empty]").textContent = textFor(state).sourceError; say(textFor(state).sourceError); } }, undefined, videoCleanups);
     candidate.src = url; candidate.load();
   };
-  const sync = () => {
+  const sync = (fromHost = false) => {
     if (disposed) return;
+    // Compare only after host ownership, callbacks and pending edits are reconciled.
+    // Locks, language and upload destinations can change without a revision bump.
+    let nextKey = null;
+    if (fromHost && !latestProps.disabled && !pendingShot && !pendingEdit && !localMessage &&
+        !contextLost && (!video || video.readyState >= 2) && doc.activeElement !== q("[data-output-path]")) {
+      try { nextKey = JSON.stringify([state, mode, wipe]); } catch { /* Non-JSON host metadata needs a full refresh. */ }
+      if (nextKey !== null && nextKey === hostPaintKey) return;
+    }
+    hostPaintKey = null;
     audioMixCache.set(cacheKey(), copy(state.audio_mix));
     const t = textFor(state), accent = hmbColorLUTShotAccent(state), busy = state.web_upload.phase === "uploading" || ["working", "busy", "exporting", "running", "probing", "encoding", "cancelling"].includes(state.status.phase);
     root.style.setProperty("--cl-accent", accent); root.style.setProperty("--cl-rgb", accent.slice(1).match(/../g).map((x) => parseInt(x, 16)).join(","));
-    root.setAttribute("data-language", state.language); root.setAttribute("data-shot-number", String(hmbColorLUTShotOptions(state).find((s) => s.selected)?.number || 0));
-    for (const el of all("[data-text]")) el.textContent = t[el.getAttribute("data-text")] || "";
-    for (const el of all("[data-low]")) el.textContent = t.low[Number(el.getAttribute("data-low"))];
-    for (const el of all("[data-high]")) el.textContent = t.high[Number(el.getAttribute("data-high"))];
+    if (root.getAttribute("data-language") !== state.language) {
+      root.setAttribute("data-language", state.language);
+      for (const el of all("[data-text]")) el.textContent = t[el.getAttribute("data-text")] || "";
+      for (const el of all("[data-low]")) el.textContent = t.low[Number(el.getAttribute("data-low"))];
+      for (const el of all("[data-high]")) el.textContent = t.high[Number(el.getAttribute("data-high"))];
+    }
+    root.setAttribute("data-shot-number", String(hmbColorLUTShotOptions(state).find((s) => s.selected)?.number || 0));
     const renderLocked = state.shot_edit_locks.some(lock =>
       lock.channel_uuid === state.shot.channel_uuid && lock.shot_uuid === state.shot.shot_uuid);
     root.setAttribute("data-render-locked", String(renderLocked));
@@ -673,6 +692,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     for (const button of all("[data-view]")) button.setAttribute("aria-pressed", String(button.getAttribute("data-view") === mode));
     loadSource(); if (!video) q("[data-empty]").textContent = t.empty; else if (video.readyState < 2 && !video.error) q("[data-empty]").textContent = t.loading;
     updateFrameLabel(); queueDraw();
+    hostPaintKey = nextKey;
   };
   const publish = (shotSelection = false) => {
     const settledInteraction = interactiveUntil > 0 || previewSettleTimer;
@@ -689,6 +709,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     catch (error) { if (current()) { if (shotRequest && pendingShot === shotRequest) pendingShot = null; say(`${textFor(state).transportError}: ${error.message || error}`); } return false; }
   };
   const invalidateUpload = () => {
+    hostPaintKey = null;
     state.web_upload.enabled = false;
     delete state.web_upload.published_shot;
     q("[data-shot-selector]").title = "";
@@ -865,7 +886,7 @@ function hmbNativeUiImplementation(container, props = {}) {
       } else { settingsCache.set(cacheKey(), copy(state.settings)); state = incoming; settingsCache.set(cacheKey(), copy(state.settings)); }
       acceptResponseState(previousResponseState);
       if (state.status.message || state.status.phase !== "idle") localMessage = "";
-      sync();
+      sync(true);
     },
     cleanup() {
       if (disposed) return;
@@ -881,7 +902,7 @@ function hmbNativeUiImplementation(container, props = {}) {
       if (container.__hmbColorLUTController === controller) delete container.__hmbColorLUTController;
     },
   };
-  container.__hmbColorLUTController = controller; sync(); announceNativeHeader("ready"); return controller;
+  container.__hmbColorLUTController = controller; sync(true); announceNativeHeader("ready"); return controller;
 }
 
 

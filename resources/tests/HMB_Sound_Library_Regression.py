@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -63,6 +64,23 @@ class ControlledThread:
 
 
 class SoundLinkRegression(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows junction")
+    def test_join_source_rejects_junction_before_publication(self):
+        import _winapi
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "show" / "Ai_Ct_audio"
+            audio.mkdir(parents=True)
+            outside = Path(directory) / "outside"
+            make_wave(outside / "voice.wav")
+            link = audio / "Voice"
+            _winapi.CreateJunction(str(outside), str(link))
+            try:
+                with self.assertRaises(helper.SoundError):
+                    helper._source_path(audio, "Voice/voice.wav")
+            finally:
+                link.rmdir()
+            self.assertTrue((outside / "voice.wav").is_file())
+
     def test_actual_symlink_escape_if_supported(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -76,6 +94,154 @@ class SoundLinkRegression(unittest.TestCase):
                 raise
             self.skipTest("Windows symlink privilege unavailable")
         with self.assertRaises(helper.SoundError): helper._source_path(audio, "linked.wav")
+
+
+class SoundConcatenationRegression(unittest.TestCase):
+    stem = "e201_s003c002-s005c001__"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="hmb_sound_concat_")
+        self.addCleanup(tmp.cleanup)
+        self.audio = Path(tmp.name).resolve() / "show" / "Ai_Ct_audio"
+        self.first = self.audio / "대사 [A], 1" / "e201s003c002__.wav"
+        self.second = self.audio / "B" / "e201s005c001__.wav"
+        make_wave(self.first)
+        self.second.parent.mkdir(parents=True)
+        with wave.open(str(self.second), "wb") as output:
+            output.setparams((2, 2, 24000, 0, "NONE", "not compressed"))
+            output.writeframes(struct.pack("<hh", -5000, 8000) * 12000)
+        self.tracks = [helper.make_sound_track(self.audio, p.relative_to(self.audio).as_posix())
+                       for p in (self.first, self.second)]
+        self.snapshot = dict(schema=helper.SCHEMA, version=1, project_root=str(self.audio),
+                             project_id="show", project_uid=helper.project_uid(self.audio), tracks=self.tracks)
+        self.target = self.first.with_name(self.stem + ".wav")
+
+    def prepare(self, **kwargs):
+        return helper.prepare_sound_concatenation(self.snapshot, output_stem=self.stem, **kwargs)
+
+    def test_order_trim_gain_decoded_lengths_and_catalog(self):
+        originals = [p.read_bytes() for p in (self.first, self.second)]
+        self.tracks[0].update(in_seconds=.05, out_seconds=.15, transcript="첫째", target="A")
+        self.tracks[1].update(in_seconds=.25, gain_db=-6, transcript="둘째", target="A")
+        self.tracks.insert(1, dict(self.tracks[0], instance_id="disabled", enabled=False))
+        before = copy.deepcopy(self.snapshot)
+        helper.scan_sound_project(self.audio)
+        pending = self.prepare()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(pending.clip_durations, (.1, .25))
+        self.assertEqual(pending.track["transcript"], "첫째\n둘째")
+        self.assertEqual(pending.track["target"], "A")
+        pending.publish()
+        pending.discard()
+        with wave.open(str(self.target), "rb") as result:
+            self.assertEqual(result.getparams()[:4], (2, 2, 48000, 16800))
+            result.setpos(4000)
+            self.assertGreater(struct.unpack("<hh", result.readframes(1))[0], 0)
+            result.setpos(6000)
+            left, right = struct.unpack("<hh", result.readframes(1))
+            self.assertAlmostEqual(left, -2506, delta=3)
+            self.assertAlmostEqual(right, 4009, delta=3)
+        self.assertEqual(self.snapshot, before)
+        self.assertEqual(originals, [p.read_bytes() for p in (self.first, self.second)])
+        self.assertIn(pending.asset, helper.scan_sound_project(self.audio, refresh=False))
+        restored = helper.resolve_sound_tracks(dict(self.snapshot, tracks=[pending.track]))
+        self.assertEqual(restored[0]["path"], str(self.target))
+
+    def test_wav_and_mp3_from_one_selected_shot_only(self):
+        from _hmb_video_tools import _find_ffmpeg
+        mp3 = self.second.with_suffix(".mp3")
+        subprocess.run([_find_ffmpeg(), "-nostdin", "-v", "error", "-i", str(self.second), str(mp3)],
+                       check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        shot = SHOTS[0]["shot_uuid"]
+        self.snapshot["channel_uuid"] = CHANNEL
+        self.tracks[1] = helper.make_sound_track(self.audio, mp3.relative_to(self.audio).as_posix())
+        for track in self.tracks:
+            track.update(channel_uuid=CHANNEL, shot_uuid=shot)
+        self.tracks.insert(0, dict(self.tracks[0], instance_id="other", shot_uuid=SHOTS[1]["shot_uuid"]))
+        pending = self.prepare(channel_uuid=CHANNEL, shot_uuid=shot)
+        self.assertEqual(pending.clip_durations, (.25, .5))
+        pending.publish()
+        self.assertEqual(pending.track["shot_uuid"], shot)
+        self.assertEqual(helper.probe_sound(self.target)["duration_seconds"], .75)
+
+    def test_settings_and_inactive_sources_are_never_lost(self):
+        for field, value in (("purpose", "mix"), ("role", "SFX"), ("target", "Other"), ("loop", True),
+                             ("lipsync", True), ("start_seconds", .25), ("enabled", False)):
+            with self.subTest(field=field), mock.patch.dict(self.tracks[1], {field: value}):
+                with self.assertRaises(helper.SoundError):
+                    self.prepare()
+        self.assertFalse(self.target.exists())
+
+    def test_first_track_in_registered_site_with_other_input_in_project(self):
+        import _hmb_image_asset_sites as sites
+        site = self.audio.with_name("등록된 폴더")
+        linked = site / "VOICE" / self.first.name
+        make_wave(linked)
+        with mock.patch.dict(os.environ, GTN_CONFIG_WORKSPACE_DIRECTORY=str(site.parent / "workspace")):
+            profile, selected = sites.add_site_folder(self.audio, str(site), "sound")
+            sites.confirm_site_folder(self.audio, "sound", profile["revision"], selected)
+            source = next(row for row in helper.scan_sound_project(self.audio, profile=profile)
+                          if row["relative_path"].startswith("site:"))
+            self.tracks[0] = helper.make_sound_track(self.audio, source["relative_path"])
+            pending = self.prepare()
+            pending.publish()
+            self.assertEqual(Path(pending.track["path"]), linked.with_name(self.target.name))
+            self.assertIn(pending.asset, helper.scan_sound_project(self.audio, profile=profile, refresh=False))
+            self.assertFalse(self.target.exists())
+
+    def test_oversized_audio_and_edit_during_decode_never_publish(self):
+        with mock.patch.object(helper, "MAX_SOURCE_BYTES", 60000):
+            with self.assertRaises(helper.SoundError) as error:
+                self.prepare()
+            self.assertEqual(error.exception.code, "SOUND_CONCAT_LIMIT")
+        passes = iter((False, True, False))
+
+        def change_first():
+            if next(passes):
+                self.first.write_bytes(b"edited by another artist")
+
+        with self.assertRaises(helper.SoundError) as error:
+            self.prepare(check_current=change_first)
+        self.assertEqual(error.exception.code, "SOUND_SOURCE_CHANGED")
+        self.assertEqual(list(self.first.parent.iterdir()), [self.first])
+
+    def test_existing_and_concurrent_output_survive(self):
+        pending = self.prepare()
+        self.target.write_bytes(b"another artist's file")
+        for call in (pending.publish, self.prepare):
+            with self.assertRaises(helper.SoundError) as error:
+                call()
+            self.assertEqual(error.exception.code, "SOUND_CONCAT_EXISTS")
+            self.assertEqual(self.target.read_bytes(), b"another artist's file")
+        self.assertFalse(list(self.first.parent.glob("*.tmp")))
+
+    def test_discard_cancel_and_changed_source_leave_no_output(self):
+        pending = self.prepare()
+        pending.discard()
+        with self.assertRaises(helper.SoundError):
+            pending.publish()
+        interrupted = mock.Mock(side_effect=[None, helper.SoundError("CANCELLED", "취소")])
+        with self.assertRaisesRegex(helper.SoundError, "취소"):
+            self.prepare(check_current=interrupted)
+        self.second.write_bytes(b"changed")
+        with self.assertRaises(helper.SoundError) as error:
+            self.prepare()
+        self.assertEqual(error.exception.code, "SOUND_SOURCE_CHANGED")
+        self.assertEqual(list(self.first.parent.iterdir()), [self.first])
+
+    def test_invalid_name_read_only_folder_and_decoder_failure(self):
+        for name in ("../escape", "NUL", "x:stream", "file/name"):
+            with self.assertRaises(helper.SoundError):
+                helper.prepare_sound_concatenation(self.snapshot, output_stem=name)
+        with mock.patch.object(helper.tempfile, "NamedTemporaryFile", side_effect=PermissionError()):
+            with self.assertRaises(helper.SoundError) as error:
+                self.prepare()
+            self.assertEqual(error.exception.code, "SOUND_CONCAT_WRITE")
+        with mock.patch.object(helper.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 180)):
+            with self.assertRaises(helper.SoundError) as error:
+                self.prepare()
+            self.assertEqual(error.exception.code, "SOUND_CONCAT_DECODE")
+        self.assertEqual(list(self.first.parent.iterdir()), [self.first])
 
 
 class SoundLibraryRegression(unittest.TestCase):
@@ -511,6 +677,91 @@ class SoundNodeRegression(SoundLibraryRegression):
     def command(self, action, **changes): self.node._command({"id":str(uuid4()),"action":action,**changes})
     def drain(self):
         while ControlledThread.pending: ControlledThread.pending[0].run()
+
+    def concat_selection(self):
+        state = self.node._state_sound
+        make_wave(self.audio / "SFX" / "second.wav")
+        second = helper.make_sound_track(self.audio, "SFX/second.wav")
+        quiet = dict(second, instance_id=str(uuid4()), enabled=False)
+        state["tracks"].extend((quiet, second))
+        return dict(shot_uuid="", instance_ids=[self.track["instance_id"], second["instance_id"]],
+                    context=dict(project_uid=state["project_uid"], channel_uuid="", shot_uuid="", revision=state["revision"]))
+
+    def test_concat_uses_group_name_and_rejects_reordered_or_foreign_selection(self):
+        names = ["e206s187c001__dialogue", "e206s188c001", "e206s189c001__"]
+        tracks = [{"relative_path": f"Voice/{name}.wav"} for name in names]
+        self.assertEqual(target._concat_output_stem("Shot 1", tracks), "e206_s187c001-s188c001-s189c001__")
+        self.assertEqual(target._concat_output_stem("e201_s004c002-s005c001__", tracks), "e201_s004c002-s005c001__")
+        request = self.concat_selection()
+        for changes in (dict(instance_ids=request["instance_ids"][::-1]), dict(shot_uuid=SHOTS[0]["shot_uuid"]),
+                        dict(instance_ids=request["instance_ids"][:1]), dict(context=None)):
+            with self.assertRaises(helper.SoundError):
+                self.command("concat", **{**request, **changes})
+        self.assertFalse(ControlledThread.pending)
+
+    def test_concat_only_keeps_muted_and_rejects_changed_prompt_or_locked_shot(self):
+        request = self.concat_selection()
+        state = self.node._state_sound
+        before = copy.deepcopy(state["tracks"])
+        destination = self.path.with_name("voice+second.wav")
+        with mock.patch.object(self.node, "_concat_prompt_controls", side_effect=[{}, {42: None}]):
+            self.command("concat", **request)
+            self.assertTrue(self.node._snapshot()["preparing"])
+            self.drain()
+        self.assertEqual(state["error_code"], "SOUND_CONTEXT_CHANGED")
+        self.assertEqual(before, state["tracks"])
+        self.assertFalse(self.node._snapshot().get("preparation_error"))
+        self.assertFalse(destination.exists())
+        self.assertFalse(list(self.path.parent.glob("*.tmp")))
+        request["context"]["revision"] = state["revision"]
+        with mock.patch.object(routing, "assert_shot_editable", side_effect=[None, ValueError("locked")]):
+            self.command("concat", **request)
+            self.drain()
+        self.assertEqual(before, state["tracks"])
+        self.assertFalse(destination.exists())
+        request["context"]["revision"] = state["revision"]
+        self.command("concat", **request)
+        self.drain()
+        self.assertEqual(state["error_code"], "", state["status"])
+        self.assertEqual(len(state["tracks"]), 2)
+        self.assertEqual(state["tracks"][1], before[1])
+        self.assertEqual(Path(state["tracks"][0]["path"]), destination)
+        self.assertEqual(len(helper.resolve_sound_tracks(self.node._snapshot())), 1)
+
+    def test_concat_uses_live_cgt_representative_over_unrelated_source_filenames(self):
+        request = self.concat_selection()
+        state = self.node._state_sound
+        shot = SHOTS[0]["shot_uuid"]
+        state.update(channel_uuid=CHANNEL, shot_catalog=CATALOG, shot=dict(SHOTS[0], channel_uuid=CHANNEL))
+        for item in state["tracks"]:
+            item.update(channel_uuid=CHANNEL, shot_uuid=shot)
+        request["context"].update(channel_uuid=CHANNEL, shot_uuid=shot)
+        request["shot_uuid"] = shot
+        members = [{"member_id": str(i), "gp_shot_uuid": row["shot_uuid"], "parent_id": "0" if i else None,
+                    **routing.hierarchy_parse_name(code)}
+                   for i, (row, code) in enumerate(zip(SHOTS, ["e206s189c001__", "e206s187c001__"]))]
+        with mock.patch.object(routing, "capture_shot_hierarchy", return_value={"members": members}):
+            self.command("concat", **request)
+            self.drain()
+        self.assertEqual(state["error_code"], "", state["status"])
+        self.assertEqual(Path(state["tracks"][0]["path"]), self.path.with_name("e206_s189c001-s187c001__.wav"))
+
+    def test_concat_cancel_and_existing_wav_leave_originals_usable(self):
+        request = self.concat_selection()
+        before = copy.deepcopy(self.node._state_sound["tracks"])
+        self.command("concat", **request)
+        self.command("cancel")
+        self.drain()
+        self.assertEqual(self.node._state_sound["tracks"], before)
+        destination = self.path.with_name("voice+second.wav")
+        self.assertFalse(destination.exists())
+        destination.write_bytes(b"previous output")
+        request["context"]["revision"] = self.node._state_sound["revision"]
+        self.command("concat", **request)
+        self.drain()
+        self.assertEqual(self.node._state_sound["error_code"], "SOUND_CONCAT_EXISTS")
+        self.assertEqual(destination.read_bytes(), b"previous output")
+        self.assertEqual(len(helper.resolve_sound_tracks(self.node._snapshot())), 2)
 
     def test_image_publication_clock_updates_catalog_without_changing_audio_outputs(self):
         self.node._hmb_reconcile_shot_routing(CATALOG)
@@ -1054,7 +1305,7 @@ if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     # Do not run the base helper test methods twice through fixture inheritance.
     suite=unittest.TestSuite()
-    for cls in (SoundLinkRegression,SoundLibraryRegression,SoundNodeRegression):
+    for cls in (SoundLinkRegression,SoundConcatenationRegression,SoundLibraryRegression,SoundNodeRegression):
         for name in cls.__dict__:
             if name.startswith("test_"):suite.addTest(cls(name))
     result=unittest.TextTestRunner(verbosity=2).run(suite)

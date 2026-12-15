@@ -236,6 +236,103 @@ class PromptSoundRegression(unittest.TestCase):
         lines = prompt._build_data_only_prompt_package(state).splitlines()
         return json.loads(lines[lines.index(prompt.PUBLIC_JOB_CONTRACT_HEADER) + 1])
 
+    def concat_tracks(self):
+        return [dict(row, target="", transcript="", start_seconds=0) for row in self.snapshot["tracks"][:2]]
+
+    def concat_plan(self, tracks):
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            return self.node._hmb_preflight_sound_concat(self.source, CHANNEL, SHOTS[0]["shot_uuid"], tracks)
+
+    def test_concat_rebases_decoded_clips_and_keeps_prompt_speakers_on_one_new_reference(self):
+        tracks = self.concat_tracks()
+        tracks[0].update(_concat_duration_seconds=7.95, gain_db=-3)
+        tracks[1].update(in_seconds=1, out_seconds=4)
+        self.state = self.speaker_reference_state()
+        first, second = self.state["sound_overlays"].values()
+        first.update(prompt="  A 대사  ", gain_db=-5)
+        second.update(gain_db=-2, ranges=[
+            {"start_seconds": 9, "in_seconds": 1.1, "out_seconds": 2.1,
+             "prompt": "B", "speaker_bindings": [second["speaker_binding"]]},
+            {"start_seconds": 10, "in_seconds": 2.1, "out_seconds": 4, "speaker_bindings": [None]}])
+        original = deepcopy((self.state, tracks))
+        controls = self.concat_plan(tracks)
+        self.assertEqual((self.state, tracks), original, "Preflight must not edit either node")
+        self.assertEqual(controls["gain_db"], -2)
+        self.assertEqual([r["start_seconds"] for r in controls["ranges"]], [0, 9, 10])
+        self.assertAlmostEqual(controls["ranges"][1]["in_seconds"], 8.05)
+        self.assertAlmostEqual(controls["ranges"][-1]["out_seconds"], 10.95)
+        other = sound.normalize_sound_snapshot(self.snapshot, for_execution=True)["tracks"][2]
+        joined = dict(tracks[0], instance_id="joined", duration_seconds=10.95, **controls)
+        self.snapshot.update(tracks=[joined, other], revision=4)
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            state = self.node._apply_sound_source(prompt._normalize_state(self.state))
+        self.assertEqual([row["instance_id"] for row in state["sound_sources"]], ["joined"])
+        self.assertEqual(self.node._hmb_current_sound_snapshot["tracks"][1], other)
+        restored = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+        audio, = self.job_data(restored)["audios"]
+        self.assertEqual(audio["audio"], "@audio1")
+        self.assertEqual([row.get("prompt") for row in audio["ranges"]], ["  A 대사  ", "B", None])
+        self.assertEqual([row["speaker_reference"] for row in audio["ranges"]],
+                         [{"source": "@image1"}, {"source": "@video2", "mask_color": "Red"}, None])
+        self.assertNotIn("mask-id", json.dumps(audio))
+
+    def test_concat_reads_the_requested_document_without_switching_and_checks_live_authority(self):
+        tracks = self.concat_tracks()
+        self.assertIsNone(self.concat_plan(tracks))
+        self.state = self.speaker_reference_state()
+        self.state = prompt._select_prompt_shot_document(self.state, SHOTS[1])
+        self.state["sound_overlays"] = {"track-1": {"audio_sub_type": "Analysis"}}
+        previous = deepcopy(self.state)
+        plan = self.concat_plan(tracks)
+        self.assertEqual([row["start_seconds"] for row in plan["ranges"]], [0, 8])
+        self.assertEqual(self.state, previous)
+        with self.assertRaises(sound.SoundError):
+            self.concat_plan([tracks[0], self.snapshot["tracks"][2]])
+        with patch.object(self.node, "_registered_sound_source", return_value=None), self.assertRaises(sound.SoundError):
+            self.node._hmb_preflight_sound_concat(self.source, CHANNEL, SHOTS[0]["shot_uuid"], tracks)
+
+    def test_concat_disabled_timing_plays_back_contiguously_and_reuses_track_speaker(self):
+        self.state = self.speaker_reference_state()
+        self.state["sound_overlays"]["track-2"].update(range_enabled=False, start_seconds=1,
+            ranges=[{"start_seconds": 1, "in_seconds": 2, "out_seconds": 3, "speaker_bindings": [None]}])
+        first, second = self.concat_plan(self.concat_tracks())["ranges"]
+        self.assertEqual(first["start_seconds"], 0)
+        self.assertEqual((second["start_seconds"], second["in_seconds"], second["out_seconds"]), (8, 8, 16))
+        self.assertEqual(second["speaker_bindings"][0]["color"], "Red")
+
+    def test_concat_at_overlay_capacity_leaves_room_for_a_new_edit_and_protects_live_rows(self):
+        self.state = self.speaker_reference_state()
+        # A previous shot's still-live ID precedes 61 older detached IDs.
+        self.state["sound_overlays"] = {"track-3": {"purpose": "mix"},
+            **{f"old-{i}": {"transcript": str(i)} for i in range(61)}, **self.state["sound_overlays"]}
+        tracks = self.concat_tracks()
+        controls = self.concat_plan(tracks)
+        joined = dict(tracks[0], instance_id="new", duration_seconds=16, **controls)
+        self.snapshot.update(tracks=[joined, self.snapshot["tracks"][2]], revision=4)
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            state = self.node._apply_sound_source(prompt._normalize_state(self.state))
+            state["sound_overlays"]["new"] = {"role": "SFX", "gain_db": -4}
+            updated = self.node._apply_sound_source(prompt._normalize_state(state))
+        row, = updated["sound_sources"]
+        self.assertEqual((row["role"], row["gain_db"]), ("SFX", -4))
+        self.assertEqual([clip["speaker_bindings"][0]["source_id"] for clip in row["ranges"]], ["sheet-id", "mask-id"])
+        self.assertEqual(set(self.state["sound_overlays"]) - set(updated["sound_overlays"]), {"old-0"})
+
+    def test_concat_fails_closed_on_conflicting_prompt_controls_and_numbered_cues(self):
+        tracks = self.concat_tracks()
+        for overlay in [{"audio_sub_type": "Analysis"}, {"audio_sub_type": "Ignore"}, {"enabled": False},
+                        {"purpose": "mix"}, {"role": "Music"}, {"gain_db": -2}, {"loop": True},
+                        {"prompt": "@audio2 1번 구간을 0.5초 늦게 시작"},
+                        {"ranges": [{"start_seconds": 1, "in_seconds": 0, "out_seconds": 2, "prompt": "@audio2를 사용"}]},
+                        {"ranges": [{"start_seconds": 1, "in_seconds": 0, "out_seconds": 9}]}]:
+            self.state["sound_overlays"] = {"track-2": overlay}
+            with self.subTest(overlay=overlay), self.assertRaises(sound.SoundError):
+                self.concat_plan(tracks)
+        self.state["sound_overlays"] = {}
+        self.state["sound_direction"] = "@audio2 speed up"
+        with self.assertRaises(sound.SoundError):
+            self.concat_plan(tracks)
+
     def test_speaker_reference_uses_exact_sources_and_colors_after_reordering(self):
         state = self.speaker_reference_state()
         state["sound_overlays"]["track-2"]["range_enabled"] = False
@@ -522,6 +619,25 @@ class PromptSoundRegression(unittest.TestCase):
             disabled = self.job_data(self.node._apply_sound_source(state))["audios"][0]
             self.assertNotIn("ranges", disabled)
             self.assertIn("디지가 3초부터 4초까지 대답한다.", disabled["prompt"])
+
+    def test_adjacent_timed_directions_respect_decimals_dialogue_and_ambiguous_lists(self):
+        left = "제트가 2.5초부터 4초까지 말한다"
+        right = "디지는 3초부터 4초까지 대답한다."
+        literal = '“2.5~4초,3~4초.대사”는 그대로.'
+        ranges = [dict(start_seconds=2.5, in_seconds=0, out_seconds=1.5),
+                  dict(start_seconds=3, in_seconds=2, out_seconds=3)]
+        for sep in (".", "。", "!", "?", ",", ", ", "，"):
+            with self.subTest(sep=sep):
+                row = dict(prompt=left + sep + right + "\n" + literal, ranges=deepcopy(ranges))
+                prompt._bind_timed_sound_directions(row)
+                self.assertEqual(row["prompt"], literal)
+                self.assertEqual(row["ranges"][0]["timed_directions"], [(left + sep).strip()])
+                self.assertEqual(row["ranges"][1]["timed_directions"], [right])
+        for text in ("2.5~4초, 3~4초 구간이 겹친다.", "원본 2.5~4초 대사, 3~4초 동작.",
+                     "제트가 2.5~4초 또는 3~4초에 말한다.", literal):
+            row = dict(prompt=text, ranges=deepcopy(ranges))
+            prompt._bind_timed_sound_directions(row)
+            self.assertEqual(row, dict(prompt=text, ranges=ranges))
 
     def test_merged_sound_prompts_keep_literals_separate_and_preserve_explicit_clears(self):
         state = deepcopy(self.state)

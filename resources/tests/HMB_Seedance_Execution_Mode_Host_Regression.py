@@ -497,6 +497,32 @@ def register(engine, modules):
     return schema
 
 
+async def check_only_edit_during_render(t, node):
+    node._generation_run_active.set()
+    try:
+        node.set_parameter_value("model_id", t.MODEL_NAME_KLING_4)
+        node.set_parameter_value("prompt", "next edit")
+        assert node.get_parameter_value("model_id") == t.MODEL_NAME_KLING_4
+        assert node._generation_run_active.is_set() and not node._hmb_model_reset_request
+    finally:
+        node._generation_run_active.clear()
+    pending = {"status": "submission_unknown", "generation_id": "kling-only-existing"}
+    node.set_parameter_value(t.KLING_4_CHECKPOINT, pending)
+    node.set_parameter_value("model_id", t.MODEL_NAME_SEEDANCE_2_5)
+    assert node.get_parameter_value("model_id") == t.MODEL_NAME_SEEDANCE_2_5
+    assert node.get_parameter_value("prompt") == "next edit"
+    with (mock.patch.object(node, "_process_generation", new_callable=mock.AsyncMock) as submit,
+          mock.patch.object(node, "_set_status_results") as status):
+        await node._aprocess_impl()
+        submit.assert_not_awaited()
+        assert "Kling" in status.call_args.kwargs["result_details"]
+    assert node._local_kling_checkpoint() == pending
+    node.set_parameter_value("model_id", t.MODEL_NAME_KLING_4)
+    assert node._local_kling_checkpoint() == pending
+    node.set_parameter_value(t.KLING_4_CHECKPOINT, {})
+    record("only_can_edit_next_model_without_discarding_or_replacing_a_pending_task")
+
+
 def check_kling_transition_retains_compatible_settings(t, node):
     for name, value in {"task": t.TASK_TEXT_ONLY, "ratio": "9:16", "duration": 7}.items():
         node.set_parameter_value(name, value, initial_setup=True)
@@ -1769,6 +1795,7 @@ async def exercise(engine, phase, out):
         await check_only_cgt_cut(engine, t, create("Only CGT Cut"))
         await check_only_shot_stock_parameter(engine, t, create("Only CGT Stock Parameter"))
         check_kling_transition_retains_compatible_settings(t, create("Kling Model Switch", "only"))
+        await check_only_edit_during_render(t, create("Only Active Model Switch", "only"))
         check_kling_audio_selector(t, create("Kling Audio Selector", "only"))
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)

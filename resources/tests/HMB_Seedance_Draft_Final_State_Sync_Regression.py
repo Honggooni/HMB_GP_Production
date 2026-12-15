@@ -166,6 +166,7 @@ class DraftFinalStateSyncTests(unittest.TestCase):
             _managed_seedance_pending=lambda: False,
             _uses_managed_seedance=lambda: False,
             _uses_local_kling=lambda: False,
+            _local_kling_checkpoint=lambda: {},
             _clear_execution_status=mock.Mock(),
             _hmb_my_box_controller=lambda: private,
             _draft_final_requested=lambda: True,

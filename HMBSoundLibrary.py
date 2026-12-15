@@ -12,6 +12,7 @@ import hashlib
 import json
 import inspect
 from pathlib import Path
+import re
 import threading
 from typing import Any
 from urllib.parse import quote
@@ -29,7 +30,7 @@ from _hmb_image_asset_sites import DEFAULT as DEFAULT_SITE_PROFILE, run_site_fol
 from _hmb_sound import (
     DEFAULT_PROJECTS_ROOT, SCHEMA, VERSION, SoundError, discover_sound_projects,
     browse_sound_folder, make_sound_track, normalize_sound_snapshot, project_uid,
-    MAX_TRACKS,
+    MAX_TRACKS, prepare_sound_concatenation,
     relative_audio_path, absolute_path, sound_project_path, _SITE_PREFIX, known_sound_projects,
 )
 
@@ -185,6 +186,25 @@ def _register_sound_ui_reader(node: HMBSoundLibrary) -> None:
         handler.owners.add(node)
         manager.register_request_handlers(handler)
         manager._hmb_sound_ui_read_handler = handler
+
+
+def _concat_output_stem(name: str, tracks: list[dict[str, Any]]) -> str:
+    """A composed CGT shot owns its name. For ungrouped audio derive it in playback order."""
+    try:
+        if re.fullmatch(r"e\d{3,}_s\d{3,}c\d{3,}(?:-s\d{3,}c\d{3,})+__", name):
+            return _shot_routing.hierarchy_shot_name(name)
+        members = []
+        for track in tracks:
+            stem = Path(track["relative_path"]).stem
+            match = re.match(r"^(e[0-9]{3,})_?(s[0-9]{3,}c[0-9]{3,}(?:-s[0-9]{3,}c[0-9]{3,})*)(?=_|$)", stem, re.I)
+            if match:
+                for cut in match[2].split("-"):
+                    members.append(_shot_routing.hierarchy_parse_name((match[1] + cut).lower() + "__"))
+            else:
+                members.append(_shot_routing.hierarchy_parse_name(stem))
+        return _shot_routing.hierarchy_group_name(members)
+    except ValueError as exc:
+        raise SoundError("SOUND_CONCAT_NAME", "로동마트 묶음 이름으로 저장할 수 없습니다. 음원 이름을 확인하세요.") from exc
 
 
 def default_state() -> dict[str, Any]:
@@ -458,6 +478,18 @@ class HMBSoundLibrary(DataNode):
     def _hmb_selected_sound_snapshot(self) -> tuple[dict[str, str], dict[str, Any]]:
         return self._sound_snapshot_selection(None, None, use_active_shot=True)
 
+    def _hmb_only_render_sound_inputs(self, *, use_active_shot: bool) -> dict[str, Any]:
+        """The same ordered Only tracks as resolve_sound_tracks, without opening media."""
+        with self._lock:
+            state = self._state_sound
+            channel = state["channel_uuid"] if use_active_shot else ""
+            shot = state["shot"].get("shot_uuid", "") if use_active_shot else ""
+            tracks = [row for row in state["tracks"] if row["enabled"]
+                      and row["channel_uuid"] == channel and row["shot_uuid"] == shot]
+            if not tracks:
+                return {}
+            return {"project_uid": state["project_uid"], "tracks": copy.deepcopy(tracks)}
+
     def _sound_snapshot_selection(self, channel_uuid: str | None, shot_uuid: str | None, *,
                                   use_active_shot: bool = False) -> tuple[dict[str, str], dict[str, Any]]:
         context = self._registered_image_context()
@@ -630,11 +662,11 @@ class HMBSoundLibrary(DataNode):
         if notify:
             self._notify_consumers(edited_shot)
 
-    def _notify_consumers(self, edited_shot: tuple[str, str] | None = None) -> None:
+    def _sound_consumer_edges(self):
         from _hmb_connection_management import is_detached
 
         if getattr(self, "_hmb_node_deleted", False) or is_detached(self):
-            return
+            return []
         try:
             workflow = getattr(self, "_workflow", None)
             connections = workflow.flows.connections if workflow is not None else self.engine.flow_manager.get_connections()
@@ -654,10 +686,13 @@ class HMBSoundLibrary(DataNode):
                        for node in nodes for edge in _incoming_connections(node)
                        if getattr(edge, "source_node_name", "") == self.name
                        and getattr(edge, "source_parameter_name", "") in OUTPUTS]
+        return [(node, port) for node, port in targets if node is not self and not is_detached(node)]
+
+    def _notify_consumers(self, edited_shot: tuple[str, str] | None = None) -> None:
         notified = set()
-        for node, parameter_name in targets:
+        for node, parameter_name in self._sound_consumer_edges():
             try:
-                if node is self or id(node) in notified or is_detached(node):
+                if id(node) in notified:
                     continue
                 if (edited_shot and all(edited_shot) and parameter_name == "SHOT_SOUND_IN"
                         and _shot_routing._seedance_execution_mode(node) == "shot"):
@@ -875,7 +910,8 @@ class HMBSoundLibrary(DataNode):
             pass
 
     def _start_job(self, operation, message: str, *, replace: bool = False, preparing: bool = False,
-                   scope: tuple[str, str] | None = ("", ""), on_superseded=None, catalog_only: bool = False) -> None:
+                   scope: tuple[str, str] | None = ("", ""), on_superseded=None, catalog_only: bool = False,
+                   retain_on_failure: bool = False) -> None:
         with self._lock:
             if self._worker is not None:
                 if not replace:
@@ -884,7 +920,7 @@ class HMBSoundLibrary(DataNode):
                 self._sound_preparing = preparing
                 self._sound_preparation_error = ""
                 self._sound_pending_scope = scope
-                self._pending_job = (operation, self._generation, on_superseded, catalog_only)
+                self._pending_job = (operation, self._generation, on_superseded, catalog_only, retain_on_failure)
                 self._state_sound.update(busy=True, status=message, error_code="")
                 self._publish(notify=False, outputs=not catalog_only)
                 return
@@ -907,7 +943,7 @@ class HMBSoundLibrary(DataNode):
                 except Exception:
                     pass
 
-            def launch(active_operation, active_generation, superseded, display_only):
+            def launch(active_operation, active_generation, superseded, display_only, retain):
                 def finish(result, failure):
                     with self._lock:
                         if self._worker is not worker:
@@ -926,7 +962,7 @@ class HMBSoundLibrary(DataNode):
                                         self._state_sound.update(status="사운드 준비 완료", error_code="")
                         except Exception as exc:
                             if not self._hmb_node_deleted and active_generation == self._generation:
-                                if self._sound_preparing:
+                                if self._sound_preparing and not retain:
                                     self._sound_preparation_error = "SOUND_PREPARATION_FAILED"
                                 self._sound_preparing = False
                                 if not display_only:
@@ -935,6 +971,8 @@ class HMBSoundLibrary(DataNode):
                         pending, self._pending_job = self._pending_job, None
                         self._worker = None
                         if self._hmb_node_deleted:
+                            if retain and superseded is not None:
+                                superseded(result, failure)
                             return
                         if active_generation == self._generation:
                             try:
@@ -973,7 +1011,7 @@ class HMBSoundLibrary(DataNode):
                 worker.start()
 
             self._publish(notify=False, outputs=not catalog_only)
-            launch(operation, generation, on_superseded, catalog_only)
+            launch(operation, generation, on_superseded, catalog_only, retain_on_failure)
 
     def _folder_projects(self):
         state = self._state_sound
@@ -1077,6 +1115,104 @@ class HMBSoundLibrary(DataNode):
         self._start_job(save, "사운드 등록 폴더 확인 중…", on_superseded=finish_superseded, catalog_only=True)
 
     @hmb_binding_mutation
+    def _concat_prompt_controls(self, scope, tracks):
+        controls = {}
+        for node, _ in self._sound_consumer_edges():
+            preflight = getattr(node, "_hmb_preflight_sound_concat", None)
+            if callable(preflight) and id(node) not in controls:
+                controls[id(node)] = preflight(self, *scope, tracks)
+        first = next(iter(controls.values()), None)
+        if any(value != first for value in controls.values()):
+            raise SoundError("SOUND_CONCAT_PROMPT_CONFLICT", "연결된 Prompt의 음원 지시가 서로 다릅니다. 원본을 유지했습니다.")
+        if first is None and any(t.get("ranges") or t.get("prompt") for t in tracks):
+            raise SoundError("SOUND_CONCAT_PROMPT_CONFLICT", "구간별 지시가 있는 음원입니다. 해당 샷의 Prompt 연결을 확인하세요.")
+        return controls
+
+    def _concat_shot(self, command):
+        state = self._state_sound
+        channel, shot = state["channel_uuid"], command.get("shot_uuid")
+        scope = channel, shot
+        rows = state["shot_catalog"].get("shots", [])
+        active = state["shot"]["shot_uuid"] or (rows[0]["shot_uuid"] if len(rows) == 1 else "")
+        row = next((item for item in rows if item["shot_uuid"] == shot), None)
+        if (not state["project_root"] or shot != active or bool(channel) != bool(shot)
+                or (channel and (not row or state["shot_catalog"].get("channel_uuid") != channel))):
+            raise SoundError("SOUND_SHOT_MISMATCH", "현재 선택한 샷의 음원만 연결할 수 있습니다.")
+
+        revision, epoch = state["revision"], self._context_epoch
+        snapshot = self._snapshot()
+        snapshot_tracks = snapshot["tracks"]
+        tracks = [t for t in snapshot_tracks if t["enabled"] and (t["channel_uuid"], t["shot_uuid"]) == scope]
+        ids = [t["instance_id"] for t in tracks]
+        if len(ids) < 2 or command.get("instance_ids") != ids:
+            raise SoundError("SOUND_CONTEXT_CHANGED", "현재 샷의 음원 목록과 순서를 다시 확인하세요.")
+        snapshot = {**snapshot, "tracks": tracks}
+        snapshot.pop("preparation_error", None)
+
+        def check_current():
+            if (self._hmb_node_deleted or getattr(self, "lock", False) or self._state_sound is not state
+                    or epoch != self._context_epoch or revision != state["revision"]
+                    or state["project_uid"] != snapshot["project_uid"]):
+                raise SoundError("SOUND_CONTEXT_CHANGED", "음원 연결 중 프로젝트 또는 샷이 변경되었습니다.")
+
+        def output_stem():
+            binding = _shot_routing.capture_shot_hierarchy(self, *scope) if channel else {}
+            members = binding.get("members", [])
+            parent = next((m for m in members if m["gp_shot_uuid"] == shot), None)
+            if parent and any(m["parent_id"] == parent["member_id"] for m in members):
+                return _shot_routing.hierarchy_derived_names(binding)[shot]
+            return _concat_output_stem(row["name"] if row else "", tracks)
+
+        check_current()
+        _shot_routing.assert_shot_editable(self, *scope)
+        stem = output_stem()
+        before = self._concat_prompt_controls(scope, tracks)
+        pending = None
+
+        def discard(*_):
+            if pending is not None:
+                pending.discard()
+
+        def work():
+            nonlocal pending
+            pending = prepare_sound_concatenation(snapshot, output_stem=stem, channel_uuid=channel,
+                                                  shot_uuid=shot, check_current=check_current)
+
+            def commit():
+                try:
+                    check_current()
+                    _shot_routing.assert_shot_editable(self, *scope)
+                    if (output_stem() != stem or self._concat_prompt_controls(scope, tracks) != before
+                            or self._snapshot()["tracks"] != snapshot_tracks):
+                        raise SoundError("SOUND_CONTEXT_CHANGED", "샷 또는 Prompt 지시가 바뀌어 원본 음원을 유지했습니다.")
+                    timed = [dict(t, _concat_duration_seconds=duration)
+                             for t, duration in zip(tracks, pending.clip_durations, strict=True)]
+                    controls = next(iter(self._concat_prompt_controls(scope, timed).values()), None) or {}
+                    if set(controls) - {"role", "purpose", "target", "transcript", "lipsync", "gain_db", "start_seconds", "ranges"}:
+                        raise SoundError("SOUND_CONCAT_PROMPT_CONFLICT", "연결할 음원의 Prompt 설정을 다시 확인하세요.")
+                    merged = {**pending.track, **controls, "instance_id": str(uuid4())}
+                    # Keep disabled tracks and every other Shot in the exact original order.
+                    candidate = [t for t in state["tracks"] if t["instance_id"] not in ids[1:]]
+                    index = next(i for i, t in enumerate(candidate) if t["instance_id"] == ids[0])
+                    candidate[index] = merged
+                    # Normalization intentionally omits auxiliary decoder metadata.
+                    # Validate all identities, but only rewrite the new track.
+                    candidate[index] = normalize_sound_snapshot({**snapshot, "tracks": candidate})["tracks"][index]
+                    assets = state["assets"]
+                    folder = merged["relative_path"].rpartition("/")[0]
+                    if state["catalog_folder"] in ("", folder):
+                        assets = [a for a in assets if a.get("source_uid") != merged["source_uid"]]
+                        assets.append(pending.asset)
+                        assets.sort(key=lambda a: a["relative_path"].casefold())
+                    pending.publish()
+                    state.update(tracks=candidate, assets=assets)
+                finally:
+                    discard()
+            return commit
+
+        self._start_job(work, "음원 이어붙이는 중…", preparing=True, scope=scope,
+                        on_superseded=discard, retain_on_failure=True)
+
     def _command(self, value: Any) -> None:
         command = json.loads(value) if isinstance(value, str) else value
         if not isinstance(command, dict) or not isinstance(command.get("id"), str) or not 1 <= len(command["id"]) <= 128:
@@ -1115,6 +1251,10 @@ class HMBSoundLibrary(DataNode):
             expected = {"project_uid": state["project_uid"], "channel_uuid": state["shot"].get("channel_uuid", ""),
                         "shot_uuid": state["shot"].get("shot_uuid", ""), "revision": state["revision"]}
             valid_context = supplied == expected
+            if action == "concat":
+                if supplied != {**expected, "channel_uuid": state["channel_uuid"]}:
+                    raise SoundError("SOUND_CONTEXT_CHANGED", "현재 샷과 음원 목록을 확인하세요.")
+                valid_context = True
             if action == "shot_add" and isinstance(supplied, dict):
                 valid_context = (supplied.get("project_uid") == state["project_uid"]
                     and supplied.get("channel_uuid") == state["channel_uuid"] and supplied.get("revision") == state["revision"])
@@ -1122,6 +1262,9 @@ class HMBSoundLibrary(DataNode):
                 raise SoundError("SOUND_CONTEXT_CHANGED", "프로젝트·샷 선택이 변경되었습니다. 현재 목록에서 다시 선택하세요.")
             if state["busy"] and action != "project":
                 raise SoundError("SOUND_BUSY", "사운드 준비가 끝난 뒤 다시 선택하세요.")
+            if action == "concat":
+                self._concat_shot(command)
+                return
             if action == "projects":
                 def work():
                     projects = discover_sound_projects()

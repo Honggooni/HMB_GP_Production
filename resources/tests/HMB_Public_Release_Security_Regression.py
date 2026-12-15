@@ -832,6 +832,23 @@ assert all(
     for path in EXPECTED_DISTRIBUTION_ONLY_FILES
 )
 
+# A vertical tab also splits lines in Python, but it changes the published checksum file.
+checksum_records = [dict(record) for record in release_records]
+checksum_record = next(r for r in checksum_records if r["path"] == builder.SHA256SUMS_PATH)
+assert checksum_record["data"].endswith(b"\n")
+changed_checksums = checksum_record["data"][:-1] + b"\x0b"
+checksum_record.update(data=changed_checksums, sha256=builder.digest(changed_checksums))
+for check in (
+    lambda: builder.validate_release_inventory(release_version, checksum_records),
+    lambda: builder.read_validated_release_archive(builder.make_archive(checksum_records)),
+):
+    try:
+        check()
+    except RuntimeError as error:
+        assert "checksum inventory" in str(error)
+    else:
+        raise AssertionError("A noncanonical checksum separator was accepted.")
+
 # Keep every other closure field and checksum internally consistent so this
 # mutation is rejected specifically because the public label is not approved.
 tampered_release_records = [dict(record) for record in release_records]

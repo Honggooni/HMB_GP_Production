@@ -12,14 +12,16 @@ import json
 import math
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
+import tempfile
 import threading
 import wave
+import weakref
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from _hmb_project import PRODUCTION_PROJECTS_ROOT, production_project_path_identity, relocate_production_projects_path, resolve_project_drive_path
@@ -507,6 +509,11 @@ def make_sound_track(root: str | Path, relative: str, *, channel_uuid: str = "",
     path = _source_path(root, relative)
     identity = media_signature(path)
     info = _prepared_sound_info(path, identity)
+    return _track_from_audio(root, relative, path, identity, info, channel_uuid, shot_uuid)
+
+
+def _track_from_audio(root: Path, relative: str, path: Path, identity: str, info: dict,
+                      channel_uuid: str, shot_uuid: str) -> dict[str, Any]:
     return {"instance_id": str(uuid5(NAMESPACE_URL, source_uid(root, relative) + "\n" + channel_uuid + "\n" + shot_uuid)),
         "source_uid": source_uid(root, relative), "relative_path": relative, "path": str(path), "media_signature": identity,
         "name": path.stem, "role": DEFAULT_ROLE, "purpose": "both" if path.suffix.casefold() in REFERENCE_EXTENSIONS else "mix",
@@ -699,6 +706,166 @@ def resolve_sound_tracks(snapshot: Any, *, channel_uuid: str = "", shot_uuid: st
             raise SoundError("SOUND_SOURCE_CHANGED", "선택한 사운드 원본이 변경되었습니다. 사운드를 다시 선택하세요.")
         row["path"] = str(path)
     return copy.deepcopy(selected)
+
+
+def _append_sound_clip(ffmpeg: str, clip: dict, output: wave.Wave_write) -> None:
+    """Decode each selected interval exactly once, without timeline gaps or looping."""
+    interval = f"atrim=start={clip['in_seconds']:.9f}"
+    if clip["out_seconds"] is not None:
+        interval += f":end={clip['out_seconds']:.9f}"
+    filters = f"{interval},asetpts=PTS-STARTPTS,volume={clip['gain_db']:.6f}dB"
+    # Bound both the WAV and the local decoder scratch space. Separate decodes
+    # avoid Windows command-length limits for 64 long network paths.
+    remaining = MAX_SOURCE_BYTES - 44 - output.getnframes() * 4
+    if remaining < 4:
+        raise SoundError("SOUND_CONCAT_LIMIT", "연결한 WAV가 사운드 파일 용량 한도를 넘습니다.")
+    with tempfile.TemporaryFile() as pcm:
+        try:
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+                "-i", clip["path"], "-map", "0:a:0", "-af", filters, "-ar", "48000", "-ac", "2",
+                "-c:a", "pcm_s16le", "-fs", str(remaining + 1), "-f", "s16le", "pipe:1"],
+                stdout=pcm, stderr=subprocess.DEVNULL, timeout=180, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SoundError("SOUND_CONCAT_DECODE", f"음원을 변환하지 못했습니다. {Path(clip['path']).name}") from exc
+        size = pcm.seek(0, os.SEEK_END)
+        if size > remaining:
+            raise SoundError("SOUND_CONCAT_LIMIT", "연결한 WAV가 사운드 파일 용량 한도를 넘습니다.")
+        if not size or size % 4:
+            raise SoundError("SOUND_CONCAT_DECODE", "선택한 구간에서 재생할 수 있는 오디오가 없습니다.")
+        pcm.seek(0)
+        while block := pcm.read(1024 * 1024):
+            output.writeframesraw(block)
+
+
+def _discard_sound_stage(path: Path, original: os.stat_result) -> None:
+    try:
+        if os.path.samestat(path.lstat(), original):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.getLogger(__name__).warning("Could not remove the staged sound file", exc_info=True)
+
+
+class PendingSoundConcatenation:
+    """The node validates its candidate state before publishing this sibling file."""
+
+    def __init__(self, stage: Path, facts: os.stat_result, root: Path, track: dict, clip_durations: tuple[float, ...]):
+        self.track = track
+        self.clip_durations = clip_durations
+        self._stage, self._facts, self._root = stage, facts, root
+        self._relative = track["relative_path"]
+        self._destination = Path(track["path"])
+        self.asset = {key: track[key] for key in ("source_uid", "relative_path", "name")}
+        parts = self._relative.casefold().split("/")[:-1]
+        self.asset.update(role=next((role for role in ROLES if role.casefold() in parts), "SFX"),
+                          extension=".wav", size=facts.st_size, mtime_ns=facts.st_mtime_ns)
+        self._cleanup = weakref.finalize(self, _discard_sound_stage, stage, facts)
+
+    def discard(self) -> None:
+        self._cleanup()
+
+    def publish(self) -> None:
+        try:
+            current = self._stage.lstat()
+            if (not self._cleanup.alive or not os.path.samestat(current, self._facts)
+                    or (current.st_size, current.st_mtime_ns) != (self._facts.st_size, self._facts.st_mtime_ns)
+                    or _source_path(self._root, self._relative) != self._destination):
+                raise SoundError("SOUND_CONTEXT_CHANGED", "저장할 음원 또는 대상 폴더가 변경되었습니다.")
+            # Same-directory publish, never replace a file created by another artist.
+            if os.name == "nt":
+                os.rename(self._stage, self._destination)
+            else:
+                os.link(self._stage, self._destination)
+        except FileExistsError as exc:
+            raise SoundError("SOUND_CONCAT_EXISTS", "같은 이름의 WAV가 이미 있습니다. 기존 파일을 보존했습니다.") from exc
+        except OSError as exc:
+            raise SoundError("SOUND_CONCAT_WRITE", "첫 음원 폴더의 연결과 쓰기 권한을 확인하세요.") from exc
+        finally:
+            self.discard()
+        site = _SITE_PREFIX.match(self._relative)
+        folder = self._destination.parents[self._relative[site.end():].count("/")] if site else self._root
+        with _CATALOG_LOCK:
+            _SESSION_CATALOGS.pop((str(folder).casefold(), site[1] if site else ""), None)
+
+
+def prepare_sound_concatenation(snapshot: Any, *, output_stem: str, channel_uuid: str = "",
+                                shot_uuid: str = "", check_current: Callable[[], None] | None = None
+                                ) -> PendingSoundConcatenation:
+    """Prepare a 48 kHz stereo WAV beside the first enabled track of one shot."""
+    from _hmb_shot_routing import hierarchy_shot_name
+    from _hmb_video_tools import _find_ffmpeg
+
+    try:
+        hierarchy_shot_name(output_stem)
+        if output_stem.endswith(".") or PureWindowsPath(output_stem + ".wav").is_reserved():
+            raise ValueError()
+    except ValueError as exc:
+        raise SoundError("SOUND_CONCAT_NAME", "샷 이름을 WAV 파일 이름으로 사용할 수 없습니다.") from exc
+    tracks = resolve_sound_tracks(snapshot, channel_uuid=channel_uuid, shot_uuid=shot_uuid)
+    if len(tracks) < 2:
+        raise SoundError("SOUND_CONCAT_COUNT", "같은 샷에서 사용할 음원을 두 개 이상 선택하세요.")
+    root = sound_project_path(snapshot["project_root"])
+    first = tracks[0]
+    # Execution derives lip sync from role; authoring must preserve the saved switch.
+    authored = {row["instance_id"]: row.get("lipsync") or False for row in snapshot["tracks"]}
+    common = {key: first[key] for key in ("role", "purpose", "target")}
+    lipsync = authored[first["instance_id"]]
+    for row in tracks:
+        if row["loop"] or row["start_seconds"]:
+            raise SoundError("SOUND_CONCAT_TIMING", "순서대로 연결하려면 반복을 끄고 샷 시작을 0으로 맞추세요.")
+        if any(row[key] != value for key, value in common.items()) or authored[row["instance_id"]] != lipsync:
+            raise SoundError("SOUND_CONCAT_SETTINGS", "음원의 역할·용도·대상·립싱크 설정을 동일하게 맞추세요.")
+    transcript = "\n".join(row["transcript"] for row in tracks if row["transcript"])
+    if len(transcript) > 20000:
+        raise SoundError("SOUND_CONCAT_LIMIT", "연결할 음원의 전체 대사가 20,000자를 넘습니다.")
+    folder, sep, _ = first["relative_path"].replace("\\", "/").rpartition("/")
+    relative = folder + sep + output_stem + ".wav"
+    destination = _source_path(root, relative)
+    if destination.parent != Path(first["path"]).parent:
+        raise SoundError("SOUND_CONTEXT_CHANGED", "첫 음원의 폴더가 변경되었습니다.")
+    if destination.exists():
+        raise SoundError("SOUND_CONCAT_EXISTS", "같은 이름의 WAV가 이미 있습니다. 기존 파일을 보존했습니다.")
+    try:
+        ffmpeg = _find_ffmpeg()
+    except (OSError, ValueError) as exc:
+        raise SoundError("SOUND_DECODE_UNAVAILABLE", "음원을 연결하려면 로컬 FFmpeg가 필요합니다.") from exc
+    original = pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".hmb-sound-", suffix=".tmp",
+                                         delete=False) as staging:
+            stage = Path(staging.name)
+            original = os.fstat(staging.fileno())
+            with wave.open(staging, "wb") as output:
+                output.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                durations = []
+                for track in tracks:
+                    if check_current:
+                        check_current()
+                    before = output.getnframes()
+                    _append_sound_clip(ffmpeg, track, output)
+                    durations.append((output.getnframes() - before) / 48000)
+                frames = output.getnframes()
+        if check_current:
+            check_current()
+        # Do not commit a partial or mixed-revision result after a source edit.
+        for track in tracks:
+            if media_signature(Path(track["path"])) != track["media_signature"]:
+                raise SoundError("SOUND_SOURCE_CHANGED", "연결 도중 원본 음원이 변경되었습니다. 다시 선택하세요.")
+        facts = stage.lstat()
+        if not os.path.samestat(facts, original) or facts.st_size != 44 + frames * 4:
+            raise SoundError("SOUND_CONCAT_WRITE", "연결한 WAV를 온전히 저장하지 못했습니다.")
+        info = {"duration_seconds": frames / 48000, "channels": 2, "sample_rate": 48000}
+        track = _track_from_audio(root, relative, destination, media_signature(stage), info, channel_uuid, shot_uuid)
+        track.update(**common, lipsync=lipsync, transcript=transcript)
+        pending = PendingSoundConcatenation(stage, facts, root, track, tuple(durations))
+        return pending
+    except OSError as exc:
+        raise SoundError("SOUND_CONCAT_WRITE", "첫 음원 폴더의 쓰기 권한과 남은 저장 공간을 확인하세요.") from exc
+    finally:
+        if original is not None and pending is None:
+            _discard_sound_stage(stage, original)
 
 
 def public_sound_directions(snapshot: Any, *, channel_uuid: str = "", shot_uuid: str = "") -> list[dict[str, Any]]:

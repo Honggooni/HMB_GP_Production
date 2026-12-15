@@ -49,6 +49,26 @@ try {
     peer.dataset.id = 'peer';
     viewport.append(peer);
     const {owners,make,floor,bind} = window.resizeTest;
+    // Exercise the actual overview selector, including non-node siblings and the
+    // transition back to full-resolution rendering when the user zooms in.
+    const siblings = document.createElement('div');
+    viewport.append(siblings);
+    const mounts = ['HMBVideoPickerLibrary','HMBPromptLibrary','HMBSoundLibrary'].map(type => {
+      const element = document.createElement('div');
+      element.className = 'react-flow__node';
+      return {element, release:bind(element,type)};
+    });
+    const hinted = node => getComputedStyle(node).willChange.includes('transform');
+    siblings.append(mounts[0].element,document.createElement('span'),document.createElement('div'));
+    if (hinted(mounts[0].element)) throw Error('Non-node siblings counted as an overview');
+    siblings.append(mounts[1].element,mounts[2].element);
+    if (!mounts.every(({element})=>hinted(element)) || hinted(peer))
+      throw Error('Incorrect overview layer selection');
+    viewport.setAttribute('data-hmb-detail','');
+    if (mounts.some(({element})=>hinted(element))) throw Error('Layer retained at detail zoom');
+    viewport.removeAttribute('data-hmb-detail');
+    for (const mount of mounts) mount.release();
+    siblings.remove();
     owners.set(peer,{nodeType:'HMBAnalysisAgent'});
     const canvas = document.createElement('canvas');
     canvas.width = 64;

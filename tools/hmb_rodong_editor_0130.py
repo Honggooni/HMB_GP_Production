@@ -711,16 +711,16 @@ def integrate_hmb_alignment_guides(source: str, *, editor_1350: bool) -> str:
 def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False) -> str:
     """Port the HMB surfaces to the separately verified Desktop 0.32 editor."""
     components = integrate_hmb_resize_outline(components)
-    # Only reuse zoom rasters in dense overview graphs. Extra layers cost
-    # more than they save in smaller graphs. Count node siblings only, even
+    # Reuse zoom rasters once several dashboards share the overview. A
+    # single node or pair gains little. Count node siblings only, even
     # if the viewport also has edge, background or selection layers.
     # The React Flow node already has a transform, so its contents retain
     # their positioning and clipping. Release the hint for full-size text.
     components = replace_once(components,
         'style.textContent = rule + "{min-width:var(--hmb-floor-w)!important}" +',
         'style.textContent = ".react-flow__viewport:not([data-hmb-detail]) '
-        ':is(:nth-last-child(n+9 of .react-flow__node),'
-        ':nth-last-child(9 of .react-flow__node)~.react-flow__node).react-flow__node:is('
+        ':is(:nth-last-child(n+3 of .react-flow__node),'
+        ':nth-last-child(3 of .react-flow__node)~.react-flow__node).react-flow__node:is('
         '[data-hmb-size-floor=HMBVideoPickerLibrary],[data-hmb-size-floor=HMBPromptLibrary],'
         '[data-hmb-size-floor=HMBSoundLibrary]){will-change:transform}" +\n'
         '      rule + "{min-width:var(--hmb-floor-w)!important}" +')

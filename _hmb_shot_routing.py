@@ -250,19 +250,22 @@ def normalize_shot_hierarchy(value: Any, *, for_edit: bool = False) -> dict[str,
     return normalized
 
 
+def hierarchy_group_name(group: list[Mapping[str, Any]]) -> str:
+    """Use the same cut order and canonical naming for the CGT preview and merged audio."""
+    parts = [hierarchy_parse_name(item["source_name"]) for item in group]
+    if len(group) > 1 and all(item["episode"] and item["episode"] == parts[0]["episode"] for item in parts):
+        name = parts[0]["episode"] + "_" + "-".join(item["shot"] + item["split_cut"] for item in parts) + "__"
+    else:
+        name = "+".join(item["canonical_name"] for item in group)
+    return hierarchy_shot_name(name)
+
+
 def hierarchy_derived_names(binding: Mapping[str, Any]) -> dict[str, str]:
     rows = binding.get("members", [])
     result: dict[str, str] = {}
     for row in rows:
         group = [row] + [child for child in rows if child["parent_id"] == row["member_id"]]
-        parts = [hierarchy_parse_name(item["source_name"]) for item in group]
-        # Human-approved aggregate naming. s is the shot, c is its revision
-        # split, never a provider render version. Singletons remain canonical.
-        if len(group) > 1 and all(item["episode"] and item["episode"] == parts[0]["episode"] for item in parts):
-            name = parts[0]["episode"] + "_" + "-".join(item["shot"] + item["split_cut"] for item in parts) + "__"
-        else:
-            name = "+".join(item["canonical_name"] for item in group)
-        result[row["gp_shot_uuid"]] = hierarchy_shot_name(name)
+        result[row["gp_shot_uuid"]] = hierarchy_group_name(group)
     return result
 
 

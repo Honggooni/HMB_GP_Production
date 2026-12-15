@@ -204,6 +204,97 @@ try {
   assert.equal(await page.evaluate(()=>window.live().snapshots.length),3);
   await page.evaluate(()=>window.resolveDelivery?.());
   console.log('PASS actual backend rejection restores snapshot');
+
+  // Exercise the mounted widget, including its video reorder handler, inside a
+  // translated and zoomed canvas. The command bridge stops at the test stub.
+  await page.evaluate(() => {
+    window.controller.cleanup();
+    window.controller = null;
+    document.body.innerHTML = `
+      <div class="react-flow">
+        <div class="react-flow__pane" style="position:relative;width:1680px;height:1240px;overflow:hidden">
+          <div class="react-flow__viewport" style="transform-origin:0 0;transform:translate(30px,20px) scale(.75)">
+            <div class="react-flow__node" data-id="picker" style="width:1600px"><div id="widget"></div></div>
+          </div>
+          <div class="react-flow__node" data-id="other" style="position:absolute;right:0;top:0;width:100px;height:100px"></div>
+        </div>
+      </div>`;
+    window.host = document.getElementById('widget');
+    window.dropTickets = [];
+    window.cancelledTickets = [];
+    window.dropTypes = [];
+    document.addEventListener('drop', event => {
+      if (event.isTrusted) window.dropTypes.push(Array.from(event.dataTransfer.types));
+    }, true);
+    window.__hmbCancelImageCanvasDrop = ticket => window.cancelledTickets.push(ticket);
+    window.__hmbBeginImageCanvasDrop = canvas => {
+      if (canvas !== window.host.closest('.react-flow')) throw new Error('Unexpected canvas');
+      const ticket = 'hmb-image-canvas-drop-' + (window.dropTickets.length + 1).toString(16).padStart(32, '0');
+      window.dropTickets.push(ticket);
+      return ticket;
+    };
+    window.testDrag = (target, type) => target.dispatchEvent(new DragEvent(type, {
+      bubbles: true, cancelable: true, dataTransfer: window.transfer, clientX: 1530, clientY: 320,
+    }));
+    window.beginDrag = () => {
+      window.transfer = new DataTransfer();
+      window.transfer.setData('text/uri-list', window.host.querySelector('#picker-snapshot-image').src);
+      const started = window.testDrag(window.host.querySelector('#picker-snapshot-image'), 'dragstart');
+      return { started, types: Array.from(window.transfer.types), uid: window.transfer.getData('application/x-hmb-picker-snapshot') };
+    };
+    window.dropOnPane = () => window.testDrag(document.querySelector('.react-flow__pane'), 'drop');
+  });
+  const owner = '11111111-1111-4111-8111-000000000001';
+  const batch = mountedSnapshotState();
+  batch.active_picker_shot_uuid = owner;
+  batch.picker_shots = [{ workspace_uuid: owner, number: 1, name: 'Shot 1' }];
+  batch.snapshots.forEach(item => { item.picker_shot_uuid = owner; });
+  const unsigned = structuredClone(batch);
+  delete unsigned.snapshots[2].sha256;
+  await start(unsigned); await expectRole('depth');
+  assert.equal(await page.evaluate(() => window.beginDrag().started), false, 'Legacy preview without SHA must stay view-only');
+  await start(batch); await expectRole('depth');
+  assert.equal(await page.evaluate(() => window.live().active_picker_shot_uuid), owner);
+  const image = page.locator('#picker-snapshot-image');
+  const pane = page.locator('.react-flow__pane');
+  const drop = () => image.dragTo(pane, { targetPosition: { x: 1530, y: 320 } });
+  const loads = () => page.evaluate(() => window.commands.filter(command => command.action === 'snapshot_to_loader'));
+  await image.dragTo(page.locator('[data-id="other"]'));
+  assert.deepEqual(await loads(), [], 'Dropping onto another node cannot create a loader');
+  assert.equal(await page.evaluate(() => window.dropTickets.length), 0);
+  const stale = await page.evaluate(() => window.beginDrag());
+  assert.deepEqual(stale, { started: true, types: ['application/x-hmb-picker-snapshot'], uid: 'snap-depth' });
+  await page.locator('#snapshot-prev').click(); await expectRole('mask');
+  await page.evaluate(() => window.dropOnPane());
+  assert.deepEqual(await loads(), [], 'A drag begun before navigation cannot export either image');
+  assert.equal(await page.evaluate(() => window.dropTickets.length), 0);
+
+  // Navigation replaces the decoded image node. Native Chromium drag must
+  // still dispatch once for each pass without changing the preview or history.
+  for (const [index, role] of ['mask', 'original', 'depth'].entries()) {
+    if (index) { await page.locator('#snapshot-prev').click(); await expectRole(role); }
+    await drop();
+    const commands = await loads();
+    assert.equal(commands.length, index + 1, 'One command per native drop of ' + role);
+    assert.deepEqual(await page.evaluate(() => window.dropTypes.at(-1)), ['application/x-hmb-picker-snapshot']);
+    assert.deepEqual(commands.at(-1).payload, {
+      picker_shot_uuid: owner, snapshot_uid: 'snap-' + role, sha256: snapshots[roles.indexOf(role)].sha256,
+      x: 2000, y: 400, drop_selection: 'hmb-image-canvas-drop-' + String(index + 1).padStart(32, '0'),
+    });
+    await expectRole(role);
+    assert.deepEqual(await page.evaluate(() => window.live().snapshots.map(item => item.snapshot_uid)), snapshots.map(item => item.snapshot_uid));
+  }
+  await page.evaluate(() => { window.holdDelivery = true; });
+  await drop();
+  await page.evaluate(() => window.rejectDelivery(new Error('loader transport unavailable')));
+  await page.waitForFunction(() => window.cancelledTickets.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.cancelledTickets), [(await loads()).at(-1).payload.drop_selection]);
+  await expectRole('depth');
+  assert.equal(await page.evaluate(() => window.beginDrag().started), true);
+  await page.evaluate(() => { window.controller.cleanup(); window.dropOnPane(); });
+  assert.equal((await loads()).length, 4, 'Unmount must release an in-flight drag');
+  assert.equal(await page.evaluate(() => window.dropTickets.length), 4);
+  console.log('PASS snapshot canvas drop for all passes, node exclusion, stale navigation, rejection and cleanup');
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close(); await new Promise(resolve=>server.close(resolve));

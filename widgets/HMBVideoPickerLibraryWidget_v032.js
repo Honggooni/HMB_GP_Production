@@ -2018,8 +2018,7 @@ function hmbActivityLogRowHtml(entry) {
   return `<div class="activity-log-row" data-level="${level}" role="listitem"><span class="activity-log-time">[${escapeHtml(clean(entry?.time) || "--:--:--")}]</span><span class="activity-log-level">${level}</span><span class="activity-log-message">${escapeHtml(message)}</span></div>`;
 }
 
-function hmbActivityLogHtml(state, tr) {
-  const rows = hmbActivityLogRowsForDisplay(state);
+function hmbActivityLogHtml(rows, tr) {
   if (!rows.length) return `<div class="activity-log-empty">${escapeHtml(tr?.noActivity || "No activity yet.")}</div>`;
   return rows.map(hmbActivityLogRowHtml).filter(Boolean).join("");
 }
@@ -2325,6 +2324,112 @@ function hmbSnapshotMediaUrl(item) {
   return explicit && !explicit.startsWith("data:")
     ? explicit
     : videoSourceUrl(item?.path || item?.snapshot_path);
+}
+
+// Snapshot navigation swaps the decoded <img>. Delegate dragstart to the host,
+// but bind each gesture to that exact image, workspace and canvas until drop.
+function hmbInstallPickerSnapshotCanvasDrop(container, on, currentState, locked, dispatchCommand) {
+  const win = container.ownerDocument?.defaultView;
+  const mime = "application/x-hmb-picker-snapshot";
+  let active = null;
+
+  function selection(image) {
+    if (!image.isConnected || image.hidden || !image.complete || !image.naturalWidth
+        || container.__hmbVideoPickerExpanded !== true || container.__hmbVideoPickerDeleted
+        || container.__hmbPendingPickerSnapshotImage || !image.getClientRects().length
+        || image !== container.querySelector(".viewport-stage #picker-snapshot-image")) return null;
+    const state = currentState();
+    const owner = hmbUuid(state.active_picker_shot_uuid);
+    const workspace = hmbActivePickerWorkspace(state);
+    if (!owner || !state.runtime_instance_id || workspace?.workspace_uuid !== owner
+        || hmbPickerSceneWorkspace(state) !== owner || pickerShotStatus(state, workspace)
+        || state.viewport_mode !== "snapshot" || !state.snapshot_active
+        || hmbPickerToolsOverride(state, container) || locked(state)
+        || ["RUN_PENDING", "SNAPSHOT_PENDING"].includes(state.status)) return null;
+    const item = state.snapshots.find(row => row.snapshot_uid === state.active_snapshot_uid);
+    if (item?.picker_shot_uuid !== owner || !/^[0-9a-f]{64}$/.test(item.sha256)
+        || image.getAttribute("src") !== hmbSnapshotMediaUrl(item)) return null;
+    return {
+      runtime: state.runtime_instance_id, channel: state.channel_uuid, bound: workspace.bound_shot_uuid,
+      owner, uid: item.snapshot_uid, sha256: item.sha256, url: image.src,
+    };
+  }
+
+  function end() {
+    if (!active) return;
+    active.image.removeEventListener("dragend", end, true);
+    active.canvas.removeEventListener("dragover", over, true);
+    active.canvas.removeEventListener("drop", drop, true);
+    active = null;
+  }
+
+  function blankPane(event) {
+    return active && (event.target === active.pane || event.target === active.viewport)
+      && container.closest(".react-flow__viewport") === active.viewport
+      && active.viewport.closest(".react-flow__pane") === active.pane
+      && active.pane.closest(".react-flow") === active.canvas
+      && Array.from(event.dataTransfer?.types || []).includes(mime);
+  }
+
+  function over(event) {
+    if (!blankPane(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function drop(event) {
+    const valid = blankPane(event);
+    const { canvas, viewport, image, source } = active;
+    end();
+    if (!valid || event.dataTransfer.getData(mime) !== source.uid) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const latest = selection(image);
+    if (!latest || Object.keys(source).some(key => source[key] !== latest[key])) return;
+    const transform = win.getComputedStyle(viewport).transform;
+    const matrix = new win.DOMMatrixReadOnly(transform === "none" ? undefined : transform);
+    if (!matrix.is2D || matrix.b || matrix.c || matrix.a <= 0 || matrix.d <= 0) return;
+    const bounds = viewport.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / matrix.a;
+    const y = (event.clientY - bounds.top) / matrix.d;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const ticket = win.__hmbBeginImageCanvasDrop?.(canvas)
+      || "hmb-image-canvas-drop-" + Array.from(win.crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, "0")).join("");
+    const cancel = () => win.__hmbCancelImageCanvasDrop?.(ticket);
+    const result = dispatchCommand("snapshot_to_loader", {
+      picker_shot_uuid: source.owner, snapshot_uid: source.uid, sha256: source.sha256,
+      x, y, drop_selection: ticket,
+    });
+    if (!result.delivered) cancel();
+    result.deliveryPromise?.then(outcome => { if (!outcome.ok) cancel(); });
+  }
+
+  on(container, "dragstart", event => {
+    const image = event.target;
+    if (image?.id !== "picker-snapshot-image" || container.__hmbVideoPickerExpanded !== true) return;
+    // The video reorder controller otherwise cancels any drag outside its cards.
+    event.stopImmediatePropagation();
+    end();
+    const source = selection(image);
+    const viewport = container.closest(".react-flow__viewport");
+    const pane = viewport?.closest(".react-flow__pane");
+    const canvas = pane?.closest(".react-flow");
+    if (!source || !canvas || !win || !event.dataTransfer || event.defaultPrevented) {
+      event.preventDefault();
+      return;
+    }
+    // Remove the browser's default image URL/HTML. Only a local UID travels.
+    event.dataTransfer.items.clear();
+    event.dataTransfer.setData(mime, source.uid);
+    event.dataTransfer.effectAllowed = "copy";
+    active = { canvas, pane, viewport, image, source };
+    image.addEventListener("dragend", end, true);
+    canvas.addEventListener("dragover", over, true);
+    canvas.addEventListener("drop", drop, true);
+  }, true);
+  return end;
 }
 
 function hmbVideoAssetUid(item, catalogIndex = 0) {
@@ -11488,7 +11593,8 @@ export function hmbStageVideoPickerSnapshotImage(container, snapshotUrl) {
   }
   const nextImage = ownerDocument.createElement("img");
   nextImage.id = "picker-snapshot-image";
-  nextImage.className = "preview-image";
+  nextImage.className = "preview-image nodrag nopan";
+  nextImage.draggable = true;
   nextImage.alt = "Snapshot";
   const request = { stage, url: snapshotUrl, image: nextImage };
   container.__hmbPendingPickerSnapshotImage = request;
@@ -12148,6 +12254,7 @@ export function hmbInstallPickerInteractionIsolation(container, cleanupList) {
     });
   });
   const interactionSelectors = [
+    "#picker-snapshot-image",
     "input",
     "textarea",
     "select",
@@ -12426,12 +12533,16 @@ export function hmbApplyPickerPaletteSelectionToDom(container, state, locked = f
     const text = hmbPickerMarkerLabel(state.selected_color, state.language, state.marker_catalog);
     if (label.textContent !== text) label.textContent = text;
   }
+  const color = clean(state?.selected_color);
+  const disabled = locked || !selectedNode;
   for (const button of container?.querySelectorAll?.("[data-color]") || []) {
-    const active = clean(button.getAttribute?.("data-color")) === clean(state?.selected_color);
-    button.setAttribute?.("aria-pressed", String(active));
-    if (active) button.classList?.add?.("active");
-    else button.classList?.remove?.("active");
-    button.disabled = locked || !selectedNode;
+    const active = clean(button.getAttribute?.("data-color")) === color;
+    if (button.getAttribute?.("aria-pressed") !== String(active)) button.setAttribute?.("aria-pressed", String(active));
+    if (button.classList?.contains?.("active") !== active) {
+      if (active) button.classList?.add?.("active");
+      else button.classList?.remove?.("active");
+    }
+    if (button.disabled !== disabled) button.disabled = disabled;
   }
 }
 
@@ -12474,16 +12585,18 @@ export function hmbApplyPickerResolutionToDom(container, width, height) {
 }
 
 export function hmbSetPickerVisibilityBusy(container, busy) {
-  for (const button of container?.querySelectorAll?.("[data-smooth-path]") || []) button.disabled = !!busy;
+  for (const button of container?.querySelectorAll?.("[data-smooth-path]") || []) {
+    if (button.disabled !== !!busy) button.disabled = !!busy;
+  }
   for (const button of container?.querySelectorAll?.("[data-visibility-path]") || []) {
     const disabled = !!busy || button.getAttribute?.("data-inherited-hidden") === "true";
-    button.disabled = disabled;
-    button.setAttribute?.("aria-disabled", disabled ? "true" : "false");
+    if (button.disabled !== disabled) button.disabled = disabled;
+    if (button.getAttribute?.("aria-disabled") !== String(disabled)) button.setAttribute?.("aria-disabled", String(disabled));
   }
   for (const button of container?.querySelectorAll?.("[data-clear-color-path]") || []) {
     const disabled = !!busy || button.getAttribute?.("data-has-assigned-color") !== "true";
-    button.disabled = disabled;
-    button.setAttribute?.("aria-disabled", disabled ? "true" : "false");
+    if (button.disabled !== disabled) button.disabled = disabled;
+    if (button.getAttribute?.("aria-disabled") !== String(disabled)) button.setAttribute?.("aria-disabled", String(disabled));
   }
 }
 
@@ -12956,18 +13069,19 @@ function hmbMeasurePickerWorkspace(container) {
   return { log, outline: read(container.querySelector?.(".outliner-scroll")), restore: [] };
 }
 
+function hmbPickerActivityLogSignature(rows, tr) {
+  return JSON.stringify([tr === TEXT.ko ? "ko" : "en", rows]);
+}
+
 function hmbRenderPickerActivityLog(logView, state, tr, clearButton, layout = null) {
   if (!logView) return false;
   const rows = hmbActivityLogRowsForDisplay(state);
   if (clearButton && clearButton.disabled !== !rows.length) clearButton.disabled = !rows.length;
-  const signature = JSON.stringify([
-    tr === TEXT.ko ? "ko" : "en",
-    rows,
-  ]);
+  const signature = hmbPickerActivityLogSignature(rows, tr);
   if (clean(logView.__hmbPickerActivityLogSignature) === signature) return false;
   const log = layout?.log?.element === logView ? layout.log : null;
   const { followEnd, scrollTop, scrollLeft } = log || hmbMeasurePickerLog(logView);
-  logView.innerHTML = hmbActivityLogHtml(state, tr);
+  logView.innerHTML = hmbActivityLogHtml(rows, tr);
   const restoreScroll = () => {
     logView.scrollTop = followEnd ? logView.scrollHeight : scrollTop;
     logView.scrollLeft = scrollLeft;
@@ -13829,7 +13943,7 @@ function hmbNativeUiImplementation(container, props) {
   const initialTimecode = formatFrameTimecode(initialViewportFrame, frameStart, sourceFps);
   const frameInfoFps = Number.isInteger(sourceFps) ? String(sourceFps) : sourceFps.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
   const viewportMediaHtml = snapshotForViewport
-    ? `<img id="picker-snapshot-image" class="preview-image" src="${escapeHtml(hmbSnapshotMediaUrl(selectedSnapshot))}" alt="${escapeHtml(hmbSnapshotViewportLabel(selectedSnapshot, tr))}"/>`
+    ? `<img id="picker-snapshot-image" class="preview-image nodrag nopan" draggable="true" src="${escapeHtml(hmbSnapshotMediaUrl(selectedSnapshot))}" alt="${escapeHtml(hmbSnapshotViewportLabel(selectedSnapshot, tr))}"/>`
     : selectedVideoUrl
       ? `<video id="picker-video" class="preview-video" src="${escapeHtml(selectedVideoUrl)}" preload="metadata" playsinline></video>`
       : `<div class="viewport-empty"><div class="camera-frame"></div><b>${escapeHtml(initialToolPreview?.empty ? (state.language === "en" ? "No tool input" : "입력 영상 없음") : tr.noPreviewTitle)}</b><span>${escapeHtml(initialToolPreview?.empty ? (state.language === "en" ? "Drag one video card from the right into this tool." : "오른쪽의 영상 카드를 한 개씩 이 도구에 드래그하세요.") : tr.noPreviewBody)}</span></div>`;
@@ -13846,7 +13960,7 @@ function hmbNativeUiImplementation(container, props) {
     viewportHeight: Number(priorOutlinerScroll?.clientHeight || 0),
     forcePath: priorOutlinerFocusPath,
   };
-  const activityLogMarkup = hmbActivityLogHtml(state, tr);
+  const activityLogMarkup = hmbActivityLogHtml(activityRows, tr);
   const videoAssetMarkup = videoAssetCardsHtml(state, tr, initialLocked);
   const expandedPickerShotWorkspaceMarkup = hmbRenderVideoPickerShotWorkspace(
     state,
@@ -14192,6 +14306,12 @@ function hmbNativeUiImplementation(container, props) {
     container,
     hmbScopeWidgetStyleMarkup(pickerMarkup, ".hmbvp"),
   );
+  // A fresh mount already contains these rows. The first command sync can
+  // keep them without measuring and replacing the log before the shell fit.
+  const activityLogView = container.querySelector("#activity-log-view");
+  if (activityLogView && pickerRenderMode === "mount") {
+    activityLogView.__hmbPickerActivityLogSignature = hmbPickerActivityLogSignature(activityRows, tr);
+  }
   hmbAdoptVideoPickerFixedTop(container);
   hmbEnforceVideoPickerLoadSurfaces(
     container,
@@ -14544,7 +14664,6 @@ function hmbNativeUiImplementation(container, props) {
     });
   }
 
-  const activityLogView = container.querySelector("#activity-log-view");
   if (activityLogView && pickerRenderMode === "mount") {
     const scrollToLatest = () => { activityLogView.scrollTop = activityLogView.scrollHeight; };
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollToLatest);
@@ -15019,7 +15138,7 @@ function hmbNativeUiImplementation(container, props) {
     if (container.__hmbVideoPickerDeleted === true) {
       return { command: null, delivered: false, deliveryPromise: null };
     }
-    const liveState = ["read_scene", "render_original_preview", "run_video", "render_snapshot", "video_tools", "copy_mask_colors"].includes(clean(action))
+    const liveState = ["read_scene", "render_original_preview", "run_video", "render_snapshot", "snapshot_to_loader", "video_tools", "copy_mask_colors"].includes(clean(action))
       ? flushPickerStatePublicationBeforeCommand()
       : currentWidgetState();
     const resolvedActionId = clean(actionId)
@@ -15154,8 +15273,7 @@ function hmbNativeUiImplementation(container, props) {
     result.deliveryPromise?.then?.((delivery) => { if (delivery?.ok === false) rollback(); });
   });
   hmbInstallPickerInteractionIsolation(container, activeCleanup);
-  // Do not attach Picker listeners to the React Flow canvas. Media suspension
-  // is owned by this widget's own transition/cleanup lifecycle.
+  // Media suspension is owned by this widget's own transition/cleanup lifecycle.
   hmbInstallVideoPickerInternalHeaderToggle(container, activeCleanup, togglePickerView);
 
   let mediaController = null;
@@ -17407,6 +17525,12 @@ function hmbNativeUiImplementation(container, props) {
     },
     activeCleanup,
   );
+  activeCleanup.push(hmbInstallPickerSnapshotCanvasDrop(
+    container, on, currentWidgetState,
+    live => (container.__hmbNativeUiContract?.props?.disabled ?? props?.disabled)
+      || pickerWorkspaceInteractionLocked(live),
+    dispatchCommand,
+  ));
   activeCleanup.push(hmbInstallVideoAssetDragReorder(container, {
     enabled: () => container.__hmbVideoPickerExpanded === true,
     locked: () => pickerLocalInteractionLocked(),

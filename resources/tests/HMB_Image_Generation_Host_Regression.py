@@ -572,6 +572,28 @@ async def exercise(engine, directory):
         assert all(path.read_bytes() == content for path, content in current_files.items())
         assert_preserved_edges()
         assert before_counts == (len(creates), len(refreshes), len(downloads))
+
+        # Re-save before switching models. On the next reopen the SDK can
+        # replay inactive controls' UI details before their model profiles.
+        edits = (
+            (first_name, "use_google_search", seedream_key, "watermark", False),
+            ("Personal Image 2", "watermark", nano_key, "use_google_search", True),
+        )
+        flow = engine.flow_manager.get_flow_by_name(restored.flow_name)
+        for name, active, *_ in edits:
+            assert option(flow.nodes[name], active) is True
+            option(flow.nodes[name], active, False, write=True)
+        resaved = send(engine, SerializeFlowToCommandsRequest(flow_name=restored.flow_name))
+        send(engine, DeleteFlowRequest(flow_name=None))
+        restored = send(engine, DeserializeFlowFromCommandsRequest(serialized_flow_commands=resaved.serialized_flow_commands))
+        flow = engine.flow_manager.get_flow_by_name(restored.flow_name)
+        for name, active, other_model, inactive, original in edits:
+            assert option(flow.nodes[name], active) is False
+            flow.nodes[name].set_parameter_value("model_id", other_model)
+            assert option(flow.nodes[name], inactive) is original
+        assert_preserved_edges()
+        assert before_counts == (len(creates), len(refreshes), len(downloads))
+
         assert "HMB_IMAGE_GENERATION_HISTORY" in repr(serialized.serialized_flow_commands)
         assert "HMB_IMAGE_GENERATION_GALLERY" not in repr(serialized.serialized_flow_commands)
         send(engine, DeleteFlowRequest(flow_name=None))
@@ -654,6 +676,7 @@ async def exercise(engine, directory):
             "same_task_retrievals": len(refreshes), "local_saves": len(downloads),
             "image_output_edges_restored": len(preserved_edges),
             "per_model_options_resolution_and_native_structure_restored": True,
+            "active_and_inactive_options_after_resave": True,
             "generation_feedback_and_gallery": {"old_image_visible_in_flight": True,
                 "images_after_second_render": len(history), "serialized_and_reopened": True,
                 "same_path_original_preserved": True, "same_task_retrieval_no_duplicate": True,

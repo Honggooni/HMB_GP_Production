@@ -13,6 +13,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import sys
+import tempfile
 from unittest import mock
 import wave
 
@@ -79,7 +80,7 @@ async def exercise(engine, phase, out):
             created = harness.send(engine, CreateFlowRequest(flow_name=name, parent_flow_name="Automatic Sound order 1"))
             flow_context.enter_context(engine.context_manager.flow(created.flow_name))
 
-        projects = out / "local-projects"
+        projects = Path(guards.enter_context(tempfile.TemporaryDirectory(dir=out, prefix="local-projects-")))
         expected_audio_roots = []
         flows = []
         for index, sound_first in enumerate((True, False), 1):
@@ -92,6 +93,10 @@ async def exercise(engine, phase, out):
             with wave.open(str(wav), "wb") as stream:
                 stream.setnchannels(1); stream.setsampwidth(2); stream.setframerate(8000)
                 stream.writeframes(b"\x00\x08" * 2000)
+            effects = audio_root / "Voice"
+            effects.mkdir(exist_ok=True)
+            for cut in (187, 188, 189):
+                (effects / f"e206s{cut}c001__.wav").write_bytes(wav.read_bytes())
             expected_audio_roots.append(str(audio_root.resolve()))
             flow_name = f"Automatic Sound order {index}"
             if index == 1:
@@ -184,6 +189,49 @@ async def exercise(engine, phase, out):
                 assert scope["shot_uuid"] == sound._state_sound["shot"]["shot_uuid"]
                 assert selected_snapshot["channel_uuid"] == scope["channel_uuid"] == CHANNEL
                 harness.record("kling_sound_tab_rewires_only_and_bound", same_flow=True, unaffected_prompt=True)
+            # Use a separate folder and leave Shot 2's earlier assignment untouched.
+            sound._command({"id": "voice", "action": "browse", "folder": "Voice"})
+            await settled(lambda: not current["busy"], "Voice catalog did not settle")
+            assert len(current["assets"]) == 3
+            for i, item in enumerate(current["assets"]):
+                sound._command({"id": f"voice-{i}", "action": "shot_add", "shot_uuid": SHOTS[0]["shot_uuid"],
+                                "source_uid": item["source_uid"]})
+                await settled(lambda: not current["busy"], "Voice selection did not settle")
+            assert current["shot"]["shot_uuid"] == SHOTS[0]["shot_uuid"]
+            before = deepcopy(current["tracks"])
+            assert len(before) == 4
+            scope = {"channel_uuid": CHANNEL, "shot_uuid": SHOTS[0]["shot_uuid"]}
+            request = {"id": "join", "action": "concat", "shot_uuid": scope["shot_uuid"],
+                       "instance_ids": [t["instance_id"] for t in before[1:]],
+                       "context": {**scope, "project_uid": current["project_uid"], "revision": current["revision"]}}
+            harness.send(engine, SetParameterValueRequest(node_name=sound.name, parameter_name="HMB_SOUND_UI_STATE",
+                value={"__hmb_sound_command": request}))
+            await settled(lambda: not current["busy"], "Joining sounds did not finish")
+            assert not current["error_code"], current["status"]
+            unchanged, joined = current["tracks"]
+            assert unchanged == before[0] and joined["instance_id"] not in request["instance_ids"]
+            assert Path(joined["path"]) == effects / "e206_s187c001-s188c001-s189c001__.wav"
+            assert joined["duration_seconds"] == .75 and len(list(effects.iterdir())) == 4
+            assert all(Path(item["path"]).read_bytes() == wav.read_bytes() for item in before)
+            restored = sound._normalize_saved_state(deepcopy(current))
+            assert restored["tracks"] == current["tracks"]
+            for endpoint in ("SOUND_OUT", "SHOT_SOUND_OUT"):
+                assert sound.parameter_output_values[endpoint]["tracks"] == current["tracks"]
+            doc = prompt._hmb_prompt_shot_document(**scope)
+            effective = sound_helper.resolve_sound_tracks(doc["audio_sources"], **scope)
+            assert [t["instance_id"] for t in effective] == [joined["instance_id"]]
+            video = modules["HMBSeedanceGeneration"]
+            for model in (video.SEEDANCE_2_5_MODEL_ID, video.KLING_4_MODEL_ID):
+                _, resolved, provenance = generator._resolve_exact_shot_sound({**scope, "enabled": True},
+                    {"model_id": model, "kling_audio_source": "sound_library", "project_id": project_id})
+                assert resolved == effective and provenance["shot_uuid"] == scope["shot_uuid"]
+            if not sound_first:
+                _, resolved, _ = only_kling._resolve_exact_shot_sound({"enabled": False},
+                    {"model_id": video.KLING_4_MODEL_ID, "kling_audio_source": "sound_library", "project_id": project_id})
+                assert resolved == effective
+            sound._command(request)
+            assert len(list(effects.iterdir())) == 4
+            harness.record("sound_concat_single_original_for_prompt_and_generators", source_order=index, provider_calls=0)
             source_state = deepcopy(image._current_state())
             old_binding = source_state.get("shot_hierarchy") or {}
             members = []
@@ -279,7 +327,8 @@ def main():
     harness.PRODUCTS = ("HMBSoundLibrary.py", "HMBImageAssetLibrary.py", "HMBPromptLibrary.py", "HMBAgentLibrary.py",
         "HMBSeedanceGeneration.py", "HMBColorLUTLibrary.py", "_hmb_sound.py", "_hmb_shot_routing.py")
     harness.run_phase("automatic", args.out.resolve(), expected_cases=("advanced_alias_automatic_sound_chain_without_save",
-        "protected_sound_and_closed_same_name_registration_keep_exact_lifetime", "kling_sound_tab_rewires_only_and_bound"))
+        "protected_sound_and_closed_same_name_registration_keep_exact_lifetime", "kling_sound_tab_rewires_only_and_bound",
+        "sound_concat_single_original_for_prompt_and_generators"))
     result = json.loads((args.out / "automatic-result.json").read_text("utf-8"))
     assert result["passed"]
     print("HMB Sound automatic advanced-library chain: PASS (both source orders; no Save, models, provider, or live graph)")

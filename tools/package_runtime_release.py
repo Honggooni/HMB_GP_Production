@@ -11,6 +11,7 @@ import re
 import tempfile
 import tomllib
 import zipfile
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,8 +19,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.77"
-RELEASE_VERSION = "1.0.77"
+RELEASE_LABEL = "v1.0.79"
+RELEASE_VERSION = "1.0.79"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -1154,6 +1155,11 @@ def validate_sources() -> tuple[str, list[dict[str, Any]]]:
     return release_version, records
 
 
+def _checksum_bytes(entries: Iterable[tuple[str, str]]) -> bytes:
+    """The closure is byte-exact, including its final LF."""
+    return "".join(f"{sha}  {path}\n" for sha, path in entries).encode("utf-8")
+
+
 def make_release_records(
     release_version: str,
     source_records: list[dict[str, Any]],
@@ -1195,12 +1201,7 @@ def make_release_records(
         "sha256": digest(manifest_data),
     }
     checksummed_records = [*source_records, manifest_record]
-    checksum_data = (
-        "".join(
-            f'{record["sha256"]}  {record["path"]}\n'
-            for record in checksummed_records
-        )
-    ).encode("utf-8")
+    checksum_data = _checksum_bytes((r["sha256"], r["path"]) for r in checksummed_records)
     checksum_record = {
         "bytes": len(checksum_data),
         "data": checksum_data,
@@ -1265,13 +1266,12 @@ def validate_release_inventory(
             or str(item.get("sha256") or "") != str(record["sha256"])
         ):
             raise RuntimeError(f'Runtime release manifest mismatch: {item["path"]}')
-    checksum_lines = by_path[SHA256SUMS_PATH]["data"].decode("utf-8").splitlines()
-    expected_lines = [
-        f'{record["sha256"]}  {record["path"]}'
+    expected_checksums = _checksum_bytes(
+        (record["sha256"], record["path"])
         for record in records
         if str(record["path"]) != SHA256SUMS_PATH
-    ]
-    if checksum_lines != expected_lines:
+    )
+    if by_path[SHA256SUMS_PATH]["data"] != expected_checksums:
         raise RuntimeError("Runtime release checksum inventory is inconsistent.")
 
 
@@ -1401,12 +1401,10 @@ def read_validated_release_archive(encoded: bytes) -> tuple[str, dict[str, bytes
             or str(item.get("sha256") or "") != digest(data)
         ):
             raise RuntimeError(f"Release parity reference hash mismatch: {relative}")
-    checksum_lines = contents[SHA256SUMS_PATH].decode("utf-8").splitlines()
-    expected_checksum_lines = [
-        *(f"{digest(contents[path])}  {path}" for path in source_paths),
-        f"{digest(contents[RELEASE_MANIFEST_PATH])}  {RELEASE_MANIFEST_PATH}",
-    ]
-    if checksum_lines != expected_checksum_lines:
+    expected_checksums = _checksum_bytes(
+        (digest(contents[path]), path) for path in (*source_paths, RELEASE_MANIFEST_PATH)
+    )
+    if contents[SHA256SUMS_PATH] != expected_checksums:
         raise RuntimeError("Release parity reference checksum inventory is inconsistent.")
 
     library_manifest = json.loads(contents["griptape-nodes-library.json"].decode("utf-8"))

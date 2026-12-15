@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from base64 import b64decode
 from copy import deepcopy
+from hashlib import sha256
 import importlib.util
 from pathlib import Path
 import sys
 import tempfile
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -325,7 +328,116 @@ with tempfile.TemporaryDirectory(
     ]
 
 
+def check_snapshot_drop(projects: Path, shot_name: str, subfolder: str, role: str) -> None:
+    shot = projects / "show" / "pipelines" / "shot" / "ai_shot" / shot_name
+    scene = shot / "source" / subfolder / f"{shot_name}anim.mb"
+    scene.parent.mkdir(parents=True)
+    scene.write_bytes(b"isolated scene fixture")
+    images = shot / "image"
+    uid = f"snap-{role}"
+    cache = node._snapshot_cache_path(scene, uid)
+    png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+    cache.write_bytes(png)
+    digest = sha256(png).hexdigest()
+    state = picker._append_snapshot_history_record(
+        {**base, "scene_path": str(scene), "scene_request_path": str(scene)},
+        {"snapshot_uid": uid, "artifact_type": role, "path": str(cache), "sha256": digest,
+         "frame": 101, "created_at_ms": 1000}, scene_path=scene,
+    )
+    state_store["value"] = deepcopy(state)
+    owner = state["active_picker_shot_uuid"]
+    ticket = "hmb-image-canvas-drop-" + "1" * 32
+    payload = {"snapshot_uid": uid, "picker_shot_uuid": owner, "sha256": digest,
+               "drop_selection": ticket, "x": -23.5, "y": 440}
+    command = {"action": "snapshot_to_loader", "action_id": f"drop-{role}",
+               "runtime_instance_id": node._hmb_runtime_instance_id, "payload": payload}
+
+    with mock.patch.object(picker, "PRODUCTION_PROJECTS_ROOT", str(projects)), \
+            mock.patch("_hmb_node_controls.create_image_canvas_loader", autospec=True) as loader:
+        def reject(**changes) -> None:
+            before = set(images.iterdir()) if images.exists() else set()
+            try:
+                node._snapshot_to_loader({**payload, **changes})
+            except (ValueError, FileExistsError):
+                pass
+            else:
+                raise AssertionError(f"Unexpectedly exported a stale or invalid snapshot: {changes}")
+            assert (set(images.iterdir()) if images.exists() else set()) == before
+            loader.assert_not_called()
+
+        reject(x=True)
+        reject(y=float("nan"))
+        reject(drop_selection="invalid")
+        reject(snapshot_uid="stale")
+        reject(picker_shot_uuid="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        reject(sha256="f" * 64)
+        with mock.patch.object(node, "_hmb_pending_operation_id", "playblast"):
+            reject()
+        with mock.patch.object(node, "_hmb_node_deleted", True):
+            reject()
+        with mock.patch.object(picker._shot_routing, "shot_edit_locks", return_value=[
+            {"channel_uuid": node._hmb_picker_publisher_uuid, "shot_uuid": owner},
+        ]):
+            reject()
+        with mock.patch.object(node, "_picker_state", return_value={**state, "viewport_mode": "video"}):
+            reject()
+        linked = {**state, "channel_uuid": "11111111-1111-4111-8111-111111111111"}
+        with mock.patch.object(node, "_picker_state", return_value=linked):
+            for identity in (None, ("show", "other"), ("other", shot_name)):
+                with mock.patch.object(picker, "_picker_shot_source_identity", return_value=identity):
+                    reject()
+            for identity in (("show", shot_name), ("show", "")):
+                with mock.patch.object(picker, "_picker_shot_source_identity", return_value=identity):
+                    assert node._snapshot_drop_record(payload)[0] == scene
+        foreign = deepcopy(state)
+        foreign["snapshots"][0]["path"] = str(scene.parent / "untrusted.png")
+        with mock.patch.object(node, "_picker_state", return_value=foreign):
+            reject()
+        assert not images.exists(), "No file operations before validating the Shot and cache"
+        cache.write_bytes(png + b"tampered")
+        reject()
+        cache.write_bytes(png)
+        with mock.patch.object(node, "_picker_state", side_effect=[state, {**state, "active_snapshot_uid": ""}]):
+            reject()
+
+        # A native loader failure must discard just this attempted copy.
+        loader.side_effect = RuntimeError("synthetic loader failure")
+        with mock.patch.object(picker, "_diagnostic_exception"):
+            node._handle_picker_command({**command, "action_id": f"failed-drop-{role}"})
+        loader.assert_called_once()
+        assert cache.read_bytes() == png and not list(images.iterdir())
+        assert state_store["value"]["snapshots"] == state["snapshots"]
+        assert state_store["value"]["status"] == state["status"]
+        state_store["value"] = deepcopy(state)
+        loader.side_effect = None
+        loader.reset_mock()
+        node._handle_picker_command(command)
+        node._handle_picker_command(command)
+        loader.assert_called_once()
+        target = loader.call_args.args[1]
+        loader.assert_called_once_with(node, target, -23.5, 440, drop_selection=ticket, snapshot_sha256=digest)
+        assert target.parent == images and target.suffix == ".png" and role in target.name
+        assert list(images.iterdir()) == [target] and target.read_bytes() == cache.read_bytes() == png
+        assert not target.samefile(cache) and state_store["value"] == state
+
+        # A different action reusing a colliding ticket must not overwrite.
+        loader.reset_mock()
+        modified = target.stat().st_mtime_ns
+        reject()
+        assert target.stat().st_mtime_ns == modified
+        for index in range(picker.MAX_SNAPSHOT_HISTORY):
+            state = picker._append_snapshot_history_record(
+                state, snapshot(f"new-{index}", 200 + index, created_at_ms=2000 + index), scene_path=scene,
+            )
+        assert not cache.exists() and target.read_bytes() == png
+
+
+with tempfile.TemporaryDirectory(prefix="hmb_snapshot_drop_", dir=tmp_parent) as temporary:
+    for number, pass_name in enumerate(("original", "mask", "depth"), start=5):
+        check_snapshot_drop(Path(temporary), f"e206s{number:03d}c001__", "20261214" if number == 6 else "", pass_name)
+
+
 print(
     "HMB VideoPicker Snapshot history regression: PASS "
-    "(append/navigation/UID delete/fallback/migration/merge/cap/safety)"
+    "(append/navigation/UID delete/fallback/migration/merge/cap/safety/Shot image export)"
 )

@@ -12379,6 +12379,36 @@ def _picker_shot_source(
     return Path(PRODUCTION_PROJECTS_ROOT) / folder / "pipelines" / "shot" / "ai_shot" / shot / "source"
 
 
+def _snapshot_cache_filename(snapshot_uid: str) -> str:
+    readable = re.sub(r"[^A-Za-z0-9_-]+", "_", snapshot_uid).strip("_-")
+    digest = hashlib.sha256(snapshot_uid.encode("utf-8")).hexdigest()[:12]
+    return f"snapshot_{(readable or 'snapshot')[:48]}_{digest}.png"
+
+
+def _snapshot_drop_paths(scene: Path, record: dict) -> tuple[Path, Path]:
+    """Resolve the cache and shot from the authored scene, including dated source folders."""
+    projects = Path(PRODUCTION_PROJECTS_ROOT)
+    parts = scene.relative_to(projects).parts
+    if (not scene.is_absolute() or ".." in parts or len(parts) < 7
+            or tuple(s.casefold() for s in parts[1:4]) != ("pipelines", "shot", "ai_shot")
+            or parts[5].casefold() != "source" or scene.suffix.casefold() not in {".ma", ".mb", ".blend"}):
+        raise ValueError("Expected a scene under a shot source folder.")
+    shot = projects.joinpath(*parts[:5])
+    cache = scene.parent / scene.stem / ".hmb_video_picker" / _snapshot_cache_filename(record["snapshot_uid"])
+    saved = Path(relocate_production_projects_path(record["path"]))
+    if (not saved.is_absolute() or ".." in saved.parts or
+            (saved != cache and saved != cache.resolve(strict=True))):
+        raise ValueError("Snapshot does not belong to this scene.")
+    for entry in (scene, cache, *cache.parents):
+        if entry == projects:
+            break
+        if _is_reparse_or_symlink(entry):
+            raise ValueError("Unexpected link in snapshot path.")
+    if not scene.is_file() or not cache.is_file():
+        raise ValueError("Scene or snapshot is no longer available.")
+    return cache, shot
+
+
 def _picker_shot_source_identity(
     node: Any, state: Dict[str, Any], workspace_uuid: str, *, automatic: bool,
 ) -> Optional[tuple[str, str]]:
@@ -21251,6 +21281,81 @@ class HMBVideoPickerLibrary(DataNode):
             self._write_state(state)
             return True
 
+    def _snapshot_drop_record(self, payload: dict) -> tuple[Path, dict]:
+        state = self._picker_state()
+        owner = _uuid_text(payload.get("picker_shot_uuid"))
+        uid = _clean(payload.get("snapshot_uid"))
+        records = [item for item in state["snapshots"] if item["snapshot_uid"] == uid]
+        if (self._hmb_node_deleted or getattr(self, "lock", False) or self._hmb_picker_read_busy()
+                or self._hmb_process_lock.locked() or self._hmb_active_operation is not None
+                or self._hmb_pending_operation_id or self._hmb_pending_scene_selections
+                or not owner or owner != state.get("active_picker_shot_uuid")
+                or state.get("picker_scene_owner_uuid") not in (None, "", owner)
+                or not uid or state.get("viewport_mode") != "snapshot" or state.get("active_snapshot_uid") != uid
+                or len(records) != 1 or records[0].get("picker_shot_uuid") != owner
+                or not re.fullmatch(r"[0-9a-f]{64}", records[0]["sha256"])
+                or records[0]["sha256"] != payload.get("sha256")):
+            raise ValueError("Snapshot selection is no longer available.")
+        scene = Path(relocate_production_projects_path(state["scene_path"]))
+        row = next(row for row in state["picker_shots"] if row["workspace_uuid"] == owner)
+        _shot_routing.assert_shot_editable(
+            self, state.get("channel_uuid") or self._hmb_picker_publisher_uuid,
+            row["bound_shot_uuid"] if state.get("channel_uuid") else owner)
+        if state.get("channel_uuid"):
+            identity = _picker_shot_source_identity(self, state, owner, automatic=True)
+            # A hand-picked scene in "Shot 1" has no canonical CGT number.
+            # Its project must still be live, and a named representative must match exactly.
+            parts = scene.relative_to(Path(PRODUCTION_PROJECTS_ROOT)).parts
+            if (not identity or len(parts) < 7 or parts[0].casefold() != identity[0].casefold()
+                    or (identity[1] and parts[4].casefold() != identity[1].casefold())):
+                raise ValueError("Shot source changed.")
+        return scene, records[0]
+
+    def _snapshot_to_loader(self, payload: dict) -> None:
+        """Export only on a confirmed canvas drop. Never hand a Loader an evictable cache path."""
+        from _hmb_node_controls import create_image_canvas_loader
+
+        ticket = payload.get("drop_selection")
+        if (not isinstance(ticket, str) or not re.fullmatch(r"hmb-image-canvas-drop-[a-f0-9]{32}", ticket)
+                or not all(type(v) in (int, float) and -1_000_000 <= v <= 1_000_000
+                           for v in (payload.get("x"), payload.get("y")))):
+            raise ValueError("Invalid snapshot drop.")
+        scene, record = self._snapshot_drop_record(payload)
+        cache, shot = _snapshot_drop_paths(scene, record)
+        folder = shot / "image"
+        folder.mkdir(exist_ok=True)
+        if _is_reparse_or_symlink(folder) or folder.resolve(strict=True).parent != shot.resolve(strict=True):
+            raise ValueError("Invalid shot image folder.")
+        stem = f"{shot.name.rstrip('_')}__snapshot_{record['artifact_type']}_f{record['frame']:g}_{ticket[-12:]}"
+        target = folder / f"{stem}.png"
+        output = tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False)
+        staging = Path(output.name)
+        try:
+            with output, cache.open("rb") as source:
+                if source.read(8) != b"\x89PNG\r\n\x1a\n":
+                    raise ValueError("Invalid snapshot PNG.")
+                source.seek(0)
+                shutil.copyfileobj(source, output)
+            if _sha256_file(staging) != record["sha256"] or self._snapshot_drop_record(payload) != (scene, record):
+                raise ValueError("Snapshot changed during export.")
+            # Publish verified bytes exclusively. A colliding file belongs to someone else.
+            identity = staging.stat()
+            if os.name == "nt":
+                os.rename(staging, target)
+            else:
+                os.link(staging, target)
+            try:
+                create_image_canvas_loader(self, target, payload["x"], payload["y"], drop_selection=ticket,
+                                           snapshot_sha256=record["sha256"])
+            except Exception:
+                with suppress(OSError):
+                    if (not _is_reparse_or_symlink(target) and os.path.samestat(identity, target.stat())
+                            and _sha256_file(target) == record["sha256"]):
+                        target.unlink()
+                raise
+        finally:
+            staging.unlink(missing_ok=True)
+
     def _handle_picker_command(self, command: Dict[str, Any], *, _read_dispatched: bool = False) -> None:
         command = _parse_picker_command(command)
         action = _clean(command.get("action"))
@@ -21277,6 +21382,19 @@ class HMBVideoPickerLibrary(DataNode):
                     )
         if action == "cancel_generate":
             self._cancel_picker_generation(payload, action_id, duplicate=duplicate_action)
+            return
+        if action == "snapshot_to_loader":
+            if not duplicate_action:
+                try:
+                    self._snapshot_to_loader(payload)
+                except Exception as exc:
+                    # Never turn a failed export into a failed READ or playblast.
+                    _diagnostic_exception("snapshot canvas drop failed", exc)
+                    if not self._hmb_node_deleted:
+                        with self._hmb_catalog_state_commit():
+                            state = self._picker_state()
+                            _append_activity_log(state, "WARNING", "스냅샷을 복사하지 못했습니다. 현재 샷의 source와 image 폴더를 확인하세요.")
+                            self._write_state(state)
             return
         if duplicate_action and not _read_dispatched:
             duplicate_state = self._picker_state()
@@ -24092,10 +24210,7 @@ class HMBVideoPickerLibrary(DataNode):
         if not uid:
             raise ValueError("Snapshot cache creation requires snapshot_uid.")
         private_root = HMBVideoPickerLibrary._snapshot_cache_root(scene_path)
-        readable_uid = re.sub(r"[^A-Za-z0-9_-]+", "_", uid).strip("_-")
-        readable_uid = (readable_uid or "snapshot")[:48]
-        uid_digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:12]
-        return private_root / f"snapshot_{readable_uid}_{uid_digest}.png"
+        return private_root / _snapshot_cache_filename(uid)
 
     @staticmethod
     def _legacy_snapshot_cache_path(scene_path: Path, video_slot: int) -> Path:

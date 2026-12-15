@@ -119,7 +119,7 @@ async def reopen_generated_five(engine, directory, helpers, images, prompts):
         prompt.set_parameter_value(prompts.WIDGET_PARAMETER_NAME, prompts._json_dumps(payload), initial_setup=True)
     assert len(shots) == 5 and len(flow.nodes) == 7
     saved = helpers.send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
-    helpers.disconnect_fixture_nodes(engine, flow, tuple(flow.nodes))
+    await helpers.delete_fixture_nodes(engine, flow, tuple(flow.nodes))
     helpers.send(engine, DeleteFlowRequest(flow_name=flow.name))
     loaded = await engine.ahandle_request(DeserializeFlowFromCommandsRequest(serialized_flow_commands=saved, broadcast_result=False))
     assert loaded.succeeded(), str(loaded.result_details)

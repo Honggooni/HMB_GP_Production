@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "resources/tests")]
 sys.dont_write_bytecode = True
 
 import HMB_Seedance_Execution_Mode_Host_Regression as harness
+from hmb_host_workflow import run_in_fixture_workflow
 
 
 async def exercise(engine):
@@ -99,7 +100,7 @@ def main():
               mock.patch.object(socket.socket, "connect_ex", harness.deny)):
             try:
                 with engine_scope() as engine:
-                    asyncio.run(exercise(engine))
+                    asyncio.run(run_in_fixture_workflow(engine, "LegacyPromptRecovery", exercise))
             finally:
                 logging.shutdown()
     print("HMB_LEGACY_PROMPT_RECOVERY_HOST=PASS (inert metadata, managed projection unchanged; no render)")

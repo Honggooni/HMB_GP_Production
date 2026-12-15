@@ -166,7 +166,9 @@ def make_generator(source, number: int = 1):
 
     node._assert_new_submission_is_safe = assert_new_submission_safe
     node._set_generation_recovery_checkpoint = checkpoint
-    node._clear_generation_recovery_checkpoint = lambda: setattr(node, "checkpoint", {})
+    def clear_checkpoint(*, keep_format=False):
+        node.checkpoint = {"output_format": node.checkpoint.get("output_format", "")} if keep_format else {}
+    node._clear_generation_recovery_checkpoint = clear_checkpoint
     node._force_save_generation_recovery_checkpoint = save_checkpoint
     node._set_safe_defaults = lambda: None
     node._cleanup_temporary_video_uploads = lambda: None

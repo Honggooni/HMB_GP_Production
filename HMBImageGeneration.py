@@ -576,8 +576,11 @@ class HMBImageGeneration(SuccessFailureNode):
         if self._local_image_display_artifact(original) is original:
             raise ValueError("선택한 이미지 파일을 열 수 없습니다.")
         if action.get("action") == "load" and set(action) - {"drop_selection"} == fields | {"x", "y"}:
-            create_image_canvas_loader(self, Path(File(image["path"]).resolve()), action["x"], action["y"],
-                drop_selection=action.get("drop_selection"))
+            path = Path(File(image["path"]).resolve())
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            create_image_canvas_loader(self, path, action["x"], action["y"],
+                drop_selection=action.get("drop_selection"), generated_sha256=digest)
             return
         if action.get("action") != "select" or set(action) != fields:
             raise ValueError("지원하지 않는 이미지 갤러리 요청입니다.")
@@ -1027,8 +1030,15 @@ class HMBImageGeneration(SuccessFailureNode):
             # selected. Remove those now-obsolete constructor controls as well.
             retained = {self._option_parameter_name(key, spec) for key in self._model_views
                 for spec in self._ui_option_specs(key, self._model_profile(key))}
+            # The SDK restores grouped options through group.add_child, bypassing
+            # node.add_parameter. Keep restored ports in place (including wires),
+            # but restore their origin so a second save emits Add before values.
+            dynamic = getattr(self, "parameters_added_after_construction", None)
             for parameter in tuple(self.parameters):
-                if parameter.name.startswith("model_option__") and parameter.name not in retained:
+                if parameter.name in retained:
+                    if isinstance(dynamic, set) and (type(parameter) is Parameter or parameter.name not in self._option_bindings):
+                        dynamic.add(parameter.name)
+                elif parameter.name.startswith("model_option__"):
                     self.hide_parameter_by_name(parameter.name)
                     if not self._has_input_connection(parameter):
                         self.remove_parameter_element(parameter)

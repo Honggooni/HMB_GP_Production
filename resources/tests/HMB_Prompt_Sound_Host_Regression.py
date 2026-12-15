@@ -8,11 +8,56 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+import wave
 from unittest.mock import patch
 from hmb_host_workflow import scoped_fixture_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+
+
+def verify_concat(source, target, root):
+    import HMBPromptLibrary as prompt
+    import _hmb_sound as sound
+
+    tracks = []
+    for cut in (5, 6):
+        path = root / "Dialogue" / f"e206s{cut:03}c001__.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes([0, cut]) * 24000)
+        tracks.append(sound.make_sound_track(root, path.relative_to(root).as_posix()))
+    source._state_sound.update(tracks=tracks)
+    source._publish()
+    state = target._current_state()
+    ids = [row["instance_id"] for row in tracks]
+    state["sound_overlays"] = {ids[0]: {"prompt": "첫 번째"}, ids[1]: {"prompt": "두 번째"}}
+    state[prompt.UI_EDIT_REVISION_KEY] = state.get(prompt.UI_EDIT_REVISION_KEY, 0) + 1
+    target.set_parameter_value(prompt.WIDGET_PARAMETER_NAME, prompt._json_dumps(state))
+    old_machine = target._compile_current_prompt_pair(refresh_sources=False)[2]
+    assert "첫 번째" in old_machine and "두 번째" in old_machine
+    source._command({"id": "join-wav", "action": "concat", "shot_uuid": "", "instance_ids": ids,
+                     "context": {"channel_uuid": "", "shot_uuid": "", "project_uid": sound.project_uid(root),
+                                 "revision": source._state_sound["revision"]}})
+    worker = source._worker
+    if worker is not None:
+        worker.join(20)
+    assert not source._state_sound["busy"] and not source._state_sound["error_code"], source._state_sound["status"]
+    state, _, machine, _ = target._compile_current_prompt_pair(refresh_sources=False)
+    row, = state["sound_sources"]
+    assert row["instance_id"] not in ids
+    assert [(clip["start_seconds"], clip["prompt"]) for clip in row["ranges"]] == [(0, "첫 번째"), (0.5, "두 번째")]
+    assert "@sound1" in machine and "@sound2" not in machine
+    joined, = sound.resolve_sound_tracks(target._hmb_agent_sound_snapshot(machine), project_id="superwings12")
+    assert joined["instance_id"] == row["instance_id"]
+    assert Path(joined["path"]) == root / "Dialogue" / "e206_s005c001-s006c001__.wav"
+    assert joined["duration_seconds"] == 1 and all(Path(item["path"]).is_file() for item in tracks)
+    try:
+        target._hmb_agent_sound_snapshot(old_machine)
+    except sound.SoundError as exc:
+        assert exc.code == "SOUND_PROMPT_PAIR_CHANGED"
+    else:
+        raise AssertionError("Pre-concatenation Agent prompt admitted")
 
 
 def main():
@@ -101,11 +146,12 @@ def main():
                             assert exc.code == "SOUND_PROMPT_PAIR_CHANGED"
                         else:
                             raise AssertionError("stale Prompt pair admitted")
+                        verify_concat(source, target, root)
                         send(DeleteConnectionRequest(**edge))
                         target._reconcile_connected_source_inputs_from_graph()
                         assert target._hmb_sound_snapshot_for() == {}
                         assert target._compile_current_prompt_pair(refresh_sources=False)[2] == empty
-                        print("HMB_PROMPT_SOUND_HOST=PASS (actual registered physical edge, unconfigured Sound-first drag optional, project selection/current machine pair, original hash, disconnect optional; no application/provider/network calls)")
+                        print("HMB_PROMPT_SOUND_HOST=PASS (registered edge, optional setup, current machine pair, WAV concat, stale Agent rejection, original hash, disconnect; no application/provider/network calls)")
                     finally:
                         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)
             finally:

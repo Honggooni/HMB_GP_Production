@@ -63,11 +63,17 @@ SHOT_ROUTING_CATALOG_VERSION = 1
 MAX_SHOTS = 5
 
 
+PICKER_SNAPSHOT_ORIGIN = "hmb_picker_snapshot_origin"
+GENERATED_IMAGE_ORIGIN = "hmb_generated_image_origin"
+
+
 def create_image_canvas_loader(
     node: Any, path: Path | None, x: Any, y: Any, *, drop_selection: Any = None,
     catalog_original: bool = False, preview_hint: str = "",
     catalog_reference: tuple[str, str, str, str] | None = None,
     catalog_loop: asyncio.AbstractEventLoop | None = None,
+    snapshot_sha256: str | None = None,
+    generated_sha256: str | None = None,
 ) -> None:
     """Add the HMB loader for an already authorized original image."""
     from griptape.artifacts import ImageUrlArtifact
@@ -121,8 +127,23 @@ def create_image_canvas_loader(
             pass  # The verified external original stays linked by its canonical path.
 
     defer_create_event = drop_selection is not None or catalog_reference is not None
+    metadata = {"position": {"x": x, "y": y}}
+    if generated_sha256 is not None:
+        if (catalog_original or catalog_reference is not None or snapshot_sha256 is not None
+                or original is None or not re.fullmatch(r"[0-9a-f]{64}", generated_sha256)):
+            raise ValueError("Invalid generated image.")
+        metadata[GENERATED_IMAGE_ORIGIN] = {"file_name": original.name, "sha256": generated_sha256}
+    if snapshot_sha256 is not None:
+        if (not drop_selection or catalog_reference is not None or path is None or len(path.parents) < 6
+                or not re.fullmatch(r"[0-9a-f]{64}", snapshot_sha256)):
+            raise ValueError("Invalid Picker snapshot.")
+        # Persist the copy's identity with the loader. The Picker cache may be evicted.
+        # <project>/pipelines/shot/ai_shot/<representative>/image/<copy>.png
+        metadata[PICKER_SNAPSHOT_ORIGIN] = {
+            "file_name": path.name, "sha256": snapshot_sha256, "project_id": path.parents[5].name,
+        }
     create_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=WIDGET_LIBRARY_NAME,
-        override_parent_flow_name=flow.flow_name, metadata={"position": {"x": x, "y": y}},
+        override_parent_flow_name=flow.flow_name, metadata=metadata,
         create_error_proxy_on_failure=False, broadcast_result=not defer_create_event, request_id=drop_selection)
     creation_event = None
     if not defer_create_event:

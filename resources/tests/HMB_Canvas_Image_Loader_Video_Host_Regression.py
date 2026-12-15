@@ -11,9 +11,11 @@ import logging
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from tempfile import mkdtemp
 from unittest.mock import AsyncMock, patch
+import wave
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -31,18 +33,30 @@ for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_
 
 async def exercise(engine):
     import HMBImageAssetLibrary as assets
+    import HMBImageGeneration as image_generation
     import HMBImageLoader as loader_module
     import HMBSeedanceGeneration as video
-    from HMB_Seedance_Execution_Mode_Host_Regression import register, select, send
+    import HMBSoundLibrary as sound_library
+    from HMB_Seedance_Execution_Mode_Host_Regression import (
+        production_code_request, register, select, send, set_production_code,
+    )
+    from _hmb_node_controls import GENERATED_IMAGE_ORIGIN, PICKER_SNAPSHOT_ORIGIN
+    from _hmb_video_tools import _find_ffmpeg
+    from griptape.artifacts import VideoUrlArtifact
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+    from griptape_nodes.retained_mode.events.flow_events import CreateFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
     from griptape_nodes.retained_mode.events.parameter_events import AddParameterToNodeRequest, SetParameterValueRequest
     from PIL import Image
 
     assert Path(video.__file__).resolve().parent == RUNTIME
-    schema = register(engine, {"HMBImageAssetLibrary": assets, "HMBImageLoader": loader_module,
+    assert Path(image_generation.__file__).resolve().parent == RUNTIME
+    assert Path(sound_library.__file__).resolve().parent == RUNTIME
+    schema = register(engine, {"HMBImageAssetLibrary": assets, "HMBImageGeneration": image_generation,
+                               "HMBImageLoader": loader_module,
+                               "HMBSoundLibrary": sound_library,
                                "HMBSeedanceGeneration": video})
     kling_available = hasattr(video.HMBSeedanceGeneration, "_local_kling_stock_values")
     if kling_available:
@@ -67,9 +81,10 @@ async def exercise(engine):
             assets._write_asset_manifest_record(catalog, {"path": name, "asset_id": file.stem,
                 "image_name": file.stem, "image_main_type": "Character", "image_sub_type": "Full Appearance"})
 
-    def create(kind, name):
+    def create(kind, name, *, flow=None):
         created = send(engine, CreateNodeRequest(node_type=kind, specific_library_name=schema.name,
-                                                  node_name=name, create_error_proxy_on_failure=False))
+                                                  node_name=name, override_parent_flow_name=flow,
+                                                  create_error_proxy_on_failure=False))
         return workflow.objects.get(created.node_name)
 
     def edge(source, port, target, slot):
@@ -82,8 +97,8 @@ async def exercise(engine):
         edge(loader, port, target, slot)
         return slot
 
-    def model(slot, name):
-        node = create("HMBSeedanceGeneration", name)
+    def model(slot, name, *, flow=None):
+        node = create("HMBSeedanceGeneration", name, flow=flow)
         for key, value in {"task": video.TASK_REFERENCE_TO_VIDEO, "prompt": "Use the selected originals.",
                            "duration": 4, "ratio": "16:9", "resolution": "480p",
                            video.ONLY_PROJECT_PARAMETER: "superwings12"}.items():
@@ -95,6 +110,15 @@ async def exercise(engine):
     with (engine.bind_workflow(workflow), patch.multiple(assets, DEFAULT_PROJECTS_ROOT=projects,
           PRODUCTION_PROJECTS_ROOT=projects.as_posix()),
           patch.object(assets.HMBImageAssetLibrary, "_schedule_catalog_scan", return_value=False)):
+        # Keep the standalone Sound selection independent of the Shot catalog below.
+        sound_flow = send(engine, CreateFlowRequest(parent_flow_name=opened.flow_name,
+                          flow_name="Only audio inputs", set_as_new_context=False)).flow_name
+        sounds = create("HMBSoundLibrary", "Direct sounds", flow=sound_flow)
+        only = model(True, "Only audio receiver", flow=sound_flow)
+        edge(sounds, "SHOT_SOUND_OUT", only, video.SHOT_SOUND_INPUT_PARAMETER)
+        assert only._exact_incoming_source(video.SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT") is sounds
+        verify_only_sound_inputs(sounds, only, projects / "superwings12" / "Ai_Ct_audio")
+
         source = create("HMBImageAssetLibrary", "Private registered catalog")
         state = assets._load_project_catalog(projects, {})
         if not state["project_root"]:
@@ -137,8 +161,177 @@ async def exercise(engine):
         Image.new("RGB", (320, 320), "yellow").save(personal)
         personal_loader = create("HMBImageLoader", "Personal generated image")
         personal_loader.set_parameter_value(loader_module.IMAGE_LOADER_SOURCE, str(personal))
+
+        # Exercise the gallery's real load action, not a hand-built Loader with trusted metadata.
+        generator = create("HMBImageGeneration", "Generated images")
+
+        async def drop_generated(path, color):
+            Image.new("RGB", (960, 540), color).save(path)
+            data = path.read_bytes()
+            sha = hashlib.sha256(data).hexdigest()
+            generator._remember_checkpoint_images({"client_request_id": sha[:32], "saved_path": str(path)})
+            before = set(workflow.nodes.name_to_parent_flow_name)
+            action = {"schema": image_generation._GALLERY_ACTION_SCHEMA, "action": "load",
+                      "image_id": generator._gallery_history()[0]["id"], "x": 220, "y": 285}
+            send(engine, SetParameterValueRequest(node_name=generator.name, parameter_name=image_generation._IMAGE_GALLERY,
+                                                  value=json.dumps(action)))
+            loader_name, = set(workflow.nodes.name_to_parent_flow_name) - before
+            loader = workflow.objects.get(loader_name)
+            assert isinstance(loader, loader_module.HMBImageLoader)
+            async with asyncio.timeout(8):
+                while loader.canvas_source_state()[1] == "loading":
+                    await asyncio.sleep(.01)
+            assert loader.canvas_source_state()[1] in {"ready", "preview_unavailable"}
+            assert Path(loader.parameter_output_values["path"]) == path
+            assert Path(loader.parameter_output_values["IMAGE_OUT"].value) == path
+            assert loader.metadata[GENERATED_IMAGE_ORIGIN] == {"file_name": path.name, "sha256": sha}
+            return loader, data, sha
+
+        jpeg = PROFILE / "Gallery.jpg"
+        last_jpeg = PROFILE / "Last.jpeg"
+        gallery_loader, pixels, digest = await drop_generated(jpeg, "#cf845c")
+        last_loader, _, last_digest = await drop_generated(last_jpeg, "#047248")
+        history = generator._gallery_history()
+        metadata = gallery_loader.metadata
+        generated = metadata[GENERATED_IMAGE_ORIGIN]
+        unrelated = PROFILE / "unrelated" / jpeg.name
+        unrelated.parent.mkdir()
+        unrelated.write_bytes(pixels)
+        # Even the same files in another Flow must not authorize a legacy Loader.
+        foreign_flow = send(engine, CreateFlowRequest(parent_flow_name=opened.flow_name,
+                            flow_name="Foreign gallery", set_as_new_context=False)).flow_name
+        foreign = send(engine, CreateNodeRequest(node_type="HMBImageGeneration", specific_library_name=schema.name,
+                       override_parent_flow_name=foreign_flow, node_name="Foreign images", create_error_proxy_on_failure=False))
+        workflow.objects.get(foreign.node_name)._store_gallery_history(history, "", set())
+        movie = PROFILE / "Edit.mp4"
+        subprocess.run([_find_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=navy:s=960x540:r=24:d=4", "-c:v", "libx264", "-preset", "ultrafast",
+                        str(movie)], check=True)
+
+        async def gallery_only(port, task, mode, resolution):
+            node = model(True, f"Gallery {task} {mode} {port}")
+            editing = task == video.TASK_VIDEO_EDITING
+            frames = task == video.TASK_FIRST_LAST_FRAME
+            for key, value in {"model_id": video.MODEL_NAME_SEEDANCE_2_5, "mode": mode, "task": task,
+                               "resolution": resolution, "generate_audio": False}.items():
+                node.set_parameter_value(key, value, initial_setup=True)
+            if editing:
+                code = production_code_request(video, node, "e202_s126c001-s127c001__")
+                set_production_code(engine, video, node, code)
+                node.set_parameter_value("ratio", "adaptive", initial_setup=True)
+                node.set_parameter_value("duration", -1, initial_setup=True)
+                node.set_parameter_value(video.VIDEO_REFERENCES_PARAMETER, [VideoUrlArtifact(str(movie))])
+                await node._await_manual_reference_content()
+                node._remember_completed_render({"render_input_sha256": node._render_authoring_digest()})
+                assert node._matching_completed_render()
+            if frames:
+                edge(gallery_loader, port, node, "first_frame")
+                edge(last_loader, port, node, "last_frame")
+            else:
+                wire_loader(gallery_loader, port, node)
+            await node._await_manual_reference_content()
+            if editing:
+                assert not node._matching_completed_render()
+                report = node._hmb_render_preflight_report()
+                assert report["scope"] == "only" and report["ok"], report
+            params = node._resolve_exact_shot_generation_inputs(node._get_parameters())
+            assert params["_hmb_generation_mode"] == "only" and params["task"] == task
+            assert params["model_id"] == video.SEEDANCE_2_5_MODEL_ID and params["resolution"] == resolution
+            assert params["draft_action"] == video.STOCK_MODE_ACTIONS[mode]
+            assert not node._hmb_only_image_source_issues(params)
+            ready = node._registered_image_inputs(params)
+            expected = {str(jpeg): digest}
+            if frames:
+                assert (ready["first_frame"], ready["last_frame"]) == (str(jpeg), str(last_jpeg))
+                expected[str(last_jpeg)] = last_digest
+            else:
+                assert ready["reference_images"] == [str(jpeg)]
+            assert ready["_hmb_only_restored_image_digests"] == expected
+            if not editing:
+                return
+
+            def stage(bridge, *, entries, **kwargs):
+                image, (slot, mime, clip) = entries
+                assert image == ("image_urls", "image/jpeg", pixels)
+                assert (slot, mime, clip.read_bytes()) == ("video_urls", "video/mp4", movie.read_bytes())
+                return ["https://offline.invalid/edit.jpg", "https://offline.invalid/edit.mp4"]
+
+            ready.update(_hmb_managed_tos_upload=True, _hmb_tos_reference_host="offline.invalid",
+                         _hmb_cloud_reference_proof_v1=True)
+            with patch("_hmb_managed_tos.stage_references", side_effect=stage) as staged:
+                prepared = node._prepare_video_references_for_run(ready, managed_tos=(object(), "offline"))
+                assert prepared["reference_images"] == ["https://offline.invalid/edit.jpg"]
+                assert prepared["video_references"] == ["https://offline.invalid/edit.mp4"]
+                try:
+                    jpeg.write_bytes(pixels + b"changed")
+                    assert node._hmb_only_image_source_issues(params)
+                    try:
+                        node._prepare_video_references_for_run(ready, managed_tos=(object(), "offline"))
+                    except ValueError:
+                        staged.assert_called_once()
+                    else:
+                        raise AssertionError("Generated image changed after admission")
+                finally:
+                    jpeg.write_bytes(pixels)
+
+            # Missing legacy metadata can be recovered only by exact in-flow gallery history.
+            # A malformed or mismatched marker must never fall through to that recovery.
+            try:
+                for bad in (None, dict(generated, file_name="other.jpg"), dict(generated, sha256="0" * 64)):
+                    metadata[GENERATED_IMAGE_ORIGIN] = bad
+                    assert node._hmb_only_image_source_issues(params)[0]["code"] == "only_image_source_unavailable"
+                del metadata[GENERATED_IMAGE_ORIGIN]
+                assert node._registered_image_inputs(params)["_hmb_only_restored_image_digests"] == {str(jpeg): digest}
+                receipt = {"schema": image_generation._CHECKPOINT_SCHEMA, "client_request_id": digest[:32],
+                           "task_id": "offline", "provider": "offline", "model_id": "fixture", "status": "succeeded",
+                           "broker_url": "https://offline.invalid", "output_path": str(jpeg),
+                           "saved_images": [{"index": 0, "path": str(jpeg), "sha256": "0" * 64}]}
+                with patch.dict(generator.parameter_values, image_recovery=receipt):
+                    assert node._hmb_only_image_source_issues(params)
+                generator._store_gallery_history([dict(history[-1], path=str(unrelated))], "", set())
+                assert node._hmb_only_image_source_issues(params)
+                metadata[GENERATED_IMAGE_ORIGIN] = generated
+                assert not node._hmb_only_image_source_issues(params)
+            finally:
+                metadata[GENERATED_IMAGE_ORIGIN] = generated
+                generator._store_gallery_history(history, "", set())
+
+        copy = projects / "superwings12/pipelines/shot/ai_shot/e201s003c002__/image/e201s003c002__snapshot_mask_f1_0123456789ab.png"
+        copy.parent.mkdir(parents=True)
+        Image.new("RGB", (320, 320), "green").save(copy)
+        png = copy.read_bytes()
+        snapshot = create("HMBImageLoader", "Picker mask copy")
+        origin = {"project_id": "superwings12", "file_name": copy.name, "sha256": hashlib.sha256(png).hexdigest()}
+        snapshot.metadata = {**(snapshot.metadata or {}), PICKER_SNAPSHOT_ORIGIN: origin}
+        snapshot.set_parameter_value(loader_module.IMAGE_LOADER_SOURCE, str(copy))
         hashes = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in originals.items()}
         for port in ("IMAGE_OUT", "path"):
+            await gallery_only(port, video.TASK_VIDEO_EDITING, "Normal", "4k")
+            await gallery_only(port, video.TASK_REFERENCE_TO_VIDEO, "Normal", "1080p")
+            await gallery_only(port, video.TASK_FIRST_LAST_FRAME, "Normal", "1080p")
+            await gallery_only(port, video.TASK_REFERENCE_TO_VIDEO, "Draft", "480p")
+            picked = model(True, f"Picker Only {port}")
+            code = "e201_s003c002-s005c001__"
+            set_production_code(engine, video, picked, production_code_request(video, picked, code))
+            wire_loader(snapshot, port, picked)
+            await picked._await_connected_hmb_image_loaders()
+            params = picked._resolve_exact_shot_generation_inputs(picked._get_parameters())
+            admitted = picked._registered_image_inputs(params)
+            assert admitted["reference_images"] == [str(copy)]
+            assert len(admitted["_hmb_only_restored_image_digests"]) == 1
+            for bad in (None, dict(origin, project_id="other"), dict(origin, sha256="0" * 64)):
+                snapshot.metadata[PICKER_SNAPSHOT_ORIGIN] = bad
+                assert picked._hmb_only_image_source_issues(params)[0]["code"] == "only_image_source_unavailable"
+            snapshot.metadata[PICKER_SNAPSHOT_ORIGIN] = origin
+            copy.write_bytes(png + b"changed")
+            assert picked._hmb_only_image_source_issues(params)
+            copy.write_bytes(png)
+            assert not picked._hmb_only_image_source_issues(params)
+            picked._sync_seedance_shot_widget()
+            other = "e201_s005c001-s003c002__"
+            set_production_code(engine, video, picked, production_code_request(video, picked, other))
+            assert picked._hmb_only_image_source_issues(params)
+
             only = model(True, f"Only {port}")
             slot = wire_loader(dropped, port, only)
             await only._await_connected_hmb_image_loaders()
@@ -165,6 +358,7 @@ async def exercise(engine):
             assert shot_node._hmb_seedance_execution_mode() == "shot"
             wire_loader(dropped, port, shot_node)
             wire_loader(personal_loader, port, shot_node)
+            wire_loader(gallery_loader, port, shot_node)
             resolved = shot_node._resolve_exact_shot_generation_inputs(shot_node._get_parameters())
             prepared = [Path(path) for path in resolved["reference_images"]]
             assert prepared == [originals["Primary.png"], originals["Dropped.png"]], prepared
@@ -207,9 +401,77 @@ async def exercise(engine):
             else:
                 raise AssertionError("An unregistered catalog card must not authorize a video reference")
             select(engine, video, shot_node)
-    print(json.dumps({"image_and_path_ports": True, "only_and_shot": True, "original_bytes": True,
+    print(json.dumps({"passed": True, "picker_snapshot_origin": True, "picker_representative_shot": True,
+                      "only_direct_sound_order_and_digest": True,
+                      "gallery_jpeg_only": True, "gallery_legacy_history": True, "gallery_shot_excluded": True,
+                      "gallery_frames_and_draft": True, "gallery_4k_edit_after_success": True,
+                      "image_and_path_ports": True, "only_and_shot": True, "original_bytes": True,
                       "seedance_upload_original_bytes": True, "kling_native_original_bytes": kling_available,
                       "unregistered_rejected": True, "personal_loader_exclusion_unchanged": True, "real_generations": 0}))
+
+
+def verify_only_sound_inputs(sounds, node, root):
+    from _hmb_sound import SoundError, make_sound_track, project_uid
+
+    root.mkdir(parents=True)
+
+    def clip(name, amplitude):
+        path = root / name
+        with wave.open(str(path), "wb") as output:
+            output.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            output.writeframes(amplitude.to_bytes(2, "little") * 24000)
+        track = make_sound_track(root, name)
+        assert track["media_signature"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        return track
+
+    def publish(*tracks):
+        state = sounds._state_sound
+        state.update(project_root=str(root), project_uid=project_uid(root), project_id="superwings12",
+                     channel_uuid="", tracks=list(tracks), revision=state["revision"] + 1)
+        sounds._publish()
+
+    def resolved(*tracks):
+        params = node._resolve_exact_shot_generation_inputs(node._get_parameters())
+        assert params["_hmb_generation_mode"] == "only"
+        assert list(map(Path, params["reference_audio"])) == [Path(row["path"]) for row in tracks]
+        assert [row["media_signature"] for row in params.get("_hmb_sound_tracks", [])] == [
+            row["media_signature"] for row in tracks]
+
+    def complete():
+        digest = node._render_authoring_digest()
+        assert digest
+        node._remember_completed_render({"render_input_sha256": digest})
+        assert node._matching_completed_render()
+
+    first, second = clip("first.wav", 300), clip("second.wav", 500)
+    publish()
+    resolved()
+    complete()
+    publish(first, second)
+    resolved(first, second)
+    assert not node._matching_completed_render(), "A new Only sound selection reused the silent result"
+    complete()
+    publish(first, second)
+    assert node._matching_completed_render(), "A revision-only publication changed the result"
+    publish(second, first)
+    resolved(second, first)
+    assert not node._matching_completed_render(), "The Only sound order was ignored"
+    complete()
+    publish(second, dict(first, start_seconds=0.5))
+    assert not node._matching_completed_render(), "The Only sound timing was ignored"
+    publish(second, first)
+    assert node._matching_completed_render()
+    replaced = clip("first.wav", 800)
+    assert replaced["media_signature"] != first["media_signature"]
+    try:
+        resolved(second, first)
+    except SoundError as exc:
+        assert exc.code == "SOUND_SOURCE_CHANGED", exc
+    else:
+        raise AssertionError("An overwritten source was accepted without reselecting it")
+    publish(second, replaced)
+    resolved(second, replaced)
+    assert not node._matching_completed_render(), "Replacement bytes at the same path reused a prior result"
 
 
 def deny(*args, **kwargs):
