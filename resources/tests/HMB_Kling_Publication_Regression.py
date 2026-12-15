@@ -48,7 +48,10 @@ FIELDS = {"schema", "version", "project_id", "generation_id", "export_sha256", "
 
 class KlingPublicationRegression(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="test-journal-")))
+        # Windows runners can expose TEMP through a DOS short path. Mirror
+        # the canonical outbox used by the real client and media fixtures.
+        temp = self.enterContext(tempfile.TemporaryDirectory(prefix="test-journal-"))
+        self.root = Path(temp).resolve(strict=True)
         self.saved = self.root / "synthetic.mov"
         self.key = report.event_key_for_generation(MODEL, GID)
         self.path = self.root / (self.key + ".json")
@@ -227,7 +230,7 @@ class KlingPublicationRegression(unittest.TestCase):
 
     def assert_saved(self):
         self.assertEqual(self.saved.read_bytes(),MOV)
-        self.assertEqual(self.calls.count("movie"),1)
+        self.assertEqual(self.calls.count("movie"), 1, report._read_journal(self.path).get("last_error"))
         self.assertEqual(report._read_journal(self.path)["state"],"sent")
         self.assertNotIn(None,self.calls)
 
