@@ -71,6 +71,9 @@ def make_generator():
     node.parameters = {}
     node.parameter_output_values = {}
     node._hmb_node_deleted = False
+    node._generation_run_active = threading.Event()
+    node._generation_refresh_running = False
+    node._hmb_draft_finalize_pending = False
     node._hmb_generation_media_revision = 0
     node._hmb_generated_source_instance_id = INSTANCE
     node._hmb_generated_video_source = {}

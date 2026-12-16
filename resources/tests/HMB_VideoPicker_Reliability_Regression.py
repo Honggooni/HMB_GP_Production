@@ -1342,15 +1342,22 @@ class FakeActiveProcess:
 
 active_node = install_engine_hooks(picker.HMBVideoPickerLibrary(name="reliability_active"))
 fake_process = FakeActiveProcess()
-active_node._register_active_process(fake_process, "Maya")
-assert active_node._picker_state()["active_process_pid"] == 9876
-send_command(
-    active_node,
-    "stop_read",
-    "active-stop-1",
-    {"target_action_id": "read-command", "active_process_pid": 9876},
-)
-assert fake_process.killed.wait(timeout=2.0)
+# The process object is synthetic, but its PID can belong to a real Windows job.
+with mock.patch.object(picker.subprocess, "run", autospec=True) as run_process:
+    active_node._register_active_process(fake_process, "Maya")
+    assert active_node._picker_state()["active_process_pid"] == 9876
+    send_command(
+        active_node,
+        "stop_read",
+        "active-stop-1",
+        {"target_action_id": "read-command", "active_process_pid": 9876},
+    )
+    assert fake_process.killed.wait(timeout=2.0)
+    if picker.os.name == "nt":
+        run_process.assert_called_once()
+        assert run_process.call_args.args[0] == ["taskkill", "/PID", "9876", "/T", "/F"]
+    else:
+        run_process.assert_not_called()
 active_state = active_node._picker_state()
 assert active_state["backend_ack_action_id"] == "active-stop-1"
 assert "PID 9876" in active_state["message"]
