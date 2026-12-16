@@ -450,7 +450,9 @@ class SavedTaskRefreshTests(unittest.TestCase):
                 checkpoint = node._generation_recovery_state()
                 asyncio.run(node._refresh_async())
                 self.assert_success(node, JOB)
-                self.assertEqual(Path(node.parameter_output_values['VIDEO_OUT'].value), path)
+                # Windows TEMP can use an 8.3 alias while VIDEO_OUT stores the full path.
+                output = Path(node.parameter_output_values['VIDEO_OUT'].value)
+                self.assertEqual(output.resolve(strict=True), path.resolve(strict=True))
                 stat = path.stat()
                 path.write_bytes(MOV[:-8] + b'REPLACED')
                 os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
