@@ -59,6 +59,8 @@ SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256 = "ce9d79b8b16c6f7027126de77ac0684d2620614
 SUPPORTED_FLOW_ENTRY_HELPER_SHA256 = "46f068af7ac050025bc3209e27029c6a08e3d820d9442a63421b9c80c2b005f1"
 SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256 = "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa"
 SUPPORTED_FLOW_WINDOW_HELPER_SHA256 = "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb"
+SUPPORTED_PRE_BASKET_CANDIDATE_SHA256 = "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb"
+SUPPORTED_PRE_BASKET_HELPER_SHA256 = "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
 HELPER = REPO / "resources/editor/hmb-color-lut-native-header.js"
 DEFAULT_SOURCE = Path(os.environ.get("LOCALAPPDATA", "")) / (
     "ai.griptape.nodes.desktop/current/resources/editor-bundle/assets/" + EXPECTED_BUNDLE_NAME
@@ -610,7 +612,9 @@ def _release_previous_candidates(descriptor: dict) -> list[dict]:
                       "helper_sha256": SUPPORTED_FLOW_ENTRY_HELPER_SHA256}
         flow_window = {"bundle_sha256": SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256,
                        "helper_sha256": SUPPORTED_FLOW_WINDOW_HELPER_SHA256}
-        reviewed = [flow_window, flow_entry, link_modal, pre_confirm, sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
+        pre_basket = {"bundle_sha256": SUPPORTED_PRE_BASKET_CANDIDATE_SHA256,
+                      "helper_sha256": SUPPORTED_PRE_BASKET_HELPER_SHA256}
+        reviewed = [pre_basket, flow_window, flow_entry, link_modal, pre_confirm, sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
         if "previous_candidate" in descriptor or not any(candidates == reviewed[start:] for start in range(len(reviewed) - 1)):
             raise ValueError("Unsupported previous native editor candidates.")
         return list(candidates)
@@ -653,7 +657,8 @@ def _upgrade_previous_helper(original: bytes, descriptor: dict) -> bytes:
     # Match the pristine transformer, which normalizes the helper to UTF-8 LF.
     replacement = HELPER.read_text(encoding="utf-8").encode("utf-8")
     candidate = original[:start] + replacement + original[end:]
-    if original_sha in {SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256, SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256}:
+    if original_sha in {SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256, SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256,
+                        SUPPORTED_PRE_BASKET_CANDIDATE_SHA256}:
         source = candidate.decode("utf-8")
         begin = "(() => {\n  // Full approved card bounds in sheet pixels,"
         end = "function g2r(){hmbUseNativeDeletionGuardHost();"

@@ -651,7 +651,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         # All reviewed history pairs and the previously shipped suffix schemas
         # must bind the corresponding exact patcher constants.
         history = native_descriptor["previous_candidates"]
-        assert len(history) == 12
+        assert len(history) == 13
         for start in range(len(history) - 1):
             previous_schema = dict(native_descriptor, previous_candidates=history[start:])
             descriptor_file.write_text(json.dumps(previous_schema), encoding="utf-8")
@@ -659,11 +659,11 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         descriptor_file.write_text(json.dumps(native_descriptor), encoding="utf-8")
         patcher_file = native_root / native_descriptor["patcher_path"]
         original_patcher = patcher_file.read_bytes()
-        for flow_profile, entry in zip(("WINDOW", "ENTRY"), history[:2], strict=True):
+        for profile, entry in zip(("PRE_BASKET", "FLOW_WINDOW", "FLOW_ENTRY"), history[:3], strict=True):
             for field, key in (("CANDIDATE", "bundle_sha256"), ("HELPER", "helper_sha256")):
-                old_constant = f'SUPPORTED_FLOW_{flow_profile}_{field}_SHA256 = "{entry[key]}"'
+                old_constant = f'SUPPORTED_{profile}_{field}_SHA256 = "{entry[key]}"'
                 changed_patcher = original_patcher.replace(old_constant.encode(),
-                    f'SUPPORTED_FLOW_{flow_profile}_{field}_SHA256 = "{"0" * 64}"'.encode(), 1)
+                    f'SUPPORTED_{profile}_{field}_SHA256 = "{"0" * 64}"'.encode(), 1)
                 assert changed_patcher != original_patcher
                 patcher_file.write_bytes(changed_patcher)
                 # Even a descriptor that truthfully hashes the altered tool may

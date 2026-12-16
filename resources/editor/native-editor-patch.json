@@ -4,12 +4,16 @@
   "source_profile": "reviewed-stock",
   "bundle_name": "index-DEZU41rc.js",
   "source_sha256": "1a0429b88c6b8dd1c7e6e053836d03f734a4d6453f8886e0693527c7498909e2",
-  "candidate_sha256": "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb",
+  "candidate_sha256": "de0b15a277ab314906ec4e7e5884bd4f09ba373a28b4b8ed164b5bc1da8a7df3",
   "helper_path": "resources/editor/hmb-color-lut-native-header.js",
   "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
   "patcher_path": "tools/hmb_color_lut_native_header_patch.py",
-  "patcher_sha256": "0566887b8fd322ec2fd60ea9546e2c68c2fcf59b60d0e191915db0d8ebb37123",
+  "patcher_sha256": "c13ccb37e302113737e8e9265ffd302458bc59b1fdbf62f07185ec3650960dc6",
   "previous_candidates": [
+    {
+      "bundle_sha256": "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb",
+      "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+    },
     {
       "bundle_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",
       "helper_sha256": "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb"

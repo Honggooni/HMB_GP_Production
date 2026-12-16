@@ -359,6 +359,10 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
         raise RuntimeError("Native editor previous candidate is not the reviewed patch.")
     reviewed_previous = [
         {
+            "bundle_sha256": "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb",
+            "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
+        },
+        {
             "bundle_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",
             "helper_sha256": "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb",
         },
@@ -447,7 +451,7 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
             if module_string_constant(patcher, constant) != payload["previous_candidate"][key]:
                 raise RuntimeError("Native editor patcher and previous candidate differ.")
     if "previous_candidates" in payload:
-        prefixes = ("SUPPORTED_FLOW_WINDOW", "SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
+        prefixes = ("SUPPORTED_PRE_BASKET", "SUPPORTED_FLOW_WINDOW", "SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
                     "SUPPORTED_CURRENT", "SUPPORTED_PREVIOUS")
         prefixes = prefixes[len(prefixes) - len(payload["previous_candidates"]):]
         for row, prefix in zip(payload["previous_candidates"], prefixes, strict=True):

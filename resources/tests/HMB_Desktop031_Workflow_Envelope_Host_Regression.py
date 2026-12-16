@@ -237,6 +237,8 @@ async def check_closing_connected_tab(engine, send, first, second):
     assert not engine.workflow_registry.get(first.workflow_id).is_saved
     await protected(first, original)
     await protected(second, sibling)
+    # A cached basket can be ready before either tab's SDK load hook has run.
+    await wait_for_load_hooks(engine)
     serialized = await send(SerializeFlowToCommandsRequest(flow_name=original[0].name), first.workflow_id)
     assert serialized.succeeded(), serialized.result_details
     saved = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "connected_tab.py"
@@ -315,18 +317,24 @@ async def check_closing_connected_tab(engine, send, first, second):
     await check_delayed_image_restore(engine, original[1], sibling[1])
 
 
+async def wait_for_load_hooks(engine):
+    """Let the real detached OpenWorkflow post-dispatch hooks release both tabs."""
+    import _hmb_library_bootstrap as bootstrap
+
+    registration = bootstrap._REGISTRATIONS[engine.event_manager]
+    for _ in range(100):
+        if not registration.load_requests:
+            return registration
+        await asyncio.sleep(0.01)
+    assert not registration.load_requests
+    return registration
+
+
 async def check_delayed_image_restore(engine, closed_image, live_image):
     import logging
     import _hmb_library_bootstrap as bootstrap
 
-    registration = bootstrap._REGISTRATIONS[engine.event_manager]
-    # OpenWorkflow's real post-dispatch restore is detached. Wait until it
-    # releases its own admission before simulating delayed user callbacks.
-    for _ in range(100):
-        if not registration.load_requests:
-            break
-        await asyncio.sleep(0.01)
-    assert not registration.load_requests
+    registration = await wait_for_load_hooks(engine)
     result = SimpleNamespace(succeeded=lambda: True)
     logger = logging.getLogger(bootstrap.__name__)
     assert closed_image.workflow.closed and closed_image.name == live_image.name
