@@ -12,6 +12,25 @@ import _hmb_cgt as cgt
 
 
 class PreparationTests(unittest.TestCase):
+    def test_prepared_generator_only_uses_own_first_slot(self):
+        import _hmb_shot_basket as basket
+        from uuid import uuid4
+
+        workspace, first, second = (str(uuid4()) for _ in range(3))
+        marker = dict(project_id="", workspace_id=workspace, reserved=True)
+        state = dict(project_id="", project_root="", shot_routing=dict(active_shot_uuid=second,
+            shots=[dict(number=1, shot_uuid=first), dict(number=2, shot_uuid=second)]))
+        image = SimpleNamespace(metadata={basket._MARKER: dict(marker, kind="image")}, _current_state=lambda: state)
+        generator = SimpleNamespace(metadata={basket._MARKER: dict(marker, kind="generator")})
+        self.assertEqual(basket.initial_seedance_shot(generator, image), first)
+        for change in (dict(workspace_id=str(uuid4())), dict(reserved=False), dict(project_id="Katuri8")):
+            with patch.dict(generator.metadata[basket._MARKER], change):
+                self.assertEqual(basket.initial_seedance_shot(generator, image), "")
+        with patch.dict(state, project_id="Katuri8"):
+            self.assertEqual(basket.initial_seedance_shot(generator, image), "")
+        state["shot_routing"]["shots"] = []
+        self.assertEqual(basket.initial_seedance_shot(generator, image), "")
+
     def test_generator_uses_active_local_shot_without_assignment_state(self):
         import _hmb_shot_basket as basket
         from uuid import uuid4
@@ -31,7 +50,8 @@ class PreparationTests(unittest.TestCase):
         import _hmb_shot_basket as basket
         state = dict(project_id="superwings12", scan_busy=True, error="",
                      shot_routing={"active_shot_uuid": "", "shots": []})
-        node = SimpleNamespace(name="Fixture Image", _current_state=lambda: state,
+        node = SimpleNamespace(name="Fixture Image", _basket_status_state=lambda: state,
+                               _current_state=lambda: self.fail("Basket status must not load the full media catalog"),
                                metadata={basket._MARKER: dict(project_id="superwings12", cgt_required=True)})
         kinds = dict(image=node)
         result = basket._status(SimpleNamespace(name="Fixture"), kinds, [], False)

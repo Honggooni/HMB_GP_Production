@@ -837,7 +837,7 @@ def _shot_edit_workflow(node: Any):
     return bind(workflow) if callable(bind) else nullcontext()
 
 
-def shot_edit_locks(node: Any) -> list[dict[str, str]]:
+def shot_edit_locks(node: Any, *, prompt_document: bool = False) -> list[dict[str, str]]:
     """Return only the render-owned Shot identities in this registered flow."""
     with _SHOT_EDIT_GUARD:
         if not _SHOT_EDIT_OWNERS:
@@ -846,7 +846,8 @@ def shot_edit_locks(node: Any) -> list[dict[str, str]]:
         _, nodes = _same_flow_nodes(node)
     with _SHOT_EDIT_GUARD:
         keys = {owner._hmb_render_edit_lock for owner in nodes
-                if _SHOT_EDIT_OWNERS.get(id(owner)) is owner}
+                if _SHOT_EDIT_OWNERS.get(id(owner)) is owner
+                and not (prompt_document and getattr(owner, "_hmb_allow_prompt_edits", False))}
     return [{"channel_uuid": channel, "shot_uuid": shot} for channel, shot in sorted(keys)]
 
 
@@ -855,22 +856,31 @@ def assert_shot_editable(node: Any, channel_uuid: str, shot_uuid: str) -> None:
         raise ValueError("이 샷은 Generator에서 작업 중입니다. 작업 결과가 확인되면 수정할 수 있습니다.")
 
 
-def set_shot_edit_lock(owner: Any, identity: Mapping[str, Any] | None) -> None:
+def set_shot_edit_lock(
+    owner: Any, identity: Mapping[str, Any] | None, *, allow_prompt_edits: bool = False,
+) -> None:
     """Publish only lock transitions. A detached/replaced node cannot lock another flow."""
     channel = (identity or {}).get("channel_uuid")
     shot = (identity or {}).get("shot_uuid")
     key = (channel, shot) if channel and shot else None
+    allow_prompt_edits = bool(key and allow_prompt_edits)
+
+    def unchanged() -> bool:
+        return (getattr(owner, "_hmb_render_edit_lock", None) == key
+                and getattr(owner, "_hmb_allow_prompt_edits", False) == allow_prompt_edits)
+
     with _SHOT_EDIT_GUARD:
-        if getattr(owner, "_hmb_render_edit_lock", None) == key:
+        if unchanged():
             return
     with _shot_edit_workflow(owner):
         _, nodes = _same_flow_nodes(owner)
     if key and not any(candidate is owner for candidate in nodes):
         return  # A constructor or isolated Web operation is outside this graph.
     with _SHOT_EDIT_GUARD:
-        if getattr(owner, "_hmb_render_edit_lock", None) == key:
+        if unchanged():
             return
         owner._hmb_render_edit_lock = key
+        owner._hmb_allow_prompt_edits = allow_prompt_edits
         if key:
             _SHOT_EDIT_OWNERS[id(owner)] = owner
         else:

@@ -866,10 +866,12 @@ function hmbSetPath(root, path, value) {
   target[keys.at(-1)] = value;
 }
 
-function hmbSetStatus(container, message, tone = "neutral") {
+function hmbSetStatus(container, message, tone = "neutral", detail = message) {
   const status = container?.querySelector?.("[data-status]");
   if (!status) return false;
-  const text = String(message || "");
+  const text = tone === "error" && !/[가-힣]/.test(message)
+    ? "Finish Look 변경을 적용하지 못했습니다. 연결 상태를 확인하세요." : String(message || "");
+  status.title = tone === "error" ? String(detail || "") : "";
   if (status.textContent !== text) status.textContent = text;
   hmbSetFinishLookAttribute(status, "data-tone", tone);
   return true;
@@ -994,7 +996,7 @@ function hmbNativeUiImplementation(container, props) {
   let uiClock=hmbFinishLookUITransport(incoming);
   let transportEnabled=Boolean(uiClock),transportEpoch="",transportSequence=0,transportFlight=null;
   let transportQueue=[],transportFrames=[],transportTimer=0,transportFallback=0;
-  let transportFailureNotice="";
+  let transportFailureNotice="", transportFailureDetail="";
   const retiredSessions=new Set();
   const transportId=()=>globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   const transportClient=transportId();
@@ -1025,12 +1027,12 @@ function hmbNativeUiImplementation(container, props) {
     const value={...hmbFinishLookPublication(state),...(uiClock?{ui_transport:uiClock}:{})};
     container.__hmbFinishLookLatestProps={...nextProps,value,parameterValue:value,defaultValue:value};
   };
-  const rejectTransportDraft=(message)=>{
-    if(message)transportFailureNotice=String(message);
+  const rejectTransportDraft=(message, detail=message)=>{
+    if(message){transportFailureNotice=String(message); transportFailureDetail=String(detail);}
     if(transportQueue.some(command=>command.operation==="edit"))container.__hmbFinishLookUnappliedDraft=transportQueue.filter(command=>command.operation==="edit").map(command=>structuredClone(command.payload));
     transportQueue=[];clearTransportSchedule();pendingShot=null;state=hmbNormalizeFinishLookWidgetValue(confirmedState);
     retainTransportProps(container.__hmbFinishLookLatestProps || {});remount();
-    if(message)hmbSetStatus(container,message,"error");
+    if(message)hmbSetStatus(container,message,"error",detail);
   };
   const queueTransportRefresh=()=>{
     if(disposed || transportFlight?.operation==="refresh" || transportQueue.some(command=>command.operation==="refresh"))return;
@@ -1127,7 +1129,8 @@ function hmbNativeUiImplementation(container, props) {
     if(failed){
       if(completed.operation==="edit")container.__hmbFinishLookUnappliedDraft=[structuredClone(completed.payload)];
       if(["stale_client","stale_session"].includes(meta.status))transportEpoch="";
-      rejectTransportDraft(hmbFinishLookTransportFailureMessage(meta.status, nextState.language));
+      rejectTransportDraft(hmbFinishLookTransportFailureMessage(meta.status, "ko"),
+        hmbFinishLookTransportFailureMessage(meta.status, nextState.language));
       retainTransportProps(nextProps);
       if(["stale_client","stale_session"].includes(meta.status))queueTransportRefresh();
       return true;
@@ -1193,7 +1196,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     // A read-only recovery reply must not erase why an edit was rejected.
     hmbSetStatus(container, transportFailureNotice || hmbFinishLookLabels(state.language).ready,
-      transportFailureNotice ? "error" : "neutral");
+      transportFailureNotice ? "error" : "neutral", transportFailureDetail);
   };
 
   const rollback = (previous, owner, error) => {

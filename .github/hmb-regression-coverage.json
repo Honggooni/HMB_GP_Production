@@ -3,6 +3,69 @@
   "version": 1,
   "tests": [
     {
+      "name": "HMB_Current_UI_Restore_Host_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "reviewed_desktop"
+    },
+    {
+      "name": "HMB_Image_Asset_Legacy_Media_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_Image_Asset_Legacy_Media_Regression.mjs",
+      "mode": "ci",
+      "coverage": "javascript_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_Prompt_Reopen_Text_Browser_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Preview_Frame_Drop_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_VideoPicker_Preview_Positions_Browser_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_Seedance_Gallery_Browser_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_Gallery_Report_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
+      "name": "HMB_Seedance_Node_Size_Host_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "reviewed_desktop"
+    },
+    {
+      "name": "HMB_Video_Gallery_Host_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "reviewed_desktop"
+    },
+    {
       "name": "HMB_Agent_Independent_Host_Regression.py",
       "mode": "ci",
       "coverage": "installed_sdk",

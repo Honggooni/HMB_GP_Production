@@ -104,7 +104,7 @@ def inventory(engine):
 
 def quiet(result, result_type):
     assert isinstance(result, result_type), str(result.result_details)
-    assert "already loaded" in str(result.result_details)
+    assert "이미" in str(result.result_details)
     assert {detail.level for detail in result.result_details.result_details} == {logging.INFO}
     assert result.altered_workflow_state is False
 
@@ -291,7 +291,7 @@ async def main():
                     request_before = copy.deepcopy(vars(request))
                     result = send(engine, request)
                     quiet(result, result_type)
-                    assert "existing Image Bash workspace" in str(result.result_details)
+                    assert "이미 열려 있는 Image Bash 작업창" in str(result.result_details)
                     assert vars(request) == request_before and inventory(engine) == before_bash
                     assert type(bash).created == bash_constructors
                 # Saved legacy duplicate canvases are never removed or merged

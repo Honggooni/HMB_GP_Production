@@ -64,6 +64,63 @@ class AutomaticMigration(base.InstallerRepair):
         self.run_core(run)
         self.assertEqual(self.calls,[])
 
+    def _committed_copy(self, api):
+        self.legacy()
+        self.package('custom', '1.0')
+        def call(operation, **values):
+            return api['_repair_request'](self.request(operation, **values))
+        repair = call('repair', expected_fingerprint=call('audit')['inspected_fingerprint'])
+        self.assertEqual(repair['status'], 'repaired')
+        backup = Path(repair['backup_path'])
+        audit = call('audit')
+        self.assertTrue(audit['committed_backups'])
+        self.assertTrue(backup.exists())
+        return backup, audit['inspected_fingerprint'], call
+
+    def test_clean_next_load_retires_only_committed_copy_and_preserves_live_environment(self):
+        def run(api):
+            backup, fingerprint, call = self._committed_copy(api)
+            before = api['_inventory'](self.root, self.root/'.venv')
+            self.assertFalse(call('prune', expected_fingerprint='0'*64).get('pruned_bytes'))
+            lock = api['_lock'](self.root, '.hmb-tos-migration.lock')
+            try:
+                self.assertEqual(call('prune', expected_fingerprint=fingerprint)['status'], 'busy')
+            finally:
+                api['_unlock'](lock)
+            self.assertTrue(backup.is_dir())
+            expected = sum(p.stat().st_size for p in backup.rglob('*') if p.is_file())
+            self.assertGreater(expected, 0)
+            self.assertEqual(call('prune', expected_fingerprint=fingerprint)['pruned_bytes'], expected)
+            self.assertFalse(backup.exists())
+            self.assertEqual(api['_inventory'](self.root, self.root/'.venv'), before)
+            self.assertFalse(call('audit').get('committed_backups'))
+            self.assertEqual(call('prune', expected_fingerprint=fingerprint)['status'], 'clean')
+            journal = json.loads((backup.parent/'transaction.json').read_bytes())
+            self.assertEqual(journal['pruned_bytes'], expected)
+            self.assertNotIn('files', journal)
+        self.run_core(run)
+
+    def test_cleanup_does_not_touch_incomplete_modified_or_unowned_backups(self):
+        def run(api):
+            backup, fingerprint, call = self._committed_copy(api)
+            journal = backup.parent/'transaction.json'
+            original = json.loads(journal.read_bytes())
+            marker = backup/'Scripts/python.exe'
+            for phase in ('rolled_back', 'aborted', 'backed-up', 'integrity_unknown'):
+                journal.write_text(json.dumps(dict(original, phase=phase)))
+                self.assertFalse(call('prune', expected_fingerprint=fingerprint).get('pruned_bytes'))
+                self.assertTrue(marker.is_file())
+            journal.write_text(json.dumps(original))
+            (backup/'unrelated').write_bytes(b'user file')
+            self.assertFalse(call('prune', expected_fingerprint=fingerprint).get('pruned_bytes'))
+            self.assertEqual((backup/'unrelated').read_bytes(), b'user file')
+            (backup/'unrelated').unlink()
+            marker.write_bytes(b'changed')
+            self.assertFalse(call('prune', expected_fingerprint=fingerprint).get('pruned_bytes'))
+            self.assertEqual(marker.read_bytes(), b'changed')
+            self.assertEqual(json.loads(journal.read_bytes()), original)
+        self.run_core(run)
+
     def test_auto_partial_uninstall_failure_restores_original_files_and_times(self):
         self.legacy();self.package('custom','1.0')
         def fail(args,**kwargs):

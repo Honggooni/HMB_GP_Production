@@ -89,6 +89,24 @@ def _read_job(job_path):
     if not isinstance(job, dict):
         raise ValueError("Blender job must be a JSON object.")
     root = Path(job_path).resolve(strict=True).parent
+    _validate_job_paths(job, root)
+    if job.get("operation") == "snapshot_batch":
+        rows = job.get("snapshot_jobs")
+        if not isinstance(rows, dict) or not 2 <= len(rows) <= 3 or set(rows) - {"original", "mask", "depth"}:
+            raise ValueError("Invalid Blender Snapshot role selection.")
+        first = next(iter(rows.values()))
+        for role, row in rows.items():
+            if (row.get("operation") != "snapshot" or row.get("scene_path") != job["scene_path"]
+                    or row.get("capture_pass") != ("depth" if role == "depth" else "color")
+                    or row.get("start_frame") != row.get("end_frame")
+                    or any(row.get(k) != first.get(k) for k in ("camera", "start_frame", "width", "height", "fps"))):
+                raise ValueError("Mismatched Blender Snapshot job: " + role)
+            row["progress_path"] = job["progress_path"]
+            _validate_job_paths(row, root, role)
+    return job
+
+
+def _validate_job_paths(job, root, role=""):
     for field in (
         "result_path", "progress_path", "frames_folder", "sidecar_path",
         "depth_frames_folder", "depth_sidecar_path",
@@ -100,6 +118,8 @@ def _read_job(job_path):
         target = Path(value).resolve(strict=False)
         if target != root and root not in target.parents:
             raise ValueError("Blender {} must remain in the private job folder.".format(field))
+        if role and field != "progress_path" and target.parent != root / role:
+            raise ValueError("Blender Snapshot output must remain in its own role folder.")
         for parent in (target, *target.parents):
             if parent == root.parent:
                 break
@@ -107,7 +127,6 @@ def _read_job(job_path):
                 raise ValueError("Linked Blender job output path is not allowed: {}".format(field))
     if not _clean(job.get("result_path")):
         raise ValueError("Blender job has no result_path.")
-    return job
 
 
 def _validate_scene(job):
@@ -908,6 +927,20 @@ def _render(job, scene_path):
         "scene_dependency_paths": dependencies,
         "script_node_report": script_report,
     }
+    if job.get("operation") == "snapshot":
+        try:
+            # A factory scene may list the default drawing brush even when
+            # it has no Grease Pencil objects. It is not a render dependency
+            # for a plain mesh. Reject all other external or dynamic inputs.
+            brushes = Path(bpy.utils.system_resource("DATAFILES", path="assets/brushes")).resolve()
+            paths = bpy.utils.blend_paths(absolute=True, packed=False)
+            sidecar["snapshot_self_contained"] = (
+                not dependencies and all(Path(path).resolve().parent == brushes for path in paths)
+                and not bpy.data.libraries and not bpy.data.cache_files and not bpy.data.particles
+                and not scene.rigidbody_world
+                and not any(obj.modifiers or obj.type in {"GREASEPENCIL", "GPENCIL"} for obj in scene.objects))
+        except Exception:
+            sidecar["snapshot_self_contained"] = False
     if not auxiliary_only:
         _write_json(job["sidecar_path"], sidecar)
 
@@ -989,6 +1022,70 @@ def _render(job, scene_path):
     return result
 
 
+class _SnapshotIsolationError(RuntimeError):
+    pass
+
+
+def _snapshot_attributes(scene):
+    # Pattern materials are installed only in the last (Mask) pass. Original
+    # and Depth mutate the attributes below and a private copy of the world.
+    def fields(owner, names):
+        for name in names.split():
+            value = getattr(owner, name)
+            if name in ("color", "single_color", "background_color"):
+                value = tuple(value)
+            yield owner, name, value
+    yield from fields(scene, "world camera")
+    yield from fields(scene.render, "engine film_transparent resolution_x resolution_y resolution_percentage filepath")
+    yield from fields(scene.render.image_settings, "file_format color_mode")
+    yield from fields(scene.view_settings, "view_transform")
+    yield from fields(scene.display.shading, (
+        "light color_type single_color background_type background_color show_shadows show_cavity "
+        "show_specular_highlight show_object_outline"))
+    for layer in scene.view_layers:
+        yield from fields(layer, "material_override")
+    for obj in scene.objects:
+        if obj.type in RENDER_TYPES:
+            yield from fields(obj, "hide_render color")
+
+
+def _render_snapshot_batch(job, scene_path):
+    rows = job["snapshot_jobs"]
+    roles = [role for role in ("original", "depth", "mask") if role in rows]
+    scene = bpy.context.scene
+    if scene.rigidbody_world or any(
+        mod.type in {"CLOTH", "DYNAMIC_PAINT", "FLUID", "PARTICLE_SYSTEM", "SOFT_BODY", "NODES"}
+        for obj in scene.objects for mod in obj.modifiers
+    ):
+        raise _SnapshotIsolationError("Stateful Blender geometry requires separate Snapshot processes.")
+    for role in roles:
+        if role == roles[-1]:
+            _render(rows[role], scene_path)
+            break
+        try:
+            attributes = list(_snapshot_attributes(scene))
+            frame = scene.frame_current + scene.frame_subframe
+            if scene.world is not None:
+                scene.world = scene.world.copy()
+        except Exception as exc:
+            raise _SnapshotIsolationError(str(exc)) from exc
+        _render(rows[role], scene_path)
+        try:
+            _set_frame(scene, frame)
+            for owner, name, value in attributes:
+                current = getattr(owner, name)
+                if (tuple(current) if isinstance(value, tuple) else current) != value:
+                    setattr(owner, name, value)
+            bpy.context.view_layer.update()
+            if list(_snapshot_attributes(scene)) != attributes or scene.frame_current + scene.frame_subframe != frame:
+                raise RuntimeError("Blender Snapshot did not restore the authored scene state.")
+        except Exception as exc:
+            raise _SnapshotIsolationError(str(exc)) from exc
+    result = {"ok": True, "snapshot_roles": list(rows), "isolation_verified": True}
+    _write_json(job["result_path"], result)
+    return result
+
+
 def run(job_path):
     path = str(Path(job_path).resolve(strict=True))
     job = _read_job(path)
@@ -999,11 +1096,15 @@ def run(job_path):
         operation = _clean(job.get("operation")) or "render"
         if operation == "scan":
             return _scan(job, scene_path)
+        if operation == "snapshot_batch":
+            return _render_snapshot_batch(job, scene_path)
         if operation not in {"snapshot", "render"}:
             raise ValueError("Unsupported Blender Picker operation: {}".format(operation))
         return _render(job, scene_path)
     except Exception as exc:
         result.update({"error": str(exc), "traceback": traceback.format_exc()})
+        if isinstance(exc, _SnapshotIsolationError):
+            result["error_code"] = "snapshot_isolation_unavailable"
         _write_json(job["result_path"], result)
         _progress(job, "failed", str(exc))
         raise

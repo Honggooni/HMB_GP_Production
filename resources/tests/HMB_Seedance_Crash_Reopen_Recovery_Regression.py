@@ -173,6 +173,25 @@ def verify_shot_edit_lock_recovery():
     listener._hmb_shot_edit_locks_changed = lambda: transitions.append(routing.shot_edit_locks(listener))
     owner._hmb_shot_edit_locks_changed = lambda: None
     scope = lambda node: ("other", [other]) if node is other else ("original", [owner, listener])
+
+    def verify_second_open(checkpoint):
+        # Two open versions of a save may still have the same journal ID.
+        # The second gets its own journal, not a new live render lease.
+        second = target.HMBSeedanceGeneration(name="Second workflow")
+        second_scope = lambda node: ("copy", [second]) if node is second else scope(node)
+        with mock.patch.object(owner, "_runtime_node_is_live", return_value=True), \
+                mock.patch.object(routing, "_same_flow_nodes", second_scope):
+            second.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, deepcopy(checkpoint),
+                                       initial_setup=True, emit_change=False)
+            second._restore_generation_recovery_preview()
+            restored = second._generation_recovery_state()
+            assert restored["journal_id"] and restored["journal_id"] != checkpoint["journal_id"]
+            assert dict(restored, journal_id=checkpoint["journal_id"]) == checkpoint
+            assert not routing.shot_edit_locks(second, prompt_document=True)
+            assert routing.shot_edit_locks(second) == routing.shot_edit_locks(owner)
+            assert second._generation_recovery_blocks_new_submission()
+            routing.set_shot_edit_lock(second, None)
+
     current = target._seedance_recovery_value({
         "task_id": "hmb-synthetic-client", "task_identity": "client_request", "stage": "pre_submit",
         "status": "submitting", "generation_origin": origin,
@@ -180,6 +199,9 @@ def verify_shot_edit_lock_recovery():
     with mock.patch.object(routing, "_same_flow_nodes", scope):
         owner.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, current, initial_setup=True, emit_change=False)
         owner._restore_generation_recovery_preview()
+        assert not routing.shot_edit_locks(listener)
+        assert owner._generation_recovery_blocks_new_submission()
+        owner._generation_run_active.set()
         for status in ("submission_unknown", "running", "timed_out", "cancelled_locally"):
             current.update(status=status, stage="submission_unknown" if status == "submission_unknown" else "accepted")
             owner._sync_render_edit_lock(current)
@@ -193,9 +215,202 @@ def verify_shot_edit_lock_recovery():
         assert transitions == [[identity], [], [identity], []]
         owner._sync_render_edit_lock({**current, "generation_origin": {}})
         assert routing.shot_edit_locks(listener) == []
+        owner._generation_run_active.clear()
+
+        # A saved 1.0.77 Draft whose POST returned an ambiguous HTTP 502
+        # should protect the request ID without disabling any editing surface.
+        saved = dict(current, status="submission_unknown", stage="submission_unknown")
+        owner._sync_render_edit_lock(saved)
+        assert not routing.shot_edit_locks(listener, prompt_document=True)
+        owner.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, saved, initial_setup=True, emit_change=False)
+        owner._restore_generation_recovery_preview()
+        checkpoint = deepcopy(owner._generation_recovery_state())
+        assert routing.shot_edit_locks(listener, prompt_document=True) == []
+        assert not routing.shot_edit_locks(listener)
+        assert owner._shot_edit_widget_fields(identity) == {"shot_edit_locks": [], "shot_edit_fields": []}
+        assert owner._hmb_video_gallery.activity.get("saved_wait")
+        routing.assert_shot_editable(listener, channel, shot)
+        assert owner._model_reset_job_unresolved() and owner._generation_recovery_blocks_new_submission()
+        assert owner._retry_uses_existing_generation(checkpoint)
+        verify_second_open(checkpoint)
+        for changed in ({"task_id": "hmb-other-request"}, {"task_identity": "broker_task"},
+                        {"stage": "pre_submit", "status": "submitting"}):
+            owner._sync_render_edit_lock({**saved, **changed})
+            assert not routing.shot_edit_locks(listener, prompt_document=True)
+            assert not routing.shot_edit_locks(listener)
+        owner._sync_render_edit_lock(saved)
+        for flag, active in (("_generation_run_active", SimpleNamespace(is_set=lambda: True)),
+                             ("_generation_refresh_running", True), ("_hmb_draft_finalize_pending", True)):
+            with mock.patch.object(owner, flag, active):
+                owner._sync_render_edit_lock(saved)
+                assert routing.shot_edit_locks(listener, prompt_document=True) == [identity]
+                assert routing.shot_edit_locks(listener) == [identity]
+            owner._sync_render_edit_lock(saved)
+            assert routing.shot_edit_locks(listener, prompt_document=True) == []
+            assert not routing.shot_edit_locks(listener)
+        assert owner._generation_recovery_state() == checkpoint
+        routing.set_shot_edit_lock(owner, None)
+
+        # A saved queue observation can be retried from either Run or Refresh.
+        # An offline lookup must not leave a new lease behind after it finishes.
+        queued = dict(saved, task_id="hmb-saved-queue", task_identity="broker_task",
+                      status="queued", stage="refresh")
+        owner.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, queued, initial_setup=True, emit_change=False)
+        owner._restore_generation_recovery_preview()
+        checkpoint = deepcopy(owner._generation_recovery_state())
+        verify_second_open(checkpoint)
+        owner._runtime_node_is_live = lambda **kwargs: True
+        observed = []
+
+        async def offline(**kwargs):
+            observed.append((owner._authoritative_existing_generation_id(), routing.shot_edit_locks(listener),
+                             routing.shot_edit_locks(listener, prompt_document=True)))
+            raise RuntimeError("offline")
+
+        async def exercise_lookup():
+            manager = SimpleNamespace(event_loop=asyncio.get_running_loop())
+            with mock.patch.object(target.GriptapeNodes, "EventManager", return_value=manager):
+                await owner.aprocess()
+                assert not owner._generation_run_active.is_set()
+                assert not routing.shot_edit_locks(listener)
+                assert owner._generation_recovery_blocks_new_submission()
+                owner._on_refresh_clicked(None, None)
+                assert owner._generation_refresh_running
+                owner._on_refresh_clicked(None, None)  # no second lookup
+                while owner._generation_refresh_running:
+                    await asyncio.sleep(0.001)
+                assert not routing.shot_edit_locks(listener)
+                assert owner._generation_recovery_blocks_new_submission()
+
+        with mock.patch.object(owner, "_ensure_broker_connected", new=offline), \
+                mock.patch.object(owner, "_set_status_results", create=True), \
+                mock.patch.object(target._hmb_runtime, "require_griptape_adapter"):
+            asyncio.run(asyncio.wait_for(exercise_lookup(), timeout=5))
+        assert observed == [(queued["task_id"], [identity], [identity])] * 2
+        assert owner._generation_recovery_state() == checkpoint
+        with mock.patch.object(owner, "_hmb_draft_finalize_pending", True):
+            assert not owner._saved_broker_wait(checkpoint)
+
+        # A refresh may rewrite a checkpoint and clear the hydration marker.
+        # The retained server status must not re-acquire a lease after exit.
+        active = dict(checkpoint, status="running")
+        owner._generation_refresh_running = True
+        owner.set_parameter_value(target.SEEDANCE_RECOVERY_PARAMETER, active, emit_change=False)
+        owner._sync_render_edit_lock(active)
+        assert routing.shot_edit_locks(listener, prompt_document=True) == [identity]
+        owner._generation_refresh_running = False
+        owner._sync_render_edit_lock(active)
+        assert not routing.shot_edit_locks(listener)
+        assert owner._generation_recovery_blocks_new_submission()
+        routing.set_shot_edit_lock(owner, None)
 
 
 verify_shot_edit_lock_recovery()
+
+
+async def verify_pending_route_switch():
+    # The selector is editable. Run, status and the gallery must all agree
+    # about the outstanding task instead of polling the new model's history.
+    node, original = reopened_node(job_id="hmb-route-original", status="submission_unknown")
+    node._runtime_node_is_live = lambda **_: True
+    checkpoint = deepcopy(node._generation_recovery_state())
+    node.parameter_values[target.KLING_4_CHECKPOINT] = {"generation_id": "old-kling", "status": "succeeded"}
+    node.set_parameter_value("model_id", target.MODEL_NAME_KLING_4)
+    assert node._uses_local_kling() and not node._hmb_model_reset_request
+    assert node._generation_recovery_state() == checkpoint
+    assert not node._authoritative_existing_generation_id()
+    node._sync_seedance_shot_widget()
+    preview = node.get_parameter_value(target.SEEDANCE_SHOT_WIDGET_PARAMETER)["generation"]
+    assert preview["action"] == "none" and not preview["job_id"]
+    assert "Seedance 2.5" in preview["guidance"]
+    assert node._hmb_video_gallery.activity["model"] == "Seedance"
+    with mock.patch.object(node, "_set_status_results", create=True) as status, \
+            mock.patch.object(node, "_ensure_broker_connected", side_effect=RuntimeError("offline")) as connect, \
+            mock.patch.object(node, "_process_local_kling") as kling, \
+            mock.patch.object(node, "_process_generation") as create, \
+            mock.patch.object(target._hmb_runtime, "require_griptape_adapter"):
+        await node.aprocess()
+        await node._refresh_async()
+        assert status.call_count == 2
+        assert all("Seedance 2.5" in entry.kwargs["result_details"] for entry in status.call_args_list)
+        connect.assert_not_called()
+        kling.assert_not_called()
+        create.assert_not_called()
+        assert node._generation_recovery_state() == checkpoint
+        node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
+        node.set_parameter_value("resume_generation_id", "job-unrelated")
+        assert node._authoritative_existing_generation_id() == original["job_id"]
+        assert node._generation_preview_for_widget()["action"] == "refresh_existing"
+        await node.aprocess()
+        connect.assert_awaited_once()
+        assert node._generation_recovery_state() == checkpoint
+        create.assert_not_called()
+
+    other = target.HMBSeedanceGeneration(name="Existing Kling job")
+    other._runtime_node_is_live = lambda **_: True
+    other.parameter_values[target.KLING_4_CHECKPOINT] = {"generation_id": "existing-kling", "status": "running"}
+    other.parameter_values[target.KLING_4_RESUME] = "another-kling"
+    other.parameter_values["resume_generation_id"] = "job-unrelated"
+    with mock.patch.object(other, "_set_status_results", create=True) as status, \
+            mock.patch.object(other, "_ensure_broker_connected") as connect, \
+            mock.patch.object(other, "_process_local_kling") as kling:
+        await other._aprocess_impl()
+        await other._refresh_async()
+        assert status.call_count == 2 and all("Kling 4.0" in call.kwargs["result_details"] for call in status.call_args_list)
+        kling.assert_not_called()
+        connect.assert_not_called()
+        other.set_parameter_value("model_id", target.MODEL_NAME_KLING_4)
+        assert other._authoritative_existing_generation_id() == "existing-kling"
+        await other._aprocess_impl()
+        kling.assert_awaited_once_with(refresh=True)
+
+    # A change while the original GET is in progress must neither install
+    # that late result on Kling nor strand the broker action on return.
+    late, _ = reopened_node(job_id="hmb-route-late", status="submission_unknown")
+    late._runtime_node_is_live = lambda **_: True
+    before = deepcopy(late._generation_recovery_state())
+    late.parameter_output_values["generation_id"] = "job-mybox-stale"
+    assert late._authoritative_existing_generation_id() == before["task_id"]
+    bridge = mock.Mock()
+
+    async def reply_after_switch(function, job_id, **kwargs):
+        assert function is bridge.refresh_job and job_id == before["task_id"]
+        late.set_parameter_value("model_id", target.MODEL_NAME_KLING_4)
+        return {"id": job_id, "status": "succeeded"}
+
+    with mock.patch.object(late, "_ensure_broker_connected", return_value=bridge), \
+            mock.patch.object(asyncio, "to_thread", side_effect=reply_after_switch) as lookup, \
+            mock.patch.object(late, "_normalize_broker_task") as consume:
+        await late._refresh_async()
+        lookup.assert_awaited_once()
+        consume.assert_not_called()
+        assert late._generation_recovery_state() == before
+        assert "Seedance 2.5" in late._generation_preview_for_widget()["guidance"]
+        late.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
+        restored = late._generation_preview_for_widget()
+        assert restored["job_id"] == before["task_id"] and restored["action"] == "refresh_existing"
+
+    for owner, parameter, value in (
+        ("My Box", target._my_box_node.CHECKPOINT_PARAMETER, {"job_id": "job-mybox-test", "stage": "accepted"}),
+        ("BytePlus", target._managed_seedance.CHECKPOINT, {"generation_id": "native-pending", "status": "queued"}),
+    ):
+        source = target.HMBSeedanceGeneration(name=owner)
+        source._runtime_node_is_live = lambda **_: True
+        source.parameter_values[parameter] = deepcopy(value)
+        source.set_parameter_value("model_id", target.MODEL_NAME_KLING_4)
+        assert source._uses_local_kling() and not source._authoritative_existing_generation_id()
+        with mock.patch.object(source, "_set_status_results", create=True) as status, \
+                mock.patch.object(source, "_process_generation") as create, \
+                mock.patch.object(source, "_process_local_kling") as kling:
+            await source._aprocess_impl()
+            await source._refresh_async()
+            assert status.call_count == 2 and all(owner in call.kwargs["result_details"] for call in status.call_args_list)
+            assert source.get_parameter_value(parameter) == value
+            create.assert_not_called()
+            kling.assert_not_called()
+
+
+asyncio.run(verify_pending_route_switch())
 
 
 # The client request ID is checkpointed before the billable create call.  If
@@ -627,6 +842,13 @@ else:
     raise AssertionError("An unresolved recovered task allowed a new create.")
 assert terminal_preview["action"] == "none"
 assert _terminal_node._generation_recovery_blocks_new_submission() is False
+
+for failure in (PermissionError("share unavailable"), OSError("disconnected drive")):
+    with mock.patch.object(Path, "is_file", side_effect=failure):
+        assert not blocked_node._generation_artifact_is_locally_available("archived/clip.mov")
+        assert blocked_node._generation_recovery_blocks_new_submission()
+        assert _terminal_node._generation_artifact_is_locally_available("https://example.org/clip.mov")
+assert not blocked_node._generation_artifact_is_locally_available("https://[invalid")
 
 for unresolved_status in (
     "submission_unknown",

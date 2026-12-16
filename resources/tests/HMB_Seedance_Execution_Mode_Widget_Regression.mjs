@@ -90,6 +90,55 @@ try {
     };
   }, source);
 
+  const titles = await page.evaluate(async () => {
+    const node = document.createElement("div");
+    node.className = "react-flow__node";
+    node.dataset.id = "HMB Video Generation_4";
+    node.innerHTML = '<div class="flex flex-col h-full text-sm"><div data-stack-row><div data-header></div></div></div>';
+    document.querySelector("main").append(node);
+    const frame = node.firstElementChild, header = node.querySelector("[data-header]");
+    const controller = widget.default(header, {value:state("shot",1)});
+    const identity = header.querySelector("[data-hmb-native-identity]");
+    const name = document.createElement("span");
+    name.className = "min-w-0 max-w-xs truncate select-none";
+    name.textContent = node.dataset.id;
+    const zoom = document.createElement("div");
+    zoom.className = "absolute select-none font-bold z-50 left-0 max-w-full truncate";
+    zoom.textContent = node.dataset.id;
+    const labels = () => [zoom.textContent,name.textContent,header.querySelector(".hmb-seedance-shot__title").textContent];
+    identity.append(name);
+    header.dispatchEvent(new CustomEvent("hmb-color-lut-header-state",{detail:{active:true}}));
+    frame.prepend(zoom);
+    await Promise.resolve();
+    const shot = labels();
+    zoom.remove();
+    const input = document.createElement("input");
+    input.value = "직접 편집";
+    name.replaceWith(input);
+    input.focus();
+    controller.update({value:state("only",0,2,2)});
+    const preserved = document.activeElement === input && input.value === "직접 편집";
+    input.replaceWith(name);
+    frame.prepend(zoom);
+    await Promise.resolve();
+    const only = labels();
+    controller.update({value:state("only",0,2,3,{production_shot_code:"e201s004c002__"})});
+    const cgt = labels();
+    controller.update({value:state("shot",5,3,4)});
+    const rebound = labels();
+    name.textContent = "사용자 지정";
+    await Promise.resolve();
+    const renamed = name.textContent;
+    controller.cleanup();
+    node.remove();
+    return {shot, only, cgt, rebound, preserved, renamed, id:node.dataset.id, restored:zoom.textContent};
+  });
+  assert.deepEqual(titles, {
+    shot:Array(3).fill("01 · Fixture 1"), only:Array(3).fill("Only"), cgt:Array(3).fill("e201s004c002__"),
+    rebound:Array(3).fill("05 · Fixture 5"), preserved:true, renamed:"사용자 지정",
+    id:"HMB Video Generation_4", restored:"HMB Video Generation_4",
+  });
+  report.cases.push("zoom_header_and_fallback_follow_shot_and_only_without_renaming_node_or_edit_input");
 
   await page.evaluate(fs.readFileSync(path.join(root, "resources/editor/hmb-shot-basket.js"), "utf8"));
   await page.evaluate(() => {
@@ -183,6 +232,7 @@ try {
   await picker.getByRole("button",{name:"확인",exact:true}).click();
   await picker.waitFor({state:"hidden"});
   await cutButton.getByText(expectedGroup,{exact:true}).waitFor();
+  assert.equal(await page.evaluate(() => codeFixture.header.querySelector(".hmb-seedance-shot__title").textContent),expectedGroup);
   if (screenshotDirectory) await page.screenshot({path:path.join(screenshotDirectory,"only-project-shot-button.png")});
   await cutButton.click();
   await picker.getByRole("combobox",{name:"프로젝트"}).getByRole("option",{name:"Katuri8"}).waitFor({state:"attached"});
@@ -197,6 +247,7 @@ try {
   await picker.getByRole("button",{name:"확인",exact:true}).click();
   await picker.waitFor({state:"hidden"});
   await cutButton.getByText("e202s055c001__",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(() => codeFixture.header.querySelector(".hmb-seedance-shot__title").textContent),"e202s055c001__");
   const cgtRequests = await page.evaluate(() => window.cgtRequests);
   assert.equal(cgtRequests.filter(([action])=>action==="only_shot_prepare").length,1);
   assert.ok(cgtRequests.every(([,payload]) => payload.node_name === "Fixture Seedance"));
@@ -678,6 +729,32 @@ try {
   await stock.click();
   assert.equal(await stock.getAttribute("aria-selected"), "true");
   assert.deepEqual(await page.evaluate(() => window.klingAudioChanges), ["sound_library", "stock"]);
+  // Desktop returns void, then emits parameter updates after the SDK round trip.
+  await page.evaluate(() => {
+    window.klingAudioTabs.update({
+      onChange(value) { window.klingAudioChanges.push(value); },
+    });
+    window.klingAudioTabs.update({ value: undefined });
+  });
+  assert.equal(await stock.getAttribute("aria-selected"), "true");
+  await library.click();
+  await page.evaluate(() => {
+    window.klingAudioTabs.update({ value: "stock" });
+    window.klingAudioTabs.update({ disabled: false });
+  });
+  assert.equal(await stock.isDisabled(), true);
+  assert.equal(await library.isDisabled(), true);
+  await page.evaluate(() => window.klingAudioTabs.update({ value: "sound_library" }));
+  assert.equal(await library.getAttribute("aria-selected"), "true");
+  assert.equal(await stock.isEnabled(), true);
+  await stock.click();
+  await page.evaluate(() => window.klingAudioTabs.update({ value: "stock" }));
+  assert.deepEqual(await page.evaluate(() => window.klingAudioChanges), ["sound_library", "stock", "sound_library", "stock"]);
+  await page.evaluate(() => window.klingAudioTabs.update({onChange: () => false}));
+  await library.click();
+  assert.equal(await stock.isEnabled(), true);
+  assert.equal(await stock.getAttribute("aria-selected"), "true");
+  report.cases.push("kling_audio_preserves_selection_and_waits_for_the_matching_sdk_echo");
   await page.evaluate(() => window.klingAudioTabs.cleanup());
   assert.equal(await klingAudioTabs.getByRole("tab").count(), 0);
   assert.equal((await klingAudioSlot.boundingBox()).height, 280);

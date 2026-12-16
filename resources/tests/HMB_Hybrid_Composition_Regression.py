@@ -399,6 +399,17 @@ assert prompt._remap_image_source_references(
     "Jett's @image1 reads 'Dizzy said @image1'.\n[On-screen Text] @image1\nFocus @image1.", {1: 3}
 ) == "Jett's @image3 reads 'Dizzy said @image1'.\n[On-screen Text] @image1\nFocus @image3."
 
+video_note = 'Follow @video1 and @video2. Show “@video1” and "@video2".\n[On-screen Text] @video1 @video2'
+for mapping, first, second in (({1: 2, 2: 1}, "@video2", "@video1"),
+                               ({1: 0, 2: 1}, "[deselected video source #1]", "@video1")):
+    state = prompt._default_widget_state()
+    state["text"].update(VIDEO_VFX=video_note, PRESERVED_TEXT="@video1 @video2")
+    prompt._remap_video_source_references_in_state(state, mapping)
+    assert state["text"]["VIDEO_VFX"] == (
+        f'Follow {first} and {second}. Show “@video1” and "@video2".\n[On-screen Text] @video1 @video2'
+    )
+    assert state["text"]["PRESERVED_TEXT"] == "@video1 @video2"
+
 # Unknown derived wire values are released because current Main/Sub is the
 # authoring contract. Blank Main/Sub and independent custom/Target fields are
 # serialized exactly as authored rather than filled or semantically rewritten.

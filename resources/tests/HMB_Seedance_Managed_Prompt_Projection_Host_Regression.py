@@ -130,6 +130,7 @@ async def exercise(engine, _phase, out):
 
         def verify(label):
             for number, node in enumerate(generators, 1):
+                assert node.get_parameter_by_name("prompt").hide, (label, number, "visible remote input")
                 assert node._shot_identity()["shot_uuid"] == harness.SHOTS[number - 1]["shot_uuid"], (label, number, node._shot_identity(), node.metadata.get(t.SEEDANCE_EXECUTION_MODE_METADATA))
                 assert node.get_parameter_value("prompt") == expected[number], (label, number, "native")
                 assert node._get_raw_parameter_value("prompt") == expected[number], (label, number, "save")
@@ -245,6 +246,7 @@ async def exercise(engine, _phase, out):
         reopened = [engine.node_manager.get_node_by_name(name) for name in names]
         reopened_manager = engine.node_manager.get_node_by_name(manager.name)
         for number, node in enumerate(reopened, 1):
+            assert node.get_parameter_by_name("prompt").hide, ("reopen", number)
             assert node.get_parameter_value("prompt") == expected[number], (
                 "reopen", number, "stored", node.parameter_values.get("prompt"),
                 "visible", node.get_parameter_value("prompt"), "route", reconciled,

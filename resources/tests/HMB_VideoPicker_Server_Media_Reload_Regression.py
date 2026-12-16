@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import os
+import stat
 from pathlib import Path, PureWindowsPath
 import sys
 import tempfile
@@ -41,7 +42,7 @@ class FakeReadablePath:
         return True
 
     def stat(self):
-        return SimpleNamespace(st_mtime_ns=self.mtime_ns)
+        return SimpleNamespace(st_mtime_ns=self.mtime_ns, st_mode=stat.S_IFREG)
 
 
 class FakeStaticFilesManager:

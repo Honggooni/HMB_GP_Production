@@ -97,7 +97,11 @@ function openProjectFolderCards(container, state, options) {
   if (done) done.textContent = label("완료", "Done");
   closeButton.setAttribute("aria-label", label("닫기", "Close"));
   let project = memory.pending?.project_uid || memory.project, disposed = false, confirmRequest = "";
-  const notice = text => { find("status").textContent = text || ""; };
+  const notice = (text, failed = false) => {
+    const status = find("status");
+    status.title = failed ? text || "" : "";
+    status.textContent = failed && !/[가-힣]/.test(text) ? "폴더 설정을 저장하지 못했습니다. 경로와 연결 상태를 확인하세요." : text || "";
+  };
   const profile = () => memory.profiles.get(project);
   const selectedId = () => memory.selections.get(project) || (sound && project ? profile()?.selected_site_id || "hq" : "");
   const writeId = () => profile()?.write_site_id || "hq";
@@ -190,7 +194,7 @@ function openProjectFolderCards(container, state, options) {
     if (!acknowledged) return;
     const {req,result} = acknowledged;
     if (!result.ok) {
-      notice(result.message || label("폴더 설정을 저장하지 못했습니다.", "Could not save the folder settings.")); return;
+      notice(result.message || label("폴더 설정을 저장하지 못했습니다.", "Could not save the folder settings."), true); return;
     }
     if (req.action === "confirm" && req.request_id === confirmRequest) {
       const savedSelection = req.selected_site_id === "hq" ? "" : req.selected_site_id;
@@ -221,7 +225,7 @@ function openProjectFolderCards(container, state, options) {
     event.stopPropagation();
   });
   for (const type of ["pointerdown","mousedown","click","wheel"]) dialog.addEventListener(type, event=>event.stopPropagation());
-  container.__hmbFolderCards = {close, receive, failed:message=>{paint(); notice(message);}};
+  container.__hmbFolderCards = {close, receive, failed:message=>{paint(); notice(message, true);}};
   syncProjectFolderProfiles(container, state);
   useSnapshot(state); paint(); doc.body.appendChild(dialog); dialog.showModal();
   if (!project) notice(label("먼저 프로젝트 폴더를 선택하세요.", "Select a project folder first."));
@@ -447,6 +451,10 @@ function renderSoundResults(state, ui, active, selected, busy) {
   return {count:list.length, content:`<div class="hs-files">${assets}</div>${!list.length?'<div class="hs-empty">사운드가 없습니다.</div>':''}${list.length>ui.limit?'<button class="hs-more" data-more>더 보기</button>':''}`};
 }
 
+function soundDisplayStatus(state) {
+  return state.error_code && !/[가-힣]/.test(state.status)
+    ? "사운드 처리에 실패했습니다. 원본 음원과 연결 상태를 확인하세요." : state.status || "준비됨";
+}
 function render(state, ui, pending) {
   const busy=Boolean(state.busy||pending),rows=hmbSoundShotRows(state);
   const active=activeSoundShot(state,rows),selected=active?state.tracks.filter(t=>sameShot(t,active)):[];
@@ -470,7 +478,7 @@ function render(state, ui, pending) {
       return `<article class="hs-bound" data-instance="${escape(t.instance_id)}"><button class="hs-preview" data-preview-track="${escape(t.instance_id)}" aria-label="${escape(t.name)} 재생" aria-pressed="false" ${trackPreview(state,t)?'':'disabled'}>${playIcon}</button><div><span class="hs-bound-name" title="${escape(t.name)}">${escape(t.name)}</span><input type="range" min="${start}" max="${end||1}" step="0.01" value="${start}" data-scrub="${escape(t.instance_id)}" aria-label="${escape(t.name)} 재생 위치" ${trackPreview(state,t)?'':'disabled'}><span class="hs-time" data-time="${escape(t.instance_id)}">0:00 / ${seconds(Math.max(0,end-start))}</span></div><button class="hs-remove" data-remove="${escape(t.instance_id)}" aria-label="${escape(t.name)} 연결 해제" ${busy||soundShotStatus(state,row)?'disabled':''}>×</button></article>`;
     }).join("")}</div>`:isActive?'<div class="hs-row-empty">사운드 카드를 선택해 이 샷에 연결하세요.</div>':''}</section>`;
   }).join("");
-  return `<style>${style}</style><div class="hmb-sound nodrag nopan" data-hmb-node-type="HMBSoundLibrary" data-hmb-sound-widget style="--active-shot-color:${shotColor(active)}"><header class="hs-head group" data-sound-toggle-surface="header"><span class="hs-mark hs-brand">${wave('sound')}</span><div class="hs-heading hs-brand"><strong>HMB Sound Library</strong><small>사운드 에셋 · ${escape(active?.name||'샷 선택')}</small></div><div data-hmb-native-identity></div><div data-hmb-native-actions></div><div class="hs-actions nodrag"><button type="button" data-action="site-settings" aria-label="프로젝트 Add" title="프로젝트 Add">S</button><button type="button" data-action="refresh" aria-label="사운드 폴더 다시 읽기" title="사운드 폴더 다시 읽기" ${!ui.syncNotice&&(busy||!state.project_root)?'disabled':''}>${scanFolderIcon}</button><button data-action="cancel" ${busy?'':'hidden'}>준비 취소</button></div></header><div class="hs-main"><aside class="hs-panel hs-tree"><div class="hs-panel-title">사운드 폴더${hasCatalog?`<span title="현재 조회한 음원 수">${state.assets.length}개</span>`:""}</div><div class="hs-folder-list nowheel">${tree}</div></aside><section class="hs-panel hs-browser"><div class="hs-filter"><input data-search placeholder="⌕  사운드 검색" aria-label="사운드 검색" value="${escape(ui.search)}"><b>${selected.length} 선택 / ${results.count}개</b></div><div class="hs-catalog nowheel">${results.content}</div></section></div><div class="hs-shot-stack nowheel" aria-label="ImageAsset 샷 사운드">${shots||'<div class="hs-empty">ImageAsset의 샷을 연결하세요.</div>'}</div><div class="hs-status" role="status" data-error="${Boolean(state.error_code)}">${escape(ui.syncNotice||ui.commandNotice||ui.mediaNotice||(pending?'사운드 작업 적용 중…':state.status||'준비됨'))}${state.error_code?' · '+escape(state.error_code):''}</div></div>`;
+  return `<style>${style}</style><div class="hmb-sound nodrag nopan" data-hmb-node-type="HMBSoundLibrary" data-hmb-sound-widget style="--active-shot-color:${shotColor(active)}"><header class="hs-head group" data-sound-toggle-surface="header"><span class="hs-mark hs-brand">${wave('sound')}</span><div class="hs-heading hs-brand"><strong>HMB Sound Library</strong><small>사운드 에셋 · ${escape(active?.name||'샷 선택')}</small></div><div data-hmb-native-identity></div><div data-hmb-native-actions></div><div class="hs-actions nodrag"><button type="button" data-action="site-settings" aria-label="프로젝트 Add" title="프로젝트 Add">S</button><button type="button" data-action="refresh" aria-label="사운드 폴더 다시 읽기" title="사운드 폴더 다시 읽기" ${!ui.syncNotice&&(busy||!state.project_root)?'disabled':''}>${scanFolderIcon}</button><button data-action="cancel" ${busy?'':'hidden'}>준비 취소</button></div></header><div class="hs-main"><aside class="hs-panel hs-tree"><div class="hs-panel-title">사운드 폴더${hasCatalog?`<span title="현재 조회한 음원 수">${state.assets.length}개</span>`:""}</div><div class="hs-folder-list nowheel">${tree}</div></aside><section class="hs-panel hs-browser"><div class="hs-filter"><input data-search placeholder="⌕  사운드 검색" aria-label="사운드 검색" value="${escape(ui.search)}"><b>${selected.length} 선택 / ${results.count}개</b></div><div class="hs-catalog nowheel">${results.content}</div></section></div><div class="hs-shot-stack nowheel" aria-label="ImageAsset 샷 사운드">${shots||'<div class="hs-empty">ImageAsset의 샷을 연결하세요.</div>'}</div><div class="hs-status" role="status" title="${escape(state.error_code ? state.status || "" : "")}" data-error="${Boolean(state.error_code)}">${escape(ui.syncNotice||ui.commandNotice||ui.mediaNotice||(pending?'사운드 작업 적용 중…':soundDisplayStatus(state)))}${state.error_code?' · '+escape(state.error_code):''}</div></div>`;
 }
 function hmbSoundImplementation(container, props = {}) {
   if (!container) return {update(){},cleanup(){}};
@@ -600,8 +608,9 @@ function hmbSoundImplementation(container, props = {}) {
   function paintStatus(current){
     const status=current.querySelector(".hs-status"),error=String(Boolean(state.error_code));
     const message=(ui.syncNotice||ui.commandNotice||ui.mediaNotice||
-      (pending?'사운드 작업 적용 중…':state.status||'준비됨'))+(state.error_code?' · '+state.error_code:'');
+      (pending?'사운드 작업 적용 중…':soundDisplayStatus(state)))+(state.error_code?' · '+state.error_code:'');
     if(status.dataset.error!==error)status.dataset.error=error;
+    status.title=state.error_code ? state.status || "" : "";
     if(status.textContent!==message)status.textContent=message;
     current.toggleAttribute("data-sound-sync-waiting",syncWaiting);
   }

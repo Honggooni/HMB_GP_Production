@@ -276,6 +276,31 @@ class PromptSoundRegression(unittest.TestCase):
                          [{"source": "@image1"}, {"source": "@video2", "mask_color": "Red"}, None])
         self.assertNotIn("mask-id", json.dumps(audio))
 
+    def test_concat_keeps_authored_clip_prompts_without_speaker_targets(self):
+        from HMBAgentLibrary import _has_paired_authored_direction
+        original = deepcopy(self.snapshot)
+        for purpose in ("mix", "reference", "both"):
+            with self.subTest(purpose=purpose):
+                self.snapshot = deepcopy(original)
+                tracks = [dict(row, purpose=purpose, role="Music", duration_seconds=2)
+                          for row in self.concat_tracks()]
+                directions = ["  첫 소절은 작게  ", "두 번째 소절부터 크게"]
+                self.state["sound_overlays"] = {row["instance_id"]: {"prompt": text}
+                                                for row, text in zip(tracks, directions)}
+                controls = self.concat_plan(tracks)
+                joined = dict(tracks[0], instance_id="joined", duration_seconds=4, **controls)
+                self.snapshot.update(tracks=[joined, self.snapshot["tracks"][2]], revision=4)
+                with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+                    state = self.node._apply_sound_source(prompt._normalize_state(self.state))
+                restored = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+                audio, = self.job_data(restored)["audios"]
+                self.assertEqual([r.get("prompt") for r in audio["ranges"]], directions)
+                self.assertEqual([r["start_seconds"] for r in audio["ranges"]], [0, 2])
+                self.assertTrue(_has_paired_authored_direction(prompt._build_data_only_prompt_package(restored)))
+                if purpose == "mix":
+                    self.assertTrue(all("speaker_reference" not in r and "speaker_references" not in r
+                                        for r in audio["ranges"]))
+
     def test_concat_reads_the_requested_document_without_switching_and_checks_live_authority(self):
         tracks = self.concat_tracks()
         self.assertIsNone(self.concat_plan(tracks))

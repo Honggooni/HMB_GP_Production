@@ -87,6 +87,38 @@ try{
   assert.deepEqual(result.notices.map(([level,,opts])=>[level,opts.style.color]),
    [['warning','#facc15'],['error','#f87171']]);
  });
+ await check('nested_sdk_failure_is_korean_text_and_same_generator_can_retry_without_reload',async()=>{
+  const adapter=fs.readFileSync(path.join(root,'resources/editor/hmb-rodong-editor-0130.js'),'utf8');
+  const body=adapter.slice(adapter.indexOf('function hmb130ConnectionError('),adapter.indexOf('function Hmb130ConnectionManager('));
+  const result=await page.evaluate(async body=>{
+   const notices=[],applied=[];
+   const node={id:'gen',data:{node_type:'HMBSeedanceGeneration'}};
+   let attempts=0, checks=0;
+   const detail=message=>({result_details:{result_details:[{level:40,message}]}});
+   const yn={request:async name=>{
+    if(name==='HMBCheckNodeDeletionRequest'){
+     if(++checks===1)return {protection_ready:true,protection_version:2,can_delete:false,message:detail('작업 중에는 삭제할 수 없습니다.')};
+     return {protection_ready:true,protection_version:2,can_delete:true,hmb_node_names:[node.id],check_token:'checked',confirmation:{nodes:[node.id]}};
+    }
+    if(++attempts===1)throw detail("Attempted to delete a Node 'gen'. Failed when attempting to delete Connection.");
+    if(attempts===2)throw {result_details:{result_details:[]}};
+    return {};
+   }};
+   const notify=(_,opts)=>notices.push(opts.description);
+   const api=Function('yn','z','$D','hmbNativeConfirmLibraryDeletion',`let hmbNativeStudioFlowEpoch=1; ${body};return {hmb130GuardRemovals,hmb130ConnectionError};`)(
+    yn,{warning:notify,error:notify},()=>false,async()=>true);
+   for(let i=0;i<4;i++){
+    api.hmb130GuardRemovals([{type:'remove',id:node.id}],[node],changes=>applied.push(...changes));
+    await new Promise(resolve=>setTimeout(resolve,0));
+   }
+   return {notices,checks,attempts,applied,reset:api.hmb130ConnectionError({payload:detail('[HMB_RESET_BUSY] 작업 중입니다.')})};
+  },body);
+  assert.deepEqual([result.checks,result.attempts,result.notices.length,result.applied.length],[4,3,3,0]);
+  assert.ok(result.notices.every(value=>typeof value==='string' && /[가-힣]/.test(value) && !value.includes('[object Object]')));
+  assert.match(result.notices[0],/작업 중/);
+  assert.match(result.notices[1],/연결을 해제/);
+  assert.equal(result.reset,'작업 중입니다.');
+ });
  await check('library_delete_confirmation_cancels_before_dispatch_and_submits_checked_native_only_on_accept',async()=>{
   const adapter=fs.readFileSync(path.join(root,'resources/editor/hmb-rodong-editor-0130.js'),'utf8');
   const body=adapter.slice(adapter.indexOf('function hmb130ConnectionError('),adapter.indexOf('function Hmb130ConnectionManager('));

@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 import math
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from urllib.error import HTTPError
 from PIL import Image
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve(strict=True)
 sys.path.insert(0, str(ROOT))
 
 import _hmb_video_delivery as media
@@ -28,6 +29,9 @@ import _hmb_kling_generation as kling
 import _hmb_local_render_report as report
 from _hmb_kling_publication_media import build_publication_media
 from _hmb_color_lut import ColorLUTError
+
+assert Path(kling.__file__).resolve().parent == ROOT
+assert Path(report.__file__).resolve().parent == ROOT
 
 
 class KlingSourcePublicationRegression(unittest.TestCase):

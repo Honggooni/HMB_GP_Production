@@ -39,6 +39,8 @@ NODE_MODULES = {
 PROJECT_ID = "katuri8"
 SHOT_NAME = "로동마트 Offline Reference Shot"
 CGT_SHOT_NAME = "e203s002c001__"
+EARLY_IMAGE = "Before CGT"
+LATE_IMAGE = "Basket Image"
 
 
 async def confirm_new_cgt_shot(image, image_module, read_status):
@@ -70,6 +72,14 @@ async def confirm_new_cgt_shot(image, image_module, read_status):
                     project=dict(id=project, database="fixture_db", entity=PROJECT_ID),
                     tasks=[dict(task_id=task, identity=identity, source_name=CGT_SHOT_NAME,
                                 pipeline_id=pipeline, artist="Fixture", status="Work")])
+    for number in range(3, 6):
+        next_task = new_uuid()
+        ref = dict(task_id=next_task, entity_id=new_uuid(), pipeline_id=pipeline)
+        name = f"e203s{number:03d}c001__"
+        binding["members"].append(dict(member, member_id=f"cgt:{next_task}", manual_uuid=new_uuid(),
+            source_name=name, canonical_name=name, gp_shot_uuid=new_uuid(), selection_order=number - 1,
+            cgt_task_id=next_task, cgt_identity=ref))
+        snapshot["tasks"].append(dict(snapshot["tasks"][0], task_id=next_task, identity=ref, source_name=name))
     with mock.patch.object(_hmb_cgt, "catalog", return_value=snapshot) as verify:
         image._request_cgt_read(dict(schema=image_module.THUMBNAIL_BRIDGE_SCHEMA, version=1,
             operation="cgt_confirm", phase="request", request_id=new_uuid(), session_id=new_uuid(),
@@ -80,7 +90,8 @@ async def confirm_new_cgt_shot(image, image_module, read_status):
     assert status["shot_uuid"] == original_shot, status
     assert status["shots"] == [
         dict(shot_uuid=original_shot, name=shot_routing["shots"][0]["name"], number=1),
-        dict(shot_uuid=shot, name=CGT_SHOT_NAME, number=2),
+        *(dict(shot_uuid=m["gp_shot_uuid"], name=m["canonical_name"], number=i)
+          for i, m in enumerate(binding["members"], 2)),
     ], status
     return status, shot
 
@@ -145,6 +156,28 @@ async def exercise(engine, phase, out):
     with mock.patch.object(_hmb_project, "PRODUCTION_PROJECTS_ROOT", projects):
         modules = {kind: importlib.import_module(name) for kind, name in NODE_MODULES.items()}
         await exercise_basket(engine, phase, out, modules)
+
+
+async def read_image_billing(node, ready):
+    async def read_gallery_billing():
+        gallery = json.loads(node.get_parameter_value("HMB_IMAGE_GENERATION_GALLERY"))
+        return gallery.get("billing", {})
+
+    return await wait_for(read_gallery_billing, ready, timeout=5)
+
+
+async def check_image_billing(node, phase, *, previous_revision=None):
+    """The first local slot is unnamed; only the four confirmed CGT rows identify e203."""
+    # Read the published view before calling _billing_for_run(), which also
+    # refreshes the source and could otherwise mask a missed confirmation.
+    billing = await read_image_billing(node, lambda value: value.get("ready") is True)
+    if previous_revision is not None:
+        assert billing["revision"] > previous_revision
+    expected = {"project_id": PROJECT_ID, "episode": "e203"}
+    assert billing.get("mode") == "auto" and expected.items() <= billing.items(), billing
+    captured = node._billing_for_run()
+    assert isinstance(captured, dict) and expected.items() <= captured.items(), captured
+    harness.record("image_billing_from_confirmed_cgt_" + phase, **expected)
 
 
 async def check_prompt_flow_view(engine, prompt, shot_id, out):
@@ -280,6 +313,7 @@ async def exercise_basket(engine, phase, out, modules):
     from griptape_nodes.retained_mode import engine as sdk_engine
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
     from griptape_nodes.retained_mode.events.payload_registry import PayloadRegistry
     from griptape_nodes.retained_mode.events.workflow_events import (
@@ -294,6 +328,10 @@ async def exercise_basket(engine, phase, out, modules):
     advanced = HMBProductionLibrary()
     library = LibraryRegistry.generate_new_library(descriptor, advanced_library=advanced)
     classes = {name: getattr(modules[kind], name) for kind, name in NODE_MODULES.items()}
+    cgt = bool(os.environ.get("HMB_SHOT_BASKET_TEST_CGT"))
+    if cgt:
+        import HMBImageGeneration as image_generation
+        classes["HMBImageGeneration"] = image_generation.HMBImageGeneration
     for definition in descriptor.nodes:
         cls = classes.get(definition.class_name)
         if cls is not None:
@@ -326,11 +364,21 @@ async def exercise_basket(engine, phase, out, modules):
         return await wait_for(read, lambda state: not state["busy"] and state["catalog_folder"] == folder
                               and "SFX" in state["folders"] and not state["error_code"])
 
-    def active_nodes():
+    def active_nodes(*, image_names=()):
         flow = engine.context_manager.get_current_flow()
-        by_type = {node.metadata.get("node_type"): node for node in flow.nodes.values()}
-        assert len(flow.nodes) == len(by_type) == len(NODE_MODULES), sorted(by_type)
-        return {kind: by_type[name] for kind, name in NODE_MODULES.items()}
+        by_type = {node.metadata.get("node_type"): node for node in flow.nodes.values()
+                   if node.metadata.get("node_type") != "HMBImageGeneration"}
+        images = {node.name: node for node in flow.nodes.values()
+                  if node.metadata.get("node_type") == "HMBImageGeneration"}
+        assert len(flow.nodes) == len(NODE_MODULES) + len(image_names)
+        assert set(images) == set(image_names)
+        return {**{kind: by_type[name] for kind, name in NODE_MODULES.items()}, **images}
+
+    def add_image_generator(name):
+        added = harness.send(engine, CreateNodeRequest(node_type="HMBImageGeneration",
+            specific_library_name=descriptor.name, node_name=name, create_error_proxy_on_failure=False))
+        assert added.node_name == name
+        return engine.node_manager.get_node_by_name(name)
 
     def verify_routes(nodes, shot_id):
         image, video, sound, prompt, agent, generator = (nodes[kind] for kind in NODE_MODULES)
@@ -343,6 +391,7 @@ async def exercise_basket(engine, phase, out, modules):
                 assert subscription["shot_uuid"] == shot_id and subscription["channel_uuid"] == channel_uuid, (node.name, subscription)
         assert generator._hmb_seedance_execution_mode() == "shot"
         assert generator._hmb_shot_channel_subscription()["shot_uuid"] == shot_id
+        assert generator.get_parameter_by_name("prompt").hide
         route = generator._current_remote_prompt_route()
         assert route["connected"] and route["source_node_name"] == agent.name, route
         widget = generator.get_parameter_value(modules["generator"].SEEDANCE_SHOT_WIDGET_PARAMETER)
@@ -357,6 +406,7 @@ async def exercise_basket(engine, phase, out, modules):
             (agent.name, "output", generator.name, "prompt"),
         }
         assert expected <= set(edges), (expected - set(edges), edges)
+        assert len(edges) == 9, edges
         return edges
 
     async def verify_selection(nodes, flow_name, shot_id, selection):
@@ -411,6 +461,8 @@ async def exercise_basket(engine, phase, out, modules):
         guards.enter_context(mock.patch.object(generator._HMBAIBrokerBridge, "_request_json", deny))
         guards.enter_context(mock.patch.object(generator.HMBSeedanceGeneration, "_process_generation", deny))
         guards.enter_context(mock.patch.object(modules["agent"]._BaseAgent, "_process", deny))
+        if cgt:
+            guards.enter_context(mock.patch.object(image_generation.ImageGenerationBroker, "create", deny))
         if phase == "reopen":
             expected = json.loads(identity.read_text("utf-8"))
             reopened = await harness.asend(engine, RunWorkflowWithCurrentStateRequest(file_path=str(saved)))
@@ -421,8 +473,11 @@ async def exercise_basket(engine, phase, out, modules):
             status = await wait_for(lambda: request("status", flow_name=flow_name),
                                     lambda data: data["status"] == "ready" and data["shot_uuid"] == expected["active_shot_id"])
             assert status["shots"] == expected["shots"]
-            nodes = active_nodes()
+            nodes = active_nodes(image_names=(EARLY_IMAGE, LATE_IMAGE) if cgt else ())
             assert {kind: node.name for kind, node in nodes.items()} == expected["nodes"]
+            if cgt:
+                await check_image_billing(nodes[EARLY_IMAGE], "existing_" + phase)
+                await check_image_billing(nodes[LATE_IMAGE], phase)
             await verify_selection(nodes, flow_name, expected["shot_id"],
                                    {kind: ids for kind, ids in expected["selection"].items() if kind != "sound"})
             sound_browser = await wait_for_sound_folder(nodes["sound"], None)
@@ -453,7 +508,18 @@ async def exercise_basket(engine, phase, out, modules):
         flow_name, workflow_name = ensured.flow_name, ensured.workflow_name
         prepared = await request("prepare", flow_name=flow_name, workflow_name=workflow_name)
         assert prepared["prepared"] and prepared["created"]
-        cgt = bool(os.environ.get("HMB_SHOT_BASKET_TEST_CGT"))
+        nodes = active_nodes()
+        generator = nodes["generator"]
+        first = nodes["image"]._current_state()["shot_routing"]["shots"][0]["shot_uuid"]
+        widget_name = modules["generator"].SEEDANCE_SHOT_WIDGET_PARAMETER
+        def widget():
+            return generator.get_parameter_value(widget_name)
+        # No project selection, scan, manual routing or dropdown click.
+        await wait_for(lambda: request("status", flow_name=flow_name),
+                       lambda _: widget()["shot"]["shot_uuid"] == first, timeout=4)
+        assert widget()["shot"]["number"] == 1 and widget()["execution_mode"] == "shot"
+        assert generator.get_parameter_by_name("prompt").hide
+        harness.record("prepared_generator_auto_selects_first_local_shot")
         created = await request("create", flow_name=flow_name, workflow_name=workflow_name,
                                 project_id=project_id, shot_name="" if cgt else SHOT_NAME, cgt_setup=cgt)
         assert created["bound"] and created["flow_name"] == flow_name
@@ -464,14 +530,33 @@ async def exercise_basket(engine, phase, out, modules):
             await wait_for(read_status, lambda data: data["status"] == "ready" and data.get("cgt_bound") is False)
             nodes = active_nodes()
             generator = nodes["generator"]
-            generator._reconcile_shared_shot_routing()
             local = nodes["image"]._current_state()["shot_routing"]
-            first = local["active_shot_uuid"]
+            assert first == local["active_shot_uuid"]
             assert generator._hmb_shot_channel_subscription()["shot_uuid"] == first
             assert generator._hmb_seedance_execution_mode() == "shot"
-            harness.select(engine, modules["generator"], generator, first, channel=local["channel_uuid"])
+            existing = add_image_generator(EARLY_IMAGE)
+            pending = await read_image_billing(existing, lambda value: value.get("project_id") == PROJECT_ID)
+            assert pending["ready"] is False and not pending["episode"] and pending["project_locked"], pending
+            try:
+                existing._billing_for_run()
+            except image_generation.ImageGenerationError as exc:
+                assert exc.code == "IMAGE_ACCOUNTING_REQUIRED"
+            else:
+                raise AssertionError("Missing episode permitted image generation")
+            harness.record("image_billing_blocked_before_episode_confirmation")
             status, target = await confirm_new_cgt_shot(nodes["image"], modules["image"], read_status)
+            await check_image_billing(existing, "existing_" + phase, previous_revision=pending["revision"])
+            await wait_for(read_status, lambda _: len(widget()["shot_catalog"]["shots"]) == 5, timeout=5)
+            assert [(s["number"], s["shot_uuid"]) for s in widget()["shot_catalog"]["shots"]] == [
+                (s["number"], s["shot_uuid"]) for s in status["shots"]]
             assert generator._hmb_shot_channel_subscription()["shot_uuid"] == first
+            for row in reversed(status["shots"]):
+                harness.select(engine, modules["generator"], generator, row["shot_uuid"], channel=local["channel_uuid"])
+                assert widget()["shot"]["shot_uuid"] == row["shot_uuid"]
+                assert generator.get_parameter_by_name("prompt").hide
+            harness.select(engine, modules["generator"], generator)
+            assert widget()["execution_mode"] == "only" and not generator.get_parameter_by_name("prompt").hide
+            harness.record("one_generator_five_real_slots_and_explicit_only")
             harness.select(engine, modules["generator"], generator, target, channel=local["channel_uuid"])
             await wait_for(read_status, lambda _: generator._current_remote_prompt_route()["connected"])
             harness.record("cgt_add_preserves_generator_until_explicit_second_shot_selection", shot_id=target)
@@ -481,9 +566,16 @@ async def exercise_basket(engine, phase, out, modules):
             target = status["shot_uuid"]
         shot_id = str(UUID(target))
         assert status["project_id"].casefold() == PROJECT_ID
-        nodes = active_nodes()
+        nodes = active_nodes(image_names=(EARLY_IMAGE,) if cgt else ())
         harness.record("native_empty_launcher_discovers_project_and_creates_six_nodes", flow=flow_name, shot_id=shot_id)
         await check_prompt_flow_view(engine, nodes["prompt"], shot_id, out)
+        if cgt:
+            before = retained_edges(engine)
+            added = add_image_generator(LATE_IMAGE)
+            nodes = active_nodes(image_names=(EARLY_IMAGE, LATE_IMAGE))
+            assert nodes[EARLY_IMAGE] is existing and nodes[LATE_IMAGE] is added
+            await check_image_billing(added, phase)
+            assert retained_edges(engine) == before
 
         first = media_id(await catalog(flow_name, shot_id, "image", "basket-cyan"), "basket-cyan")
         second = media_id(await catalog(flow_name, shot_id, "image", "basket-magenta"), "basket-magenta")
@@ -596,7 +688,7 @@ def main():
     if args.phase:
         harness.ROOT = ROOT
         harness.exercise = exercise
-        harness.PRODUCTS = (*[f"{name}.py" for name in NODE_MODULES.values()],
+        harness.PRODUCTS = (*[f"{name}.py" for name in NODE_MODULES.values()], "HMBImageGeneration.py",
                             "_hmb_shot_basket.py", "_hmb_shot_routing.py", "_hmb_library_bootstrap.py",
                             "_hmb_workflow_migration.py", "_hmb_flow_map.py", "_hmb_flow_window.py")
         expected = ("native_workflow_saved_without_executing_the_graph" if args.phase == "save"

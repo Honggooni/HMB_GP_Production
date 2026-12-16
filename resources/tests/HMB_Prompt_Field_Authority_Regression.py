@@ -177,6 +177,62 @@ assert "_MAX_USER_DESCRIPTION_FIELD_CHARS" not in agent_source
 assert "_MAX_USER_VIDEO_VFX_CHARS" not in agent_source
 assert "_assert_public_job_data_contract(machine_prompt)" not in agent_source
 
+# An explicit endpoint travels with its own video through reordering. Neither
+# an unassigned clip nor a previous request can supply it to another shot.
+prior = dict(present=True, label="prior.mov", video_uid="previous-revision",
+             video_main_type="Custom / Context", video_sub_type="Custom",
+             custom_control_role="앞 컷 끝 상태. 접점과 빛줄기만 연결")
+current = dict(present=True, label="active.mov", video_uid="active-revision",
+               video_main_type="Maya Preview / Playblast", video_sub_type="Original Preview")
+following = dict(prior, video_uid="next-revision", label="next.mov",
+                 custom_control_role="Next shot entry: contact")
+for videos, roles in (
+    ([current, prior], ["@video2 = previous exit"]),
+    ([prior, current, following], ["@video1 = previous exit", "@video3 = following entry"]),
+    ([following, current], ["@video1 = following entry"]),
+    ([current], []),
+    ([dict(prior, video_sub_type="Context")], []),
+    ([dict(prior, custom_control_role="앞 컷 끝을 연결하지 마라")], []),
+    ([dict(prior, custom_control_role="다음 컷 시작")], ["@video1 = following entry"]),
+    ([], []),
+):
+    snapshot = prompt._normalize_state({"videos": videos})
+    package = prompt._build_data_only_prompt_package(snapshot)
+    job, _, _ = prompt_sections(package)
+    assert agent._shot_boundary_references(job) == roles
+    request = agent._with_shot_field_sources(package, package)
+    assert request.startswith(package + "\n\n")
+    assert ("Boundary roles in this job only:" in request) == bool(roles)
+    assert all(request.count(role) == 1 for role in roles)
+    assert request.count("접점과 빛줄기만 연결") == package.count("접점과 빛줄기만 연결")
+assert not agent._shot_boundary_references({"videos": [None, "legacy", {}]})
+bound = dict(prior, video="@video1", control_role="Custom Role")
+assert not agent._shot_boundary_references({"videos": [bound, bound]})
+assert not agent._shot_boundary_references({"videos": [dict(bound, video="@video1\n@video2")]})
+
+# Disconnected slot numbers belong to the editor. A quoted or protected literal
+# is data even if it happens to resemble one of these editor addresses.
+lost = "[deselected image source #1]"
+gone = "[deselected video source #3]"
+machine = replace_user_data(package, {"SCENE_CONTEXT": lost + " Keep depth.", "VIDEO_VFX": gone})
+out = f"{lost}Keep @image1.\n{gone}Keep the light."
+assert agent._sw_omit_editor_addresses(out, machine) == "Keep @image1.\nKeep the light."
+assert agent._sw_omit_editor_addresses(out, "") == out
+assert agent._sw_omit_editor_addresses(out, replace_user_data(package, {"PRESERVED_TEXT": out})) == out
+assert agent._sw_omit_editor_addresses(out, replace_user_data(package, {"SCENE_CONTEXT": lost,
+       "PRESERVED_TEXT": "[Dialogue] " + lost})) == out
+assert agent._sw_omit_editor_addresses("[deselected image source #11] Keep.", machine).startswith("[deselected")
+for lead in ("[Dialogue] ", "[Proper Noun] ", "[Lyrics] ", "[Lip-sync Transcript] ", "[On-screen Text] "):
+    sample = f"{lost}Keep timing.\n{lead}{gone}"
+    assert agent._sw_omit_editor_addresses(sample, machine) == f"Keep timing.\n{lead}{gone}"
+for x, y in (('"', '"'), ("“", "”"), ("‘", "’"), ("「", "」"), ("{{", "}}"), (chr(96), chr(96))):
+    example = x + lost + y
+    assert agent._sw_omit_editor_addresses(example + gone, machine) == example
+    assert agent._sw_omit_editor_addresses(out, replace_user_data(package, {"SCENE_CONTEXT": example})) == out
+assert agent._sw_omit_editor_addresses("제트의 색과 원래 입 연기를 살린다.", machine) == "제트의 색과 원래 입 연기를 살린다."
+assert "editor-only" in agent._with_shot_field_sources(machine, machine)
+assert "editor-only" not in agent._with_shot_field_sources(package, package)
+
 print(
     "HMB Prompt field authority regression: PASS "
     "(32 field combinations, independent sources, exact transcript and unchanged Prompt snapshot)"

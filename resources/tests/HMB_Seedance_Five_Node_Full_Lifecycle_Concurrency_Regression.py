@@ -352,14 +352,16 @@ class FullLifecycleNode(target.HMBSeedanceGeneration):
         verifier=None,
         *,
         normalize_delivery=False,
+        delivery_receipt,
     ):
-        del cls, verifier
+        del verifier
         assert output_format == "mp4"
         assert normalize_delivery
         assert target._video_container_matches_format(content, output_format)
         path = Path(destination.resolve())
         path.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(path.write_bytes, content)
+        delivery_receipt.update(path=str(path), sha256=cls._video_media_sha256(path))
         return SimpleNamespace(location=str(path), name=path.name)
 
 

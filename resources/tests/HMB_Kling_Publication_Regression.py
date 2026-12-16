@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, MagicMock, patch
 from urllib.error import HTTPError
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve(strict=True)
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
 if __name__ == "__main__":
@@ -93,7 +93,7 @@ class KlingPublicationRegression(unittest.TestCase):
             self.sealed[key] = raw
             return key
         self.wake=report._wake_source_job
-        self.enterContext(patch.multiple(report, _source_workers={}, _outbox=lambda: self.root, _sessions={},
+        self.enterContext(patch.multiple(report, _source_workers=set(), _outbox=lambda: self.root, _sessions={},
             _sealed_session=Mock(return_value=b"dummy-sealed-session"),
             _HMBAIBrokerBridge=Mock(return_value=self.bridge), _broker_load_token=self.bridge._load_access_token,
             load_broker_base_url=lambda: ORIGIN, resume_pending_reports=Mock(), _wake_source_job=report._source_job))
@@ -209,9 +209,12 @@ class KlingPublicationRegression(unittest.TestCase):
         with self.assertRaises((OSError,ValueError)):
             report.enqueue_completed_render(**args)
         self.assertFalse(self.path.exists())
+        self.assertFalse(self.source.exists())
+        self.assertFalse(self.sealed)
         self.assertEqual(self.calls,[])
         self.bridge._request_json.assert_not_called()
         self.saved.write_bytes(MOV)
+        self.args=args
         self.assertEqual(report.enqueue_completed_render(**args),self.key)
         self.assertEqual(self.calls,[])
         self.bridge._request_json.assert_not_called()
@@ -221,7 +224,6 @@ class KlingPublicationRegression(unittest.TestCase):
         (folder/"thumbnail.jpg").write_bytes(b"thumbnail")
         if self.source.is_file():
             self.assertNotIn("한글/English",self.source.read_text(encoding="utf-8"))
-        self.args=args
 
     def publish(self, **kwargs):
         self.queue(**kwargs)
@@ -608,6 +610,25 @@ class KlingPublicationRegression(unittest.TestCase):
         self.again()
         self.assertEqual(self.calls,["movie"])
         self.assertFalse(self.sent)
+        held={"state":"held","reason":"sources_missing"}
+        self.assertEqual(report.source_report_status(self.key),held)
+        self.assertEqual(report.report_status(self.key)["sources"],held)
+        self.assertEqual(report.report_status(self.key)["state"],"sent")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(report.source_report_status("e"*64),{})
+
+    def test_historic_report_without_snapshot_and_damaged_record_are_explicit(self):
+        self.publish()
+        self.source.write_text("{",encoding="utf-8")
+        self.assertEqual(report.source_report_status(self.key),{"state":"held","reason":"sources_invalid_record"})
+        self.source.unlink()
+        event=report._read_journal(self.path)
+        event.pop("source_capture_id")
+        report._write(self.path,event)
+        before=self.calls.copy()
+        self.again()
+        self.assertEqual(report.source_report_status(self.key),{"state":"held","reason":"sources_unavailable"})
+        self.assertEqual(self.calls,before)
 
     def test_local_journal_prompt_change_does_not_publish(self):
         self.queue()
@@ -724,10 +745,10 @@ class KlingPublicationRegression(unittest.TestCase):
         self.queue()
         with patch.object(report,"_wake_source_job",self.wake), patch.object(report.threading,"Thread") as factory:
             report._attempt(self.path)
-            self.assertEqual(report._source_workers,{self.path:False})
+            self.assertEqual(report._source_workers,{self.path})
             self.wake(self.path)
             self.wake(self.path)
-            self.assertEqual(report._source_workers,{self.path:True})
+            self.assertEqual(report._source_workers,{self.path})
             self.assertEqual(factory.call_count,1)
             spec=factory.call_args.kwargs
             spec["target"](*spec["args"])
@@ -738,32 +759,69 @@ class KlingPublicationRegression(unittest.TestCase):
         self.assertEqual(self.calls.count("card"),1)
         self.assertEqual(self.calls.count("prompt"),1)
 
-    def test_worker_receipt_before_snapshot(self):
+    def test_encrypted_capture_precedes_event_and_survives_abandoned_dispatch(self):
+        order=[]
+        write=report._write
+        def trace(path, record):
+            order.append(path)
+            write(path,record)
         with patch.object(report,"_wake_source_job",self.wake), patch.object(report.threading,"Thread") as factory:
-            self.queue()
-            self.assertFalse(self.source.exists())
+            with patch.object(report,"_write",side_effect=trace):
+                self.queue(image_video=True)
+            self.assertEqual(order,[self.source,self.path])
+            self.assertEqual(self.state(),"pending")
+            local=report._read_journal(self.source)
+            self.assertEqual(local["evidence"]["client_prompt_sha256"],EXPECTED)
+            self.assertEqual(local["prompt_sha256"],EXPECTED)
+            self.assertTrue(local["sealed_prompt"])
+            factory.assert_not_called()
             report._attempt(self.path)
             self.assertEqual(factory.call_count,1)
             self.assertEqual(self.calls,["movie"])
-            spec=factory.call_args.kwargs
-            spec["target"](*spec["args"])
-            self.assertFalse(report._source_workers)
+            self.assertEqual(factory.call_args.kwargs["args"],(self.path,))
+        # Discard all volatile state before running the queued daemon.
+        self.args.clear()
+        report._source_workers.clear()
+        report._sessions.clear()
+        report._drain()
         self.assert_saved()
         self.check_done()
+        self.assertEqual([kind for kind,_ in self.sent],["card","prompt"])
 
-    def test_worker_receipt_during_capture(self):
-        self.queue()
-        with patch.object(report,"_wake_source_job",self.wake), patch.object(report.threading,"Thread") as factory:
-            self.wake(self.path)
-            self.assertEqual(factory.call_count,1)
-            report._attempt(self.path)
-            self.assertTrue(report._source_workers[self.path])
-            spec=factory.call_args.kwargs
-            spec["target"](*spec["args"])
-            self.assertEqual(factory.call_count,1)
-            self.assertFalse(report._source_workers)
+    def test_interrupted_event_commit_recovers_only_original_sealed_copy(self):
+        with patch.object(report,"_write_status",side_effect=OSError("mock interruption")), self.assertRaises(OSError):
+            self.queue(only=True)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(report.source_report_status(self.key),{})
+        frozen=self.source.read_bytes()
+        self.assertFalse(self.calls)
+        with patch.object(report,"_capture_sources") as recapture:
+            report.enqueue_completed_render(**self.args)
+        recapture.assert_not_called()
+        self.assertEqual(self.source.read_bytes(),frozen)
+        self.assertEqual(self.state(),"pending")
+
+    def test_failed_source_write_preserves_movie_and_retries_only_same_session(self):
+        write=report._write
+        def fault(path, record):
+            if path==self.source:
+                raise OSError(TOKEN+TEXT)
+            write(path,record)
+        with patch.object(report,"_write",side_effect=fault):
+            self.publish()
+        self.assertEqual(self.calls,["movie"])
+        self.assertEqual(report.source_report_status(self.key),{"state":"held","reason":"sources_capture_failed"})
+        self.assertFalse(self.source.exists())
+        report.enqueue_completed_render(**(self.args | {"report_session":"0"*32}))
+        report.enqueue_completed_render(**(self.args | {"shot_number":3}))
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.calls,["movie"])
+        report.enqueue_completed_render(**self.args)
+        self.assertEqual(self.state(),"pending")
+        self.again()
         self.assert_saved()
         self.check_done()
+        self.assertEqual([kind for kind,_ in self.sent],["card","prompt"])
 
     def test_broker_down_recover(self):
         self.reject["status"]=503

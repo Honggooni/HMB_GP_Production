@@ -234,6 +234,7 @@ class ImageCapabilities:
     persistence_scope: str = "personal_local"
     max_request_bytes: int = MAX_REQUEST_BYTES
     _queue_admission: Any = field(default=None, repr=False, compare=False)
+    project_episode_accounting: bool = False
 
 
 def model_defaults(model: ImageModelCapability) -> dict[str, str]:
@@ -335,7 +336,8 @@ def parse_capabilities(raw: Any) -> ImageCapabilities:
     request_limit = raw.get("max_request_bytes", MAX_REQUEST_BYTES)
     if type(request_limit) is not int or not 1 <= request_limit <= 2**31 - 1:
         _fail("Image generation request byte limit is invalid.")
-    return ImageCapabilities(raw["enabled"], tuple(parsed_models), lookup, max_request_bytes=request_limit)
+    return ImageCapabilities(raw["enabled"], tuple(parsed_models), lookup, max_request_bytes=request_limit,
+                             project_episode_accounting=raw.get("project_episode_accounting") is True)
 
 
 def _builtin_google_profile(model_id: str, display_name: str, ratios: tuple[str, ...], sizes: tuple[str, ...],
@@ -552,11 +554,20 @@ def _validated_model_options(model: ImageModelCapability, supplied: Any) -> dict
             for spec in model.options}
 
 
+def image_accounting(project_id: str, episode: str) -> dict[str, str]:
+    """Cost attribution only. Never infer a default project or acquire a Shot."""
+    from _hmb_project import PROJECTS
+    if (not isinstance(project_id, str) or project_id not in PROJECTS
+            or not isinstance(episode, str) or not re.fullmatch(r"e(?!000)[0-9]{3}", episode)):
+        _fail("이미지 정산 프로젝트와 에피소드를 선택하세요.", "IMAGE_ACCOUNTING_REQUIRED")
+    return {"project_id": project_id, "project_name": PROJECTS[project_id]["project_name"], "episode": episode}
+
+
 def prepare_invocation(capabilities: ImageCapabilities, *, model_id: str, provider: str = "",
                        task: str, prompt: str, ratio: str, image_size: str,
                        output_format: str, references: Iterable[Any] = (), client_request_id: str = "",
                        model_options: dict[str, Any] | None = None, auto_image_resize: bool = False,
-                       provider_request_contract: str = "") -> ImageInvocation:
+                       provider_request_contract: str = "", billing: dict[str, str] | None = None) -> ImageInvocation:
     admission = capabilities._queue_admission
     if admission is not None:
         admission.require("image")
@@ -596,6 +607,13 @@ def prepare_invocation(capabilities: ImageCapabilities, *, model_id: str, provid
                "persistence_scope": "personal_local", "publish_to_reviews": False,
                "ratio": ratio, "image_size": image_size, "output_format": output_format,
                "reference_images": [], "client_request_id": request_id}
+    if billing is not None:
+        if not capabilities.project_episode_accounting:
+            _fail("서버에서 이미지 에피소드 정산을 지원하지 않아 생성 요청을 보내지 않았습니다.",
+                  "IMAGE_ACCOUNTING_UNSUPPORTED")
+        if not isinstance(billing, dict) or billing != image_accounting(billing.get("project_id"), billing.get("episode")):
+            _fail("이미지 정산 정보가 일치하지 않습니다.", "IMAGE_ACCOUNTING_INVALID")
+        payload.update(billing)
     if provider_request_contract:
         payload["provider_request_contract"] = provider_request_contract
     if model.option_schema_revision:
@@ -652,6 +670,8 @@ def validate_job(raw: Any, *, expected_job_id: str = "", invocation: ImageInvoca
         _fail("Image result belongs to a different model.", "IMAGE_IDENTITY_MISMATCH")
     if invocation:
         payload = invocation.payload()
+        if "project_id" in payload and any(raw.get(k) != payload[k] for k in ("project_id", "project_name", "episode")):
+            _fail("이미지 작업과 정산 정보가 일치하지 않습니다. 기존 작업을 조회하세요.", "IMAGE_IDENTITY_MISMATCH")
         if (contract := payload.get("provider_request_contract")) and raw.get("provider_request_contract") != contract:
             _fail("Image result belongs to a different provider contract.", "IMAGE_IDENTITY_MISMATCH")
         if (invocation.provider == "google" and invocation.model_id == NANO_BANANA_3_ID
@@ -881,6 +901,7 @@ class ImageGenerationBroker:
             task=payload["task"], prompt=payload["prompt"],
             ratio=payload["ratio"], image_size=payload["image_size"], output_format=payload["output_format"],
             references=payload["reference_images"], client_request_id=invocation.client_request_id,
+            billing={k: payload[k] for k in ("project_id", "project_name", "episode") if k in payload} or None,
             model_options=payload.get("model_options"),
             provider_request_contract=payload.get("provider_request_contract", ""))
         if checked != invocation:

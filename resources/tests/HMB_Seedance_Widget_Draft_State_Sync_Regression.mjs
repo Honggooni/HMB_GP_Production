@@ -130,6 +130,37 @@ try {
     assert.deepEqual(states, {initial:[["로동중... 수정불가",true,true,""],["",false,false,""]],replaced:true,
       complete:["",false,false,"렌더 완료"],verifying:["",false,false,""]});
   });
+  await check("restored submission uncertainty keeps settings editable until a live shot lock, without automatic dispatch", async () => {
+    const result = await page.evaluate(async () => {
+      const one = makeState(1, { preview_available:false, final_available:false, final_visible:false });
+      const restored = { ...one, shot_edit_locks:[], shot_edit_fields:[],
+        generation:{ ...one.generation, phase:"submission_unknown", action:"refresh_existing", has_existing_video:false } };
+      const f = createFixture(restored);
+      const resolution = f.node.querySelector('[data-parameter-name="resolution"]');
+      const native = f.node.querySelector('[data-parameter-name="draft_action"]');
+      native.inert = true; // A host-owned restriction must survive the render cycle.
+      const read = async () => {
+        await flushFrames(); await flushFrames();
+        const header = f.container.querySelector(".hmb-seedance-shot");
+        return [header.dataset.lockedShot, header.querySelector("select.hmb-seedance-shot__select").disabled,
+          resolution.inert || resolution.disabled || resolution.readOnly, native.inert];
+      };
+      const initial = await read();
+      f.update({ ...restored, generation:{ ...restored.generation, phase:"running", action:"none" },
+        shot_edit_locks:[one.shot], shot_edit_fields:["resolution","draft_action"] });
+      const live = await read();
+      const idle = { ...restored, generation:{ ...restored.generation, phase:"idle", action:"none", job_id:"" } };
+      f.update(idle);
+      const released = await read();
+      f.controller.update({ ...f.props(idle), disabled:true });
+      const userLocked = await read();
+      f.update(idle);
+      return { initial, live, released, userLocked, unlocked:await read(), commands:f.commands, authored:f.authored };
+    });
+    const editable = ["false",false,false,true];
+    assert.deepEqual(result, { initial:editable, live:["true",true,true,true], released:editable,
+      userLocked:["false",true,false,true], unlocked:editable, commands:[], authored:[] });
+  });
   await check("legacy-state-without-additive-fields-retains-final-available-and-busy-compatibility", async () => {
     const result = await page.evaluate(() => {
       const legacy = makeState(); delete legacy.draft.final_state; delete legacy.draft.final_visible; delete legacy.draft.final_task_id;

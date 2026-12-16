@@ -65,7 +65,7 @@ class MigrationExecutionGuard(unittest.TestCase):
                 with self.subTest(request=name, target=values):
                     result = guard(self.owner, request(name, **values))
                     self.assertIsInstance(result, Failure)
-                    self.assertIn('no render was started', result.result_details)
+                    self.assertIn('렌더는 시작되지 않았습니다', result.result_details)
 
     def test_read_and_cancel_remain_available(self):
         for name in ('GetIsFlowRunningRequest', 'GetParameterValueRequest', 'ListNodesRequest',

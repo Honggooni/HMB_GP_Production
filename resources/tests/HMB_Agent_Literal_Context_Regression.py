@@ -164,7 +164,10 @@ def exercise_native(language: str) -> str:
         assert live._hmb_runtime_prompt == machine_prompt
         assert live._hmb_execution_project_id == "superwings12"
         assert live._hmb_policy_identity["project_id"] == "superwings12"
-        assert not live._hmb_policy_omitted and live._hmb_has_v93_language_policy()
+        selector = agent_module._AGENT_OUTPUT_LANGUAGE_RULESET
+        selected_by_rule = any(selector in rule for rule in live._hmb_binding_rules)
+        assert not live._hmb_policy_omitted
+        assert selected_by_rule != live._hmb_has_v93_language_policy()
         assert live._hmb_runtime_output_language == language
         assert live._hmb_shot_channel_subscription()["shot_uuid"] == route["shot_uuid"]
         assert value == agent_module._with_shot_field_sources(merged, machine_prompt)
@@ -183,7 +186,13 @@ def exercise_native(language: str) -> str:
         messages = result.new_messages()
         assert messages
         instructions = messages[0].instructions or ""
-        assert (agent_module._agent_output_language_instruction("en") in instructions) == (language == "en")
+        if selected_by_rule:
+            marker = f'Ruleset name: {selector}\n"{selector}" rules:\nRule #1\n'
+            assert instructions.count(marker) == 1
+            assert instructions.split(marker)[1].splitlines()[0] == {"ko": "Korean", "en": "English"}[language]
+            assert all(instructions.count(rule) == 1 for rule in live._hmb_policy_rules + live._hmb_binding_rules)
+        else:
+            assert (agent_module._agent_output_language_instruction("en") in instructions) == (language == "en")
         assert [part.content for message in messages for part in message.parts
                 if part.part_kind == "user-prompt"] == [value]
         return result

@@ -307,6 +307,16 @@ assert [item["binding_video_slots"] for item in result["images"]] == [[2], [2]]
 assert result["images"][0]["marker_video"] == 2 and result["images"][0]["color_picks"] == ["Red"]
 assert result["images"][0]["frame_range_intent"] == range_intent(2, 8)
 assert result["text"]["SCENE_CONTEXT"] == "@image2, [deselected image source #2], @video2, @video1"
+# The same source moved to another machine. Its slot follows the verified
+# replacement UID, while the genuinely removed second source stays retired.
+relocated = copy.deepcopy(latest)
+relocated["images"][1]["asset_source_uid"] = "import:shared-left"
+restored = prompt._merge_prompt_revision_axes(
+    relocated, before, restored_image_aliases={"left": "import:shared-left"}
+)
+assert restored["text"]["SCENE_CONTEXT"] == result["text"]["SCENE_CONTEXT"]
+assert restored["videos"][0]["keep_out"] == "@image2 @video2"
+assert before["images"][0]["asset_source_uid"] == "left"
 assert result["text"]["PRESERVED_TEXT"] == "@image1 @video1"
 assert result["analysis_generated_text"]["SCENE_CONTEXT"] == result["text"]["SCENE_CONTEXT"]
 assert result["analysis_generated_text"]["PRESERVED_TEXT"] == before["analysis_generated_text"]["PRESERVED_TEXT"]

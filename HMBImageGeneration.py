@@ -62,13 +62,13 @@ else:
 
 import _hmb_broker_config as broker_config
 from _hmb_image_generation import (
-    ImageGenerationError, JOB_FAILURE_STATUSES,
+    ImageGenerationError, JOB_FAILURE_STATUSES, image_accounting,
     JOB_PENDING_STATUSES, prepare_invocation, validate_saved_result,
     BUILTIN_IMAGE_MODEL_PROFILES, CAPABILITIES_SCHEMA, model_defaults, parse_capabilities,
     serialize_option_schema, serialize_option_spec,
     GOOGLE_NATIVE_CONTRACT, NANO_BANANA_21_ID, NANO_BANANA_3_ID, image_job_failure_message,
 )
-from _hmb_project import local_original_preview_url, relocate_production_projects_path, resolve_project_drive_path
+from _hmb_project import PROJECTS, local_original_preview_url, relocate_production_projects_path, resolve_project_drive_path
 
 logger = logging.getLogger(__name__)
 _CHECKPOINT_SCHEMA = "hmb-personal-image-checkpoint-v1"
@@ -107,6 +107,54 @@ _IMAGE_RECOVERY_TASKS = "image_recovery_tasks"
 _GALLERY_ACTION_SCHEMA = "hmb-image-gallery-action-v1"
 _GALLERY_JOB_ID = re.compile(r"[a-f0-9]{32}\Z")
 _IMAGE_CONCURRENCY_LIMIT = 5
+_IMAGE_BILLING = "hmb_image_billing_v1"
+
+
+def _asset_billing(node: Any) -> tuple[str, str, str]:
+    """Read the committed project and hierarchy in the owning flow, never the open picker."""
+    import _hmb_shot_routing as routing
+    from _hmb_connection_management import is_detached
+    from _hmb_project import project_from_asset_payload
+
+    _, nodes = routing._same_flow_nodes(node)
+    sources = [item for item in nodes if callable(getattr(item, "_hmb_shot_hierarchy_snapshot", None))
+               and callable(getattr(item, "_hmb_project_identity", None))
+               and not getattr(item, "_hmb_node_deleted", False) and not is_detached(item)]
+    if not sources:
+        return "", "", ""
+    if len(sources) != 1:
+        return "", "", "이미지 어셋의 정산 프로젝트를 하나로 지정하세요."
+    source = sources[0]
+    state = source._current_state()
+    hierarchy = state.get("shot_hierarchy") or {}
+    if not any(state.get(key) for key in ("project_root", "project_id", "project_name")):
+        if not hierarchy.get("project_identity"):
+            return "", "", ""
+        return "", "", "이미지 어셋의 프로젝트와 샷 연결을 확인하세요."
+    project = project_from_asset_payload(state, default_legacy=False)["project_id"]
+    members = hierarchy.get("members", [])
+    if not members:
+        return project, "", ""
+    # The active slot may be an unassigned placeholder. Confirm that the
+    # hierarchy still belongs to this exact project before reading its cuts.
+    binding = source._hmb_shot_hierarchy_snapshot(
+        state["shot_routing"]["channel_uuid"], members[0]["gp_shot_uuid"])
+    if not binding:
+        return project, "", "이미지 어셋의 프로젝트와 샷 연결을 확인하세요."
+    episodes = set()
+    for row in binding["members"]:
+        name = row["source_name"]
+        if row.get("origin") == "manual":
+            name = routing.picker_source_name(name, typed=True) or name
+        if episode := routing.hierarchy_parse_name(name)["episode"]:
+            episodes.add(episode)
+    if not episodes:
+        return project, "", ""
+    if len(episodes) != 1:
+        return project, "", "정산할 에피소드가 여러 개입니다. 샷 구성을 확인하세요."
+    episode = episodes.pop()
+    image_accounting(project, episode)
+    return project, episode, ""
 
 
 @dataclass(frozen=True)
@@ -173,6 +221,11 @@ class HMBImageGeneration(SuccessFailureNode):
         self._recovery_gallery_cards: dict[str, str] = {}
         self._gallery_runtime_id = uuid4().hex
         self._gallery_revision = 0
+        self._billing_revision = 0
+        self._billing_source = ("", "", "")
+        self._billing_projects: dict[str, list[str]] = {}
+        self._billing_loading = False
+        self._billing_notice = ""
 
         header_traits = {Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production")} if Widget is not None else set()
         self.add_parameter(ParameterString(name=_IMAGE_UI, hide_label=True, default_value='{"busy":false,"revision":0}',
@@ -274,7 +327,7 @@ class HMBImageGeneration(SuccessFailureNode):
         status.add_child(ParameterButton(name="generation_refresh", label="기존 이미지 조회",
             icon="refresh-cw", serializable=False, on_click=self._on_retrieve))
         status.add_child(ParameterString(name="image_notice", default_value=(
-            "개인 이미지는 로컬에 저장하고 노드로 출력합니다. 프로젝트나 샷에 연결하거나 웹에 게시하지 않습니다. "
+            "이미지 비용은 선택한 프로젝트와 에피소드에 정산됩니다. 이미지는 로컬에 저장하고 웹에 게시하지 않습니다. "
             "서버 연결 · 모델 새로고침을 누르면 사용 가능한 모델을 확인합니다. API 키는 서버에서 관리합니다."),
             multiline=True, settable=False, serializable=False,
             allowed_modes={ParameterMode.PROPERTY},
@@ -297,6 +350,134 @@ class HMBImageGeneration(SuccessFailureNode):
         self._model_views[initial_model] = {"core": {name: self.get_parameter_value(name) for name in _CORE_SETTINGS},
             "options": {}, "auto_image_resize": True}
         self._select_model_ui(initial_model, remember_current=False)
+        from _hmb_shot_routing import schedule_post_registration_reconcile
+        schedule_post_registration_reconcile(self)
+
+    def _billing_view(self, *, restore_choice: bool = True) -> dict[str, Any]:
+        project, episode, problem = self._billing_source
+        locked = bool(project)
+        auto = bool(episode or problem)
+        if not auto and restore_choice:
+            choice = (self.metadata or {}).get(_IMAGE_BILLING)
+            if (isinstance(choice, dict) and isinstance(choice.get("project_id"), str)
+                    and choice["project_id"] in PROJECTS):
+                project = project or choice["project_id"]
+                if choice["project_id"] == project and choice.get("episode") in self._billing_projects.get(project, []):
+                    episode = choice["episode"]
+        return dict(mode="auto" if auto else "manual", project_id=project, episode=episode,
+                    project_name=PROJECTS.get(project, {}).get("project_folder", ""),
+                    project_locked=locked, revision=self._billing_revision, loading=self._billing_loading,
+                    ready=bool(project and episode and not problem and not self._billing_loading),
+                    message=problem or self._billing_notice,
+                    projects=[dict(project_id=k, name=PROJECTS[k]["project_folder"], episodes=v)
+                              for k, v in self._billing_projects.items()])
+
+    def _sync_billing_source(self) -> bool:
+        try:
+            source = _asset_billing(self)
+        except (KeyError, IndexError, ValueError, TypeError, RuntimeError, AttributeError):
+            source = ("", "", "이미지 어셋의 프로젝트와 에피소드를 확인하세요.")
+        if self._billing_source == source:
+            return False
+        # A different ImageAsset context must not revive a previous manual
+        # episode when the original link disappears or is cleared.
+        choice = (self.metadata or {}).get(_IMAGE_BILLING)
+        if choice and (self._billing_source != ("", "", "") or source[1] or source[2]
+                       or not isinstance(choice, dict) or choice.get("project_id") != source[0]):
+            self.metadata = {k: v for k, v in self.metadata.items() if k != _IMAGE_BILLING}
+        self._billing_source = source
+        self._billing_revision += 1
+        self._billing_loading = False
+        self._billing_projects = {}
+        self._billing_notice = ""
+        return True
+
+    def _hmb_post_registration_shot_discovery(self) -> None:
+        self._hmb_follow_image_asset_project(None)
+
+    def _hmb_follow_image_asset_project(self, _project: Any) -> None:
+        with self._operation_lock:
+            if not self._deleted and self._sync_billing_source():
+                self._publish_gallery()
+
+    def _billing_for_run(self) -> dict[str, str]:
+        self._hmb_follow_image_asset_project(None)
+        view = self._billing_view()
+        if not view["ready"]:
+            raise ImageGenerationError(view["message"] or "정산할 프로젝트와 에피소드를 선택하세요.",
+                                       code="IMAGE_ACCOUNTING_REQUIRED")
+        return image_accounting(view["project_id"], view["episode"])
+
+    def _billing_action(self, action: dict[str, Any]) -> None:
+        refresh = action["action"] == "billing_refresh"
+        if self.lock or self._deleted:
+            return
+        self._sync_billing_source()
+        view = self._billing_view()
+        expected = {"schema", "action", "gallery_runtime_id", "billing_revision"}
+        if not refresh:
+            expected.update(("project_id", "episode"))
+        first_read = refresh and action.get("gallery_runtime_id") == "" and action.get("billing_revision") == 0
+        if (set(action) != expected or view["mode"] == "auto" or self._billing_loading
+                or not first_read and not self._billing_current(action)):
+            self._publish_gallery()
+            return
+        project = action.get("project_id", view["project_id"])
+        episode = action.get("episode", "")
+        if not refresh:
+            if (not isinstance(project, str) or not isinstance(episode, str)
+                    or project and project not in self._billing_projects
+                    or view["project_locked"] and project != view["project_id"]
+                    or episode and (project != view["project_id"] or episode not in self._billing_projects.get(project, []))):
+                self._publish_gallery()
+                return
+            self.metadata = {**(self.metadata or {}), _IMAGE_BILLING: dict(project_id=project, episode=episode)}
+        self._billing_revision += 1
+        self._billing_notice = ""
+        if not refresh and (not project or episode or project == view["project_id"]):
+            self._publish_gallery()
+            return
+        self._billing_loading = True
+        self._publish_gallery()
+        loop = self.engine.event_manager.event_loop
+        if not loop or not loop.is_running():
+            self._billing_loading = False
+            self._billing_notice = "작업을 연 뒤 정산 정보를 새로고침하세요."
+            self._publish_gallery()
+            return
+        future = asyncio.run_coroutine_threadsafe(self._read_billing_catalog(project, self._billing_revision), loop)
+        self._button_futures.add(future)
+        future.add_done_callback(self._button_futures.discard)
+
+    def _billing_current(self, action: dict[str, Any]) -> bool:
+        return (action.get("gallery_runtime_id") == self._gallery_runtime_id
+                and type(action.get("billing_revision")) is int
+                and action["billing_revision"] == self._billing_revision)
+
+    async def _read_billing_catalog(self, project: str, revision: int) -> None:
+        from _hmb_shot_basket import read_only_shot_catalog
+        def ensure_current():
+            if self._deleted or self._billing_revision != revision:
+                raise asyncio.CancelledError
+
+        try:
+            response = await read_only_shot_catalog(self.engine, project, refresh=True, ensure_current=ensure_current)
+            ensure_current()
+            projects = {r["id"].casefold(): [] for r in response["projects"] if r["id"].casefold() in PROJECTS}
+            if project in projects and response["project_id"].casefold() == project and response["available"]:
+                projects[project] = sorted({row["episode"] for row in response["tasks"]
+                                            if re.fullmatch(r"e(?!000)[0-9]{3}", row.get("episode") or "")})
+            notice = "CGT 배정 에피소드를 확인하고 새로고침하세요." if project and not projects.get(project) else ""
+        except Exception:
+            projects = {}
+            notice = "정산 목록을 불러오지 못했습니다. 새로고침하세요."
+        with self._operation_lock:
+            ensure_current()
+            self._billing_projects = projects
+            self._billing_notice = notice
+            self._billing_loading = False
+            self._billing_revision += 1
+            self._publish_gallery()
 
     def _add_choice(self, name: str, value: str, choices: list[str], label: str, *,
                     allow_custom: bool = True, **kwargs: Any) -> None:
@@ -493,6 +674,7 @@ class HMBImageGeneration(SuccessFailureNode):
             else:
                 selected = self._gallery_images[0]["id"] if self._gallery_images else ""
         return json.dumps({"kind": "gallery", "images": self._gallery_images,
+            "billing": self._billing_view(restore_choice=include_runtime),
             "selected_image_id": selected, "selection_explicit": selected == explicit_selection and bool(selected),
             "jobs": list(self._generation_cards.values()), "completed_job_ids": list(self._completed_gallery_jobs),
             "busy": self._generation_ui_busy, "generation_limit": _IMAGE_CONCURRENCY_LIMIT,
@@ -540,11 +722,16 @@ class HMBImageGeneration(SuccessFailureNode):
         if (self._deleted or not isinstance(action, dict)
                 or action.get("schema") != _GALLERY_ACTION_SCHEMA):
             raise ValueError("현재 노드의 생성 이미지에서 선택하세요.")
+        if action.get("action") in ("billing", "billing_refresh"):
+            with self._operation_lock:
+                self._billing_action(action)
+            return
         if action.get("action") == "generate":
             job_id = action.get("job_id")
-            if set(action) != {"schema", "action", "job_id"} or not isinstance(job_id, str) or not _GALLERY_JOB_ID.fullmatch(job_id):
+            if (set(action) != {"schema", "action", "job_id", "billing_revision", "gallery_runtime_id"}
+                    or not isinstance(job_id, str) or not _GALLERY_JOB_ID.fullmatch(job_id)):
                 raise ValueError("이미지 생성 요청 ID를 확인하세요.")
-            self._schedule("run", None, gallery_job_id=job_id)
+            self._schedule("run", None, gallery_job_id=job_id, billing_action=action)
             return
         if self.lock:
             raise ValueError("현재 노드의 생성 이미지에서 선택하세요.")
@@ -629,6 +816,10 @@ class HMBImageGeneration(SuccessFailureNode):
             raise ImageGenerationError("The saved image provider contract is invalid.")
         if raw.get("image_size", "") not in ("", "8K"):
             raise ImageGenerationError("The saved image resolution is invalid.")
+        if "billing" in raw:
+            billing = raw["billing"]
+            if not isinstance(billing, dict) or image_accounting(billing.get("project_id"), billing.get("episode")) != billing:
+                raise ImageGenerationError("저장된 이미지 정산 정보가 올바르지 않습니다.")
         if "result_count" in raw and (type(raw["result_count"]) is not int or not 1 <= raw["result_count"] <= 128):
             raise ImageGenerationError("The saved image result count is invalid.")
         entries = raw.get("saved_images", [])
@@ -1129,7 +1320,8 @@ class HMBImageGeneration(SuccessFailureNode):
             self._remember_model()
             self._store_model_settings()
 
-    def _schedule(self, action: str, details: Any, *, gallery_job_id: str | None = None) -> NodeMessageResult:
+    def _schedule(self, action: str, details: Any, *, gallery_job_id: str | None = None,
+                  billing_action: dict[str, Any] | None = None) -> NodeMessageResult:
         with self._operation_lock:
             operation = None
             try:
@@ -1140,10 +1332,12 @@ class HMBImageGeneration(SuccessFailureNode):
                         response=details, altered_workflow_state=False)
                 if gallery_job_id is not None:
                     self._acknowledged_gallery_jobs.append(gallery_job_id)
+                if billing_action is not None and not self._billing_current(billing_action):
+                    raise ImageGenerationError("정산 대상이 변경되었습니다. 다시 확인하세요.", code="IMAGE_ACCOUNTING_CHANGED")
                 loop = self.engine.event_manager.event_loop
                 if loop is None or not loop.is_running():
                     raise RuntimeError("Engine loop unavailable")
-                operation = self._prepare_operation(action, gallery_job_id=gallery_job_id)
+                operation = self._prepare_operation(action, gallery_job_id=gallery_job_id, billing_action=billing_action)
                 if operation is None:
                     if gallery_job_id is not None:
                         raise ImageGenerationError("이미지 작업이 이미 진행 중이거나 노드가 잠겨 있습니다.")
@@ -1224,7 +1418,8 @@ class HMBImageGeneration(SuccessFailureNode):
         return None
 
     def _prepare_operation(self, action: str, *, native: bool = False,
-                           gallery_job_id: str | None = None) -> _ImageOperation | None:
+                           gallery_job_id: str | None = None,
+                           billing_action: dict[str, Any] | None = None) -> _ImageOperation | None:
         if not self._is_live() or (native and self._native_operation is not None):
             return None
         if action == "connect" and "connect" in self._active_operations:
@@ -1250,6 +1445,12 @@ class HMBImageGeneration(SuccessFailureNode):
             if request_id not in occupied and len(occupied) >= _IMAGE_CONCURRENCY_LIMIT:
                 raise ImageGenerationError("동시에 최대 5개의 이미지를 생성할 수 있습니다. 진행 중인 작업이 끝나거나 기존 작업 결과를 확인한 뒤 다시 시도하세요.")
         inputs = self._capture_inputs() if action == "run" else None
+        if inputs is not None:
+            # Only a new job needs a billing selection. Recovery keeps the
+            # original task even after changing projects or reopening old files.
+            inputs[0]["billing"] = self._billing_for_run()
+            if billing_action is not None and not self._billing_current(billing_action):
+                raise ImageGenerationError("정산 대상이 변경되었습니다. 다시 확인하세요.", code="IMAGE_ACCOUNTING_CHANGED")
         operation = _ImageOperation(request_id, action, threading.Event(), self.get_parameter_value("timeout"),
             inputs, checkpoint, native, gallery_job_id)
         if action != "connect" and not other_images_running:
@@ -1586,6 +1787,9 @@ class HMBImageGeneration(SuccessFailureNode):
                 raise ImageGenerationError("The retrieved image belongs to a different request.")
         if checkpoint["task_id"] != checkpoint["client_request_id"] and job.get("job_id") != checkpoint["task_id"]:
             raise ImageGenerationError("The retrieved image Task ID does not match.")
+        if any(job.get(key) != expected for key, expected in checkpoint.get("billing", {}).items()):
+            raise ImageGenerationError("기존 작업과 정산 정보가 일치하지 않습니다. 같은 작업 번호로 다시 조회하세요.",
+                                       code="IMAGE_IDENTITY_MISMATCH")
         if (contract := checkpoint.get("provider_request_contract")) and job.get("provider_request_contract") != contract:
             raise ImageGenerationError("The retrieved image provider contract does not match.")
         if checkpoint.get("image_size") == "8K" and job.get("image_size") != "8K":
@@ -1723,6 +1927,9 @@ class HMBImageGeneration(SuccessFailureNode):
                     return
                 self._apply_capabilities(caps, origin)
                 frozen_inputs = self._options_for_capabilities(caps, inputs)
+                if not caps.project_episode_accounting:
+                    raise ImageGenerationError("서버에서 이미지 에피소드 정산을 지원하지 않아 생성 요청을 보내지 않았습니다.",
+                                               code="IMAGE_ACCOUNTING_UNSUPPORTED")
                 # Check native support before resolving any remote reference.
                 if frozen_inputs.get("provider_request_contract") and not any(
                         model.provider == inputs["provider"] and model.model_id == inputs["model_id"]
@@ -1737,7 +1944,7 @@ class HMBImageGeneration(SuccessFailureNode):
                 checkpoint = {"schema": _CHECKPOINT_SCHEMA, "broker_url": origin,
                     "provider": invocation.provider, "model_id": invocation.model_id,
                     "client_request_id": invocation.client_request_id, "task_id": invocation.client_request_id,
-                    "status": "submitting", "output_path": output}
+                    "status": "submitting", "output_path": output, "billing": dict(inputs["billing"])}
                 if invocation.payload().get("provider_request_contract"):
                     checkpoint["provider_request_contract"] = invocation.payload()["provider_request_contract"]
                 if frozen_inputs["image_size"] == "8K":

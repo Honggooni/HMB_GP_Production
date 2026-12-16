@@ -121,6 +121,7 @@ def select(engine, t, node, shot="", *, channel=CHANNEL):
     assert final["execution_mode"] == ("shot" if shot else "only"), final
     assert node.get_parameter_by_name(t.ONLY_PROJECT_PARAMETER).hide is True
     assert node.get_parameter_by_name(t.SEEDANCE_ONLY_SHOT_PARAMETER).hide is bool(shot)
+    assert node.get_parameter_by_name("prompt").hide is bool(shot), (node.name, final["execution_mode"])
     record("one_selection_publishes_complete_final_state", node=node.name,
            mode=final["execution_mode"], publications=len(snapshots), controls_visible_immediately=True)
     return value
@@ -540,6 +541,39 @@ def check_kling_transition_retains_compatible_settings(t, node):
     assert node.get_parameter_value("duration") == 7
     assert node.get_parameter_value("resolution") == "1080p"
     record("completed_seedance_to_kling_model_switch_preserves_task_ratio_and_duration")
+
+
+def check_kling_legacy_settings(t, node):
+    # Pre-tab saves contain kling_audio but no source. Replay with the
+    # Generation Settings header folded and the existing authored options.
+    group = node.get_parameter_by_name("resolution")._parent
+    group.ui_options = {**group.ui_options, "collapsed": True}
+    values = {"model_id": t.MODEL_NAME_KLING_4, "resolution": "1080p",
+              "ratio": "16:9", "duration": 4, "kling_audio": "off", "kling_dynamic_range": "sdr"}
+    for key, value in values.items():
+        node.set_parameter_value(key, value, initial_setup=True)
+    assert node.get_parameter_value("kling_audio_source") == "stock"
+    assert not group.ui_options["collapsed"]
+    assert not node.get_parameter_by_name("kling_audio").hide
+    # An explicit source restored after the old audio field must take precedence.
+    group.ui_options = {**group.ui_options, "collapsed": True}
+    node.set_parameter_value("kling_audio_source", "sound_library", initial_setup=True)
+    assert node.get_parameter_value("kling_audio_source") == "sound_library"
+    assert group.ui_options.get("collapsed") is False
+    for source in ("stock", "sound_library", "stock"):
+        group.ui_options = {**group.ui_options, "collapsed": True}
+        node.set_parameter_value("kling_audio_source", source)
+        assert group.ui_options.get("collapsed") is False
+        assert node.get_parameter_value("kling_audio_source") == source
+        assert node.get_parameter_by_name("kling_audio").hide == (source == "sound_library")
+        for key, value in values.items():
+            assert node.get_parameter_value(key) == value, key
+            if key not in ("kling_audio", "model_id"):
+                assert not node.get_parameter_by_name(key).hide, key
+    group.ui_options = {**group.ui_options, "collapsed": True}
+    node._update_parameter_visibility()
+    assert group.ui_options["collapsed"]
+    record("kling_pre_tab_save_reveals_generation_settings_and_keeps_authored_values")
 
 
 def check_kling_audio_selector(t, node):
@@ -1421,6 +1455,7 @@ async def exercise(engine, phase, out):
                 await asyncio.sleep(.02)
             for node, wanted in restored:
                 assert authored(t, node) == wanted["authored"]
+                assert node.get_parameter_by_name("prompt").hide is (wanted["intent"]["mode"] == "shot")
                 widget = node.get_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER)
                 if wanted["intent"]["mode"] == "shot":
                     assert node._shot_identity()["shot_uuid"] == wanted["intent"]["shot_uuid"]
@@ -1797,6 +1832,7 @@ async def exercise(engine, phase, out):
         check_kling_transition_retains_compatible_settings(t, create("Kling Model Switch", "only"))
         await check_only_edit_during_render(t, create("Only Active Model Switch", "only"))
         check_kling_audio_selector(t, create("Kling Audio Selector", "only"))
+        check_kling_legacy_settings(t, create("Kling Legacy Settings", "only"))
         check_registered_only_workspace_image(engine, t, images, create("Registered Image Admission"), out)
         await check_restored_loader_preview(engine, t, images, create("Restored Load Image Preview"), out)
         await check_only_load_image_path(engine, t, images, create("Direct Load Image Path"), out)

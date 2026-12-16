@@ -3,12 +3,13 @@ from __future__ import annotations
 import copy
 import ast
 import inspect
+import os
 import sys
 import tempfile
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT") or Path(__file__).resolve().parents[2])
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -415,7 +416,7 @@ def _function_source(name: str) -> str:
     )
 
 
-snapshot_source = _function_source("_capture_maya_snapshot_role")
+snapshot_source = _function_source("_maya_snapshot_job") + _function_source("_capture_maya_snapshot_role")
 playblast_source = _function_source("_maya_mode")
 encode_source = _function_source("_encode_playblast_sequence")
 for function_source in (snapshot_source, playblast_source):

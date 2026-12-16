@@ -593,7 +593,7 @@ try{
      shot_edit_locks:locked?[{channel_uuid,shot_uuid}]:[],completed_prompt_shots:[]});
    const host=document.createElement('div');document.body.append(host);
    const mounted=widget.default(host,{...props(base),ui_options:options(35,true)});
-   const send=(document,revision,locked)=>mounted.update({...props(document),
+   const send=(document,revision,locked,disabled=false)=>mounted.update({...props(document),disabled,
      value:JSON.stringify({schema:'hmb-prompt-shot-status',status:options(revision,locked),document})});
    const settle=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
    const read=()=>[Boolean(host.querySelector('.prompt-shot-lock')),host.querySelector('.prompt-shot-content textarea')?.inert];
@@ -604,6 +604,32 @@ try{
      send(base,39,true);seen.push(read());
      send(copy,20,true);send(base,40,false);send(copy,19,false);seen.push(read());
      send(copy,21,false);seen.push(read());
+     // The host may mount, disable the restored document and then carry its
+     // first enabled update only on a status receipt for that publisher.
+     const selected=host.querySelector('[data-prompt-shot][aria-selected=true]');
+     const beforeWrites=window.writes;
+     const permission=(disabled,inert)=>{
+       if(selected.disabled!==disabled || host.__hmbPromptCurrentDisabled!==disabled
+          || host.querySelector('.prompt-shot-content textarea').disabled!==disabled
+          || host.querySelector('.prompt-shot-content textarea').inert!==inert
+          || window.writes!==beforeWrites) throw Error('Prompt restore lost host or live Shot permissions');
+     };
+     mounted.update({...props(copy),disabled:true});
+     await settle();permission(true,false);
+     send(base,42,false);permission(true,false);
+     send(copy,20,false);permission(true,false);
+     send({},43,false);permission(true,false);
+     const earlier=structuredClone(copy);
+     earlier.image_asset.shot_catalog_routing.generation--;
+     send(earlier,44,false);permission(true,false);
+     const mismatched=structuredClone(copy);
+     mismatched.image_asset.shot_catalog_routing.metadata_sha256='0'.repeat(64);
+     send(mismatched,45,false);permission(true,false);
+     send(copy,22,true,true);permission(true,true);
+     send(copy,22,true,false);permission(false,true);
+     send(copy,21,false);permission(false,true);
+     send(base,44,false);permission(false,true);
+     send(copy,23,false);permission(false,false);
      mounted.update({...props(base),ui_options:options(1,false)});
      send(base,2,true);await settle();seen.push(read());
      send(base,3,false);seen.push(read());
@@ -611,6 +637,31 @@ try{
    }finally{mounted.cleanup();host.remove();}
  });
  assert.deepEqual(switchedLocks,[true,false,false,true,false,true,false].map(value=>[value,value]));
+ const restoredWriter=await page.evaluate(async()=>{
+   const saved=structuredClone(latest),other=structuredClone(saved);
+   other.image_asset.shot_catalog_routing.publisher_instance_uuid='44444444-4444-4444-8444-444444444444';
+   const host=document.createElement('div');document.body.append(host);
+   const writes=[];
+   const settings={...props(saved),disabled:true,onChange:text=>writes.push(JSON.parse(text))};
+   const mounted=widget.default(host,settings);
+   const status=document=>({...settings,disabled:false,value:JSON.stringify({schema:'hmb-prompt-shot-status',
+     status:{shot_status_revision:1,shot_edit_locks:[],completed_prompt_shots:[]},document})});
+   try{
+     const field=host.querySelector('.prompt-shot-content [data-text-key]');
+     const before=field.value;
+     mounted.update(status(other));
+     if(!field.disabled) throw Error('Old publisher enabled a saved Prompt textarea');
+     if(widget.default(host,status({}))!==mounted || !field.disabled) throw Error('Unscoped remount unlocked Prompt');
+     mounted.update(status(saved));
+     if(field.disabled || field.inert || field.value!==before || writes.length) throw Error('Valid unlock lost the original text');
+     field.focus();field.setSelectionRange(before.length,before.length);
+     document.execCommand('insertText',false,'한글 복원');
+     field.blur();document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+     return [writes.length,writes[0]?.text?.[field.dataset.textKey]===before+'한글 복원'];
+   }finally{mounted.cleanup();host.remove();}
+ });
+ assert.deepEqual(restoredWriter,[1,true]);
  assert.equal(external,0);assert.deepEqual(failures,[]);
  console.log('HMB Prompt Asset selection lifecycle: PASS (same UUID add/remove/reorder, five documents, Korean draft/caret, disconnected X and fresh 0-1-3 selections; 7-to-8 full editor, edit before ACK, reordered UID, cancellation and shot-switch isolation; external0)');
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}

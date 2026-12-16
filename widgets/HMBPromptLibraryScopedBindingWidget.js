@@ -5398,7 +5398,8 @@ function hmbRestorePromptDirtySnapshot(container, dirtySnapshot) {
 function hmbSetPromptPublicationStatus(container, message = "", detail = "") {
   const status = container?.querySelector?.("[data-prompt-publication-status]");
   if (!status) return false;
-  const text = String(message || "");
+  const raw = String(message || "");
+  const text = Object.hasOwn(HMB_UI_KO, raw) ? HMB_UI_KO[raw] : raw;
   status.textContent = text;
   status.setAttribute?.("data-state", text ? "error" : "idle");
   status.setAttribute?.("title", text ? String(detail?.message || detail || text) : "");
@@ -6227,7 +6228,6 @@ function remapSourceReferences(value, slotMap, kind) {
     // row that later inherits the old slot number.
     return nextSlot > 0 ? `@${kind}${nextSlot}` : `[deselected ${kind} source #${slot}]`;
   };
-  if (kind !== "image") return source.replace(references, replace);
   return source.split(HMB_PROMPT_LITERAL_SPANS)
     .map((part, index) => index % 2 ? part : part.replace(references, replace)).join("");
 }
@@ -6843,12 +6843,17 @@ function hmbPromptPencilMarkup(key, title, state) {
 function textField(key, label, value, placeholder, state, showProjectHelp) {
   const localized = showProjectHelp ? SUPER_WINGS_FIELD_HELP[key][uiLanguage(state)]
     : localizedTextField(key, label, placeholder, state);
-  const maxChars = key === "VIDEO_VFX" ? MAX_VIDEO_VFX_CHARS : MAX_DESCRIPTION_CHARS;
+  // A native textarea above maxlength deletes a selection without inserting
+  // its replacement. Permit edits up to the saved length for this field only.
+  const limit = key === "VIDEO_VFX" ? MAX_VIDEO_VFX_CHARS : MAX_DESCRIPTION_CHARS;
+  const maxChars = Math.max(limit, verbatimText(value).length);
+  // HTML consumes the first newline immediately following a textarea start tag.
+  const content = escapeHtml(value).replace(/^\n/, "\n\n");
   const title = escapeHtml(localized[0]);
   const origin = showProjectHelp ? `<small data-prompt-field-source>${fieldSourceLabel(state, key, value)}</small>` : "";
   return `<div class="text-field"><div class="text-field-heading"><span${showProjectHelp ? ` title="${escapeHtml(localized[1])}"` : ""}>${title}</span>${origin}
     ${hmbPromptPencilMarkup(key, localized[0], state)}</div>
-    <textarea data-text-key="${key}" aria-label="${title}" maxlength="${maxChars}" ${hmbTextareaAttrs(state, hmbTextareaKey("text", key, "value"))} rows="2" placeholder="${escapeHtml(localized[1])}">${escapeHtml(value)}</textarea></div>`;
+    <textarea data-text-key="${key}" aria-label="${title}" maxlength="${maxChars}" ${hmbTextareaAttrs(state, hmbTextareaKey("text", key, "value"))} rows="2" placeholder="${escapeHtml(localized[1])}">${content}</textarea></div>`;
 }
 
 const HMB_PROMPT_EXPANDED_EDITOR_OWNERS = new WeakMap();
@@ -10804,7 +10809,7 @@ function hmbNativeUiImplementation(container, props) {
       const event = new container.ownerDocument.defaultView.CustomEvent("hmb-prompt-image-order-v1",
         {detail, bubbles:true, composed:true, cancelable:true});
       const failed = error => hmbSetPromptPublicationStatus(container,
-        uiLanguage(state) === "ko" ? "현재 샷의 이미지 순서를 확인하세요." : "Check the current Shot image order.", error);
+        "현재 샷의 이미지 순서를 확인하세요.", error);
       if (container.dispatchEvent(event)) {
         // The publisher widget may be outside the mounted editor viewport.
         // Forward the same checked operation to the owning engine node.
@@ -10913,7 +10918,7 @@ function hmbNativeUiImplementation(container, props) {
         const failed = error => {
           row.style.display = display;
           hmbSetPromptPublicationStatus(container,
-            uiLanguage(state) === "ko" ? "이전 연결을 지우지 못했습니다." : "Could not dismiss the link notice.", error);
+            "이전 연결을 지우지 못했습니다.", error);
         };
         const request = {schema:"hmb-prompt-image-link-dismiss-v1", publisher:owner.publisher_instance_uuid,
           channel:owner.channel_uuid, shot:state.shot.shot_uuid, uid:notice.uid, label:notice.label, path:notice.path};
@@ -11711,13 +11716,26 @@ function hmbNativeUiImplementation(container, props) {
         {reconcileOnly: !hadPendingAuthoredEdit && !dirtyText.length});
     }
   };
+  const acceptsStatusPermission = (status, routing) => {
+    const current = state.image_asset.shot_catalog_routing;
+    return !!(current?.channel_uuid && current.publisher_instance_uuid
+      && current.channel_uuid === routing?.channel_uuid
+      && current.publisher_instance_uuid === routing.publisher_instance_uuid
+      && current.generation > 0 && current.generation === routing.generation
+      && current.metadata_sha256 && current.metadata_sha256 === routing.metadata_sha256
+      && status.options.shot_status_revision >= (shotRunOptions.shot_status_revision || 0));
+  };
   const applyProps = (nextProps = {}) => {
     const status = readPromptShotStatus(nextProps.value);
     const nextOptions = status?.options || nextProps.ui_options || {};
     const routing = hmbPromptPropsRouting(nextProps.value);
+    const currentRouting = state.image_asset.shot_catalog_routing;
+    if (status && currentRouting?.channel_uuid && currentRouting.publisher_instance_uuid
+        && (!(routing?.channel_uuid && routing.publisher_instance_uuid)
+          || hmbPromptShotCatalogRoutingIsStale(currentRouting, routing))) return;
     if (container.__hmbPromptPreviousPublisher && routing?.channel_uuid && routing.publisher_instance_uuid
       && !hmbPromptPublisherChanged(container.__hmbPromptPreviousPublisher, routing)) return;
-    if (hmbPromptPublisherChanged(state.image_asset.shot_catalog_routing, routing)) {
+    if (hmbPromptPublisherChanged(currentRouting, routing)) {
       // A status packet cannot introduce a publisher. It may advance a
       // replacement already queued for paint, but must not touch the live one.
       const queued = pendingShotRun && !hmbPromptPublisherChanged(pendingShotRun.routing, routing);
@@ -11732,6 +11750,13 @@ function hmbNativeUiImplementation(container, props) {
       // Host replays frequently allocate fresh arrays with the same lock and
       // completion state. Retain the newer watermark without touching controls.
       if (statusChanged) applyShotRunState(status ? previousOptions : null);
+      // The first enabled update after loading can be a status packet alone.
+      // Keep the live document and writer, and leave render locks on their own Shot.
+      if (status && typeof nextProps.disabled === "boolean" && acceptsStatusPermission(status, routing)
+          && (state.disabled !== nextProps.disabled || props.disabled !== nextProps.disabled)) {
+        props = {...props, disabled: nextProps.disabled};
+        refreshEchoDisabled(nextProps);
+      }
     }
     if (status) return;
     const value = nextProps.value;
@@ -11772,6 +11797,11 @@ function hmbNativeUiImplementation(container, props) {
       return;
     }
     if (!hmbPreparePromptDirectPropsApply(container, nextProps, applyPropsNow)) applyPropsNow(nextProps);
+  };
+  applyProps.rejectStatusUnlock = next => {
+    const status = readPromptShotStatus(next?.value);
+    return !!status && (next.disabled !== false
+      || !acceptsStatusPermission(status, hmbPromptPropsRouting(next.value)));
   };
   container.__hmbPromptLibraryApplyProps = applyProps;
   const stopExternalCommitBoundary = hmbInstallPromptExternalCommitBoundary(
@@ -12018,8 +12048,29 @@ function hmbNativeUiContract(container, props, mount, policy) {
 }
 // HMB_NATIVE_DISABLED_ADAPTER_V1_END
 
+const HMB_PROMPT_HOST_HANDLES = new WeakMap();
 function hmbNativeStockSafetyImplementation(container, props) {
-  return hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "prompt", allowControl: hmbPromptNativeHeaderTarget });
+  // The native adapter restores controls before calling the widget. Reject an
+  // unrelated status-only unlock before that can release the textarea or writer.
+  const previous = HMB_PROMPT_HOST_HANDLES.get(container);
+  if (previous?.reject(props)) return previous;
+  const handle = hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "prompt", allowControl: hmbPromptNativeHeaderTarget });
+  if (!container || !handle?.update) return handle;
+  if (previous?.handle === handle) return previous;
+  const guarded = {
+    handle,
+    reject(next) {
+      return !next?.disabled && container.__hmbNativeUiContract?.props?.disabled
+        && container.__hmbPromptLibraryApplyProps?.rejectStatusUnlock?.(next);
+    },
+    update(next) { if (!guarded.reject(next)) handle.update(next); },
+    cleanup() {
+      if (HMB_PROMPT_HOST_HANDLES.get(container) === guarded) HMB_PROMPT_HOST_HANDLES.delete(container);
+      handle.cleanup();
+    },
+  };
+  HMB_PROMPT_HOST_HANDLES.set(container, guarded);
+  return guarded;
 }
 
 // HMB_NATIVE_STOCK_SAFETY_V1_BEGIN

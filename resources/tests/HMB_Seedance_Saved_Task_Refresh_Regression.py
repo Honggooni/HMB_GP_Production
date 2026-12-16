@@ -11,6 +11,8 @@ from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 import hashlib
 import importlib.util
+import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -208,10 +210,11 @@ class SavedTaskRefreshTests(unittest.TestCase):
         self.assertEqual(node.bridge.refresh_ids, [])
         self.assertFalse(path.exists())
 
-        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False, delivery_receipt):
             self.assertTrue(normalize_delivery)
             self.assertEqual(Path(destination.resolve()), path)
             path.write_bytes(content)
+            delivery_receipt.update(path=str(path), sha256=hashlib.sha256(content).hexdigest())
             return SimpleNamespace(location=str(path), name=path.name, resolve=lambda: str(path))
 
         async def click():
@@ -280,9 +283,10 @@ class SavedTaskRefreshTests(unittest.TestCase):
             node.destination._map_to_macro_file = lambda file: SimpleNamespace(
                 resolve=file.resolve, location=file.resolve(), name=Path(file.resolve()).name)
 
-        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False, delivery_receipt):
             self.assertTrue(normalize_delivery)
-            return await node_type._publish_verified_video(destination, encoded, output_format, digest)
+            return await node_type._publish_verified_video(destination, encoded, output_format, digest,
+                                                           delivery_receipt=delivery_receipt)
 
         async def commit_then_lose_reply(commit, *arguments):
             if commit != node_type._publish_output_without_overwrite:
@@ -315,6 +319,7 @@ class SavedTaskRefreshTests(unittest.TestCase):
         self.assertEqual(file_identity(path), before)
         self.assertEqual(set(path.parent.iterdir()), {path, encoded})
         self.assertNotIn('pending_delivery', node._generation_recovery_state())
+        self.assertEqual(node._generation_recovery_state()['completed_delivery'], pending)
 
     def assert_success(self, node, job_id):
         self.assertTrue(node._set_status_results.called,
@@ -398,6 +403,115 @@ class SavedTaskRefreshTests(unittest.TestCase):
         self.assert_success(node, JOB)
         self.assert_no_publication(node)
         self.assertEqual(file_identity(path), before)
+
+    def publish_with_collision(self, shot):
+        """Use real encoding orchestration, hashing, atomic publication and checkpointing."""
+        node, base_path = self.make_node(stage='remote_succeeded', shot=shot, include_source=False)
+        base_path.write_bytes(b'FOREIGN-BASE')
+        node.destination._existing_file_policy = t.ExistingFilePolicy.CREATE_NEW
+        node._download_broker_video.return_value = MOV[:-8] + b'ORIGINAL'
+        node._atomic_publish_completed_video.side_effect = type(node)._atomic_publish_completed_video
+
+        def fake_sdk_file(location, workflow):
+            async def write(content, **kwargs):
+                Path(location).write_bytes(content)
+                return location
+            return SimpleNamespace(awrite_bytes=write, location=location, name=Path(location).name,
+                                   resolve=lambda: location)
+
+        def encode(source, target):
+            self.assertEqual(source.read_bytes(), node._download_broker_video.return_value)
+            target.write_bytes(MOV)
+
+        self.boundaries.enter_context(mock.patch.object(t, '_generation_file', side_effect=fake_sdk_file))
+        self.boundaries.enter_context(mock.patch('_hmb_video_delivery.export_delivery_mov', side_effect=encode))
+        asyncio.run(node._refresh_async())
+        self.assert_success(node, JOB)
+        published = base_path.with_stem(base_path.stem + '_1')
+        self.assertEqual(published.read_bytes(), MOV)
+        self.assertEqual(base_path.read_bytes(), b'FOREIGN-BASE')
+        checkpoint = json.loads(json.dumps(node._generation_recovery_state()))
+        self.assertEqual(checkpoint['completed_delivery'], {
+            'generation_id': JOB, 'path': str(published), 'sha256': hashlib.sha256(MOV).hexdigest()})
+        node.set_parameter_value(t.SEEDANCE_RECOVERY_PARAMETER, checkpoint, initial_setup=True)
+        self.assertEqual(node._generation_recovery_state(), checkpoint)
+        del node._build_recovery_output_destination
+        node.parameter_output_values.update(VIDEO_OUT=None, video_url=None)
+        node._set_status_results.reset_mock()
+        node._download_broker_video.reset_mock()
+        node._atomic_publish_completed_video.reset_mock()
+        node.bridge.refresh_ids.clear()
+        return node, published
+
+    def test_completed_receipt_rejects_decodable_same_path_replacement_only_and_shot(self):
+        for shot in (False, True):
+            with self.subTest(shot=shot):
+                node, path = self.publish_with_collision(shot)
+                checkpoint = node._generation_recovery_state()
+                asyncio.run(node._refresh_async())
+                self.assert_success(node, JOB)
+                self.assertEqual(Path(node.parameter_output_values['VIDEO_OUT'].value), path)
+                stat = path.stat()
+                path.write_bytes(MOV[:-8] + b'REPLACED')
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                before = file_identity(path)
+                self.decoder.side_effect = None  # Both files would pass the decoder.
+                for disconnected in (False, True):
+                    if disconnected:
+                        node.bridge.refresh_job = mock.Mock(side_effect=TimeoutError('Synthetic GET timeout'))
+                    asyncio.run(node._refresh_async())
+                    result = node._set_status_results.call_args.kwargs
+                    self.assertFalse(result['was_successful'])
+                    self.assertIn('differs from the completed task', result['result_details'])
+                    self.assertIn(JOB, result['result_details'])
+                node.parameter_values['resume_generation_id'] = JOB
+                with self.assertRaises(t._SavedVideoMismatch):
+                    asyncio.run(node._process_generation_impl())
+                self.assertEqual(file_identity(path), before)
+                self.assertEqual(node._generation_recovery_state(), checkpoint)
+                path.write_bytes(MOV)
+                asyncio.run(node._process_generation_impl())
+                self.assert_success(node, JOB)
+                node._download_broker_video.assert_not_awaited()
+                node._atomic_publish_completed_video.assert_not_awaited()
+                self.assertEqual(node.bridge.posts, [])
+                self.decoder.side_effect = self.accept_synthetic_movie
+
+    def test_missing_published_suffix_recovers_only_that_name_and_refuses_racing_file(self):
+        node, path = self.publish_with_collision(False)
+        base_path = Path(node._generation_recovery_state()['output_file'])
+        path.unlink()
+
+        async def race(url):
+            path.write_bytes(b'CONCURRENT')
+            return MOV[:-8] + b'ORIGINAL'
+
+        node._download_broker_video.side_effect = race
+        node.parameter_values['resume_generation_id'] = JOB
+        asyncio.run(node._process_generation_impl())
+        self.assertFalse(node._set_status_results.call_args.kwargs['was_successful'])
+        self.assertEqual(path.read_bytes(), b'CONCURRENT')
+        path.unlink()
+        node._download_broker_video.side_effect = None
+        asyncio.run(node._refresh_async())
+        self.assert_success(node, JOB)
+        self.assertEqual(path.read_bytes(), MOV)
+        self.assertEqual(base_path.read_bytes(), b'FOREIGN-BASE')
+        self.assertEqual(node.bridge.refresh_ids, [JOB, JOB])
+        self.assertEqual(set(path.parent.iterdir()), {path, base_path})
+
+    def test_malformed_completed_receipt_cannot_fall_back_to_legacy_reuse(self):
+        node, path = self.make_node()
+        receipt = {'path': str(path), 'generation_id': JOB, 'sha256': hashlib.sha256(MOV).hexdigest()}
+        for corrupt in ({'generation_id': OTHER}, {'sha256': 'invalid'}, {'path': 'relative.mov'}):
+            with self.subTest(corrupt=corrupt):
+                checkpoint = dict(node._generation_recovery_state(), completed_delivery={**receipt, **corrupt})
+                node.parameter_values[t.SEEDANCE_RECOVERY_PARAMETER] = t._seedance_recovery_value(checkpoint)
+                asyncio.run(node._refresh_async())
+                self.assertFalse(node._set_status_results.call_args.kwargs['was_successful'])
+                self.assertEqual(node._generation_recovery_state()['completed_delivery'], {})
+                self.assert_no_publication(node)
+                self.assertEqual(node.bridge.posts, [])
 
     def test_shot_to_only_success_reuses_only_artifact_and_preserves_prior_shot_source(self):
         prior, prior_path = self.make_node(job_id=OTHER)
@@ -671,10 +785,11 @@ class SavedTaskRefreshTests(unittest.TestCase):
         node, path = self.make_node(stage='remote_succeeded', include_source=False)
         path.unlink()
 
-        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False, delivery_receipt):
             self.assertTrue(normalize_delivery)
             target = Path(destination.resolve())
             target.write_bytes(content)
+            delivery_receipt.update(path=str(target), sha256=hashlib.sha256(content).hexdigest())
             return SimpleNamespace(location=str(target), name=target.name,
                                    resolve=lambda: str(target))
 
@@ -695,11 +810,12 @@ class SavedTaskRefreshTests(unittest.TestCase):
     def test_missing_local_movie_is_retrieved_again_instead_of_claiming_success(self):
         node, path = self.make_node()
         path.unlink()
-        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False):
+        async def publish(destination, content, output_format, verifier, *, normalize_delivery=False, delivery_receipt):
             self.assertTrue(normalize_delivery)
             target = Path(destination.resolve())
             self.assertFalse(target.exists())
             target.write_bytes(content)
+            delivery_receipt.update(path=str(target), sha256=hashlib.sha256(content).hexdigest())
             return SimpleNamespace(location=str(target), name=target.name,
                                    resolve=lambda: str(target))
         node._atomic_publish_completed_video.side_effect = publish

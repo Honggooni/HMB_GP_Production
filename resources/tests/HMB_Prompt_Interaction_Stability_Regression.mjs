@@ -654,7 +654,11 @@ const oldMediaUi = widget.normalizeState({
   videos: ["clip-a", "clip-b"].map(video_uid => ({
     video_uid, present: true, keep_out: "Keep @image1 away from @video2",
   })),
-  text: { SCENE_CONTEXT: "@image1 @image2 @image3  @video1 @video2", PRESERVED_TEXT: "@video1 @image1" },
+  text: {
+    SCENE_CONTEXT: "@image1 @image2 @image3  @video1 @video2",
+    VIDEO_VFX: 'Follow @video1 and @video2. Show “@video1” and "@video2".\n[On-screen Text] @video1 @video2',
+    PRESERVED_TEXT: "@video1 @image1",
+  },
   analysis_generated_text: { SCENE_CONTEXT: "@image3  @video1 @video2", PRESERVED_TEXT: "@video1 @image1" },
   ui: { resize_mode: "stacked_outer_1000", textarea_heights: { "video:1:keep_out": 200, "video:2:keep_out": 250 } },
 });
@@ -667,6 +671,7 @@ assert.equal(shifted.images[0].marker_video, 2);
 assert.deepEqual(shifted.images[0].color_picks, ["Mint", "Sky Blue"]);
 assert.equal(shifted.images[0].preview_marker, "look at @video2");
 assert.equal(shifted.text.SCENE_CONTEXT, "@image2 [deselected image source #2] @image1  @video2 @video1");
+assert.equal(shifted.text.VIDEO_VFX, 'Follow @video2 and @video1. Show “@video1” and "@video2".\n[On-screen Text] @video1 @video2');
 assert.equal(shifted.text.PRESERVED_TEXT, "@video1 @image1");
 assert.equal(shifted.analysis_generated_text.SCENE_CONTEXT, "@image1  @video2 @video1");
 assert.equal(shifted.analysis_generated_text.PRESERVED_TEXT, "@video1 @image1");
@@ -680,6 +685,7 @@ const removed = widget.hmbMergePromptRevisionAxes(remainingMedia, oldMediaUi);
 assert.deepEqual(removed.images[0].binding_video_slots, [1, 1]);
 assert.deepEqual(removed.images[0].color_picks, ["", "Sky Blue"]);
 assert.equal(removed.images[0].preview_marker, "look at [deselected video source #1]");
+assert.equal(removed.text.VIDEO_VFX, 'Follow [deselected video source #1] and @video1. Show “@video1” and "@video2".\n[On-screen Text] @video1 @video2');
 assert.equal(removed.ui.textarea_heights["video:1:keep_out"], 250);
 assert.equal(removed.ui.textarea_heights["video:2:keep_out"], undefined);
 const intentionalEdit = structuredClone(shifted);

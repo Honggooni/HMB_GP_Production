@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from copy import copy, deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 from uuid import uuid4
 
 import _hmb_common as _hmb_runtime
@@ -204,6 +204,7 @@ class KlingGenerationMixin:
                 or not isinstance(saved, str) or not isinstance(fingerprint, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or self._saved_video_path(artifact) != Path(saved)):
             return False
+        self._record_local_gallery_video("Kling", generation_id, saved, fingerprint, origin=checkpoint.get("origin") or {})
         self._restore_saved_generation_media_revision(generation_id, artifact)
         state = self._hmb_generation_preview_state
         if state.get("phase") != "succeeded" or state.get("job_id") != generation_id or not state.get("has_existing_video"):
@@ -317,7 +318,7 @@ class KlingGenerationMixin:
 
     @staticmethod
     def _enqueue_local_kling_report(checkpoint: dict[str, Any], generation_id: str, saved: File,
-                                    source_snapshot=None) -> bool | None:
+                                    source_snapshot=None) -> bool | Literal["sources_capture_failed"] | None:
         report = checkpoint.get("report")
         original_sha256 = checkpoint.get("saved_output_sha256")
         if not isinstance(report, dict) or not isinstance(original_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", original_sha256):
@@ -325,7 +326,7 @@ class KlingGenerationMixin:
             # publication scope or original fingerprint.
             return None
         try:
-            from _hmb_local_render_report import enqueue_completed_render
+            from _hmb_local_render_report import enqueue_completed_render, source_report_status
 
             resolved = saved.resolve()
             path = Path(str(getattr(resolved, "location", resolved)))
@@ -334,12 +335,14 @@ class KlingGenerationMixin:
             scope = {"only_shot_name": report["only_shot_name"]} if "only_shot_name" in report else {
                 key: report[key] for key in ("shot_name", "shot_uuid", "channel_uuid", "shot_number", "source_node_instance_id")
             }
-            enqueue_completed_render(
+            key = enqueue_completed_render(
                 broker_url=report["broker_url"], actor_fingerprint=report.get("actor_fingerprint", ""),
                 report_session=report.get("report_session"), source_snapshot=source_snapshot,
                 generator=KLING_4_MODEL_ID, generation_id=generation_id, project_id=report["project_id"],
                 local_path=path, expected_original_sha256=original_sha256, **scope,
             )
+            if source_snapshot is not None and source_report_status(key).get("reason") == "sources_capture_failed":
+                return "sources_capture_failed"
             return True
         except Exception as exc:
             logger.warning("Kling Rodong Trace publication could not be queued (%s).", type(exc).__name__)
@@ -788,6 +791,8 @@ class KlingGenerationMixin:
                 if raw is not None or getattr(previous, "value", None) != video.value:
                     self._hmb_generation_media_revision = min(2_147_483_647, self._hmb_generation_media_revision + 1)
                 mark("succeeded", generation_id, local_saved=True)
+                self._record_local_gallery_video("Kling", generation_id, checkpoint.get("saved_output"),
+                                                 checkpoint.get("saved_output_sha256"), origin=checkpoint.get("origin") or {})
                 self._record_completed_video_source(checkpoint.get("origin"), generation_id, saved)
                 if not legacy and checkpoint.get("report"):
                     with suppress(Exception):
@@ -805,12 +810,16 @@ class KlingGenerationMixin:
                 except Exception as exc:
                     logger.warning("Kling publication scheduling failed (%s).", type(exc).__name__)
                     reported = False
-            if reported is not False:
+            # Drop submitted bytes only once local persistence has completed.
+            # A same-session refresh may retry a failed write, never generation.
+            if reported is not False and reported != "sources_capture_failed":
                 source_inputs.clear()
             if self._runtime_node_is_live(require_registered=True):
                 details = f"Kling 영상을 저장했습니다. {saved.name}"
                 if reported is False:
                     details += " 로동의 흔적 게시를 예약하지 못했습니다. 같은 결과를 다시 불러오면 재시도합니다."
+                elif reported == "sources_capture_failed":
+                    details += " 사용 소스와 프롬프트 기록을 저장하지 못했습니다. 같은 세션에서 결과를 다시 불러오면 재시도합니다."
                 elif checkpoint.get("report_unavailable_reason") == "report_account_unverified":
                     details += " 렌더 시작 시 FN 계정을 확인하지 못해 자동으로 게시하지 않았습니다. 저장된 영상은 수동으로 보고할 수 있습니다."
                 elif checkpoint.get("report_unavailable"):

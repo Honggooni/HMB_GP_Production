@@ -35,6 +35,7 @@ async def exercise(engine):
     import HMBImageAssetLibrary as assets
     import HMBImageGeneration as image_generation
     import HMBImageLoader as loader_module
+    import HMBVideoPickerLibrary as picker
     import HMBSeedanceGeneration as video
     import HMBSoundLibrary as sound_library
     from HMB_Seedance_Execution_Mode_Host_Regression import (
@@ -56,6 +57,7 @@ async def exercise(engine):
     assert Path(sound_library.__file__).resolve().parent == RUNTIME
     schema = register(engine, {"HMBImageAssetLibrary": assets, "HMBImageGeneration": image_generation,
                                "HMBImageLoader": loader_module,
+                               "HMBVideoPickerLibrary": picker,
                                "HMBSoundLibrary": sound_library,
                                "HMBSeedanceGeneration": video})
     kling_available = hasattr(video.HMBSeedanceGeneration, "_local_kling_stock_values")
@@ -304,6 +306,37 @@ async def exercise(engine):
         origin = {"project_id": "superwings12", "file_name": copy.name, "sha256": hashlib.sha256(png).hexdigest()}
         snapshot.metadata = {**(snapshot.metadata or {}), PICKER_SNAPSHOT_ORIGIN: origin}
         snapshot.set_parameter_value(loader_module.IMAGE_LOADER_SOURCE, str(copy))
+        # Exercise the real Picker -> PNG -> native Loader -> Only path with
+        # the same synthetic movie and a local Shot. No scene read or DCC.
+        picker_node = create("HMBVideoPickerLibrary", "Paused movie")
+        scene = copy.parent.parent / "source" / "test.mb"
+        scene.parent.mkdir()
+        scene.touch()
+        signature = picker._video_thumbnail_signature(movie)
+        preview_state = picker._append_video_asset({"scene_path": str(scene)}, {
+            "video_uid": "edit", "video_path": str(movie), "video_url": movie.as_uri(),
+            "thumbnail_source_signature": signature, "source_fps": 24,
+            "decoded_frame_count": 96, "start_frame": 101, "end_frame": 196,
+        }, defer_thumbnail=True)
+        before = set(workflow.nodes.name_to_parent_flow_name)
+        with (patch.object(picker, "PRODUCTION_PROJECTS_ROOT", projects.as_posix()),
+              patch.object(picker, "_external_media_url", side_effect=lambda path: path.as_uri()),
+              patch.object(picker_node, "_picker_state", return_value=preview_state),
+              patch.dict(os.environ, FFMPEG_PATH=_find_ffmpeg())):
+            picker_node._snapshot_to_loader({
+                            "picker_shot_uuid": preview_state["active_picker_shot_uuid"],
+                            "video_uid": "edit", "original": False, "channel_uuid": "", "bound_shot_uuid": "",
+                            "paused": True, "time_us": 1250000, "duration_us": 4000000, "start_frame": 101,
+                            "fps": 24, "source_signature": signature, "source_version": "", "x": 315, "y": 187,
+                            "drop_selection": "hmb-image-canvas-drop-" + "a" * 32,
+            }, preview_frame=True)
+        preview_name, = set(workflow.nodes.name_to_parent_flow_name) - before
+        preview = workflow.objects.get(preview_name)
+        frame = copy.with_name("e201s003c002__snapshot_preview_f131_aaaaaaaaaaaa.png")
+        assert isinstance(preview, loader_module.HMBImageLoader)
+        assert Path(preview.parameter_output_values["path"]) == Path(preview.parameter_output_values["IMAGE_OUT"].value) == frame
+        assert preview.metadata[PICKER_SNAPSHOT_ORIGIN] == {
+            "project_id": "superwings12", "file_name": frame.name, "sha256": hashlib.sha256(frame.read_bytes()).hexdigest()}
         hashes = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in originals.items()}
         for port in ("IMAGE_OUT", "path"):
             await gallery_only(port, video.TASK_VIDEO_EDITING, "Normal", "4k")
@@ -312,6 +345,14 @@ async def exercise(engine):
             await gallery_only(port, video.TASK_REFERENCE_TO_VIDEO, "Draft", "480p")
             picked = model(True, f"Picker Only {port}")
             code = "e201_s003c002-s005c001__"
+            paused = model(True, f"Paused Only {port}")
+            set_production_code(engine, video, paused, production_code_request(video, paused, code))
+            wire_loader(preview, port, paused)
+            await paused._await_connected_hmb_image_loaders()
+            paused_params = paused._resolve_exact_shot_generation_inputs(paused._get_parameters())
+            assert paused._registered_image_inputs(paused_params)["reference_images"] == [str(frame)]
+            with patch.dict(preview.metadata[PICKER_SNAPSHOT_ORIGIN], sha256="0" * 64):
+                assert paused._hmb_only_image_source_issues(paused_params)
             set_production_code(engine, video, picked, production_code_request(video, picked, code))
             wire_loader(snapshot, port, picked)
             await picked._await_connected_hmb_image_loaders()
@@ -402,6 +443,7 @@ async def exercise(engine):
                 raise AssertionError("An unregistered catalog card must not authorize a video reference")
             select(engine, video, shot_node)
     print(json.dumps({"passed": True, "picker_snapshot_origin": True, "picker_representative_shot": True,
+                       "paused_preview_loader_only_both_ports": True,
                       "only_direct_sound_order_and_digest": True,
                       "gallery_jpeg_only": True, "gallery_legacy_history": True, "gallery_shot_excluded": True,
                       "gallery_frames_and_draft": True, "gallery_4k_edit_after_success": True,

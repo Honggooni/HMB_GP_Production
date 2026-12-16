@@ -316,11 +316,11 @@ class KlingFailureTests(unittest.TestCase):
             self.run_stock(run)
             self.assert_terminal(400, "cancelled" if status == "CANCELLED" else "failed")
 
-    def _recover_publication(self, *, change_session=False, timeout=False):
+    def _recover_publication(self, *, change_session=False, timeout=False, queued=True):
         node, native = self.node, self.native
         scope = {"project_id": "superwings12", "report_session": "b" * 32}
         node._pin_local_kling_report = lambda cp, *_: cp.update(report=dict(scope))
-        node._enqueue_local_kling_report = Mock(return_value=True)
+        node._enqueue_local_kling_report = Mock(return_value=queued)
         native.get_parameter_value = {"model_name": "kling-4.0"}.get
         native._reference_image_inputs = lambda: []
         native._submit_generation = AsyncMock(return_value=JOB)
@@ -358,6 +358,13 @@ class KlingFailureTests(unittest.TestCase):
     def test_mov_recovery_keeps_original_submitted_text(self):
         self.assertEqual(self._recover_publication().prompt, "Original final text")
         self.assertFalse(self.node._hmb_kling_input_capture[1])
+
+    def test_source_persistence_failure_keeps_capture_and_movie_success(self):
+        snapshot = self._recover_publication(queued="sources_capture_failed")
+        self.assertIs(self.node._hmb_kling_input_capture[1][JOB], snapshot)
+        self.assertTrue(self.node._set_status_results.call_args.kwargs["was_successful"])
+        self.assertNotIn(snapshot.prompt, str(self.values[target.KLING_4_CHECKPOINT]))
+        self.assertNotIn(snapshot.prompt, self.node._set_status_results.call_args.kwargs["result_details"])
 
     def test_timeout_recovery_keeps_original_submitted_text(self):
         self.assertEqual(self._recover_publication(timeout=True).prompt, "Original final text")

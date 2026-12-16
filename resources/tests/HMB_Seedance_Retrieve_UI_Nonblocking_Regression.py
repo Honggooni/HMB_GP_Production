@@ -223,6 +223,7 @@ assert scheduled_authoritative_ids == [authoritative_job_id, authoritative_job_i
 # state setter is silent and exactly one explicit publisher carries the small
 # widget value; repeating identical state emits nothing.
 sync_parameter = SimpleNamespace(default_value={})
+only_prompt = SimpleNamespace(hide=True)
 sync_values = {target.SEEDANCE_SHOT_WIDGET_PARAMETER: {}}
 sync_set_calls: list[tuple[str, dict, bool]] = []
 sync_publish_calls: list[tuple[str, dict]] = []
@@ -251,8 +252,9 @@ sync_node = SimpleNamespace(
     get_parameter_by_name=lambda name: (
         sync_parameter
         if name == target.SEEDANCE_SHOT_WIDGET_PARAMETER
-        else None
+        else only_prompt if name == "prompt" else None
     ),
+    show_parameter_by_name=lambda name: setattr(sync_node.get_parameter_by_name(name), "hide", False),
     _shot_identity=lambda: {
         "channel_uuid": "",
         "shot_uuid": "",
@@ -269,6 +271,9 @@ sync_node = SimpleNamespace(
 # This publication-only fixture has no output artifact or local preview. Bind
 # the real display helper so the production sync path retains its full seam.
 sync_node._local_original_generation_preview = lambda: {}
+sync_node._sync_prompt_visibility = MethodType(
+    target.HMBSeedanceGeneration._sync_prompt_visibility, sync_node
+)
 sync_node._sync_only_shot_picker = MethodType(
     target.HMBSeedanceGeneration._sync_only_shot_picker, sync_node
 )
@@ -279,6 +284,7 @@ target.HMBSeedanceGeneration._sync_seedance_shot_widget(
     sync_node,
     emit_change=True,
 )
+assert only_prompt.hide is False, "Only mode restores the input without waiting for retrieval."
 assert len(sync_set_calls) == 1
 assert sync_set_calls[0][0] == target.SEEDANCE_SHOT_WIDGET_PARAMETER
 assert sync_set_calls[0][2] is False

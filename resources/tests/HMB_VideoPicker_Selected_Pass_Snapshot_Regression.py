@@ -11,11 +11,13 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import unittest
 from unittest import mock
 import zlib
 
 def _run_regression():
-    ROOT = Path(__file__).resolve().parents[2]
+    ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT") or Path(__file__).resolve().parents[2])
+    sys.path.insert(0, str(ROOT))
     spec = importlib.util.spec_from_file_location("hmb_selected_snapshot_regression", ROOT / "HMBVideoPickerLibrary.py")
     assert spec and spec.loader
     picker = importlib.util.module_from_spec(spec)
@@ -88,6 +90,9 @@ def _run_regression():
         hidden_slots = []
         fail_role = [""]
         bad_layer = [False]
+        launches = []
+        isolation_failed = [False]
+        incomplete_batch = [False]
         original_bindings = node._selected_slot_job_bindings
         def selected_bindings(state, slot):
             mask_slots.append(slot)
@@ -106,6 +111,25 @@ def _run_regression():
         class FakeProcess:
             def __init__(self, command, *, env, **kwargs):
                 job = json.loads(Path(env["HMB_TEST_JOB"]).read_text(encoding="utf-8"))
+                launches.append(job["operation"])
+                if job["operation"] == "snapshot_batch":
+                    rows = job["snapshot_jobs"]
+                    assert 2 <= len(rows) <= 3 and set(rows) <= {"original", "mask", "depth"}
+                    assert len({row["result_path"] for row in rows.values()}) == len(rows)
+                    assert all(Path(row["frames_folder"]).parent.name == role for role, row in rows.items())
+                    if isolation_failed[0]:
+                        picker._write_json(Path(job["result_path"]), {
+                            "ok": False, "error": "Synthetic display layer left behind",
+                            "error_code": "snapshot_isolation_unavailable"})
+                        return
+                    for row in rows.values():
+                        self.render(row)
+                    picker._write_json(Path(job["result_path"]), {
+                        "ok": True, "snapshot_roles": list(rows), "isolation_verified": not incomplete_batch[0]})
+                else:
+                    self.render(job)
+
+            def render(self, job):
                 captured.append(copy.deepcopy(job))
                 role = "original" if job.get("apply_original_lambert_override") else "depth" if job.get("capture_pass") == "depth" else "mask"
                 assert job["operation"] == "snapshot", "Never encode a complete video to produce a still."
@@ -158,7 +182,11 @@ def _run_regression():
                 (folder / f'{job["output_name"]}.000000.png').write_bytes(png(
                     job["width"], job["height"], {"original": (128,128,128), "mask": (255,0,0), "depth": (64,64,64)}[role]))
                 sidecar = {"camera": job["camera"], "start_frame": 145.0, "end_frame": 145.0,
-                           "fps": 24.0, "frame_count": 1, "markers": job["bindings"],
+                           "scene_path": str(scene),
+                           "frame_map": [{"sequence_index": 0, "maya_frame": 145.0,
+                                          "file": job["output_name"] + ".000000.png"}],
+                           "scene_dependency_paths": [str(scene)],
+                           "fps": 24.0, "frame_count": 1, "markers": list(reversed(job["bindings"])),
                            "original_material_override_profile": picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
                            "original_material_override_report": {"test_role": role},
                            "capture_render_layer": {"capture_layer": "Original" if bad_layer[0] else "defaultRenderLayer",
@@ -168,6 +196,7 @@ def _run_regression():
                 picker._write_json(Path(captured_sidecar), sidecar)
                 result = {
                     "ok": fail_role[0] != role, "error": "intentional selected-pass failure",
+                    "snapshot_self_contained": True,
                     "capture_pass": job.get("capture_pass", ""),
                     "capture_render_layer": sidecar["capture_render_layer"],
                     "frames_folder": job["frames_folder"], "sidecar_path": job["sidecar_path"]}
@@ -200,7 +229,7 @@ def _run_regression():
                 context = node._create_operation_context("render_snapshot", str(scene), choices)
                 context = replace(context, mask_authoring_slot=2)
                 assert list(context.selected_roles) == expected
-                captured.clear(); mask_slots.clear(); hidden_slots.clear()
+                captured.clear(); mask_slots.clear(); hidden_slots.clear(); launches.clear()
                 quality.reset_mock(); mask_check.reset_mock(); eye_check.reset_mock(); depth_check.reset_mock()
                 result = node._snapshot_mode(str(scene), 8, context)
                 history = stored[0]["snapshots"]
@@ -213,6 +242,7 @@ def _run_regression():
                 assert stored[0]["viewport_mode"] == "snapshot"
                 assert result["snapshot"] == history[-1]["path"]
                 assert len(captured) == len(expected), "Unchecked passes must never launch."
+                assert launches == ["snapshot" if len(expected) == 1 else "snapshot_batch"]
                 assert mask_slots == ([2] * (int(flags[1]) + int(flags[2])))
                 assert hidden_slots == ([2] * (int(flags[1]) + int(flags[2])))
                 assert quality.call_count == len(expected)
@@ -284,6 +314,74 @@ def _run_regression():
             assert stored[0]["snapshots"] == prior
             assert set(node._snapshot_cache_root(scene).glob("*.png")) == cache_before
             bad_layer[0] = False
+            incomplete_batch[0] = True
+            with unittest.TestCase().assertRaisesRegex(RuntimeError, "complete isolated"):
+                node._snapshot_mode(str(scene), 1, context)
+            assert stored[0]["snapshots"] == prior
+            incomplete_batch[0] = False
+
+            isolation_failed[0] = True
+            launches.clear()
+            node._snapshot_mode(str(scene), 1, context)
+            assert launches == ["snapshot_batch", "snapshot", "snapshot"]
+            isolation_failed[0] = False
+
+            # The reuse index is in memory only. A verified self-contained
+            # scene can reuse individual roles, never a deleted/stale PNG.
+            (root / "mayabatch.exe").write_bytes(b"fake")
+            def read_fixture(paths):
+                summary = picker._dependency_paths_summary(paths)
+                picker._write_json(picker._scene_dependency_manifest_path(scene), {
+                    "schema": picker.ORIGINAL_DEPENDENCY_MANIFEST_SCHEMA,
+                    "scene_path": str(scene), "scene_fingerprint": picker._scene_fingerprint(scene),
+                    "paths": paths, **summary})
+                stored[0]["native_metadata"] = {
+                    "schema": "hmb-maya-scene-read", "scene_path": str(scene),
+                    "scene_dependency_fingerprint": summary["fingerprint"]}
+            stored[0] = dict(copy.deepcopy(base), original_enabled=True, mask_enabled=True, depth_enabled=True)
+            read_fixture([str(scene)])
+            def snapshot():
+                launches.clear()
+                captured.clear()
+                result = node._snapshot_mode(str(scene), 1)
+                return [item["output_name"] for item in captured], result["snapshots"]
+            with mock.patch.dict(os.environ, OCIO=""):
+                all_passes = ["snapshot_original", "snapshot_mask", "snapshot_depth"]
+                actual, first = snapshot()
+                assert actual == all_passes
+                actual, second = snapshot()
+                assert actual == [] and not launches
+                assert [row["sha256"] for row in first] == [row["sha256"] for row in second]
+                assert {row["snapshot_uid"] for row in first}.isdisjoint(row["snapshot_uid"] for row in second)
+                Path(second[0]["path"]).write_bytes(b"changed")
+                assert snapshot()[0] == ["snapshot_original"]
+                stored[0]["slot_assignments"][0]["bindings"][0]["color"] = "Blue"
+                assert snapshot()[0] == ["snapshot_mask", "snapshot_depth"]
+                before = copy.deepcopy(stored[0]["snapshots"])
+                def cancel_publish(_context, stage):
+                    if stage == "SNAPSHOT batch atomic publish":
+                        raise picker._StaleOperationError("cancelled")
+                with mock.patch.object(node, "_assert_operation_current", side_effect=cancel_publish):
+                    with unittest.TestCase().assertRaises(picker._StaleOperationError):
+                        snapshot()
+                assert not launches
+                assert stored[0]["snapshots"] == before
+                stamp = scene.stat()
+                scene.write_bytes(scene.read_bytes().replace(b"fake", b"real"))
+                os.utime(scene, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                assert snapshot()[0] == all_passes, "Same-size same-mtime scene mutation must invalidate all passes."
+                texture = root / "external.png"
+                texture.write_bytes(b"external dependency")
+                read_fixture([str(scene), str(texture)])
+                assert snapshot()[0] == snapshot()[0] == all_passes
+                before = copy.deepcopy(stored[0]["snapshots"])
+                def change_dependency(*args, **kwargs):
+                    texture.write_bytes(b"updated external dependency")
+                    return 0
+                with mock.patch.object(node, "_wait_for_process_with_progress", side_effect=change_dependency):
+                    with unittest.TestCase().assertRaises(picker._StaleOperationError):
+                        snapshot()
+                assert stored[0]["snapshots"] == before
 
         # Command transport carries the clicked choices before the state echo arrives.
         stored[0] = copy.deepcopy(base)
@@ -315,7 +413,7 @@ def _run_regression():
         assert stored[0]["snapshot_delete_results"]["delete-rejected"]["status"] == "rejected"
         assert stored[0]["snapshots"] == before
 
-    print("HMB selected-pass Snapshot regression: PASS (7 combinations, native path guards/result promotion, frozen choices, typed history, batch failure, delete ACK)")
+    print("HMB selected-pass Snapshot regression: PASS (7 combinations, one worker, rollback, fallback, reuse, stale dependencies, atomic history, delete ACK)")
 
 
 def main():

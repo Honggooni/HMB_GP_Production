@@ -766,6 +766,10 @@ def hydration_probe() -> tuple[
     }
     probe = object.__new__(target.HMBSeedanceGeneration)
     probe._hmb_hydration_values = state
+    # This fixture bypasses the normal generator constructor.
+    probe._hmb_kling_source_seen = False
+    probe._hmb_kling_audio_restore_pending = False
+    probe._hmb_model_initial_setup_seen = False
     probe._hmb_retired_model_migration_pending = False
     probe._hmb_model_migration_active = False
     probe._hmb_node_deleted = False
@@ -2070,10 +2074,25 @@ for language, frames, cue in ((None, "원본 프레임", "평면 2D"), ("", "원
         assert params["prompt"] == selected["prompt"] == authored_prompt
         assert sent.startswith(authored_prompt) and sent.count(cue) == 1
         hold = "explicit mouth hold" if language == "en" else "입 고정 구간"
-        resume = "Otherwise follow" if language == "en" else "나머지 구간"
+        resume = "Otherwise honor assigned silence" if language == "en" else "그 밖에는 무발화"
         assert sent.count(hold) == sent.count(resume) == 1 and sent.index(hold) < sent.index(resume)
         assert f"{pair} Red {frames} 0–3, 10–12)" in sent
         assert sent.count("@image") == sent.count("@video") == 1 and "Blue" not in sent
+        if language == "en":
+            assert "unlined edges unlined" in sent and "thin outline" not in sent
+            assert "explicit shot edits to shape, color and linework first" in sent and "performance edits" in sent
+            assert "If the performance opens the mouth wide" in sent
+            assert "one flat 2D texture" in sent and "low angles" in sent and "assigned silence" in sent
+        else:
+            assert "선 없는 경계" in sent and "얇은 윤곽선" not in sent
+            assert "명시한 수정을 우선" in sent and "연기 수정 지시" in sent and "원래 연기" not in sent
+            assert "연기 중 입이 크게 벌어지는 순간" in sent
+            assert "평면 2D 텍스처 한 장" in sent and "저각" in sent and "무발화" in sent
+        other = mouth_node._surface_2d_direction(record, dict(selected, project_id="Katuri8"))
+        assert ("thin outline" if language == "en" else "얇은 윤곽선") in other
+        assert mouth_node._compose_shot_render_prompt(dict(selected, _hmb_generation_mode="only")) == authored_prompt
+        for suspended in (dict(resume_generation_id="existing"), dict(draft_action=target.DRAFT_ACTION_FINAL)):
+            assert mouth_node._compose_shot_render_prompt(dict(selected, **suspended)) == authored_prompt
 
 # An explicitly omitted Analysis-only audio source allows text-only input.
 # An ordinary empty 2.5 reference task still requires reference media.

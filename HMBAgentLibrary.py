@@ -1568,6 +1568,72 @@ def _agent_generator_model(settings: dict, generator: Any) -> str:
     return model
 
 
+def _shot_boundary_references(job: dict) -> list[str]:
+    """Index explicit boundary roles in this shot only, never look up another shot."""
+    videos = job.get("videos")
+    if not isinstance(videos, list):
+        return []
+    roles = {
+        "앞컷끝": "previous exit",
+        "앞샷끝": "previous exit",
+        "이전컷끝": "previous exit",
+        "이전샷끝": "previous exit",
+        "다음컷시작": "following entry",
+        "다음샷시작": "following entry",
+        "뒤컷시작": "following entry",
+        "previousshotexit": "previous exit",
+        "nextshotentry": "following entry",
+    }
+    slots = [v.get("video") for v in videos if isinstance(v, dict)]
+    result = []
+    for video in videos:
+        if not isinstance(video, dict) or (
+            video.get("video_main_type"), video.get("video_sub_type"), video.get("control_role")
+        ) != ("Custom / Context", "Custom", "Custom Role"):
+            continue
+        token, label = video.get("video"), video.get("custom_control_role")
+        if (not isinstance(token, str) or not re.fullmatch(r"@video[1-9][0-9]*", token)
+                or slots.count(token) != 1 or not isinstance(label, str)):
+            continue
+        # A role label may stand alone or precede a delimited scope note. Leave
+        # free prose (including negated instructions) to the authored text.
+        head = re.split(r"[:：.\n|]", label, maxsplit=1)[0]
+        key = re.sub(r"\s+", "", head).casefold().removesuffix("상태")
+        if key in roles:
+            result.append(f"{token} = {roles[key]}")
+    return result
+
+
+def _shot_primary_previews(job: dict) -> list[str]:
+    """A saved role alone is not a source in a connected Shot."""
+    links = job.get("connections")
+    videos = job.get("videos")
+    if not isinstance(links, dict) or links.get("picker") is not True or not isinstance(videos, list):
+        return []
+    slots = [row.get("video") for row in videos if isinstance(row, dict)]
+    result = []
+    for row in videos:
+        if not isinstance(row, dict):
+            continue
+        if row.get("picker_selection_pending") is True:
+            continue
+        identity = row.get("identity")
+        if not isinstance(identity, dict):
+            continue
+        uid = identity.get("video_uid") or identity.get("source_uid")
+        if not isinstance(uid, str) or not uid.strip():
+            continue
+        token = row.get("video")
+        if (isinstance(token, str) and re.fullmatch(r"@video[1-9][0-9]*", token)
+                and slots.count(token) == 1
+                and row.get("video_main_type") in ("Maya Preview / Playblast", "Blender Preview / Render")
+                and row.get("video_sub_type") == "Original Preview"
+                and row.get("control_role") == "Primary Unified Shot Control"
+                and row.get("source_type") == "Unified Shot-Control Video"):
+            result.append(token)
+    return result
+
+
 def _with_shot_field_sources(prompt: str, machine: str, *, generator_model: str = "") -> str:
     """Describe the five source choices for this verified shot without editing its paired data."""
     job, fields = _paired_prompt_directions(machine)
@@ -1622,7 +1688,79 @@ def _with_shot_field_sources(prompt: str, machine: str, *, generator_model: str 
                               "only the supplied speaker and timing in prose and omit unsupported audio-slot tokens "
                               "and claims of hearing the track.")
         lines[-1] += " Delivery-mix-only audio, music and sound effects do not direct mouth animation."
+    if any(isinstance(value, str) and _SW_DESELECTED_ADDRESS.search(value)
+           for key, value in fields.items() if key != "PRESERVED_TEXT"):
+        lines.append(
+            "A deselected source label is an editor-only locator. Rephrase the usable direction without the "
+            "obsolete address. Keep other assignments and exact literal content. Never reuse the old number."
+        )
+    previews = _shot_primary_previews(job)
+    if previews:
+        lines.append(
+            "Original Preview assignments in this Shot: " + ", ".join(previews)
+            + ". For each primary actually delivered, open the generation direction by asking the Generator "
+            "to look at the corresponding frames of that video by token and finish the same moving shot. "
+            "Keep unchanged acting and camera matched independently frame by frame, with the original edit. "
+            "Apply assigned designs to the moving subjects at those moments. Respect explicit changes, "
+            "supported anatomy, assigned spans and source priority. Do not invent details, resolve a tie by "
+            "list order or treat pending or withheld clips as attached."
+        )
+    elif isinstance(job.get("videos"), list) and any(
+        isinstance(row, dict) and row.get("video_sub_type") == "Original Preview"
+        for row in job["videos"]
+    ):
+        lines.append(
+            "The saved Original Preview role has no confirmed primary binding here. Keep the artist's "
+            "directions, but omit unbound video addresses and claims of a supplied moving original."
+        )
+    boundaries = _shot_boundary_references(job)
+    if boundaries:
+        lines.append("Boundary roles in this job only: " + ", ".join(boundaries)
+                     + ". Use each custom_control_role only within its stated scope. "
+                     "These labels do not establish delivery, inspection, timing or shot order.")
     return str(prompt) + "\n\n" + "\n".join(lines)
+
+
+_SW_DESELECTED_ADDRESS = re.compile(r"\[deselected (?:image|video) source #[1-9][0-9]*\]")
+_SW_PROTECTED_LINE = re.compile(
+    r"^[ \t]*\[(?:Proper Noun|Dialogue|Lip-sync (?:Transcript|Speech)|Lyrics|Chant|On-screen Text)\][^\r\n]*"
+    r"|\{\{[^{}\r\n]*\}\}|\x60[^\x60\r\n]*\x60", re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _sw_omit_editor_addresses(output: str, machine: str) -> str:
+    """Remove only editor addresses traceable to this Shot, without reusing a slot."""
+    if "[deselected " not in output or not isinstance(machine, str):
+        return output
+    job, fields = _paired_prompt_directions(machine)
+    if not job:
+        return output
+    markers = set()
+    protected = set()
+    for key, text in fields.items():
+        if not isinstance(text, str):
+            continue
+        if key == "PRESERVED_TEXT":
+            protected.update(_SW_DESELECTED_ADDRESS.findall(text))
+        elif key in ("PROJECT_STYLE_LOOK", "SCENE_CONTEXT", "EMOTION_INTENT", "VIDEO_VFX"):
+            for index, part in enumerate(_hmb._PROMPT_LITERAL_SPANS.split(text)):
+                if index % 2:
+                    protected.update(_SW_DESELECTED_ADDRESS.findall(part))
+                else:
+                    for literal in _SW_PROTECTED_LINE.finditer(part):
+                        protected.update(_SW_DESELECTED_ADDRESS.findall(literal.group()))
+                    markers.update(_SW_DESELECTED_ADDRESS.findall(part))
+    markers.difference_update(protected)
+    if not markers:
+        return output
+    spans = [m.span() for regex in (_hmb._PROMPT_LITERAL_SPANS, _SW_PROTECTED_LINE)
+             for m in regex.finditer(output)]
+    def omit(match):
+        if match.group() not in markers or any(a <= match.start() < b for a, b in spans):
+            return match.group()
+        return ""
+    cleaned = _SW_DESELECTED_ADDRESS.sub(omit, output)
+    return cleaned if cleaned.strip() else output
 
 
 def _sw_text_only_fields(machine: str, media: dict) -> dict:
@@ -7615,8 +7753,11 @@ class HMBAgentLibrary(_BaseAgent):
                 policy_fragments += _exact_policy_fragments("", "", project_rules, shot_rules)
                 documents += (*project_rules, *shot_rules)
             public_fragments = policy_fragments
+            linked_machine = ""
             if (getattr(self, "_hmb_execution_project_id", "") == "superwings12"
                     and getattr(self, "_hmb_policy_identity", {}).get("project_id") == "superwings12"):
+                if getattr(self, "_hmb_shot_context", None):
+                    linked_machine = getattr(self, "_hmb_runtime_prompt", "")
                 sentences = _sw_policy_sentences(documents)
                 authored = _paired_screen_text_lines(getattr(self, "_hmb_runtime_prompt", ""))
                 public_fragments += tuple(sentences.difference(authored))
@@ -7633,6 +7774,11 @@ class HMBAgentLibrary(_BaseAgent):
                     sanitized,
                     public_fragments if key == "output" and isinstance(sanitized, str) else policy_fragments,
                 )
+                if key == "output" and linked_machine and isinstance(current, str) and "[deselected " in current:
+                    sanitized = _sw_omit_editor_addresses(current, linked_machine)
+                    if sanitized != current:
+                        leak_detected |= _contains_public_output_state_leak(sanitized)
+                        policy_leak_detected |= _contains_exact_policy_text(sanitized, public_fragments)
                 if key == "output":
                     # Authenticated policy instructions may be rendered in any
                     # natural language or wording. Only direct native state and
@@ -7852,7 +7998,7 @@ class HMBAgentLibrary(_BaseAgent):
             # limits. Agent adds the authenticated hidden policy and must not
             # reject, clip, renumber, reinterpret, or delete image/video/FX
             # selections before the model sees them. A private model-bound
-            # instruction fixes the final generator document language to English;
+            # instruction selects the final generator document language;
             # it does not translate or mutate the paired source snapshot itself.
             source_contract_stage = "opaque_prompt"
             self._hmb_runtime_prompt = str(machine_prompt)

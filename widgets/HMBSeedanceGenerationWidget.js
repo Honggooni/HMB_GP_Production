@@ -729,6 +729,59 @@ function optionLabel(item) {
   return `${String(item.number).padStart(2, "0")} · ${item.name}`;
 }
 
+function hmbSeedanceDisplayTitle(state) {
+  if (hmbSeedanceShotWaiting(state)) return hmbSeedanceModeLabel(state);
+  return state.shot.shot_uuid ? optionLabel(state.shot) : text(state.production_shot_code, 160) || "Only";
+}
+
+// The editor mounts the zoom label on demand and portals its editable name into
+// the header. Only decorate the visible row's generated names. Keep React's text
+// nodes, rename input, actual node name and all connection IDs intact.
+function hmbSeedanceWatchTitles(container, state) {
+  const node = container.closest?.("[data-stack-row]")?.closest?.(".react-flow__node");
+  const frame = node?.querySelector?.(":scope > div.flex.flex-col.h-full.text-sm");
+  const identity = container.querySelector?.("[data-hmb-native-identity]");
+  const Observer = node?.ownerDocument?.defaultView?.MutationObserver;
+  if (!Observer || !frame || !identity) return;
+  let title = hmbSeedanceDisplayTitle(state);
+  const labels = new Map();
+  const sync = () => {
+    const zoom = frame.querySelector(":scope > div.absolute.select-none.font-bold.z-50.left-0.max-w-full.truncate");
+    const name = identity.querySelector("span.min-w-0.max-w-xs.truncate.select-none");
+    for (const [part, previous] of labels) {
+      if (part === zoom?.firstChild || part === name?.firstChild) continue;
+      if (part.data === previous.title) part.data = previous.original;
+      labels.delete(part);
+    }
+    for (const element of [zoom, name]) {
+      const part = element?.firstChild;
+      if (part?.nodeType !== 3 || part.nextSibling || element.isContentEditable) continue;
+      const previous = labels.get(part);
+      const original = previous?.title === part.data ? previous.original : part.data;
+      if (!/^HMB\s*(?:Video|Seedance)\s*Generation(?:_\d+)?$/i.test(original)) {
+        labels.delete(part);
+        continue;
+      }
+      labels.set(part, { original, title });
+      if (part.data !== title) part.data = title;
+    }
+  };
+  const observer = new Observer(sync);
+  observer.observe(frame, { childList: true });
+  observer.observe(identity, { childList: true, subtree: true, characterData: true });
+  sync();
+  return {
+    update(next) { title = hmbSeedanceDisplayTitle(next); sync(); },
+    cleanup() {
+      observer.disconnect();
+      for (const [part, previous] of labels) {
+        if (part.data === previous.title) part.data = previous.original;
+      }
+      labels.clear();
+    },
+  };
+}
+
 function optionMarkup(state) {
   const currentKey = hmbSeedanceShotKey(state);
   return hmbSeedanceShotOptions(state).map((item) => {
@@ -919,7 +972,8 @@ function hmbSeedanceOnlyShotDialog(trigger, request, current, {initialProject = 
       if (active()) {
         if (!keep) { tasks = []; shots = []; }
         setElementText(status, "");
-        setElementText(error, failure.message || "CGT 목록을 불러오지 못했습니다.");
+        error.title = failure.message || "";
+        setElementText(error, galleryFailureMessage(failure.message, "CGT 목록을 불러오지 못했습니다."));
       }
     } finally {
       if (active()) { busy = false; render(); }
@@ -942,7 +996,10 @@ function hmbSeedanceOnlyShotDialog(trigger, request, current, {initialProject = 
       }
       if (dialog.open) dialog.close();
     } catch (failure) {
-      if (active()) setElementText(error, failure.message || "샷 선택을 적용하지 못했습니다.");
+      if (active()) {
+        error.title = failure.message || "";
+        setElementText(error, galleryFailureMessage(failure.message, "샷 선택을 적용하지 못했습니다."));
+      }
     } finally {
       if (active()) { busy = committing = false; render(); }
     }
@@ -1375,7 +1432,7 @@ function render(state) {
     <div class="hmb-seedance-shot nodrag" data-shot-number="${number}" data-bound-shot="${Boolean(state.shot.shot_uuid)}" data-locked-shot="${hmbSeedanceShotLocked(state)}">
       <div class="hmb-seedance-shot__row group">
         <div class="hmb-seedance-shot__mark" aria-hidden="true">SD</div>
-        <div class="hmb-seedance-shot__title">HMB Video Generation</div>
+        <div class="hmb-seedance-shot__title">${escapeHtml(hmbSeedanceDisplayTitle(state))}</div>
         <div class="hmb-seedance-shot__native-identity" data-hmb-native-identity></div>
         <div class="hmb-seedance-shot__native-actions nodrag" data-hmb-native-actions></div>
         <span class="hmb-seedance-shot__status" role="status" aria-live="polite" aria-atomic="true"></span>
@@ -1389,6 +1446,54 @@ function render(state) {
         <select class="hmb-seedance-shot__select nodrag" aria-label="Shot" title="${hmbSeedanceShotComplete(state) ? "렌더 완료" : ""}"${hmbSeedanceShotLocked(state) ? " disabled" : ""}>${optionMarkup(state)}</select>
       </div>
     </div>`;
+}
+
+// The native footer owns its ports, tooltips and scroll hints. Only style the
+// visible ghost row, leaving the host's individual hidden handles in place.
+function decorateSeedanceFooter(container) {
+  // The editor also mounts a measurement copy outside the live row.
+  const node = container.closest?.("[data-stack-row]")?.closest?.(".react-flow__node");
+  const Observer = node?.ownerDocument?.defaultView?.MutationObserver;
+  if (!Observer) return () => {};
+  const style = node.ownerDocument.createElement("style");
+  style.textContent = `
+    [data-hmb-seedance-footer]{background:#10121a;border-color:#292d39}
+    [data-hmb-seedance-footer]>div:first-child{height:36px}
+    [data-hmb-seedance-footer] .h-px{background:#313542}
+    [data-hmb-seedance-footer] [data-hmb-footer-counts]{font-size:0;color:#a6aec0}
+    [data-hmb-seedance-footer] [data-hmb-footer-counts]::after{content:attr(data-hmb-footer-counts);font:500 13px/20px "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif}
+    [data-hmb-seedance-footer]:hover [data-hmb-footer-counts]{color:#e3e8f3}
+  `;
+  container.append(style);
+  let footer;
+  const clear = () => {
+    footer?.removeAttribute("data-hmb-seedance-footer");
+    footer?.querySelectorAll("[data-hmb-footer-counts]").forEach(label => label.removeAttribute("data-hmb-footer-counts"));
+  };
+  const sync = records => {
+    if (footer && !node.contains(footer)) {
+      clear();
+      footer = null;
+    }
+    if (!footer) {
+      if (records && !records.some(record => Array.from(record.addedNodes).some(
+        el => el.matches?.("[data-node-footer]") || el.querySelector?.("[data-node-footer]"),
+      ))) return;
+      footer = node.querySelector("[data-node-footer]");
+      if (!footer) return;
+      footer.setAttribute("data-hmb-seedance-footer", "");
+    } else if (!records.some(record => footer.contains(record.target))) return;
+    for (const label of footer.querySelectorAll("label > span.truncate")) {
+      if (label.closest("[data-handle-param]")) continue;
+      const counts = /^Collapsed \((\d+)\) \| Hidden & Connected \((\d+)\)(.*)$/.exec(label.textContent);
+      if (counts) label.setAttribute("data-hmb-footer-counts", "접힘 " + counts[1] + " · 숨은 연결 " + counts[2] + counts[3]);
+      else label.removeAttribute("data-hmb-footer-counts");
+    }
+  };
+  const observer = new Observer(sync);
+  observer.observe(node, {subtree:true, childList:true, characterData:true});
+  sync();
+  return () => { observer.disconnect(); clear(); style.remove(); };
 }
 
 function compactHost(container) {
@@ -1987,6 +2092,9 @@ function hmbSeedanceMakeCommandContainerInert(container) {
     const style = documentRef.createElement("style");
     style.id = "hmb-seedance-carrier-layout-style";
     style.textContent = `
+      /* The host treats a zero-height measurement as an unknown 40px row.
+         Measure only the invisible copies at 1px. Live transports stay at 0. */
+      .absolute.pointer-events-none > div:has(> [data-parameter-name][data-hmb-seedance-hidden-carrier="true"]){min-height:1px!important}
       [data-hmb-seedance-hidden-carrier="true"]{height:0!important;min-height:0!important;max-height:0!important;flex:0 0 0!important;margin:0!important;padding:0!important;border:0!important;overflow:hidden!important;opacity:0!important;pointer-events:none!important}
       [data-hmb-seedance-carrier-slot="true"]{position:absolute!important;height:0!important;min-height:0!important;max-height:0!important;flex:0 0 0!important;margin:0!important;padding:0!important;border:0!important;overflow:hidden!important;opacity:0!important;pointer-events:none!important}
     `;
@@ -3138,14 +3246,48 @@ function syncPreviewElapsedClock(container, element, state, generation, presenta
   clock.paint();
 }
 
+// The header and gallery can be loaded by different WidgetLoader modules.
+// Keep recovery on the actual header, including its command bridge and watchdog.
+// A hidden measurement copy must never take over a visible node's commands.
+function syncGalleryPreview(container, generation = null, draft = null) {
+  const header = container.querySelector?.(".hmb-seedance-shot");
+  const node = hmbSeedanceNodeRoot(container) || container.__hmbSeedanceGalleryNode;
+  const win = node?.ownerDocument?.defaultView;
+  if (!win?.Event || !node?.dispatchEvent) return;
+  const pending = generation && previewActionPending(container, generation);
+  const presentation = generation && hmbSeedancePreviewPresentation(generation, {visibleVideo:true});
+  const retry = presentation?.action === "refresh_existing" && generation.job_id;
+  if (generation && !retry) delete container.__hmbSeedancePreviewActionError;
+  if (!generation || (!retry && !generation.publication && presentation.tone === "neutral")) {
+    if (!container.__hmbSeedanceGalleryNode) return;
+    delete container.__hmbSeedanceGalleryNode;
+    if (header) delete header.__hmbGalleryPreview;
+  } else if (header) {
+    container.__hmbSeedanceGalleryNode = node;
+    const saving = Boolean(generation.save_failure);
+    header.__hmbGalleryPreview = {
+      phase: generation.phase, publication: generation.publication?.stage,
+      detail: (retry && text(container.__hmbSeedancePreviewActionError, 240)) || presentation.detail,
+      saving, pending,
+      label: saving ? (pending ? "저장 재시도 요청 중…" : "기존 결과 저장 재시도")
+        : (pending ? "기존 작업 확인 중…" : "기존 작업 결과 확인"),
+      disabled: Boolean(pending || draft?.busy || container.__hmbSeedanceDraftPending),
+      retrieve: retry ? container.__hmbSeedancePreviewOnRetrieve : null,
+    };
+  }
+  node.dispatchEvent(new win.Event("hmb-gallery-preview"));
+}
+
 export function hmbSeedanceSyncPreviewOverlay(container, state, onRetrieve = null) {
   if (!container || container.__hmbSeedancePreviewDisposed) return false;
   container.__hmbSeedancePreviewOnRetrieve = typeof onRetrieve === "function"
     ? onRetrieve : () => hmbSeedanceRequestExistingResult(container);
   const generation = hmbSeedanceGenerationPreview(state?.generation);
   const region = hmbSeedanceFindPreviewRegion(container);
+  syncGalleryPreview(container, region ? null : generation, state?.draft);
   if (!region) {
     stopPreviewElapsedClock(container);
+    removePreviewVideoListeners(container);
     return false;
   }
   const previousRegion = container.__hmbSeedancePreviewRegion;
@@ -3372,6 +3514,7 @@ function installPreviewObserver(container) {
 export function hmbSeedanceCleanupPreviewOverlay(container) {
   if (!container) return false;
   container.__hmbSeedancePreviewDisposed = true;
+  syncGalleryPreview(container);
   stopPreviewElapsedClock(container);
   clearDraftRequest(container);
   clearTimeout(container.__hmbSeedanceDraftRetryTimer);
@@ -3439,6 +3582,8 @@ function refresh(container, props) {
   if (!root) return false;
   compactHost(container);
   const state = hmbSeedanceShotState(props);
+  setElementText(root.querySelector?.(".hmb-seedance-shot__title"), hmbSeedanceDisplayTitle(state));
+  container.__hmbSeedanceTitles?.update(state);
   const number = hmbSeedancePaletteShotNumber(state);
   const theme = SHOT_THEME[number];
   setElementData(root, {
@@ -3586,6 +3731,1254 @@ function hmbSeedanceResolveShotEcho(container, incomingProps) {
   };
 }
 
+const HMB_SEEDANCE_GALLERY_SCHEMA = "hmb-seedance-gallery-v1";
+const HMB_SEEDANCE_GALLERY_ACTION = "hmb-seedance-gallery-action-v1";
+const galleryToken = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+
+// Both WidgetLoader's hidden measurement copy and the painted row need the
+// same size. Do not measure a descendant of the clipped 40px carrier, or
+// derive layout from zoomed React Flow screen coordinates.
+function galleryLayout(container) {
+  const style = container.style;
+  const original = new Map();
+  const own = (key, value) => {
+    if (!original.has(key)) original.set(key, {
+      value:style.getPropertyValue(key), priority:style.getPropertyPriority(key)
+    });
+    original.get(key).owned = value;
+    if (style.getPropertyValue(key) !== value || style.getPropertyPriority(key) !== "important")
+      style.setProperty(key, value, "important");
+  };
+  const apply = () => {
+    // Griptape owns height and flex-basis when it expands the actual row.
+    own("min-height", "216px"); own("flex-shrink", "0"); own("box-sizing", "border-box");
+  };
+  apply();
+  return { apply, restore() {
+    for (const [key, { owned, value, priority }] of original) {
+      if (style.getPropertyValue(key) !== owned || style.getPropertyPriority(key) !== "important") continue;
+      if (value) style.setProperty(key, value, priority);
+      else style.removeProperty(key);
+    }
+  }};
+}
+
+const HMB_GALLERY_PHASES = new Map([
+  ["preparing", ["입력 준비", "준비"]], ["source_preparing", ["소스 준비", "준비"]],
+  ["submitting", ["접수 중", "준비"]], ["queued", ["대기 중", "대기"]],
+  ["running", ["생성 중", "생성"]], ["retrieving", ["결과 확인 중", "저장"]],
+  ["downloading", ["내려받는 중", "저장"]], ["verifying", ["저장 확인 중", "저장"]],
+  ["submission_unknown", ["접수 확인 필요", "확인"]], ["timed_out", ["응답 시간 초과", "확인"]],
+  ["cancelled_locally", ["로컬 대기 중단", "확인"]], ["failed", ["생성 실패", "실패"]],
+]);
+
+// Older nodes can forward raw transport or decoder errors to this widget.
+// Only localize failure text. Report targets and confirmation data stay exact.
+function galleryFailureMessage(message, fallback) {
+  if (!message) return fallback;
+  if (/[가-힣]/.test(message)) return message;
+  if (/permission denied|access denied|forbidden|\b403\b/i.test(message))
+    return "접근 권한이 없습니다. 현재 계정과 파일 권한을 확인하세요.";
+  if (/timeout|timed out|did not respond|network error|failed to fetch/i.test(message))
+    return "서버 응답을 받지 못했습니다. 다시 요청하기 전에 기존 작업 상태를 확인하세요.";
+  if (/no such file|file not found|missing file/i.test(message))
+    return "저장된 영상 파일을 찾지 못했습니다. 원본 경로를 확인하세요.";
+  return fallback;
+}
+
+function hmbSeedanceGalleryUrl(value, thumbnail = false) {
+  if (typeof value !== "string" || !value || value.length > 16384 || /[\u0000-\u001f\u007f]/.test(value)) return "";
+  try {
+    const url = new URL(value);
+    const file = url.protocol === "file:" && !url.hostname;
+    const loopback = ["http:", "https:"].includes(url.protocol)
+      && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if ((!file && !loopback) || url.username || url.password || url.hash) return "";
+    const path = decodeURIComponent(url.pathname);
+    if (!thumbnail && loopback && !/(?:^|\/)(?:external|workspace)\//.test(path)) return "";
+    if (thumbnail ? !/\.(?:png|jpe?g|webp)$/i.test(path) : !/\.(?:mp4|mov|webm|m4v|mkv|avi)$/i.test(path)) return "";
+    return url.href;
+  } catch { return ""; }
+}
+
+// Same 24px review star as the web cards. Inline geometry needs no external
+// image, mask URL or icon font in the embedded editor.
+const HMB_GALLERY_STAR = `<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+  <path d="M12 2.8 14.8 8.9 21.5 9.7 16.6 14.4 17.8 21.1 12 17.9 6.2 21.1 7.4 14.4 2.5 9.7 9.2 8.9Z" stroke="currentColor" stroke-linejoin="round"/>
+</svg>`;
+const HMB_GALLERY_MARKUP = `<style>
+  .hmb-video-gallery,.hmb-video-gallery *{box-sizing:border-box}
+  .hmb-video-gallery{width:100%;height:100%;min-width:0;min-height:0;container-type:inline-size;padding:10px;display:grid;grid-template-rows:26px minmax(0,1fr);gap:7px;color:#e6edf7;border:1px solid #754363;border-radius:9px;background:linear-gradient(150deg,#1d1727,#0c1220 65%);font:400 13px/1.35 "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif;font-synthesis:none}
+  .hmb-video-gallery [hidden]{display:none!important}
+  .hmb-video-gallery button{padding:0;cursor:pointer;font:inherit;color:inherit;border:1px solid #52617a;border-radius:6px;background:#182338}
+  .hmb-video-gallery button:focus-visible{outline:2px solid #f9a8d4;outline-offset:1px}
+  .hmb-video-gallery button:hover:not(:disabled){border-color:#f9a8d4}
+  .hmb-video-gallery button:disabled{opacity:.55;cursor:default}
+  .hmb-video-gallery header,.hmb-video-gallery footer{display:flex;align-items:center;gap:8px;min-width:0}
+  .hmb-video-gallery strong,.hmb-video-gallery small,.hmb-video-gallery [role=status]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hmb-video-gallery [role=status]{margin-left:auto;color:#f4c3da;font-size:12px}
+  .hmb-video-gallery [data-gallery-count]{font-weight:700;font-variant-numeric:tabular-nums;color:#f9a8d4}
+  .hmb-video-gallery>header{padding:0 3px}
+  /* The live output row is the top of the player. Leave its measured label
+     in layout and let React Flow own every pixel of the actual cable socket. */
+  [data-stack-row]:has(>[data-parameter-name="VIDEO_OUT"]>.hmb-gallery-output-bar){
+    background:#1d1727;border-radius:9px 9px 0 0;
+    box-shadow:inset 0 1px #754363,inset 1px 0 #754363,inset -1px 0 #754363,0 9px 0 -1px #1d1727,0 8px #754363}
+  [data-stack-row]:has(>[data-parameter-name="HMB_SEEDANCE_GALLERY"] .hmb-video-gallery[data-gallery-docked]){
+    border-radius:0 0 9px 9px;background:linear-gradient(180deg,#1d1727,#0c1220 68%);
+    box-shadow:inset 1px 0 #754363,inset -1px 0 #754363,inset 0 -1px #754363}
+  .hmb-video-gallery[data-gallery-docked]{grid-template-rows:minmax(0,1fr);gap:0;background:none;border-color:transparent;padding-top:2px}
+  [data-parameter-name="VIDEO_OUT"]:has(>.hmb-gallery-output-bar){position:relative}
+  [data-parameter-name="VIDEO_OUT"]:has(>.hmb-gallery-output-bar)>.flex-grow{visibility:hidden}
+  .hmb-gallery-output-bar{position:absolute;inset:0 30px 0 2px;display:flex;align-items:center;pointer-events:none;container-type:inline-size;font:400 13px/1.35 "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif;color:#e6edf7}
+  .hmb-gallery-output-bar header{display:flex;align-items:center;min-width:0;width:100%;gap:8px;white-space:nowrap}
+  .hmb-gallery-output-bar [data-gallery-shift]{display:none}
+  .hmb-gallery-output-bar [role=status]{margin-left:auto;overflow:hidden;text-overflow:ellipsis;color:#f4c3da;font-size:12px}
+  .hmb-gallery-output-bar [data-gallery-count]{font-weight:700;color:#f9a8d4}
+  .hmb-gallery-output-bar button{pointer-events:auto;cursor:pointer;font:inherit;color:inherit;border:1px solid #52617a;border-radius:6px}
+  .hmb-gallery-output-bar button:is(:hover,:focus-visible){border-color:#f9a8d4}
+  @container (max-width:240px){.hmb-gallery-output-bar [data-gallery-count]{display:none}}
+  @container (max-width:160px){.hmb-gallery-output-bar strong{display:none}}
+  .hmb-video-gallery>header strong,.hmb-video-gallery [data-gallery-count]{flex:none}
+  .hmb-video-gallery [data-gallery-count]{white-space:nowrap}
+  .hmb-video-gallery [data-gallery-shift]{width:26px;height:26px;flex:none;font-size:19px;line-height:1}
+  .hmb-video-gallery [data-gallery-track]{display:flex;align-items:stretch;min-height:0;min-width:0;gap:8px}
+  .hmb-video-gallery [data-gallery-rail]{min-width:0;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-content:start;gap:7px;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;padding:3px 4px;scrollbar-width:thin;scrollbar-color:#825975 transparent}
+  .hmb-video-gallery [data-gallery-empty]{flex:1;min-width:0;display:grid;gap:6px;justify-items:center;align-content:center;text-align:center;border:1px dashed #45435e;border-radius:7px;padding:8px;color:#b8c4d7;word-break:keep-all}
+  .hmb-video-gallery [data-gallery-empty] b{color:#e9dfeb;font-size:14px}
+  .hmb-video-gallery [data-gallery-activity]{--tone:#70e2ce;display:flex;min-width:0;flex:0 0 clamp(176px,23cqi,234px);max-width:47%;max-height:230px;align-self:stretch;flex-direction:column;justify-content:center;gap:9px;margin:3px 0 5px;padding:12px;border:1px solid color-mix(in srgb,var(--tone) 55%,#172238);border-radius:7px;background:linear-gradient(145deg,color-mix(in srgb,var(--tone) 14%,#111724),#0e1524)}
+  .hmb-video-gallery [data-gallery-activity][data-kind="대기"],.hmb-video-gallery [data-gallery-activity][data-kind="확인"]{--tone:#ffcb86}
+  .hmb-video-gallery [data-gallery-activity][data-kind="실패"]{--tone:#ff96a7}
+  .hmb-video-gallery [data-gallery-activity]>div{display:flex;gap:5px;flex-wrap:wrap;justify-content:space-between;color:var(--tone);align-items:center}
+  .hmb-video-gallery [data-activity-clock]{font-variant-numeric:tabular-nums;font-size:12px}
+  .hmb-video-gallery [data-gallery-activity] small{color:#c5cfe1;font-size:12px}
+  .hmb-video-gallery [data-gallery-activity]>[data-activity-steps]{display:grid;gap:3px;grid-template-columns:repeat(4,minmax(0,1fr));font-size:11px;text-align:center;color:#9facc1}
+  .hmb-video-gallery [data-activity-steps] span{border-top:3px solid #364259;padding-top:4px}
+  .hmb-video-gallery [data-activity-steps] [aria-current]{color:var(--tone);font-weight:700;border-color:var(--tone)}
+  .hmb-video-gallery [data-activity-note]{color:var(--tone);font-size:12px;word-break:keep-all}
+  .hmb-video-gallery [data-gallery-activity]:has([data-gallery-retrieve]){gap:4px;padding:7px}
+  .hmb-video-gallery [data-activity-note]:not([hidden]){min-height:0;overflow:auto;overflow-wrap:anywhere;scrollbar-width:thin}
+  .hmb-video-gallery [data-gallery-retrieve]{flex:none;padding:4px;border-color:var(--tone);color:var(--tone);font-size:12px}
+  .hmb-video-gallery>header [data-gallery-shift],.hmb-video-gallery>[data-gallery-track]>[data-gallery-rail]{display:none}
+  .hmb-video-gallery>[data-gallery-track]{position:relative;container-type:size}
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-player]{flex:1;display:grid;place-items:center;background:#050911;overflow:hidden;border-radius:7px}
+  .hmb-video-gallery>[data-gallery-track] video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;border-radius:7px}
+  .hmb-video-gallery>[data-gallery-track] [data-gallery-missing]{padding:8px;color:#c5cfe1;text-align:center}
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-activity]{flex:1;max-width:none;max-height:none;margin:0;align-items:center;text-align:center}
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-activity]>div{justify-content:center;gap:10px}
+  .hmb-video-gallery>[data-gallery-track] [data-activity-phase]{font-size:16px}
+  /* Keep the live readout centred in the player, independent of canvas zoom. */
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-activity]:has(>[data-activity-steps]:not([hidden])){gap:0;justify-content:space-between;padding:18cqb 15.5cqi;line-height:1.2}
+  .hmb-video-gallery>[data-gallery-track] [data-gallery-activity]:has(>[data-activity-steps]:not([hidden]))>div:first-child{gap:2cqi;flex-wrap:nowrap;white-space:nowrap;font-size:clamp(16px,min(4.8cqi,8cqb),48px)}
+  .hmb-video-gallery>[data-gallery-track] [data-gallery-activity]:has(>[data-activity-steps]:not([hidden])) [data-activity-phase]{font-size:1em}
+  .hmb-video-gallery>[data-gallery-track] [data-activity-clock]{font-size:.83em}
+  .hmb-video-gallery>[data-gallery-track] [data-gallery-activity]:has(>[data-activity-steps]:not([hidden])) [data-activity-shot]{font-size:clamp(13px,min(3.5cqi,6cqb),34px);text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+  .hmb-video-gallery>[data-gallery-track] [data-gallery-activity]:has(>[data-activity-steps]:not([hidden])) [data-activity-model]{font-size:clamp(12px,min(2.7cqi,5cqb),26px)}
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-activity]>[data-activity-steps]:not([hidden]){display:grid;width:100%;gap:1cqi;font-size:clamp(11px,min(2.35cqi,4.5cqb),22px)}
+  .hmb-video-gallery>[data-gallery-track] [data-activity-steps] span{border-top-width:clamp(2px,.8cqb,4px);padding-top:1.8cqb}
+  .hmb-video-gallery>[data-gallery-track] :is([data-activity-shot],[data-activity-model]){max-width:100%}
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-activity][data-publication]{position:absolute;left:6px;top:6px;z-index:1;padding:5px 9px;pointer-events:none}
+  .hmb-video-gallery>[data-gallery-track] [data-publication]>:not(:first-child){display:none}
+  .hmb-video-gallery>[data-gallery-track] [data-publication] [data-activity-phase]{font-size:12px}
+  .hmb-video-gallery>[data-gallery-track]>[data-gallery-activity][data-saved-wait]{position:absolute;z-index:1;top:5px;left:5px;padding:4px 7px;gap:6px;flex-direction:row;flex-wrap:wrap;max-width:calc(100% - 10px);pointer-events:none}
+  .hmb-video-gallery>[data-gallery-track] [data-saved-wait]>:not(:first-child):not([data-gallery-retrieve]),.hmb-video-gallery>[data-gallery-track] [data-saved-wait] [data-activity-clock]{display:none}
+  .hmb-video-gallery>[data-gallery-track] [data-saved-wait] [data-activity-phase]{font-size:12px}
+  .hmb-video-gallery>[data-gallery-track] [data-saved-wait] [data-gallery-retrieve]{pointer-events:auto;padding:3px 7px}
+  .hmb-video-gallery [data-gallery-sequence][aria-pressed=true]{border-color:#67dec6;color:#92f4df;background:#173c3b}
+  @container (max-width:440px){
+    .hmb-video-gallery [data-gallery-activity]{gap:6px;padding:7px}
+    .hmb-video-gallery [data-gallery-empty] span,.hmb-video-gallery [data-gallery-activity]>[data-activity-steps]{display:none}
+    .hmb-video-gallery [data-gallery-activity]:has(+ [data-gallery-empty]:not([hidden])){max-width:none;flex:1}
+    .hmb-video-gallery [data-gallery-activity]:not([hidden])+[data-gallery-empty]{display:none}
+  }
+  .hmb-video-gallery article{position:relative;flex:0 0 194px;min-width:0;display:grid;grid-template-rows:minmax(0,1fr) auto;gap:5px;padding:5px;background:#0a101d;border:1px solid #3c4358;border-radius:7px}
+  .hmb-video-gallery article:hover{border-color:#f9a8d4}
+  .hmb-video-gallery article[aria-current=true]{border-color:#58aaff;box-shadow:0 0 0 2px #58aaff}
+  .hmb-video-gallery [data-gallery-open]{position:relative;display:grid;place-items:center;min-height:0;border:0;background:#050911;overflow:hidden}
+  .hmb-video-gallery [data-gallery-open] img{position:absolute;width:100%;height:100%;object-fit:contain;inset:0}
+  .hmb-video-gallery [data-gallery-open] b{font-size:13px;line-height:1.4;word-break:keep-all;color:#c5cfe1}
+  .hmb-video-gallery [data-gallery-open]:has(b:not([hidden])) :is(img,span){display:none}
+  .hmb-video-gallery [data-gallery-player][data-unavailable] [data-gallery-missing],
+  .hmb-video-gallery [data-unavailable] [data-gallery-open] b{display:grid;justify-items:center;gap:7px;text-align:center;color:#ffb1bb;word-break:keep-all}
+  .hmb-video-gallery [data-gallery-player][data-unavailable] [data-gallery-missing]::before,
+  .hmb-video-gallery [data-unavailable] [data-gallery-open] b::before{content:"";width:24px;height:24px;border:2px solid currentColor;border-radius:50%;background:linear-gradient(45deg,transparent 46%,currentColor 47% 53%,transparent 54%)}
+  .hmb-video-gallery [data-gallery-inline-remove]{position:absolute;left:9px;top:9px;width:24px;height:24px;font-size:16px;line-height:1;color:#ffb1bb;background:#4a1523;border-color:#e86a79}
+  .hmb-video-gallery [data-gallery-star]{position:absolute;right:12px;top:12px;width:44px;height:44px;display:grid;place-items:center;border:1px solid #ffffffbf;border-radius:11px;background:#fbfbf7ed;color:#55614b;box-shadow:0 3px 12px #17231314}
+  .hmb-video-gallery [data-gallery-star] svg{pointer-events:none;display:block;fill:none;stroke-width:1.65}
+  .hmb-video-gallery [data-gallery-star]:hover:not(:disabled){background:white;border-color:#c3cbb4}
+  .hmb-video-gallery [data-gallery-star]:disabled{opacity:1;background:#dce1e7;color:#616a74;border-color:#b2bdca}
+  .hmb-video-gallery [data-gallery-star][aria-pressed=true]{opacity:1;background:#d6ee71;color:#52651c;border-color:#b5c86a}
+  .hmb-video-gallery [data-gallery-star][aria-pressed=true] svg{fill:currentColor;stroke-width:.65}
+  :root[data-theme="dark"] .hmb-video-gallery [data-gallery-star]{background:#1c271fed;color:#d5e0ca;border-color:#91a37b77}
+  :root[data-theme="dark"] .hmb-video-gallery [data-gallery-star]:hover:not(:disabled){background:#2e3c2f;border-color:#a3b37e}
+  :root[data-theme="dark"] .hmb-video-gallery [data-gallery-star]:disabled{background:#283141;color:#a8b6cb;border-color:#52617a}
+  :root[data-theme="dark"] .hmb-video-gallery [data-gallery-star][aria-pressed=true]{background:#c9df79;color:#2b391b;border-color:#dbe9a5}
+  .hmb-video-gallery dialog{position:fixed;inset:0;margin:auto;width:min(1080px,calc(100vw - 32px));max-width:none;max-height:calc(100dvh - 32px);overflow:auto;padding:16px;color:#e6edf7;border:1px solid #9c6087;border-radius:12px;background:#101827;box-shadow:0 16px 54px #000c}
+  .hmb-video-gallery dialog::backdrop{background:#02050cd9}
+  .hmb-video-gallery dialog header{justify-content:space-between;margin-bottom:12px}
+  .hmb-video-gallery dialog button{flex:none;padding:7px 12px}
+  .hmb-video-gallery dialog video{display:block;width:100%;max-height:calc(100dvh - 176px);object-fit:contain;background:#050911}
+  .hmb-video-gallery video[data-frame-armed]{cursor:grab}
+  .hmb-video-gallery dialog[data-frame-dragging]{display:block;opacity:0;pointer-events:none}
+  .hmb-video-gallery footer{justify-content:flex-end;flex-wrap:wrap;margin-top:12px}
+  .hmb-video-gallery [data-gallery-report]{width:min(480px,calc(100vw - 32px))}
+  .hmb-video-gallery [data-gallery-report] p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+  .hmb-video-gallery [data-gallery-submit]{background:#d6ee71;color:#243312;font-weight:700;border-color:#b5c86a}
+  /* Keep the first view centered. Only an explicit move or resize sets a
+     canvas-specific rectangle, which then takes precedence over these defaults. */
+  .hmb-video-gallery [data-gallery-board][open]{display:grid;grid-template-rows:auto minmax(0,1fr);
+    width:min(max(55.5vw,640px),calc(100vw - 32px));height:min(max(65dvh,400px),calc(100dvh - 32px));
+    overflow:hidden;visibility:visible;container-type:inline-size}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-track]{display:grid;grid-template-columns:clamp(182px,17%,360px) minmax(0,1fr);grid-template-rows:minmax(104px,min(18cqi,35%)) minmax(0,1fr);gap:10px}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-shift]{padding:0}
+  .hmb-video-gallery [data-gallery-idle]{display:none}
+  .hmb-video-gallery [data-gallery-board]>header{cursor:move;touch-action:none;user-select:none}
+  .hmb-video-gallery [data-gallery-resize]{position:absolute;z-index:3;touch-action:none}
+  .hmb-video-gallery [data-gallery-board] article{border:2px solid var(--gallery-accent,#707989)}
+  .hmb-video-gallery [data-gallery-board] article[aria-current=true]{box-shadow:0 0 0 2px #f4f7ff}
+  .hmb-video-gallery [data-gallery-board] article:hover{background:#2b3647}
+  .hmb-video-gallery [data-gallery-board] :is([data-gallery-activity],[data-gallery-idle]){grid-area:1/1;max-width:none;max-height:none;min-height:0;margin:0;padding:9px;gap:clamp(3px,1.4cqb,12px);overflow:auto;font-size:clamp(13px,1cqi,19px)}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-idle]{display:grid;align-content:center;border:1px solid #354454;border-radius:7px;background:linear-gradient(145deg,#192839,#101827);color:#acbccd;text-align:center}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-activity]:not([hidden])~[data-gallery-idle]{display:none}
+  .hmb-video-gallery [data-gallery-board] [data-activity-steps]{display:grid}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-rail]{grid-area:2/1}
+  .hmb-video-gallery [data-gallery-board] article{grid-template-rows:auto auto;padding:3px;gap:3px;align-self:start}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-open]{width:100%;aspect-ratio:16/9;padding:0}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-open] b{font-size:11px;line-height:1.1;gap:2px}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-open] b::before{width:15px;height:15px}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-empty],.hmb-video-gallery [data-gallery-viewer]{grid-area:1/2/3/3;min-width:0;min-height:0}
+  .hmb-video-gallery [data-gallery-viewer]{position:relative;display:flex;flex-direction:column;border:1px solid #465068;background:#0a101d;border-radius:8px;overflow:hidden}
+  .hmb-video-gallery [data-gallery-viewer] [data-gallery-player]{position:relative;display:grid;place-items:center;min-height:0;flex:1;overflow:hidden;background:#050911}
+  .hmb-video-gallery [data-gallery-viewer] video{position:absolute;inset:0;height:100%;max-height:none}
+  .hmb-video-gallery [data-gallery-viewer] [data-gallery-missing]{position:relative;padding:12px;max-width:95%;color:#c5cfe1;text-align:center}
+  .hmb-video-gallery [data-gallery-viewer] footer{gap:6px;margin:0;padding:7px}
+  .hmb-video-gallery [data-gallery-viewer] footer strong{margin-right:auto;flex:1;min-width:0}
+  .hmb-video-gallery [data-gallery-viewer] footer button{padding:4px 7px}
+  .hmb-video-gallery [data-gallery-reason]{margin:4px 8px 0;color:#b7c5d7;font-size:12px}
+  .hmb-video-gallery [data-gallery-viewer] :is([data-gallery-star],[data-gallery-remove]){position:absolute;top:12px;z-index:1;display:grid;place-items:center;border-radius:10px;padding:0;opacity:.78}
+  .hmb-video-gallery [data-gallery-viewer] [data-gallery-remove]{left:12px;color:#ffd1dc;background:#5c162b;border:1px solid #ee708b;width:36px;height:36px}
+  .hmb-video-gallery [data-gallery-viewer] [data-gallery-remove] svg{display:block;pointer-events:none}
+  .hmb-video-gallery [data-gallery-viewer] :is([data-gallery-star],[data-gallery-remove]):hover:not(:disabled){opacity:.94}
+  @container (max-height:490px){
+    .hmb-video-gallery [data-gallery-board] [data-gallery-activity]{padding:5px 7px;gap:3px;justify-content:safe center}
+  }
+  @container (max-width:620px){
+    .hmb-video-gallery [data-gallery-board] [data-gallery-track]{grid-template-columns:min(43%,172px) minmax(0,1fr);gap:6px}
+    .hmb-video-gallery [data-gallery-viewer] footer strong{flex-basis:100%}
+    .hmb-video-gallery [data-gallery-viewer] footer button{font-size:11px;padding:3px}
+  }
+  :is(.hmb-video-gallery,.hmb-gallery-output-bar) [data-gallery-expand]{flex:none;height:26px;padding:0 9px;font-size:12px;background:#39233b;border-color:#875275}
+  .hmb-video-gallery [data-gallery-board] [data-gallery-expand]{background:#753053;border-color:#f484b6}
+  .hmb-video-gallery dialog[open]{visibility:visible;pointer-events:auto}
+</style>
+<header><strong>생성 영상</strong><span role="status"></span><span data-gallery-count>로컬 0개</span>
+  <button type="button" data-gallery-shift="-1" aria-label="앞쪽 영상 보기" disabled>‹</button>
+  <button type="button" data-gallery-shift="1" aria-label="뒤쪽 영상 보기" disabled>›</button>
+  <button type="button" data-gallery-expand aria-haspopup="dialog">크게 보기</button>
+</header>
+<div data-gallery-track>
+  <aside data-gallery-activity hidden aria-label="현재 작업">
+    <div><b data-activity-phase aria-live="polite"></b><time data-activity-clock></time></div>
+    <strong data-activity-shot></strong><small data-activity-model></small>
+    <div data-activity-steps><span>준비</span><span>대기</span><span>생성</span><span>저장</span></div>
+    <span data-activity-note hidden></span>
+  </aside>
+  <div data-gallery-idle>진행 중인 작업이 없습니다</div>
+  <div data-gallery-empty>
+    <svg width="34" height="28" viewBox="0 0 34 28" stroke="#c598bc" stroke-width="1.6" fill="none" aria-hidden="true"><rect x="1" y="7" width="26" height="20" rx="4"/><path d="M6 3h22q5 0 5 5v12M12 13v8l7-4z"/></svg>
+    <b>아직 저장된 영상이 없습니다</b><span>작업이 시작되면 여기에 진행 상태가 표시됩니다.</span>
+  </div>
+  <div data-gallery-player hidden>
+    <video playsinline controls preload="metadata"></video>
+    <p data-gallery-missing role="alert" hidden></p>
+  </div>
+  <button type="button" data-gallery-inline-remove data-gallery-remove title="목록에서 삭제 (원본 보존)" hidden>×</button>
+  <div data-gallery-rail data-hmb-scroll-viewport data-hmb-wheel-key="seedance-gallery" hidden></div>
+</div>
+<dialog data-gallery-board aria-label="생성 영상 전체 보기"></dialog>
+<section data-gallery-viewer aria-label="선택 영상" hidden>
+  <button type="button" data-gallery-remove title="목록에서 삭제 (원본 보존)" aria-label="목록에서 삭제">
+    <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+  </button>
+  <button type="button" data-gallery-preview data-gallery-star aria-haspopup="dialog">${HMB_GALLERY_STAR}</button>
+  <p data-gallery-reason hidden></p>
+  <footer><strong></strong><button type="button" data-gallery-nav="-1">‹ 이전</button><span data-gallery-index></span>
+    <button type="button" data-gallery-nav="1">다음 ›</button>
+    <button type="button" data-gallery-sequence aria-pressed="false">이어보기</button>
+  </footer>
+</section>
+<dialog data-gallery-report aria-label="로동보고">
+  <header><strong>로동보고</strong><button type="button" data-gallery-close autofocus>닫기</button></header>
+  <strong data-gallery-target></strong><p aria-live="polite"></p>
+  <footer><button type="button" data-gallery-submit hidden>로동보고 제출</button></footer>
+</dialog>`;
+
+function hmbSeedanceGalleryWidget(container, initialProps) {
+  const previous = container.__hmbSeedanceGallery;
+  if (previous?.root.parentNode === container) {
+    previous.update(initialProps);
+    return previous;
+  }
+  previous?.cleanup();
+  const doc = container.ownerDocument, win = doc.defaultView;
+  const root = doc.createElement("section");
+  root.className = "hmb-video-gallery nodrag nopan";
+  root.setAttribute("aria-label", "생성 영상 모아보기");
+  root.innerHTML = HMB_GALLERY_MARKUP;
+  container.replaceChildren(root);
+  const q = selector => root.querySelector(selector);
+  const rail = q("[data-gallery-rail]"), status = q("[role=status]");
+  const layout = galleryLayout(container);
+  const node = hmbSeedanceNodeRoot(container);
+  const board = q("[data-gallery-board]"), expand = q("[data-gallery-expand]");
+  const heading = q("header"), track = q("[data-gallery-track]");
+  const count = q("[data-gallery-count]");
+  const surface = q("[data-gallery-player]"), empty = q("[data-gallery-empty]");
+  const activity = q("[data-gallery-activity]"), clock = q("[data-activity-clock]");
+  const sequence = q("[data-gallery-sequence]");
+  const viewer = q("[data-gallery-viewer]"), player = q("video"), missing = q("[data-gallery-missing]");
+  const inlineRemove = q("[data-gallery-inline-remove]");
+  // Decoder errors belong to this local URL, never to a replacement or a new runtime.
+  const playbackErrors = new Map();
+  const report = q("[data-gallery-report]"), submit = q("[data-gallery-submit]");
+  const cards = new Map(), positions = new Map(), retired = new Set(), attempted = new Set();
+  let props = initialProps, runtime = "", revision = -1, items = [], activeId = "";
+  let pending = null, confirmation = null, disposed = false, autoplayRequested = false;
+  let deferredPlayback = null, overdueReport = null;
+  let ticker = 0, currentActivity = null;
+  const headerPreview = () => {
+    for (const header of node?.querySelectorAll(".hmb-seedance-shot") || []) {
+      if (header.__hmbGalleryPreview && hmbSeedanceNodeRoot(header) === node
+          && win.getComputedStyle(header).visibility !== "hidden") return header.__hmbGalleryPreview;
+    }
+    return null;
+  };
+  const paintActivity = () => {
+    if (ticker) { win.clearInterval(ticker); ticker = 0; }
+    // Activity is authoritative for model, Shot, Draft and restored jobs.
+    // Never attach a previous job's recovery to a different render phase.
+    const header = headerPreview();
+    // An idle generator may display another generator's live progress in
+    // the shared board. Never borrow that generator's recovery actions.
+    const other = board.open && !currentActivity && !header?.publication && !header?.retrieve
+      ? sharedPeers().find(p => p !== peer && p.activity?.phase && !p.activity.saved_wait) : null;
+    const preview = !other && (!currentActivity || currentActivity.phase === header?.phase) ? header : null;
+    const publication = PUBLICATION_STATUS_LABELS.get(preview?.publication);
+    const value = currentActivity || other?.activity || {};
+    const color = SHOT_THEME[(other || peer).slot]?.rgb;
+    activity.style.borderColor = board.open && color ? "rgb("+color+")" : "";
+    const state = publication ? [publication, preview.publication === "failed" ? "실패" : "게시"]
+      : HMB_GALLERY_PHASES.get(value.phase || (preview?.retrieve && preview.phase));
+    const savedWait = !publication && value.saved_wait === true &&
+      ["queued","running","submission_unknown","timed_out","cancelled_locally"].includes(value.phase);
+    activity.toggleAttribute("data-saved-wait", savedWait && !!items.length);
+    setElementFlag(activity, "hidden", !state);
+    activity.toggleAttribute("data-publication", !!publication && !!items.length && !preview?.retrieve);
+    let retrieve = q("[data-gallery-retrieve]");
+    if (!state || !preview?.retrieve) retrieve?.remove();
+    if (!state) return;
+    const [label, kind] = state, held = Boolean(publication) || kind === "확인" || kind === "실패";
+    setElementAttribute(activity, "data-kind", kind);
+    const savedLabel = value.phase === "submission_unknown" ? "이전 요청 · 접수 미확인" : "이전 작업 · 상태 확인 필요";
+    setElementText(q("[data-activity-phase]"), savedWait ? savedLabel : preview?.saving ? "영상 저장 실패" : label);
+    const shot = publication ? "Kling" : text(value.shot, 160) || (value.mode === "Only" ? "Only" : "현재 작업");
+    const model = [text(value.model, 48), text(value.mode, 32)].filter(s => s && s !== shot).join(" · ");
+    for (const [field, content] of [["shot", shot], ["model", model]]) {
+      const el = q(`[data-activity-${field}]`);
+      setElementAttribute(el, "title", content);
+      setElementText(el, content);
+    }
+    const steps = q("[data-activity-steps]"), note = q("[data-activity-note]");
+    setElementFlag(steps, "hidden", savedWait || held || preview?.retrieve);
+    setElementFlag(note, "hidden", !steps.hidden);
+    const detail = savedWait ? "설정은 편집할 수 있습니다. 기존 작업 결과를 확인해 주세요."
+      : publication ? "로컬 저장 완료" : galleryFailureMessage(preview?.detail,
+      kind === "실패" ? "작업 상태에서 오류 내용을 확인하세요." : "다시 생성하기 전에 기존 작업을 확인하세요.");
+    setElementText(note, detail);
+    setElementAttribute(note, "title", detail);
+    if (preview?.retrieve) {
+      if (!retrieve) {
+        retrieve = doc.createElement("button");
+        retrieve.type = "button";
+        retrieve.setAttribute("data-gallery-retrieve", "");
+        activity.append(retrieve);
+      }
+      retrieve.disabled = preview.disabled;
+      retrieve.setAttribute("aria-busy", String(preview.pending));
+      setElementText(retrieve, preview.label);
+      retrieve.onclick = () => {
+        if (!disposed && !retrieve.disabled && headerPreview() === preview) preview.retrieve();
+      };
+    }
+    for (const step of steps.children) {
+      if (step.textContent === kind) setElementAttribute(step, "aria-current", "step");
+      else step.removeAttribute("aria-current");
+    }
+    const elapsed = savedWait ? 0 : boundedInteger(value.elapsed_seconds, {max:604800});
+    const start = !savedWait && Number.isSafeInteger(value.started_at_ms) ? value.started_at_ms : 0;
+    const timed = start > 0 && start <= Date.now() && Date.now() - start <= 604800000;
+    const tick = () => {
+      const seconds = timed && !held ? Math.max(elapsed, Math.floor((Date.now()-start)/1000)) : elapsed;
+      setElementText(clock, elapsed || (timed && !held) ? elapsedLabel(seconds) : "");
+    };
+    tick();
+    if (timed && !held && win.getComputedStyle(root).visibility !== "hidden")
+      ticker = win.setInterval(tick, 1000);
+  };
+  const arrows = [...root.querySelectorAll("[data-gallery-shift]")];
+  const canvasRoot = () => root.closest(".react-flow__viewport") || node || root;
+  // Only this canvas participates. The modal borrows display data, not task
+  // ownership. Commands and receipts stay with the original live runtime.
+  const peer = root.__hmbGalleryPeer = { canvas:canvasRoot, slot:0, rows:[],
+    runtime:() => runtime, props:() => props, active:() => !disposed && root.isConnected };
+  const ownerOf = item => item?.owner || peer;
+  const canUse = item => {
+    const source = ownerOf(item);
+    return source.active() && source.runtime() === item?.runtime && !source.props().disabled;
+  };
+  const sharedPeers = () => {
+    const canvas = canvasRoot();
+    return Array.from(canvas.querySelectorAll(".hmb-video-gallery"), el => el.__hmbGalleryPeer)
+      .filter(source => source?.active() && source.canvas() === canvas
+        && !(peer.channel && source.channel && source.channel !== peer.channel));
+  };
+  // A duplicate saved card can have a stale empty star. Share the receipt
+  // without changing which generator owns playback, removal or frame drops.
+  const reportedIds = new Set();
+  const isReported = item => item.reported || reportedIds.has(item.id);
+  const galleryRows = () => {
+    reportedIds.clear();
+    if (track.parentNode !== board) return peer.rows;
+    const unique = new Map();
+    for (const source of sharedPeers()) {
+      for (const item of source.rows) {
+        if (item.reported) reportedIds.add(item.id);
+        if (!unique.has(item.id) || source === peer) unique.set(item.id,item);
+      }
+    }
+    return [...unique.values()].sort((a,b) => b.savedAt-a.savedAt);
+  };
+  const syncPeers = event => {
+    if (disposed || event.detail === peer || event.detail?.canvas?.() !== canvasRoot()) return;
+    if (board.open) renderRows();
+    const ticket = pending || overdueReport;
+    if (ticket && ticket.owner === event.detail && ticket.runtime === ticket.owner.runtime()) {
+      receive(ticket.owner.result, ticket.owner);
+      syncButtons();
+    }
+  };
+  doc.addEventListener("hmb-gallery-peers",syncPeers);
+  const notifyPeers = () => doc.dispatchEvent(new win.CustomEvent("hmb-gallery-peers",{detail:peer}));
+
+  // The last user-adjusted rectangle belongs to the canvas, so entering
+  // through another node uses the same window. Clamp after a viewport change.
+  const placeBoard = rect => {
+    const maxW = Math.max(1,win.innerWidth-16), maxH = Math.max(1,win.innerHeight-32);
+    const width = Math.min(maxW,Math.max(480,rect.width));
+    const height = Math.min(maxH,Math.max(320,rect.height));
+    const left = Math.max(8,Math.min(rect.left,win.innerWidth-width-8));
+    const top = Math.max(8,Math.min(rect.top,win.innerHeight-height-8));
+    Object.assign(board.style,{margin:"0",inset:"auto",width:width+"px",height:height+"px",left:left+"px",top:top+"px"});
+    canvasRoot().__hmbGalleryRect = {left,top,width,height};
+  };
+  const fitBoard = () => {
+    const rect = canvasRoot().__hmbGalleryRect;
+    if (board.open && rect) placeBoard(rect);
+  };
+  const resizeEvents = new win.AbortController();
+  win.addEventListener("resize",fitBoard,{signal:resizeEvents.signal});
+  for (const dir of ["n","s","w","e","nw","ne","sw","se"]) {
+    const grip = doc.createElement("div"), edge = dir.length === 1;
+    grip.dataset.galleryResize = dir;
+    grip.style.cursor = dir+"-resize";
+    for (const [side,key] of [["n","top"],["s","bottom"],["w","left"],["e","right"]]) {
+      if (dir.includes(side)) grip.style[key]="0";
+      else if (edge && /[ns]/.test(side) !== /[ns]/.test(dir)) grip.style[key]="12px";
+    }
+    if (/[we]/.test(dir)) grip.style.width=edge?"7px":"13px";
+    if (/[ns]/.test(dir)) grip.style.height=edge?"7px":"13px";
+    board.append(grip);
+  }
+  let gesture;
+  board.addEventListener("pointerdown", event => {
+    const dir = event.target.dataset.galleryResize;
+    if (event.button || !event.isPrimary || event.target.closest("button") ||
+        (!dir && !heading.contains(event.target))) return;
+    event.preventDefault();
+    gesture = {dir, id:event.pointerId, x:event.clientX, y:event.clientY, box:board.getBoundingClientRect()};
+    board.setPointerCapture(event.pointerId);
+  });
+  board.addEventListener("pointermove", event => {
+    if (!gesture || event.pointerId !== gesture.id) return;
+    const {dir,box,x,y} = gesture, dx=event.clientX-x, dy=event.clientY-y;
+    if (!dir) return placeBoard({left:box.left+dx,top:box.top+dy,width:box.width,height:box.height});
+    const left=dir.includes("w") ? Math.max(8,Math.min(box.right-480,box.left+dx)) : box.left;
+    const top=dir.includes("n") ? Math.max(8,Math.min(box.bottom-320,box.top+dy)) : box.top;
+    const right=dir.includes("e") ? Math.min(win.innerWidth-8,box.right+dx) : box.right;
+    const bottom=dir.includes("s") ? Math.min(win.innerHeight-8,box.bottom+dy) : box.bottom;
+    placeBoard({left,top,width:right-left,height:bottom-top});
+  });
+  board.addEventListener("lostpointercapture", () => {gesture=null;});
+  const syncArrows = () => {
+    setElementFlag(arrows[0], "disabled", rail.hidden || rail.scrollTop < 1);
+    setElementFlag(arrows[1], "disabled", rail.hidden || rail.scrollTop + rail.clientHeight >= rail.scrollHeight - 1);
+  };
+  const fit = () => { if (board.open) syncArrows(); };
+  let boardTop = 0, selectedId = "";
+  const setBoard = open => {
+    if (open === (track.parentNode === board) || (open && (disposed || report.open))) return;
+    if (open) {
+      const current = byId(selectedId) || peer.rows[0];
+      remember();
+      inlineRemove.hidden = true;
+      track.append(viewer);
+      viewer.insertBefore(surface, viewer.firstChild);
+      surface.hidden = false;
+      viewer.hidden = !current;
+      empty.hidden = !!current;
+      board.append(heading,track);
+      board.showModal();
+      fitBoard();
+      renderRows();
+      if (current && activeId !== current.id) show(current,false);
+      rail.scrollTop = boardTop;
+    } else {
+      boardTop = rail.scrollTop;
+      selectedId = activeId;
+      closeViewer();
+      board.close();
+      root.insertBefore(heading,board);
+      root.insertBefore(track,board);
+      root.insertBefore(viewer,board);
+      viewer.hidden = true;
+      track.insertBefore(surface, rail);
+      dockHeading();
+      if (!disposed) renderRows();
+    }
+    setElementText(expand,open ? "닫기" : "크게 보기");
+    syncArrows();
+    if (open) expand.focus({preventScroll:true});
+  };
+  board.addEventListener("cancel", event => { event.preventDefault(); setBoard(false); });
+  // Shared across independent widget modules, scoped to this single node.
+  const notify = () => node?.dispatchEvent?.(new win.Event("hmb-gallery-change"));
+  const syncActivity = () => {
+    paintActivity();
+    setElementAttribute(root, "data-summary", [activity.hidden ? "" : q("[data-activity-phase]").textContent,"영상 "+items.length+"개"].filter(Boolean).join(" · "));
+    if (track.parentNode === board) setElementFlag(empty, "hidden", items.length);
+    else syncInline();
+    notify();
+  };
+  node?.addEventListener("hmb-gallery-preview", syncActivity);
+  const row = root.closest('[data-parameter-name="HMB_SEEDANCE_GALLERY"]');
+  // The editor also mounts an invisible copy to measure the same widget.
+  // Dock only between adjacent live stack rows; keep a standalone heading
+  // on older hosts and during collapse, remount or virtualization.
+  const stack = row?.closest("[data-stack-row]");
+  const bar = doc.createElement("div");
+  bar.className = "hmb-gallery-output-bar nodrag nopan";
+  let observedOutput;
+  const dockHeading = () => {
+    if (disposed || !stack) return;
+    const previous = stack.previousElementSibling;
+    if (previous !== observedOutput) {
+      portObserver?.disconnect();
+      observedOutput = previous;
+      if (previous) portObserver?.observe(previous, { childList:true, subtree:true });
+    }
+    const output = previous?.querySelector(':scope[data-stack-row] > [data-parameter-name="VIDEO_OUT"]');
+    const port = output?.querySelector('.react-flow__handle.source[data-handleid="VIDEO_OUT"]');
+    const dock = port && hmbSeedanceNodeRoot(output) === node && !output.closest("[data-handle-param]");
+    if (dock && bar.parentNode !== output) output.append(bar);
+    if (!dock && bar.parentNode) bar.remove();
+    root.toggleAttribute("data-gallery-docked", !!dock);
+    // Frame dragging can temporarily close the dialog without ending board mode.
+    if (track.parentNode === board) return;
+    if (dock && heading.parentNode !== bar) bar.append(heading);
+    if (!dock && heading.parentNode !== root) root.insertBefore(heading, track);
+  };
+  const portObserver = stack && win.MutationObserver ? new win.MutationObserver(dockHeading) : null;
+  const dockObserver = stack && win.MutationObserver ? new win.MutationObserver(dockHeading) : null;
+  if (stack?.parentElement) dockObserver?.observe(stack.parentElement, { childList:true });
+  bar.addEventListener("pointerdown", event => event.stopPropagation());
+  bar.addEventListener("click", event => {
+    if (event.target.closest("button") !== expand || disposed) return;
+    event.stopPropagation();
+    setBoard(true);
+  });
+  root.__hmbGalleryExpand = expand;
+  dockHeading();
+  const rowObserver = row && win.ResizeObserver ? new win.ResizeObserver(notify) : null;
+  rowObserver?.observe(row);
+  const observer = win.ResizeObserver ? new win.ResizeObserver(fit) : null;
+  observer?.observe(rail);
+  rail.addEventListener("scroll", syncArrows, {passive:true});
+  const byId = id => items.find(item => item.id === id);
+  const title = item => [item.model, item.label].filter(Boolean).join(" · ");
+  const unavailable = item => item?.unavailable || playbackErrors.has(item?.id);
+  const playbackUrl = item => unavailable(item) ? "" : item?.video_url || "";
+  const playable = item => !!playbackUrl(item) && !(activeId === item.id && player.error
+    && player.getAttribute("src") === item.video_url);
+  const mediaReason = item => playbackErrors.get(item.id)?.message || item.reason ||
+    (unavailable(item) ? "로컬 영상을 읽을 수 없습니다. 원본 파일을 확인하세요." : "로컬 영상 확인 중입니다.");
+  const feedback = message => {
+    setElementText(status, message);
+    status.title = message;
+    if (report.open) setElementText(report.querySelector("p"), message);
+  };
+  const finish = (ok = false) => {
+    if (!ok && pending?.drop) win.__hmbCancelImageCanvasDrop?.(pending.drop);
+    if (pending) win.clearTimeout(pending.timer);
+    pending = null;
+  };
+  const dismiss = () => {
+    confirmation = null;
+    overdueReport = null;
+    submit.hidden = true;
+    report.close();
+    delete report.dataset.id;
+    setElementText(q("[data-gallery-target]"), "");
+    setElementText(report.querySelector("p"), "");
+  };
+  const remember = () => {
+    if (byId(activeId) && player.readyState >= 1 && !player.error && Number.isFinite(player.currentTime)) {
+      positions.set(activeId, { url: player.getAttribute("src"), time: player.ended ? 0 : player.currentTime });
+    }
+    player.pause();
+  };
+  // A modal dialog makes everything behind it inert. Suspend the board
+  // without unmounting the player, so cancelling a drag keeps the exact seek.
+  let dragging = null;
+  let framePress = null, frameBodyClick = false, suppressFrameClick = false;
+  const micros = seconds => Math.round(seconds * 1000000);
+  function playableFrame() {
+    const item = byId(activeId);
+    return !disposed && !pending && canUse(item) && !ownerOf(item).props().locked && typeof ownerOf(item).props().onChange === "function"
+      && !report.open && playable(item) && item.video_url === player.currentSrc
+      && item.video_url === player.getAttribute("src") && !player.hidden && !player.error
+      && player.readyState >= 2 && !player.seeking && Number.isFinite(player.duration) && player.duration > 0
+      && player.currentTime >= 0 && player.currentTime <= player.duration;
+  }
+  function syncFrameDrag() {
+    if (framePress && (!playableFrame() || framePress.id !== activeId
+        || framePress.source !== player.currentSrc)) endFrameDrag();
+  }
+  function releaseFramePress() {
+    const press = framePress;
+    if (!press) return;
+    framePress = null;
+    win.clearTimeout(press.timer);
+    press.events.abort();
+    player.removeAttribute("data-frame-armed");
+    if (press.capture?.hasPointerCapture?.(press.pointerId))
+      press.capture.releasePointerCapture(press.pointerId);
+  }
+  // Chromium decides whether native drag is possible on the first motion,
+  // even a single pixel before the hold timer fires. Track one pointer instead.
+  player.draggable = false;
+  player.addEventListener("pointerdown", event => {
+    if (dragging || !event.isPrimary || event.button !== 0) return;
+    releaseFramePress();
+    frameBodyClick = false;
+    suppressFrameClick = false;
+    if (event.pointerType !== "mouse" || doc.fullscreenElement) return;
+    const bounds = player.getBoundingClientRect();
+    if (event.clientY >= bounds.bottom - Math.min(72, bounds.height * 0.45)) return;
+    frameBodyClick = true;
+    if (!playableFrame()) return;
+    const press = framePress = { id:activeId, source:player.currentSrc, pointerId:event.pointerId,
+      x:event.clientX, y:event.clientY, armed:false, events:new win.AbortController() };
+    const options = { capture:true, signal:press.events.signal };
+    const cancel = () => endFrameDrag();
+    win.addEventListener("pointermove", move => {
+      if (move.pointerId !== press.pointerId) return;
+      if (!(move.buttons & 1)) return cancel();
+      const distance = Math.hypot(move.clientX - press.x, move.clientY - press.y);
+      if (!press.armed) {
+        if (distance > 16) { suppressFrameClick = true; cancel(); }
+        return;
+      }
+      if (!dragging) {
+        if (distance < 5) return;
+        if (!beginFrameDrag(press)) return cancel();
+      }
+      move.preventDefault();
+      move.stopPropagation();
+      dragging.ghost.style.transform = `translate3d(${move.clientX+12}px,${move.clientY+14}px,0)`;
+    }, options);
+    win.addEventListener("pointerup", up => {
+      if (up.pointerId !== press.pointerId || up.button !== 0) return;
+      if (!dragging) return releaseFramePress();
+      up.preventDefault();
+      up.stopPropagation();
+      frameDrop(up);
+    }, options);
+    win.addEventListener("pointercancel", e => { if (e.pointerId === press.pointerId) cancel(); }, options);
+    win.addEventListener("keydown", e => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }, options);
+    win.addEventListener("blur", cancel, {signal:press.events.signal});
+    press.timer = win.setTimeout(() => {
+      if (framePress !== press) return;
+      if (!playableFrame()) return cancel();
+      press.armed = true;
+      suppressFrameClick = true;
+      player.setAttribute("data-frame-armed", "");
+    }, 200);
+  }, true);
+  player.addEventListener("click", event => {
+    if (!frameBodyClick || !event.detail) return;
+    // Two quick play/pause clicks must not trigger Chromium's delayed
+    // full-screen transition or toggle the player a second time.
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (suppressFrameClick || player.hidden || !playable(byId(activeId))) return;
+    if (player.paused) player.play()?.catch(() => {});
+    else player.pause();
+  }, true);
+  player.addEventListener("dblclick", event => {
+    if (!frameBodyClick) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+  function beginFrameDrag(press) {
+    const viewport = container.closest(".react-flow__viewport");
+    const pane = viewport?.closest(".react-flow__pane"), canvas = pane?.closest(".react-flow");
+    if (!canvas || !playableFrame() || activeId !== press.id || player.currentSrc !== press.source) return false;
+    player.pause();
+    // A small local preview follows the pointer. The SDK decodes the source
+    // at the frozen time only after a valid drop, never from this thumbnail.
+    const ghost = doc.createElement("canvas");
+    ghost.width = 128;
+    ghost.height = Math.min(134, Math.max(40, Math.round(128 * player.videoHeight / (player.videoWidth || 1))));
+    ghost.style.cssText = "position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;opacity:.85;border-radius:6px;border:1px solid #f4a6d1;background:#101827;box-shadow:0 3px 12px #0008";
+    ghost.setAttribute("aria-hidden","true");
+    ghost.setAttribute("data-hmb-frame-ghost","");
+    try { ghost.getContext("2d")?.drawImage(player,0,0,ghost.width,ghost.height); } catch {}
+    dragging = {canvas,viewport,pane,ghost,expanded:board.open,id:activeId,runtime,
+      source:player.currentSrc,time:micros(player.currentTime),duration:micros(player.duration)};
+    if (board.open) { board.setAttribute("data-frame-dragging", ""); board.close(); }
+    doc.body.append(ghost);
+    try {
+      canvas.setPointerCapture(press.pointerId);
+      press.capture = canvas;
+      canvas.addEventListener("lostpointercapture", e => {
+        if (e.target === canvas && e.pointerId === press.pointerId) endFrameDrag();
+      }, {signal:press.events.signal});
+    } catch { /* Window listeners cover hosts without capture support. */ }
+    return true;
+  }
+  function endFrameDrag(restorePlayer = true) {
+    releaseFramePress();
+    if (!dragging) return;
+    const { ghost, expanded } = dragging;
+    dragging = null;
+    ghost.remove();
+    board.removeAttribute("data-frame-dragging");
+    if (restorePlayer && !disposed && root.isConnected && expanded && !board.open) board.showModal();
+  }
+  function frameDrop(event) {
+    const d = dragging;
+    const target = doc.elementFromPoint(event.clientX,event.clientY);
+    if ((target !== d.pane && target !== d.viewport)
+        || container.closest(".react-flow__viewport") !== d.viewport
+        || d.viewport.closest(".react-flow__pane") !== d.pane || d.pane.closest(".react-flow") !== d.canvas
+        || !playableFrame() || !player.paused || activeId !== d.id || runtime !== d.runtime
+        || player.currentSrc !== d.source || micros(player.currentTime) !== d.time
+        || micros(player.duration) !== d.duration) return endFrameDrag();
+    const transform = win.getComputedStyle(d.viewport).transform;
+    const matrix = new win.DOMMatrixReadOnly(transform === "none" ? undefined : transform);
+    if (!matrix.is2D || matrix.b || matrix.c || matrix.a <= 0 || matrix.d <= 0) return endFrameDrag();
+    const bounds = d.viewport.getBoundingClientRect();
+    const x = (event.clientX - bounds.left) / matrix.a, y = (event.clientY - bounds.top) / matrix.d;
+    if (![x,y].every(v => Number.isFinite(v) && Math.abs(v) <= 1000000)) return endFrameDrag();
+    const source = byId(d.id);
+    endFrameDrag(false);
+    if (d.expanded) setBoard(false);
+    send("frame_to_loader", source, { canvas: d.canvas, x, y, time: d.time, duration: d.duration });
+  }
+  for (const type of ["loadeddata","canplay","seeked","seeking","emptied","play","error"]) {
+    player.addEventListener(type, () => {
+      if (dragging && ["seeking","emptied","play","error"].includes(type)) endFrameDrag();
+      syncFrameDrag();
+    });
+  }
+  const closeViewer = () => {
+    endFrameDrag(false);
+    remember();
+    inlineRemove.hidden = true;
+    sequence.setAttribute("aria-pressed", "false");
+    deferredPlayback = null;
+    activeId = "";
+    autoplayRequested = false;
+    if (player.hasAttribute("src")) { player.removeAttribute("src"); player.load(); }
+  };
+  const syncReportButton = (button, item) => {
+    const reported = isReported(item);
+    const hint = !playable(item) ? mediaReason(item)
+      : reported ? "로동보고 접수됨" : item.can_report ? "로동보고" : item.reason || "보고할 수 없는 영상입니다.";
+    setElementFlag(button, "disabled", !canUse(item) || pending || reported || !item.can_report || !playable(item));
+    setElementAttribute(button, "aria-pressed", String(reported));
+    setElementAttribute(button, "aria-label", hint);
+    setElementAttribute(button, "title", hint);
+  };
+  const syncButtons = () => {
+    if (dragging && !playableFrame()) endFrameDrag();
+    syncFrameDrag();
+    if (track.parentNode === board) for (const item of items) {
+      const card = cards.get(item.id);
+      const active = activeId === item.id;
+      if (card.active !== active) {
+        card.active = active;
+        card.element.setAttribute("aria-current", String(active));
+      }
+      const blocked = unavailable(item), ready = playable(item);
+      if (card.ready === ready && card.blocked === blocked) continue;
+      card.ready = ready;
+      card.blocked = blocked;
+      const note = card.note;
+      card.element.toggleAttribute("data-unavailable", blocked);
+      setElementFlag(note, "hidden", ready);
+      setElementText(note, blocked ? "영상 확인 불가" : "영상 확인 중");
+      setElementAttribute(card.button, "aria-label", card.name + (ready ? " 확대 재생" : " " + note.textContent));
+    }
+    const current = byId(activeId);
+    for (const button of root.querySelectorAll("[data-gallery-remove]")) setElementFlag(button, "disabled", !canUse(current) || pending);
+    surface.toggleAttribute("data-unavailable", unavailable(current));
+    setElementFlag(inlineRemove, "hidden", !unavailable(current) || surface.hidden || surface.parentNode !== track);
+    if (current) {
+      if (unavailable(current)) {
+        player.hidden = true;
+        missing.hidden = false;
+        setElementText(missing, mediaReason(current));
+        setElementAttribute(inlineRemove, "aria-label", title(current) + " 목록에서 삭제");
+      }
+      setElementText(viewer.querySelector("strong"), title(current));
+      setElementText(q("[data-gallery-index]"), (items.indexOf(current) + 1) + " / " + items.length);
+      for (const button of viewer.querySelectorAll("[data-gallery-nav]")) setElementFlag(button, "disabled", items.length < 2);
+      setElementFlag(sequence, "disabled", items.length < 2 || !playable(current));
+      if (sequence.disabled) setElementAttribute(sequence, "aria-pressed","false");
+      syncReportButton(q("[data-gallery-preview]"), current);
+      const reason = !current.can_report && !isReported(current) ? current.reason : "";
+      setElementText(q("[data-gallery-reason]"), reason);
+      setElementFlag(q("[data-gallery-reason]"), "hidden", !reason || !playable(current));
+    }
+    if (confirmation && !playable(byId(confirmation.id))) dismiss();
+    setElementFlag(submit, "disabled", pending || !confirmation || !canUse(byId(confirmation.id)));
+    if (deferredPlayback && !disposed && canUse(current) && !pending && !report.open
+        && (board.open || (surface.parentNode === track && !surface.hidden))
+        && current?.id === deferredPlayback.id && current.video_url === deferredPlayback.source
+        && current.video_url === player.getAttribute("src") && [3, 4].includes(player.error?.code)
+        && typeof ownerOf(current).props().onChange === "function") {
+      deferredPlayback = null;
+      attempted.add(current.id);
+      setElementText(missing, "로컬 재생용 MP4를 준비하고 있습니다.");
+      send("prepare_playback", current);
+    }
+  };
+  const show = (item, autoplay) => {
+    if (!item) return;
+    endFrameDrag();
+    remember();
+    deferredPlayback = null;
+    activeId = item.id;
+    autoplayRequested = autoplay;
+    const url = playbackUrl(item);
+    missing.hidden = !!url;
+    player.hidden = !url;
+    if (!url) setElementText(missing, mediaReason(item));
+    if (url !== (player.getAttribute("src") || "")) {
+      if (url) player.setAttribute("src", url);
+      else { player.removeAttribute("src"); player.load(); }
+    } else if (url && player.readyState >= 1) restore();
+    if (board.open) viewer.hidden = false;
+    syncButtons();
+    if (url && autoplay) player.play()?.catch(() => {
+      if (!disposed && activeId === item.id && player.paused && !player.error) {
+        missing.hidden = false;
+        setElementText(missing, "재생 버튼을 눌러 영상을 재생하세요.");
+      }
+    });
+  };
+  // LocalVideoGallery publishes the newest result first. Share a single
+  // decoder with the expanded viewer and never restart it on status echoes.
+  const syncInline = () => {
+    if (disposed || track.parentNode === board) return;
+    setElementFlag(empty, "hidden", items.length || !activity.hidden);
+    const latest = items[0];
+    setElementFlag(surface, "hidden", !latest || (!activity.hidden && !activity.hasAttribute("data-publication")
+      && !activity.hasAttribute("data-saved-wait")));
+    if (surface.hidden || win.getComputedStyle(root).visibility === "hidden") {
+      if (activeId) closeViewer();
+      return;
+    }
+    if (activeId !== latest.id || playbackUrl(latest) !== (player.getAttribute("src") || "")) {
+      show(latest, false);
+    } else if (!playbackUrl(latest)) setElementText(missing, mediaReason(latest));
+  };
+  const restore = () => {
+    const saved = positions.get(activeId);
+    const time = saved?.url === player.getAttribute("src") ? saved.time : 0;
+    if (player.readyState && time < player.duration && time !== player.currentTime) {
+      try { player.currentTime = time; } catch {}
+    }
+  };
+  const navigate = step => {
+    const index = items.findIndex(item => item.id === activeId);
+    if (index >= 0 && items.length > 1) show(items[(index + step + items.length) % items.length], !player.paused);
+  };
+  player.addEventListener("loadedmetadata", restore);
+  player.addEventListener("ended", () => {
+    if (disposed || !board.open || report.open || sequence.getAttribute("aria-pressed") !== "true") return;
+    const index = items.findIndex(item => item.id === activeId);
+    const next = items[index + 1];
+    if (index < 0 || !playable(next)) {
+      sequence.setAttribute("aria-pressed", "false");
+      return;
+    }
+    positions.delete(next.id);
+    show(next, true);
+  });
+  player.addEventListener("playing", () => { missing.hidden = true; autoplayRequested = false; });
+  player.addEventListener("error", () => {
+    if (disposed || !activeId || !player.error) return;
+    const item = byId(activeId);
+    if (!item?.video_url || item.video_url !== player.getAttribute("src")
+        || (player.currentSrc && item.video_url !== player.currentSrc)) return;
+    player.pause();
+    player.hidden = true;
+    missing.hidden = false;
+    if ([3, 4].includes(player.error.code) && item?.video_url
+        && item.video_url === player.getAttribute("src") && !attempted.has(item.id)) {
+      deferredPlayback = { id: item.id, source: item.video_url };
+      setElementText(missing, "다른 작업이 끝나면 로컬 재생용 MP4를 준비합니다.");
+      syncButtons();
+      return;
+    }
+    playbackErrors.set(item.id, { source: item.video_url, message: "이 영상을 재생할 수 없습니다. 원본 경로와 코덱을 확인하세요." });
+    syncButtons();
+  });
+
+  // Only a matching preview receipt can arm a single explicit submission.
+  // A failed delivery or timeout never resends or mutates the render output.
+  const send = (action, item, frame = null) => {
+    const owner = ownerOf(item);
+    if (disposed || pending || !item || !canUse(item) || !owner.runtime() || !owner.rows.includes(item)
+        || typeof owner.props().onChange !== "function") return;
+    const id = item.id;
+    if (action === "preview_report" || action === "submit_report") {
+      if (!playable(item) || !item.can_report || isReported(item)) return;
+      if (action === "submit_report" && (!report.open || confirmation?.id !== id
+          || confirmation.runtime !== owner.runtime() || confirmation.owner !== owner || confirmation.source !== item.video_url)) return;
+    }
+    const bytes = win.crypto.getRandomValues(new Uint8Array(16));
+    const request_id = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+    const command = { schema: HMB_SEEDANCE_GALLERY_ACTION, action, id, request_id, runtime_id: owner.runtime() };
+    if (action === "submit_report") command.confirmation_id = confirmation.token;
+    if (action === "frame_to_loader") {
+      command.drop_selection = win.__hmbBeginImageCanvasDrop?.(frame.canvas, {x:frame.x, y:frame.y, image:player}) || "hmb-image-canvas-drop-" + request_id;
+      Object.assign(command, { x: frame.x, y: frame.y, time_us: frame.time, duration_us: frame.duration, paused: true });
+    }
+    confirmation = null;
+    submit.hidden = true;
+    const ticket = { action, id, request_id, owner, runtime:owner.runtime(), source: item.video_url, drop: command.drop_selection };
+    overdueReport = null;
+    pending = ticket;
+    if (action === "preview_report") {
+      if (board.open) player.pause();
+      report.dataset.id = id;
+      setElementText(q("[data-gallery-target]"), title(item));
+      report.showModal();
+    }
+    feedback(({ remove: "목록에서 삭제 중…", frame_to_loader: "프레임 저장 중…", preview_report: "서버에서 보고 대상 확인 중…",
+      submit_report: "로동보고 제출 중…", prepare_playback: "로컬 재생용 MP4 준비 중…" })[action]);
+    syncButtons();
+    const failed = () => {
+      if (disposed || ticket !== pending) return;
+      finish();
+      feedback("응답을 확인하지 못했습니다. 처리 상태를 확인하세요.");
+      if (action === "prepare_playback") {
+        attempted.delete(id);
+        if (byId(id)?.video_url === ticket.source)
+          playbackErrors.set(id, {source:ticket.source, retry:true, message:"재생용 영상 준비 상태를 확인하세요."});
+      }
+      syncButtons();
+    };
+    if (action === "preview_report" || action === "submit_report") {
+      // A report may still be verifying its receipt after the first 30 s.
+      ticket.timer = win.setTimeout(() => {
+        if (disposed || ticket !== pending) return;
+        feedback("서버 응답이 지연되고 있습니다. 같은 요청의 결과를 기다리고 있습니다.");
+        ticket.timer = win.setTimeout(() => {
+          if (disposed || ticket !== pending) return;
+          // Release the controls on a lost reply. A still-open dialog can
+          // accept this exact receipt until closed or superseded.
+          if (report.open && report.dataset.id === id) overdueReport = ticket;
+          failed();
+        }, 90000);
+      }, 30000);
+    } else ticket.timer = win.setTimeout(failed, action === "prepare_playback" ? 190000 : ticket.drop ? 100000 : 30000);
+    try {
+      Promise.resolve(owner.props().onChange(command)).then(result => {
+        if (result?.success === false || result?.ok === false) failed();
+      }, failed);
+    } catch { failed(); }
+  };
+  const receive = (result, sender) => {
+    const ticket = pending || overdueReport;
+    if (!ticket || ticket.owner !== sender || ticket.runtime !== sender.runtime()
+        || result?.request_id !== ticket.request_id || result.id !== ticket.id) return;
+    if (!["ok", "error", "confirm"].includes(result.status)) return;
+    overdueReport = null;
+    finish(result.status === "ok");
+    const raw = typeof result.message === "string" ? result.message.trim().slice(0, 4096) : "";
+    const message = result.status !== "error" ? raw : galleryFailureMessage(raw, ({
+      frame_to_loader: "현재 프레임을 이미지 로더에 담지 못했습니다. 원본 영상과 저장 위치를 확인하세요.",
+      prepare_playback: "재생용 영상을 준비하지 못했습니다. 원본 경로와 코덱을 확인하세요.",
+      remove: "목록에서 삭제하지 못했습니다. 영상 목록을 다시 확인하세요.",
+      preview_report: "로동보고 대상과 권한을 확인할 수 없습니다.",
+      submit_report: "로동보고 결과를 확인할 수 없습니다. 다시 제출하기 전에 보고 내역을 확인하세요.",
+    })[ticket.action]);
+    const item = byId(ticket.id);
+    if (result.status === "confirm") {
+      if (ticket.action !== "preview_report" || !report.open || report.dataset.id !== ticket.id
+          || !playable(item) || !item.can_report || isReported(item) || item.video_url !== ticket.source || !canUse(item) || item.owner !== ticket.owner || item.runtime !== ticket.runtime
+          || !galleryToken(result.confirmation_id) || !message) {
+        feedback("보고 대상을 다시 확인하세요.");
+        return;
+      }
+      confirmation = { id: item.id, source: item.video_url, runtime:item.runtime, owner:item.owner, token: result.confirmation_id };
+      submit.hidden = false;
+      feedback("로동보고 대상 확인");
+      setElementText(report.querySelector("p"), message);
+      return;
+    }
+    if (ticket.action === "prepare_playback") {
+      // A later manual reopen can retry a failed conversion. Never loop on a broken proxy.
+      if (ticket.source === item?.video_url) {
+        attempted.delete(ticket.id);
+        playbackErrors.set(ticket.id, {source:ticket.source, retry:true,
+          message:result.status === "error" ? message : "재생용 영상을 준비하지 못했습니다."});
+      }
+    }
+    feedback(message || (result.status === "error" ? "요청을 처리하지 못했습니다." : "처리 완료"));
+  };
+  const makeCard = id => {
+    const card = doc.createElement("article");
+    card.dataset.galleryId = id;
+    card.innerHTML = `<button type="button" data-gallery-open><img alt="" draggable="false" loading="lazy" decoding="async" hidden><b hidden></b></button><small></small>`;
+    const thumbnail = card.querySelector("img");
+    thumbnail.addEventListener("error", () => { if (!thumbnail.naturalWidth) thumbnail.hidden = true; });
+    thumbnail.addEventListener("load", () => { thumbnail.hidden = false; });
+    const view = {element:card, button:card.firstElementChild, image:thumbnail,
+      note:card.querySelector("b"), caption:card.lastElementChild};
+    cards.set(id, view);
+    return view;
+  };
+  const update = next => {
+    if (disposed) return;
+    layout.apply();
+    props = next || props;
+    const value = hmbSeedanceShotSource(props);
+    if (confirmation && !canUse(byId(confirmation.id))) dismiss();
+    const emptyDefault = value.runtime_id === "" && value.revision === 0
+      && Array.isArray(value.items) && value.items.length === 0;
+    if (value.schema !== HMB_SEEDANCE_GALLERY_SCHEMA || (!emptyDefault && !galleryToken(value.runtime_id))
+        || !Number.isSafeInteger(value.revision) || value.revision < 0 || !Array.isArray(value.items)
+        || retired.has(value.runtime_id) || (value.runtime_id === runtime && value.revision <= revision)) {
+      syncButtons();
+      return;
+    }
+    if (runtime && runtime !== value.runtime_id) {
+      retired.add(runtime);
+      finish();
+      dismiss();
+      closeViewer();
+      positions.clear();
+      attempted.clear();
+      playbackErrors.clear();
+      feedback("");
+      selectedId = "";
+      boardTop = rail.scrollTop = 0;
+    }
+    runtime = value.runtime_id;
+    revision = value.revision;
+    const slot = Number.isInteger(value.slot) && value.slot >= 1 && value.slot <= 5 ? value.slot : 0;
+    const channel = slot && /^[a-f0-9]{64}$/.test(value.channel || "") ? value.channel : "";
+    const previousRows = peer.rows;
+    Object.assign(peer, {slot,channel,result:value.result,rows:[]});
+    const retained = new Set();
+    for (const raw of value.items) {
+      if (!galleryToken(raw?.id) || retained.has(raw.id)) continue;
+      // Status snapshots repeat the same URLs. Reuse only exact matches to
+      // the last validated canonical strings, never raw or changed paths.
+      const previous = previousRows[peer.rows.length];
+      const item = {
+        owner:peer, runtime, savedAt:Number.isSafeInteger(raw.saved_at) ? raw.saved_at : 0,
+        id: raw.id, label: text(raw.label, 240) || "생성 영상", model: text(raw.model, 80),
+        video_url: previous && raw.video_url === previous.video_url ? previous.video_url : hmbSeedanceGalleryUrl(raw.video_url),
+        thumbnail_url: previous && raw.thumbnail_url === previous.thumbnail_url ? previous.thumbnail_url : hmbSeedanceGalleryUrl(raw.thumbnail_url, true),
+        can_report: raw.can_report === true, reported: raw.reported === true,
+        reason: raw.reason ? galleryFailureMessage(text(raw.reason, 300), "영상 원본과 게시 상태를 확인하세요.") : "",
+      };
+      // Older engines sent only a reason while inspecting a saved entry.
+      item.unavailable = raw.unavailable === true || (!item.video_url && !!(raw.video_url ||
+        (raw.unavailable == null && item.reason && item.reason !== "로컬 영상 확인 중입니다.")));
+      if (item.unavailable && item.reason === "로컬 영상 확인 중입니다.") item.reason = "";
+      if (playbackErrors.get(item.id)?.source !== item.video_url || item.unavailable)
+        playbackErrors.delete(item.id);
+      peer.rows.push(item);
+      retained.add(item.id);
+    }
+    currentActivity = emptyDefault ? null : value.activity;
+    peer.activity = currentActivity;
+    renderRows();
+    receive(value.result, peer);
+    if (pending?.owner === peer && !retained.has(pending.id) && value.result?.request_id !== pending.request_id) finish();
+    syncButtons();
+    notifyPeers();
+  };
+  const renderRows = () => {
+    const oldIndex = items.findIndex(item => item.id === activeId);
+    items = galleryRows();
+    const retained = new Set();
+    let cursor = rail.firstElementChild;
+    // The inline player (and the editor's hidden sizing copy) only need
+    // records. Materialize thumbnails when the user opens the shared board.
+    const expanded = track.parentNode === board;
+    for (const item of items) {
+      retained.add(item.id);
+      if (!expanded) continue;
+      const card = cards.get(item.id) || makeCard(item.id);
+      const {element, image} = card;
+      if (card.slot !== item.owner.slot) {
+        card.slot = item.owner.slot;
+        const accent = SHOT_THEME[card.slot]?.rgb;
+        element.style.setProperty("--gallery-accent",accent ? "rgb("+accent+")" : "#9c6087");
+      }
+      if (element !== cursor) rail.insertBefore(element, cursor);
+      cursor = element.nextElementSibling;
+      if (card.model !== item.model || card.label !== item.label) {
+        card.model = item.model;
+        card.label = item.label;
+        card.name = title(item);
+        card.ready = undefined; // refresh the button label as well
+        setElementText(card.caption, card.name);
+        element.title = card.name;
+      }
+      if (item.thumbnail_url !== card.src) {
+        card.src = item.thumbnail_url;
+        image.hidden = !item.thumbnail_url;
+        if (item.thumbnail_url) image.src = item.thumbnail_url;
+        else image.removeAttribute("src");
+      }
+    }
+    for (const [id, card] of cards) {
+      if (retained.has(id)) continue;
+      card.element.remove();
+      cards.delete(id);
+    }
+    for (const cache of [positions,attempted,playbackErrors])
+      for (const id of cache.keys()) if (!retained.has(id)) cache.delete(id);
+    dockHeading();
+    setElementText(count, "로컬 " + items.length + "개");
+    setElementFlag(rail, "hidden", !items.length);
+    syncActivity();
+    fit();
+    if (dragging && !playableFrame()) endFrameDrag();
+    if (board.open) {
+      const current = byId(activeId);
+      if (!current) {
+        const nextItem = items[Math.max(0, Math.min(oldIndex, items.length - 1))];
+        if (nextItem) show(nextItem, false);
+        else { closeViewer(); viewer.hidden = true; }
+      } else if (playbackUrl(current) !== (player.getAttribute("src") || "")) {
+        show(current, autoplayRequested && pending?.id === activeId && pending.action === "prepare_playback");
+      } else if (!playbackUrl(current)) setElementText(missing, mediaReason(current));
+    }
+    if (report.open) {
+      const target = byId(report.dataset.id);
+      if (!target || !canUse(target) || (confirmation && (confirmation.owner !== target.owner || confirmation.runtime !== target.runtime || !target.can_report || isReported(target) || target.video_url !== confirmation.source))) dismiss();
+    }
+    syncButtons();
+  };
+  const click = event => {
+    const button = event.target.closest?.("button");
+    if (disposed || !button || button.disabled || !root.contains(button)) return;
+    event.stopPropagation();
+    const id = button.closest("article")?.dataset.galleryId || activeId;
+    const item = byId(id);
+    if (button.hasAttribute("data-gallery-close")) {
+      if (report.open) dismiss();
+      else closeViewer();
+      syncButtons();
+    } else if (button === expand) {
+      setBoard(!board.open);
+    } else if (button.hasAttribute("data-gallery-shift")) {
+      rail.scrollTop += Number(button.dataset.galleryShift) * rail.clientHeight;
+      syncArrows();
+    } else if (button === sequence) {
+      const enabled = sequence.getAttribute("aria-pressed") !== "true";
+      sequence.setAttribute("aria-pressed", String(enabled));
+      if (enabled && player.paused && player.hasAttribute("src")) player.play()?.catch(() => {});
+    } else if (button.hasAttribute("data-gallery-open")) {
+      // A deliberate reopen may retry a failed codec conversion. A missing
+      // original stays a read-only detail card with a list-only removal.
+      if (playbackErrors.get(id)?.retry) playbackErrors.delete(id);
+      show(item, true);
+    }
+    else if (button.hasAttribute("data-gallery-nav")) navigate(Number(button.dataset.galleryNav));
+    else if (button.hasAttribute("data-gallery-remove")) send("remove", item);
+    else if (button.matches("[data-gallery-star],[data-gallery-preview]")) send("preview_report", item);
+    else if (button === submit) send("submit_report", byId(report.dataset.id));
+  };
+  root.addEventListener("click", click);
+  root.addEventListener("pointerdown", event => { if (event.button !== 1) event.stopPropagation(); });
+  root.addEventListener("keydown", event => {
+    event.stopPropagation();
+    if (event.target === player || report.open || !board.open || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (["ArrowLeft","ArrowRight"].includes(event.key)) {
+      event.preventDefault();
+      navigate(event.key === "ArrowRight" ? 1 : -1);
+    }
+  });
+  report.addEventListener("cancel", event => { event.preventDefault(); dismiss(); syncButtons(); });
+  const handle = { root, update, cleanup() {
+    if (disposed) return;
+    disposed = true;
+    if (ticker) win.clearInterval(ticker);
+    node?.removeEventListener("hmb-gallery-preview", syncActivity);
+    observer?.disconnect();
+    rowObserver?.disconnect();
+    dockObserver?.disconnect();
+    portObserver?.disconnect();
+    bar.remove();
+    delete root.__hmbGalleryExpand;
+    rail.removeEventListener("scroll",syncArrows);
+    resizeEvents.abort();
+    doc.removeEventListener("hmb-gallery-peers",syncPeers);
+    delete root.__hmbGalleryPeer;
+    notifyPeers();
+    layout.restore();
+    finish();
+    dismiss();
+    closeViewer();
+    setBoard(false);
+    root.remove();
+    notify();
+    cards.clear();
+    positions.clear();
+    attempted.clear();
+    if (container.__hmbSeedanceGallery === handle) delete container.__hmbSeedanceGallery;
+  } };
+  container.__hmbSeedanceGallery = handle;
+  update(initialProps);
+  return handle;
+}
+
 const HMB_SEEDANCE_PREFLIGHT_SCHEMA = "hmb-seedance-render-preflight";
 // A document can display one preflight owner. Retiring the old owner also
 // retires its timers/results before another Generator opens the same dialog.
@@ -3629,7 +5022,28 @@ function hmbSeedancePreflightWidget(container,initialProps) {
     .hmb-seedance-preflight{height:38px;display:flex;align-items:center;gap:9px;font:11px Inter,"Noto Sans KR",system-ui,sans-serif;color:#aeb9c9}
     .hmb-seedance-preflight button{height:28px;padding:0 10px;border:1px solid #64748b;border-radius:7px;background:#151c2b;color:#dbeafe;font:inherit;font-weight:750;cursor:pointer;white-space:nowrap}
     .hmb-seedance-preflight button:hover{border-color:#f472b6;color:#fff}.hmb-seedance-preflight [data-preflight-summary]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    </style><div class="hmb-seedance-preflight nodrag"><button type="button" data-preflight-open aria-label="5샷 렌더 전 점검">✓ 5샷 점검</button><span data-preflight-summary>생성 없이 연결·입력 확인</span></div>`;
+    .hmb-seedance-preflight [data-gallery-jump]{margin-left:auto;border-color:#855177;color:#ffc3e1;background:#301d30}
+    </style><div class="hmb-seedance-preflight nodrag"><button type="button" data-preflight-open aria-label="5샷 렌더 전 점검">✓ 5샷 점검</button><span data-preflight-summary>생성 없이 연결·입력 확인</span><button type="button" data-gallery-jump aria-haspopup="dialog" hidden>생성 영상</button></div>`;
+  const node=hmbSeedanceNodeRoot(container),jump=container.querySelector("[data-gallery-jump]");
+  const gallery=()=>{
+    const all=Array.from(node?.querySelectorAll?.(".hmb-video-gallery") || []);
+    return all.find(item=>win.getComputedStyle(item).visibility!=="hidden") || all[0];
+  };
+  const refreshJump=()=>{
+    if(!jump)return;
+    const target=gallery();
+    // Leave the existing header alone unless an old saved node clips the
+    // bottom row or only mounts the editor's hidden measurement copy.
+    const row=target?.closest('[data-parameter-name="HMB_SEEDANCE_GALLERY"]') || target;
+    jump.hidden=!target || (row.clientHeight>=160 && win.getComputedStyle(target).visibility!=="hidden");
+    if(!jump.hidden)setElementText(jump,"▦  "+(target.dataset.summary || "생성 영상"));
+  };
+  jump?.addEventListener("click",()=>{
+    const target=gallery();
+    (target?.__hmbGalleryExpand || target?.querySelector("[data-gallery-expand]"))?.click();
+  });
+  node?.addEventListener?.("hmb-gallery-change",refreshJump);
+  refreshJump();
   const openButton=container.querySelector("[data-preflight-open]"),summary=container.querySelector("[data-preflight-summary]");
   const summaryText=()=>pending?"로컬 상태 점검 중…":report.phase==="complete"?(report.ok?(report.rows.some(row=>row.status==="warning") || report.issues.some(item=>item.severity==="warning")?"로컬 오류 없음 · 경고 확인":"로컬 오류 없음 · 결과 보기"):"확인할 항목 있음 · 결과 보기"):report.phase==="stale"?"선택 변경 · 다시 점검":"생성 없이 연결·입력 확인";
   const syncSummary=()=>{const text=summaryText();if(summary.textContent!==text)summary.textContent=text;};
@@ -3704,12 +5118,17 @@ function hmbSeedancePreflightWidget(container,initialProps) {
   };
   const isolate=event=>{if(Number(event.button)!==1)event.stopPropagation?.();};
   openButton.addEventListener("click",open);container.addEventListener?.("pointerdown",isolate);
-  const handle={update(next){if(disposed)return;props=next || props;const incoming=hmbSeedancePreflightReport(props);if(!pending || !["complete","stale","cancelled"].includes(incoming.phase) || retired.has(incoming.request_id) || incoming.request_id!==pending.id)return;stop();report=incoming;renderDialog();syncSummary();},cleanup(){if(disposed)return;disposed=true;close();stop();openButton.removeEventListener("click",open);container.removeEventListener?.("pointerdown",isolate);delete container.__hmbSeedancePreflightHandle;container.innerHTML="";}};
+  const handle={update(next){if(disposed)return;props=next || props;const incoming=hmbSeedancePreflightReport(props);if(!pending || !["complete","stale","cancelled"].includes(incoming.phase) || retired.has(incoming.request_id) || incoming.request_id!==pending.id)return;stop();report=incoming;renderDialog();syncSummary();},cleanup(){if(disposed)return;disposed=true;close();stop();node?.removeEventListener?.("hmb-gallery-change",refreshJump);openButton.removeEventListener("click",open);container.removeEventListener?.("pointerdown",isolate);delete container.__hmbSeedancePreflightHandle;container.innerHTML="";}};
   container.__hmbSeedancePreflightHandle=handle;syncSummary();return handle;
 }
 
 function hmbNativeUiImplementation(container, props) {
   if (!container) return { cleanup() {}, update() {} };
+  if (props?.parameterName === "HMB_SEEDANCE_GALLERY"
+      || container.closest?.('[data-parameter-name="HMB_SEEDANCE_GALLERY"]')
+      || [HMB_SEEDANCE_GALLERY_SCHEMA, HMB_SEEDANCE_GALLERY_ACTION].includes(hmbSeedanceShotSource(props).schema)) {
+    return hmbSeedanceGalleryWidget(container, props);
+  }
   if (hmbSeedanceShotSource(props).schema === HMB_SEEDANCE_ONLY_SHOT_SCHEMA) {
     return hmbSeedanceOnlyShotWidget(container, props);
   }
@@ -3757,6 +5176,8 @@ function hmbNativeUiImplementation(container, props) {
   container.innerHTML = render(initialState);
   syncLockedParameterRows(container, initialState);
   const nativeHeader = hmbInstallNativeHeaderBridge(container, "HMBSeedanceGeneration", ".hmb-seedance-shot");
+  container.__hmbSeedanceTitles = hmbSeedanceWatchTitles(container, initialState);
+  const releaseFooter = decorateSeedanceFooter(container);
   hmbSeedanceSyncModelResetPrompt(container, initialState, resolved.props);
   hmbSeedanceSyncDraftAction(container, initialState);
   const draftStatusWatch = hmbSeedanceWatchDraftStatus(container);
@@ -3922,7 +5343,10 @@ function hmbNativeUiImplementation(container, props) {
     delete container.__hmbSeedanceDraftStatusWatch;
     delete container.__hmbSeedanceProductionShotRunToken;
     container.__hmbSeedanceModelResetPrompt?.dispose();
+    container.__hmbSeedanceTitles?.cleanup();
+    delete container.__hmbSeedanceTitles;
     nativeHeader.cleanup();
+    releaseFooter();
     syncLockedParameterRows(container, null);
     hmbSeedanceCleanupRemotePromptEdge(container);
     hmbSeedanceCleanupPreviewOverlay(container);
@@ -4111,10 +5535,13 @@ function hmbNativeUiContract(container, props, mount, policy) {
 function hmbNativeStockSafetyImplementation(container, props) {
   return hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "seedance", allowControl: (target, props) => {
     const el = target?.closest?.("button,input,select,textarea") || target;
+    if (el?.closest?.(".hmb-video-gallery")) {
+      return !!el.matches?.("[data-gallery-open],[data-gallery-nav],[data-gallery-close],[data-gallery-expand],[data-gallery-shift],[data-gallery-sequence]");
+    }
     const state = hmbSeedanceShotState(props);
     return hmbNativeHeaderTarget(target) || Boolean(el?.matches?.("[data-hmb-seedance-preview-action]") && state.generation.action === "refresh_existing")
       || Boolean(el?.matches?.("[data-hmb-seedance-finalize-draft]") && state.draft.cancel_available)
-      || Boolean(el?.matches?.("[data-preflight-open],[data-preflight-recheck],[data-preflight-cancel],[data-preflight-close]"));
+      || Boolean(el?.matches?.("[data-preflight-open],[data-preflight-recheck],[data-preflight-cancel],[data-preflight-close],[data-gallery-jump]"));
   } });
 }
 
@@ -4499,8 +5926,21 @@ function hmbKlingAudioSourceTabs(container, props) {
   tabs.setAttribute("aria-label", "Kling 오디오 소스");
   Object.assign(tabs.style, { display: "flex", gap: "6px", width: "100%" });
   let current = props;
-  let pending = false;
+  const validSource = value => value === "stock" || value === "sound_library";
+  let selected = validSource(props.value) ? props.value : null;
+  let pending = null;
   let disposed = false;
+  // Desktop forwards onChange without returning the engine's promise.
+  // Acknowledge a switch only on the matching parameter echo.
+  function release(request) {
+    if (pending !== request) return;
+    clearTimeout(request.timer);
+    pending = null;
+    if (!disposed) sync();
+  }
+  for (const type of ["pointerdown", "mousedown", "dblclick"]) {
+    tabs.addEventListener(type, event => event.stopPropagation());
+  }
   const choices = [
     ["stock", "기본 Audio", "Kling의 Native 또는 Original 오디오를 사용합니다."],
     ["sound_library", "HMB Sound Library", "Sound Library에서 선택한 트랙을 결과 영상에 믹싱합니다."],
@@ -4517,20 +5957,24 @@ function hmbKlingAudioSourceTabs(container, props) {
     });
     button.addEventListener("click", async (event) => {
       event.stopPropagation();
-      if (pending || current.disabled || value === selected() || typeof current.onChange !== "function") return;
-      pending = true;
+      if (disposed || pending || current.disabled || value === selected || typeof current.onChange !== "function") return;
+      const request = { value };
+      pending = request;
+      request.timer = setTimeout(() => release(request), 5000);
       sync();
-      try { await current.onChange(value); }
-      catch (error) { console.warn("Unable to switch Kling audio source", error); }
-      finally { pending = false; if (!disposed) sync(); }
+      try {
+        if (await current.onChange(value) === false) release(request);
+      } catch (error) {
+        release(request);
+        if (!disposed) console.warn("Unable to switch Kling audio source", error);
+      }
     });
     tabs.append(button);
     return button;
   });
-  const selected = () => current.value === "stock" ? "stock" : "sound_library";
   function sync() {
     for (const [index, button] of buttons.entries()) {
-      const active = choices[index][0] === selected();
+      const active = choices[index][0] === selected;
       button.setAttribute("aria-selected", String(active));
       button.disabled = Boolean(pending || current.disabled);
       button.style.background = active ? "#20375c" : "#151b28";
@@ -4550,9 +5994,16 @@ function hmbKlingAudioSourceTabs(container, props) {
   container.replaceChildren(tabs);
   sync();
   return {
-    update(next) { current = next; sync(); },
+    update(next) {
+      if (disposed) return;
+      current = { ...current, ...next };
+      if (validSource(next?.value)) selected = next.value;
+      if (pending && selected === pending.value) release(pending);
+      else sync();
+    },
     cleanup() {
       disposed = true;
+      if (pending) release(pending);
       tabs.remove();
       for (const carrier of carriers) carrier.removeAttribute(marker);
     },

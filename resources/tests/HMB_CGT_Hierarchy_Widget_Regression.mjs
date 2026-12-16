@@ -12,16 +12,15 @@ const playwright=nativeTestPlaywright();
 const browserPath=nativeTestBrowserPath();
 const report=process.env.HMB_CGT_REPORT_DIR;
 if(report)fs.mkdirSync(report,{recursive:true});
-// Actual product Chrome measurements captured immediately before the static
-// guidance removal. This fixture records the outer geometry, not inner copy.
+// Preserve the 1000 x 682 composition at a single, viewport-safe scale.
 const emptyDialogGeometryBaseline=[
  {width:1250,height:1000,zoom:1,scale:.55,rect:{x:125,y:159,width:1000,height:682}},
- {width:900,height:720,zoom:.8,scale:.7,rect:{x:27,y:19,width:846,height:682}},
- {width:600,height:850,zoom:1,scale:.55,rect:{x:18,y:12,width:564,height:826}},
+ {width:900,height:720,zoom:.8,scale:.7,rect:{x:27,y:71.514,width:846,height:576.972}},
+ {width:600,height:850,zoom:1,scale:.55,rect:{x:18,y:232.676,width:564,height:384.648}},
  {width:1250,height:1000,zoom:1.25,scale:1.1,rect:{x:125,y:159,width:1000,height:682}},
 ];
 if(report)fs.writeFileSync(path.join(report,'cgt-dialog-empty-geometry-baseline.json'),JSON.stringify({
- scope:'Actual product widget in synthetic offline Chrome fixture',captured_before_static_guidance_removal:true,
+ scope:'Actual product widget in synthetic offline Chrome fixture',fixedComposition:true,
  test:'HMB_CGT_Hierarchy_Widget_Regression.mjs',cases:emptyDialogGeometryBaseline,
 },null,2));
 const initial=w.hmbNormalizeImageAssetState({project_root:'C:/fixture/superwings12',project_id:'superwings12',project_uid:'fixture-project'});
@@ -105,8 +104,12 @@ window.openGraph=value=>{window.controller?.cleanup();window.bridgeController?.c
  window.bridgeController=bridgeMount(document.getElementById('bridge'),window.bridgeProps({schema:'hmb-image-asset-thumbnail-bridge',version:1,
   runtime_instance_id:window.host.shot_routing.publisher_instance_uuid,widget_runtime_lease:window.host.widget_runtime_lease,catalog_page_version:1}));};window.ready=true;
 </script></body></html>`;
-const source=fs.readFileSync(new URL('../../widgets/HMBImageAssetLibraryWidget.js',import.meta.url),'utf8');
-const bridge=fs.readFileSync(new URL('../../widgets/HMBImageAssetThumbnailPatchBridgeWidget.js',import.meta.url),'utf8');
+const library=process.env.HMB_TEST_LIBRARY_ROOT||new URL('../../',import.meta.url);
+const readLibrary=file=>fs.readFileSync(typeof library==='string'?path.join(library,file):new URL(file,library));
+const source=readLibrary('widgets/HMBImageAssetLibraryWidget.js').toString('utf8');
+const bridge=readLibrary('widgets/HMBImageAssetThumbnailPatchBridgeWidget.js').toString('utf8');
+const fontScript=readLibrary('resources/editor/hmb-header-0130.js').toString('utf8').split('// CSS pixels,')[0]
+ .replace('__HMB_UI_FONT_WOFF2__',readLibrary('resources/fonts/HMBHangulUI/HMBHangulUI.woff2').toString('base64'));
 const server=http.createServer((req,res)=>{res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8');res.end(req.url==='/widget.js'?source:req.url==='/bridge.js'?bridge:html);});
 await listenBrowserSafeLoopback(server);let browser,checks=0,authorityReplyCount=0;
 const fixtureOrigin=`http://127.0.0.1:${server.address().port}`,externalRequests=[];
@@ -117,6 +120,8 @@ try{
   if(url.origin===fixtureOrigin)return route.continue();
   externalRequests.push(url.origin);return route.abort();});
  await page.goto(fixtureOrigin);await page.waitForFunction(()=>window.ready);
+ await page.addScriptTag({content:fontScript});
+ assert.ok(await page.evaluate(async()=> (await document.fonts.load('400 16px "HMB Hangul UI"','대표 e201s070c001__')).length>0));
  const assertConciseDialog=async label=>{
   const text=await page.locator('[data-shot-hierarchy-dialog]').innerText();
   for(const removed of ['대표와 하위 모두 독립적으로 실행됩니다.','확정 전에는 기존 샷이 바뀌지 않습니다.',
@@ -129,12 +134,15 @@ try{
   assert.equal(await page.locator('.hier-body > p').evaluateAll(nodes=>nodes.some(node=>node.textContent.trim().startsWith('프로젝트:'))),false,`${label}: duplicate GP project banner is removed`);
   assert.equal(await page.locator('[data-hier-drag-handle] h2').innerText(),'CGT 샷 선택 · 묶음 구성');
   assert.equal(await page.locator('[data-hier-name-preview] h3').innerText(),'예상 네이밍');
-  assert.match(await page.locator('.hier-manual').innerText(),/기존 슬롯을 선택하면 UUID·미디어·설정·결과를 보존하고 이름만 적용합니다\./,`${label}: unmarked manual-slot identity help remains`);
+  assert.doesNotMatch(await page.locator('.hier-manual').innerText(),/기존 슬롯을 선택하면|샷 이름|연결할 슬롯/);
+  assert.equal(await page.locator('[data-hier-manual-name]').getAttribute('aria-label'),'샷 이름');
+  assert.equal(await page.locator('[data-hier-slot]').getAttribute('aria-label'),'연결할 슬롯');
   assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/\d개 대표 · \d개 하위/);
   assert.equal(await page.locator('[data-hier-confirm]').count(),1);assert.equal(await page.locator('[data-hier-cancel]').count(),2);
   assert.equal(await page.locator('[data-hier-cgt-query],.hier-query').count(),0,`${label}: removed search UI cannot hide task rows`);
   const cardDetails=await page.locator('[data-hier-member]').evaluateAll(nodes=>nodes.map(node=>Array.from(node.children).filter(child=>child.tagName==='SMALL').map(child=>child.textContent)));
-  assert.ok(cardDetails.every(details=>details.every(text=>text.startsWith('에피소드 '))),`${label}: only episode/shot/cut details remain; CGT/manual origin, artist and status rows are removed`);
+  assert.ok(cardDetails.every(details=>!details.length),`${label}: no duplicate metadata rows`);
+  assert.doesNotMatch(await page.locator('[data-hier-selected-scroll]').innerText(),/정식 이름|분리컷/);
   checks+=20;
  };
  const noProject=await page.evaluate(()=>window.w.hmbNormalizeImageAssetState({}));
@@ -145,15 +153,15 @@ try{
  await assertConciseDialog('Empty manual draft');
  const emptySpacing=await page.locator('[data-shot-hierarchy-dialog]').evaluate(dialog=>{
   const list=dialog.querySelector('[data-hier-selected-scroll]'),preview=dialog.querySelector('[data-hier-name-preview]'),manual=dialog.querySelector('.hier-manual'),status=dialog.querySelector('[data-hier-cgt-status]');
-  return {listDisplay:getComputedStyle(list).display,listHeight:list.getBoundingClientRect().height,
-   manualGap:manual.getBoundingClientRect().top-preview.getBoundingClientRect().bottom,
+  return {listTop:list.getBoundingClientRect().top-preview.getBoundingClientRect().bottom,
+   manualBottom:manual.closest('.hier-body').getBoundingClientRect().bottom-manual.getBoundingClientRect().bottom,
    statusPaddingTop:parseFloat(getComputedStyle(status).paddingTop),statusPaddingBottom:parseFloat(getComputedStyle(status).paddingBottom),
    manualTitleMargin:getComputedStyle(manual.querySelector('h3')).marginBottom};
  });
- assert.equal(emptySpacing.listDisplay,'none','Empty selected-list strip takes no space');
- assert.equal(emptySpacing.listHeight,0);assert.ok(emptySpacing.manualGap<=12,'Manual controls follow the preview without an empty list band');
+ assert.ok(emptySpacing.listTop>=0&&emptySpacing.listTop<=10,'Empty selection keeps its position under the preview');
+ assert.ok(emptySpacing.manualBottom>=0&&emptySpacing.manualBottom<=24,'Manual controls remain at the foot of the panel, even when empty');
  assert.ok(emptySpacing.statusPaddingTop<=6&&emptySpacing.statusPaddingBottom<=6,'CGT status keeps its message with compact vertical padding');
- assert.equal(emptySpacing.manualTitleMargin,'0px');checks+=5;
+ assert.equal(emptySpacing.manualTitleMargin,'0px');checks+=4;
  if(report)await page.screenshot({path:path.join(report,'cgt-compact-empty-dialog-synthetic.png')});
  assert.equal(await page.locator('[data-hier-message]').innerText(),'');
  assert.equal(await page.evaluate(()=>window.requests.filter(req=>req.operation==='cgt_catalog').length),1,'CGT project discovery does not require a GP project');
@@ -253,6 +261,40 @@ try{
   assert.ok(footer.y>=0&&footer.y+footer.height<=view.height+1,`${label}: confirmation remains visible without scrolling the entire page`);
   return box;
  };
+ // A CSS family can be correct while individual glyphs use a fallback. Chromium
+ // paints an input's value inside its user-agent shadow tree.
+ const assertRenderedShotFonts=async()=>{
+  await page.evaluate(async()=>{await document.fonts.ready;});
+  const session=await page.context().newCDPSession(page);
+  try{
+   await session.send('DOM.enable');
+   await session.send('CSS.enable');
+   const {root}=await session.send('DOM.getDocument',{depth:-1,pierce:true});
+   const selector='[data-hier-name-preview] h3,[data-hier-confirm],[data-hier-name],[data-hier-name-values]';
+   const {nodeIds}=await session.send('DOM.querySelectorAll',{nodeId:root.nodeId,selector});
+   assert.equal(nodeIds.length,8);
+   const rendered=[];
+   const inspect=async node=>{
+    if(node.nodeType!==1&&node.nodeType!==11)return;
+    if(node.nodeType===1){
+     const {fonts}=await session.send('CSS.getPlatformFontsForNode',{nodeId:node.nodeId});
+     if(fonts.length){rendered.push(fonts);return;}
+    }
+    for(const child of [...(node.shadowRoots||[]),...(node.children||[])])await inspect(child);
+   };
+   for(const nodeId of nodeIds){
+    const {node}=await session.send('DOM.describeNode',{nodeId,depth:-1,pierce:true});
+    const count=rendered.length;
+    await inspect(node);
+    assert.ok(rendered.length>count,'Expected rendered text in '+node.nodeName);
+   }
+   for(const font of rendered.flat()){
+    assert.ok(font.isCustomFont&&font.familyName==='HMB Hangul UI'&&font.glyphCount>0,
+     'CGT 글꼴 확인 실패 '+JSON.stringify(font));
+   }
+   if(report)fs.writeFileSync(path.join(report,'hmb-rendered-fonts.json'),JSON.stringify(rendered,null,2));
+  }finally{await session.detach();}
+ };
  const assertCompactSelectedRows=async label=>{
   await assertConciseDialog(label);
   const accountHeading=await page.locator('.hier-cgt-heading').evaluate(node=>{
@@ -263,8 +305,32 @@ try{
   assert.match(accountHeading.titleText,/fixture-login.*Synthetic Artist.*AI_Shot/);
   assert.ok(Math.abs(accountHeading.title.center-accountHeading.account.center)<2&&accountHeading.title.right<=accountHeading.account.left&&Math.abs(accountHeading.account.right-accountHeading.heading.right)<2&&accountHeading.account.width>10,`${label}: account summary aligns right on the heading line without overlap`);
   assert.equal(await page.locator('[data-hier-parent]').count(),5,`${label}: each selected task retains its own grouping controls`);
-  const closed=page.locator('details[data-hier-children]:not([open]) > summary');
-  if(await closed.count()) await closed.click();
+  assert.ok(await page.locator('[data-hier-name]').evaluateAll(inputs=>inputs.every(input=>{
+   const css=getComputedStyle(input);
+   return css.fontFamily.startsWith('"HMB Hangul UI"')&&css.fontSize==='16px'&&input.scrollWidth<=input.clientWidth+1;
+  })),label+': five complete shot codes use the enlarged HMB font');
+  if(report) {
+   await page.screenshot({path:path.join(report,'hmb-shot-panel.png')});
+   const sizes=await page.locator('[data-hier-name]').evaluateAll(inputs=>inputs.map(input=>{
+    const css=getComputedStyle(input),row=input.closest('article'),button=row.querySelector('[data-hier-remove]');
+    return {font:css.fontFamily,size:css.fontSize,height:input.offsetHeight,width:input.clientWidth,content:input.scrollWidth,
+      buttonHeight:button.offsetHeight,rowHeight:row.offsetHeight};
+   }));
+   const scope=label.startsWith('Narrow')?'narrow':label.startsWith('Saved')?'reopened':'fresh';
+   fs.writeFileSync(path.join(report,'hmb-shot-font-'+scope+'.json'),JSON.stringify(sizes,null,2));
+  }
+  assert.equal(await page.locator('details[data-hier-children]:not([open])').count(),0,'Children are visible by default');
+  const fit=await page.locator('[data-hier-selected-scroll]').evaluate(list=>{
+   const body=list.closest('.hier-body');
+   body.scrollTop=0;
+   const box=body.getBoundingClientRect();
+   const visible=[...list.querySelectorAll('[data-hier-member]')].filter(row=>{
+    const r=row.getBoundingClientRect();
+    return r.height>0&&r.top>=box.top-1&&r.bottom<=box.bottom+1;
+   }).length;
+   return {visible,overflow:list.scrollHeight>list.clientHeight+1||list.scrollWidth>list.clientWidth+1};
+  });
+  assert.deepEqual(fit,{visible:5,overflow:false},label);
   const roleHeaders=await page.locator('[data-hier-member]').evaluateAll(nodes=>nodes.map(node=>{
    const title=node.querySelector('b').getBoundingClientRect(),select=node.querySelector('[data-hier-parent]').getBoundingClientRect(),row=node.getBoundingClientRect();
    return {title:{left:title.left,right:title.right,center:title.y+title.height/2},select:{left:select.left,right:select.right,center:select.y+select.height/2,width:select.width},row:{left:row.left,right:row.right}};
@@ -289,16 +355,27 @@ try{
     items:[...values.querySelectorAll('.hier-output')].map(item=>({text:item.textContent,title:item.title,y:item.getBoundingClientRect().y+item.getBoundingClientRect().height/2}))};
   });
   assert.deepEqual(preview.items.map(item=>item.text),expectedPreview,`${label}: only representatives appear in the preview`);
-  assert.ok(Math.abs(preview.titleY-preview.valuesY)<4&&preview.items.every(item=>Math.abs(item.y-preview.valuesY)<3),`${label}: title and all expected names stay on one line`);
-  assert.ok(['auto','scroll'].includes(preview.overflow)&&preview.nowrap==='nowrap'&&preview.scrollHeight<=preview.clientHeight+1,`${label}: expected names scroll horizontally without wrapping`);
+  assert.ok(Math.abs(preview.titleY-preview.valuesY)<4&&preview.nowrap==='wrap'&&preview.scrollHeight<=preview.clientHeight+1,`${label}: expected names fit the available width`);
   assert.ok(preview.items.every(item=>item.title===item.text&&item.title.length>0),`${label}: complete execution names remain available by tooltip`);
-  const scrolled=await page.locator('[data-hier-name-values]').evaluate(node=>{
-   const before=node.scrollLeft;node.scrollLeft=node.scrollWidth;
-   const box=node.getBoundingClientRect(),last=node.lastElementChild.getBoundingClientRect();
-    const result={overflow:node.scrollWidth>node.clientWidth,moved:node.scrollLeft,right:last.right,edge:box.right};node.scrollLeft=before;return result;
-  });
-  assert.ok((!scrolled.overflow||scrolled.moved>0)&&scrolled.right<=scrolled.edge+2,`${label}: the final representative name is reachable`);
+  assert.ok(await page.locator('[data-hier-name-values]').evaluate(node=>node.scrollWidth<=node.clientWidth+1),'All representative names visible without scrolling');
   checks+=14;
+ };
+ const zoomBy=async dy=>{
+  const start=await page.locator('[data-hier-drag-handle] h2').boundingBox(),x=start.x+15,y=start.y+8;
+  await page.mouse.move(x,y);await page.mouse.down({button:'middle'});
+  await page.mouse.move(x,y+dy,{steps:6});await page.mouse.up({button:'middle'});
+  return page.locator('[data-shot-hierarchy-dialog]').boundingBox();
+ };
+ const assertZoomFloor=async initialBox=>{
+  const minimum=await zoomBy(90);
+  for(const key of ['x','y','width','height']){
+   assert.ok(Math.abs(minimum[key]-initialBox[key])<.05,'No size or position change below the opening scale: '+key);
+  }
+  const expanded=await zoomBy(-45);
+  assert.ok(expanded.width>initialBox.width+5&&Math.abs(expanded.height/expanded.width-.682)<.001);
+  const restored=await zoomBy(150);
+  assert.ok(Math.abs(restored.width-initialBox.width)<.05&&Math.abs(restored.height-initialBox.height)<.05);
+  checks+=6;
  };
  for(const size of emptyDialogGeometryBaseline){
   await page.setViewportSize({width:size.width,height:size.height});
@@ -309,8 +386,7 @@ try{
   assert.ok(Object.keys(size.rect).every(key=>Math.abs(box[key]-size.rect[key])<1),`Static text removal preserves the recorded outer geometry ${JSON.stringify({expected:size.rect,actual:box})}`);
   assert.equal(await page.locator('[data-shot-hierarchy-dialog]').evaluate(node=>node.parentNode===document.body),true,'Dialog belongs to the viewport, not the scaled widget');
   const sourceBox=await page.locator('[data-hier-source-pane]').boundingBox(),selectedBox=await page.locator('[data-hier-selected-pane]').boundingBox();
-  if(Math.abs(sourceBox.y-selectedBox.y)<2)assert.ok(sourceBox.x+sourceBox.width<=selectedBox.x+1,'Source task list is left, selected hierarchy is right');
-  else assert.ok(sourceBox.y<selectedBox.y,'Narrow layout keeps source before selected hierarchy');
+  assert.ok(Math.abs(sourceBox.y-selectedBox.y)<2&&sourceBox.x+sourceBox.width<=selectedBox.x+1,'Both columns stay side by side at every scale');
   await page.evaluate(()=>window.finish());
   const handle=await page.locator('[data-hier-drag-handle]').boundingBox();
   await page.evaluate(()=>{window.lastDragPointer=null;document.addEventListener('pointerdown',event=>{
@@ -341,17 +417,11 @@ try{
    const centered=await page.locator('[data-shot-hierarchy-dialog]').boundingBox();
    assert.ok(centered.x>reopened.x+5&&centered.y>reopened.y+5,'Short middle click moves the selected point toward the viewport center');
    assert.equal(centered.width,reopened.width);
-   const start=await header.boundingBox(),x=start.x+15,y=start.y+8;
-   await page.mouse.move(x,y);await page.mouse.down({button:'middle'});
-   await page.mouse.move(x,y+75,{steps:6});await page.mouse.up({button:'middle'});
-   const scaled=await page.locator('[data-shot-hierarchy-dialog]').boundingBox();
-   assert.ok(scaled.width<centered.width-100,'A held middle button changes scale around its original pointer location');
-   const anchor=await header.boundingBox(),ratio=scaled.width/centered.width;
-   assert.ok(Math.abs(anchor.x+15*ratio-x)<2&&Math.abs(anchor.y+8*ratio-y)<2,'Zoom keeps the same point under the initial pointer');
+   await assertZoomFloor(centered);
    const confirm=await page.locator('[data-hier-confirm]').boundingBox();
    assert.ok(confirm.y>=0&&confirm.y+confirm.height<=size.height,'Zoom keeps confirm on screen');
-   checks+=5;
-  }
+   checks+=3;
+  }else await assertZoomFloor(reopened);
   await page.keyboard.press('Escape');checks+=13;
  }
  await page.evaluate(()=>{document.body.style.zoom='';const widget=document.getElementById('widget');widget.style.transform='';widget.style.transformOrigin='';});
@@ -459,8 +529,10 @@ try{
    assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/1개 대표 · 1개 하위/);
    assert.deepEqual(await page.locator('[data-hier-name-preview] .hier-output').allTextContents(),['e201_s069c001-s070c001__']);
    assert.equal(await taskButton(1).count(),0,'A child leaves the selectable CGT task list');
-   assert.equal(await parentSelector(second).isVisible(),false);
+   assert.equal(await parentSelector(second).isVisible(),true);
    assert.ok(await parentSelector(first).isDisabled());
+   await childrenOf(first).locator('summary').click();
+   assert.equal(await parentSelector(second).isVisible(),false);
    await childrenOf(first).locator('summary').click();
    await parentSelector(second).selectOption('');
    assert.ok(await taskButton(1).isDisabled(),'An independent shot reappears as selected');
@@ -472,14 +544,15 @@ try{
    if(i===3)assert.equal(await parentSelector(child).locator(`option[value="${taskKey(2)}"]`).count(),0,'03 cannot be the parent of 04');
    await parentSelector(child).selectOption(taskKey(1));
    assert.equal(await taskButton(i).count(),0);
-   assert.equal(await page.locator('[data-hier-member]:visible').count(),2);checks+=2;
+   assert.equal(await page.locator('[data-hier-member]:visible').count(),i+1);checks+=2;
   }
  }
  const keys=await page.locator('[data-hier-member]').evaluateAll(rows=>rows.map(row=>row.dataset.hierMember));
  assert.equal(await page.locator('[data-hier-name]').first().getAttribute('readonly'),'');
  await page.locator(`[data-hier-cgt-add="${tasks[5].task_id}"]`).click();
  assert.match(await page.locator('[data-hier-message]').innerText(),/5개/);assert.equal(await page.locator('[data-hier-member]').count(),5);
- assert.equal(await page.locator('[data-hier-member]:visible').count(),3,'The top-level list contains only independent representatives');
+ assert.equal(await page.locator('[data-hier-member]:visible').count(),5,'Both representatives and children are immediately visible');
+ assert.equal(await page.locator('[data-hier-selected-scroll] > [data-hier-member]').count(),3,'The top-level list contains only independent representatives');
  assert.ok(await parentSelector(keys[0]).isEnabled());
  assert.ok(await parentSelector(keys[1]).isDisabled(),'02 has children and cannot become a child');
  assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/3개 대표 · 2개 하위/);
@@ -559,7 +632,7 @@ try{
  assert.equal(await page.locator('[data-hier-cgt-episode]').inputValue(),'e201','Reopening a saved group restores its episode');
  checks++;
  assert.equal(await page.locator('.hier-child').count(),2);
- assert.equal(await page.locator('.hier-child:visible').count(),0,'Saved children start collapsed');
+ assert.equal(await page.locator('.hier-child:visible').count(),2,'Saved children start visible');
  assert.equal(await page.locator(`[data-hier-remove="${keys[0]}"]`).isEnabled(),true);
  assert.equal(await page.locator(`[data-hier-remove="${keys[1]}"]`).isDisabled(),true,'A representative with children cannot be detached');
  assert.equal(await page.locator(`[data-hier-remove="${keys[2]}"]`).isEnabled(),true,'A leaf child remains explicitly detachable');
@@ -572,6 +645,7 @@ try{
  const groupedNames=await page.locator('[data-hier-name-preview]').innerText();
  assert.ok(expectedPreview.every(name=>groupedNames.includes(name)),'Saved groups display their representative execution names');
  await assertCompactSelectedRows('Saved CGT parent/child hierarchy');
+ await assertRenderedShotFonts();
  if(report)await page.screenshot({path:path.join(report,'cgt-group-reopened-synthetic.png')});
  await page.setViewportSize({width:600,height:850});
  await assertCompactSelectedRows('Narrow saved CGT hierarchy');
@@ -623,7 +697,7 @@ try{
  assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved);checks+=3;
  await page.evaluate(value=>{window.catalog.account_id=value;window.rejected='SHOT_STRUCTURE_CHANGED';},account);
  await openShots();await page.evaluate(()=>window.finish());
- await childrenOf(keys[1]).locator('summary').click();
+ assert.equal(await childrenOf(keys[1]).evaluate(node=>node.open),true);
  await page.locator(`[data-hier-remove="${keys[2]}"]`).click();
  assert.ok(await taskButton(2).isEnabled(),'Removing a child returns it to the available CGT list');
  assert.equal(await taskButton(3).count(),0,'Removing a sibling leaves the other child assigned');
@@ -684,7 +758,6 @@ try{
     const root=rect(dialog),b=rect(body),t=rect(tasks),clip={top:Math.max(b.top,t.top),bottom:Math.min(b.bottom,t.bottom)};
     const visibleRows=[...tasks.querySelectorAll('tbody tr')].filter(row=>{const r=rect(row);return r.top>=clip.top-.5&&r.bottom<=clip.bottom+.5;}).length;
     const taskButtons=[...tasks.querySelectorAll('[data-hier-cgt-add]')].map(button=>({height:button.getBoundingClientRect().height/view.zoom,lines:button.scrollHeight>button.clientHeight+1,whiteSpace:getComputedStyle(button).whiteSpace}));
-    if(innerWidth<=700)body.scrollTop+=selected.getBoundingClientRect().top-body.getBoundingClientRect().top;
     const c=rect(cards),viewport=rect(body),third=cards.querySelectorAll('[data-hier-member]:not(.hier-child)')[2],thirdRect=rect(third);
     const result={root,task_client_height:tasks.clientHeight,task_visible_height:Math.max(0,clip.bottom-clip.top),fully_visible_task_rows:visibleRows,
      third_card_height:third.offsetHeight,third_card_fully_visible:thirdRect.top>=Math.max(c.top,viewport.top)-1&&thirdRect.bottom<=Math.min(c.bottom,viewport.bottom)+1,
@@ -710,9 +783,9 @@ try{
   },view);
   assert.deepEqual(comparison.restored,comparison.after,'Comparison restored the product DOM exactly');
   for(const key of ['x','y','width','height'])assert.ok(Math.abs(comparison.before.root[key]-comparison.after.root[key])<1,'Outer dialog changed during internal cleanup');
-  assert.ok(comparison.after.third_card_height<comparison.before.third_card_height,'Removing origin metadata must reduce each selected card height');
+  assert.equal(comparison.after.third_card_height,comparison.before.third_card_height,'Row height stays fixed even with extra metadata');
   assert.ok(comparison.after.task_buttons.every(button=>button.whiteSpace==='nowrap'&&!button.lines),'Task Add buttons remain one line');
-  assert.ok(comparison.after.task_client_height>100,'The task list must retain a usable viewport in the stacked mobile grid');
+  assert.ok(comparison.after.task_client_height>100,'The task list keeps its own viewport at every scale');
   assert.ok(comparison.after.fully_visible_task_rows>=comparison.before.fully_visible_task_rows,'The table must receive reclaimed visible height');
   layoutComparisons.push(comparison);
   if(report)await page.screenshot({path:path.join(report,'cgt-layout-current-'+view.width+'-'+view.height+'-zoom-'+view.zoom+'-synthetic.png')});
@@ -867,6 +940,66 @@ try{
   .map(status=>window.w.hmbCgtStatusMessage(status,'en')));
  assert(englishDiagnostics.every(value=>value.length>12&&!value.includes('could not be checked')));
  assert(!await page.evaluate(()=>window.w.hmbCgtStatusMessage('secret-provider-body','en').includes('secret-provider-body')));checks+=13;
+ // Exercise the actual basket entry point. The CGT and manual actions must
+ // coexist without moving the name fields or the footer.
+ await page.keyboard.press('Escape');
+ await page.evaluate(({initial,snapshot})=>{
+  window.openGraph(initial);window.catalog=snapshot;window.targetProjects={};window.rejected=false;
+ },{initial,snapshot});
+ const openedBasket=await page.locator('[data-shot-add]').first().evaluate(button=>
+  !button.dispatchEvent(new CustomEvent('hmb-basket-open-shot-hierarchy',
+   {cancelable:true,detail:{projectId:window.host.project_id}})));
+ assert.ok(openedBasket,'The mounted basket handles the shot selection event');
+ await page.waitForFunction(()=>window.pending?.operation==='cgt_catalog');
+ await page.evaluate(()=>window.finish());
+ await page.locator('[data-hier-cgt-episode]').selectOption('e201');
+ const measurePane=()=>dialog.evaluate(box=>{
+  const dimensions=selector=>{
+   const el=box.querySelector(selector);
+   return [el.offsetLeft,el.offsetTop,el.offsetWidth,el.offsetHeight];
+  };
+  return ['[data-hier-name-preview]','[data-hier-selected-scroll]','[data-hier-manual-name]',
+   '[data-hier-slot]','[data-hier-add]','footer'].map(dimensions);
+ });
+ const fixedPane=await measurePane();
+ assert.ok(fixedPane.every(([, ,w,h])=>w>0&&h>0));
+ const assertFixedPane=async()=>{
+  assert.deepEqual(await measurePane(),fixedPane);
+  assert.ok(await dialog.evaluate(d=>{
+   const preview=d.querySelector('[data-hier-name-values]');
+   const body=d.querySelector('.hier-body');
+   return preview.clientHeight===2*parseFloat(getComputedStyle(preview).lineHeight)
+    &&preview.scrollHeight<=preview.clientHeight+1&&body.scrollHeight<=body.clientHeight+1
+    &&[...d.querySelectorAll('[data-hier-member]')].filter(row=>row.offsetHeight).every(row=>{
+     const input=row.querySelector('[data-hier-name]');
+     return row.offsetHeight===54&&input.offsetHeight===44&&getComputedStyle(input).fontSize==='16px'
+      &&input.scrollWidth<=input.clientWidth+1;
+    });
+  }),'The two-line preview and each shot remain at their approved dimensions');
+  checks+=2;
+ };
+ for(let i=0;i<5;i++){await taskButton(i).click();await assertFixedPane();}
+ const basketIds=await page.locator('[data-hier-member]').evaluateAll(rows=>rows.map(row=>row.dataset.hierMember));
+ for(const i of [2,3]){await parentSelector(basketIds[i]).selectOption(taskKey(1));await assertFixedPane();}
+ const groupToggle=childrenOf(basketIds[1]).locator('summary');
+ await groupToggle.click();await assertFixedPane();
+ await groupToggle.click();await assertFixedPane();
+ await taskButton(5).click();await assertFixedPane();
+ assert.match(await page.locator('[data-hier-message]').innerText(),/5개/);
+ if(report)await dialog.screenshot({path:path.join(report,'cgt-fixed-basket.png')});
+ await assertZoomFloor(await dialog.boundingBox());
+ await assertFixedPane();
+ await page.locator('[data-hier-remove]').last().click();await assertFixedPane();
+ await page.locator('[data-hier-manual-name]').fill('e201s095c001__');
+ await page.locator('[data-hier-add]').click();await assertFixedPane();
+ assert.equal(await page.locator('[data-hier-name]').last().inputValue(),'e201s095c001__');
+ await page.locator('[data-hier-confirm]').click();
+ const basketCommit=await page.evaluate(()=>window.pending);
+ assert.equal(basketCommit.operation,'cgt_confirm');assert.equal(basketCommit.bind_only,true);
+ assert.deepEqual(basketCommit.hierarchy_request.binding.members.map(m=>m.origin),['cgt','cgt','cgt','cgt','manual']);
+ await page.evaluate(()=>window.finish());await dialog.waitFor({state:'detached'});
+ assert.equal(await page.evaluate(()=>window.host.shot_hierarchy.members.at(-1).origin),'manual');
+ checks+=7;
  const authorityReplies=await page.evaluate(()=>window.authorityReplies);
  assert(authorityReplies.length>0,'CGT fixture receives correlated read-only native authority before editable writes');
  assert(authorityReplies.every(reply=>reply.request_id&&reply.canonical_node_name==='CGT Fixture'

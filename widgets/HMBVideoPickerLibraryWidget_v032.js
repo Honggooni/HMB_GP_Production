@@ -2059,7 +2059,7 @@ const HMB_PICKER_STAGE_LABELS = {
   finishing_stage: ["단계 마무리 중", "Finishing stage"],
   finishing: ["단계 마무리 중", "Finishing stage"],
   completed: ["작업 완료", "Complete"],
-  failed: ["작업 실패", "Failed"],
+  failed: ["작업 실패", "작업 실패"],
   cancelled: ["작업 취소", "Cancelled"],
 };
 
@@ -2326,38 +2326,68 @@ function hmbSnapshotMediaUrl(item) {
     : videoSourceUrl(item?.path || item?.snapshot_path);
 }
 
-// Snapshot navigation swaps the decoded <img>. Delegate dragstart to the host,
-// but bind each gesture to that exact image, workspace and canvas until drop.
+// Navigation swaps the decoded snapshot or reuses one video for several cards.
+// Bind the gesture to the displayed media, workspace and canvas until drop.
 function hmbInstallPickerSnapshotCanvasDrop(container, on, currentState, locked, dispatchCommand) {
   const win = container.ownerDocument?.defaultView;
-  const mime = "application/x-hmb-picker-snapshot";
   let active = null;
 
   function selection(image) {
-    if (!image.isConnected || image.hidden || !image.complete || !image.naturalWidth
+    const video = image.id === "picker-video";
+    if (!image.isConnected || image.hidden
         || container.__hmbVideoPickerExpanded !== true || container.__hmbVideoPickerDeleted
         || container.__hmbPendingPickerSnapshotImage || !image.getClientRects().length
-        || image !== container.querySelector(".viewport-stage #picker-snapshot-image")) return null;
+        || image !== container.querySelector(video ? ".viewport-stage #picker-video" : ".viewport-stage #picker-snapshot-image")) return null;
     const state = currentState();
     const owner = hmbUuid(state.active_picker_shot_uuid);
     const workspace = hmbActivePickerWorkspace(state);
     if (!owner || !state.runtime_instance_id || workspace?.workspace_uuid !== owner
         || hmbPickerSceneWorkspace(state) !== owner || pickerShotStatus(state, workspace)
-        || state.viewport_mode !== "snapshot" || !state.snapshot_active
         || hmbPickerToolsOverride(state, container) || locked(state)
         || ["RUN_PENDING", "SNAPSHOT_PENDING"].includes(state.status)) return null;
+    const common = {
+      runtime: state.runtime_instance_id, channel: state.channel_uuid, bound: workspace.bound_shot_uuid,
+      owner, url: image.src, scene: state.scene_path,
+    };
+    if (video) {
+      if (state.viewport_mode !== "video" || !image.paused || image.seeking || image.error
+          || image.readyState < 2 || !image.videoWidth || !image.videoHeight
+          || image.currentSrc !== image.src || hmbVideoPickerRequestedPlaybackUid(container)
+          || !Number.isFinite(image.duration) || !(image.duration > 0)
+          || !Number.isFinite(image.currentTime) || image.currentTime < 0 || image.currentTime > image.duration) return null;
+      const preview = hmbVideoPickerPreviewDescriptorNormalized(state, container);
+      if (preview.kind !== "video" || image.getAttribute("src") !== preview.url
+          || preview.videoUid !== clean(workspace.preview_video_uid)) return null;
+      const original = state.original_preview_enabled
+        && preview.url === videoSourceUrl(state.original_video_url || state.original_video_path);
+      const item = original ? null : previewVideo(state);
+      if (!original && (!item || item.video_uid !== preview.videoUid
+          || !workspace.video_asset_uids.includes(preview.videoUid)
+          || (item.picker_shot_uuid && item.picker_shot_uuid !== owner))) return null;
+      const metadata = original ? state.original_metadata : item.frame_metadata;
+      const version = new URL(image.src).searchParams.get("v") || "";
+      const signature = version ? "" : clean(item?.thumbnail_source_signature || item?.video_metadata_source_signature);
+      if (!/^\d+$/.test(version) && !/^[0-9a-f]{24}$/.test(signature)) return null;
+      return {
+        ...common, mime: "application/x-hmb-picker-frame", uid: preview.videoUid || owner,
+        videoUid: preview.videoUid, original, version, signature,
+        start: Number(metadata?.start_frame ?? 1), fps: Number(metadata?.fps || item?.video_metadata?.frame_rate || 0),
+        timeUs: Math.round(image.currentTime * 1e6), durationUs: Math.round(image.duration * 1e6),
+      };
+    }
+    if (!image.complete || !image.naturalWidth || state.viewport_mode !== "snapshot" || !state.snapshot_active) return null;
     const item = state.snapshots.find(row => row.snapshot_uid === state.active_snapshot_uid);
     if (item?.picker_shot_uuid !== owner || !/^[0-9a-f]{64}$/.test(item.sha256)
         || image.getAttribute("src") !== hmbSnapshotMediaUrl(item)) return null;
     return {
-      runtime: state.runtime_instance_id, channel: state.channel_uuid, bound: workspace.bound_shot_uuid,
-      owner, uid: item.snapshot_uid, sha256: item.sha256, url: image.src,
+      ...common, mime: "application/x-hmb-picker-snapshot", uid: item.snapshot_uid, sha256: item.sha256,
     };
   }
 
   function end() {
     if (!active) return;
     active.image.removeEventListener("dragend", end, true);
+    for (const type of ["play", "seeking", "emptied"]) active.image.removeEventListener(type, end, true);
     active.canvas.removeEventListener("dragover", over, true);
     active.canvas.removeEventListener("drop", drop, true);
     active = null;
@@ -2368,7 +2398,7 @@ function hmbInstallPickerSnapshotCanvasDrop(container, on, currentState, locked,
       && container.closest(".react-flow__viewport") === active.viewport
       && active.viewport.closest(".react-flow__pane") === active.pane
       && active.pane.closest(".react-flow") === active.canvas
-      && Array.from(event.dataTransfer?.types || []).includes(mime);
+      && Array.from(event.dataTransfer?.types || []).includes(active.source.mime);
   }
 
   function over(event) {
@@ -2382,7 +2412,7 @@ function hmbInstallPickerSnapshotCanvasDrop(container, on, currentState, locked,
     const valid = blankPane(event);
     const { canvas, viewport, image, source } = active;
     end();
-    if (!valid || event.dataTransfer.getData(mime) !== source.uid) return;
+    if (!valid || event.dataTransfer.getData(source.mime) !== source.uid) return;
     event.preventDefault();
     event.stopPropagation();
     const latest = selection(image);
@@ -2394,21 +2424,26 @@ function hmbInstallPickerSnapshotCanvasDrop(container, on, currentState, locked,
     const x = (event.clientX - bounds.left) / matrix.a;
     const y = (event.clientY - bounds.top) / matrix.d;
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    const ticket = win.__hmbBeginImageCanvasDrop?.(canvas)
+    const ticket = win.__hmbBeginImageCanvasDrop?.(canvas, {x, y, image})
       || "hmb-image-canvas-drop-" + Array.from(win.crypto.getRandomValues(new Uint8Array(16)),
         byte => byte.toString(16).padStart(2, "0")).join("");
     const cancel = () => win.__hmbCancelImageCanvasDrop?.(ticket);
-    const result = dispatchCommand("snapshot_to_loader", {
-      picker_shot_uuid: source.owner, snapshot_uid: source.uid, sha256: source.sha256,
-      x, y, drop_selection: ticket,
-    });
+    const location = { picker_shot_uuid: source.owner, x, y, drop_selection: ticket };
+    const result = source.sha256
+      ? dispatchCommand("snapshot_to_loader", { ...location, snapshot_uid: source.uid, sha256: source.sha256 })
+      : dispatchCommand("preview_frame_to_loader", {
+        ...location, channel_uuid: source.channel || "", bound_shot_uuid: source.bound || "",
+        video_uid: source.videoUid, original: source.original, source_version: source.version,
+        source_signature: source.signature, start_frame: source.start, fps: source.fps,
+        time_us: source.timeUs, duration_us: source.durationUs, paused: true,
+      });
     if (!result.delivered) cancel();
     result.deliveryPromise?.then(outcome => { if (!outcome.ok) cancel(); });
   }
 
   on(container, "dragstart", event => {
     const image = event.target;
-    if (image?.id !== "picker-snapshot-image" || container.__hmbVideoPickerExpanded !== true) return;
+    if (!["picker-snapshot-image", "picker-video"].includes(image?.id) || container.__hmbVideoPickerExpanded !== true) return;
     // The video reorder controller otherwise cancels any drag outside its cards.
     event.stopImmediatePropagation();
     end();
@@ -2422,10 +2457,12 @@ function hmbInstallPickerSnapshotCanvasDrop(container, on, currentState, locked,
     }
     // Remove the browser's default image URL/HTML. Only a local UID travels.
     event.dataTransfer.items.clear();
-    event.dataTransfer.setData(mime, source.uid);
+    event.dataTransfer.setData(source.mime, source.uid);
     event.dataTransfer.effectAllowed = "copy";
+    win.__hmbImageDragPreview?.(event, image);
     active = { canvas, pane, viewport, image, source };
     image.addEventListener("dragend", end, true);
+    for (const type of ["play", "seeking", "emptied"]) image.addEventListener(type, end, true);
     canvas.addEventListener("dragover", over, true);
     canvas.addEventListener("drop", drop, true);
   }, true);
@@ -3763,8 +3800,16 @@ function normalizeAssignments(value) {
 }
 
 export function hmbPickerAllOutlinerNodes(state) {
-  return (Array.isArray(state?.outliner_nodes) ? state.outliner_nodes : []).filter(root => root && typeof root === "object").flatMap(root => [root,
-    ...(Array.isArray(root.depth_meshes) ? root.depth_meshes.map(mesh => ({ ...mesh, parent_path: clean(root.full_path), node_kind: "mesh" })) : [])]);
+  const nodes = [];
+  for (const root of Array.isArray(state?.outliner_nodes) ? state.outliner_nodes : []) {
+    if (!root || typeof root !== "object") continue;
+    nodes.push(root);
+    const meshes = root.depth_meshes;
+    if (!Array.isArray(meshes) || !meshes.length) continue;
+    const parent = clean(root.full_path);
+    for (const mesh of meshes) nodes.push({ ...mesh, parent_path: parent, node_kind: "mesh" });
+  }
+  return nodes;
 }
 
 export function hmbPickerSelectedOutlinerNode(stateValue, cachedNodes = null) {
@@ -3781,9 +3826,9 @@ export function hmbPickerSelectedOutlinerNode(stateValue, cachedNodes = null) {
     return selected.find(item => clean(item.full_path) === requestedPath) || selected[0] || null;
   }
   const exact = requestedPath ? nodes.find(item => clean(item.full_path) === requestedPath) : null;
+  if (exact) return exact;
   const uuidMatches = requestedUuid
     ? nodes.filter(item => clean(item.maya_uuid).toLowerCase() === requestedUuid) : [];
-  if (exact) return exact;
   if (uuidMatches.length > 1) return null;
   return (
     uuidMatches[0]
@@ -3808,12 +3853,14 @@ export function hmbPickerSelectedOutlinerNodes(state, cachedNodes = null) {
 }
 
 export function hmbPickerSelectOutlinerPath(stateValue, pathValue, modifiers = {}) {
-  const state = hmbEnsurePickerOutlinerSelection(stateValue);
+  // Both selection checks use the same scene for this click. Do not retain
+  // a second copy of the mesh tree or reuse it after a scene/shot change.
+  const nodes = hmbPickerAllOutlinerNodes(stateValue);
+  const state = hmbEnsurePickerOutlinerSelection(stateValue, nodes);
   const path = clean(pathValue);
-  const nodes = hmbPickerAllOutlinerNodes(state);
   const node = nodes.find(item => clean(item.full_path) === path);
   if (!node) return state;
-  const previous = hmbPickerSelectedOutlinerNodes(state).map(item => clean(item.full_path));
+  const previous = state.selected_outliner_paths;
   const additive = !!(modifiers.ctrlKey || modifiers.metaKey);
   const anchor = clean(state.outliner_selection_anchor || state.selected_outliner_path || path);
   let paths;
@@ -3838,7 +3885,7 @@ export function hmbPickerSelectOutlinerPath(stateValue, pathValue, modifiers = {
     selected_outliner_name: clean(primary?.name),
     selected_outliner_uuid: clean(primary?.maya_uuid),
     selected_color: "",
-  });
+  }, nodes);
 }
 
 export function hmbPickerApplyColorToSelection(stateValue, colorValue) {
@@ -4065,10 +4112,10 @@ export function hmbPickerClearOutlinerColor(stateValue, pathValue) {
   });
 }
 
-export function hmbEnsurePickerOutlinerSelection(stateValue) {
+export function hmbEnsurePickerOutlinerSelection(stateValue, nodes = hmbPickerAllOutlinerNodes(stateValue)) {
   const state = stateValue && typeof stateValue === "object" ? { ...stateValue } : {};
-  const selection = hmbPickerSelectedOutlinerNodes(state);
-  const selected = hmbPickerSelectedOutlinerNode(state);
+  const selection = hmbPickerSelectedOutlinerNodes(state, nodes);
+  const selected = hmbPickerSelectedOutlinerNode(state, selection);
   state.selected_outliner_paths = selection.map(item => clean(item.full_path));
   state.outliner_selection_scope = hmbPickerOutlinerSelectionScope(state);
   if (!selection.some(item => clean(item.full_path) === clean(state.outliner_selection_anchor))) {
@@ -4095,9 +4142,9 @@ export function hmbEnsurePickerOutlinerSelection(stateValue) {
   let assigned = bindingRows.find(item => clean(item?.full_dag_path || item?.subject_root) === selectedPath);
   if (!assigned && selectedUuid) {
     const uuid = selectedUuid.toLowerCase();
-    const matchingNodes = hmbPickerAllOutlinerNodes(state).filter(node => clean(node.maya_uuid).toLowerCase() === uuid);
     const matchingBindings = bindingRows.filter(item => clean(item?.maya_uuid).toLowerCase() === uuid);
-    if (matchingNodes.length === 1 && matchingBindings.length === 1) assigned = matchingBindings[0];
+    if (matchingBindings.length === 1 && nodes.filter(node => clean(node.maya_uuid).toLowerCase() === uuid).length === 1)
+      assigned = matchingBindings[0];
   }
   state.selected_outliner_path = selectedPath;
   state.selected_outliner_name = clean(selected.name || selected.display_name)
@@ -4920,7 +4967,12 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
       const prefix = !own ? `${ownerShot?.name || "Shot"} · ` : "";
       const message = localError || status.error || `${prefix}${t[status.status] || t.idle}${running ? ` ${Math.round(Math.max(0, Math.min(1, Number(status.progress) || 0)) * 100)}%` : ""}`;
       const label = statusRoot.querySelector("[data-picker-tool-message]");
-      if (label) label.textContent = message;
+      if (label) {
+        const failed = localError || status.error || status.status === "failed";
+        label.title = failed ? message : "";
+        label.textContent = failed && !/[가-힣]/.test(message)
+          ? "영상 편집에 실패했습니다. 원본 영상과 출력 위치를 확인하세요." : message;
+      }
       const progress = statusRoot.querySelector("progress");
       if (progress) { progress.hidden = !running; progress.value = Number(status.progress) || 0; }
       const capturedResultShot = (state.picker_shots || []).find((shot) => shot.workspace_uuid === status.result_picker_shot_uuid);
@@ -7026,6 +7078,8 @@ export function hmbBindVideoPickerRuntimeIdentity(container, runtimeInstanceId) 
   container.__hmbVideoPickerRuntimeInstanceId = nextRuntimeId;
   if (hydrationReset) {
     hmbClearPickerReadRequests(container);
+    hmbClearPickerNextPoster(container);
+    delete container.__hmbPickerPlaybackPositions;
     // React Flow may reuse the same data-id for a newly hydrated Python node.
     // That is a new workflow-load boundary: never copy view/geometry from the
     // previous runtime into its registry identity.
@@ -9313,7 +9367,10 @@ export function hmbSetVideoPickerHybridView(
   // playback intent before pause() queues an event against the next surface.
   hmbCancelVideoPickerPendingPreviewStart(container);
   hmbCancelVideoPickerPlaybackIntent(container);
-  hmbPauseVideoPickerWithDebt(root.querySelector?.("#picker-video") || null);
+  const viewport = root.querySelector?.("#picker-video") || null;
+  hmbClearPickerNextPoster(container);
+  hmbRememberPickerPlaybackPosition(viewport);
+  hmbPauseVideoPickerWithDebt(viewport);
   for (let node = header.nextSibling; node;) {
     const next = node.nextSibling;
     expandedFragment.append?.(node);
@@ -10211,7 +10268,7 @@ export function hmbPickerPendingImports(state, workspaceUuid, container = null) 
 
 export function hmbPickerImportCardHtml(job, language = "ko", compact = false) {
   const ko = language !== "en", failed = job.status === "failed";
-  const status = failed ? (ko ? "불러오기 실패" : "Import failed") : (ko ? "불러오는 중…" : "Loading…");
+  const status = failed ? "불러오기 실패" : (ko ? "불러오는 중…" : "Loading…");
   return `<article class="picker-import-card" data-picker-import-id="${escapeHtml(job.import_id)}" data-picker-import-fingerprint="${escapeHtml(JSON.stringify([job.label, job.status, job.error, language]))}" draggable="false" style="position:relative;box-sizing:border-box;${compact ? "width:var(--compact-card-width,112px);height:var(--compact-card-height,108px);flex:0 0 auto;" : "min-width:0;"}min-height:108px;padding:12px 8px;border:1px solid var(--local-shot-accent,#ed65b1);border-radius:9px;background:#101623;display:flex;flex-direction:column;justify-content:center;gap:8px;text-align:center;font-size:11px" title="${escapeHtml(job.error || job.label)}"><button type="button" data-picker-import-cancel="${escapeHtml(job.import_id)}" aria-label="${ko ? "불러오기 취소" : "Cancel import"}" style="position:absolute;top:5px;right:5px;width:25px;height:25px;border-radius:6px">×</button>${failed ? "<span aria-hidden=\"true\">!</span>" : `<progress aria-label="${escapeHtml(status)}" style="width:50%;height:5px;align-self:center;margin-top:10px"></progress>`}<span role="status">${escapeHtml(status)}</span><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(job.label)}</b></article>`;
 }
 
@@ -10520,6 +10577,56 @@ function hmbVideoPickerCompactVideosHtml(state, row, tr, locked = false) {
   )).join("") + loading;
 }
 
+// The two surfaces share a bounded, local cursor per Shot and card. Keep the
+// complete source URL (including the file revision) separate from the key so
+// replacing a file invalidates its time and never retains a history of URLs.
+function hmbRememberPickerPlaybackPosition(media) {
+  const cursor = media?.__hmbPickerPlaybackCursor;
+  if (!cursor) return;
+  delete media.__hmbPickerPlaybackCursor;
+  if (media.error || media.readyState < 1 || cursor.pending != null
+      || cursor.source !== clean(media.getAttribute?.("src") || media.src)
+      || cursor.source.length > 32768) return;
+  const time = media.ended ? 0 : Number(media.currentTime);
+  if (!Number.isFinite(time) || time < 0) return;
+  const { positions, key, source } = cursor;
+  positions.delete(key);
+  positions.set(key, { source, time });
+  if (positions.size > HMB_PICKER_MAX_TOTAL_ASSETS) positions.delete(positions.keys().next().value);
+}
+
+function hmbRestorePickerPlaybackPosition(media) {
+  const cursor = media?.__hmbPickerPlaybackCursor;
+  if (cursor?.pending == null || media.readyState < 1 || media.error
+      || cursor.source !== clean(media.getAttribute?.("src") || media.src)) return;
+  const duration = Number(media.duration);
+  const time = Number.isFinite(duration) && cursor.pending >= duration ? 0 : cursor.pending;
+  cursor.pending = null;
+  if (Math.abs(Number(media.currentTime || 0) - time) < 0.0001) return;
+  try { media.currentTime = time; } catch (_error) {}
+}
+
+function hmbBindPickerPlaybackPosition(container, media, state, uid, source, fallbackTime = 0) {
+  if (!media || !source || source !== clean(media.getAttribute?.("src") || media.src)) return;
+  const key = JSON.stringify([clean(state.runtime_instance_id || container.__hmbVideoPickerRuntimeInstanceId),
+    state.active_picker_shot_uuid, uid]);
+  const old = media.__hmbPickerPlaybackCursor;
+  if (old?.key === key && old.source === source) {
+    hmbRestorePickerPlaybackPosition(media);
+    return;
+  }
+  hmbRememberPickerPlaybackPosition(media);
+  const positions = container.__hmbPickerPlaybackPositions ||= new Map();
+  const saved = positions.get(key);
+  const pending = saved?.source === source ? saved.time : Math.max(0, Number(fallbackTime) || 0);
+  media.__hmbPickerPlaybackCursor = { positions, key, source, pending };
+  hmbRestorePickerPlaybackPosition(media);
+}
+
+function hmbRestoreCompactPickerPosition(event) {
+  hmbRestorePickerPlaybackPosition(event.currentTarget);
+}
+
 export function hmbVideoPickerCompactSharedPlayer(container, state, uidValue, card) {
   const uid = clean(uidValue);
   const targetCard = card || Array.from(container?.querySelectorAll?.("[data-video-uid]") || [])
@@ -10539,6 +10646,7 @@ export function hmbVideoPickerCompactSharedPlayer(container, state, uidValue, ca
     player.setAttribute?.("preload", "metadata");
     player.setAttribute?.("playsinline", "");
     player.playsInline = true;
+    player.addEventListener?.("loadedmetadata", hmbRestoreCompactPickerPosition);
     container.__hmbCompactSharedVideoPlayer = player;
   }
   const previousCard = player.closest?.("[data-video-uid]") || null;
@@ -10547,11 +10655,13 @@ export function hmbVideoPickerCompactSharedPlayer(container, state, uidValue, ca
   }
   if (player.parentElement !== thumb) thumb.appendChild?.(player);
   if (clean(player.getAttribute?.("src")) !== source) {
+    hmbRememberPickerPlaybackPosition(player);
     player.pause?.();
     player.setAttribute?.("src", source);
     player.load?.();
   }
-  player.setAttribute?.("data-video-uid", uid);
+  hmbBindPickerPlaybackPosition(container, player, state, uid, source);
+  hmbPatchPickerAttribute(player, "data-video-uid", uid);
   return player;
 }
 
@@ -10559,6 +10669,8 @@ export function hmbReleaseVideoPickerCompactSharedPlayer(container) {
   hmbClearVideoPickerCompactPlaybackFailure(container);
   const player = container?.__hmbCompactSharedVideoPlayer || null;
   if (!player) return false;
+  hmbRememberPickerPlaybackPosition(player);
+  player.removeEventListener?.("loadedmetadata", hmbRestoreCompactPickerPosition);
   hmbCancelVideoPickerPlaybackIntent(container, player);
   hmbClearVideoPickerSourceSwapPauseMarker(player);
   try { player.pause?.(); } catch (_error) {}
@@ -11644,6 +11756,75 @@ export function hmbStageVideoPickerSnapshotImage(container, snapshotUrl) {
   return true;
 }
 
+// Warm at most one generated poster, never a second video decoder. Reuse
+// compact captures first. Only the local static manager's content-keyed
+// filename is eligible for an additional low-priority image read.
+function hmbClearPickerNextPoster(container) {
+  const target = container.__hmbPickerNextPoster;
+  if (!target) return;
+  delete container.__hmbPickerNextPoster;
+  if (target.timer != null) clearTimeout(target.timer);
+  if (target.image && !target.image.complete) target.image.removeAttribute?.("src");
+}
+
+function hmbWarmPickerNextPoster(container, state, media) {
+  const active = state.active_picker_shot_uuid;
+  const index = state.picker_shots.findIndex(row => row.workspace_uuid === active);
+  const next = index >= 0 && state.picker_shots[index + 1];
+  const uid = next?.preview_video_uid;
+  if (!uid || !media?.paused || media.hidden || media.error || media.readyState < 2
+      || container.__hmbVideoPickerExpanded !== true
+      || state.viewport_mode === "snapshot" || next.viewport_mode === "snapshot"
+      || container.__hmbPickerToolsPreview
+      || [active, next.workspace_uuid].some(id => (state.video_tools_by_shot?.[id]?.active_tool || "preview") !== "preview")) {
+    hmbClearPickerNextPoster(container);
+    return;
+  }
+  const asset = state.videos.find(item => item.video_uid === uid);
+  const source = videoSourceUrl(hmbVideoAssetPath(asset));
+  const poster = hmbVideoAssetThumbnailUrl(asset);
+  const previous = container.__hmbPickerNextPoster;
+  if (previous && previous.shot === next.workspace_uuid && previous.uid === uid
+      && previous.source === source && previous.poster === poster) return;
+  hmbClearPickerNextPoster(container);
+  if (!poster || !source || container.__hmbVideoPickerCompactThumbnailController?.cache?.has(source)) return;
+  try {
+    const url = new URL(poster);
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+        || !["http:", "https:"].includes(url.protocol) || url.username || url.password
+        || url.origin !== new URL(source).origin || url.search || url.hash
+        || !/\/hmb_video_thumb_[a-z0-9_-]{1,32}_[a-f0-9]{24}\.png$/i.test(url.pathname)) return;
+  } catch (_error) { return; }
+  const target = { shot: next.workspace_uuid, uid, source, poster };
+  container.__hmbPickerNextPoster = target;
+  target.timer = setTimeout(() => {
+    target.timer = null;
+    if (container.__hmbPickerNextPoster !== target || !media.paused || media.hidden
+        || container.__hmbVideoPickerExpanded !== true || container.isConnected === false
+        || container.ownerDocument?.hidden || container.closest?.(".react-flow[data-viewport-moving]")) return;
+    const image = container.ownerDocument?.createElement?.("img");
+    if (!image) return;
+    target.image = image;
+    image.fetchPriority = "low";
+    image.decoding = "async";
+    image.src = poster;
+  }, 300);
+}
+
+function hmbPatchPickerPreviewPoster(container, state, video, descriptor) {
+  const target = container.__hmbPickerNextPoster;
+  const asset = state.videos?.find(item => item.video_uid === descriptor.videoUid);
+  let poster = "";
+  if (videoSourceUrl(hmbVideoAssetPath(asset)) === descriptor.url && !container.__hmbPickerToolsPreview) {
+    poster = container.__hmbVideoPickerCompactThumbnailController?.cache?.get(descriptor.url) || "";
+    if (!poster && target?.image?.complete && target.image.naturalWidth > 0
+        && target.shot === state.active_picker_shot_uuid && target.uid === descriptor.videoUid
+        && target.source === descriptor.url && target.poster === hmbVideoAssetThumbnailUrl(asset)) poster = target.poster;
+  }
+  if (poster) hmbPatchPickerAttribute(video, "poster", poster);
+  else video.removeAttribute?.("poster");
+}
+
 const HMB_PICKER_NORMALIZED_PREVIEW = Symbol();
 
 export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.en, options = {}) {
@@ -11664,13 +11845,14 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
     if (!video) {
       video = ownerDocument.createElement("video");
       video.id = "picker-video";
-      video.className = "preview-video";
+      video.className = "preview-video nodrag nopan";
+      video.setAttribute?.("draggable", "true");
       video.setAttribute?.("playsinline", "");
       video.setAttribute?.("preload", "metadata");
       stage.insertBefore?.(video, status || stage.firstChild || null);
     }
     video.hidden = false;
-    video.setAttribute?.("data-video-uid", descriptor.videoUid);
+    hmbPatchPickerAttribute(video, "data-video-uid", descriptor.videoUid);
     const sourceChanged = clean(video.getAttribute?.("src")) !== descriptor.url;
     const sourceSwapWillPause = sourceChanged && !video.paused && !video.ended;
     const inheritedPauseDebt = Math.max(
@@ -11694,9 +11876,10 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
       if (!playbackIntent && sourceSwapWillPause) {
         hmbRecordVideoPickerPauseDebt(video, null, descriptor.url);
       }
+      hmbRememberPickerPlaybackPosition(video);
       video.pause?.();
+      hmbPatchPickerPreviewPoster(container, stateValue, video, descriptor);
       video.setAttribute?.("src", descriptor.url);
-      try { video.src = descriptor.url; } catch (_error) {}
       video.load?.();
     }
     if (options.autoplay === true) {
@@ -11763,7 +11946,10 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
 }
 
 export function hmbVideoPickerMediaFrameContext(stateValue, container = null) {
-  const state = normalize(stateValue);
+  return hmbVideoPickerMediaFrameContextNormalized(normalize(stateValue), container);
+}
+
+function hmbVideoPickerMediaFrameContextNormalized(state, container) {
   const toolPreview = hmbPickerToolsOverride(state, container);
   if (toolPreview?.empty) return { state, video: null, previewUid: "", slot: 1, metadata: normalizeVideoFrameMetadata({}), start: 0, end: 0, fps: 24, hasRange: false };
   if (toolPreview) {
@@ -11816,7 +12002,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     if (typeof options.text === "function") return options.text(liveState) || TEXT.en;
     return TEXT[liveState.language] || TEXT.ko;
   };
-  const context = () => hmbVideoPickerMediaFrameContext(liveState, container);
+  const context = () => hmbVideoPickerMediaFrameContextNormalized(liveState, container);
   const descriptor = () => hmbVideoPickerPreviewDescriptorNormalized(liveState, container);
   const currentVideo = () => container.querySelector?.("#picker-video") || null;
   const ownsExpandedMedia = (media) => (
@@ -11874,7 +12060,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       return showFrame(frameContext, Number(explicitFrame));
     }
     return showFrame(frameContext, media && descriptor().kind === "video"
-      ? frameContext.start + (Number(media.currentTime || 0) * frameContext.fps)
+      ? frameContext.start + (Number(media.__hmbPickerPlaybackCursor?.pending ?? media.currentTime ?? 0) * frameContext.fps)
       : requestedFrame(frameContext));
   };
   // Only the expanded player owns a frame callback. Keep the selected range
@@ -11965,16 +12151,21 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       boundListeners.push([eventName, handler]);
     };
     listen("loadedmetadata", () => {
-      if (media !== currentVideo()) return;
+      if (!ownsExpandedMedia(media) || media.readyState < 1) return;
+      const preview = descriptor();
+      if (preview.kind !== "video" || preview.url !== clean(media.getAttribute?.("src") || media.src)) return;
       hmbClearPickerPreviewLoadFailure(container);
       const frameContext = context();
       const frame = requestedFrame(frameContext);
-      media.currentTime = Math.max(0, (frame - frameContext.start) / frameContext.fps);
-      updateFrameUi(frame);
+      hmbBindPickerPlaybackPosition(container, media, liveState, preview.videoUid, preview.url,
+        (frame - frameContext.start) / frameContext.fps);
+      updateFrameUi();
       updatePlayUi();
     });
     for (const eventName of ["loadeddata", "canplay"]) listen(eventName, () => {
       if (media !== currentVideo()) return;
+      if (media.readyState >= 2 && !media.seeking) media.removeAttribute?.("poster");
+      if (media.paused) hmbWarmPickerNextPoster(container, liveState, media);
       hmbClearPickerPreviewLoadFailure(container);
     });
     listen("timeupdate", () => {
@@ -11985,6 +12176,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     listen("emptied", stopFrameClock);
     listen("seeked", () => {
       if (!ownsExpandedMedia(media)) return;
+      if (media.readyState >= 2) media.removeAttribute?.("poster");
       updateFrameUi();
       startFrameClock(media);
     });
@@ -12001,6 +12193,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
         return;
       }
       hmbConfirmVideoPickerPlaybackStarted(container, media, preview.videoUid);
+      hmbClearPickerNextPoster(container);
       startFrameClock(media);
       updatePlayUi();
     });
@@ -12015,6 +12208,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
         || expectedSource === resolvedSource
       );
       if (preview.kind !== "video" || !sourceMatches) return;
+      media.removeAttribute?.("poster");
       stopFrameClock();
       hmbClearVideoPickerSourceSwapPauseMarker(media);
       hmbCancelVideoPickerPlaybackIntent(container, media);
@@ -12030,6 +12224,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       if (media.paused && ownsExpandedMedia(media)) {
         stopFrameClock();
         if (!media.seeking) updateFrameUi();
+        hmbWarmPickerNextPoster(container, liveState, media);
       }
       if (hmbConsumeVideoPickerPauseDebt(media)) {
         if (ownsExpandedMedia(media)) updatePlayUi();
@@ -12066,14 +12261,17 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
   };
   const refresh = (stateValue = undefined) => {
     if (disposed) return null;
-    const previousContext = context();
+    const previousShot = liveState.active_picker_shot_uuid;
+    const previousRuntime = liveState.runtime_instance_id;
     const previousDescriptor = descriptor();
-    if (stateValue !== undefined) liveState = normalize(stateValue);
-    else if (typeof options.currentState === "function") liveState = normalize(options.currentState());
+    if (stateValue !== undefined) {
+      if (stateValue !== liveState) liveState = normalize(stateValue);
+    } else if (typeof options.currentState === "function") liveState = normalize(options.currentState());
     const frameContext = context();
     const nextDescriptor = descriptor();
     stopFrameClock();
     if (container.__hmbVideoPickerExpanded !== true) {
+      hmbClearPickerNextPoster(container);
       removeBoundListeners();
       return frameContext;
     }
@@ -12081,8 +12279,10 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     if (requestedUid && requestedUid !== clean(nextDescriptor.videoUid)) {
       hmbCancelVideoPickerPlaybackIntent(container);
     }
+    const shotChanged = previousShot !== liveState.active_picker_shot_uuid
+      || (!!previousRuntime && !!liveState.runtime_instance_id && previousRuntime !== liveState.runtime_instance_id);
     const previewIdentityChanged = (
-      previousContext.previewUid !== frameContext.previewUid
+      shotChanged || previousDescriptor.videoUid !== nextDescriptor.videoUid
       || previousDescriptor.kind !== nextDescriptor.kind
       || previousDescriptor.url !== nextDescriptor.url
     );
@@ -12099,6 +12299,17 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       && !!media
       && !media.hidden
       && !!clean(media.getAttribute?.("src") || media.src);
+    if (usableVideo) {
+      // An authored Shot frame belongs to its selected preview. A new card
+      // within the same Shot starts at zero until it has a cursor of its own.
+      const initialTime = previewIdentityChanged && !shotChanged
+        ? 0 : (requestedFrame(frameContext) - frameContext.start) / frameContext.fps;
+      const retainedTime = !previewIdentityChanged && media.readyState >= 1 && media.currentTime > 0
+        && !media.__hmbPickerPlaybackCursor
+        ? media.currentTime : initialTime;
+      hmbBindPickerPlaybackPosition(container, media, liveState,
+        nextDescriptor.videoUid, nextDescriptor.url, retainedTime);
+    } else hmbRememberPickerPlaybackPosition(media);
     const seek = container.querySelector?.("#video-seek");
     const frameInput = container.querySelector?.("#video-frame-number");
     for (const control of [seek, frameInput]) {
@@ -12123,8 +12334,12 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       ? String(frameContext.fps)
       : frameContext.fps.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
     hmbPatchPickerOutputLength(container, frameContext.state);
-    updateFrameUi(previewIdentityChanged ? requestedFrame(frameContext) : null);
+    if (usableVideo && clean(media.getAttribute?.("src") || media.src) === nextDescriptor.url) {
+      const time = media.__hmbPickerPlaybackCursor?.pending ?? media.currentTime ?? 0;
+      showFrame(frameContext, frameContext.start + time * frameContext.fps);
+    } else showFrame(frameContext, requestedFrame(frameContext));
     if (usableVideo) startFrameClock(media);
+    hmbWarmPickerNextPoster(container, liveState, usableVideo ? media : null);
     updatePlayUi();
     return frameContext;
   };
@@ -12135,7 +12350,10 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     stopFrameClock();
     const frame = Math.round(clamp(Number(requested), frameContext.start, frameContext.end));
     container.__hmbViewportFrame = frame;
-    media.currentTime = Math.max(0, (frame - frameContext.start) / frameContext.fps);
+    const time = Math.max(0, (frame - frameContext.start) / frameContext.fps);
+    const cursor = media.__hmbPickerPlaybackCursor;
+    if (cursor?.pending != null) cursor.pending = time;
+    media.currentTime = time;
     updateFrameUi(frame);
     return true;
   };
@@ -12223,6 +12441,8 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     if (disposed) return;
     disposed = true;
     hmbCancelVideoPickerPlaybackIntent(container);
+    hmbRememberPickerPlaybackPosition(boundVideo);
+    hmbClearPickerNextPoster(container);
     removeBoundListeners();
   };
   refresh(liveState);
@@ -12663,8 +12883,8 @@ export function hmbShowVideoPickerCompactPlaybackFailure(container, media, expec
   status.setAttribute("role", "alert");
   status.setAttribute("aria-live", "assertive");
   const message = doc.createElement("span");
-  message.textContent = clean(messageText) || tr.previewPlayFailed || TEXT.en.previewPlayFailed;
-  message.title = message.textContent;
+  message.title = clean(messageText) || tr.previewPlayFailed || TEXT.en.previewPlayFailed;
+  message.textContent = /[가-힣]/.test(message.title) ? message.title : TEXT.ko.previewPlayFailed;
   const retry = doc.createElement("button");
   retry.type = "button";
   retry.setAttribute("data-retry-compact-video-uid", uid);
@@ -12693,8 +12913,9 @@ export function hmbShowPickerPreviewLoadFailure(container, messageText) {
   const message = status.querySelector?.("[data-preview-load-message]");
   const retry = status.querySelector?.("#retry-picker-preview-load");
   if (message) {
-    message.textContent = clean(messageText)
-      || "The selected video could not be loaded. The previous preview is still shown.";
+    message.title = clean(messageText) || TEXT.en.previewLoadFailed;
+    message.textContent = /[가-힣]/.test(message.title) ? message.title
+      : /snapshot/i.test(message.title) ? "스냅샷을 불러오지 못해 이전 미리보기를 유지합니다." : TEXT.ko.previewLoadFailed;
   }
   if (retry) retry.disabled = false;
   status.setAttribute?.("role", "alert");
@@ -12885,9 +13106,9 @@ export function hmbStagePickerViewportVideoSource(
         retainedDebt.token = sourceSwapToken;
       } else clearOwnedSourceSwapPause();
     }
+    hmbRememberPickerPlaybackPosition(video);
     video.pause?.();
     video.setAttribute?.("src", desiredSource);
-    try { video.src = desiredSource; } catch (_error) {}
     clearOwnedPendingSource();
     clearOwnedProbeHooks();
     video.load?.();
@@ -13625,6 +13846,7 @@ function hmbNativeUiImplementation(container, props) {
         delete container.__hmbOriginalAckTimer;
       }
       delete container.__hmbViewportFrame;
+      delete container.__hmbPickerPlaybackPositions;
       delete container.__hmbAutoplayVideoUid;
       delete container.__hmbForceVideoPreviewUid;
       delete container.__hmbPendingImportWorkspaceUuid;
@@ -13945,7 +14167,7 @@ function hmbNativeUiImplementation(container, props) {
   const viewportMediaHtml = snapshotForViewport
     ? `<img id="picker-snapshot-image" class="preview-image nodrag nopan" draggable="true" src="${escapeHtml(hmbSnapshotMediaUrl(selectedSnapshot))}" alt="${escapeHtml(hmbSnapshotViewportLabel(selectedSnapshot, tr))}"/>`
     : selectedVideoUrl
-      ? `<video id="picker-video" class="preview-video" src="${escapeHtml(selectedVideoUrl)}" preload="metadata" playsinline></video>`
+      ? `<video id="picker-video" class="preview-video nodrag nopan" draggable="true" src="${escapeHtml(selectedVideoUrl)}" preload="metadata" playsinline></video>`
       : `<div class="viewport-empty"><div class="camera-frame"></div><b>${escapeHtml(initialToolPreview?.empty ? (state.language === "en" ? "No tool input" : "입력 영상 없음") : tr.noPreviewTitle)}</b><span>${escapeHtml(initialToolPreview?.empty ? (state.language === "en" ? "Drag one video card from the right into this tool." : "오른쪽의 영상 카드를 한 개씩 이 도구에 드래그하세요.") : tr.noPreviewBody)}</span></div>`;
   const viewportModeLabel = snapshotForViewport ? hmbSnapshotViewportLabel(selectedSnapshot, tr) : (tr.preview || "Video");
   const snapshotDeleteEnabled = !runningOperation && !!selectedSnapshot;
@@ -15138,7 +15360,7 @@ function hmbNativeUiImplementation(container, props) {
     if (container.__hmbVideoPickerDeleted === true) {
       return { command: null, delivered: false, deliveryPromise: null };
     }
-    const liveState = ["read_scene", "render_original_preview", "run_video", "render_snapshot", "snapshot_to_loader", "video_tools", "copy_mask_colors"].includes(clean(action))
+    const liveState = ["read_scene", "render_original_preview", "run_video", "render_snapshot", "snapshot_to_loader", "preview_frame_to_loader", "video_tools", "copy_mask_colors"].includes(clean(action))
       ? flushPickerStatePublicationBeforeCommand()
       : currentWidgetState();
     const resolvedActionId = clean(actionId)

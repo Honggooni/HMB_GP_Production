@@ -200,6 +200,67 @@ class NativeTransport(unittest.TestCase):
         self.assertFalse(any(rule in str(self.node.parameter_output_values)
             for rule in self.node._hmb_policy_rules + self.node._hmb_binding_rules))
 
+    def test_paired_primary_preview_addresses_require_the_actual_role(self):
+        original = dict(video="@video2", video_main_type="Maya Preview / Playblast",
+                        video_sub_type="Original Preview", control_role="Primary Unified Shot Control",
+                        source_type="Unified Shot-Control Video", identity={"video_uid": "v-1"})
+        blender = dict(original, video="@video3", video_main_type="Blender Preview / Render",
+                       identity={"source_uid": "v-2"})
+        marker = "Original Preview assignments in this Shot: "
+        def prompt_for(videos, picker=True):
+            job = dict(schema="hmb-public-job-data", videos=videos, connections={"picker": picker})
+            machine = ("HMB JOB DATA (JSON):\n" + json.dumps(job)
+                       + "\nUSER DESCRIPTION DATA (JSON):\n" + json.dumps({"SCENE_CONTEXT": "원본 @video9"}))
+            return hmb._with_shot_field_sources("hold", machine)
+
+        for picker in (False, None, "true", 1):
+            self.assertNotIn(marker, prompt_for([original], picker))
+        self.assertNotIn(marker, prompt_for([dict(original, picker_selection_pending=True)]))
+        for key in (None, {}, {"source_uid": " "}, {"video_uid": 123}):
+            unbound = prompt_for([dict(original, identity=key)])
+            self.assertNotIn(marker, unbound)
+            self.assertIn("omit unbound video addresses", unbound)
+        self.assertIn(marker + "@video3.", prompt_for([dict(original, identity={}), blender]))
+        decoys = [None, "Original Preview", {}, dict(original, source_type="Context"),
+                  dict(original, control_role="Mask / Guide Only"),
+                  dict(original, video_main_type="Motion Reference"),
+                  dict(original, video="@video0"), dict(original, video="@video1 extra")]
+        decoys.extend(dict(original, video_sub_type=k) for k in ("Mask", "Depth", "Motion Guide", "Analysis"))
+        for rows in ([row] for row in decoys):
+            self.assertNotIn(marker, prompt_for(rows))
+        for rows in (None, [], {}, [original, original], [original, dict(original, video_sub_type="Mask")]):
+            self.assertNotIn(marker, prompt_for(rows))
+        for rows, expected in (([original], "@video2"), ([blender], "@video3"),
+                               ([blender, original], "@video3, @video2")):
+            text = prompt_for(rows)
+            self.assertEqual(text.count(marker), 1)
+            self.assertIn(marker + expected + ".", text)
+            self.assertIn("primary actually delivered", text)
+            self.assertIn("independently frame by frame", text)
+            self.assertIn("Respect explicit changes", text)
+            self.assertNotIn("@video9", text)
+
+    def test_saved_preview_role_is_not_a_picker_selection(self):
+        row = dict(present=False, video_main_type="Maya Preview / Playblast",
+                   video_sub_type="Original Preview")
+        for linked, uid, order, waiting, assigned in (
+            (False, "", [], False, False), (False, "cached", ["cached"], False, False),
+            (True, "", [], True, False), (True, "master", ["master"], True, False),
+            (True, "cached", ["new"], False, False), (True, "cached", [], True, False),
+            (True, "master", ["master", "master"], False, False),
+            (True, "master", ["master"], False, True),
+        ):
+            state = dict(videos=[dict(row, video_uid=uid)], text={"SCENE_CONTEXT": "Apply the sheet."},
+                         image_asset=dict(enabled=True, project_id="superwings12"),
+                         picker=dict(enabled=linked, selected_video_count=len(order),
+                                     ordered_video_uids=order, awaiting_data=waiting))
+            machine = prompt_module._build_data_only_prompt_package(state)
+            job, fields = hmb._paired_prompt_directions(machine)
+            self.assertEqual(fields["SCENE_CONTEXT"], "Apply the sheet.")
+            self.assertEqual(hmb._shot_primary_previews(job), ["@video1"] if assigned else [])
+            instruction = hmb._with_shot_field_sources("keep", machine)
+            self.assertEqual("Original Preview assignments in this Shot:" in instruction, assigned)
+
     def test_five_area_shot_request_and_sound_ranges_in_native_transport(self):
         from HMBSeedanceGeneration import SEEDANCE_2_5_MODEL_ID
 
@@ -293,10 +354,38 @@ class NativeTransport(unittest.TestCase):
                 self.assertNotIn("Apply the artist's VIDEO_VFX direction.", text)
                 self.assertIn("@image1", self.node.parameter_output_values["output"])
 
-    def test_signed_v93_switches_only_final_prose_in_the_native_request(self):
+    def test_signed_policy_switches_only_final_prose_in_the_native_request(self):
         node = self.node
         node._hmb_execution_project_id = "superwings12"
         original = node._hmb_policy_rules + node._hmb_binding_rules
+        selector = hmb._AGENT_OUTPUT_LANGUAGE_RULESET
+        if any(selector in rule for rule in node._hmb_binding_rules):
+            self.assertFalse(node._hmb_has_v93_language_policy())
+            user_inputs = None
+            for lang in ("ko", "en", "", "ko"):
+                with self.subTest(lang=lang):
+                    self.captured.clear()
+                    node._hmb_native_calls_this_process = 0
+                    node._hmb_runtime_output_language = lang
+                    self.run_native()
+                    self.assert_bound()
+                    messages = self.captured[0]["messages"]
+                    inputs = [m for m in messages if m["role"] == "user"]
+                    if user_inputs is None:
+                        user_inputs = inputs
+                    self.assertEqual(inputs, user_inputs)
+                    self.assertNotIn(selector, json.dumps(inputs, ensure_ascii=False))
+                    text = "\n".join(m["content"] for m in messages if isinstance(m["content"], str))
+                    marker = f'Ruleset name: {selector}\n"{selector}" rules:\nRule #1\n'
+                    self.assertEqual(text.count(marker), int(bool(lang)))
+                    if lang:
+                        self.assertEqual(text.split(marker)[1].splitlines()[0],
+                                         {"ko": "Korean", "en": "English"}[lang])
+                    self.assertEqual(node._hmb_policy_rules + node._hmb_binding_rules, original)
+            node.parameter_output_values["output"] = original[-1]
+            node._secure_hmb_outputs()
+            self.assertNotIn(original[-1], node.parameter_output_values["output"])
+            return
         self.assertTrue(node._hmb_has_v93_language_policy())
         node._hmb_runtime_output_language = "ko"
         self.run_native()

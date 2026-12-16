@@ -281,32 +281,43 @@ def enqueue_completed_render(*, broker_url, actor_fingerprint, generator, genera
     directory = _outbox()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (key + ".json")
-    capture_id = None
+    # Only the original, pinned submission may finish an interrupted local
+    # capture. This is an opaque lookup ID, never a credential or token digest.
+    capture_id = (hashlib.sha256(f"{key}\n{report_session or actor_fingerprint}".encode()).hexdigest()[:32]
+                  if source_snapshot is not None else None)
     with _claim(path) as owned:
         if owned and not path.exists():
-            if source_snapshot is not None:
-                capture_id = uuid4().hex
-            _write_status(path, {"schema": 1, "event_key": key, "broker_url": origin, "actor": actor_fingerprint,
-                          **({"report_session": report_session} if report_session is not None else {}),
-                          **({"source_capture_id": capture_id} if capture_id else {}),
-                          "source_path": str(source), "source_identity": _identity(info),
-                          "expected_original_sha256": expected_original_sha256,
-                          "metadata": stream_metadata, "state": "pending", "attempts": 0, "next_attempt": 0})
+            event = {"schema": 1, "event_key": key, "broker_url": origin, "actor": actor_fingerprint,
+                     **({"report_session": report_session} if report_session is not None else {}),
+                     "source_path": str(source), "source_identity": _identity(info),
+                     "expected_original_sha256": expected_original_sha256,
+                     "metadata": stream_metadata, "state": "pending", "attempts": 0, "next_attempt": 0}
+            if capture_id:
+                event["source_capture_id"] = capture_id
+                # This already runs off the host loop, after the verified MOV.
+                # Commit the sealed sidecar before exposing a dispatchable event.
+                _persist_sources(path, event, source_snapshot)
+            _write_status(path, event)
         elif owned:
             previous = _read_journal(path)
-            if (previous.get("state") == "held" and previous.get("last_error") == "report_media_preparation_failed"
-                    and previous.get("event_key") == key and previous.get("actor") == actor_fingerprint
-                    and previous.get("broker_url") == origin and previous.get("source_path") == str(source)
-                    and previous.get("source_identity") == _identity(info)
-                    and previous.get("expected_original_sha256") == expected_original_sha256
-                    and all(previous["metadata"].get(field) == value for field, value in stream_metadata.items())):
+            same_output = (previous.get("event_key") == key and previous.get("broker_url") == origin
+                           and previous.get("source_path") == str(source) and previous.get("source_identity") == _identity(info)
+                           and previous.get("expected_original_sha256") == expected_original_sha256
+                           and all(previous["metadata"].get(field) == value for field, value in stream_metadata.items()))
+            if (same_output and capture_id and previous.get("source_capture_id") == capture_id
+                    and previous.get("source_capture_error") == "sources_capture_failed"
+                    and (not actor_fingerprint or previous.get("actor") == actor_fingerprint)):
+                # Only a failed local write can be retried from live inputs.
+                # Never replace a captured, conflicting or historical record.
+                _persist_sources(path, previous, source_snapshot)
+                _write(path, previous)
+            if (same_output and previous.get("actor") == actor_fingerprint
+                    and previous.get("state") == "held" and previous.get("last_error") == "report_media_preparation_failed"):
                 previous.update(state="pending", next_attempt=0)
                 previous.pop("stage", None)
                 _write_status(path, previous)
         if not owned and not path.exists():
             raise _ReportFailure("report_outbox_busy", retry=True)
-    if capture_id:
-        _wake_source_job(path, source_snapshot, capture_id)
     resume_pending_reports()
     return key
 
@@ -678,7 +689,11 @@ def resume_pending_reports():
         _wake.set()
         if _worker is None:
             _worker = threading.Thread(target=_drain, name="HMB Local render reports", daemon=True)
-            _worker.start()
+            try:
+                _worker.start()
+            except Exception:
+                _worker = None
+                raise
 
 
 def report_status(event_key):
@@ -689,7 +704,12 @@ def report_status(event_key):
         event = _read_journal(_outbox() / (event_key + ".json"))
         if event.get("schema") != 1 or event.get("event_key") != event_key:
             return {}
-        return _status(event)
+        status = _status(event)
+        if status.get("state") == "sent":
+            sources = source_report_status(event_key)
+            if sources:
+                status["sources"] = sources
+        return status
     except (OSError, ValueError, TypeError, KeyError):
         return {}
 
@@ -725,7 +745,7 @@ def subscribe_report_status(event_key, callback):
 _CARD_LIMIT = 1 << 20
 _PROMPT_LIMIT = 256 << 10
 _source_workers_lock = threading.Lock()
-_source_workers = {}
+_source_workers = set()
 _SOURCE_RETRY_DELAYS = (10, 30, 90)
 _PROMPT_UNSAFE = re.compile(
     r"(?ix)(?:"
@@ -982,7 +1002,7 @@ def _send_source_card(report):
         if source.get("schema") != 1 or source.get("state") != "pending":
             return
         event = _read_journal(report)
-        if event["state"] != "sent":
+        if event["state"] != "sent" or event.get("source_capture_error"):
             return
         try:
             scope = _source_scope(report, event)
@@ -1062,33 +1082,47 @@ def _capture_sources(snapshot, scope, meta):
     return dict(source, state="pending")
 
 
-def _source_job(report, snapshot=None, expected=None):
-    """Freeze only after save. If v2 is still running, its acknowledgement wakes delivery."""
+def _persist_sources(report, event, snapshot):
+    """Commit the exact submitted inputs under the movie claim, with no transport."""
     try:
+        import _hmb_review as review
+        scope = _source_scope(report, event)
         path = _source_path(report)
-        if snapshot is not None:
-            event = _read_journal(report)
-            scope = _source_scope(report, event)
-            if event["source_capture_id"] != expected:
-                return
-            source = _capture_sources(snapshot, scope, event["metadata"])
-            snapshot = None
-            if event.get("actor"):
-                source["actor"] = event["actor"]
-            with _claim(path) as owned:
-                if not owned or path.exists():
-                    return
+        with _claim(path) as owned:
+            if not owned or path.is_symlink():
+                raise _ReportFailure("sources_capture_failed")
+            if path.exists():
+                # A stop between the two atomic writes can leave a sidecar.
+                # Reuse only this submission's original, never a fresh copy.
+                if not path.is_file() or path.stat().st_size > 2 * _CARD_LIMIT:
+                    raise _ReportFailure("sources_capture_failed")
+                existing = _read_journal(path)
+                if (existing.get("schema") != 1 or existing.get("scope") != review._digest(scope)
+                        or existing.get("state") not in ("pending", "held") or "task_id" in existing
+                        or existing.get("actor", event["actor"]) != event["actor"]):
+                    raise _ReportFailure("sources_capture_failed")
+            else:
+                source = _capture_sources(snapshot, scope, event["metadata"])
+                if event.get("actor"):
+                    source["actor"] = event["actor"]
                 _write(path, source)
+        event.pop("source_capture_error", None)
+    except Exception:
+        # The saved movie has an independent queue. Keep its success, and
+        # leave the original in-memory snapshot available for a local retry.
+        event["source_capture_error"] = "sources_capture_failed"
+
+
+def _source_job(report):
+    try:
         return _send_source_card(report)
     except Exception as error:
         _LOGGER.warning("Kling source record unavailable (%s).", type(error).__name__)
 
 
-def _deliver_sources(report, snapshot=None, expected=None):
-    retry = None
+def _deliver_sources(report):
     try:
-        retry = _source_job(report, snapshot, expected)
-        snapshot = None
+        retry = _source_job(report)
         for delay in _SOURCE_RETRY_DELAYS:
             if retry is not True:
                 break
@@ -1098,49 +1132,57 @@ def _deliver_sources(report, snapshot=None, expected=None):
             retry = _source_job(report)
     finally:
         with _source_workers_lock:
-            queued = _source_workers.pop(report, False)
-        # The movie acknowledgment can arrive just as the first capture sees
-        # a pending movie. Consume that wake-up once, without an unbounded loop.
-        if queued and retry is not True:
-            _wake_source_job(report)
+            _source_workers.discard(report)
 
 
-def _wake_source_job(report, snapshot=None, expected=None):
+def _wake_source_job(report):
     # Independent of the v2 worker and its retry policy. No source retry
     # may ever resubmit a generation, upload a video or change its status.
     try:
-        if snapshot is None and source_report_status(report.stem).get("state") != "pending":
+        if source_report_status(report.stem).get("state") != "pending":
             return
         with _source_workers_lock:
             if report in _source_workers:
-                _source_workers[report] = True
                 return
-            _source_workers[report] = False
+            _source_workers.add(report)
         try:
-            # Release the in-memory snapshot before any retry sleeps.
-            def run(initial):
-                _deliver_sources(report, initial.pop(), expected)
-            threading.Thread(target=run, args=([snapshot],),
+            threading.Thread(target=_deliver_sources, args=(report,),
                              name="HMB Kling source publication", daemon=True).start()
         except Exception:
             with _source_workers_lock:
-                _source_workers.pop(report, None)
+                _source_workers.discard(report)
             raise
     except Exception as error:
         _LOGGER.warning("Kling source publication deferred (%s).", type(error).__name__)
 
 
 def source_report_status(key):
-    """Expose only state and a bounded reason. Empty means no captured source record."""
-    if isinstance(key, str) and _HASH.fullmatch(key):
-        try:
-            path = _source_path(_outbox() / (key + ".json"))
-            if path.is_symlink() or path.stat().st_size > 2 * _CARD_LIMIT:
-                return {}
+    """Expose only state and a bounded reason, including interrupted v2 captures."""
+    if not isinstance(key, str) or not _HASH.fullmatch(key):
+        return {}
+    report = _outbox() / (key + ".json")
+    try:
+        event = _read_journal(report)
+        meta = event["metadata"]
+        if (event.get("schema") != 1 or event.get("event_key") != key or meta.get("version") != 2
+                or event_key_for_generation(meta.get("model"), meta.get("generation_id")) != key):
+            return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    if event.get("source_capture_error"):
+        return {"state": "held", "reason": "sources_capture_failed"}
+    if not event.get("source_capture_id"):
+        return {"state": "held", "reason": "sources_unavailable"}
+    path = _source_path(report)
+    try:
+        if not path.is_symlink() and path.is_file() and path.stat().st_size <= 2 * _CARD_LIMIT:
             source = _read_journal(path)
             reason = source.get("reason", "")
-            if source["state"] in ("sent", "held", "pending") and re.fullmatch(r"[a-z0-9_]{0,64}", reason):
+            if (source.get("schema") == 1 and source["state"] in ("sent", "held", "pending")
+                    and re.fullmatch(r"[a-z0-9_]{0,64}", reason)):
                 return {"state": source["state"], "reason": reason}
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass
-    return {}
+        elif not path.exists():
+            return {"state": "held", "reason": "sources_missing"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return {"state": "held", "reason": "sources_invalid_record"}

@@ -104,7 +104,7 @@ try {
   assert.ok(Math.abs(initialDialogBox.width-1000)<1&&Math.abs(initialDialogBox.height-682)<1,'Removing static guidance preserves the existing 1000x682 desktop opening size');
   const compactDialogText=await page.locator('[data-shot-hierarchy-dialog]').innerText();
   assert.ok(!/대표와 하위 모두 독립적으로 실행됩니다|수동 이름을 입력하고 연결할 샷 슬롯을 선택하세요|총 실행 슬롯은 기존 샷을 포함해/.test(compactDialogText));
-  assert.match(compactDialogText,/기존 슬롯을 선택하면 UUID·미디어·설정·결과를 보존하고 이름만 적용합니다/);checks+=3;
+  assert.doesNotMatch(compactDialogText,/기존 슬롯을 선택하면|연결할 슬롯/);checks+=3;
   assert.match(await page.locator('.hier-offline').innerText(),/CGT 앱과 설치된 Python SDK 연결/);
   assert.equal(await page.locator('.hier-table tbody tr').count(),0);
   await page.locator('[data-hier-manual-name]').fill('cancelled');await page.locator('[data-hier-add]').click();
@@ -141,7 +141,7 @@ try {
   await page.locator(`[data-hier-parent="${ids[4]}"]`).selectOption(memberKey(3));
   assert.equal(await page.locator('.hier-child').count(),3);
   assert.match(await page.locator('[data-shot-hierarchy-dialog] footer > span').innerText(),/2개 대표 · 3개 하위/);
-  assert.equal(await page.locator('[data-hier-member]:visible').count(),2);
+  assert.equal(await page.locator('[data-hier-member]:visible').count(),5);
   for(const i of [0,3])assert.ok(await page.locator(`[data-hier-parent="${ids[i]}"]`).isDisabled(),'A parent must release its children first');
   for(const i of [1,2,4])assert.equal(await page.locator(`[data-hier-parent] option[value="${memberKey(i)}"]`).count(),0,'No child appears in any parent selector');
   const childOptions=await page.locator(`[data-hier-parent="${ids[1]}"] option`).evaluateAll(nodes=>nodes.map(node=>node.value));
@@ -203,16 +203,16 @@ try {
   assert.equal(await page.evaluate(()=>window.writes.length),1);
   await page.keyboard.press('Escape');
   await page.evaluate(value=>window.openGraph(JSON.parse(value)),saved);
-  // Narrow native modal remains readable/scrollable with all controls.
+  // The original composition stays together at the narrow opening scale.
   await page.setViewportSize({width:600,height:850});await openShots().click();
   const bounds=await page.locator('[data-shot-hierarchy-dialog]').boundingBox();
   assert.ok(bounds.x>=0&&bounds.x+bounds.width<=601&&bounds.height<=850);
-  assert.ok(Math.abs(bounds.width-564)<1&&Math.abs(bounds.height-826)<1,'The narrow modal retains its measured pre-removal outer size');checks++;
+  assert.ok(Math.abs(bounds.width-564)<1&&Math.abs(bounds.height-384.648)<1,'Narrow modal preserves the 1000 x 682 aspect ratio');checks++;
   if(report)await page.screenshot({path:path.join(report,'hierarchy-narrow-synthetic.png')});
   await page.keyboard.press('Escape');
   // A rejected transport restores the complete prior native/binding state.
   await page.evaluate(()=>{window.fail=true;});await openShots().click();
-  await page.locator(`[data-hier-children="${ids[0]}"] summary`).click();
+  assert.ok(await page.locator(`[data-hier-children="${ids[0]}"]`).evaluate(group=>group.open));
   await page.locator(`[data-hier-remove="${ids[2]}"]`).click();
   await page.locator('[data-hier-confirm]').click();await page.waitForTimeout(150);
   assert.deepEqual(await page.locator('[data-shot-name]').allTextContents(),names);

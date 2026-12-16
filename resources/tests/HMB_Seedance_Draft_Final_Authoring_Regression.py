@@ -94,12 +94,13 @@ class DraftFinalAuthoringTests(unittest.TestCase):
             self.assertEqual(authored(node), before, f'Authoring changed at {name}')
             phases.append(name)
 
-        async def publish(destination, data, output_format, verifier, *, normalize_delivery=False):
+        async def publish(destination, data, output_format, verifier, *, normalize_delivery=False, delivery_receipt):
             self.assertEqual(authored(node), before, 'Authoring changed before file publication')
             self.assertTrue(normalize_delivery)
             path = Path(destination.resolve()).with_suffix('.mov')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'SYNTHETIC-VERIFIED-VIDEO-PUBLICATION')
+            delivery_receipt.update(path=str(path), sha256=node._video_media_sha256(path))
             return SimpleNamespace(location=str(path), name=path.name,
                                    resolve=lambda: str(path))
 

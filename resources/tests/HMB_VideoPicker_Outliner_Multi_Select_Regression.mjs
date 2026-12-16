@@ -84,6 +84,20 @@ const otherScene = picker.hmbEnsurePickerOutlinerSelection({
 });
 assert.deepEqual(paths(otherScene), ["|Other"]);
 
+// Each projected mesh is copied at most once per plain click. The next
+// action must see new scene data even when the same DAG path is reused.
+let meshReads = 0;
+const countedRoot = root("Actor", ["Head"]);
+const mesh = countedRoot.depth_meshes[0];
+Object.defineProperty(mesh, "name", { enumerable: true, get() { meshReads++; return "Head"; } });
+const counted = picker.hmbPickerSelectOutlinerPath({ ...initial, outliner_nodes: [countedRoot] }, mesh.full_path);
+assert.equal(counted.selected_outliner_name, "Head");
+assert.equal(meshReads, 1, "Avoid projecting every child mesh repeatedly for one click.");
+const refreshed = root("Actor", ["Head"]);
+refreshed.depth_meshes[0].maya_uuid = "uuid-reloaded";
+assert.equal(picker.hmbEnsurePickerOutlinerSelection({ ...counted, outliner_nodes: [refreshed] })
+  .selected_outliner_uuid, "uuid-reloaded");
+
 // Thousands of off-screen rows are selectable through visible-list range logic
 // without depending on a DOM window or starting background Maya work.
 const many = { ...initial, outliner_nodes: Array.from({ length: 300 }, (_, index) => root(`N${index}`)) };

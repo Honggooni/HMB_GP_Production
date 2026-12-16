@@ -342,7 +342,13 @@ def _select_project(node: Any, project: dict, projects: list[dict], shot_name: s
     from HMBImageAssetLibrary import UI_EDIT_REVISION_KEY, WIDGET_STATE_PARAMETER, _json_text
 
     state = node._current_state()
-    state.update(projects=projects, project_root=project["path"], project_id="", project_uid="",
+    # A new CGT basket can browse the selected project's assignments while
+    # media is scanned. Leave both cache IDs unset so the scan is still required.
+    marker = node.metadata.get(_MARKER, {})
+    cgt_project = (marker.get("cgt_required") is True and marker.get("project_id") == project["project_id"]
+                   and not state.get("project_root") and not state.get("project_id") and not shot_name)
+    state.update(projects=projects, project_root=project["path"],
+                 project_id=project["project_id"] if cgt_project else "", project_uid="",
                  project_cache_uid="", folder_signature="", selected_folder_path="",
                  expanded_folders=["$root"], selected_main_type="", selected_sub_type="",
                  selected_source_view="project")
@@ -485,17 +491,24 @@ def _active_basket_shot(state: dict, shots: list[dict]) -> dict | None:
 
 
 def initial_seedance_shot(generator: Any, image: Any) -> str:
-    """Choose the launcher's exact shot from its own committed ImageAsset."""
+    """Choose a real Shot from this launcher's own ImageAsset."""
     target = (getattr(generator, "metadata", {}) or {}).get(_MARKER)
     source = (getattr(image, "metadata", {}) or {}).get(_MARKER)
     if (not isinstance(target, dict) or not isinstance(source, dict)
             or target.get("kind") != "generator" or source.get("kind") != "image"
             or not _uuid(target.get("workspace_id"))
             or target["workspace_id"] != source.get("workspace_id")
-            or target.get("reserved") or source.get("reserved")
+            or target.get("reserved") != source.get("reserved")
             or target.get("project_id") != source.get("project_id")):
         return ""
     state = image._current_state()
+    if source.get("reserved") is True:
+        # Prepare already creates the local channel and Shot 01. Committing a
+        # project later need not change the Shot catalog or trigger routing.
+        if source.get("project_id") or state.get("project_id") or state.get("project_root"):
+            return ""
+        shots = state["shot_routing"]["shots"]
+        return next((row["shot_uuid"] for row in shots if row["number"] == 1), "")
     if not source.get("project_id") or source["project_id"] != state.get("project_id"):
         return ""
     shot = _active_basket_shot(state, state["shot_routing"]["shots"])
@@ -516,7 +529,7 @@ def _status(flow: Any, kinds: dict, projects: list[dict], discovering: bool, *, 
         elif flow is not None and flow.nodes:
             result["status"] = "occupied"
         return result
-    state = image_state if image_state is not None else kinds["image"]._current_state()
+    state = image_state if image_state is not None else kinds["image"]._basket_status_state()
     target = marker["project_id"]
     shots = state["shot_routing"]["shots"]
     shot = _active_basket_shot(state, shots)
@@ -1154,6 +1167,8 @@ def handle_workspace_request(engine: Any, request: dict) -> dict:
         shot_uuid = _uuid(request.get("shot_uuid"))
         if not shot_uuid:
             raise BasketError("적용할 샷을 먼저 선택하세요.")
+        if response.get("media_preparing"):
+            return {**response, "status": "preparing", "items": [], "next_offset": None}
         if response["status"] != "ready" or image_state is None:
             return {**response, "items": [], "next_offset": None}
         state = image_state

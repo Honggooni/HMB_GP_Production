@@ -76,6 +76,7 @@ class AdmissionTests(unittest.TestCase):
             data = {"schema": images.JOB_SCHEMA, "version": 1, "job_id": "job-image-" + "b" * 32,
                 "client_request_id": body["client_request_id"], "provider": body["provider"], "model": body["model"],
                 "status": "queued", "persistence_scope": "personal_local", "publish_to_reviews": False}
+            data.update({key: body[key] for key in ("project_id", "project_name", "episode") if key in body})
         elif request.get_method() == "POST" and path == "/api/v1/generate/video":
             data = self.private_job(body["client_request_id"], "job-mybox-" + "b" * 32, "pending") if body.get("my_box_selection") else {
                 "id": "job-" + "b" * 32, "client_request_id": body["client_request_id"], "status": "pending"}
@@ -99,11 +100,12 @@ class AdmissionTests(unittest.TestCase):
     def selection(self):
         return deepcopy((self.raw["only_syntax"]["workspace"] or self.raw["workspace_intent"])["selection"])
 
-    def image(self):
+    def image(self, *, billing=None):
         broker = images.ImageGenerationBroker(self.bridge)
         caps = broker.capabilities()
         invocation = images.prepare_invocation(caps, provider="google", model_id="gemini-3-pro-image", task="text-to-image",
-            prompt="Keep authored literal text", ratio="16:9", image_size="1K", output_format="png", client_request_id=CID)
+            prompt="Keep authored literal text", ratio="16:9", image_size="1K", output_format="png", client_request_id=CID,
+            billing=billing)
         return broker, caps, invocation
 
     def private(self, **changes):
@@ -133,6 +135,22 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(actual_headers["idempotency-key"], CID)
         self.assertNotIn("queue_only", before)
         self.assertEqual(json.loads(json.dumps(caps._queue_admission.headers)), caps._queue_admission.headers)
+
+    def test_image_accounting_queue_admission_and_response(self):
+        billing = images.image_accounting("superwings12", "e206")
+        with self.assertRaises(images.ImageGenerationError) as problem:
+            self.image(billing=billing)
+        self.assertEqual(problem.exception.code, "IMAGE_ACCOUNTING_UNSUPPORTED")
+        self.assertFalse(self.posts())
+        self.raw["image_syntax"]["project_episode_accounting"] = True
+        broker, caps, invocation = self.image(billing=billing)
+        self.assertTrue(caps.project_episode_accounting)
+        result = broker.create(invocation)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(result["status"], "queued")
+        for key, value in billing.items():
+            self.assertEqual(self.posts()[0][2][key], value)
+            self.assertEqual(result[key], value)
 
     def test_plain_disabled_capability_cannot_prepare(self):
         broker, caps, invocation = self.image()

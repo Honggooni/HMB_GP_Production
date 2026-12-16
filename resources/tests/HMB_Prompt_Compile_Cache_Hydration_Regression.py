@@ -48,6 +48,40 @@ class CompileCacheHydration(unittest.TestCase):
             self.assertEqual(element.ui_options["shot_status_revision"], 36)
         self.assertEqual(target._get_parameter_raw(self.node, target.WIDGET_PARAMETER_NAME), raw)
 
+    def test_saved_shot_lock_is_reconciled_before_deferred_graph_restore(self):
+        # Old saves replay AlterParameterDetails (including runtime badges)
+        # before SetParameterValue. A graph migration can defer reconciliation.
+        name = target.WIDGET_PARAMETER_NAME
+        element = target._get_parameter_obj(self.node, name)
+        identity = {"channel_uuid": "channel-a", "shot_uuid": "shot-a"}
+        self.state["shot"] = {**identity, "name": "e205s074c002__", "number": 1}
+        self.state["text"][next(iter(target.TEXT_FIELD_DEFAULTS))] = "기존 지시 {keep}"
+        raw = target._json_dumps(self.state)
+        saved = {**element.ui_options, "shot_status_revision": 92, "shot_edit_locks": [identity],
+                 "completed_prompt_shots": ["channel-a/shot-a"]}
+        with mock.patch.dict(sys.modules, self.loop_modules()), \
+                mock.patch.object(self.node, "_schedule_post_hydration_shot_reconcile", return_value=True), \
+                mock.patch("_hmb_shot_routing.shot_edit_locks", return_value=[]) as locks:
+            element.ui_options = saved
+            self.node.set_parameter_value(name, raw, initial_setup=True)
+            self.assertTrue(self.node._hmb_initial_source_hydration_pending)
+            self.assertEqual(element.ui_options["shot_edit_locks"], [])
+            self.assertEqual(element.ui_options["completed_prompt_shots"], [])
+            self.assertEqual(element.ui_options["shot_status_revision"], 93)
+            self.assertEqual(target._get_parameter_raw(self.node, name), raw)
+            # A later legacy options replay must not unlock a live render.
+            locks.return_value = [identity]
+            self.node._hmb_completed_prompt_shots.add("channel-a/shot-a")
+            element.ui_options = {"height": 1888, "shot_status_revision": 96, "shot_edit_locks": []}
+            self.node._hmb_restore_current_ui()
+            self.node._hmb_restore_current_ui()
+            self.assertTrue(element.ui_options["is_full_width"])
+            self.assertEqual(element.ui_options["height"], 1888)
+            self.assertEqual(element.ui_options["shot_status_revision"], 97)
+            self.assertEqual(element.ui_options["shot_edit_locks"], [identity])
+            self.assertEqual(element.ui_options["completed_prompt_shots"], ["channel-a/shot-a"])
+            self.assertEqual(target._get_parameter_raw(self.node, name), raw)
+
     def test_identical_active_input_compiles_once_and_preserves_pair(self):
         expected=self.expected(self.state)
         with mock.patch.object(target,'_build_prompt_package',wraps=self.visible) as visible,mock.patch.object(target,'_build_data_only_prompt_package',wraps=self.machine) as machine:

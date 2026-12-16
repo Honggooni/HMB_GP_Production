@@ -8,7 +8,7 @@
   "helper_path": "resources/editor/hmb-color-lut-native-header.js",
   "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
   "patcher_path": "tools/hmb_color_lut_native_header_patch.py",
-  "patcher_sha256": "e31432db0eb068a269fbb406cb5768eda1e273a3a112ba88856778d84525e69e",
+  "patcher_sha256": "0566887b8fd322ec2fd60ea9546e2c68c2fcf59b60d0e191915db0d8ebb37123",
   "previous_candidates": [
     {
       "bundle_sha256": "4af45dc09e3dc8f118f8086db554aa7f6facf18273e7fa4de4fd6d7edacda1fa",
@@ -64,7 +64,7 @@
       "source_sha256": "157e06c446d68d77bab30cba4578f5a71289da74d62c44c95b0b6ddd046edde6",
       "candidate_sha256": "e7dee48c1c85689d5e4b84cd2537018f81fa252d8efc21d0a1a3612fc70a9e8e",
       "adapter_path": "tools/hmb_native_semantic_adapter.py",
-      "adapter_sha256": "68300ea69ba2b11d83fcaec3f040934ba02df16fcb195efbb743876c44f8f1de",
+      "adapter_sha256": "11509eecf13a98577fa937cd1241cf023b2052d37461bf7fd012486e0b1c243f",
       "structural_fallback": false,
       "previous_candidate_sha256": [
         "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070",

@@ -274,6 +274,37 @@ def _find_ffmpeg() -> str:
     raise VideoToolError("FFmpeg is not available.")
 
 
+def extract_paused_video_frame(path: Path, time_us: int, duration_us: int, *, ffmpeg: Path | str) -> tuple[int, bytes]:
+    """Return the displayed frame's zero-based decode index and one full-resolution PNG."""
+    if (type(time_us) is not int or type(duration_us) is not int or duration_us <= 0
+            or not 0 <= time_us <= duration_us < 2**53):
+        raise ValueError("Invalid paused video time.")
+    demuxer = "matroska" if path.suffix.lower() == ".webm" else "mov"
+    # Trim by presentation time, not nominal FPS or the rounded frame readout.
+    # With all retained frames in the same output interval, fps keeps the last
+    # one (including EOF) using two buffers. showinfo counts before resampling.
+    # trim's end is exclusive. Chromium truncates a seek at 1/24s to 41666us
+    # while settb rounds that same PTS to 41667us, so allow 1us for rounding.
+    filters = (f"settb=AVTB,trim=end_pts={time_us + 2},showinfo=checksum=0,"
+               "setpts=1,fps=1:start_time=0:round=down:eof_action=pass")
+    completed = subprocess.run([
+        str(ffmpeg), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-xerror",
+        "-protocol_whitelist", "file", "-f", demuxer, "-i", str(path), "-map", "0:v:0",
+        "-vf", filters, "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1",
+    ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=60, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    report = completed.stderr
+    duration = re.search(rb"Duration: (\d+):(\d+):(\d+\.\d+)", report)
+    frames = re.findall(rb"\[Parsed_showinfo_\d+ [^\]]*\]\s+n:\s*(\d+)\s+pts:", report)
+    if (not duration or not frames or not completed.stdout.startswith(b"\x89PNG\r\n\x1a\n")
+            or not completed.stdout.endswith(b"IEND\xaeB\x60\x82")):
+        raise ValueError("No decoded video frame at the requested time.")
+    seconds = int(duration[1]) * 3600 + int(duration[2]) * 60 + float(duration[3])
+    if abs(seconds - duration_us / 1e6) > 0.05:
+        raise ValueError("The video duration changed.")
+    return int(frames[-1]), completed.stdout
+
+
 def _find_ffprobe(ffmpeg: str | None = None) -> str:
     executable = shutil.which("ffprobe")
     if executable:

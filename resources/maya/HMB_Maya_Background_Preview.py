@@ -17578,9 +17578,103 @@ def _restore_capture_render_layer(context):
         )
 
 
-def run(job_path):
+class _SnapshotIsolationError(RuntimeError):
+    """The host must discard all staged passes and use fresh processes."""
+
+
+def _snapshot_scene_state():
+    """Check the authored DAG, shader assignments and display layers after undo."""
+    groups = {}
+    for group in cmds.ls(type="shadingEngine") or []:
+        groups[group] = (
+            sorted(cmds.sets(group, query=True) or []),
+            sorted(cmds.listConnections(group + ".surfaceShader", source=True, destination=False, plugs=True) or []),
+        )
+    layers = {
+        layer: (cmds.getAttr(layer + ".visibility"),
+                sorted(cmds.editDisplayLayerMembers(layer, query=True, fullNames=True) or []))
+        for layer in cmds.ls(type="displayLayer") or [] if layer != "defaultLayer"
+    }
+    return {
+        "shaders": groups, "layers": layers,
+        "render_layer": cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True),
+        "visible": sorted(_all_scope_drawable_shapes()),
+        "time": cmds.currentTime(query=True), "evaluation": _query_capture_evaluation_mode(),
+    }
+
+
+def _run_snapshot_batch(job_path, job, scene_path):
+    rows = job.get("snapshot_jobs")
+    if not isinstance(rows, dict) or not 2 <= len(rows) <= 3 or set(rows) - {"original", "mask", "depth"}:
+        raise ValueError("Invalid Maya Snapshot role selection.")
+    role_passes = {"original": "", "mask": "color", "depth": "depth"}
+    first = next(iter(rows.values()))
+    for role, row in rows.items():
+        if (row.get("operation") != "snapshot" or row.get("scene_path") != job["scene_path"]
+                or _clean(row.get("capture_pass")) != role_passes[role]
+                or row.get("start_frame") != row.get("end_frame")
+                or any(row.get(k) != first.get(k) for k in ("camera", "start_frame", "width", "height", "fps"))):
+            raise ValueError("Mismatched Maya Snapshot job: " + role)
+        row["progress_path"] = job["progress_path"]
+        _validate_job_write_paths(job_path, row)
+        for key in ("frames_folder", "sidecar_path", "result_path", "depth_frames_folder", "depth_sidecar_path"):
+            if key in row and os.path.dirname(os.path.abspath(row[key])) != os.path.join(os.path.dirname(job_path), role):
+                raise ValueError("Maya Snapshot outputs must stay in the selected role's staging folder.")
+        for key in ("_reference_warnings", "_reference_report", "_script_node_report", "_scene_dependency_paths"):
+            row[key] = job[key]
+        os.mkdir(os.path.join(os.path.dirname(job_path), role))
+
+    # Undo is only enabled in this disposable batch process. Validate each
+    # rollback before evaluating the next pass. In particular, Depth must
+    # never see a Mask's temporary display layer or shader assignments.
+    roles = [role for role in role_passes if role in rows]
+    try:
+        if cmds.ls(type=["particle", "nParticle", "nCloth", "fluidShape", "rigidSolver"]):
+            raise RuntimeError("Stateful simulation requires isolated Maya Snapshot processes.")
+        cmds.undoInfo(stateWithoutFlush=True)
+        initial = _snapshot_scene_state()
+    except Exception as exc:
+        raise _SnapshotIsolationError(str(exc))
+    for index, role in enumerate(roles):
+        rollback = index + 1 < len(roles)
+        if rollback:
+            try:
+                cmds.undoInfo(openChunk=True, chunkName="HMB_Snapshot_" + role)
+                sentinel = cmds.createNode("network", name="HMB_Snapshot_Transaction#", skipSelect=True)
+            except Exception as exc:
+                raise _SnapshotIsolationError(str(exc))
+        try:
+            run(job_path, _snapshot_job=rows[role], _opened_scene=scene_path)
+        finally:
+            if rollback:
+                try:
+                    cmds.undoInfo(closeChunk=True)
+                except Exception as exc:
+                    raise _SnapshotIsolationError(str(exc))
+        if rollback:
+            try:
+                transaction = cmds.undoInfo(query=True, undoName=True)
+                cmds.undo()
+                if cmds.objExists(sentinel):
+                    raise RuntimeError("Unverified Maya Snapshot undo transaction: {0!r}.".format(transaction))
+                # currentTime is not undoable. Restore the original sample even
+                # when the next frame has exactly the same numerical value.
+                cmds.currentTime(initial["time"], edit=True, update=True)
+                restored = _snapshot_scene_state()
+                changed = [key for key in initial if initial[key] != restored[key]]
+                if changed:
+                    raise RuntimeError("Maya Snapshot rollback mismatch: " + ", ".join(changed))
+                cmds.flushUndo()
+            except Exception as exc:
+                raise _SnapshotIsolationError(str(exc))
+    result = {"ok": True, "snapshot_roles": list(rows), "isolation_verified": True}
+    _write_json(job["result_path"], result)
+    return result
+
+
+def run(job_path, _snapshot_job=None, _opened_scene=None):
     job_path = os.path.abspath(job_path)
-    job = _read_json(job_path)
+    job = _read_json(job_path) if _snapshot_job is None else _snapshot_job
     _validate_job_write_paths(job_path, job)
     result_path = os.path.abspath(job["result_path"])
     result = {"ok": False, "job_path": job_path}
@@ -17614,11 +17708,25 @@ def run(job_path):
                 raise RuntimeError("Maya capture evaluation mode could not be read: {0}.".format(exc))
             _set_capture_evaluation_mode(evaluation_mode)
 
-        _write_progress(job, "maya_ready", "Maya batch initialized. Opening the scene safely.")
-        scene_path = _open_scene_for_job(job)
+        if _opened_scene is None:
+            _write_progress(job, "maya_ready", "Maya batch initialized. Opening the scene safely.")
+            scene_path = _open_scene_for_job(job)
+        else:
+            scene_path = _opened_scene
 
         if operation == "scan":
             return _scan_scene(job, result_path, maya_version, scene_path)
+        if operation == "snapshot_batch":
+            _set_capture_evaluation_mode(evaluation_mode)
+            return _run_snapshot_batch(job_path, job, scene_path)
+        if operation == "snapshot":
+            # A failed dependency audit only prevents subsequent reuse.
+            try:
+                result["snapshot_self_contained"] = not _reference_nodes() and not cmds.ls(
+                    type=["file", "cacheFile", "audio", "imagePlane", "movie", "unknown", "unknownDag",
+                          "particle", "nParticle", "nCloth", "fluidShape", "expression"])
+            except Exception:
+                result["snapshot_self_contained"] = False
         # Scene load callbacks may change evaluation mode. Reassert and verify
         # before any capture-specific time changes, bounding boxes or rendering.
         _set_capture_evaluation_mode(evaluation_mode)
@@ -18648,6 +18756,8 @@ def run(job_path):
         if isinstance(exc, _SmoothPreviewGeometryBudgetError):
             result["error_code"] = exc.error_code
             result["smooth_geometry_budget_report"] = dict(exc.report)
+        if isinstance(exc, _SnapshotIsolationError):
+            result["error_code"] = "snapshot_isolation_unavailable"
         original_failure_report = job.get("_original_material_override_report")
         if isinstance(original_failure_report, dict) and original_failure_report:
             result["original_material_override_report"] = dict(original_failure_report)

@@ -191,7 +191,7 @@ const dispatchSource = source.slice(dispatchStart, dispatchEnd);
 assert.ok(dispatchStart >= 0 && dispatchEnd > dispatchStart);
 assert.match(
   dispatchSource,
-  /\["read_scene", "render_original_preview", "run_video", "render_snapshot", "snapshot_to_loader", "video_tools", "copy_mask_colors"\]\.includes\(clean\(action\)\)\s*\? flushPickerStatePublicationBeforeCommand\(\)/,
+  /\["read_scene", "render_original_preview", "run_video", "render_snapshot", "snapshot_to_loader", "preview_frame_to_loader", "video_tools", "copy_mask_colors"\]\.includes\(clean\(action\)\)\s*\? flushPickerStatePublicationBeforeCommand\(\)/,
   "READ, Generate, Snapshot, Snapshot to Loader, Concatenate, Crop and mask color copy must flush a queued UI draft before command dispatch.",
 );
 
@@ -234,12 +234,43 @@ assert.equal(
   "Compact sizing coalesces to one settled frame instead of two layout passes.",
 );
 
-const selectedThumbStart = imageSource.indexOf("function thumbnailImageMarkup(asset)");
-const selectedThumbEnd = imageSource.indexOf("function assetCardThumbnailImageMarkup", selectedThumbStart);
-const selectedThumbSource = imageSource.slice(selectedThumbStart, selectedThumbEnd);
-assert.match(selectedThumbSource, /loading="lazy"/);
-assert.match(selectedThumbSource, /decoding="async"/);
-assert.match(selectedThumbSource, /fetchpriority="low"/);
+// Test rendered thumbnails, independent of private helper signatures. Only the
+// in-memory test module exposes the selected tray's card renderer.
+const imageModule = imageSource + "\nexport { renderSelectedCard };";
+const images = await import("data:text/javascript;base64," + Buffer.from(imageModule).toString("base64"));
+const imageState = images.hmbNormalizeImageAssetState({
+  language: "ko", selected_source_view: "user",
+  assets: [{
+    asset_library_id: "import:1", source_uid: "import:1", source_kind: "user",
+    asset_id: "fixture", image_name: "fixture", import_index: 1, selected: true, selection_order: 1,
+    path: "X:/fixture/image.png", thumbnail_url: "https://example.invalid/fixture.webp",
+  }],
+});
+const [asset] = imageState.assets;
+imageState.shot_routing.shots[0].selected_source_uids = [asset.source_uid];
+for (const [view, markup] of [
+  ["selected", images.renderSelectedCard(asset, 0, [asset], imageState)],
+  ["grid", images.hmbRenderImageAssetGrid(imageState).markup],
+  ["compact", images.hmbRenderImageAssetCompactSummary(imageState)],
+]) {
+  const tags = markup.match(/<img\b[^>]*>/g) || [];
+  assert.equal(tags.length, 1, view);
+  const [tag] = tags;
+  assert.match(tag, /\sloading="lazy"/, view);
+  assert.match(tag, /\sdecoding="async"/, view);
+  assert.match(tag, /\sfetchpriority="low"/, view);
+  if (view === "compact") {
+    assert.match(tag, /\sdata-hmb-compact-src="https:\/\/example\.invalid\/fixture\.webp"/);
+    assert.doesNotMatch(tag, /\ssrc=/, "Inactive compact thumbnails must not request a second image.");
+  } else {
+    assert.match(tag, /\ssrc="https:\/\/example\.invalid\/fixture\.webp"/, view);
+  }
+}
+const failedAsset = { ...asset, thumbnail_url: "", import_thumbnail_failed: true };
+const failedCard = images.renderSelectedCard(failedAsset, 0, [failedAsset], imageState);
+assert.match(failedCard, /data-thumbnail-failed="true"/);
+assert.match(failedCard, /연결된 원본 이미지를 확인하고 새로고침하세요/);
+assert.doesNotMatch(failedCard, /<img\b|hmb-image-leaf-loader/);
 
 // Performance scheduling must not weaken Shot-local selection ownership.
 const shotA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";

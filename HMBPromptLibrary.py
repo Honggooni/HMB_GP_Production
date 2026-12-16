@@ -5614,6 +5614,7 @@ def _merge_prompt_revision_axes(
     ui_state: Dict[str, Any],
     *,
     restored_external_rows: set[str] | None = None,
+    restored_image_aliases: Dict[str, str] | None = None,
 ) -> Dict[str, Any]:
     """Merge a newer source snapshot with newer Prompt-authored UI intent.
 
@@ -5658,6 +5659,10 @@ def _merge_prompt_revision_axes(
                 continue
             new_slots = {uid: index for index, row in enumerate(source[field], 1) if (uid := row_uid(row))}
             if field == "images":
+                # The UI may still identify a recovered image by its pre-move
+                # import UID. Resolve it before treating an absent UID as deleted.
+                if restored_image_aliases:
+                    _restore_shared_image_row_identity(authored_ui, new_slots, restored_image_aliases)
                 for index, row in enumerate(source[field], 1):
                     alias = row.get("asset_import_source_uid")
                     if alias and alias not in new_slots:
@@ -7401,7 +7406,7 @@ def _remap_video_source_references(value: Any, slot_map: Dict[int, int]) -> str:
             else f"[deselected video source #{slot}]"
         )
 
-    return re.sub(r"@video(\d+)(?!\d)", replace, source, flags=re.IGNORECASE)
+    return _hmb.substitute_prompt_references(source, re.compile(r"@video(\d+)(?!\d)", re.IGNORECASE), replace)
 
 
 def _remap_video_slots_in_image(item: Dict[str, Any], slot_map: Dict[int, int]) -> None:
@@ -10017,6 +10022,29 @@ def _add_shot_media_output(node: Any, name: str) -> None:
         _repair_shot_media_output(node, name)
 
 
+def _prompt_widget_ui_options() -> Dict[str, Any]:
+    return {
+        "display_name": "HMB_GP_Production",
+        "is_full_width": True,
+        "height": PROMPT_START_HEIGHT,
+        "min_height": 0,
+        "widget_height": PROMPT_START_HEIGHT,
+        "width": PROMPT_START_WIDTH,
+        "min_width": 760,
+        "preferred_width": PROMPT_START_WIDTH,
+        "preferred_height": PROMPT_START_HEIGHT,
+        "default_width": PROMPT_START_WIDTH,
+        "default_height": PROMPT_START_HEIGHT,
+        "initial_width": PROMPT_START_WIDTH,
+        "initial_height": PROMPT_START_HEIGHT,
+        "node_size": {"width": PROMPT_START_WIDTH, "height": PROMPT_START_HEIGHT},
+        "default_size": {"width": PROMPT_START_WIDTH, "height": PROMPT_START_HEIGHT},
+        "initial_size": {"width": PROMPT_START_WIDTH, "height": PROMPT_START_HEIGHT},
+        "resizable": True,
+        "compact": False,
+    }
+
+
 def _add_widget_state_parameter(node: Any) -> None:
     if parameter_exists(node, WIDGET_PARAMETER_NAME):
         parameter = _get_parameter_obj(node, WIDGET_PARAMETER_NAME)
@@ -10032,26 +10060,7 @@ def _add_widget_state_parameter(node: Any) -> None:
         "allow_input": False,
         "allow_output": False,
         "allow_property": True,
-        "ui_options": {
-            "display_name": "HMB_GP_Production",
-            "is_full_width": True,
-            "height": PROMPT_START_HEIGHT,
-            "min_height": 0,
-            "widget_height": PROMPT_START_HEIGHT,
-            "width": PROMPT_START_WIDTH,
-            "min_width": 760,
-            "preferred_width": PROMPT_START_WIDTH,
-            "preferred_height": PROMPT_START_HEIGHT,
-            "default_width": PROMPT_START_WIDTH,
-            "default_height": PROMPT_START_HEIGHT,
-            "initial_width": PROMPT_START_WIDTH,
-            "initial_height": PROMPT_START_HEIGHT,
-            "node_size": {"width": PROMPT_START_WIDTH, "height": PROMPT_START_HEIGHT},
-            "default_size": {"width": PROMPT_START_WIDTH, "height": PROMPT_START_HEIGHT},
-            "initial_size": {"width": PROMPT_START_WIDTH, "height": PROMPT_START_HEIGHT},
-            "resizable": True,
-            "compact": False,
-        },
+        "ui_options": _prompt_widget_ui_options(),
     }
     mode = _mode_property()
     if mode is not None:
@@ -10179,7 +10188,32 @@ def _valid_public_frame_domain_for_prompt(value: Any) -> bool:
     )
 
 
-def _surface_2d_instruction(item: Dict[str, Any]) -> str:
+def _uses_sheet_mouth(state: Dict[str, Any]) -> bool:
+    if not _image_asset_connection_enabled(state) or state.get("manual_rebind", {}).get("required"):
+        return False
+    return _clean_string(state["image_asset"].get("project_id")).casefold() == "superwings12"
+
+
+def _publish_surface_2d(
+    state: Dict[str, Any], item: Dict[str, Any], excluded_video_slots: set[int]
+) -> bool:
+    """Do not promote a withheld, addressed selection to a whole-shot mouth."""
+    if item.get("image_main_type") != "Character" or item.get("surface_2d") is not True:
+        return False
+    if not excluded_video_slots or not _uses_sheet_mouth(state):
+        return True
+    addressed = {
+        _video_slot_number(binding.get("video_slot"), MAX_VIDEOS)
+        for binding in _active_frame_range_bindings(item)
+    }
+    # An empty marker in a fresh row is a placeholder, not a video assignment.
+    addressed.update(
+        entry["marker_video"] for entry in _image_binding_entries(item) if entry["color"]
+    )
+    return not addressed or bool(addressed - excluded_video_slots)
+
+
+def _surface_2d_instruction(item: Dict[str, Any], *, sheet_graphic: bool = False) -> str:
     """Expand only the user's opt-in mouth treatment; never change motion authority."""
 
     if item.get("image_main_type") != "Character" or item.get("surface_2d") is not True:
@@ -10187,6 +10221,20 @@ def _surface_2d_instruction(item: Dict[str, Any]) -> str:
     image_token = f"@image{int(item.get('slot') or 1)}"
     target = _clean_string(item.get("owner"))
     target_scope = f"Target {json.dumps(target, ensure_ascii=False)}" if target else "its assigned character"
+    if sheet_graphic:
+        return (
+            f"User-selected 2DSurface for {image_token}, {target_scope}, within this image connection's active range: "
+            "apply a surface-conforming graphic mouth only. Keep one flat color texture on the continuous "
+            "curved 3D facial surface even over a recessed reference. Keep the directed opening only. "
+            "If the acting opens the mouth wide, the drawing stays flush. Apply explicit shot "
+            "edits to shape, color and linework first. Elsewhere match the sheet, keeping unlined edges unlined. "
+            "Paint any assigned teeth, "
+            "tongue or dark fill in the same layer. In close-up, low angle and profile, match foreshortening, "
+            "occlusion and the shared scene-lighting response. Keep the surface smooth without recessed oral depth, "
+            "rim light or local shading at the graphic edge. Respect each explicit mouth hold. At all other times "
+            "follow the assigned performance and lip-sync authority, including silence. Carry this treatment into "
+            "the final direction for the assigned mouth, not other targets. Preserve other design and camera choices."
+        )
     return (
         f"User-selected 2DSurface for {image_token}, {target_scope}, within this image connection's active range: "
         "apply a surface-conforming graphic mouth only. Explicitly carry this choice into the final direction. "
@@ -10283,10 +10331,11 @@ def _public_job_data_contract(
         )
         if _verified_project_image(item) and item.get("asset_registration"):
             image_record["registration"] = copy.deepcopy(item["asset_registration"])
-        surface_instruction = _surface_2d_instruction(item)
-        if surface_instruction:
+        if _publish_surface_2d(state, item, excluded_video_slots):
             image_record["surface_2d"] = True
-            image_record["surface_2d_instruction"] = surface_instruction
+            image_record["surface_2d_instruction"] = _surface_2d_instruction(
+                item, sheet_graphic=_uses_sheet_mouth(state)
+            )
         images.append(image_record)
 
     videos: List[Dict[str, Any]] = []
@@ -10315,6 +10364,19 @@ def _public_job_data_contract(
                 "selection_order": int(item.get("selection_order") or 0),
             }),
         }
+        if (record["video_sub_type"] == "Original Preview"
+                and _image_asset_connection_enabled(state)
+                and state["image_asset"].get("project_id") == "superwings12"):
+            # An editor row can survive Picker hydration or disconnection. Keep
+            # the authored role, but distinguish it from this Shot's selection.
+            picker = state["picker"]
+            order = picker["ordered_video_uids"]
+            uid = _picker_video_uid(item)
+            if (not picker["enabled"] or picker["awaiting_data"] or not uid
+                    or picker["selected_video_count"] != len(order)
+                    or not 1 <= slot <= len(order) or order[slot - 1] != uid
+                    or order.count(uid) != 1):
+                record["picker_selection_pending"] = True
         if (
             _clean_string(item.get("video_main_type")) == "Motion Reference"
             and _clean_string(item.get("video_sub_type")) == "Layout Reference"
@@ -10554,8 +10616,10 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
             record.update(_sound_speaker_fields(speakers))
             if range_mode and row.get("ranges"):
                 record["ranges"] = _hmb_sound.public_sound_ranges(row["ranges"])
-                for clip, original, targets in zip(record["ranges"], row["ranges"], clip_speakers):
-                    clip.update(_sound_speaker_fields(targets, range_target=True))
+                # Mix-only clips carry authored directions but have no visual speaker list.
+                for index, (clip, original) in enumerate(zip(record["ranges"], row["ranges"])):
+                    if index < len(clip_speakers):
+                        clip.update(_sound_speaker_fields(clip_speakers[index], range_target=True))
                     if "prompt" in original:
                         clip["prompt"] = original["prompt"]
                 _bind_timed_sound_directions(record)
@@ -10639,7 +10703,7 @@ def _build_user_readable_prompt_package(state: Dict[str, Any]) -> str:
                 value = _public_single_line(item.get(key))
                 if value:
                     summary.append(f"{title}: {value}")
-            if item.get("image_main_type") == "Character" and item.get("surface_2d") is True:
+            if _publish_surface_2d(state, item, excluded_video_slots):
                 summary.append("2D표현: 사용" if korean else "2DSurface: On")
             lines.append(" / ".join(summary))
             for binding in _image_binding_entries(item):
@@ -11921,6 +11985,25 @@ class HMBPromptLibrary(DataNode):
             options.pop("media_preview_sources", None)
         element.ui_options = options
 
+    def _hmb_restore_current_ui(self) -> None:
+        """Rebuild the Prompt view without changing its document, graph or node lock."""
+        if getattr(self, "_hmb_node_deleted", False):
+            return
+        element = _get_parameter_obj(self, WIDGET_PARAMETER_NAME)
+        if element is None:
+            raise RuntimeError("구형 프롬프트 화면을 복원할 수 없습니다. 원본을 보관하고 새 HMBPrompt 노드로 교체하세요.")
+        getter = getattr(element, "authored_ui_options", None)
+        options = dict((getter() if callable(getter) else element.ui_options) or {})
+        # Keep user-resized dimensions. Widget and library are SDK trait-owned.
+        current = _prompt_widget_ui_options()
+        restored = {**current, **options}
+        for key in ("is_full_width", "resizable", "compact"):
+            restored[key] = current[key]
+        if restored != options:
+            element.ui_options = restored
+        self._hmb_shot_edit_locks_changed(restoring=True)
+        self._hmb_refresh_media_preview_sources()
+
     def _hmb_shot_edit_locks_changed(self, *, restoring: bool = False) -> None:
         """Editor presentation only. Runtime locks never enter saved Shot documents."""
         from _hmb_shot_routing import publish_source_widget_view, shot_edit_locks
@@ -11929,7 +12012,7 @@ class HMBPromptLibrary(DataNode):
             return
         getter = getattr(element, "authored_ui_options", None)
         options = dict((getter() if callable(getter) else element.ui_options) or {})
-        values = {"shot_edit_locks": shot_edit_locks(self),
+        values = {"shot_edit_locks": shot_edit_locks(self, prompt_document=True),
                   "completed_prompt_shots": sorted(getattr(self, "_hmb_completed_prompt_shots", ()))}
         # A saved editor can replay its old ui_options after this instance
         # already sent a lock. Reassert the registered flow's state once, above
@@ -11956,7 +12039,7 @@ class HMBPromptLibrary(DataNode):
 
     def _hmb_check_locked_prompt_documents(self, value):
         from _hmb_shot_routing import shot_edit_locks, assert_shot_editable
-        locks = shot_edit_locks(self)
+        locks = shot_edit_locks(self, prompt_document=True)
         if not locks:
             return
         before = _parse_state(getattr(self, "_hmb_last_accepted_widget_state", "")) or self._current_state()
@@ -12288,6 +12371,13 @@ class HMBPromptLibrary(DataNode):
                             or display["publisher_instance_uuid"] != compact_catalog["publisher_instance_uuid"]):
                         raise _ShotRoutingContractError("Disconnected image rows belong to another Shot.") from error
                     rows = display["ordered_images"]
+                    # One missing source must not reset the authored settings of
+                    # another source whose identity was verified on reopen.
+                    aliases = getattr(self, "_hmb_legacy_image_aliases", None)
+                    if aliases:
+                        _restore_shared_image_row_identity(
+                            normalized, [_image_asset_row_uid(item) for item in rows], aliases
+                        )
                     previous_missing = {_image_asset_row_uid(row): row for row in normalized["images"]
                                         if _image_asset_row_uid(row) in error.source_paths}
                     previous_binding = normalized["image_asset"]
@@ -14498,6 +14588,10 @@ class HMBPromptLibrary(DataNode):
             share(channel_uuid, shot_uuid, dismiss=removed_notices)
         if guarded_widget_write and emit_change and resize_request is not None:
             self._hmb_apply_prompt_section_resize(resize_request)
+        if is_widget_write and initial_setup and not getattr(self, "_hmb_node_deleted", False):
+            # A legacy save replays its runtime badges before the document.
+            # Recheck them now, even if graph migration defers reconciliation.
+            self._hmb_shot_edit_locks_changed(restoring=True)
         if (
             not initial_setup
             or param_name
@@ -14648,7 +14742,10 @@ class HMBPromptLibrary(DataNode):
                     and getattr(self, "_hmb_ui_syncing", False)
                     and _prompt_document_key(incoming.get("shot")) == _prompt_document_key(accepted.get("shot"))
                     else None)
-        merged = _merge_prompt_revision_axes(source_state, ui_state, restored_external_rows=restored)
+        merged = _merge_prompt_revision_axes(
+            source_state, ui_state, restored_external_rows=restored,
+            restored_image_aliases=getattr(self, "_hmb_legacy_image_aliases", None),
+        )
         return merged if isinstance(value, dict) else _json_dumps(merged)
 
     def _accept_widget_state_baseline(self, value: Any) -> None:

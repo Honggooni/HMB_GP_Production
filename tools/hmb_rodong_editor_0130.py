@@ -33,6 +33,11 @@ def connection_ui(helper: str | None = None) -> str:
     icon = icon.replace("...style, width:", "width:")
     icon = replace_once(icon, "return (0, S.cloneElement)(actions, { children: [button, actions.props.children] });", "return button;")
     refresh = source[source.index("function hmbNativeConnectionSnapshot("):source.index("// HMB_DELETE_CONFIRM_END")]
+    # Keep the legacy header intact. The scoped editor summarizes one checked
+    # selection, without changing the engine's connection witnesses.
+    begin = refresh.index("  if (!simple || nodes.length>1) for (const node of nodes) {")
+    end = refresh.index('  const actions=add("div","");', begin)
+    refresh = refresh[:begin] + "  hmb130DeleteSummary(nodes, impact, simple, add);\n" + refresh[end:]
     refresh = replace_once(refresh, 'if (typeof kq !== "undefined") kq.getState().setDirty(true);',
                           "fO.getState().setIsSaved(false);")
     return "\n".join((open_action, icon, refresh)).replace(
@@ -93,7 +98,69 @@ def editor_patch_fragment(fragment, bindings):
 IMAGE_CANVAS_DROP = """
 const hmbImageCanvasDrops = new Map();
 const hmbImageCanvasLatestDrop = new WeakMap();
+const hmbPendingImageDrops = new Map();
 const hmbImageCanvasSelectionSelector = ".react-flow__node.selected,.react-flow__edge.selected";
+
+// Reuse only decoded pixels. No file read, image encoding or SDK request on drag.
+function hmbDropThumbnail(image) {
+  const width = image?.naturalWidth || image?.videoWidth;
+  const height = image?.naturalHeight || image?.videoHeight;
+  if (!width || !height) return;
+  try {
+    const thumb = image.ownerDocument.createElement("canvas");
+    const scale = Math.min(128 / width, 96 / height, 1);
+    thumb.width = Math.max(1, Math.round(width * scale));
+    thumb.height = Math.max(1, Math.round(height * scale));
+    const context = thumb.getContext("2d");
+    if (!context) return;
+    context.drawImage(image, 0, 0, thumb.width, thumb.height);
+    return thumb;
+  } catch { /* Keep the native preview when a decoder is switching source. */ }
+}
+
+window.__hmbImageDragPreview = (event, image) => {
+  const thumb = hmbDropThumbnail(image);
+  if (thumb) event.dataTransfer?.setDragImage?.(thumb, 4, 4);
+};
+
+function hmbShowImageDrop(canvas, ticket, point) {
+  if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return;
+  const viewport = canvas.querySelector(".react-flow__viewport");
+  if (!viewport || viewport.closest(".react-flow") !== canvas) return;
+  const card = canvas.ownerDocument.createElement("div");
+  card.dataset.hmbPendingImageLoader = ticket;
+  card.setAttribute("role", "status");
+  card.setAttribute("aria-busy", "true");
+  Object.assign(card.style, {
+    position:"absolute", left:point.x+"px", top:point.y+"px", zIndex:"10", pointerEvents:"none",
+    display:"grid", justifyItems:"center", gap:"6px", padding:"10px", borderRadius:"9px",
+    background:"#101626", border:"1px solid #5e96cd", color:"#dceaff",
+    font:'13px/1.4 "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif'
+  });
+  const thumb = hmbDropThumbnail(point.image);
+  if (thumb) card.append(thumb);
+  card.append("이미지 불러오는 중…");
+  const remove = () => {
+    clearTimeout(timer);
+    hmbPendingImageDrops.delete(ticket);
+    viewport.removeEventListener("hmb-image-loader-mounted", mounted);
+    card.remove();
+  };
+  const mounted = event => { if (event.detail?.ticket === ticket) remove(); };
+  const timer = setTimeout(remove, 30000);
+  viewport.addEventListener("hmb-image-loader-mounted", mounted);
+  hmbPendingImageDrops.set(ticket, remove);
+  viewport.append(card);
+  return remove;
+}
+
+async function hmbSingleImageDrop(handler, options) {
+  const canvases = Array.from(document.querySelectorAll(".react-flow")).filter(node => node.getClientRects().length);
+  const remove = canvases.length === 1 && options.tempId
+    ? hmbShowImageDrop(canvases[0], options.tempId, options.position) : null;
+  try { return await handler(options); }
+  finally { remove?.(); }
+}
 
 function hmbImageCanvasSelection(canvas) {
   return Array.from(canvas.querySelectorAll(hmbImageCanvasSelectionSelector))
@@ -109,7 +176,7 @@ function hmbCancelImageCanvasDrop(ticket) {
   clearTimeout(drop.timeout);
 }
 
-window.__hmbBeginImageCanvasDrop = canvas => {
+window.__hmbBeginImageCanvasDrop = (canvas, point) => {
   hmbCancelImageCanvasDrop(hmbImageCanvasLatestDrop.get(canvas));
   const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
   const ticket = `hmb-image-canvas-drop-${id}`;
@@ -128,9 +195,14 @@ window.__hmbBeginImageCanvasDrop = canvas => {
   };
   hmbImageCanvasDrops.set(ticket, {canvas, observer, current, timeout:setTimeout(() => hmbCancelImageCanvasDrop(ticket), 120000)});
   hmbImageCanvasLatestDrop.set(canvas, ticket);
+  // Selection belongs to the last drop. Each in-flight image keeps its own preview.
+  hmbShowImageDrop(canvas, ticket, point);
   return ticket;
 };
-window.__hmbCancelImageCanvasDrop = hmbCancelImageCanvasDrop;
+window.__hmbCancelImageCanvasDrop = ticket => {
+  hmbPendingImageDrops.get(ticket)?.();
+  hmbCancelImageCanvasDrop(ticket);
+};
 
 function hmbImageCanvasDropTicket(result, request) {
   return result.node_type === "HMBImageLoader" && result.specific_library_name === "HMB_GP_Production" &&
@@ -221,6 +293,24 @@ def integrate_image_output_color(source: str, digest: str) -> str:
 
 def integrate_image_canvas_drop(source: str, digest: str) -> str:
     """Preserve selection while a verified image loader is pending on the engine."""
+    # Keep the stock metadata decision, upload destination and final image
+    # validation. Pass File directly as single-file drops do instead of first
+    # materializing a base64 representation of every image in a batch.
+    single, upload = {
+        STOCK_SHA256: ("gHt", "Nt("), EDITOR_1302_STOCK: ("DWt", "Nt("),
+        EDITOR_1303.stock_digest: ("wWt", "Pt("), EDITOR_1320.stock_digest: ("wKt", "rr(r,"),
+        EDITOR_1330.stock_digest: ("lXt", "Wt(r,"), EDITOR_1350.stock_digest: ("XXt", "Ut(r,"),
+    }[digest]
+    anchor = 'test:e=>e.type.startsWith(`image/`),handler:'
+    source = replace_once(source, anchor + single + ',needsUpload:!0',
+                          anchor + f'e=>hmbSingleImageDrop({single},e),needsUpload:!0')
+    reader = ('(t,n)=>{let r=new FileReader;r.onload=e=>{let r=e.target?.result?.toString();'
+              'if(!r)return n(`File could not be read`);t(r)},r.onerror=()=>n(r.error),r.readAsDataURL(e)}'
+              if upload.endswith(',') else
+              '(t,r)=>{let i=new FileReader;i.onload=e=>{let i=e.target?.result?.toString();'
+              'if(!i)return r(`File could not be read`);t(i)},i.onerror=()=>r(i.error),i.readAsDataURL(e)}')
+    source = replace_once(source, 'l=await new Promise(' + reader + '),u=await ' + upload + 'l,e.name);return{file:e,',
+                          'u=await ' + upload + 'e,e.name);return{file:e,')
     request, node, selected, focus, select, set_edges = {
         EDITOR_1330.stock_digest: ("n", "g", "!b", "E&&!b&&S(E)", "S", "a"),
         EDITOR_1350.stock_digest: ("n", "g", "!b", "E&&!b&&S(E)", "S", "a"),
@@ -265,6 +355,27 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
     bindings = {EDITOR_1302_STOCK: EDITOR_1302_BINDINGS,
                 EDITOR_1303.stock_digest: EDITOR_1303_BINDINGS}.get(digest, {})
     source = stock.decode("utf-8")
+    # The host reads result details before individual request handlers run.
+    # A nested ResultDetails is not a React child or a string for startsWith.
+    # Preserve ordinary strings, the severity filter and the raw SDK payload.
+    for old, new in (
+        ('if(typeof e!=`string`&&e!==void 0)return Array.isArray(e.result_details)',
+         'if(typeof e!=`string`&&e!=null)return Array.isArray(e.result_details)'),
+        ('t.some(e=>e.level===`ERROR`||typeof e.level==`number`&&e.level>=40)',
+         't.some(e=>e?.level===`ERROR`||typeof e?.level==`number`&&e.level>=40)'),
+        ('t.map(e=>e.message).filter', 't.map(e=>hmb130ErrorText(e?.message)).filter'),
+        ('e=>typeof e==`string`?e:e.message??JSON.stringify(e)',
+         'e=>typeof e==`string`?e:hmb130ErrorText(e?.message??e)'),
+        ('({text:e,verbatim:t,fromDump:!1})', '({text:hmb130ErrorText(e),verbatim:t,fromDump:!1})'),
+        ('return{text:e.message,fromDump:!1}', 'return{text:hmb130ErrorText(e.message),fromDump:!1}'),
+    ):
+        source = replace_once(source, old, new)
+    # The native failure presenter runs before the request's rejection handler.
+    # Keep its original permission and severity checks, and use the unabridged
+    # request here because the native formatter retains only its type.
+    failure_filter = ".has(t.request.request_type))return;"
+    source = replace_once(source, failure_filter, failure_filter
+                          + "if(hmb130HandledNodeFailure(e.request,t.result))return;")
     # This is the editor's shared node catalog, after widget registration.
     # Retain Python type registration for saved nodes and canvas drops.
     if digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest):

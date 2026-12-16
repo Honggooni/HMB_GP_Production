@@ -23,11 +23,12 @@ from unittest import mock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 import wave
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve(strict=True)
 sys.path.insert(0, str(ROOT))
 import _hmb_sound as helper
 import HMBSoundLibrary as target
 import _hmb_shot_routing as routing
+assert all(Path(module.__file__).resolve().parent == ROOT for module in (helper, target, routing))
 try:
     from griptape_nodes.retained_mode.engine import engine_scope
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
@@ -478,6 +479,119 @@ assert Path(rows[0]['path'])==root/'showA'/'Ai_Ct_audio_Gang'/'Dialogue'/'voice.
         self.assertEqual(len(added), 2)
         fresh.unlink()
         self.assertEqual(helper.scan_sound_project(self.audio, previous_assets=added), assets)
+
+    def test_folder_browse_keeps_all_sounds_current_without_rewalking_unchanged_roots(self):
+        import _hmb_image_asset_sites as sites
+        vendor = self.audio.with_name("vendor")
+        make_wave(vendor / "Dialogue" / "vendor.wav")
+        with mock.patch.dict(os.environ, GTN_CONFIG_WORKSPACE_DIRECTORY=str(self.root / "workspace")):
+            profile = sites.save_site_settings(self.audio, [
+                {"id": "new-vendor", "label": "vendor", "root": str(vendor)}], "hq", "0", media="sound")
+            site = "site:" + profile["links"][0]["id"]
+            def browse(name, *, refresh=False):
+                return helper.browse_sound_folder(self.audio, name, profile=profile, refresh=refresh)
+            with mock.patch.object(helper, "_scan_sound_inventory", wraps=helper._scan_sound_inventory) as scans:
+                def walks():
+                    return [call.args[0] for call in scans.call_args_list if call.kwargs.get("recursive", True)]
+                original = browse("")
+                self.assertEqual(len(original), 2)
+                for folder in (None, "Dialogue", site, site + "/Dialogue"):
+                    browse(folder, refresh=True)
+                    self.assertEqual(browse(""), original)
+                self.assertEqual(walks(), [self.audio, vendor])
+                added = vendor / "Dialogue" / "new.wav"
+                make_wave(added)
+                selected = browse(site + "/Dialogue", refresh=True)
+                self.assertIn(selected[0], browse(""))
+                self.assertEqual(len(browse("")), 3)
+                self.assertEqual(walks(), [self.audio, vendor, vendor])
+                added.unlink()
+                browse(site + "/Dialogue")
+                self.assertEqual(browse(""), original)
+                self.assertEqual(walks(), [self.audio, vendor, vendor, vendor])
+                added = self.audio / "Dialogue" / "local.wav"
+                make_wave(added)
+                selected = browse("Dialogue", refresh=True)
+                self.assertIn(selected[0], browse(""))
+                self.assertEqual(len(browse("")), 3)
+                self.assertEqual(walks()[-1], self.audio)
+                new_folder = self.audio / "Dialogue" / "sub"
+                new_folder.mkdir()
+                browse("Dialogue")
+                self.assertIn("Dialogue/sub", browse("").folders)
+                self.assertEqual(len(walks()), 6)
+                self.assertEqual(len(original), 2)
+                stamp = self.path.stat().st_mtime_ns + 2_000_000_000
+                os.utime(self.path, ns=(stamp, stamp))
+                changed = browse("Dialogue", refresh=True)
+                self.assertIn(next(row for row in changed if row["name"] == "voice"), browse(""))
+                self.assertEqual(len(walks()), 7)
+
+    def test_successful_folder_browse_rechecks_previous_full_error_without_claiming_recovery(self):
+        def browse(folder, refresh=False):
+            return helper.browse_sound_folder(self.audio, folder, profile={"links": []}, refresh=refresh)
+        initial = browse("")
+        real_scan = helper._scan_sound_inventory
+        def fail_all(*args, **kwargs):
+            if kwargs.get("recursive", True):
+                raise helper.SoundError("SOUND_SCAN_INCOMPLETE", "unreadable sibling")
+            return real_scan(*args, **kwargs)
+        with mock.patch.object(helper, "_scan_sound_inventory", side_effect=fail_all) as scan:
+            with self.assertRaises(helper.SoundError):
+                browse("", True)
+            with self.assertRaises(helper.SoundError):
+                browse("")
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(browse("Dialogue"), initial)
+            with self.assertRaises(helper.SoundError):
+                browse("")
+            self.assertEqual(scan.call_count, 3)
+        self.assertEqual(browse("Dialogue", True), initial)
+        self.assertEqual(browse(""), initial)
+
+    def test_folder_browse_clears_error_under_authored_drive_spelling(self):
+        alias = self.root / "mapped" / "Ai_Ct_audio"
+        def browse(folder):
+            return helper.browse_sound_folder(alias, folder, profile={"links": []}, refresh=False)
+        with mock.patch.object(helper, "_resolve_sound_project_path", return_value=self.audio):
+            with mock.patch.object(helper, "_scan_sound_inventory", side_effect=OSError("offline")):
+                with self.assertRaises(OSError):
+                    browse("")
+            self.assertEqual(browse("Dialogue"), browse(""))
+
+    def test_concurrent_folder_observation_prevents_stale_recursive_publication(self):
+        from concurrent.futures import ThreadPoolExecutor
+        real_scan = helper._scan_sound_inventory
+        def browse(folder, refresh=False):
+            return helper.browse_sound_folder(self.audio, folder, profile={"links": []}, refresh=refresh)
+        for scenario in ("same", "changed", "failed"):
+            entered, release = threading.Event(), threading.Event()
+            walks = []
+            def delayed(*args, **kwargs):
+                result = real_scan(*args, **kwargs)
+                if kwargs.get("recursive", True):
+                    walks.append(result)
+                    if len(walks) == 1:
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                        if scenario == "failed":
+                            raise helper.SoundError("SOUND_SCAN_INCOMPLETE", "older scan")
+                return result
+            with self.subTest(scenario=scenario), mock.patch.object(
+                    helper, "_scan_sound_inventory", side_effect=delayed), ThreadPoolExecutor(2) as pool:
+                owner = pool.submit(browse, "", True)
+                self.assertTrue(entered.wait(3))
+                try:
+                    if scenario != "same":
+                        make_wave(self.path.with_name(scenario + ".wav"))
+                    current = browse("Dialogue", True)
+                    other = pool.submit(browse, "")
+                finally:
+                    release.set()
+                self.assertEqual(owner.result(5), current)
+                self.assertEqual(other.result(5), current)
+                self.assertEqual(browse(""), current)
+                self.assertEqual(len(walks), 1 if scenario == "same" else 2)
 
     def test_five_shots_reuse_probe_but_check_exact_current_bytes(self):
         info = {'duration_seconds':.25, 'sample_rate':48000, 'channels':1}

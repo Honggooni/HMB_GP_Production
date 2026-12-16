@@ -122,8 +122,81 @@ window.__hmbReadImageAssetAuthority0130 = async (nodeName, value, timeoutMs) => 
   return result.finalized_value;
 };
 
-function hmb130ConnectionError(reason) {
-  return reason?.result_details || reason?.message || String(reason);
+function hmb130ConnectionError(reason, fallback = "연결 상태를 확인한 뒤 다시 시도하세요.") {
+  // ResultDetails can contain another result_details object and an array of
+  // {level, message} entries. Never pass that object to the React toast.
+  function read(value, depth) {
+    if (depth > 6 || !value) return "";
+    if (typeof value === "string") {
+      const text = value.trim();
+      if (/failed when attempting to delete connection/i.test(text))
+        return "노드의 연결을 해제하지 못했습니다. 남은 연결을 확인한 뒤 다시 시도하세요.";
+      if (/timeout|timed out/i.test(text)) return "응답이 지연되고 있습니다. 작업 상태를 확인하세요.";
+      return /[가-힣]/.test(text) ? text.replace(/^\[HMB_[A-Z_]+\]\s*/, "").slice(0, 500) : "";
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value.slice(0, 16)) {
+        const text = read(entry, depth + 1);
+        if (text) return text;
+      }
+    } else if (typeof value === "object") {
+      return read(value.result_details, depth + 1) || read(value.message, depth + 1)
+        || read(value.payload, depth + 1) || read(value.exception, depth + 1)
+        || read(value.validation_exceptions, depth + 1) || read(value.detail, depth + 1);
+    }
+    return "";
+  }
+  return read(reason, 0) || (typeof fallback === "string" ? fallback : "연결을 확인하세요.");
+}
+
+function hmb130ErrorText(value) {
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  if (typeof value !== "object") return String(value);
+  return hmb130ConnectionError(value, "오류 내용을 확인할 수 없습니다. 작업 기록을 확인하세요.");
+}
+
+function hmb130DeleteSummary(nodes, impact, simple, add) {
+  const unique = new Map(), shots = new Set(), notices = new Set();
+  for (const node of nodes) {
+    if (!["image_generation", "color_lut"].includes(node.kind))
+      notices.add(impact[node.kind] || "이 노드의 작성값과 연결이 해제됩니다.");
+    for (const shot of node.shots || []) shots.add(shot);
+    for (const row of node.connections || []) {
+      const key = JSON.stringify([row.source, row.target]);
+      if (!unique.has(key)) unique.set(key, new Set());
+      const port = row.kind === "remote" ? "샷 바인딩" :
+        [row.source_port, row.target_port].filter(Boolean).join(" → ");
+      unique.get(key).add(port);
+      for (const shot of row.shots || []) shots.add(shot);
+    }
+  }
+  const compact = values => values.slice(0, 2).join(" · ") +
+    (values.length > 2 ? " 외 " + (values.length - 2) + "개" : "");
+  if (nodes.length > 1) add("strong", compact(nodes.map(n => n.name))).style.overflowWrap = "anywhere";
+  for (const text of notices) add("p", text).style.cssText = "margin:6px 0;color:#d3ddd7";
+  if (shots.size) add("p", compact([...shots])).style.cssText = "margin:6px 0;color:#a6c9b4;overflow-wrap:anywhere";
+  if (!unique.size && nodes.length <= 2 && shots.size <= 2) {
+    if (!simple) add("small", "해제할 연결 없음");
+    return;
+  }
+  // Build port details only when requested. No graph updates on expand/cancel.
+  const details = add("details", "");
+  const count = [...unique.values()].reduce((n, ports) => n + ports.size, 0);
+  const toggle = add("summary", (count ? "연결 " + count + "개 해제 · " : "") + "상세 보기", details);
+  toggle.style.cssText = "cursor:pointer;padding:7px 0;color:#b2d7c0";
+  details.addEventListener("toggle", () => {
+    if (!details.open || details.childElementCount > 1) return;
+    const list = add("div", "", details);
+    list.style.cssText = "max-height:26vh;overflow:auto;overflow-wrap:anywhere";
+    if (nodes.length > 2) add("p", nodes.map(n => n.name).join(" · "), list);
+    if (shots.size > 2) add("p", [...shots].join(" · "), list);
+    for (const [key, ports] of unique) {
+      const line = add("div", JSON.parse(key).join(" → "), list);
+      line.style.cssText = "padding:5px 0;border-top:1px solid #36403b";
+      add("small", [...ports].filter(Boolean).join(" · "), line).style.cssText = "display:block;color:#aab9af";
+    }
+  });
 }
 
 const hmb130NodeTypes = new Set([
@@ -139,6 +212,27 @@ function hmb130Library(node) {
 }
 
 const hmb130PendingDeletes = new Map();
+
+function hmb130HandledNodeFailure(request, result) {
+  const type = request?.request_type;
+  const args = request?.request || request?.payload;
+  const name = args?.node_name;
+  // These requests already display a Korean failure from their own catch.
+  if (type === "HMBCheckNodeDeletionRequest")
+    return Array.isArray(args?.node_names) && args.node_names.some(id => hmb130PendingDeletes.has(id));
+  if (type === "HMBDeleteCheckedNodeRequest") return hmb130PendingDeletes.has(name);
+  if (type === "HMBGetNodeConnectionsRequest" || type === "HMBManageNodeConnectionsRequest")
+    return hmb130PendingRefreshes.get(name) === hmbNativeStudioFlowEpoch && hmb130PendingRefreshes.has(name);
+  if (!name || (type !== "ResetNodeToDefaultsRequest" && type !== "DeleteNodeRequest")) return false;
+  // Native reset and unguarded delete only log their rejection. Own the notice
+  // solely for a mounted HMB node, never on the basis of its editable name.
+  const root = Array.from(document.querySelectorAll(".react-flow__node[data-id]"))
+    .find(node => node.getAttribute("data-id") === name);
+  if (!root?.querySelector("[data-hmb-flow-map-button]")) return false;
+  z.error(type === "ResetNodeToDefaultsRequest" ? "노드를 초기화할 수 없습니다" : "노드를 삭제할 수 없습니다",
+    {description:hmb130ConnectionError(result), style:{color:"#f87171"}});
+  return true;
+}
 
 function hmb130GuardRemovals(changes, nodes, apply) {
   const removals = changes.filter(change => change.type === "remove");
@@ -171,7 +265,7 @@ function hmb130GuardRemovals(changes, nodes, apply) {
       }
       if (result.can_delete !== true) {
         z.warning("노드 삭제", {
-          description: result.message || "HMB Flow에서 연결 상태를 확인하세요.",
+          description: hmb130ConnectionError(result.message, "이 노드는 삭제할 수 없습니다. HMB Flow에서 연결 상태를 확인하세요."),
           style:{color:"#facc15"},
         });
         return;
@@ -202,7 +296,7 @@ function hmb130GuardRemovals(changes, nodes, apply) {
       }
     } catch (error) {
       if (epoch === hmbNativeStudioFlowEpoch) {
-        z.error("노드 삭제 요청에 실패했습니다", {description:hmb130ConnectionError(error), style:{color:"#f87171"}});
+        z.error("노드를 삭제할 수 없습니다", {description:hmb130ConnectionError(error, "노드와 연결 상태를 확인한 뒤 다시 시도하세요."), style:{color:"#f87171"}});
       }
     } finally {
       names.forEach(name => {

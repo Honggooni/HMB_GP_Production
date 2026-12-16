@@ -315,6 +315,12 @@ const style = `
   .hmb-analysis[data-hmb-native-header=active] .ha-brand { display: none; }
 `;
 
+function analysisStatus(state) {
+  if (!state.error) return state.status || (state.slot?.result?.cache_hit ? "저장 결과 재사용" : "");
+  const detail = state.status || state.error;
+  return /[가-힣]/.test(detail) ? detail : "분석을 완료하지 못했습니다. 입력과 연결 상태를 확인하세요.";
+}
+
 function render(state, view, locked, pending, notice) {
   const shots = list(state.shots).filter(shot => shot?.shot_uuid && Number.isInteger(shot.number) &&
     shot.number >= 1 && shot.number <= shotColors.length);
@@ -412,7 +418,7 @@ ${escape(fieldText)}</textarea></label>
     <small class="ha-result-help">선택 항목이 없으면 분석 결과 전체를 사용합니다. 아래 내용을 수정하면 해당 샷에 저장됩니다. 내용을 비우면 자동 생성 문구로 복원됩니다.</small>
     <textarea class="nowheel ha-result-text" data-result-text maxlength="26000" aria-label="분석 결과 편집" placeholder="분석이 완료되면 결과가 표시됩니다."${disabled(editDisabled || !details)}>${escape(resultText)}</textarea>
   </fieldset>`;
-  const actions = `<div class="ha-bottom" data-ha-key="actions"><span class="ha-status" role="status" data-error="${Boolean(notice || state.error)}">${escape(notice || state.status || (result.cache_hit ? "저장 결과 재사용" : ""))}</span>
+  const actions = `<div class="ha-bottom" data-ha-key="actions"><span class="ha-status" role="status" data-error="${Boolean(notice || state.error)}" title="${escape(state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "")}">${escape(notice || analysisStatus(state))}</span>
     ${busy ? `<button type="button" data-action="cancel"${disabled(locked || pending)}>분석 취소</button>` : ""}
     <button type="button" data-action="analyze" data-primary${disabled(!canAnalyze(state, locked, pending, spec, intervals))}>${role === "before" ? "To Prompt" : "To Agent"} ${result.cache_key ? "재분석" : "실행"}</button></div>`;
   return `<style>${style}</style><div class="hmb-analysis nodrag nopan" data-hmb-analysis-widget data-hmb-color-lut-widget
@@ -604,7 +610,8 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     }
     const status = frame.querySelector(".ha-status");
     if (status) {
-      status.textContent = state.status || (state.slot?.result?.cache_hit ? "저장 결과 재사용" : "");
+      status.textContent = analysisStatus(state);
+      status.title = state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "";
       status.dataset.error = String(Boolean(state.error));
     }
     const tabs = new Map([...frame.querySelectorAll(".ha-tabs [data-shot]")].map(tab => [tab.dataset.shot, tab]));

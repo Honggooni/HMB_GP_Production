@@ -144,6 +144,25 @@ try {
   };
   const landscape = await fit();
   expectFit(landscape, 640, 360);
+  // A delayed image must not make the host count an extra, full-size
+  // offscreen row or collapse the already visible Path port.
+  const measured = await page.evaluate(() => {
+    const layer = document.querySelector("#loader .bg-card").appendChild(document.createElement("div"));
+    layer.className = "absolute left-0 right-0 pointer-events-none";
+    const mirror = layer.appendChild(document.createElement("div"));
+    mirror.className = "widget-container";
+    const copy = loaderMount(mirror, payload);
+    copy.update(payload);
+    const count = mirror.querySelectorAll("img").length;
+    copy.cleanup();
+    layer.remove();
+    return count;
+  });
+  assert.equal(measured, 0);
+  for (const nativeHeight of [310, 266, 222, 178, 40]) {
+    await page.evaluate(height => { carrier.style.height = height + "px"; }, nativeHeight);
+    assert.deepEqual(await fit(), landscape);
+  }
   assert.equal(landscape.shellWidth, 350);
   assert.equal(await page.locator('[data-footer="loader"]').isVisible(), false);
   assert.equal(await page.locator('[data-footer="second"]').isVisible(), true);

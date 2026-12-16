@@ -202,7 +202,9 @@ class SeedanceGenerationMixin:
                         raise ValueError("Seedance did not return its downloaded video in the staging folder.")
                     generation_id = outputs.get("generation_id") or checkpoint.get("generation_id", "")
                     self._publish_generation_preview("verifying", generation_id=generation_id)
-                    saved, _ = await self._publish_delivery_mov(raw, destination, include_audio=True)
+                    saved, digest = await self._publish_delivery_mov(raw, destination, include_audio=True)
+                    self._record_local_gallery_video("BytePlus", generation_id, saved.resolve(), digest,
+                                                     origin=checkpoint.get("origin") or {})
                     outputs["video_url"] = VideoUrlArtifact(value=saved.location, name=saved.name)
         finally:
             outputs = native.parameter_output_values

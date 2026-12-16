@@ -99,6 +99,12 @@ class Coordinator(unittest.TestCase):
         (self.root / '.hmb-tos-runtime-needed.json').write_text('{}', encoding='utf-8')
         self.assertFalse(self.run_coordinator().get('cached', False))
         self.assertEqual([r['operation'] for r in self.calls], ['audit', 'audit'])
+    def test_only_a_clean_cold_load_requests_backup_cleanup(self):
+        self.audit.update(committed_backups=True)
+        self.assertEqual(self.run_coordinator()['status'], 'clean')
+        self.assertTrue(self.run_coordinator()['cached'])
+        self.assertEqual([r['operation'] for r in self.calls], ['audit', 'prune'])
+        self.assertEqual(self.calls[1]['expected_fingerprint'], self.audit['inspected_fingerprint'])
     def test_changed_dependency_invalidates_cached_clean_without_mutating_loaded(self):
         self.run_coordinator()
         self.member.write_text('changed by explicit external update\n',encoding='utf-8')
@@ -115,6 +121,7 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
     def test_repair_once_then_verified_clean_refresh(self):
         self.needed()
+        self.audit.update(committed_backups=True)
         original=self.ns['_hmb_environment_child']
         def child(*args,**kwargs):
             result=original(*args,**kwargs)
@@ -403,6 +410,44 @@ class NativeEditorCoordinator(unittest.TestCase):
         prior_1330 = ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
                       '5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb')
         historical = (
+            ('EDITOR_1300', '0d5ca2be60e82e1bea1a59ad5a3b0db0a37e0a1aecb49cfb6a605d7a5683adfe',
+             '6fc53a3572a3f725f1ca6cf07c91b3e134547f124bf1f4e3480962b0112045e0'),
+            ('EDITOR_1300', '1668fea54a4b8ab31106f6ea87891e53c74784866f972696dd23a095a1486075',
+             '8156d91830eb38ef53285727f964d4408a079c3d628671eeb769d76cfc6657a5'),
+            ('EDITOR_1300', 'd9beceaf8dbc81c1fd34b86e5ac0d281d4e88904f1fcf1011a5e141c15f335f0',
+             '36d5fbd500f0d4159b07eb588142165f8a6f5eb2fbad77e6b3d45909304c8220'),
+            ('EDITOR_1302', '31935883f131412202fd6b2e191b2618883fd711ea503f28d6ba976e4dd0a0c5',
+             '795b3b6d55b343b2b5a2af72bfda8e2a7e880757c12b3cfa552b9ddd0806bd10'),
+            ('EDITOR_1302', '79f58dac94a054c8523bd37b0c83087e50181c2f9e6d60f5dcb0a4b3fd197d4e',
+             'c0b1c5e7c6771e32f3a0c3f5fb6ec5ba5d0cefbfa47cd87f5046a97515ed617e'),
+            ('EDITOR_1302', 'bcae081c61c81c1a2f733e54a16a54df3a15397e35a6982e457b7df130f65b08',
+             '90d731f5af4dfdfbbee8059ff89569508ece7a871bb851167d8312a598d38f89'),
+            ('EDITOR_1303', 'cdb27ab9adb86ef76a539c96a41f0d75c79e9b4193fa0d3ce499f6b4ee526476',
+             'bd826fc10abcddb1390c297298f85d58b47b3ebe1aeddbde5b1393b064e8ab76'),
+            ('EDITOR_1303', 'dc33d95cd85ecdcf017e694c08430c64c406cae32169b9878b7b5c3c647a5f7c',
+             'aeced351c3963f0b1bd527366de30fc218eb5c87c3228f73cffa2537d83c508c'),
+            ('EDITOR_1303', 'dffbbfe2b86b52d70a20e6b8be8cc22acf9507ec3430d7b2941e0e267a10c401',
+             '61ddf32368d753bbaa2019fcf81ca9c9cd9e0c0b5b7c6d28536f17d81d4e454d'),
+            ('EDITOR_1320', '93575f5f0fa36140bf3a12fed16abc9f93f7a0765e884404f24cf7ec9105bf0c',
+             'c86b34d3815665e4d3c48a7ba84bf83eabaeaa5edcbc00a7bbf4067f1b74821f'),
+            ('EDITOR_1320', '9f4711983caa6c89b0215d0523bcb78ef51521f9649be5c81bf9c8257dbd8d57',
+             'c41e38d44f93eb3bc133a3f61b336d8de3c3f2764681b7a78f45644fa564e2a4'),
+            ('EDITOR_1320', 'cf8746adc6098c5f1d3e8fe91754f4dadfdd3c6b9cc0e2259f6803004a6c3ef3',
+             'd1576daa64a15a7e3574269c9d667237312d5c12fb4ac2e5f5ad2db4c58f5480'),
+            ('EDITOR_1330', '2bbe2fb7d72ea7ef3b1fd56f9b91f565084399044701f7ef0072982aa670550c',
+             '52005b1d42b28d2d2ff3012938a213393c8b1aa3a33919027be1c42e008cc158'),
+            ('EDITOR_1330', '67d15ee4190f555fea1381acf758f79c4596b1577616765a729b449a7e87a2cf',
+             '7376577159962a40c13d96f3017dd04ba9fa6f0734a0407c926daf5460243725'),
+            ('EDITOR_1330', '8b1d00d15b67f9343f9e336edae478b020fbb8c6af431de43442226d43e599c0',
+             '68c70c1f816fead9d091db861304f4222179c12c5366adfab0bcf016dd933d44'),
+            ('EDITOR_1350', '068be9efab06169ff43e3a63917876154864dc94a02e0cbc76c7172b792f02fb',
+             'e07450da8a0e046612d8970dc58f43f9bd10174ef1fa9723a102cd0d5337b3a8'),
+            ('EDITOR_1350', '29f7616cea3e569116eb8724eed9d5ae8b1f946746292b57f15a0a1dda4bd291',
+             'd67d688363d8f7b16e563882a0bbd8404e8604492118cfcffb5b01dd96019e9e'),
+            ('EDITOR_1350', '90e6ce36b6beb80e9638b69395ce0a034df63e45871589dd017b54ff4b7f4a80',
+             '38604c9412e17618460564f38996b97bd7ad3761e41fff01d5b4de1fe75c90a0'),
+            ('EDITOR_1350', 'ba1797e10ad27249d6db4f59d318cb86ef703eccd5186ea3fadcefbaf062b4a0',
+             'f1264c1d558e2f82db481f0ffbe4469839e1f469e0eaeb7bf51b1b39854c8f89'),
             ('EDITOR_1330', '00d3edcb6618a52077030ee29c60c0f7432ceeb1af4cd3ff4e58f23002eb0190',
              'e0f59be1748750f1ce09ce2ffe6ae4d3c6c30e7df49145335506daebd970c52e'),
             ('EDITOR_1350', '77ced54f4c63ea97f27268cca85e7b16b6f7e5f167c6cbbc1e494fe20855e7a6',
@@ -442,12 +487,12 @@ class NativeEditorCoordinator(unittest.TestCase):
              'b33c9da4aa14ce435b8f263659fa58cbc1b381c3678c829fe1f58341fe6d596c'),
         )
         current_entry_sha256 = {
-            'EDITOR_1300': 'd9beceaf8dbc81c1fd34b86e5ac0d281d4e88904f1fcf1011a5e141c15f335f0',
-            'EDITOR_1302': '79f58dac94a054c8523bd37b0c83087e50181c2f9e6d60f5dcb0a4b3fd197d4e',
-            'EDITOR_1303': 'dc33d95cd85ecdcf017e694c08430c64c406cae32169b9878b7b5c3c647a5f7c',
-            'EDITOR_1320': '93575f5f0fa36140bf3a12fed16abc9f93f7a0765e884404f24cf7ec9105bf0c',
-            'EDITOR_1330': '67d15ee4190f555fea1381acf758f79c4596b1577616765a729b449a7e87a2cf',
-            'EDITOR_1350': 'ba1797e10ad27249d6db4f59d318cb86ef703eccd5186ea3fadcefbaf062b4a0',
+            'EDITOR_1300': '1fa2403e5bee6cdac35d64e2347bc38f3e4979e86a0418414d2cb0fe3a930e0e',
+            'EDITOR_1302': 'e4eedab754ae860b8bf177eada4a97a3e770dce8263d1100d21f3243a935ae1f',
+            'EDITOR_1303': '22b80b8a314a7c9a62ce03526098b8cccc95bf27d965856f893a78683bd143a7',
+            'EDITOR_1320': '09e9182353e2d0ef0e32101841898e1d03b844dd15dc3a1a356884698694e90c',
+            'EDITOR_1330': '6f90cd517b6b7db936d1cd7ec09cfd2b52d927e3f2b25ced8ef1631262898646',
+            'EDITOR_1350': '9482bcc10c551ee09a55f28bb54bd03721a18cb4ae144bb0127fef88bc1979e2',
         }
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())

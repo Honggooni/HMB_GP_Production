@@ -293,7 +293,7 @@ async def canonical_case(engine, directory):
             ]
             for request in blocked_requests:
                 response = engine.handle_request(request)
-                assert not response.succeeded() and "consolidation" in str(response.result_details), (type(request).__name__, str(response.result_details))
+                assert not response.succeeded() and "연결을 복원 중입니다" in str(response.result_details), (type(request).__name__, str(response.result_details))
             assert migration._stamp(engine, flow) == before_guard
         finally:
             with migration._LOCK:

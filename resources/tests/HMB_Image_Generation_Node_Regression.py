@@ -24,8 +24,9 @@ import unittest
 from unittest import mock
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+TESTS = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", TESTS.parents[1])).resolve()
+sys.path[:0] = [str(ROOT), str(TESTS)]
 sys.dont_write_bytecode = True
 
 import HMBImageGeneration as target
@@ -55,8 +56,10 @@ SEEDREAM_ID = "doubao-seedream-5-5-261028"
 SEEDREAM_PROVIDER = "volcengine_ark"
 SEEDREAM_KEY = f"{SEEDREAM_PROVIDER}/{SEEDREAM_ID}"
 SEEDREAM_LABEL = "Seedream 5.5"
+BILLING = dict(project_id="superwings12", project_name="슈퍼윙즈12", episode="e201")
 LEGACY_RAW_CAPABILITIES = {
     "schema": protocol.CAPABILITIES_SCHEMA, "version": 1, "enabled": True,
+    "project_episode_accounting": True,
     "persistence_scope": "personal_local", "client_request_lookup": True,
     "models": [dict(provider=provider, model_id=model, display_name=label,
                     enabled=True, credential_ready=True, tasks=["text-to-image", "image-to-image"],
@@ -164,7 +167,7 @@ class Backend:
         output = self.outputs_by_prompt.get(invocation.payload()["prompt"], PNG)
         record = dict(schema=protocol.JOB_SCHEMA, version=1, status=status, job_id=f"job-personal-{number}",
             provider=invocation.provider, model=invocation.model_id, client_request_id=invocation.client_request_id,
-            persistence_scope="personal_local", publish_to_reviews=False,
+            persistence_scope="personal_local", publish_to_reviews=False, **BILLING,
             result=dict(url="https://broker.invalid/api/assets/" + "a" * 43, mime_type="image/png",
                         sha256=hashlib.sha256(output).hexdigest()))
         if invocation.payload().get('provider_request_contract'):
@@ -232,7 +235,8 @@ class Backend:
 class PersonalImageNodeTests(unittest.TestCase):
     def test_queue_headers_survive_native_reopen_and_same_request_recovery(self):
         import _hmb_queue_admission as queue
-        raw=json.loads((ROOT/'resources/tests/HMB_Maintenance_Queue_Fixture.json').read_text('utf-8'))
+        raw=json.loads((TESTS/'HMB_Maintenance_Queue_Fixture.json').read_text('utf-8'))
+        raw["image_syntax"]["project_episode_accounting"] = True
         raw["image_syntax"]["models"][0].update(model_id=NANO_ID, display_name=NANO_LABEL)
         admission=queue.parse(raw)
         self.authored()
@@ -261,6 +265,8 @@ class PersonalImageNodeTests(unittest.TestCase):
             mock.patch.object(urllib.request, "urlopen", forbidden),
             mock.patch.object(urllib.request.OpenerDirector, "open", forbidden),
             mock.patch.object(target.broker_config, "load_broker_base_url", return_value="https://broker.invalid")]
+        if not self._testMethodName.startswith("test_billing_"):
+            self.patches.append(mock.patch.object(target.HMBImageGeneration, "_billing_for_run", return_value=BILLING.copy()))
         for patch in self.patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -363,9 +369,128 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertFalse(node._busy)
         return artifact
 
+    def test_billing_manual_choices_freeze_and_recovery(self):
+        import _hmb_shot_basket as basket
+        node = self.node
+        self.authored()
+        self.run_node()
+        self.assertEqual(self.backend.capability_calls, 0)
+        self.assertFalse(self.backend.created)
+
+        async def read(engine, project, *, refresh, ensure_current):
+            ensure_current()
+            return dict(available=True, project_id=project, projects=[dict(id=k) for k in
+                ("Katuri8", "superwings12", "unknown")], tasks=[dict(episode=e) for e in
+                (["e201", "e201", "e000", "e202", "blank"] if project == "superwings12" else ["e003"])])
+
+        async def scenario():
+            async def command(action, **fields):
+                payload = dict(schema=target._GALLERY_ACTION_SCHEMA, action=action,
+                               gallery_runtime_id=node._gallery_runtime_id, billing_revision=node._billing_revision)
+                payload.update(fields)
+                self.send(SetParameterValueRequest(node_name=node.name, parameter_name=target._IMAGE_GALLERY,
+                                                    value=json.dumps(payload)))
+                async with asyncio.timeout(4):
+                    while node._billing_loading:
+                        await asyncio.sleep(.01)
+                return json.loads(node.get_parameter_value(target._IMAGE_GALLERY))["billing"]
+
+            with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()), \
+                 mock.patch.object(basket, "read_only_shot_catalog", read):
+                initial = await command("billing_refresh", gallery_runtime_id="", billing_revision=0)
+                self.assertFalse(initial["ready"])
+                self.assertEqual([p["project_id"] for p in initial["projects"]], ["katuri8","superwings12"])
+                self.assertFalse((await command("billing", project_id="", episode="e201"))["ready"])
+                first = await command("billing", project_id="superwings12", episode="")
+                self.assertFalse(first["ready"])
+                self.assertEqual(first["projects"][1]["episodes"], ["e201","e202"])
+                rejected = await command("billing", project_id="superwings12", episode="e999")
+                self.assertFalse(rejected["ready"])
+                self.assertFalse((await command("billing", project_id="superwings12", episode="e201",
+                                               billing_revision=0))["ready"])
+                ready = await command("billing", project_id="superwings12", episode="e201")
+                self.assertTrue(ready["ready"])
+                self.assertEqual(node._billing_for_run(), BILLING)
+                self.backend.block_capabilities = True
+                running = asyncio.create_task(node._execute("run"))
+                self.assertTrue(await asyncio.to_thread(self.backend.capabilities_started.wait, 4))
+                try:
+                    cleared = await command("billing", project_id="katuri8", episode="")
+                    self.assertFalse(cleared["ready"])
+                    self.assertEqual(cleared["episode"], "")
+                    self.assertTrue((await command("billing", project_id="katuri8", episode="e003"))["ready"])
+                finally:
+                    self.backend.capabilities_release.set()
+                await running
+                self.assert_success()
+                self.assertEqual(node._checkpoint()["billing"], BILLING)
+                self.assertEqual(self.backend.created[0].payload()["episode"], "e201")
+                self.assertEqual(node._billing_for_run()["episode"], "e003")
+                await command("generate", job_id="b"*32, billing_revision=ready["revision"])
+                self.assertEqual(len(self.backend.created), 1)
+                await command("billing", project_id="", episode="")
+                await node._execute("retrieve")
+                self.assert_success()
+                self.assertEqual(len(self.backend.created), 1)
+                self.assertEqual(node._checkpoint()["billing"], BILLING)
+        asyncio.run(scenario())
+
+    def test_billing_manual_cut_and_mixed_episode_guard(self):
+        import _hmb_shot_routing as routing
+        members = [dict(gp_shot_uuid="slot", origin="manual", source_name="e202_s075c001-s076c003__")]
+        state = dict(project_id="superwings12", shot_routing=dict(channel_uuid="channel"),
+                     shot_hierarchy=dict(members=members))
+        asset = SimpleNamespace(metadata={}, _current_state=lambda: state, _hmb_project_identity=lambda: None,
+                                _hmb_shot_hierarchy_snapshot=lambda *_: state["shot_hierarchy"])
+        with mock.patch.object(routing, "_same_flow_nodes", return_value=("fixture", [asset])):
+            self.assertEqual(self.node._billing_for_run()["episode"], "e202")
+            members.append(dict(gp_shot_uuid="other", origin="manual", source_name="e206s005c001"))
+            with self.assertRaises(protocol.ImageGenerationError):
+                self.node._billing_for_run()
+            members.pop(0)
+            self.assertEqual(self.node._billing_for_run()["episode"], "e206")
+            members.clear()
+            with self.assertRaises(protocol.ImageGenerationError):
+                self.node._billing_for_run()
+            self.assertFalse(self.backend.created)
+
+    def test_billing_switch_during_input_capture_never_charges_another_episode(self):
+        self.authored()
+        node = self.node
+        with mock.patch.object(target, "_asset_billing", return_value=("superwings12", "e201", "")):
+            self.assertEqual(node._billing_for_run(), BILLING)
+        identity = dict(gallery_runtime_id=node._gallery_runtime_id, billing_revision=node._billing_revision)
+        with mock.patch.object(target, "_asset_billing", return_value=("superwings12", "e202", "")):
+            with self.assertRaises(protocol.ImageGenerationError) as failure:
+                node._prepare_operation("run", billing_action=identity)
+            self.assertEqual(failure.exception.code, "IMAGE_ACCOUNTING_CHANGED")
+            self.assertFalse(node._active_operations)
+            self.assertFalse(self.backend.created)
+            self.assertEqual(self.backend.capability_calls, 0)
+            self.assertEqual(node._billing_view()["episode"], "e202")
+
+    def test_billing_unsupported_server_and_stale_catalog(self):
+        self.authored()
+        self.backend.capabilities = replace(self.backend.capabilities, project_episode_accounting=False)
+        with mock.patch.object(target, "_asset_billing", return_value=("superwings12", "e201", "")):
+            self.run_node()
+            self.assertFalse(self.backend.created)
+            self.assertEqual(self.backend.capability_calls, 1)
+            self.assertEqual(self.node._billing_for_run(), BILLING)
+        with mock.patch.object(target, "_asset_billing", return_value=("katuri8", "", "")):
+            with self.assertRaises(protocol.ImageGenerationError):
+                self.node._billing_for_run()
+            self.assertTrue(self.node._billing_view()["project_locked"])
+        with mock.patch.object(target, "_asset_billing", return_value=("", "", "확인 필요")):
+            self.run_node()
+            self.assertFalse(self.backend.created)
+            self.assertEqual(self.backend.capability_calls, 1)
+
     def test_construct_edit_and_model_change_are_offline_personal(self):
         names = {parameter.name for parameter in self.node.parameters}
-        self.assertFalse({"provider", "project_id", "project_name", "shot", "shot_name", "agent", "api_key"} & names)
+        # The billing picker must not expose wire fields as raw, connectable inputs.
+        self.assertFalse({"provider", "project_id", "project_name", "episode", "shot", "shot_id",
+                          "shot_name", "agent", "api_key"} & names)
         self.assertFalse(self.backend.created)
         self.assertEqual(self.backend.capability_calls, 0)
         resolution = self.node.get_parameter_by_name("image_size")
@@ -403,6 +528,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         payload = self.backend.created[0].payload()
         self.assertEqual(payload["model"], NANO_ID)
         self.assertEqual(payload["provider"], "google")
+        self.assertEqual({k: payload[k] for k in BILLING}, BILLING)
         self.assertIs(payload["publish_to_reviews"], False)
         self.assertEqual(payload["persistence_scope"], "personal_local")
 
@@ -707,6 +833,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         call = bridge._request_json.call_args
         self.assertEqual(call.args, ("POST", "/api/v1/generate/image"))
         self.assertEqual(call.kwargs["idempotency_key"], request_id)
+        self.assertEqual({k: call.kwargs["payload"][k] for k in BILLING}, BILLING)
         checkpoint = self.node._checkpoint()
         self.assertEqual(checkpoint["client_request_id"], request_id)
         self.assertEqual(checkpoint["task_id"], request_id)
@@ -747,7 +874,7 @@ class PersonalImageNodeTests(unittest.TestCase):
         bridge._request_json.return_value = dict(schema=protocol.JOB_SCHEMA, version=1, status="succeeded",
             job_id="job-image-recovered", client_request_id=request_id, provider=checkpoint["provider"],
             model=checkpoint["model_id"], provider_request_contract=checkpoint.get("provider_request_contract"),
-            persistence_scope="personal_local", publish_to_reviews=False,
+            persistence_scope="personal_local", publish_to_reviews=False, **BILLING,
             result=dict(url=url, mime_type="image/png", sha256=hashlib.sha256(PNG).hexdigest()))
         response = io.BytesIO(PNG)
         response.geturl = lambda: url
@@ -874,7 +1001,8 @@ class PersonalImageNodeTests(unittest.TestCase):
         payload = self.backend.created[0].payload()
         self.assertEqual(payload["persistence_scope"], "personal_local")
         self.assertIs(payload["publish_to_reviews"], False)
-        self.assertFalse({"project_id", "project_name", "shot", "shot_name"} & payload.keys())
+        self.assertEqual({k: payload[k] for k in BILLING}, BILLING)
+        self.assertFalse({"shot", "shot_id", "shot_name", "shot_uuid"} & payload.keys())
 
     def test_verified_success_is_not_hidden_by_a_stale_unknown_marker(self):
         self.authored()
@@ -1082,7 +1210,9 @@ class PersonalImageNodeTests(unittest.TestCase):
 
         def generate(job_id):
             return self.send(SetParameterValueRequest(node_name=self.node.name, parameter_name=gallery_name,
-                value=json.dumps({"schema": "hmb-image-gallery-action-v1", "action": "generate", "job_id": job_id})))
+                value=json.dumps({"schema": "hmb-image-gallery-action-v1", "action": "generate", "job_id": job_id,
+                                  "gallery_runtime_id": self.node._gallery_runtime_id,
+                                  "billing_revision": self.node._billing_revision})))
 
         def button(name):
             return SendNodeMessageRequest(node_name=self.node.name, optional_element_name=name,

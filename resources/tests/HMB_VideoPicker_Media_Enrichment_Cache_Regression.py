@@ -132,10 +132,44 @@ with tempfile.TemporaryDirectory(prefix='hmb_video_media_cache_') as temporary:
         # Cache eviction stays bounded and never touches neighboring files.
         unrelated = folder / 'cache' / 'important-source.mp4'
         unrelated.write_bytes(b'preserve')
-        with patch.object(picker, 'VIDEO_MEDIA_CACHE_MAX_ENTRIES', 2):
-            for index in range(5):
-                picker._write_video_media_cache(f'{index:024x}', 'metadata', facts)
-        assert len(list((folder / 'cache').glob('*.json'))) <= 2
+        # Directory enumeration already provides timestamps on Windows. A new
+        # card should not reopen each old file for its modification time.
+        original_stat = Path.stat
+        per_entry_stats = []
+        def counted_stat(path, *args, **kwargs):
+            if path.parent == unrelated.parent and path.suffix in ('.json', '.png'):
+                per_entry_stats.append(path)
+            return original_stat(path, *args, **kwargs)
+        # Several fast writes can share the same Windows file time. Deliberately
+        # write in reverse hash order so sorting by file name loses the newest.
+        tied_time = (source.stat().st_mtime_ns,) * 2
+        for old in (folder / 'cache').iterdir():
+            if old.suffix in ('.json', '.png'):
+                os.utime(old, ns=tied_time)
+        replace = os.replace
+        def replace_with_same_time(temp, target):
+            replace(temp, target)
+            os.utime(target, ns=tied_time)
+        ordered = sorted((f'{i:024x}' for i in range(5)),
+                         key=lambda sig: picker._video_media_cache_path(sig, 'metadata').name, reverse=True)
+        with patch.object(picker, 'VIDEO_MEDIA_CACHE_MAX_ENTRIES', 2), \
+                patch.object(os, 'replace', replace_with_same_time), patch.object(Path, 'stat', counted_stat):
+            for sig in ordered:
+                picker._write_video_media_cache(sig, 'metadata', facts)
+        assert not per_entry_stats
+        assert set((folder / 'cache').glob('*.json')) == {
+            picker._video_media_cache_path(sig, 'metadata') for sig in ordered[-2:]}
+        with patch.object(picker, 'VIDEO_MEDIA_CACHE_MAX_ENTRIES', 2), \
+                patch.object(os, 'replace', replace_with_same_time):
+            picker._write_video_media_cache(ordered[-2], 'metadata', facts)
+            picker._write_video_media_cache(ordered[0], 'metadata', facts)
+            assert len(picker._VIDEO_MEDIA_WRITE_ORDER) == 2
+        assert set((folder / 'cache').glob('*.json')) == {
+            picker._video_media_cache_path(sig, 'metadata') for sig in (ordered[-2], ordered[0])}
+        with patch.object(picker, 'VIDEO_MEDIA_CACHE_MAX_BYTES', 1):
+            picker._write_video_media_cache(signature, 'poster', png())
+        assert not list((folder / 'cache').glob('*.json'))
+        assert not list((folder / 'cache').glob('*.png'))
         assert unrelated.read_bytes() == b'preserve'
 
         # Real import path reaches card publication before any ffprobe facts.

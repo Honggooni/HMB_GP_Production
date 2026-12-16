@@ -1,6 +1,7 @@
 """Original-file local preview transport; exact code, no SDK/server/model calls."""
 from __future__ import annotations
 import ast
+from contextlib import suppress
 from copy import deepcopy
 import hashlib
 import ipaddress
@@ -21,7 +22,7 @@ from _hmb_project import local_original_preview_url, relocate_production_project
 
 TREE = ast.parse((ROOT / 'HMBSeedanceGeneration.py').read_text(encoding='utf-8-sig'))
 HOST = next(node for node in TREE.body if isinstance(node, ast.ClassDef) and node.name == 'HMBSeedanceGeneration')
-NAMESPACE = dict(Any=Any, Parameter=Any, re=re, ipaddress=ipaddress, urlparse=urlparse, Path=Path, deepcopy=deepcopy,
+NAMESPACE = dict(Any=Any, Parameter=Any, re=re, ipaddress=ipaddress, urlparse=urlparse, Path=Path, deepcopy=deepcopy, suppress=suppress,
     local_original_preview_url=local_original_preview_url, relocate_production_projects_path=relocate_production_projects_path,
     resolve_project_drive_path=resolve_project_drive_path,
     _TASK_ID_PATTERN=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,255}'),
@@ -122,6 +123,9 @@ class Node(NAMESPACE['PreviewHost']):
 
     def _update_last_frame_visibility(self, _draft_state):
         pass  # This preview fixture has no Last Frame controls.
+
+    def _sync_prompt_visibility(self, bound):
+        self.prompt_hidden = bound
 
     def _set_shot_value(self, name, value, **kwargs):
         self.values[name] = deepcopy(value)

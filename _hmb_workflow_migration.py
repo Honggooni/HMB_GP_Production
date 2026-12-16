@@ -775,6 +775,96 @@ async def _restore(engine: Any, flow: Any, snapshot: dict[str, Any], affected: s
         _require(_digest(_raw_node_state(flow.nodes[name])) == _digest(saved["raw"]), "Rollback node state verification failed: " + name)
 
 
+def project_current_parameter_ui(node: Any, request: Any) -> None:
+    """Discard serialized presentation on open, preserving intentional user sizing."""
+    if getattr(node, "_hmb_node_deleted", False) or node.metadata.get("library") != _LIBRARY:
+        return
+    try:
+        field = node.get_parameter_by_name(request.parameter_name)
+    except (KeyError, ValueError):
+        field = None
+    if field is None:
+        node._hmb_missing_saved_control = True
+        return
+    if not isinstance(getattr(request, "ui_options", None), dict):
+        return
+    getter = getattr(field, "authored_ui_options", None)
+    current = dict((getter() if callable(getter) else field.ui_options) or {})
+    saved = request.ui_options
+    for key in ("width", "height"):
+        value = saved.get(key)
+        if (type(value) not in (int, float) or not 0 < value <= 32768
+                or not (current.get("resizable") or key in current)):
+            continue
+        lower, upper = current.get("min_" + key), current.get("max_" + key)
+        if isinstance(lower, (int, float)) and value < lower:
+            value = lower
+        if isinstance(upper, (int, float)) and value > upper:
+            value = upper
+        current[key] = value
+    if type(saved.get("collapsed")) is bool and "collapsed" in current:
+        current["collapsed"] = saved["collapsed"]
+    request.ui_options = current
+
+
+def _legacy_notice(node: Any, reason: str) -> None:
+    """A recoverable compatibility warning, never an execution request."""
+    if getattr(node, "_hmb_legacy_notice_added", False):
+        return
+    message = reason + " 원본을 보관하고 최신 노드에서 설정과 연결을 확인한 뒤 다른 이름으로 저장하세요."
+    logging.getLogger("griptape_nodes").warning("[HMB_LEGACY_UI] %s · %s", node.name, message)
+    try:
+        from griptape_nodes.exe_types.core_types import ParameterMessage
+        node.add_node_element(ParameterMessage(name="HMB_LEGACY_UI_NOTICE", title="구형 세이브 확인",
+            variant="warning", value=message, hide=False))
+        node._hmb_legacy_notice_added = True
+    except Exception:
+        logging.getLogger(__name__).debug("구형 세이브 안내를 표시하지 못했습니다.", exc_info=True)
+
+
+def restore_current_flow_ui(flow: Any, *, standalone: bool = False) -> None:
+    """Replay live widget projections after load fences clear, on this flow only."""
+    # A restored generator may release its old edit lease. Prompt must observe
+    # the final lease set even when it was serialized before the generator.
+    nodes = [node for node in flow.nodes.values() if (getattr(node, "metadata", None) or {}).get("library") == _LIBRARY]
+    for node in sorted(nodes, key=lambda item: _kind(item) == "prompt"):
+        if flow.nodes.get(node.name) is not node or getattr(node, "_hmb_node_deleted", False):
+            continue
+        try:
+            refresh = getattr(node, "_hmb_restore_current_ui", None)
+            if not callable(refresh) and not (standalone and _kind(node)):
+                refresh = getattr(node, "_hmb_post_hydration_state_restore", None)
+            if callable(refresh):
+                refresh()
+            if getattr(node, "_hmb_retired_model_value", ""):
+                _legacy_notice(node, "지원이 종료된 구형 모델입니다. 현재 모델과 해상도를 다시 선택하세요.")
+            elif getattr(node, "_hmb_missing_saved_control", False):
+                _legacy_notice(node, "현재 버전에서 제공하지 않는 구형 설정이 있습니다.")
+        except Exception:
+            logging.getLogger(__name__).exception("HMB 화면 복원 실패 · %s", node.name)
+            _legacy_notice(node, "구형 화면을 완전히 복원하지 못했습니다.")
+
+    # Some editors hide messages on SDK placeholders. Show one warning on a
+    # live HMB node without modifying the proxies or suppressing policy errors.
+    missing = [node for node in flow.nodes.values() if type(node).__name__ == "ErrorProxyNode"
+               and getattr(node, "original_library_name", "") == "HMB_RoutingFix"
+               and not getattr(node, "denied_by_policy", False)]
+    if missing:
+        for kind in ("HMBSeedanceGeneration", "HMBImageAssetLibrary", "HMBPromptLibrary"):
+            target = next((n for n in nodes if (n.metadata or {}).get("node_type") == kind
+                           and not getattr(n, "_hmb_node_deleted", False)), None)
+            if target is None:
+                continue
+            if getattr(target, "_hmb_routing_notice_added", False):
+                break
+            if not getattr(target, "_hmb_legacy_notice_added", False):
+                _legacy_notice(target, f"구형 HMB_RoutingFix 노드 {len(missing)}개를 불러오지 못했습니다. "
+                               "해당 노드는 실행할 수 없습니다. 샷 연결과 출력 경로를 다시 지정하세요.")
+                if getattr(target, "_hmb_legacy_notice_added", False):
+                    target._hmb_routing_notice_added = True
+                    break
+
+
 async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None = None) -> dict[str, Any]:
     """Migrate one idle, fully hydrated flow; never resolve/run any node."""
     scope = _migration_scope(engine)
@@ -813,10 +903,10 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
             # Loading an already consolidated graph suspended its constructor
             # callbacks too. Resume its exact publisher once after pending clears.
             shared_media = {}
-            if groups["prompt"]:
+            if any((node.metadata or {}).get("node_type") == "HMBImageAssetLibrary" for node in flow.nodes.values()):
                 from _hmb_legacy_shared_media import restore_shared_shot_media
 
-                shared_media = await restore_shared_shot_media(engine, flow, groups["prompt"][0])
+                shared_media = await restore_shared_shot_media(engine, flow, next(iter(groups["prompt"]), None))
             _finish_manual_rebind(engine, flow, existing)
             committed = True
             return _result(engine, flow_name, {"ok": True, "code": "already_single", "flow_name": flow_name,
@@ -974,7 +1064,7 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
                 else:
                     schedule_post_hydration_reconcile(first)
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("HMB 샷 연결과 화면 복원을 마치지 못했습니다.")
 
 
 def schedule_loaded_flow_migrations(engine: Any) -> None:
@@ -1010,7 +1100,18 @@ def schedule_loaded_flow_migrations(engine: Any) -> None:
                     if flow is None or engine.object_manager.attempt_get_object_by_name(name) is not flow:
                         clear_flow_migration_pending(engine, name)
                         continue
-                    await migrate_flow(engine, name)
+                    result = await migrate_flow(engine, name)
+                    # Keep presentation outside consolidation. In particular,
+                    # explicit rebind/rollback must not publish extra UI outputs.
+                    if (engine.object_manager.attempt_get_object_by_name(name) is not flow
+                            or flow_migration_pending(engine, name)):
+                        continue
+                    if result.get("ok"):
+                        restore_current_flow_ui(flow, standalone=result.get("code") == "standalone_preserved")
+                    elif result.get("code") == "migration_conflict":
+                        for node in flow.nodes.values():
+                            if _kind(node):
+                                _legacy_notice(node, "구형 샷 연결을 자동으로 확인할 수 없습니다. 샷을 다시 연결하세요.")
     def start() -> None:
         asyncio.create_task(coordinator(), context=contextvars.Context())
     loop.call_soon_threadsafe(start, context=contextvars.Context())

@@ -174,12 +174,70 @@ try{
   pending:!!r.node.__hmbImageAssetLeaseTransitionPending,busy:r.node.__hmbImageAssetBusy};});
  assert.deepEqual(recovered,{calls:3,writes:0,runtime:'40000000-0000-4000-8000-000000000022',pending:false,busy:false});
  await page.evaluate(()=>{recoveryAsset.handle.cleanup();recoveryAsset.node.parentElement.remove();delete window.__hmbReadImageAssetAuthority0130;});
+ // The same DOM owner can receive a restored lease while Griptape is locked.
+ // The guard must survive a long lock, but that time is not a transport failure.
+ const lockEvidence=[];
+ for(const scenario of ['short','long','before-dispatch','mid-query','switched-owner','unverified']){
+  await page.evaluate(scenario=>{
+   const f=window.leaseFixture,owner=document.createElement('div');
+   owner.className='react-flow__node';owner.dataset.id='LeaseAppLock';
+   const node=document.createElement('div');owner.append(node);document.body.append(owner);
+   const stale=structuredClone(f.old),incoming=structuredClone(f.fresh),live=structuredClone(f.fresh);
+   incoming.shot_routing.publisher_instance_uuid=f.id(42);
+   live.shot_routing.publisher_instance_uuid=f.id(43);
+   const r=window.lockFixture={node,calls:0,writes:0,release:null};
+   r.props=(disabled,value=incoming)=>({value:JSON.stringify(value),disabled,nodeName:'LeaseAppLock',onChange:()=>r.writes++});
+   window.__hmbReadImageAssetAuthority0130=async(name,req)=>{
+    if(name!=='LeaseAppLock'||!req.include_view||req.operation!=='widget_authority')throw Error('Unexpected authority probe');
+    r.calls++;
+    if(scenario==='mid-query'&&r.calls===1)await new Promise(resolve=>{r.release=resolve});
+    return {schema:req.schema,version:1,operation:req.operation,phase:'result',
+     request_id:scenario==='unverified'?'wrong':req.request_id,request_runtime_instance_id:req.runtime_instance_id,
+     canonical_node_name:name,widget_runtime_lease:live.widget_runtime_lease,
+     canonical_scope:f.m.hmbImageAssetAuthorityScope(live),canonical_view:JSON.stringify(live)};
+   };
+   r.handle=f.m.default(node,r.props(false,stale));
+   r.read=()=>({calls:r.calls,writes:r.writes,disabled:r.node.__hmbNativeUiContract?.props?.disabled,
+    runtime:r.node.__hmbImageAssetLatestState.shot_routing.publisher_instance_uuid,
+    pending:!!r.node.__hmbImageAssetLeaseTransitionPending,busy:!!r.node.__hmbImageAssetBusy,
+    inert:r.node.querySelector('.hmb-image-assets').hasAttribute('inert'),retry:!!r.node.querySelector('[data-asset-connection-retry]')});
+   r.handle.update(r.props(!['before-dispatch','mid-query'].includes(scenario)));
+   if(scenario==='before-dispatch')r.handle.update(r.props(true));
+  },scenario);
+  await page.clock.runFor(50);
+  if(scenario==='mid-query')await page.evaluate(()=>{const r=lockFixture;r.handle.update(r.props(true));r.release()});
+  await page.clock.runFor(scenario==='short'?100:10100);
+  const during=await page.evaluate(()=>lockFixture.read());
+  await page.evaluate(scenario=>{
+   const r=lockFixture;
+   if(scenario==='switched-owner')r.node.parentElement.dataset.id='AnotherNode';
+   r.handle.update(r.props(false));
+  },scenario);
+  await page.clock.runFor(scenario==='unverified'?10300:500);
+  const after=await page.evaluate(()=>lockFixture.read());
+  lockEvidence.push({scenario,during,after});
+  await page.evaluate(()=>{lockFixture.handle.cleanup();lockFixture.node.parentElement.remove();delete window.__hmbReadImageAssetAuthority0130;delete window.lockFixture;});
+  assert.equal(during.writes+after.writes,0,scenario);
+  assert.equal(during.disabled,true,scenario);assert.equal(after.disabled,false,scenario);
+  assert.equal(during.calls,scenario==='mid-query'?1:0,scenario);
+  assert(during.inert&&during.pending&&!during.retry,scenario);
+  assert.equal(during.runtime,'40000000-0000-4000-8000-000000000001',scenario);
+  if(scenario==='switched-owner'){
+   assert.equal(after.calls,0);assert(after.inert&&after.pending);
+  }else if(scenario==='unverified'){
+   assert.equal(after.calls,2);assert(after.inert&&after.pending&&after.retry);
+  }else{
+   assert.equal(after.calls,during.calls+1,scenario);
+   assert(!after.inert&&!after.pending&&!after.retry&&!after.busy,scenario);
+   assert.equal(after.runtime,'40000000-0000-4000-8000-000000000043',scenario);
+  }
+ }
  await page.screenshot({path:path.join(out,'SYNTHETIC-WIDGET-LEASE.png')});
  const counts=await page.evaluate(()=>{const f=window.leaseFixture;f.mainHandle.cleanup();f.handle.cleanup();f.other.cleanup();f.same.cleanup();return{semantic:f.sent.length,requests:f.requests.length}});
  assert.equal(errors.length,0,errors.join('\n'));
  proof={status:'PASS',scope:'Synthetic widget DOM in isolated Chromium; no Desktop or SDK requests',correlated,pending,accepted,retired_lease_ignored:true,same_lease_numeric_stale_guard:true,locked_readonly_authority:locked,correlated_runtime_transition:movedRuntime,leased_stale_autoemit_without_bridge:autoemit,presentation_vs_request_cache:cache,
   unknown_lease_cannot_relabel_old_state:true,intentional_copy:copied,mixed_persisted_publisher_scoped_by_actual_node:mixed,
-  recovery_after_timeout:recovered,cleanup:true,blocked_network_requests:blocked.length,errors,counts,
+  recovery_after_timeout:recovered,host_lock_during_lease_change:lockEvidence,cleanup:true,blocked_network_requests:blocked.length,errors,counts,
   product_root:productRoot,source_test:fileURLToPath(import.meta.url),
   main_sha256:crypto.createHash('sha256').update(main).digest('hex'),bridge_sha256:crypto.createHash('sha256').update(bridge).digest('hex')};
 }catch(error){proof={status:'FAILED',error:String(error),stack:error.stack};throw error}

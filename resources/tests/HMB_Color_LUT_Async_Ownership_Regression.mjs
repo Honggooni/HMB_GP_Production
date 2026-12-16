@@ -121,7 +121,8 @@ function harness(kind = "publication", initial = state()) {
     return request;
   };
   const snapshot = () => ({
-    status: q("[data-status]").textContent, exposure: q('[data-adjust="exposure"]').value,
+    status: q("[data-status]").textContent, detail: q("[data-status]").title,
+    exposure: q('[data-adjust="exposure"]').value,
     project: q("[data-project]").value,
     shot: q("[data-shot-selector]").value,
     shotNumber: q("[data-shot-number]").getAttribute("data-shot-number"),
@@ -143,6 +144,12 @@ async function obsoleteMustNotChange(ui, old, label) {
   old.reject(new Error(label)); await settle();
   assert.deepEqual(ui.snapshot(), expected, "An obsolete rejection must not change status, settings, context or DOM ownership.");
   assert.ok(!ui.snapshot().status.includes(label));
+}
+
+function assertCurrentFailure(ui, expected, kind = ui.kind) {
+  const {status, detail} = ui.snapshot();
+  assert.equal(status, kind === "publication" ? "상태 전송을 사용할 수 없습니다" : "요청을 전달할 수 없습니다");
+  assert.match(detail, expected);
 }
 
 for (const kind of ["publication", "command", "command-fallback"]) {
@@ -232,7 +239,7 @@ for (const kind of ["publication", "command", "command-fallback"]) {
     ui.q('[data-action="browse_video"]').dispatch("click");
     const newer = ui.requests.at(-1); assert.notEqual(newer, old); assert.ok(newer.command);
     newer.reject(new Error("current newer command failed")); await settle();
-    assert.match(ui.snapshot().status, /current newer command failed/);
+    assertCurrentFailure(ui, /current newer command failed/, "command");
     await obsoleteMustNotChange(ui, old, "obsolete before newer command"); ui.controller.cleanup();
   });
   await check(`${kind}: local Shot ABA remains current through old error`, async () => {
@@ -248,14 +255,14 @@ for (const kind of ["publication", "command", "command-fallback"]) {
     const ui = harness(kind), current = ui.issue();
     ui.update(state({ revision: 0, status: { phase: "idle", message: "" } }));
     current.reject(new Error(`current ${kind} failure after ignored stale update`)); await settle();
-    assert.match(ui.snapshot().status, /failure after ignored stale update/);
+    assertCurrentFailure(ui, /failure after ignored stale update/);
     assert.equal(ui.snapshot().exposure, kind === "publication" ? "4" : "0"); ui.controller.cleanup();
   });
   await check(`${kind}: current errors are visible in both languages`, async () => {
     for (const language of ["ko", "en"]) {
       const ui = harness(kind, state({ language })), current = ui.issue();
       current.reject(new Error(`current ${language} transport failure`)); await settle();
-      assert.match(ui.snapshot().status, new RegExp(`current ${language} transport failure`));
+      assertCurrentFailure(ui, new RegExp(`current ${language} transport failure`));
       ui.controller.cleanup();
     }
   });
@@ -286,7 +293,7 @@ for (const kind of ["publication", "command", "command-fallback"]) {
     const onFailure = () => { throw new Error(`current synchronous ${kind} failure`); };
     ui.controller.update({ value: state(), onChange: onFailure, ...(kind === "command" ? { onCommand: onFailure } : {}) });
     if (kind === "publication") ui.input(4, true); else ui.q('[data-action="browse_video"]').dispatch("click");
-    assert.match(ui.snapshot().status, new RegExp(`current synchronous ${kind} failure`)); ui.controller.cleanup();
+    assertCurrentFailure(ui, new RegExp(`current synchronous ${kind} failure`)); ui.controller.cleanup();
   });
   await check(`${kind}: synchronous reentrant authoritative update owns status`, async () => {
     const ui = harness(kind), accepted = state({ revision: 100, status: { phase: "idle", message: "Reentrant accepted host state" } });
@@ -304,7 +311,7 @@ await check("current Shot-selection rejection clears only its own pending naviga
   const current = ui.requests.at(-1);
   assert.equal(current.captured.shot.shot_uuid, "async-shot-2");
   current.reject(new Error("current Shot selection failure")); await settle();
-  assert.match(ui.snapshot().status, /current Shot selection failure/);
+  assertCurrentFailure(ui, /current Shot selection failure/);
   // Before rejection, this earlier Shot is in pendingShot.blockedKeys. After a
   // legitimate rejection, a current authoritative host selection must work.
   const accepted = state({ revision: 100, status: { phase: "idle", message: "Host restored Shot 1 after rejected request" } });

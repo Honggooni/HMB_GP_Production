@@ -66,6 +66,7 @@ class SoundPreparingError(SoundError):
 class SoundCatalog(list):
     """List-compatible media inventory with the directories seen in that scan."""
     folders: list[str]
+    needs_refresh = False
 
 
 def _text(value: Any, maximum: int = 4096, *, literal: bool = False) -> str:
@@ -277,6 +278,40 @@ def discover_sound_projects(projects_root: str | Path = DEFAULT_PROJECTS_ROOT, *
         raise SoundError("SOUND_PROJECT_ROOT_UNAVAILABLE", "프로젝트 공유 경로에 연결할 수 없습니다. 사운드 폴더와 네트워크 연결을 확인하세요.") from None
 
 
+def _sound_folder_view(catalog: SoundCatalog, relative: str, include_assets: bool) -> tuple:
+    """Compare only entries actually enumerated by a one-directory browse."""
+    prefix = relative + "/" if relative else ""
+    children = frozenset(name for name in catalog.folders
+                         if name.startswith(prefix) and "/" not in name[len(prefix):])
+    files = None
+    if include_assets:
+        files = frozenset((row["relative_path"], row["size"], row["mtime_ns"]) for row in catalog
+                          if row["relative_path"].rpartition("/")[0] == relative)
+    return (not relative or relative in catalog.folders), children, files
+
+
+def _observe_sound_folder(root: Path, canonical: Path, site_id: str, relative: str, rows: SoundCatalog,
+                          *, include_assets: bool) -> None:
+    # The caller has verified the directory itself. A partial browse cannot
+    # replace a recursive inventory or certify recovery of unrelated folders.
+    _, children, files = _sound_folder_view(rows, relative, include_assets)
+    observation = (True, children, files)
+    # A failed or unfinished full scan may only have the authored key.
+    keys = {(str(absolute_path(root)).casefold(), site_id), (str(canonical).casefold(), site_id)}
+    with _CATALOG_LOCK:
+        for key in keys:
+            previous = _SESSION_CATALOGS.get(key)
+            failure = _SESSION_FAILURES.pop(key, None)
+            if previous is not None and (failure is not None
+                                         or _sound_folder_view(previous, relative, include_assets) != observation):
+                # Keep the last complete linked-site inventory for the existing
+                # warning fallback if a subsequent recursive read fails.
+                previous.needs_refresh = True
+            job = _CATALOG_FLIGHTS.get(key)
+            if job is not None:
+                job["observations"][relative] = observation
+
+
 def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
                        project: Path | None = None, site_id: str = "") -> SoundCatalog:
     key = (str(absolute_path(root)).casefold(), site_id)
@@ -285,12 +320,12 @@ def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
             key = (_PROJECT_ALIASES.get(key[0], key[0]), "")
         if not refresh and key in _SESSION_FAILURES:
             raise SoundError("SOUND_SCAN_INCOMPLETE", _SESSION_FAILURES[key])
-        if not refresh and key in _SESSION_CATALOGS:
+        if not refresh and key in _SESSION_CATALOGS and not _SESSION_CATALOGS[key].needs_refresh:
             return _SESSION_CATALOGS[key]
         job = _CATALOG_FLIGHTS.get(key)
         owner = job is None
         if owner:
-            job = {"done": threading.Event(), "result": None, "error": None}
+            job = {"done": threading.Event(), "result": None, "error": None, "observations": {}}
             _CATALOG_FLIGHTS[key] = job
     if not owner:
         if not job["done"].wait(30):
@@ -298,7 +333,8 @@ def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
         if job["error"] is not None:
             raise job["error"]
         return job["result"]
-    try:
+
+    def read() -> SoundCatalog:
         _reject_reparse_path(root)
         if site_id:
             from _hmb_image_asset_sites import verify_folder_identity
@@ -309,20 +345,46 @@ def _read_sound_folder(root: Path, previous_assets: list[dict], refresh: bool,
         result = _scan_sound_inventory(canonical, previous_assets)
         result.warnings = []
         result.canonical_root = canonical
-        with _CATALOG_LOCK:
-            _SESSION_CATALOGS[key] = _SESSION_CATALOGS[(str(canonical).casefold(), site_id)] = result
-            _SESSION_FAILURES.pop(key, None)
-            job["result"] = result
         return result
-    except BaseException as exc:
-        if isinstance(exc, (SoundError, OSError, ValueError)):
+
+    try:
+        for attempt in range(2):
+            failure = None
+            try:
+                result = read()
+            except (SoundError, OSError, ValueError) as exc:
+                failure = exc
             with _CATALOG_LOCK:
-                _SESSION_FAILURES[key] = str(exc)
+                # A newer folder browse may have finished after the recursive
+                # worker already passed that directory. Retry only on conflict;
+                # all concurrent All Sounds readers stay on this same flight.
+                observed = job["observations"]
+                if observed and (failure is not None or any(
+                        _sound_folder_view(result, name, view[2] is not None) != view
+                        for name, view in observed.items())):
+                    observed.clear()
+                    if not attempt:
+                        continue
+                    _CATALOG_FLIGHTS.pop(key, None)
+                    raise SoundError("SOUND_SCAN_INCOMPLETE", "사운드 목록이 확인 중 변경되었습니다. 다시 확인하세요.")
+                if failure is not None:
+                    _SESSION_FAILURES[key] = str(failure)
+                    _CATALOG_FLIGHTS.pop(key, None)
+                    raise failure
+                canonical_key = (str(result.canonical_root).casefold(), site_id)
+                _SESSION_CATALOGS[key] = _SESSION_CATALOGS[canonical_key] = result
+                _SESSION_FAILURES.pop(key, None)
+                _SESSION_FAILURES.pop(canonical_key, None)
+                job["result"] = result
+                _CATALOG_FLIGHTS.pop(key, None)
+                return result
+    except BaseException as exc:
         job["error"] = exc
         raise
     finally:
         with _CATALOG_LOCK:
-            _CATALOG_FLIGHTS.pop(key, None)
+            if _CATALOG_FLIGHTS.get(key) is job:
+                _CATALOG_FLIGHTS.pop(key)
             job["done"].set()
 
 
@@ -385,6 +447,7 @@ def browse_sound_folder(project_root: str | Path, folder: str | None, *, profile
     canonical = _resolve_sound_project_path(root)
     source, relative = _audio_location(canonical, folder + "/", profile) if folder is not None else (canonical, "")
     site = _SITE_PREFIX.match(folder + "/") if folder is not None else None
+    catalog_root = source if site is not None else root
     parts = relative.rstrip("/").split("/") if relative else []
     if any(part in {"", ".", ".."} or part.casefold() == ".json" or any(c in part for c in ":\\\x00") for part in parts):
         raise SoundError("SOUND_SOURCE_OUTSIDE_PROJECT", "프로젝트 사운드 폴더를 선택하세요.")
@@ -396,6 +459,8 @@ def browse_sound_folder(project_root: str | Path, folder: str | None, *, profile
     directory = source.joinpath(*parts)
     _reject_reparse_path(directory)
     result = _scan_sound_inventory(source, [], directory=directory, recursive=False, include_assets=folder is not None)
+    _observe_sound_folder(catalog_root, source, site[1] if site else "", "/".join(parts), result,
+                          include_assets=folder is not None)
     result.canonical_root = canonical
     result.warnings = []
     if folder is None:

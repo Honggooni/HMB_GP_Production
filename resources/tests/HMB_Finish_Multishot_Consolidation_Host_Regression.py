@@ -321,7 +321,7 @@ async def exercise(engine, directory):
         inventory = set(flow.nodes)
         rejected = send(engine, CreateNodeRequest(node_type="HMBFinishLookLibrary", node_name="Forbidden Finish",
             specific_library_name="HMB_GP_Production", create_error_proxy_on_failure=False), success=False)
-        assert "already loaded" in str(rejected.result_details) and set(flow.nodes) == inventory
+        assert "노드가 이미 있습니다" in str(rejected.result_details) and set(flow.nodes) == inventory
         serialized_node = send(engine, SerializeSelectedNodesToCommandsRequest(
             nodes_to_serialize=[[next(iter(before_exports)), "fixture"]]))
         send(engine, DeserializeSelectedNodesFromCommandsRequest(

@@ -393,7 +393,9 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     if (select.disabled !== disabled()) select.disabled = disabled();
     const preparation=state.preparation,busy=preparation.phase==="preparing";
     const summary = message || (busy?"작업 준비 중 · 이미지 원본을 확인합니다":preparation.phase==="error"?preparation.error||"소스 확인 필요 · 다시 시도하세요":state.status) || (state.bound_source ? "이미지 라이브러리 연결됨" : "이미지 라이브러리를 연결하세요");
-    if (status.textContent !== summary) status.textContent = summary;
+    const shown = preparation.phase === "error" && !/[가-힣]/.test(summary)
+      ? "이미지 준비에 실패했습니다. 원본 파일과 연결 상태를 확인하세요." : summary;
+    if (status.textContent !== shown) status.textContent = shown;
     if (status.title !== summary) status.title = summary;
     const quantity = `이미지 ${preparation.requested_count??state.image_count}${busy?" · 준비 중":""}`;
     if (count.textContent !== quantity) count.textContent = quantity;
@@ -587,7 +589,12 @@ function mountEditor(container, props = {}) {
 
     const images = () => Array.isArray(scene.images) ? scene.images : [];
     const selected = () => images().find(layer => layer.id === selection);
-    function message(text, error = false) { status.textContent = text; status.dataset.error = String(error); }
+    function message(text, error = false) {
+      status.textContent = error && !/[가-힣]/.test(text)
+        ? "이미지 편집을 완료하지 못했습니다. 원본 파일과 저장 위치를 확인하세요." : text;
+      status.title = error ? text : "";
+      status.dataset.error = String(error);
+    }
     function fit() {
       const scale = Math.min((view.clientWidth - 28) / width, (view.clientHeight - 28) / height, 1) * zoom;
       canvas.style.width = `${Math.max(1, width * scale)}px`;

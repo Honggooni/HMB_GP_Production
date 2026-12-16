@@ -135,6 +135,84 @@ class RefreshCleanupRegression(unittest.TestCase):
         self.assertTrue(review["safe_to_clean"], review["error"])
         return review
 
+    def test_full_refresh_lists_each_subfolder_once_and_verifies_untrusted_timestamps(self):
+        original = self.root / self.keep["path"]
+        stamp = original.stat()
+        initial = library._load_project_catalog(self.root, library._default_state(), use_shared_cache=False)
+        previous = next(row for row in initial["assets"] if row["relative_path"] == self.keep["path"])
+        original.write_bytes(b"x" * stamp.st_size)
+        os.utime(original, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.make_image("Present/Sub/Copy.png")
+        before = self.snapshot()
+        node, live, _ = fake_node(initial)
+        scan, read_stat = os.scandir, Path.stat
+        folders, image_stats = [], []
+
+        def count_folder(path):
+            if Path(path).is_relative_to(self.root) and Path(path) != self.root:
+                folders.append(Path(path).relative_to(self.root).as_posix())
+            return scan(path)
+
+        def count_image(path, **kwargs):
+            if path == original:
+                image_stats.append(path)
+            return read_stat(path, **kwargs)
+
+        with patch.object(library, "_windows_folder_change_times", return_value={}), \
+             patch.object(library.os, "scandir", side_effect=count_folder), patch.object(Path, "stat", count_image), \
+             patch.object(library, "_asset_content_probe", wraps=library._asset_content_probe) as content:
+            node._schedule_project_manifest_refresh(live["state"], self.root.as_posix(), [])
+            updated = finish_worker(node, live)
+        self.assertEqual(updated["asset_refresh_review"]["status"], "review", updated["error"])
+        self.assertCountEqual(folders, ["Present", "Present/Sub", "Unregistered"])
+        self.assertLessEqual(len(image_stats), 3)  # audit + pre/post content verification
+        self.assertEqual(sum(call.args[0] == original for call in content.call_args_list), 1)
+        rows = {row["relative_path"]: row for row in updated["assets"]}
+        self.assertIn("Present/Sub/Copy.png", rows)
+        self.assertNotEqual(rows[self.keep["path"]]["media_signature"], previous["media_signature"])
+        self.assertEqual(updated["asset_refresh_review"]["missing_paths"], [self.missing["path"]])
+        self.assertEqual(self.snapshot(), before)
+        # The ordinary incremental read must not resurrect the old inventory.
+        following = library._scan_project_assets(self.root, previous_scan=updated)
+        self.assertEqual(following["folder_signature"], updated["folder_signature"])
+
+    def test_full_refresh_rejects_changes_after_audit_without_replacing_last_catalog(self):
+        load = library._load_project_catalog
+        for race in ("manifest", "folder", "disconnected"):
+            with self.subTest(race=race):
+                initial = load(self.root, library._default_state(), use_shared_cache=False)
+                node, live, _ = fake_node(initial)
+                key = library._session_catalog_key("catalog", self.root)
+                prior = library._CATALOG_READS[key]
+
+                def changed(*args, **kwargs):
+                    if race == "manifest":
+                        self.write_manifest({**self.payload, "assets": [self.keep]})
+                    elif race == "folder":
+                        directory = self.root / "Present"
+                        self.make_image("Present/New.png")
+                        os.utime(directory, (1000000000, 1000000000))
+                    else:
+                        actual = Path.lstat
+
+                        def unavailable(path):
+                            if path == self.root / "Present":
+                                raise PermissionError("simulated lost access")
+                            return actual(path)
+
+                        with patch.object(Path, "lstat", unavailable):
+                            return load(*args, **kwargs)
+                    return load(*args, **kwargs)
+
+                with patch.object(library, "_load_project_catalog", side_effect=changed):
+                    node._schedule_project_manifest_refresh(live["state"], self.root.as_posix(), [])
+                    completed = finish_worker(node, live)
+                self.assertEqual(completed["asset_refresh_review"]["status"], "error")
+                self.assertIsNone(node._hmb_refresh_authority)
+                self.assertIs(library._CATALOG_READS[key], prior)
+                self.assertEqual(completed["assets"], initial["assets"])
+                self.write_manifest(self.payload)
+
     def test_folder_refresh_reads_only_selected_subtree_and_preserves_other_shots(self):
         folder = "BG/e205"
         old = self.make_image(folder + "/old.png")
@@ -602,6 +680,29 @@ class RefreshCleanupRegression(unittest.TestCase):
         self.assertEqual(result["cleaned_count"], 1)
         self.assertEqual(json.loads(self.manifest.read_bytes())["assets"], [self.keep])
 
+    def test_full_refresh_rejects_a_link_lost_between_audit_and_scan(self):
+        profile, manifests = self.linked_refresh_fixture()
+        load = library._load_project_catalog
+        with patch.object(library, "get_site_settings", return_value=profile):
+            initial = load(self.root, library._default_state(), use_shared_cache=False)
+            node, live, _ = fake_node(initial)
+            key = library._session_catalog_key("catalog", self.root)
+            prior = library._CATALOG_READS[key]
+
+            def drop_link(*args, **kwargs):
+                root = manifests[-1].parents[1]
+                root.rename(root.with_name("Disconnected"))
+                return load(*args, **kwargs)
+
+            with patch.object(library, "_load_project_catalog", side_effect=drop_link):
+                node._schedule_project_manifest_refresh(live["state"], self.root.as_posix(), [])
+                completed = finish_worker(node, live)
+            self.assertEqual(completed["asset_refresh_review"]["status"], "error")
+            self.assertIn("verified linked folder", completed["error"])
+            self.assertIsNone(node._hmb_refresh_authority)
+            self.assertIs(library._CATALOG_READS[key], prior)
+            self.assertEqual(completed["assets"], initial["assets"])
+
     def test_refresh_previews_and_cleans_each_linked_json_after_confirmation(self):
         profile, manifests = self.linked_refresh_fixture()
         originals = {path: path.read_bytes() for path in manifests}
@@ -684,8 +785,10 @@ class RefreshCleanupRegression(unittest.TestCase):
                 self.assertEqual(collision.exception.existing_path, old)
             before = [file.read_bytes() for file in manifests]
             node, live, _ = fake_node(initial)
-            node._schedule_project_manifest_refresh(initial, self.root.as_posix(), [])
-            report = finish_worker(node, live)["asset_refresh_review"]
+            with patch.object(library, "_catalog_directory_entries", wraps=library._catalog_directory_entries) as reads:
+                node._schedule_project_manifest_refresh(initial, self.root.as_posix(), [])
+                report = finish_worker(node, live)["asset_refresh_review"]
+            reads.assert_not_called()
             self.assertEqual(report["status"], "review", report)
             self.assertCountEqual(report["missing_paths"], [label + path for label in ("", "Partner / ")
                                                             for path in (old, old_deep, deleted)])
@@ -931,11 +1034,11 @@ class RefreshCleanupRegression(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         audit = library._audit_project_manifest_refresh
 
-        def slow_audit(root):
+        def slow_audit(root, **kwargs):
             started.set()
             if not release.wait(3):
                 raise RuntimeError("Refresh audit ran synchronously")
-            return audit(root)
+            return audit(root, **kwargs)
 
         with patch.object(library, "_audit_project_manifest_refresh", side_effect=slow_audit), patch.object(
             library, "_load_project_catalog", side_effect=lambda _root, state, **_kw: deepcopy(state)
@@ -978,10 +1081,10 @@ class RefreshCleanupRegression(unittest.TestCase):
         release = threading.Event()
         audit = library._audit_project_manifest_refresh
 
-        def read(root):
+        def read(root, **kwargs):
             if not release.wait(5):
                 raise AssertionError("Test did not release delayed audit")
-            return audit(root)
+            return audit(root, **kwargs)
 
         async def run():
             changed = asyncio.Event()
@@ -1017,13 +1120,13 @@ class RefreshCleanupRegression(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         audit = library._audit_project_manifest_refresh
 
-        def blocked_audit(root):
+        def blocked_audit(root, **kwargs):
             started.set()
             if not release.wait(5):
                 raise AssertionError("Test did not release delayed audit")
             if disconnected:
                 raise OSError("project share unavailable")
-            return audit(root)
+            return audit(root, **kwargs)
 
         def refresh():
             return node._schedule_project_manifest_refresh(
@@ -1089,11 +1192,11 @@ class RefreshCleanupRegression(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         actual = library._audit_project_manifest_refresh
 
-        def blocked(root):
+        def blocked(root, **kwargs):
             started.set()
             if not release.wait(3):
                 raise RuntimeError("Refresh ran synchronously")
-            return actual(root)
+            return actual(root, **kwargs)
 
         with patch.object(library, "_audit_project_manifest_refresh", side_effect=blocked), patch.object(
             library, "_load_project_catalog", side_effect=lambda _root, state, **_kw: deepcopy(state)

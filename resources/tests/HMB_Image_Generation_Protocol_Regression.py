@@ -8,6 +8,7 @@ from dataclasses import FrozenInstanceError, replace
 import hashlib
 import io
 import json
+import os
 import random
 from pathlib import Path
 import sys
@@ -15,7 +16,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
 import _hmb_image_generation as images
 from PIL import Image
@@ -193,6 +194,72 @@ class FakeBridge:
         return FakeResponse(self.response_url or request.full_url)
 
 
+def check_project_episode_accounting():
+    tags = dict(project_id="superwings12", project_name="슈퍼윙즈12", episode="e201")
+    check(images.image_accounting("superwings12", "e201") == tags)
+    check(images.image_accounting("katuri8", "e001") ==
+          dict(project_id="katuri8", project_name="까투리8", episode="e001"))
+    for flag in (None, False, 1, "true"):
+        raw = RAW_CAPS if flag is None else dict(RAW_CAPS, project_episode_accounting=flag)
+        caps = images.parse_capabilities(raw)
+        check(caps.project_episode_accounting is False)
+        rejects(lambda: images.prepare_invocation(caps, **OPTIONS, billing=tags), "IMAGE_ACCOUNTING_UNSUPPORTED")
+
+    bridge = FakeBridge()
+    bridge.capabilities_result["project_episode_accounting"] = True
+    transport = images.ImageGenerationBroker(bridge)
+    caps = transport.capabilities()
+    check(caps.project_episode_accounting is True)
+    for missing in tags:
+        partial = {k: v for k, v in tags.items() if k != missing}
+        rejects(lambda: images.prepare_invocation(caps, **OPTIONS, billing=partial),
+                "IMAGE_ACCOUNTING_INVALID" if missing == "project_name" else "IMAGE_ACCOUNTING_REQUIRED")
+    for episode in ("", "e000", "E201", "e1", "e201s001c001__", "e201 ", 201):
+        rejects(lambda: images.prepare_invocation(caps, **OPTIONS, billing=dict(tags, episode=episode)),
+                "IMAGE_ACCOUNTING_REQUIRED")
+    rejects(lambda: images.prepare_invocation(caps, **OPTIONS, billing=dict(tags, project_id="unknown")),
+            "IMAGE_ACCOUNTING_REQUIRED")
+    for malformed in (dict(tags, project_name="까투리8"), dict(tags, shot_name="e201s001c001__"), "e201"):
+        rejects(lambda: images.prepare_invocation(caps, **OPTIONS, billing=malformed), "IMAGE_ACCOUNTING_INVALID")
+    check(len(bridge.calls) == 1 and bridge.calls[0][0] == "GET")
+
+    selection = tags.copy()
+    request = images.prepare_invocation(caps, **OPTIONS, billing=selection)
+    selection["episode"] = "e202"
+    bridge.result = job_for(request) | tags
+    check(transport.create(request) == bridge.result)
+    method, path, sent = bridge.calls[-1]
+    check((method, path) == ("POST", "/api/v1/generate/image"))
+    check(sent["idempotency_key"] == request.client_request_id)
+    check(sent["payload"] == INVOCATION.payload() | tags | {"client_request_id": request.client_request_id})
+    check(sent["payload"]["persistence_scope"] == "personal_local" and sent["payload"]["publish_to_reviews"] is False)
+    check(not {"shot", "shot_name", "shot_uuid", "shot_id", "title"} & sent["payload"].keys())
+    job = job_for(request, status="succeeded") | tags
+    for key, other in (("project_id", "katuri8"), ("project_name", "까투리8"), ("episode", "e202")):
+        for invalid in ({k: v for k, v in job.items() if k != key}, job | {key: other}):
+            bridge.result = invalid
+            rejects(lambda: transport.refresh(job["job_id"], invocation=request), "IMAGE_IDENTITY_MISMATCH")
+    bridge.result = job
+    check(transport.refresh(job["job_id"], invocation=request) == job)
+    check(sum(path == "/api/v1/generate/image" for _, path, _ in bridge.calls) == 1)
+
+    # The first reply can be lost or malformed after the image is billed.
+    second = images.prepare_invocation(caps, **OPTIONS, billing=tags)
+    bridge.result = job_for(second) | {"job_id": "job-image-two"}
+    unknown = rejects(lambda: transport.create(second), "IMAGE_IDENTITY_MISMATCH")
+    check(unknown.submission_outcome_unknown)
+    bridge.result.update(tags)
+    check(transport.refresh(second.client_request_id, invocation=second) == bridge.result)
+    # A refreshed profile may withdraw accounting after capture. Never drop
+    # the tags to force the next submission through an older server.
+    third = images.prepare_invocation(caps, **OPTIONS, billing=tags)
+    del bridge.capabilities_result["project_episode_accounting"]
+    transport.capabilities()
+    rejects(lambda: transport.create(third), "IMAGE_ACCOUNTING_UNSUPPORTED")
+    check(sum(path == "/api/v1/generate/image" for _, path, _ in bridge.calls) == 2)
+
+
+check_project_episode_accounting()
 bridge = FakeBridge()
 transport = images.ImageGenerationBroker(bridge)
 check(not bridge.calls, "Constructing an image transport made a network call")

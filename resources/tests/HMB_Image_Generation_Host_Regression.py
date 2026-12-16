@@ -22,14 +22,16 @@ from threading import Event, Lock
 from types import SimpleNamespace
 from unittest import mock
 
-from hmb_host_workflow import run_in_fixture_workflow
-
-ROOT = Path(__file__).resolve().parents[2]
+TESTS = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", TESTS.parents[1])).resolve()
 STANDARD = Path(os.environ.get("HMB_STANDARD_LIBRARY_ROOT",
     Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard")).resolve()
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(TESTS)]
 sys.dont_write_bytecode = True
+from hmb_host_workflow import run_in_fixture_workflow
+
 ATTEMPTS = []
+BILLING = dict(project_id="superwings12", project_name="슈퍼윙즈12", episode="e201")
 
 
 def deny(*_args, **_kwargs):
@@ -101,6 +103,7 @@ async def exercise(engine, directory):
             "watermark": {"type": "boolean", "default": True},
         }})
     caps = protocol.parse_capabilities({"schema": protocol.CAPABILITIES_SCHEMA, "version": 1, "enabled": True,
+        "project_episode_accounting": True,
         "persistence_scope": "personal_local", "client_request_lookup": True,
         "models": [seedream], "additional_models": [nano]})
     records, creates, refreshes, downloads = {}, [], [], []
@@ -139,7 +142,8 @@ async def exercise(engine, directory):
             assert checkpoint["status"] == "submitting", "Request identity must be saved before create"
             assert payload["persistence_scope"] == "personal_local"
             assert payload["publish_to_reviews"] is False
-            assert "project_id" not in payload and "shot_id" not in payload
+            assert {k: payload[k] for k in BILLING} == BILLING
+            assert not {"shot", "shot_id", "shot_name", "shot_uuid"}.intersection(payload)
             with create_lock:
                 creates.append(deepcopy(payload))
                 number = len(creates)
@@ -155,7 +159,7 @@ async def exercise(engine, directory):
                    "job_id": "job-image-fixture-" + str(number), "provider": invocation.provider,
                    "model": invocation.model_id, "client_request_id": invocation.client_request_id,
                    "persistence_scope": "personal_local", "publish_to_reviews": False,
-                   "result": results[0], "results": results}
+                   "result": results[0], "results": results, **BILLING}
             if "provider_request_contract" in payload:
                 job["provider_request_contract"] = payload["provider_request_contract"]
             records[job["job_id"]] = deepcopy(job)
@@ -201,6 +205,33 @@ async def exercise(engine, directory):
 
     def attach(node):
         node._broker_factory = lambda **kwargs: FixtureBroker(node, **kwargs)
+
+    async def billing_selection(node, *, restored):
+        import _hmb_shot_basket as basket
+
+        async def catalog(_engine, project, *, refresh, ensure_current):
+            ensure_current()
+            return dict(projects=[dict(id="superwings12")], project_id=project, available=True,
+                        tasks=[dict(episode="e201"), dict(episode="e202")] if project else [])
+
+        async def select(action, **fields):
+            message = dict(schema="hmb-image-gallery-action-v1", action=action,
+                           gallery_runtime_id=node._gallery_runtime_id, billing_revision=node._billing_revision,
+                           **fields)
+            send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=target._IMAGE_GALLERY,
+                                                   value=json.dumps(message)))
+            async with asyncio.timeout(4):
+                while node._billing_loading or node._button_futures:
+                    await asyncio.sleep(.01)
+
+        assert not node._billing_view()["ready"], "Check the current catalogue before using a saved selection"
+        with mock.patch.object(basket, "read_only_shot_catalog", catalog):
+            await select("billing_refresh")
+            if not restored:
+                await select("billing", project_id="superwings12", episode="")
+                assert not node._billing_view()["ready"]
+                await select("billing", project_id="superwings12", episode="e201")
+        assert node._billing_for_run() == BILLING
 
     def check_generate_button(node, stage):
         button = node.get_parameter_by_name("generate_image")
@@ -331,9 +362,10 @@ async def exercise(engine, directory):
                 assert node.get_parameter_value(saved_port) is True
                 assert node._model_views["google/gemini-3.1-flash-image"]["options"]["use_google_image_search"] is True
                 assert not creates and not downloads, "Construction performed an image operation"
-            assert not any("project" in name.lower() or "shot" in name.lower()
+            assert not any("shot" in name.lower() or "project" in name.lower() or name == "episode"
                            for name in node.parameter_values)
             attach(node)
+            await billing_selection(node, restored=False)
             if slot == 1:
                 click_generate(node)
                 await settle_click(node)
@@ -416,6 +448,7 @@ async def exercise(engine, directory):
         for name, (path, task_id, checkpoint, original, prompt, model_settings, parameter_names, model_id, slot) in expected.items():
             node = flow.nodes[name]
             attach(node)
+            await billing_selection(node, restored=True)
             assert node._checkpoint() == checkpoint
             assert node.get_parameter_value("prompt") == prompt
             assert node.get_parameter_value("image_model_settings") == model_settings
@@ -602,6 +635,7 @@ async def exercise(engine, directory):
         assert before_counts == (len(creates), len(refreshes), len(downloads)), "Gallery reopen invoked a Broker operation"
         node = engine.flow_manager.get_flow_by_name(restored.flow_name).nodes[first_name]
         attach(node)
+        await billing_selection(node, restored=True)
         assert assert_gallery(node, busy=False, paths=all_paths, selected_id=old_image_id) == history
         assert_output(node, batch_paths[0], checkpoint["task_id"], additional_images[0],
                       selected=(Path(original_path), original_image))
@@ -710,6 +744,7 @@ def main():
             os.chdir(directory)
             try:
                 import _hmb_broker_config as broker_config
+                import HMBImageGeneration as target
                 guard.enter_context(mock.patch.object(broker_config, "load_broker_base_url", return_value="https://image-fixture.invalid/GripTapeServer"))
                 for key in ("create_connection", "getaddrinfo"):
                     guard.enter_context(mock.patch.object(socket, key, deny))

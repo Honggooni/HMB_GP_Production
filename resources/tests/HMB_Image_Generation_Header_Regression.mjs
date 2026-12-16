@@ -16,7 +16,8 @@ const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require("playwright"); }
 catch { playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright")); }
-const out = path.join(root, "reports/image-generation-header-gap-20261021");
+const outputArg = process.argv.indexOf("--out");
+const out = outputArg < 0 ? path.join(root, "reports/image-generation-header-gap-20261021") : path.resolve(process.argv[outputArg + 1]);
 fs.mkdirSync(out, { recursive: true });
 const report = {
   passed: false, cases: [], external_page_requests: 0, local_preview_requests: 0, widget_commands: 0,
@@ -711,6 +712,110 @@ try {
   });
   assert.equal(rowQueries,0,"Gallery-only repaints must not rescan the node for native parameter rows");
   await page.evaluate(() => { window.nativeGenerate=attachNativeGenerate(); });
+  await page.evaluate(() => {
+    const f = managedGeneration;
+    f.gallery.cleanup();
+    window.billingCommands = [];
+    const projects = [{project_id:"sw",name:"superwings12",episodes:["e201","e206"]},
+                      {project_id:"ka",name:"Katuri8",episodes:["e301"]}];
+    let version = 0;
+    const props = (billing, extra={}) => ({
+      value:JSON.stringify(f.snapshot({gallery_revision:++version,billing:{mode:"manual",project_id:"",
+        episode:"",projects,ready:false,revision:0,...billing},...extra})),
+      onChange:raw=>{billingCommands.push(JSON.parse(raw));}
+    });
+    window.pushBilling = (billing,extra) => f.gallery.update(props(billing,extra));
+    f.gallery=headerModule.default(f.carrier,props({projects:[]},{gallery_runtime_id:""}));
+    document.querySelector("[data-hmb-native-identity]").textContent="HMB Image Generation";
+  });
+  const billingProject = page.locator("[data-image-billing-project]");
+  const billingEpisode = page.locator("[data-image-billing-episode]");
+  const billingRefresh = page.locator("[data-image-billing-refresh]");
+  const billingRequests = () => page.evaluate(()=>billingCommands);
+  const schema = "hmb-image-gallery-action-v1", gallery_runtime_id = "a".repeat(32);
+  assert.deepEqual(await billingRequests(), [{schema,action:"billing_refresh",gallery_runtime_id:"",billing_revision:0}]);
+  assert.equal(await headerGenerate.isDisabled(),true);
+  await page.evaluate(()=>pushBilling({projects:[],revision:1,message:"정산 목록을 확인하세요."}));
+  assert.equal((await billingRequests()).length,1);
+  await billingRefresh.click();
+  assert.deepEqual((await billingRequests()).at(-1),{schema,action:"billing_refresh",gallery_runtime_id,billing_revision:1});
+  await page.evaluate(()=>pushBilling({revision:2}));
+  assert.equal(await billingEpisode.isDisabled(),true);
+  for (const width of [440,600,800]) {
+    const fits = await page.evaluate(width=>{
+      document.querySelector("#host").style.width=width+"px";
+      const header=document.querySelector(".hmb-image-generation-header");
+      const rect=header.getBoundingClientRect();
+      return header.clientWidth>=header.scrollWidth && [...header.querySelectorAll("select,button")].every(el=>{
+        const r=el.getBoundingClientRect();
+        return r.width>0 && r.left>=rect.left && r.right<=rect.right && r.top>=rect.top && r.bottom<=rect.bottom;
+      });
+    },width);
+    assert.equal(fits,true,"Inputs clipped at "+width);
+  }
+  await billingProject.selectOption("sw");
+  assert.deepEqual((await billingRequests()).at(-1),
+    {schema,action:"billing",gallery_runtime_id,billing_revision:2,project_id:"sw",episode:""});
+  await page.evaluate(()=>pushBilling({project_id:"sw",revision:3}));
+  assert.equal(await headerGenerate.isDisabled(),true);
+  assert.deepEqual(await billingEpisode.locator("option").allTextContents(),["에피소드 선택","e201","e206"]);
+  await billingEpisode.selectOption("e206");
+  assert.deepEqual((await billingRequests()).at(-1),
+    {schema,action:"billing",gallery_runtime_id,billing_revision:3,project_id:"sw",episode:"e206"});
+  assert.equal(await headerGenerate.isDisabled(),true);
+  await page.evaluate(()=>pushBilling({project_id:"sw",episode:"e206",revision:4,ready:true}));
+  assert.equal(await headerGenerate.isDisabled(),false);
+  await headerGenerate.click();
+  const generated=(await billingRequests()).at(-1);
+  assert.match(generated.job_id,/^[0-9a-f]{32}$/);
+  assert.deepEqual(generated,{schema,action:"generate",gallery_runtime_id,billing_revision:4,job_id:generated.job_id});
+  await billingProject.selectOption("ka");
+  await page.evaluate(id=>pushBilling({project_id:"sw",episode:"e206",revision:4,ready:true},
+    {completed_job_ids:[id]}),generated.job_id);
+  assert.equal(await headerGenerate.isDisabled(),true,"Another image finishing cannot confirm a project change");
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,revision:5}));
+  assert.deepEqual(await billingEpisode.locator("option").allTextContents(),["에피소드 선택","e301"]);
+  assert.equal(await billingProject.isDisabled(),true);
+  assert.equal(await billingEpisode.isDisabled(),false);
+  assert.equal(await headerGenerate.isDisabled(),true);
+  await page.evaluate(()=>pushBilling({mode:"auto",project_id:"katuri8",project_name:"Katuri8",projects:[],
+    episode:"e301",revision:6,ready:true}));
+  assert.equal(await billingProject.isVisible(),false);
+  assert.equal(await billingEpisode.isVisible(),false);
+  assert.equal(await page.locator("[data-image-billing-linked]").textContent(),"Katuri8 · e301");
+  assert.equal(await headerGenerate.isDisabled(),false);
+  await page.evaluate(()=>pushBilling({mode:"auto",revision:7,message:"에피소드를 확인하세요."}));
+  assert.equal(await headerGenerate.isDisabled(),true);
+  assert.equal(await page.locator("[data-image-billing] [role=status]").textContent(),"에피소드를 확인하세요.");
+  assert.equal(await page.locator("[data-image-billing] select").count(),2);
+  assert.equal(await page.locator(".hmb-image-generation-gallery__item").count(),1);
+  assert.deepEqual((await billingRequests()).map(item=>item.action),
+    ["billing_refresh","billing_refresh","billing","billing","generate","billing"]);
+  report.cases.push("Rodong-linked and manual billing; single bootstrap, retry, native enablement, scoped revisions and no shot selector");
+  report.widget_commands+=6;
+  await page.evaluate(()=>pushBilling({project_id:"sw",project_locked:true,projects:[],revision:8}));
+  assert.deepEqual((await billingRequests()).at(-1),{schema,action:"billing_refresh",gallery_runtime_id,billing_revision:8});
+  await page.evaluate(()=>pushBilling({project_id:"sw",project_locked:true,projects:[],revision:8,loading:true}));
+  assert.equal(await billingRefresh.isDisabled(),true);
+  await page.evaluate(()=>pushBilling({project_id:"sw",project_locked:true,revision:8}));
+  assert.equal(await billingProject.inputValue(),"sw");
+  assert.equal(await billingProject.isDisabled(),true);
+  assert.equal(await billingEpisode.isDisabled(),false);
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,projects:[],revision:9}));
+  assert.deepEqual((await billingRequests()).at(-1),{schema,action:"billing_refresh",gallery_runtime_id,billing_revision:9});
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,revision:9}));
+  assert.deepEqual(await billingEpisode.locator("option").allTextContents(),["에피소드 선택","e301"]);
+  await billingEpisode.selectOption("e301");
+  await page.clock.fastForward(31_000);
+  assert.equal(await billingRefresh.isDisabled(),false);
+  assert.equal(await headerGenerate.isDisabled(),true);
+  await billingRefresh.click();
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,episode:"e301",ready:true,revision:10}));
+  assert.equal(await headerGenerate.isDisabled(),false);
+  assert.deepEqual((await billingRequests()).slice(6).map(item=>item.action),
+    ["billing_refresh","billing_refresh","billing","billing_refresh"]);
+  report.widget_commands+=4;
+  report.cases.push("Rebinding a mounted ImageAsset requests the changed catalog once and an unacknowledged edit cannot submit");
   await page.evaluate(() => { managedGeneration.gallery.cleanup(); managedGeneration.carrier.remove(); });
   report.widget_commands += 6;
   report.cases.push("five immediate and ordered cards before acknowledgment, sixth click blocked, exact reconciliation over delayed responses, failure, timeout, recovery and runtime restart");

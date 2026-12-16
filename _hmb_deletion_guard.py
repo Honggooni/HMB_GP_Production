@@ -47,6 +47,7 @@ _HANDLERS = globals().get("_HANDLERS", weakref.WeakKeyDictionary())
 _checked_delete_identity: ContextVar[Any] = ContextVar("hmb_checked_delete_identity", default=None)
 _confirmed_delete: ContextVar[Any] = ContextVar("hmb_confirmed_library_delete", default=None)
 _disconnect_input_reset: ContextVar[Any] = ContextVar("hmb_disconnect_input_reset", default=None)
+_generator_removal: ContextVar[Any] = ContextVar("hmb_generator_removal", default=None)
 _NOT_PROVIDED = object()
 _LIBRARY_KINDS = {
     "HMBImageAssetLibrary": "image_asset", "HMBVideoPickerLibrary": "video_picker",
@@ -182,6 +183,78 @@ def request_workflow_scope(engine: Any, request: Any, context: Any):
     yield
 
 
+def pending_generator_removal(node: Any) -> bool:
+    """True only during the SDK's removal of this exact retained generator."""
+    pending = _generator_removal.get()
+    return pending is not None and pending.get("node") is node
+
+
+class _GeneratorDisconnect:
+    """Keep just the affected input, including absent values and SDK provenance."""
+
+    def __init__(self, source: Any, output: Any, target: Any, port: Any, internal: bool, flow: Any):
+        self.source, self.output, self.target, self.port = source, output, target, port
+        self.internal, self.flow = internal, flow
+        self.name = port.name
+        self.before = self.read()
+        self.after = None
+
+    def read(self) -> tuple[Any, Any]:
+        return (self.target.parameter_values.get(self.name, _NOT_PROVIDED),
+                getattr(self.target, "_value_origins", {}).get(self.name, _NOT_PROVIDED))
+
+    def restore_input(self) -> bool:
+        current = self.read()
+        if all(a is b for a, b in zip(current, self.before)):
+            return True
+        if self.after is None or any(a is not b for a, b in zip(current, self.after)):
+            return False  # Never replace a newer value or its owner.
+        # A user setter here could reselect media, invalidate a Draft or run
+        # downstream hooks. Restore the same retained objects on the same row.
+        for store, old in zip((self.target.parameter_values, getattr(self.target, "_value_origins", None)), self.before):
+            if store is not None:
+                if old is _NOT_PROVIDED:
+                    store.pop(self.name, None)
+                else:
+                    store[self.name] = old
+        notify = getattr(self.target, "_emit_parameter_lifecycle_event", None)
+        if callable(notify):
+            notify(self.port)
+        return True
+
+
+def _recover_removed_wires(engine: Any, attempts: list[_GeneratorDisconnect]) -> bool:
+    """Undo a partial generator disconnect only on the original, still free ports."""
+    from _hmb_connection_management import _native
+
+    restored = True
+    for attempt in attempts:
+        source, output, target, port = attempt.source, attempt.output, attempt.target, attempt.port
+        flow = attempt.flow
+        try:
+            if (engine.node_manager.get_node_by_name(source.name) is not source
+                    or engine.node_manager.get_node_by_name(target.name) is not target
+                    or _parent(engine, source) != flow or _parent(engine, target) != flow
+                    or source.get_parameter_by_name(output.name) is not output
+                    or target.get_parameter_by_name(attempt.name) is not port):
+                restored = False
+                continue
+            existing = [edge for edge in engine.flow_manager.get_connections().connections.values()
+                        if edge.target_node is target and edge.target_parameter is port]
+            if not existing:
+                _native(engine, "create", dict(source_node_name=source.name, source_parameter_name=output.name,
+                        target_node_name=target.name, target_parameter_name=attempt.name, is_node_group_internal=attempt.internal))
+                existing = [edge for edge in engine.flow_manager.get_connections().connections.values()
+                            if edge.target_node is target and edge.target_parameter is port]
+            if (len(existing) != 1 or existing[0].source_node is not source or existing[0].source_parameter is not output
+                    or target.get_parameter_by_name(attempt.name) is not port or not attempt.restore_input()):
+                restored = False
+        except Exception:
+            logging.getLogger(__name__).exception("삭제 중 해제된 연결을 복원하지 못했습니다.")
+            restored = False
+    return restored
+
+
 @contextmanager
 def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", value: Any = _NOT_PROVIDED,
                      parameter_object: Any = None):
@@ -245,23 +318,29 @@ def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", val
             and permit.get("flow") == flow and engine.node_manager.get_node_by_name(name) is node)
         disconnect = _disconnect_input_reset.get()
         clearing_input = False
-        resetting_row = False
+        resetting_input = False
         if (disconnect is not None and disconnect["active"] and disconnect["barrier"] is barrier
                 and disconnect["thread"] == threading.get_ident() and disconnect["target"] is node
                 and operation in {"set_parameter_value", "after_value_set"}):
-            clearing_input = parameter == disconnect["port"] and value is disconnect["default"]
-            # The SDK notifies the parent list synchronously inside a child reset.
-            # This is a notification, never permission to write the list or another row.
             row = disconnect["input"]
             parent = getattr(row, "parent_container_name", None)
-            if parent and operation == "set_parameter_value" and clearing_input:
-                resetting_row = not disconnect.get("resetting_row")
-            if (parent and operation == "after_value_set" and parameter == parent
-                    and disconnect.get("resetting_row") and parameter_object is not None):
-                clearing_input = (node.get_parameter_by_name(parent) is parameter_object
-                    and node.get_parameter_by_name(row.name) is row
-                    and any(item is row for item in parameter_object.get_child_parameters())
-                    and node.parameter_values.get(row.name, _NOT_PROVIDED) is disconnect["default"])
+            same_port = parameter == disconnect["port"] and node.get_parameter_by_name(row.name) is row
+            if operation == "set_parameter_value":
+                resetting_input = same_port and value is disconnect["default"] and not disconnect.get("resetting_input")
+                clearing_input = resetting_input
+            elif disconnect.get("resetting_input") and node.get_parameter_by_name(row.name) is row:
+                # The picker copies dictionaries and the SDK rebuilds audio lists.
+                # Only the synchronous notification of the value just installed by
+                # this default write is valid. An equal object is not a credential.
+                stored = node.parameter_values.get(row.name, _NOT_PROVIDED)
+                default = disconnect["default"]
+                reset = stored is default or (type(stored) in (dict, list) and type(stored) is type(default)
+                                               and not stored and not default)
+                if same_port:
+                    clearing_input = reset and parameter_object is row and value is stored
+                elif parent and parameter == parent and parameter_object is not None:
+                    clearing_input = (reset and node.get_parameter_by_name(parent) is parameter_object
+                        and any(item is row for item in parameter_object.get_child_parameters()))
             # Disconnecting the managed Prompt also clears the Agent's native preview.
             if (type(node).__name__ == "HMBAgentLibrary" and disconnect["port"] == "SHOT_PROMPT_IN"
                     and getattr(node, "_hmb_prompt_preview_syncing", False)):
@@ -275,14 +354,14 @@ def binding_mutation(node: Any, *, operation: str = "", parameter: str = "", val
                 or ((barrier.moving_flows.get(flow, 0) or active_subflow) and not own_group_change)):
             raise RuntimeError("[HMB_DELETE_IN_PROGRESS] 같은 작업의 노드 삭제가 진행 중입니다. 완료 후 다시 시도하세요.")
         barrier._increment(barrier.binding_changes, [flow])
-        if resetting_row:
-            disconnect["resetting_row"] = True
+        if resetting_input:
+            disconnect["resetting_input"] = True
     try:
         yield
     finally:
         with barrier.lock:
-            if resetting_row:
-                disconnect["resetting_row"] = False
+            if resetting_input:
+                disconnect["resetting_input"] = False
             barrier._decrement(barrier.binding_changes, [flow])
 
 
@@ -643,6 +722,12 @@ class _HandlerDeletionBarrier:
                         param = target.get_parameter_by_name(request.target_parameter_name)
                         if param is None:
                             return DeleteConnectionResultFailure(result_details="[HMB_DELETE_SELECTION_CHANGED] 수신 포트를 확인할 수 없습니다.")
+                        source = nodes[key[0]]
+                        attempt = None
+                        if pending_generator_removal(target) or pending_generator_removal(source):
+                            output = source.get_parameter_by_name(request.source_parameter_name)
+                            attempt = _GeneratorDisconnect(source, output, target, param, witness[3], _parent(engine, target))
+                            confirmed[4].append(attempt)
                         # The SDK clears the removed wire's input synchronously. Permit its own
                         # default write only; queued callbacks cannot inherit permission after return.
                         permit = dict(active=True, barrier=self, thread=threading.get_ident(), target=target,
@@ -653,6 +738,8 @@ class _HandlerDeletionBarrier:
                         finally:
                             permit["active"] = False
                             _disconnect_input_reset.reset(token)
+                            if attempt is not None:
+                                attempt.after = attempt.read()
                     return wrapped
                 wrapper = make_disconnect(original)
             elif name == "CreateConnectionRequest":
@@ -709,6 +796,7 @@ class _HandlerDeletionBarrier:
                         subflow_token = None
                         try:
                             plain_group = None
+                            generator = None
                             if type(request).__name__ == "DeleteNodeRequest":
                                 reset = _reset_identity.get()
                                 if reset and len(reset) > 2 and reset[2].get("active") and reset[0] == id(self) and getattr(request, "node_name", None) == reset[1]:
@@ -756,7 +844,22 @@ class _HandlerDeletionBarrier:
                                     subflow_token = _subflow_teardown.set((id(self), weakref.ref(group), frozenset(flows)))
                                 elif type(group) is BaseNodeGroup and selected:
                                     plain_group = group
-                            result = await fn(request, *args, **kwargs)
+                                elif type(group).__name__ == "HMBSeedanceGeneration" and _is_hmb(group):
+                                    generator = group
+                            if generator is None:
+                                result = await fn(request, *args, **kwargs)
+                            else:
+                                # SDK calls after_node_deleted *before* disconnecting
+                                # the wires. A later refusal must leave a usable node.
+                                pending = {"node": generator}
+                                removal = _generator_removal.set(pending)
+                                try:
+                                    result = await fn(request, *args, **kwargs)
+                                finally:
+                                    pending.clear()
+                                    _generator_removal.reset(removal)
+                                if result.succeeded():
+                                    generator._hmb_retire_deleted_generator()
                             if reset_state and not result.succeeded():
                                 replacement = reset_state.get("replacement")
                                 try:
@@ -1465,6 +1568,30 @@ def message(blocked: dict[str, list[str]]) -> str:
             + "\nHMB Flow에서 연결 대상을 확인하고 해당 링크를 해제한 뒤 다시 시도하세요.")
 
 
+def _only_gallery_reset(engine, request, known, retained, blocked):
+    """Identify only the nested delete of the SDK's verified detached generator swap."""
+    from _hmb_connection_management import _busy, is_detached
+    reset = _reset_identity.get()
+    if not reset or len(reset) != 3 or blocked:
+        return False
+    _, name, state = reset
+    old, new = state["original"], state.get("replacement")
+    if (not state.get("active") or new is None or known.get(request.node_name) != "seedance"
+            or len(known) != 1 or retained.get(name) is not old or retained.get(new.name) is not new
+            or type(old) is not type(new) or not is_detached(old)
+            or _parent(engine, old) != state["flow"] or _parent(engine, new) != state["flow"]):
+        return False
+    if state.get("cleanup"):
+        return retained.get(request.node_name) is new
+    if (request.node_name != name or _busy(old) or old._model_reset_job_unresolved()
+            or old._hmb_video_gallery.busy or old._hmb_seedance_routing_mode() != "only"):
+        return False
+    # Do not copy generation IDs, outputs, credentials or controller state.
+    # A new runtime gets only the old node's non-private gallery identifiers.
+    new._hmb_adopt_only_history(old._hmb_video_gallery.history())
+    return True
+
+
 def guard_request(engine: Any, request: Any) -> Any:
     kind = type(request).__name__
     if kind not in _DESTRUCTIVE or getattr(engine, "_hmb_basic_editor", False):
@@ -1516,11 +1643,13 @@ def guard_request(engine: Any, request: Any) -> Any:
             fixed = [n for n, k in known.items() if k in _FIXED]
             if fixed:
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다. " + ", ".join(fixed))
+            if known and _only_gallery_reset(engine, request, known, retained, blocked):
+                known = {}
             if known:
                 confirmed = _confirmed_delete.get()
                 if not confirmed or confirmed[0] is not request or set(known) != {confirmed[1]}:
                     return result_type(result_details="[HMB_LIBRARY_CONFIRM_REQUIRED] 해당 라이브러리의 삭제 내용을 확인하세요.")
-                name, previous_shots, expected_rows = confirmed[1:]
+                name, previous_shots, expected_rows = confirmed[1:4]
                 parents = {n: _parent(engine, obj) for n, obj in retained.items()}
                 _, live_shots, live_rows = _library_deletion_plan(engine, retained[name], retained, parents)
                 if (_library_deletion_busy(retained[name], blocked.get(name, []))
@@ -1530,6 +1659,12 @@ def guard_request(engine: Any, request: Any) -> Any:
         hmb_reset = False
         if kind == "ResetNodeToDefaultsRequest":
             retained = _retained_nodes(engine)
+            from _hmb_connection_management import _busy
+            for name in scope:
+                original = retained.get(name)
+                if (_library_kind(original) == "seedance" and is_detached(original)
+                        and (_busy(original) or original._model_reset_job_unresolved() or original._hmb_video_gallery.busy)):
+                    return result_type(result_details="[HMB_RESET_BUSY] 진행 중인 작업이 끝난 후 초기화하세요.")
             if any(_library_kind(retained.get(name)) in _FIXED and not is_detached(retained[name]) for name in scope):
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다.")
             hmb_reset = any(name in retained and _is_hmb(retained[name]) and not is_detached(retained[name]) for name in scope)
@@ -1794,7 +1929,7 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                     shots, rows = plan
                     expected = {key: value for key, value in rows.items()
                                 if not selection["completed"].intersection(key[:2])}
-                    confirmation = (native_request, request.node_name, shots, expected)
+                    confirmation = (native_request, request.node_name, shots, expected, [])
                 witness = _confirmed_delete.set(confirmation)
                 marker = _checked_delete_identity.set((request.node_name, identity[0]))
                 try:
@@ -1804,10 +1939,17 @@ def install_request_handlers(engine: Any, registration: Any) -> Any:
                         selection["consumed"].add(request.node_name)
                     submitted = True
                     result = await current.ahandle_request(native_request)
+                except (Exception, asyncio.CancelledError):
+                    if confirmation and confirmation[4]:
+                        _recover_removed_wires(current, confirmation[4])
+                    raise
                 finally:
                     _checked_delete_identity.reset(marker)
                     _confirmed_delete.reset(witness)
                 if not result.succeeded():
+                    if confirmation and confirmation[4] and not _recover_removed_wires(current, confirmation[4]):
+                        return failure(node_name=request.node_name, result_details=(
+                            "삭제를 완료하지 못했고 일부 연결이나 입력값을 복원할 수 없습니다. HMB Flow에서 연결과 입력값을 확인하세요."))
                     return failure(node_name=request.node_name, result_details=result.result_details)
                 with self.selection_lock:
                     selection["completed"].add(request.node_name)

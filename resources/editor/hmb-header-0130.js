@@ -33,7 +33,7 @@ const hmb130StartSize = Object.freeze({
   HMBImageAssetLibrary:[1600,1200], HMBSoundLibrary:[1600,710],
   HMBVideoPickerLibrary:[1600,360], HMBPromptLibrary:[1600,1750],
   HMBColorLUTLibrary:[1220,1160], HMBFinishLookLibrary:[980,864],
-  HMBAnalysisAgent:[780,1160], HMBSeedanceGeneration:[750,1400],
+  HMBAnalysisAgent:[780,1160], HMBSeedanceGeneration:[750,1260],
   HMBImageBash:[800,680], HMBImageLoader:[350,0],
   HMBAgentLibrary:[600,151], HMBImageGeneration:[600,181],
 });
@@ -109,7 +109,7 @@ async function hmb130RefreshConnections(nodeName, nativeReset) {
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (status.detached) return nativeReset?.();
     if (!status.can_refresh) {
-      z.warning("다시 적용할 연결을 확인하세요", {description:status.details || "HMB Flow에서 연결을 확인하세요.", style:{color:"#facc15"}});
+      z.warning("다시 적용할 연결을 확인하세요", {description:hmb130ConnectionError(status.details), style:{color:"#facc15"}});
       return;
     }
     const refreshed = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(
@@ -118,7 +118,7 @@ async function hmb130RefreshConnections(nodeName, nativeReset) {
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (refreshed.altered_workflow_state === true) hmbNativeConnectionDirty();
     if (refreshed.refresh_confirmed === true) z.success("재 연결 완료", {style:{color:"#4ade80"}});
-    else z.warning("연결 대상을 확인하세요", {description:refreshed.details || "HMB Flow에서 연결을 확인하세요.", style:{color:"#facc15"}});
+    else z.warning("연결 대상을 확인하세요", {description:hmb130ConnectionError(refreshed.details), style:{color:"#facc15"}});
   } catch (error) {
     if (epoch === hmbNativeStudioFlowEpoch) z.error("연결 요청에 실패했습니다", {description:hmb130ConnectionError(error), style:{color:"#f87171"}});
   } finally {

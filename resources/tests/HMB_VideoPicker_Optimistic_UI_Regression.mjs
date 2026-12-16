@@ -206,20 +206,28 @@ const previewFailureContainer = {
     return selector === "#picker-preview-load-status" ? previewFailureStatus : null;
   },
 };
-assert.equal(
-  widget.hmbShowPickerPreviewLoadFailure(previewFailureContainer, "Previous preview retained; retry available."),
-  true,
-);
-assert.equal(previewFailureStatus.hidden, false);
-assert.equal(previewFailureStatus.getAttribute("role"), "alert");
-assert.equal(previewFailureStatus.getAttribute("aria-live"), "assertive");
-assert.equal(previewFailureStatus.getAttribute("data-preview-load-failed"), "true");
-assert.match(previewFailureMessage.textContent, /Previous preview retained/);
-assert.equal(previewRetryButton.disabled, false);
-assert.equal(widget.hmbClearPickerPreviewLoadFailure(previewFailureContainer), true);
-assert.equal(previewFailureStatus.hidden, true);
-assert.equal(previewFailureStatus.getAttribute("hidden"), "");
-assert.equal(previewFailureMessage.textContent, "");
+// Keep the diagnostic in the title, but always show a Korean error in the UI.
+for (const [diagnostic, message] of [
+  ["Previous preview retained; retry available.", "선택한 비디오를 불러오지 못해 이전 프리뷰를 유지합니다."],
+  ["The selected snapshot could not be loaded. The previous preview is still shown.",
+    "스냅샷을 불러오지 못해 이전 미리보기를 유지합니다."],
+  ["파일이 없어 이전 프리뷰를 유지합니다.", "파일이 없어 이전 프리뷰를 유지합니다."],
+]) {
+  previewRetryButton.disabled = true;
+  assert.equal(widget.hmbShowPickerPreviewLoadFailure(previewFailureContainer, diagnostic), true);
+  assert.equal(previewFailureStatus.hidden, false);
+  assert.equal(previewFailureStatus.getAttribute("role"), "alert");
+  assert.equal(previewFailureStatus.getAttribute("aria-live"), "assertive");
+  assert.equal(previewFailureStatus.getAttribute("data-preview-load-failed"), "true");
+  assert.equal(previewFailureMessage.title, diagnostic);
+  assert.equal(previewFailureMessage.textContent, message);
+  assert.equal(previewRetryButton.disabled, false);
+  assert.equal(widget.hmbClearPickerPreviewLoadFailure(previewFailureContainer), true);
+  assert.equal(previewFailureStatus.hidden, true);
+  assert.equal(previewFailureStatus.getAttribute("hidden"), "");
+  assert.equal(previewFailureStatus.getAttribute("data-preview-load-failed"), null);
+  assert.equal(previewFailureMessage.textContent, "");
+}
 
 // Rapid A -> B -> A selection cancels the deferred B source instead of
 // allowing its probe to switch the retained preview after A was reselected.

@@ -165,6 +165,60 @@ function hmbLibraryDiagnosticKo(text){
     return source + "\n" + diagnostic
 
 
+def localize_node_error_0135(source, replace_once):
+    """Translate only the HMB-owned native error popover after SDK parsing."""
+    # Separate React keys prevent reusing a compiled memo across owners. The
+    # non-HMB branch must still receive the original SDK object.
+    stock = "(0,Z.jsx)(rHe,{error:ae,nodeName:e})"
+    source = replace_once(source, "ae&&" + stock,
+                          "ae&&(hmbOwnsLibrary(hmbLibrary)?"
+                          "(0,Z.jsx)(rHe,{error:hmbSafeNodeError(ae),nodeName:e,hmbKo:!0},`hmb-ko`):" + stock + ")")
+    start = source.index("function tHe(e){")
+    end = source.index("function iHe(e){", start)
+    popup = source[start:end]
+    for old, new in (
+        ("`More info`", "e.hmbKo?`상세 정보`:`More info`"),
+        ("label:`Response`", "label:e.hmbKo?`제공사 응답`:`Response`"),
+        ("children:`The provider's response couldn't be included.`",
+         "children:e.hmbKo?`제공사 응답을 표시할 수 없습니다.`:`The provider's response couldn't be included.`"),
+        ("f=l?`Budget`:`Error`", "f=e.hmbKo?(l?`예산`:`오류`):l?`Budget`:`Error`"),
+        ("let b=l?", "let b=e.hmbKo?r+(l?` 예산 초과`:` 오류`):l?"),
+        ("(tHe,{parsed:d})", "(tHe,{parsed:d,hmbKo:e.hmbKo})"),
+        ("let w=l?`Stopped by a budget`:void 0",
+         "let w=e.hmbKo?(l?`예산 한도로 중단됨`:`오류`):l?`Stopped by a budget`:void 0"),
+        ("children:d.message", "children:e.hmbKo?hmbNodeErrorKo(d.message,!!l):d.message"),
+        ("copyText:n.text", "hmbLibraryKo:e.hmbKo,copyText:n.text"),
+    ):
+        popup = replace_once(popup, old, new)
+    return source[:start] + popup + source[end:] + r"""
+function hmbSafeNodeError(error) {
+    // Restored failures can bypass the SDK parser. Normalize before the
+    // popup reads text.trim(), fields and links, preserving raw strings.
+    const details = error?.details;
+    const text = hmb130ErrorText(error?.text ?? error);
+    if (!details) return typeof error?.text === "string" ? error : {text};
+    const message = hmb130ErrorText(details.message ?? details) || text;
+    return {...error, text, details:qAe({...details, message})};
+}
+function hmbNodeErrorKo(message, budget) {
+    message = hmb130ErrorText(message);
+    if (/[가-힣]/.test(message)) return message;
+    const ids = message.match(/\b(?:[A-Z][A-Z0-9]*_[A-Z0-9_]+|[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b|\b(?:HTTP(?: status)?[ :]+\d{3}|(?:[Tt]ask|[Jj]ob|[Rr]equest|[Ee]rror|[Tt]race)[ _-]?(?:ID|Id|id|code)[ :#=]+[\w.:-]+)/g);
+    const hint = budget ? "설정된 예산 한도에 도달했습니다. 사용량과 남은 예산을 확인하세요."
+      : /\b429\b|too many requests|rate limit/i.test(message) ? "요청 한도에 도달했습니다. 잠시 후 기존 작업 상태를 확인하세요."
+      : /\b401\b|unauthorized|sign in|login required|authentication failed/i.test(message) ? "로그인이 필요합니다. 계정과 연결 상태를 확인하세요."
+      : /\b403\b|permission denied|access denied|forbidden/i.test(message) ? "접근 권한이 없습니다. 계정과 파일 권한을 확인하세요."
+      : /timed? ?out|did not respond|network error|failed to fetch|connection (?:refused|reset)|\b50[0234]\b/i.test(message) ? "서버 응답을 받지 못했습니다. 다시 요청하기 전에 기존 작업 상태를 확인하세요."
+      : /no space left|disk full|not enough space/i.test(message) ? "저장 공간이 부족합니다. 출력 폴더의 남은 용량을 확인하세요."
+      : /file not found|no such file|cannot find the file|missing (?:file|source)/i.test(message) ? "파일을 찾지 못했습니다. 원본 파일과 경로를 확인하세요."
+      : /cancelled|canceled|interrupted/i.test(message) ? "작업이 중단되었습니다. 기존 작업 상태를 확인하세요."
+      : /invalid|required|must be|missing|not connected|validation/i.test(message) ? "입력값 또는 연결을 확인하세요. 필수 항목이 빠졌거나 형식이 맞지 않을 수 있습니다."
+      : "작업을 완료하지 못했습니다. 오류 원문 복사 버튼으로 자세한 내용을 확인하세요.";
+    return ids ? hint + "\n\n" + [...new Set(ids)].map(id => "`"+id+"`").join(" · ") : hint;
+}
+"""
+
+
 def integrate_media_resize(source, replace_once):
     """Defer only the native resize commit, keeping XYFlow's own geometry and callbacks."""
     source = replace_once(
@@ -258,8 +312,9 @@ def integrate_header_0133(source, replace_once, *, editor_1350=False):
         "handleStyle:hmb130Library(n)===`HMB_GP_Production`?{opacity:0}:void 0,"
         "lineStyle:hmb130Library(n)===`HMB_GP_Production`?{opacity:0}:void 0,minHeight:Qe,minWidth:$e,",
     )
-    return replace_once(
+    source = replace_once(
         source, "t[165]!==tt?(nt=(0,Z.jsxs)(VBe,{...ke,children:[tt,u]}),",
         "t[165]!==tt||t[166]?.props.hmbLibrary!==hmb130Library(n)?"
         "(nt=(0,Z.jsxs)(VBe,{...ke,hmbLibrary:hmb130Library(n),children:[tt,u]}),",
     )
+    return localize_node_error_0135(source, replace_anchor) if editor_1350 else source

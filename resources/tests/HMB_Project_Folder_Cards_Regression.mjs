@@ -92,9 +92,10 @@ try {
           if(f.pendingPicker)throw new Error("More than one native dialog requested");
           f.native++;
           f.pendingPicker=true;
-          f.finishBrowse=(chosenPath)=>{
+          f.finishBrowse=(chosenPath,error)=>{
             if(!f.pendingPicker)throw new Error("Unexpected native picker completion");
             f.pendingPicker=false;
+            if(error){deliver({ok:false,message:error});return;}
             if(!chosenPath){deliver({cancelled:true});return;}
             const newId=ids.find(value=>!profile.links.some(link=>link.id===value));
             profile.links.push({id:newId,label:chosenPath.split(/[\\/]/).pop(),root:chosenPath});
@@ -326,6 +327,15 @@ try {
     const updates=snapshots.calls.filter(command=>command.action==="update_links");
     assert.equal(updates.length,2);
     assert.ok(updates.every(command=>command.expected_revision));
+    if (!await dialog.isVisible()) await button.click();
+    await add.click();
+    await page.waitForFunction(()=>fixture.pendingPicker);
+    await page.evaluate(()=>fixture.finishBrowse(null,"Folder unavailable"));
+    const status=dialog.locator("[data-pf-status]");
+    assert.match(await status.innerText(),/폴더 설정을 저장하지 못했습니다/);
+    assert.equal(await status.getAttribute("title"),"Folder unavailable");
+    assert.equal(await add.isEnabled(),true);
+    assert.equal(await cards.count(),0);
     await page.close();console.log(media+": Desktop dialog centering, immediate browse, cancel, project+request ownership, UNC, unlink and reopen PASS");
   }
   assert.deepEqual(errors,[]);

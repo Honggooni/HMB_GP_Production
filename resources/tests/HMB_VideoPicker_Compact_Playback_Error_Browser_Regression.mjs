@@ -75,6 +75,9 @@ try {
   await page.locator('[data-compact-preview-load-status="a"]').waitFor({state:'visible'});
   assert.equal(await page.locator('[data-compact-preview-load-status]').count(),1);
   assert.equal(await page.locator('[data-compact-preview-load-status="a"]').getAttribute('role'),'alert');
+  const failure = page.locator('[data-compact-preview-load-status="a"] span');
+  assert.match(await failure.innerText(), /[가-힣]/);
+  assert.match(await failure.getAttribute('title'), /Video playback/);
   assert.equal(await page.locator('[data-retry-compact-video-uid="a"]').innerText(),'Retry');
   assert.equal(await page.locator('[data-play-video-uid="a"]').getAttribute('aria-pressed'),'false');
   assert.deepEqual(await page.locator('[data-video-uid="a"]').first().evaluate(el=>({width:el.offsetWidth,height:el.offsetHeight,border:getComputedStyle(el).borderColor,background:getComputedStyle(el).backgroundColor})),geometry,'Error feedback preserves the existing card geometry/palette.');

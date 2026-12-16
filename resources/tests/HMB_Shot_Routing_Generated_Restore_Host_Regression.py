@@ -19,8 +19,8 @@ import tempfile
 from unittest import mock
 from uuid import uuid4
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / 'resources/tests')]
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
+sys.path[:0] = [str(ROOT), str(Path(__file__).resolve().parent)]
 sys.dont_write_bytecode = True
 os.environ.setdefault('HMB_GRIPTAPE_STANDARD_LIBRARY_PATH', str(Path.home() / 'Documents/GriptapeNodes/libraries/griptape-nodes-library-standard'))
 import HMB_Library_Lifecycle_Order_Host_Regression as base
@@ -94,7 +94,17 @@ async def save_healthy(engine, modules, folder):
         flow = engine.flow_manager.get_flow_by_name('OfflineGeneratedRestore')
         await base.settle(lambda: len(automatic_generator_edges(engine, flow, generator)) == 4, seconds=3)
         assert not generator._hmb_seedance_mode_intent()
+        # A generated builder can skip the per-node deserialize hooks. The
+        # gallery must reappear even if ImageAsset owns final reconciliation.
+        import _hmb_client_review_media as media
+        import _hmb_review as review
+        record = dict(model='Seedance', generation_id='offline-history', sha256='b' * 64,
+                      path=str(folder / 'offline-history.mov'), private=False)
+        card = media._gallery_record_id(record)
+        review._write(media._gallery_root() / (card + '.json'), record)
+        generator.parameter_values[media.VIDEO_HISTORY] = dict(version=1, ids=[card], removed=[])
         expected = dict(agent_store=deepcopy(agent.get_parameter_value('HMB_AGENT_SHOT_STATES')),
+            gallery_card=card,
             finish_documents=deepcopy(finish._hmb_finish_documents),
             picker_memberships=deepcopy(picker._picker_state()['shot_selections']),
             generator_shot=generator._shot_identity(),
@@ -109,6 +119,7 @@ async def save_healthy(engine, modules, folder):
 
 
 async def restore_generated(engine, modules, saved, expected, *, legacy_cursor=False):
+    import _hmb_client_review_media as media
     import _hmb_shot_routing as routing
     import _hmb_workflow_migration as migration
     from griptape_nodes.node_library.library_registry import LibraryRegistry
@@ -117,6 +128,8 @@ async def restore_generated(engine, modules, saved, expected, *, legacy_cursor=F
         library, schema, owner = hooks(engine, modules, guard)
         # The generated property replay itself must restore Finish readiness.
         guard.enter_context(mock.patch.object(modules['HMBFinishLookLibrary'].HMBFinishLookLibrary, 'after_deserialize', deny))
+        guard.enter_context(mock.patch.object(media, '_gallery_media', side_effect=lambda *args:
+            dict(video_url='local-preview', thumbnail_url='local-poster')))
         tree = ast.parse(saved.read_text(encoding='utf-8'))
         fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef))
         fn.body = [n for n in fn.body if 'RegisterLibraryFromFileRequest' not in ast.unparse(n)]
@@ -152,8 +165,12 @@ async def restore_generated(engine, modules, saved, expected, *, legacy_cursor=F
         assert not migration.flow_migration_pending(engine, flow.name)
         assert not generator._hmb_seedance_mode_intent()
         assert generator._hmb_seedance_execution_mode() == 'shot'
+        assert generator.get_parameter_by_name('prompt').hide
         assert generator._shot_identity() == expected['generator_shot']
         assert automatic_generator_edges(engine, flow, generator) == expected['generator_edges']
+        gallery = generator._hmb_video_gallery
+        await base.settle(lambda: list(gallery.items) == [expected['gallery_card']] and not gallery.tasks, seconds=3)
+        assert gallery.items[expected['gallery_card']]['video_url'] == 'local-preview'
         catalog = source._hmb_shot_routing_catalog()
         if legacy_cursor:
             assert catalog['generation'] > expected['catalog']['generation']

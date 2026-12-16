@@ -7,6 +7,7 @@ private three-render-layer .mb fixture through the actual installed Maya runner.
 from __future__ import annotations
 import argparse
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
@@ -160,7 +161,10 @@ with tempfile.TemporaryDirectory(prefix="hmb_layer_output_") as temporary:
         raise AssertionError("Multiple authored-layer images must never choose the newest.")
 
 source = RUNNER_PATH.read_text(encoding="utf-8")
-run_source = source[source.index("def run(job_path):"):]
+run_source = inspect.getsource(runner.run)
+# Both the standalone worker and the already-open snapshot scene share this guard.
+inspect.signature(runner.run).bind("job.json")
+inspect.signature(runner.run).bind("job.json", _snapshot_job={}, _opened_scene="fixture.mb")
 assert run_source.index("_apply_capture_render_layer()") < run_source.index("_read_job_bindings(job)")
 assert run_source.index("_restore_capture_render_layer(capture_render_layer)") < run_source.index("payload = {")
 assert '"layer": "defaultRenderLayer"' in source
@@ -241,7 +245,7 @@ try:
              "result_path":str(folder/"result.json"),"progress_path":str(folder/"progress.json"),
              "frames_folder":str(folder/"frames"),"sidecar_path":str(folder/"color.hmb.json"),
              "output_name":role,"camera":"|LayerCamera","start_frame":1,"end_frame":1,"fps":24,
-             "width":640,"height":360,"expected_maya_major":"2027","maya_evaluation_mode":"serial",
+             "width":640,"height":360,"expected_maya_major":os.environ["HMB_LAYER_TEST_MAYA_MAJOR"],"maya_evaluation_mode":"serial",
              "apply_marker_shaders":not original,"force_high_quality_viewport":True,
              "viewport_quality_profile":runner.FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE,
              "require_full_smooth_geometry":True,"hidden_paths":[],
@@ -288,6 +292,8 @@ cmds.quit(force=True,exitCode=0 if report["ok"] else 1)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--live-maya", action="store_true")
+parser.add_argument("--maya-major", type=int, choices=(2026, 2027),
+                    help="Exercise a specific installed Maya in the isolated native test.")
 parser.add_argument("--output", type=Path, default=ROOT / ".test-cache/maya-layer-isolation-20261007")
 args = parser.parse_args()
 if args.live_maya:
@@ -295,6 +301,11 @@ if args.live_maya:
     # drives it in a hidden batch process, never an interactive/user Maya scene.
     sys.path.insert(0, str(ROOT))
     import HMBVideoPickerLibrary as picker
+    executable = picker._find_mayabatch() if not args.maya_major else next(
+        (path for path in picker._mayabatch_candidates()
+         if picker._maya_major_from_path(path) == args.maya_major), None)
+    if not executable or not picker._maya_major_from_path(executable):
+        parser.error("No matching versioned Maya batch executable was found.")
     args.output.mkdir(parents=True, exist_ok=True)
     worker = args.output / "native_layer_worker.py"
     worker.write_text(NATIVE_WORKER, encoding="utf-8")
@@ -302,6 +313,7 @@ if args.live_maya:
         (args.output / name).mkdir(exist_ok=True)
     environment = os.environ.copy()
     environment.update({"MAYA_APP_DIR": str(args.output / "maya-app"),
+                        "HMB_LAYER_TEST_MAYA_MAJOR": str(picker._maya_major_from_path(executable)),
                         "TEMP": str(args.output / "tmp"), "TMP": str(args.output / "tmp"),
                         "HMB_MAYA_TEST_ROOT":str(ROOT), "HMB_LAYER_TEST_OUTPUT": str(args.output),
                         "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1",
@@ -312,7 +324,7 @@ if args.live_maya:
     command = 'python("import runpy;_hmb_layer_test_result=runpy.run_path(\'' + worker_path + "', run_name='__main__')\");"
 
     with (args.output / "mayabatch.log").open("w", encoding="utf-8", errors="replace") as log:
-        process = subprocess.run([str(picker._find_mayabatch()), "-command", command],
+        process = subprocess.run([str(executable), "-command", command],
                                  cwd=str(args.output), env=environment, stdout=log,
                                  stderr=subprocess.STDOUT, timeout=240,
                                  creationflags=picker._creation_flags(), check=False)

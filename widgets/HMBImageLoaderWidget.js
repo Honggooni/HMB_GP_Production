@@ -79,6 +79,11 @@ function loaderState(props) {
 
 export default function HMBImageLoaderWidget(container, props) {
   if (!container?.ownerDocument) return {update() {}, cleanup() {}};
+  // The stack measures each row in a second, invisible column. Measuring
+  // the full image there makes the host hide Path, shrink, and evict the
+  // live row on the next pass. Only the visible row owns image geometry.
+  if (container.closest(".bg-card > .absolute.pointer-events-none")
+      && !container.closest("[data-stack-row]")) return {update() {}, cleanup() {}};
   const previous = mountedLoaders.get(container);
   if (previous?.card.parentNode === container) {
     previous.handle.update(props);
@@ -91,7 +96,9 @@ export default function HMBImageLoaderWidget(container, props) {
   card.setAttribute("aria-label", "HMB Image Loader 미리보기");
   card.innerHTML = `
     <style>
-      .hmb-image-loader{box-sizing:border-box;width:100%;height:auto;min-height:0;min-width:0;padding:7px;
+      /* Keep the stack's two 40px row slots and spacing available even
+         for an empty or panoramic preview with IMAGE_OUT in the header. */
+      .hmb-image-loader{box-sizing:border-box;width:100%;height:auto;min-height:96px;min-width:0;padding:7px;
         display:grid;gap:6px;border:1px solid #305889;border-radius:9px;
         background:linear-gradient(155deg,#16273e,#101626 62%);color:#e6edf7;
         font:13px/1.4 "Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,sans-serif}
@@ -101,7 +108,7 @@ export default function HMBImageLoaderWidget(container, props) {
       .hmb-image-loader__preview{display:block;width:100%;margin:0;padding:0;border:0;
         background:transparent;cursor:zoom-in}
       .hmb-image-loader__preview:focus-visible{outline:2px solid #58aaff;outline-offset:-3px}
-      .hmb-image-loader__preview img{display:block;width:100%;height:auto}
+      .hmb-image-loader__preview img{display:block;width:100%;height:auto;aspect-ratio:auto 16/9}
       .hmb-image-loader__status{margin:0;min-height:44px;padding:8px;display:grid;place-items:center;color:#aebbd0;text-align:center}
       .hmb-image-loader__name{padding:0 3px 1px;min-width:0;color:#e6edf7;overflow:hidden;
         text-overflow:ellipsis;white-space:nowrap;line-height:1.45}
@@ -127,6 +134,8 @@ export default function HMBImageLoaderWidget(container, props) {
       .react-flow__node [data-parameter-name="HMB_IMAGE_LOADER_UI"]:has(.hmb-image-loader){height:auto!important}
       .react-flow__node [data-parameter-name="HMB_IMAGE_LOADER_UI"]:has(.hmb-image-loader) .h-full:has(.hmb-image-loader){
         height:auto!important}
+      .react-flow__node [data-parameter-name="HMB_IMAGE_LOADER_UI"] .widget-container:has(>.hmb-image-loader){
+        height:auto!important;flex:none!important}
       .react-flow__node .flex-1.min-h-0:has(> .bg-card > .flex-shrink-0.overflow-hidden > [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader){
         flex:0 0 auto}
       .react-flow__node .bg-card:has(> .flex-shrink-0.overflow-hidden > [data-parameter-name="HMB_IMAGE_LOADER_UI"] .hmb-image-loader){
@@ -166,10 +175,15 @@ export default function HMBImageLoaderWidget(container, props) {
       <img alt="" draggable="false" decoding="async">
     </dialog>`;
 
+  // Let the scoped stylesheet own height in the canvas. The host rewrites
+  // its inline height during layout, including in the middle of an update.
   const hostOverrides = [
-    ["height", "auto"], ["min-height", "0px"], ["max-height", "none"], ["flex-basis", "auto"],
+    ["min-height", "0px"], ["max-height", "none"], ["flex-basis", "auto"],
     ["flex-grow", "0"], ["flex-shrink", "0"], ["box-sizing", "border-box"],
   ];
+  if (!container.closest('.react-flow__node [data-parameter-name="HMB_IMAGE_LOADER_UI"]')) {
+    hostOverrides.push(["height", "auto"]);
+  }
   const hostStyles = hostOverrides.map(([name, owned]) => [
     name, owned, container.style.getPropertyValue(name), container.style.getPropertyPriority(name),
   ]);
@@ -224,7 +238,8 @@ export default function HMBImageLoaderWidget(container, props) {
       }
       if (container.matches(".widget-container.nowheel")) container.classList.remove("nowheel");
       const next = loaderState(nextProps);
-      if (next.dropTicket && acknowledgedDrop !== next.dropTicket) {
+      // The properties panel also renders a copy of a selected loader.
+      if (next.dropTicket && acknowledgedDrop !== next.dropTicket && container.closest(".react-flow__viewport")) {
         acknowledgedDrop = next.dropTicket;
         const view = container.ownerDocument.defaultView;
         card.dispatchEvent(new view.CustomEvent("hmb-image-loader-mounted", {

@@ -278,6 +278,7 @@ _VIDEO_THUMBNAIL_DECODE_SLOTS = threading.BoundedSemaphore(2)
 _VIDEO_THUMBNAIL_FFMPEG: Optional[Path] = None
 _VIDEO_THUMBNAIL_FFMPEG_RESOLVED = False
 _VIDEO_MEDIA_CACHE_LOCK = threading.RLock()
+_VIDEO_MEDIA_WRITE_ORDER: Dict[Path, None] = {}
 _VIDEO_METADATA_SOURCE_LOCKS: Dict[str, threading.Lock] = {}
 _VIDEO_METADATA_PROBE_SLOTS = threading.BoundedSemaphore(2)
 VIDEO_MEDIA_CACHE_SCHEMA = "hmb-video-media-cache-v2"
@@ -11461,7 +11462,12 @@ def _external_media_url(path: Path) -> str:
                 external_path = resolved_text
             else:
                 external_path = resolved_text.replace("\\", "/").lstrip("/")
-            cache_key = resolved.stat().st_mtime_ns if resolved.is_file() else time.time_ns()
+            # One filesystem lookup per URL, including on the shot share.
+            try:
+                info = resolved.stat()
+                cache_key = info.st_mtime_ns if stat.S_ISREG(info.st_mode) else time.time_ns()
+            except (FileNotFoundError, NotADirectoryError):
+                cache_key = time.time_ns()
             return f"{base_url}/external/{quote(external_path, safe='/:')}?v={cache_key}"
     except Exception as exc:
         _diagnostic(f"Griptape external-file URL unavailable; using file URI fallback: {_clean(exc)}")
@@ -11656,23 +11662,44 @@ def _write_video_media_cache(signature: str, kind: str, value: Any) -> None:
             temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
             temporary.write_bytes(data)
             os.replace(temporary, path)
+            temporary = None
+            # Windows can assign identical mtimes to a burst of posters and
+            # probe results. Break ties by successful write order, including
+            # replacements, without touching the files again.
+            _VIDEO_MEDIA_WRITE_ORDER.pop(path, None)
+            _VIDEO_MEDIA_WRITE_ORDER[path] = None
+            while len(_VIDEO_MEDIA_WRITE_ORDER) > max(0, VIDEO_MEDIA_CACHE_MAX_ENTRIES):
+                _VIDEO_MEDIA_WRITE_ORDER.pop(next(iter(_VIDEO_MEDIA_WRITE_ORDER)))
             # Only this cache's hash-named entries are eligible for bounded
             # eviction. No catalog/project/source files are visited or removed.
+            # On Windows DirEntry already has size and time from enumeration.
+            # Avoid reopening up to 512 cache entries for every new poster.
             entries = []
-            for item in path.parent.iterdir():
-                if re.fullmatch(r"[0-9a-f]{64}\.(?:png|json)", item.name):
+            total = 0
+            with os.scandir(path.parent) as listing:
+                for item in listing:
+                    if not re.fullmatch(r"[0-9a-f]{64}\.(?:png|json)", item.name):
+                        continue
                     try:
-                        details = item.stat()
-                        entries.append((details.st_mtime_ns, details.st_size, item))
+                        details = item.stat(follow_symlinks=False)
                     except OSError:
                         continue
-            total = sum(row[1] for row in entries)
+                    if not stat.S_ISREG(details.st_mode):
+                        continue
+                    total += details.st_size
+                    entries.append((details.st_mtime_ns, details.st_size, item.name))
             remaining = len(entries)
-            for _modified, size, item in sorted(entries):
+            if remaining <= VIDEO_MEDIA_CACHE_MAX_ENTRIES and total <= VIDEO_MEDIA_CACHE_MAX_BYTES:
+                return
+            rank = {item.name: index for index, item in enumerate(_VIDEO_MEDIA_WRITE_ORDER)
+                    if item.parent == path.parent}
+            for _modified, size, name in sorted(entries, key=lambda row: (row[0], rank.get(row[2], -1))):
                 if remaining <= VIDEO_MEDIA_CACHE_MAX_ENTRIES and total <= VIDEO_MEDIA_CACHE_MAX_BYTES:
                     break
                 try:
-                    item.unlink()
+                    expired = path.parent / name
+                    expired.unlink()
+                    _VIDEO_MEDIA_WRITE_ORDER.pop(expired, None)
                     total -= size
                     remaining -= 1
                 except OSError:
@@ -12385,28 +12412,48 @@ def _snapshot_cache_filename(snapshot_uid: str) -> str:
     return f"snapshot_{(readable or 'snapshot')[:48]}_{digest}.png"
 
 
+def _canvas_drop_shot(source: Path) -> Path:
+    """Only a file in the production Shot source tree can identify a destination."""
+    projects = Path(PRODUCTION_PROJECTS_ROOT)
+    parts = source.relative_to(projects).parts
+    if (not source.is_absolute() or ".." in parts or len(parts) < 7
+            or tuple(s.casefold() for s in parts[1:4]) != ("pipelines", "shot", "ai_shot")
+            or parts[5].casefold() != "source" or not source.is_file()):
+        raise ValueError("Expected a file under a shot source folder.")
+    for entry in (source, *source.parents):
+        if entry == projects:
+            break
+        if _is_reparse_or_symlink(entry):
+            raise ValueError("Unexpected link in shot source path.")
+    return projects.joinpath(*parts[:5])
+
+
 def _snapshot_drop_paths(scene: Path, record: dict) -> tuple[Path, Path]:
     """Resolve the cache and shot from the authored scene, including dated source folders."""
-    projects = Path(PRODUCTION_PROJECTS_ROOT)
-    parts = scene.relative_to(projects).parts
-    if (not scene.is_absolute() or ".." in parts or len(parts) < 7
-            or tuple(s.casefold() for s in parts[1:4]) != ("pipelines", "shot", "ai_shot")
-            or parts[5].casefold() != "source" or scene.suffix.casefold() not in {".ma", ".mb", ".blend"}):
+    shot = _canvas_drop_shot(scene)
+    if scene.suffix.casefold() not in {".ma", ".mb", ".blend"}:
         raise ValueError("Expected a scene under a shot source folder.")
-    shot = projects.joinpath(*parts[:5])
     cache = scene.parent / scene.stem / ".hmb_video_picker" / _snapshot_cache_filename(record["snapshot_uid"])
     saved = Path(relocate_production_projects_path(record["path"]))
     if (not saved.is_absolute() or ".." in saved.parts or
             (saved != cache and saved != cache.resolve(strict=True))):
         raise ValueError("Snapshot does not belong to this scene.")
-    for entry in (scene, cache, *cache.parents):
-        if entry == projects:
+    for entry in (cache, *cache.parents):
+        if entry == scene.parent:
             break
         if _is_reparse_or_symlink(entry):
             raise ValueError("Unexpected link in snapshot path.")
-    if not scene.is_file() or not cache.is_file():
+    if not cache.is_file():
         raise ValueError("Scene or snapshot is no longer available.")
     return cache, shot
+
+
+def _extract_paused_preview(path: Path, time_us: int, duration_us: int) -> tuple[int, bytes]:
+    """Return the displayed frame's zero-based decode index and one full-resolution PNG."""
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg unavailable for video frame export.")
+    return _video_tools.extract_paused_video_frame(path, time_us, duration_us, ffmpeg=ffmpeg)
 
 
 def _picker_shot_source_identity(
@@ -12470,18 +12517,20 @@ def _picker_shot_source_identity(
         return None
 
 
-def _picker_shot_scene_matches(source: Optional[Path]) -> Optional[List[Path]]:
+def _picker_shot_scene_matches(source: Optional[Path], *, latest_maya: bool = False) -> Optional[List[Path]]:
     """None means use the previous location. An empty list means browse this source manually."""
     if source is None:
         return None
     shot = source.parent.name.casefold()
     matches: List[Path] = []
     folders = [source]
+    direct: List[Path] = []
     try:
         shot_info = source.parent.lstat()
         if not stat.S_ISDIR(shot_info.st_mode) or getattr(shot_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             return None
-        for folder in folders:
+        while folders:
+            folder = folders.pop()
             info = folder.lstat()
             if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 if folder == source:
@@ -12498,14 +12547,24 @@ def _picker_shot_scene_matches(source: Optional[Path]) -> Optional[List[Path]]:
                             folders.append(folder / entry.name)
                         continue
                     stem, ext = os.path.splitext(entry.name.casefold())
-                    if stem != shot or ext not in {".ma", ".mb", ".blend"}:
+                    if stem != shot or ext not in {".ma", ".mb", ".blend"} or (latest_maya and ext == ".blend"):
                         continue
                     info = entry.stat(follow_symlinks=False)
                     if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                         matches.append(folder / entry.name)
+            if latest_maya:
+                if folder == source:
+                    # A dated original takes precedence. Keep the root as the last resort.
+                    direct, matches = matches, []
+                    folders.sort(key=lambda path: path.name)
+                elif matches:
+                    # Finish the whole date to detect ambiguity, but never open older dates.
+                    return matches
     except OSError:
         # A denied or partial listing cannot establish a unique candidate.
         return None
+    if latest_maya:
+        return direct
     return sorted(matches, key=lambda item: (item.parent != source, item.parent.name, item.name), reverse=True)
 
 
@@ -12513,9 +12572,8 @@ def _picker_auto_maya_source(source: Path, shot_name: str) -> str:
     """Use one exact Maya original in the newest matching date, then source itself."""
     if source.parent.name != shot_name:
         return ""
-    matches = [item for item in _picker_shot_scene_matches(source) or ()
-               if item.suffix.lower() in {".ma", ".mb"}]
-    if not matches or (len(matches) > 1 and matches[0].parent == matches[1].parent):
+    matches = _picker_shot_scene_matches(source, latest_maya=True)
+    if not matches or len(matches) != 1:
         return ""
     try:
         return matches[0].as_posix() if matches[0].stat().st_size else ""
@@ -15547,7 +15605,15 @@ class HMBVideoPickerLibrary(DataNode):
 
     def _picker_state(self) -> Dict[str, Any]:
         """Return the newest committed state without reviving stale widget caches."""
+        authoritative = getattr(self, "_hmb_authoritative_state", None)
+        # Avoid resolving every nested media field via the host on an exact
+        # echo. Hydration and differing revisions still use the native getter.
+        values = getattr(self, "parameter_values", None)
+        if (isinstance(authoritative, dict) and isinstance(values, dict)
+                and values.get(WIDGET_STATE_PARAMETER) == authoritative):
+            return _parse_state(authoritative)
         raw = _picker_state_object(_raw_parameter_value(self, WIDGET_STATE_PARAMETER))
+        # A native getter may have received a newer revision during resolution.
         authoritative = getattr(self, "_hmb_authoritative_state", None)
         if (isinstance(authoritative, dict)
                 and _state_nonnegative_int(authoritative.get("state_revision"))
@@ -15858,7 +15924,8 @@ class HMBVideoPickerLibrary(DataNode):
                 and WIDGET_STATE_PARAMETER in parameter_values
             )
             previous_serialized_value = copy.deepcopy(
-                _raw_parameter_value(self, WIDGET_STATE_PARAMETER)
+                parameter_values[WIDGET_STATE_PARAMETER] if had_serialized_value
+                else _raw_parameter_value(self, WIDGET_STATE_PARAMETER)
             )
             self._store_initial_parameter_value(
                 WIDGET_STATE_PARAMETER,
@@ -21281,37 +21348,127 @@ class HMBVideoPickerLibrary(DataNode):
             self._write_state(state)
             return True
 
-    def _snapshot_drop_record(self, payload: dict) -> tuple[Path, dict]:
+    def _canvas_drop_context(self, payload: dict) -> tuple[dict, dict, Optional[tuple[str, str]]]:
         state = self._picker_state()
         owner = _uuid_text(payload.get("picker_shot_uuid"))
-        uid = _clean(payload.get("snapshot_uid"))
-        records = [item for item in state["snapshots"] if item["snapshot_uid"] == uid]
+        rows = [row for row in state["picker_shots"] if row["workspace_uuid"] == owner]
         if (self._hmb_node_deleted or getattr(self, "lock", False) or self._hmb_picker_read_busy()
                 or self._hmb_process_lock.locked() or self._hmb_active_operation is not None
                 or self._hmb_pending_operation_id or self._hmb_pending_scene_selections
-                or not owner or owner != state.get("active_picker_shot_uuid")
-                or state.get("picker_scene_owner_uuid") not in (None, "", owner)
-                or not uid or state.get("viewport_mode") != "snapshot" or state.get("active_snapshot_uid") != uid
+                or not owner or owner != state.get("active_picker_shot_uuid") or len(rows) != 1
+                or state.get("picker_scene_owner_uuid") not in (None, "", owner)):
+            raise ValueError("The active Shot is no longer available.")
+        row = rows[0]
+        _shot_routing.assert_shot_editable(
+            self, state.get("channel_uuid") or self._hmb_picker_publisher_uuid,
+            row["bound_shot_uuid"] if state.get("channel_uuid") else owner)
+        identity = None
+        if state.get("channel_uuid"):
+            identity = _picker_shot_source_identity(self, state, owner, automatic=True)
+            if not identity:
+                raise ValueError("Shot source changed.")
+        return state, row, identity
+
+    def _snapshot_drop_record(self, payload: dict) -> tuple[Path, dict]:
+        state, row, identity = self._canvas_drop_context(payload)
+        owner = row["workspace_uuid"]
+        uid = _clean(payload.get("snapshot_uid"))
+        records = [item for item in state["snapshots"] if item["snapshot_uid"] == uid]
+        if (not uid or state.get("viewport_mode") != "snapshot" or state.get("active_snapshot_uid") != uid
                 or len(records) != 1 or records[0].get("picker_shot_uuid") != owner
                 or not re.fullmatch(r"[0-9a-f]{64}", records[0]["sha256"])
                 or records[0]["sha256"] != payload.get("sha256")):
             raise ValueError("Snapshot selection is no longer available.")
         scene = Path(relocate_production_projects_path(state["scene_path"]))
-        row = next(row for row in state["picker_shots"] if row["workspace_uuid"] == owner)
-        _shot_routing.assert_shot_editable(
-            self, state.get("channel_uuid") or self._hmb_picker_publisher_uuid,
-            row["bound_shot_uuid"] if state.get("channel_uuid") else owner)
-        if state.get("channel_uuid"):
-            identity = _picker_shot_source_identity(self, state, owner, automatic=True)
+        if identity:
             # A hand-picked scene in "Shot 1" has no canonical CGT number.
             # Its project must still be live, and a named representative must match exactly.
             parts = scene.relative_to(Path(PRODUCTION_PROJECTS_ROOT)).parts
-            if (not identity or len(parts) < 7 or parts[0].casefold() != identity[0].casefold()
+            if (len(parts) < 7 or parts[0].casefold() != identity[0].casefold()
                     or (identity[1] and parts[4].casefold() != identity[1].casefold())):
                 raise ValueError("Shot source changed.")
         return scene, records[0]
 
-    def _snapshot_to_loader(self, payload: dict) -> None:
+    def _preview_frame_drop_record(self, payload: dict) -> tuple[Path, Path, str, int]:
+        state, row, identity = self._canvas_drop_context(payload)
+        uid = payload.get("video_uid")
+        original = payload.get("original")
+        if (state.get("viewport_mode") != "video" or payload.get("paused") is not True
+                or type(original) is not bool or not isinstance(uid, str)
+                or uid != row.get("preview_video_uid") or uid != state.get("preview_video_uid")
+                or payload.get("channel_uuid") != _clean(state.get("channel_uuid"))
+                or payload.get("bound_shot_uuid") != _clean(row.get("bound_shot_uuid"))
+                or type(payload.get("time_us")) is not int or type(payload.get("duration_us")) is not int
+                or not 0 <= payload["time_us"] <= payload["duration_us"] < 2**53 or payload["duration_us"] <= 0):
+            raise ValueError("The paused preview selection changed.")
+        scene = Path(relocate_production_projects_path(state["scene_path"])) if state.get("scene_path") else None
+        if original:
+            if (not scene or not state.get("original_preview_enabled") or not state.get("original_video_path")
+                    or _norm_path(state["original_video_path"]) != _original_preview_paths(_norm_path(scene))[0]):
+                raise ValueError("Unverified Original preview.")
+            item = _original_video_item_from_state(state)
+            metadata = state["original_metadata"]
+        else:
+            matches = [item for item in state["videos"] if item["video_uid"] == uid]
+            if (not uid or uid not in row["video_asset_uids"] or len(matches) != 1
+                    or matches[0].get("picker_shot_uuid") not in (None, "", row["workspace_uuid"])):
+                raise ValueError("The video no longer belongs to this Shot.")
+            item = matches[0]
+            metadata = item["frame_metadata"]
+        start = metadata.get("start_frame", 1)
+        fps = metadata.get("fps") or (item.get("video_metadata") or {}).get("frame_rate") or 0
+        if (type(payload.get("start_frame")) is not int or payload["start_frame"] != start
+                or type(payload.get("fps")) not in (float, int) or payload["fps"] != fps
+                or not math.isfinite(fps) or fps < 0):
+            raise ValueError("The preview frame range changed.")
+
+        # Generated cards can display the Shot MP4 while imports display a
+        # project copy. Never decode a different fallback or a path from JS.
+        url = _clean(item.get("video_url"))
+        version = payload.get("source_version")
+        signature = payload.get("source_signature")
+        references = [item.get(key) for key in _VIDEO_ASSET_REFERENCE_FIELDS] if url else [
+            item.get("project_video_path") or item.get("video_path")]
+        for reference in references:
+            path = _resolve_readable_video_reference(reference)
+            if not path or path.suffix.casefold() != ".mp4":
+                continue
+            if url and url != _external_media_url(path):
+                continue
+            if version:
+                if version != str(path.stat().st_mtime_ns) or urlparse(url).query != f"v={version}":
+                    continue
+            elif (original or not signature or signature not in (
+                    item.get("thumbnail_source_signature"), item.get("video_metadata_source_signature"))):
+                continue
+            current = _video_thumbnail_signature(path)
+            if current and (version or signature == current):
+                break
+        else:
+            raise ValueError("The preview file is unavailable or changed.")
+
+        if scene:
+            if scene.suffix.casefold() not in {".ma", ".mb", ".blend"}:
+                raise ValueError("Invalid Shot scene.")
+            shot = _canvas_drop_shot(scene)
+        elif identity and identity[1]:
+            projects = Path(PRODUCTION_PROJECTS_ROOT)
+            shot = projects / identity[0] / "pipelines" / "shot" / "ai_shot" / identity[1]
+            if (not shot.is_dir() or len(shot.relative_to(projects).parts) != 5
+                    or ".." in shot.parts or any(_is_reparse_or_symlink(entry) for entry in (shot, *shot.parents[:4]))):
+                raise ValueError("Invalid Shot folder.")
+        else:
+            authored = Path(relocate_production_projects_path(reference))
+            shot = _canvas_drop_shot(authored)
+            if not authored.samefile(path):
+                raise ValueError("Unexpected video source.")
+        parts = shot.relative_to(Path(PRODUCTION_PROJECTS_ROOT)).parts
+        if identity and (parts[0].casefold() != identity[0].casefold()
+                         or (identity[1] and shot.name.casefold() != identity[1].casefold())):
+            raise ValueError("Shot source changed.")
+        return path, shot, current, int(start)
+
+    def _snapshot_to_loader(self, payload: dict, *, preview_frame: bool = False) -> None:
         """Export only on a confirmed canvas drop. Never hand a Loader an evictable cache path."""
         from _hmb_node_controls import create_image_canvas_loader
 
@@ -21320,23 +21477,36 @@ class HMBVideoPickerLibrary(DataNode):
                 or not all(type(v) in (int, float) and -1_000_000 <= v <= 1_000_000
                            for v in (payload.get("x"), payload.get("y")))):
             raise ValueError("Invalid snapshot drop.")
-        scene, record = self._snapshot_drop_record(payload)
-        cache, shot = _snapshot_drop_paths(scene, record)
+        if preview_frame:
+            selection = self._preview_frame_drop_record(payload)
+            path, shot, _, start = selection
+            index, png = _extract_paused_preview(path, payload["time_us"], payload["duration_us"])
+            record = {"artifact_type": "preview", "frame": start + index, "sha256": hashlib.sha256(png).hexdigest()}
+        else:
+            scene, record = self._snapshot_drop_record(payload)
+            cache, shot = _snapshot_drop_paths(scene, record)
         folder = shot / "image"
         folder.mkdir(exist_ok=True)
         if _is_reparse_or_symlink(folder) or folder.resolve(strict=True).parent != shot.resolve(strict=True):
             raise ValueError("Invalid shot image folder.")
-        stem = f"{shot.name.rstrip('_')}__snapshot_{record['artifact_type']}_f{record['frame']:g}_{ticket[-12:]}"
+        frame = str(record["frame"]) if preview_frame else f"{record['frame']:g}"
+        stem = f"{shot.name.rstrip('_')}__snapshot_{record['artifact_type']}_f{frame}_{ticket[-12:]}"
         target = folder / f"{stem}.png"
         output = tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False)
         staging = Path(output.name)
         try:
-            with output, cache.open("rb") as source:
-                if source.read(8) != b"\x89PNG\r\n\x1a\n":
-                    raise ValueError("Invalid snapshot PNG.")
-                source.seek(0)
-                shutil.copyfileobj(source, output)
-            if _sha256_file(staging) != record["sha256"] or self._snapshot_drop_record(payload) != (scene, record):
+            with output:
+                if preview_frame:
+                    output.write(png)
+                else:
+                    with cache.open("rb") as source:
+                        if source.read(8) != b"\x89PNG\r\n\x1a\n":
+                            raise ValueError("Invalid snapshot PNG.")
+                        source.seek(0)
+                        shutil.copyfileobj(source, output)
+            unchanged = (self._preview_frame_drop_record(payload) == selection if preview_frame
+                         else self._snapshot_drop_record(payload) == (scene, record))
+            if not unchanged or _sha256_file(staging) != record["sha256"]:
                 raise ValueError("Snapshot changed during export.")
             # Publish verified bytes exclusively. A colliding file belongs to someone else.
             identity = staging.stat()
@@ -21383,17 +21553,20 @@ class HMBVideoPickerLibrary(DataNode):
         if action == "cancel_generate":
             self._cancel_picker_generation(payload, action_id, duplicate=duplicate_action)
             return
-        if action == "snapshot_to_loader":
+        if action in {"snapshot_to_loader", "preview_frame_to_loader"}:
             if not duplicate_action:
                 try:
-                    self._snapshot_to_loader(payload)
+                    self._snapshot_to_loader(payload, preview_frame=action == "preview_frame_to_loader")
                 except Exception as exc:
                     # Never turn a failed export into a failed READ or playblast.
                     _diagnostic_exception("snapshot canvas drop failed", exc)
                     if not self._hmb_node_deleted:
                         with self._hmb_catalog_state_commit():
                             state = self._picker_state()
-                            _append_activity_log(state, "WARNING", "스냅샷을 복사하지 못했습니다. 현재 샷의 source와 image 폴더를 확인하세요.")
+                            message = ("일시정지 프레임을 저장하지 못했습니다. 현재 영상과 샷 연결, 샷의 source 및 image 폴더를 확인하세요."
+                                       if action == "preview_frame_to_loader" else
+                                       "스냅샷을 복사하지 못했습니다. 현재 샷의 source와 image 폴더를 확인하세요.")
+                            _append_activity_log(state, "WARNING", message)
                             self._write_state(state)
             return
         if duplicate_action and not _read_dispatched:
@@ -24455,7 +24628,7 @@ class HMBVideoPickerLibrary(DataNode):
     ) -> Optional[int]:
         """Capture into detached staging, then copy to each surviving owner.
 
-        Native passes remain separate processes. Only requests with the same
+        Video passes remain separate processes. Only requests with the same
         complete dependency closure and complete capture job share one process;
         unknown closures still obey the host queue without sharing results.
         """
@@ -24623,18 +24796,17 @@ class HMBVideoPickerLibrary(DataNode):
             finally:
                 coordinator.release(subscription)
 
-    def _capture_maya_snapshot_role(
+    def _maya_snapshot_job(
         self, *, role: str, scene_path: Path, state: Dict[str, Any],
-        frame: float, binding_slot: int, job_folder: Path, log_path: Path,
+        frame: float, binding_slot: int, job_folder: Path,
         mayabatch: Path, context: Optional[_OperationContext],
-    ) -> tuple[Path, Dict[str, Any]]:
-        """Capture one PNG in a fresh Maya process without video encoding."""
+    ) -> Dict[str, Any]:
+        """Freeze the same native job for one pass, a batch or a reuse check."""
         self._assert_operation_current(context, f"SNAPSHOT {role} preflight")
         width, height = _playblast_resolution(state)
         maya_version = _maya_display_version(mayabatch)
         frames_folder = job_folder / "frames"
         output_name = f"snapshot_{role}"
-        job_path = job_folder / "snapshot.job.json"
         result_path = job_folder / "snapshot.result.json"
         progress_path = job_folder / "snapshot.progress.json"
         sidecar_path = job_folder / "snapshot.hmb.json"
@@ -24642,8 +24814,6 @@ class HMBVideoPickerLibrary(DataNode):
         # paths; the runner promotes its Depth paths into the primary result.
         captured_frames_folder = job_folder / "depth_frames" if role == "depth" else frames_folder
         captured_sidecar_path = job_folder / "snapshot.depth.hmb.json" if role == "depth" else sidecar_path
-        self._register_cleanup_dir(job_folder)
-        _ensure_private_job_folder(job_folder, _ensure_scene_output_folder(scene_path))
         bindings = self._selected_slot_job_bindings(state, binding_slot) if role == "mask" else []
         if role == "mask":
             _world_pattern_preflight(bindings)
@@ -24687,26 +24857,82 @@ class HMBVideoPickerLibrary(DataNode):
                        depth_range_bindings=self._depth_range_job_bindings(state, binding_slot))
         else:
             raise ValueError("Unsupported Snapshot artifact type: " + role)
+        return job
+
+    def _run_maya_snapshot_jobs(
+        self, jobs: Dict[str, Dict[str, Any]], scene_path: Path, state: Dict[str, Any],
+        job_folder: Path, log_path: Path, mayabatch: Path, context: Optional[_OperationContext],
+    ) -> Dict[str, tuple[Path, Dict[str, Any]]]:
+        self._assert_operation_current(context, "Maya Snapshot launch")
+        batch = len(jobs) > 1
+        if batch:
+            job = {
+                "operation": "snapshot_batch", "scene_path": str(scene_path),
+                "result_path": str(job_folder / "snapshot.result.json"),
+                "progress_path": str(job_folder / "snapshot.progress.json"),
+                "expected_maya_major": next(iter(jobs.values()))["expected_maya_major"],
+                "marker_catalog_snapshot": next(iter(jobs.values()))["marker_catalog_snapshot"],
+                "snapshot_jobs": jobs,
+            }
+        else:
+            job = next(iter(jobs.values()))
+            job_folder = Path(job["result_path"]).parent
+        _ensure_private_job_folder(job_folder, _ensure_scene_output_folder(scene_path))
+        job_path = job_folder / "snapshot.job.json"
+        result_path = Path(job["result_path"])
+        progress_path = Path(job["progress_path"])
         _write_json(job_path, job)
         command = [str(mayabatch)]
         maya_project = _find_maya_project(scene_path)
         if maya_project is not None:
             command.extend(["-proj", str(maya_project)])
         command.extend(["-command", _maya_runner_command()])
-        env = _maya_subprocess_environment(job_path)
+        label = ", ".join(role.title() for role in jobs)
         with log_path.open("a", encoding="utf-8", errors="replace") as log_handle:
-            log_handle.write(f"\nMAYA {role.upper()} SNAPSHOT COMMAND\n" + _command_text(command) + "\n\n")
+            log_handle.write(f"\nMAYA {label.upper()} SNAPSHOT COMMAND\n" + _command_text(command) + "\n\n")
             log_handle.flush()
-        return_code = self._run_shared_maya_capture(
-            job=job, command=command, job_path=job_path, result_path=result_path,
-            progress_path=progress_path, log_path=log_path, activity_paths=(captured_frames_folder,),
-            context=context, operation_label=f"Maya {role.title()} Snapshot",
-            source_state=state,
-        )
-        self._assert_operation_current(context, f"SNAPSHOT {role} completion")
+        retry_isolated = False
+        try:
+            return_code = self._run_shared_maya_capture(
+                job=job, command=command, job_path=job_path, result_path=result_path,
+                progress_path=progress_path, log_path=log_path,
+                activity_paths=tuple(Path(row.get("depth_frames_folder") or row["frames_folder"]) for row in jobs.values()),
+                context=context, operation_label=f"Maya {label} Snapshot", source_state=state,
+            )
+        except _MayaNativeCaptureError as exc:
+            if not batch or exc.error_code != "snapshot_isolation_unavailable":
+                raise
+            return_code = None
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"Snapshot isolation unavailable: {exc}. Retrying in separate workers.\n")
+            retry_isolated = True
+        self._assert_operation_current(context, "Maya Snapshot completion")
+        if batch and (retry_isolated or _maya_native_crash(return_code)):
+            # Discard every batch artifact, including apparently successful siblings.
+            isolated = {}
+            for role, row in jobs.items():
+                single = _rebase_capture_payload(row, job_folder, job_folder / "isolated")
+                isolated.update(self._run_maya_snapshot_jobs(
+                    {role: single}, scene_path, state, job_folder, log_path, mayabatch, context))
+            return isolated
         result = _read_json(result_path) if result_path.is_file() else {}
         if return_code not in (0, None) or not result.get("ok"):
             raise _maya_native_result_error(result, f"Maya did not complete the requested Snapshot. See {log_path}")
+        if batch and (result.get("snapshot_roles") != list(jobs) or result.get("isolation_verified") is not True):
+            raise RuntimeError("Maya did not verify the complete isolated Snapshot batch.")
+        return {role: self._capture_maya_snapshot_role(role, row, log_path) for role, row in jobs.items()}
+
+    def _capture_maya_snapshot_role(
+        self, role: str, job: Dict[str, Any], log_path: Path,
+    ) -> tuple[Path, Dict[str, Any]]:
+        """Only validated native output can be published or retained for reuse."""
+        result = _read_json(Path(job["result_path"]))
+        if not result.get("ok"):
+            raise _maya_native_result_error(result, f"Maya Snapshot failed. See {log_path}")
+        captured_frames_folder = Path(job.get("depth_frames_folder") or job["frames_folder"])
+        captured_sidecar_path = Path(job.get("depth_sidecar_path") or job["sidecar_path"])
+        frame, width, height = job["start_frame"], job["width"], job["height"]
+        output_name, bindings = job["output_name"], job["bindings"]
         _validated_runner_result_path(result, "frames_folder", captured_frames_folder)
         _validated_runner_result_path(result, "sidecar_path", captured_sidecar_path)
         if role == "depth":
@@ -24730,12 +24956,13 @@ class HMBVideoPickerLibrary(DataNode):
             abs(float(sidecar.get(key)) - frame) > 1e-6 for key in ("start_frame", "end_frame")
         ):
             raise RuntimeError("Maya Snapshot did not return exactly the requested frame.")
-        if _clean(sidecar.get("camera")) != _clean(state.get("selected_camera")):
+        if _clean(sidecar.get("camera")) != job["camera"]:
             raise RuntimeError("Maya Snapshot returned a different camera.")
-        expected_fps = float(state.get("source_fps") or 0.0)
+        expected_fps = float(job["fps"] or 0.0)
         if expected_fps > 0.0 and abs(float(sidecar.get("fps") or 0.0) - expected_fps) > 1e-6:
             raise RuntimeError("Maya Snapshot returned a different source FPS.")
         rendered_path = captured_frames_folder / f"{output_name}.000000.png"
+        self._validate_snapshot_sample(job, sidecar, rendered_path, "maya_frame")
         if not rendered_path.is_file():
             raise RuntimeError(f"Maya did not create the requested {role.title()} Snapshot. See {log_path}")
         with rendered_path.open("rb") as handle:
@@ -24761,7 +24988,117 @@ class HMBVideoPickerLibrary(DataNode):
                 expected_frame_count=1, expected_fps=float(sidecar.get("fps") or 0.0),
                 expected_start_frame=frame, expected_end_frame=frame,
                 expected_width=width, expected_height=height)
+        sidecar["snapshot_self_contained"] = result.get("snapshot_self_contained") is True
         return rendered_path, sidecar
+
+    @staticmethod
+    def _validate_snapshot_sample(job: dict, sidecar: dict, path: Path, frame_field: str) -> None:
+        mapping = sidecar.get("frame_map")
+        if (_scene_path_key(sidecar.get("scene_path")) != _scene_path_key(job["scene_path"])
+                or not isinstance(mapping, list) or len(mapping) != 1 or not isinstance(mapping[0], dict)
+                or mapping[0].get("sequence_index") != 0 or mapping[0].get("file") != path.name
+                or mapping[0].get(frame_field) != job["start_frame"]):
+            raise RuntimeError("Snapshot frame map does not match the requested scene, frame or file.")
+        expected = job.get("bindings") or []
+        markers = sidecar.get("markers") or []
+        # Maya sorts by DAG depth. Compare assignments independently of order,
+        # including repeated colors on different instances.
+        by_path = {row.get("full_dag_path"): row.get("color") for row in markers}
+        if (sorted(row["color"] for row in markers) != sorted(row["color"] for row in expected)
+                or any(_clean(row.get("full_dag_path")).startswith("|")
+                       and by_path.get(row["full_dag_path"]) != row["color"] for row in expected)):
+            raise RuntimeError("Snapshot markers do not match the requested Color Assignment.")
+
+    @staticmethod
+    def _snapshot_source_proof(
+        scene: Path, state: Dict[str, Any], executable: Optional[Path],
+    ) -> tuple[str, str, List[str]]:
+        """Guard publication and separately decide whether reuse is safe.
+
+        Only cache small, self-contained scenes. READ, the actual renderer
+        and the current file must agree. External assets and sequences still
+        use batched capture, without relying on mtime alone for a cache hit.
+        """
+        native = state.get("native_metadata") or {}
+        blender = scene.suffix.lower() == ".blend"
+        scene_stamp = _scene_fingerprint(scene)
+        guard = scene_stamp
+        try:
+            if (not executable or not state.get("native_read_ready")
+                    or native.get("schema") != ("hmb-blender-scene-read" if blender else "hmb-maya-scene-read")
+                    or _scene_path_key(native.get("scene_path")) != _scene_path_key(scene)):
+                return guard, "", []
+            config = []
+            if blender:
+                paths = native.get("scene_dependency_paths")
+                if not isinstance(paths, list):
+                    return guard, "", []
+                guard = _sha256_canonical([scene_stamp, _dependency_paths_summary(paths)["fingerprint"]])
+                if paths:
+                    return guard, "", []
+            else:
+                manifest = _read_json(_scene_dependency_manifest_path(scene))
+                if (manifest.get("schema") != ORIGINAL_DEPENDENCY_MANIFEST_SCHEMA
+                        or manifest.get("scene_fingerprint") != scene_stamp
+                        or _scene_path_key(manifest.get("scene_path")) != _scene_path_key(scene)):
+                    return guard, "", []
+                paths = manifest["paths"]
+                summary = _dependency_paths_summary(paths)
+                guard = _sha256_canonical([scene_stamp, summary["fingerprint"]])
+                if (manifest.get("scan_truncated") or summary["scan_truncated"]
+                        or summary["fingerprint"] != manifest.get("fingerprint")
+                        or summary["fingerprint"] != native.get("scene_dependency_fingerprint")
+                        or _scene_path_key(scene) not in {_scene_path_key(p) for p in paths}):
+                    return guard, "", []
+                for path in paths:
+                    if _scene_path_key(path) == _scene_path_key(scene):
+                        continue
+                    # Maya records its bundled OCIO profile as a symbolic
+                    # path. Fingerprint the real config and its adjacent LUTs.
+                    prefix, token, suffix = str(path).replace("\\", "/").partition("/<MAYA_RESOURCES>/")
+                    if not token or not prefix or suffix != "OCIO-configs/Maya2022-default/config.ocio":
+                        return guard, "", []
+                    profile = executable.parent.parent / "resources" / suffix
+                    if not profile.is_file():
+                        return guard, "", []
+                    config.extend(sorted(p for p in profile.parent.rglob("*") if p.is_file()))
+                project = _find_maya_project(scene)
+                if project is not None:
+                    config.append(project / "workspace.mel")
+            if (os.environ.get("OCIO") or scene.stat().st_size > 64 * 1024 * 1024
+                    or sum(p.stat().st_size for p in config) > 16 * 1024 * 1024):
+                return guard, "", []
+            renderer = executable.stat()
+            key = _sha256_canonical([
+                guard, _sha256_file(scene), _sha256_file(BLENDER_RUNNER if blender else MAYA_RUNNER),
+                str(executable), renderer.st_size, renderer.st_mtime_ns,
+                [(str(p), _sha256_file(p)) for p in config],
+                {name: os.environ.get(name, "") for name in (
+                    "MAYA_VP2_DEVICE_OVERRIDE", "HMB_MAYA_VP2_DEVICE_OVERRIDE", "MAYA_LOCATION",
+                    "MAYA_MODULE_PATH", "MAYA_PLUG_IN_PATH", "MAYA_SCRIPT_PATH", "BLENDER_SYSTEM_DATAFILES")},
+            ])
+            return guard, key, sorted(_scene_path_key(p) for p in paths)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # Cache metadata is optional. A missing or incomplete proof only
+            # removes the optimization, never a user's requested capture.
+            return guard, "", []
+
+    def _reusable_snapshot(
+        self, scene: Path, state: Dict[str, Any], role: str, key: str,
+    ) -> Optional[tuple[Path, Dict[str, Any]]]:
+        entry = getattr(self, "_hmb_snapshot_reuse", {}).get(role)
+        if not key or not entry or entry["key"] != key:
+            return None
+        if not any(row.get("snapshot_uid") == entry["uid"] and row.get("artifact_type") == role
+                   and row.get("sha256") == entry["sha256"] for row in state.get("snapshots", [])):
+            return None
+        try:
+            path = self._snapshot_cache_path(scene, entry["uid"])
+            if path.is_file() and not _is_reparse_or_symlink(path) and _sha256_file(path) == entry["sha256"]:
+                return path, entry
+        except OSError:
+            pass
+        return None
 
     def _snapshot_mode(
         self, scene_text: str, video_slot: int,
@@ -24813,29 +25150,63 @@ class HMBVideoPickerLibrary(DataNode):
         self._write_state(state)
         staged = []
         warnings = []
+        if blender_scene:
+            jobs = {role: self._blender_snapshot_job(
+                role, scene_path, state, frame, binding_slot, camera, fps, width, height) for role in roles}
+        else:
+            jobs = {role: self._maya_snapshot_job(
+                role=role, scene_path=scene_path, state=state, frame=frame, binding_slot=binding_slot,
+                job_folder=job_folder / role, mayabatch=mayabatch, context=context) for role in roles}
+        executable = _find_blender() if blender_scene else mayabatch
+        proof = self._snapshot_source_proof(scene_path, state, executable)
+        _, source_key, dependency_paths = proof
+        owner = (context.picker_shot_uuid, context.target_bound_shot_uuid, context.target_channel_uuid) if context else (
+            state.get("picker_scene_owner_uuid"), state.get("channel_uuid"))
+        keys = {role: _sha256_canonical([source_key, owner, role, _rebase_capture_payload(job, job_folder, "$SNAPSHOT")])
+                if source_key else "" for role, job in jobs.items()}
+        captures = {}
         for role in roles:
-            if blender_scene:
-                rendered, metadata = self._capture_blender_snapshot_role(
-                    role, scene_path, state, frame, binding_slot, camera, fps, width, height, context)
-            else:
-                rendered, metadata = self._capture_maya_snapshot_role(
-                    role=role, scene_path=scene_path, state=state, frame=frame,
-                    binding_slot=binding_slot, job_folder=job_folder / role,
-                    log_path=log_path, mayabatch=mayabatch, context=context)
+            cached = self._reusable_snapshot(scene_path, state, role, keys[role])
+            if cached is not None:
+                captures[role] = cached
+        pending = {role: job for role, job in jobs.items() if role not in captures}
+        if captures:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write("Verified Snapshot reuse: " + ", ".join(captures) + "\n")
+        reused_roles = list(captures)
+        if pending:
+            captures.update(self._run_blender_snapshot_jobs(pending, scene_path, context) if blender_scene else
+                            self._run_maya_snapshot_jobs(pending, scene_path, state, job_folder, log_path, mayabatch, context))
+        retained = dict(getattr(self, "_hmb_snapshot_reuse", {}))
+        for role in roles:
+            self._assert_operation_current(context, f"SNAPSHOT {role} staging")
+            rendered, metadata = captures[role]
             snapshot_uid = f"snapshot-{uuid.uuid4().hex}"
             target = self._snapshot_cache_path(scene_path, snapshot_uid)
             target.parent.mkdir(parents=True, exist_ok=True)
             partial = job_folder / f"{role}.partial.png"
             shutil.copy2(rendered, partial)
+            digest = _sha256_file(partial)
+            if role not in pending and metadata["sha256"] != digest:
+                raise _StaleOperationError("A cached Snapshot changed during staging. Retry SNAPSHOT.")
+            retained.pop(role, None)
+            if keys[role] and (role not in pending or (
+                    metadata.get("snapshot_self_contained") is True
+                    and isinstance(metadata.get("scene_dependency_paths"), list)
+                    and sorted(_scene_path_key(p) for p in metadata["scene_dependency_paths"]) == dependency_paths)):
+                retained[role] = {"key": keys[role], "uid": snapshot_uid, "sha256": digest,
+                                  "warnings": list(metadata.get("warnings", []))}
             staged.append((partial, target, {
                 "snapshot_uid": snapshot_uid, "snapshot_batch_uid": batch_uid,
                 "artifact_type": role, "video_uid": associated_video_uid,
                 "render_video_slot": PRIMARY_COLOR_VIDEO_SLOT, "video_slot": PRIMARY_COLOR_VIDEO_SLOT,
                 "frame": frame, "path": str(target).replace("\\", "/"),
-                "url": _external_media_url(target), "sha256": _sha256_file(partial),
+                "url": _external_media_url(target), "sha256": digest,
                 "created_at_ms": created_at_ms,
             }))
             warnings.extend(_clean(item) for item in metadata.get("warnings", []) if _clean(item))
+        if proof != self._snapshot_source_proof(scene_path, state, executable):
+            raise _StaleOperationError("Snapshot inputs changed during capture. Run READ and retry.")
         self._assert_operation_current(context, "SNAPSHOT batch atomic publish")
         published_paths = []
         def history_paths(snapshot_state):
@@ -24865,6 +25236,7 @@ class HMBVideoPickerLibrary(DataNode):
             completed = self._mark_operation_finished(completed)
             _append_activity_log(completed, "SUCCESS", completed["message"])
             self._write_state(completed)
+            self._hmb_snapshot_reuse = retained
         except Exception:
             for target in published_paths:
                 _safe_delete_snapshot_cache_file(scene_path, target)
@@ -24878,6 +25250,7 @@ class HMBVideoPickerLibrary(DataNode):
                 _diagnostic_exception("Snapshot history cache cleanup failed", exc)
         active = staged[-1][2]
         return {"mode": "blender_snapshot" if blender_scene else "snapshot", "snapshot_batch_uid": batch_uid,
+                "snapshot_reused_roles": reused_roles,
                 "snapshots": [dict(record) for _partial, _target, record in staged],
                 "snapshot_uid": active["snapshot_uid"], "video_uid": associated_video_uid,
                 "video_slot": PRIMARY_COLOR_VIDEO_SLOT, "frame": frame, "snapshot": active["path"]}
@@ -26802,7 +27175,19 @@ class HMBVideoPickerLibrary(DataNode):
             "progress_path": str(progress_path),
             **options,
         }
-        if operation != "scan":
+        if operation == "snapshot_batch":
+            for role, row in job["snapshot_jobs"].items():
+                folder = job_folder / role
+                row.update(
+                    operation="snapshot", scene_path=str(scene_path), progress_path=str(progress_path),
+                    result_path=str(folder / "result.json"), frames_folder=str(folder / "frames"),
+                    sidecar_path=str(folder / "render.hmb.json"), output_name="snapshot_" + role,
+                )
+                if role == "depth":
+                    row.update(depth_frames_folder=str(folder / "depth_frames"),
+                               depth_sidecar_path=str(folder / "depth.hmb.json"),
+                               depth_output_name="snapshot_depth", depth_profile=BLENDER_DEPTH_PROFILE)
+        elif operation != "scan":
             job.setdefault("frames_folder", str(job_folder / "frames"))
             job.setdefault("sidecar_path", str(job_folder / "render.hmb.json"))
             job.setdefault("output_name", f"blender_{operation}_{token}")
@@ -26862,6 +27247,8 @@ class HMBVideoPickerLibrary(DataNode):
             raise RuntimeError(f"Blender did not produce a {operation} result. See {log_path}")
         result = _read_json(result_path)
         if not result.get("ok") or return_code not in (0, None):
+            if operation == "snapshot_batch" and result.get("error_code") == "snapshot_isolation_unavailable":
+                return result, job, job_folder, log_path
             raise RuntimeError(
                 f"{_clean(result.get('error')) or f'Blender exited with code {return_code}.'} See {log_path}"
             )
@@ -27076,29 +27463,62 @@ class HMBVideoPickerLibrary(DataNode):
                 raise RuntimeError(f"Blender {prefix or 'color'} frame {index} is not the requested PNG size.")
         return pattern, sidecar, sidecar_path
 
-    def _capture_blender_snapshot_role(
+    def _blender_snapshot_job(
         self, role: str, scene_path: Path, state: Dict[str, Any], frame: float, binding_slot: int,
-        camera: str, fps: float, width: int, height: int, context: Optional[_OperationContext],
-    ) -> tuple[Path, Dict[str, Any]]:
+        camera: str, fps: float, width: int, height: int,
+    ) -> Dict[str, Any]:
         bindings = self._selected_slot_job_bindings(state, binding_slot) if role != "original" else []
         if bindings:
             _validate_blender_marker_bindings(bindings)
         marker_mode = role == "mask" or bool(bindings)
         depth = role == "depth"
-        result, job, _, _ = self._blender_execute_job(scene_path, "snapshot", {
+        return {
             "camera": camera, "width": width, "height": height,
             "start_frame": frame, "end_frame": frame, "fps": fps,
             "capture_pass": "depth" if depth else "color", "generate_depth_playblast": depth,
             "apply_marker_shaders": marker_mode, **_job_marker_catalog_fields(),
             "bindings": bindings, "video_slot": binding_slot,
             "hidden_paths": self._selected_slot_hidden_paths(state, binding_slot) if role != "original" else [],
-        }, context)
+        }
+
+    def _run_blender_snapshot_jobs(
+        self, jobs: Dict[str, Dict[str, Any]], scene_path: Path, context: Optional[_OperationContext],
+    ) -> Dict[str, tuple[Path, Dict[str, Any]]]:
+        if len(jobs) > 1:
+            result, batch, _, log = self._blender_execute_job(
+                scene_path, "snapshot_batch", {"snapshot_jobs": copy.deepcopy(jobs)}, context)
+            if result.get("error_code") == "snapshot_isolation_unavailable":
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write("Blender Snapshot isolation unavailable. Retrying all passes in separate workers.\n")
+                isolated = {}
+                for role, row in jobs.items():
+                    isolated.update(self._run_blender_snapshot_jobs({role: row}, scene_path, context))
+                return isolated
+            if result.get("snapshot_roles") != list(jobs) or result.get("isolation_verified") is not True:
+                raise RuntimeError("Blender did not verify the complete isolated Snapshot batch.")
+            return {
+                role: self._capture_blender_snapshot_role(role, scene_path, job, _read_json(Path(job["result_path"])))
+                for role, job in batch["snapshot_jobs"].items()
+            }
+        role, options = next(iter(jobs.items()))
+        result, job, _, _ = self._blender_execute_job(scene_path, "snapshot", options, context)
+        return {role: self._capture_blender_snapshot_role(role, scene_path, job, result)}
+
+    def _capture_blender_snapshot_role(
+        self, role: str, scene_path: Path, job: Dict[str, Any], result: Dict[str, Any],
+    ) -> tuple[Path, Dict[str, Any]]:
+        if not result.get("ok"):
+            raise RuntimeError("Blender Snapshot did not finish the requested " + role + " pass.")
+        frame = job["start_frame"]
         pattern, metadata, _ = self._blender_validate_sequence(
-            result, job, scene_path, prefix="depth" if depth else "", expected_frames=1,
-            expected_fps=fps, width=width, height=height, camera=camera, marker_mode=marker_mode)
+            result, job, scene_path, prefix="depth" if role == "depth" else "", expected_frames=1,
+            expected_fps=job["fps"], width=job["width"], height=job["height"],
+            camera=job["camera"], marker_mode=job["apply_marker_shaders"])
         if metadata.get("start_frame") != frame or metadata.get("end_frame") != frame:
             raise RuntimeError(f"Blender {role.title()} Snapshot does not match the requested frame {frame:g}.")
-        return pattern.with_name(pattern.name % 0), metadata
+        path = pattern.with_name(pattern.name % 0)
+        self._validate_snapshot_sample(job, metadata, path, "blender_frame")
+        return path, metadata
 
     def _blender_render_original_preview_mode(
         self, scene_text: str, context: Optional[_OperationContext] = None,

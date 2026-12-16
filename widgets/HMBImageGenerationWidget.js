@@ -158,6 +158,28 @@ function hmbNativeStockSafetyImplementation(element, props) {
       .hmb-image-generation-header[data-hmb-native-header=active] .hmb-image-generation-header__native-actions{display:flex;align-items:center;flex:0 0 auto}
       .hmb-image-generation-header__native-identity>div{min-width:0;max-width:100%}
       .hmb-image-generation-header__actions{display:flex;flex:none;align-items:center;gap:.25rem}
+      .hmb-image-generation-header:has([data-image-billing]:not([hidden])){container:hmb-image-billing / inline-size}
+      .hmb-image-generation-header [data-image-billing]{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr) 24px;gap:4px;align-items:center;pointer-events:auto;flex:0 1 265px;min-width:0;color-scheme:dark}
+      .hmb-image-generation-header [data-image-billing]:has(output:not([hidden])){flex-basis:202px}
+      .hmb-image-generation-header [data-image-billing][hidden],.hmb-image-generation-header [data-image-billing] [hidden]{display:none}
+      .hmb-image-generation-header [data-image-billing] :is(select,output){box-sizing:border-box;width:100%;min-width:0;padding:4px 5px;background:#5a3d65;border:1px solid #8b6395;border-radius:7px;color:#f1e9f5;font:500 12px/1.35 system-ui;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+      .hmb-image-generation-header [data-image-billing] select:not(:disabled){cursor:pointer}
+      .hmb-image-generation-header [data-image-billing] option{background:#151b2c;color:#edf1f9}
+      .hmb-image-generation-header [data-image-billing] output{grid-column:1 / 3;text-align:center}
+      .hmb-image-generation-header [data-image-billing] button{grid-column:3;display:grid;place-items:center;padding:0;border:1px solid #714e78;border-radius:6px;color:#f1e9f5;background:#34293e;width:24px;height:26px;cursor:pointer}
+      .hmb-image-generation-header [data-image-billing] :is(button,select):hover:not(:disabled){background:#6a4b75}
+      .hmb-image-generation-header [data-image-billing] :is(button,select):focus-visible{outline:2px solid #f4acd3}
+      .hmb-image-generation-header [data-image-billing] :disabled{opacity:.68;cursor:default}
+      .hmb-image-generation-header [data-image-billing] small{grid-column:1/-1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#ffcbad;font:11px/1.25 system-ui}
+      @container hmb-image-billing (width < 558px){
+        .hmb-image-generation-header__row:has([data-image-billing]:not([hidden])){gap:6px;padding-inline:8px}
+        .hmb-image-generation-header [data-image-billing]{flex-basis:146px;grid-template-columns:minmax(0,1fr) 24px;gap:2px 4px}
+        .hmb-image-generation-header [data-image-billing]:has(output:not([hidden])){flex-basis:171px}
+        .hmb-image-generation-header [data-image-billing] :is(select,output){grid-column:1;padding:2px 4px}
+        .hmb-image-generation-header [data-image-billing] button{grid-area:1/2/3/3}
+        .hmb-image-generation-header [data-image-billing] small{grid-column:1}
+        .hmb-image-generation-header [data-image-billing] select:not([hidden])~small{display:none}
+      }
       .hmb-image-generation-header [data-hmb-image-generate]{display:grid;place-items:center;flex:none;width:2rem;height:2rem;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:#e6edf7;cursor:pointer;pointer-events:auto}
       .hmb-image-generation-header [data-hmb-image-generate][hidden]{display:none}
       .hmb-image-generation-header [data-hmb-image-generate]:hover:not(:disabled){background:#ffffff16}
@@ -170,6 +192,15 @@ function hmbNativeStockSafetyImplementation(element, props) {
       <span class="hmb-image-generation-header__badge" aria-hidden="true">IG</span>
       <span class="hmb-image-generation-header__title">HMBImageGeneration</span>
       <div class="hmb-image-generation-header__native-identity" data-hmb-native-identity></div>
+      <div class="nodrag nopan nowheel" data-image-billing role="group" aria-label="이미지 정산" hidden>
+        <output data-image-billing-linked hidden></output>
+        <select data-image-billing-project aria-label="프로젝트" disabled></select>
+        <select data-image-billing-episode aria-label="에피소드" disabled></select>
+        <button type="button" data-image-billing-refresh title="정산 정보 새로고침" aria-label="정산 정보 새로고침" disabled>
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+        </button>
+        <small role="status" hidden></small>
+      </div>
       <div class="hmb-image-generation-header__actions">
         <div class="hmb-image-generation-header__native-actions nodrag" data-hmb-native-actions></div>
         <button type="button" class="nodrag" data-hmb-image-generate aria-label="이미지 생성" title="이미지 생성" hidden>
@@ -183,6 +214,7 @@ function hmbNativeStockSafetyImplementation(element, props) {
   const generate = header.querySelector("[data-hmb-image-generate]");
   const win = element.ownerDocument.defaultView;
   let node = null;
+  const billing = imageBillingControls(header, () => node?.[imageGenerationControl]);
   const nativeGenerate = () => {
     const row = node?.querySelector(generateParameter);
     return row?.closest(".react-flow__node") === node ? row.querySelector("button") : null;
@@ -218,11 +250,12 @@ function hmbNativeStockSafetyImplementation(element, props) {
     }
     const original = nativeGenerate();
     const controller = node?.[imageGenerationControl];
+    billing(controller);
     const hidden = !original && !controller?.managed;
     if (generate.hidden !== hidden) generate.hidden = hidden;
     const disabled = hidden || Boolean(original?.disabled) || controller?.disabled === true || awaitingGallery(controller);
     if (generate.disabled !== disabled) generate.disabled = disabled;
-    const title = controller?.full ? `동시 생성은 최대 ${controller.limit}개입니다.` : "이미지 생성";
+    const title = controller?.full ? `동시 생성은 최대 ${controller.limit}개입니다.` : controller?.billingNotice || "이미지 생성";
     if (generate.title !== title) generate.title = title;
   }
   generate.addEventListener("click", event => {
@@ -247,6 +280,7 @@ function hmbNativeStockSafetyImplementation(element, props) {
       state.active = false;
       generationState?.disconnect();
       node?.removeEventListener(imageGenerationCapacityEvent, syncGenerate);
+      node = null;
       nativeHeader.cleanup();
       if (header.parentNode === element) header.remove();
       if (mountedHeaders.get(element) === state) {
@@ -262,6 +296,69 @@ function hmbNativeStockSafetyImplementation(element, props) {
 
 const mountedGalleries = new WeakMap();
 const imageJobLabels = {generating: "생성 중…", failed: "생성 실패", interrupted: "생성 중단"};
+
+function imageBillingControls(header, current) {
+  const root = header.querySelector("[data-image-billing]");
+  const project = root.querySelector("[data-image-billing-project]");
+  const episode = root.querySelector("[data-image-billing-episode]");
+  const linked = root.querySelector("output");
+  const refresh = root.querySelector("button");
+  const status = root.querySelector("small");
+  let previous = "";
+  function options(select, rows, value) {
+    const key = JSON.stringify(rows);
+    if (select._billingOptions !== key) {
+      select.replaceChildren(...rows.map(([id, label]) => {
+        const item = header.ownerDocument.createElement("option");
+        item.value = id;
+        item.textContent = label;
+        return item;
+      }));
+      select._billingOptions = key;
+    }
+    select.value = value;
+  }
+  root.addEventListener("keydown", event => event.stopPropagation());
+  project.addEventListener("change", () => current()?.setBilling(project.value, ""));
+  episode.addEventListener("change", () => current()?.setBilling(project.value, episode.value));
+  refresh.addEventListener("click", () => current()?.refreshBilling());
+  return controller => {
+    const data = controller?.billing;
+    const key = data ? JSON.stringify([data, controller.billingBusy, controller.billingNotice]) : "";
+    if (previous === key) return;
+    previous = key;
+    root.hidden = !data;
+    if (!data) {
+      project.disabled = episode.disabled = refresh.disabled = true;
+      return;
+    }
+    const auto = data.mode === "auto";
+    const projects = Array.isArray(data.projects) ? data.projects : [];
+    const selected = projects.find(row => row.project_id === data.project_id);
+    const projectName = data.project_name || selected?.name || data.project_id;
+    const notice = controller.billingNotice;
+    linked.hidden = !auto;
+    project.hidden = episode.hidden = auto;
+    refresh.disabled = controller.billingBusy;
+    status.hidden = !notice || !auto && !data.message && !controller.billingBusy && !controller.billingFailed;
+    status.textContent = notice && data.ready !== true && !/[가-힣]/.test(notice)
+      ? "정산할 프로젝트와 에피소드를 확인하세요." : notice;
+    root.title = notice || (auto ? "이미지 어셋과 연동된 정산 대상" : "이미지 정산 대상");
+    if (auto) {
+      project.disabled = episode.disabled = true;
+      linked.textContent = [projectName, data.episode].filter(Boolean).join(" · ") || "정산 정보 확인";
+      linked.title = "이미지 어셋 연동 · " + linked.textContent;
+      return;
+    }
+    const choices = projects.map(row => [row.project_id, row.name || row.project_id]);
+    if (!selected && data.project_id && data.project_locked) choices.push([data.project_id, projectName]);
+    const episodes = Array.isArray(selected?.episodes) ? selected.episodes : [];
+    options(project, [["", "프로젝트 선택"], ...choices], data.project_id || "");
+    options(episode, [["", "에피소드 선택"], ...episodes.map(code => [code, code])], data.episode || "");
+    project.disabled = controller.billingBusy || data.project_locked === true || !choices.length;
+    episode.disabled = controller.billingBusy || !episodes.length;
+  };
+}
 
 function galleryImageURL(value) {
   if (typeof value !== "string" || !value) return "";
@@ -285,7 +382,7 @@ function hmbBindImageGalleryDrag(element, send) {
     active = null;
   }
 
-  function begin(event, id) {
+  function begin(event, id, image) {
     end();
     const canvas = element.closest(".react-flow");
     if (!canvas || !event.dataTransfer || event.target?.closest?.(".hmb-image-generation-gallery__tile-button")) {
@@ -295,19 +392,24 @@ function hmbBindImageGalleryDrag(element, send) {
     event.dataTransfer.setData(mime, id);
     event.dataTransfer.effectAllowed = "copy";
     event.stopPropagation();
-    active = {canvas, id};
+    win.__hmbImageDragPreview?.(event, image);
+    active = {canvas, id, image};
     canvas.addEventListener("dragover", onDragOver, true);
     canvas.addEventListener("drop", onDrop, true);
     return true;
   }
 
-  function canvasDrop(event) {
+  function dropPane(event) {
     if (!active || !element.isConnected || element.closest(".react-flow") !== active.canvas) return null;
     const target = event.target;
     const pane = target?.closest?.(".react-flow__pane");
     if (pane?.closest(".react-flow") !== active.canvas || target.closest(".react-flow__node,[data-hmb-color-lut-widget]")) return null;
     if (!Array.from(event.dataTransfer?.types || []).includes(mime)) return null;
-    const viewport = pane.querySelector(".react-flow__viewport");
+    return pane;
+  }
+
+  function canvasDrop(event) {
+    const viewport = dropPane(event)?.querySelector(".react-flow__viewport");
     if (!viewport) return null;
     const transform = win.getComputedStyle(viewport).transform;
     const matrix = new win.DOMMatrixReadOnly(transform === "none" ? undefined : transform);
@@ -319,7 +421,7 @@ function hmbBindImageGalleryDrag(element, send) {
   }
 
   function onDragOver(event) {
-    if (!canvasDrop(event)) return;
+    if (!dropPane(event)) return;
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
@@ -330,9 +432,9 @@ function hmbBindImageGalleryDrag(element, send) {
     if (!position || event.dataTransfer.getData(mime) !== active.id) return;
     event.preventDefault();
     event.stopPropagation();
-    const {canvas, id: imageId} = active;
+    const {canvas, id: imageId, image} = active;
     end();
-    send({schema: "hmb-image-gallery-action-v1", action: "load", image_id: imageId, ...position}, canvas);
+    send({schema: "hmb-image-gallery-action-v1", action: "load", image_id: imageId, ...position}, canvas, image);
   }
 
   return {begin, end, cleanup: end};
@@ -499,8 +601,31 @@ function mountImageGenerationGallery(element, props) {
   let ownerNode = null;
   let lastCapacity = "";
   const win = doc.defaultView;
+  let billingPending = null;
+  let billingFailed = "";
+  let billingChecked = false;
 
   const generation = {
+    get billing() { return snapshot?.billing; },
+    get billingFailed() { return Boolean(billingFailed); },
+    get billingBusy() {
+      return Boolean(billingPending || this.billing?.loading || currentProps?.disabled || currentProps?.locked
+        || typeof currentProps?.onChange !== "function");
+    },
+    get billingNotice() {
+      const data = this.billing;
+      if (!data) return "";
+      if (billingPending || data.loading) return "정산 정보를 확인하고 있습니다.";
+      if (billingFailed) return billingFailed;
+      if (data.ready === true && data.project_id && data.episode && runtimeId) return "";
+      return data.message || "정산할 프로젝트와 에피소드를 선택하세요.";
+    },
+    setBilling(project_id, episode) {
+      if (this.billing?.mode !== "manual" || !runtimeId
+          || this.billing.project_locked && project_id !== this.billing.project_id) return;
+      requestBilling("billing", {project_id, episode});
+    },
+    refreshBilling() { requestBilling("billing_refresh"); },
     get limit() {
       const limit = snapshot?.generation_limit;
       return Number.isInteger(limit) && limit > 0 ? Math.min(limit, 5) : 0;
@@ -515,7 +640,7 @@ function mountImageGenerationGallery(element, props) {
       return confirmed + pending >= this.limit;
     },
     get disabled() {
-      return !snapshot || this.managed && (this.full || currentProps?.disabled === true
+      return !snapshot || Boolean(this.billingNotice) || this.managed && (this.full || currentProps?.disabled === true
         || currentProps?.locked === true || typeof currentProps?.onChange !== "function");
     },
     start: startGeneration,
@@ -541,10 +666,48 @@ function mountImageGenerationGallery(element, props) {
       ownerNode = node;
       if (node) node[imageGenerationControl] = generation;
     }
-    const capacity = `${generation.limit}:${generation.full}:${generation.disabled}`;
+    const capacity = JSON.stringify([generation.limit, generation.full, generation.disabled,
+      generation.billing, generation.billingBusy, generation.billingNotice]);
     if (capacity !== lastCapacity) {
       lastCapacity = capacity;
       notifyCapacity(ownerNode);
+    }
+  }
+
+  function billingIdentity() {
+    return generation.billing ? {gallery_runtime_id: runtimeId, billing_revision: generation.billing.revision} : {};
+  }
+
+  function clearBillingPending() {
+    if (billingPending) win.clearTimeout(billingPending.timer);
+    billingPending = null;
+  }
+
+  function requestBilling(action, fields = {}) {
+    if (!active || !generation.billing || generation.billingBusy) return;
+    const request = {action};
+    const fail = () => {
+      if (!active || billingPending !== request) return;
+      clearBillingPending();
+      billingFailed = "정산 정보를 새로고침하세요.";
+      syncGeneration();
+    };
+    billingFailed = "";
+    request.timer = win.setTimeout(fail, imageGenerationAcknowledgementMs);
+    billingPending = request;
+    syncGeneration();
+    try {
+      const result = sendGalleryCommand({schema: "hmb-image-gallery-action-v1", action, ...billingIdentity(), ...fields});
+      Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
+    } catch { fail(); }
+  }
+
+  function checkBilling() {
+    const data = generation.billing;
+    if (!active || !data || billingChecked || generation.billingBusy) return;
+    billingChecked = true;
+    if (!runtimeId || (data.mode === "manual" ? !data.projects?.length : !data.ready)) {
+      generation.refreshBilling();
     }
   }
 
@@ -571,7 +734,8 @@ function mountImageGenerationGallery(element, props) {
     paintLocalJobs();
     const fail = () => failLocalJob(id, "failed", "이미지 생성 요청을 보내지 못했습니다.");
     try {
-      const result = sendGalleryCommand({schema: "hmb-image-gallery-action-v1", action: "generate", job_id: id});
+      const result = sendGalleryCommand({schema: "hmb-image-gallery-action-v1", action: "generate", job_id: id,
+        ...billingIdentity()});
       Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
     } catch { fail(); }
   }
@@ -580,7 +744,7 @@ function mountImageGenerationGallery(element, props) {
     return currentProps.onChange(JSON.stringify(payload));
   }
 
-  function sendAction(payload, canvas) {
+  function sendAction(payload, canvas, image) {
     const action = ++latestAction;
     let dropSelection;
     const fail = () => {
@@ -594,7 +758,7 @@ function mountImageGenerationGallery(element, props) {
     viewerStatus.textContent = "";
     try {
       if (typeof currentProps?.onChange !== "function") return fail();
-      if (canvas) dropSelection = win?.__hmbBeginImageCanvasDrop?.(canvas);
+      if (canvas) dropSelection = win?.__hmbBeginImageCanvasDrop?.(canvas, {x:payload.x, y:payload.y, image});
       const result = sendGalleryCommand({...payload, drop_selection: dropSelection});
       Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
     } catch { fail(); }
@@ -768,7 +932,7 @@ function mountImageGenerationGallery(element, props) {
       media.appendChild(image);
       let dragged = false;
       tile.addEventListener("pointerdown", () => { dragged = false; });
-      tile.addEventListener("dragstart", event => { dragged = drag.begin(event, entry.id); });
+      tile.addEventListener("dragstart", event => { dragged = drag.begin(event, entry.id, image); });
       tile.addEventListener("dragend", drag.end);
       media.addEventListener("click", event => {
         event.stopPropagation();
@@ -825,7 +989,9 @@ function mountImageGenerationGallery(element, props) {
       }
       if (record.card.dataset.state !== state) record.card.dataset.state = state;
       if (record.label.textContent !== imageJobLabels[state]) record.label.textContent = imageJobLabels[state];
-      if (record.details.textContent !== message) record.details.textContent = message;
+      const shown = state !== "generating" && message && !/[가-힣]/.test(message)
+        ? "다시 생성하기 전에 기존 작업 상태를 확인하세요." : message;
+      if (record.details.textContent !== shown) record.details.textContent = shown;
       record.details.hidden = !message;
       record.card.title = message;
       if (record.card !== cursor) rail.insertBefore(record.card, cursor);
@@ -859,6 +1025,7 @@ function mountImageGenerationGallery(element, props) {
     if (data?.kind !== "gallery" || !Array.isArray(data.images)) {
       currentProps = nextProps;
       syncGeneration();
+      if (!billingChecked && generation.billing) win.queueMicrotask(checkBilling);
       return;
     }
     const nextRuntime = typeof data.gallery_runtime_id === "string" ? data.gallery_runtime_id : "";
@@ -869,8 +1036,22 @@ function mountImageGenerationGallery(element, props) {
       if (runtimeId) {
         retiredRuntimes.add(runtimeId);
         for (const id of localJobs.keys()) clearLocalJob(id);
+        billingChecked = false;
       }
       runtimeId = nextRuntime;
+    }
+    const previous = snapshot?.billing;
+    const billingChanged = previous && data.billing && (previous.mode !== data.billing.mode
+      || Boolean(previous.project_locked) !== Boolean(data.billing.project_locked)
+      || data.billing.project_locked && previous.project_id !== data.billing.project_id);
+    if (billingChanged) billingChecked = false;
+    // An unrelated gallery update (for example a previous image finishing)
+    // must not re-enable Generate against a still-unconfirmed selection.
+    if (billingChanged || data.billing?.revision !== previous?.revision
+        || nextRuntime !== snapshot?.gallery_runtime_id
+        || (billingPending?.action === "billing_refresh" && data.gallery_revision > snapshot?.gallery_revision)) {
+      clearBillingPending();
+      billingFailed = "";
     }
     currentProps = nextProps;
     lastValue = nextProps.value;
@@ -921,6 +1102,7 @@ function mountImageGenerationGallery(element, props) {
     else if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
     updateEmpty();
     syncGeneration();
+    if (!billingChecked && generation.billing) win.queueMicrotask(checkBilling);
     count.textContent = `${retained.size}장`;
   }
   const handle = {
@@ -929,6 +1111,7 @@ function mountImageGenerationGallery(element, props) {
       if (!active) return;
       active = false;
       detachGeneration();
+      clearBillingPending();
       for (const id of localJobs.keys()) clearLocalJob(id);
       drag.cleanup();
       if (viewer.open) viewer.close();

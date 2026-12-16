@@ -10,8 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve(strict=True)
+sys.path.insert(0, str(ROOT))
 import HMBVideoPickerLibrary as picker
+assert Path(picker.__file__).resolve().parent == ROOT
 
 
 def auto_sources(root: Path) -> None:
@@ -40,7 +42,27 @@ def auto_sources(root: Path) -> None:
         path.parent.mkdir()
         path.write_bytes(b"synthetic")
     latest = source / "20261212" / (name + ".mb")
-    assert choose(source, name) == latest.as_posix()
+    older = [source / f"202611{day:02d}" for day in range(1, 31)]
+    for folder in older:
+        folder.mkdir()
+        (folder / (name + ".ma")).write_bytes(b"synthetic")
+    with patch.object(picker.os, "scandir", wraps=os.scandir) as scan:
+        assert choose(source, name) == latest.as_posix()
+        assert [call.args[0] for call in scan.call_args_list] == [source, source / "20261213", latest.parent]
+    # Manual Browse still offers every valid date, Blender original and root file.
+    assert len(picker._picker_shot_scene_matches(source)) == len(older) + 4
+    latest.write_bytes(b"")
+    assert choose(source, name) == ""
+    latest.write_bytes(b"synthetic")
+    real_scan = os.scandir
+
+    def denied(folder):
+        if folder == latest.parent:
+            raise PermissionError()
+        return real_scan(folder)
+
+    with patch.object(picker.os, "scandir", side_effect=denied):
+        assert choose(source, name) == ""
     latest.with_suffix(".ma").write_bytes(b"synthetic")
     assert choose(source, name) == ""  # No silent fallback to an older version.
 

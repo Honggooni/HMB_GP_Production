@@ -1,4 +1,4 @@
-"""Local, Task-ID-linked production evidence. Never submits or edits policy."""
+"""Task-linked evidence and explicit gallery review requests. Never starts generation."""
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +7,7 @@ import math
 import os
 import re
 import threading
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -379,6 +380,347 @@ def _read(path: Path) -> dict[str, Any] | None:
         return value if isinstance(value, dict) else None
     except (OSError, ValueError):
         return None
+
+
+class GalleryReportError(ValueError):
+    """Only fixed user-facing messages, never raw response text or credentials."""
+
+
+_CUT_SCHEMA = "hmb-review-cut-workflow-v1"
+_CUT_KEY = re.compile(r"e[0-9]{3}s[0-9]{3}c[0-9]{3}")
+_REPORT_PLANS: dict[str, str] = {}
+_UNKNOWN_REPORT = "로동보고 접수 여부가 미확정입니다. 다시 누르면 기존 요청의 결과만 조회합니다."
+_INVALID_PREVIEW = "로동보고 대상을 확인하지 못했습니다. 웹에서 원본 영상과 컷 연결을 확인하세요."
+_REPORT_CONFIRMED = "로동보고가 접수되었습니다. 담당 팀장·관리자의 컨펌을 기다리고 있습니다."
+
+
+@contextmanager
+def _report_session(bridge, task_id, project_id):
+    """Bind all requests to one verified login, with a per-Task cross-process lock."""
+    if not isinstance(task_id, str) or not _public_id(task_id) or not isinstance(project_id, str) or not project_id:
+        raise GalleryReportError(_INVALID_PREVIEW)
+    try:
+        project = resolve_project(project_id, default_legacy=False)
+    except ValueError:
+        raise GalleryReportError(_INVALID_PREVIEW) from None
+    if project["project_id"] != project_id:
+        raise GalleryReportError(_INVALID_PREVIEW)
+    origin = normalize_broker_base_url(bridge.server_url)
+    route = bridge._review_task_path(task_id) + "/cut-workflow/"
+    me = bridge._request_json("GET", "/api/me", payload=None, timeout=8)
+    actor = me.get("id")
+    with bridge._reference_principal_scope(me) as principal:
+        auth = bridge._reference_auth_digest
+        if (not principal or not auth or me.get("_http_status") != 200
+                or type(actor) is not int or actor < 1 or me.get("enabled") != 1
+                or me.get("approval_status") != "approved"):
+            raise GalleryReportError("로동보고를 요청할 계정을 확인하세요.")
+
+    def request(action, payload=None):
+        if bridge.server_url != origin:
+            raise GalleryReportError(_INVALID_PREVIEW)
+        return bridge._request_json("GET" if payload is None else "POST", route + action,
+                                    payload=payload, timeout=20, expected_auth_digest=auth)
+
+    scope = _digest([origin, principal, project_id, task_id])
+    path = review_root() / "gallery-reports" / (scope + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as handle:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise GalleryReportError("이 영상의 로동보고를 이미 확인 중입니다.") from None
+        yield path, request, actor, project
+
+
+def _cut_response(data, task_id):
+    return isinstance(data, dict) and data.get("schema") == _CUT_SCHEMA and data.get("task_id") == task_id
+
+
+def _report_owner(identity, actor, project):
+    return (isinstance(identity, dict) and type(identity.get("owner_user_id")) is int
+            and identity["owner_user_id"] == actor and identity.get("project_id") == project["project_id"]
+            and identity.get("project_name") == project["project_name"])
+
+
+def _report_notice(notice, task_id, actor, keys):
+    return (isinstance(notice, dict) and notice.get("kind") == "submit"
+            and type(notice.get("owner_user_id")) is int and notice["owner_user_id"] == actor
+            and notice.get("task_id") == task_id and notice.get("cut_keys") == keys
+            and notice.get("prior_task_ids") == [] and notice.get("continuation_task_ids", []) == []
+            and not notice.get("binding_addition") and not notice.get("reason"))
+
+
+def _report_changes_other_work(data):
+    return (data.get("owner_replacements", {}) != {} or data.get("related_work_resets", {}) != {}
+            or data.get("omitted_cut_keys", []) != [] or any(data.get(field) for field in (
+                "binding_addition", "reviewer_correction", "approval_auto_report", "reviewer_transition_keys",
+                "approval_retained_keys", "repair_report_token", "replacement_operation_id")))
+
+
+def _report_receipt(response, result, task_id, marker, actor, project):
+    keys = marker["cut_keys"]
+    if (not _cut_response(response, task_id) or response.get("_http_status") != 200
+            or not _cut_response(result, task_id) or result.get("applied") is not True
+            or result.get("action") != "submit" or result.get("affected_task_ids") != [task_id]
+            or result.get("request_id") != marker["request_id"] or result.get("operation_id") != marker["request_id"]
+            or result.get("cut_keys") != keys or result.get("confirmation_state") != "pending"
+            or _report_changes_other_work(result)):
+        return False
+    if result is not response and ("result" in result or "receipt_lookup" in response):
+        if result.get("result") != {k: v for k, v in result.items() if k != "result"}:
+            return False
+    # Older servers supply the full, authorized workflow alongside the operation.
+    workflow = response.get("cut_workflow")
+    if "cgt_representative" not in marker and "receipt_lookup" not in response and (
+            result is not response or isinstance(workflow, dict) and "identity" in workflow):
+        return _cut_response(workflow, task_id) and _report_owner(workflow.get("identity"), actor, project)
+
+    # Current servers return the immutable cut snapshot, without a fresh identity.
+    # Bind it to the scoped preview via its actor, operation, cuts and versions.
+    if result is not response and (response.get("receipt_lookup") is not True or "cut_workflow" in response):
+        return False
+    snapshot = result.get("cut_workflow")
+    notice = result.get("notification_preview")
+    versions = result.get("state_versions")
+    delivery = result.get("self_delivery_read")
+    if (not isinstance(snapshot, dict) or any(k in snapshot for k in ("identity", "task_id", "schema"))
+            or snapshot.get("confirmation_state") != "pending" or snapshot.get("self_revision") is not False
+            or snapshot.get("reason") != "" or result.get("omitted_cut_keys") != []
+            or not _report_notice(notice, task_id, actor, keys) or snapshot.get("notification_preview") != notice
+            or not isinstance(delivery, dict) or delivery.get("operation_id") != marker["request_id"]
+            or type(delivery.get("actor_user_id")) is not int or delivery["actor_user_id"] != actor
+            or not isinstance(versions, dict) or set(versions) != set(keys)):
+        return False
+    cuts = snapshot.get("cuts")
+    if not isinstance(cuts, list) or len(cuts) != len(keys):
+        return False
+    seen = set()
+    for cut in cuts:
+        if not isinstance(cut, dict) or cut.get("key") not in keys:
+            return False
+        key = cut["key"]
+        if (key in seen or cut.get("task_id") != task_id or cut.get("cut_key") != key
+                or cut.get("state") != "pending" or cut.get("self_revision") != 0
+                or type(versions[key]) is not int or versions[key] < 1
+                or type(cut.get("version")) is not int or cut["version"] != versions[key]):
+            return False
+        seen.add(key)
+    representative = marker.get("cgt_representative")
+    cgt_fields = ("cgt_delivery_required", "cgt_project", "cgt_representative")
+    if not representative:
+        return not any(k in result for k in (*cgt_fields, "cgt_action_progress"))
+    if representative != cuts[0]["key"]:
+        return False
+    if any(k in result for k in cgt_fields):
+        return (result.get("cgt_delivery_required") is True and result.get("cgt_project") == project["project_id"]
+                and result.get("cgt_representative") == representative)
+    # Earlier CGT receipts have progress but none of the three binding fields.
+    progress = result.get("cgt_action_progress")
+    return isinstance(progress, dict) and progress.get("state") in ("processing", "blocked", "unknown", "succeeded")
+
+
+def _reconcile_report(path, request, task_id, actor, project):
+    """An interrupted apply is a read-only operation even after restarting the engine."""
+    try:
+        marker = _read(path)
+        if (not marker or marker.get("scope") != path.stem
+                or not re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", marker["request_id"])
+                or not isinstance(marker["cut_keys"], list) or not 1 <= len(marker["cut_keys"]) <= 5
+                or not all(_CUT_KEY.fullmatch(key) for key in marker["cut_keys"])
+                or marker["cut_keys"] != sorted(set(marker["cut_keys"]))
+                or marker.get("cgt_representative") not in [None, *marker["cut_keys"]]):
+            raise ValueError()
+        status = request("status?request_id=" + marker["request_id"])
+        if _report_receipt(status, status.get("operation"), task_id, marker, actor, project):
+            path.unlink()
+            return "이전 로동보고의 접수를 확인했습니다. 새 요청은 보내지 않았습니다."
+    except Exception:
+        pass
+    raise GalleryReportError(_UNKNOWN_REPORT)
+
+
+def _report_clean_binding(data):
+    reset = data.get("confirmation_reset", {"active": False})
+    return (data.get("binding_required") is False and data.get("binding_review_required", False) is False
+            and isinstance(reset, dict) and reset.get("active") is False)
+
+
+def _report_direct_preview(state, request, actor, project, task_id):
+    """A CGT star returns capabilities, not an action. Request only the owner's submit preview."""
+    if (not _cut_response(state, task_id) or state.get("direct_cgt_actions") is not True
+            or state.get("can_submit") is not True or state.get("submit_resolution_block") is not None
+            or state.get("legacy_task_actions") != [] or not _report_clean_binding(state)
+            or state.get("self_revision") is not False or state.get("confirmation_state") != ""
+            or not _report_owner(state.get("identity"), actor, project)):
+        raise GalleryReportError("새 로동보고 권한과 영상의 컷 연결·현재 상태를 웹에서 확인하세요.")
+    return _report_fresh_submit(state, request, task_id, direct=True)
+
+
+def _report_fresh_submit(state, request, task_id, *, direct):
+    """Obtain a submit-only token for the exact unchanged, unreported cuts."""
+    cuts = state.get("cuts")
+    if (not isinstance(cuts, list) or not 1 <= len(cuts) <= 5
+            or any(not isinstance(c, dict) or c.get("state") not in ("", "withdrawn") or c.get("self_revision")
+                   or type(c.get("version")) is not int or c["version"] < 0
+                   or not isinstance(c.get("key"), str) or not _CUT_KEY.fullmatch(c["key"])
+                   or (not direct and c.get("selected") is not True)
+                   or c.get("pending_count") != 0 or c.get("pending_tasks") != [] for c in cuts)):
+        raise GalleryReportError("기존 보고와 겹치거나 상태를 확인할 수 없는 컷이 있습니다. 웹에서 확인하세요.")
+    plan = request("preview", {"action": "submit"})
+    if (not _cut_response(plan, task_id) or plan.get("_http_status") != 200
+            or plan.get("action") != "submit" or plan.get("direct_cgt_action") is not direct
+            or plan.get("identity") != state["identity"]
+            or (not direct and plan.get("check_token") == state.get("check_token"))
+            or not isinstance(plan.get("cuts"), list) or len(plan["cuts"]) != len(cuts)
+            or any(not isinstance(row, dict) or type(row.get("version")) is not int
+                   or any(row.get(k) != before.get(k) for k in ("key", "state", "version"))
+                   for row, before in zip(plan["cuts"], cuts))):
+        raise GalleryReportError(_INVALID_PREVIEW)
+    return plan
+
+
+def _report_preview_details(data, actor, project, task_id, request):
+    if not _cut_response(data, task_id) or data.get("_http_status") != 200:
+        raise GalleryReportError(_INVALID_PREVIEW)
+    direct = "cut_workflow" in data
+    if direct and "preview" in data:
+        raise GalleryReportError(_INVALID_PREVIEW)
+    plan = _report_direct_preview(data["cut_workflow"], request, actor, project, task_id) if direct else data.get("preview")
+    if not _cut_response(plan, task_id):
+        raise GalleryReportError(_INVALID_PREVIEW)
+    identity = plan.get("identity")
+    if not _report_owner(identity, actor, project):
+        raise GalleryReportError("현재 계정과 프로젝트의 본인 영상만 로동보고할 수 있습니다.")
+    action = plan.get("action")
+    if action == "self_complete" and plan.get("phase") == "submit":
+        # A lead's star defaults to self-completion. Never reuse its token,
+        # request body or approval privileges for a gallery report.
+        if (direct or plan.get("direct_cgt_action") is not False or not _report_clean_binding(plan)
+                or plan.get("can_apply") is not True or plan.get("blockers") != []
+                or plan.get("self_revision") is not False or plan.get("requires_reason") is not False
+                or plan.get("prior_approvals") != [] or _report_changes_other_work(plan)):
+            raise GalleryReportError("기존 보고와 컷 상태를 웹에서 확인하세요. 본인 직접 완료는 진행하지 않았습니다.")
+        plan = _report_fresh_submit(plan, request, task_id, direct=False)
+    elif action == "self_complete" and plan.get("phase") == "approve":
+        raise GalleryReportError("이미 컨펌 대기 중인 영상입니다. 웹에서 기존 보고를 확인하세요.")
+    elif action in ("approve", "withdraw", "unapprove"):
+        raise GalleryReportError("기존 컨펌 상태를 웹에서 확인하세요. 승인·철회는 여기서 처리하지 않습니다.")
+    elif action != "submit":
+        raise GalleryReportError(_INVALID_PREVIEW)
+    if not _report_clean_binding(plan) or plan.get("direct_cgt_action", False) is not direct:
+        raise GalleryReportError(_INVALID_PREVIEW)
+    modern = "direct_cgt_action" in plan
+    if (_report_changes_other_work(plan) or modern and (
+            plan.get("owner_replacements") != {} or plan.get("related_work_resets") != {})):
+        raise GalleryReportError("기존 로동보고를 대체하거나 다른 컷에 영향을 줄 수 있습니다. 웹에서 확인하세요.")
+    if plan.get("requires_reason") is not False or plan.get("self_revision") is not False or plan.get("prior_approvals") != []:
+        raise GalleryReportError("기존 컨펌 또는 자체수정 이력이 있습니다. 웹에서 대상과 사유를 확인하세요.")
+    if plan.get("can_apply") is not True or plan.get("blockers") != []:
+        raise GalleryReportError("현재 요청할 수 없습니다. 웹에서 컷별 대기 수와 담당자 권한을 확인하세요.")
+    cuts = plan.get("cuts")
+    if not isinstance(cuts, list) or not 1 <= len(cuts) <= 5:
+        raise GalleryReportError(_INVALID_PREVIEW)
+    rows = []
+    keys = []
+    for cut in cuts:
+        if not isinstance(cut, dict):
+            raise GalleryReportError(_INVALID_PREVIEW)
+        key, count, pending = cut.get("key"), cut.get("pending_count"), cut.get("pending_tasks")
+        if (not isinstance(key, str) or not _CUT_KEY.fullmatch(key) or key in keys
+                or key[:4] != identity.get("episode") or cut.get("selected") is not True
+                or cut.get("state") not in ("", "withdrawn", "revision_requested") or cut.get("self_revision")
+                or type(count) is not int or not 0 <= count < (1 if modern else 2)
+                or not isinstance(pending, list) or len(pending) != count
+                or any(not isinstance(item, dict) or not isinstance(item.get("task_id"), str)
+                       or not _public_id(item["task_id"]) or item["task_id"] == task_id for item in pending)):
+            raise GalleryReportError(_INVALID_PREVIEW)
+        keys.append(key)
+        rows.append(f"{key}  ·  내 대기 {count}건 → {count + 1}건")
+    keys.sort()
+    body = {"action": "submit", "cut_keys": keys, "prior_task_ids": []}
+    notice = plan.get("notification_preview")
+    token = plan.get("check_token")
+    bound = identity.get("cuts")
+    if (plan.get("request_payload") != body or not isinstance(token, str) or not _HASH.fullmatch(token)
+            or not isinstance(bound, list) or len(bound) != len(keys)
+            or not all(isinstance(c, dict) and c.get("key") in keys for c in bound)
+            or sorted(c["key"] for c in bound) != keys
+            or not _report_notice(notice, task_id, actor, keys)):
+        raise GalleryReportError(_INVALID_PREVIEW)
+    warnings = {"other_owner_confirmed": "다른 제작자의 컨펌완료 컷과 겹칩니다. 기존 컨펌은 유지됩니다.",
+                "other_split_cut": "같은 샷의 다른 분리컷이 있습니다. 대기 수는 각각 계산합니다."}
+    if direct:
+        warnings["cgt_delivery_waiting"] = "기존 CGT 처리 결과가 확인되면 새 영상이 전송됩니다."
+    if not isinstance(plan.get("warnings"), list) or len(plan["warnings"]) > len(warnings):
+        raise GalleryReportError(_INVALID_PREVIEW)
+    for warning in plan["warnings"]:
+        if not isinstance(warning, dict) or warning.get("code") not in warnings:
+            raise GalleryReportError(_INVALID_PREVIEW)
+        rows.append(warnings[warning["code"]])
+    if modern:
+        # Local metadata only. The representative is the first bound cut, not the first sorted key.
+        body["_cgt_representative"] = bound[0]["key"] if direct else None
+    title = "다음 컷의 로동보고와 CGT 전송을 요청합니다." if direct else "담당 팀장과 관리자에게 다음 컷의 컨펌을 요청합니다."
+    message = f"{project['project_name']} · {title}\n" + "\n".join(rows)
+    return message, {**body, "check_token": token, "request_id": str(uuid4())}
+
+
+def gallery_report_preview(bridge, task_id: str, project_id: str) -> tuple[str, dict | None]:
+    """Return safe confirmation text and a private single-use plan. No state-changing request."""
+    with _report_session(bridge, task_id, project_id) as (path, request, actor, project):
+        with _LOCK:
+            _REPORT_PLANS.pop(path.stem, None)
+        if path.exists():
+            return _reconcile_report(path, request, task_id, actor, project), None
+        message, plan = _report_preview_details(request("star-preview", {}), actor, project, task_id, request)
+        with _LOCK:
+            if len(_REPORT_PLANS) >= 256:
+                _REPORT_PLANS.pop(next(iter(_REPORT_PLANS)))
+            _REPORT_PLANS[path.stem] = _digest(plan)
+        return message, plan
+
+
+def gallery_report_submit(bridge, task_id: str, project_id: str, private_plan: dict) -> str:
+    """Apply only a user-confirmed submit. Never replay a write on transport failure."""
+    from _hmb_broker_transport import _BrokerAuthenticationError, _DraftFinalPreflightError
+
+    with _report_session(bridge, task_id, project_id) as (path, request, actor, project):
+        if path.exists():
+            return _reconcile_report(path, request, task_id, actor, project)
+        plan = deepcopy(private_plan)
+        with _LOCK:
+            if _REPORT_PLANS.get(path.stem) != _digest(plan):
+                raise GalleryReportError("계정이나 검토 대상이 바뀌었습니다. 로동보고 내용을 다시 확인하세요.")
+            del _REPORT_PLANS[path.stem]
+        # Persist only the lookup identity. The token, plan, credentials and
+        # server's private notification text never enter the recovery record.
+        marker = {"scope": path.stem, "request_id": plan["request_id"], "cut_keys": plan["cut_keys"]}
+        if "_cgt_representative" in plan:
+            marker["cgt_representative"] = plan.pop("_cgt_representative")
+        _write(path, marker)
+        try:
+            result = request("apply", plan)
+        except Exception as exc:
+            if (isinstance(exc, (_BrokerAuthenticationError, _DraftFinalPreflightError))
+                    or getattr(exc, "status_code", None) in (400, 401, 403, 404, 409, 422)):
+                path.unlink()
+                raise GalleryReportError("요청이 적용되지 않았습니다. 계정과 최신 컷 상태를 다시 확인하세요.") from None
+            if getattr(exc, "status_code", None) in (429, 503):
+                raise GalleryReportError(_UNKNOWN_REPORT) from None
+        else:
+            if _report_receipt(result, result, task_id, marker, actor, project):
+                path.unlink()
+                if marker.get("cgt_representative"):
+                    return "로동보고가 접수되었습니다. CGT 전송 결과는 웹에서 확인하세요."
+                return _REPORT_CONFIRMED
+        return _reconcile_report(path, request, task_id, actor, project)
 
 
 def describe_reference(value: Any, *, role: str, index: int, display: dict | None = None,

@@ -193,7 +193,7 @@ async def exercise(engine, phase: str, out: Path) -> None:
             duplicate.broadcast_result = False
             rejected = engine.handle_request(duplicate)
             assert type(rejected) is CreateNodeResultFailure and not rejected.succeeded(), rejected
-            assert "one Prompt-before and one Prompt-after" in str(rejected.result_details), rejected
+            assert "프롬프트 전후에 하나씩" in str(rejected.result_details), rejected
             flow = engine.flow_manager.get_flow_by_name(flow_name)
             assert set(flow.nodes.values()) == {node, before, prompt, source_node}
             before_conflict = deepcopy(before.get_parameter_value(analysis.STATE))

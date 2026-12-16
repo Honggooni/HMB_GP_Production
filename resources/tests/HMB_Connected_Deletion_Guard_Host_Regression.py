@@ -299,11 +299,14 @@ async def exercise(engine, _phase, out):
 
             with mock.patch.object(retry_node, "after_node_deleted", side_effect=failed_native_delete):
                 assert not (await commit(retry_node, plan_for(retry_node))).succeeded()
-            assert retry_node._hmb_node_deleted and engine.node_manager.get_node_by_name(retry_name) is retry_node
+            assert not retry_node._hmb_node_deleted and engine.node_manager.get_node_by_name(retry_name) is retry_node
+            retry_node.set_parameter_value("prompt", "삭제 실패 후 편집")
+            assert retry_node.get_parameter_value("prompt") == "삭제 실패 후 편집"
             retry_node._generation_run_active.set()
             retry_plan = plan_for(retry_node)
             assert retry_plan.can_delete and retry_plan.confirmation
             assert (await commit(retry_node, retry_plan)).succeeded()
+            assert retry_node._hmb_node_deleted
             harness.record("disconnected_kling_only_can_finish_interrupted_native_delete")
             loader_request = CreateNodeRequest(node_type="HMBImageLoader", specific_library_name=schema.name,
                 node_name="Private Image Loader", initial_setup=True, create_error_proxy_on_failure=False)
@@ -330,6 +333,81 @@ async def exercise(engine, _phase, out):
             publisher = create("Reference row publisher")
             publisher.subscription = subscription("image_asset", harness.CHANNEL)
             import _hmb_connection_management as connections
+            # Real mixed reference rows exercise both immutable defaults and
+            # the native audio list's mutable default during disconnect.
+            mixed_name = harness.send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration",
+                specific_library_name=schema.name, node_name="Mixed generator", initial_setup=True,
+                create_error_proxy_on_failure=False)).node_name
+            mixed = engine.node_manager.get_node_by_name(mixed_name)
+            sources, mixed_rows = {}, {}
+            for port, path in (("reference_images", "fixture.png"), ("VIDEO_REFERENCES", "fixture.mov"),
+                               ("reference_audio", "fixture.wav")):
+                source = create("Mixed " + port, hmb=False)
+                source.parameter_output_values["output"] = path
+                row = harness.send(engine, AddParameterToNodeRequest(
+                    node_name=mixed_name, parent_container_name=port)).parameter_name
+                harness.send(engine, CreateConnectionRequest(source_node_name=source.name, source_parameter_name="output",
+                    target_node_name=mixed_name, target_parameter_name=row, initial_setup=True))
+                mixed.set_parameter_value(row, path, initial_setup=True)
+                assert mixed.parameter_values[row] == path
+                sources[source.name] = source
+                mixed_rows[port] = mixed.get_parameter_by_name(row)
+            before = snapshot(engine)
+            assert sum(edge[2] == mixed_name for edge in before["edges"]) == 3
+            plan = plan_for(mixed)
+            assert plan.can_delete and plan.confirmation and not (await commit(mixed, plan, False)).succeeded()
+            assert before == snapshot(engine)
+            audio = mixed_rows["reference_audio"]
+            notify_mixed = mixed.after_value_set
+            audio_callbacks = []
+
+            def fail_reset(parameter, value):
+                if parameter is failing_row:
+                    raise ValueError("Synthetic SDK disconnect failure")
+                return notify_mixed(parameter=parameter, value=value)
+
+            def mixed_inputs():
+                return {row.name: (mixed.parameter_values[row.name], getattr(mixed, "_value_origins", {}).get(row.name))
+                        for row in mixed_rows.values()}
+
+            original_inputs = mixed_inputs()
+            for failing_row in mixed_rows.values():
+                with mock.patch.object(mixed, "after_value_set", side_effect=fail_reset):
+                    assert not (await commit(mixed, plan)).succeeded()
+                assert not mixed._hmb_node_deleted
+                assert snapshot(engine)["edges"] == before["edges"]
+                assert mixed_inputs() == original_inputs
+                assert not (await commit(mixed, plan)).succeeded()
+                plan = plan_for(mixed)
+                assert plan.can_delete and plan.confirmation
+            harness.record("partial_native_generator_disconnect_restores_wires_before_retry")
+
+            def check_audio_reset(parameter, value):
+                if parameter is audio:
+                    # SDK list conversion can produce a new [] before the
+                    # notification. A separate, equal value is still an edit.
+                    assert value == [] and mixed.parameter_values[audio.name] is value
+                    for callback, key in ((mixed.set_parameter_value, audio.name), (notify_mixed, audio)):
+                        try:
+                            callback(key, [])
+                        except RuntimeError as exc:
+                            assert "HMB_DELETE_IN_PROGRESS" in str(exc)
+                        else:
+                            raise AssertionError("Unexpected independent audio write during disconnect")
+                    audio_callbacks.append(parameter)
+                return notify_mixed(parameter=parameter, value=value)
+
+            with mock.patch.object(mixed, "after_value_set", side_effect=check_audio_reset):
+                outcome = await commit(mixed, plan)
+                assert outcome.succeeded(), outcome.result_details
+                assert audio_callbacks == [audio]
+            after = snapshot(engine)
+            assert mixed_name not in after["nodes"] and guard._disconnect_input_reset.get() is None
+            assert after["edges"] == {e for e in before["edges"] if e[2] != mixed_name}
+            for name, source in sources.items():
+                assert before["nodes"][name] == after["nodes"][name]
+                await harness.asend(engine, DeleteNodeRequest(node_name=name))
+            harness.record("checked_generator_delete_with_populated_image_video_audio_rows")
             for mode in ("only", "shot", "detached", "fresh"):
                 metadata = ({connections.STATE: {"version": 1, "detached": True}} if mode == "detached" else
                             {} if mode == "fresh" else

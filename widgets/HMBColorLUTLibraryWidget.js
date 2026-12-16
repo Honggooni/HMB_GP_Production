@@ -470,11 +470,21 @@ function hmbNativeUiImplementation(container, props = {}) {
   });
   const canDraw = () => !disposed && visible && !doc?.hidden;
   let hostPaintKey = null;
-  const say = (message) => {
+  let localDetail = "";
+  const paintStatus = (override = "") => {
+    const status = q("[data-status]");
+    if (!status) return;
+    const text = override || localMessage || state.status.message || textFor(state).ready;
+    const failed = !override && !localMessage && ["error", "failed"].includes(state.status.phase);
+    status.title = failed ? text : !override && localMessage ? localDetail : "";
+    status.textContent = failed && !/[가-힣]/.test(text)
+      ? "컬러 처리를 완료하지 못했습니다. 원본 영상과 출력 위치를 확인하세요." : text;
+  };
+  const say = (message, detail = "") => {
     hostPaintKey = null;
     localMessage = String(message || "");
-    const status = q("[data-status]");
-    if (status) status.textContent = localMessage || state.status.message || textFor(state).ready;
+    localDetail = String(detail || "");
+    paintStatus();
   };
   const updateFrameLabel = () => {
     const fps = state.source.fps || 24, duration = Number.isFinite(video?.duration) ? video.duration : state.source.duration || 0;
@@ -527,7 +537,7 @@ function hmbNativeUiImplementation(container, props = {}) {
       if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
       renderer.draw(video, mode === "original" ? 0 : mode === "compare" ? 1 : 2, wipe); updateFrameLabel();
       if (adaptive) { fallbackBudget.mark(now); fallbackBudget.observe((win.performance?.now?.() ?? Date.now()) - started); }
-    } catch (error) { pause(); say(`${textFor(state).previewError}: ${error.message || error}`); }
+    } catch (error) { pause(); say(TEXT.ko.previewError, `${textFor(state).previewError}: ${error.message || error}`); }
   };
   const queueDraw = (interactive = false, scheduleSettle = true) => {
     if (interactive === true && renderer?.fallback) {
@@ -579,7 +589,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     } };
     bind(candidate, "pause", stopped, undefined, videoCleanups);
     bind(candidate, "ended", stopped, undefined, videoCleanups);
-    bind(candidate, "error", () => { if (current()) { pause(); q("[data-empty]").hidden = false; q("[data-empty]").textContent = textFor(state).sourceError; say(textFor(state).sourceError); } }, undefined, videoCleanups);
+    bind(candidate, "error", () => { if (current()) { pause(); q("[data-empty]").hidden = false; q("[data-empty]").textContent = TEXT.ko.sourceError; say(TEXT.ko.sourceError, textFor(state).sourceError); } }, undefined, videoCleanups);
     candidate.src = url; candidate.load();
   };
   const sync = (fromHost = false) => {
@@ -683,9 +693,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     upload.textContent = uploadLabels[state.web_upload.phase] || (state.audio_mix.enabled ? t.uploadSource : t.upload);
     q("[data-upload-reason]").textContent = groupReadOnlyDestination(state) ? t.groupBrowseOnly : (upload.hidden ? uploadDestinationHint(state) : state.web_upload.reason);
     q("[data-progress]").hidden = !busy; q("[data-progress]").value = state.status.progress;
-    q("[data-status]").textContent = renderLocked
-      ? (state.language === "ko" ? "렌더 중 · 읽기 전용" : "Rendering · read only")
-      : localMessage || state.status.message || t.ready;
+    paintStatus(renderLocked ? (state.language === "ko" ? "렌더 중 · 읽기 전용" : "Rendering · read only") : "");
     const result = q("[data-result]"); result.textContent = t.result; result.hidden = !state.result.url; if (state.result.url && /^(https?:|blob:|\/)/i.test(state.result.url)) result.href = state.result.url; else { result.removeAttribute("href"); result.hidden = true; }
     for (const key of ["seek"]) q(`[data-${key}]`).setAttribute("aria-label", t[key]); canvas.setAttribute("aria-label", t.preview);
     q(".cl-before").hidden = mode === "graded"; q(".cl-after").hidden = mode === "original"; q(".cl-seam").hidden = mode !== "compare"; q(".cl-seam").style.left = `${wipe * 100}%`;
@@ -702,11 +710,11 @@ function hmbNativeUiImplementation(container, props = {}) {
     if (disposed) return false;
     pendingEdit = false; if (!shotSelection) invalidateUpload(); state.revision++; settingsCache.set(cacheKey(), copy(state.settings));
     const token = ++responseRevision, current = () => !disposed && token === responseRevision;
-    if (typeof latestProps.onChange !== "function") { if (shotSelection) pendingShot = null; say(textFor(state).transportError); return false; }
+    if (typeof latestProps.onChange !== "function") { if (shotSelection) pendingShot = null; say(TEXT.ko.transportError, textFor(state).transportError); return false; }
     const captured = copy(state);
     const shotRequest = shotSelection ? pendingShot : null;
-    try { Promise.resolve(latestProps.onChange(captured)).catch((error) => { if (current()) { if (shotRequest && pendingShot === shotRequest) pendingShot = null; say(`${textFor(state).transportError}: ${error.message || error}`); } }); return true; }
-    catch (error) { if (current()) { if (shotRequest && pendingShot === shotRequest) pendingShot = null; say(`${textFor(state).transportError}: ${error.message || error}`); } return false; }
+    try { Promise.resolve(latestProps.onChange(captured)).catch((error) => { if (current()) { if (shotRequest && pendingShot === shotRequest) pendingShot = null; say(TEXT.ko.transportError, `${textFor(state).transportError}: ${error.message || error}`); } }); return true; }
+    catch (error) { if (current()) { if (shotRequest && pendingShot === shotRequest) pendingShot = null; say(TEXT.ko.transportError, `${textFor(state).transportError}: ${error.message || error}`); } return false; }
   };
   const invalidateUpload = () => {
     hostPaintKey = null;
@@ -736,8 +744,8 @@ function hmbNativeUiImplementation(container, props = {}) {
       else if (typeof latestProps.onChange === "function") result = latestProps.onChange({ ...captured, [HMB_COLOR_LUT_COMMAND_FIELD]: request });
       else throw new Error(textFor(state).transportError);
       if (current()) { if (!quiet) say(textFor(state).pending); sync(); }
-      Promise.resolve(result).catch((error) => { if (current()) say(`${textFor(state).commandError}: ${error.message || error}`); });
-    } catch (error) { if (current()) say(`${textFor(state).commandError}: ${error.message || error}`); }
+      Promise.resolve(result).catch((error) => { if (current()) say(TEXT.ko.commandError, `${textFor(state).commandError}: ${error.message || error}`); });
+    } catch (error) { if (current()) say(TEXT.ko.commandError, `${textFor(state).commandError}: ${error.message || error}`); }
   };
   const switchContext = (mutate) => {
     if (pendingEdit) publish(); settingsCache.set(cacheKey(), copy(state.settings)); pause();
@@ -816,7 +824,7 @@ function hmbNativeUiImplementation(container, props = {}) {
   bind(doc, "visibilitychange", () => { if (doc.hidden) { pause(); caf(drawFrame); drawFrame = 0; cancelPendingCube(); } else queueDraw(); });
   bind(container, "pointerdown", (event) => { if (!nativeHeaderTarget(event.target) && event.target?.closest?.("button,input,select,a")) event.stopPropagation?.(); });
   bind(container, "keydown", (event) => { if (!nativeHeaderTarget(event.target) && (["Backspace", "Delete"].includes(event.key) || event.target?.closest?.("button,input,select"))) event.stopPropagation?.(); });
-  bind(canvas, "webglcontextlost", (event) => { event.preventDefault(); contextLost = true; pause(); cancelPendingCube(); renderer?.dispose(); renderer = null; say(textFor(state).previewError); });
+  bind(canvas, "webglcontextlost", (event) => { event.preventDefault(); contextLost = true; pause(); cancelPendingCube(); renderer?.dispose(); renderer = null; say(TEXT.ko.previewError, textFor(state).previewError); });
   bind(canvas, "webglcontextrestored", () => { contextLost = false; cubeKey = ""; queueDraw(); });
   let observer = null;
   if (typeof win.IntersectionObserver === "function") { observer = new win.IntersectionObserver((entries) => { visible = entries.some((entry) => entry.isIntersecting); if (!visible) { pause(); caf(drawFrame); drawFrame = 0; cancelPendingCube(); } else queueDraw(); }); observer.observe(container); }

@@ -287,7 +287,7 @@ const markTransportDirty = (container, value = "Unsaved transport value") => {
 try {
   for (const [language, expectedStatus] of [
     ["ko", "에디터 저장 연결을 사용할 수 없습니다"],
-    ["en", "Editor save connection unavailable"],
+    ["en", "에디터 저장 연결을 사용할 수 없습니다"],
   ]) {
     const status = { textContent: "", setAttribute() {} };
     const disconnected = {

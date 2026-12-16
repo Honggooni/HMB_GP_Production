@@ -51,7 +51,8 @@ try{
   report.cases.push('Explicit confirmation sends one exact UUID/token request, transport resolution and stale baseline cannot acknowledge or hide it');
   await page.evaluate(()=>{state.manual_rebind={...state.manual_rebind,request_id:calls[0].action.request_id,status:'rejected',error:'Target already authored'};update();});
   assert.equal(await page.locator('.agent-rebind-confirm').isDisabled(),false);
-  assert.match(await page.locator('.agent-rebind-panel>span').innerText(),/Target already authored/);
+  assert.match(await page.locator('.agent-rebind-panel>span').innerText(),/이미 입력이 있는 샷/);
+  assert.match(await page.locator('.agent-rebind-panel>span').getAttribute('title'),/Target already authored/);
   assert.equal(await page.evaluate(()=>document.querySelector('#native')===originalInput && originalInput.value==='Original native authored prompt'),true);
   report.cases.push('Canonical rejection releases only its matching lease and preserves original native input/DOM');
   await page.locator('.agent-rebind-confirm').click();

@@ -1,8 +1,9 @@
 """Publish poster/preview media for an existing completed Broker task from this workstation."""
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import CancelledError, Future, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import hashlib
 import http.client
@@ -12,13 +13,16 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
 import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
-from weakref import WeakSet
+from uuid import UUID, uuid4
+from weakref import WeakSet, WeakValueDictionary
 
 from _hmb_broker_config import join_broker_url, normalize_broker_base_url
 from _hmb_color_lut import ColorLUTError, make_review_media
@@ -587,3 +591,698 @@ def start_pending_review_media(bridge):
         with _LOCK:
             del _DISCOVERY_BRIDGES[key]
         raise
+
+
+# Local history is independent of both the active render and review uploads.
+# Saved graphs contain only opaque identifiers. Never open a path or act on a
+# broker task supplied by the browser, a pasted workflow or the current Shot.
+VIDEO_GALLERY = "HMB_SEEDANCE_GALLERY"
+VIDEO_HISTORY = "HMB_VIDEO_GENERATION_HISTORY"
+_CARD_ID = re.compile(r"[0-9a-f]{32}\Z")
+_GALLERY_SLOTS = threading.BoundedSemaphore(2)
+_GALLERY_CACHE_LOCKS = WeakValueDictionary()
+_GALLERY_LIMIT = 64
+_GALLERY_INDEX_LOCK = threading.RLock()
+
+
+def _gallery_root():
+    from _hmb_review import review_root
+    return review_root() / "video-gallery"
+
+
+def _gallery_scope(origin):
+    """Same stable identity as shot routing. Never key on the model, label or slot number."""
+    if not isinstance(origin, dict):
+        return ""
+    try:
+        identity = [UUID(str(origin[name])) for name in ("channel_uuid", "shot_uuid")]
+    except (KeyError, ValueError):
+        return ""
+    if not all(part.int for part in identity):
+        return ""
+    return hashlib.sha256(b"".join(part.bytes for part in identity)).hexdigest()
+
+
+def _card_ids(values):
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(k for k in values[:_GALLERY_LIMIT] if isinstance(k, str) and _CARD_ID.fullmatch(k)))
+
+
+def _gallery_index(scope, *, add=(), remove=(), restore=()):
+    """Merge opaque IDs on this PC. A stale save must not undo a user's list removal."""
+    import _hmb_review as review
+    path = _gallery_root() / "shots" / (scope + ".json")
+    with _GALLERY_INDEX_LOCK:
+        previous = review._read(path) or {}
+        removed = list(dict.fromkeys([*remove, *_card_ids(previous.get("removed"))]))[:_GALLERY_LIMIT]
+        order = dict.fromkeys([*add, *_card_ids(previous.get("ids")), *restore])
+        ids = [key for key in order if key not in removed][:_GALLERY_LIMIT]
+        data = {"version": 1, "ids": ids, "removed": removed}
+        if (add or remove or restore) and data != previous:
+            review._write(path, data)
+        return data
+
+
+def _gallery_record_id(record):
+    scope = [record[k] for k in ("model", "generation_id", "sha256", "path")]
+    return hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32]
+
+
+def _gallery_reported(key, record, *, persist=False):
+    """Merge a receipt shared by copies of this exact saved video, including late stamp writes."""
+    import _hmb_review as review
+    path = _gallery_root() / (key + ".json")
+    with _GALLERY_INDEX_LOCK:
+        if record.get("reported") is not True:
+            stored = review._read(path)
+            if (stored and stored.get("reported") is True and stored.get("private") is False
+                    and all(stored.get(k) == record[k] for k in ("model", "generation_id", "sha256", "path"))):
+                record["reported"] = True
+        if persist:
+            review._write(path, record)
+        return record.get("reported") is True
+
+
+def _gallery_stamp(path, *, details=None):
+    info = details if details is not None else path.stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _legacy_gallery_original(source, workspace):
+    """Read only an existing workspace or shot original. Never scan for a replacement."""
+    from _hmb_project import PRODUCTION_PROJECTS_ROOT, relocate_production_projects_path, resolve_project_drive_path
+    from _hmb_video_tools import probe_video
+
+    path = Path(relocate_production_projects_path(source))
+    if (not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts
+            or path.suffix.lower() not in _SOURCE_EXTENSIONS):
+        return None
+    projects = Path(PRODUCTION_PROJECTS_ROOT)
+    workspace = resolve_project_drive_path(Path(workspace), strict=True)
+    if path.is_relative_to(projects):
+        parts = path.relative_to(projects).parts
+        if len(parts) < 6 or tuple(s.lower() for s in parts[1:4]) != ("pipelines", "shot", "ai_shot"):
+            return None
+    elif not path.is_relative_to(workspace) or path.is_relative_to(_gallery_root()):
+        return None
+    with _GALLERY_SLOTS:
+        if resolve_project_drive_path(path, strict=True) != path or not path.is_file():
+            return None
+        stamp = _gallery_stamp(path)
+        probe_video(path, allowed_formats="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if stamp[2] and stamp == _gallery_stamp(path):
+            return str(path), digest, stamp
+    return None
+
+
+def _gallery_source(record, *, verify=False):
+    from _hmb_project import resolve_project_drive_path
+    source = Path(record["path"])
+    if not source.is_absolute() or source.suffix.lower() not in _SOURCE_EXTENSIONS:
+        raise ValueError("Invalid local output")
+    source = resolve_project_drive_path(source, strict=True)
+    details = source.stat()
+    stamp = _gallery_stamp(source, details=details)
+    if verify or stamp != record.get("stamp"):
+        with source.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != record["sha256"] or _gallery_stamp(source) != stamp:
+            raise ValueError("Video changed")
+        record["stamp"] = stamp
+    return source, details
+
+
+def _gallery_frame(record, time_us, duration_us):
+    """Decode the saved full-resolution video, even if the viewer needs a proxy."""
+    from _hmb_video_tools import _find_ffmpeg, extract_paused_video_frame
+    with _GALLERY_SLOTS:
+        source, _ = _gallery_source(record, verify=True)
+        index, png = extract_paused_video_frame(source, time_us, duration_us, ffmpeg=_find_ffmpeg())
+        if _gallery_stamp(source) != record["stamp"]:
+            raise ValueError("Video changed during frame extraction")
+        return source, index, png, hashlib.sha256(png).hexdigest()
+
+
+def _gallery_frame_folder(source):
+    # Use the *recorded* video's Shot, never the Generator's current selection.
+    # A standalone video needs no catalog, broker or active project.
+    from _hmb_project import PRODUCTION_PROJECTS_ROOT, resolve_project_drive_path
+    root = Path(PRODUCTION_PROJECTS_ROOT)
+    parent = source.parent
+    if source.is_relative_to(root):
+        parts = source.relative_to(root).parts
+        if len(parts) >= 6 and tuple(s.casefold() for s in parts[1:4]) == ("pipelines", "shot", "ai_shot"):
+            parent = root.joinpath(*parts[:5])
+    folder = parent / "image"
+    folder.mkdir(exist_ok=True)
+    if folder.is_symlink() or getattr(folder.lstat(), "st_file_attributes", 0) & 0x400 or (
+            resolve_project_drive_path(folder, strict=True) != folder):
+        raise ValueError("Invalid image folder")
+    return folder
+
+
+async def _gallery_frame_to_loader(node, record, value, require_current):
+    from _hmb_node_controls import create_image_canvas_loader
+    from _hmb_video_tools import _publish_video_exclusive
+    ticket = value.get("drop_selection")
+    if (set(value) != {"schema", "runtime_id", "action", "id", "request_id", "time_us", "duration_us",
+                       "paused", "x", "y", "drop_selection"}
+            or node.lock or value["paused"] is not True or not isinstance(ticket, str)
+            or not re.fullmatch(r"hmb-image-canvas-drop-[0-9a-f]{32}", ticket)
+            or not all(type(v) in (int, float) and -1_000_000 <= v <= 1_000_000 for v in (value["x"], value["y"]))):
+        raise ValueError("Invalid video frame drop")
+    # No worker ever creates a file. Closing the graph or losing this card
+    # while decoding leaves nothing behind and cannot create a new node.
+    source, index, png, digest = await asyncio.to_thread(
+        _gallery_frame, dict(record), value["time_us"], value["duration_us"])
+    require_current()
+    if node.lock:
+        raise ValueError("Generator locked")
+    folder = _gallery_frame_folder(source)
+    target = folder / f"{source.stem[:72]}_frame_{index:06d}_{ticket[-12:]}.png"
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".hmb-frame-") as stage:
+        temp = Path(stage) / "frame.tmp"
+        temp.write_bytes(png)
+        identity = temp.stat()
+        if identity.st_size != len(png) or _gallery_stamp(source) != record["stamp"]:
+            raise ValueError("Video frame export changed")
+        _publish_video_exclusive(temp, target)
+        try:
+            create_image_canvas_loader(node, target, value["x"], value["y"],
+                                       drop_selection=ticket, generated_sha256=digest)
+        except Exception:
+            with suppress(OSError):
+                if (os.path.samestat(identity, target.lstat())
+                        and hashlib.sha256(target.read_bytes()).hexdigest() == digest):
+                    target.unlink()
+            raise
+
+
+def _gallery_media(record, driver, *, playback=False):
+    """Generate one small poster. Encode a proxy only on a decoder error."""
+    from _hmb_project import local_original_preview_url
+    from _hmb_video_tools import _find_ffmpeg
+    folder = _gallery_root() / "cache"
+    output = folder / (record["sha256"] + (".mp4" if playback else ".jpg"))
+    # Concurrent graph restores can request the same derivative. Wait outside
+    # the decoder slots and still verify each caller's own source and URL.
+    with _GALLERY_INDEX_LOCK:
+        cache_lock = _GALLERY_CACHE_LOCKS.setdefault(output, threading.Lock())
+    with cache_lock, _GALLERY_SLOTS:
+        source, details = _gallery_source(record)
+        source_url = local_original_preview_url(driver, source, details)
+        try:
+            try:
+                cached = output.stat()
+            except FileNotFoundError:
+                cached = None
+            if not cached or not stat.S_ISREG(cached.st_mode) or not cached.st_size:
+                folder.mkdir(exist_ok=True, parents=True)
+                temp = output.with_name(uuid4().hex + output.suffix)
+                try:
+                    args = (["-map", "0:a:0?", "-vf", "scale=w='min(iw,1280)':h='min(ih,720)':"
+                             "force_original_aspect_ratio=decrease:force_divisible_by=2",
+                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                             "-c:a", "aac", "-movflags", "+faststart"] if playback else
+                            ["-frames:v", "1", "-an", "-vf", "scale=320:-2", "-q:v", "4"])
+                    # Output -threads alone leaves the decoder reading ahead
+                    # many full 4K frames to produce a single small poster.
+                    decoder = [] if playback else ["-threads", "1", "-filter_threads", "1"]
+                    subprocess.run([_find_ffmpeg(), "-nostdin", "-loglevel", "error", *decoder,
+                                    "-protocol_whitelist", "file,pipe", "-i", str(source), "-map", "0:v:0",
+                                    *args, "-threads", "2", str(temp)], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                   check=True, timeout=180 if playback else 15)
+                    if not temp.stat().st_size or _gallery_stamp(source) != record["stamp"]:
+                        raise ValueError("Video changed")
+                    os.replace(temp, output)
+                finally:
+                    temp.unlink(missing_ok=True)
+                # Keep only regenerable derivatives in this bounded cache.
+                with os.scandir(folder) as listing:
+                    files = [(e.stat().st_mtime_ns, e.stat().st_size, e.name) for e in listing
+                             if re.fullmatch(r"[a-f0-9]{64}\.(?:jpg|mp4)", e.name) and e.is_file(follow_symlinks=False)]
+                total = sum(row[1] for row in files)
+                for n, (_, size, name) in enumerate(sorted(files)):
+                    if len(files) - n <= 512 and total <= 512 * 1024**2:
+                        break
+                    if name != output.name:
+                        try:
+                            (folder / name).unlink()
+                            total -= size
+                        except OSError:
+                            pass
+                cached = output.stat()
+            url = local_original_preview_url(driver, output, cached)
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            if playback:
+                raise
+            url = ""
+        if _gallery_stamp(source) != record["stamp"]:
+            raise ValueError("Video changed")
+        return {"video_url": url} if playback else {"video_url": source_url, "thumbnail_url": url}
+
+
+def _gallery_report_target(record):
+    from _hmb_review import GalleryReportError, task_origin, task_project
+    if record["model"] == "Local":
+        raise GalleryReportError("기존 로컬 영상은 생성 기록이 없어 보고할 수 없습니다.")
+    _gallery_source(record, verify=True)
+    generation = record["generation_id"]
+    if record["model"] == "Kling":
+        # Direct Kling IDs are never review task IDs. Only a completed,
+        # verified export receipt can link the saved file to the FN review.
+        import _hmb_local_render_report as publication
+        key = publication.event_key_for_generation("kling-4.0", generation)
+        try:
+            event = publication._read_journal(publication._outbox() / (key + ".json")) if key else {}
+        except FileNotFoundError:
+            event = {}
+        meta, receipt = event.get("metadata") or {}, event.get("receipt") or {}
+        if (event.get("event_key") != key or event.get("state") != "sent"
+                or receipt.get("publication_status") != "published" or receipt.get("status") != "completed"
+                or meta.get("generation_id") != generation or meta.get("model") != "kling-4.0"
+                or meta.get("export_sha256") != record["sha256"]
+                or event.get("expected_original_sha256") != record["sha256"]
+                or not re.fullmatch(r"job-[a-f0-9]{32}", str(receipt.get("task_id")))):
+            raise GalleryReportError("Kling 영상의 게시 영수증을 아직 확인할 수 없습니다. 게시 후 다시 확인하세요.")
+        return event["broker_url"], receipt["task_id"], meta["project_id"]
+    if not task_origin(generation):
+        raise GalleryReportError("저장 당시 서버 정보를 확인할 수 없습니다.")
+    return task_origin(generation), generation, task_project(generation)["project_id"]
+
+
+class LocalVideoGallery:
+    """One node's retained gallery. Playback never selects an output or runs a node."""
+
+    def __init__(self):
+        self.runtime = uuid4().hex
+        self.revision = 0
+        self.records = {}
+        self.items = {}
+        self.activity = None
+        self._activity_target = None
+        self._settled_target = None
+        self.removed = []
+        self.scope = ""
+        self.slot = 0
+        self.channel = ""
+        self._only_history = {}
+        self._opening_history = None
+        self.result = {}
+        self.plan = None
+        self.requests = set()
+        self.tasks = set()
+        self.busy = False
+
+    def value(self, *, default=False):
+        return {"schema": "hmb-seedance-gallery-v1", "revision": self.revision,
+                "slot": self.slot, "channel": self.channel,
+                "runtime_id": "" if default else self.runtime, "items": list(self.items.values()),
+                "activity": dict(self.activity) if self.activity and not default else None,
+                "result": self.result}
+
+    def set_activity(self, node, activity, generation=""):
+        """A display-only slot. It has no card ID, history or command authority."""
+        target = (activity["model"], generation) if activity and generation else None
+        if target and (target == self._settled_target or any(
+                (r.get("model"), r.get("generation_id")) == target for r in self.records.values())):
+            target, activity = None, None
+        self._activity_target = target
+        if self.activity != activity:
+            self.activity = activity
+            self.publish(node)
+
+    def publish(self, node, *, persist=False):
+        if getattr(node, "_hmb_node_deleted", False):
+            return
+        if persist:
+            node.parameter_values[VIDEO_HISTORY] = self.history()
+        self.revision += 1
+        state = self.value()
+        node.parameter_values[VIDEO_GALLERY] = state
+        publisher = getattr(node, "publish_update_to_parameter", None)
+        if callable(publisher):
+            try:
+                publisher(VIDEO_GALLERY, state)
+            except Exception:
+                _LOG.debug("Video gallery UI is no longer mounted.")
+
+    def schedule(self, node, work):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = getattr(getattr(node.engine, "event_manager", None), "event_loop", None)
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self.schedule, node, work)
+                return
+            # No event manager in a standalone caller.
+            asyncio.run(work)
+            return
+        task = loop.create_task(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def close(self):
+        self.plan = None
+        self.activity = self._activity_target = self._settled_target = None
+        for task in tuple(self.tasks):
+            task.cancel()
+
+    def _add(self, card, record):
+        if record.get("generation_id"):
+            self._settled_target = record["model"], record["generation_id"]
+            if self._activity_target == self._settled_target:
+                self.activity = self._activity_target = None
+        self.records[card] = record
+        self.items[card] = dict(id=card, model=record["model"], label=Path(record["path"]).name, unavailable=False,
+                                saved_at=record.get("saved_at", 0),
+                                video_url="", thumbnail_url="", reported=bool(record.get("reported")),
+                                can_report=False, reason="로컬 영상 확인 중입니다.")
+
+    def history(self):
+        history = {"version": 1, "ids": [key for key, row in self.records.items() if not row.get("private")],
+                   "removed": self.removed[:_GALLERY_LIMIT], "scope": self.scope}
+        if self.scope and self._only_history:
+            history["only"] = self._only_history
+        return history
+
+    def bind(self, node, origin):
+        """Select a display history. Never touch execution, output ports or task receipts."""
+        scope = _gallery_scope(origin)
+        number = origin.get("shot_number", origin.get("number")) if scope else 0
+        number = number if type(number) is int and 1 <= number <= 5 else 0
+        if scope == self.scope:
+            if number != self.slot:
+                self.slot = number
+                self.publish(node)
+            return
+        if not self.scope and (self.records or self.removed):
+            self._only_history = self.history()
+        self.scope = scope
+        self.slot = number
+        self.channel = hashlib.sha256(UUID(str(origin["channel_uuid"])).bytes).hexdigest() if scope else ""
+        self.records, self.items, self.removed = {}, {}, []
+        self.plan, self.result, self._settled_target = None, {}, None
+        self._load(node, _gallery_index(scope) if scope else self._only_history)
+        self.publish(node, persist=True)
+
+    def stage_history(self, value):
+        """Keep only opaque IDs while saved parameters and the shot publisher hydrate."""
+        self._opening_history = None
+        if not isinstance(value, dict) or value.get("version") != 1:
+            return
+        history = dict(version=1, ids=_card_ids(value.get("ids")), removed=_card_ids(value.get("removed")))
+        # A missing scope denotes an older save. An explicit empty scope denotes Only.
+        if "scope" in value:
+            history["scope"] = value["scope"]
+        only = value.get("only")
+        if isinstance(only, dict) and only.get("version") == 1 and not only.get("scope"):
+            history["only"] = dict(version=1, scope="", ids=_card_ids(only.get("ids")),
+                                   removed=_card_ids(only.get("removed")))
+        self._opening_history = history
+
+    def restore(self, node):
+        # bind() can publish the new slot index before the deferred restore runs.
+        history = self._opening_history or node.get_parameter_value(VIDEO_HISTORY) or {}
+        self._opening_history = None
+        if not isinstance(history, dict) or history.get("version") != 1:
+            return
+        # Saves predating shot indexes have no scope field. Use their retained
+        # binding, never a slot number or a guessed shot from a filename.
+        retained = getattr(node, "_retained_shot_identity", None)
+        identity = retained() if callable(retained) else None
+        scope = _gallery_scope(identity) if identity is not None else self.scope
+        only = history.get("only")
+        if isinstance(only, dict) and only.get("version") == 1 and not only.get("scope"):
+            self._only_history = dict(version=1, scope="", ids=_card_ids(only.get("ids")),
+                                      removed=_card_ids(only.get("removed")))
+        if history.get("scope", scope) != scope:
+            if not history.get("scope"):
+                self._only_history = dict(version=1, scope="", ids=_card_ids(history.get("ids")),
+                                          removed=_card_ids(history.get("removed")))
+            return
+        if scope != self.scope:
+            self.bind(node, identity)
+        self._load(node, history)
+        if scope:
+            _gallery_index(scope, restore=self.history()["ids"], remove=self.removed)
+        self.publish(node, persist=True)
+
+    def _load(self, node, history):
+        import _hmb_review as review
+        self.removed = list(dict.fromkeys(self.removed + _card_ids(history.get("removed"))))[:_GALLERY_LIMIT]
+        for key in self.removed:
+            self.records.pop(key, None)
+            self.items.pop(key, None)
+        pending = []
+        for key in _card_ids(history.get("ids")):
+            if key in self.records or key in self.removed or len(self.records) >= _GALLERY_LIMIT:
+                continue
+            try:
+                record = review._read(_gallery_root() / (key + ".json"))
+                # My Box originals require the controller's current ownership
+                # and delivery check. Its _publish_local adds them separately.
+                if (record and _gallery_record_id(record) == key and _SHA.fullmatch(record["sha256"])
+                        and record.get("scope", self.scope) == self.scope and not record.get("private", True)
+                        and record["model"] in ("Kling", "Seedance", "BytePlus", "Local")):
+                    self._add(key, record)
+                    pending.append(key)
+            except (ValueError, TypeError, KeyError, OSError):
+                continue
+        if pending:
+            self.schedule(node, self._prepare(node, pending))
+
+    def record(self, node, model, generation, path, sha, *, private=False, verified_stamp=None,
+               origin=None, draft_parent=""):
+        import _hmb_review as review
+        if (not isinstance(sha, str) or not _SHA.fullmatch(sha) or (not generation and model != "Local")
+                or not Path(path).is_absolute() or Path(path).suffix.lower() not in _SOURCE_EXTENSIONS):
+            return
+        scope = self.scope if origin is None else _gallery_scope(origin)
+        if private and scope != self.scope:
+            return
+        record = dict(model=model, generation_id=generation, path=str(path), sha256=sha, private=private, scope=scope)
+        if model == "Seedance" and re.fullmatch(r"job-[0-9a-f]{32}", draft_parent or "") and draft_parent != generation:
+            record["draft_parent"] = draft_parent
+        if model == "Local" and verified_stamp is not None:
+            record["stamp"] = verified_stamp
+        key = _gallery_record_id(record)
+        if scope == self.scope and key in self.removed:
+            return
+        if scope == self.scope and key in self.records:
+            if not self.items[key]["video_url"] and not self.tasks:
+                self.schedule(node, self._prepare(node, [key]))
+            return
+        stored = _gallery_root() / (key + ".json")
+        if not private:
+            previous = review._read(stored) or {}
+            if previous:
+                if previous.get("scope", scope) != scope or previous.get("private", True):
+                    return
+                record = {**record, "reported": previous.get("reported") is True,
+                          "saved_at": previous.get("saved_at", 0)}
+            else:
+                record["saved_at"] = time.time_ns() // 1_000_000
+                review._write(stored, record)
+        if not private:
+            parent = record.get("draft_parent")
+            def supersedes(row):
+                return bool(row and not row.get("private", True) and row.get("model") == model
+                            and ((generation and row.get("generation_id") == generation)
+                                 or (parent and parent in (row.get("generation_id"), row.get("draft_parent")))))
+
+            if scope != self.scope:
+                with _GALLERY_INDEX_LOCK:
+                    other = _gallery_index(scope) if scope else self._only_history
+                    if key in other.get("ids", []) or key in other.get("removed", []):
+                        return
+                    replaced = [k for k in other.get("ids", []) if supersedes(review._read(_gallery_root() / (k + ".json")))]
+                    if scope:
+                        _gallery_index(scope, add=[key], remove=replaced)
+                    else:
+                        ids = [key] + [k for k in other.get("ids", []) if k not in replaced]
+                        self._only_history = dict(version=1, scope="", ids=ids[:_GALLERY_LIMIT],
+                                                  removed=(replaced + other.get("removed", []))[:_GALLERY_LIMIT])
+                        self.publish(node, persist=True)
+                return
+            # Only a verified Final supersedes its own Draft. Ordinary retakes
+            # and unrelated files (even with the same name) remain separate.
+            replaced = [k for k, row in self.records.items() if supersedes(row)]
+            if scope:
+                index = _gallery_index(scope, add=[key], remove=replaced)
+                if key not in index["ids"]:
+                    return
+            for old in replaced:
+                self.records.pop(old, None)
+                self.items.pop(old, None)
+            self.removed = (replaced + self.removed)[:_GALLERY_LIMIT]
+        self._add(key, record)
+        order = [key] + [item for item in self.records if item != key][:_GALLERY_LIMIT - 1]
+        self.records = {k: self.records[k] for k in order}
+        self.items = {k: self.items[k] for k in order}
+        self.publish(node, persist=True)
+        self.schedule(node, self._prepare(node, [key]))
+
+    async def _prepare(self, node, keys):
+        # Send the first playable card immediately. Each update includes every
+        # card, so coalesce the rest, even when the next poster takes seconds.
+        loop = asyncio.get_running_loop()
+        timer = None
+        dirty = 0
+        first = True
+
+        def flush():
+            nonlocal dirty, first, timer
+            if timer is not None:
+                timer.cancel()
+                timer = None
+            if dirty:
+                dirty = 0
+                first = False
+                self.publish(node)
+
+        try:
+            async for _ in self._prepared_cards(node, keys):
+                dirty += 1
+                if first or dirty >= 8:
+                    flush()
+                elif timer is None:
+                    timer = loop.call_later(0.1, flush)
+        finally:
+            flush()
+
+    async def _prepared_cards(self, node, keys):
+        for key in keys:
+            record = self.records.get(key)
+            if not record or getattr(node, "_hmb_node_deleted", False):
+                continue
+            try:
+                driver = node.engine.static_files_manager.storage_driver
+                previous_stamp = record.get("stamp")
+                fields = await asyncio.to_thread(_gallery_media, record, driver)
+                if not record["private"] and previous_stamp != record.get("stamp"):
+                    # Reopening a graph can use the prior verified local stamp
+                    # without rereading every video. Reporting rehashes always.
+                    try:
+                        _gallery_reported(key, record, persist=True)
+                    except OSError:
+                        _LOG.debug("Video gallery stamp unavailable.")
+                    fields["reported"] = record.get("reported") is True
+                reason = ("개인 보관함 영상입니다." if record["private"] else
+                          "기존 로컬 영상은 생성 기록이 없어 보고할 수 없습니다." if record["model"] == "Local" else
+                          "직접 생성한 영상은 보고할 수 없습니다." if record["model"] == "BytePlus" else "")
+                fields.update(unavailable=not fields["video_url"],
+                              can_report=bool(fields["video_url"] and not reason), reason=reason)
+            except Exception:
+                fields = dict(unavailable=True, can_report=False, reason="저장한 영상을 찾을 수 없거나 원본이 변경됐습니다.")
+            if self.records.get(key) is record:
+                self.items[key] = {**self.items[key], **fields}
+                yield key
+
+    def command(self, node, value):
+        if (not isinstance(value, dict) or value.get("schema") != "hmb-seedance-gallery-action-v1"
+                or value.get("runtime_id") != self.runtime or getattr(node, "_hmb_node_deleted", False)):
+            return
+        action, key, request = value.get("action"), value.get("id"), value.get("request_id")
+        if (action not in ("remove", "prepare_playback", "frame_to_loader", "preview_report", "submit_report")
+                or not isinstance(key, str) or key not in self.items or not isinstance(request, str)
+                or not _CARD_ID.fullmatch(request) or request in self.requests or self.busy
+                or (action != "remove" and self.items[key].get("unavailable"))):
+            return
+        if len(self.requests) >= 512:
+            self.requests.clear()
+        self.requests.add(request)
+        self.result = dict(id=key, request_id=request, status="pending", message="")
+        plan, self.plan = self.plan, None
+        if action == "remove":
+            if self.scope and not self.records[key].get("private"):
+                try:
+                    _gallery_index(self.scope, remove=[key])
+                except (ValueError, OSError):
+                    self.result.update(status="error", message="영상 목록을 저장할 수 없습니다. 쓰기 권한을 확인하세요.")
+                    self.publish(node)
+                    return
+            self.items.pop(key)
+            self.records.pop(key)
+            self.removed = ([key] + self.removed)[:_GALLERY_LIMIT]
+            self.result.update(status="ok", message="목록에서만 삭제했습니다.")
+            self.publish(node, persist=True)
+            return
+        self.busy = True
+        self.publish(node)
+        self.schedule(node, self._run(node, key, action, dict(value), plan))
+
+    async def _run(self, node, key, action, value, plan):
+        import _hmb_review as review
+        try:
+            record = self.records.get(key)
+
+            def require_current():
+                if (not record or self.records.get(key) is not record or key not in self.items
+                        or getattr(node, "_hmb_node_deleted", False)):
+                    raise review.GalleryReportError("목록에서 사라진 영상입니다.")
+
+            require_current()
+            if action == "frame_to_loader":
+                if not self.items[key].get("video_url") or _gallery_record_id(record) != key:
+                    raise ValueError("Video not ready")
+                await _gallery_frame_to_loader(node, record, value, require_current)
+                self.result.update(status="ok", message="현재 프레임을 HMB Image Loader에 담았습니다.")
+                return
+            if action == "prepare_playback":
+                driver = node.engine.static_files_manager.storage_driver
+                media = await asyncio.to_thread(_gallery_media, record, driver, playback=True)
+                require_current()
+                if not media.get("video_url"):
+                    raise ValueError("Playback unavailable")
+                self.items[key] = {**self.items[key], **media}
+                self.result.update(status="ok", message="")
+                return
+            if record["private"] or not self.items[key]["can_report"]:
+                raise review.GalleryReportError("이 영상은 로동보고할 수 없습니다.")
+            # An older graph may still show an empty star after another
+            # generator reported this video. Do not even start a new preview.
+            if _gallery_reported(key, record):
+                self.items[key] = {**self.items[key], "reported": True}
+                self.result.update(status="ok", message="이미 로동보고가 접수된 영상입니다. 새 요청은 보내지 않았습니다.")
+                return
+            target = await asyncio.to_thread(_gallery_report_target, record)
+            require_current()
+            origin, task, project = target
+            if not project or normalize_broker_base_url(node._selected_broker_server_url()) != origin:
+                raise review.GalleryReportError("저장한 영상의 서버 연결을 확인하세요.")
+            bridge = node._create_broker_bridge(server_url=origin)
+            if action == "preview_report":
+                message, private = await asyncio.to_thread(review.gallery_report_preview, bridge, task, project)
+                if private is not None:
+                    require_current()
+                    confirm = uuid4().hex
+                    self.plan = (key, confirm, target, time.monotonic() + 120, private)
+                    self.result.update(status="confirm", confirmation_id=confirm, message=message)
+                    return
+            else:
+                if (not plan or plan[:3] != (key, value.get("confirmation_id"), target) or time.monotonic() >= plan[3]):
+                    raise review.GalleryReportError("보고 대상과 컷을 다시 확인하세요.")
+                message = await asyncio.to_thread(review.gallery_report_submit, bridge, task, project, plan[4])
+            self.result.update(status="ok", message=message)
+            record["reported"] = True
+            if self.records.get(key) is record:
+                self.items[key] = {**self.items[key], "reported": True}
+            try:
+                _gallery_reported(key, record, persist=True)
+            except OSError:
+                _LOG.warning("Local report display status was not retained.")
+        except review.GalleryReportError as exc:
+            self.result.update(status="error", message=str(exc))
+        except Exception:
+            self.result.update(status="error", message=("영상 재생용 파일을 준비할 수 없습니다." if action == "prepare_playback"
+                               else "프레임을 담지 못했습니다. 원본 영상과 저장 폴더를 확인하세요." if action == "frame_to_loader"
+                               else "영상 원본과 게시 상태를 확인하세요. 자동으로 재전송하지 않습니다."))
+        finally:
+            self.busy = False
+            self.publish(node)

@@ -223,7 +223,14 @@ assert [name for name, _, _ in set_calls] == [picker, preview]
 assert all(not emit_change for _, _, emit_change in set_calls)
 assert node.get_parameter_value(picker) == set_calls[0][1]
 assert node.get_parameter_value(picker)["node_name"] == node.name
-assert [name for name, _ in publish_calls] in ([preview], [picker, preview])
+# The gallery owns progress while the shot widget owns the recovery action.
+# Both must be published once, with no second native video update.
+assert [name for name, _ in publish_calls] in (
+    [target.VIDEO_GALLERY, preview], [target.VIDEO_GALLERY, picker, preview]
+)
+gallery_value = publish_calls[0][1]
+assert gallery_value["activity"]["phase"] == "retrieving"
+assert not gallery_value["items"]
 assert publish_calls[-1] == set_calls[-1][:2]
 
 print(

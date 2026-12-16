@@ -5,7 +5,8 @@ import path from 'node:path';
 import {nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
-const candidateBytes = fs.readFileSync(process.env.HMB_HEADER_0130_CANDIDATE);
+const candidatePath = process.env.HMB_HEADER_0130_CANDIDATE;
+const candidateBytes = fs.readFileSync(candidatePath === '-' ? 0 : candidatePath);
 const stockPath = process.env.HMB_STOCK_EDITOR_0130_SOURCE;
 const stockBytes = fs.readFileSync(stockPath);
 const editorSourceHash = sha(stockBytes);
@@ -16,6 +17,115 @@ const editor135 = editorSourceHash === '0d0dd0eb02ca48cc097a401338fabd6f9308e973
 const editor133 = editor135 || editorSourceHash === 'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9';
 assert.ok(editor133 || editor132 || patch3 || patch2 || editorSourceHash === '841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const candidate = candidateBytes.toString('utf8');
+// Exercise the exact compiled drop handlers, replacing only native upload and
+// ID/name callbacks. A real HTML image and DataTransfer provide the pixels.
+async function verifyImageDrops(page) {
+  const start=candidate.indexOf('const hmbImageCanvasDrops =');
+  const end=candidate.indexOf('function hmbImageReferenceList(');
+  assert.ok(start>=0 && end>start,'Missing assembled canvas drop helpers');
+  const helpers=candidate.slice(start,end);
+  const single=candidate.match(/test:e=>e.type.startsWith\(`image\/`\),handler:(e=>hmbSingleImageDrop\(([\w$]+),e\)),needsUpload:!0/);
+  const batch=candidate.slice(candidate.indexOf('Analyzing images...')).match(/try\{let o=(e\.map\(async\(e,i\)=>\{.+?\}\)),l=\(await Promise\.all\(o\)\)/);
+  assert.ok(single && batch,'Missing native image drop callbacks');
+  assert.doesNotMatch(helpers+batch[1],/FileReader|readAsDataURL|toDataURL|base64/i);
+  const names=batch[1].match(/filedrop-\$\{([\w$]+)\(\)\}`,u=await ([\w$]+)\((?:r,)?e,e\.name\);return\{file:e,fileName:([\w$]+)\(/);
+  assert.ok(names,'Batch upload must receive the original File and filename');
+  await page.evaluate(async ({helpers,single,batch,names})=>{
+    const check=(condition,label)=>{if(!condition)throw Error(label);};
+    const scope={};
+    const api=new Function('window',helpers+
+      ';return {single:hmbSingleImageDrop,pending:hmbPendingImageDrops,selection:hmbImageCanvasDrops};')(scope);
+    const canvas=document.createElement('div');
+    canvas.className='react-flow';
+    canvas.innerHTML='<div class="react-flow__viewport"></div>';
+    const viewport=canvas.firstElementChild;
+    document.body.append(canvas);
+    try {
+      const image=new Image();
+      image.src='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="red"/></svg>');
+      await image.decode();
+      const transfer=new DataTransfer(),setDragImage=transfer.setDragImage.bind(transfer);
+      let preview;
+      transfer.setDragImage=(thumb,x,y)=>{setDragImage(thumb,x,y);preview=thumb;};
+      scope.__hmbImageDragPreview(new DragEvent('dragstart',{dataTransfer:transfer}),image);
+      const painted=thumb=>thumb?.width===128 && thumb.height===64 &&
+        thumb.getContext('2d').getImageData(0,0,1,1).data[0]===255;
+      check(painted(preview),'Missing decoded drag thumbnail');
+      const card=id=>viewport.querySelector('[data-hmb-pending-image-loader="'+id+'"]');
+      const mount=ticket=>viewport.dispatchEvent(new CustomEvent('hmb-image-loader-mounted',{detail:{ticket}}));
+      const first=scope.__hmbBeginImageCanvasDrop(canvas,{x:13,y:17,image});
+      check(card(first)?.style.left==='13px' && card(first).style.top==='17px' &&
+        card(first).getAttribute('aria-busy')==='true' && painted(card(first).querySelector('canvas')),
+        'Drop should display a thumbnail before any asynchronous load');
+      const second=scope.__hmbBeginImageCanvasDrop(canvas,{x:38,y:44});
+      check(first!==second && card(first) && card(second) && api.pending.size===2,'Multiple in-flight previews');
+      check(!api.selection.has(first) && api.selection.has(second),'Only the latest drop owns selection');
+      mount('unrelated');
+      check(api.pending.size===2,'Unrelated mount removed a pending image');
+      scope.__hmbCancelImageCanvasDrop(first);
+      check(!card(first) && card(second) && api.selection.has(second),'Cancel affected another pending drop');
+      mount(second);
+      check(!card(second) && api.pending.size===0,'Matching mount must remove its preview');
+      scope.__hmbCancelImageCanvasDrop(second);
+      check(api.selection.size===0,'Selection listener survived cancellation');
+      const files=['a.png','b.png'].map(name=>new File(['fixture'],name,{type:'image/png'}));
+      for(const fail of [false,true]){
+        const options={tempId:'single',file:files[0],position:{x:0,y:35}};
+        let finish;
+        const handler=value=>new Promise((resolve,reject)=>{
+          check(value===options && card('single'),'Single preview must precede upload');
+          finish=()=>fail?reject(new Error('fixture rejection')):resolve('uploaded');
+        });
+        const drop=new Function('hmbSingleImageDrop',single[2],'return '+single[1])(api.single,handler);
+        const result=drop(options);
+        check(card('single') && api.pending.size===1,'Single preview missing while loading');
+        finish();
+        const outcome=await result.catch(error=>error.message);
+        check(outcome===(fail?'fixture rejection':'uploaded'),'Single handler result changed');
+        check(!card('single') && !api.pending.size,'Single preview leaked after completion');
+      }
+      const uploads=[];
+      const upload=async (...args)=>{uploads.push(args.slice(-2));return {url:'fixture',displayUrl:'preview'};};
+      let id=0;
+      const run=new Function(...names,'e','t','r','n','return '+batch);
+      const items=await Promise.all(run(()=>++id,upload,name=>name,files,10,20,20));
+      check(uploads.length===files.length && files.every((file,i)=>uploads[i][0]===file &&
+        uploads[i][1]===file.name && items[i].file===file && items[i].imageUrl==='fixture'),
+        'Native batch must upload original files exactly once');
+    } finally {canvas.remove();}
+  },{helpers,single:single.slice(0,3),batch:batch[1],names:names.slice(1)});
+  console.log('PASS decoded drag preview, independent pending drops, cancel/mount, single cleanup and direct batch files');
+}
+// Exercise the pinned native popup in React, with an isolated SDK parser
+// and clipboard. Neither an HMB-looking name nor a foreign owner grants scope.
+const popupProbe = editor135 ? `
+(() => {
+  const X={c:n=>Y.useRef(Array(n).fill(Symbol.for('react.memo_cache_sentinel'))).current};
+  const xn=text=>text==='budget'?'Budget limit reached':null,Li=()=>{},Ap={Top:'top'};
+  const Dje=message=>({message:message.trim(),details:[]});
+  const Aje=value=>({message:value.message.trim(),details:[],response:value.response?.note});
+  const Oh=({isVisible,children})=>isVisible?children:null,TBe=({label,onClick})=>h('button',{onClick},label);
+  const DBe=TBe,$C=()=>null,Ja=$C,Ew=$C,Lr=$C,iC=$C,q=()=>'',SBe={},ZVe=[],oA={};
+  const Xk=({children})=>children,bBe=text=>{window.copied=text;};
+  const DO='div',J='div',EO='div',OO='div',QVe=({label,children})=>h('div',null,label,children);
+  ${candidate.match(/function hmbOwnsLibrary\(name\)\{[^}]+\}/)[0]}
+  ${candidate.slice(candidate.indexOf('var UAe=/^'),candidate.indexOf('var JAe={controlNodes:'))}
+  ${candidate.match(/function hmbSafeNodeError\(error\) \{[\s\S]+?\n\}/)[0]}
+  ${candidate.match(/function hmbNodeErrorKo\(message, budget\) \{[\s\S]+?\n\}/)[0]}
+  ${candidate.slice(candidate.indexOf('function OBe('),candidate.indexOf('function kBe('))}
+  ${candidate.slice(candidate.indexOf('function tHe('),candidate.indexOf('function sHe('))}
+  const scope=document.createElement('div');
+  scope.id='error-probe';
+  const root=w.createRoot(scope);
+  window.errorProbe=(hmbLibrary,message)=>{
+    document.body.prepend(scope);
+    const e='HMB Video Generation';
+    const ae=Object.freeze({text:message,details:Object.freeze({message,response:Object.freeze({note:'Unchanged response'})})});
+    root.render(${candidate.match(/ae&&\(hmbOwnsLibrary\(hmbLibrary\)\?.+?\{error:ae,nodeName:e\}\)\)/)[0]});
+  };
+  window.endErrorProbe=()=>{root.unmount();scope.remove();};
+})();
+` : '';
 // Exercise the actual native label formatter from each supported overlay.
 const labelOpening = candidate.match(/function (\w+)\([^)]*\)\{if\(hmbImageReferenceList\(t\)\)return `Image Reference \$\{\w+\+1\}`;/);
 assert.ok(labelOpening, 'Missing HMB reference list label hook');
@@ -166,6 +276,86 @@ const runtime = editor135 ? [
   `import {${patch3 ? 'di as jt,fi as Bt,pi as Mn' : 'oi as wn,si as Hn,ci as Et'}} from "./${engineFile}";`,
   stock.slice(reactStart,reactEnd) + (patch3 ? '; const Z=jt(),Tm=e(Bt()),w=Ga;' : '; const Z=wn(),Cm=e(Hn()),Pm=Cm,w=Ra;'),
 ].join('\n');
+const errorStart = candidate.indexOf('function hmb130ConnectionError(');
+const errorEnd = candidate.indexOf('const hmb130NodeTypes',errorStart);
+assert.ok(errorStart > 0 && errorEnd > errorStart);
+// Execute the actual native presenter parser. Its variable names differ
+// between supported builds, but the surrounding declaration is shared.
+function nativeParser(source) {
+  const anchor=source.indexOf('return Array.isArray(e.result_details)?e.result_details:void 0');
+  const start=source.lastIndexOf('var ',anchor);
+  const end='return{text:`Unknown error`,fromDump:!0}}';
+  const stop=source.indexOf(end,anchor);
+  assert.ok(start>=0 && anchor>start && stop>anchor);
+  const body=source.slice(start,stop+end.length);
+  const severity=body.match(/,([\w$]+)=e=>\{if\(typeof e!=`object`\|\|!e\)return!0;let t=/);
+  const parse=body.match(/,([\w$]+)=e=>\{if\(e instanceof Error\)return\{text:/);
+  assert.ok(severity && parse,'Missing native severity gate or error parser');
+  return `(()=>{${body};return {report:${severity[1]},parse:${parse[1]}};})()`;
+}
+const assembledParser=nativeParser(candidate);
+{
+  const native=new Function('return '+nativeParser(stock))();
+  const current=new Function(candidate.slice(errorStart,errorEnd)+';return '+assembledParser)();
+  const nested={result_details:{result_details:[{level:40,message:'[HMB_DELETE] 연결을 확인하세요.'}]}};
+  const outer={message:nested};
+  const rows=(...entries)=>({result_details:{result_details:entries}});
+  for (const ordinary of ['Foreign error', {message:'HTTP 403: denied'}, {exception:'Timeout'},
+    {validation_exceptions:[{message:'Missing input'}]}, rows({level:30,message:'Warning'}),
+    rows({level:'ERROR',message:'Error'}), {unexpected:'Diagnostic payload'}]) {
+    assert.deepEqual(current.parse(ordinary),native.parse(ordinary));
+    assert.equal(current.report(ordinary),native.report(ordinary));
+  }
+  const original=JSON.stringify(nested);
+  for (const failure of [outer,{exception:outer},{validation_exceptions:[null,outer]},
+    rows(null,{level:40,message:nested}),Object.assign(new Error(),outer)]) {
+    const result=current.parse(failure);
+    assert.equal(typeof result.text,'string');
+    assert.match(result.text,/연결을 확인하세요\./);
+    assert.equal(result.fromDump,false);
+  }
+  assert.equal(JSON.stringify(nested),original);
+  assert.equal(current.report({result_details:null}),true);
+  assert.equal(current.report(rows(null,{level:30})),false);
+  assert.equal(current.report(rows(null,{level:40})),true);
+  console.log('PASS native error parser nested messages, validation, exceptions and unchanged severity');
+}
+// The native presenter keeps only the request type in its formatted record.
+// Use the original node identity to avoid suppressing errors in other tools.
+assert.equal(candidate.split('if(hmb130HandledNodeFailure(e.request,t.result))return;').length,2);
+const handlerStart=candidate.indexOf('function hmb130HandledNodeFailure(');
+const handlerEnd=candidate.indexOf('function hmb130GuardRemovals(',handlerStart);
+assert.ok(handlerStart>0 && handlerEnd>handlerStart);
+{
+  const notices=[], deletes=new Map(), refreshes=new Map(), toast={error:(...args)=>notices.push(args)};
+  const document={querySelectorAll:()=>['custom','HMBSeedanceGeneration'].map(id=>({
+    getAttribute:()=>id,querySelector:()=>id==='custom'
+  }))};
+  const handle=new Function('document','z','Rn','hmb132Toast','hmb133Toast','hmb130PendingDeletes',
+    'hmb130PendingRefreshes','hmbNativeStudioFlowEpoch',
+    candidate.slice(errorStart,errorEnd)+candidate.slice(handlerStart,handlerEnd)+';return hmb130HandledNodeFailure;'
+  )(document,toast,toast,toast,toast,deletes,refreshes,5);
+  const failure={result_details:{result_details:[{level:40,message:'[HMB_RESET_BUSY] 초기화할 수 없습니다.'}]}};
+  const check=(type,name='custom')=>handle({request_type:type,request:{node_name:name,node_names:[name]}},failure);
+  assert.equal(check('HMBDeleteCheckedNodeRequest'),false);
+  deletes.set('custom',{});
+  for(const type of ['HMBCheckNodeDeletionRequest','HMBDeleteCheckedNodeRequest']){
+    assert.equal(check(type),true);
+    assert.equal(check(type,'other'),false);
+  }
+  refreshes.set('custom',4);
+  assert.equal(check('HMBGetNodeConnectionsRequest'),false);
+  refreshes.set('custom',5);
+  assert.equal(check('HMBGetNodeConnectionsRequest'),true);
+  assert.equal(check('HMBManageNodeConnectionsRequest'),true);
+  assert.equal(check('SetParameterValueRequest'),false);
+  assert.equal(check('ResetNodeToDefaultsRequest','HMBSeedanceGeneration'),false);
+  assert.equal(notices.length,0);
+  assert.equal(check('ResetNodeToDefaultsRequest'),true);
+  assert.equal(notices.length,1);
+  assert.equal(notices[0][1].description,'초기화할 수 없습니다.');
+  console.log('PASS localized node errors, single presenter and foreign node isolation');
+}
 const fixture = `
 ${resetFactory}
 let hmbNativeStudioFlowEpoch=0;
@@ -178,7 +368,7 @@ window.resetToasts=[];
 const fO={getState:()=>({setIsSaved(){}})}, NE=fO, rD=fO, z=Object.fromEntries(
   ['success','warning','error'].map(level=>[level,(title,options)=>resetToasts.push({level,title,options})])), Rn=z;
 const nO={setState(){}}, oO=nO, KO=nO, hmb132Toast=z, hmb133Toast=z;
-function hmb130ConnectionError(error){return error.message;}
+${candidate.slice(errorStart,errorEnd)}
 async function hmb130ConnectionRequest(type, payload){
   requests.push({type,payload});
   const node=nodes.get(payload.node_name)??{token:0,detached:false};
@@ -249,9 +439,17 @@ function App(){
     h('div',{className:'react-flow__node','data-id':'Standard'},h(Header,{type:'Standard',library:'Elsewhere'})));
 }
 w.createRoot(document.querySelector('#app')).render(h(App));
+const notice=document.createElement('aside');
+notice.id='delete-notice';
+document.body.append(notice);
+const noticeRoot=w.createRoot(notice);
+window.showDeleteNotice=error=>noticeRoot.render(h('span',null,hmb130ConnectionError(error)));
+const nativeErrors=${assembledParser};
+window.showNativeNotice=error=>noticeRoot.render(h('span',null,nativeErrors.parse(error).text));
+window.openDeletePlan=plan=>{window.deleteAnswer=hmbNativeConfirmLibraryDeletion(plan);};
 `;
 
-const module = [runtime, basketSource, '(()=>{', candidate.slice(helperStart, helperEnd), fixture, '})();'].join('\n');
+const module = [runtime, basketSource, '(()=>{', candidate.slice(helperStart, helperEnd), fixture, popupProbe, '})();'].join('\n');
 const browser = await nativeTestPlaywright().chromium.launch({headless:true, executablePath:nativeTestBrowserPath()});
 try {
   const page = await browser.newPage({userAgent:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron/43.0.0'});
@@ -269,6 +467,90 @@ try {
       : route.fulfill({contentType:'text/html',body:'<!doctype html><div id="app"></div><script type="module" src="/fixture.js"></script>'});
   });
   await page.goto('http://localhost/');
+  await verifyImageDrops(page);
+  const notice=page.locator('#delete-notice');
+  await page.evaluate(()=>showDeleteNotice({result_details:{result_details:[
+    {level:40,message:"Attempted to delete a Node 'gen'. Failed when attempting to delete Connection."}]}}));
+  await notice.getByText(/연결을 해제하지 못했습니다/).waitFor({timeout:3000});
+  await page.evaluate(()=>showDeleteNotice({result_details:{result_details:[
+    {level:40,message:"[HMB_RESET_BUSY] 초기화할 수 없습니다."}]}}));
+  await notice.getByText("초기화할 수 없습니다.",{exact:true}).waitFor({timeout:3000});
+  await page.evaluate(()=>showNativeNotice({message:{result_details:{result_details:[
+    {level:40,message:'[HMB_DELETE] 연결을 확인하세요.'}]}}}));
+  await notice.getByText('연결을 확인하세요.',{exact:true}).waitFor({timeout:3000});
+  assert.deepEqual(errors,[]);
+  console.log('PASS React renders nested deletion and reset failures without editor reload');
+  {
+    const wire={kind:'wire',source:'Generator A',target:'Viewer',source_port:'video_url',target_port:'video'};
+    const binding={kind:'remote',source:'Agent',target:'Generator A',shots:['Shot 3']};
+    const plan={nodes:[
+      {kind:'seedance',name:'Generator A',shots:['Shot 1','Shot 2'],connections:[
+        wire,wire,{...wire,target_port:'reference'},binding]},
+      {kind:'seedance',name:'Generator B',shots:['Shot 2'],connections:[binding]},
+    ]};
+    const ask=data=>page.evaluate(value=>openDeletePlan(value),data);
+    const dialog=page.locator('[data-hmb-delete-confirm]');
+    const details=dialog.locator('details');
+    const summary=details.locator('summary');
+    await ask(plan);
+    assert.equal(await dialog.getByText(/저장된 영상 파일은 보존됩니다/).count(),1);
+    assert.match(await dialog.textContent(),/Shot 1 · Shot 2 외 1개/);
+    assert.equal(await summary.textContent(),'연결 3개 해제 · 상세 보기');
+    assert.equal(await details.locator('div').count(),0,'Port rows must be lazy');
+    await summary.click();
+    const list=details.locator(':scope > div');
+    await list.waitFor({timeout:3000});
+    assert.deepEqual(await list.locator('small').allTextContents(),
+      ['video_url → video · video_url → reference','샷 바인딩']);
+    assert.match(await list.textContent(),/Shot 1 · Shot 2 · Shot 3/);
+    await summary.click();
+    await summary.click();
+    await list.waitFor({timeout:3000});
+    assert.equal(await list.locator('small').count(),2,'Reopening must not duplicate ports');
+    await dialog.locator('[data-delete-cancel]').click();
+    assert.equal(await page.evaluate(()=>deleteAnswer),false);
+    assert.equal(await dialog.count(),0);
+    await ask(plan);
+    await dialog.locator('[data-delete-accept]').click();
+    assert.equal(await page.evaluate(()=>deleteAnswer),true);
+    assert.equal(await dialog.count(),0);
+    await ask({nodes:[{kind:'seedance',name:'Unlinked'}]});
+    assert.equal(await details.count(),0);
+    assert.match(await dialog.textContent(),/해제할 연결 없음/);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(()=>deleteAnswer),false);
+    assert.equal(await dialog.count(),0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS deletion dialog groups links, lazily lists ports, cancels and confirms');
+  }
+  if (editor135) {
+    const error = page.locator('#error-probe');
+    const raw = 'FN AI Broker did not respond. [HMB_NETWORK_FAILURE] Request ID: abc-123';
+    await page.evaluate(text=>errorProbe('HMB_GP_Production',text),raw);
+    await error.getByRole('button',{name:'오류',exact:true}).click();
+    assert.match(await error.textContent(),/서버 응답.*HMB_NETWORK_FAILURE.*abc-123.*상세 정보.*제공사 응답.*Unchanged response/s);
+    await error.getByRole('button',{name:'오류 원문 복사'}).click();
+    assert.equal(await page.evaluate(()=>copied),raw);
+    for (const [text,hint] of [['입력 파일을 확인하세요.','입력 파일을 확인하세요.'],
+      ['HTTP 429','요청 한도'],['Permission denied','접근 권한'],['Node failed.','오류 원문 복사 버튼']]) {
+      await page.evaluate(text=>errorProbe('HMB_GP_Production',text),text);
+      await error.getByText(hint,{exact:false}).first().waitFor();
+      await error.getByRole('button',{name:'오류 원문 복사'}).click();
+      assert.equal(await page.evaluate(()=>copied),text);
+    }
+    await page.evaluate(()=>errorProbe('HMB_GP_Production',{result_details:{result_details:[
+      {level:40,message:'삭제할 연결을 확인하세요.'}]}}));
+    await error.getByText('삭제할 연결을 확인하세요.',{exact:false}).first().waitFor({timeout:3000});
+    await error.getByRole('button',{name:'오류 원문 복사'}).click();
+    assert.equal(await page.evaluate(()=>copied),'삭제할 연결을 확인하세요.');
+    assert.deepEqual(errors,[]);
+    await page.evaluate(text=>errorProbe('Elsewhere',text),raw);
+    await error.getByRole('button',{name:'Error',exact:true}).click();
+    assert.ok((await error.textContent()).includes(raw));
+    assert.equal(await error.getByRole('button',{name:'Copy full error'}).count(),1);
+    await page.evaluate(()=>endErrorProbe());
+    console.log('PASS HMB-only Korean error popover, preserved IDs, raw clipboard, provider response and foreign owner');
+  }
   await page.waitForFunction(()=>document.querySelectorAll('[data-hmb-0130-integrated-header]').length===10);
   const delayed = page.locator('[data-id="HMBPromptLibrary"]');
   assert.equal(await delayed.locator('[data-stock-header]:visible').count(),1);

@@ -5,8 +5,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 
-const source = fs.readFileSync(new URL("../../widgets/HMBVideoPickerLibraryWidget_v032.js", import.meta.url), "utf8");
+const source = fs.readFileSync(process.env.HMB_PICKER_TEST_ROOT
+  ? path.join(process.env.HMB_PICKER_TEST_ROOT, "widgets/HMBVideoPickerLibraryWidget_v032.js")
+  : new URL("../../widgets/HMBVideoPickerLibraryWidget_v032.js", import.meta.url), "utf8");
 const picker = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const roles = ["original", "mask", "depth"];
 const snapshots = roles.map((role, index) => ({ snapshot_uid: `snap-${role}`, artifact_type: role,
@@ -90,8 +93,22 @@ window.live=()=>window.host.__hmbPickerPaintFirstState||window.host.__hmbPending
 window.echo=value=>window.controller.update(window.props(value));window.ready=true;
 </script>`;
 const colors = { original: "#777777", mask: "#ff0000", depth: "#aaaaaa" };
+const movie = execFileSync(process.env.FFMPEG_PATH || "ffmpeg", [
+  "-v", "error", "-f", "lavfi", "-i", "testsrc2=d=3:r=10:s=320x200", "-c:v", "libx264",
+  "-bf", "0", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1",
+], { windowsHide: true, timeout: 10000 });
 const server = http.createServer((req, res) => {
   if (req.url === "/widget.js") { res.setHeader("Content-Type", "text/javascript; charset=utf-8"); res.end(source); }
+  else if (req.url?.startsWith("/preview.mp4?")) {
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Accept-Ranges", "bytes");
+    const start = Number(req.headers.range?.match(/^bytes=(\d+)-/)?.[1] || 0);
+    if (req.headers.range) {
+      res.statusCode = 206;
+      res.setHeader("Content-Range", `bytes ${start}-${movie.length-1}/${movie.length}`);
+    }
+    res.end(movie.subarray(start));
+  }
   else if (req.url?.startsWith("/snap/")) {
     const role = req.url.split("/").at(-1).split(".")[0];
     res.setHeader("Content-Type", "image/svg+xml"); res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="128" height="72"><rect width="128" height="72" fill="${colors[role] || "black"}"/></svg>`);
@@ -295,6 +312,51 @@ try {
   assert.equal((await loads()).length, 4, 'Unmount must release an in-flight drag');
   assert.equal(await page.evaluate(() => window.dropTickets.length), 4);
   console.log('PASS snapshot canvas drop for all passes, node exclusion, stale navigation, rejection and cleanup');
+  const card = { video_uid: "paused-card", picker_shot_uuid: owner, selected: true, selection_order: 1,
+    video_url: origin + "/preview.mp4?v=1800000000000000123", source_fps: 10, start_frame: 101, end_frame: 130,
+    decoded_frame_count: 30, video_slot: 1, video_path: "C:/fixture.mp4" };
+  const playing = { ...fixture(), viewport_mode: "video", active_picker_shot_uuid: owner,
+    preview_video_uid: card.video_uid, selected_video_uid: card.video_uid, videos: [card], preview_frame: 101,
+    picker_shots: [{ workspace_uuid: owner, number: 1, name: "Shot 1", preview_video_uid: card.video_uid,
+      selected_video_uids: [card.video_uid], video_asset_uids: [card.video_uid] }] };
+  await start(playing);
+  const media = page.locator("#picker-video");
+  const ready = () => page.waitForFunction(() => {
+    const video = window.host.querySelector("#picker-video");
+    return video?.paused && !video.seeking && video.readyState >= 2;
+  });
+  const drops = () => page.evaluate(() => window.commands.filter(command => command.action === "preview_frame_to_loader"));
+  await ready();
+  const startVideoDrag = () => page.evaluate(() => {
+    window.transfer = new DataTransfer();
+    return window.testDrag(window.host.querySelector("#picker-video"), "dragstart");
+  });
+  await page.locator("#video-play-toggle").click();
+  await page.waitForFunction(() => !window.host.querySelector("#picker-video").paused);
+  assert.equal(await startVideoDrag(), false, "Playing video cannot be exported");
+  await page.locator("#video-play-toggle").click();
+  await ready();
+  assert.equal(await startVideoDrag(), true);
+  await media.evaluate(video => { video.currentTime = 1.25; });
+  await ready();
+  await page.evaluate(() => window.dropOnPane());
+  await media.dragTo(page.locator('[data-id="other"]'));
+  assert.deepEqual(await drops(), [], "Seek or non-canvas drop must not export");
+  const dropVideo = () => media.dragTo(pane, { targetPosition: { x: 1530, y: 320 } });
+  await dropVideo();
+  assert.deepEqual((await drops()).map(row => row.payload), [{
+    picker_shot_uuid: owner, video_uid: card.video_uid, original: false, channel_uuid: "", bound_shot_uuid: "",
+    paused: true, time_us: 1250000, duration_us: 3000000, start_frame: 101, fps: 10,
+    source_version: "1800000000000000123", source_signature: "", x: 2000, y: 400,
+    drop_selection: "hmb-image-canvas-drop-" + "5".padStart(32,"0"),
+  }]);
+  assert.deepEqual(await page.evaluate(() => window.dropTypes.at(-1)), ["application/x-hmb-picker-frame"]);
+  await media.evaluate(video => { video.currentTime = video.duration; });
+  await ready();
+  await dropVideo();
+  assert.equal((await drops()).at(-1).payload.time_us, 3000000);
+  assert.equal((await drops()).length, 2);
+  console.log("PASS paused native MP4 frame drop, seek invalidation, playing rejection, UID-only transfer, EOF");
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close(); await new Promise(resolve=>server.close(resolve));

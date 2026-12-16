@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
-const report=path.join(root,'reports/local-v0838-error-audit-20261028');
+const report=process.env.HMB_LIFECYCLE_REPORT_DIR || path.join(root,'reports/local-v0838-error-audit-20261028');
 fs.mkdirSync(report,{recursive:true});
 const receipt={schema:'hmb-finish-error-response-browser-v1',external_requests:0,
   paid_calls:0,live_graph_actions:0,cases:[],passed:false};
@@ -61,6 +61,7 @@ try{
       edit();await new Promise(resolve=>setTimeout(resolve,40));
       const failure={
         status:host.querySelector('[data-status]').textContent,
+        detail:host.querySelector('[data-status]').title,
         tone:host.querySelector('[data-status]').dataset.tone,
         current:widget.hmbFinishLookPublication(host.__hmbFinishLookLatestProps.value),
         draft:structuredClone(host.__hmbFinishLookUnappliedDraft?.at(-1)),
@@ -86,8 +87,9 @@ try{
   for(const [status,patternsForStatus] of Object.entries(patterns)){
     for(const [index,language] of ['ko','en'].entries()){
       const result=await page.evaluate(({status,language})=>runFailure(status,language),{status,language});
-      assert.match(result.failure.status,patternsForStatus[index],status+' '+language);
-      assert.equal(result.failure.status,result.expected);
+      assert.match(result.failure.status,patternsForStatus[0],status+' '+language);
+      assert.match(result.failure.detail,patternsForStatus[index],status+' '+language);
+      assert.equal(result.failure.detail,result.expected);
       assert.equal(result.failure.tone,'error');
       assert.deepEqual(result.failure.current,result.recovery.original,'Rejected edit changed canonical state');
       assert.equal(result.failure.draft.finish_look.beauty.enabled,false,'Rejected user draft was lost');

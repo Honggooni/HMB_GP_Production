@@ -242,8 +242,46 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("1fa2403e5bee6cdac35d64e2347bc38f3e4979e86a0418414d2cb0fe3a930e0e",
+     "4ad8b08cd96c1b702e81e5871f93baf8cc7f49714b110d13f2e626e1a41d99ac"),  # 0.130.0
+    ("e4eedab754ae860b8bf177eada4a97a3e770dce8263d1100d21f3243a935ae1f",
+     "aaac7d8ac6bb5d26e43edea6be238f696c8ece0a48f0cb36d88d19e71652ff80"),  # 0.130.2
+    ("22b80b8a314a7c9a62ce03526098b8cccc95bf27d965856f893a78683bd143a7",
+     "b1337af85b2eba45e02ed4d9378ccf8b73323e059054236a76e8ea976e6d7793"),  # 0.130.3
+    ("09e9182353e2d0ef0e32101841898e1d03b844dd15dc3a1a356884698694e90c",
+     "37404f25fdd86dea9b54af4eb7cd4eb36927be187b3e8e4beb7503754f6795fe"),  # 0.132.0
+    ("6f90cd517b6b7db936d1cd7ec09cfd2b52d927e3f2b25ced8ef1631262898646",
+     "1eff7dce28489041fdfd995cbe1810cd3a361fa970c4c3f4318e4d5860db0ac5"),  # 0.133.0
+    ("9482bcc10c551ee09a55f28bb54bd03721a18cb4ae144bb0127fef88bc1979e2",
+     "56e8a230c2499e3d6c6c7542f2708758bac5968afdae19c03180b21a95d30cf1"),  # 0.135.0
+    ("1668fea54a4b8ab31106f6ea87891e53c74784866f972696dd23a095a1486075",
+     "8156d91830eb38ef53285727f964d4408a079c3d628671eeb769d76cfc6657a5"),  # 0.130.0
+    ("bcae081c61c81c1a2f733e54a16a54df3a15397e35a6982e457b7df130f65b08",
+     "90d731f5af4dfdfbbee8059ff89569508ece7a871bb851167d8312a598d38f89"),  # 0.130.2
+    ("cdb27ab9adb86ef76a539c96a41f0d75c79e9b4193fa0d3ce499f6b4ee526476",
+     "bd826fc10abcddb1390c297298f85d58b47b3ebe1aeddbde5b1393b064e8ab76"),  # 0.130.3
+    ("cf8746adc6098c5f1d3e8fe91754f4dadfdd3c6b9cc0e2259f6803004a6c3ef3",
+     "d1576daa64a15a7e3574269c9d667237312d5c12fb4ac2e5f5ad2db4c58f5480"),  # 0.132.0
+    ("8b1d00d15b67f9343f9e336edae478b020fbb8c6af431de43442226d43e599c0",
+     "68c70c1f816fead9d091db861304f4222179c12c5366adfab0bcf016dd933d44"),  # 0.133.0
+    ("068be9efab06169ff43e3a63917876154864dc94a02e0cbc76c7172b792f02fb",
+     "e07450da8a0e046612d8970dc58f43f9bd10174ef1fa9723a102cd0d5337b3a8"),  # 0.135.0
+    ("0d5ca2be60e82e1bea1a59ad5a3b0db0a37e0a1aecb49cfb6a605d7a5683adfe",
+     "6fc53a3572a3f725f1ca6cf07c91b3e134547f124bf1f4e3480962b0112045e0"),  # 0.130.0
+    ("31935883f131412202fd6b2e191b2618883fd711ea503f28d6ba976e4dd0a0c5",
+     "795b3b6d55b343b2b5a2af72bfda8e2a7e880757c12b3cfa552b9ddd0806bd10"),  # 0.130.2
+    ("dffbbfe2b86b52d70a20e6b8be8cc22acf9507ec3430d7b2941e0e267a10c401",
+     "61ddf32368d753bbaa2019fcf81ca9c9cd9e0c0b5b7c6d28536f17d81d4e454d"),  # 0.130.3
+    ("9f4711983caa6c89b0215d0523bcb78ef51521f9649be5c81bf9c8257dbd8d57",
+     "c41e38d44f93eb3bc133a3f61b336d8de3c3f2764681b7a78f45644fa564e2a4"),  # 0.132.0
+    ("2bbe2fb7d72ea7ef3b1fd56f9b91f565084399044701f7ef0072982aa670550c",
+     "52005b1d42b28d2d2ff3012938a213393c8b1aa3a33919027be1c42e008cc158"),  # 0.133.0
+    ("90e6ce36b6beb80e9638b69395ce0a034df63e45871589dd017b54ff4b7f4a80",
+     "38604c9412e17618460564f38996b97bd7ad3761e41fff01d5b4de1fe75c90a0"),  # 0.135.0
     ("67d15ee4190f555fea1381acf758f79c4596b1577616765a729b449a7e87a2cf",
      "7376577159962a40c13d96f3017dd04ba9fa6f0734a0407c926daf5460243725"),  # 0.133.0
+    ("29f7616cea3e569116eb8724eed9d5ae8b1f946746292b57f15a0a1dda4bd291",
+     "d67d688363d8f7b16e563882a0bbd8404e8604492118cfcffb5b01dd96019e9e"),  # 0.135.0
     ("ba1797e10ad27249d6db4f59d318cb86ef703eccd5186ea3fadcefbaf062b4a0",
      "f1264c1d558e2f82db481f0ffbe4469839e1f469e0eaeb7bf51b1b39854c8f89"),  # 0.135.0
     ("d9beceaf8dbc81c1fd34b86e5ac0d281d4e88904f1fcf1011a5e141c15f335f0",
@@ -739,6 +777,9 @@ def _audit(request, *, active_transaction=None, installer=False):
             if transaction.get('version') != 1 or transaction.get('phase') not in ('committed', 'rolled_back', 'aborted'):
                 report.update(ok=False, status='integrity_unknown', rollback_verified=False)
                 return report
+            if (transaction.get('phase') == 'committed' and transaction.get('files')
+                    and re.fullmatch('[0-9a-f]{32}', directory.name)):
+                report['committed_backups'] = True
     if not edit.exists():
         report['inspected_fingerprint'] = _json_digest([manifest_sha, 'no-edit-environment'])
         return report
@@ -924,6 +965,82 @@ def _remove_owned_empty_uv_lock(root, path, expected):
             os.close(descriptor)
 
 
+def _prune_committed(root, directory):
+    """Retire just an intact migration copy, leaving its completion receipt."""
+    if not re.fullmatch('[0-9a-f]{32}', directory.name):
+        return 0
+    _local(root, directory)
+    journal = _local(root, directory / 'transaction.json')
+    backup = _local(root, directory / '.venv')
+    if set(directory.iterdir()) != {journal, backup} or not backup.is_dir():
+        return 0
+    if not journal.is_file() or journal.stat().st_size > 8 * 1024 * 1024:
+        return 0
+    raw = journal.read_bytes()
+    record = json.loads(raw)
+    if (not isinstance(record, dict) or record.get('phase') != 'committed'
+            or record.get('version') != 1 or not record.get('removed_versions')
+            or not re.fullmatch('[0-9a-f]{64}', str(record.get('inspected_fingerprint')))):
+        return 0
+    inventory = record.get('files')
+    if not isinstance(inventory, dict) or 'Scripts/python.exe' not in inventory:
+        return 0
+    # Derive every path from this backup, never from journal keys. Reject
+    # unrecorded files, links, partial backups and any changes since migration.
+    files, folders = [], [backup]
+    for folder in folders:
+        for path in folder.iterdir():
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return 0
+            if stat.S_ISDIR(info.st_mode):
+                folders.append(path)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                return 0
+            key = path.relative_to(backup).as_posix()
+            if key not in inventory or inventory[key] != {
+                    'bytes': info.st_size, 'mtime_ns': info.st_mtime_ns, 'sha256': _digest(path)}:
+                return 0
+            files.append((path, info))
+    if len(files) != len(inventory) or journal.read_bytes() != raw:
+        return 0
+    for path, info in files:
+        current = path.lstat()
+        if not os.path.samestat(current, info) or current.st_size != info.st_size or current.st_mtime_ns != info.st_mtime_ns:
+            return 0
+    for path, info in files:
+        path.unlink()
+    for folder in reversed(folders):
+        folder.rmdir()
+    record.pop('files')
+    record['pruned_bytes'] = sum(info.st_size for _, info in files)
+    _write_json(root, journal, record)
+    return record['pruned_bytes']
+
+
+def _prune_backups(request):
+    root, _ = _root(request)
+    lock = _lock(root, '.hmb-tos-migration.lock')
+    if lock is None:
+        return {'version': 1, 'ok': True, 'status': 'busy'}
+    try:
+        audit = _audit(request)
+        if (audit.get('status') != 'clean' or not audit.get('committed_backups')
+                or not (root / '.venv').is_dir()
+                or request.get('expected_fingerprint') != audit['inspected_fingerprint']):
+            return audit
+        audit['pruned_bytes'] = 0
+        for directory in _local(root, root / '.hmb-environment-backups').iterdir():
+            try:
+                audit['pruned_bytes'] += _prune_committed(root, directory)
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return audit
+    finally:
+        _unlock(lock)
+
+
 def _repair(request):
     root, _ = _root(request)
     lock = _lock(root, '.hmb-tos-migration.lock')
@@ -1107,6 +1224,8 @@ def _repair_request(request):
     operation = request.get('operation')
     if operation == 'audit':
         return _audit(request)
+    if operation == 'prune':
+        return _prune_backups(request)
     if operation == 'repair':
         return _repair(request)
     if operation == 'prepare':
@@ -1492,6 +1611,15 @@ def _hmb_coordinate_environment_repair() -> dict[str, Any]:
             fingerprint = verified.get("inspected_fingerprint")
         else:
             summary = {"status": "clean", "restart_required": False, "removed_distributions": []}
+            # Keep the fresh rollback copy through the repair session. Only
+            # a later, independently clean cold load may retire older copies.
+            if not loaded_hmb and audit.get("committed_backups"):
+                try:
+                    pruned = _hmb_environment_child(python, source, {
+                        **request, "operation": "prune", "expected_fingerprint": fingerprint}, timeout=360)
+                    summary["pruned_bytes"] = pruned.get("pruned_bytes", 0)
+                except Exception:
+                    logging.getLogger(__name__).warning("HMB environment backup cleanup was deferred.")
         try:
             completed_stamp = _hmb_environment_stamp(root)
         except (OSError, ValueError):
@@ -2164,8 +2292,10 @@ class _Registration:
             and engine.event_manager is manager and engine.library_manager.is_worker is False
         )
 
-    def _is_hmb_prompt_create(self, request: Any) -> bool:
-        if (type(request) is not CreateNodeRequest or request.node_type not in _EDITOR_NODE_TYPES
+    def _is_hmb_prompt_create(self, request: Any, *, loading: bool = False) -> bool:
+        # Opening a file needs the current UI of every HMB type. The singleton
+        # rules for interactive creates still apply only to the original editors.
+        if (type(request) is not CreateNodeRequest or (not loading and request.node_type not in _EDITOR_NODE_TYPES)
                 or request.specific_library_name not in (None, _LIBRARY_NAME)):
             return False
         try:
@@ -2270,12 +2400,10 @@ class _Registration:
                     failure = (CreateNodeResultFailure if is_create else
                         DuplicateSelectedNodesResultFailure if is_duplicate else
                         DeserializeSelectedNodesFromCommandsResultFailure)
-                    message = ((key[1] + " is already loaded in this flow. Use the existing Image Bash workspace; "
-                        "another editor was not created.") if key[1] == _BASH_NODE_TYPE else
-                        ("Analysis allows one Prompt-before and one Prompt-after node. "
-                        "Add the other role from the node palette.") if node_type == _ANALYSIS_NODE_TYPE else
-                        (key[1] + " is already loaded in this flow. Use its Shot controls to manage all Shots; "
-                        "another editor was not created."))
+                    message = ("이미 열려 있는 Image Bash 작업창을 사용하세요." if key[1] == _BASH_NODE_TYPE else
+                        "분석기는 프롬프트 전후에 하나씩만 연결할 수 있습니다. 노드 목록에서 다른 역할을 선택하세요."
+                        if node_type == _ANALYSIS_NODE_TYPE else
+                        f"{key[1]} 노드가 이미 있습니다. 기존 노드에서 샷을 선택하세요.")
                     # This is an expected admission decision, not a broken
                     # node. Keep the typed failure so a paste/duplicate caller
                     # cannot apply copied values or edges to the existing
@@ -2302,6 +2430,22 @@ class _Registration:
         if type(request) in _LOAD_TYPES:
             with self.lock:
                 self.load_requests[id(request)] = weakref.ref(request)
+            return
+        if (type(request).__name__ == "AlterParameterDetailsRequest"
+                and getattr(request, "initial_setup", False) is True
+                and (self.load_requests or is_loading_workflow())):
+            # The SDK serializes transient visibility, choices, widget versions
+            # and lock flags alongside the user's dimensions. Use this host's
+            # authored controls. Never touch values, media, edges or defaults.
+            name = request.node_name
+            if name is None and engine.context_manager.has_current_node():
+                name = engine.context_manager.get_current_node().name
+            try:
+                node = engine.node_manager.get_node_by_name(name)
+            except (KeyError, ValueError, TypeError):
+                return
+            if _kind_metadata(node):
+                _migration_module().project_current_parameter_ui(node, request)
             return
         if type(request) is SetParameterValueRequest and request.initial_setup is True:
             # SDK before_value_set runs even for initial_setup and transforms
@@ -2346,8 +2490,8 @@ class _Registration:
                 hook(request.parameter_name, request.value, is_output=request.is_output)
             return
         if (type(request) is CreateNodeRequest and request.initial_setup is True
-                and self._is_hmb_prompt_create(request)
-                and (is_loading_workflow() or self.load_requests)):
+                and (is_loading_workflow() or self.load_requests)
+                and self._is_hmb_prompt_create(request, loading=True)):
             flow = self._prompt_target_flow(engine, request)
             if flow is not None:
                 _migration_module().mark_flow_migration_pending(engine, flow.name)
@@ -2486,7 +2630,7 @@ class _Registration:
                 return None
         if global_mutation or not flows or active_flows:
             from griptape_nodes.retained_mode.events.generic_events import GenericResultFailure
-            return GenericResultFailure(result_details="HMB editor consolidation is updating this flow. Retry after it finishes; no render was started.")
+            return GenericResultFailure(result_details="저장된 HMB 작업의 연결을 복원 중입니다. 복원이 끝나면 다시 시도하세요. 렌더는 시작되지 않았습니다.")
         return None
 
 

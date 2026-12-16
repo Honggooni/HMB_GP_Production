@@ -386,7 +386,7 @@ function hmbRefreshAgentDashboard(container, props) {
   hmbRefreshManualAgentRebind(container,state);
   hmbSetAgentStatus(
     container,
-    error ? "Save failed · previous Shot restored" : executionStatus,
+    error ? "저장 실패 · 이전 샷으로 복원했습니다." : executionStatus,
     error || executionStatus,
   );
   if (select) select.disabled = Boolean(state.execution_phase);
@@ -403,8 +403,11 @@ function hmbRefreshManualAgentRebind(container,state){
   const options=hmbAgentShotOptions(state),signature=JSON.stringify(options.map(item=>[item.key,item.name,item.number]));
   if(select.__hmbOptionSignature!==signature){const value=select.value;select.innerHTML='<option value="">재연결할 샷 선택…</option>'+options.map(item=>`<option value="${hmbAgentEscape(item.key)}">${hmbAgentEscape(hmbAgentShotOptionLabel(item))}</option>`).join("");select.__hmbOptionSignature=signature;select.value=options.some(item=>item.key===value) ? value : "";}
   const busy=Boolean(container.__hmbAgentManualPending);select.disabled=busy;button.disabled=busy || !select.value;
-  message.textContent=container.__hmbAgentManualError || manual.error || manual.reason || "기존 입력을 보존했습니다. 해당 샷을 직접 선택한 뒤 재연결하세요.";
-  message.title=manual.backup_path || "";
+  const detail=container.__hmbAgentManualError || manual.error || manual.reason || "";
+  message.title=[detail, manual.backup_path].filter(Boolean).join("\n");
+  message.textContent=/[가-힣]/.test(detail) ? detail
+    : /target already authored/i.test(detail) ? "이미 입력이 있는 샷입니다. 다른 샷을 선택하세요."
+    : "기존 입력을 보존했습니다. 해당 샷을 직접 선택한 뒤 재연결하세요.";
   button.textContent=busy ? "확인 중…" : "직접 재연결";
 }
 

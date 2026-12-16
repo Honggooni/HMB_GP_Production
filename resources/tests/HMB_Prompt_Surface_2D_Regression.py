@@ -73,6 +73,68 @@ class Surface2DTests(unittest.TestCase):
         self.assertNotIn("2DSurface", prompt._build_user_readable_prompt_package(original))
         self.assertNotIn("surface_2d", job(original)["images"][0])
 
+    def test_sw_analysis_only_never_broadens_an_addressed_mouth(self):
+        row = character("hero", True)
+        row.update(asset_managed=True, color_picks=["Green"], binding_video_slots=[1])
+        state = state_for([row])
+        state["images"][0]["asset_managed"] = True
+        state["image_asset"].update(enabled=True, project_id="superwings12")
+        target = state["images"][0]
+        target["frame_range_enabled"] = True
+        segments = [dict(start=0, end=3), dict(start=18, end=20)]
+        target["frame_range_intent"] = dict(
+            version=1, enabled=True, start_frame=0, end_frame=144, ranges=segments, selected_index=0)
+        target["frame_range_bindings"] = {
+            "@video1::Green": dict(video_slot="@video1", color_pick="Green", origin="manual", ranges=segments)
+        }
+
+        def selected(excluded):
+            record = prompt._public_job_data_contract(
+                state, [target], state["videos"], [], excluded)["images"][0]
+            return record.get("surface_2d") is True and bool(record.get("surface_2d_instruction"))
+
+        self.assertTrue(selected(set()))
+        self.assertFalse(selected({1}))
+        self.assertTrue(target["surface_2d"])
+        self.assertTrue(selected(set()))
+        target.update(color_picks=["Green", "Blue"], binding_video_slots=[1, 2])
+        self.assertTrue(selected({1}))
+        self.assertFalse(selected({1, 2}))
+        target.update(color_picks=[""], binding_video_slots=[1])
+        self.assertFalse(selected({1}))
+        target["frame_range_intent"]["enabled"] = False
+        target["frame_range_enabled"] = False
+        self.assertTrue(selected({1}))
+
+    def test_connected_sw_uses_only_sheet_lines_and_preserves_inactive_targets(self):
+        state = state_for([character("hero", True), character("partner")])
+        for row in state["images"][:2]:
+            row["asset_managed"] = True
+        state["image_asset"].update(enabled=True, project_id="superwings12")
+        legacy = prompt._surface_2d_instruction(state["images"][0])
+        def published():
+            rows, _, excluded = prompt._normal_prompt_visual_rows(state)
+            payload = prompt._public_job_data_contract(state, rows, [], [], excluded)
+            self.assertNotIn("surface_2d_instruction", payload["images"][1])
+            return payload["images"][0].get("surface_2d_instruction")
+
+        checked = published()
+        self.assertIn("Apply explicit shot edits to shape, color and linework first", checked)
+        self.assertIn("match the sheet, keeping unlined edges unlined", checked)
+        self.assertIn("one flat color texture", checked)
+        self.assertNotIn("Animate a thin drawn", checked)
+        state["image_asset"]["project_id"] = "SuperWings12"
+        self.assertEqual(checked, published())
+        state["image_asset"]["project_id"] = ""
+        self.assertEqual(legacy, published())
+        state["image_asset"]["project_id"] = "Katuri8"
+        self.assertEqual(legacy, published())
+        state["image_asset"].update(enabled=False, project_id="superwings12")
+        self.assertEqual(legacy, published())
+        state["image_asset"]["enabled"] = True
+        state["images"][0]["surface_2d"] = False
+        self.assertIsNone(published())
+
     def test_exact_scoped_prompt_and_no_other_authority_changes(self):
         off = state_for([character("hero"), character("partner")])
         on = copy.deepcopy(off)

@@ -746,7 +746,7 @@
       imagePicker = operation;
       const event = new doc.defaultView.CustomEvent("hmb-basket-open-shot-hierarchy", {
         cancelable: true,
-        detail: { onClose() {
+        detail: { projectId: state.project_id, onClose() {
           if (imagePicker !== operation) return;
           imagePicker = undefined;
           if (!destroyed && dialog.open) {
@@ -763,13 +763,14 @@
     function tryImageShotPicker() {
       clearTimeout(imagePickerTimer);
       if (!imagePickerRetries) return;
-      imagePickerTimer = setTimeout(() => {
+      const attempt = () => {
         if (destroyed || !dialog.open || state?.status !== "ready"
           || state.cgt_required !== true || state.cgt_bound === true) return;
         imagePickerRetries -= 1;
         if (openImageShotPicker()) imagePickerRetries = 0;
-        else tryImageShotPicker();
-      }, 250);
+        else if (imagePickerRetries) imagePickerTimer = setTimeout(attempt, imagePickerRetries > 12 ? 50 : 250);
+      };
+      attempt();
     }
 
     function open(projectsHint = [], prepare = false) {
@@ -839,7 +840,8 @@
 
     function retryStatusWhenReady() {
       if (statusRetries >= 18 || !dialog.open) return false;
-      statusTimer = setTimeout(() => { if (dialog.open) void run("status"); }, Math.min(650 + statusRetries * 350, 2500));
+      const delay = [150, 350, 650][statusRetries] ?? Math.min(650 + statusRetries * 350, 2500);
+      statusTimer = setTimeout(() => { if (dialog.open) void run("status"); }, delay);
       statusRetries += 1;
       return true;
     }
@@ -865,7 +867,7 @@
         if (!Array.isArray(result.projects) || !Array.isArray(result.shots)) throw new Error("샷 응답을 확인할 수 없습니다.");
         state = result.status === "discovering" && !result.projects.length && state?.projects.length
           ? { ...result, projects: state.projects } : result;
-        if (action === "create" && state.cgt_required === true && state.cgt_bound !== true) imagePickerRetries = 12;
+        if (action === "create" && state.cgt_required === true && state.cgt_bound !== true) imagePickerRetries = 16;
         if (["discovering", "preparing"].includes(state.status) && !shotCreated() && !retryStatusWhenReady() && dialog.open) {
           error.textContent = "준비 응답이 지연되고 있습니다. 다시 확인하면 현재 상태를 조회합니다.";
         }

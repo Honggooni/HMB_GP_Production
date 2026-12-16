@@ -643,6 +643,8 @@ class MyBoxController:
         node._hmb_last_success_video = artifact
         self._output("video_url", node._native_local_video_preview_artifact(artifact))
         node._hmb_generation_media_revision += 1
+        node._record_local_gallery_video("Seedance", cp["job_id"], cp["output_file"],
+                                         cp.get("saved_file_sha256"), private=True, origin={})
 
     def _set_frame_output(self, path: Path | None) -> None:
         artifact = _host(self.node).ImageUrlArtifact(value=str(path), name=path.name) if path is not None else None
