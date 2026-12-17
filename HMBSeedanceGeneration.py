@@ -104,6 +104,7 @@ else:
 
 _REFERENCE_FILE_ERRORS = (FileLoadError,) if _HAS_GRIPTAPE else (OSError,)
 _HMB_LEGACY_PROMPT_RECOVERY_METADATA = "hmb_legacy_prompt_recovery_v1"
+_HMB_ONLY_PROMPT_DRAFT_METADATA = "hmb_only_prompt_draft_v1"
 
 
 def _write_generation_sidecar(file_path: Path, metadata: Any, *, workflow: Any = None) -> None:
@@ -8065,6 +8066,73 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             catalog = getattr(self, "_hmb_shot_catalog_snapshot", None) or {}
             _shot_routing.assert_shot_editable(self, catalog.get("channel_uuid", ""), requested_uuid)
 
+    def _hmb_prompt_owner_for_mode_change(self) -> str:
+        """An unknown connection index cannot authorize a write to the native prompt."""
+        if not self._runtime_node_is_live(require_registered=True) or hasattr(self, "_web_owner"):
+            return ""
+        intent = self._hmb_seedance_mode_intent()
+        mode = self._hmb_seedance_routing_mode()
+        if mode not in {"shot", "only"} or (intent and intent.get("mode") != mode):
+            return ""
+        try:
+            prompt = self.get_parameter_by_name("prompt")
+            if prompt is None:
+                return ""
+            edges = GriptapeNodes.FlowManager().get_connections().get_incoming_connections_to_parameter(self, prompt)
+            if not isinstance(edges, (list, tuple)):
+                return ""
+            if mode == "only" and intent and not edges:
+                return "only"
+            if mode == "shot" and len(edges) == 1 and self._current_remote_prompt_route().get("connected"):
+                projected = self._hmb_managed_prompt_projection()
+                if projected is not None and projected == self.parameter_values.get("prompt"):
+                    return "shot" if intent else "legacy_projection"
+        except Exception:
+            return ""
+        return ""
+
+    @staticmethod
+    def _hmb_only_prompt_stamp(intent: dict[str, Any], text: str) -> dict[str, Any]:
+        stamp = {key: intent.get(key) for key in ("mode", "revision", "channel_uuid", "shot_uuid")}
+        stamp["sha256"] = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+        if intent.get("mode") == "shot":
+            # Only the authored draft belongs in this workflow. No Agent
+            # output, recovery metadata, widget data or model inputs go here.
+            stamp["text"] = text
+        return stamp
+
+    def _hmb_only_prompt_before_switch(self) -> str | None:
+        owner = self._hmb_prompt_owner_for_mode_change()
+        if not owner:
+            return None
+        if owner == "legacy_projection":
+            # The live edge proves its current output, not an authored draft.
+            return ""
+        intent = self._hmb_seedance_mode_intent()
+        draft = self.metadata.get(_HMB_ONLY_PROMPT_DRAFT_METADATA)
+        if isinstance(draft, dict):
+            value = draft.get("text") if owner == "shot" else self.parameter_values.get("prompt")
+            if (type(value) is str and type(draft.get("revision")) is int
+                    and draft == self._hmb_only_prompt_stamp(intent, value)):
+                return value
+        # Selecting Only from a proven managed edge must not turn the last
+        # Agent output into a direct user prompt, even in an old workflow.
+        return "" if owner == "shot" else None
+
+    def _hmb_only_prompt_after_switch(self, draft: str | None) -> None:
+        self.metadata.pop(_HMB_ONLY_PROMPT_DRAFT_METADATA, None)
+        if draft is None:
+            return
+        owner = self._hmb_prompt_owner_for_mode_change()
+        if not owner:
+            return
+        if owner == "only":
+            # Reconciliation has removed the exact managed edge. Do not
+            # overwrite a newly attached source, or run any model or task.
+            super().set_parameter_value("prompt", draft)
+        self.metadata[_HMB_ONLY_PROMPT_DRAFT_METADATA] = self._hmb_only_prompt_stamp(
+            self._hmb_seedance_mode_intent(), draft)
+
     def _hmb_commit_seedance_mode(self, requested_uuid: str = "") -> None:
         """Commit one explicit selection without touching media, tasks or controls."""
         self._assert_shot_reassignment_editable(requested_uuid)
@@ -8212,7 +8280,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         fields["production_shot_code_notice"] = self._production_shot_code_notice(mode)
         if self._hmb_model_reset_request:
             fields["model_change_confirmation"] = dict(self._hmb_model_reset_request)
-        key = json.dumps(fields, sort_keys=True, ensure_ascii=False)
+        # A late shot-only packet must not undo a newer, verified Agent link.
+        route = _seedance_remote_prompt_route_value(getattr(self, "_hmb_remote_prompt_route", None))
+        key = json.dumps((fields, route), sort_keys=True, ensure_ascii=False)
         if key != getattr(self, "_hmb_mode_state_key", None):
             self._hmb_mode_state_key = key
             self._hmb_mode_state_revision = int(getattr(self, "_hmb_mode_state_revision", 0)) + 1
@@ -8412,6 +8482,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         result = super().after_incoming_connection(source_node, source_parameter, target_parameter)
         target_name = getattr(target_parameter, "name", "")
         if target_name == "prompt":
+            if self._hmb_seedance_mode_intent().get("mode") == "only":
+                self.metadata.pop(_HMB_ONLY_PROMPT_DRAFT_METADATA, None)
             _sync_only_agent_connection(source_node, source_parameter)
             self._hmb_refresh_managed_prompt_projection(source_node=source_node, force=True)
         elif target_name == SHOT_FINISH_LOOK_INPUT_PARAMETER:
@@ -9708,6 +9780,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if param_name == "model_id" and not initial_setup:
                 with suppress(AttributeError):
                     del self._hmb_model_switch_previous_id
+        if (param_name == "prompt" and not initial_setup and emit_change
+                and not getattr(self, "_hmb_prompt_projection_syncing", False)
+                and self._hmb_prompt_owner_for_mode_change() == "only"):
+            # A saved value or a native wire echo alone is not evidence of
+            # direct authorship. Preserve deliberate edits, including "".
+            self.metadata.pop(_HMB_ONLY_PROMPT_DRAFT_METADATA, None)
+            if type(value) is str and value == self.parameter_values.get("prompt"):
+                self.metadata[_HMB_ONLY_PROMPT_DRAFT_METADATA] = self._hmb_only_prompt_stamp(
+                    self._hmb_seedance_mode_intent(), value)
         if param_name == "kling_audio_source":
             self._hmb_kling_source_seen = True
         if initial_setup and param_name in {"kling_audio", "kling_audio_source"}:
@@ -10170,13 +10251,17 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 else ""
             )
             commit_mode = getattr(self, "_hmb_commit_seedance_mode", None)
-            if not self._hmb_autoclaim_in_progress and callable(commit_mode):
+            manual_switch = not self._hmb_autoclaim_in_progress and callable(commit_mode)
+            if manual_switch:
+                only_draft = self._hmb_only_prompt_before_switch()
                 commit_mode(self._shot_uuid(requested))
             self._apply_seedance_shot_selection(
                 requested,
                 fallback_to_available=bool(requested),
             )
             self._reconcile_shared_shot_routing()
+            if manual_switch:
+                self._hmb_only_prompt_after_switch(only_draft)
             self._update_parameter_visibility()
         elif not self._hmb_shot_syncing and parameter.name == SHOT_SELECTOR_PARAMETER:
             if not self._hmb_autoclaim_in_progress:
@@ -10187,13 +10272,17 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 )
             selected = self._hmb_shot_selector_map.get(str(value or ""))
             commit_mode = getattr(self, "_hmb_commit_seedance_mode", None)
-            if not self._hmb_autoclaim_in_progress and callable(commit_mode):
+            manual_switch = not self._hmb_autoclaim_in_progress and callable(commit_mode)
+            if manual_switch:
+                only_draft = self._hmb_only_prompt_before_switch()
                 commit_mode(selected.get("shot_uuid", "") if isinstance(selected, dict) else "")
             self._apply_seedance_shot_selection(
                 selected.get("shot_uuid") if isinstance(selected, dict) else "",
                 fallback_to_available=isinstance(selected, dict),
             )
             self._reconcile_shared_shot_routing()
+            if manual_switch:
+                self._hmb_only_prompt_after_switch(only_draft)
             self._update_parameter_visibility()
         elif not self._hmb_shot_syncing and parameter.name in {
             SHOT_CHANNEL_UUID_PARAMETER,
@@ -20701,6 +20790,45 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         details["value"] = {**value, "production_shot_code_run_error": uuid4().hex}
         details["modification_type"] = "set"
         await self.engine.event_manager.aput_event(self.execution_event(AlterElementEvent(element_details=details)))
+
+    def prepare_to_run_again(self) -> None:
+        super().prepare_to_run_again()
+        self._publish_single_generator_run_scope()
+
+    def _publish_single_generator_run_scope(self) -> None:
+        """Correct the first sequential Resolve before the editor marks it running.
+
+        Desktop 0.33/0.34 initially announces the entire flow, but GetFlowState
+        already knows the actual dependencies. Repeat that snapshot at control
+        entry. Later injections publish their own graph, including queued work.
+        """
+        workflow = getattr(self, "workflow", None)
+        flows = getattr(workflow, "flows", None)
+        if not getattr(flows, "global_single_node_resolution", False):
+            return
+        try:
+            from griptape_nodes.retained_mode.events.execution_events import InvolvedNodesEvent
+
+            engine = workflow.engine
+            manager = engine.flow_manager
+            if engine.current_workflow() is not workflow or manager.running_flow_is_stopping_after_failure(workflow):
+                return
+            if engine.config_manager.get_config_value("workflow_execution_mode", default="sequential") != "sequential":
+                return
+            parent = engine.node_manager.get_node_parent_flow_by_name(self.name)
+            flow = manager.get_flow_by_name_in(workflow, parent)
+            if flow.nodes.get(self.name) is not self:
+                return
+            control, _, involved = manager.flow_state_in(workflow, flow)
+            if control != [self.name] or self.name not in involved:
+                return
+            if not any(isinstance(peer, HMBSeedanceGeneration) and peer.name not in involved
+                       for peer in flow.nodes.values()):
+                return
+            engine.event_manager.put_event(workflow.execution_event(InvolvedNodesEvent(involved_nodes=involved)))
+        except (AttributeError, ImportError, LookupError, RuntimeError, TypeError, ValueError):
+            # Older hosts can lack workflow-scoped status. Keep their native gate.
+            return
 
     async def aprocess(self) -> None:
         _hmb_runtime.require_griptape_adapter(_HAS_GRIPTAPE)

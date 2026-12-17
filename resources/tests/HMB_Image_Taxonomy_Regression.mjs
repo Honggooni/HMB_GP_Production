@@ -4,6 +4,7 @@ import {
   colorPickChoicesForImageTaxonomy,
   imageTargetChoicesForRow,
   hmbReconcileImageTargetContract,
+  hmbImageCustomTargetInstructionVisible,
   normalizeImageTaxonomy,
   normalizeState,
 } from "../../widgets/HMBPromptLibraryScopedBindingWidget.js";
@@ -93,6 +94,14 @@ for (const allowedTarget of ["Global Look", "Custom", "Hero_A"]) {
   normalizeImageTaxonomy(lookRow);
   assert.equal(lookRow.owner, allowedTarget);
   assert.equal(lookRow.look_custom_instruction, "Approved Look instruction.");
+  assert.equal(hmbImageCustomTargetInstructionVisible(lookRow), allowedTarget === "Custom");
+  lookRow.image_sub_type = "Analysis";
+  normalizeImageTaxonomy(lookRow);
+  assert.equal(hmbImageCustomTargetInstructionVisible(lookRow), false);
+  assert.equal(lookRow.look_custom_instruction, "Approved Look instruction.");
+  lookRow.image_sub_type = "Render Style";
+  normalizeImageTaxonomy(lookRow);
+  assert.equal(hmbImageCustomTargetInstructionVisible(lookRow), allowedTarget === "Custom");
 }
 
 const transitionedLookRow = {

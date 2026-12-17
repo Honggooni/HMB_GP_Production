@@ -185,12 +185,14 @@ assert "preserve the supplied words" in layout_scope["lip_sync"]
 assert "no invented speech" in layout_scope["lip_sync"]
 assert layout_scope["frame_by_frame_motion_matching"] is False
 assert "assigned image and look-reference" in layout_scope["appearance"]
-assert layout_job["videos"][0]["custom_control_role"] == "Keep my authored note"
+# The previous custom role stays editable but does not override Layout Reference.
+assert layout_state["videos"][0]["custom_control_role"] == "Keep my authored note"
+assert layout_job["videos"][0]["custom_control_role"] == ""
+assert "Keep my authored note" not in layout_machine
 assert layout_job["videos"][0]["keep_out"] == "  no added props\nno added props\n"
 assert json.loads(layout_machine.splitlines()[6])["PRESERVED_TEXT"] == "[Dialogue] 안녕, 반가워!"
 assert "Primary Unified Shot Control" not in layout_machine
-# Public output is the connection summary; the detailed scope and authored
-# notes remain in the exact paired machine package verified above and below.
+# Public output summarizes connections. The paired machine package carries active notes.
 assert (
     "@video1 = blocking-with-dialogue.mp4 / Main Type: Motion Reference / Sub Type: Layout Reference"
     in layout_visible

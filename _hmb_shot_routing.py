@@ -1257,7 +1257,7 @@ def _migration_blocked_result(value: dict[str, Any]) -> dict[str, Any]:
             "backup_path": value.get("backup_path")}
 
 
-def _schedule_post_reconcile(node: Any, *, phase: str) -> bool:
+def _schedule_post_reconcile(node: Any, *, phase: str, after_load: bool = False) -> bool:
     """Queue one identity-bound registration or hydration generation.
 
     Constructor registration is deliberately non-destructive: the host may
@@ -1312,7 +1312,8 @@ def _schedule_post_reconcile(node: Any, *, phase: str) -> bool:
             # nodes without an ImageAsset catalog reservation token. A changed
             # token or subscription still supersedes the older callback.
             if (
-                previous is not None
+                not after_load
+                and previous is not None
                 and previous.phase == "hydrated"
                 and previous.fingerprint == fingerprint
                 and previous.owner_token == owner_token
@@ -1563,6 +1564,17 @@ def _schedule_post_reconcile(node: Any, *, phase: str) -> bool:
             return
         clear_pending(current, completed=True, code="ready")
 
+    # Inside the completed load coordinator the graph belongs to the current
+    # loop. Resolve its first projection before a UI replay or save can publish
+    # a transient empty catalog. Keep the registered-object and retry checks.
+    if after_load and phase == "hydrated":
+        try:
+            owning_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            owning_loop = False
+        if owning_loop:
+            run_attempt(0)
+            return True
     return queue_initial_attempt()
 
 
@@ -1572,10 +1584,10 @@ def schedule_post_registration_reconcile(node: Any) -> bool:
     return _schedule_post_reconcile(node, phase="registration")
 
 
-def schedule_post_hydration_reconcile(node: Any) -> bool:
+def schedule_post_hydration_reconcile(node: Any, *, after_load: bool = False) -> bool:
     """Publish authoritative aggregate state and queue its newest generation."""
 
-    return _schedule_post_reconcile(node, phase="hydrated")
+    return _schedule_post_reconcile(node, phase="hydrated", after_load=after_load)
 
 
 def schedule_post_deletion_reconcile(node: Any) -> bool:

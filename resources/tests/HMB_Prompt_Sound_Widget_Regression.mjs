@@ -136,6 +136,11 @@ try {
     if (url.origin === origin && url.pathname === "/") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(state, "width:1700px;height:1250px")});
     if (url.origin === origin && url.pathname === "/fresh") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(freshState)});
     if (url.origin === origin && url.pathname === "/empty") return route.fulfill({contentType:"text/html; charset=utf-8", body:html(emptyState)});
+    if (url.origin === origin && url.pathname === "/legacy-trim") {
+      const initial = {...freshState, sound_sources:[{...freshState.sound_sources[0], start_seconds:1, in_seconds:1, out_seconds:3}],
+        sound_overlays:{"track-1":{speaker_bindings:[repeatedSheet, blueMask]}}};
+      return route.fulfill({contentType:"text/html; charset=utf-8", body:html(initial)});
+    }
     if (url.origin === origin && targetCases[url.pathname]) {
       const {sources, images, binding, bindings, durationSeconds, ranges = []} = targetCases[url.pathname];
       const saved = url.pathname === "/target-isolation" ? savedIsolation : url.pathname === "/target-overlap" ? savedOverlap : null;
@@ -259,7 +264,14 @@ try {
   await panel("track-1").locator("[data-prompt-expanded-close]").click();
   await panel("track-2").locator("[data-prompt-expanded-close]").click();
   assert.equal(await field("track-1", "prompt").inputValue(), literal);
-  await field("track-1", "lipsync").check();
+  const lipStatus = track => page.locator(`[data-sound-row="${track}"] [data-sound-lipsync]`);
+  assert.equal(await lipStatus("track-1").isDisabled(), true);
+  assert.equal(await lipStatus("track-1").isChecked(), true, "Reference dialogue is automatic, even in legacy unchecked saves.");
+  assert.equal(await lipStatus("track-2").isChecked(), false);
+  await field("track-1", "role").selectOption("Music");
+  assert.equal(await lipStatus("track-1").isChecked(), false);
+  await field("track-1", "role").selectOption("Dialogue");
+  assert.equal(await lipStatus("track-1").isChecked(), true);
   const card = page.locator('[data-sound-row="track-1"]');
   const output = (track, target) => page.locator(`[data-sound-row="${track}"] [data-sound-output="${target}"]`);
   assert.equal(await card.locator(".sound-output-caption").innerText(), "출력");
@@ -367,7 +379,7 @@ try {
       return { width: Math.round(row.width), checks, controls, aligned, columns };
     });
     assert.ok(layout.width <= width && layout.width > width - 160, `Expected a real ${width}px layout: ${JSON.stringify(layout)}`);
-    assert.deepEqual(layout.checks.map(check => check.text), ["제네레이터 사용", "Color LUT 사용", "립싱크"]);
+    assert.deepEqual(layout.checks.map(check => check.text), ["제네레이터 사용", "Color LUT 사용", "자동 립싱크"]);
     assert.ok(layout.checks.every(check => check.fit && check.aligned) && layout.aligned,
       `Keep Lip-sync alongside both output checkboxes on the same line at ${width}px: ${JSON.stringify(layout)}`);
     assert.deepEqual(layout.controls.map(control => control.data), ["role", "source", "color"]);
@@ -585,7 +597,8 @@ try {
   const edited = await page.evaluate(() => window.latest);
   assert.equal(edited.sound_overlays["track-1"].prompt, literal);
   assert.equal(edited.sound_sources[0].transcript, "Original 1");
-  assert.equal(edited.sound_overlays["track-1"].lipsync, true);
+  assert.equal(edited.sound_overlays["track-1"].lipsync, undefined);
+  assert.equal(edited.sound_sources[0].lipsync, false, "Showing the effective status does not rewrite legacy settings.");
   assert.deepEqual(edited.sound_overlays["track-1"].ranges.slice(0, 2), [
     {start_seconds:0, in_seconds:0, out_seconds:1.2, speaker_bindings:[{kind:"image", source_id:"sheet-hero", color:""}, {kind:"image", source_id:"sheet-friend", color:""}]},
     {start_seconds:1.7, in_seconds:1.2, out_seconds:3.4, speaker_bindings:[{kind:"video", source_id:"shot-mask", color:"Blue"}]}]);
@@ -606,6 +619,7 @@ try {
   await page.waitForFunction(() => window.latest.sound_overlays?.["track-1"]?.purpose === "mix");
   assert.equal(await output("track-1", "mix").isDisabled(), true);
   assert.equal(await card.locator("[data-sound-token]").textContent(), "@mix1");
+  assert.equal(await lipStatus("track-1").isChecked(), false);
   assert.equal(await output("track-2", "reference").isChecked(), true);
   assert.equal(await output("track-2", "mix").isChecked(), true);
   await page.locator(`[data-prompt-shot="${shots[1].shot_uuid}"]`).click();
@@ -618,7 +632,7 @@ try {
   await page.locator(`[data-prompt-shot="${shots[0].shot_uuid}"]`).click();
   await page.waitForFunction(uuid => window.latest.shot.shot_uuid === uuid, shots[0].shot_uuid);
   assert.equal(await field("track-1", "prompt").inputValue(), literal);
-  assert.equal(await field("track-1", "lipsync").isChecked(), true);
+  assert.equal(await lipStatus("track-1").isChecked(), false, "Mix-only after a shot switch stays inactive.");
   assert.equal(await page.evaluate(() => window.latest.sound_overlays["track-1"].target), "  Legacy speaker target  ");
   assert.equal(await output("track-1", "reference").isChecked(), false);
   assert.equal(await output("track-1", "mix").isChecked(), true);
@@ -1358,6 +1372,32 @@ try {
     await chooseOverlap(index);
     await closeClip();
   }
+  await page.goto(origin + "/legacy-trim");
+  await page.waitForFunction(() => window.ready);
+  assert.ok(await ranges.isChecked());
+  assert.equal(await rangeTarget(0).inputValue(), "image:sheet-hero");
+  assert.equal(await speaker("track-1", "color", 0, 1).inputValue(), "Blue");
+  await drag(.25, .375);
+  const readTrim = () => page.evaluate(() => window.latest.sound_overlays["track-1"]);
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges?.[0]?.start_seconds > 1, null, {timeout:3000});
+  const movedTrim = (await readTrim()).ranges[0];
+  assert.ok(movedTrim.start_seconds > 1);
+  assert.deepEqual(movedTrim.speaker_bindings, [repeatedSheet, blueMask]);
+  await firstClip.dblclick();
+  await dialog.locator("[name=start_seconds]").fill("10");
+  await dialog.locator("[type=submit]").click();
+  await page.waitForFunction(() => window.latest.sound_overlays["track-1"].ranges[0].start_seconds === 10, null, {timeout:3000});
+  assert.deepEqual((await readTrim()).ranges[0].speaker_bindings, [repeatedSheet, blueMask]);
+  await rangeTarget(0).selectOption("image:sheet-friend");
+  await ranges.uncheck();
+  assert.equal(await commonSource.inputValue(), "image:sheet-hero");
+  assert.equal(await speaker("track-1", "color", null, 1).inputValue(), "Blue");
+  assert.equal(await ruler.getAttribute("data-span"), "8");
+  assert.equal(await firstClip.count(), 0);
+  assert.equal(await card.locator("[data-sound-range-prompt]").count(), 0);
+  await ranges.check();
+  assert.equal(await rangeTarget(0).inputValue(), "image:sheet-friend");
+  assert.equal(await ruler.getAttribute("data-span"), "12");
   await openTargetCase('overlap-nine');
   await ranges.check();
   await assertOverlap(9,[[.25,1.5,[0,1,2,3,4,5,6,7,8]]]);

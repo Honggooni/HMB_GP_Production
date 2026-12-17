@@ -210,6 +210,36 @@ bound = dict(prior, video="@video1", control_role="Custom Role")
 assert not agent._shot_boundary_references({"videos": [bound, bound]})
 assert not agent._shot_boundary_references({"videos": [dict(bound, video="@video1\n@video2")]})
 
+# Switching roles keeps drafts for re-selection without injecting stale directions.
+state = prompt._normalize_state({
+    "images": [dict(present=True, label="look.png", image_main_type="Look Reference",
+                    image_sub_type="Color Mood", owner="Global Look", custom_source_type="draft-image",
+                    look_custom_instruction="draft-look")],
+    "videos": [dict(current, custom_source_type="draft-video", custom_control_role="draft-role")],
+})
+for main, sub, source, role in (
+    ("Maya Preview / Playblast", "Original Preview", "", ""),
+    ("Custom / Context", "Context", "draft-video", ""),
+    ("Custom / Context", "Custom", "draft-video", "draft-role"),
+    ("Motion Reference", "Custom", "", ""),
+):
+    state["videos"][0].update(video_main_type=main, video_sub_type=sub)
+    payload = prompt._build_data_only_prompt_package(state)
+    facts, timing, _ = prompt_sections(payload)
+    video, fx_source = facts["videos"][0], timing["sources"][0]
+    assert video["custom_source_type"] == fx_source["custom_source_type"] == source
+    assert video["custom_control_role"] == fx_source["custom_role"] == role
+    request = agent._with_shot_field_sources(payload, payload)
+    assert ("draft-role" in request) == bool(role) and ("draft-video" in request) == bool(source)
+    assert "draft-image" not in request and "draft-look" not in request
+    assert state["videos"][0]["custom_control_role"] == "draft-role"
+state["images"][0]["owner"] = "Custom"
+payload = prompt._build_data_only_prompt_package(state)
+assert "draft-look" in payload and "draft-image" not in payload
+state["images"][0].update(image_main_type="Custom / Context", image_sub_type="Custom")
+payload = prompt._build_data_only_prompt_package(state)
+assert "draft-look" not in payload and "draft-image" in payload
+
 # Disconnected slot numbers belong to the editor. A quoted or protected literal
 # is data even if it happens to resemble one of these editor addresses.
 lost = "[deselected image source #1]"

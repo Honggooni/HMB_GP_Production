@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   compatibleVideoRoleChoices,
   hmbSyncSelectOptions,
+  hmbVideoCustomFieldsVisibility,
   normalizeState,
   normalizeVideoTaxonomy,
   primaryVideoTypeChoices,
@@ -60,6 +61,25 @@ for (const [key, wirePair] of expected) {
   normalizeVideoTaxonomy(item);
   assert.deepEqual([item.source_type, item.control_role], wirePair, key);
   assert.ok(compatibleVideoRoleChoices(item).includes(subType), key);
+}
+
+// Switching the main type retains the previous subtype until the next edit.
+// Only fields consumed by that exact pair may be shown. Preserve both drafts.
+const draft = { custom_source_type: "Video note", custom_control_role: "Next shot entry" };
+for (const [video_main_type, video_sub_type, sourceVisible, roleVisible] of [
+  ["Custom / Context", "Custom", true, true],
+  ["Motion Reference", "Custom", false, false],
+  ["Custom / Context", "FX Effect Only", false, false],
+  ["Custom / Context", "", false, false],
+  ["Custom / Context", "Analysis", false, false],
+  ["Custom / Context", "Context", true, false],
+]) {
+  const item = { ...draft, video_main_type, video_sub_type };
+  normalizeVideoTaxonomy(item);
+  assert.deepEqual(hmbVideoCustomFieldsVisibility(item), { sourceVisible, roleVisible },
+    `${video_main_type} / ${video_sub_type}`);
+  assert.equal(item.custom_source_type, draft.custom_source_type);
+  assert.equal(item.custom_control_role, draft.custom_control_role);
 }
 
 // Unknown/retired/custom vocabulary is user meaning, not migration input;

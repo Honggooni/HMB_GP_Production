@@ -313,7 +313,8 @@ for authored_target in ("Global Look", "Custom", "hero", ""):
     )["images"][0]
     assert "target_scope_mode" not in scoped_record
     assert scoped_record["target_id"] == authored_target
-    assert scoped_record["custom_look_instruction"] == "Hero lighting only"
+    assert scoped_record["custom_look_instruction"] == ("Hero lighting only" if authored_target == "Custom" else "")
+    assert scoped_state["images"][0]["look_custom_instruction"] == "Hero lighting only"
 
 
 # Agent transports the paired machine bytes unchanged. It does not rebuild

@@ -324,20 +324,64 @@ def _prompt_analysis_originals(owner: Any, channel: str, shot: str, *, preview: 
     getter = getattr(owner, "_hmb_analysis_preview_sources_for" if preview else "_hmb_analysis_originals_for", None)
     try:
         return getter(channel_uuid=channel, shot_uuid=shot) if callable(getter) else []
-    except (RuntimeError, ValueError):
+    except (RuntimeError, ValueError) as exc:
+        from _hmb_reference_analysis import AnalysisError
+        from _hmb_sound import SoundError
+
+        if not preview and isinstance(exc, (SoundError, AnalysisError)):
+            raise
         return []
 
 
+def project_audio_windows(requested: list[dict]) -> list[dict]:
+    """Combine validated Prompt selections on one recording, without crossing source gaps."""
+    from _hmb_reference_analysis import normalize_analysis_ranges
+
+    spans = []
+    for clip in sorted(requested, key=lambda item: item["start"]):
+        start, end = clip["start"], clip["end"]
+        if spans and start < spans[-1]["end"]:
+            spans[-1]["end"] = max(spans[-1]["end"], end)
+        else:
+            spans.append({"start": start, "end": end})
+    return normalize_analysis_ranges(spans, kind="audio")
+
+
 def _reference_tokens(originals: list[dict]) -> list[dict]:
-    seen = set()
+    seen = {}
     rows = []
+    sound_selections = {}
     for original in originals:
         kind, path = original["kind"], original["path"]
         identity = kind, reference_identity(path)
         if identity in seen:
+            # Prompt tracks have distinct audio: IDs but can share the same WAV.
+            # Direct Analysis slots do not carry a Prompt audio: ID.
+            index = seen[identity]
+            if (kind == "audio" and str(original.get("source_id")).startswith("audio:")
+                    and str(rows[index].get("source_id")).startswith("audio:")):
+                sound_selections.setdefault(index, [rows[index]]).append(original)
             continue
-        seen.add(identity)
-        rows.append({**original, "start": original.get("start_seconds"), "end": original.get("end_seconds")})
+        seen[identity] = len(rows)
+        # Keep all intervals. Older readers accepting only start/end can
+        # safely use the first interval without crossing an unselected gap.
+        if kind == "audio" and original.get("time_ranges"):
+            rows.append({**original, **original["time_ranges"][0]})
+        else:
+            rows.append({**original, "start": original.get("start_seconds"), "end": original.get("end_seconds")})
+    for index, members in sound_selections.items():
+        first = rows[index]
+        if all(row.get("time_ranges") == first.get("time_ranges") and
+               row.get("start_seconds") == first.get("start_seconds") and
+               row.get("end_seconds") == first.get("end_seconds") for row in members[1:]):
+            continue
+        requested = []
+        for row in members:
+            requested.extend(row.get("time_ranges") or [
+                {"start": row["start_seconds"], "end": row["end_seconds"]}])
+        spans = project_audio_windows(requested)
+        first.update(start_seconds=spans[0]["start"], end_seconds=spans[-1]["end"],
+                     time_ranges=spans, **spans[0])
     for index, row in enumerate(rows, 1):
         if not row.get("shot_reference"):
             row["shot_reference"] = "@analysis_original" if len(rows) == 1 else f"@analysis_original_{row['kind']}_{index}"

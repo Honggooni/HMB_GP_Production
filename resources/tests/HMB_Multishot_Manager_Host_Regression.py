@@ -579,6 +579,78 @@ async def exercise(engine):
         prompt._hmb_set_prompt_completion([verified_prompt], False)
         assert not prompt._hmb_ack_agent_shot_document(agent=manager, document=delivered, **identity)
 
+        # Simulate Run immediately after a range selection without relying on clock timing.
+        prompt._sync_prompt_output_now()
+        saved = prompt._current_state()
+        active = dict(channel_uuid=CHANNEL, shot_uuid=saved["shot"]["shot_uuid"])
+        active_key = prompt_module._prompt_document_key(saved["shot"])
+        loop = asyncio.get_running_loop()
+        schedule = loop.call_soon_threadsafe
+
+        def queued_edit(state):
+            callbacks = []
+
+            def enqueue(callback, *args, **kwargs):
+                if getattr(callback, "__name__", "") == "run_sync":
+                    callbacks.append(callback)
+                else:
+                    return schedule(callback, *args, **kwargs)
+
+            state[prompt_module.UI_EDIT_REVISION_KEY] = prompt._current_state()[prompt_module.UI_EDIT_REVISION_KEY] + 1
+            with mock.patch.object(loop, "call_soon_threadsafe", enqueue):
+                prompt.set_parameter_value(prompt_module.WIDGET_PARAMETER_NAME, prompt_module._json_dumps(state))
+            assert len(callbacks) == 1
+            return callbacks[0]
+
+        packet = deepcopy(saved)
+        packet["images"][0].update(color_picks=["Red"], binding_video_slots=[1], marker_video=1,
+            frame_range_intent={"version": 1, "enabled": True, "start_frame": 0, "end_frame": 120,
+                "ranges": [{"start": 1, "end": 11}, {"start": 13, "end": 13}], "selected_index": 1})
+        queued_edit(packet)()
+        packet = prompt._current_state()
+        packet["images"][0]["frame_range_intent"]["selected_index"] = 0
+        pending = queued_edit(packet)
+        receipt = prompt._hmb_prompt_document_for_agent_run(**active)
+        pending()
+        assert prompt._hmb_ack_agent_shot_document(agent=manager, document=receipt, **active), "Queued edit revoked its own receipt"
+        print("PASS queued Prompt range selection keeps the immediate Agent receipt")
+
+        # A visible Shot's pending Picker must not block a different requested Shot.
+        assert manager._hmb_managed_prompt_input_digest(prompt, **active)
+        sibling = next(scope for scope in scopes if scope != active)
+        previous_sibling = prompt._hmb_prompt_document_for_agent_run(**sibling)
+        sibling_digest = manager._hmb_managed_prompt_input_digest(prompt, **sibling)
+        assert previous_sibling and sibling_digest
+        packet = prompt._current_state()
+        packet["text"]["PROJECT_STYLE_LOOK"] = "Next visible edit"
+        pending = queued_edit(packet)
+        # Check in the same host turn. The cached view still contains the
+        # previous text, but Generator must no longer accept its receipt.
+        assert not manager._hmb_managed_prompt_input_digest(prompt, **active)
+        assert not prompt._hmb_ack_agent_shot_document(agent=manager, document=receipt, **active)
+        assert manager._hmb_managed_prompt_input_digest(prompt, **sibling) == sibling_digest
+        picker = mock.Mock(spec=["_hmb_shot_routing_snapshot"])
+        picker._hmb_shot_routing_snapshot.side_effect = ValueError("VideoPicker automatic Shot route is incomplete.")
+        original_routes = type(prompt)._apply_exact_shot_routes
+
+        def pending_picker(node, state, **kwargs):
+            if prompt_module._prompt_document_key(state["shot"]) == active_key:
+                kwargs["picker_source_node"] = picker
+            return original_routes(node, state, **kwargs)
+
+        with mock.patch.object(type(prompt), "_apply_exact_shot_routes", pending_picker):
+            sibling_receipt = prompt._hmb_prompt_document_for_agent_run(**sibling)
+            pending()
+            assert picker._hmb_shot_routing_snapshot.called
+            assert "Next visible edit" not in sibling_receipt["machine_prompt"]
+            assert prompt._hmb_ack_agent_shot_document(agent=manager, document=sibling_receipt, **sibling)
+        prompt._sync_prompt_output_now()
+        assert not prompt._hmb_ack_agent_shot_document(agent=manager, document=receipt, **active)
+        prompt._hmb_set_prompt_completion([active_key, prompt_module._prompt_document_key(sibling)], False)
+        saved[prompt_module.SOURCE_SYNC_REVISION_KEY] = prompt._current_state()[prompt_module.SOURCE_SYNC_REVISION_KEY]
+        queued_edit(saved)()
+        print("PASS pending Picker on visible Shot leaves sibling receipt valid; later edits revoke old receipts")
+
         # One selected Generator invokes exactly one model although the shared
         # manager declares five available Shots.
         participants = await resolve([generators[2]])

@@ -256,6 +256,7 @@ function normalizeImageTargetAuthority(item) {
 export function hmbImageCustomTargetInstructionVisible(item) {
   return Boolean(
     isLookReferenceImage(item)
+    && clean(item.image_sub_type) !== "Analysis"
     && imageTargetKey(item && item.owner) === imageTargetKey(IMAGE_CUSTOM_LOOK_TARGET)
   );
 }
@@ -630,7 +631,7 @@ const SUPER_WINGS_FIELD_HELP = {
   },
   PRESERVED_TEXT: {
     ko: ["대사·보존 문구", "원문 대사와 화면 글자를 보존합니다. 생성 참고 대사 음원은 체크 없이도 지정한 화자·구간에 립싱크합니다. 입력한 대사는 전사로 사용해 단어·발음만 보정합니다. 원음의 화자·타이밍·쉼을 살려 같은 대사는 한 번만 들립니다. 무발화 지시는 해당 화자·구간에만 적용합니다. 믹스 전용 음원·음악·효과음은 입동작에서 제외합니다."],
-    en: ["Dialogue & Preserved Text", "Preserve the original dialogue and on-screen text. Generation-reference speech drives lip-sync for its assigned speaker and range, even with the box unchecked. Enter a transcript to correct words or pronunciation. Keep the original speaker, timing and pauses without doubling the line. A silence cue applies only to its named speaker and range. Mix-only audio, music and sound effects do not drive lip-sync."],
+    en: ["Dialogue & Preserved Text", "Preserve the original dialogue and on-screen text. Generation-reference speech drives lip-sync for its assigned speaker and range, automatically. Enter a transcript to correct words or pronunciation. Keep the original speaker, timing and pauses without doubling the line. A silence cue applies only to its named speaker and range. Mix-only audio, music and sound effects do not drive lip-sync."],
   },
   VIDEO_VFX: {
     ko: ["VFX", "비워 두면 원본과 다른 칸·참조에서 지정한 시각 효과를 따릅니다. 새 효과는 직접 지정하세요. 효과음은 사운드 구간에서 설정합니다."],
@@ -1079,7 +1080,11 @@ function hmbSoundClips(row) {
       ...(Object.hasOwn(clip, "speaker_bindings") ? {speaker_bindings: hmbNormalizeSoundSpeakerBindings(clip.speaker_bindings)} : {})};
   });
   if (!row.start_seconds && !row.in_seconds && row.out_seconds == null) return [];
-  return [{start_seconds: row.start_seconds ?? 0, in_seconds: row.in_seconds ?? 0, out_seconds: row.out_seconds ?? row.duration_seconds ?? 0}];
+  // A legacy single trim used the track's targets. Preserve them when an edit
+  // first materializes that trim as a clip, without seeding new or explicit ranges.
+  const inherited = row.range_enabled == null ? hmbSoundSpeakerBindingsForScope(row) : [];
+  return [{start_seconds: row.start_seconds ?? 0, in_seconds: row.in_seconds ?? 0, out_seconds: row.out_seconds ?? row.duration_seconds ?? 0,
+    ...(inherited.length ? {speaker_bindings: inherited} : {})}];
 }
 
 function hmbSoundRangeEnabled(row) {
@@ -1188,6 +1193,14 @@ function hmbNormalizeSoundSpeakerSources(value) {
 function hmbPromptAudioSubtype(row) {
   if (HMB_SOUND_SUBTYPES.includes(row.audio_sub_type)) return row.audio_sub_type;
   return row.enabled === false ? "Ignore" : "Apply";
+}
+
+// Mirrors _hmb_sound.effective_sound_lipsync. Keep the legacy saved switch
+// untouched, including when a user changes the output or the track role.
+function hmbSoundLipsyncActive(row) {
+  return row.enabled !== false && hmbPromptAudioSubtype(row) === "Apply"
+    && (row.role ?? "Dialogue") === "Dialogue" && ["reference", "both"].includes(row.purpose ?? "both")
+    && !/^@mix/i.test(row.audio || "");
 }
 
 export function hmbNormalizePromptSoundOverlays(value) {
@@ -3376,6 +3389,10 @@ export function hmbScheduleImmediateStateCommit(container, props, state, publica
     container.__hmbPromptLibraryCommitTimer = null;
     // compositionend schedules the completed text. Focus alone never blocks it.
     if (hmbShouldDeferPromptTextCommit(container)) return;
+    // A text timer can beat the two-frame Picker update. Merge while the
+    // dirty controls still identify the draft and respect a replacement timer.
+    if (hmbFlushPromptSourcePropsApply(container)
+      && (!container.__hmbPromptLibraryCommitPending || container.__hmbPromptLibraryCommitTimer != null)) return;
     const draft = container.__hmbPromptLibraryCommitDraft;
     hmbClearImmediateStateCommit(container);
     hmbCaptureUiBeforeStateEmit(container, draft.state);
@@ -3506,10 +3523,12 @@ export function hmbInstallPromptExternalCommitBoundary(container, getContext, fl
     const outsideClick = event?.type === "click" && !container.contains?.(event.target);
     if (!shortcut && !outsideClick) return;
     flushNavigation?.(event);
-    if (hmbFlushPromptInteractionCommit(container)) return;
-    if (!container.__hmbPromptLibraryCommitPending) return;
-    const context = getContext();
-    hmbFlushImmediateStateCommit(container, context.props, context.state);
+    // A merged draft already contains the pending Range/role edit.
+    // Direct publication retains the interaction rollback and cancels its timer.
+    if (container.__hmbPromptLibraryCommitPending) {
+      const context = getContext();
+      hmbFlushImmediateStateCommit(container, context.props, context.state);
+    } else hmbFlushPromptInteractionCommit(container);
   };
   ownerDocument.addEventListener("click", flush, true);
   ownerDocument.addEventListener("keydown", flush, true);
@@ -3565,6 +3584,14 @@ export function hmbClearPromptSourcePropsApply(container) {
   try { delete container.__hmbPromptLibrarySourcePropsApply; } catch (_error) {
     container.__hmbPromptLibrarySourcePropsApply = null;
   }
+  return true;
+}
+
+function hmbFlushPromptSourcePropsApply(container) {
+  const incoming = container?.__hmbPromptLibrarySourcePropsApply;
+  if (!incoming || incoming.cancelled) return false;
+  hmbClearPromptSourcePropsApply(container);
+  incoming.applyNow(hmbPendingPromptProps(incoming));
   return true;
 }
 
@@ -4060,6 +4087,11 @@ export function hmbPromptBlurStaysInsideEditable(container, event) {
 
 export function hmbFinalizePromptTextBlur(container, event, finalize) {
   if (hmbPromptBlurStaysInsideEditable(container, event)) return false;
+  // Blur can publish before the outer click handler. A replacement publisher
+  // already finalized the departing draft using its own callback.
+  const routing = container?.__hmbPromptCurrentShotCatalogRouting;
+  if (hmbFlushPromptSourcePropsApply(container)
+    && hmbPromptPublisherChanged(routing, container.__hmbPromptCurrentShotCatalogRouting)) return true;
   hmbClearImmediateStateCommit(container);
   hmbClearTextEditingState(container);
   if (typeof finalize === "function") finalize();
@@ -6577,9 +6609,15 @@ export function compatibleVideoRoleChoices(item, _primaryVideo = false) {
   return uniqueList([...(VIDEO_SUB_TYPES[mainType] || []), "Analysis", clean(item?.video_sub_type)].filter(Boolean));
 }
 
+// Match the exact video fields published to both Agent job data and FX timing.
+export function hmbVideoCustomFieldsVisibility(item) {
+  const sourceVisible = item.video_main_type === "Custom / Context"
+    && Boolean(videoTaxonomyWirePair(item.video_main_type, item.video_sub_type));
+  return { sourceVisible, roleVisible: sourceVisible && item.video_sub_type === "Custom" };
+}
+
 function renderVideoCustomPanel(item, state) {
-  const sourceVisible = item.video_main_type === "Custom / Context";
-  const roleVisible = item.video_sub_type === "Custom";
+  const { sourceVisible, roleVisible } = hmbVideoCustomFieldsVisibility(item);
   return `<div class="custom-fields-panel video-custom-panel ${sourceVisible || roleVisible ? "" : "is-hidden"}" aria-hidden="${sourceVisible || roleVisible ? "false" : "true"}"><label class="video-custom-source ${sourceVisible ? "" : "is-hidden"}"><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><input class="custom-field-input" data-field="custom_source_type" maxlength="${MAX_IDENTIFIER_CHARS}" value="${escapeHtml(item.custom_source_type || "")}" placeholder="${escapeHtml(uiText(state, "custom_video_type", "Custom video type input"))}"/></label><label class="video-custom-role ${roleVisible ? "" : "is-hidden"}"><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><input class="custom-field-input" data-field="custom_control_role" maxlength="${MAX_IDENTIFIER_CHARS}" value="${escapeHtml(item.custom_control_role || "")}" placeholder="${escapeHtml(uiText(state, "custom_video_role", "Custom video role input"))}"/></label></div>`;
 }
 
@@ -6640,8 +6678,7 @@ function hmbRefreshVideoDependentControls(row, item, index, state) {
     );
   }
   const panel = row.querySelector?.(".video-custom-panel");
-  const sourceVisible = item.video_main_type === "Custom / Context";
-  const roleVisible = item.video_sub_type === "Custom";
+  const { sourceVisible, roleVisible } = hmbVideoCustomFieldsVisibility(item);
   hmbSetVisible(panel, sourceVisible || roleVisible);
   hmbSetVisible(panel?.querySelector?.(".video-custom-source"), sourceVisible);
   hmbSetVisible(panel?.querySelector?.(".video-custom-role"), roleVisible);
@@ -7586,12 +7623,12 @@ function hmbSoundOverlapMarkup(overlaps, span) {
 
 function hmbSoundTimeline(row, ko) {
   const enabled = hmbSoundRangeEnabled(row);
-  const clips = hmbSoundClips(row);
+  const clips = enabled ? hmbSoundClips(row) : [];
   const seconds = ko ? "초" : "s";
   const format = value => Number(value.toFixed(3));
   const end = clip => clip.start_seconds + clip.out_seconds - clip.in_seconds;
   const span = Math.max(.01, row.duration_seconds || 0, ...clips.map(end));
-  const layout = hmbSoundTimelineLayout(enabled ? clips : [], ko);
+  const layout = hmbSoundTimelineLayout(clips, ko);
   const buttons = layout.bars.map(bar =>
     `<button type="button" class="clip" data-sound-clip="${bar.index}" title="${bar.label}" style="left:${100 * bar.start / span}%;width:${100 * (bar.end - bar.start) / span}%">${bar.label}</button>`
   ).join("");
@@ -7813,7 +7850,7 @@ export function hmbRenderPromptSoundSources(state) {
             const required = applies && row.purpose === output;
             return `<label class="sound-toggle"><input type="checkbox" data-sound-output="${output}"${checked ? " checked" : ""}${required || state.disabled ? " disabled" : ""}/><span>${label}</span></label>`;
           }).join("")}
-          ${toggle("lipsync", korean ? "립싱크" : "Lip-sync")}
+          <label class="sound-toggle" title="${korean ? "제네레이터에 사용하는 대사에만 립싱크가 자동 적용됩니다." : "Lip-sync applies automatically to dialogue used in Generator."}"><input type="checkbox" data-sound-lipsync disabled${hmbSoundLipsyncActive(row) ? " checked" : ""}/><span>${korean ? "자동 립싱크" : "Auto lip-sync"}</span></label>
         </div>
       </div></div>
       <div class="sound-binding-detail">
@@ -10391,14 +10428,11 @@ function hmbNativeUiImplementation(container, props) {
   };
   const flushShotNavigation = () => {
     const job = cancelShotNavigation();
-    if (!job || !lifecycleCurrent() || hasPendingShotText()) return;
-    // Apply a staged Picker/Asset generation before reading the destinations.
-    const incoming = container.__hmbPromptLibrarySourcePropsApply;
-    if (incoming && !incoming.cancelled) {
-      hmbClearPromptSourcePropsApply(container);
-      incoming.applyNow(hmbPendingPromptProps(incoming));
-    }
-    if (!state.multi_shot_enabled || state.disabled
+    if (!lifecycleCurrent()) return;
+    const mayNavigate = job && !hasPendingShotText();
+    // An execution boundary consumes staged sources even without a tab change.
+    hmbFlushPromptSourcePropsApply(container);
+    if (!mayNavigate || !state.multi_shot_enabled || state.disabled
       || state.shot?.channel_uuid !== job.channel
       || state.image_asset?.shot_catalog_routing?.publisher_instance_uuid !== job.publisher) return;
     const tab = Array.from(container.querySelectorAll("[data-prompt-shot]"))
@@ -11307,6 +11341,10 @@ function hmbNativeUiImplementation(container, props) {
         if (state.disabled || field.disabled || field.inert) return false;
         if (editorKey && field.value === hmbAuthoredSoundPrompt(state, instance)) return false;
         if (!hmbSetPromptSoundField(state, instance, key, field.type === "checkbox" ? field.checked : field.value)) return false;
+        if (key === "role") {
+          const track = state.sound_sources.find(row => row.instance_id === instance);
+          field.closest("[data-sound-row]").querySelector("[data-sound-lipsync]").checked = hmbSoundLipsyncActive(track);
+        }
         if (editorKey) expandedEditors.syncInput(editorKey, field.value);
         hmbRememberPromptDirtyTextControl(container, field, state);
         return true;
@@ -11347,9 +11385,11 @@ function hmbNativeUiImplementation(container, props) {
           const audio = !enabled ? "" : source.purpose === "mix" ? `@mix${++mixIndex}` : `@audio${++audioIndex}`;
           return { ...source, enabled, audio };
         });
-        const displayed = new Map(state.sound_sources.map(source => [source.instance_id, source.audio]));
+        const displayed = new Map(state.sound_sources.map(source => [source.instance_id, source]));
         for (const current of container.querySelectorAll("[data-sound-row]")) {
-          current.querySelector("[data-sound-token]").textContent = displayed.get(current.getAttribute("data-sound-row")) || "OFF";
+          const track = displayed.get(current.getAttribute("data-sound-row"));
+          current.querySelector("[data-sound-token]").textContent = track?.audio || "OFF";
+          current.querySelector("[data-sound-lipsync]").checked = Boolean(track && hmbSoundLipsyncActive(track));
         }
         hmbSchedulePromptInteractionCommit(container, props, state);
       };
@@ -11806,7 +11846,7 @@ function hmbNativeUiImplementation(container, props) {
   container.__hmbPromptLibraryApplyProps = applyProps;
   const stopExternalCommitBoundary = hmbInstallPromptExternalCommitBoundary(
     container, () => ({ props, state }), (event) => {
-      if (!pendingShotNavigation) return;
+      if (!pendingShotNavigation && !container.__hmbPromptLibrarySourcePropsApply) return;
       // These controls only select a Shot in their own widget. Keep Prompt's
       // queued paint batched while clicking through the Shot tabs in a flow.
       // Unknown controls and execution shortcuts still drain before the host.

@@ -575,6 +575,26 @@ class RefreshCleanupRegression(unittest.TestCase):
         self.assertIsInstance(node._hmb_refresh_authority, dict)
         return node, live, published
 
+    def test_shot_history_echo_keeps_the_normalized_catalog_cache_key(self):
+        state = self.state()
+        asset = state["assets"][0]
+        notice = dict(uid=asset["source_uid"], label=asset["image_name"], path=asset["path"])
+        routing = state["shot_routing"]
+        routing["shots"][0]["image_link_notices"] = [notice]
+        for dismissed in (False, True):
+            routing = library._normalize_shot_routing(routing, [])
+            shot = routing["shots"][0]
+            previous = deepcopy(shot)
+            if dismissed:
+                shot["revision"] += 1
+                shot["image_link_notices"] = []
+            library._retain_shot_image_link_history(shot, previous)
+            self.assertEqual(shot["image_link_notices"], [] if dismissed else [notice])
+            if dismissed:
+                self.assertEqual(shot["dismissed_image_link_uids"], [notice["uid"]])
+            normalized = library._normalize_shot_routing(routing, [])
+            self.assertEqual(json.dumps(normalized), json.dumps(routing))
+
     def test_removed_shot_file_is_only_history_even_after_same_path_returns(self):
         state = self.state()
         state["project_cache_uid"] = self.payload["project_cache_uid"]

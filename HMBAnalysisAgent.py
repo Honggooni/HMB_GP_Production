@@ -233,6 +233,17 @@ def _valid_stamp(stamp: Any) -> bool:
             and all(type(part) is int for part in stamp[1:]))
 
 
+def _check_prompt_audio_intervals(source, selection):
+    """Never expand a Prompt clip across an unselected gap."""
+    spans = source.get("time_ranges")
+    if spans:
+        requested = selection.get("time_ranges") or [selection]
+        for clip in requested:
+            if (clip.get("start") is None or clip.get("end") is None
+                    or not any(row["start"] <= clip["start"] < clip["end"] <= row["end"] for row in spans)):
+                raise _AnalysisStateError("Prompt에 지정된 각 음원 구간 안에서 분석 시간을 선택하세요.")
+
+
 def _saved_ranges(value: Any, kind: str) -> list[dict]:
     if not value:
         return []
@@ -1010,6 +1021,8 @@ class HMBAnalysisAgent(DataNode):
                 slot.update(guidance=explicit_guidance, result={}, stamp=[], categories=[],
                             edited_result="", edited_categories=[], field_overrides={}, prompt_applied=False,
                             applied=slot["send_original"])
+        elif kind == "audio" and source.get("time_ranges"):
+            slot["time_ranges"] = copy.deepcopy(source["time_ranges"])
         elif kind != "image":
             slot.update(start=_seconds(source.get("start_seconds")), end=_seconds(source.get("end_seconds")))
         slot["source_binding"] = source.get("source_binding", "")
@@ -1252,7 +1265,9 @@ class HMBAnalysisAgent(DataNode):
         async def run() -> None:
             failure = "분석이 취소되었거나 소스가 변경되었습니다."
             try:
-                if slot["full_video"] or (source_revised and slot["kind"] == "audio" and not slot["time_ranges"]):
+                if source_revised and source.get("time_ranges") and not slot["time_ranges"]:
+                    range_arguments = {"time_ranges": copy.deepcopy(source["time_ranges"])}
+                elif slot["full_video"] or (source_revised and slot["kind"] == "audio" and not slot["time_ranges"]):
                     range_arguments = {"start": _seconds(source.get("start_seconds")),
                                        "end": _seconds(source.get("end_seconds"))}
                 elif slot["frame_ranges"]:
@@ -1267,6 +1282,7 @@ class HMBAnalysisAgent(DataNode):
                     range_arguments = {"time_ranges": slot["time_ranges"]}
                 else:
                     range_arguments = {"start": slot["start"], "end": slot["end"]}
+                _check_prompt_audio_intervals(source, range_arguments)
                 source_path = source["path"]
                 if slot["kind"] == "image":
                     from HMBImageAssetLibrary import require_registered_shared_image
@@ -1475,6 +1491,7 @@ class HMBAnalysisAgent(DataNode):
                 selection = {"start": start, "end": end, "frame_ranges": [], "time_ranges": []}
                 if slot["kind"] == "video":
                     selection["full_video"] = start is None and end is None
+            _check_prompt_audio_intervals(source, selection)
             model = _text(command.get("model"), 128)
             if model and model not in analysis_model_choices(slot["kind"]):
                 raise _AnalysisStateError("이 미디어에서 사용할 수 있는 모델을 선택하세요.")

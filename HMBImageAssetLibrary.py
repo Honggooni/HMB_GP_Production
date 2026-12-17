@@ -5031,10 +5031,11 @@ def _dismiss_shot_image_links(shot, uids):
     notices = shot.get("image_link_notices", [])
     removed = [notice["uid"] for notice in notices if notice["uid"] in uids]
     if removed:
-        shot["image_link_notices"] = [notice for notice in notices if notice["uid"] not in uids]
+        shot.pop("image_link_notices")
         shot["dismissed_image_link_uids"] = _dismissed_shot_image_links(
             [*shot.get("dismissed_image_link_uids", []), *removed],
         )
+        shot["image_link_notices"] = [notice for notice in notices if notice["uid"] not in uids]
     return bool(removed)
 
 
@@ -5133,15 +5134,17 @@ def _normalize_shot_routing(
                 "name_is_custom": name_is_custom,
                 "revision": revision,
                 "selected_source_uids": selected_source_uids,
-                **({"image_link_notices": notices}
-                   if "image_link_notices" in item else {}),
-                **({"dismissed_image_link_uids": dismissed} if dismissed else {}),
                 "media_count": min(
                     len(selected_source_uids),
                     _non_negative_int(item.get("media_count")),
                 ),
                 "metadata_sha256": metadata_sha256,
                 "media_sha256": media_sha256,
+                # Match the append order in _retain_shot_image_link_history so
+                # the SDK echo can reuse the already normalized asset catalog.
+                **({"dismissed_image_link_uids": dismissed} if dismissed else {}),
+                **({"image_link_notices": notices}
+                   if "image_link_notices" in item else {}),
             }
         )
     if not shots:
@@ -12992,9 +12995,14 @@ class HMBImageAssetLibrary(DataNode):
             and dict(getattr(self, "_hmb_import_media_by_uid", {}) or {}) == import_media
         )
 
+    def _hmb_resume_loaded_shot_routing(self) -> None:
+        self._reconcile_hmb_shot_routing(after_load=True)
+
     def _reconcile_hmb_shot_routing(
         self,
         catalog_identity: str = "",
+        *,
+        after_load: bool = False,
     ) -> None:
         if not bool(getattr(self, "_hmb_hydration_adopted", False)):
             return
@@ -13018,7 +13026,7 @@ class HMBImageAssetLibrary(DataNode):
         # fingerprint supersedes an older pending callback safely.
         self._hmb_reserved_shot_catalog_identity = identity
         try:
-            scheduled = bool(scheduler(self))
+            scheduled = bool(scheduler(self, after_load=True) if after_load else scheduler(self))
             if (
                 not scheduled
                 and _clean(

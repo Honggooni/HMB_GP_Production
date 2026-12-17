@@ -49,6 +49,57 @@ class PromptSoundRegression(unittest.TestCase):
         self.node._current_state = lambda: deepcopy(self.state)
         self.source = SimpleNamespace(_hmb_sound_snapshot_for=lambda **_kwargs: deepcopy(self.snapshot))
 
+    def test_sound_analysis_reads_verify_originals_without_enabling_the_mix(self):
+        from _hmb_analysis_delivery import _prompt_analysis_originals
+
+        # Keep the normal execution snapshot silent while projecting an original.
+        track = self.snapshot["tracks"][0]
+        track["enabled"] = False
+        selected = {"kind": "audio", "selector": track["instance_id"], "source_id": "audio:test",
+                    "path": track["path"], "start_seconds": 0., "end_seconds": 1.}
+        document = {"analysis_sources": [selected], "_analysis_sound": self.snapshot,
+                    "_analysis_project": "superwings12"}
+        scope = dict(channel_uuid=CHANNEL, shot_uuid=track["shot_uuid"])
+        with patch.object(self.node, "_hmb_prompt_shot_document", return_value=document):
+            row, = self.node._hmb_analysis_originals_for(**scope)
+            self.assertEqual(row["path"], track["path"])
+            self.assertNotIn("selector", row)
+            self.assertFalse(track["enabled"])
+            self.audio.write_bytes(b"changed")
+            public, = self.node._hmb_analysis_sources_for(**scope)
+            self.assertNotIn("path", public)
+            self.assertNotIn("selector", public)
+            self.assertEqual(self.node._hmb_analysis_reference_for(kind="audio", source_id="missing", **scope), {})
+            for method in (self.node._hmb_analysis_reference_for, self.node._hmb_analysis_upstream_reference_for):
+                with self.assertRaises(sound.SoundError) as blocked:
+                    method(kind="audio", source_id="audio:test", **scope)
+                self.assertEqual(blocked.exception.code, "SOUND_SOURCE_CHANGED")
+            with self.assertRaises(sound.SoundError) as blocked:
+                _prompt_analysis_originals(self.node, CHANNEL, track["shot_uuid"], preview=False)
+            self.assertEqual(blocked.exception.code, "SOUND_SOURCE_CHANGED")
+            self.assertFalse(track["enabled"])
+
+
+    def test_duplicate_analysis_tracks_share_one_current_signature_read(self):
+        track = self.snapshot["tracks"][0]
+        duplicate = dict(track, instance_id="duplicate")
+        self.snapshot["tracks"].append(duplicate)
+        sources = [{"kind": "audio", "source_id": "audio:" + it["instance_id"],
+                    "selector": it["instance_id"], "path": it["path"]} for it in (track, duplicate)]
+        document = {"analysis_sources": sources, "_analysis_sound": self.snapshot,
+                    "_analysis_project": "superwings12"}
+        scope = dict(channel_uuid=CHANNEL, shot_uuid=track["shot_uuid"])
+        with patch.object(self.node, "_hmb_prompt_shot_document", return_value=document):
+            with patch.object(sound, "media_signature", wraps=sound.media_signature) as verify:
+                self.assertEqual(len(self.node._hmb_analysis_originals_for(**scope)), 2)
+                self.assertEqual(verify.call_count, 1)
+                self.assertEqual(len(self.node._hmb_analysis_originals_for(**scope)), 2)
+                self.assertEqual(verify.call_count, 2)
+            duplicate["media_signature"] = "f" * 64
+            with self.assertRaises(sound.SoundError) as blocked:
+                self.node._hmb_analysis_originals_for(**scope)
+            self.assertEqual(blocked.exception.code, "SOUND_SOURCE_CHANGED")
+
     def test_no_sound_output_remains_unchanged_and_authored_fields_stay_five(self):
         state = prompt._default_widget_state()
         original = prompt._build_data_only_prompt_package(state)
@@ -325,6 +376,25 @@ class PromptSoundRegression(unittest.TestCase):
         self.assertEqual((second["start_seconds"], second["in_seconds"], second["out_seconds"]), (8, 8, 16))
         self.assertEqual(second["speaker_bindings"][0]["color"], "Red")
 
+    def test_concat_off_respects_decoded_trim_and_compares_only_effective_lipsync(self):
+        self.state = self.speaker_reference_state()
+        tracks = self.concat_tracks()
+        tracks[0].update(in_seconds=.25, out_seconds=1.5, _concat_duration_seconds=1.24)
+        first, second = self.state["sound_overlays"].values()
+        first.update(range_enabled=False, in_seconds=.5, out_seconds=1, lipsync=True)
+        second.update(lipsync=False)
+        for purpose in ("both", "mix"):
+            for row in tracks:
+                row.update(purpose=purpose, lipsync=False)
+            original = deepcopy((self.state, tracks))
+            plan = self.concat_plan(tracks)
+            self.assertIs(plan["lipsync"], False)
+            a, b = plan["ranges"]
+            self.assertEqual((a["in_seconds"], a["out_seconds"], b["start_seconds"]), (0, 1.24, 1.24))
+            self.assertEqual((self.state, tracks), original)
+        second["lipsync"] = True
+        self.assertIs(self.concat_plan(tracks)["lipsync"], True)
+
     def test_concat_at_overlay_capacity_leaves_room_for_a_new_edit_and_protects_live_rows(self):
         self.state = self.speaker_reference_state()
         # A previous shot's still-live ID precedes 61 older detached IDs.
@@ -501,6 +571,119 @@ class PromptSoundRegression(unittest.TestCase):
             self.assertEqual(without_clips["speaker_references"],
                              [{"source": "@image1"}, {"source": "@video2"}])
         self.assertEqual(self.snapshot, original)
+
+    def test_analysis_keeps_source_clock_and_disjoint_intervals(self):
+        from HMBAnalysisAgent import _check_prompt_audio_intervals, _AnalysisStateError
+        from _hmb_reference_analysis import AnalysisError
+        state = deepcopy(self.state)
+        overlay = {"audio_sub_type": "Analysis", "range_enabled": True}
+        state["sound_overlays"] = {"track-1": overlay}
+        first = dict(start_seconds=5, in_seconds=.25, out_seconds=1.5)
+        second = dict(start_seconds=1, in_seconds=3, out_seconds=4)
+
+        def read():
+            with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+                view = self.node._apply_sound_source(prompt._normalize_state(state))
+            rows = self.node._hmb_project_analysis_sources(view, [], [], self.node._hmb_current_sound_snapshot)
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        overlay["ranges"] = [first]
+        single = read()
+        self.assertEqual((single["start_seconds"], single["end_seconds"]), (.25, 1.5))
+        self.assertNotIn("time_ranges", single)
+        binding = self.node._hmb_find_analysis_reference([single], "audio", single["source_id"])["source_binding"]
+        overlay["ranges"] = [second, first]
+        multiple = read()
+        self.assertEqual(multiple["time_ranges"], [{"start": .25, "end": 1.5}, {"start": 3., "end": 4.}])
+        self.assertEqual(self.node._hmb_find_analysis_reference([multiple], "audio", binding)["source_id"],
+                         multiple["source_id"])
+        from _hmb_analysis_delivery import _reference_tokens
+        preview, = _reference_tokens([multiple])
+        self.assertEqual((preview["start"], preview["end"]), (.25, 1.5))
+        self.assertEqual(preview["time_ranges"], multiple["time_ranges"])
+        self.assertNotEqual(multiple["source_id"], single["source_id"])
+        overlay["ranges"] = [dict(first, out_seconds=1), second]
+        self.assertNotEqual(read()["source_id"], multiple["source_id"])
+        _check_prompt_audio_intervals(multiple, {"time_ranges": multiple["time_ranges"]})
+        with self.assertRaises(_AnalysisStateError):
+            _check_prompt_audio_intervals(multiple, {"start": .5, "end": 3.5})
+        # A source interval may be reused on the output timeline by different speakers.
+        overlay["ranges"] = [first, dict(second, in_seconds=1)]
+        authored = deepcopy(overlay)
+        overlap = read()
+        self.assertEqual((overlap["start_seconds"], overlap["end_seconds"]), (.25, 4.))
+        self.assertNotIn("time_ranges", overlap)
+        self.assertEqual(overlay, authored)
+        from _hmb_reference_analysis import normalize_analysis_ranges
+
+        with self.assertRaises(AnalysisError):
+            normalize_analysis_ranges([{"start": .25, "end": 1.5}, {"start": 1, "end": 4}], kind="audio")
+        overlay["ranges"] = [second, dict(first, in_seconds=1, out_seconds=2), first, deepcopy(first)]
+        self.assertEqual(read()["time_ranges"], [{"start": .25, "end": 2.}, {"start": 3., "end": 4.}])
+        overlay["ranges"] = [first, dict(second, in_seconds=1.5)]
+        self.assertEqual(read()["time_ranges"], [{"start": .25, "end": 1.5}, {"start": 1.5, "end": 4.}])
+        overlay["ranges"] = [dict(first, in_seconds=i / 2, out_seconds=i / 2 + .25) for i in range(9)]
+        with self.assertRaises(AnalysisError):
+            read()
+        self.snapshot["tracks"][0]["duration_seconds"] = 32
+        overlay["ranges"] = [dict(first, in_seconds=0, out_seconds=16), dict(second, in_seconds=15, out_seconds=31)]
+        with self.assertRaises(AnalysisError):
+            read()
+        self.snapshot["tracks"][0]["duration_seconds"] = 8
+        overlay["ranges"] = [first, dict(second, in_seconds=1)]
+        overlay["range_enabled"] = False
+        full = read()
+        self.assertEqual((full["start_seconds"], full["end_seconds"]), (0, 8))
+        self.assertNotIn("time_ranges", full)
+
+    def test_single_trim_keeps_track_speaker_until_real_clips_take_ownership(self):
+        state = self.speaker_reference_state()
+        raw = self.snapshot["tracks"][0]
+        raw.update(in_seconds=.25, out_seconds=1.5, start_seconds=.75)
+        overlay = state["sound_overlays"]["track-1"]
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            for timing in ({}, {"in_seconds": 0, "out_seconds": .5, "start_seconds": 0}):
+                overlay.update(timing)
+                saved = prompt._normalize_state(json.loads(prompt._json_dumps(state)))
+                projected = self.node._apply_sound_source(saved)
+                audio = self.job_data(projected)["audios"][0]
+                self.assertEqual(audio["speaker_reference"], {"source": "@image1"})
+                self.assertIn("Speaker reference: @image1", prompt._build_prompt_package(projected))
+                for row in (audio, self.node._hmb_current_sound_snapshot["tracks"][0]):
+                    self.assertEqual(row["target"], "Hero")
+                    self.assertNotIn("ranges", row)
+                    for field in ("in_seconds", "out_seconds", "start_seconds"):
+                        self.assertEqual(row[field], timing.get(field, raw[field]))
+            overlay["ranges"] = [dict(start_seconds=1, in_seconds=0, out_seconds=.5)]
+            projected = self.node._apply_sound_source(prompt._normalize_state(state))
+            audio = self.job_data(projected)["audios"][0]
+            self.assertNotIn("speaker_reference", audio)
+            self.assertEqual(audio["target"], "")
+            self.assertIsNone(audio["ranges"][0]["speaker_reference"])
+            projected["sound_overlays"]["track-1"]["range_enabled"] = False
+            for view in (projected, self.node._apply_sound_source(deepcopy(projected))):
+                audio = self.job_data(view)["audios"][0]
+                self.assertNotIn("ranges", audio)
+                self.assertEqual(audio["speaker_reference"], {"source": "@image1"})
+                self.assertEqual((audio["start_seconds"], audio["in_seconds"], audio["out_seconds"]), (0, 0, None))
+                self.assertEqual(view["sound_overlays"]["track-1"]["ranges"], overlay["ranges"])
+
+    def test_disabled_ranges_do_not_block_contiguous_join_or_override_track_speaker(self):
+        self.state = self.speaker_reference_state()
+        second = self.state["sound_overlays"]["track-2"]
+        second.update(range_enabled=False, pending_range_speaker_bindings=[second["speaker_binding"]],
+                      ranges=[dict(start_seconds=1, in_seconds=0, out_seconds=.5, prompt="@audio2")])
+        before = deepcopy(self.state)
+        tracks = self.concat_tracks()
+        tracks[0].update(in_seconds=.25, out_seconds=1.5)
+        first, last = self.concat_plan(tracks)["ranges"]
+        self.assertEqual((first["start_seconds"], first["in_seconds"], first["out_seconds"]), (0, 0, 1.25))
+        self.assertEqual(first["speaker_bindings"][0]["source_id"], "sheet-id")
+        self.assertEqual((last["start_seconds"], last["in_seconds"], last["out_seconds"]), (1.25, 1.25, 9.25))
+        self.assertEqual(last["speaker_bindings"][0]["color"], "Red")
+        self.assertNotIn("prompt", last)
+        self.assertEqual(self.state, before)
 
     def test_duplicate_common_targets_and_draft_first_range_never_leak_across_modes(self):
         state = self.speaker_reference_state()

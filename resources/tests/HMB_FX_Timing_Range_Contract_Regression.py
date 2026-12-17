@@ -279,14 +279,17 @@ assert source == {
     "video": "@video1",
     "video_main_type": "FX Reference",
     "video_sub_type": "FX Effect Only",
-    "custom_source_type": "Authored smoke timing reference",
+    "custom_source_type": "",
     "role": "FX Effect Only",
-    "custom_role": "Use only where explicitly directed",
+    "custom_role": "",
     "keep_out": "Do not invent extra smoke emitters",
     "range_segments": [],
     "authored_timing_cues": normalized_prompt["videos"][0]["timing_cues"],
     "video_uid": "video-fx-reference",
 }
+assert not job["videos"][0]["custom_source_type"] and not job["videos"][0]["custom_control_role"]
+assert normalized_prompt["videos"][0]["custom_source_type"] == "Authored smoke timing reference"
+assert normalized_prompt["videos"][0]["custom_control_role"] == "Use only where explicitly directed"
 assert source["authored_timing_cues"][1]["cue_type"] == "artist_note"
 assert source["authored_timing_cues"][1]["cue_phase"] == "afterglow"
 assert source["authored_timing_cues"][1]["frame"] == 999

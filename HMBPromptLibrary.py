@@ -3046,6 +3046,27 @@ def _is_active_video(item: Dict[str, Any]) -> bool:
     return _has_video_meaning(item) and item.get("source_type") != "Ignore / Unused"
 
 
+def _published_image_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep drafts on the editor row and publish only fields for the selected role."""
+    if not (item.get("custom_source_type") or item.get("look_custom_instruction")):
+        return item
+    main, sub = item.get("image_main_type"), item.get("image_sub_type")
+    custom = (main, sub) == ("Custom / Context", "Custom")
+    look = main == "Look Reference" and image_target_key(item.get("owner")) == image_target_key(IMAGE_CUSTOM_LOOK_TARGET)
+    return dict(item, custom_source_type=item.get("custom_source_type") if custom else "",
+                look_custom_instruction=item.get("look_custom_instruction") if look else "")
+
+
+def _published_video_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Job and FX consume the same video fields, including explicit adjacent-shot roles."""
+    if not (item.get("custom_source_type") or item.get("custom_control_role")):
+        return item
+    main, sub = item.get("video_main_type"), item.get("video_sub_type")
+    source = main == "Custom / Context" and (main, sub) in VIDEO_TAXONOMY_WIRE_MAP
+    return dict(item, custom_source_type=item.get("custom_source_type") if source else "",
+                custom_control_role=item.get("custom_control_role") if source and sub == "Custom" else "")
+
+
 def _normal_prompt_visual_rows(
     state: Dict[str, Any],
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], set[int]]:
@@ -3072,9 +3093,9 @@ def _normal_prompt_visual_rows(
         # editing fields but publish no addresses from video slot placeholders.
         excluded_video_slots.update(range(1, MAX_VIDEOS + 1))
     return (
-        [item for item in active_images
+        [_published_image_fields(item) for item in active_images
          if _clean_string(item.get("image_sub_type")) != _ANALYSIS_SUB_TYPE],
-        [item for item in active_videos
+        [_published_video_fields(item) for item in active_videos
          if int(item.get("slot") or 1) not in excluded_video_slots],
         excluded_video_slots,
     )
@@ -5043,9 +5064,9 @@ def _authored_sound_bindings(record: Dict[str, Any]) -> list[Dict[str, str] | No
 def _sound_range_mode(overlay, audio) -> bool:
     if "range_enabled" in overlay:
         return overlay["range_enabled"]
-    # Older documents used their timeline or a single trim to enable ranges.
-    return bool(audio.get("ranges") or audio.get("start_seconds") or audio.get("in_seconds")
-                or audio.get("out_seconds") is not None)
+    # A legacy single trim has no clip to own a speaker. Keep its track
+    # assignment and original timing until the artist authors actual ranges.
+    return bool(audio.get("ranges"))
 
 
 def _resolved_sound_speakers(state, audio, sources) -> tuple[list[Dict[str, str]], list[list[Dict[str, str]]]]:
@@ -5096,6 +5117,9 @@ def _sound_concat_controls(state, tracks):
 
     overlays = [state["sound_overlays"].get(track["instance_id"], {}) for track in tracks]
     rows = [{**track, **overlay} for track, overlay in zip(tracks, overlays)]
+    for row in rows:
+        if row.get("range_enabled") is False:
+            row.pop("ranges", None)  # Dormant clips cannot veto a join with stale cues.
     common = state.get("sound_prompt", state.get("sound_direction", ""))
     if common and "prompt" in min(rows, key=lambda row: row["instance_id"]):
         conflict("공통 음원 지시와 개별 지시를 정리한 뒤 연결하세요.")
@@ -5114,9 +5138,11 @@ def _sound_concat_controls(state, tracks):
     offset = 0.0
     use_ranges = False
     for raw, overlay, row in zip(tracks, overlays, rows):
-        if _prompt_audio_sub_type(row) != "Apply" or row["loop"] or any(overlay.get("pending_range_speaker_bindings", [])):
+        if (_prompt_audio_sub_type(row) != "Apply" or row["loop"]
+                or (overlay.get("range_enabled") is not False and any(overlay.get("pending_range_speaker_bindings", [])))):
             conflict("모든 음원을 적용으로 설정하고 반복 및 미완성 화자 구간을 확인하세요.")
-        shared = {key: row[key] for key in ("role", "purpose", "target", "lipsync")}
+        shared = {key: row[key] for key in ("role", "purpose", "target")}
+        shared["lipsync"] = _hmb_sound.effective_sound_lipsync(row)
         # The WAV already incorporates each Sound Library gain. Only a common
         # additional gain can be represented by a single resulting track.
         shared["gain_db"] = round(row["gain_db"] - raw["gain_db"], 9)
@@ -5133,7 +5159,9 @@ def _sound_concat_controls(state, tracks):
         range_mode = _sound_range_mode(overlay, row)
         reset_timing = overlay.get("range_enabled") is False or row.get("ranges") == []
         if reset_timing:
-            row.update(start_seconds=0, in_seconds=0, out_seconds=None, ranges=[])
+            # Range OFF clears Prompt timing. The decoder has already applied
+            # Sound Library's own source trims to the concatenated WAV.
+            row.update(start_seconds=0, in_seconds=begin, out_seconds=end, ranges=[])
         ranges = row.get("ranges")
         for item in ranges or [row]:
             bindings = _authored_sound_bindings(item) if ranges or not range_mode else []
@@ -5157,6 +5185,10 @@ def _sound_concat_controls(state, tracks):
             use_ranges |= bool(bindings or prompts or ranges or left or right != duration or start != offset)
             clips.append(clip)
         offset += duration
+    # Keep a common authored preference. If only dormant Prompt switches
+    # differ, retain Sound's original setting rather than writing execution state.
+    controls["lipsync"] = (rows[0]["lipsync"] if all(r["lipsync"] == rows[0]["lipsync"] for r in rows)
+                            else tracks[0]["lipsync"])
     controls["transcript"] = "\n".join(transcripts)
     if len(controls["transcript"]) > 20000:
         conflict("합칠 대사를 20,000자 이내로 줄이세요.")
@@ -10610,6 +10642,9 @@ def _build_data_only_prompt_package(state: Dict[str, Any]) -> str:
             if "prompt" in record and not record["prompt"] and "transcript" not in overlay:
                 record.pop("transcript", None)  # An explicit clear in the legacy shared input.
             range_mode = _sound_range_mode(overlay, row)
+            if overlay.get("range_enabled") is False:
+                # A restored preview may still cache the previous trim.
+                record.update(start_seconds=0, in_seconds=0, out_seconds=None)
             if range_mode:
                 record["target"] = ""
             speakers, clip_speakers = _resolved_sound_speakers(state, row, speaker_sources)
@@ -13162,11 +13197,28 @@ class HMBPromptLibrary(DataNode):
         with _shot_edit_workflow(self):
             self._notify_registered_prompt_views(keys)
 
+    def _hmb_prompt_connections(self):
+        """Keep a detached Prompt out of the currently focused workflow."""
+        if getattr(self, "_hmb_node_deleted", False):
+            return None
+        if hasattr(self, "_workflow") or hasattr(self, "workflow"):
+            workflow = getattr(self, "workflow", getattr(self, "_workflow", None))
+            if workflow is None or getattr(workflow, "closed", False):
+                return None
+            return getattr(getattr(workflow, "flows", None), "connections", None)
+        # Older single-workflow hosts expose connections only on the facade.
+        try:
+            from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+            return GriptapeNodes.FlowManager().get_connections()
+        except (ImportError, AttributeError, RuntimeError, KeyError):
+            return None
+
     def _notify_registered_prompt_views(self, keys):
         """Deliver each changed page once to each connected recipient."""
         try:
-            from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-            connections = GriptapeNodes.FlowManager().get_connections()
+            connections = self._hmb_prompt_connections()
+            if connections is None:
+                return
             parameter = _get_parameter_obj(self, "PROMPT_OUT")
             edges = connections.get_outgoing_connections_from_parameter(self, parameter) if parameter is not None else []
             seen = set()
@@ -13195,14 +13247,9 @@ class HMBPromptLibrary(DataNode):
             pass
 
     def _hmb_connected_shot_agents(self):
-        workflow = getattr(self, "_workflow", None)
-        connections = getattr(getattr(workflow, "flows", None), "connections", None)
+        connections = self._hmb_prompt_connections()
         if connections is None:
-            try:
-                from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-                connections = GriptapeNodes.FlowManager().get_connections()
-            except (ImportError, AttributeError, RuntimeError, KeyError):
-                return
+            return
         output = _get_parameter_obj(self, "PROMPT_OUT")
         if output is None:
             return
@@ -13283,14 +13330,9 @@ class HMBPromptLibrary(DataNode):
                 return
             self._hmb_set_prompt_completion([f"{channel_uuid}/{shot_uuid}"], False)
             invalidate_resolved_analysis_consumer(self)
-        workflow = getattr(self, "_workflow", None)
-        connections = getattr(getattr(workflow, "flows", None), "connections", None)
+        connections = self._hmb_prompt_connections()
         if connections is None:
-            try:
-                from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-                connections = GriptapeNodes.FlowManager().get_connections()
-            except (ImportError, AttributeError, RuntimeError, KeyError):
-                return
+            return
         output = _get_parameter_obj(self, "PROMPT_OUT")
         if output is None:
             return
@@ -13327,12 +13369,10 @@ class HMBPromptLibrary(DataNode):
                 self._hmb_set_prompt_completion([key], False)
                 self._hmb_invalidate_agent_stages([key])
         try:
-            from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-
+            connections = self._hmb_prompt_connections()
             parameter = _get_parameter_obj(self, "PROMPT_OUT")
-            if parameter is None:
+            if parameter is None or connections is None:
                 return
-            connections = GriptapeNodes.FlowManager().get_connections()
             edges = connections.get_outgoing_connections_from_parameter(self, parameter)
         except Exception:
             return
@@ -13400,6 +13440,11 @@ class HMBPromptLibrary(DataNode):
         from _hmb_analysis_delivery import active_analysis_routes
         key = f"{channel_uuid}/{shot_uuid}"
         with self._hmb_sync_lock:
+            # Drain pending dashboard edits before issuing the Agent receipt.
+            # A queued callback can otherwise revoke that receipt during the run.
+            if (self._hmb_sync_queued_token is not None
+                    and _prompt_document_key(self._current_state().get("shot")) == key):
+                self._sync_prompt_output_now(allow_picker_hydration_pending=True)
             self._reconcile_connected_source_inputs_from_graph()
             links = {shot_receiver_link(self, agent) for agent in self._hmb_connected_shot_agents()}
             routes = active_analysis_routes(self, channel_uuid, shot_uuid)
@@ -13415,8 +13460,12 @@ class HMBPromptLibrary(DataNode):
                 raise
             document = _IssuedPromptDocument(value)
             view = self._hmb_prompt_shot_views.get(key, {})
+            accepted = _parse_state(self._hmb_last_accepted_widget_state)
+            if _prompt_document_key(accepted.get("shot")) != key:
+                accepted = accepted.get("shot_documents", {}).get(key, {})
             self._hmb_agent_ack_documents[key] = (weakref.ref(document), document["generation"], document["fingerprint"],
-                                                  view.get("revision"), sources, links, routes)
+                                                  view.get("revision"), sources, links, routes,
+                                                  _prompt_document_intent_fingerprint(accepted))
             return document
 
     def _hmb_agent_execution_source_reads_current(self, *, channel_uuid, shot_uuid):
@@ -13426,6 +13475,13 @@ class HMBPromptLibrary(DataNode):
         key = f"{channel_uuid}/{shot_uuid}"
         issued = self._hmb_agent_ack_documents.get(key)
         view = self._hmb_prompt_shot_views.get(key)
+        # A widget edit can be accepted one host-loop turn before publication.
+        # Keep sibling receipts and source-only notifications independent.
+        if issued and self._hmb_sync_queued_token is not None and not self._hmb_sync_queued_source_burst:
+            pending = _parse_state(self._hmb_last_accepted_widget_state)
+            if (_prompt_document_key(pending.get("shot")) == key
+                    and _prompt_document_intent_fingerprint(pending) != issued[7]):
+                return False
         return bool(issued and view and not self._hmb_node_deleted and issued[3] == view.get("revision")
                     and current_prompt_sources(issued[4], channel_uuid, shot_uuid)
                     and active_analysis_routes(self, channel_uuid, shot_uuid) == issued[6]
@@ -13524,8 +13580,10 @@ class HMBPromptLibrary(DataNode):
                 raise RuntimeError("ImageAsset project changed during the Prompt snapshot.")
             if _analysis_sources_only:
                 sound = getattr(view, "_hmb_current_sound_snapshot", {})
-                return {"analysis_sources": self._hmb_project_analysis_sources(
-                    state, images, videos, sound, include_unmarked=_analysis_upstream)}
+                sources = self._hmb_project_analysis_sources(
+                    state, images, videos, sound, include_unmarked=_analysis_upstream)
+                return {"_analysis_sound": sound, "_analysis_project": project["project_id"],
+                        "analysis_sources": sources}
             if _analysis_exclusions_only:
                 return {"analysis_excluded_media": self._hmb_analysis_media_exclusions(
                     state, images, videos, getattr(view, "_hmb_current_sound_snapshot", {}))}
@@ -13656,7 +13714,10 @@ class HMBPromptLibrary(DataNode):
             if source.startswith("data:") and not (kind == "image" and source.startswith("data:image/")):
                 return
             media_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-            identity = _canonical_sha256([kind, selector, media_digest, timing.get("start_seconds"), timing.get("end_seconds")])
+            window = [timing.get("start_seconds"), timing.get("end_seconds")]
+            if "time_ranges" in timing:
+                window.append(timing["time_ranges"])
+            identity = _canonical_sha256([kind, selector, media_digest, *window])
             records.append({"kind": kind, "selector": selector, "source_id": f"{kind}:{identity}",
                 "path": source, "name": _clean_string(name)[:MAX_IDENTIFIER_CHARS] or kind, **timing})
 
@@ -13672,9 +13733,19 @@ class HMBPromptLibrary(DataNode):
             marked = row["instance_id"] in analysis_audio
             if ((marked or include_unmarked) and row.get("channel_uuid") == shot["channel_uuid"]
                     and row.get("shot_uuid") == shot["shot_uuid"]):
+                timing = {"start_seconds": row["in_seconds"],
+                          "end_seconds": row["out_seconds"] if row["out_seconds"] is not None else row["duration_seconds"]}
+                if marked and "ranges" in row:
+                    from _hmb_analysis_delivery import project_audio_windows
+
+                    clips = _hmb_sound.normalize_sound_ranges(row["ranges"], row["duration_seconds"])
+                    spans = project_audio_windows([{"start": c["in_seconds"], "end": c["out_seconds"]}
+                                                   for c in clips])
+                    timing.update(start_seconds=spans[0]["start"], end_seconds=spans[-1]["end"])
+                    if len(spans) > 1:
+                        timing["time_ranges"] = spans
                 add("audio", row["instance_id"], row["path"], row.get("name") or "Audio",
-                    duration_seconds=row["duration_seconds"], start_seconds=row["in_seconds"],
-                    end_seconds=row["out_seconds"] if row["out_seconds"] is not None else row["duration_seconds"])
+                    duration_seconds=row["duration_seconds"], **timing)
         return records
 
     @staticmethod
@@ -13777,12 +13848,47 @@ class HMBPromptLibrary(DataNode):
             return True
 
     def _hmb_analysis_sources_for(self, *, channel_uuid: Any, shot_uuid: Any) -> List[Dict[str, Any]]:
-        rows = self._hmb_analysis_originals_for(channel_uuid=channel_uuid, shot_uuid=shot_uuid)
-        return [{key: value for key, value in row.items() if key != "path"} for row in rows]
-
-    def _hmb_analysis_originals_for(self, *, channel_uuid: Any, shot_uuid: Any) -> List[Dict[str, Any]]:
         rows = self._hmb_prompt_shot_document(channel_uuid=channel_uuid, shot_uuid=shot_uuid,
             _analysis_sources_only=True)["analysis_sources"]
+        return [{key: value for key, value in row.items() if key not in {"path", "selector"}} for row in rows]
+
+    def _hmb_analysis_execution_rows(self, channel_uuid, shot_uuid, *, upstream=False, kind="", source_id=""):
+        """Verify only the selected Sound originals after releasing the Prompt lock."""
+        document = self._hmb_prompt_shot_document(channel_uuid=channel_uuid, shot_uuid=shot_uuid,
+            _analysis_sources_only=True, _analysis_upstream=upstream)
+        rows = document["analysis_sources"]
+        if kind and kind != "audio":
+            return rows
+        audio = [row for row in rows if row["kind"] == "audio"]
+        if kind:
+            selected = self._hmb_find_analysis_reference(audio, kind, source_id)
+            audio = [row for row in audio if selected and row["source_id"] == selected["source_id"]]
+        if not audio:
+            return rows
+        # Analysis is disabled in the Apply/mix snapshot. Use a scoped copy for
+        # verification so it never becomes a spoken line or an extra mix track.
+        sound = document["_analysis_sound"]
+        selectors = {row["selector"] for row in audio}
+        # A duplicated track can point to a large WAV. Hash each identical
+        # original once per read, never across reads or differing signatures.
+        originals, aliases = {}, {}
+        for track in sound["tracks"]:
+            if track["instance_id"] in selectors:
+                identity = tuple(track[k] for k in ("source_uid", "relative_path", "path", "media_signature",
+                                                     "channel_uuid", "shot_uuid"))
+                owner = originals.setdefault(identity, dict(track, enabled=True))
+                aliases[track["instance_id"]] = owner["instance_id"]
+        verified = _hmb_sound.resolve_sound_tracks(dict(sound, tracks=list(originals.values())),
+            channel_uuid=channel_uuid, shot_uuid=shot_uuid, project_id=document["_analysis_project"])
+        paths = {row["instance_id"]: row["path"] for row in verified}
+        if aliases.keys() != selectors or paths.keys() != set(aliases.values()):
+            raise _hmb_sound.SoundError("SOUND_SOURCE_UNAVAILABLE", "선택한 분석 음원을 확인하고 다시 선택하세요.")
+        for row in audio:
+            row["path"] = paths[aliases[row["selector"]]]
+        return rows
+
+    def _hmb_analysis_originals_for(self, *, channel_uuid: Any, shot_uuid: Any) -> List[Dict[str, Any]]:
+        rows = self._hmb_analysis_execution_rows(channel_uuid, shot_uuid)
         return [{key: value for key, value in row.items() if key != "selector"} for row in rows]
 
     def _hmb_analysis_preview_view(self, *, channel_uuid: str, shot_uuid: str) -> Dict[str, Any]:
@@ -13813,8 +13919,8 @@ class HMBPromptLibrary(DataNode):
     def _hmb_analysis_upstream_reference_for(
         self, *, channel_uuid: str, shot_uuid: str, kind: str, source_id: str,
     ) -> Dict[str, Any]:
-        rows = self._hmb_prompt_shot_document(channel_uuid=channel_uuid, shot_uuid=shot_uuid,
-            _analysis_sources_only=True, _analysis_upstream=True)["analysis_sources"]
+        rows = self._hmb_analysis_execution_rows(channel_uuid, shot_uuid,
+            upstream=True, kind=kind, source_id=source_id)
         return self._hmb_find_analysis_reference(rows, kind, source_id)
 
     @staticmethod
@@ -13839,8 +13945,8 @@ class HMBPromptLibrary(DataNode):
     def _hmb_analysis_reference_for(
         self, *, channel_uuid: Any, shot_uuid: Any, kind: str, source_id: str,
     ) -> Dict[str, Any]:
-        rows = self._hmb_prompt_shot_document(channel_uuid=channel_uuid, shot_uuid=shot_uuid,
-            _analysis_sources_only=True)["analysis_sources"]
+        rows = self._hmb_analysis_execution_rows(channel_uuid, shot_uuid,
+            kind=kind, source_id=source_id)
         return self._hmb_find_analysis_reference(rows, kind, source_id)
 
     def _hmb_available_prompt_shot_catalog(

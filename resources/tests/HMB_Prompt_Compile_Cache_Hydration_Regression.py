@@ -23,6 +23,17 @@ class CompileCacheHydration(unittest.TestCase):
         visible=self.visible(state);machine=self.machine(state)
         return visible,machine,target._prompt_semantic_fingerprint(state,public_prompt=visible,machine_prompt=machine)
 
+    def test_output_connections_belong_to_the_prompts_own_open_workflow(self):
+        connections = object()
+        owner = types.SimpleNamespace(closed=False, flows=types.SimpleNamespace(connections=connections))
+        with mock.patch.object(self.node, "_workflow", None, create=True):
+            self.assertIsNone(self.node._hmb_prompt_connections())
+            self.assertEqual(list(self.node._hmb_connected_shot_agents()), [])
+            self.node._workflow = owner
+            self.assertIs(self.node._hmb_prompt_connections(), connections)
+            owner.closed = True
+            self.assertIsNone(self.node._hmb_prompt_connections())
+
     def test_replayed_options_cannot_outlive_the_registered_render_owner(self):
         identity = {"channel_uuid": "channel-a", "shot_uuid": "shot-a"}
         element = target._get_parameter_obj(self.node, target.WIDGET_PARAMETER_NAME)

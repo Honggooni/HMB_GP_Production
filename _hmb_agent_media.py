@@ -184,6 +184,13 @@ def prewarm_local_runtime(snapshot: dict, *, is_live: Callable[[], bool] = lambd
     return result
 
 
+def _set_analysis_audio_timing(record: dict, original: dict) -> None:
+    record["start"], record["end"] = original.get("start"), original.get("end")
+    record.pop("time_ranges", None)
+    if "time_ranges" in original:
+        record["time_ranges"] = copy.deepcopy(original["time_ranges"])
+
+
 def merge_analysis_original(snapshot: dict, original: dict) -> dict:
     """Add one verified, opted-in analysis source to the exact Prompt media pair.
 
@@ -210,6 +217,8 @@ def merge_analysis_original(snapshot: dict, original: dict) -> dict:
             result = copy.deepcopy(snapshot)
             result[key][index]["_hmb_verified_analysis_original"] = True
             result[key][index]["reference_usage"] = "analysis_reference"
+            if kind == "audio" and ("time_ranges" in original or "time_ranges" in row):
+                _set_analysis_audio_timing(result[key][index], original)
             return result
     result = copy.deepcopy(snapshot)
     used = {str(row.get("token") or "") for row in rows if isinstance(row, dict)}
@@ -231,7 +240,7 @@ def merge_analysis_original(snapshot: dict, original: dict) -> dict:
         if type(start) in {int, float} and type(end) in {int, float} and 0 <= start < end:
             record["analysis_range_seconds"] = {"start": start, "end": end}
     if kind == "audio":
-        record["start"], record["end"] = original.get("start"), original.get("end")
+        _set_analysis_audio_timing(record, original)
     result.setdefault(key, []).append(record)
     return result
 
@@ -676,6 +685,26 @@ def _missing_preview_view(path: Path, ffmpeg: Path, duration: float, deadline: f
     return middles[1] / rate
 
 
+def _audio_excerpts(record: dict) -> list[tuple[int, int]]:
+    """Allocate ten seconds of 16 kHz PCM fairly, keeping short intervals whole."""
+    if "time_ranges" not in record:
+        return []
+    if record.get("_hmb_verified_analysis_original") is not True:
+        raise ValueError("unavailable")
+    from _hmb_reference_analysis import normalize_analysis_ranges
+
+    spans = normalize_analysis_ranges(record["time_ranges"], kind="audio")
+    starts = [math.ceil(row["start"] * 16000 - 1e-8) for row in spans]
+    lengths = [math.floor(row["end"] * 16000 + 1e-8) - start for row, start in zip(spans, starts)]
+    if min(lengths) < 1:
+        raise ValueError("unavailable")
+    remaining = 10 * 16000
+    for index, i in enumerate(sorted(range(len(spans)), key=lengths.__getitem__)):
+        lengths[i] = min(lengths[i], remaining // (len(spans) - index))
+        remaining -= lengths[i]
+    return [(start, start + count) for start, count in zip(starts, lengths)]
+
+
 def _audio_clip(record: dict, ffmpeg: Path | None, deadline: float) -> bytes:
     """Bound one local audio original to a short, finalized PCM WAV clip."""
     source, _identity = _source(record.get("source"), "audio",
@@ -691,9 +720,20 @@ def _audio_clip(record: dict, ffmpeg: Path | None, deadline: float) -> bytes:
     with tempfile.TemporaryDirectory(prefix="hmb-agent-audio-") as directory:
         output = Path(directory) / "reference.wav"
         command = [str(ffmpeg), "-nostdin", "-n", "-v", "error", "-threads", "1",
-              "-protocol_whitelist", "file,pipe", "-ss", f"{start:.6f}", "-i", str(source),
-              "-t", f"{duration:.6f}", "-map", "0:a:0", "-vn", "-sn", "-dn",
-              "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", str(output)]
+                   "-protocol_whitelist", "file,pipe"]
+        excerpts = _audio_excerpts(record)
+        if excerpts:
+            # Decode once. Reset each selected interval's clock before joining.
+            count = len(excerpts)
+            filters = [f"[0:a:0]aresample=16000,asplit={count}" + "".join(f"[s{i}]" for i in range(count))]
+            for i, (left, right) in enumerate(excerpts):
+                filters.append(f"[s{i}]atrim=start_sample={left}:end_sample={right},asetpts=N/SR/TB[c{i}]")
+            filters.append("".join(f"[c{i}]" for i in range(count)) + f"concat=n={count}:v=0:a=1[out]")
+            command += ["-i", str(source), "-filter_complex_threads", "1",
+                        "-filter_complex", ";".join(filters), "-map", "[out]", "-t", "10"]
+        else:
+            command += ["-ss", f"{start:.6f}", "-i", str(source), "-t", f"{duration:.6f}", "-map", "0:a:0"]
+        command += ["-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", str(output)]
         remaining = min(8.0, deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError("budget")
@@ -703,6 +743,13 @@ def _audio_clip(record: dict, ffmpeg: Path | None, deadline: float) -> bytes:
             blob = file.read(MAX_ENCODED_BYTES + 1)
     if len(blob) < 80 or len(blob) > MAX_ENCODED_BYTES or not blob.startswith(b"RIFF"):
         raise ValueError("input_limit")
+    if excerpts:
+        import io
+        import wave
+
+        with wave.open(io.BytesIO(blob)) as pcm:
+            if pcm.getnframes() != sum(right - left for left, right in excerpts):
+                raise ValueError("unavailable")
     return blob
 
 
@@ -787,8 +834,11 @@ def augment_prompt(prompt: str, snapshot: dict, agent: Any, *,
                 if encoded_bytes + len(blob) > MAX_ENCODED_BYTES:
                     raise ValueError("input_limit")
                 offset = _number(record.get("start"))
-                attachments.extend([f"HMB opted-in analysis original audio clip {_token(record)}"
-                    + (f"; source offset {offset:.3f}s" if offset is not None and offset >= 0 else ""),
+                timing = f" at source offset {offset:.3f}s" if offset is not None and offset >= 0 else ""
+                if excerpts := _audio_excerpts(record):
+                    timing = " joins these source intervals in seconds, with gaps omitted (" + ", ".join(
+                        f"{left / 16000:.7f}–{right / 16000:.7f}" for left, right in excerpts) + ")"
+                attachments.extend([f"HMB opted-in analysis original audio clip {_token(record)}" + timing,
                     BinaryContent(data=blob, media_type="audio/wav")])
                 encoded_bytes += len(blob)
                 count += 1

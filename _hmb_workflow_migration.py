@@ -1058,7 +1058,9 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
                 first = next((node for node in flow.nodes.values() if _kind(node) is not None), None)
             if committed and first is not None:
                 from _hmb_shot_routing import schedule_post_hydration_reconcile
-                reserve_publisher = getattr(first, "_reconcile_hmb_shot_routing", None)
+                reserve_publisher = getattr(first, "_hmb_resume_loaded_shot_routing", None)
+                if not callable(reserve_publisher):
+                    reserve_publisher = getattr(first, "_reconcile_hmb_shot_routing", None)
                 if callable(reserve_publisher):
                     reserve_publisher()
                 else:

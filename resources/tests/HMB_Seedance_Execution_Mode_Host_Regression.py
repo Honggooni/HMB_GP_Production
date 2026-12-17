@@ -1248,6 +1248,87 @@ async def check_only_first_last_media(engine, t, images, create, out):
     record("only_first_last_standard_media_is_bound_to_the_exact_field", combinations=2, provider_calls=0)
 
 
+def check_single_run_scope(engine, generators):
+    """The first sequential Resolve must not disable unrelated Run buttons."""
+    manager = engine.flow_manager
+    if not hasattr(manager, "flow_state_in"):
+        return  # Older single-workflow SDKs use the native gate.
+    current, queued, free = generators[:3]
+    workflow = engine.current_workflow()
+    involved = [current.name, queued.name, "Upstream Agent"]
+    with (
+        mock.patch.object(workflow.flows, "global_single_node_resolution", True),
+        mock.patch.object(manager, "running_flow_is_stopping_after_failure", return_value=False) as stopping,
+        mock.patch.object(engine.config_manager, "get_config_value", return_value="sequential") as mode,
+        mock.patch.object(manager, "flow_state_in", return_value=([current.name], [], involved)) as snapshot,
+        mock.patch.object(engine.event_manager, "put_event") as publish,
+    ):
+        current._publish_single_generator_run_scope()
+        publish.assert_called_once()
+        event = publish.call_args.args[0]
+        payload = getattr(event, "wrapped_event", event).payload
+        assert payload.involved_nodes == involved and free.name not in payload.involved_nodes
+        publish.reset_mock()
+        queued._publish_single_generator_run_scope()
+        free._publish_single_generator_run_scope()
+        mode.return_value = "parallel"
+        current._publish_single_generator_run_scope()
+        mode.return_value = "sequential"
+        stopping.return_value = True
+        current._publish_single_generator_run_scope()
+        stopping.return_value = False
+        workflow.flows.global_single_node_resolution = False
+        snapshot.reset_mock()
+        current._publish_single_generator_run_scope()
+        snapshot.assert_not_called()
+        publish.assert_not_called()
+    record("single_run_scope_retains_queue_and_guards_full_workflow_and_failure")
+
+
+def check_only_prompt_round_trip(engine, t, generator, manager):
+    """Move a real native wire at selection time, without running a model."""
+    from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+
+    edge = dict(source_node_name=manager.name, source_parameter_name="output",
+                target_node_name=generator.name, target_parameter_name="prompt")
+    projected = "Synthetic per-Shot Manager output"
+
+    def reconcile():
+        wired = generator._manual_agent_prompt_source() is manager
+        if generator._hmb_seedance_execution_mode() == "shot":
+            if not wired:
+                send(engine, CreateConnectionRequest(**edge, initial_setup=True))
+        elif wired:
+            send(engine, DeleteConnectionRequest(**edge))
+
+    def subscriptions():
+        return [dict(generator._shot_identity(), participant_kind="agent", enabled=True)]
+
+    # This disposable flow deliberately has no ImageAsset publisher.
+    with (mock.patch.object(generator, "_hmb_available_seedance_shot_catalog", side_effect=deepcopy),
+          mock.patch.object(generator, "_reconcile_shared_shot_routing", side_effect=reconcile),
+          mock.patch.object(manager, "_hmb_agent_shot_subscriptions", side_effect=subscriptions),
+          mock.patch.object(manager, "_hmb_agent_shot_preview",
+                            side_effect=lambda **scope: dict(shot=scope, text=projected))):
+        generator._hmb_reconcile_shot_routing(catalog(t))
+        for literal, corrupt in (("한글 {{Only}} 0 OFF", False), ("", False), ("Rejected draft", True)):
+            send(engine, SetParameterValueRequest(node_name=generator.name, parameter_name="prompt",
+                                                 value=literal, data_type="str", initial_setup=False))
+            select(engine, t, generator, SHOTS[0]["shot_uuid"])
+            assert generator._manual_agent_prompt_source() is manager
+            assert generator.parameter_values["prompt"] == projected
+            draft = generator.metadata[t._HMB_ONLY_PROMPT_DRAFT_METADATA]
+            assert draft["text"] == literal
+            if corrupt:
+                draft["revision"] += 1
+            select(engine, t, generator)
+            assert generator._manual_agent_prompt_source() is None
+            assert generator.get_parameter_value("prompt") == ("" if corrupt else literal)
+            assert "text" not in generator.metadata[t._HMB_ONLY_PROMPT_DRAFT_METADATA]
+    record("managed_wire_preserves_direct_only_text_and_explicit_clear_and_rejects_stale_revision")
+
+
 def check_connected_only_agent(engine, t, agents, generator):
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
@@ -1521,6 +1602,7 @@ async def exercise(engine, phase, out):
             assert node._hmb_seedance_execution_mode() == "shot"
             generators.append(node)
         record("five_exact_shot_bindings", UUIDs=[node._shot_identity()["shot_uuid"] for node in generators])
+        check_single_run_scope(engine, generators)
         only._hmb_reconcile_shot_routing(catalog(t))
         before = authored(t, only)
         # Release one claimed Shot only inside this disposable graph.
@@ -1789,6 +1871,7 @@ async def exercise(engine, phase, out):
                scope="Native invalid-wire validation with automatic route cleanup held; normal routing removes the wire earlier.")
         send(engine, DeleteConnectionRequest(**connection))
 
+        check_only_prompt_round_trip(engine, t, create("Explicit Only prompt archive"), manager)
         manager.set_parameter_value("HMB_AGENT_UI", {**manager._hmb_widget_value(), "execution_mode": "only"})
         assert manager._hmb_native_only_enabled() and not manager._hmb_shot_manager_enabled()
         send(engine, CreateConnectionRequest(**connection, initial_setup=True))
