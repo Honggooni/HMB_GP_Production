@@ -493,7 +493,8 @@ def main():
                 project_state=base.create_project(modules[base.KINDS[0]],folder)
                 for seed in seeds:
                     with engine_scope() as engine:
-                        with asyncio.Runner() as runner:runner.run(seed_scenario(engine,modules,project_state,seed,count))
+                        with asyncio.Runner() as runner:
+                            runner.run(base.run_in_fixture_workflow(engine, f'RandomSeed{seed}', seed_scenario, modules, project_state, seed, count))
                 assert not base.ATTEMPTS
                 print('HMB_LIBRARY_RANDOM_LIFECYCLE_HOST=PASS '+json.dumps(dict(seeds=RESULTS,logical_actions=sum(row['logical_actions'] for row in RESULTS),execution_calls=0,paid_calls=0)),flush=True)
             finally:

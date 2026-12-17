@@ -13,6 +13,51 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import hmb_desktop_recovery as recovery
+import hmb_review_upstream as upstream
+import prepare_hmb_local_host as host
+import restore_rodong_local_editor as editor
+
+
+def verify_reviewed_packages():
+    pairs = {"0.33.0": ("0.109.0", "0.117.0", "0.135.0"), "0.34.0": ("0.110.0", "0.119.0", "0.135.0")}
+    assert upstream.DESKTOP == "0.34.0"
+    assert upstream.REVIEWED_DESKTOP_COMPONENTS == pairs
+    assert upstream.REVIEWED_DESKTOP_SHA256.keys() == pairs.keys()
+    rows = []
+    for desktop, expected in pairs.items():
+        fingerprint = upstream.REVIEWED_DESKTOP_SHA256[desktop]
+        with mock.patch.object(host, "digest", return_value=fingerprint):
+            assert host.reviewed_package(Path("fixture")) == (desktop, *expected, fingerprint, editor.EDITOR_1350)
+        rows.append({"Type": "Full", "PackageId": recovery.VENDOR, "Version": desktop,
+                     "FileName": f"{recovery.VENDOR}-{desktop}-win-x64-stable-full.nupkg", "SHA256": fingerprint.upper()})
+    standard = [{"tag_name": "v" + upstream.STANDARD}]
+    assert upstream.review({"Assets": rows}, standard)["candidates"] == []
+    changed = [dict(row, SHA256="0" * 64) for row in rows]
+    changed.append(dict(rows[-1], Version="0.35.0"))
+    candidates = upstream.review({"Assets": changed}, standard)["candidates"]
+    assert [(row["version"], row["reissued"]) for row in candidates] == [
+        ("0.33.0", True), ("0.34.0", True), ("0.35.0", False),
+    ]
+    retired = "a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04"
+    for fingerprint in (retired, "0" * 64):
+        with mock.patch.object(host, "digest", return_value=fingerprint):
+            try:
+                host.reviewed_package(Path("fixture"))
+            except ValueError:
+                continue
+            raise AssertionError("Unreviewed or retired Desktop accepted")
+
+    # A shared editor version alone must never authorize a mismatched engine.
+    for sdk, engine, dist in (*pairs.values(), ("0.109.0", "0.119.0", "0.135.0"), ("0.107.0", "0.115.0", "0.133.0")):
+        with (mock.patch.object(editor, "distribution") as package_info,
+              mock.patch.object(editor, "version", side_effect={"griptape-nodes": sdk, "griptape-nodes-engine": engine}.__getitem__),
+              mock.patch.object(editor, "restore", return_value="already active") as apply,
+              mock.patch.object(sys, "argv", ["restore", "fixture"]), mock.patch("builtins.print")):
+            package_info.return_value.version = dist
+            package_info.return_value.locate_file.return_value = "fixture"
+            accepted = (sdk, engine, dist) in pairs.values()
+            assert editor.main() == (0 if accepted else 1)
+            assert apply.called == accepted
 
 
 def manifest(version, app=recovery.VENDOR):
@@ -39,12 +84,12 @@ def package(parent, name, version):
     return path
 
 
-def fixture(local, *, previous=True):
-    gold = local / "HMB_GP_Production" / "hosts" / "desktop-0.32.0-11111111-22222222"
+def fixture(local, *, previous=True, target="0.33.0"):
+    gold = local / "HMB_GP_Production" / "hosts" / f"desktop-{target}-11111111-22222222"
     old = local / recovery.VENDOR / "current"
     core = {
         recovery.EXECUTABLE: b"approved desktop",
-        "sq.version": manifest("0.32.0"),
+        "sq.version": manifest(target),
         recovery.STOCK_TARGET: b"approved stock editor",
         "resources/app.asar": b"approved main application",
         "resources/engine-bundle/python/python.exe": b"approved engine",
@@ -65,11 +110,11 @@ def fixture(local, *, previous=True):
     checked_write(old.parent / "Update.exe", b"original updater")
     checked_write(local / "workspace.py", b"user workflow stays")
     if previous:
-        checked_write(old / "sq.version", manifest("0.33.0"))
+        checked_write(old / "sq.version", manifest("0.34.0"))
         checked_write(old / "unsaved-build-marker", b"current version stays available in backup")
     cache = old.parent / "packages"
-    lower = package(cache, "healthy-0.32", "0.32.0")
-    pending = package(cache, "unknown-name", "0.33.0")
+    lower = package(cache, "healthy-0.33", "0.33.0")
+    pending = package(cache, "unknown-name", "0.34.0")
     return gold, old, lower, pending, expected, core
 
 
@@ -81,7 +126,20 @@ def assert_uncopied(local, current, lower):
 
 
 def exercise():
-    successes = []
+    verify_reviewed_packages()
+    successes = ["reviewed-packages", "reissued-builds", "retired-and-unknown-blocked", "editor-component-checks"]
+    for target in ("0.32.0", "0.35.0"):
+        with TemporaryDirectory(prefix="hmb-desktop-blocked-source-") as base:
+            gold, current, lower, pending, expected, _ = fixture(Path(base).resolve(), target=target)
+            for action, args in ((recovery._approved_source, (gold, expected)), (host.verified_host, (gold, {"desktop": target}))):
+                try:
+                    action(*args)
+                except ValueError as error:
+                    assert "not a supported Desktop" in str(error)
+                else:
+                    raise AssertionError(f"Unsupported Desktop {target} accepted")
+            assert pending.exists() and lower.exists() and (current / "sq.version").read_bytes() == manifest("0.34.0")
+            successes.append(f"blocked-host-and-recovery-{target}")
     for had_current in (True, False):
         with TemporaryDirectory(prefix="hmb-desktop-recovery-success-") as base:
             local = Path(base).resolve()
@@ -140,7 +198,7 @@ def exercise():
                     pass
                 else:
                     raise AssertionError(f"Unsafe recovery accepted: {failure}")
-            assert (current / "sq.version").read_bytes() == manifest("0.33.0")
+            assert (current / "sq.version").read_bytes() == manifest("0.34.0")
             assert (current / "unsaved-build-marker").is_file()
             assert pending.read_bytes() == old_bytes
             assert_uncopied(local, current, lower)

@@ -189,11 +189,12 @@ def main() -> int:
     args = parser.parse_args()
     try:
         editor_package = distribution("griptape-nodes-editor-dist")
-        if (version("griptape-nodes"), editor_package.version) not in (
-            ("0.104.0", "0.130.0"), ("0.104.2", "0.130.2"), ("0.104.3", "0.130.3"),
-            ("0.106.0", "0.132.0"), ("0.107.0", "0.133.0"), ("0.109.0", "0.135.0"),
+        # Both supported Desktops share a stock editor. Check the engine too
+        # before writing a replacement entry in the active distribution.
+        if (version("griptape-nodes"), version("griptape-nodes-engine"), editor_package.version) not in (
+            ("0.109.0", "0.117.0", "0.135.0"), ("0.110.0", "0.119.0", "0.135.0"),
         ):
-            raise ValueError("SDK and Editor versions need isolated preflight")
+            raise ValueError("SDK, Engine and Editor versions need isolated preflight")
         bundled_editor = Path(editor_package.locate_file("griptape_nodes_editor_dist/editor")).resolve()
         if args.editor.resolve() != bundled_editor:
             raise ValueError("Requested Editor is outside the bundled distribution")

@@ -1,4 +1,26 @@
-# Griptape Nodes Desktop 0.31.0까지의 공식 배포 이력과 HMB 영향
+# Griptape Nodes Desktop 지원 내역
+
+## 2026년 12월 17일 · Windows Stable
+
+HMB Team v1.0.87과 Local v1.0.88은 아래 두 버전을 지원한다. Desktop 0.32 지원은 종료한다. 이전 파일을 확인하고 편집기 변경을 복원할 때 필요한 식별 정보는 유지한다.
+
+| Desktop | App (`griptape-nodes`) | Engine | Editor | griptape |
+| --- | --- | --- | --- | --- |
+| 0.33.0 | 0.109.0 | 0.117.0 | 0.135.0 | 1.14.0 |
+| 0.34.0 | 0.110.0 | 0.119.0 | 0.135.0 | 1.14.1 |
+
+[공식 Windows Stable 패키지 목록](https://downloads.griptapenodes.com/stable/releases.win-x64-stable.json)과 두 배포본의 구성 및 SHA-256을 대조했다. 두 버전은 편집기 파일이 같으므로 Desktop과 App, Engine의 조합도 함께 확인한다.
+
+### Desktop 0.34에서 달라진 점
+
+- 같은 이름의 파일을 편집기에 드롭해도 프로젝트 `inputs` 폴더에 있던 파일이 보존된다. 현재 프로젝트 템플릿은 이름 충돌 시 `_001`처럼 자릿수를 맞춘다. 정적 파일 저장은 `create_new`를 선택할 때 이 규칙을 따른다. 기본 덮어쓰기 설정과 기존 `_1` 파일은 유지된다.
+- 미리보기와 썸네일은 기본으로 Pillow를 사용한다. OpenImageIO가 함께 설치되며 `image_processing_backend`에서 선택할 수 있다.
+- 프로젝트를 연 상태에서 MCP 허용 목록을 사용하면 `InvokeMCPTool` 권한이 필요하다. 기존 정책은 자동으로 변경하지 않는다. 스크립트와 MCP에서 `cmd.frame` 또는 `FrameNodesRequest`로 노드를 화면에 맞추거나 현재 확대율로 가운데에 놓을 수 있다.
+- griptape 1.14.1의 웹 스크레이퍼는 공개 HTTP(S) 주소만 가져온다.
+
+[공식 Desktop 0.34.0 및 Engine 0.119.0 변경 기록](https://github.com/griptape-ai/griptape-nodes-changelog/blob/0f4b8f683494f1f73a6f0d3ddecca03768cd847c/CHANGELOG.md#2026-12-16) · [Engine 0.118.0 변경 기록](https://github.com/griptape-ai/griptape-nodes-changelog/blob/0f4b8f683494f1f73a6f0d3ddecca03768cd847c/CHANGELOG.md#2026-12-11) · [HMB 설치 및 업데이트](GRIPTAPE_UPGRADE_ROLLOUT.md)
+
+## Griptape Nodes Desktop 0.31.0까지의 공식 배포 이력과 HMB 영향
 
 2026년 11월 24일 조사. 공식 Stable 업데이트 목록 5개에서 Desktop 버전 **114개**를 확인했다. 정식 번호 110개와 목록에 보존된 RC 4개다. 버전별 변경 설명이 확인된 것은 **29개**다. 나머지 **85개**는 배포 식별자는 확인되지만 조사한 공식 피드·통합 변경 기록에 개별 설명이 없다. 아래의 과거 목록은 배포 자료 조사 결과이며 실행 검증 범위는 별도 표에 적었다. [Windows Stable 피드](https://downloads.griptapenodes.com/stable/releases.win-x64-stable.json) · [공식 통합 변경 기록](https://github.com/griptape-ai/griptape-nodes-changelog/blob/09a6a47e43787ff36e751eae6c5015ce8d8b9d94/CHANGELOG.md)
 

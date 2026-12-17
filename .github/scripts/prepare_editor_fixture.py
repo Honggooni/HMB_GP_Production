@@ -7,7 +7,9 @@ import sys
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from hmb_griptape_update_preflight import REVIEWED_HOSTS, build, inspect_editor_fixtures, version as distribution_version
+from hmb_griptape_update_preflight import (
+    EDITOR_FIXTURES, REVIEWED_HOSTS, build, inspect_editor_fixtures, version as distribution_version,
+)
 from restore_rodong_local_editor import editor_profile
 
 
@@ -35,7 +37,7 @@ def prepare(wheel: Path, target: Path, version: str, bundle: str, *, engine_outp
         extract_tree(archive, prefix, target)
         if engine_output is not None:
             extract_tree(archive, engine_prefix, engine_output)
-    fixtures = next(files for (_, editor), (_, files) in REVIEWED_HOSTS.items() if editor == version)
+    fixtures = EDITOR_FIXTURES[version]
     inspect_editor_fixtures(target / "assets", fixtures)
     entry = (target / "index-editor.html").read_bytes()
     profile = editor_profile(entry)

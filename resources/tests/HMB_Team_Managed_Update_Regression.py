@@ -25,9 +25,10 @@ import hmb_team_desktop_compatibility as compat
 
 CORE = (update.recovery.EXECUTABLE, "resources/app.asar", "resources/engine-bundle/python/python.exe")
 NAME = "griptape-nodes-library.json"
-OLD = "0.31.0"
-CAP = "0.36.0"
-FUTURE = "0.37.0"
+OLD = "0.33.0"
+CAP = "0.34.0"
+FUTURE = "0.35.0"
+ACTIVE_ENTRY = b"reviewed HMB editor"
 
 
 def metadata(version):
@@ -157,11 +158,18 @@ class Fixture:
     def inspect(self, root):
         version = update.recovery._stock_version(root / "sq.version")
         profile = self.profile(version)
-        return {**profile, "compiled_overlay_sha256": profile["overlay_sha256"]}
+        return {**profile, "compiled_overlay_sha256": profile["overlay_sha256"],
+                "editor_overlay": (root / update.recovery.STOCK_TARGET).read_bytes() == ACTIVE_ENTRY}
+
+    def restore_editor(self, editor):
+        entry = self.current / update.recovery.STOCK_TARGET
+        assert editor == entry.parent and entry.read_bytes() == f"stock {CAP}".encode()
+        entry.write_bytes(ACTIVE_ENTRY)
 
     def run(self, package=None, *, repair_registration=False, offer=False, quarantine=False):
         with (patch.dict(os.environ, LOCALAPPDATA=str(self.local), GTN_ENGINE_CONFIG_DIR=str(self.config.parent)),
               patch.object(update, "inspect_candidate", side_effect=self.inspect),
+              patch.object(update, "restore_editor", side_effect=self.restore_editor),
               patch.object(update, "standard_identity", return_value=self.standard_proof),
               patch.object(update.host, "__file__", str(self.helper)),
               patch.object(update.host, "ensure_desktop_closed")):
@@ -255,7 +263,7 @@ class ManagedTeamUpdate(unittest.TestCase):
         fixture.approval.update(schema=compat.SCHEMA, channel=compat.CHANNEL)
         fixture.approval["release"].update(local_runtime_fingerprint_sha256="6"*64, runtime_source_sha256="7"*64)
         profiles = fixture.approval["profiles"]
-        for role, key in zip(compat.ROLES, (("0.106.0", "0.132.0"), ("0.109.0", "0.135.0")), strict=True):
+        for role, key in zip(compat.ROLES, (("0.109.0", "0.135.0"), ("0.110.0", "0.135.0")), strict=True):
             engine, editor_hashes = compat.REVIEWED_HOSTS[key]
             profiles[role].update(sdk=key[0], editor=key[1], engine=engine, editor_fixture_sha256=editor_hashes,
                                   preflight_sha256="8"*64, desktop_evidence_sha256="9"*64)
@@ -275,8 +283,10 @@ class ManagedTeamUpdate(unittest.TestCase):
         def inspect(root):
             version = update.recovery._stock_version(root / "sq.version")
             matches = [profile for profile in profiles.values() if profile["desktop_version"] == version]
-            return dict(matches[0], compiled_overlay_sha256=matches[0]["overlay_sha256"])
+            return dict(matches[0], compiled_overlay_sha256=matches[0]["overlay_sha256"],
+                        editor_overlay=(root / update.recovery.STOCK_TARGET).read_bytes() == ACTIVE_ENTRY)
         self.enterContext(patch.object(update, "inspect_candidate", side_effect=inspect))
+        self.enterContext(patch.object(update, "restore_editor", side_effect=fixture.restore_editor))
         return fixture, setting, record
 
     def test_git_update_checks_machine_pin_checkout_policy_audit_and_cancel_before_wait(self):
@@ -330,6 +340,7 @@ class ManagedTeamUpdate(unittest.TestCase):
             result = update.offer_after_git_update(fixture.library, fixture.current)
         self.assertEqual(events, ["audit", "prompt", "quit", "download"])
         self.assertEqual((result["status"], fixture.desktop()), ("desktop_and_hmb_updated", CAP))
+        self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), ACTIVE_ENTRY)
         self.assertEqual(fixture.workflow.read_bytes(), b"existing use")
         self.assertTrue(json.loads(fixture.policy.read_bytes())["disableUpdates"])
 
@@ -345,6 +356,21 @@ class ManagedTeamUpdate(unittest.TestCase):
                 update.offer_after_git_update(fixture.library, fixture.current)
             download.assert_not_called()
             message.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Windows Git Update launcher")
+    def test_hidden_git_updater_announces_only_a_committed_upgrade(self):
+        fixture = self.sandbox()
+        result = {"status": "desktop_and_hmb_updated", "desktop": CAP, "team_version": "1.0.37"}
+        with (patch.dict(os.environ, LOCALAPPDATA=str(fixture.local)),
+              patch.object(sys, "argv", ["managed", "--after-git-update", "--library", str(fixture.library)]),
+              patch.object(update, "offer_after_git_update", side_effect=[{"status": "desktop_upgrade_declined"}, result]),
+              patch.object(update, "_report_git_offer_ready") as ready):
+            update.main()
+            ready.assert_not_called()
+            update.main()
+            ready.assert_called_once_with(result)
+        log = fixture.local / "HMB_GP_Production/team-desktop-offers/managed-update.log"
+        self.assertEqual(json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["status"], result["status"])
 
     def test_git_update_without_windows_or_machine_enrollment_does_not_launch(self):
         with (patch.object(update.git_offer, "os", SimpleNamespace(name="posix")),
@@ -527,7 +553,7 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual(result["status"], "desktop_and_hmb_updated")
         self.assertEqual(fixture.desktop(), CAP)
         self.assertEqual(fixture.head(), fixture.new)
-        self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), f"stock {CAP}".encode())
+        self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), ACTIVE_ENTRY)
         self.assertFalse(fixture.pending.exists())
         recovery = result["desktop_recovery"]
         self.assertEqual(update.recovery._stock_version(Path(recovery["previous_current"]) / "sq.version"), OLD)
@@ -536,8 +562,48 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual(pair["approved_git_commit"], fixture.new)
         self.assertEqual(pair["team_manifest_sha256"], update.recovery._digest(fixture.manifest))
         self.assertEqual(pair["hmb_registration"], result["hmb_registration"])
+        self.assertEqual(pair["editor_overlay_sha256"], fixture.approval["profiles"]["candidate_latest"]["overlay_sha256"])
         self.assert_registration_restored(fixture)
         self.assertEqual(fixture.policy.read_bytes(), b'{"disableUpdates":true,"studioSetting":17}')
+
+    def test_editor_setup_preserves_existing_registration(self):
+        fixture = self.sandbox()
+        fixture.run()
+        before = fixture.config.read_bytes()
+        result = fixture.run(fixture.package)
+        self.assertEqual(result["hmb_registration"]["status"], "already_registered")
+        self.assertEqual(fixture.config.read_bytes(), before)
+        self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), ACTIVE_ENTRY)
+
+    def test_editor_setup_failure_rolls_back_desktop_git_registration_and_download(self):
+        for failure in ("busy", "wrong overlay", "write failed"):
+            with self.subTest(failure=failure):
+                fixture = self.sandbox()
+                original = fixture.pending.read_bytes()
+                inspect = fixture.inspect
+
+                def corrupt_profile(root):
+                    result = inspect(root)
+                    if result["editor_overlay"]:
+                        result["compiled_overlay_sha256"] = "0" * 64
+                    return result
+
+                if failure == "busy":
+                    fixture.restore_editor = lambda editor: "Desktop or engine already running"
+                elif failure == "wrong overlay":
+                    fixture.inspect = corrupt_profile
+                else:
+                    def fail_after_write(editor):
+                        (editor / "index-editor.html").write_bytes(b"partial write")
+                        raise OSError("fixture editor write failure")
+                    fixture.restore_editor = fail_after_write
+                with self.assertRaisesRegex((OSError, ValueError), "overlay is not active|installed SDK and Editor|write failure"):
+                    fixture.run(fixture.package)
+                self.assertEqual(fixture.desktop(), OLD)
+                self.assertEqual((fixture.current / update.recovery.STOCK_TARGET).read_bytes(), f"stock {OLD}".encode())
+                self.assertEqual(fixture.head(), fixture.old)
+                self.assertEqual(fixture.config.read_bytes(), fixture.config_before)
+                self.assertEqual(fixture.pending.read_bytes(), original)
 
     def test_already_approved_cap_updates_hmb_without_reinstall(self):
         fixture = self.sandbox(installed=CAP)

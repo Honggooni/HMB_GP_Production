@@ -5,8 +5,8 @@ from urllib.request import urlopen
 
 FEED = "https://downloads.griptapenodes.com/stable/releases.win-x64-stable.json"
 REVIEWED_SHA256 = {
-    "0.32.0": "a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04",
     "0.33.0": "e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6",
+    "0.34.0": "9b89b999c18a409580e9cf08e15296712220b62e82bf40c58ed74c26947c6f02",
 }
 
 

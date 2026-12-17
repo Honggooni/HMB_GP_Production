@@ -7,9 +7,17 @@ import re
 from pathlib import Path
 
 
-DESKTOP = "0.31.0"
+DESKTOP = "0.34.0"
 STANDARD = "0.91.1"
-DESKTOP_SHA256 = "26939b3fa70cf9d355c05b2a86594177e5df6949aa7c5ec2c6f24794f0c748e3"
+# SDK, Engine and Editor versions from each reviewed Windows package.
+REVIEWED_DESKTOP_COMPONENTS = {
+    "0.33.0": ("0.109.0", "0.117.0", "0.135.0"),
+    "0.34.0": ("0.110.0", "0.119.0", "0.135.0"),
+}
+REVIEWED_DESKTOP_SHA256 = {
+    "0.33.0": "e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6",
+    "0.34.0": "9b89b999c18a409580e9cf08e15296712220b62e82bf40c58ed74c26947c6f02",
+}
 
 
 def version_parts(value: str) -> tuple[int, ...] | None:
@@ -24,7 +32,7 @@ def pending(rows, baseline, component):
     selected = []
     for version, notes, rebuilt in rows:
         parts = version_parts(version)
-        if parts is None or parts < minimum or (parts == minimum and not rebuilt):
+        if parts is None or (parts <= minimum and not rebuilt):
             continue
         selected.append((parts, {"component": component, "version": version,
                                  "reissued": rebuilt, "official_notes": notes.strip()}))
@@ -37,7 +45,8 @@ def review(desktop_index, standard_index):
         if (row["Type"] != "Full" or row["PackageId"] != "ai.griptape.nodes.desktop"
                 or not row["FileName"].endswith("-win-x64-stable-full.nupkg")):
             continue
-        reissued = row["Version"] == DESKTOP and row["SHA256"].lower() != DESKTOP_SHA256
+        expected = REVIEWED_DESKTOP_SHA256.get(row["Version"])
+        reissued = expected is not None and row["SHA256"].lower() != expected
         desktop.append((row["Version"], row.get("NotesMarkdown") or "", reissued))
     standard = [(row["tag_name"].removeprefix("v"), row.get("body") or "", False)
                 for row in standard_index if not row.get("draft") and not row.get("prerelease")]

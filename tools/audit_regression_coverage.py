@@ -21,7 +21,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ".github/hmb-regression-coverage.json"
 COVERAGE_TYPES = {"python_contract", "javascript_contract", "host_browser", "installed_sdk", "native_maya", "native_blender"}
-REVIEWED_DESKTOP_VERSIONS = ("0.32.0", "0.33.0")
+REVIEWED_DESKTOP_VERSIONS = ("0.33.0", "0.34.0")
 # A status occupies a complete result line (or the final browser clause).
 # Narrative checks such as "required browser skip fails" are passing-test
 # descriptions, not runtime availability outcomes.

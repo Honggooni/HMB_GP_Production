@@ -18,7 +18,7 @@ from prepare_hmb_local_host import RECEIPT as HOST_RECEIPT, verified_host
 from restore_rodong_local_editor import editor_profile
 from set_hmb_local_launcher import (
     APPROVALS, MARKER, RECEIPT, RUNNER, SPEC, STABLE, check_all_library, launcher_identity, read_receipt,
-    verify_current_desktop,
+    verify_current_desktop, verify_private_editor,
 )
 
 
@@ -67,7 +67,10 @@ def verify_all_launcher(home: Path, desktop: Path, scope: dict, host: dict) -> d
     receipt = read_receipt(library)
     runtime = runtime_source_digest(library)
     execution = {}
-    if "canonical_host" in selection:
+    if selection.get("private_editor"):
+        current, editor = verify_private_editor(selection["canonical_host"], receipt, gold)
+        execution.update(execution_root=str(current), private_editor_root=str(editor))
+    elif "canonical_host" in selection:
         current = verify_current_desktop(selection["canonical_host"], receipt)
         execution["execution_root"] = str(current)
     return {

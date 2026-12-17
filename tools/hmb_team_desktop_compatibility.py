@@ -18,6 +18,7 @@ from hmb_griptape_update_preflight import (
     inspect_candidate, product_digest, runtime_source_digest, source_inventory_digest, standard_identity,
     validate_desktop_evidence,
 )
+from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS
 from package_runtime_release import RELEASE_MANIFEST_PATH, SOURCE_FILES, make_release_records, validate_sources
 from verify_source_release import source_pair, verify_local_install
 
@@ -86,7 +87,9 @@ def _validate_approval(data) -> dict:
         for key in ("sdk", "engine", "editor"):
             _version(profile.get(key))
         reviewed = REVIEWED_HOSTS.get((profile["sdk"], profile["editor"]))
-        if reviewed is None or profile["engine"] != reviewed[0] or profile.get("editor_fixture_sha256") != reviewed[1]:
+        if (REVIEWED_DESKTOP_COMPONENTS.get(profile["desktop_version"]) !=
+                (profile["sdk"], profile["engine"], profile["editor"])
+                or reviewed is None or profile.get("editor_fixture_sha256") != reviewed[1]):
             raise ValueError("Approved Desktop SDK, engine, or Editor differs from reviewed bytes.")
         _digest_map(profile.get("application_sha256"), CORE)
         for key in ("desktop_metadata_sha256", "desktop_package_sha256", "overlay_sha256", "sdk_source_sha256",
@@ -108,6 +111,8 @@ def stable_pair(feed: dict, previous: str, candidate: str) -> tuple[tuple[str, s
     if not isinstance(feed, dict) or not isinstance(feed.get("Assets"), list):
         raise ValueError("Unrecognized Windows Stable package feed.")
     selected = {previous, candidate}
+    if selected != REVIEWED_DESKTOP_COMPONENTS.keys():
+        raise ValueError("Select the two supported Windows Stable Desktop versions.")
     packages = {}
     for package in feed["Assets"]:
         if not isinstance(package, dict):
@@ -190,6 +195,7 @@ def verified_profile(report_path: Path, smoke_path: Path, archive: Path, officia
             or report.get("desktop_evidence_scope") != scope or report.get("standard") != standard
             or report.get("hmb_source_sha256") != hmb_source or report.get("hmb_runtime_source_sha256") != runtime
             or desktop["version"] != official[0] or desktop["channel"] != CHANNEL
+            or REVIEWED_DESKTOP_COMPONENTS.get(official[0]) != (scope["sdk"], scope["engine"], scope["editor"])
             or not isinstance(checks, dict) or checks.keys() != required
             or any(type(outcome) is not int or outcome != 0 for outcome in checks.values())):
         raise ValueError(f"Desktop {official[0]} does not have complete approvals for this exact HMB runtime.")

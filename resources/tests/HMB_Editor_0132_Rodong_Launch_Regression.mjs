@@ -15,11 +15,12 @@ assert.ok(editorHtml.includes(path.basename(stockPath)));
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const stockHash=sha(stockPath);
 const profile={
-  '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4':{editor:'0132',engine:'0.106.0'},
-  'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9':{editor:'0133',engine:'0.107.0'},
-  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a':{editor:'0135',engine:'0.109.0'},
+  '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4':{editor:'0132',sdks:['0.106.0']},
+  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a':{editor:'0135',sdks:['0.109.0','0.110.0']},
 }[stockHash];
 assert.ok(profile,'Rodong test requires a reviewed stock editor');
+const sdkVersion=process.env.HMB_REVIEWED_SDK_VERSION || profile.sdks[0];
+assert.ok(profile.sdks.includes(sdkVersion),'Unreviewed SDK for the stock editor');
 const evidence=process.env.HMB_LIFECYCLE_REPORT_DIR;
 if(evidence)fs.mkdirSync(evidence,{recursive:true});
 const browser=await nativeTestPlaywright().chromium.launch({headless:true,executablePath:nativeTestBrowserPath()});
@@ -89,7 +90,7 @@ await page.route('**/*',route=>{
   const url=new URL(route.request().url());
   if(url.origin!==origin){external.add(url.hostname);return route.abort();}
   if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:
-    '<!doctype html><script>('+parentBridge.toString()+')('+JSON.stringify(profile.engine)+')</script><iframe style="width:100%;height:96vh;border:0" src="/index-editor.html"></iframe>'});
+    '<!doctype html><script>('+parentBridge.toString()+')('+JSON.stringify(sdkVersion)+')</script><iframe style="width:100%;height:96vh;border:0" src="/index-editor.html"></iframe>'});
   if(url.pathname==='/index-editor.html')return route.fulfill({contentType:'text/html',body:editorHtml});
   if(!url.pathname.startsWith('/assets/'))return route.fulfill({status:404,body:''});
   const name=path.basename(url.pathname),file=serveOverlay&&name===path.basename(stockPath)?overlayPath:path.join(assets,name);
@@ -141,7 +142,7 @@ try{
   assert.equal(prepared[0].args.payload.workflow_name,'workflow_1');
   assert.deepEqual(errors,[]);
   if(evidence)fs.writeFileSync(path.join(evidence,`rodong-launch-${profile.editor}.json`),JSON.stringify({
-    passed:true,stock_sha256:stockHash,candidate_sha256:sha(overlayPath),
+    passed:true,sdk_version:sdkVersion,stock_sha256:stockHash,candidate_sha256:sha(overlayPath),
     surface:'Complete Desktop Editor in Chromium with an in-memory parent and engine',
     stock_workflows_lacks_launcher:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
     open_workflow_requests:1,prepare_requests:1,prepare_workflow_id:prepared[0].raw.open_workflow_id,

@@ -26,6 +26,7 @@ from hmb_library_registration import ensure_hmb_registration
 from hmb_team_desktop_compatibility import CHANNEL, PACKAGE_ID, VERSION, load_team_compatibility
 from package_runtime_release import CANONICAL_CRLF_SOURCE_FILES, CANONICAL_LF_SOURCE_FILES, canonical_release_source_data
 import prepare_hmb_local_host as host
+from restore_rodong_local_editor import restore as restore_editor
 
 
 AUDIT_URL = "https://api.github.com/repos/Honggooni/HMB_GP_Production/actions/workflows/release-audit.yml/runs"
@@ -46,7 +47,7 @@ def _require_machine_hold(program_data: Path) -> None:
         raise ValueError("Apply the administrator Griptape Desktop update hold before using Team managed update.")
 
 
-def _profile_at(current: Path, profiles: dict) -> dict:
+def _profile_at(current: Path, profiles: dict, *, require_overlay: bool = False) -> dict:
     metadata = current / "sq.version"
     recovery._path_info(metadata)
     version = recovery._stock_version(metadata)
@@ -63,6 +64,8 @@ def _profile_at(current: Path, profiles: dict) -> dict:
     if (any(actual[key] != profile[key] for key in keys)
             or actual["compiled_overlay_sha256"] != profile["overlay_sha256"]):
         raise ValueError("The installed SDK and Editor differ from the approved Team profile.")
+    if require_overlay and actual.get("editor_overlay") is not True:
+        raise ValueError("The approved HMB Editor overlay is not active on disk.")
     return profile
 
 
@@ -361,8 +364,18 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
             raise ValueError("The active official Desktop differs from the Local approval.")
         with (_switch_hmb(library, old, commit, inventory),
               _restore_registration(library, manifest_record) as registration):
+            # Keep the recovery inventory stock. Activate the same reviewed
+            # entry as Git Override only in the newly switched Desktop while
+            # it is closed, within Desktop, Git and registration rollback.
+            host.ensure_desktop_closed()
+            restore_editor((current / recovery.STOCK_TARGET).parent)
+            host.ensure_desktop_closed()
+            if _profile_at(current, profiles, require_overlay=True) != target:
+                raise ValueError("The Desktop changed during HMB Editor activation.")
+            _require_machine_hold(program_data)
             if host.pending_desktop_updates(current):
                 raise ValueError("A cached Desktop update appeared before Team verification.")
+            proof["editor_overlay_sha256"] = target["overlay_sha256"]
             proof["hmb_registration"] = registration
             desktop_receipt["team_pair"] = proof
             yield
@@ -533,6 +546,14 @@ def _report_git_offer_error(error: Exception) -> None:
     windll.user32.MessageBoxW(None, message, "HMB · Griptape 업데이트", 0x00010030)
 
 
+def _report_git_offer_ready(result: dict) -> None:
+    from ctypes import windll
+
+    message = (f"Griptape Desktop {result['desktop']}와 HMB Team v{result['team_version']}을 준비했습니다.\n"
+               "이제 Griptape Desktop을 다시 실행하세요.")
+    windll.user32.MessageBoxW(None, message, "HMB · Griptape 업데이트 완료", 0x00010040)
+
+
 def offer_after_git_update(library: Path, current: Path) -> dict:
     enrollment = git_offer.machine_enrollment()
     if enrollment is None:
@@ -607,6 +628,8 @@ def main() -> None:
                                  ensure_ascii=False), file=log)
                 raise
             print(json.dumps({"at": stamp, **result}, ensure_ascii=False), file=log)
+        if result["status"] == "desktop_and_hmb_updated":
+            _report_git_offer_ready(result)
         return
     program_data = Path(os.environ["ProgramData"]).absolute()
     if args.quarantine_pending_desktop:

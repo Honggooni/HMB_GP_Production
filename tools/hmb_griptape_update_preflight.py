@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 
 from audit_regression_coverage import classify_result
 from hmb_editor_0130_header import HEADER_SOURCE
+from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS
 from hmb_rodong_editor_0130 import STOCK_SHA256, build
 from package_runtime_release import RUNTIME_INSTALL_FILES, WIDGET_FILES, parity_normalized_source_data, validate_widget_declarations
 from restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1350, editor_profile, entry_for_overlay, stock_entry_from_active
@@ -63,13 +64,6 @@ EDITOR_1320_FIXTURES = {
     "rolldown-runtime-DSDNlrLa.js": "9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69",
     "index-BQL8JrHF.css": "966abada52c3d0d45325367b32e1bafbff4181f501a90387684baa0c0eafad5c",
 }
-EDITOR_1330_FIXTURES = {
-    "index-C7qo75yz.js": "c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9",
-    "EngineContext-CgeTbYd4.js": "167b5a6a85b307727c16f36749505d7ef1f51b7646c66f886c240b0bdf5d7167",
-    "react-Cwox1F5v.js": "75402e251c1c48d61f32cf23335006f37da987d3cefb3ae72f5b4cc3fcd0fe64",
-    "rolldown-runtime-DSDNlrLa.js": "9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69",
-    "index-DGhiw818.css": "1b65f43abff412799aebc592282558781b81771594262754f332d763ab9e8be4",
-}
 EDITOR_1350_FIXTURES = {
     EDITOR_1350.bundle: EDITOR_1350.stock_digest,
     "EngineContext-11UKcWTI.js": "a8c1f81a2c05a83beefa2b60bb52de591439f39180ed47a7470319cf1b49ccb4",
@@ -77,19 +71,23 @@ EDITOR_1350_FIXTURES = {
     "rolldown-runtime-DSDNlrLa.js": "9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69",
     "index-D_cV-_CO.css": "bf8e99bc0fe2d5a956bef64526c003b6b59b01c60dcb5c6446f40fb40cda7869",
 }
+# Historical editor wheels remain regression fixtures independently of Desktop support.
+EDITOR_FIXTURES = {
+    "0.130.0": EDITOR_0130_FIXTURES,
+    "0.130.2": EDITOR_1302_FIXTURES,
+    "0.130.3": EDITOR_1303_FIXTURES,
+    "0.132.0": EDITOR_1320_FIXTURES,
+    "0.135.0": EDITOR_1350_FIXTURES,
+}
 REVIEWED_HOSTS = {
-    ("0.104.0", "0.130.0"): ("0.108.0", EDITOR_0130_FIXTURES),
-    ("0.104.2", "0.130.2"): ("0.108.1", EDITOR_1302_FIXTURES),
-    ("0.104.3", "0.130.3"): ("0.108.1", EDITOR_1303_FIXTURES),
-    ("0.106.0", "0.132.0"): ("0.113.0", EDITOR_1320_FIXTURES),
-    ("0.107.0", "0.133.0"): ("0.115.0", EDITOR_1330_FIXTURES),
-    ("0.109.0", "0.135.0"): ("0.117.0", EDITOR_1350_FIXTURES),
+    (sdk, editor): (engine, EDITOR_FIXTURES[editor])
+    for sdk, engine, editor in REVIEWED_DESKTOP_COMPONENTS.values()
 }
 HEADER_CHECK = "HMB_Editor_0130_Integrated_Header_Regression.mjs"
 DELETION_CHECK = "HMB_Native_Stock_Deletion_Safety_Browser_Regression.mjs"
 WHEEL_CHECK = "HMB_Widget_Selected_Wheel_Browser_Regression.mjs"
 IMAGE_LOADER_CHECK = "HMB_Image_Loader_Widget_Regression.mjs"
-WORKFLOW_SCOPED_EDITOR_VERSIONS = frozenset(("0.132.0", "0.133.0", "0.135.0"))
+WORKFLOW_SCOPED_EDITOR_VERSIONS = frozenset(("0.132.0", "0.135.0"))
 CHECKS = (
     ("HMB_Library_Lifecycle_Order_Host_Regression.py", {}),
     ("HMB_CGT_Own_Task_Regression.py", {}),
@@ -274,6 +272,10 @@ def inspect_candidate(candidate: Path, *, header_source: Path = HEADER_SOURCE) -
     engine = version(site, "griptape_nodes_engine")
     if engine != expected_engine:
         raise ValueError(f"Unreviewed Griptape Nodes engine: {engine}; expected {expected_engine}")
+    desktop = desktop_distribution(candidate)
+    if (desktop["channel"] != "win-x64-stable" or
+            REVIEWED_DESKTOP_COMPONENTS.get(desktop["version"]) != (sdk, engine, editor_version)):
+        raise ValueError(f"Unsupported Desktop or mismatched components: {desktop['version']} / {sdk} / {engine} / {editor_version}")
     editor = site / "griptape_nodes_editor_dist/editor"
     entry = editor / "index-editor.html"
     fixture_sha = inspect_editor_fixtures(editor / "assets", fixtures)
@@ -292,7 +294,7 @@ def inspect_candidate(candidate: Path, *, header_source: Path = HEADER_SOURCE) -
         raise ValueError("Editor entry does not reference a reviewed asset")
     files = [candidate / DESKTOP_NAME, candidate / "resources/app.asar",
              candidate / PYTHON_ROOT / "python.exe", entry, active]
-    return {"desktop": desktop_distribution(candidate), "sdk": sdk, "engine": engine,
+    return {"desktop": desktop, "sdk": sdk, "engine": engine,
             "editor": editor_version, "editor_overlay": active == patched,
             "editor_fixture_sha256": fixture_sha, "compiled_overlay_sha256": patched_sha,
             "sdk_source_sha256": source_tree_digest(site / "griptape_nodes"),
@@ -503,6 +505,7 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
                 # recognize Playwright's separately supplied user-data-dir.
                 env.update({key: os.environ[key] for key in ("USERPROFILE", "LOCALAPPDATA", "APPDATA")})
                 env.update(NODE_PATH=os.environ.get("NODE_PATH", str(bundled_node_modules)),
+                           HMB_REVIEWED_SDK_VERSION=result["identity"]["sdk"],
                            HMB_LIFECYCLE_REPORT_DIR=str(folder), HMB_REGRESSION_PYTHON=str(python),
                            HMB_HEADER_0130_CANDIDATE=str(reviewed_header),
                            HMB_REVIEWED_STOCK_ENTRY=str(reviewed_stock_entry),

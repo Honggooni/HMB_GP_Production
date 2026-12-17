@@ -508,6 +508,8 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
 
 def select(gold, library, archive=None, archive_sha256=None, *, all_versions=False, manifest=None,
            private_editor=False, local_updates=False):
+    from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS, REVIEWED_DESKTOP_SHA256
+
     gold, library = gold.absolute(), library.absolute()
     if (not re.fullmatch(r"desktop-\d+\.\d+\.\d+-[0-9a-f]{8}-[0-9a-f]{8}", gold.name)
             or gold.resolve() != gold or gold.parent.name != "hosts"
@@ -527,6 +529,12 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
             raise ValueError("Use a loose approved manifest with the all-versions Local launcher.")
         raw = manifest.read_bytes()
     record = json.loads((gold / "hmb-host.json").read_bytes())
+    desktop = desktop_version(gold)
+    if (desktop not in REVIEWED_DESKTOP_COMPONENTS or desktop != record.get("desktop")
+            or not gold.name.startswith(f"desktop-{desktop}-")
+            or record.get("package_sha256") != REVIEWED_DESKTOP_SHA256[desktop]
+            or tuple(record.get(k) for k in ("sdk", "engine", "editor")) != REVIEWED_DESKTOP_COMPONENTS[desktop]):
+        raise ValueError("Only reviewed Desktop hosts and their matching components may be selected.")
     for name in ("hmb_start_desktop.py", "resources\\engine-bundle\\python\\python.exe"):
         if digest(gold / name) != record["files"][name]:
             raise ValueError(f"Private Desktop launcher changed: {name}")

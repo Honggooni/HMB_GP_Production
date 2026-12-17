@@ -22,7 +22,7 @@ ENV_LIBRARY_PATHS = "GTN_LIBRARY_PATHS"
 
 
 def desktop_config_path(environ: Mapping[str, str] | None = None) -> Path:
-    # The reviewed Windows Desktop 0.31 and 0.32 builds set XDG_CONFIG_HOME
+    # The reviewed Windows Desktop builds set XDG_CONFIG_HOME
     # from their Electron userData. The engine uses an inherited absolute
     # GTN_ENGINE_CONFIG_DIR first, and it does not append griptape_nodes to it.
     env = os.environ if environ is None else environ

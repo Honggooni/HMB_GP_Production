@@ -38,8 +38,6 @@ BUNDLE = Path("resources/engine-bundle")
 HOST_FILES = (Path(LAUNCHER), Path(LAUNCH_HELPER), Path(EXECUTABLE), Path("resources/app.asar"),
               EDITOR / "index-editor.html", BUNDLE / "python/python.exe", BUNDLE / ".distributions",
               BUNDLE / ".engine-version", BUNDLE / ".editor-version", BUNDLE / ".version")
-DESKTOP_0320_PACKAGE_SHA256 = "a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04"
-DESKTOP_0330_PACKAGE_SHA256 = "e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6"
 RECOVERY_INVENTORY = "hmb-recovery-inventory.json"
 RECOVERY_STOCK_ENTRY = "hmb-recovery-stock-entry.html"
 RECOVERY_HELPER = "hmb_desktop_recovery.py"
@@ -59,6 +57,17 @@ def digest(path):
 
 
 def verified_host(target, record):
+    # The copied hmb_start_desktop.py runs isolated, without the source tree.
+    # Check actual package metadata even when a historical host receipt exists.
+    manifest = target / "sq.version"
+    if manifest.resolve() != manifest:
+        raise ValueError("The private Desktop manifest is redirected.")
+    with manifest.open("rb") as stream:
+        metadata = _desktop_update_metadata(stream)
+    version = metadata.findtext("{*}version", "")
+    if (metadata.findtext("{*}id") != VENDOR or version not in ("0.33.0", "0.34.0")
+            or version != record.get("desktop")):
+        raise ValueError("The private host is not a supported Desktop release.")
     overlay = record["overlay_sha256"]
     if not re.fullmatch("[0-9a-f]{64}", overlay):
         raise ValueError("Invalid editor identity")
@@ -242,16 +251,13 @@ def launch():
 
 
 def reviewed_package(package):
-    from hmb_review_upstream import DESKTOP, DESKTOP_SHA256
-    from restore_rodong_local_editor import EDITOR_1320, EDITOR_1330, EDITOR_1350
+    from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS, REVIEWED_DESKTOP_SHA256
+    from restore_rodong_local_editor import EDITOR_1350
 
     fingerprint = digest(package)
-    if fingerprint == DESKTOP_SHA256:
-        return DESKTOP, "0.106.0", "0.113.0", "0.132.0", fingerprint, EDITOR_1320
-    if fingerprint == DESKTOP_0320_PACKAGE_SHA256:
-        return "0.32.0", "0.107.0", "0.115.0", "0.133.0", fingerprint, EDITOR_1330
-    if fingerprint == DESKTOP_0330_PACKAGE_SHA256:
-        return "0.33.0", "0.109.0", "0.117.0", "0.135.0", fingerprint, EDITOR_1350
+    for desktop, expected in REVIEWED_DESKTOP_SHA256.items():
+        if fingerprint == expected:
+            return desktop, *REVIEWED_DESKTOP_COMPONENTS[desktop], fingerprint, EDITOR_1350
     raise ValueError("Desktop package differs from the reviewed official Windows release.")
 
 
@@ -278,7 +284,8 @@ def prepare(package: Path, parent: Path) -> Path:
     desktop, sdk, engine, editor_version, package_sha, profile = reviewed_package(package)
     parent = parent.resolve()
     parent.mkdir(parents=True, exist_ok=True)
-    launcher_version = hashlib.sha256(Path(__file__).read_bytes() + LAUNCH_BYTES).hexdigest()[:8]
+    recovery_helper = Path(__file__).with_name(RECOVERY_HELPER).read_bytes()
+    launcher_version = hashlib.sha256(Path(__file__).read_bytes() + LAUNCH_BYTES + recovery_helper).hexdigest()[:8]
     target = parent / f"desktop-{desktop}-{profile.overlay_digest[:8]}-{launcher_version}"
     if target.exists():
         record = json.loads((target / RECEIPT).read_bytes())
@@ -307,14 +314,15 @@ def prepare(package: Path, parent: Path) -> Path:
         html = editor / "index-editor.html"
         if digest(html) != profile.entry_digest or digest(stock) != profile.stock_digest:
             raise ValueError("Stock editor does not match the reviewed profile.")
-        if ((pending / BUNDLE / ".engine-version").read_text().strip() != engine
+        if ((pending / BUNDLE / ".version").read_text().strip() != sdk
+                or (pending / BUNDLE / ".engine-version").read_text().strip() != engine
                 or (pending / BUNDLE / ".editor-version").read_text().strip() != editor_version):
-            raise ValueError("Bundled engine or editor version differs from the reviewed package.")
+            raise ValueError("Bundled SDK, engine or editor version differs from the reviewed package.")
         overlay = build(stock.read_bytes())
         if hashlib.sha256(overlay).hexdigest() != profile.overlay_digest:
             raise ValueError("HMB editor overlay differs from the reviewed build.")
         stock_entry = html.read_bytes()
-        recovery_files = stage_stock_recovery(pending, stock_entry) if desktop in {"0.32.0", "0.33.0"} else {}
+        recovery_files = stage_stock_recovery(pending, stock_entry)
         (editor / "assets" / profile.overlay).write_bytes(overlay)
         html.write_bytes(entry_for_overlay(stock_entry, profile.overlay))
         (pending / LAUNCHER).write_bytes(LAUNCH_BYTES)

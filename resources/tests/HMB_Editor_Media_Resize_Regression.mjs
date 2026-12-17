@@ -9,11 +9,12 @@ import {nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_
 const stockPath = process.env.HMB_STOCK_EDITOR_0130_SOURCE;
 const overlay = fs.readFileSync(process.env.HMB_HEADER_0130_CANDIDATE, 'utf8');
 const hash = data => createHash('sha256').update(data).digest('hex');
-const profiles = {
-  c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9: ['0.32.0', 'jre', '(0,io.createRoot)(pJn).render((0,Z.jsx)(fJn,{}));'],
-  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a': ['0.33.0', 'Nre', '(0,ao.createRoot)(JZn).render((0,Z.jsx)(qZn,{}));'],
-};
-const [profile, resizer, boot] = profiles[hash(fs.readFileSync(stockPath))];
+assert.equal(hash(fs.readFileSync(stockPath)), '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a');
+const sdk = process.env.HMB_REVIEWED_SDK_VERSION;
+const profile = sdk ? {'0.109.0':'0.33.0', '0.110.0':'0.34.0'}[sdk] : 'Editor 0.135.0';
+assert.ok(profile, 'Unreviewed SDK for Editor 0.135.0');
+const resizer = 'Nre';
+const boot = '(0,ao.createRoot)(JZn).render((0,Z.jsx)(qZn,{}));';
 assert.ok(overlay.includes(boot) && overlay.includes('hmbResize.preview(O,k,E,D,hmbCommit)'));
 const instrumented = overlay.replace(boot,
   'window.resizeTest={make:' + resizer + ',owners:hmb130ResizeNodes,floor:hmb130ResizeFloor,bind:hmb130BindResizeFloor};');

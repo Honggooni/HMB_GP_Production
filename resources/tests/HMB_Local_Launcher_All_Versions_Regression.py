@@ -16,6 +16,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import set_hmb_local_launcher as launcher
+from hmb_review_upstream import REVIEWED_DESKTOP_SHA256
 from prepare_hmb_local_host import verify_protocol
 
 
@@ -33,7 +34,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name).resolve()
         self.home = self.directory / launcher.PRODUCT
-        self.gold = self.home / "hosts" / "desktop-0.31.0-deadbeef-feedface"
+        self.gold = self.home / "hosts" / "desktop-0.33.0-deadbeef-feedface"
         self.library = self.directory / "library"
         self.library.mkdir()
         self.approvals = self.home / "launcher-releases"
@@ -62,9 +63,13 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
                              ("current/sq.version", "sq.version"), (f"current/{launcher.VELOPACK_ADDON}", launcher.VELOPACK_ADDON)):
             (self.gold / source).parent.mkdir(parents=True, exist_ok=True)
             (self.vendor / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.gold / source).write_bytes(source.encode("ascii"))
+            content = (b"<package><metadata><version>0.33.0</version></metadata></package>"
+                       if source == "sq.version" else source.encode("ascii"))
+            (self.gold / source).write_bytes(content)
             (self.vendor / name).write_bytes((self.gold / source).read_bytes())
         (self.gold / "hmb-host.json").write_bytes(encoded_json({
+            "desktop": "0.33.0", "sdk": "0.109.0", "engine": "0.117.0", "editor": "0.135.0",
+            "package_sha256": REVIEWED_DESKTOP_SHA256["0.33.0"],
             "overlay_sha256": digest(self.overlay),
             "files": {
                 **files,
@@ -199,6 +204,23 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             with self.assertRaises((OSError, ValueError)):
                 runner.run_selected()
             start.assert_not_called()
+
+    def test_retired_or_mismatched_host_cannot_replace_the_selected_launcher(self):
+        archive, _, _ = self.install_fixture("1.0.38")
+        stable = self.select_all(archive)
+        original = stable.read_bytes()
+        record = self.gold / "hmb-host.json"
+        reviewed = json.loads(record.read_bytes())
+        for change in ({"desktop": "0.32.0"}, {"engine": "0.119.0"}, {"package_sha256": "0" * 64}):
+            record.write_bytes(encoded_json({**reviewed, **change}))
+            with self.assertRaisesRegex(ValueError, "Only reviewed Desktop"):
+                self.select_all(archive)
+            self.assertEqual(stable.read_bytes(), original)
+        record.write_bytes(encoded_json(reviewed))
+        (self.gold / "sq.version").write_bytes(b"<package><metadata><version>0.32.0</version></metadata></package>")
+        with self.assertRaisesRegex(ValueError, "Only reviewed Desktop"):
+            self.select_all(archive)
+        self.assertEqual(stable.read_bytes(), original)
 
     def test_private_editor_survives_vendor_editor_replacement(self):
         _, manifest, _ = self.install_fixture("1.0.38")
@@ -399,16 +421,16 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
     def test_newer_local_stable_desktop_launches_with_its_verified_stock_editor(self):
         entry = f"{launcher.EDITOR}/index-editor.html"
         bundle = f"{launcher.EDITOR}/assets/index-stock.js"
-        (self.current / "sq.version").write_text("<package><metadata><version>0.33.0</version></metadata></package>", encoding="utf-8")
+        (self.current / "sq.version").write_text("<package><metadata><version>0.34.0</version></metadata></package>", encoding="utf-8")
         (self.current / entry).write_text('<script src="./assets/index-stock.js"></script>', encoding="utf-8")
         (self.current / bundle).write_bytes(b"official stock editor")
         packages = self.vendor / "packages"
         packages.mkdir()
-        package = packages / "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-full.nupkg"
+        package = packages / "ai.griptape.nodes.desktop-0.34.0-win-x64-stable-full.nupkg"
         with ZipFile(package, "w") as output:
             for name in (*launcher.CANONICAL_FILES, "sq.version", launcher.VELOPACK_ADDON, bundle):
                 output.write(self.current / name, f"lib/app/{name}")
-        binding = {"desktop_version": "0.32.0"}
+        binding = {"desktop_version": "0.33.0"}
         self.assertEqual(launcher.verify_updated_local_stock(binding), self.current)
         identity = ("1.0.58", {"mode": "all", "private_editor": True, "local_updates": True,
                                "canonical_host": binding}, self.gold, self.interpreter, {})
@@ -424,12 +446,12 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             launcher.verify_updated_local_stock(binding)
 
     def test_local_reset_preserves_current_package_and_moves_newer_downloads(self):
-        (self.current / "sq.version").write_text("<package><metadata><version>0.32.0</version></metadata></package>", encoding="utf-8")
+        (self.current / "sq.version").write_text("<package><metadata><version>0.33.0</version></metadata></package>", encoding="utf-8")
         packages = self.vendor / "packages"
         packages.mkdir()
-        previous = "ai.griptape.nodes.desktop-0.32.0-win-x64-stable-full.nupkg"
-        pending = "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-full.nupkg"
-        incomplete = "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-delta.nupkg.partial"
+        previous = "ai.griptape.nodes.desktop-0.33.0-win-x64-stable-full.nupkg"
+        pending = "ai.griptape.nodes.desktop-0.34.0-win-x64-stable-full.nupkg"
+        incomplete = "ai.griptape.nodes.desktop-0.34.0-win-x64-stable-delta.nupkg.partial"
         for name in (previous, pending, incomplete, ".velopack_lock"):
             (packages / name).write_text(name, encoding="ascii")
         selection = {"local_updates": True, "canonical_host": {}}

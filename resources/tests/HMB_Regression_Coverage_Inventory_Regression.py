@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import tempfile
 
@@ -14,6 +15,13 @@ spec = importlib.util.spec_from_file_location("hmb_coverage", ROOT/"tools/audit_
 assert spec and spec.loader
 coverage = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(coverage)
+
+# A shared editor still needs separate SDK runs for every reviewed Desktop.
+upstream = runpy.run_path(str(ROOT / "tools/hmb_review_upstream.py"))
+stable = runpy.run_path(str(ROOT / ".github/scripts/check_desktop_stable.py"))
+assert stable["REVIEWED_SHA256"] == upstream["REVIEWED_DESKTOP_SHA256"]
+assert coverage.REVIEWED_DESKTOP_VERSIONS == tuple(upstream["REVIEWED_DESKTOP_COMPONENTS"])
+assert tuple(stable["REVIEWED_SHA256"]) == coverage.REVIEWED_DESKTOP_VERSIONS
 
 with tempfile.TemporaryDirectory(prefix="hmb-coverage-inventory-") as directory:
     root = Path(directory)
