@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from time import monotonic, sleep
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
@@ -429,9 +431,63 @@ def _query_running_hmb_library(port, timeout):
     return Path(source["library_json_path"]), set(nodes["node_types"])
 
 
-def verify_running_hmb_library(library, env, *, wait_seconds=90):
+def _session_registration_ready(log, manifest, version, started_at):
+    """Check the Rich library table and subsequent Engine Started banner from this launch."""
+    if log.resolve() != log:
+        raise LibraryRegistrationError("Griptape 세션 로그 경로가 변경되었습니다.")
+    try:
+        with log.open("rb") as stream:
+            data = stream.read(4 * 1024 * 1024 + 1)
+    except FileNotFoundError:
+        return False
+    if len(data) > 4 * 1024 * 1024:
+        raise LibraryRegistrationError("Griptape 세션 로그가 확인 가능한 크기를 초과했습니다.")
+    # Never carry a partial record across a session boundary or concatenate
+    # path fragments from a different library in the next table row.
+    now = datetime.now(timezone.utc)
+    row = None
+    confirmed = False
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        parts = line.split(" | ", 2)
+        if len(parts) != 3 or parts[1] != "stdout":
+            continue
+        try:
+            stamp = datetime.fromisoformat(parts[0])
+        except ValueError:
+            continue
+        if stamp.tzinfo is None or not started_at <= stamp <= now:
+            continue
+        text = parts[2].strip()
+        if text.startswith("• Loading Griptape"):
+            row, confirmed = None, False
+            continue
+        cells = text.split("│")
+        if len(cells) == 6 and not cells[0] and not cells[-1]:
+            cell = cells[2].strip()
+            if f" - {PRODUCT} v" in cell:
+                if cell != f"OK - {PRODUCT} v{version}":
+                    raise LibraryRegistrationError("Griptape 세션에서 설치한 HMB 버전의 등록 성공을 확인하지 못했습니다.")
+                row = []
+            elif row is not None:
+                row.append(cell)
+            continue
+        banner = re.fullmatch(r"┌─+ Griptape Nodes Engine Started ─+┐", text)
+        if row is not None and (banner or text.startswith(("│ ├─", "│ └─"))):
+            if not row or row[0] != "(GOOD)" or os.path.normcase("".join(row[1:])) != os.path.normcase(manifest):
+                raise LibraryRegistrationError("Griptape 세션에서 승인된 HMB 등록 경로를 확인하지 못했습니다.")
+            row, confirmed = None, True
+        if banner:
+            if not confirmed:
+                raise LibraryRegistrationError("이번 Griptape 실행에서 HMB 등록 성공 기록을 찾지 못했습니다.")
+            return True
+    return False
+
+
+def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None):
+    started_at = started_at or datetime.now(timezone.utc)
     manifest = library / "griptape-nodes-library.json"
-    expected = {node["class_name"] for node in json.loads(manifest.read_bytes())["nodes"]}
+    installed = json.loads(manifest.read_bytes())
+    expected = {node["class_name"] for node in installed["nodes"]}
     try:
         port = int(env.get("GTN_MCP_SERVER_PORT", "8125"))
     except ValueError:
@@ -440,9 +496,31 @@ def verify_running_hmb_library(library, env, *, wait_seconds=90):
         raise LibraryRegistrationError("Griptape 로컬 엔진의 확인 포트가 올바르지 않습니다.")
     deadline = monotonic() + wait_seconds
     last_registration_error = None
+    log = None
     while (remaining := deadline - monotonic()) > 0:
+        if log is not None:
+            try:
+                if _session_registration_ready(log, manifest, installed["metadata"]["library_version"], started_at):
+                    print("Verified HMB version, manifest path and Engine Started in this launch's session.log. "
+                          "MCP access denied. Node list not verified.")
+                    return
+            except OSError as error:
+                raise LibraryRegistrationError("Griptape 세션 로그를 읽을 수 없습니다.") from error
+            sleep(min(0.5, remaining))
+            continue
         try:
             actual, nodes = _query_running_hmb_library(port, min(remaining, 5))
+        except HTTPError as error:
+            if error.fp is not None:
+                error.close()
+            if error.code in (401, 403):
+                appdata = Path(env.get("APPDATA", ""))
+                if not appdata.is_absolute():
+                    raise LibraryRegistrationError("Griptape 세션 로그 경로를 확인할 수 없습니다.") from error
+                log = appdata / "Griptape Nodes/logs/engine/session.log"
+                deadline = min(deadline, monotonic() + 30)
+                last_registration_error = LibraryRegistrationError("이번 실행의 HMB 등록과 엔진 시작 기록을 확인하지 못했습니다.")
+                continue
         except LibraryRegistrationError as error:
             # MCP can start responding before the engine begins loading shape and library metadata.
             last_registration_error = error
@@ -498,11 +576,12 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
             if status["status"] == "cancelled":
                 return 0
+            started_at = datetime.now(timezone.utc)
             subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
     except (OSError, ValueError, RuntimeError) as error:
         raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
     if editor_dist is not None or local_updates:
-        verify_running_hmb_library(library, env)
+        verify_running_hmb_library(library, env, started_at=started_at)
     return 0
 
 

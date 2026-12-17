@@ -1,6 +1,7 @@
 """Exercise the Local all-versions launcher without starting Desktop."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 
@@ -275,7 +277,8 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             self.assertEqual(start.call_args.kwargs["env"]["GRIPTAPE_NODES_EDITOR_DIST"],
                              str((self.gold / launcher.EDITOR).parent))
             self.assertEqual(start.call_args.kwargs["env"]["GTN_DESKTOP_DISABLE_UPDATES"], "1")
-            live.assert_called_once_with(self.library, start.call_args.kwargs["env"])
+            live.assert_called_once_with(self.library, start.call_args.kwargs["env"], started_at=mock.ANY)
+            self.assertIs(live.call_args.kwargs["started_at"].tzinfo, timezone.utc)
             checks["ensure_no_pending_desktop_update"].assert_called_with(self.current)
             start.reset_mock()
             approved_helper = Path(runner.__file__).with_name(launcher.REGISTRATION_HELPER)
@@ -321,6 +324,72 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
               mock.patch.object(launcher, "sleep")):
             launcher.verify_running_hmb_library(self.library, {})
             self.assertEqual(check.call_count, 2)
+
+    def session_fixture(self):
+        self.install_fixture("1.0.88")
+        log = self.directory / "Griptape Nodes/logs/engine/session.log"
+        log.parent.mkdir(parents=True)
+        manifest = str(self.library / "griptape-nodes-library.json")
+        cells = ["OK - HMB_GP_Production v1.0.88", "(GOOD)"]
+        cells.extend(manifest[i:i + 34] for i in range(0, len(manifest), 34))
+        lines = [f"│ │ {cell:<34} │                                    │ │" for cell in cells]
+        lines += ["│ ├────────┼────┤ │", "┌──── Griptape Nodes Engine Started ────┐"]
+        stamp = datetime.now(timezone.utc) - timedelta(seconds=3)
+        started = (stamp - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=9)))
+        prefix = stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z") + " | stdout | "
+        return log, started, [prefix + line + "\n" for line in lines]
+
+    def test_access_denial_uses_fresh_session_without_retrying_mcp(self):
+        log, started, lines = self.session_fixture()
+        log.write_text("".join(lines), encoding="utf-8")
+        for code in (401, 403):
+            denied = HTTPError("http://127.0.0.1:8125/mcp/", code, "Denied", {}, None)
+            with (self.subTest(code=code),
+                  mock.patch.object(launcher, "_query_running_hmb_library", side_effect=denied) as query,
+                  mock.patch.object(launcher, "sleep") as delay, mock.patch("builtins.print") as notice):
+                launcher.verify_running_hmb_library(self.library, os.environ, started_at=started)
+                query.assert_called_once()
+                delay.assert_not_called()
+                self.assertIn("session.log", notice.call_args.args[0])
+                self.assertIn("Node list not verified", notice.call_args.args[0])
+
+    def test_session_denies_stale_incomplete_and_wrong_registration(self):
+        log, started, lines = self.session_fixture()
+        denied = HTTPError("http://127.0.0.1:8125/mcp/", 401, "Denied", {}, None)
+        records = "".join(lines)
+        cases = {
+            "wrong version": records.replace("v1.0.88", "v1.0.86"),
+            "wrong path": records.replace(lines[2], lines[2].replace("│ │ ", "│ │ other-", 1)),
+            "failed": records.replace("OK - ", "! - "),
+            "not good": records.replace("(GOOD)", "(FLAWED)"),
+            "no engine": "".join(lines[:-1]),
+            "stale": records,
+            "mixed sessions": "".join(lines[:-1]) + lines[-1].replace(lines[-1].split(" | ")[0],
+                (started + timedelta(seconds=3)).isoformat()),
+        }
+        for label, text in cases.items():
+            log.write_text(text, encoding="utf-8")
+            cutoff = started + timedelta(seconds=2) if label in ("stale", "mixed sessions") else started
+            with (self.subTest(case=label), mock.patch.object(launcher, "_query_running_hmb_library", side_effect=denied),
+                  self.assertRaises(launcher.LibraryRegistrationError)):
+                launcher.verify_running_hmb_library(self.library, os.environ, started_at=cutoff, wait_seconds=0.05)
+
+    def test_auth_fallback_waits_for_complete_startup_but_never_overrides_mcp_results(self):
+        log, started, lines = self.session_fixture()
+        log.write_text("".join(lines[:-1]), encoding="utf-8")
+        denied = HTTPError("http://127.0.0.1:8125/mcp/", 403, "Denied", {}, None)
+        with (mock.patch.object(launcher, "_query_running_hmb_library", side_effect=denied) as query,
+              mock.patch.object(launcher, "sleep", side_effect=lambda _: log.write_text("".join(lines), encoding="utf-8"))):
+            launcher.verify_running_hmb_library(self.library, os.environ, started_at=started, wait_seconds=1)
+            query.assert_called_once()
+        with (mock.patch.object(launcher, "_session_registration_ready", side_effect=AssertionError("Unexpected fallback")),
+              mock.patch.object(launcher, "_query_running_hmb_library") as query):
+            query.return_value = (self.library / "griptape-nodes-library.json", set())
+            with self.assertRaises(launcher.LibraryRegistrationError):
+                launcher.verify_running_hmb_library(self.library, os.environ, started_at=started)
+            query.side_effect = HTTPError("http://127.0.0.1:8125/mcp/", 404, "Missing", {}, None)
+            with self.assertRaises(launcher.LibraryRegistrationError):
+                launcher.verify_running_hmb_library(self.library, os.environ, started_at=started, wait_seconds=0.05)
 
     def test_runtime_registration_error_notifies_without_recovery_or_relaunch(self):
         error = launcher.LibraryRegistrationError("HMB not registered")
