@@ -4168,7 +4168,7 @@ const HMB_GALLERY_MARKUP = `<style>
   .hmb-video-gallery [data-activity-note]:not([hidden]){min-height:0;overflow:auto;overflow-wrap:anywhere;scrollbar-width:thin}
   .hmb-video-gallery [data-gallery-retrieve]{flex:none;padding:4px;border-color:var(--tone);color:var(--tone);font-size:12px}
   .hmb-video-gallery>header [data-gallery-shift],.hmb-video-gallery>[data-gallery-track]>[data-gallery-rail]{display:none}
-  .hmb-video-gallery>[data-gallery-track]{position:relative;container-type:size}
+  .hmb-video-gallery>[data-gallery-track]{position:relative;container-type:size;grid-row:-2/-1}
   .hmb-video-gallery [data-gallery-track][data-await-shot]>:not([data-shot-poster]),
   header[data-await-shot] :is([role=status],[data-gallery-count]){visibility:hidden}
   header[data-await-shot],[data-gallery-track][data-await-shot]{interactivity:inert!important;pointer-events:none!important}
@@ -4346,7 +4346,13 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const heading = q("header"), track = q("[data-gallery-track]");
   const count = q("[data-gallery-count]");
   const surface = q("[data-gallery-player]"), empty = q("[data-gallery-empty]");
-  const activity = q("[data-gallery-activity]"), clock = q("[data-activity-clock]");
+  const activity = q("[data-gallery-activity]");
+  // The inline progress panel stays mounted, including while the modal
+  // borrows the one decoder. Only the board can show a sibling's activity.
+  const boardTrack = track.cloneNode(false), boardActivity = activity.cloneNode(true);
+  const boardEmpty = empty.cloneNode(true);
+  boardTrack.append(boardActivity, q("[data-gallery-idle]"), boardEmpty);
+  const isExpanded = () => boardTrack.parentNode === board;
   const sequence = q("[data-gallery-sequence]");
   const viewer = q("[data-gallery-viewer]"), player = q("video"), missing = q("[data-gallery-missing]");
   const inlineRemove = q("[data-gallery-inline-remove]");
@@ -4359,35 +4365,35 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const playbackErrors = new Map();
   const report = q("[data-gallery-report]"), submit = q("[data-gallery-submit]");
   const cards = new Map(), positions = new Map(), retired = new Set(), attempted = new Set();
+  const boardPositions = new Map();
+  let resumeInline = "";
   let props = initialProps, runtime = "", revision = -1, items = [], activeId = "";
   let pending = null, confirmation = null, disposed = false, autoplayRequested = false;
   let deferredPlayback = null, overdueReport = null;
-  let ticker = 0, currentActivity = null;
+  let ticker = 0, currentActivity = null, supersededRecovery = null, pendingPreviewId = "";
   const headerPreview = () => visibleGalleryPreview(node);
-  const paintActivity = (projecting = false) => {
-    if (ticker) { win.clearInterval(ticker); ticker = 0; }
-    // Activity is authoritative for model, Shot, Draft and restored jobs.
-    // Never attach a previous job's recovery to a different render phase.
-    const header = projecting ? null : headerPreview();
-    if (node) node.__hmbGalleryPreviewOwner = header?.owner;
-    // The board may display progress for another shot. Recovery actions
-    // always belong to this node's current preview.
-    const other = board.open && !currentActivity && !header?.publication && !header?.retrieve
-      ? sharedPeers().find(p => p !== peer && p.activity?.phase && !p.activity.saved_wait) : null;
-    const preview = !other && (!currentActivity || currentActivity.phase === header?.phase) ? header : null;
+  const paintPanel = (activity, header, other) => {
+    const q = selector => activity.querySelector(selector);
+    const modal = activity === boardActivity;
+    // A late header echo can still offer retrieval for a different job in
+    // the same phase. A live gallery snapshot owns the steps and clock.
+    const live = currentActivity?.live === true;
+    const preview = !live && !other && (!currentActivity || currentActivity.phase === header?.phase) ? header : null;
     const publication = PUBLICATION_STATUS_LABELS.get(preview?.publication);
     const value = currentActivity || other?.activity || {};
     const color = SHOT_THEME[(other || peer).slot]?.rgb;
-    activity.style.borderColor = board.open && color ? "rgb("+color+")" : "";
+    activity.style.borderColor = modal && color ? "rgb("+color+")" : "";
+    const hasItems = modal ? items.length : peer.rows.length;
     const state = publication ? [publication, preview.publication === "failed" ? "실패" : "게시"]
       : HMB_GALLERY_PHASES.get(value.phase || (preview?.retrieve && preview.phase));
-    const savedWait = !publication && value.saved_wait === true &&
+    const savedWait = !live && !publication && value.saved_wait === true &&
       ["queued","running","submission_unknown","timed_out","cancelled_locally"].includes(value.phase);
-    activity.toggleAttribute("data-saved-wait", savedWait && !!items.length);
+    activity.toggleAttribute("data-saved-wait", savedWait && !!hasItems);
     setElementFlag(activity, "hidden", !state);
-    activity.toggleAttribute("data-publication", !!publication && !!items.length && !preview?.retrieve);
+    activity.toggleAttribute("data-publication", !!publication && !!hasItems && !preview?.retrieve);
+    const canRetrieve = preview?.retrieve && modal === isExpanded();
     let retrieve = q("[data-gallery-retrieve]");
-    if (!state || !preview?.retrieve) retrieve?.remove();
+    if (!state || !canRetrieve) retrieve?.remove();
     if (!state) return;
     const [label, kind] = state, held = Boolean(publication) || kind === "확인" || kind === "실패";
     setElementAttribute(activity, "data-kind", kind);
@@ -4410,7 +4416,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       kind === "실패" ? "작업 상태에서 오류 내용을 확인하세요." : "다시 생성하기 전에 기존 작업을 확인하세요.");
     setElementText(note, detail);
     setElementAttribute(note, "title", detail);
-    if (preview?.retrieve) {
+    if (canRetrieve) {
       if (!retrieve) {
         retrieve = doc.createElement("button");
         retrieve.type = "button";
@@ -4421,7 +4427,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       retrieve.setAttribute("aria-busy", String(preview.pending));
       setElementText(retrieve, preview.label);
       retrieve.onclick = () => {
-        if (!disposed && !retrieve.disabled && headerPreview() === preview) preview.retrieve();
+        if (!disposed && retrieve.isConnected && !retrieve.disabled && headerPreview() === preview) preview.retrieve();
       };
     }
     for (const step of steps.children) {
@@ -4430,14 +4436,31 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     }
     const elapsed = savedWait ? 0 : boundedInteger(value.elapsed_seconds, {max:604800});
     const start = !savedWait && Number.isSafeInteger(value.started_at_ms) ? value.started_at_ms : 0;
+    const clock = q("[data-activity-clock]");
     const timed = start > 0 && start <= Date.now() && Date.now() - start <= 604800000;
     const tick = () => {
       const seconds = timed && !held ? Math.max(elapsed, Math.floor((Date.now()-start)/1000)) : elapsed;
       setElementText(clock, elapsed || (timed && !held) ? elapsedLabel(seconds) : "");
     };
     tick();
-    if (timed && !held && win.getComputedStyle(root).visibility !== "hidden")
-      ticker = win.setInterval(tick, 1000);
+    return timed && !held ? tick : null;
+  };
+  const paintActivity = (projecting = false) => {
+    if (ticker) { win.clearInterval(ticker); ticker = 0; }
+    const visible = projecting ? null : headerPreview();
+    if (node) node.__hmbGalleryPreviewOwner = visible?.owner;
+    // The gallery may finish before the old header unmounts. Never revive
+    // that particular recovery action over a successfully saved result.
+    if (currentActivity?.live === true && visible?.retrieve) supersededRecovery = visible.owner;
+    else if (currentActivity || visible?.owner !== supersededRecovery) supersededRecovery = null;
+    const header = visible?.owner === supersededRecovery ? null : visible;
+    const other = isExpanded() && !currentActivity && !header?.publication && !header?.retrieve
+      ? sharedPeers().find(p => p !== peer && p.activity?.phase && !p.activity.saved_wait) : null;
+    const inlineTick = paintPanel(activity, header, null);
+    const boardTick = isExpanded() && paintPanel(boardActivity, header, other);
+    if ((inlineTick || boardTick) && (isExpanded() || win.getComputedStyle(root).visibility !== "hidden")) {
+      ticker = win.setInterval(() => { inlineTick?.(); if (boardTick) boardTick(); }, 1000);
+    }
   };
   const arrows = [...root.querySelectorAll("[data-gallery-shift]")];
   const canvasRoot = () => root.closest(".react-flow__viewport") || node || root;
@@ -4465,7 +4488,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const isReported = item => item.reported || reportedIds.has(item.id);
   const galleryRows = () => {
     reportedIds.clear();
-    if (track.parentNode !== board) return peer.rows;
+    if (!isExpanded()) return peer.rows;
     const unique = new Map();
     for (const source of sharedPeers()) {
       for (const item of source.rows) {
@@ -4565,7 +4588,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (disposed || !peer.scoped || !peer.channel || !runtime || props.disabled || typeof props.onChange !== "function") return;
     // A frame drag temporarily closes the dialog and can dispatch a command
     // after returning the player inline. Keep its owner until the receipt.
-    const open = track.parentNode === board;
+    const open = isExpanded();
     if (open === Boolean(expansion) || (!open && pending)) return;
     const command = {schema:HMB_SEEDANCE_GALLERY_ACTION, action:open ? "expand" : "collapse",
       runtime_id:runtime, request_id:requestId(), channel:peer.channel, slot:peer.slot};
@@ -4581,19 +4604,21 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   };
   const setBoard = open => {
     if (open && track.hasAttribute("data-await-shot")) return;
-    if (open === (track.parentNode === board) || (open && (disposed || report.open))) return;
+    if (open === isExpanded() || (open && (disposed || report.open))) return;
     if (open) {
       const current = byId(selectedId) || byId(peer.latestId) || peer.rows[0];
+      resumeInline = player.paused ? "" : activeId;
       remember();
       inlineRemove.hidden = true;
-      track.append(viewer);
+      boardTrack.append(rail, viewer);
       viewer.insertBefore(surface, viewer.firstChild);
       surface.hidden = false;
       viewer.hidden = !current;
-      empty.hidden = !!current;
-      board.append(heading,track);
+      boardEmpty.hidden = !!current;
+      board.append(heading, boardTrack);
       board.showModal();
       fitBoard();
+      if (activeId && boardPositions.has(activeId)) restore();
       renderRows();
       if (current && activeId !== current.id) show(current,false);
       rail.scrollTop = boardTop;
@@ -4602,13 +4627,15 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       selectedId = activeId;
       closeViewer();
       board.close();
-      root.insertBefore(heading,board);
-      root.insertBefore(track,board);
+      boardTrack.remove();
+      root.insertBefore(heading,track);
       root.insertBefore(viewer,board);
       viewer.hidden = true;
-      track.insertBefore(surface, rail);
+      track.insertBefore(surface,inlineRemove);
+      track.append(rail);
       dockHeading();
       if (!disposed) renderRows();
+      resumeInline = "";
     }
     setElementText(expand,open ? "닫기" : "크게 보기");
     syncArrows();
@@ -4638,6 +4665,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       (target.channel === peer.channel && target.runtime === runtime));
     const waiting = Boolean(target && (!same || target.slot !== peer.slot || target.scope !== peer.scope));
     track.toggleAttribute("data-await-shot",waiting);
+    boardTrack.toggleAttribute("data-await-shot",waiting);
     heading.toggleAttribute("data-await-shot",waiting);
     if (waiting && !root.closest(".absolute.pointer-events-none")) {
       const jump = node?.querySelector(".hmb-seedance-shot [data-gallery-jump]");
@@ -4648,7 +4676,9 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     }
     if (waiting && !player.paused) player.pause();
     const cached = waiting && same && target.runtime && target.id && posters.get(target.slot);
-    const url = cached && cached.scope === target.scope && cached.id === target.id && !board.open ? cached.url : "";
+    const latest = isExpanded() && !waiting && !currentActivity && inlineResult();
+    const url = latest && !unavailable(latest) ? latest.thumbnail_url
+      : cached && cached.scope === target.scope && cached.id === target.id && !isExpanded() ? cached.url : "";
     if (poster && poster.src !== url) { poster.remove(); poster = null; }
     if (!poster && url) {
       poster = doc.createElement("img");
@@ -4672,7 +4702,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     revealObserver.disconnect();
     revealStack = null;
     if (disposed || !root.isConnected) return;
-    if (track.parentNode === board) notify();
+    if (isExpanded()) notify();
     else syncActivity();
   }) : null;
   const syncActivity = () => {
@@ -4689,8 +4719,9 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (awaitTarget(target)) return;
     if (revealObserver && switching?.hasAttribute("data-hmb-generator-hold") && !board.open) return;
     paintActivity(Boolean(switching && target));
-    setElementAttribute(root, "data-summary", [activity.hidden ? "" : q("[data-activity-phase]").textContent,"영상 "+items.length+"개"].filter(Boolean).join(" · "));
-    if (track.parentNode === board) setElementFlag(empty, "hidden", items.length);
+    setElementAttribute(root, "data-summary", [activity.hidden ? "" : q("[data-activity-phase]").textContent,"영상 "+peer.rows.length+"개"].filter(Boolean).join(" · "));
+    setElementFlag(empty, "hidden", peer.rows.length || !activity.hidden);
+    if (isExpanded()) setElementFlag(boardEmpty, "hidden", items.length);
     else syncInline();
     notify();
   };
@@ -4716,7 +4747,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (!dock && bar.parentNode) bar.remove();
     root.toggleAttribute("data-gallery-docked", !!dock);
     // Frame dragging can temporarily close the dialog without ending board mode.
-    if (track.parentNode === board) return;
+    if (isExpanded()) return;
     if (dock && heading.parentNode !== bar) bar.append(heading);
     if (!dock && heading.parentNode !== root) root.insertBefore(heading, track);
   };
@@ -4753,7 +4784,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (!ok && pending?.drop) win.__hmbCancelImageCanvasDrop?.(pending.drop);
     if (pending) win.clearTimeout(pending.timer);
     pending = null;
-    if (expansion && track.parentNode !== board) win.queueMicrotask(syncBoardShots);
+    if (expansion && !isExpanded()) win.queueMicrotask(syncBoardShots);
   };
   const dismiss = () => {
     confirmation = null;
@@ -4766,7 +4797,8 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   };
   const remember = () => {
     if (byId(activeId) && player.readyState >= 1 && !player.error && Number.isFinite(player.currentTime)) {
-      positions.set(activeId, { url: player.getAttribute("src"), time: player.ended ? 0 : player.currentTime });
+      const position = { url: player.getAttribute("src"), time: player.ended ? 0 : player.currentTime };
+      (isExpanded() ? boardPositions : positions).set(activeId, position);
     }
     player.pause();
   };
@@ -4912,7 +4944,14 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (![x,y].every(v => Number.isFinite(v) && Math.abs(v) <= 1000000)) return endFrameDrag();
     const source = byId(d.id);
     endFrameDrag(false);
-    if (d.expanded) setBoard(false);
+    if (d.expanded) {
+      // An explicit frame drop keeps that frame for the same inline result.
+      if (inlineResult()?.id === d.id) {
+        positions.set(d.id, {url:d.source, time:player.currentTime});
+        resumeInline = "";
+      }
+      setBoard(false);
+    }
     send("frame_to_loader", source, { canvas: d.canvas, x, y, time: d.time, duration: d.duration });
   }
   for (const type of ["loadeddata","canplay","seeked","seeking","emptied","play","error"]) {
@@ -4951,7 +4990,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const syncButtons = () => {
     if (dragging && !playableFrame()) endFrameDrag();
     syncFrameDrag();
-    if (track.parentNode === board) for (const item of items) {
+    if (isExpanded()) for (const item of items) {
       const card = cards.get(item.id);
       const active = activeId === item.id;
       if (card.active !== active) {
@@ -5036,10 +5075,10 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   };
   // LocalVideoGallery publishes the newest result first. Share a single
   // decoder with the expanded viewer and never restart it on status echoes.
+  const inlineResult = () => peer.rows.find(item => item.id === peer.latestId) || peer.rows[0];
   const syncInline = () => {
-    if (disposed || track.parentNode === board) return;
-    setElementFlag(empty, "hidden", items.length || !activity.hidden);
-    const latest = byId(peer.latestId) || items[0];
+    if (disposed || isExpanded()) return;
+    const latest = inlineResult();
     setElementFlag(surface, "hidden", !latest || (!activity.hidden && !activity.hasAttribute("data-publication")
       && !activity.hasAttribute("data-saved-wait")));
     if (surface.hidden || root.closest(".absolute.pointer-events-none") || win.getComputedStyle(root).visibility === "hidden") {
@@ -5047,11 +5086,11 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       return;
     }
     if (activeId !== latest.id || playbackUrl(latest) !== (player.getAttribute("src") || "")) {
-      show(latest, false);
+      show(latest, latest.id === resumeInline);
     } else if (!playbackUrl(latest)) setElementText(missing, mediaReason(latest));
   };
   const restore = () => {
-    const saved = positions.get(activeId);
+    const saved = (isExpanded() ? boardPositions : positions).get(activeId);
     const time = saved?.url === player.getAttribute("src") ? saved.time : 0;
     if (player.readyState && time < player.duration && time !== player.currentTime) {
       try { player.currentTime = time; } catch {}
@@ -5070,7 +5109,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       sequence.setAttribute("aria-pressed", "false");
       return;
     }
-    positions.delete(next.id);
+    boardPositions.delete(next.id);
     show(next, true);
   });
   player.addEventListener("playing", () => { missing.hidden = true; autoplayRequested = false; });
@@ -5290,6 +5329,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       scoped !== peer.scoped || scope !== peer.scope;
     if (scopeChanged) {
       expansion = null;
+      supersededRecovery = null;
       peer.latestId = "";
       shotPeers.clear();
     }
@@ -5306,6 +5346,8 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
           scoped && peer.scoped && runtime === value.runtime_id) resetSelection();
       else closeViewer();
       positions.clear();
+      boardPositions.clear();
+      resumeInline = "";
       attempted.clear();
       playbackErrors.clear();
       feedback("");
@@ -5321,7 +5363,14 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     peer.latestId = latestId;
     if (newResult) selectedId = latestId;
     if (channel && Array.isArray(value.shots)) readShotPeers(value.shots);
-    currentActivity = emptyDefault ? null : value.activity;
+    // A successful save publishes the new ID before the preview driver
+    // resolves its URL. Bridge only this card, never a failed or removed
+    // result, a new operation, or another shot.
+    const checking = !scopeChanged && !value.activity && currentActivity?.live === true
+      && currentActivity.phase === "verifying" && latestId && (newResult || pendingPreviewId === latestId)
+      && inlineResult();
+    pendingPreviewId = checking && !checking.video_url && !unavailable(checking) ? latestId : "";
+    if (!pendingPreviewId) currentActivity = emptyDefault ? null : value.activity;
     peer.activity = currentActivity;
     if (scoped && channel) rememberPoster(peer);
     renderRows(newResult ? latestId : scopeChanged ? peer.rows[0]?.id : "");
@@ -5349,7 +5398,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     let cursor = rail.firstElementChild;
     // The inline player (and the editor's hidden sizing copy) only need
     // records. Materialize thumbnails when the user opens the shared board.
-    const expanded = track.parentNode === board;
+    const expanded = isExpanded();
     for (const item of items) {
       retained.add(item.id);
       if (!expanded) continue;
@@ -5383,7 +5432,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       card.element.remove();
       cards.delete(id);
     }
-    for (const cache of [positions,attempted,playbackErrors])
+    for (const cache of [positions,boardPositions,attempted,playbackErrors])
       for (const id of cache.keys()) if (!retained.has(id)) cache.delete(id);
     dockHeading();
     setElementText(count, "로컬 " + items.length + "개");
@@ -5478,6 +5527,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     notify();
     cards.clear();
     positions.clear();
+    boardPositions.clear();
     attempted.clear();
     if (container.__hmbSeedanceGallery === handle) delete container.__hmbSeedanceGallery;
   } };

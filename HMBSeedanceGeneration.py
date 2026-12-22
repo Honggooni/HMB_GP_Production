@@ -7048,7 +7048,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _restore_generation_recovery_preview(self, *, verified_presence: bool | None = None) -> None:
         """Recreate only the same-task UI action after workflow hydration."""
 
-        if bool(getattr(self, "_hmb_node_deleted", False)):
+        # A late load callback must not rewind a mounted worker's live preview
+        # (or clear its clock) to the last durable Broker checkpoint.
+        if getattr(self, "_hmb_node_deleted", False) or _rows.running(self):
             return
         checkpoint = self._generation_recovery_state()
         self._sync_render_edit_lock(checkpoint)
@@ -7844,7 +7846,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _generation_preview_for_widget(self) -> dict[str, Any]:
         """Build trusted display state for both stored values and UI events."""
         generation = dict(self._hmb_generation_preview_state)
-        if (hasattr(self, "_generation_run_active") and not self._render_edit_operation_active()
+        if (hasattr(self, "_generation_run_active") and not _rows.running(self)
+                and not self._render_edit_operation_active()
                 and (route := self._recovery_route_mismatch())):
             return _seedance_generation_preview_value({
                 "phase": "submission_unknown", "guidance": _RETURN_TO_GENERATION_ROUTE[route],
@@ -7882,13 +7885,19 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         gallery = getattr(self, "_hmb_video_gallery", None)
         if gallery is None or getattr(self, "_hmb_node_deleted", False) or getattr(self, "_web_owner", None) is not None:
             return
-        preview = self._hmb_generation_preview_state
+        # Binding projects the selected worker's preview into this editor, but
+        # never its execution event. Keep that event local to the worker so
+        # switching rows and editing other shots remain independent.
+        runs = getattr(self, "_hmb_row_runs", None)
+        worker = runs.get(_rows.active(self)) if runs else None
+        owner = worker if isinstance(worker, _rows.RowExecution) else self
+        preview = owner._hmb_generation_preview_state
         phase, job = preview.get("phase"), preview.get("job_id", "")
         private = _my_box_node.is_selected(self) or bool(
             getattr(getattr(self, "_hmb_my_box_controller_instance", None), "_busy", False))
-        live = self._generation_run_active.is_set() or self._generation_refresh_running
-        if (hasattr(self, "_generation_run_active") and not self._render_edit_operation_active()
-                and (required := self._recovery_route_mismatch())):
+        live = owner._generation_run_active.is_set() or owner._generation_refresh_running
+        operation_active = owner._render_edit_operation_active()
+        if not operation_active and (required := self._recovery_route_mismatch()):
             gallery.set_activity(self, {"phase": "submission_unknown", "model": required,
                 "mode": "", "shot": "", "elapsed_seconds": 0, "started_at_ms": 0})
             return
@@ -7940,7 +7949,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         elif matches and matches[0] != model:
             phase = "idle"
         bound = bool(job and job == saved_id)
-        if bound and cp.get("stage") == "local_succeeded":
+        # The worker can report success before _finish_run merges its history.
+        # Keep the save indicator until the editor can publish the new card.
+        latest = owner._hmb_video_gallery.latest_id if owner is not self else ""
+        pending_card = bool(phase == "succeeded" and job and latest and latest not in gallery.items
+                            and owner._hmb_video_gallery.records.get(latest, {}).get("generation_id") == job)
+        if pending_card:
+            phase = "verifying"
+        elif bound and cp.get("stage") == "local_succeeded":
             phase = "idle"
         origin = _generated_video_origin(cp.get("generation_origin" if model == "Seedance" else "origin")) if bound and not private else {}
         shot = _review._public_shot_name(origin.get("name"))
@@ -7949,9 +7965,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 mode = "Shot"
             elif model == "Kling" and bound and isinstance(cp.get("report"), dict) and cp["report"].get("only_shot_name"):
                 shot, mode = _review._public_shot_name(cp["report"]["only_shot_name"]), "Only"
-            elif live and not self._generation_refresh_running:
+            elif live and not owner._generation_refresh_running:
                 # Use the reservation captured by aprocess, never today's dropdown.
-                requested = getattr(self, "_hmb_requested_edit_shot", None)
+                requested = getattr(owner, "_hmb_requested_edit_shot", None)
                 if not job and requested and requested.get("shot_uuid") and requested.get("channel_uuid"):
                     shot, mode = _review._public_shot_name(requested.get("shot_name")), "Shot"
                 elif requested and not requested.get("shot_uuid") and self._hmb_seedance_execution_mode() == "only":
@@ -7982,15 +7998,23 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 mode = "Draft 480p"
             elif action == DRAFT_ACTION_FINAL:
                 mode = {"1080p": "Final 1080p", "4k": "Final 4K"}.get(quality, "")
-        timed = (not restored and not private and not self._generation_refresh_running
-                 and phase != "source_preparing" and self._hmb_generation_started_monotonic is not None)
-        replay = bool(bound and not native and not self._render_edit_operation_active()
+        timed = (not restored and not private and not owner._generation_refresh_running
+                 and phase != "source_preparing" and owner._hmb_generation_started_monotonic is not None)
+        replay = bool(bound and not native and not operation_active
                       and phase in {"queued", "running", "submission_unknown", "timed_out", "cancelled_locally"}
                       and not cp.get("terminal"))
         issue = _seedance_terminal_model_issue(cp, job) if phase == "failed" and model == "Seedance" else ""
         if model == "Seedance":
-            model = _seedance_gallery_label((cp.get("model_id") if bound else None) or self.get_parameter_value("model_id"))
+            model = _seedance_gallery_label((cp.get("model_id") if bound else None) or owner.get_parameter_value("model_id"))
+        # The header and gallery arrive separately. An old header may offer
+        # retrieval in the same phase; a live progress card takes precedence.
+        live_progress = pending_card or (
+            live and not owner._generation_refresh_running and not restored and not private
+            and preview.get("action") != "refresh_existing"
+            and phase in {"preparing", "source_preparing", "submitting", "queued", "running",
+                          "retrieving", "downloading", "verifying"})
         gallery.set_activity(self, {"phase": phase, "model": model, "shot": shot, "mode": mode,
+            **({"live": True} if live_progress else {}),
             **({"model_issue": issue} if issue else {}),
             **({"saved_wait": True} if replay else {}),
             "elapsed_seconds": preview.get("elapsed_seconds", 0) if timed else 0,

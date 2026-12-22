@@ -750,6 +750,79 @@ async def shot_history(engine, schema, seed, kling):
         print("PASS Shot 01-05 history, two confirmed model changes, SDK reset/delete/rebind, "
               "Only/private and UUID isolation, removed and offline cards, delayed Draft -> 1080p -> 4K")
 
+        # The editor does not own the thread event of a Binding row. Exercise
+        # its real publication path without invoking any provider or model.
+        for _ in range(7):
+            await add(new, "Seedance", seed)
+        old = list(gallery.items)
+        assert len(old) == 9
+        target = new._shot_identity()
+        run = rows._prepare_run(new, target)
+        job = "job-" + uuid4().hex
+        checkpoint = video._seedance_recovery_value(dict(
+            task_id=job, task_identity="broker_task", stage="accepted", status="queued",
+            model_id=video.SEEDANCE_2_6_MODEL_ID, generation_origin=origin))
+        run.parameter_values["model_id"] = video.MODEL_NAME_SEEDANCE_2_6
+        run._hmb_requested_edit_shot = target
+        new._hmb_row_runs[rows.active(new)] = run
+        run._generation_run_active.set()
+        run._bind_video_history()
+        assert not new._generation_run_active.is_set()
+
+        def board(action):
+            set_value(new, media.VIDEO_GALLERY, dict(schema="hmb-seedance-gallery-action-v1",
+                action=action, runtime_id=gallery.runtime, channel=gallery.channel,
+                slot=gallery.slot, request_id=uuid4().hex))
+
+        with patch.object(new, "publish_update_to_parameter", wraps=new.publish_update_to_parameter) as events:
+            try:
+                run._begin_generation_preview()
+                started = gallery.activity["started_at_ms"]
+                assert started and gallery.activity["phase"] == "preparing"
+                assert gallery.activity["shot"] == target["shot_name"] and gallery.activity["model"] == "Seedance 2.6"
+                run._publish_generation_preview("submitting", generation_id="")
+                assert gallery.activity["phase"] == "submitting"
+                run.set_parameter_value(rows.RECOVERY, checkpoint)
+                for phase in ("queued", "running", "downloading", "verifying"):
+                    if phase in ("queued", "running"):
+                        run._set_generation_status(phase, generation_id=job)
+                    else:
+                        run._publish_generation_preview(phase, generation_id=job)
+                    if phase == "running":
+                        # A late SDK hydration must not replay the older queued checkpoint.
+                        new._restore_generation_recovery_preview()
+                    board("expand")
+                    await cards(new)
+                    assert len(gallery.value()["shots"]) == 4
+                    board("collapse")
+                    assert not gallery.value()["shots"] and list(gallery.items) == old
+                    assert gallery.activity["phase"] == phase and not gallery.activity.get("saved_wait"), gallery.activity
+                    assert gallery.activity["model"] == "Seedance 2.6" and gallery.activity["mode"] == "Shot"
+                    assert gallery.activity["started_at_ms"] == started and run._generation_run_active.is_set()
+                run._record_local_gallery_video("Seedance 2.6", job, str(seed), digest, origin=origin)
+                latest = run._hmb_video_gallery.latest_id
+                assert latest and latest not in old
+                run._publish_generation_preview("succeeded", generation_id=job)
+                run.set_parameter_value(rows.RECOVERY, dict(checkpoint, stage="local_succeeded", status="succeeded"))
+                assert gallery.activity["phase"] == "verifying" and gallery.activity["started_at_ms"] == started
+                await asyncio.gather(*tuple(run._hmb_video_gallery.tasks))
+            finally:
+                run._generation_run_active.clear()
+                rows._finish_run(new, run)
+            assert (await cards(new))[0]["id"] == latest and gallery.items[latest]["video_url"]
+            updates = [call.args[1] for call in events.call_args_list if call.args[0] == media.VIDEO_GALLERY]
+            assert updates and gallery.latest_id == latest and gallery.activity is None
+            settled = False
+            for update in updates:
+                activity = update["activity"]
+                if activity:
+                    assert not settled and activity.get("live") and not activity.get("saved_wait"), activity
+                    assert activity["started_at_ms"] == started
+                else:
+                    assert update["latest_id"] == latest and update["items"][0]["id"] == latest
+                    settled = True
+        print("PASS live Binding row, 9 previous videos, board open/close, delayed hydration, atomic latest handoff")
+
 
 async def restore_report_stars(engine, snapshot):
     """Reopen opaque history in a new engine. No broker or previous node is available."""

@@ -338,7 +338,10 @@ async def exercise(engine, temp):
             assert run.get_parameter_value("output_file") == f"my_{number}.mov"
             assert run._output_file._node is run
             check = run._generation_recovery_state()
-            run.set_parameter_value(rows.RECOVERY, dict(check, task_id=f"job-{number}", status="submission_unknown"))
+            run._begin_generation_preview()
+            run.set_parameter_value(rows.RECOVERY, dict(check, task_id=f"job-{number}", task_identity="broker_task",
+                                    stage="accepted", status="queued", generation_origin=run._capture_generated_video_origin()))
+            run._set_generation_status("running", generation_id=f"job-{number}")
             await asyncio.wait_for(gates[number].wait(), 10)
             assert run._shot_identity() == shot
             assert run._generation_recovery_state()["task_id"] == f"job-{number}"
@@ -371,6 +374,13 @@ async def exercise(engine, temp):
             assert len({run._generation_recovery_state()["journal_id"] for run in entered.values()}) == 5
             assert len(routing.shot_edit_locks(node)) == 5
             assert all(row["running"] for row in ui()["shot_manager"]["rows"])
+            for number in (3, 1, 5, 2, 4, 3):
+                action("open", number)
+                activity = gallery.activity
+                assert activity["phase"] == "running" and activity["live"] and not activity.get("saved_wait")
+                assert activity["shot"] == SHOTS[number-1]["name"]
+                assert activity["started_at_ms"] == entered[number]._hmb_generation_started_at_ms
+            print("PASS live progress and original timer follow only the selected running Shot", flush=True)
             for number in (2, 5, 4, 1, 3):
                 gates[number].set()
                 await asyncio.wait_for(entered[number]._hmb_row_task, 3)

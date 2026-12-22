@@ -258,7 +258,8 @@ try {
   const shot = async name => {
     if (process.env.HMB_GALLERY_TEST_SHOTS) await page.screenshot({ path: path.join(process.env.HMB_GALLERY_TEST_SHOTS, name+".png") });
   };
-  const activity = page.locator("[data-gallery-activity]"), localCount = page.locator("[data-gallery-count]");
+  const activity = page.locator("#host > .hmb-video-gallery > [data-gallery-track] > [data-gallery-activity]");
+  const boardActivity = board.locator("[data-gallery-activity]"), localCount = page.locator("[data-gallery-count]");
   const inlineHeader = page.locator("#native > .hmb-gallery-output-bar > header");
   const nativePort = page.locator('#native .react-flow__handle.source[data-handleid="VIDEO_OUT"]');
   const checkPort = async (context, modal = false) => {
@@ -425,9 +426,9 @@ try {
     window.measurement = makeHeader(node, true);
     measurement.set("timed_out", {action:"refresh_existing"});
   });
-  const mainActivity = page.locator("main [data-gallery-activity]");
+  const mainActivity = activity;
   const peerActivity = page.locator("#other [data-gallery-activity]");
-  const retrieve = mainActivity.locator("[data-gallery-retrieve]");
+  const retrieve = page.locator("main [data-gallery-retrieve]");
   assert.ok(await mainActivity.isHidden());
   assert.match(await peerActivity.textContent(), /업로드 중/);
   await setActivity("failed");
@@ -551,6 +552,18 @@ try {
   assert.equal(await count(),0);
   await setActivity("running");
   assert.equal(await retrieve.count(),0);
+  for (const [model,phase] of [["Kling","queued"],["BytePlus","running"]]) {
+    await page.evaluate(({model,phase}) => {
+      value.activity = {model,phase,mode:"Only",elapsed_seconds:0,started_at_ms:0};
+      update({});
+      shotHeader.set(phase,{action:"refresh_existing"});
+    },{model,phase});
+    assert.ok(await retrieve.isEnabled(),model + " restored job remains recoverable");
+    await expand();
+    assert.ok(await boardActivity.locator("[data-gallery-retrieve]").isEnabled());
+    await closeBoard();
+    assert.ok(await retrieve.isEnabled());
+  }
   await page.evaluate(() => shotHeader.set("running"));
   await setActivity("timed_out");
   await page.evaluate(() => shotHeader.set("timed_out",{action:"refresh_existing"}));
@@ -728,13 +741,14 @@ try {
   assert.ok(await activity.evaluate(fillsTrack));
   assert.ok(await page.evaluate(() => player.paused && !player.hasAttribute("src")));
   await expand();
-  assert.ok(await activity.isVisible() && await card(0).isVisible());
+  assert.ok(await activity.evaluate(fillsTrack) && await boardActivity.isVisible() && await card(0).isVisible());
   await page.evaluate(() => {
     value.activity.model = "Seedance 2.6";
     value.items[2].model = "Seedance 2.6";
     update({});
   });
   assert.equal(await activity.locator("[data-activity-model]").textContent(), "Seedance 2.6 · Only");
+  assert.equal(await boardActivity.locator("[data-activity-model]").textContent(), "Seedance 2.6 · Only");
   for (const [index, model] of ["Seedance", "Kling", "Seedance 2.6"].entries()) {
     assert.equal(await card(index).getAttribute("title"), model + " · " + fixture.items[index].label);
   }
@@ -756,6 +770,8 @@ try {
     await shot("player-" + height);
   }
   await page.setViewportSize({width:760,height:480});
+  await page.evaluate(() => { player.pause(); player.currentTime = .65; });
+  await ready();
   await expand();
   await ready();
   assert.ok(await viewer.isVisible() && await viewer.locator("video").isVisible());
@@ -842,10 +858,10 @@ try {
   }))];
   await setActivity("running", many);
   const checkScroll = async () => {
-    const fixed = await activity.boundingBox(), display = await viewer.boundingBox();
+    const fixed = await boardActivity.boundingBox(), display = await viewer.boundingBox();
     await rail.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await page.waitForFunction(() => inlineRail.scrollTop > 0);
-    assert.deepEqual(await activity.boundingBox(), fixed);
+    assert.deepEqual(await boardActivity.boundingBox(), fixed);
     assert.deepEqual(await viewer.boundingBox(), display);
     assert.ok(await rail.evaluate(el => Math.abs(el.scrollHeight - el.scrollTop - el.clientHeight) <= 1
       && el.scrollWidth <= el.clientWidth + 1));
@@ -948,8 +964,9 @@ try {
   assert.equal(await viewer.isVisible(), false);
   assert.ok(await board.isHidden() && await inlineVideo.isVisible());
   await ready();
+  // Board history and inline playback retain independent seek positions.
   assert.ok(await page.evaluate(() => player.paused && player.currentSrc.endsWith("/a.mp4?v=1")
-    && Math.abs(player.currentTime - 1.25) < .02));
+    && Math.abs(player.currentTime - .65) < .02));
   assert.equal(await count(), 0);
   console.log("PASS single player, new-result isolation, navigation, paused seek, inline return");
 
@@ -1948,6 +1965,112 @@ try {
   assert.deepEqual(await page.evaluate(start => shotCalls.slice(start).map(c=>[c.action,c.slot,c.channel[0]]),scopeStart),
     [["expand",2,"d"],["expand",3,"d"],["expand",3,"e"],["collapse",3,"e"]]);
   console.log("PASS a closed or open board resets selection across same-runtime slot and channel changes, stable updates preserve manual playback");
+  // A live Binding worker already owns the render. Gallery expansion can
+  // publish new revisions but must leave the editor's running panel intact.
+  const liveStart = await page.evaluate(item => {
+    window.shotHeader = makeHeader(document.querySelector("main"));
+    const history = Array.from({length:9},(_,i) => ({...item,id:String(i+1).repeat(32),
+      label:"History "+(i+1),model:"Seedance 2.6",video_url:item.video_url+"-"+(i+1)}));
+    Object.assign(bound, {slot:1,channel:"c".repeat(64),items:history,latest_id:history[0].id,shots:[],
+      activity:{phase:"preparing",live:true,model:"Seedance 2.6",mode:"Shot",shot:"e201_s001c001-s002c001-s003c001-s004c001-s005c001__",
+        started_at_ms:Date.now()-523000,elapsed_seconds:523}});
+    postShots();
+    window.mainPanel=host.querySelector("[data-gallery-activity]");
+    return shotCalls.length;
+  },fixture.items[0]);
+  const livePanel = async (phase, label) => {
+    await page.evaluate(phase => {
+      bound.activity.phase=phase;
+      postShots();
+      // Older header and gallery updates arrive out of order.
+      shotHeader.set(phase,{action:"refresh_existing"});
+      controller.update({value:{...structuredClone(bound),revision:bound.revision-1,
+        activity:{...bound.activity,live:false,saved_wait:true}},onChange:command=>shotCalls.push(command)});
+    },phase);
+    assert.equal(await activity.locator("[data-activity-phase]").textContent(),label);
+    assert.ok(await activity.evaluate(el => el===mainPanel && !el.hidden && !el.hasAttribute("data-saved-wait")
+      && !el.querySelector("[data-activity-steps]").hidden && !el.parentNode.querySelector("video[src],[data-shot-poster]")));
+    assert.ok(await activity.evaluate(el => {
+      const [mins,secs]=el.querySelector("time").textContent.split(":").map(Number);
+      return Math.abs(mins*60+secs-(Date.now()-bound.activity.started_at_ms)/1000)<2;
+    }));
+    assert.equal(await retrieve.count(),0);
+    if (await board.isVisible()) {
+      assert.equal(await boardActivity.locator("[data-activity-phase]").textContent(),label);
+      assert.match(await boardActivity.locator("[data-activity-shot]").textContent(),/^e201_s001/);
+    }
+  };
+  await livePanel("preparing","입력 준비");
+  await livePanel("submitting","접수 중");
+  await livePanel("queued","대기 중");
+  const area = await activity.boundingBox();
+  await expand();
+  await boundCard(8).locator("button").click();
+  await page.waitForFunction(() => !player.paused && player.currentTime > 0);
+  await livePanel("running","생성 중");
+  const beforeTick = await activity.locator("[data-activity-clock]").textContent();
+  await page.waitForFunction(before => mainPanel.querySelector("time").textContent!==before,beforeTick);
+  assert.deepEqual(await activity.boundingBox(), area);
+  assert.equal(await boundCard(8).getAttribute("aria-current"),"true");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await activity.boundingBox(),area);
+  assert.ok(await activity.locator("time").evaluate((el,before)=>el.textContent>before,beforeTick));
+  assert.equal(await page.locator("#host video[src]").count(),0);
+  await livePanel("retrieving","결과 확인 중");
+  await expand();
+  await livePanel("downloading","내려받는 중");
+  await livePanel("verifying","저장 확인 중");
+  await closeBoard();
+  assert.equal(await activity.locator("[aria-current=step]").textContent(),"저장");
+  assert.equal(await page.locator("#host video[src]").count(),0);
+  await expand();
+  await boundCard(9).locator("button").click();
+  await ready();
+  const inlinePoster=page.locator("#host > .hmb-video-gallery > [data-gallery-track] > [data-shot-poster]");
+  assert.equal(await inlinePoster.count(),0);
+  await page.evaluate(item => {
+    bound.activity=null;
+    bound.latest_id=item.id;
+    // The local index is published before the async preview driver
+    // returns a playable URL and poster. A status echo can interleave.
+    bound.items.push({...item,video_url:"",thumbnail_url:"",unavailable:false,reason:"로컬 영상 확인 중입니다."});
+    postShots();
+    postShots();
+  },fixture.items[1]);
+  assert.ok(await activity.evaluate(el => el===mainPanel && !el.hidden));
+  assert.equal(await activity.locator("[data-activity-phase]").textContent(),"저장 확인 중");
+  assert.equal(await inlinePoster.count(),0);
+  await page.evaluate(item => {
+    bound.items[bound.items.length-1]=item;
+    postShots();
+  },fixture.items[1]);
+  await inlinePoster.waitFor();
+  await page.waitForFunction(() => mainPanel.parentNode.querySelector("img")?.naturalWidth>0);
+  assert.equal(await inlinePoster.getAttribute("src"),fixture.items[1].thumbnail_url);
+  assert.ok(await activity.isHidden() && await board.isVisible());
+  await closeBoard();
+  await ready();
+  assert.ok(await activity.isHidden());
+  assert.equal(await page.evaluate(() => player.currentSrc),fixture.items[1].video_url);
+  assert.equal(await retrieve.count(),0);
+  await page.evaluate(() => shotHeader.close());
+  assert.deepEqual(await page.evaluate(start=>shotCalls.slice(start).map(c=>c.action),liveStart),
+    ["expand","collapse","expand","collapse","expand","collapse"]);
+  await page.evaluate(() => {
+    bound.activity={phase:"verifying",live:true,model:"Seedance 2.6",mode:"Shot"};
+    postShots();
+    bound.activity=null;
+    bound.latest_id="e".repeat(32);
+    bound.items.push({id:bound.latest_id,video_url:"",unavailable:false});
+    postShots();
+  });
+  assert.ok(await activity.isVisible());
+  await page.evaluate(() => {
+    bound.items.at(-1).unavailable=true;
+    postShots();
+  });
+  assert.ok(await activity.isHidden() && await page.locator("#host [data-gallery-missing]").isVisible());
+  console.log("PASS live Binding plus nine old results, stale recovery, timer and save progress stay inline until latest success");
   await page.evaluate(() => {
     bound.slot=0;
     bound.channel="";
