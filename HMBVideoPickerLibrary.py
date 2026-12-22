@@ -146,6 +146,7 @@ PROXY_H264_LEVEL = "4.2"
 FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v11-native-set"
+ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v1"
 _LEGACY_ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v10-set-viewport"
 ORIGINAL_EYE_FALLBACK_POLICY = (
     "maya_default_shader_for_unavailable_eye_dependencies_v1"
@@ -13663,6 +13664,7 @@ def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> D
         "viewport_quality_profile": ORIGINAL_VIEWPORT_QUALITY_PROFILE,
         "smooth_preview_overrides": _normalize_smooth_preview_overrides(state.get("smooth_preview_overrides")),
         "original_material_override_profile": ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
+        "original_contact_shadow_profile": ORIGINAL_CONTACT_SHADOW_PROFILE,
         "original_material_pass_source": "|".join(ORIGINAL_MATERIAL_PASS_SOURCES),
         "original_material_pass_sources": list(ORIGINAL_MATERIAL_PASS_SOURCES),
         "mouth_card_inner_patch_policy": MOUTH_CARD_INNER_PATCH_POLICY,
@@ -14098,6 +14100,8 @@ def _original_preview_cache_is_valid(
             != expected["original_material_override_profile"]
         ):
             return False
+        if _clean(metadata.get("original_contact_shadow_profile")) != expected["original_contact_shadow_profile"]:
+            return False
         if (_clean(metadata.get("original_material_pass_source")) != expected["original_material_pass_source"]
                 or metadata.get("original_material_pass_sources") != expected["original_material_pass_sources"]):
             return False
@@ -14167,7 +14171,7 @@ def _original_view_metadata(metadata: Any) -> Dict[str, Any]:
         if isinstance(source.get("resolution"), dict)
         else {}
     )
-    return {
+    result = {
         "camera": _clean(source.get("camera")),
         "start_frame": source.get("start_frame"),
         "end_frame": source.get("end_frame"),
@@ -14191,6 +14195,9 @@ def _original_view_metadata(metadata: Any) -> Dict[str, Any]:
             else {}
         ),
     }
+    if "original_contact_shadow_profile" in source:
+        result["original_contact_shadow_profile"] = _clean(source["original_contact_shadow_profile"])
+    return result
 
 
 _MAYA_OPERATION_AUTHORING_FIELDS = (
@@ -14254,6 +14261,7 @@ def _operation_input_digest(kind: str, scene_text: Any, state: Dict[str, Any], s
                 "original_material_override_profile": original_fields[
                     "original_material_override_profile"
                 ],
+                "original_contact_shadow_profile": original_fields["original_contact_shadow_profile"],
                 "original_material_pass_source": original_fields["original_material_pass_source"],
                 "original_material_pass_sources": original_fields["original_material_pass_sources"],
                 "mouth_card_inner_patch_policy": original_fields[
@@ -14379,6 +14387,7 @@ def _operation_input_digest(kind: str, scene_text: Any, state: Dict[str, Any], s
     if kind_text in {"run_video", "render_snapshot"} and _picker_scene_engine(scene_text) == "maya":
         if normalized.get("original_enabled"):
             payload["original_material_override_profile"] = ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+            payload["original_contact_shadow_profile"] = ORIGINAL_CONTACT_SHADOW_PROFILE
             payload["original_material_pass_sources"] = list(ORIGINAL_MATERIAL_PASS_SOURCES)
         if normalized.get("mask_enabled"):
             payload.update(_mask_material_pass_job_fields())
@@ -23782,6 +23791,7 @@ class HMBVideoPickerLibrary(DataNode):
             "original_material_override_profile": (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
             ),
+            "original_contact_shadow_profile": ORIGINAL_CONTACT_SHADOW_PROFILE,
             "force_high_quality_viewport": True,
             "viewport_quality_profile": ORIGINAL_VIEWPORT_QUALITY_PROFILE,
             "smooth_preview_overrides": state["smooth_preview_overrides"],
@@ -23928,6 +23938,8 @@ class HMBVideoPickerLibrary(DataNode):
             != ORIGINAL_MATERIAL_OVERRIDE_PROFILE
         ):
             validation_errors.append("Original body/eye material profile")
+        if _clean(runner_sidecar.get("original_contact_shadow_profile")) != ORIGINAL_CONTACT_SHADOW_PROFILE:
+            validation_errors.append("Original contact shadow profile")
         runner_material_report = (
             dict(runner_sidecar.get("original_material_override_report"))
             if isinstance(
@@ -24623,6 +24635,7 @@ class HMBVideoPickerLibrary(DataNode):
         if role == "original":
             job.update(apply_original_lambert_override=True,
                        original_material_override_profile=ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
+                       original_contact_shadow_profile=ORIGINAL_CONTACT_SHADOW_PROFILE,
                        original_material_pass_sources=list(ORIGINAL_MATERIAL_PASS_SOURCES))
         elif role == "mask":
             job.update(_mask_material_pass_job_fields())
@@ -24757,6 +24770,8 @@ class HMBVideoPickerLibrary(DataNode):
         elif role == "original":
             if _clean(sidecar.get("original_material_override_profile")) != ORIGINAL_MATERIAL_OVERRIDE_PROFILE or not _original_material_report_is_valid(sidecar.get("original_material_override_report"), allow_legacy=False):
                 raise RuntimeError("Original Snapshot did not verify neutral body, usable AIPicker_SET and AIPickerM_SET materials, and original shader restoration.")
+            if _clean(sidecar.get("original_contact_shadow_profile")) != ORIGINAL_CONTACT_SHADOW_PROFILE:
+                raise RuntimeError("Original Snapshot did not verify the contact shadow profile.")
             if sidecar.get("markers"):
                 raise RuntimeError("Original Snapshot inherited Color Assignment markers.")
         else:

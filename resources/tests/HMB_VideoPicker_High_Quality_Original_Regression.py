@@ -12,6 +12,7 @@ import tempfile
 import types
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +23,7 @@ MOUTH_PATCH_POLICY_FIELD = "mouth_card_inner_patch_policy"
 FORCE_JOB_FIELD = "force_high_quality_viewport"
 ORIGINAL_LAMBERT_JOB_FIELD = "apply_original_lambert_override"
 ORIGINAL_MATERIAL_PROFILE_FIELD = "original_material_override_profile"
+CONTACT_PROFILE_FIELD = "original_contact_shadow_profile"
 
 
 def load_module(name: str, path: Path):
@@ -106,16 +108,19 @@ color_job = job_dict(
 assert read_job["operation"] == "scan"
 assert read_job.get("generate_original_video") is False
 assert FORCE_JOB_FIELD not in read_job
+assert CONTACT_PROFILE_FIELD not in read_job
 assert original_job["operation"] == "render"
 assert original_job.get("apply_marker_shaders") is False
 assert original_job.get(ORIGINAL_LAMBERT_JOB_FIELD) is True
 assert original_job.get(ORIGINAL_MATERIAL_PROFILE_FIELD) is not None
+assert original_job.get(CONTACT_PROFILE_FIELD) is not None
 assert original_job.get(FORCE_JOB_FIELD) is True
 assert original_job.get("require_full_smooth_geometry") is True
 assert original_job.get(MOUTH_PATCH_POLICY_FIELD) is not None
 assert color_job.get("apply_marker_shaders") is True
 assert ORIGINAL_LAMBERT_JOB_FIELD not in color_job
 assert ORIGINAL_MATERIAL_PROFILE_FIELD not in color_job
+assert CONTACT_PROFILE_FIELD not in color_job
 assert color_job.get(FORCE_JOB_FIELD) is True
 assert color_job.get("require_full_smooth_geometry") is True
 assert color_job.get("world_space_patterns") is True
@@ -240,6 +245,26 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
     assert cache_fields[ORIGINAL_MATERIAL_PROFILE_FIELD] == (
         picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE
     )
+    assert cache_fields[CONTACT_PROFILE_FIELD] == picker.ORIGINAL_CONTACT_SHADOW_PROFILE
+    assert picker._original_view_metadata(cache_fields)[CONTACT_PROFILE_FIELD] == picker.ORIGINAL_CONTACT_SHADOW_PROFILE
+    # Only requests that include Maya Original should be invalidated by a
+    # change to the contact shadow profile. Preserve all other pass identities.
+    blender_path = scene_path.with_suffix(".blend")
+    blender_path.write_bytes(b"Blender Original cache fixture")
+    for scene, kind, original, affected in (
+        (scene_path, "render_original_preview", False, True),
+        (scene_path, "run_video", True, True), (scene_path, "render_snapshot", True, True),
+        (scene_path, "run_video", False, False), (scene_path, "render_snapshot", False, False),
+        (scene_path, "read_scene", True, False),
+        (blender_path, "render_original_preview", True, False),
+        (blender_path, "run_video", True, False), (blender_path, "render_snapshot", True, False),
+    ):
+        selected = dict(state, scene_path=str(scene), scene_request_path=str(scene),
+                        original_enabled=original, mask_enabled=True)
+        before = picker._operation_input_digest(kind, str(scene), selected)
+        with mock.patch.object(picker, "ORIGINAL_CONTACT_SHADOW_PROFILE", "test-contact-profile"):
+            after = picker._operation_input_digest(kind, str(scene), selected)
+        assert (before != after) is affected, (scene, kind, original)
     assert cache_fields["original_material_pass_source"] == "AIPicker_SET|AIPickerM_SET"
     assert cache_fields["original_material_pass_sources"] == ["AIPicker_SET", "AIPickerM_SET"]
 
@@ -322,9 +347,19 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
         scene_path, state, video_path, sidecar_path
     )
 
+    media_before_pass_check = video_path.read_bytes()
+    for contact_profile in (None, "stale-contact-profile"):
+        stale = dict(current_sidecar)
+        if contact_profile is None:
+            stale.pop(CONTACT_PROFILE_FIELD)
+        else:
+            stale[CONTACT_PROFILE_FIELD] = contact_profile
+        sidecar_path.write_text(json.dumps(stale), encoding="utf-8")
+        assert not picker._original_preview_cache_is_valid(scene_path, state, video_path, sidecar_path)
+        assert video_path.read_bytes() == media_before_pass_check
+
     # Older group-name caches cannot substitute for the newly authored set.
     # Reject them without deleting existing media or changing cache profiles.
-    media_before_pass_check = video_path.read_bytes()
     for missing_field in ("original_material_pass_source", "original_material_pass_sources", "material_pass_source", "material_pass_sources"):
         legacy = copy.deepcopy(current_sidecar)
         if missing_field in ("material_pass_source", "material_pass_sources"):
@@ -842,6 +877,7 @@ maya_module.cmds = fake_cmds
 sys.modules["maya"] = maya_module
 sys.modules["maya.cmds"] = fake_cmds
 runner = load_module("HMB_Maya_Background_Preview_HQ_Regression", RUNNER_PATH)
+assert runner.ORIGINAL_CONTACT_SHADOW_PROFILE == picker.ORIGINAL_CONTACT_SHADOW_PROFILE
 assert runner.ORIGINAL_MATERIAL_OVERRIDE_PROFILE == (
     picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE
 )

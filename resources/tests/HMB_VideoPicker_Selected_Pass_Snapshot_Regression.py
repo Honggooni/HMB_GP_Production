@@ -90,6 +90,7 @@ def _run_regression():
         hidden_slots = []
         fail_role = [""]
         bad_layer = [False]
+        missing_contact_profile = [False]
         launches = []
         isolation_failed = [False]
         incomplete_batch = [False]
@@ -139,6 +140,8 @@ def _run_regression():
                 assert job["world_pattern_profile"] == (picker.MAYA_WORLD_PATTERN_PROFILE if role == "mask" else "")
                 if role != "depth":
                     assert "depth_range_bindings" not in job
+                if role != "original":
+                    assert "original_contact_shadow_profile" not in job
                 if role == "mask":
                     assert job["apply_marker_shaders"] is True and job["capture_pass"] == "color"
                     assert job["mask_material_pass_sources"] == ["AIPicker_SET", "AIPickerM_SET"]
@@ -148,6 +151,7 @@ def _run_regression():
                 elif role == "original":
                     assert job["apply_marker_shaders"] is False
                     assert job["original_material_override_profile"] == picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+                    assert job["original_contact_shadow_profile"] == picker.ORIGINAL_CONTACT_SHADOW_PROFILE
                     assert job["original_material_pass_sources"] == ["AIPicker_SET", "AIPickerM_SET"]
                     assert job["bindings"] == job["hidden_paths"] == []
                 else:
@@ -192,6 +196,8 @@ def _run_regression():
                            "capture_render_layer": {"capture_layer": "Original" if bad_layer[0] else "defaultRenderLayer",
                                                     "default_layer_verified": True, "restored": True, "restore_ok": True},
                            "warnings": []}
+                if role == "original" and not missing_contact_profile[0]:
+                    sidecar["original_contact_shadow_profile"] = job["original_contact_shadow_profile"]
                 captured_sidecar = job["depth_sidecar_path"] if role == "depth" else job["sidecar_path"]
                 picker._write_json(Path(captured_sidecar), sidecar)
                 result = {
@@ -314,6 +320,12 @@ def _run_regression():
             assert stored[0]["snapshots"] == prior
             assert set(node._snapshot_cache_root(scene).glob("*.png")) == cache_before
             bad_layer[0] = False
+            missing_contact_profile[0] = True
+            with unittest.TestCase().assertRaisesRegex(RuntimeError, "contact shadow profile"):
+                node._snapshot_mode(str(scene), 1, context)
+            assert stored[0]["snapshots"] == prior
+            assert set(node._snapshot_cache_root(scene).glob("*.png")) == cache_before
+            missing_contact_profile[0] = False
             incomplete_batch[0] = True
             with unittest.TestCase().assertRaisesRegex(RuntimeError, "complete isolated"):
                 node._snapshot_mode(str(scene), 1, context)
@@ -354,6 +366,10 @@ def _run_regression():
                 assert [row["sha256"] for row in first] == [row["sha256"] for row in second]
                 assert {row["snapshot_uid"] for row in first}.isdisjoint(row["snapshot_uid"] for row in second)
                 Path(second[0]["path"]).write_bytes(b"changed")
+                assert snapshot()[0] == ["snapshot_original"]
+                with mock.patch.object(picker, "ORIGINAL_CONTACT_SHADOW_PROFILE", "next-contact-profile"):
+                    assert snapshot()[0] == ["snapshot_original"]
+                    assert snapshot()[0] == []
                 assert snapshot()[0] == ["snapshot_original"]
                 stored[0]["slot_assignments"][0]["bindings"][0]["color"] = "Blue"
                 assert snapshot()[0] == ["snapshot_mask", "snapshot_depth"]

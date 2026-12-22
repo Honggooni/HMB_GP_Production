@@ -64,6 +64,49 @@ sys.modules[spec.name] = runner
 spec.loader.exec_module(runner)
 
 
+def check_contact_shadows():
+    # Off-origin and Z-up scenes must use the actual supporting surface.
+    for up in (1, 2):
+        def sample(x, h, z=0):
+            return (x, h, z) if up == 1 else (x, z, h)
+
+        soles = [sample(x + dx, 27, z) for x in (-1, 1)
+                 for dx in (-0.1, 0.1) for z in (-0.2, 0.2)]
+        feet = list(runner._original_footprints(soles + [sample(0, 30)], up, 2))
+        assert [foot[1][0] for foot in feet] == [-1, 1]
+
+        def project(hit):
+            vertices, alpha, triangles = [], [], []
+            count = sum(runner._original_contact_patch(
+                hit, vertex, center, radii, 2, up, vertices, alpha, triangles
+            ) for vertex, center, radii in feet)
+            return count, vertices, alpha, triangles
+
+        # No mesh, an airborne sole, and a deeply intersecting prop.
+        for h in (None, 26.9, 27.2):
+            assert project(lambda point, distance: None if h is None else sample(point[0], h))[0] == 0
+        # Only the left foot has a floor. No triangles may overhang its edge.
+        count, vertices, alpha, triangles = project(
+            lambda point, distance: point if point[0] <= -0.9 else None
+        )
+        assert count == 1 and triangles
+        assert all(vertices[i][0] <= -0.9 and 27 < vertices[i][up] < 27.01 for i in triangles)
+        assert min(alpha) == 0 and 0 < max(alpha) < 0.5 and len(set(alpha)) >= 4
+        assert len(triangles) % 3 == 0
+
+    controller = object.__new__(runner._OriginalContactShadows)
+    controller.temporary = ["temporaryMeshParent", "temporaryMaterial", "temporarySG"]
+    with mock.patch.object(runner, "cmds") as maya:
+        maya.objExists.return_value = False
+        controller.restore_frame(1, 0, 1)
+        controller.restore_frame(1, 0, 1)
+        maya.delete.assert_called_once_with(["temporaryMeshParent", "temporaryMaterial", "temporarySG"])
+        assert not controller.temporary
+
+
+check_contact_shadows()
+
+
 BASE_SCOPE_SHAPES = ["meshA", "meshB", "meshC", "meshD", "meshE"]
 
 

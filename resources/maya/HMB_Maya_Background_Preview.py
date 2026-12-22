@@ -45,6 +45,7 @@ FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_FACES = 30_000_000
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_POLICY = "hmb_smooth_preview_geometry_budget_v1"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
+ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v1"
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
     "maya-midgray-solid-studio-v11-native-set"
 )
@@ -6052,6 +6053,215 @@ def _character_outline_mode(job):
     if value in ("pfx", "pfxtoon", "pfx_toon"):
         return CHARACTER_OUTLINE_PFX
     raise RuntimeError("Unsupported character_outline_mode: {0}".format(value))
+
+
+def _original_footprints(points, up, width):
+    """Group low vertices into contact regions, keeping separate feet apart."""
+    u, v = (up + 1) % 3, (up + 2) % 3
+    low = min(p[up] for p in points)
+    soles = [p for p in points if p[up] <= low + width * 0.035]
+    # A sparse box has only four corners. Dense or disconnected feet can
+    # instead be separated by the empty space between their low vertices.
+    groups = [soles]
+    for axis in (u, v):
+        split = []
+        for group in groups:
+            if len(group) >= 6:
+                group.sort(key=lambda p: p[axis])
+                gap, cut = max((group[i][axis] - group[i - 1][axis], i)
+                               for i in range(1, len(group)))
+                if gap > width * 0.22:
+                    split.extend((group[:cut], group[cut:]))
+                    continue
+            split.append(group)
+        groups = split
+    for group in groups:
+        center = [0.0] * 3
+        center[up] = min(p[up] for p in group)
+        radii = []
+        for axis in (u, v):
+            a, b = min(p[axis] for p in group), max(p[axis] for p in group)
+            center[axis] = (a + b) * 0.5
+            radii.append((b - a) * 0.5 + width * (0.26 if len(groups) == 1 else 0.12))
+        # Check the gap at an actual sole vertex, never just a box midpoint.
+        sample = min(group, key=lambda p: (p[up], (p[u] - center[u])**2 + (p[v] - center[v])**2))
+        yield sample, center, radii
+
+
+def _original_contact_patch(hit, sample, center, radii, width, up, vertices, alpha, triangles):
+    """Project a feathered footprint onto the same mesh, clipping at ledges."""
+    u, v = (up + 1) % 3, (up + 2) % 3
+    tolerance = width * 0.04
+    support = hit(sample, tolerance)
+    if support is None:
+        return False
+    gap = sample[up] - support[up]
+    strength = 0.42 * (1.0 - max(0.0, gap) / tolerance)
+    if abs(gap) >= tolerance or strength <= 0:
+        return False
+    root = hit(center, tolerance)
+    if root is None or abs(center[up] - root[up]) >= tolerance:
+        return False
+
+    def add(point, opacity):
+        pos = list(point)
+        # Only the disposable shading surface is biased, never the actor.
+        pos[up] += width * 0.0015
+        vertices.append(pos)
+        alpha.append(opacity)
+        return len(vertices) - 1
+
+    start = len(triangles)
+    origin = add(root, strength)
+    previous = [origin] * 16
+    inner_fraction = 0.0
+    for fraction, opacity in ((0.45, 0.75), (0.72, 0.32), (1.0, 0.0)):
+        ring = []
+        for i, inner in enumerate(previous):
+            angle = i * math.pi / 8
+            point = list(root)
+            point[u] += radii[0] * fraction * math.cos(angle)
+            point[v] += radii[1] * fraction * math.sin(angle)
+            distance = math.hypot(point[u] - root[u], point[v] - root[v])
+            ground = hit(point, distance * 0.6 + tolerance) if inner is not None else None
+            # Do not stretch the shadow down a step onto another surface.
+            rise = distance * (fraction - inner_fraction) / fraction * 0.63
+            if ground is None or abs(ground[up] - vertices[inner][up]) > rise + width * 0.003:
+                ring.append(None)
+                continue
+            ring.append(add(ground, strength * opacity))
+        for i, outer in enumerate(ring):
+            a, b, c = previous[i - 1], previous[i], ring[i - 1]
+            if outer is None or c is None:
+                continue
+            triangles.extend((a, c, outer))
+            if a != b:
+                triangles.extend((a, outer, b))
+        previous = ring
+        inner_fraction = fraction
+    return len(triangles) > start
+
+
+class _OriginalContactShadows(object):
+    """Maya Original only. No implicit ground, scene lights or global AO."""
+
+    def __init__(self, materials):
+        import maya.api.OpenMaya as om
+        self.om = om
+        self.up = 2 if cmds.upAxis(query=True, axis=True) == "z" else 1
+        self.paths = []
+        self.temporary = []
+        self.report = {"frames": 0, "frames_with_contact": 0, "footprints": 0}
+        translucent = set(materials.report.get("static_transmission", {}))
+        translucent.update(materials.report.get("spatial_transmission", {}))
+        for shape in materials.scope_shapes:
+            if cmds.nodeType(shape) != "mesh":
+                continue
+            if translucent and translucent.intersection(_shape_shading_groups(shape)):
+                continue
+            _, path, _ = _depth_mesh_api(shape)
+            # A wing or a piece of the same referenced rig is not a floor.
+            scope = _picker_asset_scope(shape)
+            self.paths.append((path, scope if scope[0] == "reference" else None))
+
+    def _visible_meshes(self):
+        up = self.up
+        u, v = (up + 1) % 3, (up + 2) % 3
+        for path, asset in self.paths:
+            if not path.isVisible() or path.isTemplated():
+                continue
+            mesh = self.om.MFnMesh(path)
+            if not mesh.numPolygons or not mesh.findPlug("primaryVisibility", False).asBool():
+                continue
+            box = mesh.boundingBox
+            box.transformUsing(path.inclusiveMatrix())
+            lo, hi = box.min, box.max
+            spans = [hi[i] - lo[i] for i in range(3)]
+            yield mesh, lo, hi, min(spans[u], spans[v]), max(spans[u], spans[v]), spans[up], asset
+
+    def _surface_probe(self, mesh):
+        om, up = self.om, self.up
+        direction = om.MFloatVector()
+        direction[up] = -1.0
+        accel = mesh.autoUniformGridParams()
+
+        def hit(point, distance):
+            source = om.MFloatPoint(point[0], point[1], point[2])
+            source[up] += distance
+            result = mesh.closestIntersection(source, direction, om.MSpace.kWorld,
+                                              2.0 * distance, False, accelParams=accel)
+            if not result or mesh.getPolygonNormal(result[2], om.MSpace.kWorld)[up] < 0.85:
+                return None
+            return tuple(result[0][i] for i in range(3))
+        return hit
+
+    def prepare_frame(self, frame, index, count):
+        self.report["frames"] += 1
+        up = self.up
+        horizontal = ((up + 1) % 3, (up + 2) % 3)
+        meshes = list(self._visible_meshes())
+        floors = sorted((m for m in meshes if m[3] > 1.5 * m[5]), key=lambda m: -m[3])
+        vertices, alpha, triangles = [], [], []
+        probes = {}
+        for mesh, lo, hi, width, span, height, asset in meshes:
+            if width <= 1e-7 or height < span * 0.03:
+                continue
+            candidates = []
+            for k, (floor, lower, upper, breadth, _, _, floor_asset) in enumerate(floors):
+                # A distinct, substantially wider support is required. The
+                # bound only narrows the search; a ray must hit real geometry.
+                if breadth < 1.5 * span:
+                    break
+                if asset is not None and asset == floor_asset:
+                    continue
+                if upper[up] < lo[up] - width * 0.04 or lower[up] > hi[up]:
+                    continue
+                if any(upper[a] < lo[a] or lower[a] > hi[a] for a in horizontal):
+                    continue
+                if k not in probes:
+                    probes[k] = self._surface_probe(floor)
+                candidates.append(probes[k])
+            if not candidates:
+                continue
+            points = mesh.getPoints(self.om.MSpace.kWorld)
+            for sample, center, radii in _original_footprints(points, up, width):
+                for hit in candidates:
+                    if _original_contact_patch(hit, sample, center, radii, width, up, vertices, alpha, triangles):
+                        self.report["footprints"] += 1
+                        break
+        if not triangles:
+            return
+        self.report["frames_with_contact"] += 1
+        # Batch all contacts into one depth-tested mesh with native vertex
+        # alpha. The cmds-created parent participates in snapshot undo.
+        om = self.om
+        parent = cmds.createNode("transform", name="HMBOriginalContact#", skipSelect=True)
+        self.temporary.append(parent)
+        selection = om.MSelectionList()
+        selection.add(parent)
+        patch = om.MFnMesh()
+        # A clipped ring can leave unused samples. Maya drops orphan
+        # vertices on creation, so compact the colors and indices together.
+        used = dict.fromkeys(triangles)
+        indices = {i: j for j, i in enumerate(used)}
+        patch.create([om.MPoint(*vertices[i]) for i in used], [3] * (len(triangles) // 3),
+                     [indices[i] for i in triangles], parent=selection.getDependNode(0))
+        material = cmds.createNode("lambert", name="HMBContactMat#", skipSelect=True)
+        self.temporary.append(material)
+        cmds.setAttr(material + ".color", 0, 0, 0, type="double3")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="HMBContactSG#")
+        self.temporary.append(group)
+        cmds.connectAttr(material + ".outColor", group + ".surfaceShader")
+        cmds.sets(parent, edit=True, forceElement=group)
+        patch.setVertexColors([om.MColor((0, 0, 0, alpha[i])) for i in used], list(range(len(used))))
+        patch.displayColors = True
+
+    def restore_frame(self, frame, index, count):
+        if self.temporary:
+            cmds.delete(self.temporary)
+            if any(cmds.objExists(node) for node in self.temporary):
+                raise RuntimeError("Original contact geometry was not fully removed.")
+            self.temporary = []
 
 
 def _character_out_rim(name, shapes):
@@ -17754,6 +17964,8 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
             job.get("original_material_override_profile")
         )
         if apply_original_lambert_override:
+            if _clean(job.get("original_contact_shadow_profile")) not in ("", ORIGINAL_CONTACT_SHADOW_PROFILE):
+                raise RuntimeError("Unsupported Original contact shadow profile.")
             if (
                 apply_marker_shaders
                 or not force_high_quality_viewport
@@ -18166,6 +18378,7 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
         original_mouth_report = {}
         original_material_controller = None
         original_material_report = {}
+        contact_shadows = None
         mask_material_controller = None
         mask_material_report = {}
         output_paths = []
@@ -18236,6 +18449,8 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
                         warnings.append(warning)
                 job["_mask_material_pass_report"] = dict(mask_material_controller.report)
             if original_material_controller is not None:
+                contact_shadows = _OriginalContactShadows(original_material_controller)
+                original_material_controller.report["contact_shadows"] = contact_shadows.report
                 _write_progress(
                     job,
                     "original_lambert_materials_ready",
@@ -18266,6 +18481,7 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
                 )
             try:
                 if not capture_auxiliary_only:
+                    frame_controller = contact_shadows or original_mouth_controller
                     output_paths, frame_map = _render_frames(
                         camera=camera,
                         frame_values=frames,
@@ -18275,16 +18491,8 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
                         output_name=output_name,
                         job=job,
                         progress_stage="rendering_frames",
-                        pre_frame_callback=(
-                            original_mouth_controller.prepare_frame
-                            if original_mouth_controller is not None
-                            else None
-                        ),
-                        post_frame_callback=(
-                            original_mouth_controller.restore_frame
-                            if original_mouth_controller is not None
-                            else None
-                        ),
+                        pre_frame_callback=frame_controller.prepare_frame if frame_controller else None,
+                        post_frame_callback=frame_controller.restore_frame if frame_controller else None,
                     )
             finally:
                 try:
@@ -18537,6 +18745,7 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
             payload["viewport_quality_report"] = quality_report
         if apply_original_lambert_override:
             payload["assignment_mode"] = ORIGINAL_LAMBERT_ASSIGNMENT_MODE
+            payload["original_contact_shadow_profile"] = ORIGINAL_CONTACT_SHADOW_PROFILE
             payload["original_material_override_profile"] = (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
             )
@@ -18705,6 +18914,7 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
             result["viewport_quality_profile"] = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
             result["viewport_quality_report"] = quality_report
         if apply_original_lambert_override:
+            result["original_contact_shadow_profile"] = ORIGINAL_CONTACT_SHADOW_PROFILE
             result["original_material_override_profile"] = (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
             )

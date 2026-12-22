@@ -1814,6 +1814,7 @@ with tempfile.TemporaryDirectory() as temp_dir:
     original_find_ffmpeg = picker._find_ffmpeg
     original_popen = picker.subprocess.Popen
     captured_maya_jobs = []
+    runner_contact_profile = picker.ORIGINAL_CONTACT_SHADOW_PROFILE
     captured_ffmpeg_commands = []
 
     class FakeFullReadPopen:
@@ -1878,6 +1879,7 @@ with tempfile.TemporaryDirectory() as temp_dir:
                          "original_material_override_profile": (
                              picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE
                          ),
+                         "original_contact_shadow_profile": runner_contact_profile,
                          "original_material_pass_source": "AIPicker_SET|AIPickerM_SET",
                          "original_material_pass_sources": ["AIPicker_SET", "AIPickerM_SET"],
                          "original_material_override_report": {
@@ -2049,6 +2051,7 @@ with tempfile.TemporaryDirectory() as temp_dir:
         assert captured_maya_jobs[1]["operation"] == "render"
         assert captured_maya_jobs[1]["apply_marker_shaders"] is False
         assert captured_maya_jobs[1]["apply_original_lambert_override"] is True
+        assert captured_maya_jobs[1]["original_contact_shadow_profile"] == picker.ORIGINAL_CONTACT_SHADOW_PROFILE
         assert (
             captured_maya_jobs[1]["original_material_override_profile"]
             == picker.ORIGINAL_MATERIAL_OVERRIDE_PROFILE
@@ -2063,6 +2066,7 @@ with tempfile.TemporaryDirectory() as temp_dir:
         assert len(captured_ffmpeg_commands) == 1
         assert any("scale=1920:1080:flags=lanczos" in part for part in captured_ffmpeg_commands[0])
         assert first_original_state["original_preview_enabled"] is True
+        assert first_original_state["original_metadata"]["original_contact_shadow_profile"] == picker.ORIGINAL_CONTACT_SHADOW_PROFILE
         assert (
             Path(first_original_state["original_video_path"]).resolve()
             == expected_original.resolve()
@@ -2095,6 +2099,17 @@ with tempfile.TemporaryDirectory() as temp_dir:
             Path(second_original_state["video_path"]).resolve()
             == expected_original.resolve()
         )
+        # A stale runner must never publish a video under a newer profile.
+        published = (expected_original.read_bytes(), expected_sidecar.read_bytes())
+        with mock.patch.object(picker, "ORIGINAL_CONTACT_SHADOW_PROFILE", "next-contact-profile"):
+            try:
+                full_read_node._render_original_preview_mode(str(scene_path))
+            except RuntimeError as exc:
+                assert "Original contact shadow profile" in str(exc)
+            else:
+                raise AssertionError("An outdated Original contact shadow profile was accepted.")
+        assert len(captured_ffmpeg_commands) == ffmpeg_count
+        assert (expected_original.read_bytes(), expected_sidecar.read_bytes()) == published
         full_read_node._cleanup_transient_paths()
     finally:
         picker._find_mayabatch = original_find_mayabatch
