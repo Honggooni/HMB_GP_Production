@@ -1843,6 +1843,85 @@ try {
   });
   assert.deepEqual(heldSwitch,{held:true,before:true,onlyFinal:true,final:true});
   await ready();
+  const preparedGallery=await page.evaluate(async fixture=>{
+    // Use distinct modules, as the desktop host does for the two parameters.
+    const {default:header}=await import("/widget.js?prepared-header");
+    const {default:gallery}=await import("/widget.js?prepared-video");
+    const stack=document.createElement("section");
+    stack.className="react-flow__node";
+    stack.innerHTML='<div data-stack-row><div data-parameter-name="HMB_SEEDANCE_SHOT_UI"><div></div></div></div>'+
+      '<div data-stack-row><div data-parameter-name="HMB_SEEDANCE_GALLERY"><div></div></div></div>';
+    document.body.append(stack);
+    const ids=Array.from({length:5},(_,i)=>"10000000-0000-4000-8000-"+String(i).padStart(12,"0"));
+    const catalog={schema:"hmb-shot-routing-catalog",version:1,publisher_instance_uuid:ids[0],channel_uuid:ids[1],
+      generation:1,metadata_sha256:"a".repeat(64),shots:[1,2,3].map(number=>({number,revision:1,
+        name:"Shot "+number,shot_uuid:ids[number+1]}))};
+    const channel="f".repeat(64), runtime="9".repeat(32), commands=[];
+    const snapshot=(n,rev,ack="",wrongId=false)=>({
+      value:{schema:"hmb-seedance-shot-ui",schema_version:2,shot_catalog:catalog,
+        shot:{...catalog.shots[n-1],channel_uuid:ids[1]},execution_mode:"shot",requested_mode:"shot",
+        execution_mode_revision:rev,execution_mode_state_revision:rev,execution_mode_instance:"d".repeat(32),
+        shot_manager:{request_id:ack,revision:rev,rows:catalog.shots.map(s=>({...s,
+          display_page:{model_id:"Seedance 2.5",duration:4},gallery_runtime_id:runtime,gallery_channel:channel,
+          gallery_scope:String(s.number).repeat(64),
+          gallery_latest_id:wrongId?"f".repeat(32):fixture.items[s.number-1].id}))}},
+      onChange:command=>commands.push(command),onLiveChange:()=>{},
+    });
+    const videoProps=(slot,revision)=>({parameterName:"HMB_SEEDANCE_GALLERY",
+      value:{schema:fixture.schema,runtime_id:runtime,channel,slot,scope:String(slot).repeat(64),revision,
+        items:[fixture.items[slot-1]],latest_id:fixture.items[slot-1].id,shots:[],result:{}}});
+    const view=gallery(stack.lastElementChild.firstElementChild.firstElementChild,videoProps(1,1));
+    const binder=header(stack.firstElementChild.firstElementChild.firstElementChild,snapshot(1,1));
+    const select=n=>stack.querySelector('[data-shot-number="'+n+'"] [data-generator-select]').click();
+    const sample=()=>{
+      const video=stack.querySelector("video");
+      return [getComputedStyle(video).visibility,fixture.items.findIndex(i=>i.video_url===video.src)+1,
+        fixture.items.findIndex(i=>i.thumbnail_url===stack.querySelector("[data-shot-poster]")?.src)+1];
+    };
+    try {
+      select(2);
+      const pending=sample();
+      select(3);
+      view.update(videoProps(2,2));
+      const skipped=sample();
+      binder.update(snapshot(2,2,commands[0].request_id));
+      view.update(videoProps(3,3));
+      const beforeAck=sample();
+      binder.update(snapshot(3,3,commands[1].request_id));
+      select(1);
+      const poster=sample();
+      binder.update(snapshot(1,4,commands[2].request_id));
+      const late=sample();
+      view.update(videoProps(1,4));
+      const committed=sample();
+      binder.update(snapshot(1,5,"",true));
+      select(3);
+      const stale=sample();
+      const denied=snapshot(1,6,commands[3].request_id);
+      denied.value.shot_manager.error="Declined";
+      binder.update(denied);
+      const restored=sample();
+      catalog.generation++;
+      catalog.shots[0].shot_uuid="20000000-0000-4000-8000-000000000010";
+      const reassigned=snapshot(1,7);
+      reassigned.value.shot_manager.rows[0].gallery_scope="a".repeat(64);
+      binder.update(reassigned);
+      stack.querySelector("[data-gallery-expand]").click();
+      const oldOwner=sample(),opened=stack.querySelector("dialog[open]")!==null;
+      const fresh=videoProps(1,5);
+      fresh.value.scope="a".repeat(64);
+      fresh.value.items=[fixture.items[1]];
+      fresh.value.latest_id=fixture.items[1].id;
+      view.update(fresh);
+      return {pending,skipped,beforeAck,poster,late,committed,stale,restored,oldOwner,opened,reassigned:sample(),
+        one:stack.querySelectorAll("video").length,actions:commands.map(c=>c.action)};
+    } finally { binder.cleanup();view.cleanup();stack.remove(); }
+  },fixture);
+  assert.deepEqual(preparedGallery,{pending:["hidden",1,0],skipped:["hidden",1,0],beforeAck:["visible",3,0],
+    poster:["hidden",3,1],late:["hidden",3,1],committed:["visible",1,0],stale:["hidden",1,0],
+    restored:["visible",1,0],oldOwner:["hidden",1,0],opened:false,reassigned:["visible",2,0],
+    one:1,actions:["open","open","open","open"]});
+  console.log("PASS verified latest poster only, earlier and later gallery receipts, no intermediate video",JSON.stringify(preparedGallery));
   await expand();
   assert.equal(await boundCard(7).getAttribute("aria-current"),"true");
   await boundCard("c").locator("button").click();

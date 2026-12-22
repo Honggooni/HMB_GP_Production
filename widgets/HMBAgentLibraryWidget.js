@@ -1043,7 +1043,7 @@ function hmbAgentMeasureText(container, page) {
   return {stack,win,fields};
 }
 
-function hmbAgentPreparedText(container, page, entry, layout=hmbAgentMeasureText(container,page)) {
+function hmbAgentPreparedText(container, page, entry, layout=hmbAgentMeasureText(container,page), canProjectContext=false) {
   if (!layout) return null;
   const {stack,win,fields}=layout;
   // A synchronous SDK update may have replaced the native controls.
@@ -1051,6 +1051,9 @@ function hmbAgentPreparedText(container, page, entry, layout=hmbAgentMeasureText
   // A different context also requires the SDK's ordinary live projection.
   const context=stack.querySelector('[data-stack-row] [data-parameter-name="additional_context"] input');
   const needsLive=context && typeof page.additional_context==="string" && context.value!==page.additional_context;
+  // Late restoration has no live projection. Hold the previous page intact
+  // until the SDK supplies the selected shot's context along with its text.
+  if (needsLive && !canProjectContext) return null;
   const mirrors=[];
   const directInput=["pointerdown","focusin","beforeinput","input"];
   let timer, frame;
@@ -1105,8 +1108,8 @@ function hmbAgentPreparedText(container, page, entry, layout=hmbAgentMeasureText
 }
 
 // Restored rows can arrive before the Prompt owner has published its page.
-// Leave the existing editor at its old position until its native text catches
-// up with the matching ACK. Never send the old text back as a live value.
+// Keep the old editor under its own shot until an exact public page arrives.
+// Its publication can precede the selection ACK during workflow restoration.
 function hmbAgentHoldNativeOrder(container,entry,ticket) {
   const stack=container.closest?.("[data-stack-row]")?.parentElement;
   const win=container.ownerDocument?.defaultView;
@@ -1117,7 +1120,9 @@ function hmbAgentHoldNativeOrder(container,entry,ticket) {
   const rows=Array.from(stack.children);
   if (rows.some(el=>el.style.order) || rows.length<2) return;
   const original=output.value;
-  const order=rows.map((el,index)=>[el,String(index-rows.length)]);
+  const firstTab=rows.findIndex(el=>el.querySelector?.(".agent-shot-tab"));
+  if (firstTab<0) return;
+  const order=rows.slice(firstTab).map((el,index)=>[el,String(index+1)]);
   for (const [el,index] of order) el.style.order=index;
   let timer, frame;
   const restore=()=>{
@@ -1128,6 +1133,23 @@ function hmbAgentHoldNativeOrder(container,entry,ticket) {
     for (const [el,index] of order) if (el.style.order===index) el.style.removeProperty("order");
   };
   entry.placement={owner:container,restore};
+  ticket.pageArrived=page=>{
+    if (entry.placement?.restore!==restore || entry.pending!==ticket || ticket.recovering) return;
+    const preview=hmbAgentPreparedText(container,page,entry);
+    if (!preview) return;
+    delete ticket.pageArrived;
+    restore();
+    const release=hmbPreviewAgentRowOrder(container,entry);
+    ticket.liveCleanup=()=>{
+      const final=ticket.replyPage;
+      const changed=final && (final.prompt!==page.prompt || final.output!==page.output ||
+        final.additional_context!==page.additional_context);
+      release(ticket.committed,()=>{
+        preview.finish(ticket.committed && !changed);
+        if (ticket.committed && changed) hmbAgentPreparedText(container,final,entry)?.finish(true);
+      });
+    };
+  };
   ticket.liveCleanup=()=>{
     if (!ticket.committed || entry.placement?.restore!==restore) return restore();
     // A matching prepared page is sometimes available for the first time
@@ -1192,8 +1214,10 @@ function hmbPreviewAgentRowOrder(container, entry) {
     }
   }
   siblings.forEach((el, index) => {
-    const order = index < start || (tabs.has(el) && index <= split) ? "-1"
-      : tabs.has(el) ? "1" : el.matches("[aria-hidden=true].grow.shrink-0.basis-0") ? "2" : "";
+    // Leave the integrated header at its native order. Mutating that row
+    // makes Desktop discover and measure every header slot again.
+    const order = index < start || (tabs.has(el) && index <= split) ? ""
+      : tabs.has(el) ? "2" : el.matches("[aria-hidden=true].grow.shrink-0.basis-0") ? "3" : "1";
     if (!order) return;
     el.style.order = order;
     changed.push([el,order]);
@@ -1511,7 +1535,7 @@ function hmbAgentShotRowWidget(container, initialProps) {
       if(kind==="select" && ticket.expanded && channelEntry()?.pending===ticket &&
           current.display_page && typeof props.onLiveChange==="function"){
         const entry=channelEntry(), live=props.onLiveChange;
-        const preview=hmbAgentPreparedText(container,current.display_page,entry,layout);
+        const preview=hmbAgentPreparedText(container,current.display_page,entry,layout,true);
         const useLive=!preview || preview.needsLive;
         let restoreOrder;
         const clearPage=()=>{
@@ -1592,6 +1616,12 @@ function hmbAgentShotRowWidget(container, initialProps) {
     props=next || props;register();
     if(incoming.selected && (!same || !previous.selected || incoming.shot.number!==previous.shot.number || incoming.request_id!==previous.request_id))rememberTheme(incoming);
     const ticket=channelEntry()?.pending;
+    // The read-only pair may be shown while the SDK is still restoring
+    // siblings. Keep the pending editor guard and all action leases intact.
+    if (same && ticket?.owner===container && ticket.pageArrived && incoming.display_page &&
+        !incoming.routing_pending && !rejected && incoming.shot.number===ticket.shotNumber &&
+        incoming.request_id===previous.request_id && !ticket.acceptedIds.has(incoming.request_id))
+      ticket.pageArrived(incoming.display_page);
     if(ticket?.owner===container && (!same || ticket.acceptedIds.has(incoming.request_id))){
       if(ticket.acceptedIds.has(incoming.request_id)){
         ticket.committed=same && incoming.selected && incoming.expanded;

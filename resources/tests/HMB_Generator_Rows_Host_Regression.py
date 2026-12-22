@@ -12,6 +12,7 @@ import socket
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -111,6 +112,70 @@ async def exercise(engine, temp):
             return after
 
         assert len(ui()["shot_manager"]["rows"]) == 5
+        assert not extra.get_parameter_value(rows.HEADER)["shot_manager"]["rows"]
+
+        def check_display():
+            from _hmb_client_review_media import _gallery_scope
+
+            saved = deepcopy(rows.state(node))
+            with patch.object(rows, "fresh", side_effect=AssertionError("display allocated an owner")), \
+                    patch.object(rows, "read_page", side_effect=AssertionError("display hydrated a page")):
+                manager = rows.view(node, catalog, ui())
+                detached = rows.view(node, catalog, {**ui(), "shot": {}})
+                assert all("display_page" not in row for row in detached["rows"])
+                assert rows.view(node, catalog, ui())["rows"] == manager["rows"]
+            for shot, row in zip(SHOTS, manager["rows"], strict=True):
+                actual = rows.settings_view(node, {**shot, "channel_uuid": CHANNEL})
+                page = row["display_page"]
+                assert row["shot_uuid"] == shot["shot_uuid"]
+                assert row["gallery_runtime_id"] == gallery.runtime
+                assert row["gallery_channel"] == gallery.channel
+                assert row["gallery_scope"] == _gallery_scope(rows.identity(catalog, shot))
+                if row["number"] == gallery.slot:
+                    assert row["gallery_scope"] == gallery.value()["scope"]
+                assert set(page) == {*rows._DISPLAY_FIELDS, "output_file"}
+                assert page == {k: actual.get_parameter_value(k) for k in page}, page
+                assert type(page["duration"]) is int and type(page["generate_audio"]) is bool
+            assert rows.state(node) == saved
+            target = rows.identity(catalog, SHOTS[1])
+            target_key = rows.key(target)
+            card = "b" * 32
+            history = dict(version=1, scope=_gallery_scope(target), ids=[card], removed=[])
+            record = {rows.OWNER: "offline-owner", "model_id": "Kling 4.0",
+                      "kling_output_file": r"C:\private\shot2.mov", "output_file": "private.mp4",
+                      rows.RECOVERY: {"prompt": "private"}, "draft_job_id": "private", rows.HISTORY: history}
+
+            def hint(value):
+                return rows._display_row(node, {target_key: value}, target, rows.active(node), gallery)
+
+            assert not hint({})
+            assert "private" not in json.dumps(hint(record))
+            assert hint(record)["display_page"]["kling_output_file"] == "shot2.mov"
+            assert hint(record)["gallery_latest_id"] == card
+            assert "kling_output_file" not in hint({**record, "kling_output_file": "https://test.invalid/clip.mov"})["display_page"]
+            for update in ({"removed": [card]}, {"scope": ""}, {"pending_ids": [card]}, {"ids": ["bad", card]}):
+                assert "gallery_latest_id" not in hint({**record, rows.HISTORY: {**history, **update}})
+
+        check_display()
+        # A new shot with the same slot may arrive before the gallery event.
+        # Only the opaque scope changes, even with the same name and runtime.
+        orphan = SimpleNamespace(parameter_values={})
+        peer = type(gallery)()
+        old = rows.identity(catalog, SHOTS[0])
+        new = {**old, "shot_uuid": str(uuid4())}
+        peer.bind(orphan, old)
+        stale = peer.value()
+        header = rows._display_row(node, {}, new, rows.active(node), None)
+        assert header["gallery_scope"] and header["gallery_scope"] != stale["scope"]
+        assert not peer.value(default=True)["scope"]
+        peer.bind(orphan, new)
+        fresh = peer.value()
+        assert all(stale[k] == fresh[k] for k in ("slot", "channel", "runtime_id"))
+        assert fresh["scope"] == header["gallery_scope"]
+        peer.bind(orphan, {})
+        assert not peer.value()["scope"]
+        peer.close()
+        print("PASS same-slot replacement rejects the previous gallery scope, Only clears scope", flush=True)
         size = deepcopy(node.metadata["size"])
         initial_revision = ui()["execution_mode_revision"]
         assert size == {"width": 980, "height": 1304 + 42 * 5 - 38}, size
@@ -125,6 +190,8 @@ async def exercise(engine, temp):
             node.set_parameter_value("duration", 3+i)
             node.set_parameter_value("generate_audio", i % 2 == 0)
             node.set_parameter_value("output_file", f"my_{i}.mov")
+        check_display()
+        print("PASS exact per-shot display, unopened and saved pages, gallery ownership, no private state", flush=True)
         # A delayed reset of the initial row cannot reset the newly mounted row.
         before = rows.capture(node)
         assert action("reset", 1, expected_revision=initial_revision)["error"]

@@ -4353,6 +4353,7 @@ class HMBAgentLibrary(_BaseAgent):
             # set, immediately after the expanded row, with their original IDs.
             current = list(getattr(root, "children", []) or [])
             row_elements = []
+            initial_selected = None
             display_owner = None
             if rows and not routing_pending and not manual_pending:
                 try:
@@ -4411,13 +4412,25 @@ class HMBAgentLibrary(_BaseAgent):
                 rejection = getattr(self, "_hmb_row_action_rejections", {}).get(parameter.name)
                 if isinstance(rejection, dict):
                     value.update(rejection)
-                if self._native_parameter_value(parameter.name, {}) != value:
-                    self._hmb_row_syncing = True
-                    try:
-                        self.set_parameter_value(parameter.name, value)
-                    finally:
-                        self._hmb_row_syncing = False
+                prior = self._native_parameter_value(parameter.name, {})
+                if prior != value:
+                    # Restore selectable siblings first. The open shot already
+                    # has its native form. Its first read-only preview should
+                    # not delay the last collapsed tab in the SDK event queue.
+                    # Never postpone a selection receipt or a lock change.
+                    if (value.get("selected") and value.get("display_page") is not None
+                            and not value.get("request_id") and not value.get("rejected_request_id")
+                            and isinstance(prior, dict) and prior.get("display_page") is None
+                            and not value.get("shot_edit_locks") and not prior.get("shot_edit_locks")
+                            and value.get("status") not in ("preparing", "running")
+                            and prior.get("status") not in ("preparing", "running")
+                            and (not prior.get("shot") or prior.get("selected"))):
+                        initial_selected = (parameter.name, value)
+                    else:
+                        self._hmb_publish_shot_row(parameter.name, value)
                 row_elements.append(parameter)
+            if initial_selected:
+                self._hmb_publish_shot_row(*initial_selected)
             header = _parameter_by_name(self, _AGENT_WIDGET_PARAMETER)
             excluded = {id(item) for item in body + row_elements + ([header] if header else [])}
             before_header = current[:current.index(header)] if header in current else []
@@ -4442,6 +4455,13 @@ class HMBAgentLibrary(_BaseAgent):
                 self._hmb_publish_editor_element_order(ordered)
         finally:
             self._hmb_layout_syncing = False
+
+    def _hmb_publish_shot_row(self, name, value):
+        self._hmb_row_syncing = True
+        try:
+            self.set_parameter_value(name, value)
+        finally:
+            self._hmb_row_syncing = False
 
     def _hmb_editor_structure(self, elements):
         """Describe root identity/order only; leave native descendants intact."""
@@ -6191,6 +6211,39 @@ class HMBAgentLibrary(_BaseAgent):
             return None
         return value
 
+    def _hmb_fill_missing_display_pages(self, source, *, added=None):
+        """Publish only ready presentation rows, even when the active page is pending."""
+        pages = getattr(source, "_hmb_prompt_shot_views", None)
+        if (not pages or getattr(self, "lock", False) or getattr(self, "_hmb_node_deleted", False)
+                or getattr(self, "_hmb_layout_syncing", False) or not self._hmb_shot_manager_enabled()
+                or getattr(self, "_hmb_manual_rebind", {}).get("required")):
+            return
+        selected = self._hmb_shot_channel_subscription()
+        channel = selected.get("channel_uuid")
+        catalog = getattr(self, "_hmb_shot_catalog_snapshot", {}) or {}
+        if not (selected.get("enabled") and channel and channel == catalog.get("channel_uuid")
+                and any(item["shot_uuid"] == selected.get("shot_uuid") for item in catalog.get("shots", ()))):
+            return
+        for item in catalog["shots"]:
+            shot = item["shot_uuid"]
+            key = f"{channel}/{shot}"
+            if key not in pages or (added is not None and key not in added):
+                continue
+            row = self._native_parameter_value(_AGENT_SHOT_ROW_PREFIX + str(item["number"]), {})
+            identity = row.get("shot", {})
+            if (row.get("routing_pending") or row.get("display_page") is not None
+                    or identity.get("channel_uuid") != channel or identity.get("shot_uuid") != shot):
+                continue
+            if self._hmb_prompt_display_owner() is not source:
+                return
+            page = self._hmb_prompt_manager_view(source, subscription={
+                **selected, "shot_uuid": shot, "shot_number": item["number"], "shot_name": item["name"]})
+            if page is not None:
+                # The editor diffs all five rows in one pass. Do not replay
+                # SHOT_PROMPT_IN, select a slot, or touch any execution state.
+                self._hmb_request_editor_layout()
+                return
+
     def _hmb_prompt_display_owner(self):
         """Get the direct registered Prompt for presentation, without a DAG scan.
 
@@ -6598,6 +6651,9 @@ class HMBAgentLibrary(_BaseAgent):
                 view = self._hmb_prompt_manager_view(source_node, subscription=selected)
                 if view is None:
                     self._hmb_prompt_preview_hydration_pending = True
+                    # Restored edges can precede the active source. Any other
+                    # already verified pages are useful on the very first click.
+                    self._hmb_fill_missing_display_pages(source_node)
                     return False
                 value = view["visible_prompt"]
             except Exception:

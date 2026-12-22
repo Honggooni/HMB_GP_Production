@@ -538,6 +538,44 @@ const HMB_SEEDANCE_MODEL_RESET_ACTION = "hmb-seedance-model-reset-action";
 // container and in the inspector. These can be separate JS module instances.
 const hmbSeedanceAnsweredModelChanges = Symbol.for("hmb.seedance.answeredModelChanges");
 
+// Only native, displayable inputs may be projected through WidgetLoader's
+// live store. Recovery, credentials, outputs and command state never enter it.
+const GENERATOR_DISPLAY_FIELDS = [
+  "model_id","mode","task","resolution","ratio","duration","generate_audio","return_last_frame",
+  "local_video_upload_service","output_format","kling_audio_source","kling_dynamic_range",
+  "output_file","kling_output_file",
+];
+function generatorDisplayPage(row, shot) {
+  const raw = row?.display_page;
+  if (row?.name !== shot.name || row?.number !== shot.number) return {};
+  // Old model aliases can lack a display page. The gallery must still
+  // check the immutable shot identity when the header arrives first.
+  if (!["Seedance 2.5","Seedance 2.6","Kling 4.0"].includes(raw?.model_id))
+    return {gallery_scope:galleryScope(row.gallery_scope)};
+  const page = {};
+  const kling = raw.model_id === "Kling 4.0";
+  const draft = raw.model_id === "Seedance 2.5" && raw.mode === "Draft";
+  for (const name of GENERATOR_DISPLAY_FIELDS) {
+    if (name.startsWith("kling_") !== kling && !["model_id","resolution","ratio","duration"].includes(name)) continue;
+    if ((name === "kling_dynamic_range" || (name === "return_last_frame" && raw.model_id === "Seedance 2.5"))
+        && !["1080p","4k"].includes(raw.resolution)) continue;
+    if (draft && (name === "resolution" || name === "return_last_frame" ||
+        name === "output_format" && raw.local_video_upload_service !== "BytePlus Use Token")) continue;
+    if ((name === "mode" && raw.model_id !== "Seedance 2.5") ||
+        (name === "task" && raw.model_id !== "Seedance 2.6")) continue;
+    const value = raw[name];
+    if (typeof value === "boolean" || Number.isFinite(value) ||
+        (typeof value === "string" && value.length <= 1024 && !/[\x00-\x1f\x7f]/.test(value))) page[name] = value;
+  }
+  return {
+    display_page:page,
+    gallery_channel:galleryScope(row.gallery_channel),
+    gallery_scope:galleryScope(row.gallery_scope),
+    gallery_runtime_id:galleryToken(row.gallery_runtime_id) ? row.gallery_runtime_id : "",
+    gallery_latest_id:galleryToken(row.gallery_latest_id) ? row.gallery_latest_id : "",
+  };
+}
+
 export function hmbSeedanceShotState(props) {
   const source = hmbSeedanceShotSource(props);
   const catalog = hmbSeedanceShotCatalog(source.shot_catalog);
@@ -595,7 +633,7 @@ export function hmbSeedanceShotState(props) {
         // Shot numbers can change on a catalog edit. Only the verified UUID
         // identifies a row's live status and its execution destination.
         const value = rows.get(shot.shot_uuid);
-        return { ...shot, running: value?.running === true, locked: value?.locked === true,
+        return { ...shot, ...generatorDisplayPage(value,shot), running: value?.running === true, locked: value?.locked === true,
           status: text(value?.status, 80), detail: text(value?.detail, 400) };
       }),
     };
@@ -1447,16 +1485,19 @@ const HMB_GENERATOR_STYLE = `
   [data-hmb-generator-stack=switching] [data-stack-row]:not(:has(.hmb-seedance-shot)),
   [data-hmb-generator-stack=switching] .hmb-seedance-shot :is(.hmb-seedance-shot__final-controls,[data-hmb-native-actions],[data-gallery-jump]){interactivity:inert!important;pointer-events:none!important}
   /* An unresolved binding or mode change has no safe editor to retain. */
-  [data-hmb-generator-stack=switching]:not([data-hmb-generator-hold]) [data-stack-row]:not(:has(.hmb-seedance-shot)),
+  [data-hmb-generator-stack=switching]:not([data-hmb-generator-hold],[data-hmb-project]) [data-stack-row]:not(:has(.hmb-seedance-shot)),
   [data-hmb-generator-stack=switching]:not([data-hmb-generator-hold]) .hmb-seedance-shot__final-controls{visibility:hidden!important}
+  /* Newly mounted vendor controls must not expose the previous shot's inputs. */
+  [data-hmb-project] [data-stack-row] :where([data-parameter-name]:not(:has(.hmb-seedance-shot),[data-parameter-name="HMB_SEEDANCE_GALLERY"],[data-parameter-name="VIDEO_OUT"])){visibility:hidden}
+  ${GENERATOR_DISPLAY_FIELDS.map(key=>'[data-hmb-project~="'+key+'"] [data-stack-row] [data-parameter-name="'+key+'"]').join(",")}{visibility:visible}
   [data-hmb-generator-stack] > .hmb-generator-rows[data-generator-tail]{order:1;width:100%;max-width:100%;margin-inline:auto}
   [data-hmb-generator-stack] > [aria-hidden=true].grow.shrink-0.basis-0{order:2}
   /* The same slot holds Mode (2.5), Task (2.6) or the Kling audio tabs.
      A native patch can mount the replacement before removing its predecessor. */
   [data-hmb-generator-stack=switching][data-hmb-hold-settings] > [data-stack-row]:is([data-hmb-kling-audio-compact],:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"]))){
-    height:var(--hmb-hold-mode)!important;min-height:var(--hmb-hold-mode)!important;max-height:var(--hmb-hold-mode)!important
+    height:var(--hmb-hold-mode)!important;min-height:var(--hmb-hold-mode)!important;max-height:var(--hmb-hold-mode)!important;flex-basis:var(--hmb-hold-mode)!important
   }
-  [data-hmb-generator-stack=switching][data-hmb-hold-settings] > [data-stack-row]:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])) ~ [data-stack-row]:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])){
+  [data-hmb-generator-stack=switching]:is([data-hmb-hold-settings],[data-hmb-project]) > [data-stack-row]:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])) ~ [data-stack-row]:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])){
     display:none!important
   }
   /* Draft omits resolution. Keep the settings box steady across the same
@@ -3980,6 +4021,7 @@ function hmbSeedanceResolveShotEcho(container, incomingProps) {
 const HMB_SEEDANCE_GALLERY_SCHEMA = "hmb-seedance-gallery-v1";
 const HMB_SEEDANCE_GALLERY_ACTION = "hmb-seedance-gallery-action-v1";
 const galleryToken = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+const galleryScope = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
 
 // Both WidgetLoader's hidden measurement copy and the painted row need the
 // same size. Do not measure a descendant of the clipped 40px carrier, or
@@ -4112,6 +4154,10 @@ const HMB_GALLERY_MARKUP = `<style>
   .hmb-video-gallery [data-gallery-retrieve]{flex:none;padding:4px;border-color:var(--tone);color:var(--tone);font-size:12px}
   .hmb-video-gallery>header [data-gallery-shift],.hmb-video-gallery>[data-gallery-track]>[data-gallery-rail]{display:none}
   .hmb-video-gallery>[data-gallery-track]{position:relative;container-type:size}
+  .hmb-video-gallery [data-gallery-track][data-await-shot]>:not([data-shot-poster]),
+  header[data-await-shot] :is([role=status],[data-gallery-count]){visibility:hidden}
+  header[data-await-shot],[data-gallery-track][data-await-shot]{interactivity:inert!important;pointer-events:none!important}
+  .hmb-video-gallery>[data-gallery-track]>[data-shot-poster]{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#050911;border-radius:7px}
   .hmb-video-gallery>[data-gallery-track]>[data-gallery-player]{flex:1;display:grid;place-items:center;background:#050911;overflow:hidden;border-radius:7px}
   .hmb-video-gallery>[data-gallery-track] video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;border-radius:7px}
   .hmb-video-gallery>[data-gallery-track] [data-gallery-missing]{padding:8px;color:#c5cfe1;text-align:center}
@@ -4303,11 +4349,11 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   let deferredPlayback = null, overdueReport = null;
   let ticker = 0, currentActivity = null;
   const headerPreview = () => visibleGalleryPreview(node);
-  const paintActivity = () => {
+  const paintActivity = (projecting = false) => {
     if (ticker) { win.clearInterval(ticker); ticker = 0; }
     // Activity is authoritative for model, Shot, Draft and restored jobs.
     // Never attach a previous job's recovery to a different render phase.
-    const header = headerPreview();
+    const header = projecting ? null : headerPreview();
     if (node) node.__hmbGalleryPreviewOwner = header?.owner;
     // The board may display progress for another shot. Recovery actions
     // always belong to this node's current preview.
@@ -4388,7 +4434,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const ownerOf = item => item?.owner || peer;
   const canUse = item => {
     const source = ownerOf(item);
-    return source.active() && source.runtime() === item?.runtime && !source.props().disabled;
+    return !track.hasAttribute("data-await-shot") && source.active() && source.runtime() === item?.runtime && !source.props().disabled;
   };
   const sharedPeers = () => {
     if (peer.scoped) return [peer, ...shotPeers.values()];
@@ -4519,6 +4565,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     } catch { failed(); }
   };
   const setBoard = open => {
+    if (open && track.hasAttribute("data-await-shot")) return;
     if (open === (track.parentNode === board) || (open && (disposed || report.open))) return;
     if (open) {
       const current = byId(selectedId) || byId(peer.latestId) || peer.rows[0];
@@ -4559,6 +4606,48 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const row = root.closest('[data-parameter-name="HMB_SEEDANCE_GALLERY"]');
   const stack = row?.closest("[data-stack-row]");
   const notify = () => node?.dispatchEvent?.(new win.Event("hmb-gallery-change"));
+  // Keep only verified posters from this runtime, never a second video
+  // decoder or a second owner for recovery, delete and publication actions.
+  const posters = new Map();
+  let poster = null;
+  const rememberPoster = source => {
+    const latest = source.rows.find(item => item.id === source.latestId) || source.rows[0];
+    if (source.scope && latest?.thumbnail_url && !latest.unavailable && !source.activity?.phase)
+      posters.set(source.slot, {scope:source.scope, id:latest.id, url:latest.thumbnail_url});
+    else posters.delete(source.slot);
+  };
+  const awaitTarget = target => {
+    // Reassigning a catalog slot can keep both channel and gallery runtime.
+    // Only the immutable shot scope distinguishes the old and new owners.
+    const same = target?.scope && ((!target.channel && !target.runtime) ||
+      (target.channel === peer.channel && target.runtime === runtime));
+    const waiting = Boolean(target && (!same || target.slot !== peer.slot || target.scope !== peer.scope));
+    track.toggleAttribute("data-await-shot",waiting);
+    heading.toggleAttribute("data-await-shot",waiting);
+    if (waiting && !root.closest(".absolute.pointer-events-none")) {
+      const jump = node?.querySelector(".hmb-seedance-shot [data-gallery-jump]");
+      if (jump && !jump.hidden) {
+        setElementText(jump,"▦  전환 중…");
+        setElementFlag(jump,"disabled",true);
+      }
+    }
+    if (waiting && !player.paused) player.pause();
+    const cached = waiting && same && target.runtime && target.id && posters.get(target.slot);
+    const url = cached && cached.scope === target.scope && cached.id === target.id && !board.open ? cached.url : "";
+    if (poster && poster.src !== url) { poster.remove(); poster = null; }
+    if (!poster && url) {
+      poster = doc.createElement("img");
+      poster.setAttribute("data-shot-poster","");
+      poster.alt = "";
+      poster.src = url;
+      track.append(poster);
+    }
+    return waiting;
+  };
+  root.__hmbGalleryTarget = target => {
+    const waiting = track.hasAttribute("data-await-shot");
+    if (!awaitTarget(target) && waiting) syncActivity();
+  };
   // Gallery revisions may arrive before the header commits the last click.
   // Keep the paused frame in the inert form and apply only the final source.
   // A rollback or header removal must also release the hold without a resize.
@@ -4581,8 +4670,10 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
         attributes:true, attributeFilter:["data-hmb-generator-stack"]
       });
     }
+    const target = (switching || stack?.closest("[data-hmb-generator-stack]"))?.__hmbGalleryTarget;
+    if (awaitTarget(target)) return;
     if (revealObserver && switching?.hasAttribute("data-hmb-generator-hold") && !board.open) return;
-    paintActivity();
+    paintActivity(Boolean(switching && target));
     setElementAttribute(root, "data-summary", [activity.hidden ? "" : q("[data-activity-phase]").textContent,"영상 "+items.length+"개"].filter(Boolean).join(" · "));
     if (track.parentNode === board) setElementFlag(empty, "hidden", items.length);
     else syncInline();
@@ -5153,7 +5244,10 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       }
       if (shot.revision <= source.revision) continue;
       source.activity = shot.activity;
+      source.scope = galleryScope(shot.scope);
       readRows(source,shot);
+      source.latestId = shot.latest_id;
+      rememberPoster(source);
     }
     for (const slot of shotPeers.keys()) if (!slots.has(slot)) shotPeers.delete(slot);
   };
@@ -5173,9 +5267,12 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       return;
     }
     const slot = Number.isInteger(value.slot) && value.slot >= 1 && value.slot <= 5 ? value.slot : 0;
-    const channel = slot && /^[a-f0-9]{64}$/.test(value.channel || "") ? value.channel : "";
+    const channel = slot ? galleryScope(value.channel) : "";
+    const scope = channel ? galleryScope(value.scope) : "";
     const scoped = Object.hasOwn(value, "shots");
-    const scopeChanged = runtime !== value.runtime_id || slot !== peer.slot || channel !== peer.channel || scoped !== peer.scoped;
+    if (runtime !== value.runtime_id || channel !== peer.channel || !scoped) posters.clear();
+    const scopeChanged = runtime !== value.runtime_id || slot !== peer.slot || channel !== peer.channel ||
+      scoped !== peer.scoped || scope !== peer.scope;
     if (scopeChanged) {
       expansion = null;
       peer.latestId = "";
@@ -5202,7 +5299,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     }
     runtime = value.runtime_id;
     revision = value.revision;
-    Object.assign(peer, {slot,channel,scoped});
+    Object.assign(peer, {slot,channel,scope,scoped});
     const retained = readRows(peer,value);
     const latestId = galleryToken(value.latest_id) && retained.has(value.latest_id) ? value.latest_id : "";
     const newResult = latestId && latestId !== peer.latestId;
@@ -5211,6 +5308,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (channel && Array.isArray(value.shots)) readShotPeers(value.shots);
     currentActivity = emptyDefault ? null : value.activity;
     peer.activity = currentActivity;
+    if (scoped && channel) rememberPoster(peer);
     renderRows(newResult ? latestId : scopeChanged ? peer.rows[0]?.id : "");
     // renderRows already synchronized the player. Only a pending command
     // can change the controls again while consuming this result.
@@ -5349,6 +5447,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     portObserver?.disconnect();
     bar.remove();
     delete root.__hmbGalleryExpand;
+    delete root.__hmbGalleryTarget;
     rail.removeEventListener("scroll",syncArrows);
     resizeEvents.abort();
     doc.removeEventListener("hmb-gallery-peers",syncPeers);
@@ -5401,9 +5500,10 @@ function hmbGeneratorGalleryJump(container) {
     const {target, shown} = gallery();
     // A saved short node may expose only the gallery's measurement copy.
     const row = target?.closest('[data-parameter-name="HMB_SEEDANCE_GALLERY"]') || target;
+    const waiting = target?.querySelector("[data-gallery-track][data-await-shot]");
     setElementFlag(jump, "hidden", !target || (!!shown && row.clientHeight >= 160));
-    setElementFlag(jump, "disabled", jump.hidden);
-    if (!jump.hidden) setElementText(jump, "▦  " + (target.dataset.summary || "생성 영상"));
+    setElementFlag(jump, "disabled", jump.hidden || waiting);
+    if (!jump.hidden) setElementText(jump, "▦  " + (waiting ? "전환 중…" : target.dataset.summary || "생성 영상"));
   };
   const open = () => {
     const {target} = gallery();
@@ -5503,19 +5603,89 @@ function hmbGeneratorRows(container, select, selectShot) {
   // Draft state belongs to the one committed native page. Other rows use
   // their own manager status and the worker's independent input check.
   const draftLocked = row => row.shot_uuid === state.shot.shot_uuid && state.draft.run_locked === true;
-  const holdSettings = () => {
-    if (!stack || measuring || stack.hasAttribute("data-hmb-hold-settings")) return;
+  const prepared = row => Boolean(stack && !measuring && row?.display_page && typeof props().onLiveChange === "function");
+  let projection = null, pageHeight = 0;
+  const clearLive = () => {
+    const old = projection;
+    projection = null;
+    stack?.removeAttribute("data-hmb-project");
+    if (old) try { old.live(Object.fromEntries(old.keys.map(name=>[name,undefined]))); } catch {}
+  };
+  const project = target => {
+    if (!target || !prepared(target)) {
+      if (switching && projection) { clearModel?.(); releaseSettings(); }
+      clearLive();
+      return;
+    }
+    if (!switching.sent) return;
+    const values = target.display_page, keys = Object.keys(values);
+    if (projection?.ticket === switching && projection.id === target.shot_uuid &&
+        keys.length === projection.keys.length && keys.every(name => projection.values[name] === values[name])) return;
+    const live = props().onLiveChange;
+    const change = {...values};
+    for (const key of projection?.keys || []) if (!Object.hasOwn(change,key)) change[key] = undefined;
+    projection = {ticket:switching, id:target.shot_uuid, keys, values, live};
+    // Live values are an ephemeral display override. WidgetLoader clears them
+    // during onChange, so apply only after dispatch and only to an open ticket.
+    setElementAttribute(stack,"data-hmb-project",keys.join(" "));
+    reservePage(values);
+    reflectModel(values.model_id,true);
+    try { live(change); } catch { clearLive(); }
+  };
+  const galleryTarget = row => {
+    if (!stack || measuring) return;
+    const previous = stack.__hmbGalleryTarget;
+    const target = row && (row.gallery_scope || switching && prepared(row)) ? {
+      channel:row.gallery_channel, runtime:row.gallery_runtime_id, slot:row.number, scope:row.gallery_scope,
+      id:row.running ? "" : row.gallery_latest_id,
+    } : null;
+    if (!target && !previous || target && previous && target.runtime === previous.runtime &&
+        target.channel === previous.channel && target.slot === previous.slot && target.scope === previous.scope &&
+        target.id === previous.id) return;
+    if (target) stack.__hmbGalleryTarget = target;
+    else delete stack.__hmbGalleryTarget;
+    for (const gallery of stack.querySelectorAll(".hmb-video-gallery")) gallery.__hmbGalleryTarget?.(target);
+  };
+  const readSettings = () => {
     const modeRow = stack.querySelector(':scope > [data-stack-row]:is([data-hmb-kling-audio-compact],:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])))');
     const settings = stack.querySelector(':scope > div.flex-shrink-0:has(> [data-stack-row] :is([data-parameter-name="resolution"],[data-parameter-name="ratio"],[data-parameter-name="duration"]))');
     const player = stack.querySelector(':scope > [data-stack-row]:has(> [data-parameter-name="HMB_SEEDANCE_GALLERY"])');
     const file = stack.querySelector(':scope > [data-stack-row]:has(> :is([data-parameter-name="kling_output_file"],[data-parameter-name="output_file"]))');
     const mh = modeRow?.offsetHeight, sh = settings?.offsetHeight, ph = player?.offsetHeight, fh = file?.offsetHeight;
     if (!mh || !sh || !ph || !fh) return;
+    return {mh,sh,ph,fh};
+  };
+  const sizeSettings = ({mh,sh,ph,fh}) => {
     stack.style.setProperty("--hmb-hold-mode", mh + "px");
     stack.style.setProperty("--hmb-hold-settings", sh + "px");
     stack.style.setProperty("--hmb-hold-player", ph + "px");
     stack.style.setProperty("--hmb-hold-file", fh + "px");
     stack.setAttribute("data-hmb-hold-settings", "");
+  };
+  const holdSettings = () => {
+    if (!stack || measuring || stack.hasAttribute("data-hmb-hold-settings")) return;
+    const layout = readSettings();
+    if (layout) sizeSettings(layout);
+  };
+  // Desktop 0.34 shares the available height between the settings and
+  // gallery. Reserve both halves together, including during queued clicks.
+  // Ignore folded, custom and unmeasured layouts.
+  const rememberSize = () => {
+    pageHeight = 0;
+    const size = readSettings();
+    if (!size) return;
+    const {mh,sh,ph,fh} = size;
+    if ((mh === 34 || mh === 41) && fh === 41 && sh >= 171 && (sh - 36) % 45 === 0)
+      pageHeight = mh + sh + ph;
+  };
+  const reservePage = values => {
+    if (!pageHeight) return;
+    const mh = values.model_id === "Kling 4.0" ? 34 : 41;
+    const count = ["resolution","ratio","duration","generate_audio","return_last_frame",
+      "output_format","local_video_upload_service","kling_dynamic_range"].filter(name=>Object.hasOwn(values,name)).length;
+    const sh = 36 + count * 45, ph = pageHeight - mh - sh;
+    if (count < 3 || ph < 100) return releaseSettings();
+    sizeSettings({mh,sh,ph,fh:41});
   };
   const releaseSettings = () => {
     if (!stack?.hasAttribute("data-hmb-hold-settings")) return;
@@ -5525,39 +5695,40 @@ function hmbGeneratorRows(container, select, selectShot) {
     stack.style.removeProperty("--hmb-hold-player");
     stack.style.removeProperty("--hmb-hold-file");
   };
-  // The native combobox updates its label asynchronously. Reflect only the
-  // acknowledged page's model, without mutating React's text or its value.
+  // The native combobox updates its label asynchronously. Reflect the
+  // prepared or confirmed page without mutating React's text or its value.
   let clearModel = null;
   const reflectModel = (expected, hold = false) => {
     clearModel?.();
     if (!expected || !stack || measuring || !doc.defaultView?.MutationObserver) return;
-    const combo = stack.querySelector(':scope > [data-stack-row] [data-parameter-name="model_id"] [role="combobox"]');
-    if (!combo) return;
     // An older echo can arrive *after* the correct label. Keep watching
-    // just this dropdown through the echo window, yielding to user input.
-    let parent;
+    // this dropdown even if the native host replaces it during a switch.
+    let parent, combo;
     const sync = () => {
-      const label = combo.querySelector(":scope > div > .truncate");
+      if (!combo || !stack.contains(combo) || combo.closest("[data-parameter-name]")?.dataset.parameterName !== "model_id") combo = stack.querySelector(
+        ':scope > [data-stack-row] [data-parameter-name="model_id"] [role="combobox"]');
+      const label = combo?.querySelector(":scope > div > .truncate");
       if (parent !== label?.parentElement) parent?.removeAttribute("data-hmb-confirmed-model");
       parent = label?.parentElement;
       if (!parent || label.textContent.trim() === expected) parent?.removeAttribute("data-hmb-confirmed-model");
       else parent.setAttribute("data-hmb-confirmed-model", expected);
     };
     const observer = new doc.defaultView.MutationObserver(sync);
+    const interact = event => { if (combo?.contains(event.target)) done(); };
     const done = () => {
       clearTimeout(timer);
       observer.disconnect();
-      combo.removeEventListener("pointerdown", done, true);
-      combo.removeEventListener("keydown", done, true);
+      stack.removeEventListener("pointerdown", interact, true);
+      stack.removeEventListener("keydown", interact, true);
       parent?.removeAttribute("data-hmb-confirmed-model");
       clearModel = null;
     };
     const timer = setTimeout(done, hold ? HMB_SEEDANCE_PREVIEW_ACTION_WATCHDOG_MS : 700);
     clearModel = done;
     sync();
-    combo.addEventListener("pointerdown", done, true);
-    combo.addEventListener("keydown", done, true);
-    observer.observe(combo, {childList:true, characterData:true, subtree:true});
+    stack.addEventListener("pointerdown", interact, true);
+    stack.addEventListener("keydown", interact, true);
+    observer.observe(stack, {childList:true, characterData:true, subtree:true, attributes:true, attributeFilter:["data-parameter-name"]});
   };
   const newItem = id => {
     const el = doc.createElement("div");
@@ -5571,6 +5742,8 @@ function hmbGeneratorRows(container, select, selectShot) {
     return item;
   };
   const releaseStack = () => {
+    clearLive();
+    galleryTarget(null);
     releaseSettings();
     clearModel?.();
     widthObserver?.disconnect();
@@ -5601,10 +5774,10 @@ function hmbGeneratorRows(container, select, selectShot) {
       compactHost(container, list.length);
       return;
     }
-    // Feedback is immediate, but the one native form stays attached to its
-    // last committed row. A queued click can supersede an intermediate ACK.
-    // Move the form and trailing rows once, when the final page is confirmed.
-    const held = switching && active >= 0 ? list.findIndex(row => row.shot_uuid === displayedShot) : -1;
+    // A prepared shot can move its single native editor now. Older hosts
+    // without live pages keep the prior split until the final receipt.
+    const held = switching && active >= 0 && !prepared(target)
+      ? list.findIndex(row => row.shot_uuid === displayedShot) : -1;
     const split = held >= 0 ? held : active;
     const count = stack && split >= 0 ? split + 1 : list.length;
     if (!switching) displayedShot = list[active]?.shot_uuid || "";
@@ -5636,12 +5809,13 @@ function hmbGeneratorRows(container, select, selectShot) {
       // aligned with the actual header even if its last height was 274px.
       stack.toggleAttribute("data-hmb-generator-hold", held >= 0);
       setElementAttribute(stack, "data-hmb-generator-stack", waiting ? "switching" : "open");
+      project(target);
+      galleryTarget(switching && held >= 0 ? null : list[active]);
       setElementAttribute(slot, "data-hmb-generator-head", "");
       const height = (64 + HMB_GENERATOR_ROW_HEIGHT * count) + "px";
       if (slot.style.getPropertyValue("--hmb-generator-head-height") !== height)
         slot.style.setProperty("--hmb-generator-head-height", height);
       if (count < list.length && tail.parentNode !== stack) stack.append(tail);
-      if (count === list.length && tail.parentNode) tail.remove();
     } else if (slot?.hasAttribute("data-hmb-generator-head")) releaseStack();
     compactHost(container, count);
     for (const [id, item] of items) if (!list.some(row => row.shot_uuid === id)) {
@@ -5653,7 +5827,11 @@ function hmbGeneratorRows(container, select, selectShot) {
       const {el, tab, number, label, status, arrow, run, resetButton, indicator} = items.get(id) || newItem(id);
       const parent = index < count ? head : tail;
       const before = parent.children[index < count ? index : index - count];
-      if (before !== el) parent.insertBefore(el, before || null);
+      if (before !== el) {
+        // Native move preserves focus without a forced layout for focus().
+        if (parent.moveBefore && parent.isConnected && el.isConnected) parent.moveBefore(el,before || null);
+        else parent.insertBefore(el, before || null);
+      }
       if (el.dataset.shotNumber !== String(row.number)) {
         el.dataset.shotNumber = String(row.number);
         el.style.setProperty("--row-rgb", SHOT_THEME[row.number].rgb);
@@ -5683,6 +5861,7 @@ function hmbGeneratorRows(container, select, selectShot) {
       setElementFlag(tab, "disabled", !canSend());
       setElementFlag(run, "disabled", !canSend() || busy || done || held || pending || switching);
     }
+    if (count === list.length && tail.parentNode) tail.remove();
     if (confirmation && (!confirmation.modal.open || !confirmation.valid())) {
       confirmation.close(); confirmation = null;
     }
@@ -5698,6 +5877,8 @@ function hmbGeneratorRows(container, select, selectShot) {
   };
   const reset = () => {
     confirmation?.close(); confirmation = null;
+    clearLive();
+    galleryTarget(null);
     clearModel?.();
     releaseSettings();
     displayedShot = "";
@@ -5725,8 +5906,14 @@ function hmbGeneratorRows(container, select, selectShot) {
     const ticket = { action, shot_uuid, request_id, generation:state.shot_catalog.generation };
     if (rowAction) runs.set(shot_uuid, ticket);
     else {
-      if (!stack?.hasAttribute("data-hmb-hold-settings")) reflectModel(state.shot_manager?.editor_model, true);
-      holdSettings();
+      if (prepared(row)) {
+        if (!projection) rememberSize();
+        clearModel?.();
+        releaseSettings();
+      } else {
+        if (!stack?.hasAttribute("data-hmb-hold-settings")) reflectModel(state.shot_manager?.editor_model, true);
+        holdSettings();
+      }
       switching = ticket;
     }
     failure = null;
@@ -5755,7 +5942,12 @@ function hmbGeneratorRows(container, select, selectShot) {
       expected_revision:state.execution_mode_revision, expected_instance:state.execution_mode_instance};
     paint();
     try {
-      Promise.resolve(props().onChange(command)).then(result => {
+      const response = props().onChange(command);
+      if (!rowAction && switching === ticket) {
+        ticket.sent = true;
+        project(rows().find(item => item.shot_uuid === current()));
+      }
+      Promise.resolve(response).then(result => {
         // A successful dispatch still needs the matching shot receipt.
         if (hmbSeedanceDispatchRejected(result)) failed();
       }, failed);
@@ -5793,8 +5985,15 @@ function hmbGeneratorRows(container, select, selectShot) {
     selectShot();
   };
   mode.addEventListener("change", changeMode);
-  head.addEventListener("click", click);
-  tail.addEventListener("click", click);
+  const isolate = event => {
+    if (event.button === 0 && event.target?.closest?.(".hmb-generator-row button")) event.stopPropagation();
+  };
+  for (const group of [head,tail]) {
+    group.addEventListener("click", click);
+    group.addEventListener("pointerdown", isolate);
+    group.addEventListener("mousedown", isolate);
+    group.addEventListener("dblclick", isolate);
+  }
   // Header ACK and native field replacement are separate SDK updates.
   // Keep the last committed split until the proper output row is mounted.
   // Ignore hidden measuring copies, folded forms and older SDK payloads.
@@ -5863,8 +6062,12 @@ function hmbGeneratorRows(container, select, selectShot) {
       disposed = true;
       reset();
       mode.removeEventListener("change", changeMode);
-      head.removeEventListener("click", click);
-      tail.removeEventListener("click", click);
+      for (const group of [head,tail]) {
+        group.removeEventListener("click", click);
+        group.removeEventListener("pointerdown", isolate);
+        group.removeEventListener("mousedown", isolate);
+        group.removeEventListener("dblclick", isolate);
+      }
       releaseStack();
       items.clear();
     },

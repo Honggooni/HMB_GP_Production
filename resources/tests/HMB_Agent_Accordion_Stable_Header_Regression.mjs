@@ -147,6 +147,7 @@ try{
   const query=host.querySelector;
   host.querySelector=function(selector){if(selector.includes('.hmb-agent-dashboard:not('))queries++;return query.call(this,selector);};
   click(4);
+  if (top.style.order) throw Error('Shot selection changed the integrated header order');
   const pending=inspect(4),searches=queries;
   current=4;
   controls.forEach((handle,i)=>{const next=props(i+1);if(i===3)next.value.request_id=request.action.request_id;handle.update(next);});
@@ -266,7 +267,8 @@ try{
   const position=()=>tabs[current-1].after(form[0],context,...groups,form[1]);
   stack.append(...tabs);position();native.forEach((el,i)=>{el.value=text(2,i);});
   const props=n=>({value:{...rowValue(n),selected:current===n,expanded:current===n,request_id:'',
-    display_page:{prompt:text(n,0),output:text(n,1),additional_context:'unchanged'}},
+    display_page:{prompt:text(n,0),output:text(n,1),
+     additional_context:publication==='other-context'&&n===3?'Shot 03 only':'unchanged'}},
     onChange:next=>{request=next;},onLiveChange:()=>liveCalls++});
   const initial=n=>{
    const p=props(n);
@@ -298,6 +300,24 @@ try{
    const below=n=>form[0].getBoundingClientRect().top===tabs[n-1].getBoundingClientRect().bottom;
    const clean=()=>[...stack.children].every(el=>!el.style.order);
    const pending=inspect();
+   if (publication==='during-restore'||publication==='other-context') {
+    controls[2].update(props(3));
+    await frame();sample();
+    const early=inspect(),locked=tabs[2].querySelector('.agent-shot-run').disabled;
+    const p=props(3);p.value.selected=p.value.expanded=true;p.value.request_id=request.action.request_id;
+    current=3;position();controls[2].update(p);
+    let contextCheck={};
+    if(publication==='other-context'){
+     await frame();sample();
+     contextCheck={beforeNative:inspect(),held:below(2)&&context.querySelector('input').value==='unchanged'};
+     context.querySelector('input').value=p.value.display_page.additional_context;
+    }
+    native.forEach((el,i)=>{el.value=text(3,i);});
+    for(let i=0;i<3;i++){await frame();sample();}
+    const committed=inspect(),restored=below(3)&&clean();
+    controls.forEach(h=>h.cleanup());host.remove();
+    return {early,locked,...contextCheck,committed,restored,liveCalls,moves};
+   }
    const replyFirst=publication==='ack-first',hasPage=publication!=='missing';
    current=3;if(!replyFirst)position();await frame();sample();
    const held=below(2)&&!clean(),beforeReply=inspect();
@@ -365,6 +385,13 @@ try{
  }
  receipt.cases.push('Fractional bounds, delayed native result, direct editing, changed SDK output and timeout all release the prepared pair safely.');
  receipt.cases.push('Desktop fields show Shot 03 together through early ACK and stale Shot 02 output, then release on commit or rejection without changing SDK values.');
+ assert.deepEqual(await page.evaluate(checkNativePair,'during-restore'),
+  {early:expectedPair(3,1),locked:true,committed:expectedPair(3,0),restored:true,liveCalls:0,moves:[0,42]});
+ receipt.cases.push('Restored text arriving before selection ACK paints once and leaves execution locked.');
+ assert.deepEqual(await page.evaluate(checkNativePair,'other-context'),
+  {early:expectedPair(2,0),locked:true,beforeNative:expectedPair(2,0),held:true,
+   committed:expectedPair(3,0),restored:true,liveCalls:0,moves:[0,42]});
+ receipt.cases.push('Late restore with different additional context holds the old shot together until the native page commits.');
  for(const publication of ['reply','missing','ack-first']){
   const restored=await page.evaluate(checkNativePair,publication);
   assert.deepEqual(restored,{pending:expectedPair(2,0),held:true,beforeReply:expectedPair(2,0),

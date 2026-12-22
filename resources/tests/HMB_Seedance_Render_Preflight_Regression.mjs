@@ -556,6 +556,127 @@ try {
   });
   assert.deepEqual(routeHold,[["switching",41,351,148,"",556,556],["open",34,216,232,"Kling 4.0",698,698],["open",34,216,232,"",698,698],3,"Kling 4.0","",41,0]);
   receipt.cases.push("Rapid model switches preserve gallery placement through a transient empty output and late model label");
+  const projectedLayout=await page.evaluate(()=>{
+    const form=document.createElement("div");
+    form.innerHTML=`<div data-stack-row style="height:41px"><div data-parameter-name="mode"></div></div>
+      <div class="flex-shrink-0"><div data-stack-row style="height:351px"><div class="-ml-1">
+        <div data-parameter-name="resolution"></div><div data-parameter-name="generate_audio"></div>
+      </div></div></div>
+      <div data-stack-row style="height:41px"><div data-parameter-name="output_file"></div></div>
+      <div data-stack-row style="height:556px"><div data-parameter-name="HMB_SEEDANCE_GALLERY"><div class="widget-container"></div></div></div>`;
+    const nodes=[...form.children],[mode,settings,file,player]=nodes;
+    for(const el of nodes)stack.insertBefore(el,stack.querySelector("[data-testid=node-body-scroll]"));
+    const value=snapshot(2,1);
+    for (const row of value.shot_manager.rows)
+      row.display_page={model_id:row.number===1?"Kling 4.0":"Seedance 2.5",mode:"Normal",
+        resolution:"1080p",duration:4,ratio:"16:9",kling_dynamic_range:"sdr",generate_audio:false,
+        return_last_frame:false,output_format:"mov",local_video_upload_service:"Volcengine TOS"};
+    const mounted=widget.default(host,{value,onChange(){},onLiveChange(){}});
+    const read=()=>[mode.offsetHeight,settings.offsetHeight,player.offsetHeight,
+      getComputedStyle(settings.querySelector('[data-parameter-name="generate_audio"]')).visibility];
+    try {
+      pick(1);
+      const kling=read();
+      pick(4);
+      return [kling,read()];
+    } finally {
+      mounted.cleanup();
+      for(const el of nodes)el.remove();
+    }
+  });
+  assert.deepEqual(projectedLayout,[[34,216,698,"hidden"],[41,351,556,"visible"]]);
+  receipt.cases.push("Reserve the model-specific settings and gallery together on the first and queued selections");
+  receipt.projection = await page.evaluate(async () => {
+    const commands=[], edits=[], leaked=[];
+    const native=document.createElement("section");
+    native.innerHTML='<div data-stack-row><div data-parameter-name="model_id"><button role="combobox"><div><div class="truncate">Seedance 2.5</div></div></button></div></div>'+
+      '<div data-stack-row><div data-parameter-name="mode">Draft</div></div>'+
+      '<div data-stack-row><div data-parameter-name="duration">5</div></div>';
+    const [model,mode,duration]=[...native.children];
+    for(const field of [model,mode,duration]) stack.insertBefore(field,stack.querySelector("[data-testid=node-body-scroll]"));
+    let label=model.querySelector(".truncate");
+    const visible=()=>[...[model,mode,duration].map(row=>getComputedStyle(row.firstElementChild).visibility),
+      label.parentElement.dataset.hmbConfirmedModel||label.textContent];
+    const live={}, frame=()=>new Promise(requestAnimationFrame);
+    const values=(n,revision,ack="")=>{
+      const v=snapshot(n,revision,ack);
+      for(const row of v.shot_manager.rows){
+        const i=row.number;
+        row.display_page={model_id:i===1?"Kling 4.0":"Seedance 2.5",mode:"Draft",ratio:"16:9",
+          duration:i+4,generate_audio:false,output_file:"fixture"+i+".mov",kling_output_file:"kling.mov",
+          prompt:"ignored",video_url:"ignored",HMB_SEEDANCE_RECOVERY:{ignored:true}};
+      }
+      return v;
+    };
+    const opts=value=>({value,onChange(command){
+      for(const key in live) delete live[key];
+      commands.push(command);
+    },onLiveChange(page){
+      edits.push(Object.keys(page));
+      for(const [key,value] of Object.entries(page)) {
+        if(value===undefined) delete live[key]; else live[key]=value;
+      }
+    }});
+    const guard=event=>leaked.push(event.type);
+    const events=["pointerdown","mousedown","click","dblclick"];
+    const inspect=()=>[active()[0],host.offsetHeight,!!stack.hasAttribute("data-hmb-hold-settings"),
+      live.model_id||"",live.duration,live.output_file||live.kling_output_file||"",
+      stack.dataset.hmbGeneratorStack,!!row(2).querySelector("[data-generator-run]").disabled];
+    const mounted=widget.default(host,opts(values(2,1)));
+    for(const name of events) stack.addEventListener(name,guard);
+    try {
+      const tab=row(1).querySelector("[data-generator-select]");
+      for(const name of events) tab.dispatchEvent(new MouseEvent(name,{bubbles:true,button:0}));
+      const first=inspect();
+      const kling=visible();
+      model.firstElementChild.replaceChildren(model.querySelector("button").cloneNode(true));
+      label=model.querySelector(".truncate");
+      label.parentElement.removeAttribute("data-hmb-confirmed-model");
+      await frame();
+      const remounted=visible();
+      row(3).querySelector("[data-generator-run]").click();
+      inputElement.focus();
+      const blocked=document.activeElement!==inputElement;
+      pick(4);
+      const queued=inspect();
+      const seedance=visible();
+      mounted.update(opts(values(1,2,commands[0].request_id)));
+      const intermediate=inspect();
+      await frame();
+      const final=values(4,3,commands[1].request_id);
+      mounted.update(opts(final));
+      const ack=inspect();
+      pick(3);
+      const rejected=values(4,3,commands[2].request_id);
+      rejected.shot_manager.error="Fixture declined";
+      mounted.update(opts(rejected));
+      const rollback=inspect();
+      pick(5);
+      const newer=values(4,4);
+      newer.shot_catalog.generation++;
+      mounted.update(opts(newer));
+      const invalidated=inspect();
+      const protectedKeys=["prompt","video_url","HMB_SEEDANCE_RECOVERY"];
+      return {first,kling,remounted,seedance,queued,intermediate,ack,rollback,invalidated,blocked,leaked,
+        cleared:Object.keys(live).length===0 && !stack.hasAttribute("data-hmb-project"),
+        inputsOnly:edits.every(keys=>keys.every(k=>!protectedKeys.includes(k))),
+        opens:commands.map(c=>[c.action,ids.indexOf(c.shot_uuid)-1,"display_page" in c||"shot_manager" in c])};
+    } finally {
+      for(const name of events) stack.removeEventListener(name,guard);
+      mounted.cleanup();
+      for(const field of [model,mode,duration]) field.remove();
+    }
+  });
+  const projected=[4,232,false,"Seedance 2.5",8,"fixture4.mov","switching",true];
+  const committed=[4,232,false,"",undefined,"","open",false];
+  assert.deepEqual(receipt.projection,{
+    first:[1,106,false,"Kling 4.0",5,"kling.mov","switching",true],queued:projected,intermediate:projected,
+    kling:["visible","hidden","visible","Kling 4.0"],remounted:["visible","hidden","visible","Kling 4.0"],
+    seedance:["visible","visible","visible","Seedance 2.5"],
+    ack:committed,rollback:committed,invalidated:committed,blocked:true,leaked:[],cleared:true,inputsOnly:true,
+    opens:[1,4,3,5].map(i=>["open",i,false]),
+  });
+  receipt.cases.push("Prepared native inputs and placement follow the last click before ACK, lock editing, reject stale fields and roll back safely");
   const resets=await page.evaluate(async()=>{
     const commands=[], value=snapshot(2,1);
     value.model_change_confirmation={token:"test-2-6-switch",from_model:"Seedance 2.5",to_model:"Seedance 2.6"};

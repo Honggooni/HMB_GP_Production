@@ -13363,38 +13363,13 @@ class HMBPromptLibrary(DataNode):
             seen.add(id(target))
             yield target
 
-    def _hmb_fill_restored_agent_pages(self):
-        """Complete already-bound rows after the first full Prompt publication."""
+    def _hmb_fill_restored_agent_pages(self, added=None):
+        """Complete already-bound rows when public pages first become available."""
         from _hmb_shot_routing import _shot_edit_workflow
         with _shot_edit_workflow(self):
             for target in self._hmb_connected_shot_agents():
                 try:
-                    if (getattr(target, "lock", False) or getattr(target, "_hmb_node_deleted", False)
-                            or not target._hmb_shot_manager_enabled()):
-                        continue
-                    selected = target._hmb_shot_channel_subscription()
-                    channel = selected.get("channel_uuid")
-                    catalog = target._hmb_shot_catalog_snapshot
-                    if not (selected.get("enabled") and channel and channel == catalog.get("channel_uuid")):
-                        continue
-                    for item in catalog.get("shots", ()):
-                        shot = item["shot_uuid"]
-                        if f"{channel}/{shot}" not in self._hmb_prompt_shot_views:
-                            continue
-                        row = target._native_parameter_value(f"HMB_AGENT_SHOT_ROW_{item['number']}", {})
-                        identity = row.get("shot", {})
-                        if (row.get("routing_pending") or row.get("display_page") is not None
-                                or identity.get("channel_uuid") != channel or identity.get("shot_uuid") != shot):
-                            continue
-                        page = self._hmb_prompt_shot_view(channel_uuid=channel, shot_uuid=shot)
-                        if (page.get("subscription") != {"channel_uuid": channel, "shot_uuid": shot}
-                                or not isinstance(page.get("visible_prompt"), str)):
-                            continue
-                        # The one layout pass only publishes changed rows. Do
-                        # not replay SHOT_PROMPT_IN, change selection or run.
-                        if target._hmb_prompt_display_owner() is self:
-                            target._hmb_request_editor_layout()
-                        break
+                    target._hmb_fill_missing_display_pages(self, added=added)
                 except Exception:
                     # A receiver can disappear during graph restoration.
                     continue
@@ -15491,6 +15466,7 @@ class HMBPromptLibrary(DataNode):
     def _publish_compiled_prompt_state(self, state, prompt, machine_prompt, fingerprint, *, publish_shot_media, media_edit=False):
         # Finish preparing display pages before content publication can wake an
         # Agent. Page-only writes never enter this synchronization method.
+        previous_pages = set(self._hmb_prompt_shot_views) if state.get("multi_shot_enabled") else None
         active_view_changed = self._hmb_remember_prompt_shot_view(state, prompt)
         changed_prompt_views = self._hmb_prepare_prompt_shot_views(media_edit=media_edit)
         if active_view_changed:
@@ -15582,13 +15558,15 @@ class HMBPromptLibrary(DataNode):
                 prompt,
                 stage_output=False,
             )
-        # Initial setup clears both outputs. Unlike a later same-fingerprint
-        # refresh, this branch only delivered the shared native prompt. Agent
-        # rows published before the prepared views need a presentation pass.
-        if (cached_output is None and state.get("multi_shot_enabled")
-                and self._hmb_prompt_shot_views and not self._hmb_node_deleted):
+        # A saved graph can publish its active output before sibling sources
+        # arrive. A later full publication also needs to fill newly available
+        # rows. Ordinary text changes reuse the same keys and do no extra walk.
+        if previous_pages is not None and self._hmb_prompt_shot_views and not self._hmb_node_deleted:
+            added = self._hmb_prompt_shot_views.keys() - previous_pages
+            if cached_output is not None and not added:
+                return state
             try:
-                self._hmb_fill_restored_agent_pages()
+                self._hmb_fill_restored_agent_pages(None if cached_output is None else added)
             except Exception as exc:
                 # A closed workflow must not turn completed output into a retry.
                 _diagnostic_exception("Restored Agent page refresh failed", exc)

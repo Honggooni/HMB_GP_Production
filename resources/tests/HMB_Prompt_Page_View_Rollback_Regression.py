@@ -43,6 +43,26 @@ def fixture():
 
 
 class PromptPageViewRollback(unittest.TestCase):
+    def test_later_full_publication_only_checks_agents_when_a_page_becomes_available(self):
+        node, state = fixture()
+        node._hmb_last_prompt_output = "Previously restored active prompt"
+        node._hmb_last_machine_prompt_output = "Existing private prompt"
+        node._hmb_prompt_shot_views = {}
+        node._hmb_remember_prompt_shot_view(state, "Previously restored active prompt")
+        sibling = dict(state, shot=ROWS[1])
+        key = prompt._prompt_document_key(ROWS[1])
+
+        def prepare(**_):
+            return {key} if node._hmb_remember_prompt_shot_view(sibling, "Ready sibling") else set()
+
+        with (mock.patch.object(node, "_hmb_prepare_prompt_shot_views", side_effect=prepare),
+              mock.patch.object(node, "_hmb_fill_restored_agent_pages") as fill,
+              mock.patch.object(prompt, "_stage_and_notify_prompt_output")):
+            for index in range(6):
+                node._publish_compiled_prompt_state(state, f"Active edit {index}", "Private",
+                    f"full-{index}", publish_shot_media=False)
+        fill.assert_called_once_with({key})
+
     def test_initial_full_publish_fills_only_bound_missing_agent_pages_before_first_click(self):
         from HMB_Agent_Page_View_Cache_Regression import view_fixture, module
         node, state = fixture()

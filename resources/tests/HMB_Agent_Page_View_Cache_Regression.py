@@ -123,6 +123,59 @@ class AgentPageViewCache(unittest.TestCase):
         self.assertEqual(writes, [])
         source._hmb_prompt_shot_document.assert_not_called()
 
+    def test_first_display_batch_prioritizes_unopened_shots_without_reordering_nodes(self):
+        node, owner, _, rows, _, publications, setter = view_fixture()
+        node._hmb_prompt_display_owner = lambda: owner
+        order = list(node.root_ui_element.children)
+        with patch.object(module._BaseAgent, "set_parameter_value", setter):
+            node._hmb_layout_shot_editor()
+            self.assertEqual(publications, [row.name for row in rows[1:] + rows[:1]])
+            publications.clear()
+            node._hmb_layout_shot_editor()
+            self.assertEqual(publications, [])
+        self.assertEqual(node.root_ui_element.children, order)
+
+    def test_initial_edge_publishes_ready_siblings_even_if_active_prompt_is_pending(self):
+        node, source, _, rows, writes, publications, setter = view_fixture()
+        node._hmb_prompt_display_owner = lambda: source
+        source._hmb_prompt_shot_views = {}
+        source._hmb_prompt_shot_view.side_effect = lambda **identity: source._hmb_prompt_shot_views.get(
+            identity["channel_uuid"] + "/" + identity["shot_uuid"])
+        node._hmb_shot_slots["channel\x1fshot-2"] = {
+            "values": {"prompt": "private", "additional_context": "saved context"},
+            "outputs": {"output": "saved result"}}
+        saved_slots = copy.deepcopy(node._hmb_shot_slots)
+        saved_prompt = node.parameter_values["prompt"]
+        with patch.object(module._BaseAgent, "set_parameter_value", setter), \
+                patch.object(module._BaseAgent, "after_value_set", lambda *args: None):
+            node._hmb_layout_shot_editor()
+            writes.clear()
+            publications.clear()
+            node.reorder_elements.reset_mock()
+            for n in (2, 3, 4):
+                source._hmb_prompt_shot_views[f"channel/shot-{n}"] = {
+                    "subscription": {"channel_uuid": "channel", "shot_uuid": f"shot-{n}"},
+                    "visible_prompt": f"ready {n}"}
+            source._hmb_prompt_shot_views["channel/shot-4"]["subscription"]["shot_uuid"] = "stale"
+            with patch.object(node, "lock", True, create=True):
+                self.assertFalse(node._hmb_hydrate_shot_prompt_from_source(source))
+            self.assertEqual(writes, [])
+            with patch.object(node, "_hmb_request_editor_layout", wraps=node._hmb_request_editor_layout) as refresh:
+                for _ in range(3):
+                    self.assertFalse(node._hmb_hydrate_shot_prompt_from_source(source))
+                refresh.assert_called_once_with()
+        self.assertEqual(writes, [rows[1].name, rows[2].name])
+        self.assertEqual(publications, writes)
+        self.assertEqual(node.parameter_values[rows[1].name]["display_page"],
+            {"prompt": "ready 2", "additional_context": "saved context", "output": "saved result"})
+        self.assertNotIn("display_page", node.parameter_values[rows[3].name])
+        self.assertTrue(node.parameter_values[rows[0].name]["selected"])
+        self.assertEqual(node.parameter_values["prompt"], saved_prompt)
+        self.assertEqual(node._hmb_shot_slots, saved_slots)
+        node.reorder_elements.assert_not_called()
+        node._hmb_switch_native_slot.assert_not_called()
+        source._hmb_prompt_shot_document.assert_not_called()
+
     def test_view_is_not_an_execution_authority(self):
         node, source, *_ = view_fixture()
         owner = object()

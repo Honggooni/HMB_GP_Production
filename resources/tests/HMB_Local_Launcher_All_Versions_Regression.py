@@ -340,7 +340,8 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
               mock.patch("builtins.print") as notice):
             def verify():
                 launcher.verify_running_hmb_library(self.library, os.environ, started_at=started,
-                                                    desktop=mock.Mock(), current=self.current, token="local-test")
+                                                    desktop=mock.Mock(**{"poll.return_value": None}),
+                                                    current=self.current, token="local-test")
             verify()
             query.assert_not_called()
             self.assertIn("Node list not verified", notice.call_args.args[0])
@@ -349,6 +350,29 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             query.assert_called_once()
             self.assertEqual("local-test", query.call_args.kwargs["token"])
             self.assertNotIn("local-test", str(notice.call_args_list))
+
+    def test_quit_during_launch_cannot_attach_to_the_next_desktop(self):
+        _, started, _ = self.session_fixture()
+        desktop = mock.Mock()
+        with (mock.patch.object(launcher.socket, "create_connection", side_effect=ConnectionRefusedError) as connect,
+              mock.patch.object(launcher, "sleep"),
+              mock.patch.object(launcher, "_query_running_hmb_library") as query,
+              mock.patch.object(launcher, "_session_registration_ready") as log):
+            def verify():
+                launcher.verify_running_hmb_library(self.library, os.environ, started_at=started, desktop=desktop)
+            desktop.poll.side_effect = [None, 0]
+            with self.assertRaises(launcher._DesktopClosedDuringStartup):
+                verify()
+            connect.assert_called_once()
+            desktop.poll.side_effect = [9]
+            with self.assertRaisesRegex(launcher.LibraryRegistrationError, "종료 코드 9"):
+                verify()
+            desktop.poll.side_effect = [None, 0]
+            connect.side_effect = None
+            with self.assertRaises(launcher._DesktopClosedDuringStartup):
+                verify()
+            log.assert_not_called()
+            query.assert_not_called()
 
     def test_local_mcp_includes_bearer_on_every_call(self):
         response = mock.MagicMock()

@@ -234,11 +234,12 @@ def _merged_history(current, incoming):
     return merged
 
 
-def _project(node, values, runtime=None):
+def _project(node, values, runtime=None, *, previous=None):
     """Project an already authored page without invoking model-reset callbacks."""
     # Only settings are compared for native UI updates. Keep record hydration
     # out of this second pass over the page that was just captured.
-    previous = {name: node.get_parameter_value(name) for name in values if name in SETTINGS}
+    if previous is None:
+        previous = {name: node.get_parameter_value(name) for name in values if name in SETTINGS}
     node.parameter_values.update(values)
     _restore_runtime(node, runtime or (deepcopy(node._hmb_row_initial_runtime), {}))
     if runtime is None:
@@ -246,8 +247,8 @@ def _project(node, values, runtime=None):
     node.parameter_output_values["HMB_GENERATED_VIDEO_SOURCE"] = deepcopy(values.get("HMB_GENERATED_VIDEO_SOURCE") or {})
     node.parameter_output_values["draft_job_id"] = values.get("draft_job_id", "")
     if node._runtime_node_is_live(require_registered=True):
-        for name, old in previous.items():
-            if old != values[name]:
+        for name in SETTINGS:
+            if name in values and previous.get(name) != values[name]:
                 routing.publish_source_widget_view(node, name, values[name])
 
 
@@ -264,7 +265,7 @@ def change_page(node, target):
     node._hmb_row_runtime[source] = _runtime(node)
     previous = source if source != ONLY else state(node).get("last", "")
     persist(node, pages=pages, last=dest if dest != ONLY else previous, expanded=True)
-    _project(node, values, node._hmb_row_runtime.pop(dest, None))
+    _project(node, values, node._hmb_row_runtime.pop(dest, None), previous=pages[source])
     node._hmb_row_changed = True
 
 
@@ -334,6 +335,79 @@ def layout(node, parameter, count):
             **size, "height": max(1, size["height"] - prior) + delta}}
 
 
+_DISPLAY_FIELDS = (
+    "model_id", "mode", "task", "resolution", "ratio", "duration", "generate_audio",
+    "return_last_frame", "local_video_upload_service", "output_format", "kling_audio_source",
+    "kling_dynamic_range",
+)
+
+
+def _display_page(node, record, number):
+    """A small, read-only equivalent of the visible fields of read_page.
+
+    Do not hydrate an unopened page, mint a journal, read media or borrow a
+    missing value from the current editor. Only the filename is shown.
+    """
+    defaults = node._hmb_row_defaults
+    page = {}
+    for name in _DISPLAY_FIELDS:
+        value = record.get(name, defaults.get(name))
+        if type(value) in (bool, int) or (isinstance(value, str) and len(value) <= 64 and value.isprintable()):
+            page[name] = value
+    if page.get("model_id") == "Kling 4.0":
+        output = "kling_output_file"
+        filename = record.get(output, f"kling_omni_video_shot_{number:02d}.mov")
+    elif page.get("model_id") in ("Seedance 2.5", "Seedance 2.6"):
+        output = "output_file"
+        filename = node._managed_shot_filename(
+            output, record.get(output, defaults.get(output)), page.get("output_format"), number)
+    else:
+        return {}
+    if (isinstance(filename, str) and filename.isprintable() and len(filename) <= 4096
+            and not re.search(r"://|[?#]|^(?:data|blob):", filename, re.I)):
+        basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if basename and len(basename) <= 255:
+            page[output] = basename
+    return page
+
+
+def _display_row(node, pages, target, current, gallery):
+    from _hmb_client_review_media import _card_ids, _gallery_scope
+
+    # A replacement shot can reuse the channel, slot and gallery runtime.
+    # Identify it even if the native gallery has not finished rebinding.
+    scope = _gallery_scope(target)
+    if not scope:
+        return {}
+    k = key(target)
+    run = node._hmb_row_runs.get(k)
+    if run is not None:
+        if getattr(run, "_hmb_run_key", None) != k:
+            return {}
+        record = run.parameter_values
+    elif k == current:
+        record = node.parameter_values
+    elif k in pages:
+        record = pages[k]
+        if not isinstance(record, dict) or not isinstance(record.get(OWNER), str) or not record[OWNER]:
+            return {}
+    else:
+        record = {}
+    result = {"display_page": _display_page(node, record, target["shot_number"]), "gallery_scope": scope}
+    if gallery is not None:
+        result.update(gallery_channel=gallery.channel, gallery_runtime_id=gallery.runtime)
+        # An ID can confirm a card the widget already holds. Never copy URLs,
+        # pending/private cards or an unrelated page's unscoped history.
+        history = record.get(HISTORY)
+        if (run is None and isinstance(history, dict) and history.get("version") == 1
+                and history.get("scope") == scope and not history.get("pending_ids")):
+            ids = _card_ids(history.get("ids"))
+            if (ids and ids[0] == history["ids"][0] and ids[0] not in _card_ids(history.get("removed"))
+                    and (k != current or ids[0] in gallery.items)):
+                result["gallery_latest_id"] = ids[0]
+    return result
+
+
 def view(node, catalog, fields):
     selected = node._hmb_seedance_requested_shot_identity()
     channel = (catalog or {}).get("channel_uuid", "")
@@ -342,14 +416,23 @@ def view(node, catalog, fields):
     locks = {key(i) for i in fields.get("shot_edit_locks", [])}
     rows = []
     if fields.get("execution_mode") == "shot" and channel == selected.get("channel_uuid"):
+        from _hmb_client_review_media import _gallery_scope
+
+        current = key(selected)
+        bound = current != ONLY and current == key(fields.get("shot", {}))
+        gallery = getattr(node, "_hmb_video_gallery", None)
+        if gallery is not None and (not gallery.scope or gallery.scope != _gallery_scope(selected)):
+            gallery = None
         for shot in sorted(catalog["shots"], key=lambda item: item["number"]):
-            k = key(identity(catalog, shot))
+            target = identity(catalog, shot)
+            k = key(target)
             running = k in node._hmb_row_runs
             check = node._hmb_row_checks.get(k, {})
             rows.append({"shot_uuid": shot["shot_uuid"], "number": shot["number"], "name": shot["name"],
                          "running": running, "locked": running or k in locks,
                          "status": "running" if running else check.get("status", ""),
-                         "detail": check.get("detail", "")})
+                         "detail": check.get("detail", ""),
+                         **(_display_row(node, saved["pages"], target, current, gallery) if bound else {})})
     value = {"rows": rows, "last_shot_uuid": last.split(":")[-1] if last.startswith(channel + ":") else "",
              # The selected page stays mounted, even for older folded saves.
              "expanded": True,

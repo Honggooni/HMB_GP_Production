@@ -1003,6 +1003,7 @@ class LocalVideoGallery:
     def value(self, *, default=False):
         return {"schema": "hmb-seedance-gallery-v1", "revision": self.revision,
                 "slot": self.slot, "channel": self.channel,
+                "scope": "" if default else self.scope,
                 "runtime_id": "" if default else self.runtime, "items": list(self.items.values()),
                 "latest_id": self.latest_id if not default and self.latest_id in self.items else "",
                 "shots": [] if default else [shot.value() for shot in self._shots.values()],

@@ -59,6 +59,20 @@ class LibraryRegistrationError(ValueError):
     """The verified HMB library could not be registered or confirmed by the engine."""
 
 
+class _DesktopClosedDuringStartup(Exception):
+    """The monitored Desktop quit normally before registration could be checked."""
+
+
+def _check_startup_process(desktop):
+    if desktop is None:
+        return
+    code = desktop.poll()
+    if code == 0:
+        raise _DesktopClosedDuringStartup
+    if code is not None:
+        raise LibraryRegistrationError(f"HMB 등록 확인 중 Griptape Desktop이 비정상 종료됐습니다 (종료 코드 {code}).")
+
+
 def desktop_version(current):
     try:
         raw = (current / "sq.version").read_bytes()
@@ -637,6 +651,8 @@ def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None
     log = None
     log_reason = "MCP access denied."
     while (remaining := deadline - monotonic()) > 0:
+        # Never wait for a later launch to take over this process's port or log.
+        _check_startup_process(desktop)
         if log is not None:
             try:
                 if _session_registration_ready(log, manifest, installed["metadata"]["library_version"], started_at):
@@ -684,6 +700,7 @@ def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None
             print(f"Verified running HMB library registration ({len(nodes)} node types).")
             return
         sleep(min(2, max(0, deadline - monotonic())))
+    _check_startup_process(desktop)
     if last_registration_error is not None:
         raise last_registration_error
     raise LibraryRegistrationError("Griptape 로컬 엔진에서 HMB 등록을 아직 확인하지 못했습니다. Engine 상태와 Libraries 목록을 확인하세요.")
@@ -739,7 +756,10 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
     except (OSError, ValueError, RuntimeError) as error:
         raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
     if editor_dist is not None or local_updates:
-        verify_running_hmb_library(library, env, started_at=started_at, **auth)
+        try:
+            verify_running_hmb_library(library, env, started_at=started_at, **auth)
+        except _DesktopClosedDuringStartup:
+            print("HMB registration check cancelled. Desktop was closed during startup.")
     return 0
 
 
