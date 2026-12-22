@@ -15,7 +15,7 @@ const types = ["HMBFinishLookLibrary", "HMBSeedanceGeneration", "HMBImageGenerat
 const roots = [".hmb-finish-look", ".hmb-seedance-shot", ".hmb-image-generation-header"];
 const brands = [".hmb-finish-look__heading", ".hmb-seedance-shot__title", ".hmb-image-generation-header__title"];
 const sources = files.map(file => fs.readFileSync(path.join(root, "widgets", file), "utf8"));
-const out = path.join(root, "reports/generation-finish-native-header-20261023");
+const out = process.env.HMB_TEST_REPORT_DIR || path.join(root, "reports/generation-finish-native-header-20261023");
 fs.mkdirSync(out, { recursive: true });
 const report = { schema: "hmb-generation-finish-native-header-widget/v1", passed: false, checks: 0, cases: [],
   scope: "Actual widget code in isolated Chrome with synthetic portal probes; no live Griptape claim",

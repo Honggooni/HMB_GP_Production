@@ -393,10 +393,10 @@ async def _send(engine: Any, request: Any, expected: Any) -> Any:
     return result
 
 
-def _structural_request(engine: Any, flow: Any, request: Any, expected: Any) -> Any:
+def _structural_request(engine: Any, flow: Any, request: Any, expected: Any, *, broadcast_result: bool = True) -> Any:
     """Scope one synchronous SDK operation without yielding caller context."""
     _require(_registered_flow(engine, flow.name) is flow, "Migration structure flow changed")
-    request.broadcast_result = True
+    request.broadcast_result = broadcast_result
     with engine.context_manager.flow(flow=flow):
         result = engine.handle_request(request)
     _require(not inspect.isawaitable(result), "SDK structure operation returned an awaitable")
@@ -420,6 +420,227 @@ def _capture_editors(flow: Any) -> tuple[dict[str, list[Any]], dict[str, dict[st
         _encoded(exports[node.name])  # Reject values which a durable backup would omit.
         groups[kind].append(node)
     return groups, exports
+
+
+def _legacy_generator_bindings(flow: Any) -> list[tuple[Any, dict[str, Any]]]:
+    """Find pre-row Bindings in saved insertion order, never by label/number.
+
+    Generators are *not* editor contractions. They keep their own ports, node
+    identity and independent Only controls, including all existing wires.
+    """
+    generators = [node for node in flow.nodes.values() if node.metadata.get("library") == _LIBRARY
+                  and node.metadata.get("node_type") == "HMBSeedanceGeneration"]
+    if len(generators) < 2:
+        return []
+    import _hmb_generator_rows as rows
+    from _hmb_connection_management import is_detached, target_has_suspended_role
+
+    bindings = []
+    for node in generators:
+        if is_detached(node) or not hasattr(node, "_hmb_row_defaults"):
+            continue
+        intent = node._hmb_seedance_mode_intent()
+        if intent.get("mode") in {"only", "invalid"}:
+            continue
+        identity = node._hmb_seedance_requested_shot_identity()
+        if rows.key(identity) == rows.ONLY:
+            continue
+        # An authored row store already represents a user choice, including a
+        # manager switched back from Only. Never harvest these rows on reload.
+        if node.parameter_values.get(rows.STORE) or target_has_suspended_role(node):
+            return []
+        bindings.append((node, identity))
+    if len(bindings) < 2:
+        return []
+    channels = {identity["channel_uuid"] for _, identity in bindings}
+    _require(len(channels) == 1, "Generators from different Shot channels cannot be combined")
+    catalogs = []
+    for node in flow.nodes.values():
+        if node.metadata.get("library") == _LIBRARY and node.metadata.get("node_type") == "HMBImageAssetLibrary":
+            catalog = node._hmb_shot_routing_catalog()
+            if isinstance(catalog, dict) and catalog.get("channel_uuid") in channels:
+                catalogs.append(catalog)
+    if not catalogs:
+        return []  # A temporarily missing publisher must not change saved ownership.
+    _require(len(catalogs) == 1, "Several publishers claim the Generator channel")
+    catalog = bindings[0][0]._validate_shot_catalog_snapshot(catalogs[0])
+    seen = set()
+    for node, identity in bindings:
+        shot = rows.key(identity)
+        # A pending mode can outlive its catalog, but it must never relabel
+        # native settings still carrying another complete UUID pair.
+        _require(shot not in seen and rows.key(node._retained_shot_identity()) in {shot, rows.ONLY},
+                 "Two Generator records conflict for the same Shot")
+        seen.add(shot)
+        _require(node._hmb_seedance_catalog_shot(catalog, identity["channel_uuid"], identity["shot_uuid"]),
+                 "A saved Generator Shot is missing from its publisher")
+        _require(not getattr(node, "_hmb_node_deleted", False) and getattr(node, "parent_group", None) is None
+                 and not node._render_edit_operation_active() and not node._hmb_row_runs,
+                 "An active or grouped Generator cannot transfer its Shot")
+        _require(not node.get_parameter_value("HMB_MY_BOX_CHECKPOINT"),
+                 "Private Generator work cannot move into shared Shot rows")
+    return bindings
+
+
+def _transfer_generator_claims(source: Any, target: Any, values: dict[str, Any]) -> None:
+    """Keep inactive receipts owned by their editor, including during rollback."""
+    import _hmb_generator_rows as rows
+
+    module = sys.modules[type(source).__module__]
+    for guard, owners, identifier in (
+            (module._DRAFT_OWNERS_GUARD, module._DRAFT_OWNERS, values[rows.OWNER]),
+            (module._RECOVERY_JOURNAL_OWNERS_GUARD, module._RECOVERY_JOURNAL_OWNERS,
+             values[rows.RECOVERY].get("journal_id"))):
+        if not identifier:
+            continue
+        with guard:
+            if owners.get(identifier) is source:
+                owners[identifier] = target
+
+
+def _stage_only_prompt(node: Any, identity: dict[str, Any]) -> None:
+    """A managed prompt wire remains in place until the router releases it."""
+    module = sys.modules[type(node).__module__]
+    prompt = node.get_parameter_by_name("prompt")
+    edges = module.GriptapeNodes.FlowManager().get_connections().get_incoming_connections_to_parameter(node, prompt)
+    if len(edges) != 1 or edges[0].source_parameter.name != "output":
+        return
+    agent = edges[0].source_node
+    if _kind(agent) != "agent" or not agent._hmb_shot_manager_enabled() or _node_manual_rebind_required(agent):
+        return
+    mode = node._hmb_seedance_mode_intent()
+    stamp = node.metadata.get(module._HMB_ONLY_PROMPT_DRAFT_METADATA)
+    text = stamp.get("text") if isinstance(stamp, dict) else None
+    valid = (mode.get("mode") == "shot" and type(text) is str and type(stamp.get("revision")) is int
+             and stamp == node._hmb_only_prompt_stamp(mode, text))
+    native = node.parameter_values.get("prompt")
+    if native:
+        # A different literal may be an authored input. An Agent's open row
+        # cannot vouch for another Shot's text.
+        scope = {key: identity[key] for key in ("channel_uuid", "shot_uuid")}
+        preview = agent._hmb_agent_shot_preview(**scope)
+        if preview is None:
+            # Import can finish before the ImageAsset publishes the catalog.
+            # The slot keyed by both saved UUIDs is already materialized.
+            key = agent._hmb_slot_key(scope["channel_uuid"], scope["shot_uuid"])
+            slot = getattr(agent, "_hmb_shot_slots", {}).get(key)
+            outputs = slot.get("outputs") if isinstance(slot, dict) else None
+            if not isinstance(outputs, dict) or outputs.get("output") != native:
+                return
+        elif (not isinstance(preview, dict) or preview.get("text") != native
+                or not isinstance(preview.get("shot"), dict)
+                or any(preview["shot"].get(k) != v for k, v in scope.items())):
+            return
+    elif not valid:
+        return
+    node._hmb_pending_only_prompt = (weakref.ref(agent), mode.get("revision", 0) + 1,
+                                     native, deepcopy(stamp), text if valid else "")
+
+
+def restore_migrated_only_prompt(node: Any, source: Any, port: Any) -> None:
+    """Consume once, after removal of that exact edge and before any new authoring."""
+    pending = vars(node).pop("_hmb_pending_only_prompt", None)
+    if pending is None:
+        return
+    agent, revision, native, stamp, text = pending
+    module = sys.modules[type(node).__module__]
+    if (agent() is source and port.name == "output" and source._hmb_shot_manager_enabled()
+            and node._hmb_seedance_mode_intent() == {"mode": "only", "revision": revision}
+            and node.parameter_values.get("prompt") == native
+            and node.metadata.get(module._HMB_ONLY_PROMPT_DRAFT_METADATA) == stamp
+            and node._hmb_prompt_owner_for_mode_change() == "only"):
+        node._hmb_only_prompt_after_switch(text)
+
+
+def _import_generator_bindings(bindings: list[tuple[Any, dict[str, Any]]]) -> dict[str, Any]:
+    """Import once, inside the same durable rollback boundary as the editors."""
+    if not bindings:
+        return {}
+    import _hmb_generator_rows as rows
+
+    owner = bindings[0][0]
+    pages, runtimes = {}, {}
+    claimed = set()
+    for node, identity in bindings:
+        _require(not node._render_edit_operation_active() and not node._hmb_row_runs,
+                 "A Generator operation started during migration")
+        values = rows.capture(node)
+        checkpoint = values[rows.RECOVERY]
+        # Old SDK files sometimes saved only the native generation_id output.
+        # Resolve only this node's own checkpoint, never a newer disk journal.
+        if not checkpoint.get("task_id") and node.parameter_output_values.get("generation_id"):
+            checkpoint = values[rows.RECOVERY] = node._generation_recovery_state()
+        for field, identifier in (("draft", values[rows.OWNER]), ("journal", checkpoint.get("journal_id")),
+                                  ("task", checkpoint.get("task_id"))):
+            if identifier:
+                _require((field, identifier) not in claimed, "Duplicate Generator recovery identity: " + field)
+                claimed.add((field, identifier))
+        if node is owner:
+            if checkpoint.get("task_id") and not node.get_parameter_value(rows.RECOVERY).get("task_id"):
+                node.parameter_values[rows.RECOVERY] = checkpoint
+            continue
+        key = rows.key(identity)
+        pages[key] = values
+        runtimes[key] = deepcopy(rows._runtime(node))
+    keys = [rows.key(identity) for _, identity in bindings]
+    rows.persist(owner, pages=pages, last=keys[0], legacy_binding_keys=keys)
+    for node, identity in bindings[1:]:
+        key = rows.key(identity)
+        original = pages[key]
+        # An archive is not a selectable page. Its old job IDs cannot become
+        # executable again by switching the independent node to Binding.
+        rows.persist(node, legacy_source={"identity": deepcopy(identity), "values": deepcopy(original)})
+        owner._hmb_row_runtime[key] = runtimes[key]
+        _stage_only_prompt(node, identity)
+        node._hmb_row_migrating = True
+        try:
+            node._hmb_commit_seedance_mode()
+        finally:
+            node._hmb_row_migrating = False
+        fresh = rows.fresh(node)
+        rows._project(node, {name: fresh[name] for name in rows.RECORDS if name in fresh})
+        _transfer_generator_claims(node, owner, original)
+        node._claim_generation_recovery_journal(fresh[rows.RECOVERY])
+        _require(rows.active(node) == rows.ONLY and rows.state(node)["legacy_source"]["values"] == original
+                 and rows.values_for(owner, identity) == original
+                 and node.get_parameter_value(rows.RECOVERY) == fresh[rows.RECOVERY],
+                 "Generator Shot transfer did not verify")
+    for node, identity in bindings[1:]:
+        key = rows.key(identity)
+        owner._remember_restored_draft_picker(rows.STORE, {"version": 1, "pages": {key: pages[key]}},
+                                              previous_node=node)
+    return {"generator_rows": {"owner": owner.name, "keys": keys,
+                               "only_nodes": [node.name for node, _ in bindings[1:]]}}
+
+
+def _undo_generator_bindings(flow: Any, snapshot: dict[str, Any]) -> None:
+    """Undo in-memory ownership before the SDK restores the exact parameter maps."""
+    import _hmb_generator_rows as rows
+
+    owners = {}
+    peers = []
+    for name, saved in snapshot["nodes"].items():
+        node = flow.nodes.get(name)
+        if (node is None or saved["raw"]["metadata"].get("node_type") != "HMBSeedanceGeneration"
+                or saved["raw"]["parameter_values"].get(rows.STORE)):
+            continue
+        store = rows.state(node)
+        for key in store.get("legacy_binding_keys", []):
+            owners[key] = node
+        if store.get("legacy_source"):
+            vars(node).pop("_hmb_pending_only_prompt", None)
+            peers.append((node, store["legacy_source"]))
+    for node, archive in peers:
+        key = rows.key(archive["identity"])
+        owner = owners.get(key)
+        if owner is not None:
+            runtime = owner._hmb_row_runtime.pop(key, None)
+            if runtime is not None:
+                rows._restore_runtime(node, runtime)
+            for job in owner._saved_row_draft_jobs({"version": 1, "pages": {key: archive["values"]}}):
+                getattr(owner, "_hmb_restored_draft_pickers", {}).pop(job, None)
+            _transfer_generator_claims(owner, node, archive["values"])
+        node._claim_generation_recovery_journal(archive["values"][rows.RECOVERY])
 
 
 def _subscription(node: Any, export: dict[str, Any]) -> dict[str, Any]:
@@ -669,12 +890,16 @@ def _planned_edges(engine: Any, flow: Any, mapping: dict[str, str],
 async def _snapshot(engine: Any, flow: Any, exports: dict[str, Any]) -> dict[str, Any]:
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest, SerializeFlowToCommandsResultSuccess
     from griptape_nodes.retained_mode.events.node_events import SerializeNodeToCommandsRequest, SerializeNodeToCommandsResultSuccess
-    flow_result = _structural_request(engine, flow, SerializeFlowToCommandsRequest(flow_name=flow.name), SerializeFlowToCommandsResultSuccess)
+    # Internal recovery commands can contain raw video artifacts. They belong
+    # to the rollback snapshot, not the editor's public event stream.
+    flow_result = _structural_request(engine, flow, SerializeFlowToCommandsRequest(flow_name=flow.name),
+        SerializeFlowToCommandsResultSuccess, broadcast_result=False)
     nodes = {}
     for node in flow.nodes.values():
         pool: dict[str, Any] = {}
         result = _structural_request(engine, flow, SerializeNodeToCommandsRequest(node_name=node.name,
-            unique_parameter_uuid_to_values=pool, serialize_all_parameter_values=True), SerializeNodeToCommandsResultSuccess)
+            unique_parameter_uuid_to_values=pool, serialize_all_parameter_values=True),
+            SerializeNodeToCommandsResultSuccess, broadcast_result=False)
         nodes[node.name] = {"commands": deepcopy(result.serialized_node_commands),
             "values": deepcopy(result.set_parameter_value_commands), "value_pool": deepcopy(pool),
             "raw": _raw_node_state(node)}
@@ -707,6 +932,7 @@ async def _restore(engine: Any, flow: Any, snapshot: dict[str, Any], affected: s
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest, SetParameterValueResultSuccess
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, CreateConnectionResultSuccess, DeleteConnectionRequest, DeleteConnectionResultSuccess
     from griptape_nodes.serialization.values import decode_value
+    _undo_generator_bindings(flow, snapshot)
     current = _edge_records(engine, set(flow.nodes))
     for edge in current:
         if edge["source_node_name"] in affected or edge["target_node_name"] in affected:
@@ -831,6 +1057,9 @@ def restore_current_flow_ui(flow: Any, *, standalone: bool = False) -> None:
         if flow.nodes.get(node.name) is not node or getattr(node, "_hmb_node_deleted", False):
             continue
         try:
+            restore_rows = getattr(node, "_hmb_restore_loaded_draft_rows", None)
+            if callable(restore_rows):
+                restore_rows()
             refresh = getattr(node, "_hmb_restore_current_ui", None)
             if not callable(refresh) and not (standalone and _kind(node)):
                 refresh = getattr(node, "_hmb_post_hydration_state_restore", None)
@@ -902,15 +1131,35 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
         if all(len(nodes) <= 1 for nodes in groups.values()) and not requires_upgrade:
             # Loading an already consolidated graph suspended its constructor
             # callbacks too. Resume its exact publisher once after pending clears.
-            shared_media = {}
+            shared_media, generator_result = {}, {}
             if any((node.metadata or {}).get("node_type") == "HMBImageAssetLibrary" for node in flow.nodes.values()):
                 from _hmb_legacy_shared_media import restore_shared_shot_media
 
                 shared_media = await restore_shared_shot_media(engine, flow, next(iter(groups["prompt"]), None))
+            # Shared-media discovery may repair old UUIDs or allow a user edit
+            # while it waits for storage. Never roll that newer edit back.
+            stage = "generator_preflight"
+            _require(_registered_flow(engine, flow_name) is flow, "Generator workflow changed during loading")
+            generators = _legacy_generator_bindings(flow)
+            if generators:
+                stage = "import_generators"
+                _, exports = _capture_editors(flow)
+                baseline = _stamp(engine, flow)
+                snapshot = await _snapshot(engine, flow, exports)
+                _require(_stamp(engine, flow) == baseline, "The flow changed during Generator backup")
+                recovery = _write_recovery(snapshot, backup_root)
+                _require(_stamp(engine, flow) == baseline, "The flow changed before Generator migration")
+                changed = True
+                generator_result = _import_generator_bindings(generators)
+                generator_result.update(backup_path=str(recovery), executed_nodes=0, removed_nodes=[])
+            stage = "complete_manual_rebind"
             _finish_manual_rebind(engine, flow, existing)
             committed = True
             return _result(engine, flow_name, {"ok": True, "code": "already_single", "flow_name": flow_name,
-                **({"shared_media": shared_media} if shared_media else {})})
+                **generator_result, **({"shared_media": shared_media} if shared_media else {})})
+        stage = "generator_preflight"
+        generators = _legacy_generator_bindings(flow)
+        stage = "preflight"
         survivors = {kind: nodes[0] for kind, nodes in groups.items() if nodes}
         affected = {node.name for nodes in groups.values() for node in nodes}
         mapping = {node.name: survivors[kind].name for kind, nodes in groups.items() for node in nodes}
@@ -986,10 +1235,13 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
                 await _send(engine, DeleteNodeRequest(node_name=node.name), DeleteNodeResultSuccess)
         _require(all(sum(_kind(node) == kind for node in flow.nodes.values()) == 1 for kind, nodes in groups.items() if nodes), "Consolidated editor count is not one per kind")
         _require(_edge_records(engine, set(flow.nodes)) == planned_edges, "Consolidated connections changed during final cleanup")
+        stage = "import_generators"
+        generator_result = _import_generator_bindings(generators)
         stage = "complete_manual_rebind"
         _finish_manual_rebind(engine, flow, list(survivors.values()))
         committed = True
         return _result(engine, flow_name, {"ok": True, "code": "consolidated", "flow_name": flow_name,
+            **generator_result,
             "survivors": {kind: node.name for kind, node in survivors.items()},
             "aliases": aliases, "backup_path": str(recovery), "removed_nodes": sorted(affected - {node.name for node in survivors.values()}),
             "original_edges": len(original_edges), "consolidated_edges": len(planned_edges), "executed_nodes": 0})
@@ -1033,7 +1285,8 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
                     preserved = await _snapshot(engine, flow, current_exports)
                     recovery = _write_recovery(preserved, backup_root)
                     value["backup_path"] = str(recovery)
-                value["manual_rebind_editors"] = _offer_manual_rebind(engine, flow, current_exports, recovery)
+                value["manual_rebind_editors"] = ([] if stage in {"generator_preflight", "import_generators"}
+                    else _offer_manual_rebind(engine, flow, current_exports, recovery))
             except Exception:
                 # Original nodes remain intact if recovery/choice preparation
                 # is unavailable. Do not present that state as a successful fix.
@@ -1069,10 +1322,17 @@ async def migrate_flow(engine: Any, flow_name: str, *, backup_root: Path | None 
             logging.getLogger(__name__).exception("HMB 샷 연결과 화면 복원을 마치지 못했습니다.")
 
 
-def schedule_loaded_flow_migrations(engine: Any) -> None:
+def schedule_loaded_flow_migrations(engine: Any, outcomes: dict[Any, bool] | None = None) -> None:
     """Post-dispatch notification schedules work outside the hook's context."""
     with _LOCK:
-        work = [(scope, name, ref) for scope in _open_scopes(engine)
+        # A detached load hook can finish while another file is still opening.
+        # Drain only this batch's runtimes, never unrelated pending tabs.
+        if outcomes is not None:
+            for scope, ok in outcomes.items():
+                if not ok:
+                    _PENDING.pop(scope, None)
+        scopes = _open_scopes(engine) if outcomes is None else (scope for scope, ok in outcomes.items() if ok)
+        work = [(scope, name, ref) for scope in scopes
                 for name, ref in _PENDING.get(scope, {}).items()]
         generation = _SCHEDULE_GENERATIONS.get(engine, 0)
     if not work:
@@ -1110,6 +1370,11 @@ def schedule_loaded_flow_migrations(engine: Any) -> None:
                         continue
                     if result.get("ok"):
                         restore_current_flow_ui(flow, standalone=result.get("code") == "standalone_preserved")
+                    elif result.get("stage") in {"generator_preflight", "import_generators"}:
+                        for node in flow.nodes.values():
+                            if (node.metadata.get("library") == _LIBRARY
+                                    and node.metadata.get("node_type") == "HMBSeedanceGeneration"):
+                                _legacy_notice(node, "기존 영상 생성 작업을 안전하게 통합할 수 없습니다. 샷 연결과 작업 ID를 확인하세요.")
                     elif result.get("code") == "migration_conflict":
                         for node in flow.nodes.values():
                             if _kind(node):

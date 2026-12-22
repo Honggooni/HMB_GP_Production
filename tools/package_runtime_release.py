@@ -19,8 +19,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
-RELEASE_LABEL = "v1.0.89"
-RELEASE_VERSION = "1.0.89"
+RELEASE_LABEL = "v1.0.95"
+RELEASE_VERSION = "1.0.95"
 ARCHIVE_NAME = f"HMB_GP_Production_{RELEASE_LABEL}_Runtime.zip"
 ARCHIVE_PATH = DIST / ARCHIVE_NAME
 ARCHIVE_ROOT = "HMB_GP_Production"
@@ -100,6 +100,7 @@ RUNTIME_INSTALL_FILES = (
     "HMBVideoPickerLibrary.py",
     "_hmb_agent_media.py",
     "_hmb_analysis_delivery.py",
+    "_hmb_file_dialog.py",
     "_hmb_reference_analysis.py",
     "_hmb_analysis_broker.py",
     "_hmb_sound.py",
@@ -137,6 +138,7 @@ RUNTIME_INSTALL_FILES = (
     "_review_reference_thumbnail.py",
     "_hmb_web_rerender.py",
     "_hmb_shot_routing.py",
+    "_hmb_generator_rows.py",
     "_hmb_shot_basket.py",
     "_hmb_flow_map.py",
     "_hmb_flow_window.py",
@@ -201,6 +203,8 @@ DISTRIBUTION_ONLY_FILES = (
     "resources/editor/hmb-shot-basket.js",
     "resources/editor/hmb-rodong-mart-launcher.webp",
     "resources/editor/hmb-rodong-mart-launcher-extra.webp",
+    "resources/editor/hmb-rodong-mart-miners.webp",
+    "resources/editor/hmb-rodong-mart-dinoster.webp",
     "resources/editor/hmb-rodong-mart-header.webp",
     "resources/editor/native-editor-patch.json",
     *EDITOR_0130_OVERLAY_FILES,
@@ -216,7 +220,7 @@ CANONICAL_LF_SOURCE_FILES = {
     if PurePosixPath(relative).suffix.casefold() in {".py", ".js", ".json", ".md", ".txt", ".sh", ".cs"}
     or relative in {"LICENSE", "resources/media-tools/COPYING.GPLv2"}
 }
-if len(RUNTIME_INSTALL_FILES) != 133 or len(DISTRIBUTION_ONLY_FILES) != 22:
+if len(RUNTIME_INSTALL_FILES) != 135 or len(DISTRIBUTION_ONLY_FILES) != 24:
     raise RuntimeError("Runtime/distribution release boundary count mismatch.")
 if set(RUNTIME_INSTALL_FILES) & set(DISTRIBUTION_ONLY_FILES):
     raise RuntimeError("Runtime and distribution-only release files overlap.")
@@ -359,6 +363,18 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
         raise RuntimeError("Native editor previous candidate is not the reviewed patch.")
     reviewed_previous = [
         {
+            "bundle_sha256": "6975596d5250b2276630df590025960583cf9bddc5593a9db0e2a5219c1f0281",
+            "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
+        },
+        {
+            "bundle_sha256": "847a776b7025cce083ec51c09fd3fb1eb6a5e75d942fc7dacfccc1f85701ed2e",
+            "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
+        },
+        {
+            "bundle_sha256": "de0b15a277ab314906ec4e7e5884bd4f09ba373a28b4b8ed164b5bc1da8a7df3",
+            "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
+        },
+        {
             "bundle_sha256": "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb",
             "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
         },
@@ -451,7 +467,8 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
             if module_string_constant(patcher, constant) != payload["previous_candidate"][key]:
                 raise RuntimeError("Native editor patcher and previous candidate differ.")
     if "previous_candidates" in payload:
-        prefixes = ("SUPPORTED_PRE_BASKET", "SUPPORTED_FLOW_WINDOW", "SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
+        prefixes = ("SUPPORTED_PRE_ARTWORK_FILTER", "SUPPORTED_PRE_BASKET_FOCUS", "SUPPORTED_PRE_HANDOFF", "SUPPORTED_PRE_BASKET", "SUPPORTED_FLOW_WINDOW",
+                    "SUPPORTED_FLOW_ENTRY", "SUPPORTED_LINK_MODAL", "SUPPORTED_PRE_CONFIRM", "SUPPORTED_SOUND_READ_PREVIOUS", "SUPPORTED_REBIND_PREVIOUS", "SUPPORTED_CONNECTION_PREVIOUS", "SUPPORTED_CAPSULE_PREVIOUS", "SUPPORTED_LATEST", "SUPPORTED_RECENT",
                     "SUPPORTED_CURRENT", "SUPPORTED_PREVIOUS")
         prefixes = prefixes[len(prefixes) - len(payload["previous_candidates"]):]
         for row, prefix in zip(payload["previous_candidates"], prefixes, strict=True):
@@ -503,6 +520,8 @@ def validate_native_editor_patch_sources() -> dict[str, Any]:
         for name, constant in (
             ("hmb-rodong-mart-launcher.webp", "_SHOT_BASKET_ARTWORK_SHA256"),
             ("hmb-rodong-mart-launcher-extra.webp", "_SHOT_BASKET_EXTRA_ARTWORK_SHA256"),
+            ("hmb-rodong-mart-miners.webp", "_SHOT_BASKET_MINERS_ARTWORK_SHA256"),
+            ("hmb-rodong-mart-dinoster.webp", "_SHOT_BASKET_DINOSTER_ARTWORK_SHA256"),
             ("hmb-rodong-mart-header.webp", "_SHOT_BASKET_HEADER_ARTWORK_SHA256"),
         ):
             artwork = basket_ui.with_name(name)

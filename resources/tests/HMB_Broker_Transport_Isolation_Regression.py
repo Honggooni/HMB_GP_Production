@@ -79,6 +79,27 @@ with mock.patch.object(transport, "_broker_load_token", return_value="offline-fi
     assert lut._upload_bridge(origin).review_capabilities()["review_portal"]
     assert requests == [account_path, account_path, analysis_path, review_path]
 
+    # Stale native Draft state must never put a 2.6 create on the 2.5 async route.
+    bridge = transport._HMBAIBrokerBridge(server_url=origin)
+    key = "fixture-draft-id"
+    model26 = "doubao-seedance-2-6-261215"
+    stock_draft = {"model": "dreamina-seedance-2-5-260628", "draft": True,
+                   "resolution": "480p", "omni_reference_task_type": "reference"}
+    with mock.patch.object(transport._BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", True, create=True):
+        for invalid in (
+            {"model": model26, "draft": True},
+            {"model": model26, "seedance_stock_request": {"payload": stock_draft}},
+            {"seedance_stock_request": {"payload": dict(stock_draft, model="dreamina-seedance-2-6-261215")}},
+        ):
+            payload = {"client_request_id": key, "hmb_generation_mode": "shot", **invalid}
+            try:
+                bridge._request_json("POST", "/api/v1/generate/video", payload=payload, timeout=1,
+                                     idempotency_key=key, submission=True, prefer_async_draft=True)
+            except transport._BrokerProtocolError as exc:
+                assert "Async Draft preference" in str(exc)
+            else:
+                raise AssertionError("2.6 incorrectly admitted as an async Draft")
+
     with mock.patch.object(transport, "_broker_load_token",
                            side_effect=transport._BrokerAuthenticationError("offline authentication failure")), \
             mock.patch.object(transport, "_broker_migrate_legacy_gateway_token",

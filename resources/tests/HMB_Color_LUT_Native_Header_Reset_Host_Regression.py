@@ -22,7 +22,7 @@ import sys
 import tempfile
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_COLOR_LUT_TEST_ROOT", str(Path(__file__).resolve().parents[2])))
 sys.path.insert(0, str(ROOT))
 NETWORK_ATTEMPTS = 0
 
@@ -34,11 +34,24 @@ def no_network(*_args, **_kwargs):
 
 
 async def exercise(engine, folder: Path) -> dict:
+    from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+
+    engine.event_manager.initialize_queue()
+    ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name="SyntheticNativeHeaderReset"))
+    assert ensured.succeeded(), ensured.result_details
+    with ExitStack() as scope:
+        # Desktop 0.34 scopes native lookups and requests to the bound workflow.
+        if hasattr(engine, "bind_workflow"):
+            scope.enter_context(engine.bind_workflow(engine.open_workflows.get(ensured.workflow_id)))
+        flow = engine.flow_manager.get_flow_by_name(ensured.flow_name)
+        return await exercise_in_flow(engine, flow, folder)
+
+
+async def exercise_in_flow(engine, flow, folder: Path) -> dict:
     from griptape_nodes.exe_types.core_types import Parameter, ParameterMode
     from griptape_nodes.exe_types.node_types import DataNode
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, ListConnectionsForNodeRequest
-    from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import (
         CreateNodeRequest, ResetNodeToDefaultsRequest, SetLockNodeStateRequest,
     )
@@ -60,10 +73,6 @@ async def exercise(engine, folder: Path) -> dict:
     library = LibraryRegistry.generate_new_library(schema)
     definition = next(row for row in schema.nodes if row.class_name == "HMBColorLUTLibrary")
     library.register_lazy_node_type("HMBColorLUTLibrary", definition.metadata, lambda: lut.HMBColorLUTLibrary)
-    engine.event_manager.initialize_queue()
-    ensured = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name="SyntheticNativeHeaderReset"))
-    assert ensured.succeeded(), ensured.result_details
-    flow = engine.flow_manager.get_flow_by_name(ensured.flow_name)
 
     def register(node):
         from _hmb_fixture_sdk import register_fixture_node
@@ -134,9 +143,9 @@ async def exercise(engine, folder: Path) -> dict:
         view = engine.handle_request(connection_api.HMBGetNodeConnectionsRequest(node_name=old.name))
         assert view.succeeded() and view.can_refresh, view.result_details
         refreshed = await engine.ahandle_request(connection_api.HMBManageNodeConnectionsRequest(
-            node_name=old.name, operation="refresh", expected_state_token=view.state_token,
+            node_name=old.name, operation="recover", expected_state_token=view.state_token,
             broadcast_result=False))
-        assert refreshed.succeeded(), refreshed.result_details
+        assert refreshed.succeeded() and refreshed.refresh_confirmed, refreshed.result_details
         assert engine.node_manager.get_node_by_name(old.name) is old and not old._hmb_node_deleted
         assert old.metadata == before_metadata and old._hmb_color_lut_state == before_state
         assert dict(old.parameter_output_values) == before_outputs
@@ -157,7 +166,7 @@ async def exercise(engine, folder: Path) -> dict:
         locked_view = engine.handle_request(connection_api.HMBGetNodeConnectionsRequest(node_name=old.name))
         assert locked_view.succeeded() and locked_view.can_refresh is False
         rejected = await engine.ahandle_request(connection_api.HMBManageNodeConnectionsRequest(
-            node_name=old.name, operation="refresh", expected_state_token=locked_view.state_token,
+            node_name=old.name, operation="recover", expected_state_token=locked_view.state_token,
             broadcast_result=False))
         assert rejected.failed() and engine.node_manager.get_node_by_name(old.name) is old
         assert not old._hmb_node_deleted

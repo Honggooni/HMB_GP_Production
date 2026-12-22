@@ -288,6 +288,24 @@ try {
   assert.equal(repeatedTab, 0, "Clicking the active tab keeps its editor and does not publish a fold.");
   assert.equal(await page.locator(".group-card").count(), 5);
   const oldCollapsed = await page.evaluate(() => { const value=structuredClone(window.latest);value.ui.shot_editor_expanded=false;return value; });
+  const single = await page.evaluate(async raw => {
+    raw.image_asset.shot_catalog = [raw.shot];
+    window.start(raw);
+    const active = document.querySelector(".prompt-shot-content");
+    const tab = document.querySelector("[data-prompt-shot]");
+    const height = active.offsetHeight;
+    const before = window.changes;
+    for (let i=0; i<4; i++) {
+      tab.click();
+      window.controller.update(window.props(raw));
+      await new Promise(requestAnimationFrame);
+      if (document.querySelector(".prompt-shot-content") !== active || active.offsetHeight !== height
+          || document.querySelectorAll(".prompt-shot-content").length !== 1
+          || document.querySelectorAll('[data-prompt-shot][aria-expanded="true"]').length !== 1) return false;
+    }
+    return height > 0 && active.dataset.shotEditor === raw.shot.shot_uuid && window.changes === before;
+  }, oldCollapsed);
+  assert.equal(single, true, "A single legacy Shot stays expanded and stable during first paint and repeated clicks.");
   await page.evaluate((raw) => window.start(raw), oldCollapsed);
   assert.equal(await page.locator(".group-card").count(), 5, "A saved accordion fold cannot hide the new tab editor.");
   await choose(0);
@@ -861,6 +879,8 @@ try {
   assert.equal(await inline(firstKey).inputValue(), otherShotValue);
   await choose(0);
   assert.equal(await inline(firstKey).inputValue(), completedText);
+  assert.equal(await pencil(firstKey).getAttribute("aria-expanded"), "false",
+    "The outgoing editor must not retain an expanded pencil after a cold Shot switch.");
 
   const compositionRefresh = await page.evaluate(async (initial) => {
     const key = "SCENE_CONTEXT";

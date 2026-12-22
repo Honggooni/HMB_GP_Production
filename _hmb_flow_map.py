@@ -122,6 +122,8 @@ def _record_generator_media_read(target, identity, direct, effective):
         for inp, (owner, originals) in direct.items():
             kind, out, field = _MEDIA_PORTS[inp]
             active = effective.get(field) or ()
+            if field == "reference_images" and not active:
+                active = (effective.get("first_frame"), effective.get("last_frame"))
             if not any(isinstance(value, str) and value and value in active for value in originals):
                 continue
             edge_ids = connections.incoming_index.get(target.name, {}).get(inp, ())

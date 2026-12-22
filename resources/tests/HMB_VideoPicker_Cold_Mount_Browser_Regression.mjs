@@ -78,6 +78,63 @@ try {
       await page.waitForFunction((desired) => document.querySelector(".hmbvp")?.getAttribute("data-picker-view") === desired, view);
     }
   }
+  const mountWithFailedBridge = (expanded, failure) => page.evaluate(({bound, expanded, failure}) => {
+    window.mountPicker(bound, expanded);
+    let failOnce = true;
+    window.controller.update({value:bound, onChange(payload) {
+      const command = payload.__hmb_picker_command__;
+      if (!command) return;
+      if (failOnce) {
+        failOnce = false;
+        if (failure === "throw") throw Error("offline");
+        return Promise.reject(Error("offline"));
+      }
+      window.publications.push(command);
+    }});
+  }, {bound, expanded, failure});
+  let unexpectedChoosers = 0;
+  const observeChooser = () => { unexpectedChoosers++; };
+  page.on("filechooser", observeChooser);
+  for (const [expanded, selector, action, failure] of [
+    [false, "[data-picker-shot-load]", "browse_video_asset", "throw"],
+    [true, "#import-video-button", "browse_video_asset", "reject"],
+    [true, "#browse-maya-scene", "browse_maya_scene", "throw"],
+  ]) {
+    await mountWithFailedBridge(expanded, failure);
+    const button = page.locator(selector).first();
+    await button.click();
+    const alert = page.locator(".picker-browse-error");
+    await alert.waitFor({state:"visible"});
+    assert.match(await alert.innerText(), /파일 선택 창을 열지 못했습니다/);
+    assert.equal(await page.evaluate(() => window.publications.length), 0);
+    await button.click();
+    assert.equal(await alert.count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.publications.map(cmd => cmd.action)), [action]);
+    if (action === "browse_video_asset") {
+      assert.equal(await page.evaluate(() => window.publications[0].payload.picker_shot_uuid), first);
+    }
+  }
+  page.off("filechooser", observeChooser);
+  assert.equal(unexpectedChoosers, 0, "A failed bridge must not open an unusable second file chooser");
+  // Old Electron versions can supply file.path even after a transient bridge
+  // failure. Preserve the original multi-file import only in that environment.
+  await mountWithFailedBridge(false, "throw");
+  await page.evaluate(() => Object.defineProperty(File.prototype, "path", {
+    configurable: true, get() { return "C:/fixture/" + this.name; },
+  }));
+  const chooserEvent = page.waitForEvent("filechooser");
+  await page.locator("[data-picker-shot-load]").first().click();
+  const chooser = await chooserEvent;
+  assert.equal(chooser.isMultiple(), true);
+  await chooser.setFiles(["a.mp4", "b.mp4"].map(name=>({name, mimeType:"video/mp4", buffer:Buffer.from(name)})));
+  const imported = await page.evaluate(() => {
+    delete File.prototype.path;
+    return window.publications;
+  });
+  assert.equal(imported.length, 1);
+  assert.equal(imported[0].action, "import_video_assets");
+  assert.equal(imported[0].payload.picker_shot_uuid, first);
+  assert.deepEqual(imported[0].payload.sources.map(row => row.source_path), ["C:/fixture/a.mp4","C:/fixture/b.mp4"]);
   const loading = { ...bound, video_imports: [{ import_id: "loading-1", label: "Pending clip.mp4", status: "loading", error: "",
     runtime_instance_id: bound.runtime_instance_id, picker_shot_uuid: first }] };
   // Import progress is authoritative even during a still-pending optimistic

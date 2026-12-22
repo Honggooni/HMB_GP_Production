@@ -145,7 +145,7 @@ const onlySelection = widget.hmbNormalizeFinishLookWidgetValue({
   shot: {},
 });
 assert.equal(widget.hmbFinishLookShotOptions(onlySelection).some(option => option.selected), false);
-assert.match(widget.hmbRenderFinishLookWidget(onlySelection), /<option value="" disabled selected>Waiting for Shot connection<\/option>/);
+assert.match(widget.hmbRenderFinishLookWidget(onlySelection), /<option value="" disabled selected>샷 연결 대기 중<\/option>/);
 assert.equal(widget.hmbFinishLookPaletteShotNumber(onlySelection), 0);
 assert.equal(
   widget.hmbFinishLookNonShotStateFingerprint(catalogState),
@@ -168,6 +168,7 @@ assert.doesNotMatch(beautyMarkup, /preset|custom/i);
 
 const preservedKo = widget.hmbNormalizeFinishLookWidgetValue({...catalogState, language:"ko"});
 const preservedEn = widget.hmbNormalizeFinishLookWidgetValue({...preservedKo, language:"en"});
+assert.equal(preservedEn.language, "ko");
 assert.deepEqual(preservedEn.finish_look,preservedKo.finish_look);
 assert.equal("catalog" in preservedEn, false);
 
@@ -196,7 +197,7 @@ for (const [path, options] of Object.entries(widget.HMB_FINISH_LOOK_STEPS)) {
     for (const language of ["ko", "en"]) {
       assert.equal(widget.hmbFinishLookStepLabel(path, option.value, language), option[language]);
       const markup = widget.hmbRenderFinishLookWidget({ ...restored, language });
-      assert.ok(markup.includes(`aria-valuetext="${option[language]}"`));
+      assert.ok(markup.includes(`aria-valuetext="${option.ko}"`));
     }
   }
   for (const invalid of ["", "-1", "0.5", "Infinity", String(options.length)]) {
@@ -222,7 +223,7 @@ assert.equal((defaultMarkup.match(/data-finish-section=/g) || []).length, 1);
 assert.match(widgetSource, /hmb-finish-look__mark\{flex:0 0 30px;width:30px;height:30px/);
 assert.match(widgetSource, /width:210px;min-width:120px;max-width:210px/);
 assert.match(widgetSource, /hmb-finish-look__shot-select\{[^}]*height:44px[^}]*font-size:13px/);
-assert.match(widgetSource, /hmb-finish-look__language\{[^}]*height:30px[^}]*min-width:58px/);
+assert.doesNotMatch(widgetSource, /hmb-finish-look__language|data-language-toggle/);
 assert.doesNotMatch(widgetSource, /hmb-finish-look__(?:drawer-toggle|legacy-video)/);
 
 assert.doesNotMatch(widgetSource, /data-video-command|data-concat-input=|data-crop-video|TOOL_COMMAND/);
@@ -254,11 +255,7 @@ const remoteVideoInputTag = remoteMarkup.match(
   /<input[^>]*data-video-field="crop\.input"[^>]*>/,
 )?.[0] || "";
 assert.equal(remoteVideoInputTag, "", "Video editing is now only in Picker expanded mode.");
-const remoteLanguageTag = remoteMarkup.match(
-  /<button[^>]*data-language-toggle[^>]*>/,
-)?.[0] || "";
-assert.ok(remoteLanguageTag);
-assert.doesNotMatch(remoteLanguageTag, / disabled/);
+assert.doesNotMatch(remoteMarkup, /data-language-toggle/);
 const remotePublication = widget.hmbFinishLookPublication(remoteState);
 assert.equal(remotePublication.remote_connected, true);
 assert.deepEqual(remotePublication.finish_look, remoteState.finish_look);
@@ -327,7 +324,7 @@ assert.equal(
   false,
 );
 
-// A language/enable update rebuilds the panel. Preserve the precise control
+// An enable update rebuilds the panel. Preserve the precise control
 // and viewport position through that rebuild; a newly locked slider cannot
 // be focused, but its prior scroll position still survives.
 function viewControl(key, value, disabled = false) {

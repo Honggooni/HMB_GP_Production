@@ -14,6 +14,8 @@ import sys
 import tempfile
 from unittest import mock
 
+from hmb_host_workflow import run_in_fixture_workflow
+
 ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT))
 STANDARD=Path.home()/"Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"
 EDITOR=Path.home()/"AppData/Local/ai.griptape.nodes.desktop/current/resources/editor-bundle"
@@ -136,7 +138,7 @@ if __name__=='__main__':
             os.chdir(directory);logging.disable(logging.CRITICAL)
             try:
                 from griptape_nodes.retained_mode.engine import engine_scope
-                with engine_scope() as engine:asyncio.run(exercise(engine,directory))
+                with engine_scope() as engine:asyncio.run(run_in_fixture_workflow(engine, "PendingColdAdmissionSDK", exercise, directory))
             finally:
                 os.chdir(previous);logging.shutdown()
     (OUT/'COLD-ADMISSION-HOST-RESULT.json').write_text(json.dumps(RESULT,indent=2),encoding='utf-8')

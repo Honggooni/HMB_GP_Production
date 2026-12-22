@@ -135,6 +135,7 @@ for engine in ("maya", "blender"):
         restored = copy.deepcopy(applied)
         restored["ui"]["language"] = language
         restored = prompt._normalize_state(json.loads(json.dumps(restored)))
+        assert restored["ui"]["language"] == "ko"
         visible = prompt._build_user_readable_prompt_package(restored)
         machine = prompt._build_data_only_prompt_package(restored)
         lines = machine.splitlines()

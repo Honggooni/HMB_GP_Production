@@ -75,12 +75,22 @@ def main():
                     assert parameter.ui_options["expandable"] is True
                     assert parameter.ui_options["width"] == lut.COLOR_LUT_WIDGET_WIDTH
                     assert parameter.ui_options["height"] == lut.COLOR_LUT_WIDGET_HEIGHT
-                    initial_size = {"width": lut.COLOR_LUT_NODE_WIDTH, "height": lut.COLOR_LUT_NODE_HEIGHT}
-                    assert node.metadata["size"] == initial_size
+                    # The stock SDK and the editor's opt-in placement use different initial sizes.
+                    stock_size = {"width": lut.COLOR_LUT_NODE_WIDTH, "height": lut.COLOR_LUT_NODE_HEIGHT}
+                    assert node.metadata["size"] == stock_size == {"width": 1440, "height": 1150}
+                    assert lut.COLOR_LUT_NATIVE_GEOMETRY_HINT not in node.metadata
+                    factory_node = lut.HMBColorLUTLibrary(name="Factory Color LUT", metadata={
+                        "tempId": "placing-host", "hmb_color_lut_native_factory_request": {
+                            "schema": "hmb-color-lut-native-factory-request-v1", "temp_id": "placing-host"}})
+                    hint = factory_node.metadata[lut.COLOR_LUT_NATIVE_GEOMETRY_HINT]
+                    assert hint["status"] == "pending" and (hint["width"], hint["height"]) == (1225, 1057)
+                    factory_size = {"width": hint["factory_width"], "height": hint["factory_height"]}
+                    assert factory_node.metadata["size"] == factory_size == {"width": 1220, "height": 1160}
+                    factory_node.after_node_deleted()
                     manifest = json.loads((ROOT / "griptape-nodes-library.json").read_text(encoding="utf-8"))
                     declared = next(item["metadata"] for item in manifest["nodes"] if item["class_name"] == "HMBColorLUTLibrary")
                     for options in (declared, declared["ui_options"]):
-                        assert {key: options[key] for key in initial_size} == initial_size
+                        assert {key: options[key] for key in factory_size} == factory_size
                     saved_metadata = {"size": {"width": 1370, "height": 1175}, "position": {"x": 12, "y": 34}}
                     restored_node = lut.HMBColorLUTLibrary(name="Restored Color LUT", metadata=copy.deepcopy(saved_metadata))
                     restored_node.process()

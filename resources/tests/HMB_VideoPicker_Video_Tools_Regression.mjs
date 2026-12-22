@@ -222,10 +222,22 @@ assert.equal(message.textContent, "Processing 45%");
 // initiated by the host, and still affects only the independent edit queue.
 const dragThumb = new Element({ "data-picker-tool-drag": "1" });
 const dropCard = new Element({ "data-picker-tool-queue": "0" });
-root.ownerDocument = { elementFromPoint() { return dropCard; } };
+root.ownerDocument = { defaultView: new Element(), elementFromPoint() { return dropCard; } };
+const pointerMoves = () => root.listeners.get("pointermove")?.length || 0;
+assert.equal(pointerMoves(), 0);
+for (const reason of ["blur", "lostpointercapture", "pointercancel"]) {
+  root.emit("pointerdown", dragThumb, { pointerId: 2, button: 0, clientX: 300, clientY: 100 });
+  assert.equal(pointerMoves(), 1);
+  root.emit("pointermove", dragThumb, { pointerId: 2, clientX: 100, clientY: 100 });
+  if (reason === "blur") root.ownerDocument.defaultView.emit(reason);
+  else root.emit(reason, dragThumb, { pointerId: 2 });
+  assert.equal(pointerMoves(), 0);
+  assert.deepEqual(liveState.video_tools_by_shot[shotA].concatenate.input_uids, ["b", "a"]);
+}
 root.emit("pointerdown", dragThumb, { pointerId: 1, button: 0, clientX: 300, clientY: 100 });
 root.emit("pointermove", dragThumb, { pointerId: 1, clientX: 100, clientY: 100 });
 root.emit("pointerup", dragThumb, { pointerId: 1, clientX: 100, clientY: 100 });
+assert.equal(pointerMoves(), 0);
 assert.deepEqual(liveState.video_tools_by_shot[shotA].concatenate.inputs, ["C:/shots/a.mp4", "C:/shots/b.mp4"]);
 assert.deepEqual(picker.hmbSelectedVideoAssets(liveState).map((item) => item.video_uid), ["b", "a"]);
 

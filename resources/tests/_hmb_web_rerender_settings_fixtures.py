@@ -18,7 +18,7 @@ def wire_settings(settings=None):
     if settings.get("draft_action") == "Draft 480p":
         result["draft"] = True
     task = settings.get("task")
-    if settings["model_id"] == "doubao-seedance-2-5-260628" and task in {
+    if settings["model_id"] in {"doubao-seedance-2-5-260628", "doubao-seedance-2-6-261215"} and task in {
         "Reference to Video", "Video Editing", "Video Extension"
     }:
         result["omni_reference_task_type"] = {"Reference to Video": "reference", "Video Editing": "edit", "Video Extension": "extend"}[task]

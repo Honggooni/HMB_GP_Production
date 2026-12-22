@@ -36,6 +36,19 @@ try {
   await page.addInitScript(() => {
     window.geometryObservations = [];
     window.heightFitFrames = [];
+    const globalMoves = new Set(), localMoves = new Set();
+    window.moveListeners = () => [globalMoves.size, localMoves.size];
+    for (const name of ["addEventListener", "removeEventListener"]) {
+      const original = EventTarget.prototype[name];
+      EventTarget.prototype[name] = function(type, listener, ...args) {
+        if (type === "pointermove") {
+          const tracked = this === window ? globalMoves : this.id === "widget" ? localMoves : null;
+          if (name === "addEventListener") tracked?.add(listener);
+          else tracked?.delete(listener);
+        }
+        return original.call(this, type, listener, ...args);
+      };
+    }
     const requestFrame = window.requestAnimationFrame.bind(window);
     let currentFrame = null;
     window.requestAnimationFrame = callback => requestFrame(time => {
@@ -77,6 +90,32 @@ try {
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
     const frames = async (count) => { for (let i=0; i<count; i++) await frame(); };
     await frames(6);
+    const {hmbCreateVideoPickerMediaController,hmbPatchVideoPickerPreviewDom} = await import("/picker.js");
+    const preview = document.createElement("div");
+    preview.__hmbVideoPickerExpanded = true;
+    preview.innerHTML = '<div class="viewport-stage"><video id="picker-video"></video><img id="picker-snapshot-image"></div>'
+      + '<div class="viewport-title"><small></small></div><button id="video-play-toggle"></button>'
+      + '<input type="range" id="video-seek"><input type="number" id="video-frame-number">'
+      + '<button id="snapshot-prev"></button><button id="snapshot-next"></button><span id="frame-info-fps"></span>';
+    const media = hmbCreateVideoPickerMediaController(preview, {state:window.pickerState});
+    const refreshPreview = () => {
+      hmbPatchVideoPickerPreviewDom(preview, window.pickerState);
+      media.refresh(window.pickerState);
+    };
+    refreshPreview();
+    const monitor = new MutationObserver(()=>{});
+    monitor.observe(preview,{subtree:true,childList:true,attributes:true,characterData:true});
+    refreshPreview();
+    const previewWrites = monitor.takeRecords().length;
+    const toggle = preview.querySelector("#video-play-toggle"), video = preview.querySelector("#picker-video");
+    toggle.setAttribute("aria-disabled","false");
+    video.hidden = false;
+    monitor.takeRecords();
+    refreshPreview();
+    const previewProbe = {previewWrites, repairWrites:monitor.takeRecords().length,
+      repaired:video.hidden && toggle.getAttribute("aria-disabled") === "true"};
+    monitor.disconnect();
+    media.cleanup();
     const targets = new Set(["shell","row","spacer"]);
     const geometryObservers = window.geometryObservations.filter(({name,id,options}) => targets.has(id) && (
       name === "ResizeObserver" || (options?.attributes && (!options.attributeFilter || options.attributeFilter.includes("style")))
@@ -92,9 +131,42 @@ try {
     }
 
     // Picker updates and native drag measurements must share a fit in each frame.
-    const event = (target, type) => target.dispatchEvent(new PointerEvent(type, {bubbles:true, button:0, pointerId:1}));
+    const event = (target, type, pointerId = 1) => target.dispatchEvent(new PointerEvent(type, {bubbles:true, button:0, pointerId}));
+    const movement = {idle:window.moveListeners()};
+    const foreign = document.createElement("div");
+    foreign.dataset.resizeSection = "color";
+    document.body.append(foreign);
+    window.heightFitFrames.length = 0;
+    event(foreign, "pointerdown");
+    event(window, "pointerup");
+    await frames(4);
+    movement.foreignFits = window.heightFitFrames.length;
+    foreign.remove();
+    const nested = document.createElement("div");
+    nested.className = "react-flow__node";
+    nested.append(resize.cloneNode(false));
+    shell.append(nested);
+    event(nested.firstChild, "pointerdown");
+    movement.nested = window.moveListeners();
+    event(window, "pointercancel");
+    nested.remove();
+    await frames(5);
+    window.published.length = 0;
+    const sectionHandle = widgetRoot.querySelector("[data-resize-section]");
+    const section = sectionHandle.closest(".side-section");
+    const sectionHeight = section.style.height;
+    event(sectionHandle, "pointerdown");
+    event(window, "pointerup", 2);
+    movement.section = window.moveListeners();
+    window.dispatchEvent(new Event("blur"));
+    movement.sectionBlur = window.moveListeners();
+    movement.sectionRestored = section.style.height === sectionHeight && !window.published.length;
+    await frames(4);
+    window.published.length = 0;
     window.heightFitFrames.length = 0;
     event(resize, "pointerdown");
+    event(window, "pointercancel", 2);
+    movement.native = window.moveListeners();
     shell.style.width = "1550px"; // A stale host resize below the 1600px floor.
     const dragHeights = [];
     for (let revision=2; revision<=10; revision++) {
@@ -107,6 +179,7 @@ try {
     shell.style.height = "1420px";
     event(window, "pointermove");
     event(window, "pointerup");
+    movement.up = window.moveListeners();
     await frames(8);
     const mixedFitFrames = window.heightFitFrames.filter(time => time !== null);
 
@@ -115,6 +188,7 @@ try {
     window.controller.update(window.pickerProps({...window.pickerState, state_revision:11,
       expanded_node_size:{width:1550,height:1420}}));
     event(window, "pointercancel");
+    movement.cancel = window.moveListeners();
     event(window, "pointerup");
     await frames(6);
     const dragSizes = window.published.map(state => state.expanded_node_size).filter(Boolean);
@@ -134,6 +208,7 @@ try {
       spacerHeight:spacer.offsetHeight,
     };
     window.controller.cleanup();
+    movement.cleanup = window.moveListeners();
     await frames(8);
     const postCleanupMeasurements = window.heightFitFrames.length - beforeCleanup;
 
@@ -159,9 +234,22 @@ try {
     await frames(6);
     const settledLateHeight = lateRow.offsetHeight;
     const lateSizePublications = window.published.map(state => state.expanded_node_size).filter(Boolean);
+    for (const type of ["lostpointercapture", "blur", "visibilitychange"]) {
+      event(resize, "pointerdown");
+      if (type === "blur") window.dispatchEvent(new Event(type));
+      else if (type === "visibilitychange") {
+        Object.defineProperty(document, "visibilityState", {value:"hidden", configurable:true});
+        document.dispatchEvent(new Event(type));
+        delete document.visibilityState;
+      } else event(resize, type);
+      movement[type] = window.moveListeners();
+      await frames(4);
+    }
     window.controller.cleanup();
     return {
       ...geometry,
+      movement,
+      previewProbe,
       geometryObservers,
       preserved,
       dragHeights,
@@ -173,6 +261,16 @@ try {
       lateSizePublications,
     };
   });
+  console.log("Resize probe [window,widget]", JSON.stringify(result.movement));
+  console.log("Preview probe", JSON.stringify(result.previewProbe));
+  assert.deepEqual(result.previewProbe,{previewWrites:0,repairWrites:2,repaired:true});
+  for (const reason of ["idle", "nested", "sectionBlur", "up", "cancel", "cleanup", "lostpointercapture", "blur", "visibilitychange"]) {
+    assert.deepEqual(result.movement[reason], [0,0], reason);
+  }
+  assert.equal(result.movement.foreignFits, 0, "A different widget's local section release must not fit this Picker");
+  assert.deepEqual(result.movement.section, [1,0], "Another pointer cannot end a section drag");
+  assert.equal(result.movement.sectionRestored, true);
+  assert.deepEqual(result.movement.native, [1,0], "Another pointer cannot cancel the native drag");
   assert.deepEqual(result.geometryObservers, [], "HMB must not observe allocator-owned geometry");
   assert.equal(result.preserved, 100, "The Picker must not write back in response to host-only changes");
   assert.equal(new Set(result.mixedFitFrames).size, result.mixedFitFrames.length,

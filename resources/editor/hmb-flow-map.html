@@ -450,7 +450,10 @@
         lane.setAttribute('display',shown.includes(i)?'inline':'none');
       }
       if(stateChanged||before.label!==after.label||activeShot(before)!==activeShot(after)){
-        pins.children[i+1].replaceWith(shotButton(after,i));
+        const current=pins.children[i+1],next=shotButton(after,i);
+        const keepFocus=document.activeElement===current&&before.uuid===after.uuid&&!next.disabled;
+        current.replaceWith(next);
+        if(keepFocus)next.focus({preventScroll:true});
       }else if(filterChanged&&(after.uuid===filter||after.uuid===previousFilter)){
         pins.children[i+1].setAttribute('aria-pressed',String(activeShot(after)&&after.uuid===filter));
       }

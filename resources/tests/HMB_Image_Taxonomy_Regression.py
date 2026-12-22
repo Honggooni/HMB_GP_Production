@@ -76,6 +76,25 @@ camera_asset_fields = image_asset._normalize_image_taxonomy_fields({
 assert camera_asset_fields["source_type"] == "Camera / Composition Reference"
 assert camera_asset_fields["scope_candidate"] == "Camera framing / composition only"
 
+# Restoring a large catalog cannot make two assets share mutable color choices.
+palette = list(common.COLOR_PICK_CHOICES)
+row = dict(asset_library_id="library", asset_id="asset", image_name="fixture.png",
+           color_pick_candidates=palette)
+first = image_asset._normalize_asset(row)["color_pick_candidates"]
+second = image_asset._normalize_asset(row)["color_pick_candidates"]
+assert first == second == palette
+first.clear()
+assert second == palette == list(common.COLOR_PICK_CHOICES)
+for choices, expected in (
+    (list(reversed(palette)), list(reversed(palette))),
+    (["  warm ", "", "cool", "warm", False, 0, 7], ["warm", "cool", "7"]),
+    (tuple(palette), palette),
+    ([], []),
+    (None, palette),
+):
+    restored = image_asset._normalize_asset({**row, "color_pick_candidates": choices})
+    assert restored["color_pick_candidates"] == expected
+
 
 # A stale/omitted Sub Type no longer erases the valid Main Type, Target, or media.
 for retired_subtype in ("Scale", "Composition", "Scale / Composition"):

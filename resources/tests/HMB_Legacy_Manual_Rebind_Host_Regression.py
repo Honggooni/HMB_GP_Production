@@ -234,8 +234,14 @@ async def exercise(engine,directory):
         completed=await migration.migrate_flow(engine,flow.name,backup_root=directory/"retry-backups")
         assert completed["ok"] and completed["code"]=="consolidated",completed
         assert len(flow.nodes)==8
-        for node in gens:
-            assert {key:node.get_parameter_value(key) for key in generator_fields}==generator_controls[node.name]
+        import _hmb_generator_rows as rows
+        assert completed["generator_rows"]["owner"] == gens[0].name
+        for node,shot in zip(gens,base.SHOTS):
+            page=rows.values_for(gens[0],{"channel_uuid":base.CHANNEL,"shot_uuid":shot["shot_uuid"]})
+            assert {key:page[key] for key in generator_fields}==generator_controls[node.name]
+            if node is not gens[0]:
+                assert rows.active(node)==rows.ONLY and rows.state(node)["legacy_source"]["values"]==page
+                assert not node.get_parameter_value("resume_generation_id")
         manager=flow.nodes[completed["survivors"]["agent"]]
         prompt=flow.nodes[completed["survivors"]["prompt"]]
         for index,shot in enumerate(base.SHOTS,1):

@@ -14,12 +14,15 @@ from hmb_team_desktop_compatibility import load_team_compatibility
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS_JOB = "windows-release-audit"
-REQUIRED_STEPS = (
-    "JavaScript widget regressions with required browser coverage",
+WIDGET_JOB = "windows-javascript-regressions"
+PYTHON_JOB = "windows-python-regressions"
+WIDGET_STEP = "JavaScript widget regressions with required browser coverage"
+PYTHON_STEPS = (
     "Python release regressions with coverage receipts",
     "Runtime package static syntax audit",
     "Require tested even-to-odd runtime parity",
 )
+RECEIPT_STEP = "Require the selected suite's coverage receipt"
 
 
 def run(*args: str) -> str:
@@ -49,6 +52,25 @@ def remote_refs(*refs: str) -> dict[str, str]:
     return {ref: commit for commit, ref in (row.split("\t") for row in rows)}
 
 
+def require_windows_checks(jobs: list[dict]) -> None:
+    """Require both suites on the current run, including pre-split releases."""
+    required = {
+        WIDGET_JOB: (WIDGET_STEP, RECEIPT_STEP),
+        PYTHON_JOB: (*PYTHON_STEPS, RECEIPT_STEP),
+        WINDOWS_JOB: ("Require both Windows regression suites",),
+    }
+    if not any(job["name"] in (WIDGET_JOB, PYTHON_JOB) for job in jobs):
+        required = {WINDOWS_JOB: (WIDGET_STEP, *PYTHON_STEPS)}
+    for name, steps in required.items():
+        matches = [job for job in jobs if job["name"] == name]
+        if len(matches) != 1 or matches[0].get("conclusion") != "success":
+            raise ValueError(f"Expected exactly one successful Windows audit job named {name}.")
+        passed = {step["name"] for step in matches[0].get("steps", []) if step["conclusion"] == "success"}
+        missing = [step for step in steps if step not in passed]
+        if missing:
+            raise ValueError(f"Required checks did not pass in {name}. {'; '.join(missing)}")
+
+
 def require_release_audit(repo: str, commit: str) -> str:
     runs = json.loads(run(
         "gh", "run", "list", "--repo", repo, "--workflow", "release-audit.yml",
@@ -68,11 +90,7 @@ def require_release_audit(repo: str, commit: str) -> str:
     ))
     if (details["headSha"], details["status"], details["conclusion"]) != (commit, "completed", "success"):
         raise ValueError("The main audit changed before tag verification.")
-    windows = next((job for job in details["jobs"] if job["name"] == WINDOWS_JOB), {})
-    passed = {step["name"] for step in windows.get("steps", []) if step["conclusion"] == "success"}
-    missing = [step for step in REQUIRED_STEPS if step not in passed]
-    if windows.get("conclusion") != "success" or missing:
-        raise ValueError(f"Required Windows checks did not pass. {'; '.join(missing)}")
+    require_windows_checks(details["jobs"])
     return latest["url"]
 
 

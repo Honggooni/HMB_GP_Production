@@ -181,8 +181,22 @@ class ProjectRegression(unittest.TestCase):
                     self.assertEqual({key: payload[key] for key in public(project)}, public(project))
                     wire = []
                     bridge = generator._HMBAIBrokerBridge(server_url="https://broker.invalid")
-                    bridge._request_json = lambda method, route, **kw: wire.append(deepcopy(kw["payload"])) or {"job_id": "job-new"}
+                    bridge._load_access_token = lambda: "offline-project-regression"
+                    def request(method, route, **kw):
+                        if method == "GET":
+                            self.assertEqual(route, generator.BROKER_SEEDANCE_CAPABILITIES_PATH)
+                            self.assertEqual(model, generator.SEEDANCE_2_6_MODEL_ID)
+                            return {"schema": "hmb-seedance-generation-capabilities", "version": 2,
+                                    "models": {model: {"tasks": ["text_to_video"], "output_formats": ["mp4", "mov"],
+                                        "return_last_frame": True, "draft_generation": False,
+                                        "resolutions": ["720p", "1080p", "4k"]}}}
+                        self.assertEqual((method, route), ("POST", "/api/v1/generate/video"))
+                        wire.append(deepcopy(kw["payload"]))
+                        return {"job_id": "job-new"}
+                    bridge._request_json = request
                     bridge.generate_seedance(payload, timeout=1)
+                    self.assertEqual(len(wire), 1)
+                    self.assertEqual(wire[0]["model"], model)
                     self.assertEqual({key: wire[0][key] for key in public(project)}, public(project))
                     self.assertEqual(wire[0]["prompt"], params["prompt"])
                     self.assertEqual(params, original)

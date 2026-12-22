@@ -22,6 +22,7 @@ const css = source.match(/function render\(state\) \{[\s\S]*?<style>([\s\S]*?)<\
 // Native slots, inline Final controls, and the preview status layout have separate checks.
 // Normalize their CSS here so the original header comparison stays focused.
 const legacyCss = css.replace(/^[ \t]*\/\* HMB_NATIVE_HEADER_SLOTS_BEGIN \*\/[\s\S]*?\/\* HMB_NATIVE_HEADER_SLOTS_END \*\/\r?\n/m, "")
+  .replace(/^[ \t]*:is\(\.hmb-seedance-shot,[^{}]+\) button:enabled:active,\r?\n\s*button\.hmb-seedance-gallery-icon:enabled:active\{outline:2px solid #89d5ff;outline-offset:-3px\}\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_SHOT_PROGRESS_BEGIN \*\/[\s\S]*?\/\* HMB_SHOT_PROGRESS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_FINAL_RESOLUTION_INLINE_BEGIN \*\/[\s\S]*?\/\* HMB_FINAL_RESOLUTION_INLINE_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_PRODUCTION_SHOT_CODE_BEGIN \*\/[\s\S]*?\/\* HMB_PRODUCTION_SHOT_CODE_END \*\/\r?\n/m, "")
@@ -718,6 +719,18 @@ try {
     window.klingAudioTabs = widget.default(container, props);
   });
   const klingAudioTabs = page.locator("#kling-source-tabs");
+  const tabEcho = await klingAudioTabs.evaluate(host => {
+    const observer = new MutationObserver(() => {});
+    observer.observe(host, {attributes:true, childList:true, subtree:true});
+    for (let i=0; i<20; i++) window.klingAudioTabs.update({value:"stock"});
+    const writes = observer.takeRecords().length;
+    observer.disconnect();
+    const first = host.querySelector('[role="tab"]');
+    first.setAttribute("aria-selected", "false");
+    window.klingAudioTabs.update({value:"stock"});
+    return {writes, repaired:first.getAttribute("aria-selected")};
+  });
+  assert.deepEqual(tabEcho,{writes:0,repaired:"true"});
   const klingAudioSlot = page.locator("[data-audio-slot]");
   assert.equal((await klingAudioSlot.boundingBox()).height, 34);
   assert.equal((await klingAudioTabs.boundingBox()).height, 34);

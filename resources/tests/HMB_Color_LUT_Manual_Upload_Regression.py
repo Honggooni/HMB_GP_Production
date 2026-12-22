@@ -40,7 +40,10 @@ class ManualLUTRegression(unittest.TestCase):
                       mock.patch.object(self.node, "_upload_retry_wait", return_value=True)]:
             patch.start(); self.addCleanup(patch.stop)
         self.node._manual_projects, self.node._manual_projects_origin = copy.deepcopy(PROJECTS), ORIGIN
-        self.node._queue_source({"path": self.fixture.media("11-12.mp4")}); self.fixture.drain()
+        self.fixture.graded_bytes = fixture.upload_fixture_bytes("blue")
+        original = self.root / "11-12.mov"
+        original.write_bytes(fixture.upload_fixture_bytes())
+        self.node._queue_source({"path": str(original)}); self.fixture.drain()
         self.choose("superwings12")
         self.export_proof()
 
@@ -142,7 +145,7 @@ class ManualLUTRegression(unittest.TestCase):
                                         "state": copy.deepcopy(self.node._hmb_color_lut_state)})
                     self.fixture.drain()
             self.assertEqual(target._read_upload_receipt(context["receipt_id"])["phase"], "complete")
-        self.assertEqual([format_ for format_, _ in sent], ["mp4", "mov"])
+        self.assertEqual([format_ for format_, _ in sent], ["mov", "mov"])
         return {key for _, key in sent}
 
     def test_employee_two_buttons_send_only_the_authorized_group_project_episode(self):
@@ -363,7 +366,7 @@ class ManualLUTRegression(unittest.TestCase):
 
     def export_proof(self):
         state = self.node._hmb_color_lut_state
-        path = self.root / "graded.mov"; path.write_bytes(b"synthetic graded media fixture")
+        path = self.root / "graded.mov"; path.write_bytes(self.fixture.graded_bytes)
         result = {"path": str(path), "url": "http://local.test/graded.mov", "source_path": state["source"]["path"], "job_id": "fixture-export"}
         self.node._record_export_proof(copy.deepcopy(state), result, threading.Event()); state["result"] = result
 
@@ -466,12 +469,49 @@ class ManualLUTRegression(unittest.TestCase):
         after = self.node._hmb_color_lut_state
         for key in ("source", "settings", "output", "result"): self.assertEqual(before[key], after[key])
         self.assertNotEqual(first["upload_id"], second["upload_id"])
-        self.assertEqual(second["file_name"], "11-12.mp4")
+        self.assertEqual(second["file_name"], "11-12.mov")
         self.assertEqual(second["project_name"], "까투리8")
         view = self.node.get_parameter_value(target.UI)
         self.assertEqual(view["manual_project_display_name"], "Katuri8")
         self.assertEqual(view["manual_project"], {"id": "katuri8", "name": "까투리8"})
         self.assertIn({"id": "katuri8", "name": "까투리8", "display_name": "Katuri8"}, view["upload_projects"])
+
+    def test_picker_keeps_pending_edits_and_rejects_a_stale_target(self):
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"]), primary=True)
+        ui = copy.deepcopy(state)
+        ui["revision"] += 1
+        ui["timeline"][0]["mute"] = True
+        ui["settings"].update(enabled=True, exposure=.5)
+        ui["output"].update(codec="hevc10", manual_output_enabled=False)
+        self.choose("katuri8", state=ui)
+        self.assertEqual(state["settings"]["exposure"], .5)
+        self.assertTrue(state["timeline"][0]["mute"])
+        ui = copy.deepcopy(state)
+        ui["revision"] += 1
+        ui["timeline"].append(copy.deepcopy(ui["timeline"][0]))
+        self.node._command(dict(id="ep-picker", action="select_upload_episode", project_id="katuri8",
+                                episode="e802", state=ui))
+        self.fixture.drain()
+        self.assertEqual(len(state["timeline"]), 2)
+        selected = dict(group_id=self.node._upload_group.get("id", ""), project_id="katuri8", episode="e802")
+        with mock.patch.object(target, "export_video", side_effect=self.fixture.successful_export) as encode, \
+             mock.patch.object(self.node, "_upload_request", side_effect=lambda c, **_: self.ack(c)) as send:
+            for key in selected:
+                self.node._command(dict(id="stale-" + key, action="export_upload", state=copy.deepcopy(state),
+                                        expected_upload_target={**selected, key: "other"}))
+                self.fixture.drain()
+            self.node._command(dict(id="private-override", action="export_upload", cut_scope="source",
+                                    cut_destination="my-box", state=copy.deepcopy(state)))
+            self.fixture.drain()
+            encode.assert_not_called()
+            send.assert_not_called()
+            self.node._command(dict(id="current", action="export_upload", cut_scope="source", cut_name="e802s001c001__",
+                                    expected_upload_target=selected, state=copy.deepcopy(state)))
+            self.fixture.drain()
+            encode.assert_called_once()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0]["file_name"], "e802s001c001__.mov")
 
     def test_explicit_project_required_and_browser_cannot_authorize_it(self):
         self.choose("")
@@ -555,8 +595,8 @@ class ManualLUTRegression(unittest.TestCase):
     def assert_manual_wire_contract(self, artifact):
         context = self.ready(artifact); metadata = self.node._upload_metadata(context)
         self.assertEqual(set(metadata), {"schema", "version", "project_id", "file_name", "settings_sha256", "export_sha256", "export_bytes", "output_format", "workflow_id", "color_lut_node_id"})
-        name = "11-12.mov" if artifact == "export" else "11-12.mp4"
-        suffix = "mov" if artifact == "export" else "mp4"
+        name = "11-12.mov"
+        suffix = "mov"
         self.assertEqual(metadata["file_name"], name)
         self.assertEqual(metadata["output_format"], suffix)
         expected = hashlib.sha256("\n".join(("hmb-color-lut-manual-upload-v1", context["project_id"], context["file_name"], context["sha256"], context["settings_sha256"])).encode()).hexdigest()
@@ -579,7 +619,7 @@ class ManualLUTRegression(unittest.TestCase):
         self.assertEqual(seen["url"], ORIGIN + target.COLOR_LUT_MANUAL_UPLOAD_PATH)
         self.assertIn(f'filename="color-lut.{suffix}"'.encode(), seen["body"])
         self.assertIn(f'"file_name":"{name}"'.encode(), seen["body"])
-        self.assertIn(b"Content-Type: video/quicktime" if artifact == "export" else b"Content-Type: video/mp4", seen["body"])
+        self.assertIn(b"Content-Type: video/quicktime", seen["body"])
         self.assertIn(Path(context["path"]).read_bytes(), seen["body"])
         self.assertNotIn(str(self.root).encode(), seen["body"])
         self.assertEqual(int(seen["headers"]["Content-length"]), len(seen["body"]))
@@ -648,7 +688,94 @@ class ManualLUTRegression(unittest.TestCase):
                 self.node._upload_review_media({**context, "client_review_media": None}, derived, poster, preview, cancel=threading.Event())
             opener.open.assert_not_called()
 
+    def load_mp4(self, name="11-12.mp4"):
+        original = self.root / name
+        original.write_bytes(fixture.upload_fixture_bytes(extension="mp4"))
+        self.node._queue_source({"path": str(original)})
+        self.fixture.drain()
+        self.choose("superwings12")
+        return original
+
+    def test_direct_mp4_and_disguised_mp4_cannot_open_a_post_or_create_a_receipt(self):
+        self.bridge._opener = mock.Mock()
+        for filename in ("plain.mp4", "renamed.mov"):
+            original = self.load_mp4(filename)
+            saved = original.read_bytes()
+            context = self.ready()
+            with self.assertRaisesRegex(ValueError, "MOV"):
+                self.node._upload_request(context, retrieve=False, cancel=threading.Event())
+            with mock.patch.object(self.node, "_upload_request") as request:
+                self.upload("blocked-" + filename)
+                request.assert_not_called()
+            self.assertIn("MOV", self.node._web_upload["reason"])
+            self.assertFalse(target._read_upload_receipt(context["receipt_id"]))
+            self.assertEqual(original.read_bytes(), saved)
+        self.bridge._opener.open.assert_not_called()
+
+    def test_mp4_input_explicit_output_and_upload_preserves_original_and_reuses_mov(self):
+        original = self.load_mp4()
+        saved = original.read_bytes()
+        with mock.patch.object(self.node, "_upload_request", side_effect=lambda c, **_: self.ack(c)) as request:
+            for attempt in ("first-mov", "repeat-mov"):
+                state = copy.deepcopy(self.node._hmb_color_lut_state)
+                self.node._command(dict(id=attempt, action="export_upload", state=state, cut_scope="source"))
+                self.fixture.drain()
+            request.assert_called_once()
+            context = request.call_args.args[0]
+            self.assertEqual(context["file_name"], "11-12.mov")
+            self.assertEqual(context["frozen_metadata"]["output_format"], "mov")
+            self.assertEqual(Path(context["path"]).read_bytes()[4:12], b"ftypqt  ")
+        self.assertEqual(original.read_bytes(), saved)
+
+    def test_existing_mp4_status_uses_original_key_and_absent_retry_never_posts(self):
+        self.load_mp4()
+        context = self.ready()
+        receipt = {"phase": "unknown", "upload_id": context["upload_id"],
+                   "metadata": self.node._upload_metadata(context)}
+        self.assertEqual(receipt["metadata"]["output_format"], "mp4")
+        target._write_upload_receipt(context["receipt_id"], receipt)
+        lookups = []
+        def fetch(method, path, **kwargs):
+            if path.endswith("/" + context["upload_id"]):
+                lookups.append((method, path))
+                raise HTTPError(ORIGIN, 404, "unregistered", {}, None)
+            return self.request(method, path, **kwargs)
+        self.bridge._request_json = fetch
+        self.bridge._opener = mock.Mock()
+        self.upload("query-mp4")
+        self.assertEqual(self.node._web_upload["phase"], "absent")
+        self.upload("retry-mp4")
+        self.assertEqual(lookups, [("GET", target.COLOR_LUT_MANUAL_UPLOAD_PATH + "/" + context["upload_id"])])
+        self.bridge._opener.open.assert_not_called()
+        saved = target._read_upload_receipt(context["receipt_id"])
+        self.assertEqual(saved["phase"], "absent")
+        self.assertEqual(saved["metadata"], receipt["metadata"])
+
+    def test_legacy_mp4_export_pending_uses_get_only_and_no_replacement(self):
+        state = self.node._hmb_color_lut_state
+        path = self.root / "old.mp4"
+        path.write_bytes(fixture.upload_fixture_bytes(extension="mp4"))
+        result = {"path": str(path), "source_path": state["source"]["path"], "job_id": "previous-export"}
+        self.node._record_export_proof(copy.deepcopy(state), result, threading.Event())
+        state["result"] = result
+        context = self.ready("export")
+        receipt = {"phase": "pending", "upload_id": context["upload_id"],
+                   "metadata": self.node._upload_metadata(context)}
+        target._write_upload_receipt(context["receipt_id"], receipt)
+        with mock.patch.object(target, "export_video") as encode, \
+             mock.patch.object(self.node, "_upload_request", return_value=self.ack(context)) as request:
+            for attempt in ("query-export", "repeat-export"):
+                self.node._command(dict(id=attempt, action="export_upload", state=copy.deepcopy(state)))
+                self.fixture.drain()
+            request.assert_called_once()
+            self.assertTrue(request.call_args.kwargs["retrieve"])
+            self.assertEqual(request.call_args.args[0]["upload_id"], context["upload_id"])
+            encode.assert_not_called()
+        self.assertEqual(target._read_upload_receipt(context["receipt_id"])["phase"], "complete")
+
     def test_legacy_export_proof_keeps_original_filename_and_upload_identity(self):
+        self.load_mp4()
+        self.export_proof()
         state = self.node._hmb_color_lut_state
         proof = self.node._export_upload_proof(state)
         proof.pop("upload_name_suffix")
@@ -660,6 +787,30 @@ class ManualLUTRegression(unittest.TestCase):
         expected = hashlib.sha256("\n".join(("hmb-color-lut-manual-upload-v1", context["project_id"],
             "11-12.mp4", context["sha256"], context["settings_sha256"])).encode()).hexdigest()
         self.assertEqual(context["upload_id"], expected)
+
+    def test_manual_source_ids_are_frozen_across_unknown_result_and_server_change(self):
+        before = self.ready()
+        self.cap["source_tasks"] = "task-ids-v1"
+        context = self.ready()
+        self.assertEqual(before["upload_id"], context["upload_id"])
+        self.assertTrue(context["source_task_protocol"])
+        sources = ["job-" + letter * 32 for letter in "cf"]
+        sent = []
+        def transport(captured, *, retrieve, cancel):
+            sent.append((captured["upload_id"], retrieve, captured["frozen_metadata"]["source_task_ids"]))
+            if not retrieve:
+                raise TimeoutError("simulated response loss")
+            return self.ack(captured)
+        with mock.patch.object(self.node, "_cut_source_task_ids", return_value=sources) as resolve, \
+                mock.patch.object(self.node, "_upload_request", side_effect=transport):
+            self.upload("first")
+            self.assertEqual(self.node._web_upload["phase"], "unknown")
+            self.cap.pop("source_tasks")
+            self.upload("lookup")
+            self.assertEqual(self.node._web_upload["phase"], "complete")
+            self.upload("duplicate")
+            resolve.assert_called_once()
+        self.assertEqual(sent, [(context["upload_id"], False, sources), (context["upload_id"], True, sources)])
 
     def test_unknown_upload_retrieves_same_id_and_completed_reopen_never_duplicates(self):
         context = self.ready(); calls = []

@@ -242,6 +242,28 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e",
+     "275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc"),  # 0.135.0
+    ("9e22bd5692844729dd58ace07694e00c6e1e2c6f3b0abbb04d2679cd73d66c12",
+     "b14bd4ebe92f533c976351582a64815077e957212301c5a4d912f4ce62efbcc4"),  # 0.135.0
+    ("dc5ca41d48ed861e34487b9d294658cdfb092ce183c57dd3822a5d63a3eb450c",
+     "2a3dce07157ed8f534f9e6e1a6a988d5b3babd70df9284a4ff83b5b3237bdb7e"),  # 0.135.0
+    ("c9ef58b33dfdd8b2da6cb1eea8cee88bf7be0aa385fca7be5813aa1b6a3c1082",
+     "e052829d37a5275fa2752c736e6324e4bcd75a4763d1e9bc1ac0b7f9f5d739dc"),  # 0.135.0
+    ("241b5a8e1625e3b06e7f6b1cb3d98d53dd2e07f286a4465386b66c846f558086",
+     "8e90f9c0f221df8779b9b746751b24d40823637091c2ebdb0739685dd451dd47"),  # 0.135.0
+    ("8932b633dd9f04902270c3f1e50c299907e4dd3be8700131a5d5822216272f82",
+     "bc27031d06313630a55e9cc43bb8f1b0615c8b718e04a6bdde9c6a597d08bea1"),  # 0.130.0
+    ("ddcd0341857d505421a5581fc69245c79b2e2958213b9c6690fc621f45d80871",
+     "9879cb6a0e3c066a98d3081ee341d1c5636f6c45af253fbdd65fea4cdcd89da7"),  # 0.130.2
+    ("56a10f1ac1887a92d3bae05a4e2121fd6ea2c7ae85f2600bad53e63b642d1a46",
+     "88a0815c6069a1b6a5632798c100344e7fd1fc9fd39e6a39ae56b333a6b366c5"),  # 0.130.3
+    ("b4dc654aa9752e0b0959fef3b0230ddd796154c36ba2062d4006d823e7f4ad17",
+     "4b36014701d9992003a67fe3733ac73e63e970f0ac126bac27b6dd9b3eb59f5b"),  # 0.132.0
+    ("c084c496ea53bdb70698f3574efdc35da9eff5ae95def611336ae57dcccfa060",
+     "4257346cc80ebb22fe5e574ba028e7265514e802c5926228ec902ffb6f081669"),  # 0.133.0
+    ("dd57be3215640ad416d9587bb8063b273b08c57b1fad93e77d01d017cd2d66b1",
+     "05d9f4eb8b801bc5c6bd4de93005f56da818e795a8908da02788e72ef5053b6d"),  # 0.135.0
     ("1fa2403e5bee6cdac35d64e2347bc38f3e4979e86a0418414d2cb0fe3a930e0e",
      "4ad8b08cd96c1b702e81e5871f93baf8cc7f49714b110d13f2e626e1a41d99ac"),  # 0.130.0
     ("e4eedab754ae860b8bf177eada4a97a3e770dce8263d1100d21f3243a935ae1f",
@@ -252,6 +274,8 @@ _HMB_EDITOR_0130_OUTPUTS = {
      "37404f25fdd86dea9b54af4eb7cd4eb36927be187b3e8e4beb7503754f6795fe"),  # 0.132.0
     ("6f90cd517b6b7db936d1cd7ec09cfd2b52d927e3f2b25ced8ef1631262898646",
      "1eff7dce28489041fdfd995cbe1810cd3a361fa970c4c3f4318e4d5860db0ac5"),  # 0.133.0
+    ("e57a79e05a984699cb7bb8b170dcacb04a0fe8a272171f98bef01e9428002b74",
+     "0d02268806589f550e867bf65659c8a0194db19b5b1474f97bd7cd16a4858e1a"),  # 0.135.0
     ("9482bcc10c551ee09a55f28bb54bd03721a18cb4ae144bb0127fef88bc1979e2",
      "56e8a230c2499e3d6c6c7542f2708758bac5968afdae19c03180b21a95d30cf1"),  # 0.135.0
     ("1668fea54a4b8ab31106f6ea87891e53c74784866f972696dd23a095a1486075",
@@ -1982,7 +2006,7 @@ class _DeletionLifetimeGate:
             return self._check_deletion(engine, manager, request)
 
     def _check_deletion(self, engine: Any, manager: Any, request: Any) -> Any:
-        if getattr(engine, "_hmb_basic_editor", False):
+        if getattr(engine, "_hmb_basic_editor", False) and type(request).__name__ != "ResetNodeToDefaultsRequest":
             return None
         # A trusted consolidation transaction transfers retained identities
         # before removing obsolete instances. Request flags never grant this.
@@ -2087,6 +2111,7 @@ class _Registration:
         self.prompt_post_types: list[Any] = []
         self.prompt_pending: dict[Any, tuple[Any, Any]] = {}
         self.load_requests: dict[int, Any] = {}
+        self.load_outcomes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self.loaded_image_nodes: weakref.WeakSet = weakref.WeakSet()
         self.load_post_hook = self.after_workflow_load
         self.load_post_types: list[Any] = []
@@ -2509,30 +2534,57 @@ class _Registration:
                 return  # A refused load never owned migration/load state.
             self.load_requests.pop(id(request), None)
             self.load_requests = {key: owner for key, owner in self.load_requests.items() if owner() is not None}
+            # The SDK binds this detached hook to the exact runtime it opened
+            # (or deserialized into). A later failed open may have no binding.
+            # Never resolve the result's ID to a replacement runtime.
+            current = getattr(engine, "current_workflow_or_none", None)
+            find = getattr(getattr(engine, "open_workflows", None), "find", None)
+            scoped = callable(current) and callable(find)
+            if scoped:
+                try:
+                    scope = current()
+                except _CLOSED_WORKFLOW_ERRORS:
+                    scope = None
+                reported = getattr(result, "workflow_id", None) or getattr(
+                    getattr(result, "open_workflow", None), "workflow_id", None)
+                if (scope is not None and (reported is None or reported == scope.workflow_id)
+                        and not scope.closed and find(scope.workflow_id) is scope):
+                    # A refused/failed second open cannot undo an earlier
+                    # successful load of the same still-open runtime.
+                    self.load_outcomes[scope] = result.succeeded() or self.load_outcomes.get(scope, False)
             if self.load_requests:
                 return
+            if scoped:
+                outcomes = {scope: ok for scope, ok in self.load_outcomes.items()
+                            if not scope.closed and find(scope.workflow_id) is scope}
+                self.load_outcomes.clear()
             loaded_images = tuple(self.loaded_image_nodes)
             self.loaded_image_nodes.clear()
+        if scoped and not outcomes:
+            return  # Nothing in this batch still belongs to an open workflow.
         migration = _migration_module()
-        if result.succeeded():
+        if scoped:
+            migration.schedule_loaded_flow_migrations(engine, outcomes)
+        elif result.succeeded():
             migration.schedule_loaded_flow_migrations(engine)
-            for node in loaded_images:
-                owner = getattr(node, "workflow", None)
-                if getattr(owner, "closed", False) is True:
-                    continue
-                try:
-                    # A saved tab can reopen with the same ID and node names
-                    # while its previous runtime still has a queued load callback.
-                    with engine.bind_workflow(owner) if owner is not None else nullcontext():
-                        if engine.node_manager.get_node_by_name(node.name) is node:
-                            node.after_deserialize()
-                except Exception as exc:
-                    if isinstance(exc, _CLOSED_WORKFLOW_ERRORS) and getattr(owner, "closed", False) is True:
-                        continue
-                    logging.getLogger(__name__).warning("[HMB_IMAGE_CATALOG_RESTORE] %s", exc)
         else:
             for name in migration.pending_flow_names(engine):
                 migration.clear_flow_migration_pending(engine, name)
+            return
+        for node in loaded_images:
+            owner = getattr(node, "workflow", None)
+            if getattr(owner, "closed", False) is True:
+                continue
+            if scoped and (not outcomes.get(owner) or find(owner.workflow_id) is not owner):
+                continue
+            try:
+                with engine.bind_workflow(owner) if owner is not None else nullcontext():
+                    if engine.node_manager.get_node_by_name(node.name) is node:
+                        node.after_deserialize()
+            except Exception as exc:
+                if isinstance(exc, _CLOSED_WORKFLOW_ERRORS) and getattr(owner, "closed", False) is True:
+                    continue
+                logging.getLogger(__name__).warning("[HMB_IMAGE_CATALOG_RESTORE] %s", exc)
 
     def _guard_context_snapshot_request(self, request: Any) -> Any:
         """Refuse overlapping SDK scopes without repairing or guessing a Flow.
@@ -2836,6 +2888,7 @@ class HMBProductionLibrary(AdvancedNodeLibrary):
                         release_save_identity_guard(registration)
                     registration.prompt_pending.clear()
                     registration.load_requests.clear()
+                    registration.load_outcomes.clear()
                     registration.loaded_image_nodes.clear()
                     registration.snapshot_requests.clear()
                     registration.snapshot_refused_loads.clear()

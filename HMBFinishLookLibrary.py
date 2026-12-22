@@ -500,14 +500,14 @@ def validate_widget_state(value: Any) -> dict[str, Any]:
         )
     if type(state["schema_version"]) is not int or state["schema_version"] != 1:
         raise FinishLookValidationError("widget schema_version must be integer 1.")
-    language = _choice(state["language"], ("ko", "en"), "widget language")
+    _choice(state["language"], ("ko", "en"), "widget language")
     shot_catalog = _normalize_shot_catalog(
         state.get("shot_catalog"), allow_sparse=True
     )
     shot = _normalize_shot_selection(state.get("shot"), shot_catalog)
     return {
         "schema_version": 1,
-        "language": language,
+        "language": "ko",
         "remote_connected": _boolean(state["remote_connected"], "widget remote_connected"),
         "shot_catalog": shot_catalog,
         "shot": shot,
@@ -1007,7 +1007,7 @@ class HMBFinishLookLibrary(DataNode):
         self._hmb_finish_ui_ack["client_epoch"] = client.get("client_epoch", "")
         self._restore_widget_parameter(live=True)
 
-    def _hmb_finish_apply_ui_command(self, normalized, command):
+    def _hmb_finish_apply_ui_command(self, normalized, command, *, legacy_language=False):
         """CAS/dedup for UI requests. Refresh and selection never apply Beauty."""
         if self._node_deleted or getattr(self, "_hmb_node_deleted", False):
             return
@@ -1045,9 +1045,9 @@ class HMBFinishLookLibrary(DataNode):
             requested = _normalize_shot_selection(normalized.get("shot"), catalog)
             key = self._hmb_finish_key(requested["channel_uuid"], requested["shot_uuid"])
             if key not in clock["target_revisions"] or not self._hmb_finish_has_managed_shot(requested["channel_uuid"], requested["shot_uuid"]):
-                if (operation == "edit" and normalized["language"] != self._widget_state["language"]
+                if (operation == "edit" and legacy_language
                         and normalized["finish_look"] == self._last_valid_state):
-                    self._widget_state["language"] = normalized["language"]
+                    # Acknowledge legacy display-only edits without touching shot data.
                     self._hmb_finish_ui_reply(command, "accepted")
                     return
                 self._hmb_finish_ui_reply(command, "target_unavailable");return
@@ -1796,7 +1796,7 @@ class HMBFinishLookLibrary(DataNode):
             return
         raw = _mapping(value, "widget state")
         if UI_TRANSPORT_KEY in raw and not self._hmb_finish_hydrating:
-            self._hmb_finish_apply_ui_command(normalized, raw[UI_TRANSPORT_KEY])
+            self._hmb_finish_apply_ui_command(normalized, raw[UI_TRANSPORT_KEY], legacy_language=raw.get("language") == "en")
             return
         if normalized == self._widget_state:
             return

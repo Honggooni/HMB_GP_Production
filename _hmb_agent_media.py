@@ -71,6 +71,10 @@ with Image.open(io.BytesIO(blob)) as original:
 
 def _uses_native_user_content(agent: Any) -> bool:
     """Recognize the installed Standard Agent's current native state type."""
+    # Don't spend the attachment deadline loading the native SDK for a legacy
+    # Agent. A matching name alone never grants native transport.
+    if type(agent).__name__ != "AgentState":
+        return False
     try:
         from _hmb_native_agent.llm.agent_state import AgentState
 
@@ -254,6 +258,28 @@ def merge_analysis_originals(snapshot: dict, originals: list[dict]) -> dict:
     return result
 
 
+def _plain_local_file(text: str) -> bool:
+    """Avoid starting an SDK workspace to resolve an already literal local path."""
+    if os.name != "nt" or not re.fullmatch(r"[A-Za-z]:[\\/][^{}$%:~?*<>|\x00-\x1f]+", text):
+        return False
+    import ctypes
+    import stat
+
+    path = Path(text)
+    if str(path) != text.replace("/", "\\") or ".." in path.parts:
+        return False
+    try:
+        if ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:  # DRIVE_FIXED
+            return False
+        # Walk from the drive down so a junction can't cross into a share.
+        for part in (*reversed(path.parents), path):
+            if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+        return path.resolve(strict=True) == path and path.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _source(value: Any, kind: str, *, allow_verified_network: bool = False,
             require_shared_image: bool = False) -> tuple[Path | bytes, tuple]:
     """Resolve a selected local/project reference without fetching remote URLs."""
@@ -282,14 +308,15 @@ def _source(value: Any, kind: str, *, allow_verified_network: bool = False,
         raise ValueError("nonlocal")
     if allow_verified_network:
         text = relocate_production_projects_path(text)
-    try:
-        from griptape_nodes.files.file import File
-        text = str(File(text).resolve())
-    except Exception:
-        # Absolute local paths work even without a loaded host project. Never
-        # reinterpret a project-relative path against the engine working dir.
-        if not Path(text).is_absolute():
-            raise ValueError("unavailable") from None
+    if allow_verified_network or not _plain_local_file(text):
+        try:
+            from griptape_nodes.files.file import File
+            text = str(File(text).resolve())
+        except Exception:
+            # Absolute local paths work even without a loaded host project. Never
+            # reinterpret a project-relative path against the engine working dir.
+            if not Path(text).is_absolute():
+                raise ValueError("unavailable") from None
     if allow_verified_network:
         # The SDK may return the mapped drive's physical share spelling.
         text = relocate_production_projects_path(text)

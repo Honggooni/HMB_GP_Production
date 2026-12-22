@@ -454,6 +454,7 @@ def exercise_deletion_orders(lut_module):
         lut._hmb_initial_shot_autoclaim_pending = False
         lut._hmb_initial_shot_preferred_uuid = ""
         lut._source_token = 0
+        lut._cut_context = 0
         # This isolated routing fixture deliberately bypasses __init__ and
         # replaces _publish/_queue_source below. Mirror the constructor's
         # worker fences so real switch/status callbacks can invalidate a

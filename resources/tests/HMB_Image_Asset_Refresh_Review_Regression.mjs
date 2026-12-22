@@ -177,11 +177,12 @@ try {
   console.error = previousError;
 }
 
-const english = hmbNormalizeImageAssetState({ ...initial, language: "en" });
-markup = hmbRenderImageAssetRefreshReview(english, { review: english.asset_refresh_review });
-assert.match(markup, /Media files are unaffected/);
-assert.match(markup, /Existing Shots are not edited/);
-assert.match(markup, /not added automatically/);
+const legacyEnglish = hmbNormalizeImageAssetState({ ...initial, language: "en" });
+assert.equal(legacyEnglish.language, "ko");
+markup = hmbRenderImageAssetRefreshReview(legacyEnglish, { review: legacyEnglish.asset_refresh_review });
+assert.match(markup, /실제 이미지 파일은 변경하지 않습니다/);
+assert.match(markup, /기존 Shot은 수정하지 않습니다/);
+assert.match(markup, /자동으로 등록하지 않습니다/);
 
 console.log("HMB ImageAsset Refresh review regression: PASS (safe review, explicit confirmation, dismissal, escaped paths, transient command, completion and failure)");
 
@@ -377,7 +378,7 @@ if (playwright && fs.existsSync(executablePath)) {
       ...subtree, language: "en", selected_folder_path: folder, error: "Project scan failed",
     });
     await openRefresh(true);
-    assert.deepEqual(await labels(), ["Current folder", "All folders"]);
+    assert.deepEqual(await labels(), ["현재 폴더", "전체 폴더"]);
     assert.equal(await currentFolder.isDisabled(), true, "A scan error requires a full refresh despite the selected folder");
     await allFolders.click();
     await chooser.waitFor({ state: "hidden" });

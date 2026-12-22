@@ -96,7 +96,7 @@ try {
     assert.ok(row.reused);
   }
   assert.match(results[0].vacantTitle,/미사용/);
-  assert.match(results.at(-1).vacantTitle,/Not in use/);
+  assert.match(results.at(-1).vacantTitle,/미사용/);
   assert.deepEqual(errors,[]);
   console.log("PASS Picker five slots: Only, 1→5→3→1, Flow colors, disabled placeholders, identity, navigation, language");
 } finally {

@@ -9,6 +9,9 @@ const library = process.env.HMB_INDEPENDENT_LIBRARY;
 const root = path.dirname(process.env.HMB_STOCK_EDITOR_0130_SOURCE);
 const manifest = JSON.parse(fs.readFileSync(path.join(library, 'griptape-nodes-library.json'), 'utf8'));
 const sdk = JSON.parse(fs.readFileSync(process.env.HMB_INDEPENDENT_SDK_DATA, 'utf8'));
+// Optional combined run. The SDK fixture may be populated with saved UI values
+// inside HMB_RUN_TEMP. No workflow code is imported and all traffic is intercepted.
+const combined = process.env.HMB_MULTI_NODE_CHECK === "1";
 const widgets = new Map(manifest.widgets.map(row => [row.name, path.resolve(library, row.path)]));
 const hash = value => createHash('sha256').update(value).digest('hex');
 assert.equal(widgets.size, 14);
@@ -50,6 +53,18 @@ const Z=${profile.jsx}(),fstore={liveValues:new Map,synced:new Map,clearNode(nod
   registerSynced(node,keys){this.synced.set(node,keys);return ()=>this.synced.delete(node)}};
 const rows=${JSON.stringify(sdk.widgets)}, nodeLookup = new Map();
 const nextValues = rows.map(row=>{
+  // Beauty is editable only after a live shot binding. Deliver the same
+  // catalog and selection the host would send after opening a shot.
+  if(row.name==="HMBFinishLookLibraryWidget"){
+    const channel_uuid="20000000-0000-4000-8000-000000000002";
+    const shot={channel_uuid,shot_uuid:"30000000-0000-4000-8000-000000000003",number:1,name:"Shot 1",revision:1};
+    const initial=typeof row.value==="string"?JSON.parse(row.value):row.value;
+    const clock=initial.ui_transport;
+    return JSON.stringify({...initial,language:"en",shot_manager:false,shot,revision:1,shot_catalog_live:true,
+      ui_transport:clock&&{...clock,revision:clock.revision+1,shot_catalog_live:true},
+      shot_catalog:{schema:"hmb-shot-routing-catalog",version:1,publisher_instance_uuid:"10000000-0000-4000-8000-000000000001",
+        channel_uuid,generation:1,metadata_sha256:"a".repeat(64),shots:[shot]}});
+  }
   if (row.value && typeof row.value === "object") return structuredClone(row.value);
   if (typeof row.value === "boolean") return !row.value;
   if (typeof row.value === "string") return row.parameter==="output_language" ? (row.value==="en"?"ko":"en") : row.value+" ";
@@ -64,25 +79,34 @@ const session={getState:()=>fstore},${profile.engine}=()=>({store:()=>session}),
   ${profile.edges}=f=>f({edges:[]}),${profile.nodes}=f=>f({nodeLookup}),${profile.shallow}=f=>f,${profile.live}=f=>f(fstore);
 ${stock.slice(loaderStart, loaderEnd + 1)};
 window.mounted=[];window.changes=[];window.updated=[];window.cleaned=[];
+const combined=${combined};
+const nodeNames=[...nodeLookup.keys()].filter(id=>id!=="HMBImageBash").concat("HMBImageBash");
 function App(){
   const [broken,setBroken]=Y.useState(false);window.failOne=()=>setBroken(true);
-  const [revision,setRevision]=Y.useState(0);window.refreshAll=()=>setRevision(1);
+  const [limit,setLimit]=Y.useState(11);window.setLimit=setLimit;
+  const [revision,setRevision]=Y.useState(0);window.refreshAll=()=>setRevision(n=>n+1);
   const [promptFixture,setPromptFixture]=Y.useState(null);window.setPromptFixture=setPromptFixture;
-  return Z.jsx("main",{className:"react-flow",children:rows.map((row,i)=>{
+  const renderRow=(row,i)=>{
     const url=broken&&row.name==="HMBSeedanceGenerationWidget"?"/broken.js":"/observe/"+row.name;
-    const value=row.name==="HMBPromptLibraryScopedBindingWidget"&&promptFixture ? promptFixture : revision?nextValues[i]:row.value;
-    return Z.jsx("section",{className:"react-flow__node","data-id":row.node,"data-widget":row.name,children:
+    const value=combined ? structuredClone(row.value) :
+      row.name==="HMBPromptLibraryScopedBindingWidget"&&promptFixture ? promptFixture : revision?nextValues[i]:row.value;
+    return Z.jsx("section",{className:combined?undefined:"react-flow__node","data-id":row.node,"data-widget":row.name,children:
       Z.jsx(${profile.component},{nodeName:row.node,parameterName:row.parameter,ui_options:row.options,value,
         label:undefined,probeRevision:revision,
         onChange:v=>{window.changes.push(row.name);if(row.name==="HMBPromptLibraryScopedBindingWidget")window.promptOutput=v;},
         widgetUrl:url,widgetName:row.name,FallbackComponent:()=>null},url)},i)
-  })})
+  };
+  const children=combined ? nodeNames.slice(0,limit).map(node=>
+    Z.jsx("article",{className:"react-flow__node","data-id":node,
+      children:rows.map((row,i)=>row.node===node?renderRow(row,i):null)},node)) : rows.map(renderRow);
+  return Z.jsx("main",{className:"react-flow",children});
 }
 const appRoot=${profile.dom}.createRoot(document.querySelector("#app"));appRoot.render(Z.jsx(App,{}));window.unmountAll=()=>appRoot.unmount();`;
 
-const browser = await nativeTestPlaywright().chromium.launch({executablePath:nativeTestBrowserPath(),headless:true});
+const browser = await nativeTestPlaywright().chromium.launch({executablePath:nativeTestBrowserPath(),headless:true,
+  args:["--mute-audio","--disable-background-networking"]});
 try {
-  const page = await browser.newPage({viewport:{width:1500,height:1000}});
+  const page = await browser.newPage({viewport:{width:1500,height:1000},serviceWorkers:"block"});
   const errors = [], foreign = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/*', route => {
@@ -90,7 +114,12 @@ try {
     if (u.origin !== 'http://127.0.0.1') { foreign.push(u.hostname); return route.abort(); }
     const name = u.pathname.slice(1);
     const js = body => route.fulfill({contentType:'application/javascript',body});
-    if (!name) return route.fulfill({contentType:'text/html',body:'<style>section{width:900px;position:relative}.widget-container{width:100%}</style><div id="app"></div><script type="module" src="/test.js"></script>'});
+    if (!name) {
+      const layout = combined
+        ? "body{margin:0;background:#151515}main{width:max-content;display:grid;grid-template-columns:repeat(4,max-content);gap:16px;transform:scale(.22);transform-origin:top left}article{position:relative;width:1080px;height:1080px;overflow:auto}section[data-widget]{position:relative}"
+        : "section{width:900px;position:relative}";
+      return route.fulfill({contentType:'text/html',body:'<style>'+layout+'.widget-container{width:100%}</style><div id="app"></div><script type="module" src="/test.js"></script>'});
+    }
     if (name === 'test.js') return js(runtime);
     if (name === 'broken.js') return js('export default function(){throw Error("fixture: sibling mount failed")}');
     const [kind, id] = name.split('/');
@@ -107,6 +136,87 @@ try {
     return route.fulfill({status:404});
   });
   await page.goto('http://127.0.0.1');
+  if (combined) await checkCombined(page, errors);
+  else await checkIndividual(page, errors, foreign);
+} finally {
+  await browser.close();
+}
+
+async function checkCombined(page, errors) {
+  // Compare a grid of 11 nodes with the full registration, including Image Bash.
+  // One SDK node can own multiple independent WidgetLoader instances.
+  for (const size of [11, 12]) {
+    const expected = sdk.widgets.filter(row => size === 12 || row.node !== "HMBImageBash").length;
+    await page.evaluate(size => window.setLimit(size), size);
+    await page.waitForFunction(n => window.mounted?.length === n, expected, {timeout:30000});
+    await page.waitForTimeout(600);
+    const result = await page.evaluate(async () => {
+      const frame = () => new Promise(done => requestAnimationFrame(done));
+      const cards = [...document.querySelectorAll("article.react-flow__node")];
+      const boxes = cards.map(node => node.getBoundingClientRect());
+      const visible = cards.filter((node, i) => {
+        const box = boxes[i];
+        return box.width > 0 && box.height > 0 && box.left >= 0 && box.top >= 0 &&
+          box.right <= innerWidth && box.bottom <= innerHeight &&
+          boxes.every((other, j) => i === j || box.right <= other.left || box.left >= other.right ||
+            box.bottom <= other.top || box.top >= other.bottom);
+      });
+      const views = [...document.querySelectorAll("section[data-widget] .widget-container")];
+      const refresh = async () => {
+        const n = window.updated.length;
+        window.refreshAll();
+        const start = performance.now();
+        do {
+          await frame();
+          if (performance.now() - start > 4000) throw new Error("Unresponsive combined widget update");
+        } while (window.updated.length < n + views.length);
+        return performance.now() - start;
+      };
+      await refresh();
+      await frame();
+      const writes = {}, delays = [];
+      const observers = cards.map(card => {
+        const id = card.dataset.id;
+        const observer = new MutationObserver(records => {
+          writes[id] = (writes[id] || 0) + records.length;
+        });
+        observer.observe(card, {subtree:true, attributes:true, characterData:true, childList:true});
+        return observer;
+      });
+      const start = window.updated.length, commands = window.changes.length;
+      for (let i = 0; i < 40; i++) delays.push(await refresh());
+      await frame();
+      observers.forEach(observer => observer.disconnect());
+      delays.sort((a,b) => a-b);
+      const controls = document.querySelectorAll("button,select,textarea,input");
+      return {nodes:cards.length, visible:visible.length, views:views.length, controls:controls.length,
+        offscreen:cards.filter(node=>!visible.includes(node)).map(node=>[node.dataset.id,node.getBoundingClientRect().toJSON()]),
+        updates:window.updated.length-start, writes, callbacks:window.changes.slice(commands),
+        framesP95Ms:Number(delays[37].toFixed(2)), maxMs:Number(delays.at(-1).toFixed(2)),
+        retained:views.every(view => view.isConnected), errors:document.body.innerText.includes("Widget error")};
+    });
+    console.log("HMB_COMBINED", JSON.stringify(result));
+    assert.equal(result.nodes, size);
+    assert.equal(result.visible, size);
+    assert.equal(result.views, expected);
+    assert.equal(result.updates, expected * 40);
+    assert.equal(result.errors, false);
+    assert.ok(result.retained && result.controls > 0);
+    // Image Bash may publish its initial refresh after mounting. No steady
+    // state control may send the same command once per host update.
+    assert.ok(result.callbacks.length < 40, "A host echo loop sent duplicate commands");
+    // Ignore occasional asynchronous readiness updates. A repeated paint on
+    // every echo is deterministic, unlike wall-clock timing on a shared PC.
+    for (const [node, count] of Object.entries(result.writes)) {
+      assert.ok(count < 40, node+" repainted during identical host echoes: "+count);
+    }
+  }
+  await page.evaluate(() => window.unmountAll());
+  await page.waitForFunction(() => window.cleaned.length === window.mounted.length);
+  assert.deepEqual(errors, []);
+}
+
+async function checkIndividual(page, errors, foreign) {
   await page.waitForFunction(expected => new Set((window.mounted||[]).map(row=>JSON.stringify(row))).size===expected, sdk.widgets.length, {timeout:15000})
     .catch(async error=>{
       console.error({errors,missing:await page.evaluate(()=>Array.from(document.querySelectorAll('section[data-widget]'))
@@ -168,10 +278,10 @@ try {
   await writePrompt({text:saved.text});
   assert.equal(await emotion.inputValue(),"");
   await writePrompt({ui:{...input.ui,language:"en"}});
-  await host.getByRole("textbox",{name:"Color Look", exact:true}).waitFor({state:"attached"});
-  const dialogueHelp=await host.getByRole("textbox",{name:"Dialogue & Preserved Text",exact:true}).getAttribute("placeholder");
-  assert.match(dialogueHelp,/assigned speaker and range.*box unchecked.*transcript.*original speaker, timing and pauses without doubling/);
-  assert.match(dialogueHelp,/silence cue applies only to its named speaker and range.*Mix-only audio, music and sound effects do not drive lip-sync/);
+  await host.getByRole("textbox",{name:"컬러 룩", exact:true}).waitFor({state:"attached"});
+  const dialogueHelp=await host.getByRole("textbox",{name:"대사·보존 문구",exact:true}).getAttribute("placeholder");
+  assert.equal(dialogueHelp,fields[3].help,"English save values must not change the Korean dialogue guidance.");
+  assert.equal(await host.locator('[data-language-toggle]').count(),0);
   for(const overrides of [{image_asset:{...input.image_asset,project_id:"another-project"}},
     {shot:{name:"Only",number:1,channel_uuid:"",shot_uuid:""}}]){
     await writePrompt({});
@@ -182,15 +292,17 @@ try {
     assert.equal(await host.locator('[data-text-key=PROJECT_STYLE_LOOK]').inputValue(),"");
     assert.equal(await host.locator('[data-text-key=PRESERVED_TEXT]').inputValue(),literal);
   }
-  const language = page.locator('[data-widget=HMBFinishLookLibraryWidget] button[data-language-toggle]').first();
-  const before = await language.innerText();
-  await language.evaluate(el=>{window.healthyInstance=el.closest('.widget-container');});
+  const beauty = page.locator('[data-widget=HMBFinishLookLibraryWidget] [data-enable="beauty"]').first();
+  assert.ok(await beauty.isEnabled(),"Finish Look should accept edits on the bound shot");
+  assert.equal(await page.locator('[data-language-toggle],#language-toggle').count(),0);
+  const before = await beauty.isChecked();
+  await beauty.evaluate(el=>{window.healthyInstance=el.closest('.widget-container');});
   await page.evaluate(()=>window.failOne());
   await page.locator('[data-widget=HMBSeedanceGenerationWidget]',{hasText:'Widget error'}).first().waitFor();
-  await language.click();
-  assert.notEqual(await language.innerText(),before);
-  assert.ok(await language.evaluate(el=>window.healthyInstance===el.closest('.widget-container')));
-  assert.ok(await page.evaluate(()=>changes.includes('HMBFinishLookLibraryWidget')));
+  await beauty.evaluate(el=>el.click());
+  assert.notEqual(await beauty.isChecked(),before);
+  assert.ok(await beauty.evaluate(el=>window.healthyInstance===el.closest('.widget-container')));
+  await page.waitForFunction(()=>changes.includes('HMBFinishLookLibraryWidget'),null,{timeout:3000});
   await page.evaluate(()=>window.unmountAll());
   const expected = sdk.widgets.map(row=>[row.node,row.parameter,row.name]);
   const keys = list=>list.map(row=>JSON.stringify(row)).sort();
@@ -205,6 +317,4 @@ try {
       raw_text_preserved:true, other_project_and_only_checked:true }, uncaught_errors:errors, blocked_external_hosts:[...new Set(foreign)]};
   fs.writeFileSync(path.join(process.env.HMB_LIFECYCLE_REPORT_DIR,'widgets.json'),JSON.stringify(proof,null,2));
   console.log('14 registered HMB widget modules mounted in the native container; sibling failure isolation passed.');
-} finally {
-  await browser.close();
 }

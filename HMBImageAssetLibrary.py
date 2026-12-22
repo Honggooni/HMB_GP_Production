@@ -4543,6 +4543,13 @@ def _scan_project_assets(project_root: Any, *, previous_scan: Dict[str, Any] | N
     }
 
 
+# Every saved catalog row commonly carries the same 35 clean, unique choices.
+# Compare the entire ordered list and return fresh storage for every asset.
+_DEFAULT_ASSET_COLORS = list(dict.fromkeys(
+    color.strip() for color in (*ACTOR_COLOR_PICK_CHOICES, *OBJECT_COLOR_PICK_CHOICES) if color.strip()
+))
+
+
 def _normalize_asset(raw: Any) -> Dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -4567,11 +4574,10 @@ def _normalize_asset(raw: Any) -> Dict[str, Any] | None:
     raw_colors = raw.get("color_pick_candidates")
     if not isinstance(raw_colors, (list, tuple)):
         raw_colors = taxonomy["color_pick_candidates"]
-    colors = [
-        _clean(value)
-        for value in raw_colors
-        if _clean(value)
-    ]
+    if type(raw_colors) is list and raw_colors == _DEFAULT_ASSET_COLORS:
+        colors = _DEFAULT_ASSET_COLORS.copy()
+    else:
+        colors = list(dict.fromkeys(color for value in raw_colors if (color := _clean(value))))
     try:
         width = max(0, int(raw.get("width") or 0))
         height = max(0, int(raw.get("height") or 0))
@@ -4607,7 +4613,7 @@ def _normalize_asset(raw: Any) -> Dict[str, Any] | None:
         "source_type": source_type,
         "custom_source_type": taxonomy["custom_source_type"],
         "scope_candidate": scope_candidate,
-        "color_pick_candidates": list(dict.fromkeys(colors)),
+        "color_pick_candidates": colors,
         "registered": registered,
         "selected": bool(raw.get("selected")) and (
             source_kind == "user" or registered
@@ -5532,11 +5538,7 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
             "selected_source_view": selected_source_view,
             "my_upload_only": source.get("my_upload_only") is True,
             "search": _clean(source.get("search"))[:256],
-            "language": (
-                "en"
-                if _clean(source.get("language")).casefold() == "en"
-                else "ko"
-            ),
+            "language": "ko",
             "asset_view_mode": (
                 "detail"
                 if _clean(source.get("asset_view_mode")).casefold() == "detail"
@@ -12212,15 +12214,37 @@ class HMBImageAssetLibrary(DataNode):
                         "document": self._catalog_page_projection(state, shot_status=view), **view}))
         self._hmb_last_shot_status = view
 
+    def _hmb_normalized_project_fields(self, raw: Any) -> Dict[str, str] | None:
+        """Project metadata for the exact accepted JSON. Share the original string, never a second catalog."""
+        if (type(raw) is not str or not raw or getattr(self, "_hmb_node_deleted", False)
+                or raw != getattr(self, "_hmb_normalized_widget_json", None)):
+            return None
+        cached = getattr(self, "_hmb_project_fields_cache", None)
+        if cached is not None and raw == cached[0]:
+            return dict(cached[1])
+        state = json.loads(raw)
+        # Nested or non-string project candidates need the full identity validator.
+        if not isinstance(state, dict) or any(key in state for key in (
+                "project", "library", "image_asset", "asset_payload")):
+            return None
+        fields = {key: state[key] for key in (
+            "project_id", "project_name", "project_folder", "project_root") if key in state}
+        if not all(isinstance(value, str) for value in fields.values()):
+            return None
+        self._hmb_project_fields_cache = (raw, tuple(fields.items()))
+        return fields
+
     def _hmb_project_identity(self) -> Dict[str, str]:
         """Read the selected project without scanning, publishing, or changing UI."""
         from _hmb_project import project_from_asset_payload
 
-        return project_from_asset_payload(self._current_state(), default_legacy=False)
+        fields = self._hmb_normalized_project_fields(_get_parameter_raw(self, WIDGET_STATE_PARAMETER))
+        return project_from_asset_payload(fields if fields is not None else self._current_state(), default_legacy=False)
 
     def _hmb_render_project_root(self) -> str:
         """Capture the live selected registry root without scanning the share."""
-        return _clean(self._current_state().get("project_root"))
+        fields = self._hmb_normalized_project_fields(_get_parameter_raw(self, WIDGET_STATE_PARAMETER))
+        return _clean((fields if fields is not None else self._current_state()).get("project_root"))
 
     @hmb_binding_mutation
     def _cache_shot_routing_snapshot(
@@ -17975,6 +17999,8 @@ class HMBImageAssetLibrary(DataNode):
                 if assignment is not None:
                     assignment["allowed"].add(_widget_assignment_digest(normalized))
                 self._accept_normalized_widget_state_baseline(normalized)
+                if self._hmb_last_accepted_widget_state != getattr(self, "_hmb_normalized_widget_json", None):
+                    self._hmb_project_fields_cache = None
                 self._hmb_normalized_widget_json = self._hmb_last_accepted_widget_state
                 if external_state and assignment is None:
                     # SDK is_output assignments still run this hook but may
@@ -18306,6 +18332,7 @@ class HMBImageAssetLibrary(DataNode):
         first_delete = not bool(getattr(self, "_hmb_node_deleted", False))
         if first_delete:
             self._hmb_node_deleted = True
+            self._hmb_project_fields_cache = None
             search_lock = getattr(self, "_hmb_catalog_search_lock", None)
             if search_lock is not None:
                 with search_lock:

@@ -1568,33 +1568,9 @@ def message(blocked: dict[str, list[str]]) -> str:
             + "\nHMB Flow에서 연결 대상을 확인하고 해당 링크를 해제한 뒤 다시 시도하세요.")
 
 
-def _only_gallery_reset(engine, request, known, retained, blocked):
-    """Identify only the nested delete of the SDK's verified detached generator swap."""
-    from _hmb_connection_management import _busy, is_detached
-    reset = _reset_identity.get()
-    if not reset or len(reset) != 3 or blocked:
-        return False
-    _, name, state = reset
-    old, new = state["original"], state.get("replacement")
-    if (not state.get("active") or new is None or known.get(request.node_name) != "seedance"
-            or len(known) != 1 or retained.get(name) is not old or retained.get(new.name) is not new
-            or type(old) is not type(new) or not is_detached(old)
-            or _parent(engine, old) != state["flow"] or _parent(engine, new) != state["flow"]):
-        return False
-    if state.get("cleanup"):
-        return retained.get(request.node_name) is new
-    if (request.node_name != name or _busy(old) or old._model_reset_job_unresolved()
-            or old._hmb_video_gallery.busy or old._hmb_seedance_routing_mode() != "only"):
-        return False
-    # Do not copy generation IDs, outputs, credentials or controller state.
-    # A new runtime gets only the old node's non-private gallery identifiers.
-    new._hmb_adopt_only_history(old._hmb_video_gallery.history())
-    return True
-
-
 def guard_request(engine: Any, request: Any) -> Any:
     kind = type(request).__name__
-    if kind not in _DESTRUCTIVE or getattr(engine, "_hmb_basic_editor", False):
+    if kind not in _DESTRUCTIVE or (kind != "ResetNodeToDefaultsRequest" and getattr(engine, "_hmb_basic_editor", False)):
         return None
     # The lifetime hook must not authorize normal dispatch if its re-entrant
     # companion was removed, replaced, or could not be verified. Standard-only
@@ -1630,7 +1606,6 @@ def guard_request(engine: Any, request: Any) -> Any:
     try:
         scope = _scope(engine, request)
         blocked = connected_targets(engine, scope)
-        from _hmb_connection_management import is_detached
         ungrouped = (_subflow_ungrouped(engine, scope)
                      if kind in {"DeleteNodeRequest", "ResetNodeToDefaultsRequest"} else {})
         if kind in {"DeleteFlowRequest", "ClearAllObjectStateRequest", "DeleteWorkflowRequest"}:
@@ -1643,8 +1618,6 @@ def guard_request(engine: Any, request: Any) -> Any:
             fixed = [n for n, k in known.items() if k in _FIXED]
             if fixed:
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다. " + ", ".join(fixed))
-            if known and _only_gallery_reset(engine, request, known, retained, blocked):
-                known = {}
             if known:
                 confirmed = _confirmed_delete.get()
                 if not confirmed or confirmed[0] is not request or set(known) != {confirmed[1]}:
@@ -1658,16 +1631,12 @@ def guard_request(engine: Any, request: Any) -> Any:
                 blocked.pop(name, None)
         hmb_reset = False
         if kind == "ResetNodeToDefaultsRequest":
+            # Native reset deletes and replaces the instance. A detached
+            # node still owns its drafts, jobs, private gallery and fences.
             retained = _retained_nodes(engine)
-            from _hmb_connection_management import _busy
-            for name in scope:
-                original = retained.get(name)
-                if (_library_kind(original) == "seedance" and is_detached(original)
-                        and (_busy(original) or original._model_reset_job_unresolved() or original._hmb_video_gallery.busy)):
-                    return result_type(result_details="[HMB_RESET_BUSY] 진행 중인 작업이 끝난 후 초기화하세요.")
-            if any(_library_kind(retained.get(name)) in _FIXED and not is_detached(retained[name]) for name in scope):
+            if any(_library_kind(retained.get(name)) in _FIXED for name in scope):
                 return result_type(result_details="[HMB_LIBRARY_REFRESH_ONLY] 기본 라이브러리는 새로고침만 할 수 있습니다.")
-            hmb_reset = any(name in retained and _is_hmb(retained[name]) and not is_detached(retained[name]) for name in scope)
+            hmb_reset = any(_is_hmb(retained.get(name)) for name in scope)
     except Exception:
         return result_type(result_details=(
             "[HMB_DELETE_CHECK_FAILED] 연결 상태를 확인하지 못해 삭제를 중단했습니다. "
@@ -1676,8 +1645,8 @@ def guard_request(engine: Any, request: Any) -> Any:
         return result_type(result_details=message(blocked))
     if hmb_reset:
         return result_type(result_details=(
-            "[HMB_RESET_REBIND_REQUIRED] HMB 노드는 연결 다시 적용을 사용하세요. "
-            "새 기본 상태가 필요하면 연결을 해제하고 노드를 삭제한 뒤 새 노드를 추가하세요."))
+            "[HMB_RESET_REBIND_REQUIRED] HMB 노드의 리셋 버튼으로 화면과 연결을 복구하세요. "
+            "기존 설정과 작업은 그대로 유지됩니다."))
     if ungrouped:
         rows = [f"{name} → {', '.join(nodes)}" for name, nodes in ungrouped.items()]
         return result_type(result_details=("[HMB_SUBFLOW_UNGROUPED] 그룹 하위 작업에 그룹에 속하지 않은 노드가 있어 "

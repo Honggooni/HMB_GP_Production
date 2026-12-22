@@ -18,7 +18,7 @@ const fixture = () => widget.normalizeState({
     { present: true, label: "Look", image_main_type: "Look Reference", image_sub_type: "Lighting / Atmosphere", owner: "Global Look" },
   ],
   videos: [1, 2, 3].map((slot) => ({ present: true, label: `Video ${slot}`, video_main_type: "Maya Preview / Playblast", video_sub_type: "Original Preview" })),
-  ui: { language: "ko", group_heights: { imageSources: 500 } },
+  ui: { language: "en", group_heights: { imageSources: 500 } },
 });
 
 const initial = fixture();
@@ -152,8 +152,8 @@ if (process.argv.includes("--browser")) {
     if (output) {
       await page.screenshot({ path: path.join(output, "prompt-surface-ko.png") });
     }
-    await page.locator('[data-language-toggle]').click();
-    await page.waitForFunction(() => document.querySelector('.image-surface-heading')?.textContent === "2DSurface");
+    assert.equal(await page.locator('[data-language-toggle]').count(), 0);
+    assert.equal(await page.locator('.image-surface-heading').innerText(), "2D표현");
     await first.locator('[data-field="image_main_type"]').selectOption("Environment / Background");
     await page.waitForFunction(() => window.surfaceState.images[0].surface_2d === false);
     assert.equal(await check.isDisabled(), true);

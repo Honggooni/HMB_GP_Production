@@ -24,9 +24,14 @@ jobs:
         run: python -m unittest -v HMB_Sound_Library_Regression.SoundLinkRegression.test_actual_symlink_escape_if_supported
         env:
           HMB_REQUIRE_SOUND_SYMLINK: "1"
-  windows-release-audit:
+  windows-regressions:
+    name: windows-${{ matrix.suite }}-regressions
     if: github.event_name != 'schedule'
     needs: sound-link
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [javascript, python]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -197,6 +202,7 @@ jobs:
           $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_COLOR_LUT_TEST_FFMPEG=$ffmpeg"
       - name: Check 10-bit HEVC to Picker proxy quality
+        if: matrix.suite == 'python'
         shell: pwsh
         run: |
           $ref = Join-Path $env:RUNNER_TEMP "reference10.mov"
@@ -233,6 +239,7 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_NATIVE_HEADER_PYTHON=$python"
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_IMAGE_BASH_WORKSPACE_PYTHON=$python"
       - name: Check stock deletion protection on Editor 0.130.0
+        if: matrix.suite == 'javascript'
         shell: pwsh
         run: |
           $wheel = Join-Path $env:RUNNER_TEMP 'griptape_nodes_editor_dist-0.130.0-py3-none-any.whl'
@@ -246,6 +253,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node resources/tests/HMB_Widget_Selected_Wheel_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/wheel-0130.json"
       - name: Check legacy Editor fixture coverage
+        if: matrix.suite == 'javascript'
         shell: pwsh
         run: |
           $editors = @(
@@ -276,6 +284,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Check Windows Desktop 0.33.0 and 0.34.0 editors and prepare their engines
+        # The Python SDK regressions use the engines unpacked by this step.
+        if: matrix.suite == 'python'
         shell: pwsh
         run: |
           $desktopProfiles = @(
@@ -312,18 +322,30 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: JavaScript widget regressions with required browser coverage
-        if: ${{ !cancelled() && steps.editor_fixture.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.suite == 'javascript' && steps.editor_fixture.outcome == 'success' }}
         shell: pwsh
         run: python tools/audit_regression_coverage.py --run javascript --report "${{ runner.temp }}/hmb-coverage/javascript.json"
       - name: Python release regressions with coverage receipts
-        if: ${{ !cancelled() && steps.editor_fixture.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.suite == 'python' && steps.editor_fixture.outcome == 'success' }}
         shell: pwsh
         env:
           HMB_IMAGE_PROJECTS_ROOT: ${{ github.workspace }}
           HMB_REVIEWED_DESKTOP_ROOT: ${{ runner.temp }}/hmb-reviewed-desktops
           HMB_REVIEWED_STANDARD_LIBRARY_ROOT: ${{ github.workspace }}/.tmp/standard-library-reviewed
         run: python tools/audit_regression_coverage.py --run python --report "${{ runner.temp }}/hmb-coverage/python.json"
+      - name: Require the selected suite's coverage receipt
+        shell: pwsh
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP "hmb-coverage/$env:SUITE.json"
+          $report = Get-Content -LiteralPath $file -Raw -ErrorAction Stop | ConvertFrom-Json
+          if ($report.schema -ne 'hmb-regression-results' -or $report.language -ne $env:SUITE -or
+              $report.summary.passed -lt 1 -or $report.summary.failed -ne 0) {
+            throw "Missing or unsuccessful $env:SUITE regression results."
+          }
       - name: Verify current engine Pillow major without changing the minimum-version suite
+        if: matrix.suite == 'python'
         shell: pwsh
         run: |
           # The full suite above exercises the oldest supported Pillow 12.3.
@@ -339,7 +361,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hmb-regression-coverage-${{ github.run_id }}
+          name: hmb-regression-coverage-${{ github.run_id }}-${{ matrix.suite }}
           path: |
             ${{ runner.temp }}/hmb-coverage/*.json
             ${{ runner.temp }}/hmb-coverage/stock-editor/*.json
@@ -356,6 +378,7 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Passed: $($coverage.summary.passed); failed: $($coverage.summary.failed); not run: $($coverage.summary.not_run). Native SDK/DCC coverage is counted only when actually executed."
           }
       - name: Runtime package static syntax audit
+        if: matrix.suite == 'python'
         shell: pwsh
         run: |
           # Verify the bundled signed DAT and runtime package; policy source
@@ -366,11 +389,11 @@ jobs:
           python tools/package_runtime_release.py --output $artifact
           python tools/package_runtime_release.py --check-output --output $artifact
       - name: Require tested even-to-odd runtime parity
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: matrix.suite == 'python' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         shell: pwsh
         run: python tools/verify_source_release.py --proof .github/hmb-release-parity.json
       - name: Verify Team tag matches the audited version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: matrix.suite == 'python' && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $version = $env:HMB_PACKAGE_VERSION
@@ -382,3 +405,14 @@ jobs:
           if ($versionParts.Count -ne 3 -or ([int]$versionParts[2] % 2) -eq 0) {
             throw "Even technical patch version $version is local-test-only. Team releases require an odd technical patch version."
           }
+
+  # Preserve the existing required check for main and tag verification.
+  windows-release-audit:
+    if: always() && github.event_name != 'schedule'
+    needs: windows-regressions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both Windows regression suites
+        env:
+          RESULT: ${{ needs.windows-regressions.result }}
+        run: test "$RESULT" = success

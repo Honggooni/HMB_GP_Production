@@ -1,0 +1,391 @@
+"""Offline cut-editor commands through the retained SDK and real local FFmpeg."""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import uuid
+
+ROOT = Path(os.environ.get("HMB_COLOR_LUT_TEST_ROOT", str(Path(__file__).resolve().parents[2])))
+sys.path.insert(0, str(ROOT))
+import HMBColorLUTLibrary as target
+import _hmb_color_lut as lut
+from _hmb_fixture_sdk import register_fixture_node
+import _hmb_shot_routing as routing
+from griptape_nodes.retained_mode.engine import engine_scope
+from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+
+
+class ColorLUTCutNode(unittest.TestCase):
+    def test_saved_seedance26_gallery_filters_private_and_removed(self):
+        import _hmb_review as review
+        import _hmb_client_review_media as gallery
+        from _hmb_generator_rows import HISTORY
+        origin = {"channel_uuid": str(uuid.uuid4()), "shot_uuid": str(uuid.uuid4())}
+        scope = gallery._gallery_scope(origin)
+        history = {"scope": scope, "version": 1, "ids": [], "removed": []}
+        for index, model in enumerate(("Seedance 2.6", "Seedance", "Seedance 2.6", "Seedance 2.6", "Seedance 2.6")):
+            card = dict(model=model, generation_id=("job-mybox-" if index == 3 else "job-")+str(index),
+                        scope=scope, private=index == 2, sha256="b"*64, path=str(self.directory/f"{index}.mov"))
+            key = gallery._gallery_record_id(card)
+            review._write(gallery._gallery_root() / (key + ".json"), card)
+            history["ids"].append(key)
+        history["removed"].append(history["ids"][-1])
+        clips = list(target._saved_gallery_clips(origin, {HISTORY: history}))
+        self.assertEqual([card["generation_id"] for card in clips], ["job-0", "job-1"])
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="lut_cut_node_", dir=os.environ.get("HMB_RUN_TEMP"))
+        self.addCleanup(work.cleanup)
+        self.directory = Path(work.name).resolve()
+        self.addCleanup(logging.shutdown)
+        self.enterContext(mock.patch.dict(os.environ, {key: str(self.directory / key) for key in (
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA",
+            "GTN_CONFIG_WORKSPACE_DIRECTORY")}))
+        network = self.enterContext(mock.patch.object(socket, "create_connection", side_effect=AssertionError("Offline")))
+        self.addCleanup(network.assert_not_called)
+        self.addCleanup(logging.disable, logging.root.manager.disable)
+        logging.disable(logging.CRITICAL)
+        self.engine = self.enterContext(engine_scope())
+        self.engine.event_manager.initialize_queue()
+        ensured = self.engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name="ColorLUTCuts"))
+        self.assertTrue(ensured.succeeded(), str(ensured.result_details))
+        if hasattr(self.engine, "bind_workflow"):
+            self.enterContext(self.engine.bind_workflow(self.engine.open_workflows.get(ensured.workflow_id)))
+        self.flow = self.engine.flow_manager.get_flow_by_name(ensured.flow_name)
+        for name in ("schedule_post_registration_reconcile", "schedule_post_hydration_reconcile",
+                     "schedule_post_deletion_reconcile", "reconcile_shot_routing"):
+            self.enterContext(mock.patch.object(routing, name))
+        for name in ("_schedule_upload_probe", "_schedule_manual_projects", "_queue_usage_event"):
+            self.enterContext(mock.patch.object(target.HMBColorLUTLibrary, name))
+        for name in ("_usage_bridge", "_upload_bridge"):
+            self.enterContext(mock.patch.object(target, name, return_value=None))
+        self.upload = self.enterContext(mock.patch.object(target.HMBColorLUTLibrary, "_start_web_upload"))
+        self.addCleanup(self.upload.assert_not_called)
+        self.enterContext(mock.patch.object(target, "_workflow_data_directory", return_value=self.directory / "data"))
+        self.enterContext(mock.patch.object(target, "_media_url", side_effect=lambda p: Path(p).as_uri()))
+        self.node = self.register("Color LUT")
+        self.first = self.video("한글 A", "96x64", 24)
+        self.second = self.video("두 번째 B", "64x96", 30)
+
+    def register(self, name):
+        node = target.HMBColorLUTLibrary(name=name)
+        register_fixture_node(self.engine, self.flow, node)
+        self.enterContext(mock.patch.object(node, "publish_update_to_parameter"))
+        self.addCleanup(self.close, node)
+        return node
+
+    def video(self, name, size, fps):
+        path = self.directory / f"{name}.mp4"
+        subprocess.run([lut._find_ffmpeg(), "-nostdin", "-v", "error", "-n", "-f", "lavfi",
+                        "-i", f"testsrc2=s={size}:r={fps}:d=1", "-c:v", "libx264",
+                        "-pix_fmt", "yuv420p", str(path)], cwd=self.directory, timeout=30, check=True)
+        return path
+
+    def close(self, node):
+        node.after_node_deleted()
+        self.wait(node)
+
+    def wait(self, node):
+        for name in ("_worker", "_source_worker", "_cut_worker"):
+            worker = getattr(node, name, None)
+            if worker is not None:
+                worker.join(45)
+                self.assertFalse(worker.is_alive(), worker.name)
+
+    def send(self, value, *, initial=False, parameter=target.UI):
+        response = self.engine.handle_request(SetParameterValueRequest(
+            node_name=self.node.name, parameter_name=parameter, value=copy.deepcopy(value),
+            initial_setup=initial, broadcast_result=False))
+        self.assertTrue(response.succeeded(), str(response.result_details))
+        self.wait(self.node)
+
+    @property
+    def state(self):
+        return self.node._hmb_color_lut_state
+
+    def command(self, action, **kwargs):
+        state = copy.deepcopy(self.state)
+        state["revision"] += 1
+        state.pop("shot_states", None)
+        request = dict(id=uuid.uuid4().hex, action=action, state=state, **kwargs)
+        self.send(json.dumps(request), parameter=target.COMMAND)
+
+    def browse(self, *paths):
+        with mock.patch.object(target, "_browse_gallery", return_value=list(map(str, paths))) as picker:
+            self.command("browse_video", gallery=True)
+            picker.assert_called_once()
+        self.assertEqual(self.state["status"]["phase"], "idle", self.state["status"])
+
+    def edit(self, timeline):
+        ui = copy.deepcopy(self.state)
+        ui.pop("shot_states", None)
+        ui.update(revision=ui["revision"] + 1, timeline=timeline,
+                  output=dict(codec="ffv1", path="", manual_output_enabled=False))
+        self.send(ui)
+        self.assertEqual(self.state["status"]["phase"], "idle", self.state["status"])
+
+    def restore(self):
+        saved = json.loads(json.dumps(self.node.get_parameter_value(target.UI)))
+        saved["__hmb_color_lut_command__"] = {"id": "stale", "action": "browse_video", "gallery": True}
+        for asset in saved["gallery"]:
+            asset["url"] = "invalid:expired-preview"
+        self.node = self.register("Restored Color LUT")
+        with mock.patch.object(target, "_browse_gallery") as picker:
+            self.send(saved, initial=True)
+            picker.assert_not_called()
+            self.assertFalse(any(row.get("url") for row in self.state["gallery"]))
+            self.node._hmb_post_hydration_state_restore()
+            self.wait(self.node)
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+        self.assertEqual(self.state["timeline"], saved["timeline"])
+        self.assertEqual(self.state["result"]["path"], saved["result"]["path"])
+        self.assertEqual([row.get("url") for row in self.state["gallery"]],
+                         [Path(row["path"]).as_uri() for row in saved["gallery"]])
+        self.node._export_upload_proof(self.state)
+
+    def test_gallery_primary_probe_finishes_before_next_file(self):
+        # Force a slow second source. Finishing primary hydration must not
+        # invalidate the in-flight file picker batch.
+        probe = target.probe_source
+        def slow_second(path):
+            if Path(path) == self.second and self.node._source_worker:
+                self.node._source_worker.join(10)
+            return probe(path)
+        with mock.patch.object(target, "probe_source", side_effect=slow_second):
+            self.browse(self.first, self.second, self.first)
+        self.assertEqual([r["path"] for r in self.state["gallery"]], [str(self.first), str(self.second)])
+        self.assertEqual(self.state["timeline"][0]["e"], 24)
+
+    def test_local_save_needs_path_and_never_starts_upload(self):
+        self.browse(self.first)
+        destination = self.directory / "로컬 저장.mkv"
+        capture = self.enterContext(mock.patch.object(self.node, "_capture_usage_operation"))
+        chain = self.enterContext(mock.patch.object(self.node, "_continue_export_upload"))
+        for enabled, path in [(False, str(destination)), (True, "  "), (True, str(destination))]:
+            self.send({**self.state, "revision": self.state["revision"] + 1,
+                       "output": dict(codec="ffv1", path=path, manual_output_enabled=enabled)})
+            self.command("export", local_only=True, cut_scope="all")
+            if not enabled or not path.strip():
+                self.assertEqual(self.state["status"]["phase"], "error")
+                self.assertFalse(destination.exists() or self.state["result"])
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+        self.assertEqual(Path(self.state["result"]["path"]), destination)
+        self.assertEqual(self.state["result"]["frame_count"], 24)
+        self.assertGreater(destination.stat().st_size, 0)
+        self.assertNotIn("_local_only", self.state)
+        self.command("export_upload", local_only=True, cut_scope="all")
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.assertFalse(list(self.directory.glob("*_LUT_*")))
+        capture.assert_not_called()
+        chain.assert_not_called()
+
+    def test_editor_manual_mode_blocks_upload_and_recovery_until_turned_off(self):
+        self.browse(self.first)
+        self.send({**self.state, "revision": self.state["revision"] + 1,
+                   "output": dict(codec="prores", path="", manual_output_enabled=True)})
+        with mock.patch.object(self.node, "_upload_source_context", return_value={}) as context, \
+             mock.patch.object(self.node, "_upload_projection", return_value={}), \
+             mock.patch.object(self.node, "_continue_export_upload") as chain:
+            for action in ("export_upload", "upload_web"):
+                self.command(action, cut_scope="all", cut_name="e201s008c001")
+                self.assertEqual(self.state["status"]["phase"], "error")
+                self.assertFalse(self.state["result"])
+            context.assert_not_called()
+            chain.assert_not_called()
+            self.send({**self.state, "revision": self.state["revision"] + 1,
+                       "output": dict(codec="prores", path="previous.mov", manual_output_enabled=False)})
+            self.command("export_upload", cut_scope="all", cut_name="e201s008c001")
+            self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+            self.assertTrue(Path(self.state["result"]["path"]).name.startswith("e201s008c001_LUT_"))
+            chain.assert_called_once()
+
+    def test_repeat_trim_local_archive_restore_and_reject_stale_proof(self):
+        self.browse(self.first)
+        source = self.first.read_bytes()
+        clip = self.state["timeline"][0]
+        self.edit([{**clip, "b": 3, "e": 8}, {**clip, "b": 18, "e": 24, "mute": True,
+                   "g": {"enabled": True, "exposure": 1}}])
+        self.command("export", cut_scope="all", cut_name="e201s008c001")
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+        result = self.state["result"]
+        self.assertTrue(Path(result["path"]).name.startswith("e201s008c001_LUT_"))
+        self.assertEqual(result["frame_count"], 13)
+        self.assertEqual(self.first.read_bytes(), source)
+        record = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(record["timeline"], [{**c, "path": str(self.first)} for c in self.state["timeline"]])
+        self.node._export_upload_proof(self.state)
+        self.restore()
+        changed = copy.deepcopy(self.state)
+        changed["timeline"][1]["b"] += 1
+        with self.assertRaises(ValueError):
+            self.node._export_upload_proof(changed)
+
+    def test_selected_clip_from_second_size_restores_against_edited_source(self):
+        self.browse(self.first)
+        self.browse(self.second)
+        clip = self.state["timeline"][0]
+        self.edit([clip, {**clip, "id": self.state["gallery"][1]["id"], "b": 4, "e": 12}])
+        self.command("export", cut_scope="clip", cut_index=1)
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+        result = self.state["result"]
+        self.assertEqual((result["width"], result["height"], result["frame_count"]), (64, 96, 9))
+        self.restore()
+
+    def test_upload_sources_follow_used_cuts_in_order_not_the_primary_or_gallery(self):
+        import _hmb_local_render_report as publication
+        import _hmb_review as review
+
+        external = self.video("독립 영상", "80x72", 24)
+        self.browse(self.first, self.second, external)
+        first = self.state["timeline"][0]
+        second = {**first, "id": self.state["gallery"][1]["id"]}
+        independent = {**first, "id": self.state["gallery"][2]["id"]}
+        self.edit([independent, second, first, {**second, "b": 5}])
+        origin, project = "https://broker.test/GripTapeServer", "superwings12"
+        seed, kling, published = "job-" + "1"*32, "gen-" + "2"*32, "job-" + "3"*32
+        review.bind_task_origin(seed, origin)
+        review.bind_task_project(seed, project)
+        a, b = map(target._file_digest, (self.first, self.second))
+        cards = [dict(model="Seedance 2.6", generation_id=seed, sha256=a, path=str(self.first), private=False),
+                 dict(model="Kling", generation_id=kling, sha256=b, path=str(self.second), private=False)]
+        self.enterContext(mock.patch.object(self.node, "_cut_public_records", return_value=cards))
+        event = dict(event_key=publication.event_key_for_generation("kling-4.0", kling), state="sent",
+                     broker_url=origin, expected_original_sha256=b,
+                     receipt=dict(publication_status="published", status="completed", task_id=published),
+                     metadata=dict(generation_id=kling, model="kling-4.0", project_id=project, export_sha256=b))
+        self.enterContext(mock.patch.object(publication, "_read_journal", return_value=event))
+        context = dict(manual=True, server_url=origin, project_id=project, artifact="export",
+                       cut_project=True, original_task=seed, sha256="f"*64)
+        cancel = threading.Event()
+
+        def resolve(scope="all", index=0, **changes):
+            state = {**self.state, "cut_render": dict(scope=scope, index=index)}
+            return self.node._cut_source_task_ids(state, {**context, **changes}, cancel)
+
+        self.assertEqual(resolve(), [published, seed])
+        self.assertEqual(resolve("clip", 1), [published])
+        self.assertEqual(resolve("clip", 0), [])
+        self.assertEqual(resolve("source"), [seed])
+        self.assertEqual(resolve("clip", 1, artifact="source", sha256=a), [seed])
+        self.assertEqual(resolve(project_id="my-box"), [])
+        self.assertEqual(resolve(project_id="katuri8"), [])
+        self.assertEqual(resolve(server_url="https://broker.test/another-gateway"), [])
+        event["receipt"]["publication_status"] = "pending"
+        self.assertEqual(resolve(), [seed])
+        self.edit([independent])
+        self.assertEqual(resolve(cut_project=False), [])
+
+    def test_uploaded_copy_matches_bytes_and_rejects_ambiguous_or_replaced_video(self):
+        import _hmb_review as review
+
+        renamed = self.directory / "새 이름.mp4"
+        renamed.write_bytes(self.first.read_bytes())
+        self.browse(renamed)
+        state = {**self.state, "cut_render": {"scope": "all"}}
+        origin, project = "https://broker.test/GripTapeServer", "superwings12"
+        context = dict(manual=True, server_url=origin, project_id=project, artifact="export", sha256="f"*64)
+        cards = []
+        self.enterContext(mock.patch.object(self.node, "_cut_public_records", return_value=cards))
+        cancel = threading.Event()
+        for number in ("4", "5"):
+            task = "job-" + number*32
+            review.bind_task_origin(task, origin)
+            review.bind_task_project(task, project)
+            cards.append(dict(model="Seedance", generation_id=task, path=str(self.first),
+                              private=False, sha256=target._file_digest(self.first)))
+            self.assertEqual(self.node._cut_source_task_ids(state, context, cancel), [task] if len(cards) == 1 else [])
+        cards.pop()
+        # A replacement that keeps filename, size and mtime defeats the gallery stamp alone.
+        before = renamed.stat()
+        data = renamed.read_bytes()
+        renamed.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        os.utime(renamed, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.node._cut_source_task_ids(state, context, cancel), [])
+
+    def test_renamed_composition_uses_its_own_project_destination(self):
+        self.browse(self.first)
+        self.browse(self.second)
+        clip = self.state["timeline"][0]
+        timeline = [{**clip, "e": 4}, {**clip, "id": self.state["gallery"][1]["id"], "e": 5}]
+        self.send({**self.state, "revision": self.state["revision"] + 1, "timeline": timeline})
+        name = "e201_s008c001-s009c001__"
+        self.command("export", cut_scope="all", cut_name=name)
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+
+        # A previously bound Generator is a source of pixels. Its old task
+        # must never receive a newly named composition.
+        origin = "https://broker.test/GripTapeServer"
+        source = dict(flow="fixture", server_url=origin, project_id="fixture", project_name="Fixture",
+                      source_identity=target._source_identity(self.state["source"]), source_token=1, route_epoch=0,
+                      shot_name="e201s008c001__", source_task_id="old-task")
+        group = "grp-" + "a" * 32
+        base = target.COLOR_LUT_MANUAL_UPLOAD_PATH
+        bridge = mock.Mock()
+        bridge.review_capabilities.return_value = {"color_lut_manual_upload": dict(
+            schema=target.COLOR_LUT_MANUAL_UPLOAD_SCHEMA, version=1, display_name="HMB Color LUT",
+            enabled=True, max_bytes=1048576, upload_path=base, status_path=base + "/{idempotency_key}",
+            projects_path=base + "/projects", group_destination="group-v1", episodes_path=target._MANUAL_EPISODES_PATH)}
+        responses = {
+            "/api/me": dict(id="fixture-owner", company_group_id=group),
+            base + "/projects": dict(schema="hmb-color-lut-manual-projects", version=1,
+                projects=[dict(id="fixture", name="Fixture")],
+                upload_groups=[dict(id=group, name="Team", project_ids=["fixture"])]),
+            base + f"/projects/{group}/fixture/episodes": dict(group_id=group, project_id="fixture",
+                                                              items=[dict(episode="e201")]),
+        }
+
+        def get(method, path, **_kwargs):
+            self.assertEqual(method, "GET")
+            return copy.deepcopy(responses[path])
+
+        bridge._request_json.side_effect = get
+        with mock.patch.object(self.node, "_upload_source_context", return_value=source), \
+             mock.patch("_hmb_broker_config.load_broker_base_url", return_value=origin), \
+             mock.patch.object(target, "_upload_bridge", return_value=bridge):
+            destination = self.node._prepare_upload_context(self.state)
+            self.assertEqual(destination["path"], self.state["result"]["path"])
+            self.assertEqual(destination["file_name"], name + ".mov")
+            self.assertNotIn("source_task_id", destination)
+            self.assertEqual(destination["group_id"], group)
+            legacy = self.node._upload_metadata(destination)
+            self.assertNotIn("source_task_ids", legacy)
+            self.assertFalse(destination.get("source_task_protocol"))
+            bridge.review_capabilities.return_value["color_lut_manual_upload"]["source_tasks"] = "task-ids-v1"
+            supported = self.node._prepare_upload_context(self.state)
+            self.assertTrue(supported["source_task_protocol"])
+            self.assertEqual(supported["upload_id"], destination["upload_id"])
+            self.assertEqual(self.node._upload_metadata({**supported, "source_task_ids": []}), legacy)
+            task_ids = ["job-" + "a"*32]
+            self.assertEqual(self.node._upload_metadata({**supported, "source_task_ids": task_ids}),
+                             {**legacy, "source_task_ids": task_ids})
+            responses[base + "/projects"]["upload_groups"][0]["project_ids"] = []
+            with self.assertRaises(ValueError):
+                self.node._prepare_upload_context(self.state)
+
+    def test_invalid_or_replaced_source_never_exports(self):
+        self.browse(self.first)
+        self.command("export", cut_scope="clip", cut_index=5)
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.command("export", cut_scope="all", cut_name="../escape")
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.first.write_bytes(self.second.read_bytes())
+        self.command("export", cut_scope="all")
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.assertIn("변경", self.state["status"]["message"])
+        self.assertFalse(self.state["result"])
+        self.assertFalse(list(self.directory.glob("*_LUT_*")))
+
+
+if __name__ == "__main__":
+    unittest.main()

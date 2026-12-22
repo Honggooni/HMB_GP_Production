@@ -41,6 +41,7 @@ async def check_stock_seedance_wire():
             for number in indexes
         ]
         values = {
+            "model": "doubao-seedance-2-5-260628",
             "project_id": "superwings12", "project_name": "슈퍼윙즈12",
             "client_request_id": "hmb-" + "1" * 32, "hmb_generation_mode": "shot",
             "task": "Reference to Video", "prompt": "Preserve {{TITLE}} and OFF 0.",
@@ -121,6 +122,7 @@ async def check_stock_seedance_wire():
                 "output_format": "mov", "watermark": False, "return_last_frame": False,
             }
             final = await build_stock_request({
+                "model": values["model"],
                 "project_id": values["project_id"], "draft_job_id": parent, "resolution": resolution,
                 **options,
             }, cloud_host=cloud_host, provider_draft_id=provider_parent)

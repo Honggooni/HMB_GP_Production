@@ -13,10 +13,10 @@ def integrate_header(source, replace_once, *, artwork=False):
         f"hmbArtworkRef={art},hmbHeaderSlots=hmbUse130IntegratedHeader(hmbHeaderHost,e,t,hmbLibrary,v,hmbArtworkRef);"
         "let{settings:C}")
     source = replace_once(source, 'let e=C.nodeHeaderItems||[`lock`,`run`,`startFlow`];return fIe.filter',
-                          'let e=hmb130HeaderItems(t,hmbHeaderSlots?hmbLibrary:null,C.nodeHeaderItems);return fIe.filter')
+                          'let e=hmb130HeaderItems(t,hmbHeaderSlots||t===`HMBImageLoader`?hmbLibrary:null,C.nodeHeaderItems);return fIe.filter')
     source = replace_once(source, '},[C.nodeHeaderItems,W]),ge=', '},[C.nodeHeaderItems,W,t,hmbLibrary,hmbHeaderSlots]),ge=')
     source = replace_once(source, 'onClick:e=>{e.preventDefault(),e.stopPropagation(),m()},style:U,type:`button`,children:(0,Z.jsx)(UT',
-                          'onClick:hmbEvent=>{hmbEvent.preventDefault(),hmbEvent.stopPropagation(),hmbLibrary===`HMB_GP_Production`?hmb130RefreshConnections(hmbHeaderNodeName,m):m()},style:U,type:`button`,children:(0,Z.jsx)(UT')
+                          'onClick:hmbEvent=>{hmbEvent.preventDefault(),hmbEvent.stopPropagation(),hmbLibrary===`HMB_GP_Production`?hmb130RefreshConnections(hmbHeaderNodeName):m()},style:U,type:`button`,children:(0,Z.jsx)(UT')
     source = replace_once(source, '[_,G,te,u,c,l,d,f,p,m,h,H,U,ee,pe,ue,de,fe,me,ge])',
                           '[_,G,te,u,c,l,d,f,p,m,h,H,U,ee,pe,ue,de,fe,me,ge,hmbLibrary,hmbHeaderNodeName])')
     source = replace_once(source, "ye=mIe(t,!!ve.backgroundColor,N);return(0,Z.jsxs)(`div`,",
@@ -266,15 +266,20 @@ def integrate_header_0133(source, replace_once, *, editor_1350=False):
         def replace_once(source, old, new):
             return replace_anchor(source, translate(old), translate(new))
 
+    # In 0.135 the body folds for either Collapse or Roll up (Ce). Use
+    # that same signal for HMB's size floor without changing native actions
+    # that need the narrower collapsed flag (y).
+    folded_prop = "hmbHeaderFolded=y," if editor_1350 else ""
+    folded_arg = "hmbHeaderFolded" if editor_1350 else "y"
     source = replace_once(
         source, "onDoubleClick:x,children:S,color:C})=>{let w=Kt()",
-        "onDoubleClick:x,children:S,color:C,hmbLibrary})=>{const hmbHeaderNodeName=e,hmbHeaderHost=Y.useRef(null),"
+        f"onDoubleClick:x,children:S,color:C,{folded_prop}hmbLibrary}})=>{{const hmbHeaderNodeName=e,hmbHeaderHost=Y.useRef(null),"
         "hmbArtworkRef=hmb130HeaderArtwork(e,hmbLibrary),hmbHeaderSlots=hmbUse130IntegratedHeader("
-        "hmbHeaderHost,e,t,hmbLibrary,y,hmbArtworkRef);let w=Kt()",
+        f"hmbHeaderHost,e,t,hmbLibrary,{folded_arg},hmbArtworkRef);let w=Kt()",
     )
     source = replace_once(
         source, "let e=E.nodeHeaderItems||[`lock`,`run`,`startFlow`];return NBe.filter",
-        "let e=hmb130HeaderItems(t,hmbHeaderSlots?hmbLibrary:null,E.nodeHeaderItems);return NBe.filter",
+        "let e=hmb130HeaderItems(t,hmbHeaderSlots||t===`HMBImageLoader`?hmbLibrary:null,E.nodeHeaderItems);return NBe.filter",
     )
     source = replace_once(
         source, "},[E.nodeHeaderItems,te]),ve=", "},[E.nodeHeaderItems,te,t,hmbLibrary,hmbHeaderSlots]),ve=",
@@ -282,7 +287,7 @@ def integrate_header_0133(source, replace_once, *, editor_1350=False):
     source = replace_once(
         source, "onClick:e=>{e.preventDefault(),e.stopPropagation(),h()},style:W,type:`button`,children:(0,Z.jsx)(gT",
         "onClick:event=>{event.preventDefault(),event.stopPropagation(),hmbLibrary===`HMB_GP_Production`?"
-        "hmb130RefreshConnections(hmbHeaderNodeName,h):h()},style:W,type:`button`,children:(0,Z.jsx)(gT",
+        "hmb130RefreshConnections(hmbHeaderNodeName):h()},style:W,type:`button`,children:(0,Z.jsx)(gT",
     )
     source = replace_once(
         source, "[v,K,re,d,l,u,f,p,m,h,g,U,W,G,he,fe,pe,me,ge,ve])",
@@ -312,9 +317,11 @@ def integrate_header_0133(source, replace_once, *, editor_1350=False):
         "handleStyle:hmb130Library(n)===`HMB_GP_Production`?{opacity:0}:void 0,"
         "lineStyle:hmb130Library(n)===`HMB_GP_Production`?{opacity:0}:void 0,minHeight:Qe,minWidth:$e,",
     )
+    folded_change = "||t[166]?.props.hmbHeaderFolded!==Ce" if editor_1350 else ""
+    folded_value = "hmbHeaderFolded:Ce," if editor_1350 else ""
     source = replace_once(
         source, "t[165]!==tt?(nt=(0,Z.jsxs)(VBe,{...ke,children:[tt,u]}),",
-        "t[165]!==tt||t[166]?.props.hmbLibrary!==hmb130Library(n)?"
-        "(nt=(0,Z.jsxs)(VBe,{...ke,hmbLibrary:hmb130Library(n),children:[tt,u]}),",
+        f"t[165]!==tt||t[166]?.props.hmbLibrary!==hmb130Library(n){folded_change}?"
+        f"(nt=(0,Z.jsxs)(VBe,{{...ke,{folded_value}hmbLibrary:hmb130Library(n),children:[tt,u]}}),",
     )
     return localize_node_error_0135(source, replace_anchor) if editor_1350 else source

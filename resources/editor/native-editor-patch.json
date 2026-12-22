@@ -4,12 +4,24 @@
   "source_profile": "reviewed-stock",
   "bundle_name": "index-DEZU41rc.js",
   "source_sha256": "1a0429b88c6b8dd1c7e6e053836d03f734a4d6453f8886e0693527c7498909e2",
-  "candidate_sha256": "de0b15a277ab314906ec4e7e5884bd4f09ba373a28b4b8ed164b5bc1da8a7df3",
+  "candidate_sha256": "64b81be60f2d4a5a6ce8dfc8fc1d4264e9fb65ab2bf7c49b27c62aca0289df92",
   "helper_path": "resources/editor/hmb-color-lut-native-header.js",
   "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4",
   "patcher_path": "tools/hmb_color_lut_native_header_patch.py",
-  "patcher_sha256": "d0ddec750b45250e31ebd0107a4e29eef141b0d55736a0b43a03414941edcbef",
+  "patcher_sha256": "ccff773daed21227e89848bcc0a75f629f03bcc4f396b0a7e4b41cdc35da521e",
   "previous_candidates": [
+    {
+      "bundle_sha256": "6975596d5250b2276630df590025960583cf9bddc5593a9db0e2a5219c1f0281",
+      "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+    },
+    {
+      "bundle_sha256": "847a776b7025cce083ec51c09fd3fb1eb6a5e75d942fc7dacfccc1f85701ed2e",
+      "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+    },
+    {
+      "bundle_sha256": "de0b15a277ab314906ec4e7e5884bd4f09ba373a28b4b8ed164b5bc1da8a7df3",
+      "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+    },
     {
       "bundle_sha256": "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb",
       "helper_sha256": "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
@@ -66,11 +78,12 @@
   "additional_profiles": [
     {
       "source_sha256": "157e06c446d68d77bab30cba4578f5a71289da74d62c44c95b0b6ddd046edde6",
-      "candidate_sha256": "e7dee48c1c85689d5e4b84cd2537018f81fa252d8efc21d0a1a3612fc70a9e8e",
+      "candidate_sha256": "37f9b13ed8bfe5b0d41732020b23512c184d709c9fbb56db767bea09091679cc",
       "adapter_path": "tools/hmb_native_semantic_adapter.py",
-      "adapter_sha256": "11509eecf13a98577fa937cd1241cf023b2052d37461bf7fd012486e0b1c243f",
+      "adapter_sha256": "607aa85b87536746066b30a41ad11691562a63e91033b4a0130ebcd304dd59ac",
       "structural_fallback": false,
       "previous_candidate_sha256": [
+        "e7dee48c1c85689d5e4b84cd2537018f81fa252d8efc21d0a1a3612fc70a9e8e",
         "c8ca985d1a4c1272c59aa5ee953fcd8678e4e057a6e9efb18b1d4d9ded040070",
         "d8f61ecdde5ccc28a5be1f2f39411eaff5d9b40003b150b83ca8a020e9a9806e",
         "de85dfc51e27336fab6279a8246c8d1ceffb5dce28943b6fabe92954468b406d",

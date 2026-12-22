@@ -35,6 +35,8 @@ SHOTS = [dict(channel_uuid=CHANNEL, shot_uuid=f"33333333-3333-4333-8333-{n:012d}
     number=n, name=f"Team authored asset {n}", revision=n, selected_source_uids=[])
     for n in range(1, 6)]
 ATTEMPTS = []
+TEAM_FLOW = "PublishedTeam801SyntheticLegacy"
+CURRENT_FLOW = "Current804CompatibilityContext"
 
 
 def deny(*args, **kwargs):
@@ -52,6 +54,30 @@ def send(engine, request):
     result = engine.handle_request(request)
     assert result.succeeded(), str(result.result_details)
     return result
+
+
+def loaded_fixture_flow(engine, name):
+    flow = engine.flow_manager.get_flow_by_name(name)
+    context = engine.context_manager
+    # Current SDKs expose the bound workflow's top-level flow outside any
+    # explicit flow block. Earlier SDKs required an explicit stack push.
+    if hasattr(context, "push_flow"):
+        context.push_flow(flow)
+    assert context.get_current_flow() is flow
+    return flow
+
+
+def delete_fixture_flow(engine, name):
+    from griptape_nodes.retained_mode.events.flow_events import DeleteFlowRequest
+    context = engine.context_manager
+    if hasattr(context, "pop_flow"):
+        while context.has_current_flow():
+            assert context.get_current_flow().name == name
+            context.pop_flow()
+    else:
+        assert context.get_current_flow().name == name and not context.has_current_node()
+    send(engine, DeleteFlowRequest(flow_name=name))
+    assert not context.has_current_flow()
 
 
 def edges(engine, flow):
@@ -75,6 +101,13 @@ def register(engine, package, modules):
     return library, schema
 
 
+def generator_library_metadata(schema):
+    # LibraryRegistry refreshes this generated field from the active
+    # descriptor on each SDK create. Compare against that exact version.
+    definition = next(node for node in schema.nodes if node.class_name == KINDS[5])
+    return definition.metadata.model_dump(mode="json")
+
+
 async def build_team(engine, package, modules):
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -84,7 +117,8 @@ async def build_team(engine, package, modules):
     images, pickers, prompts, agents, finishes, generators = (modules[k] for k in KINDS)
     library, schema = register(engine, package, modules)
     engine.event_manager.initialize_queue()
-    flow = engine.flow_manager.get_flow_by_name(send(engine, EnsureWorkflowAndFlowRequest(flow_name="PublishedTeam801SyntheticLegacy")).flow_name)
+    ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name=TEAM_FLOW))
+    flow = engine.flow_manager.get_flow_by_name(ensured.flow_name)
     def create(kind, name, number=0):
         result = send(engine, CreateNodeRequest(node_type=kind, node_name=name,
             specific_library_name=schema.name, initial_setup=True,
@@ -163,6 +197,8 @@ async def build_team(engine, package, modules):
         anode.parameter_output_values["output"] = expected["agent"][shot["shot_uuid"]]["output"]
     expected["edges"] = edges(engine, flow)
     expected["metadata"] = {node.name: encode_value(deepcopy(node.metadata)) for node in flow.nodes.values()}
+    for name in expected["generators"]:
+        assert expected["metadata"][name]["library_node_metadata"] == generator_library_metadata(schema), name
     serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
     (OUT / "team801-synthetic-commands.json").write_text(json.dumps(encode_value(serialized), ensure_ascii=False), encoding="utf-8")
     (OUT / "team801-synthetic-expected.json").write_text(json.dumps(expected, ensure_ascii=False), encoding="utf-8")
@@ -190,23 +226,21 @@ async def serialize_after_native_dispatch(engine, flow):
 
 
 async def consume_current(engine, package, modules, *, resume_native_dispatch):
-    from griptape_nodes.retained_mode.events.flow_events import DeserializeFlowFromCommandsRequest, SerializeFlowToCommandsRequest, DeleteFlowRequest
+    from griptape_nodes.retained_mode.events.flow_events import DeserializeFlowFromCommandsRequest
     from griptape_nodes.serialization.values import decode_value, encode_value
     import _hmb_workflow_migration as migration
+    import _hmb_generator_rows as rows
     prompts, agents, finishes = (modules[k] for k in KINDS[2:5])
-    register(engine, package, modules)
+    _, current_schema = register(engine, package, modules)
     engine.event_manager.initialize_queue()
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
-    context = send(engine, EnsureWorkflowAndFlowRequest(flow_name="Current804CompatibilityContext"))
-    while engine.context_manager.has_current_flow():
-        engine.context_manager.pop_flow()
-    send(engine, DeleteFlowRequest(flow_name=context.flow_name))
+    context = send(engine, EnsureWorkflowAndFlowRequest(flow_name=CURRENT_FLOW))
+    delete_fixture_flow(engine, context.flow_name)
     expected = json.loads((OUT / "team801-synthetic-expected.json").read_text("utf-8"))
     serialized = decode_value(json.loads((OUT / "team801-synthetic-commands.json").read_text("utf-8")))
     loaded = await engine.ahandle_request(DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized, broadcast_result=False))
     assert loaded.succeeded(), str(loaded.result_details)
-    flow = engine.flow_manager.get_flow_by_name(loaded.flow_name)
-    engine.context_manager.push_flow(flow)
+    flow = loaded_fixture_flow(engine, loaded.flow_name)
     assert len(flow.nodes) == 22
     pre = {}
     for n in range(1,6):
@@ -230,7 +264,13 @@ async def consume_current(engine, package, modules, *, resume_native_dispatch):
     prompt = next(n for n in flow.nodes.values() if n.metadata.get("node_type") == KINDS[2])
     agent = next(n for n in flow.nodes.values() if n.metadata.get("node_type") == KINDS[3])
     finish = next(n for n in flow.nodes.values() if n.metadata.get("node_type") == KINDS[4])
-    def verify():
+    manual_checks = []
+    generator_checks = []
+    generator_names = list(expected["generators"])
+    generator_keys = [rows.key(shot) for shot in SHOTS]
+    assert result["generator_rows"] == {"owner":generator_names[0], "keys":generator_keys,
+                                        "only_nodes":generator_names[1:]}
+    def verify(stage):
         issues = []
         docs = prompt._hmb_prompt_merge_snapshot()["materialized_documents"]
         for shot in SHOTS:
@@ -247,6 +287,24 @@ async def consume_current(engine, package, modules, *, resume_native_dispatch):
                     # every authored row/control must remain byte-equivalent.
                     original = [row for row in original if str(row.get("label", "")).startswith("Team ")]
                     restored = [row for row in restored if str(row.get("label", "")).startswith("Team ")]
+                    if field == "images":
+                        # This Team fixture wires an Image Asset with zero
+                        # selections. Current Prompt parks the authored manual
+                        # rows while that publisher owns the visible inputs.
+                        assert len(original) == 1 and not original[0]["asset_managed"]
+                        asset = document["image_asset"]
+                        assert asset["enabled"] and asset["selected_assets"] == 0
+                        assert not restored and not any(row.get("present") or row.get("label") or row.get("owner")
+                                                        for row in document["images"])
+                        restored = [row for row in asset["dormant_manual_rows"] if row.get("present")]
+                        assert restored == original, (stage, shot["number"], "dormant manual image changed")
+                        disconnected = prompts._apply_image_asset_payload(deepcopy(document), {}, connected=False)
+                        assert not disconnected["image_asset"]["enabled"]
+                        restored = [row for row in disconnected["images"] if row.get("present")]
+                        manual_checks.append({"phase":stage, "shot":shot["number"], "original_sha256":sha(original),
+                                              "restored_sha256":sha(restored)})
+                        (OUT / f"prompt-form-{stage}-{shot['number']}.json").write_text(json.dumps(
+                            {"connected":document,"released":disconnected},ensure_ascii=False),encoding="utf-8")
                 if restored != original:
                     (OUT / "synthetic-field-difference.json").write_text(json.dumps(dict(shot=shot["number"],field=field,before=original,after=restored),ensure_ascii=False,indent=2),encoding="utf-8")
                 assert restored == original, (shot["number"], field)
@@ -262,16 +320,47 @@ async def consume_current(engine, package, modules, *, resume_native_dispatch):
             if fdoc["finish_look"] != expected["finish"][shot["shot_uuid"]]:
                 (OUT / "synthetic-finish-difference.json").write_text(json.dumps(dict(shot=shot["number"],before=expected["finish"][shot["shot_uuid"]],after=fdoc["finish_look"]),ensure_ascii=False,indent=2),encoding="utf-8")
             assert fdoc["finish_look"] == expected["finish"][shot["shot_uuid"]], (shot["number"], "Finish authoring")
+        owner = flow.nodes[generator_names[0]]
+        assert rows.active(owner) == generator_keys[0]
+        assert set(rows.state(owner)["pages"]) == set(generator_keys[1:])
         for name, values in expected["generators"].items():
             node = flow.nodes[name]
-            actual = {key: encode_value(node._get_list_input(key) if key in {"reference_images", "VIDEO_REFERENCES", "reference_audio"} else node._get_raw_parameter_value(key)) for key in values}
+            # One editor owns the five Shot records. The four peers keep
+            # their manual lists but must not keep executable copies of old
+            # Draft/Resume IDs. Read the original Shot identity from the
+            # migrated archive, never from the expected assertion data.
+            if node is owner:
+                identity = owner._hmb_seedance_requested_shot_identity()
+            else:
+                assert rows.active(node) == rows.ONLY and node._hmb_seedance_routing_mode() == "only"
+                archive = rows.state(node)["legacy_source"]
+                identity = archive["identity"]
+                assert not node.get_parameter_value("draft_job_id") and not node.get_parameter_value("resume_generation_id")
+                assert not node._generation_recovery_state()["task_id"]
+                assert rows.values_for(owner, identity) == archive["values"]
+            record = rows.values_for(owner, identity)
+            actual = {"shot_channel_uuid":identity["channel_uuid"], "shot_uuid":identity["shot_uuid"],
+                      "shot_number":identity["shot_number"], "shot_name":identity["shot_name"]}
+            for field in values:
+                if field in actual:
+                    continue
+                if field in {"reference_images", "VIDEO_REFERENCES", "reference_audio"}:
+                    actual[field] = encode_value(node._get_list_input(field))
+                else:
+                    actual[field] = encode_value(record[field])
+            if actual != values:
+                (OUT/"generator-difference.json").write_text(json.dumps(dict(before=values,after=actual)),encoding="utf-8")
             assert actual == values, (name, "Generator settings or reference list")
+            generator_checks.append({"phase":stage, "shot":identity["shot_number"], "source_sha256":sha(values),
+                                     "active_row_sha256":sha(actual), "peer_in_only_mode":node is not owner})
             # Original native node metadata, including authored layout/literals,
             # is preserved for every surviving Generator.
             for key, value in expected["metadata"][name].items():
+                if key == "library_node_metadata":
+                    value = generator_library_metadata(current_schema)
                 assert encode_value(node.metadata[key]) == value, (name, key)
         return issues
-    issues_before = verify()
+    issues_before = verify("migrated")
     first_edges = edges(engine, flow)
     aliases = {name: record["node_name"] for name, record in result["aliases"].items()}
     expected_edges = sorted({(aliases.get(src, src), output, aliases.get(dst, dst), input_name)
@@ -280,27 +369,83 @@ async def consume_current(engine, package, modules, *, resume_native_dispatch):
     backup = decode_value(json.loads(Path(result["backup_path"]).read_text("utf-8")))
     assert len(backup["nodes"]) == 22 and len(backup["edges"]) == len(expected["edges"])
     serialized = await serialize_after_native_dispatch(engine, flow)
-    # Preserve the connected save, then explicitly detach only this diagnostic
-    # graph before its teardown. The shared helper also asserts authored data.
-    from HMB_Workflow_Consolidation_Host_Regression import disconnect_fixture_nodes
-    disconnect_fixture_nodes(engine, flow, list(flow.nodes))
-    # SDK enforces current-context ordering during DeleteFlow. Explicitly pop
-    # its child Node context before deleting only this isolated test flow.
-    while engine.context_manager.has_current_flow():
-        engine.context_manager.pop_flow()
-    send(engine, DeleteFlowRequest(flow_name=flow.name))
+    # Preserve the connected save. Detach and retire only this diagnostic
+    # graph through the checked SDK path, keeping deletion protection active.
+    from HMB_Workflow_Consolidation_Host_Regression import delete_fixture_nodes
+    await delete_fixture_nodes(engine, flow, list(flow.nodes))
+    assert not flow.nodes
+    delete_fixture_flow(engine, flow.name)
     loaded = await engine.ahandle_request(DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized, broadcast_result=False))
     assert loaded.succeeded(), str(loaded.result_details)
-    flow = engine.flow_manager.get_flow_by_name(loaded.flow_name)
-    engine.context_manager.push_flow(flow)
+    flow = loaded_fixture_flow(engine, loaded.flow_name)
     await serialize_after_native_dispatch(engine, flow)
     prompt = flow.nodes[prompt.name];agent = flow.nodes[agent.name];finish = flow.nodes[finish.name]
-    issues_after = verify()
+    issues_after = verify("reopened")
     assert edges(engine, flow) == first_edges
     (OUT / "compatibility-issues.json").write_text(json.dumps(dict(before_roundtrip=issues_before,after_roundtrip=issues_after),indent=2),encoding="utf-8")
     assert not issues_before and not issues_after, (issues_before, issues_after)
+    assert len(manual_checks) == len(generator_checks) == 10 and not ATTEMPTS
+    # The fixture pauses both automatic reconciliation schedulers. Deliver
+    # the real publisher's catalog to the saved Picker only after validating
+    # the unchanged graph. Do not fabricate media or alter a saved binding.
+    catalog = flow.nodes["Legacy Asset"]._hmb_shot_routing_catalog()
+    picker = flow.nodes["Legacy Picker"]
+    assert catalog["channel_uuid"] == CHANNEL
+    assert [s["shot_uuid"] for s in catalog["shots"]] == [s["shot_uuid"] for s in SHOTS]
+    prior_channel = picker._picker_state().get("channel_uuid", "")
+    assert prior_channel in ("", CHANNEL)
+    picker._hmb_reconcile_shot_routing(catalog)
+    assert picker._picker_state()["channel_uuid"] == CHANNEL
+    assert edges(engine, flow) == first_edges
+    # Ask the actual connected Agent to read each Shot, without executing it.
+    # The dormant manual images cannot be published as active references.
+    reads = []
+    for shot in SHOTS:
+        subscription = dict(schema="hmb-shot-channel-subscription", version=1, participant_kind="agent",
+                            enabled=True, channel_uuid=CHANNEL, shot_uuid=shot["shot_uuid"],
+                            shot_name=shot["name"], shot_number=shot["number"])
+        # The public source read may start an asynchronous media proof.
+        # Only retry this read, never a submission or generation method.
+        deadline = time.monotonic() + 10
+        waits = 0
+        while True:
+            try:
+                view = agent._hmb_prompt_manager_document(prompt, subscription=subscription)
+                break
+            except ValueError as exc:
+                if not (getattr(exc, "hmb_picker_media_preparing", False) is True
+                        or getattr(exc, "hmb_image_asset_selection_preparing", False) is True):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+                waits += 1
+                await asyncio.sleep(.025)
+        pair = (view.visible_prompt, view.machine_prompt)
+        assert all("Team image " not in text and "Team Target " not in text for text in pair)
+        assert not view._document["image_media"] and not view._document["required_registered_images"]
+        reads.append({"shot":shot["number"],"visible_sha256":sha(pair[0]),"machine_sha256":sha(pair[1]),
+                      "source_preparation_waits":waits, "manual_label_or_owner_sent":False, "image_media":0})
+    assert len(reads) == 5 and not ATTEMPTS
+    # Exercise the persisted rollback using the same internal capability as
+    # the consolidation fixture. Only the in-memory diagnostic flow is used.
+    token = migration._INTERNAL.set(True)
+    try:
+        await migration._restore(engine, flow, backup, set(result["aliases"]))
+    finally:
+        migration._INTERNAL.reset(token)
+    assert len(flow.nodes) == 22 and set(flow.nodes) == set(backup["nodes"])
+    assert migration._edge_records(engine, set(flow.nodes)) == backup["edges"]
+    for name, saved in backup["nodes"].items():
+        assert migration._digest(migration._raw_node_state(flow.nodes[name])) == migration._digest(saved["raw"]), name
+    assert not ATTEMPTS
     summary = dict(status="PASS", team_archive_sha256=ARCHIVE_SHA, legacy_nodes=22, local_nodes=10,
         prompt_documents=5, agent_documents=5, finish_documents=5, exact_roundtrip_edges=len(first_edges),
+        team_descriptor_metadata_sha256=sha(expected["metadata"][next(iter(expected["generators"]))]["library_node_metadata"]),
+        current_descriptor_metadata_sha256=sha(generator_library_metadata(current_schema)),
+        restored_backup_nodes=len(flow.nodes), restored_backup_edges=len(backup["edges"]),
+        explicit_catalog_reconciliation=True, picker_already_bound=bool(prior_channel),
+        generator_row_checks=generator_checks, active_binding_owners=1, detached_peers_without_active_jobs=4,
+        manual_image_checks=manual_checks, agent_reads=reads, blocked_execution_attempts=len(ATTEMPTS),
         generator_settings_exact=5, provider_or_model_calls=0, live_graph_writes=0, installed_writes=0)
     (OUT / "team801-local804-native-result.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("TEAM801_LOCAL804_COMPATIBILITY=PASS legacy22->10; exact five authored Prompt/Agent/Finish documents; native schema/provider/model/rules/results; Generator Draft/Resume/settings; save/reload edges")
@@ -340,9 +485,15 @@ def phase(which):
         guard.enter_context(mock.patch.object(modules[KINDS[5]].HMBSeedanceGeneration, "_process_generation", deny))
         logging.disable(logging.CRITICAL)
         from griptape_nodes.retained_mode.engine import engine_scope
+        from hmb_host_workflow import run_in_fixture_workflow
         with engine_scope() as engine:
-            asyncio.run(build_team(engine, package, modules) if which == "team" else consume_current(
-                engine, package, modules, resume_native_dispatch=resume_native_dispatch))
+            # On multi-workflow SDKs the result of EnsureWorkflowAndFlowRequest
+            # belongs to a runtime that must stay bound throughout the fixture.
+            if which == "team":
+                asyncio.run(run_in_fixture_workflow(engine, TEAM_FLOW, build_team, package, modules))
+            else:
+                asyncio.run(run_in_fixture_workflow(engine, CURRENT_FLOW, consume_current, package, modules,
+                    resume_native_dispatch=resume_native_dispatch))
         assert not ATTEMPTS
 
 
@@ -365,7 +516,7 @@ def main():
     offline = Path(__file__).with_name("_hmb_legacy_offline_guard.py")
     pinned_files = [*map(lambda kind: ROOT / f"{kind}.py", KINDS), ROOT / "_hmb_common.py",
         ROOT / "_hmb_library_bootstrap.py", ROOT / "_hmb_shot_routing.py", ROOT / "_hmb_workflow_migration.py",
-        ROOT / "griptape-nodes-library.json", Path(__file__).resolve()]
+        ROOT / "griptape-nodes-library.json", Path(__file__).resolve(), Path(__file__).with_name("hmb_host_workflow.py")]
     pins = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in pinned_files}
     for mode in ("team", "current"):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",

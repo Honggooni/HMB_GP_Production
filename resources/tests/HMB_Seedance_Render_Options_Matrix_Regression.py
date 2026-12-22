@@ -277,7 +277,7 @@ METRICS = Counter()
 
 def server_namespace():
     namespace = {"json": json, "math": math, "re": re, "RequestBodyTooLarge": ValueError,
-                 **SERVER_CONSTANTS, "SEEDANCE_MODEL_SET": set(t.BROKER_SUPPORTED_MODEL_IDS),
+                 **SERVER_CONSTANTS, "SEEDANCE_MODEL_SET": {"doubao-seedance-2-5-260628"},
                  "VOLCENGINE_PROVIDER": "volcengine_ark"}
     # URLs are already neutral fixture references; this deliberately cannot
     # resolve DNS, read local media, fetch an asset, or reach a supplier.
@@ -287,7 +287,8 @@ def server_namespace():
 
 
 SERVER = server_namespace()
-MODELS = tuple(t.BROKER_SUPPORTED_MODEL_IDS)
+MODELS = (t.SEEDANCE_2_5_MODEL_ID, t.SEEDANCE_2_6_MODEL_ID)
+assert set(MODELS) == t.BROKER_SUPPORTED_MODEL_IDS
 METRIC_PATH = None
 
 
@@ -297,8 +298,12 @@ def values_for(model, task=t.TASK_TEXT_ONLY, **changes):
                   resolution=t.MODEL_DEFAULT_RESOLUTIONS[model], ratio="adaptive",
                   duration=-1 if task == t.TASK_VIDEO_EDITING else 4,
                   reference_images=[], video_references=[], reference_audio=[],
-                  first_frame=None, last_frame=None, output_format="mov" if model == t.SEEDANCE_2_5_MODEL_ID else "mp4",
+                  first_frame=None, last_frame=None, output_format="mov",
                   return_last_frame=False, draft_action=t.DRAFT_ACTION_OFF)
+    if model == t.SEEDANCE_2_6_MODEL_ID:
+        values.pop("draft_job_id")
+        values.pop("_hmb_draft_source")
+        values["_hmb_draft_only"] = False
     if task == t.TASK_FIRST_LAST_FRAME:
         values["first_frame"] = "https://fixture.invalid/first.png"
     elif task == t.TASK_REFERENCE_TO_VIDEO:
@@ -309,15 +314,52 @@ def values_for(model, task=t.TASK_TEXT_ONLY, **changes):
     return values
 
 
+def advertise_seedance26(document, draft, occurrence):
+    # The frozen server predates 2.6. Exercise the new model's own capability
+    # and inspect its actual serialized request independently of the 2.5 parser.
+    assert not draft
+    document["models"] = {"doubao-seedance-2-6-261215": {
+        "tasks": ["text_to_video", "first_last_frame", "reference_to_video", "video_editing", "video_extension"],
+        "output_formats": ["mp4", "mov"], "return_last_frame": True,
+        "resolutions": ["720p", "1080p", "4k"], "draft_generation": False}}
+    return document
+
+
+def check_seedance26_wire(values, wire):
+    assert wire["model"] == "doubao-seedance-2-6-261215" and wire["provider"] == "volcengine_ark"
+    assert not {"draft", "draft_job_id", "task", "seedance_stock_request"} & wire.keys()
+    assert wire["quality"] == wire["resolution"] == values["resolution"]
+    assert wire["resolution"] in ("720p", "1080p", "4k")
+    assert wire["duration_seconds"] == values["duration"] and wire["aspect_ratio"] == values["ratio"]
+    assert wire["input_mode"] == values["input_mode"]
+    assert wire.get("omni_reference_task_type") == {
+        "Reference to Video": "reference", "Video Editing": "edit", "Video Extension": "extend",
+    }.get(values["task"])
+    for flag in ("generate_audio", "watermark", "return_last_frame"):
+        assert wire[flag] is values[flag]
+    assert wire["output_format"] == values["output_format"]
+    for key, authored in (("image_urls", "reference_images"), ("video_urls", "video_references"),
+                          ("audio_urls", "reference_audio"), ("first_frame", "first_frame"), ("last_frame", "last_frame")):
+        expected = values[authored]
+        assert wire.get(key, []) == ([expected] if isinstance(expected, str) else expected or [])
+
+
 def prepared_wire(values):
     node = base.Node(values)
     node._prepare_media_reference = lambda kind, value: value
     payload = node._build_broker_payload(deepcopy(values))
     payload["client_request_id"] = "hmb-render-options-matrix"
     opener = route.RouteOpener()
+    if values["model_id"] == t.SEEDANCE_2_6_MODEL_ID:
+        opener.transform = advertise_seedance26
     bridge = route.bridge_for(opener)
     bridge.generate_seedance(payload, timeout=1)
     wire = opener.posts[-1]["body"]
+    if values["model_id"] == t.SEEDANCE_2_6_MODEL_ID:
+        assert len(opener.posts) == 1 and route.CAP_PATH in opener.capability_paths
+        check_seedance26_wire(values, wire)
+        METRICS["seedance26_valid_wire_cases"] += 1
+        return wire, None
     schema = SERVER["_official_default_schema"]("volcengine_ark", values["model_id"], "video")
     errors = SERVER["validate_model_request"]({"provider": "volcengine_ark", "model": values["model_id"],
                                                "input_schema_json": json.dumps(schema)}, wire)
@@ -352,8 +394,8 @@ class RenderOptionMatrix(unittest.TestCase):
                 ("480p", "720p", "1080p", "4k", "bad"), (*t.RATIOS, "bad")):
             values = values_for(model, task, resolution=resolution, ratio=ratio)
             allowed = (task in t.MODEL_TASK_CHOICES[model] and resolution in t.MODEL_RESOLUTIONS[model]
-                       and ratio in t.RATIOS and not (model == t.SEEDANCE_2_5_MODEL_ID
-                       and task in (t.TASK_FIRST_LAST_FRAME, t.TASK_VIDEO_EDITING, t.TASK_VIDEO_EXTENSION)
+                       and ratio in t.RATIOS and not (
+                       task in (t.TASK_FIRST_LAST_FRAME, t.TASK_VIDEO_EDITING, t.TASK_VIDEO_EXTENSION)
                        and ratio != "adaptive"))
             with self.subTest(model=model, task=task, resolution=resolution, ratio=ratio):
                 if allowed and model == t.SEEDANCE_2_5_MODEL_ID and resolution == "4k":
@@ -367,8 +409,9 @@ class RenderOptionMatrix(unittest.TestCase):
                     self.assertFalse(opener.posts)
                 elif allowed:
                     wire, provider = prepared_wire(values)
-                    self.assertEqual(provider["resolution"], resolution)
-                    self.assertEqual(provider["ratio"], ratio)
+                    if model == t.SEEDANCE_2_5_MODEL_ID:
+                        self.assertEqual(provider["resolution"], resolution)
+                        self.assertEqual(provider["ratio"], ratio)
                 else:
                     with self.assertRaises(ValueError):
                         base.Node(values)._validate_parameters(deepcopy(values))
@@ -380,12 +423,12 @@ class RenderOptionMatrix(unittest.TestCase):
                 for duration in (*range(-2, 33), True, 4.5, "4", None):
                     values = values_for(model, task, duration=duration)
                     allowed = (type(duration) is int and (duration == -1 if task == t.TASK_VIDEO_EDITING else
-                        duration in t.DURATION_STORAGE_CHOICES if task == t.TASK_VIDEO_EXTENSION else
+                        duration in t.DURATION_STORAGE_CHOICES if task == t.TASK_VIDEO_EXTENSION or model == t.SEEDANCE_2_6_MODEL_ID else
                         duration in t.MODEL_DURATION_CHOICES[model]))
                     with self.subTest(model=model, task=task, duration=duration):
                         if allowed:
                             wire, provider = prepared_wire(values)
-                            self.assertEqual(provider["duration"], duration)
+                            self.assertEqual(provider["duration"] if model == t.SEEDANCE_2_5_MODEL_ID else wire["duration_seconds"], duration)
                         else:
                             with self.assertRaises(ValueError):
                                 base.Node(values)._validate_parameters(deepcopy(values))
@@ -399,20 +442,22 @@ class RenderOptionMatrix(unittest.TestCase):
                         return_last_frame=last, generate_audio=audio, watermark=watermark)
                     with self.subTest(model=model, task=task, format=output_format, last=last, audio=audio, watermark=watermark):
                         wire, provider = prepared_wire(values)
-                        self.assertIs(provider["generate_audio"], audio)
-                        self.assertIs(provider["watermark"], watermark)
-                        self.assertIs(provider["return_last_frame"], last if model == t.SEEDANCE_2_5_MODEL_ID else False)
-                        if model == t.SEEDANCE_2_5_MODEL_ID:
-                            self.assertEqual(provider["output_format"], output_format)
-                        else:
-                            self.assertNotIn("output_format", wire)
-                            self.assertNotIn("return_last_frame", wire)
+                        actual = provider if model == t.SEEDANCE_2_5_MODEL_ID else wire
+                        self.assertIs(actual["generate_audio"], audio)
+                        self.assertIs(actual["watermark"], watermark)
+                        self.assertIs(actual["return_last_frame"], last)
+                        self.assertEqual(actual["output_format"], output_format)
 
-    def test_audio_only_is_rejected_before_auth_upload_or_submit_on_all_models(self):
+    def test_flat_audio_only_supported_only_on_seedance26(self):
         for model in MODELS:
             with self.subTest(model=model):
                 values = values_for(model, t.TASK_REFERENCE_TO_VIDEO, reference_images=[],
                                     reference_audio=["https://fixture.invalid/reference.wav"])
+                if model == t.SEEDANCE_2_6_MODEL_ID:
+                    wire, _ = prepared_wire(values)
+                    self.assertEqual(wire["audio_urls"], values["reference_audio"])
+                    self.assertFalse(wire.get("video_urls") or wire.get("image_urls"))
+                    continue
                 node = route.RoutingNode()
                 node.values = values
                 node._ensure_broker_connected = mock.AsyncMock(side_effect=AssertionError("auth before invalid-media rejection"))
@@ -432,9 +477,13 @@ class RenderOptionMatrix(unittest.TestCase):
                                 reference_audio=["https://fixture.invalid/reference.wav"])
             values["reference_images" if kind == "image" else "video_references"] = [f"https://fixture.invalid/reference.{kind}"]
             wire, provider = prepared_wire(values)
-            roles = [item.get("role") for item in provider["content"]]
-            self.assertIn("reference_audio", roles)
-            self.assertIn("reference_" + kind, roles)
+            if model == t.SEEDANCE_2_5_MODEL_ID:
+                roles = [item.get("role") for item in provider["content"]]
+                self.assertIn("reference_audio", roles)
+                self.assertIn("reference_" + kind, roles)
+            else:
+                self.assertEqual(wire["audio_urls"], values["reference_audio"])
+                self.assertTrue(wire[kind + "_urls"])
             METRICS["visual_plus_audio_valid_cases"] += 1
 
     def test_draft_preview_and_sparse_final_contracts(self):
@@ -481,8 +530,8 @@ class RenderOptionMatrix(unittest.TestCase):
                 with self.subTest(model=model, task=values["task"]), self.assertRaises(ValueError):
                     base.Node(values)._validate_parameters(deepcopy(values))
                 METRICS["mixed_role_rejected_cases"] += 1
-        for task in (t.TASK_VIDEO_EDITING, t.TASK_VIDEO_EXTENSION):
-            values = values_for(t.SEEDANCE_2_5_MODEL_ID, task, video_references=[],
+        for model, task in itertools.product(MODELS, (t.TASK_VIDEO_EDITING, t.TASK_VIDEO_EXTENSION)):
+            values = values_for(model, task, video_references=[],
                                 reference_images=["https://fixture.invalid/image.png"])
             with self.assertRaisesRegex(ValueError, "reference video"):
                 base.Node(values)._validate_parameters(values)

@@ -18,6 +18,7 @@ import urllib.request
 
 import _hmb_broker_config as broker_config
 import _hmb_queue_admission as queue
+from _hmb_seedance_stock_request import WIRE_MODELS
 
 MY_BOX_LABEL = "My Box"
 API = "/api/v1/only/my-box"
@@ -36,7 +37,11 @@ STOCK_SCHEMA = "hmb-seedance-stock-request-v1"
 STOCK_CLOUD_HOST = "gtcazureservicesaprod.blob.core.windows.net"
 STOCK_DRAFT_ID = re.compile(r"cgt-[0-9]{14}-[a-z0-9]{2,30}\Z")
 _ARK_PROVIDER = "volcengine_ark"
-_SEEDANCE_MODEL = "doubao-seedance-2-5-260628"
+_SEEDANCE_26_MODEL = "doubao-seedance-2-6-261215"
+_MAINTENANCE_RECHECK = (
+    "점검 중에는 My Box의 Seedance 2.6 사용 권한을 확인할 수 없어 요청을 보내지 않았습니다. "
+    "점검 종료 후 모델과 작업공간 설정을 다시 확인하세요."
+)
 WORKSPACE_ID = re.compile(r"mbx_[a-f0-9]{32}\Z")
 TASK_ID = re.compile(r"job-mybox-[a-f0-9]{32}\Z")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
@@ -137,6 +142,7 @@ class MyBoxCapabilities:
     _draft_final_contract_json: str = "null"
     _queue_admission: Any = field(default=None, repr=False, compare=False)
     _stock_request_json: str = "null"
+    stock_models: tuple[str, ...] | None = None
 
     @property
     def workspace(self) -> dict[str, Any] | None:
@@ -150,15 +156,24 @@ class MyBoxCapabilities:
     def stock_request(self) -> dict[str, Any] | None:
         return json.loads(self._stock_request_json)
 
+    def stock_for_model(self, model: str) -> dict[str, Any] | None:
+        # Older workspaces advertise only the shared Stock contract.
+        if self.stock_models is not None and model not in self.stock_models:
+            return None
+        return self.stock_request
+
     def require_generation(self) -> None:
         if not self.implemented or not self.enabled or not self.generation_enabled or self.reason_code:
             reason = self.reason_code or "my_box_generation_not_ready"
             raise MyBoxError("My Box generation is unavailable (" + reason + "). No video was submitted.", code=reason)
 
-    def require_submission(self, operation: str = "only") -> None:
+    def require_submission(self, operation: str = "only", *, model: str = "") -> None:
         if self._queue_admission is None:
             self.require_generation()
         else:
+            # Queue syntax is not a live model or Stock authorization.
+            if model == _SEEDANCE_26_MODEL:
+                raise queue.QueueAdmissionError(_MAINTENANCE_RECHECK)
             self._queue_admission.require(operation)
 
 
@@ -209,6 +224,10 @@ def parse_capabilities(raw: Any) -> MyBoxCapabilities:
             if type(window) is not int or window <= 0:
                 _fail("Broker My Box Draft reuse window is invalid.")
     stock = raw.get("stock_request")
+    stock_models = raw.get("stock_models")
+    if "stock_models" in raw and (not isinstance(stock_models, list)
+            or any(not isinstance(item, str) or IDENTIFIER.fullmatch(item) is None for item in stock_models)):
+        _fail("Broker My Box Stock model list is invalid.")
     if "stock_request" in raw:
         if (not isinstance(stock, dict) or workspace is None or stock.get("schema") != STOCK_SCHEMA
                 or stock.get("scope") != SCOPE or stock.get("route") != "ark"
@@ -219,7 +238,8 @@ def parse_capabilities(raw: Any) -> MyBoxCapabilities:
         stock = {key: stock[key] for key in ("workspace_id", "return_last_frame", "draft_preview", "normal_generation") if key in stock}
     return MyBoxCapabilities(*(raw[k] for k in ("implemented", "enabled", "generation_enabled", "workspace_management_enabled")),
         reason or "", raw["budget_limits_supported"], raw["project_source_reuse_enabled"], _json(workspace),
-        final_supported, _json(final_contract, limit=8192), _stock_request_json=_json(stock, limit=2048))
+        final_supported, _json(final_contract, limit=8192), _stock_request_json=_json(stock, limit=2048),
+        stock_models=tuple(stock_models) if stock_models is not None else None)
 
 
 @dataclass(frozen=True)
@@ -251,11 +271,17 @@ def prepare_invocation(base_payload: Any, *, selection: dict[str, Any], title: s
     payload = json.loads(_json(base_payload))
     if payload.get("hmb_generation_mode", "only") != "only" or payload.get("type", "video") != "video":
         _fail("My Box accepts only explicit Only video generation.", "MY_BOX_ONLY_REQUIRED")
+    provider, model = _text(payload.get("provider")), _text(payload.get("model"))
+    if provider != _ARK_PROVIDER or model not in WIRE_MODELS:
+        _fail("New My Box renders require Seedance 2.5 or 2.6 through the company Ark route.", "MY_BOX_UNSUPPORTED")
+    if queue_admission is not None and model == _SEEDANCE_26_MODEL:
+        raise queue.QueueAdmissionError(_MAINTENANCE_RECHECK)
+    settings = payload
     if STOCK_FIELD in payload:
         if set(payload) - _STOCK_FIELDS or queue_admission is not None:
             _fail("Private Stock requests require the direct My Box route.", "MY_BOX_MIXED_SCOPE")
-        _stock_payload(payload)
-    elif not payload.get("draft_job_id"):
+        settings = _stock_payload(payload)
+    elif model != _SEEDANCE_26_MODEL and not payload.get("draft_job_id"):
         task = payload.get("hmb_generation_task") or payload.get("task")
         auto_duration = (-1 in (payload.get("duration_seconds"), payload.get("duration"))
                          and task not in ("Video Editing", "Video Extension"))
@@ -263,14 +289,20 @@ def prepare_invocation(base_payload: Any, *, selection: dict[str, Any], title: s
         if auto_duration or audio_only:
             _fail("Automatic duration and audio-only references require this workspace's Stock capability.",
                   "MY_BOX_UNSUPPORTED")
+    if model == _SEEDANCE_26_MODEL:
+        resolution = settings.get("resolution", settings.get("quality", "720p"))
+        if resolution not in ("720p", "1080p", "4k") or settings.get("quality", resolution) != resolution:
+            _fail("Seedance 2.6 requires 720p, 1080p or 4k.", "MY_BOX_UNSUPPORTED")
+        content = settings.get("content", [])
+        if ("draft_job_id" in payload or "draft" in settings or "draft_job_id" in settings
+                or not isinstance(content, list) or any(isinstance(item, dict) and
+                    (item.get("type") == "draft_task" or "draft_task" in item) for item in content)):
+            _fail("Seedance 2.6 does not support Draft or Final.", "MY_BOX_UNSUPPORTED")
     for key, expected in (("my_box_selection", selected), ("client_request_id", client), ("my_box_title", title)):
         if key == "my_box_selection" and key in payload:
             normalize_selection(payload[key])
         if key in payload and payload[key] != expected:
             _fail("My Box input does not match its frozen invocation.", "MY_BOX_IDENTITY_MISMATCH")
-    provider, model = _text(payload.get("provider")), _text(payload.get("model"))
-    if (provider, model) != (_ARK_PROVIDER, _SEEDANCE_MODEL):
-        _fail("New My Box renders require Seedance 2.5 through the company Ark route.", "MY_BOX_UNSUPPORTED")
     _text(title, limit=128)
     if not isinstance(payload.get("prompt", ""), str):
         _fail("My Box prompt must be text.")
@@ -285,9 +317,9 @@ def _stock_payload(payload: dict[str, Any]) -> dict[str, Any]:
     envelope = payload.get(STOCK_FIELD)
     stock = envelope.get("payload") if isinstance(envelope, dict) else None
     if (not isinstance(stock, dict) or set(envelope) - {"payload", "cloud_proofs"}
-            or (payload.get("provider"), payload.get("model")) != (_ARK_PROVIDER, _SEEDANCE_MODEL)
-            or stock.get("model") != "dreamina-seedance-2-5-260628"):
-        _fail("Private Stock request does not match the company Seedance 2.5 route.")
+            or payload.get("provider") != _ARK_PROVIDER or not isinstance(payload.get("model"), str)
+            or payload["model"] not in WIRE_MODELS or stock.get("model") != WIRE_MODELS[payload["model"]]):
+        _fail("Private Stock request does not match the selected Seedance model.")
     if "draft_job_id" in payload:
         _task_id(payload["draft_job_id"])
         content = stock.get("content")
@@ -503,13 +535,19 @@ class MyBoxBroker:
         return _workspace(raw.get("workspace"))
 
     def create(self, invocation: MyBoxInvocation, *, on_submission_prepared: Callable[[MyBoxInvocation], None] | None = None,
-               is_alive: Callable[[], bool] | None = None, timeout: float = 300) -> dict[str, Any]:
+               is_alive: Callable[[], bool] | None = None, timeout: float = 300,
+               expected_auth_digest: str = "") -> dict[str, Any]:
         _alive(is_alive)
         if self._capabilities is None:
             _fail("Check My Box readiness before rendering.", "MY_BOX_UNSUPPORTED")
         payload = invocation.payload()
         operation = "draft_final" if payload.get("draft_job_id") else "only"
-        self._capabilities.require_submission(operation)
+        if expected_auth_digest:
+            # Media preparation may outlive an account or workspace change.
+            if hashlib.sha256(self._bridge._load_access_token().encode()).hexdigest() != expected_auth_digest:
+                _fail("The Broker account changed before private submission.", "MY_BOX_IDENTITY_MISMATCH")
+            self.capabilities(timeout=min(timeout, 15))
+        self._capabilities.require_submission(operation, model=invocation.model)
         admission = self._capabilities._queue_admission
         if invocation._queue_admission is not admission:
             _fail("Private queue admission changed after preparation.", "MY_BOX_IDENTITY_MISMATCH")
@@ -519,6 +557,8 @@ class MyBoxBroker:
             queue.require_bound(self._bridge, admission, operation)
             queue_kwargs = {"queue_admission": admission, "queue_operation": operation}
         current_workspace = self._capabilities.workspace
+        if expected_auth_digest and current_workspace is None and admission is None:
+            _fail("The private workspace is no longer available.", "MY_BOX_IDENTITY_MISMATCH")
         if current_workspace is not None and current_workspace["workspace_id"] != invocation.workspace_id:
             _fail("My Box invocation belongs to a different account workspace.", "MY_BOX_IDENTITY_MISMATCH")
         if admission is not None and current_workspace is None:
@@ -531,7 +571,7 @@ class MyBoxBroker:
             _fail("My Box invocation no longer matches its snapshot.", "MY_BOX_IDENTITY_MISMATCH")
         stock = _stock_payload(payload) if STOCK_FIELD in payload else None
         if stock is not None:
-            capability = self._capabilities.stock_request
+            capability = self._capabilities.stock_for_model(invocation.model)
             mode = "draft_preview" if stock.get("draft") is True or operation == "draft_final" else "normal_generation"
             if (not capability or capability["workspace_id"] != invocation.workspace_id or capability.get(mode) is not True
                     or (stock.get("return_last_frame") is True and capability.get("return_last_frame") is not True)):
@@ -540,6 +580,8 @@ class MyBoxBroker:
             if not self._capabilities.draft_final_detail_supported:
                 _fail("This Broker has not advertised private Draft Final state.", "MY_BOX_UNSUPPORTED")
             detail = self.detail(payload["draft_job_id"], selection=invocation.selection, timeout=min(timeout, 15))
+            if detail["model"] != invocation.model or detail["provider"] != invocation.provider:
+                _fail("Private Draft belongs to a different model or provider.", "MY_BOX_IDENTITY_MISMATCH")
             final = parse_draft_final_state(detail)
             scoped_key_required = bool(final and final.get("finals_by_resolution")) or invocation.client_request_id.startswith("mbx-final-v2-")
             if final is not None:
@@ -553,9 +595,21 @@ class MyBoxBroker:
                     _fail("Private Stock Draft identity changed. Retrieve the same source.", "MY_BOX_IDENTITY_MISMATCH")
             elif stock is not None:
                 _fail("Private Stock Final requires the owner-verified Draft source.", "MY_BOX_IDENTITY_MISMATCH")
+        if expected_auth_digest and invocation.model == _SEEDANCE_26_MODEL:
+            settings = stock if stock is not None else payload
+            output_format = settings.get("output_format", "mp4")
+            verified = self._bridge.require_seedance_features(
+                model_id=invocation.model, task=payload["hmb_generation_task"], refresh=True,
+                resolution=settings.get("resolution", settings.get("quality", "720p")),
+                output_format=output_format, return_last_frame=settings.get("return_last_frame", False),
+                allow_output_fallback=False)
+            if verified != output_format:
+                _fail("The selected private output format is no longer available.", "MY_BOX_UNSUPPORTED")
         if on_submission_prepared is not None:
             on_submission_prepared(invocation)
         _alive(is_alive)
+        if expected_auth_digest:
+            queue_kwargs["expected_auth_digest"] = expected_auth_digest
         raw = self._request("POST", "/api/v1/generate/video", payload=payload, timeout=timeout,
             submission=True, idempotency_key=invocation.client_request_id, **queue_kwargs)
         try:

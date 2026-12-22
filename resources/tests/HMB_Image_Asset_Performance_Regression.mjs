@@ -643,17 +643,20 @@ const makeAutoSyncContainer = () => ({
 {
   let rootWrites = 0;
   let markup = "";
-  const languageToggleListeners = new Map();
-  const languageToggle = {
+  const assetViewToggleListeners = new Map();
+  const assetView = { dataset: {} };
+  const assetViewToggle = {
     isConnected: true,
-    addEventListener(type, handler) { languageToggleListeners.set(type, handler); },
+    closest(selector) { return selector === ".hmb-image-assets" ? assetView : null; },
+    setAttribute(name, value) { this[name] = String(value); },
+    addEventListener(type, handler) { assetViewToggleListeners.set(type, handler); },
     removeEventListener(type, handler) {
-      if (languageToggleListeners.get(type) === handler) languageToggleListeners.delete(type);
+      if (assetViewToggleListeners.get(type) === handler) assetViewToggleListeners.delete(type);
     },
   };
   const container = makeAutoSyncContainer();
   container.querySelector = (selector) => (
-    selector === "[data-language-toggle]" ? languageToggle : null
+    selector === "[data-asset-view-toggle]" ? assetViewToggle : null
   );
   Object.defineProperty(container, "innerHTML", {
     configurable: true,
@@ -754,10 +757,10 @@ const makeAutoSyncContainer = () => ({
     writesBeforeRapidEchoes,
     "Mounted B then delayed A props must preserve the current card DOM without another remount.",
   );
-  assert.equal(container.querySelector("[data-language-toggle]"), languageToggle);
-  assert.equal(languageToggle.isConnected, true, "A delayed echo must retain the mounted control identity.");
+  assert.equal(container.querySelector("[data-asset-view-toggle]"), assetViewToggle);
+  assert.equal(assetViewToggle.isConnected, true, "A delayed echo must retain the mounted control identity.");
   assert.equal(container.__hmbImageAssetLastConsumedEchoWasStale, true);
-  languageToggleListeners.get("click")?.({ preventDefault() {}, stopPropagation() {} });
+  assetViewToggleListeners.get("click")?.({ preventDefault() {}, stopPropagation() {} });
   assert.equal(newerCallbackCalls, 1, "The next card action must use B's newest host callback.");
   assert.equal(staleCallbackCalls, 0, "A delayed A echo must not restore its obsolete callback.");
   controller.cleanup();
@@ -2541,7 +2544,7 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
     await searchPage.setContent('<style>.react-flow__node{width:1200px;height:830px}#assets{height:800px}</style><div class="react-flow__node" data-id="SearchFixture"><div id="assets"></div></div>');
     const catalogEvidence = await searchPage.evaluate(async ({ mainUri, bridgeUri }) => {
       const main = await import(mainUri), bridge = await import(bridgeUri);
-      const container = document.querySelector("#assets");
+      let container = document.querySelector("#assets");
       const pixel = document.createElement("canvas").toDataURL("image/png");
       const base = main.hmbNormalizeImageAssetState({
         project_root: "C:/fixture/Project", project_uid: "catalog-project", project_cache_uid: "catalog-cache",
@@ -2746,7 +2749,80 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       const returnedQueryRequested = originalRequest.query === "Hero 020" && retriedRequest.query === "Hero 020"
         && retriedRequest.request_id !== originalRequest.request_id;
       ui.cleanup();
+
+      // A view change only needs the layout attribute and button label. DOM
+      // identity alone would miss a complete template parse followed by a diff.
+      registry.delete(runtime);
+      const fresh = container.cloneNode(false);
+      container.replaceWith(fresh);
+      container = fresh;
+      const sent = [];
+      const toggles = main.default(container, { value: JSON.stringify(base), onChange: value => sent.push(value) });
+      const button = container.querySelector("[data-asset-view-toggle]");
+      const scroll = container.querySelector("[data-asset-scroll]");
+      const card = readCard("005"), image = card.querySelector("img");
+      scroll.scrollTop = 105;
+      const position = scroll.scrollTop;
+      card.click();
+      const selected = container.querySelector('[data-selected-key="card-005"]');
+      let fullTemplates = 0, labels = true;
+      const elapsed = [];
+      Object.defineProperty(Element.prototype, "innerHTML", {
+        ...nativeInnerHtml,
+        set(markup) {
+          if (this.tagName === "TEMPLATE" && String(markup).includes("data-asset-view-toggle")) fullTemplates++;
+          nativeInnerHtml.set.call(this, markup);
+        },
+      });
+      try {
+        for (let index = 0; index < 10; index++) {
+          const start = performance.now();
+          button.click();
+          elapsed.push(performance.now() - start);
+          const detail = index % 2 === 0;
+          labels &&= container.querySelector(".hmb-image-assets").dataset.assetView === (detail ? "detail" : "image")
+            && button.getAttribute("aria-pressed") === String(detail)
+            && button.getAttribute("aria-label") === (detail ? "이미지만 보기" : "자세히 보기")
+            && button.title === button.getAttribute("aria-label");
+        }
+      } finally {
+        Object.defineProperty(Element.prototype, "innerHTML", nativeInnerHtml);
+      }
+      elapsed.sort((a, b) => a - b);
+      const toggle = {
+        fullTemplates, labels, writes: sent.length, medianMs: Number(((elapsed[4] + elapsed[5]) / 2).toFixed(2)),
+        order: sent.map(value => JSON.parse(value).asset_view_mode).join(","),
+        retained: card === readCard("005") && image === card.querySelector("img")
+          && selected && selected === container.querySelector('[data-selected-key="card-005"]')
+          && position > 0 && position === scroll.scrollTop && scroll.isConnected,
+      };
+      // A delayed response must not overwrite the new callback. A newer
+      // synchronous host response must win over the optimistic layout.
+      let callbacks = 0;
+      toggles.update({ value: sent.at(-1), onChange(value) {
+        callbacks++;
+        const updated = JSON.parse(value);
+        updated.ui_edit_revision++;
+        updated.asset_view_mode = "image";
+        updated.warnings = ["New catalog"];
+        toggles.update(props(updated));
+      } });
+      toggles.update({ value: sent[1], onChange() { callbacks += 100; } });
+      button.click();
+      toggle.authority = callbacks === 1 && warningText() === "New catalog"
+        && container.querySelector(".hmb-image-assets").dataset.assetView === "image";
+      let lockedWrites = 0;
+      toggles.update({ value: JSON.stringify(container.__hmbImageAssetLatestState), onChange(value) {
+        lockedWrites++;
+        toggles.update({ value, disabled: true, onChange() { lockedWrites++; } });
+      } });
+      readCard("006").click();
+      container.querySelector("[data-asset-view-toggle]").click();
+      toggle.lockedDuringFlush = lockedWrites === 1 && container.querySelector("[data-asset-view-toggle]").disabled
+        && container.querySelector(".hmb-image-assets").dataset.assetView === "image";
+      toggles.cleanup();
       return { preserved, overlap, newCardSelectedOnce, lateErrorIgnored, returnedQueryRequested,
+        toggle,
         pageRoundtrip, folderRoundtrip, retainedTrayUnchanged, warningOnlyPreservedGrid, sameRevisionMetadataApplied,
         editedUpdateParsedCards, unchangedCardAttributeReads: attributeReads.unchanged,
         editedCardCompared: attributeReads.edited > attributeReads.unchanged, scrollReads, unrelatedScans, reparsedCards: reparsedCards.length };
@@ -2754,7 +2830,13 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
       mainUri: "data:text/javascript;base64," + Buffer.from(assetSource).toString("base64"),
       bridgeUri: "data:text/javascript;base64," + Buffer.from(fs.readFileSync(THUMBNAIL_BRIDGE_WIDGET_PATH, "utf8")).toString("base64"),
     });
-    const { unchangedCardAttributeReads, ...catalogBehavior } = catalogEvidence;
+    const { unchangedCardAttributeReads, toggle, ...catalogBehavior } = catalogEvidence;
+    const { medianMs, ...toggleBehavior } = toggle;
+    console.log("ImageAsset 10 view toggles (646 assets, one pending selection)", toggle);
+    assert.deepEqual(toggleBehavior, {
+      fullTemplates: 0, labels: true, writes: 11, retained: true, authority: true, lockedDuringFlush: true,
+      order: "image," + Array(5).fill("detail,image").join(","),
+    });
     assert.ok(unchangedCardAttributeReads <= 1, "An unchanged card may read its key without scanning attributes again.");
     assert.deepEqual(catalogBehavior, {
       preserved: true, overlap: true, newCardSelectedOnce: true, lateErrorIgnored: true, returnedQueryRequested: true,

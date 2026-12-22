@@ -9,6 +9,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import runpy
+import secrets
+import socket
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
@@ -392,10 +394,70 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _query_running_hmb_library(port, timeout):
+_MCP_TOKEN = "GTN_ENGINE_ACCESS_TOKEN"
+
+
+def _desktop_mcp_token(env, registration_tools):
+    """Match Engine 0.119's configured source, or share one key with this child only."""
+    if env.get("GTN_MCP_SERVER_HOST", "localhost").lower() not in ("localhost", "127.0.0.1"):
+        return None
+    token = env.get(_MCP_TOKEN)
+    if token is None:
+        try:
+            config = registration_tools["desktop_config_path"](env)
+            read = registration_tools["_read_plain"]
+            values = registration_tools["_read_config"](read(config, optional=True))
+            workspace = registration_tools["_workspace"](values, env)
+            for folder in (workspace, config.parent):
+                if folder is None:
+                    continue
+                source = read(folder / ".env", optional=True)
+                if source is not None:
+                    from dotenv.main import DotEnv
+                    from io import StringIO
+
+                    token = DotEnv(None, stream=StringIO(source.decode("utf-8-sig"))).get(_MCP_TOKEN)
+                    if token is not None:
+                        break
+        except (ImportError, OSError, KeyError, ValueError):
+            # An unreadable setting must not override existing clients' credentials.
+            return None
+    if token is None:
+        env[_MCP_TOKEN] = token = secrets.token_urlsafe(32)
+    token = token.strip()
+    return token if token and token.isascii() and token.isprintable() else None
+
+
+def _is_desktop_listener(desktop, current, port):
+    """The engine may move to another port on collision. Never send a key to that port's prior owner."""
+    if desktop.poll() is not None or os.name != "nt" or not 1 <= port <= 65535:
+        return False
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    # Query only this loopback listener. No application secrets or user input in the command.
+    query = (
+        "$ErrorActionPreference='Stop';"
+        f"$tcp=@(Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort {int(port)});"
+        "if($tcp.Count -ne 1){exit 1};"
+        "$p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$tcp[0].OwningProcess);"
+        f"if($p.ParentProcessId -ne {int(desktop.pid)}){{exit 1}};"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Write($p.ExecutablePath)"
+    )
+    try:
+        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", query],
+                                env={k: v for k, v in os.environ.items() if k != _MCP_TOKEN},
+                                capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        return (result.returncode == 0 and desktop.poll() is None
+                and Path(result.stdout.decode("utf-8-sig").strip()) == current / PYTHON)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+
+
+def _query_running_hmb_library(port, timeout, *, token=None):
     client = build_opener(ProxyHandler({}), _NoRedirect())
     endpoint = f"http://127.0.0.1:{port}/mcp/"
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     def call(method, params, request_id=None):
         body = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -431,6 +493,74 @@ def _query_running_hmb_library(port, timeout):
     return Path(source["library_json_path"]), set(nodes["node_types"])
 
 
+def _early_library_separator(lines, index, timestamp, manifest, row):
+    """Desktop 0.34 can log the divider one record ahead of the final filename."""
+    if not row or row[0] != "(GOOD)" or index < 1 or index + 2 >= len(lines):
+        return False
+    filename = "griptape-nodes-library.json"
+    if os.path.normcase("".join(row[1:]) + filename) != os.path.normcase(manifest):
+        return False
+    prefix = timestamp + " | stdout | "
+    previous, divider, tail, following = lines[index - 1:index + 3]
+    if not all(line.startswith(prefix) for line in (previous, divider, tail, following)):
+        return False
+    if not re.fullmatch(r"│ ├─+┼─+┤ │", divider[len(prefix):].strip()):
+        return False
+    last_dir = previous[len(prefix):].strip().split("│")
+    if len(last_dir) != 6 or last_dir[2].strip() != row[-1] or not row[-1].endswith(os.sep):
+        return False
+    if not re.fullmatch(r"│ │ +griptape-nodes-library\.json +│ +│ │", tail[len(prefix):].strip()):
+        return False
+    next_row = following[len(prefix):].strip().split("│")
+    return (len(next_row) == 6 and not next_row[0] and not next_row[-1]
+            and PRODUCT not in next_row[2]
+            and re.fullmatch(r"(?:OK|!) - .+ v\d[\w.\-]*", next_row[2].strip()) is not None)
+
+
+def _swapped_library_path_tail(lines, index, timestamp, manifest, row):
+    """Desktop 0.34 sometimes writes the filename before the last directory fragment."""
+    if (len(row) < 3 or row[0] != "(GOOD)" or row[-2] != "griptape-nodes-library.json"
+            or not row[-1].endswith(os.sep) or index < len(row)):
+        return False
+    expected = "".join(row[1:-2]) + row[-1] + row[-2]
+    if os.path.normcase(expected) != os.path.normcase(manifest):
+        return False
+    # Only accept adjacent records of this one row in the same stdout burst.
+    prefix = timestamp + " | stdout | "
+    for line, value in zip(lines[index - len(row):index], row):
+        if not line.startswith(prefix) or not re.fullmatch(
+                r"│ │ +" + re.escape(value) + r" +│ +│ │", line[len(prefix):].strip()):
+            return False
+    return True
+
+
+def _early_library_path_head(lines, index, timestamp, manifest, version, row):
+    """Desktop 0.34 can emit the first path cell immediately before the OK cell."""
+    if (index < 6 or len(row) != 3 or row[0] != "(GOOD)" or not row[1].endswith(os.sep)
+            or row[2] != "griptape-nodes-library.json"):
+        return None
+    # Do not search backwards for a plausible path. Only this complete,
+    # contiguous, single-timestamp Rich row can supply the missing prefix.
+    prefix = timestamp + " | stdout | "
+    records = lines[index - 6:index + 1]
+    if not all(line.startswith(prefix) for line in records):
+        return None
+    first, head, status, good, folder, filename, last = [line[len(prefix):].strip() for line in records]
+    if first != last or not re.fullmatch(r"│ ├─+┼─+┤ │", first):
+        return None
+    match = re.fullmatch(r"│ │ +([^│]+?) +│ +│ │", head)
+    if not match or not re.fullmatch(r"│ │ +" + re.escape(f"OK - {PRODUCT} v{version}")
+                                     + r" +│ +No problems detected\. +│ │", status):
+        return None
+    for line, value in zip((good, folder, filename), row):
+        if not re.fullmatch(r"│ │ +" + re.escape(value) + r" +│ +│ │", line):
+            return None
+    fragment = match[1]
+    if os.path.normcase(fragment + row[1] + row[2]) == os.path.normcase(manifest):
+        return fragment
+    return None
+
+
 def _session_registration_ready(log, manifest, version, started_at):
     """Check the Rich library table and subsequent Engine Started banner from this launch."""
     if log.resolve() != log:
@@ -447,7 +577,8 @@ def _session_registration_ready(log, manifest, version, started_at):
     now = datetime.now(timezone.utc)
     row = None
     confirmed = False
-    for line in data.decode("utf-8", errors="replace").splitlines():
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    for index, line in enumerate(lines):
         parts = line.split(" | ", 2)
         if len(parts) != 3 or parts[1] != "stdout":
             continue
@@ -473,6 +604,13 @@ def _session_registration_ready(log, manifest, version, started_at):
             continue
         banner = re.fullmatch(r"┌─+ Griptape Nodes Engine Started ─+┐", text)
         if row is not None and (banner or text.startswith(("│ ├─", "│ └─"))):
+            if re.fullmatch(r"│ ├─+┼─+┤ │", text):
+                if _early_library_separator(lines, index, parts[0], manifest, row):
+                    row.append("griptape-nodes-library.json")
+                elif _swapped_library_path_tail(lines, index, parts[0], manifest, row):
+                    row[-2], row[-1] = row[-1], row[-2]
+                elif head := _early_library_path_head(lines, index, parts[0], manifest, version, row):
+                    row.insert(1, head)
             if not row or row[0] != "(GOOD)" or os.path.normcase("".join(row[1:])) != os.path.normcase(manifest):
                 raise LibraryRegistrationError("Griptape 세션에서 승인된 HMB 등록 경로를 확인하지 못했습니다.")
             row, confirmed = None, True
@@ -483,7 +621,7 @@ def _session_registration_ready(log, manifest, version, started_at):
     return False
 
 
-def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None):
+def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None, desktop=None, current=None, token=None):
     started_at = started_at or datetime.now(timezone.utc)
     manifest = library / "griptape-nodes-library.json"
     installed = json.loads(manifest.read_bytes())
@@ -497,19 +635,33 @@ def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None
     deadline = monotonic() + wait_seconds
     last_registration_error = None
     log = None
+    log_reason = "MCP access denied."
     while (remaining := deadline - monotonic()) > 0:
         if log is not None:
             try:
                 if _session_registration_ready(log, manifest, installed["metadata"]["library_version"], started_at):
                     print("Verified HMB version, manifest path and Engine Started in this launch's session.log. "
-                          "MCP access denied. Node list not verified.")
+                          f"{log_reason} Node list not verified.")
                     return
             except OSError as error:
                 raise LibraryRegistrationError("Griptape 세션 로그를 읽을 수 없습니다.") from error
             sleep(min(0.5, remaining))
             continue
         try:
-            actual, nodes = _query_running_hmb_library(port, min(remaining, 5))
+            if desktop is not None:
+                # Don't run the process query until the TCP listener is up.
+                with socket.create_connection(("127.0.0.1", port), timeout=min(1, remaining)):
+                    pass
+                if not token or not _is_desktop_listener(desktop, current, port):
+                    log_reason = "MCP ownership or credentials not verified."
+                    appdata = Path(env.get("APPDATA", ""))
+                    if not appdata.is_absolute():
+                        raise LibraryRegistrationError("Griptape 세션 로그 경로를 확인할 수 없습니다.")
+                    log = appdata / "Griptape Nodes/logs/engine/session.log"
+                    continue
+                actual, nodes = _query_running_hmb_library(port, min(remaining, 5), token=token)
+            else:
+                actual, nodes = _query_running_hmb_library(port, min(remaining, 5))
         except HTTPError as error:
             if error.fp is not None:
                 error.close()
@@ -572,16 +724,22 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
         return 0
     library, manifest_sha, tools = registration
+    auth = {}
     try:
         with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
             if status["status"] == "cancelled":
                 return 0
+            use_auth = local_updates and desktop_version(current) == "0.34.0"
+            if use_auth:
+                token = _desktop_mcp_token(env, tools)
             started_at = datetime.now(timezone.utc)
-            subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
+            process = subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
+            if use_auth:
+                auth = dict(desktop=process, current=current, token=token)
     except (OSError, ValueError, RuntimeError) as error:
         raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
     if editor_dist is not None or local_updates:
-        verify_running_hmb_library(library, env, started_at=started_at)
+        verify_running_hmb_library(library, env, started_at=started_at, **auth)
     return 0
 
 

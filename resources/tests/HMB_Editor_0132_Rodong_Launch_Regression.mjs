@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {runInNewContext} from 'node:vm';
 import {nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 
 const stockPath=process.env.HMB_STOCK_EDITOR_0130_SOURCE;
@@ -19,6 +20,33 @@ const profile={
   '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a':{editor:'0135',sdks:['0.109.0','0.110.0']},
 }[stockHash];
 assert.ok(profile,'Rodong test requires a reviewed stock editor');
+if(profile.editor==='0135'){
+  // Exercise the patched history accessors with isolated storage. The iframe
+  // below still runs the full unmodified candidate.
+  const source=fs.readFileSync(overlayPath,'utf8');
+  const start=source.indexOf('function hmbTemporaryQaDirectory(');
+  const end=source.indexOf('function rin({workspaceOnly:',start);
+  assert.ok(start>=0 && end>start,'Missing file dialog history adapter');
+  const key='fileSystemModal_lastDirectory';
+  const storage=new Map();
+  const {tin:read,nin:write}=runInNewContext(source.slice(start,end)+';({tin,nin})',{
+    Ot:{getJson:(k,_,fallback)=>storage.get(k)??fallback,setJson:(k,v)=>storage.set(k,v)},
+    jh:{fileSystemModalLastDirectory:key},kn:value=>typeof value==='string',
+  });
+  const work='P:/projects/series/pipelines/shot';
+  for(const temp of ['C:\\Users\\fixture\\AppData\\Local\\Temp\\hmb-qa-06qb5slf',
+                    'D:/TEMP/hmb-qa-ab_12345/saves','/tmp/hmb-qa-00abc123/reports/']){
+    storage.set(key,temp);
+    assert.equal(read(),null,'stale QA directory must defer to workspace');
+    write(work);
+    write(temp);
+    assert.equal(read(),work,'QA navigation must preserve the last project directory');
+  }
+  for(const valid of ['C:/Temp/normal','C:/Temp/hmb-qa-00abc123-export','P:/projects/hmb-qa-00abc123']){
+    write(valid);
+    assert.equal(read(),valid);
+  }
+}
 const sdkVersion=process.env.HMB_REVIEWED_SDK_VERSION || profile.sdks[0];
 assert.ok(profile.sdks.includes(sdkVersion),'Unreviewed SDK for the stock editor');
 const evidence=process.env.HMB_LIFECYCLE_REPORT_DIR;
@@ -110,10 +138,30 @@ try{
   await startup.waitFor({timeout:12000});
   if(evidence)await startup.screenshot({path:path.join(evidence,`rodong-startup-${profile.editor}.png`)});
   await startup.getByRole('button',{name:'로동 작업 계속'}).click();
+  const workflows=frame.getByRole('heading',{name:'Workflows',exact:true});
+  await workflows.waitFor();
+  assert.equal(await workflows.evaluate(el=>el===el.ownerDocument.activeElement),true);
+  await page.keyboard.press('Enter');
+  assert.equal(await workflows.isVisible(),true);
   await frame.getByRole('button',{name:'HMB 로동마트',exact:true}).click();
+  await startup.evaluate(dialog=>{
+    const win=dialog.ownerDocument.defaultView;
+    const original=win.HTMLDialogElement.prototype.showModal;
+    win.overlap=[];
+    win.HTMLDialogElement.prototype.showModal=function(...args){
+      if(this.getAttribute('aria-label')==='샷 바구니')
+        win.overlap.push(this.ownerDocument.querySelectorAll('dialog[open]').length);
+      return original.apply(this,args);
+    };
+  });
   await startup.locator('.hmb-shot-basket-launcher button').click();
   const basket=frame.getByRole('dialog',{name:'샷 바구니'});
   await basket.waitFor({timeout:12000});
+  assert.deepEqual(await basket.evaluate(el=>el.ownerDocument.defaultView.overlap),[0]);
+  assert.equal(await frame.locator('.hmb-shot-basket-launcher:visible').count(),0);
+  assert.equal(await basket.evaluate(el=>el.querySelector('h2')===el.ownerDocument.activeElement),true);
+  await page.keyboard.press('Enter');
+  assert.equal(await basket.isVisible(),true);
   await basket.getByText('fixture-project',{exact:true}).waitFor({state:'attached'});
   await basket.getByRole('combobox',{name:'프로젝트'}).selectOption('fixture-project');
   assert.equal(await basket.getByRole('button',{name:'샷 바구니 들기'}).isEnabled(),true);
@@ -128,6 +176,7 @@ try{
   await basket.getByRole('combobox',{name:'프로젝트'}).selectOption('fixture-project');
   await basket.getByRole('button',{name:'샷 바구니 들기'}).click();
   await basket.getByRole('button',{name:'CGT 샷 선택',exact:true}).waitFor({timeout:12000});
+  assert.deepEqual(await basket.evaluate(el=>el.ownerDocument.defaultView.overlap),[0,0,0]);
   assert.equal(await basket.getByText(/setState is not a function/).count(),0);
   const calls=await page.evaluate(()=>window.calls);
   const prepared=calls.filter(row=>row.type==='HMBShotBasketRequest'&&row.args.action==='prepare');

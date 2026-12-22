@@ -98,12 +98,39 @@ try {
     const newProbe = () => ({normalize: 0, render: 0, tree_patch: 0, fit: 0, listeners: 0, scroll_restore: 0});
     globalThis.__pageStacks = [];
     globalThis.__pageProbe = newProbe();
+    let removedEditors = 0;
+    const startup = new MutationObserver(records => {
+      for (const record of records) for (const node of record.removedNodes) {
+        if (node.matches?.('.prompt-shot-content') || node.querySelector?.('.prompt-shot-content')) removedEditors++;
+      }
+    });
+    startup.observe(host, {childList:true, subtree:true});
     controller = widget.default(host, props(latest));
+    const activeEditor = host.querySelector('.prompt-shot-content');
+    await frames();
+    startup.disconnect();
     const firstMount = {...globalThis.__pageProbe};
     globalThis.__pageProbe = null;
     const lazy = imageRows === 50;
-    if (firstMount.render !== (lazy ? 1 : 5) || publications !== 0) throw Error(`Unexpected initial preparation: ${JSON.stringify(firstMount)}`);
-    await frames();
+    const firstVisitDeferred = !baseline || lazy;
+    if (firstMount.render !== (firstVisitDeferred ? 1 : 5) || publications !== 0
+        || (!baseline && (firstMount.normalize !== 1 || firstMount.tree_patch || firstMount.scroll_restore
+          || removedEditors || !activeEditor?.isConnected
+          || host.querySelectorAll('.prompt-shot-content').length !== 1
+          || activeEditor.dataset.shotEditor !== shots[0].shot_uuid))) {
+      throw Error(`Unexpected initial preparation: ${JSON.stringify({firstMount, removedEditors, publications})}`);
+    }
+    if (lazy && !baseline) {
+      const list = host.querySelector('.image-card .source-scrollbox');
+      const last = list.querySelector('.source-row.image[data-index="49"]');
+      const extent = list.scrollHeight;
+      if (getComputedStyle(last).contentVisibility !== 'auto') throw Error('Dense offscreen image controls are not deferred');
+      const rows = [...list.querySelectorAll('.source-row.image[data-index]')];
+      for (const row of rows) row.style.contentVisibility = 'visible';
+      if (list.scrollHeight !== extent) throw Error('Deferring compact rows changes the Image source scroll extent');
+      for (const row of rows) row.style.removeProperty('content-visibility');
+      await frames();
+    }
     globalThis.__pageProbe = newProbe();
     const firstVisitStart = performance.now();
     const stringifyFirstVisit = JSON.stringify;
@@ -121,7 +148,7 @@ try {
     const firstVisit = {...globalThis.__pageProbe};
     globalThis.__pageProbe = null;
     const firstVisitedEditor = host.querySelector('.center');
-    if (firstVisit.render !== (lazy ? 1 : 0) || !firstVisitedEditor
+    if (firstVisit.render !== (firstVisitDeferred ? 1 : 0) || !firstVisitedEditor
       || host.querySelector(`[data-text-key="${key}"]`).value !== expected.get(shots[1].shot_uuid)) {
       throw Error(`Unexpected first Shot visit: ${JSON.stringify(firstVisit)}`);
     }
@@ -158,10 +185,15 @@ try {
       installLayoutProbe(Element.prototype, 'scrollTop', 'scrollTop', '.source-scrollbox,.center'),
       installLayoutProbe(HTMLElement.prototype, 'offsetHeight', 'textareaHeight', '.source-note-input[data-textarea-key]'),
     ];
+    const activate = (shot, pointer = true) => {
+      const tab = host.querySelector(`[data-prompt-shot="${shot.shot_uuid}"]`);
+      if (!pointer || baseline) tab.click();
+      else tab.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, detail: 1}));
+    };
     const timedClick = shot => {
       const started = performance.now();
       inClick = true;
-      try { host.querySelector(`[data-prompt-shot="${shot.shot_uuid}"]`).click(); }
+      try { activate(shot); }
       finally { inClick = false; }
       return performance.now() - started;
     };
@@ -214,10 +246,14 @@ try {
         throw Error('A→B→A replaced or published the current editor');
       }
     }
-    const acknowledgedDurations = [];
+    const acknowledgedDurations = [], switchFrames = [];
     for (const index of [4, 3, 2, 1, 0, 1, 2, 3, 4, 0]) {
       acknowledgedDurations.push(timedClick(shots[index]));
-      await frames(); await frames();
+      await new Promise(resolve => requestAnimationFrame(start => requestAnimationFrame(() => {
+        switchFrames.push(performance.now() - start);
+        resolve();
+      })));
+      await frames();
       checkPreparedPage(shots[index]);
     }
     stopLayoutProbes.forEach(stop => stop());
@@ -232,6 +268,71 @@ try {
     if (Object.entries(pure).some(([key, count]) => count && (!baseline || key !== 'scroll_restore'))) throw Error(`Pure navigation performed expensive work: ${JSON.stringify(pure)} ${JSON.stringify(globalThis.__pageStacks)}`);
     globalThis.__pageProbe = null;
     EventTarget.prototype.addEventListener = add;
+    if (lazy && !baseline) {
+      const shell = document.querySelector('#shell');
+      const listFor = index => references.get(shots[index].shot_uuid).center.querySelector('.image-card .source-scrollbox');
+      const staged = list => list.querySelector('[data-hmb-offscreen]');
+      const open = async (index, pointer = true) => {
+        activate(shots[index], pointer);
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        checkPreparedPage(shots[index]);
+        const list = listFor(index);
+        const bounds = list.getBoundingClientRect();
+        const visible = [...list.querySelectorAll('.source-row.image[data-index]')].filter(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.top < bounds.bottom && rect.bottom > bounds.top;
+        });
+        if (!visible.length || visible.some(row => getComputedStyle(row).contentVisibility === 'hidden')) {
+          throw Error('A visible image control was hidden in the first frame');
+        }
+        return list;
+      };
+      const extent = listFor(0).scrollHeight;
+      const first = await open(1);
+      if (!staged(first) || first.scrollHeight !== extent) throw Error('Dense image staging changed the list extent or did not run');
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Tab', bubbles: true}));
+      if (staged(first)) throw Error('Tab could skip deferred image fields');
+      const keyboard = await open(2, false);
+      if (staged(keyboard)) throw Error('Keyboard or assistive activation hid image controls');
+      const ime = await open(3);
+      const field = references.get(shots[3].shot_uuid).text;
+      if (!staged(ime)) throw Error('Missing IME staging fixture');
+      field.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+      if (staged(ime) || !host.__hmbPromptLibraryCompositionActive) throw Error('IME began with deferred rows');
+      field.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}));
+      widget.hmbFlushPromptInteractionCommit(host);
+      await frames(); await frames();
+      const row = references.get(shots[1].shot_uuid).row;
+      row.classList.add('image-expanded-left-fields');
+      if (staged(await open(1))) throw Error('A variable-height list was staged');
+      row.classList.remove('image-expanded-left-fields');
+      const prior = await open(0);
+      if (!staged(prior)) throw Error('Retained editor did not stage its compact rows');
+      const current = await open(2);
+      if (staged(prior) || !staged(current)) throw Error('A deferred row job crossed into a different shot');
+      current.scrollTop = current.scrollHeight;
+      current.dispatchEvent(new Event('scroll'));
+      if (staged(current)) throw Error('Scrolling did not release deferred controls');
+      shell.style.width = '900px';
+      await frames(); await frames();
+      current.scrollTop = current.scrollHeight;
+      current.dispatchEvent(new Event('scroll'));
+      if (current.scrollTop <= extent) throw Error('Narrow layout should scroll beyond the wide list');
+      const narrow = await open(3);
+      if (staged(narrow) && getComputedStyle(staged(narrow)).contentVisibility === 'hidden') {
+        throw Error('Narrow image rows cannot use the compact height');
+      }
+      shell.style.width = '1800px';
+      await frames(); await frames();
+      const wide = await open(2);
+      if (wide.scrollHeight !== extent || wide.scrollTop !== extent - wide.clientHeight) {
+        throw Error('Reopening from narrow to wide did not clamp to the new bottom');
+      }
+      const idle = await open(0);
+      const deadline = performance.now() + 2000;
+      while (staged(idle) && performance.now() < deadline) await frames();
+      if (staged(idle) || host.__hmbPromptRevealImageRows) throw Error('Deferred image controls were not released');
+    }
     // Edit and immediately leave each page before the typing debounce fires.
     // Detached old controls must not publish into a different UUID.
     for (let index = 0; index < 5; index++) {
@@ -320,7 +421,7 @@ try {
     if (host.querySelector(`[data-text-key="${key}"]`).value !== expected.get(shots[2].shot_uuid)) throw Error('Exact UUID restoration lost its document');
     // Prepared-page interaction regression: nonzero per-shot scroll and restored
     // focus/caret survive switches, including a rapid unacknowledged burst.
-    const expectedScroll = new Map();
+    const expectedScroll = new Map(), expectedBodyScroll = new Map();
     for (let index=0;index<5;index++) {
       await select(index);
       const center=host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox');
@@ -329,6 +430,11 @@ try {
       center.scrollTop=index===2 ? 0 : 200+index*170;
       center.dispatchEvent(new Event('scroll'));
       expectedScroll.set(shots[index].shot_uuid,center.scrollTop);
+      const body=host.querySelector('.center');
+      body.scrollTop=index===2 ? 0 : 50+index*35;
+      body.dispatchEvent(new Event('scroll'));
+      expectedBodyScroll.set(shots[index].shot_uuid,body.scrollTop);
+      if(index!==2 && !body.scrollTop)throw Error('Manager scroll fixture did not overflow');
       if(index!==2 && center.scrollTop<=0)throw Error('Scroll fixture did not overflow '+JSON.stringify({height:center.clientHeight,scroll:center.scrollHeight,overflow:getComputedStyle(center).overflowY,html:center.outerHTML.slice(0,300)}));
     }
     // A Run outside Prompt flushes its pending shot change before the first
@@ -341,7 +447,14 @@ try {
     const afterFlush=host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop;
     if(Math.abs(afterFlush-expectedScroll.get(shots[1].shot_uuid))>1)throw Error(`Early commit lost shot scroll: ${afterFlush} expected ${expectedScroll.get(shots[1].shot_uuid)}`);
     for(const index of [4,2,0,3,1,4,0]) {
-      await select(index);
+      activate(shots[index]);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const incoming=host.querySelector(`[data-shot-editor="${shots[index].shot_uuid}"] .group-card[data-group-id="imageSources"] .source-scrollbox`);
+      if(!incoming || Math.abs(incoming.scrollTop-expectedScroll.get(shots[index].shot_uuid))>1)
+        throw Error(`Shot ${index+1} opened at ${incoming?.scrollTop} before restoring ${expectedScroll.get(shots[index].shot_uuid)}`);
+      if(Math.abs(incoming.closest('.center').scrollTop-expectedBodyScroll.get(shots[index].shot_uuid))>1)
+        throw Error(`Shot ${index+1} flashed the wrong manager scroll position`);
+      await frames(); await frames();
       const actual=host.querySelector('.group-card[data-group-id="imageSources"] .source-scrollbox').scrollTop;
       if(Math.abs(actual-expectedScroll.get(shots[index].shot_uuid))>1)throw Error(`Nonzero shot scroll lost ${index}: ${actual} expected ${expectedScroll.get(shots[index].shot_uuid)}`);
     }
@@ -358,7 +471,7 @@ try {
     if(Math.abs(afterLateAck-expectedScroll.get(shots[1].shot_uuid))>1)throw Error('Stale ACK or deferred callback changed the new page scroll');
     const selectWithPointer = async (index) => {
       const button=host.querySelector(`[data-prompt-shot="${shots[index].shot_uuid}"]`);
-      button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0}));button.click();await frames();await frames();
+      button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0}));activate(shots[index]);await frames();await frames();
     };
     for(let index=0;index<5;index++) {
       await selectWithPointer(index);
@@ -370,6 +483,7 @@ try {
       await selectWithPointer(index);
       const field=host.querySelector(`[data-text-key="${key}"]`);
       if(document.activeElement!==field || field.selectionStart!==index+1 || field.selectionEnd!==index+3)throw Error('Per-shot focus or caret lost '+index);
+      if(host.querySelector('[data-hmb-offscreen]'))throw Error('A restored text editor still had deferred image controls');
       if(field.value!==expected.get(shots[index].shot_uuid))throw Error('Focus restore changed authored text');
     }
     const externalControl = document.createElement('input');
@@ -573,7 +687,7 @@ try {
     await frames();await frames();
     if (!baseline) await new Promise(resolve => setTimeout(resolve, 150));
     if(publications!==cleanupPublications)throw Error('Cleanup allowed a deferred navigation publication');
-    if (host.children.length || host.__hmbPromptLibraryApplyProps || host.__hmbPromptLibraryLifecycle) throw Error('Cleanup left a cached page or lifecycle behind');
+    if (host.children.length || host.__hmbPromptLibraryApplyProps || host.__hmbPromptLibraryLifecycle || host.__hmbPromptRevealImageRows) throw Error('Cleanup left a cached page or lifecycle behind');
     let nativeMeasurement = false;
     if (!baseline) {
       const shell = document.createElement('div');
@@ -641,8 +755,48 @@ try {
     }
     const sorted = [...durations].sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
-    return {shots: 5, image_rows_per_shot: imageRows, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, native_measurement: nativeMeasurement, passed: true};
+    return {shots: 5, image_rows_per_shot: imageRows, switch_frames_ms: switchFrames, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, native_measurement: nativeMeasurement, passed: true};
   }, {imageRows, baseline});
+  receipt.structure = await page.evaluate(async () => {
+    const widget = await import('/widget.js');
+    const host = document.querySelector('#host');
+    const value = widget.normalizeState({
+      images: [{manual:true, present:true, label:'Image 1'}],
+      videos: Array.from({length:10}, (_, index) => ({slot:index+1, manual:true, present:true, label:'Video '+(index+1)})),
+    });
+    const writes = [];
+    const handle = widget.default(host, {value:JSON.stringify(value), disabled:false,
+      onChange(next) { writes.push(JSON.parse(next)); }});
+    const selector = '.source-note-input[data-textarea-key]';
+    const notes = [...host.querySelectorAll(selector)].filter(note=>note.dataset.textareaKey.endsWith(':keep_out'));
+    const height = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight').get;
+    let reads = 0, scans = 0;
+    for (const note of notes) Object.defineProperty(note, 'offsetHeight', {
+      configurable:true, get(){ reads++; return height.call(this); },
+    });
+    const query = host.querySelectorAll;
+    host.querySelectorAll = function (name) {
+      if (name === selector) scans++;
+      return query.call(this, name);
+    };
+    try {
+      host.querySelector('.add-image-source').click();
+      const click = {notes:notes.length, reads, scans, images:host.querySelectorAll('.source-row[data-kind="image"]').length, writes:writes.length};
+      // A resize after the synchronous paint belongs to the saved state.
+      const note = host.querySelector('[data-textarea-key="video:1:keep_out"]');
+      note.style.cssText = 'height:87px;min-height:87px;max-height:87px';
+      const beforeFlush = scans;
+      widget.hmbFlushPromptInteractionCommit(host);
+      return {click, flush:{scans:scans-beforeFlush, writes:writes.length,
+        images:writes[0]?.images.length, savedHeight:writes[0]?.ui.textarea_heights['video:1:keep_out']}};
+    } finally {
+      delete host.querySelectorAll;
+      for (const note of notes) delete note.offsetHeight;
+      handle.cleanup();
+    }
+  });
+  if (!baseline) assert.deepEqual(receipt.structure.click, {notes:10, reads:10, scans:1, images:2, writes:0});
+  assert.deepEqual(receipt.structure.flush, {scans:1, writes:1, images:2, savedHeight:87});
   assert.deepEqual(errors, []);
   assert.equal(receipt.external_requests, 0);
   receipt.passed = true;
@@ -653,7 +807,8 @@ try {
 } finally {
   await browser.close();
   await new Promise(resolve => server.close(resolve));
-  const output = process.env.HMB_PROMPT_TEST_OUTPUT || fileURLToPath(new URL(`../../reports/slot-switch-optimization-20261020/prompt-prepared-pages${imageRows === 50 ? '-50' : ''}.json`, import.meta.url));
+  const reportDir = process.env.HMB_TEST_REPORT_DIR || fileURLToPath(new URL('../../reports/slot-switch-optimization-20261020/', import.meta.url));
+  const output = process.env.HMB_PROMPT_TEST_OUTPUT || path.join(reportDir, `prompt-prepared-pages${imageRows === 50 ? '-50' : ''}.json`);
   fs.mkdirSync(path.dirname(output), {recursive: true});
   fs.writeFileSync(output, JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify(receipt));

@@ -149,7 +149,7 @@ except FrozenInstanceError:
     checks += 1
 else:
     raise AssertionError("Invocation was mutable")
-for key in ("project_id", "project_name", "project_selection_schema", "hmb_shot", "owner_id", "user_id", "api_key", "web_search", "content_filter"):
+for key in ("project_id", "project_name", "project_selection_schema", "hmb_shot", "episode", "owner_id", "user_id", "api_key", "web_search", "content_filter"):
     rejects(lambda: box.prepare_invocation(dict(PAYLOAD, **{key: "untrusted"}), selection=SELECTION, title="개인", client_request_id=CID), "MY_BOX_MIXED_SCOPE")
 for key, bad in (("hmb_generation_mode", "shot"), ("type", "image")):
     rejects(lambda: box.prepare_invocation(dict(PAYLOAD, **{key: bad}), selection=SELECTION, title="개인", client_request_id=CID), "MY_BOX_ONLY_REQUIRED")
@@ -157,8 +157,61 @@ rejects(lambda: box.prepare_invocation(PAYLOAD, selection=SELECTION, title="", c
 rejects(lambda: box.prepare_invocation(PAYLOAD, selection=SELECTION, title="개인", client_request_id=TID))
 rejects(lambda: box.prepare_invocation(dict(PAYLOAD, seed=float("nan")), selection=SELECTION, title="개인", client_request_id=CID))
 
+# The authenticated account owns 2.6 results in both flat and Stock transports.
+model26 = "doubao-seedance-2-6-261215"
+stock26 = "dreamina-seedance-2-6-261215"
+base26 = {"provider": PAYLOAD["provider"], "model": model26, "hmb_generation_task": "Reference to Video"}
+for resolution in ("720p", "1080p", "4k"):
+    bridge, client = ready()
+    bridge.job.update(model=model26)
+    flat26 = dict(base26, quality=resolution, resolution=resolution, duration_seconds=-1,
+                  prompt="음원", audio_urls=["https://media.example.test/voice.wav"])
+    prepared = box.prepare_invocation(flat26, selection=SELECTION, title="개인 검증", client_request_id=CID)
+    check(client.create(prepared)["model"] == model26)
+    check(bridge.calls[-1][2]["payload"] == {**flat26, "hmb_generation_mode": "only",
+        "client_request_id": CID, "my_box_selection": SELECTION, "my_box_title": "개인 검증"})
+    check(client.refresh(TID, selection=SELECTION, client_request_id=CID)["publish_to_reviews"] is False)
+    rejects(lambda: box.validate_job(JOB, invocation=prepared), "MY_BOX_IDENTITY_MISMATCH")
+    body26 = {"model": stock26, "resolution": resolution, "content": [{"type": "text", "text": "합성"}]}
+    wire26 = {**base26, box.STOCK_FIELD: {"payload": body26, "cloud_proofs": []}}
+    prepared_stock = box.prepare_invocation(wire26, selection=SELECTION, title="개인 검증", client_request_id=CID)
+    rejects(lambda: client.create(prepared_stock), "MY_BOX_UNSUPPORTED")
+    bridge.capability["stock_request"] = dict(schema=box.STOCK_SCHEMA, scope=box.SCOPE, route="ark",
+        cloud_host=box.STOCK_CLOUD_HOST, workspace_id=WID, draft_preview=True, normal_generation=True)
+    client.capabilities()
+    check(client.create(prepared_stock)["model"] == model26)
+    check(bridge.calls[-1][2]["payload"][box.STOCK_FIELD]["payload"] == body26)
+    for models in ([], [PAYLOAD["model"]], [stock26]):
+        bridge.capability["stock_models"] = models
+        client.capabilities()
+        before = len(bridge.calls)
+        rejects(lambda: client.create(prepared_stock), "MY_BOX_UNSUPPORTED")
+        check(len(bridge.calls) == before)
+        check(client.create(prepared)["model"] == model26)
+    bridge.capability["stock_models"] = [PAYLOAD["model"], model26]
+    client.capabilities()
+    check(client.create(prepared_stock)["model"] == model26)
+for malformed in (model26, [True], [""], None, {}):
+    rejects(lambda: box.parse_capabilities(dict(CAPS, stock_models=malformed)))
+
+bridge, client = ready()
+for overrides in ({"resolution": "480p"}, {"quality": "480p"}, {"quality": "1080p"}, {"resolution": "8k"},
+                  {"draft": False}, {"draft": True}, {"draft_job_id": TID}, {"model": model26 + "-flash"},
+                  {"model": stock26}, {"provider": "griptape"}):
+    invalid = {**prepared.payload(), **overrides}
+    rejects(lambda: box.prepare_invocation(invalid, selection=SELECTION, title="개인 검증", client_request_id=CID))
+    rejects(lambda: client.create(replace(prepared, _payload_json=box._json(invalid))))
+for overrides in ({"resolution": "480p"}, {"quality": "720p"}, {"draft": True}, {"draft": False},
+                  {"model": "dreamina-seedance-2-5-260628"}, {"model": stock26 + "-flash"},
+                  {"content": [{"type": "draft_task", "draft_task": {"id": "cgt-20991201010203-fixture"}}]}):
+    invalid = prepared_stock.payload()
+    invalid[box.STOCK_FIELD]["payload"].update(overrides)
+    rejects(lambda: box.prepare_invocation(invalid, selection=SELECTION, title="개인 검증", client_request_id=CID))
+    rejects(lambda: client.create(replace(prepared_stock, _payload_json=box._json(invalid))))
+check(not any(method == "POST" for method, _, _ in bridge.calls))
+
 # Retired models are valid history. Fresh private requests are pinned to the
-# sole company provider and active model at both preparation and submission.
+# company provider and active models at both preparation and submission.
 retired_models = ("doubao-seedance-2-0-260128", "doubao-seedance-2-0-fast-260128")
 for provider, model in [*((PAYLOAD["provider"], old) for old in retired_models),
                         ("griptape", PAYLOAD["model"])]:
@@ -481,6 +534,13 @@ rejects(lambda: box.parse_draft_final_state(dict(COMPLETE, draft_final=state)))
 old = box.prepare_invocation(dict(PAYLOAD, draft_job_id=TID), selection=SELECTION,
     title="기존 키 복구", client_request_id="preexisting-final-key")
 check(old.client_request_id == "preexisting-final-key")
+bridge = Bridge()
+bridge.capability = copy.deepcopy(new_caps)
+bridge.job = dict(COMPLETE, model=model26, draft_final=dict(STATE, expires_at=9999999999))
+client = box.MyBoxBroker(bridge)
+client.capabilities()
+rejects(lambda: client.create(old), "MY_BOX_IDENTITY_MISMATCH")
+check(not any(method == "POST" for method, _, _ in bridge.calls))
 unadvertised = box.MyBoxBroker(Bridge())
 unadvertised.capabilities()
 rejects(lambda: unadvertised.create(old), "MY_BOX_UNSUPPORTED")

@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {createRequire} from 'node:module';
 
-const source=fs.readFileSync(new URL('../../widgets/HMBVideoPickerLibraryWidget_v032.js',import.meta.url),'utf8');
-const bridgeSource=fs.readFileSync(new URL('../../widgets/HMBVideoPickerCommandBridgeWidget_v032.js',import.meta.url),'utf8');
+const widgetSource=name=>fs.readFileSync(process.env.HMB_PICKER_WIDGET_ROOT
+  ? path.join(process.env.HMB_PICKER_WIDGET_ROOT,'widgets',name) : new URL('../../widgets/'+name,import.meta.url),'utf8');
+const source=widgetSource('HMBVideoPickerLibraryWidget_v032.js');
+const bridgeSource=widgetSource('HMBVideoPickerCommandBridgeWidget_v032.js');
 const require=createRequire(import.meta.url);
 let playwright;
 try{playwright=require('playwright');}catch{try{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}catch{
@@ -44,6 +46,76 @@ try{
     });return page;
   }
   async function expand(page){if(await page.locator('.hmbvp').getAttribute('data-picker-view')!=='expanded')await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');}
+  const probePage=await prepare();
+  const probe=await probePage.evaluate(async()=>{
+    const node=document.getElementById('bridge'),id='bridge-probe';
+    const calls=[],value=JSON.stringify({runtime_instance_id:id});
+    const props=(generation,disabled=false)=>({value,disabled,onChange:()=>calls.push(generation)});
+    const controller=mountBridge(node,props(0));
+    const registry=(await import('/bridge.js')).hmbVideoPickerCommandBridgeRegistry();
+    const command={runtime_instance_id:id,action_id:'stop',action:'stop_read'};
+    let aria=0,styles=0;
+    const attr=node.setAttribute.bind(node),style=node.style.setProperty.bind(node.style);
+    node.setAttribute=(...args)=>{aria++;return attr(...args);};
+    node.style.setProperty=(...args)=>{styles++;return style(...args);};
+    for(let i=1;i<=20;i++)controller.update(props(i));
+    registry.get(id).dispatch(command);
+    const repeated=[aria,styles];
+    const corrupt=()=>{
+      attr('aria-hidden','false');
+      style('padding','9px','important');
+      style('opacity','0','');
+      style('pointer-events','auto','important');
+    };
+    const repaired=()=>node.getAttribute('aria-hidden')==='true' && node.style.padding==='0px'
+      && node.style.pointerEvents==='none' && node.style.getPropertyPriority('opacity')==='important';
+    corrupt();
+    controller.update(props(21));
+    const repair=[aria-repeated[0],styles-repeated[1],repaired()];
+    controller.update(props(22,true));
+    corrupt();
+    controller.update(props(23,true));
+    const locked=repaired();
+    registry.get(id).dispatch(command);
+    controller.cleanup();
+    corrupt();
+    controller.update(props(24));
+    return {repeated,repair,locked,calls,retired:!registry.has(id) && !repaired()};
+  });
+  console.log('Bridge probe [aria,style]',JSON.stringify(probe));
+  assert.deepEqual(probe,{repeated:[0,0],repair:[1,3,true],locked:true,calls:[20,23],retired:true});
+  for(const cloneFirst of [false,true]){
+    const ownership=await probePage.evaluate(async cloneFirst=>{
+      const registry=(await import('/bridge.js')).hmbVideoPickerCommandBridgeRegistry();
+      const id='bridge-shared',calls=[],value={runtime_instance_id:id};
+      const live=document.getElementById('bridge'),wrapper=document.createElement('div');
+      wrapper.style.visibility='hidden';
+      const clone=wrapper.appendChild(document.createElement('div'));
+      document.body.appendChild(wrapper);
+      const props=who=>({value,onChange:()=>calls.push(who)});
+      const command={runtime_instance_id:id,action_id:'stop',action:'stop_read'};
+      let copy;
+      if(cloneFirst)copy=mountBridge(clone,props('copy'));
+      const controller=mountBridge(live,props('live'));
+      if(!cloneFirst)copy=mountBridge(clone,props('copy'));
+      registry.get(id)?.dispatch(command);
+      controller.update(props('current'));
+      copy.update(props('copy-update'));
+      let reads=0;
+      const visibility=clone.checkVisibility.bind(clone);
+      clone.checkVisibility=(...args)=>{reads++;return visibility(...args);};
+      for(let i=0;i<20;i++)copy.update(props('copy-echo'));
+      registry.get(id)?.dispatch(command);
+      copy.cleanup();
+      wrapper.remove();
+      registry.get(id)?.dispatch(command);
+      controller.cleanup();
+      return {calls,reads,retired:!registry.has(id)};
+    },cloneFirst);
+    assert.deepEqual(ownership,{calls:['live','current','current'],reads:0,retired:true},
+      'A hidden measurement bridge cannot replace or retire the active command owner.');
+  }
+  await probePage.close();
   const matrix=[];
   for(const stateString of [false,true])for(const bridgeString of [false,true]){
     const page=await prepare();

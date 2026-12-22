@@ -442,79 +442,11 @@ def confirm_site_folder(project_root, media, expected_revision, selected):
         return _store_profile(path, profile, profile["links"], profile["write_site_id"], selected)
 
 
-def _windows_directory_dialog():
-    """Windows Shell Common Item Dialog in folder mode (shobjidl_core.h)."""
-    import ctypes as ct
-    from ctypes import wintypes
-
-    ole = ct.WinDLL("ole32")
-    user = ct.WinDLL("user32")
-    ptr = ct.c_void_p
-    dialog, item, path = ptr(), ptr(), ptr()
-
-    def check(hr):
-        if hr < 0:
-            raise OSError(f"Windows 폴더 선택 오류 (HRESULT 0x{hr & 0xffffffff:08X})")
-
-    def method(interface, slot, *arguments):
-        table = ct.cast(interface, ct.POINTER(ct.POINTER(ptr))).contents
-        return ct.WINFUNCTYPE(ct.c_long, ptr, *arguments)(table[slot])
-
-    # Only the foreground Desktop that launched this engine may own its modal.
-    # A separate editor, another Desktop instance or this test harness keeps
-    # its own focus and remains usable.
-    user.GetForegroundWindow.restype = wintypes.HWND
-    window = user.GetForegroundWindow()
-    owner = None
-    if window:
-        pid = wintypes.DWORD()
-        user.GetWindowThreadProcessId(wintypes.HWND(window), ct.byref(pid))
-        if pid.value in (os.getpid(), os.getppid()):
-            title = ct.create_unicode_buffer(512)
-            user.GetWindowTextW(wintypes.HWND(window), title, len(title))
-            if "griptape" in title.value.casefold():
-                owner = window
-
-    clsid = uuid.UUID("dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7").bytes_le  # FileOpenDialog
-    iid = uuid.UUID("42f85136-db7e-439c-85f1-e4075d135fc8").bytes_le    # IFileDialog
-    check(ole.CoInitializeEx(None, 2))  # COINIT_APARTMENTTHREADED, on the picker worker
-    try:
-        check(ole.CoCreateInstance(clsid, None, 1, iid, ct.byref(dialog)))
-        # IFileDialog::GetOptions / SetOptions; PICKFOLDERS | FORCEFILESYSTEM | PATHMUSTEXIST
-        flags = wintypes.DWORD()
-        check(method(dialog, 10, ct.POINTER(wintypes.DWORD))(dialog, ct.byref(flags)))
-        check(method(dialog, 9, wintypes.DWORD)(dialog, flags.value | 0x20 | 0x40 | 0x800))
-        check(method(dialog, 17, wintypes.LPCWSTR)(dialog, "등록할 폴더 선택"))
-        check(method(dialog, 18, wintypes.LPCWSTR)(dialog, "확인"))
-        shown = method(dialog, 3, wintypes.HWND)(dialog, owner)
-        if shown & 0xffffffff == 0x800704c7:  # HRESULT_FROM_WIN32(ERROR_CANCELLED)
-            return ""
-        check(shown)
-        check(method(dialog, 20, ct.POINTER(ptr))(dialog, ct.byref(item)))  # GetResult
-        check(method(item, 5, wintypes.DWORD, ct.POINTER(ptr))(item, 0x80058000, ct.byref(path)))
-        return ct.wstring_at(path)  # IShellItem::GetDisplayName(SIGDN_FILESYSPATH)
-    finally:
-        if path:
-            ole.CoTaskMemFree(path)
-        if item:
-            method(item, 2)(item)
-        if dialog:
-            method(dialog, 2)(dialog)
-        ole.CoUninitialize()
-
-
 def choose_site_folder():
-    """Show an OS directory chooser on the workstation running the Desktop engine."""
-    if os.name == "nt":
-        return _windows_directory_dialog()
-    import tkinter as tk
-    from tkinter import filedialog
-    window = tk.Tk()
-    window.withdraw()
-    try:
-        return filedialog.askdirectory(parent=window, title="등록할 폴더 선택", mustexist=True)
-    finally:
-        window.destroy()
+    """Use the same workstation browser for Image Asset and Sound site registration."""
+    from _hmb_file_dialog import choose_paths
+    selected = choose_paths(title="등록할 폴더 선택", directory=True)
+    return selected[0] if selected else ""
 
 
 def run_site_folder_command(node, project, uid, request, media, publish, *, prepare_catalog=None):

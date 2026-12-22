@@ -5,6 +5,7 @@ import mount, {
   hmbColorLUTState,
   HMB_COLOR_LUT_COMMAND_FIELD,
   HMB_COLOR_LUT_ONLY_SHOT_VALUE,
+  HMB_COLOR_LUT_BINDING_VALUE,
 } from "../../widgets/HMBColorLUTLibraryWidget.js";
 
 const catalog = {
@@ -123,7 +124,7 @@ function harness(kind = "publication", initial = state()) {
   const snapshot = () => ({
     status: q("[data-status]").textContent, detail: q("[data-status]").title,
     exposure: q('[data-adjust="exposure"]').value,
-    project: q("[data-project]").value,
+    project: q(".hmb-color-lut").getAttribute("data-project-id"),
     shot: q("[data-shot-selector]").value,
     shotNumber: q("[data-shot-number]").getAttribute("data-shot-number"),
     mounts: container.mounts,
@@ -244,9 +245,10 @@ for (const kind of ["publication", "command", "command-fallback"]) {
   });
   await check(`${kind}: local Shot ABA remains current through old error`, async () => {
     const ui = harness(kind), old = ui.issue();
-    for (const number of [2, 1]) {
-      ui.q("[data-shot-selector]").value = `${catalog.channel_uuid}\u001fasync-shot-${number}`;
+    for (const mode of [HMB_COLOR_LUT_ONLY_SHOT_VALUE, HMB_COLOR_LUT_BINDING_VALUE]) {
+      ui.q("[data-shot-selector]").value = mode;
       ui.q("[data-shot-selector]").dispatch("change");
+      assert.equal(ui.snapshot().shot, mode);
     }
     assert.equal(ui.snapshot().shotNumber, "1");
     await obsoleteMustNotChange(ui, old, "obsolete local Shot ABA rejection"); ui.controller.cleanup();
@@ -306,10 +308,10 @@ for (const kind of ["publication", "command", "command-fallback"]) {
 
 await check("current Shot-selection rejection clears only its own pending navigation", async () => {
   const ui = harness("publication");
-  ui.q("[data-shot-selector]").value = `${catalog.channel_uuid}\u001fasync-shot-2`;
+  ui.q("[data-shot-selector]").value = HMB_COLOR_LUT_ONLY_SHOT_VALUE;
   ui.q("[data-shot-selector]").dispatch("change");
   const current = ui.requests.at(-1);
-  assert.equal(current.captured.shot.shot_uuid, "async-shot-2");
+  assert.equal(current.captured.shot.shot_uuid, "");
   current.reject(new Error("current Shot selection failure")); await settle();
   assertCurrentFailure(ui, /current Shot selection failure/);
   // Before rejection, this earlier Shot is in pendingShot.blockedKeys. After a

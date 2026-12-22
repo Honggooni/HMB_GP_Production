@@ -18,13 +18,14 @@ from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+import _hmb_generator_rows as _rows
 from _hmb_project import local_original_preview_url, relocate_production_projects_path, resolve_project_drive_path
 
 TREE = ast.parse((ROOT / 'HMBSeedanceGeneration.py').read_text(encoding='utf-8-sig'))
 HOST = next(node for node in TREE.body if isinstance(node, ast.ClassDef) and node.name == 'HMBSeedanceGeneration')
 NAMESPACE = dict(Any=Any, Parameter=Any, re=re, ipaddress=ipaddress, urlparse=urlparse, Path=Path, deepcopy=deepcopy, suppress=suppress,
     local_original_preview_url=local_original_preview_url, relocate_production_projects_path=relocate_production_projects_path,
-    resolve_project_drive_path=resolve_project_drive_path,
+    resolve_project_drive_path=resolve_project_drive_path, _rows=_rows,
     _TASK_ID_PATTERN=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,255}'),
     SEEDANCE_SHOT_WIDGET_PARAMETER='shot_widget', SHOT_SELECTOR_PARAMETER='shot_selector')
 for name in ('SEEDANCE_PREFLIGHT_PARAMETER', 'SEEDANCE_RECOVERY_PARAMETER', 'SEEDANCE_ONLY_SHOT_PARAMETER',
@@ -38,7 +39,7 @@ for node in TREE.body:
         'GENERATION_PREVIEW_SCHEMA', 'GENERATION_PREVIEW_VERSION', 'MODEL_RESET_ACTION_SCHEMA'} for t in node.targets):
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<exact-preview-constant>', 'exec'), NAMESPACE)
 definitions = [node for node in TREE.body if isinstance(node, ast.FunctionDef)
-    and node.name in {'_seedance_local_preview_value', '_seedance_generation_preview_value'}]
+    and node.name in {'_seedance_local_preview_value', '_seedance_generation_preview_value', '_read_original_preview_file'}]
 methods = [node for node in HOST.body if isinstance(node, ast.FunctionDef)
     and node.name in {'_local_original_generation_preview', '_generation_preview_for_widget',
                      '_sync_seedance_shot_widget', '_sync_only_shot_picker', 'before_value_set', '_shot_uuid',
@@ -193,6 +194,21 @@ class LocalOriginalPreviewTests(unittest.TestCase):
                      {**valid, 'url': 'x' * 8193}, {**valid, 'source': 123}, {**valid, 'source': ' '}):
             with self.subTest(pair_type=type(pair).__name__):
                 self.assertEqual(normalize_pair(pair), {})
+
+    def test_row_switch_reuses_only_same_original_and_detects_replacement(self):
+        import threading
+        node = Node(self.driver, str(self.path.resolve()))
+        reads = node._hmb_row_preview_reads = threading.local()
+        reads.values = {}
+        first = node._local_original_generation_preview()
+        self.assertTrue(first.get("url"))
+        self.assertEqual(node._local_original_generation_preview(), first)
+        self.assertEqual(len(self.driver.calls), 1)
+        self.path.write_bytes(b"different")
+        self.assertEqual(node._local_original_generation_preview(), {})
+        reads.values = None
+        self.assertTrue(node._local_original_generation_preview().get("url"))
+        self.assertEqual(len(self.driver.calls), 2)
 
     def test_original_internal_movie_only_mints_read_url_and_preserves_artifact_task_settings(self):
         source = str(self.path)

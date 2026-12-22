@@ -15,7 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from audit_regression_coverage import classify_result
+from audit_regression_coverage import classify_result, redirect_test_outputs
 from hmb_editor_0130_header import HEADER_SOURCE
 from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS
 from hmb_rodong_editor_0130 import STOCK_SHA256, build
@@ -179,6 +179,7 @@ OUT_ARGUMENT_CHECKS = frozenset((
     "HMB_Connected_Deletion_Guard_Host_Regression.py", "HMB_Common_Connection_Management_Host_Regression.py",
     "HMB_Page_Only_Shot_Switch_Host_Regression.py", "HMB_Analysis_Agent_Save_Reopen_Host_Regression.py",
     "HMB_Seedance_Execution_Mode_Host_Regression.py",
+    "HMB_Sound_Automatic_Chain_Host_Regression.py",
     "HMB_Shot_Routing_Five_Shot_Local_Failure_Host_Regression.py",
     "HMB_Sound_Wire_Chain_Host_Regression.py", "HMB_Shot_Basket_Host_Regression.py",
 ))
@@ -317,6 +318,8 @@ def isolated_environment(folder: Path, standard: Path, editor: Path) -> dict[str
                HMB_GRIPTAPE_STANDARD_LIBRARY_PATH=str(standard), HMB_IMAGE_BASH_STANDARD_LIBRARY_PATH=str(standard),
                HMB_STANDARD_LIBRARY_ROOT=str(standard),
                HMB_IMAGE_BASH_EDITOR_BUNDLE_PATH=str(editor))
+    env["TMPDIR"] = env["TEMP"]
+    redirect_test_outputs(env, folder)
     return env
 
 
@@ -439,6 +442,15 @@ def required_check_outcome(code: int, log: Path) -> int | str:
 
 def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_fixture: Path | None = None,
         *, header_source: Path = HEADER_SOURCE, desktop_evidence: Path | None = None) -> int:
+    # The caller owns output. Only our fresh child contains disposable profiles,
+    # workflow copies, compiled bundles and screenshots.
+    with TemporaryDirectory(prefix="qa-", dir=output) as scratch:
+        return _run_checks(candidate, standard, Path(scratch).resolve(), output, node,
+                           legacy_editor_fixture, header_source, desktop_evidence)
+
+
+def _run_checks(candidate: Path, standard: Path, output: Path, receipts: Path, node: str,
+                legacy_editor_fixture: Path | None, header_source: Path, desktop_evidence: Path | None) -> int:
     expected = {name for name, _ in CHECKS} | set(BROWSER_CHECKS)
     result = {"candidate": str(candidate), "status": "BLOCKED", "checks": {}, "desktop_interaction_checked": False,
               "activation_approved": False, "release_ready": False, "mandatory_checks": sorted(expected)}
@@ -501,6 +513,7 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
             # Keep its isolated profile short even when evidence paths are long.
             with TemporaryDirectory(prefix="hmbp-", ignore_cleanup_errors=True) as scratch:
                 env = isolated_environment(Path(scratch), standard, editor)
+                env["HMB_TEST_REPORT_DIR"] = str(folder)
                 # Chrome needs the Windows shell's real profile variables to
                 # recognize Playwright's separately supplied user-data-dir.
                 env.update({key: os.environ[key] for key in ("USERPROFILE", "LOCALAPPDATA", "APPDATA")})
@@ -547,9 +560,18 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
             validate_deletion_evidence(deletion_proof, stock_sha)
             wheel_proof = output / Path(WHEEL_CHECK).stem / "wheel.json"
             validate_wheel_evidence(wheel_proof, stock_sha)
-            result["evidence_sha256"] = {
-                path.relative_to(output).as_posix(): digest(path) for path in (proof, header_proof, deletion_proof, wheel_proof)
-            }
+            # Keep the exact four proofs referenced by the signed-off check.
+            evidence = {}
+            for path in (proof, header_proof, deletion_proof, wheel_proof):
+                relative = path.relative_to(output)
+                destination = receipts / relative
+                (receipts / relative.parts[0]).mkdir()
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                data = path.read_bytes()
+                with destination.open("xb") as saved:
+                    saved.write(data)
+                evidence[relative.as_posix()] = sha256(data).hexdigest()
+            result["evidence_sha256"] = evidence
             if desktop_evidence is None:
                 result["status"] = "AUTOMATED_CHECKS_PASSED"
             else:
@@ -563,8 +585,8 @@ def run(candidate: Path, standard: Path, output: Path, node: str, legacy_editor_
         "required": len(expected), "passed": passed, "failed": len(result["checks"]) - passed,
         "not_run": len(expected - result["checks"].keys()),
     }
-    (output / "upgrade-check.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"{result['status']}: {output / 'upgrade-check.json'}")
+    (receipts / "upgrade-check.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"{result['status']}: {receipts / 'upgrade-check.json'}")
     return 0 if result["status"] in {"AUTOMATED_CHECKS_PASSED", "DESKTOP_CHECKS_PASSED"} else 1
 
 

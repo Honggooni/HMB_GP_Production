@@ -437,7 +437,7 @@ export function hmbNormalizeFinishLookWidgetValue(input = {}) {
   }
   const normalized = {
     schema_version: HMB_FINISH_LOOK_WIDGET_SCHEMA_VERSION,
-    language: hmbLanguage(source.language),
+    language: "ko",
     remote_connected: hmbBoolean(source.remote_connected, false),
     ...(source.ui_transport?.shot_catalog_live === false || source.shot_catalog_live === false ? { shot_catalog_live: false } : {}),
     shot_catalog: shotCatalog,
@@ -709,7 +709,7 @@ function hmbFinishLookChromeKey(state) {
   ]);
 }
 
-function hmbApplyFinishLookActiveEditor(container, state) {
+function hmbApplyFinishLookActiveEditor(container, state, drag = null) {
   const root = container.querySelector?.(".hmb-finish-look");
   if (!root) return false;
   hmbUpdateFinishLookShotPresentation(root, state);
@@ -722,6 +722,7 @@ function hmbApplyFinishLookActiveEditor(container, state) {
   const enabled = state.finish_look.beauty.enabled;
   if (toggle && toggle.checked !== enabled) toggle.checked = enabled;
   for (const input of container.querySelectorAll?.("[data-finish-step]") || []) {
+    if (input === drag?.input) continue;
     const path = input.getAttribute("data-finish-step");
     const value = hmbGetPath(state.finish_look, path);
     const index = String(hmbFinishLookStepIndex(path, value));
@@ -772,14 +773,14 @@ function hmbRenderFinishLook(state) {
       .hmb-finish-look__field output{color:var(--hmb-shot-soft);font-size:11px;font-weight:750;min-height:16px;overflow-wrap:anywhere}.hmb-finish-look__field input[type="range"]{width:100%;height:26px;margin:0;cursor:ew-resize;accent-color:var(--hmb-shot-accent);touch-action:pan-y}.hmb-finish-look__field .hmb-finish-look__step-ends{display:flex;justify-content:space-between;gap:8px;color:var(--hmb-muted);font-size:8px}.hmb-finish-look__step-ends small:last-child{text-align:right}.hmb-finish-look__field:has(input:disabled) output{opacity:.42}
       .hmb-finish-look{--jewel-pink:#F472B6;--jewel-blue:#3B82F6;--jewel-green:#10B981;--jewel-purple:#8B5CF6;--jewel-yellow:#EAB308;--hmb-bg:#090c16;--hmb-panel:#0f1726;--hmb-panel-2:#111c2d;--hmb-line:#263b58;--hmb-text:#e8eef7;--hmb-muted:#91a2b7;--hmb-accent:#3B82F6;--hmb-soft:#DBEAFE;position:relative;width:100%;height:100%;min-height:720px;overflow:hidden;container-type:inline-size;border:1px solid rgba(59,130,246,.52);border-radius:11px;background:radial-gradient(circle at 8% -24%,rgba(59,130,246,.2),transparent 42%),linear-gradient(180deg,#0b1020,var(--hmb-bg));color:var(--hmb-text);box-shadow:inset 0 1px 0 rgba(255,255,255,.035),0 8px 24px rgba(0,0,0,.24);font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;box-sizing:border-box;user-select:none}
       .hmb-finish-look *:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)){box-sizing:border-box;min-width:0}.hmb-finish-look [hidden]{display:none!important}.hmb-finish-look__scroll{height:100%;min-height:720px;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-bottom:12px}.hmb-finish-look[data-dropdown-open="true"] .hmb-finish-look__scroll{padding-bottom:230px}
-      .hmb-finish-look__topbar{position:sticky;z-index:30;top:0;display:flex;align-items:center;height:68px;min-height:68px;gap:16px;padding:0 16px;border-bottom:1px solid rgba(59,130,246,.35);background:linear-gradient(90deg,rgba(30,58,96,.98),rgba(9,12,22,.98))}.hmb-finish-look__mark{flex:0 0 30px;width:30px;height:30px;display:grid;place-items:center;border:1px solid rgba(59,130,246,.65);border-radius:8px;background:rgba(59,130,246,.13);color:#93c5fd;font-size:9px;font-weight:950;letter-spacing:.06em}.hmb-finish-look__heading{display:flex;flex:1 1 auto;flex-direction:column;gap:2px;overflow:hidden}.hmb-finish-look__heading b,.hmb-finish-look__heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hmb-finish-look__heading b{font-size:15px}.hmb-finish-look__heading span{color:var(--hmb-muted);font-size:9px}.hmb-finish-look__remote-badge{padding:4px 7px;border:1px solid rgba(244,114,182,.65);border-radius:999px;background:rgba(190,24,93,.25);color:#fbcfe8;font-size:8px;font-weight:950;letter-spacing:.12em}.hmb-finish-look__language{height:30px;min-width:58px;padding:0 10px;border:1px solid rgba(96,165,250,.55);border-radius:7px;background:#101a2a;color:#bfdbfe;font-size:12px;font-weight:800;cursor:pointer}
+      .hmb-finish-look__topbar{position:sticky;z-index:30;top:0;display:flex;align-items:center;height:68px;min-height:68px;gap:16px;padding:0 16px;border-bottom:1px solid rgba(59,130,246,.35);background:linear-gradient(90deg,rgba(30,58,96,.98),rgba(9,12,22,.98))}.hmb-finish-look__mark{flex:0 0 30px;width:30px;height:30px;display:grid;place-items:center;border:1px solid rgba(59,130,246,.65);border-radius:8px;background:rgba(59,130,246,.13);color:#93c5fd;font-size:9px;font-weight:950;letter-spacing:.06em}.hmb-finish-look__heading{display:flex;flex:1 1 auto;flex-direction:column;gap:2px;overflow:hidden}.hmb-finish-look__heading b,.hmb-finish-look__heading span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hmb-finish-look__heading b{font-size:15px}.hmb-finish-look__heading span{color:var(--hmb-muted);font-size:9px}.hmb-finish-look__remote-badge{padding:4px 7px;border:1px solid rgba(244,114,182,.65);border-radius:999px;background:rgba(190,24,93,.25);color:#fbcfe8;font-size:8px;font-weight:950;letter-spacing:.12em}
       .hmb-finish-look__content{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;padding:10px}.hmb-finish-look__section{border:1px solid rgba(59,130,246,.28);border-radius:9px;background:rgba(15,23,38,.9);overflow:visible}.hmb-finish-look__section-header{display:flex;align-items:center;gap:8px;min-height:39px;padding:7px 10px;border-bottom:1px solid rgba(148,163,184,.13);background:linear-gradient(90deg,rgba(59,130,246,.13),transparent)}.hmb-finish-look__section-header h2{flex:1;margin:0;color:#dbeafe;font-size:12px;letter-spacing:.055em}.hmb-finish-look__enable{display:flex;align-items:center;gap:6px;color:#cbd5e1;font-size:10px;cursor:pointer}.hmb-finish-look__enable input{accent-color:var(--hmb-accent)}.hmb-finish-look__section-body{padding:9px}.hmb-finish-look__subhead{margin:8px 0 6px;color:#7fb4f0;font-size:9px;font-weight:900;letter-spacing:.1em}.hmb-finish-look__subhead:first-child{margin-top:0}.hmb-finish-look__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.hmb-finish-look__field{display:flex;flex-direction:column;gap:4px}.hmb-finish-look__field--wide{grid-column:1/-1}.hmb-finish-look__field>span{color:#b7c5d6;font-size:9px;font-weight:750}.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)),.hmb-finish-look select:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)),.hmb-finish-look button:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)){font:inherit}.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *))[type="number"],.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *))[type="text"],.hmb-finish-look select:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)){width:100%;height:30px;padding:0 8px;border:1px solid rgba(148,163,184,.28);border-radius:6px;outline:none;background:#080f1b;color:#e5edf7;font-size:10px}.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):focus,.hmb-finish-look select:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):focus,.hmb-finish-look button:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):focus-visible{border-color:#60a5fa;outline:none;box-shadow:0 0 0 1px rgba(96,165,250,.5)}.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):disabled,.hmb-finish-look select:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):disabled,.hmb-finish-look button:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):disabled{opacity:.42;cursor:not-allowed}.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *))[aria-invalid="true"]{border-color:#fb7185}
       .hmb-finish-look__status{min-height:28px;margin:8px 10px 10px;padding:6px 9px;border:1px solid rgba(148,163,184,.16);border-radius:7px;background:#0a111d;color:#93a4b8;font-size:9px}.hmb-finish-look__status[data-tone="error"]{border-color:rgba(251,113,133,.48);color:#fda4af}.hmb-finish-look__status[data-tone="success"]{border-color:rgba(52,211,153,.4);color:#6ee7b7}
       .hmb-finish-look{--hmb-shot-accent:#64748B;--hmb-shot-rgb:100,116,139;--hmb-shot-deep:#334155;--hmb-shot-soft:#CBD5E1;--hmb-shot-line:rgba(100,116,139,.4);--hmb-shot-glow:rgba(100,116,139,.08);--hmb-accent:var(--hmb-shot-accent);--hmb-soft:var(--hmb-shot-soft);border-color:var(--hmb-shot-line);background:radial-gradient(circle at 8% -24%,var(--hmb-shot-glow),transparent 42%),linear-gradient(180deg,#0b1020,var(--hmb-bg));box-shadow:inset 0 1px 0 rgba(255,255,255,.035),0 8px 24px rgba(0,0,0,.24),0 0 18px var(--hmb-shot-glow)}.hmb-finish-look[data-shot-number="1"]{--hmb-shot-accent:#F472B6;--hmb-shot-rgb:244,114,182;--hmb-shot-deep:#BE185D;--hmb-shot-soft:#FBCFE8;--hmb-shot-line:rgba(244,114,182,.5);--hmb-shot-glow:rgba(244,114,182,.2)}.hmb-finish-look[data-shot-number="2"]{--hmb-shot-accent:#3B82F6;--hmb-shot-rgb:59,130,246;--hmb-shot-deep:#1D4ED8;--hmb-shot-soft:#DBEAFE;--hmb-shot-line:rgba(59,130,246,.5);--hmb-shot-glow:rgba(59,130,246,.2)}.hmb-finish-look[data-shot-number="3"]{--hmb-shot-accent:#10B981;--hmb-shot-rgb:16,185,129;--hmb-shot-deep:#047857;--hmb-shot-soft:#D1FAE5;--hmb-shot-line:rgba(16,185,129,.5);--hmb-shot-glow:rgba(16,185,129,.2)}.hmb-finish-look[data-shot-number="4"]{--hmb-shot-accent:#8B5CF6;--hmb-shot-rgb:139,92,246;--hmb-shot-deep:#6D28D9;--hmb-shot-soft:#EDE9FE;--hmb-shot-line:rgba(139,92,246,.5);--hmb-shot-glow:rgba(139,92,246,.2)}.hmb-finish-look[data-shot-number="5"]{--hmb-shot-accent:#EAB308;--hmb-shot-rgb:234,179,8;--hmb-shot-deep:#A16207;--hmb-shot-soft:#FEF3C7;--hmb-shot-line:rgba(234,179,8,.5);--hmb-shot-glow:rgba(234,179,8,.2)}
       .hmb-finish-look__topbar{border-bottom-color:var(--hmb-shot-line);background:linear-gradient(90deg,rgba(var(--hmb-shot-rgb),.2),rgba(9,12,22,.98))}.hmb-finish-look__mark{border-color:var(--hmb-shot-line);background:rgba(var(--hmb-shot-rgb),.13);color:var(--hmb-shot-soft);box-shadow:0 0 12px var(--hmb-shot-glow)}.hmb-finish-look__section{border-color:rgba(var(--hmb-shot-rgb),.28)}.hmb-finish-look__section-header{background:linear-gradient(90deg,rgba(var(--hmb-shot-rgb),.13),transparent)}.hmb-finish-look__section-header h2,.hmb-finish-look__subhead{color:var(--hmb-shot-soft)}.hmb-finish-look input:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):focus,.hmb-finish-look select:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):focus,.hmb-finish-look button:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)):focus-visible{border-color:var(--hmb-shot-accent);box-shadow:0 0 0 1px var(--hmb-shot-line)}.hmb-finish-look__tab.is-active{border-color:var(--hmb-shot-accent);background:rgba(var(--hmb-shot-rgb),.2);color:var(--hmb-shot-soft)}.hmb-finish-look__actions .is-primary{border-color:var(--hmb-shot-accent);background:rgba(var(--hmb-shot-rgb),.22)}
-      .hmb-finish-look__shot-shell{flex:0 1 210px;width:210px;min-width:120px;max-width:210px;display:flex;align-items:center;gap:7px}.hmb-finish-look__shot-select{width:100%;height:44px;padding:0 10px;border:1px solid var(--hmb-shot-line);border-radius:7px;outline:none;background:linear-gradient(180deg,rgba(var(--hmb-shot-rgb),.14),rgba(8,15,27,.96));color:var(--hmb-shot-soft);box-shadow:0 0 10px var(--hmb-shot-glow);font-size:13px;font-weight:800;line-height:normal}.hmb-finish-look__shot-select option{background:#0b1020;color:#e8eef7}.hmb-finish-look__shot-select:disabled{border-color:rgba(100,116,139,.28);background:#0b111c;color:#7c8a9d;box-shadow:none;opacity:.78}.hmb-finish-look__bound-badge,.hmb-finish-look__remote-badge{padding:4px 7px;border-radius:999px;font-size:8px;font-weight:950;letter-spacing:.12em;white-space:nowrap}.hmb-finish-look__bound-badge{border:1px solid var(--hmb-shot-line);background:rgba(var(--hmb-shot-rgb),.2);color:var(--hmb-shot-soft);box-shadow:0 0 10px var(--hmb-shot-glow)}.hmb-finish-look__language{border-color:var(--hmb-shot-line);color:var(--hmb-shot-soft)}
+      .hmb-finish-look__shot-shell{flex:0 1 210px;width:210px;min-width:120px;max-width:210px;display:flex;align-items:center;gap:7px}.hmb-finish-look__shot-select{width:100%;height:44px;padding:0 10px;border:1px solid var(--hmb-shot-line);border-radius:7px;outline:none;background:linear-gradient(180deg,rgba(var(--hmb-shot-rgb),.14),rgba(8,15,27,.96));color:var(--hmb-shot-soft);box-shadow:0 0 10px var(--hmb-shot-glow);font-size:13px;font-weight:800;line-height:normal}.hmb-finish-look__shot-select option{background:#0b1020;color:#e8eef7}.hmb-finish-look__shot-select:disabled{border-color:rgba(100,116,139,.28);background:#0b111c;color:#7c8a9d;box-shadow:none;opacity:.78}.hmb-finish-look__bound-badge,.hmb-finish-look__remote-badge{padding:4px 7px;border-radius:999px;font-size:8px;font-weight:950;letter-spacing:.12em;white-space:nowrap}.hmb-finish-look__bound-badge{border:1px solid var(--hmb-shot-line);background:rgba(var(--hmb-shot-rgb),.2);color:var(--hmb-shot-soft);box-shadow:0 0 10px var(--hmb-shot-glow)}
       .hmb-finish-look{--hmb-mode-rgb:var(--hmb-shot-rgb);--hmb-mode-soft:var(--hmb-shot-soft);border-color:rgba(var(--hmb-mode-rgb),.5)}.hmb-finish-look__topbar{border-bottom-color:rgba(var(--hmb-mode-rgb),.48);background:linear-gradient(90deg,rgba(var(--hmb-mode-rgb),.24),rgba(9,12,22,.98));cursor:default}.hmb-finish-look__mark{border-color:rgba(var(--hmb-mode-rgb),.62);background:rgba(var(--hmb-mode-rgb),.15);color:var(--hmb-mode-soft)}.hmb-finish-look__heading b{font-weight:800}.hmb-finish-look__heading em{margin-top:1px;color:rgba(var(--hmb-mode-rgb),.82);font-size:8px;font-style:normal;font-weight:750}
-      @container(max-width:780px){.hmb-finish-look__heading span{display:none}.hmb-finish-look__shot-shell{flex-basis:210px;width:210px}.hmb-finish-look__bound-badge,.hmb-finish-look__remote-badge{padding-inline:5px;font-size:7px}}@container(max-width:680px){.hmb-finish-look__content{grid-template-columns:1fr}.hmb-finish-look__topbar{gap:9px;padding-inline:10px}.hmb-finish-look__shot-shell{flex:1 1 auto;width:auto;max-width:none}.hmb-finish-look__bound-badge{display:none}}@container(max-width:500px){.hmb-finish-look__heading{display:flex}.hmb-finish-look__heading span,.hmb-finish-look__heading em,.hmb-finish-look__bound-badge{display:none}.hmb-finish-look__mark{display:none}.hmb-finish-look__shot-shell{min-width:0}.hmb-finish-look__language{min-width:46px;padding-inline:6px}}@container(max-width:400px){.hmb-finish-look__grid{grid-template-columns:repeat(3,minmax(0,1fr))}.hmb-finish-look__remote-badge{display:none}}
+      @container(max-width:780px){.hmb-finish-look__heading span{display:none}.hmb-finish-look__shot-shell{flex-basis:210px;width:210px}.hmb-finish-look__bound-badge,.hmb-finish-look__remote-badge{padding-inline:5px;font-size:7px}}@container(max-width:680px){.hmb-finish-look__content{grid-template-columns:1fr}.hmb-finish-look__topbar{gap:9px;padding-inline:10px}.hmb-finish-look__shot-shell{flex:1 1 auto;width:auto;max-width:none}.hmb-finish-look__bound-badge{display:none}}@container(max-width:500px){.hmb-finish-look__heading{display:flex}.hmb-finish-look__heading span,.hmb-finish-look__heading em,.hmb-finish-look__bound-badge{display:none}.hmb-finish-look__mark{display:none}.hmb-finish-look__shot-shell{min-width:0}}@container(max-width:400px){.hmb-finish-look__grid{grid-template-columns:repeat(3,minmax(0,1fr))}.hmb-finish-look__remote-badge{display:none}}
       .hmb-finish-look{display:flex;flex-direction:column;min-width:0;min-height:0;max-height:100%}.hmb-finish-look__topbar{position:relative;top:auto;flex:0 0 68px}.hmb-finish-look__scroll{flex:1 1 0;min-width:0;min-height:0;height:auto;max-height:none;overflow:auto}.hmb-finish-look__content{min-width:0;min-height:0}
       .hmb-finish-look__shot-tabs{flex:0 0 auto;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:9px 10px 0;min-width:0}.hmb-finish-look__shot-tab{min-width:0;--tab:#F472B6}.hmb-finish-look__shot-tab[data-shot-number="2"]{--tab:#3B82F6}.hmb-finish-look__shot-tab[data-shot-number="3"]{--tab:#10B981}.hmb-finish-look__shot-tab[data-shot-number="4"]{--tab:#8B5CF6}.hmb-finish-look__shot-tab[data-shot-number="5"]{--tab:#EAB308}
       .hmb-finish-look__shot-tab button{display:flex;align-items:center;gap:7px;min-width:0;width:100%;height:42px;padding:6px 8px;border:1px solid color-mix(in srgb,var(--tab) 34%,transparent);border-radius:7px;background:color-mix(in srgb,var(--tab) 6%,#080f1b);color:#aebed0;font-size:10px;font-weight:750;text-align:left}.hmb-finish-look__shot-tab button[aria-pressed="true"]{border-color:var(--tab);background:color-mix(in srgb,var(--tab) 23%,#080f1b);color:var(--hmb-text);box-shadow:inset 3px 0 var(--tab),0 0 10px color-mix(in srgb,var(--tab) 18%,transparent)}.hmb-finish-look__shot-tab span{flex:0 0 auto;color:var(--tab);font-size:10px}.hmb-finish-look__shot-tab b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -794,14 +795,17 @@ function hmbRenderFinishLook(state) {
 .hmb-finish-look :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmb-finish-look__shot-tab[data-render-locked="true"] button{--tab:#94a3b8;color:#e2e8f0}.hmb-finish-look__shot-tab[data-render-locked="true"] small{color:#e2e8f0}.hmb-finish-look[data-render-locked="true"] .hmb-finish-look__content{filter:grayscale(1)}
       .hmb-finish-look [data-finish-selection-status]{color:#86efac;white-space:nowrap}.hmb-finish-look[data-render-locked="true"] [data-finish-selection-status]{color:#e2e8f0}.hmb-finish-look [data-finish-selection-status]:empty{display:none}
-      .hmb-finish-look__shot-tab small{color:#e2e8f0;font-weight:750;line-height:1.2}
+      .hmb-finish-look :is([data-finish-shot],select,input):enabled:active{outline:2px solid var(--hmb-shot-line,#8bbaff);outline-offset:-2px;transition:none}
+      .hmb-finish-look__shot-tab small{color:#e2e8f0;font-weight:750;line-height:1.2;min-width:2em}
+      .hmb-finish-look__shot-tab[data-render-locked="true"] small{min-width:4em;overflow-wrap:anywhere}
+      @container(max-width:640px){.hmb-finish-look__shot-tab[data-checked="true"] button{padding-inline:2px;gap:2px}.hmb-finish-look__shot-tab[data-render-locked="true"] small{min-width:3.2em}}
       .hmb-finish-look__shot-tab[data-checked="true"]:not([data-render-locked="true"]) small{color:#86efac}
       .hmb-finish-look[data-shot-bound="true"] [data-hmb-native-actions] div:is(.bg-green-600,.bg-blue-600):has(>span.leading-none){display:none!important}
       [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}[data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
     </style>
     <div class="hmb-finish-look nodrag" data-render-locked="${renderLocked}" data-language="${state.language}" data-remote-connected="${remoteLocked ? "true" : "false"}" data-shot-number="${paletteShotNumber}" data-shot-bound="${shotBound ? "true" : "false"}" data-workspace-mode="finish" tabindex="0">
-        <header class="hmb-finish-look__topbar group"><div class="hmb-finish-look__mark" aria-hidden="true">${headerMark}</div><div class="hmb-finish-look__heading"><b>${hmbEscape(headerTitle)}</b><span>${hmbEscape(headerSubtitle)}</span></div><div class="hmb-finish-look__native-identity" data-hmb-native-identity></div><div class="hmb-finish-look__native-actions nodrag" data-hmb-native-actions></div><label class="hmb-finish-look__shot-shell nodrag" data-no-finish-toggle${managed ? " hidden" : ""}><select class="hmb-finish-look__shot-select nodrag" data-shot-selector aria-label="Shot"${shotOptions.length ? "" : " disabled"}>${hmbFinishLookShotOptionsMarkup(state)}</select><small data-finish-selection-status>${finishShotStatus(state)}</small></label><span class="hmb-finish-look__bound-badge" data-shot-bound-badge${shotBound ? "" : " hidden"}>${hmbEscape(t.bound)}</span><span class="hmb-finish-look__remote-badge"${remoteLocked ? "" : " hidden"}>REMOTE</span><button type="button" class="hmb-finish-look__language nodrag" data-no-finish-toggle data-language-toggle aria-label="${hmbEscape(t.language)}">${state.language === "ko" ? "한국어" : "EN"}</button></header>
-        <nav class="hmb-finish-look__shot-tabs nodrag" aria-label="Shots"${managed ? "" : " hidden"}>${tabs}</nav>
+        <header class="hmb-finish-look__topbar group"><div class="hmb-finish-look__mark" aria-hidden="true">${headerMark}</div><div class="hmb-finish-look__heading"><b>${hmbEscape(headerTitle)}</b><span>${hmbEscape(headerSubtitle)}</span></div><div class="hmb-finish-look__native-identity" data-hmb-native-identity></div><div class="hmb-finish-look__native-actions nodrag" data-hmb-native-actions></div><label class="hmb-finish-look__shot-shell nodrag" data-no-finish-toggle${managed ? " hidden" : ""}><select class="hmb-finish-look__shot-select nodrag" data-shot-selector aria-label="샷"${shotOptions.length ? "" : " disabled"}>${hmbFinishLookShotOptionsMarkup(state)}</select><small data-finish-selection-status>${finishShotStatus(state)}</small></label><span class="hmb-finish-look__bound-badge" data-shot-bound-badge${shotBound ? "" : " hidden"}>${hmbEscape(t.bound)}</span><span class="hmb-finish-look__remote-badge"${remoteLocked ? "" : " hidden"}>REMOTE</span></header>
+        <nav class="hmb-finish-look__shot-tabs nodrag" aria-label="샷 목록"${managed ? "" : " hidden"}>${tabs}</nav>
       <div class="hmb-finish-look__scroll nodrag">
         <main class="hmb-finish-look__content">
           <section class="hmb-finish-look__section" data-finish-section="beauty"><header class="hmb-finish-look__section-header"><h2>${hmbEscape(t.beauty)}</h2><label class="hmb-finish-look__enable"><input type="checkbox" data-enable="beauty"${beauty.enabled ? " checked" : ""}${!hmbFinishLookCanEdit(state) ? " disabled" : ""}><span>${hmbEscape(t.enable)}</span></label></header><div class="hmb-finish-look__section-body"><div class="hmb-finish-look__subhead">${hmbEscape(t.primary)}</div><div class="hmb-finish-look__grid">${hmbNumericField("beauty.soften_shadows", t.softenShadows, beauty.soften_shadows, beautyDisabled)}${hmbNumericField("beauty.shadow_threshold", t.shadowThreshold, beauty.shadow_threshold, beautyDisabled)}${hmbNumericField("beauty.saturation", t.saturation, beauty.saturation, beautyDisabled)}${hmbNumericField("beauty.brightness", t.brightness, beauty.brightness, beautyDisabled)}</div><div class="hmb-finish-look__subhead">${hmbEscape(t.advanced)}</div><div class="hmb-finish-look__grid">${hmbNumericField("beauty.glow_brightness", t.glowBrightness, beauty.glow_brightness, beautyDisabled)}${hmbNumericField("beauty.glow_threshold", t.glowThreshold, beauty.glow_threshold, beautyDisabled)}${hmbNumericField("beauty.glow_width", t.glowWidth, beauty.glow_width, beautyDisabled)}${hmbNumericField("beauty.soft_focus", t.softFocus, beauty.soft_focus, beautyDisabled)}${hmbNumericField("beauty.blur_amount", t.blurAmount, beauty.blur_amount, beautyDisabled)}${hmbNumericField("beauty.pore_size", t.poreSize, beauty.pore_size, beautyDisabled)}${hmbNumericField("beauty.reduce_shine", t.reduceShine, beauty.reduce_shine, beautyDisabled)}</div></div></section>
@@ -825,6 +829,62 @@ function hmbNodeRoot(container) {
     if (className.includes("react-flow__pane") || className.includes("react-flow__viewport")) return null;
   }
   return null;
+}
+
+function hmbFitFinishLookHost(container, header) {
+  const node = hmbNodeRoot(container);
+  const view = container.ownerDocument?.defaultView;
+  if (!node || !view?.ResizeObserver) return;
+  const style = container.style;
+  const before = style.getPropertyValue("max-height");
+  const priority = style.getPropertyPriority("max-height");
+  let applied = null, queued = false, closed = false;
+  let active = Boolean(header?.active);
+  function fit() {
+    queued = false;
+    if (closed || !node.offsetHeight || !container.isConnected) return;
+    const bounds = node.getBoundingClientRect();
+    if (!bounds.height) return;
+    const rect = container.getBoundingClientRect();
+    // A content-sized shell follows its child. Capping the child in response
+    // to that shell would make both shrink another 16px on every resize.
+    if (rect.bottom <= bounds.bottom && node.computedStyleMap?.().get("height")?.value === "auto") return;
+    const scale = bounds.height / node.offsetHeight;
+    const next = Math.max(120, Math.round((bounds.bottom - rect.top) / scale) - 16) + "px";
+    if (style.getPropertyValue("max-height") === next) return;
+    style.setProperty("max-height", next);
+    applied = next;
+  }
+  function schedule() {
+    if (closed || queued) return;
+    queued = true;
+    view.queueMicrotask(fit);
+  }
+  function headerChanged(event) {
+    const next = event.detail?.active === true;
+    if (event.target !== container || active === next) return;
+    active = next;
+    schedule();
+  }
+  // Portalling moves the top edge without necessarily resizing the node.
+  // Measure after the commit, before paint, and never observe our own cap.
+  const observer = new view.ResizeObserver(fit);
+  observer.observe(node);
+  // A sibling can take space from the allocated stack row while the outer
+  // node stays the same size. Auto rows follow this widget, so skip those.
+  const row = container.closest?.("[data-stack-row]");
+  if (row?.style.height && row.style.height !== "auto" && node.contains(row)) observer.observe(row);
+  container.addEventListener("hmb-color-lut-header-state", headerChanged);
+  schedule();
+  return () => {
+    closed = true;
+    observer.disconnect();
+    container.removeEventListener("hmb-color-lut-header-state", headerChanged);
+    if (applied !== null && style.getPropertyValue("max-height") === applied) {
+      if (before) style.setProperty("max-height", before, priority);
+      else style.removeProperty("max-height");
+    }
+  };
 }
 
 function hmbNodeSelected(root) {
@@ -871,14 +931,15 @@ function hmbSetStatus(container, message, tone = "neutral", detail = message) {
   if (!status) return false;
   const text = tone === "error" && !/[가-힣]/.test(message)
     ? "Finish Look 변경을 적용하지 못했습니다. 연결 상태를 확인하세요." : String(message || "");
-  status.title = tone === "error" ? String(detail || "") : "";
+  const title = tone === "error" ? String(detail || "") : "";
+  if (status.title !== title) status.title = title;
   if (status.textContent !== text) status.textContent = text;
   hmbSetFinishLookAttribute(status, "data-tone", tone);
   return true;
 }
 
 const HMB_FINISH_LOOK_FOCUS_KEYS = [
-  "data-finish-step", "data-enable", "data-finish-shot", "data-shot-selector", "data-language-toggle",
+  "data-finish-step", "data-enable", "data-finish-shot", "data-shot-selector",
 ];
 const HMB_FINISH_LOOK_FOCUS_SELECTOR = HMB_FINISH_LOOK_FOCUS_KEYS.map((key) => `[${key}]`).join(",");
 
@@ -937,7 +998,7 @@ function hmbFinishLookTransportTargetKey(state) {
   return state?.shot?.shot_uuid ? hmbFinishLookShotKey(state) : "__standalone__";
 }
 
-function hmbMorphFinishLook(current, desired, beforeRemove) {
+function hmbMorphFinishLook(current, desired, beforeRemove, drag) {
   if (!current || !desired) return;
   if (current.nodeType !== desired.nodeType || current.nodeName !== desired.nodeName) {
     if (current.nodeType === 1) beforeRemove(current);
@@ -945,6 +1006,7 @@ function hmbMorphFinishLook(current, desired, beforeRemove) {
   }
   if (current.nodeType === 3) {if(current.nodeValue!==desired.nodeValue)current.nodeValue=desired.nodeValue;return;}
   if (current.nodeType !== 1) return;
+  if (drag && (current === drag.input || current === drag.output)) return;
   // React owns the portal children; morphology must retain their slot and subtree.
   if (current.hasAttribute("data-hmb-native-identity") || current.hasAttribute("data-hmb-native-actions")) return;
   for(const attribute of Array.from(current.attributes))if(!desired.hasAttribute(attribute.name))current.removeAttribute(attribute.name);
@@ -955,7 +1017,7 @@ function hmbMorphFinishLook(current, desired, beforeRemove) {
   }
   const wanted=Array.from(desired.childNodes);
   for(let index=0;index<wanted.length;index++){
-    if(current.childNodes[index])hmbMorphFinishLook(current.childNodes[index],wanted[index],beforeRemove);
+    if(current.childNodes[index])hmbMorphFinishLook(current.childNodes[index],wanted[index],beforeRemove,drag);
     else current.appendChild(wanted[index].cloneNode(true));
   }
   while(current.childNodes.length>wanted.length){
@@ -988,12 +1050,28 @@ function hmbNativeUiImplementation(container, props) {
   let listenerCleanups = [];
   let publicationOwner = 0;
   let pendingShot = null;
-  let resizeObserver = null;
-  let resizeFrame = 0;
+  let releaseFit;
   let queuedTab = null;
   let tabFrame = 0;
   let tabTimer = 0;
   let uiClock=hmbFinishLookUITransport(incoming);
+  let sliderDrag = null;
+  let releaseTimer = 0;
+  // The same native range is reused for every Shot. Invalidate a gesture
+  // permanently if its owner changes, even when that owner later returns.
+  const currentDrag = () => {
+    const drag = sliderDrag;
+    if (!drag || drag.cancelled) return null;
+    if (drag.key !== hmbFinishLookTransportTargetKey(state)
+        || drag.session !== uiClock?.session_id
+        || drag.revision !== uiClock?.target_revisions[drag.key]
+        || drag.original !== hmbGetPath(state.finish_look, drag.path)
+        || !hmbFinishLookFieldEnabled(state, drag.path)) {
+      drag.cancelled = true;
+      return null;
+    }
+    return drag;
+  };
   let transportEnabled=Boolean(uiClock),transportEpoch="",transportSequence=0,transportFlight=null;
   let transportQueue=[],transportFrames=[],transportTimer=0,transportFallback=0;
   let transportFailureNotice="", transportFailureDetail="";
@@ -1090,7 +1168,8 @@ function hmbNativeUiImplementation(container, props) {
       if(raw.client_id===transportClient && raw.request_id===transportFlight?.request_id)return true;
       queueTransportRefresh();return true;
     }
-    if(uiClock && meta.session_id!==uiClock.session_id){
+    const sessionChanged = uiClock && meta.session_id !== uiClock.session_id;
+    if(sessionChanged){
       if(retiredSessions.has(meta.session_id)){retainTransportProps(nextProps);return true;}
       if(!(matches && transportFlight.operation==="refresh" && ["refreshed","duplicate"].includes(meta.status))){
         retainTransportProps(nextProps);
@@ -1125,6 +1204,12 @@ function hmbNativeUiImplementation(container, props) {
     const completed=matches?transportFlight:null;
     if(completed){clearTimeout(transportTimer);transportFlight=null;transportEpoch=meta.client_epoch || transportEpoch;}
     uiClock=meta;confirmedState=hmbNormalizeFinishLookWidgetValue(nextState);
+    // A release may have been queued behind the refresh confirming a new
+    // instance. Its shot IDs and revision numbers can match the old instance.
+    if (sessionChanged && transportQueue.some(command => command.operation === "edit")) {
+      rejectTransportDraft(hmbFinishLookTransportFailureMessage("stale_session", "ko"));
+      return true;
+    }
     const failed=completed && !["accepted","refreshed","duplicate"].includes(meta.status);
     if(failed){
       if(completed.operation==="edit")container.__hmbFinishLookUnappliedDraft=[structuredClone(completed.payload)];
@@ -1138,6 +1223,11 @@ function hmbNativeUiImplementation(container, props) {
     if(completed && completed.operation==="edit"){
       transportFailureNotice="";
       const key=hmbFinishLookTransportTargetKey(completed.payload);
+      // A previous local edit may finish while the next gesture is in progress.
+      if (sliderDrag?.key === key && sliderDrag.revision === completed.envelope.base_target_revision
+          && sliderDrag.original === hmbGetPath(completed.payload.finish_look, sliderDrag.path)) {
+        sliderDrag.revision = meta.target_revisions[key];
+      }
       for(const queued of transportQueue)if(queued.operation==="edit" && hmbFinishLookTransportTargetKey(queued.payload)===key && queued.baseTarget===completed.envelope.base_target_revision)queued.baseTarget=meta.target_revisions[key];
     }
     if(transportQueue.some(command=>command.operation!=="refresh" && !Object.hasOwn(meta.target_revisions,hmbFinishLookTransportTargetKey(command.payload)))){
@@ -1164,8 +1254,9 @@ function hmbNativeUiImplementation(container, props) {
     const canMorph = root && document?.createElement && root.childNodes;
     const scroll = root?.querySelector?.(".hmb-finish-look__scroll");
     const chrome = hmbFinishLookChromeKey(state);
+    const drag = currentDrag();
     if (!(canMorph && root === renderedRoot && scroll && scroll === renderedScroll && chrome === renderedChrome
-      && hmbApplyFinishLookActiveEditor(container, state))) {
+      && hmbApplyFinishLookActiveEditor(container, state, drag))) {
       const markup = hmbRenderFinishLookWidget(state);
       const view = {};
       if (canMorph) {
@@ -1175,7 +1266,7 @@ function hmbNativeUiImplementation(container, props) {
         hmbMorphFinishLook(root, template.content.querySelector(".hmb-finish-look"), (removed) => {
           hmbCaptureFinishLookView(container, removed, view);
           controlsRemoved ||= hmbHasFinishLookControl(removed);
-        });
+        }, drag);
         if (controlsRemoved) {
           clearListeners();
           installInteractions();
@@ -1213,7 +1304,7 @@ function hmbNativeUiImplementation(container, props) {
     hmbSetStatus(container, String(error?.message || error || "Publication failed."), "error");
   };
 
-  const publish = (previous = cloneState(), repaint = true, tabOnly = false) => {
+  const publish = (repaint = true, tabOnly = false) => {
     const liveProps = container.__hmbFinishLookLatestProps || {};
     if (typeof liveProps.onChange !== "function") {
       rollback(hmbNormalizeFinishLookWidgetValue(confirmedState), publicationOwner, new Error("Finish Look state transport is unavailable."));
@@ -1223,7 +1314,8 @@ function hmbNativeUiImplementation(container, props) {
     const payload = hmbFinishLookPublication(state);
     // A queued selection or earlier edit is not authoritative until echoed by
     // the host. If several publications fail, never restore an unconfirmed view.
-    const rollbackState=hmbNormalizeFinishLookWidgetValue(confirmedState);
+    // The sequenced transport restores confirmedState itself on rejection.
+    const rollbackState = transportEnabled ? null : hmbNormalizeFinishLookWidgetValue(confirmedState);
     const persisted = hmbFinishLookPublication(state);
     container.__hmbFinishLookLatestProps = {
       ...liveProps,
@@ -1233,7 +1325,7 @@ function hmbNativeUiImplementation(container, props) {
     };
     // Paint the local selection before the host bridge can serialize or wake
     // the graph. Ordinary authoring transport remains unchanged.
-    if (repaint) {if(!tabOnly || !hmbApplyFinishLookActiveEditor(container,state))remount();}
+    if (repaint) {if(!tabOnly || !hmbApplyFinishLookActiveEditor(container,state,currentDrag()))remount();}
     if(transportEnabled)return enqueueTransport(payload,tabOnly);
     const send=()=>{
       if(disposed || owner !== publicationOwner)return false;
@@ -1247,7 +1339,7 @@ function hmbNativeUiImplementation(container, props) {
       return true;
     };
     if(tabOnly && tabWindow?.requestAnimationFrame){
-      cancelQueuedTab();queuedTab={previous:rollbackState,send};
+      cancelQueuedTab();queuedTab={send};
       tabFrame=tabWindow.requestAnimationFrame(()=>{
         tabFrame=0;tabTimer=setTimeout(()=>{tabTimer=0;const queued=queuedTab;queuedTab=null;if(!disposed)queued?.send();},0);
       });
@@ -1257,9 +1349,8 @@ function hmbNativeUiImplementation(container, props) {
 
   const mutate = (mutator, repaint = true) => {
     if(!flushQueuedTab())return false;
-    const previous = cloneState();
     mutator(state);
-    return publish(previous, repaint);
+    return publish(repaint);
   };
 
   function installInteractions() {
@@ -1271,13 +1362,13 @@ function hmbNativeUiImplementation(container, props) {
       if(!button || !state.shot_manager)return;
       const shot=state.shot_catalog.shots.find(row=>row.shot_uuid===button.getAttribute("data-finish-shot"));
       if(!shot || state.shot.shot_uuid===shot.shot_uuid)return;
-      const previous=cloneState(),previousKey=hmbFinishLookShotKey(state);
+      const previousKey=hmbFinishLookShotKey(state);
       state.shot_documents[previousKey]=JSON.parse(JSON.stringify(state.finish_look));
       state.shot={channel_uuid:state.shot_catalog.channel_uuid,...shot};
       state.finish_look=JSON.parse(JSON.stringify(state.shot_documents[hmbFinishLookShotKey(state)] || hmbDefaultFinishLook()));
       state.shot_editor_expanded=true;
       const blockedKeys=new Set(pendingShot?.blockedKeys||[]);blockedKeys.add(previousKey);
-      pendingShot={targetKey:hmbFinishLookShotKey(state),blockedKeys};publish(previous,true,true);
+      pendingShot={targetKey:hmbFinishLookShotKey(state),blockedKeys};publish(true,true);
     });
     // No workspace double-click handler: Finish Look remains the finish editor.
     const shotSelect = container.querySelector?.("[data-shot-selector]");
@@ -1287,7 +1378,6 @@ function hmbNativeUiImplementation(container, props) {
         hmbApplyFinishLookShotFeedback(container, state);
         return;
       }
-      const previous = cloneState();
       const previousKey = hmbFinishLookShotKey(state);
       state.shot = {
         channel_uuid: option.channel_uuid,
@@ -1298,11 +1388,9 @@ function hmbNativeUiImplementation(container, props) {
       const blockedKeys = new Set(pendingShot?.blockedKeys || []);
       blockedKeys.add(previousKey);
       pendingShot = { targetKey: hmbFinishLookShotKey(state), blockedKeys };
-      hmbApplyFinishLookShotFeedback(container, state);
-      publish(previous, false);
-    });
-    bind(container.querySelector?.("[data-language-toggle]"), "click", () => {
-      mutate((next) => { next.language = next.language === "ko" ? "en" : "ko"; }, true);
+      if (sliderDrag) remount();
+      else hmbApplyFinishLookShotFeedback(container, state);
+      publish(false);
     });
     for (const toggle of container.querySelectorAll?.("[data-enable]") || []) {
       bind(toggle, "change", () => {
@@ -1316,7 +1404,20 @@ function hmbNativeUiImplementation(container, props) {
     for (const input of container.querySelectorAll?.("[data-finish-step]") || []) {
       const path = input.getAttribute("data-finish-step");
       if (!Object.hasOwn(HMB_FINISH_LOOK_STEPS, path)) continue;
+      bind(input, "pointerdown", event => {
+        if (event.button !== 0 || input.disabled || !hmbFinishLookFieldEnabled(state, path)) return;
+        const key = hmbFinishLookTransportTargetKey(state);
+        sliderDrag = {
+          input, path, key, pointerId: event.pointerId, original: hmbGetPath(state.finish_look, path),
+          session: uiClock?.session_id, revision: uiClock?.target_revisions[key],
+          output: container.querySelector?.(`[data-step-label="${path}"]`),
+        };
+      });
       const preview = () => {
+        if (sliderDrag?.input === input && !currentDrag()) {
+          input.value = String(hmbFinishLookStepIndex(path, hmbGetPath(state.finish_look, path)));
+          return null;
+        }
         if (input.disabled || !hmbFinishLookFieldEnabled(state, path)) return null;
         const value = hmbFinishLookStepValue(path, input.value);
         if (value === null) return null;
@@ -1333,11 +1434,11 @@ function hmbNativeUiImplementation(container, props) {
         if(!flushQueuedTab())return;
         input.value = requestedValue;
         const value = preview();
+        if (sliderDrag?.input === input) sliderDrag = null;
         if (value === null || hmbGetPath(state.finish_look, path) === value) return;
-        const previous = cloneState();
         hmbSetPath(state.finish_look, path, value);
         hmbApplyFinishLookControlAvailability(container, state);
-        publish(previous, false);
+        publish(false);
       });
     }
     const stopInteriorInteraction = (event) => {
@@ -1352,11 +1453,29 @@ function hmbNativeUiImplementation(container, props) {
     bind(container, "keydown", stopInteriorDelete);
     const guardDelete = (event) => { if (!hmbNativeHeaderTarget(event.target)) hmbGuardSelectedNodeKeyboardDelete(container, event); };
     const ownerWindow = ownerDocument?.defaultView || (typeof window !== "undefined" ? window : null);
+    const releaseDrag = event => {
+      const drag = sliderDrag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (event.type === "pointercancel") drag.cancelled = true;
+      // Native change follows pointerup. A stationary thumb may emit no change.
+      clearTimeout(releaseTimer);
+      releaseTimer = setTimeout(() => {
+        if (sliderDrag !== drag || disposed) return;
+        sliderDrag = null;
+        hmbApplyFinishLookActiveEditor(container, state);
+      }, 0);
+    };
+    bind(ownerWindow, "pointerup", releaseDrag, true);
+    bind(ownerWindow, "pointercancel", releaseDrag, true);
     bind(ownerWindow, "keydown", guardDelete, true);
   }
 
   container.__hmbFinishLookApplyProps = (nextProps = {}) => {
     if (disposed) return;
+    if (sliderDrag && nextProps.disabled) {
+      sliderDrag.cancelled = true;
+      hmbApplyFinishLookActiveEditor(container, state);
+    }
     const nextState = hmbNormalizeFinishLookWidgetValue(nextProps);
     if(receiveTransport(nextProps,nextState))return;
     if(JSON.stringify(nextState)===JSON.stringify(state)){
@@ -1380,7 +1499,7 @@ function hmbNativeUiImplementation(container, props) {
           const remoteChanged = nextState.remote_connected && !state.remote_connected;
           if (remoteChanged) state.remote_connected = true;
           if (statusChanged || remoteChanged) remount();
-          else hmbApplyFinishLookActiveEditor(container, state);
+          else hmbApplyFinishLookActiveEditor(container, state, currentDrag());
           const retained = hmbFinishLookPublication(state);
           container.__hmbFinishLookLatestProps = {
             ...nextProps, value: retained, parameterValue: retained, defaultValue: retained,
@@ -1397,21 +1516,20 @@ function hmbNativeUiImplementation(container, props) {
     container.__hmbFinishLookLatestProps = nextProps;
     state = nextState;
     confirmedState=hmbNormalizeFinishLookWidgetValue(nextState);
-    if (standaloneFeedback && hmbApplyFinishLookShotFeedback(container, nextState)) return;
+    if (!sliderDrag && standaloneFeedback && hmbApplyFinishLookShotFeedback(container, nextState)) return;
     remount();
   };
   const cleanup = () => {
+    releaseFit?.();
     nativeHeader?.cleanup();
     disposed = true;
+    clearTimeout(releaseTimer);
+    sliderDrag = null;
     clearTransportSchedule();clearTimeout(transportTimer);transportQueue=[];transportFlight=null;
     cancelQueuedTab();
     publicationOwner += 1;
     pendingShot = null;
     clearListeners();
-    resizeObserver?.disconnect();
-    const ownerWindow=container.ownerDocument?.defaultView;
-    if(resizeFrame)ownerWindow?.cancelAnimationFrame?.(resizeFrame);
-    container.style?.removeProperty?.("max-height");
     container.removeAttribute?.("data-hmb-node-delete-protected");
     container.classList?.remove("nodrag");
     container.innerHTML = "";
@@ -1421,21 +1539,7 @@ function hmbNativeUiImplementation(container, props) {
   };
   container.__hmbFinishLookCleanup = cleanup;
   remount();
-  const ownerWindow=container.ownerDocument?.defaultView;
-  const NodeResizeObserver=ownerWindow?.ResizeObserver;
-  if(typeof NodeResizeObserver==="function"){
-    const node=hmbNodeRoot(container);
-    const fit=()=>{
-      resizeFrame=0;if(disposed || !node)return;
-      const nodeRect=node.getBoundingClientRect(),rect=container.getBoundingClientRect();
-      const scale=node.offsetHeight>0?nodeRect.height/node.offsetHeight:1;
-      const available=Math.max(120,Math.floor((nodeRect.bottom-rect.top)/Math.max(scale,0.01)-16));
-      const next=available+"px";
-      if(container.style.getPropertyValue("max-height")!==next)container.style.setProperty("max-height",next);
-    };
-    resizeObserver=new NodeResizeObserver(()=>{if(!resizeFrame)resizeFrame=ownerWindow.requestAnimationFrame(fit);});
-    resizeObserver.observe(container);if(node)resizeObserver.observe(node);
-  }
+  if (!disposed) releaseFit = hmbFitFinishLookHost(container, nativeHeader);
   return {
     cleanup: container.__hmbFinishLookCleanupProxy,
     update(nextProps) { container.__hmbFinishLookApplyProps?.(nextProps || {}); },
@@ -1533,7 +1637,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };
@@ -1943,5 +2054,14 @@ export function mountHmbPanel(container, options) {
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
 export default function HMBFinishLookLibraryWidget(container, props) {
+  // Stock owns the fixed height of its hidden ruler and footer handles.
+  // Only the live row should start a preview or claim the header portals.
+  const copy = container?.matches?.(".widget-container") && !container.closest?.("[data-stack-row]")
+    && container.closest?.('[data-parameter-name="HMB_FINISH_LOOK_UI_STATE"]')
+      ?.closest?.(".react-flow__node .absolute.pointer-events-none");
+  if (copy && ((copy.matches(".left-0.right-0") && copy.style.visibility === "hidden")
+      || copy.matches('.opacity-0[data-handle-param="HMB_FINISH_LOOK_UI_STATE"]'))) {
+    return { update() {}, cleanup() {} };
+  }
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }

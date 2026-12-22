@@ -2,12 +2,15 @@
 import assert from 'node:assert/strict';import crypto from 'node:crypto';import fs from 'node:fs';import path from 'node:path';import { nativeTestBrowserPath, nativeTestPlaywright } from './_hmb_native_editor_fixture.mjs';
 const root=path.resolve(import.meta.dirname,'../..');
 const {chromium}=nativeTestPlaywright();
-const source=fs.readFileSync(path.join(root,'widgets/HMBVideoPickerLibraryWidget_v032.js'),'utf8');
+const source=fs.readFileSync(path.join(process.env.HMB_PICKER_WIDGET_ROOT || root,'widgets/HMBVideoPickerLibraryWidget_v032.js'),'utf8');
 const receipt={scope:'Actual product file-input functions in isolated Chrome; native Electron OS picker not exercised',source_sha256:crypto.createHash('sha256').update(source).digest('hex'),network:0,paid:0,cases:[]};
 const browser=await chromium.launch({headless:true,executablePath:nativeTestBrowserPath()});
 try{
  const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.route('**/*',route=>{receipt.network++;return route.abort();});
- await page.setContent('<div id="mount"><input type="file" id="import-video-asset" hidden><button id="open">open</button></div>');
+ const input = source.match(/<input\b[^>]*id="import-video-asset"[^>]*>/)?.[0];
+ assert.ok(input);
+ await page.setContent(`<div id="mount">${input}<button id="open">open</button></div>`);
+ assert.equal(await page.locator('input').getAttribute('accept'),'.mp4,video/mp4');
  await page.evaluate(async code=>{
   window.widget=await import(`data:text/javascript;base64,${btoa(unescape(encodeURIComponent(code)))}`);
   window.a='00000000-0000-4000-8000-000000000001';window.b='00000000-0000-4000-8000-000000000002';window.fallback=a;window.results=[];
@@ -22,7 +25,9 @@ try{
  assert.equal(await page.evaluate(()=>mount.__hmbPendingImportWorkspaceUuid), '00000000-0000-4000-8000-000000000001');
  assert.equal(await page.evaluate(()=>widget.hmbOpenVideoPickerFileInput(mount,b)),false);
  await page.evaluate(()=>window.fallback=b);
- await chooser.setFiles({name:'owner-only.mp4',mimeType:'video/mp4',buffer:Buffer.from('synthetic ownership-only bytes')});
+ assert.equal(chooser.isMultiple(),true);
+ await chooser.setFiles(['one.mp4','two.mp4'].map(name=>({name,mimeType:'video/mp4',buffer:Buffer.from('synthetic ownership-only bytes')})));
+ assert.equal(await page.evaluate(()=>results.at(-1).files),2);
  assert.equal(await page.evaluate(()=>results.at(-1).target),'00000000-0000-4000-8000-000000000001');
  assert.equal(await page.evaluate(()=>listeners.size),0);
  receipt.cases.push('900ms native chooser retains A despite active B; second open blocked until change; no listener residue');

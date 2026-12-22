@@ -237,7 +237,7 @@ assert.doesNotMatch(
   "Structural panels are no longer animated during state synchronization.",
 );
 const bodyControlTransitions = Array.from(widgetSource.matchAll(
-  /([^{}\n]+)\{transition:border-color 80ms ease,color 80ms ease\}/g,
+  /([^{}\n]+)\{transition:border-color 50ms,color 50ms\}/g,
 ));
 assert.equal(bodyControlTransitions.length, 1, "The existing body controls retain one bounded color/border transition rule.");
 assert.equal(
@@ -245,7 +245,7 @@ assert.equal(
   ["button", "input", "select"].map((tag) =>
     `.hmbvp ${tag}:not([data-hmb-native-identity] *,[data-hmb-native-actions] *)`,
   ).join(","),
-  "Body controls retain their 80ms transitions while both native identity and action controls are explicitly excluded.",
+  "Body controls retain their 50ms transitions while both native identity and action controls are explicitly excluded.",
 );
 assert.doesNotMatch(widgetSource, /\.hmbvp \.outliner-row\{transition:/);
 assert.doesNotMatch(widgetSource, /transition:[^}\n]*background(?:-color)?/);

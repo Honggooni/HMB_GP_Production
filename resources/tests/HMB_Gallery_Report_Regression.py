@@ -11,7 +11,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from uuid import UUID
 
-ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve(strict=True)
+ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT") or os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT")
+            or Path(__file__).resolve().parents[2]).resolve(strict=True)
 sys.path.insert(0, str(ROOT))
 import HMBSeedanceGeneration as generation
 import _hmb_broker_transport as transport

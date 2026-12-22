@@ -763,6 +763,45 @@ try {
     };
   });
   receipt.immediateFinal = [];
+  for (const mode of ["only", "shot"]) {
+    await check(`${mode} switching to Seedance 2.6 retires pending 2.5 Finals and disables polling`, async () => {
+      const observed = await page.evaluate(async snapshot => {
+        const state = modernDraftFixtureState(snapshot);
+        const f = createFixture(state);
+        const retired = f.container.querySelector('[data-hmb-seedance-final-target="4k"]');
+        retired.click();
+        const preparing = inspectFinalTarget(f, "4k").text;
+        // Same Shot, new native model. Even a stale 2.5 receipt must not
+        // override the host's explicit Draft capability.
+        const next = {...state, draft: {...state.draft, supported: false, status_watch: true,
+          render_completed: true, run_locked: true, final_error: "old Final"}};
+        f.update(next);
+        retired.click();
+        const blocked = ["4k", "1080p"].map(quality => ({
+          accepted: widget.hmbSeedanceRequestDraftFinal(f.container, quality),
+          ...inspectFinalTarget(f, quality),
+        }));
+        const current = widget.hmbSeedanceShotState(f.props(next)).draft;
+        const active = widget.hmbSeedanceDraftState({...next.draft, busy: true,
+          cancel_available: true, active_job_id: state.draft.job_id});
+        const controls = view(f);
+        await flushFrames(); await flushFrames();
+        f.update(state);
+        return { preparing, blocked, current, active, controls, restored: inspectFinalTarget(f, "4k"),
+          commands: f.commands, authored: f.authored };
+      }, modernDraft({mode, additions: {supported: true}}));
+      assert.equal(observed.preparing, "준비 중…");
+      assert.ok(observed.blocked.every(item => !item.accepted && item.hidden && item.disabled));
+      assert.ok(observed.controls.hidden && observed.controls.qualityHidden && !observed.controls.error);
+      const { current, active } = observed;
+      assert.ok(!current.supported && !current.visible && !current.preview_available && !current.final_available);
+      assert.ok(!current.job_id && !current.status_watch && current.render_completed && current.run_locked);
+      assert.ok(active.busy && active.cancel_available && active.active_job_id);
+      assert.ok(!observed.restored.disabled && !observed.restored.hidden);
+      assert.deepEqual(observed.commands, []);
+      assert.deepEqual(observed.authored, []);
+    });
+  }
   await check("the same Draft keeps both enabled controls through Broker status refreshes", async () => {
     const stable = await page.evaluate(phases => {
       const fixture = createFixture(modernDraftFixtureState({ shot: 1, mode: "shot", phase: "available", revision: 1 }));
@@ -932,7 +971,7 @@ try {
       const doc = new EventTarget();
       doc.hidden = true;
       doc.defaultView = {IntersectionObserver: class {
-        constructor(callback) { show = isIntersecting => callback([{target: anchor, isIntersecting}]); }
+        constructor(callback) { show = (...states) => callback(states.map(isIntersecting => ({target: anchor, isIntersecting}))); }
         observe() {}
         disconnect() { disconnected = true; }
       }};
@@ -983,11 +1022,44 @@ try {
         const offscreen = clock.size;
         show(true);
         const revisited = tick();
+        const restarted = tick();
+        const afterRestart = tick();
+        const waits = [];
+        for (let i = 0; i < 10; i++) {
+          show(false);
+          elapsed += 1000;
+          show(true);
+          waits.push([clock.size, [...clock.values()][0][1]]);
+        }
+        const remainingDelay = tick();
+        show(true, false);
+        const hiddenBatch = clock.size;
+        elapsed += 30_000;
+        show(false, true);
+        const longExit = tick();
+        doc.hidden = true;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        show(false);
+        doc.hidden = false;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        const hiddenTabReturn = clock.size;
+        show(true);
+        const tabReturn = tick();
+        const other = {...base, draft: {...base.draft, job_id: "job-" + "3".padStart(32, "0")}};
+        watch.update(other);
+        const newScope = tick();
+        watch.update({...other, draft: {...other.draft, busy: true}});
+        const busy = clock.size;
+        watch.update(other);
+        const resumed = tick();
         watch.update({...base, draft: {...base.draft, status_watch: false, final_state: "completed"}});
         const completed = clock.size;
         watch.update(base);
         watch.cleanup();
+        doc.dispatchEvent(new Event("visibilitychange"));
         return {initial, backoff, changed, revisited, offscreen, whileHidden, completed, disconnected,
+          restarted, afterRestart, waits, remainingDelay, hiddenBatch, longExit, hiddenTabReturn,
+          tabReturn, newScope, busy, resumed,
           idleLayoutReads, echoLayoutReads, reschedules,
           remaining: clock.size, commands: f.commands.map(c => [c.action, c.expected_draft_job_id])};
       } finally {
@@ -1003,11 +1075,23 @@ try {
     assert.deepEqual(result.backoff, [30_000, 60_000, 120_000, 180_000, 180_000]);
     assert.equal(result.changed, 30_000);
     assert.equal(result.offscreen, 0);
-    assert.equal(result.revisited, 0);
+    assert.equal(result.revisited, 30_000);
+    assert.equal(result.restarted, 30_000);
+    assert.equal(result.afterRestart, 60_000);
+    assert.deepEqual(result.waits, Array.from({length:10}, (_, i) => [1, 29_000 - i * 1000]));
+    assert.equal(result.remainingDelay, 20_000);
+    assert.equal(result.hiddenBatch, 0);
+    assert.equal(result.longExit, 0);
+    assert.equal(result.hiddenTabReturn, 0);
+    assert.equal(result.tabReturn, 0);
+    assert.equal(result.newScope, 0);
+    assert.equal(result.busy, 0);
+    assert.equal(result.resumed, 0);
     assert.equal(result.completed, 0);
     assert.equal(result.remaining, 0);
     assert.equal(result.disconnected, true);
-    assert.deepEqual(result.commands, Array.from({length: 8}, () => ["refresh_draft_final_status", "job-" + "2".padStart(32, "0")]));
+    assert.deepEqual(result.commands, Array.from({length: 15}, (_, i) =>
+      ["refresh_draft_final_status", "job-" + (i < 13 ? "2" : "3").padStart(32, "0")]));
   });
   assert.deepEqual(errors, []); assert.equal(receipt.external_requests, 0);
   receipt.passed = true;

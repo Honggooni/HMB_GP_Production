@@ -484,7 +484,7 @@ assert.match(
 );
 assert.match(
   source,
-  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false, \{coldShotVisit = false\} = \{\}\) => \{[\s\S]*?const compositionWasActive = Boolean\([\s\S]*?if \(!dashboardMounted \|\| !hmbPatchPromptDashboard\(container, render\(state, false, colorMarkup\), replaceEditor\)\) \{\s*hmbReplacePromptDashboardMarkup\(container, hmbPromptFullDashboardMarkup\(state, colorMarkup\)\);\s*\}[\s\S]*?if \(\s*compositionWasActive\s*&& \(!activeText \|\| !container.contains\?\.\(activeText\)\)\s*\) hmbReleasePromptCompositionLatch\(container\);/,
+  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false, \{coldShotVisit = false, capturedUiFor = null\} = \{\}\) => \{[\s\S]*?const compositionWasActive = Boolean\([\s\S]*?if \(!dashboardMounted \|\| !hmbPatchPromptDashboard\(container, render\(state, false, colorMarkup\), replaceEditor\)\) \{\s*hmbReplacePromptDashboardMarkup\(container, hmbPromptFullDashboardMarkup\(state, colorMarkup\)\);\s*\}[\s\S]*?if \(\s*compositionWasActive\s*&& \(!activeText \|\| !container.contains\?\.\(activeText\)\)\s*\) hmbReleasePromptCompositionLatch\(container\);/,
   "A remount must patch first and release composition only when the composing control was replaced.",
 );
 assert.match(

@@ -119,7 +119,7 @@ const availability = picker.pickerButtonAvailability(whileRunning);
 assert.equal(availability.operationBusy, true);
 assert.equal(availability.readEnabled, false);
 assert.equal(availability.playblastEnabled, false);
-assert.match(picker.hmbPickerGenerateCaption(whileRunning), /Processing.*→ Shot 1/);
+assert.match(picker.hmbPickerGenerateCaption(whileRunning), /처리 중.*→ Shot 1/);
 assert.equal(picker.hmbPickerCommandPayload(whileRunning, { picker_shot_uuid: shotA }).picker_shot_uuid, shotA);
 assert.equal(picker.hmbPickerCommandPayload(whileRunning, {}).picker_shot_uuid, shotB);
 for (const mode of ["compact", "expanded"]) {

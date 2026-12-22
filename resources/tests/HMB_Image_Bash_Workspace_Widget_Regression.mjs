@@ -356,8 +356,9 @@ try{
  assert.deepEqual(await page.evaluate(()=>document.getElementById('widget').__hmbImageAssetLatestState.image_bash_workspace_request),{});
  assert.deepEqual(await page.evaluate(()=>window.host.image_bash_workspace),workspaceBeforePages);checks+=3;
  await page.evaluate(command=>{window.host.image_bash_workspace_request=command;window.controller.update(window.props());},staleSaved.image_bash_workspace_request);
- await page.locator('[data-language-toggle]').click();await page.locator('[data-language-toggle]').click();
- assert.equal(await page.evaluate(()=>window.createRequests.length),1,'A stale command arriving in a later props update cannot replay during an unrelated language change');
+ assert.equal(await page.locator('[data-language-toggle]').count(),0);
+ await page.locator('[data-asset-view-toggle]').click();await page.locator('[data-asset-view-toggle]').click();
+ assert.equal(await page.evaluate(()=>window.createRequests.length),1,'A stale command arriving in a later props update cannot replay during an unrelated view change');
  assert.deepEqual(await page.evaluate(()=>document.getElementById('widget').__hmbImageAssetLatestState.image_bash_workspace_request),{});checks+=2;
  await assertBrowserShots('Discarding stale creation commands preserves every existing shot and media receipt');
  // A synchronous canonical echo must also preserve the workspace and clear

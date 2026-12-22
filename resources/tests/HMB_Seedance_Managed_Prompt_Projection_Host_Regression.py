@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 from unittest import mock
@@ -262,7 +263,8 @@ async def exercise(engine, _phase, out):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/agent-selection-responsiveness-20261020/managed-prompt-sdk")
+    parser.add_argument("--out", type=Path, default=Path(os.environ["HMB_RUN_TEMP"]) / "managed-prompt-sdk"
+                        if os.environ.get("HMB_RUN_TEMP") else ROOT / "reports/agent-selection-responsiveness-20261020/managed-prompt-sdk")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     harness.PRODUCTS = ("HMBSeedanceGeneration.py", "HMBAgentLibrary.py")

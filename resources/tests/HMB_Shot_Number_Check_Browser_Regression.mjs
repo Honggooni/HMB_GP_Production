@@ -101,7 +101,14 @@ try {
         assert.equal(checked.length, 0, "duplicate completion badge beside the shot selector");
         const selector = page.locator(name === "Generator" ? ".hmb-seedance-shot__select" : "[data-shot-selector]");
         assert.ok(await selector.isVisible());
-        assert.match(await selector.locator("option:checked").innerText(), /^01\s*·\s*Check shot$/);
+        if (name === "Color LUT") {
+          assert.deepEqual(await selector.locator("option").allTextContents(), ["Binding", "Only"]);
+          assert.equal(await selector.locator("option:checked").innerText(), "Binding");
+          assert.equal(await page.locator(".hmb-color-lut").getAttribute("data-shot-number"), "1");
+          assert.equal(await page.locator(".hmb-color-lut [data-source]").first().textContent(), "Check shot");
+        } else {
+          assert.match(await selector.locator("option:checked").innerText(), /^01\s*·\s*Check shot$/);
+        }
         assert.match(await selector.getAttribute("title"), name === "Generator" ? /^렌더 완료$/ : /^(웹 게시 완료|Published to web)$/);
         if (evidenceDir) captures.push({name, bytes:await selector.screenshot()});
         console.log("PASS "+name+" single shot selector with completion description");

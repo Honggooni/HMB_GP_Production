@@ -16,6 +16,12 @@ function hmbWaitForBasket(workflow, timeoutMs = 30000) {
   });
 }
 
+// A stable ref runs once at handoff, before the stock focus trap selects
+// the first button (Close). Do not steal focus on workflow list updates.
+function hmbFocusWorkflowTitle(title) {
+  title?.focus({preventScroll:true});
+}
+
 function hmbMartStartup({onDismiss, onEnter}) {
   const host = Y.useRef(null), latest = Y.useRef(null);
   latest.current = {onDismiss, onEnter};
@@ -37,9 +43,11 @@ function hmbUseMartStartup(openWorkflows, connection, workflowsOpen, workflow, c
     phase.current = "visible";
     setVisible(true);
   }, []);
-  Y.useEffect(() => {
-    if (connection === "connected" && workflowsOpen && !workflow) show();
-  }, [connection, workflowsOpen, workflow, show]);
+  // Decide the first owner before the stock Workflows dialog can take focus.
+  const opening = connection === "connected" && workflowsOpen && !workflow && phase.current === "fresh";
+  Y.useLayoutEffect(() => {
+    if (opening) show();
+  }, [opening, show]);
   const complete = Y.useCallback(() => {
     phase.current = "done";
     createdWorkflow.current = null;
@@ -81,7 +89,7 @@ function hmbUseMartStartup(openWorkflows, connection, workflowsOpen, workflow, c
     phase.current = "fresh";
     show();
   };
-  return {visible, entering, awaitingWorkflow: createdWorkflow.current === workflow && Boolean(workflow), show, dismiss, enter, reopen};
+  return {visible:visible || opening, entering, awaitingWorkflow: createdWorkflow.current === workflow && Boolean(workflow), show, dismiss, enter, reopen};
 }
 
 let hmbNativeStudioFlowEpoch = 0;
@@ -201,7 +209,7 @@ function hmb130DeleteSummary(nodes, impact, simple, add) {
 
 const hmb130NodeTypes = new Set([
   "HMBAgentLibrary", "HMBAnalysisAgent", "HMBColorLUTLibrary", "HMBFinishLookLibrary",
-  "HMBImageAssetLibrary", "HMBImageBash", "HMBImageGeneration", "HMBPromptLibrary",
+  "HMBImageAssetLibrary", "HMBImageBash", "HMBImageGeneration", "HMBImageLoader", "HMBPromptLibrary",
   "HMBSeedanceGeneration", "HMBSoundLibrary", "HMBVideoPickerLibrary",
 ]);
 

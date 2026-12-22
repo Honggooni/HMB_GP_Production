@@ -1,0 +1,475 @@
+// Run through tools/run_hmb_task.py. Playwright intercepts every request.
+// The fixture decodes real local media but never invokes the host or uploads.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { nativeTestPlaywright, nativeTestBrowserPath } from "./_hmb_native_editor_fixture.mjs";
+
+const library = process.env.HMB_TEST_LIBRARY || process.env.HMB_TEST_LIBRARY_ROOT || fileURLToPath(new URL("../../", import.meta.url));
+const widget = fs.readFileSync(path.join(library, "widgets/HMBColorLUTLibraryWidget.js"), "utf8");
+assert.ok(process.env.HMB_RUN_TEMP, "Run via python -B tools/run_hmb_task.py node resources/tests/HMB_Color_LUT_Cut_Editor_Regression.mjs");
+const temp = fs.mkdtempSync(path.join(process.env.HMB_RUN_TEMP, "cut-editor-"));
+const ffmpeg = process.env.HMB_COLOR_LUT_TEST_FFMPEG || (fs.existsSync("C:/ffmpeg/bin/ffmpeg.exe") ? "C:/ffmpeg/bin/ffmpeg.exe" : "ffmpeg");
+const files = ["tone", "silent"].map((name, i) => {
+  const target = path.join(temp, name + ".mp4");
+  execFileSync(ffmpeg, ["-nostdin", "-n", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=24:duration=2",
+    ...(i ? ["-an"] : ["-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac"]),
+    "-c:v", "libx264", "-movflags", "+faststart", target], {timeout: 30000});
+  return fs.readFileSync(target);
+});
+const browser = await nativeTestPlaywright().chromium.launch({
+  headless: true, executablePath: nativeTestBrowserPath(), args: ["--mute-audio", "--disable-background-networking", "--enable-unsafe-swiftshader"]
+});
+try {
+  const page = await browser.newPage({viewport:{width:1480, height:1180}, colorScheme:"dark"});
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.stack));
+  page.setDefaultTimeout(9000);
+  const origin = "http://127.0.0.1:39877";
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === "/") return route.fulfill({contentType:"text/html", body:'<!DOCTYPE html><meta charset="utf-8"><div id="holder" style="width:1320px;height:990px"></div>'});
+    if (url.pathname === "/widget.js") return route.fulfill({contentType:"text/javascript", body:widget});
+    if (!/^\/external\/[0-7]\.mp4$/.test(url.pathname)) return route.abort();
+    const data = files[url.pathname.endsWith("1.mp4") ? 1 : 0];
+    const headers = {"Accept-Ranges":"bytes", "Content-Length":String(data.length)};
+    const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || "");
+    if (!range) return route.fulfill({headers, contentType:"video/mp4", body:data});
+    const start = Number(range[1]), end = range[2] ? Math.min(data.length, Number(range[2])+1) : data.length;
+    headers["Content-Range"] = "bytes " + start + "-" + (end-1) + "/" + data.length;
+    headers["Content-Length"] = String(end - start);
+    return route.fulfill({status:206, headers, contentType:"video/mp4", body:data.subarray(start, end)});
+  });
+  await page.goto(origin);
+  await page.evaluate(async () => {
+    const m = await import("/widget.js");
+    const gallery = Array.from({length:8}, (_,i) => ({
+      id:"clip"+i, path:"C:/test/"+i+".mp4", url:location.origin+"/external/"+i+".mp4",
+      name:"e202s00"+i+"c001__.mp4", fps:24, duration:2, frames:48, model:"Seedance"
+    }));
+    window.last = m.hmbColorLUTState({
+      gallery, timeline:gallery.slice(0,4).map((g,i) => ({id:g.id, b:2, e:20, mute:false,
+        g:i ? {} : {precision_version:2,enabled:true,exposure:.5}})), source:gallery[0]
+    });
+    window.echo = patch => {
+      window.last = {...window.last, ...patch};
+      window.ctrl.update({...window.opts, value:window.last});
+    };
+    window.commands = [];
+    window.opts = {value:window.last, onChange:window.echo, onCommand:req => window.commands.push(JSON.parse(req))};
+    window.ctrl = m.default(document.getElementById("holder"), window.opts);
+    // Observe only the cut monitor, without allocating a context before
+    // decode or changing how gallery and waveform canvases are drawn.
+    window.previewModes = [];
+    const screen = document.querySelector('canvas[aria-label="편집 영상"]');
+    const get = screen.getContext;
+    screen.getContext = function(type, ...args) {
+      const ctx = get.call(this, type, ...args);
+      if (!ctx) return ctx;
+      delete screen.getContext;
+      if (type === "webgl2") {
+        const draw = ctx.drawArrays.bind(ctx);
+        ctx.drawArrays = (...args) => {
+          const program = ctx.getParameter(ctx.CURRENT_PROGRAM);
+          window.previewModes.push(ctx.getUniform(program, ctx.getUniformLocation(program, "compareMode")));
+          return draw(...args);
+        };
+        window.releaseCapture = () => { delete ctx.drawArrays; };
+      } else {
+        const draw = ctx.drawImage.bind(ctx), put = ctx.putImageData.bind(ctx);
+        ctx.drawImage = (...args) => { window.previewModes.push(0); return draw(...args); };
+        ctx.putImageData = (...args) => { window.previewModes[window.previewModes.length-1]=1; return put(...args); };
+        window.releaseCapture = () => { delete ctx.drawImage; delete ctx.putImageData; };
+      }
+      return ctx;
+    };
+  });
+
+  const el = selector => page.locator(selector);
+  const timeline = () => page.evaluate(() => window.last.timeline);
+  const count = () => el(".ct-item").count();
+  const undo = () => page.keyboard.press("Control+z");
+  assert.equal(await el(".ct-source").count(), 8);
+  const labels = await el(".ct-source").evaluateAll(buttons => buttons.map(button => ({
+    name:window.last.gallery.find(source => source.id===button.dataset.source)?.name,
+    title:button.title, label:button.getAttribute("aria-label"),
+    caption:[...button.childNodes].filter(child => child.nodeName!=="CANVAS")
+      .map(child => child.textContent).join("").trim(),
+    images:button.querySelectorAll("canvas").length,
+  })));
+  for (const source of labels) {
+    assert.ok(source.name && source.title.includes(source.name) && source.label?.includes(source.name),
+      "Expected a full source name in the tooltip and accessible label: " + JSON.stringify(source));
+    assert.equal(source.caption, "", "Each thumbnail has no visible caption column");
+    assert.equal(source.images, 1);
+  }
+  assert.equal(await count(), 4);
+  await page.waitForFunction(() => [...document.querySelectorAll(".ct-source canvas")].every(canvas =>
+    canvas.getContext("2d").getImageData(0,0,canvas.width,canvas.height).data.some(x => x > 0)));
+  await page.waitForFunction(() => window.previewModes.includes(1));
+  // Poster canvases also carry data-frame cache keys. The frame readout
+  // belongs to the original player's transport, never the first thumbnail.
+  assert.match(await el(".cl-transport [data-frame]").textContent(), /48.*24 FPS/);
+  assert.ok(await el(".ct-source canvas").evaluateAll(canvases => canvases.every(c => !c.textContent.trim())));
+  const startup = await page.evaluate(async () => {
+    const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const host = document.querySelector("#holder");
+    async function move(visible) {
+      await new Promise((resolve, reject) => {
+        const observer = new IntersectionObserver(entries => {
+          if (entries.at(-1).isIntersecting === visible) { clearTimeout(timer); observer.disconnect(); resolve(); }
+        });
+        const timer = setTimeout(() => { observer.disconnect(); reject(new Error("Viewport transition timed out")); }, 5000);
+        host.style.transform = visible ? "" : "translateX(-300vw)";
+        observer.observe(host);
+      });
+      await next(); await next();
+    }
+    const first = window.previewModes.splice(0);
+    for (let i=0; i<8; i++) {
+      window.echo({revision:window.last.revision+1});
+      await next();
+    }
+    const echoes = window.previewModes.splice(0);
+    await move(false);
+    document.querySelector("[data-view=original]").click();
+    await next(); await next();
+    const hidden = window.previewModes.splice(0);
+    await move(true);
+    const shown = window.previewModes.splice(0);
+    window.releaseCapture();
+    document.querySelector("[data-view=compare]").click();
+    return {first, echoes, hidden, shown};
+  });
+  assert.ok(startup.first.length && startup.first.every(mode => mode === 1), "Graded cuts must open without a raw frame");
+  assert.deepEqual(startup.echoes, [], "Revision-only changes must not redraw an unchanged cut");
+  assert.deepEqual(startup.hidden, [], "No video texture uploads while outside the viewport");
+  assert.deepEqual(startup.shown, [0], "The selected view is restored once on return");
+  const localControls = await page.evaluate(async () => {
+    const q = s => document.querySelector(s);
+    const upload = q("[data-cut-tab=upload]"), original = q("[data-view=original]");
+    const cuts = [...document.querySelectorAll(".ct-item")];
+    const options = {attributes:true, childList:true, characterData:true, subtree:true};
+    const noise = [], observer = new MutationObserver(rows => noise.push(...rows));
+    for (const selector of ["[data-shot-selector]", "[data-source]", "[data-codec]", "[data-upload-reason]", "[data-cut-scope]", "[data-result]"]) {
+      observer.observe(q(selector), options);
+    }
+    upload.click();
+    original.click();
+    const shown = () => upload.getAttribute("aria-pressed") === "true" &&
+      original.getAttribute("aria-pressed") === "true" && !q("[data-action=export]").hidden &&
+      q(".cl-output").getAttribute("aria-hidden") === "false" && q(".cl-seam").hidden;
+    const immediate = shown();
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const retained = shown();
+    const repeat = new MutationObserver(() => {});
+    repeat.observe(q(".hmb-color-lut"), options);
+    for (let i=0; i<20; i++) { upload.click(); original.click(); }
+    const repeatedWrites = repeat.takeRecords().length;
+    repeat.disconnect();
+    q("[data-cut-tab=color]").click();
+    q("[data-view=compare]").click();
+    noise.push(...observer.takeRecords());
+    observer.disconnect();
+    return {immediate, retained, repeatedWrites, unrelatedWrites:noise.length,
+      sameCuts:cuts.every((cut,i) => document.querySelectorAll(".ct-item")[i] === cut),
+      restored:q("[data-action=export]").hidden && !q(".cl-seam").hidden};
+  });
+  assert.deepEqual(localControls, {immediate:true, retained:true, repeatedWrites:0,
+    unrelatedWrites:0, sameCuts:true, restored:true});
+  const fit = () => el(".hmb-color-lut").evaluate(async root => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const gallery=root.querySelector(".ct-gallery"), scroll=root.querySelector(".ct-scroll");
+    const strip = gallery.getBoundingClientRect();
+    const sources = [...root.querySelectorAll(".ct-source")];
+    const boxes = sources.map(b => b.getBoundingClientRect());
+    const full = boxes.filter(b => b.width > 0 && b.height > 0 && b.left >= strip.left-1 && b.right <= strip.right+1
+      && b.top >= strip.top-1 && b.bottom <= strip.bottom+1);
+    const thumbs = sources.every((b,i) => {
+      const canvas = b.querySelector("canvas").getBoundingClientRect(), box = boxes[i];
+      return canvas.width > box.width*.7 && canvas.height > 0 && canvas.left >= box.left-1 &&
+        canvas.right <= box.right+1 && canvas.top >= box.top-1 && canvas.bottom <= box.bottom+1;
+    });
+    const load=root.querySelector(".ct-load"), text=document.createRange();
+    text.selectNodeContents(load.lastChild);
+    const bounds = selector => root.querySelector(selector).getBoundingClientRect();
+    const screen=bounds(".cl-screen"), preview=bounds(".cl-preview"), uploader=bounds(".cl-side");
+    const scrub=bounds(".ct-scrub");
+    return {visible:full.length, first:boxes.indexOf(full[0]), gap:scroll.getBoundingClientRect().top-strip.bottom,
+      thumbs, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
+      range:scroll.valueAsNumber, rangeMax:Number(scroll.max), step:Number(scroll.step),
+      previewShare:preview.width/(preview.width+uploader.width), sideBySide:preview.right<=uploader.left+1,
+      overlay:!!root.querySelector(".cl-screen .ct-scrub") && !bounds("[data-seek]").width
+        && scrub.width>=screen.width*.75 && scrub.height>0
+        && scrub.left>=screen.left-1 && scrub.right<=screen.right+1 && scrub.bottom<=screen.bottom+1
+        && scrub.top>=screen.top && screen.bottom-scrub.bottom<=24,
+      loadHeight:load.offsetHeight, loadLines:text.getClientRects().length, fits:load.scrollWidth<=load.clientWidth,
+      overflow:root.scrollHeight-root.clientHeight, ratio:screen.width/screen.height};
+  });
+  for (const width of [1120, 940, 720, 580, 390, 1120]) {
+    await el("#holder").evaluate((r,w) => r.style.width=w+"px", width);
+    const info = await fit();
+    assert.equal(info.visible, 7, "Seven uncropped gallery buttons for width " + width);
+    assert.equal(info.first, 0);
+    assert.ok(info.thumbs, "Thumbnails fill their own cards at width " + width);
+    assert.ok(info.overlay, "Timeline scrubber stays inside the preview at width " + width);
+    assert.ok(info.gap > 0, "The scrollbar has its own row");
+    assert.ok(Math.abs(info.loadHeight-info.stripHeight)<=1, "The load button follows gallery height");
+    assert.equal(info.loadLines, 1, "The entire load label must fit on one line");
+    assert.ok(info.fits, "The load label must not be cropped");
+  }
+  const sizes = [[1120,770],[1120,800],[1190,810],[1330,900],[1450,970],[1120,900],[1440,1150],[1320,990]];
+  const clipped = [];
+  for (const [width,height] of sizes) {
+    await el("#holder").evaluate((r,[w,h]) => { r.style.width=w+"px"; r.style.height=h+"px"; }, [width,height]);
+    const info = await fit();
+    assert.equal(info.visible, 7);
+    assert.ok(info.overlay, "Playback scrubber overlays the bottom of the cut screen");
+    assert.ok(Math.abs(info.ratio-16/9)<0.01, "Cut screen must retain the media aspect ratio");
+    if (info.overflow) clipped.push({width,height,overflow:info.overflow,split:info.previewShare});
+  }
+  await el("[data-cut-tab=upload]").click();
+  const layout = await fit();
+  assert.ok(layout.sideBySide && Math.abs(layout.previewShare-.7)<.025,
+    "The default preview/uploader split should be about 70/30, got " + layout.previewShare);
+  await el("[data-cut-tab=color]").click();
+  const scroll = el(".ct-scroll");
+  assert.ok(await scroll.isVisible() && layout.max > 24);
+  assert.equal(layout.step, 1);
+  assert.equal(layout.rangeMax, layout.max, "Scroll range follows the actual pixel overflow");
+  await scroll.press("ArrowRight");
+  assert.equal((await fit()).offset, 1, "One keyboard step scrolls one pixel");
+  await el(".ct-gallery").hover();
+  await page.mouse.wheel(0, 13);
+  await page.waitForFunction(() => document.querySelector(".ct-gallery").scrollLeft > 1);
+  // Wait past the former 140 ms card snap. A small wheel delta must keep its
+  // intermediate offset and the range thumb must track that position.
+  await page.waitForTimeout(220);
+  const partial = await fit();
+  assert.ok(Math.abs(partial.offset-14)<=1 && partial.offset < partial.max, JSON.stringify(partial));
+  assert.equal(partial.range, partial.offset);
+  await scroll.press("Home");
+  const track = await scroll.boundingBox();
+  const thumbFraction = await el(".ct-gallery").evaluate(strip => strip.clientWidth/strip.scrollWidth);
+  const startX = track.x+track.width*thumbFraction/2, startY=track.y+track.height/2;
+  await page.mouse.move(startX,startY);
+  await page.mouse.down();
+  await page.mouse.move(startX+Math.round(layout.max*.25),startY,{steps:8});
+  const dragged = await fit();
+  await page.mouse.up();
+  assert.ok(dragged.offset>1 && dragged.offset<dragged.max-1,
+    "Drag moves part of a thumbnail: " + JSON.stringify({track,thumbFraction,dragged}));
+  await page.waitForTimeout(250);
+  const released = await fit();
+  assert.equal(released.offset, dragged.offset, "Releasing the thumb must not snap to a complete card");
+  assert.equal(released.range, released.offset);
+  await scroll.press("End");
+  const end = await fit();
+  assert.equal(end.offset, end.max);
+  assert.equal(end.first, 1);
+  assert.equal(end.visible, 7);
+  await scroll.press("Home");
+  assert.equal((await fit()).offset, 0);
+  const scrub = el(".cl-screen .ct-scrub");
+  const slider = await scrub.boundingBox();
+  await scrub.click({position:{x:Math.floor(slider.width*.63),y:Math.floor(slider.height/2)}});
+  await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s002c001"));
+  await scrub.press("End");
+  await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s003c001"));
+  await scrub.press("Home");
+  await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s000c001"));
+  await page.waitForFunction(() => document.querySelector(".ct-wave")?.getAttribute("aria-label") === "오디오 파형");
+  assert.match(await el(".ct-wave").nth(1).getAttribute("aria-label"), /없음/);
+
+  // Canvas zoom must not affect edit distances or cause a jump on pointerup.
+  await el("#holder").evaluate(r => {r.style.transformOrigin="top left"; r.style.transform="scale(0.72)";});
+  async function trim(selector, dx) {
+    const box = await el(selector).nth(1).boundingBox();
+    const x = box.x + box.width/2, y = box.y + box.height/2;
+    const following = async () => (await el(".ct-item").nth(2).boundingBox()).x;
+    const before = await following();
+    await page.mouse.move(x,y);
+    await page.mouse.down();
+    await page.mouse.move(x+dx, y, {steps:5});
+    const during = await following();
+    await page.mouse.up();
+    assert.equal(during, await following());
+    assert.equal(Math.sign(during-before), Math.sign(dx)*(selector === ".ct-in" ? -1 : 1));
+  }
+  const initial = await timeline();
+  await trim(".ct-in", 5);
+  await trim(".ct-out", -5);
+  await trim(".ct-in", -5);
+  await trim(".ct-out", 5);
+  assert.deepEqual(await timeline(), initial);
+  await el(".ct-delete").nth(1).click();
+  assert.equal(await count(), 3);
+  await undo();
+  assert.deepEqual(await timeline(), initial);
+  await el(".ct-clip").nth(0).dragTo(el(".ct-item").nth(2));
+  assert.deepEqual((await timeline()).map(c=>c.id), ["clip1","clip2","clip0","clip3"]);
+  await undo();
+  assert.deepEqual(await timeline(), initial);
+
+  // Add the same source repeatedly. The new cuts must own distinct trim, grade and sound.
+  await el(".ct-clip").nth(1).click();
+  await el(".ct-source").nth(2).dblclick();
+  assert.equal(await count(), 5);
+  await undo();
+  assert.equal(await count(), 4);
+  await el(".ct-source").nth(2).dblclick();
+  await el(".ct-source").nth(2).dragTo(el(".ct-item").nth(1));
+  assert.equal(await count(), 6);
+  await el("[data-cut-mute]").click();
+  await el("[data-adjust=contrast]").press("ArrowRight");
+  await page.waitForFunction(() => window.last.timeline[2].g.contrast !== window.last.timeline[3].g.contrast);
+  const edits = await timeline();
+  assert.ok(edits[2].mute && !edits[3].mute);
+  assert.deepEqual(edits.slice(2,5).map(c => [c.id,c.b,c.e]), [["clip2",1,48],["clip2",1,48],["clip2",2,20]]);
+  await el("[data-cut-copy]").click();
+  assert.ok((await timeline()).every(c => c.g.contrast === edits[2].g.contrast));
+  await undo();
+  assert.deepEqual(await timeline(), edits);
+  await el(".ct-delete").nth(2).click();
+  assert.equal(await count(), 5);
+
+  await el(".ct-clip").first().click();
+  // Advancing within the same clip moves the playhead without re-announcing
+  // the same mute state or invalidating the rest of the transport on each frame.
+  const stepped = await page.evaluate(() => {
+    const q = selector => document.querySelector(selector);
+    const position = q(".ct-position"), next = q("[data-cut-next]");
+    const before = position.textContent;
+    next.click();
+    const first = position.textContent;
+    const observer = new MutationObserver(() => {});
+    observer.observe(q("[data-cut-transport]"), {subtree:true, attributes:true, attributeFilter:["aria-pressed","disabled"]});
+    next.click();
+    const second = position.textContent;
+    const writes = observer.takeRecords().length;
+    observer.disconnect();
+    q("[data-cut-prev]").click();
+    q("[data-cut-prev]").click();
+    return {moved:before!==first && first!==second, restored:before===position.textContent, writes};
+  });
+  assert.deepEqual(stepped, {moved:true, restored:true, writes:0});
+  const focusVideo = async () => {
+    await el(".cl-screen").click({position:{x:64,y:72}});
+    assert.equal(await el(".cl-screen:focus").count(),1);
+  };
+  const frameNumber = async () => Number((await el(".ct-position").textContent()).match(/F(\d+)$/)[1]);
+  const isPlaying = async () => await el("[data-hmb-cut-playing]").count() === 1;
+  const beforeKeys = await timeline();
+  await page.evaluate(() => {
+    window.leakedKeys = [];
+    window.addEventListener("keydown", e => {
+      if (e.target.matches(".cl-screen")) window.leakedKeys.push(e.key);
+    });
+  });
+  await focusVideo();
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await frameNumber(),2);
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await frameNumber(),3);
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await frameNumber(),2);
+  await page.keyboard.down("Space");
+  await page.keyboard.down("Space");
+  await page.keyboard.up("Space");
+  assert.ok(await isPlaying());
+  await page.waitForFunction(() => !document.querySelector(".ct-position").textContent.endsWith("F2"));
+  await page.keyboard.press("Space");
+  assert.ok(!await isPlaying());
+  assert.deepEqual(await page.evaluate(() => window.leakedKeys), []);
+  await el(".ct-clip").nth(1).click();
+  await focusVideo();
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await frameNumber(),20);
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await frameNumber(),beforeKeys[1].b);
+  await page.keyboard.press("Space");
+  await page.keyboard.press("ArrowRight");
+  assert.ok(!await isPlaying());
+  await el(".ct-source").nth(6).click();
+  await focusVideo();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await frameNumber(),2);
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() => !document.querySelector(".ct-position").textContent.endsWith("F2"));
+  await page.keyboard.press("Space");
+  assert.match(await el(".ct-playing").textContent(), /e202s006c001/);
+  assert.deepEqual(await timeline(),beforeKeys);
+  const parked = await frameNumber();
+  await el("[data-view=compare]").click();
+  await el("[data-wipe-handle]").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await frameNumber(),parked);
+  await el("[data-view=original]").click();
+  await page.keyboard.press("Space");
+  assert.ok(!await isPlaying());
+  await el(".ct-clip").first().click();
+  await el("[data-cut-play]").click();
+  await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s001c001"));
+  await el("[data-cut-play]").click();
+  await el("[data-view=boundary]").click();
+  await el(".ct-half").nth(1).waitFor({state:"visible"});
+  assert.equal(await el(".ct-half").count(), 2);
+  await el("[data-view=graded]").click();
+  await el(".ct-clip").first().click();
+  await el("[data-cut-next]").click();
+  await el("[data-cut-split]").click();
+  const split = await timeline();
+  assert.equal(split.length, 6);
+  assert.deepEqual(split.slice(0,2).map(c => [c.id,c.b,c.e]), [["clip0",2,2],["clip0",3,20]]);
+
+  await page.evaluate(() => window.echo({status:{phase:"working"}, revision:window.last.revision+1}));
+  assert.ok(await el(".ct-delete").first().isDisabled());
+  assert.ok(await el(".ct-load").isDisabled());
+  await page.evaluate(() => window.echo({status:{phase:"idle"}, gallery:window.last.gallery.slice(0,7), revision:window.last.revision+1}));
+  const exact = await fit();
+  assert.equal(exact.visible, 7);
+  assert.ok(exact.max <= 1, "All seven sources fit without hidden scrollable content");
+  assert.equal(await scroll.isVisible(), false, "Seven sources need no scrollbar");
+  await page.evaluate(() => window.echo({gallery:window.last.gallery.slice(0,5), revision:window.last.revision+1}));
+  assert.equal(await el(".ct-scroll").isVisible(), false);
+  assert.ok(await el(".ct-delete").first().isEnabled());
+  // A blank timeline is an action only after a source is available.
+  await page.evaluate(() => {
+    window.savedSources=window.last.gallery;
+    window.echo({source:{},timeline:[],gallery:[],revision:window.last.revision+1});
+  });
+  await el(".ct-none").waitFor({state:"visible"});
+  assert.equal(await el("button.ct-drop").count(), 0);
+  assert.ok(!await el(".cl-seam").isVisible());
+  assert.ok(!await el(".cl-label").first().isVisible());
+  const hints = await el(".ct-none,.cl-empty,.ct-drop").evaluateAll(items => items.map(item => {
+    const css=getComputedStyle(item);
+    return [css.backgroundColor,css.borderColor,item.querySelector("svg path")?.getAttribute("d"),item.querySelector("strong")?.textContent];
+  }));
+  assert.equal(hints.length, 3);
+  for (const column of [0,1,2,3]) {
+    assert.ok(hints.every(item=>item[column]));
+    assert.equal(new Set(hints.map(item=>item[column])).size,3);
+  }
+  await page.evaluate(() => window.echo({gallery:window.savedSources, revision:window.last.revision+1}));
+  await el(".ct-source").nth(1).click();
+  await el("button.ct-drop").click();
+  assert.deepEqual((await timeline()).map(c=>c.id),["clip1"]);
+  await el(".ct-delete").click();
+  assert.ok(await el("button.ct-drop").isEnabled());
+  await el("[data-cut-load]").click();
+  assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery])), [["browse_video",true]]);
+  await page.evaluate(() => window.ctrl.cleanup());
+  assert.equal(await el("#holder").innerHTML(), "");
+  assert.deepEqual(clipped, [], "The status and timeline must fit every supported size");
+  assert.deepEqual(errors, []);
+  console.log(JSON.stringify({result:"PASS", library, fullGallery:7, pixelScroll:true, overlayScrub:true,
+    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare,
+    emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, undo:true, audio:true,
+    duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true, startup}));
+} finally {
+  await browser.close();
+}

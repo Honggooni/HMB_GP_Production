@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';import fs from 'node:fs';import path fro
 import{createRequire}from'node:module';import{fileURLToPath}from'node:url';
 import { execFileSync } from 'node:child_process';
 const root=fileURLToPath(new URL('../..',import.meta.url)),require=createRequire(import.meta.url);
-const files=['HMBSeedanceGenerationWidget.js','HMBAgentLibraryWidget.js','HMBPromptLibraryScopedBindingWidget.js','HMBFinishLookLibraryWidget.js','HMBColorLUTLibraryWidget.js','HMBImageAssetLibraryWidget.js','HMBVideoPickerLibraryWidget_v032.js','HMBVideoPickerCommandBridgeWidget_v032.js','HMBImageAssetThumbnailPatchBridgeWidget.js'];
+const sharedFiles=['HMBSeedanceGenerationWidget.js','HMBAgentLibraryWidget.js','HMBPromptLibraryScopedBindingWidget.js','HMBFinishLookLibraryWidget.js','HMBColorLUTLibraryWidget.js','HMBImageAssetLibraryWidget.js','HMBVideoPickerLibraryWidget_v032.js','HMBVideoPickerCommandBridgeWidget_v032.js','HMBImageAssetThumbnailPatchBridgeWidget.js'];
+// Sound has its own cancel command, but shares the observer contract.
+const files=[...sharedFiles,'HMBSoundLibraryWidget.js'];
 const hash=v=>crypto.createHash('sha256').update(v).digest('hex');const sources=files.map(f=>fs.readFileSync(path.join(root,'widgets',f),'utf8'));
 // Git and the runtime packager canonicalize JS to LF. Compare the same literal
 // across Windows checkouts without changing any adapter behavior assertions.
 const helper=s=>s.slice(s.indexOf('// HMB_NATIVE_DISABLED_ADAPTER_V1_BEGIN'),s.indexOf('// HMB_NATIVE_DISABLED_ADAPTER_V1_END')).replace(/\r\n?/g,'\n');
-for(const s of sources)assert.equal(helper(s),helper(sources[0]),'The bounded module-local lock adapter must remain identical in all nine widgets.');
+for(const s of sources.slice(0,sharedFiles.length))assert.equal(helper(s),helper(sources[0]),'The bounded module-local lock adapter must remain identical in all nine widgets.');
 let playwright;try{playwright=require('playwright');}catch{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
 const browser=await playwright.chromium.launch({executablePath:process.env.HMB_WIDGET_TEST_BROWSER||'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',headless:true});
 const report={schema:'hmb-native-widget-disabled-contract/v1',passed:false,cases:[],source_sha256:files.map((f,i)=>({file:f,sha256:hash(sources[i])})),helper_sha256:hash(helper(sources[0])),external_requests:0,live_graph_calls:0,paid_calls:0};
@@ -24,7 +26,7 @@ try{
    execution_mode:'only',requested_mode:'only',execution_mode_revision:1,execution_mode_state_revision:1,execution_mode_instance:'a'.repeat(32),generation:{phase:'idle',media_revision:0},draft:{visible:false}},
    {schema:'hmb-agent-shot-row',version:1,shot,selected:true,expanded:true,status:''},{},{},{},{},{},
    {schema:'hmb-picker-command',version:1,runtime_instance_id:'fixture-runtime'},
-   {schema:'hmb-image-asset-thumbnail-bridge',version:1,runtime_instance_id:'fixture-runtime'}];
+   {schema:'hmb-image-asset-thumbnail-bridge',version:1,runtime_instance_id:'fixture-runtime'},{}];
   window.make=(i,disabled)=>{
    const node=document.createElement('div');node.className='react-flow__node';const container=document.createElement('div');node.append(container);document.querySelector('main').append(node);
    const f={node,container,calls:[],commands:[],value:values[i]};
@@ -49,6 +51,54 @@ try{
   h.cleanup();h.cleanup();let rejected=false;try{seen.onChange({text:'late'});}catch{rejected=true;}
   return{calls,cleanups,rejected,retired:c.__hmbNativeUiContract===undefined};
  });assert.deepEqual(cleanupFlush,{calls:1,cleanups:1,rejected:true,retired:true});report.cases.push('cleanup_preserves_single_synchronous_final_flush_then_retires_callbacks_even_after_reentrant_update_cleanup');
+ // Exercise each adapter with the same isolated DOM, independent of widget paint.
+ report.locked_mutations=await page.evaluate(async()=>{
+  const results=[];
+  for(const mod of modules){
+   const host=document.createElement('div');
+   host.innerHTML='<span>0</span><button disabled>Fixed</button><div contenteditable="true"></div>';
+   const [label,fixed,editor]=host.children;
+   let scans=0;
+   host.querySelectorAll=function(selector){scans++;return Element.prototype.querySelectorAll.call(this,selector);};
+   const handle=mod.hmbNativeUiContract(host,{disabled:true},()=>({update(){},cleanup(){}}),{kind:'fixture'});
+   const contract=host.__hmbNativeUiContract;
+   scans=0;
+   label.textContent='1';label.textContent='2';
+   await Promise.resolve();
+   const textScans=scans;
+   const button=document.createElement('button');
+   label.textContent='3';host.append(button);
+   await Promise.resolve();
+   const inserted=button.disabled && contract.originals.has(button);
+   await Promise.resolve();
+   button.disabled=false;label.textContent='4';
+   await Promise.resolve();
+   const relocked=button.disabled;
+   await Promise.resolve();
+   label.textContent='5';editor.contentEditable='true';
+   await Promise.resolve();
+   const editLocked=editor.contentEditable==='false';
+   await Promise.resolve();
+   host.removeChild(button);label.textContent='6';
+   await Promise.resolve();
+   const removed=!contract.originals.has(button);
+   const replacement=document.createElement('button');
+   host.append(replacement);
+   await Promise.resolve();
+   const added=replacement.disabled;
+   handle.update({disabled:false});
+   label.textContent='7';
+   await Promise.resolve();
+   const unlocked=!replacement.disabled && fixed.disabled && editor.contentEditable==='true' && !contract.listening;
+   handle.cleanup();
+   results.push({textScans,inserted,relocked,editLocked,removed,added,unlocked});
+  }
+  return results;
+ });
+ for(const [i,row] of report.locked_mutations.entries()){
+  assert.deepEqual(row,{textScans:0,inserted:true,relocked:true,editLocked:true,removed:true,added:true,unlocked:true},files[i]);
+ }
+ report.cases.push('text_only_no_scan_mixed_elements_and_attributes_relock_removal_prunes_unlock_restores_originals');
  for(let i=0;i<files.length;i++){
   await page.evaluate(i=>{window.f=make(i,true);},i);
   let view=await page.evaluate(()=>{
@@ -68,7 +118,7 @@ try{
    const values=[{schema:'hmb-seedance-refresh-command',action:'refresh_existing'},{schema:'hmb-agent-shot-row',action:{kind:'cancel_selected'}},null,
     {ui_transport:{schema:'hmb-finish-ui-transport',operation:'refresh'}},{__hmb_color_lut_command__:{action:'cancel'}},null,
     {__hmb_picker_command__:{schema:'hmb-picker-command',action:'video_tools',payload:{op:'cancel'}}},
-    {schema:'hmb-picker-command',action:'stop_read'},{schema:'hmb-image-asset-thumbnail-bridge',operation:'hydrate'}];
+    {schema:'hmb-picker-command',action:'stop_read'},{schema:'hmb-image-asset-thumbnail-bridge',operation:'hydrate'},{__hmb_sound_command:{action:'cancel'}}];
    const value=values[i];if(!value)return true;const n=f.calls.length;f.container.__hmbNativeUiContract.wrap().onChange(value);
    return f.calls.length===n+1&&f.calls.at(-1)===value;
   },i);assert.equal(forwarded,true,files[i]+' read/cancel envelope must be forwarded without rewriting it');

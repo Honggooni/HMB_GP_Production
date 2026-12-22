@@ -4,10 +4,12 @@ Detached SDK objects only; no workflow, project scan, media, provider, or write.
 """
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -26,6 +28,54 @@ def node_for(state, token=None):
     return node
 
 
+def check_project_reads():
+    node = node_for({})
+    other = node_for({})
+    first = {"project_id": "superwings12", "project_root": "P:/projects/superwings12/Ai_Ct_image"}
+    second = {"project_id": "Katuri8", "project_name": "", "project_root": ""}
+    a, b = json.dumps(first), json.dumps(second)
+    node._hmb_normalized_widget_json = a
+    other._hmb_normalized_widget_json = b
+    node.get_parameter_value = lambda name: node._hmb_normalized_widget_json
+    with patch.object(images.json, "loads", wraps=json.loads) as loads:
+        node._hmb_normalized_project_fields(a)["project_id"] = "foreign"
+        assert node._hmb_render_project_root() == first["project_root"]
+        assert node._hmb_project_identity()["project_id"] == first["project_id"]
+        assert node._hmb_normalized_project_fields(a) == first
+        assert loads.call_count == 1
+    assert other._hmb_normalized_project_fields(a) is None
+    assert other._hmb_normalized_project_fields(b) == second
+    for raw, expected in ((b, second), (a, first), ("{}", {})):
+        node._hmb_normalized_widget_json = raw
+        assert node._hmb_normalized_project_fields(raw) == expected
+        assert node._hmb_normalized_project_fields(a if raw != a else b) is None
+    for raw in (None, "", first, '{"project_root":null}', '{"project":{"name":"Katuri8"}}'):
+        node._hmb_normalized_widget_json = raw
+        assert node._hmb_normalized_project_fields(raw) is None
+    node._hmb_normalized_widget_json = "{"
+    try:
+        node._hmb_normalized_project_fields("{")
+    except json.JSONDecodeError:
+        pass
+    else:
+        raise AssertionError("Invalid project data must not reuse an earlier project")
+    node._hmb_normalized_widget_json = a
+    node._hmb_node_deleted = True
+    assert node._hmb_normalized_project_fields(a) is None
+    node._hmb_node_deleted = False
+
+    def read(index):
+        raw, expected = (a, first) if index % 2 else (b, second)
+        node._hmb_normalized_widget_json = raw
+        result = node._hmb_normalized_project_fields(raw)
+        # A competing update may invalidate this request, never substitute its project.
+        assert result is None or result == expected
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(read, range(256)))
+
+
+check_project_reads()
 saved = images._default_state()
 saved["shot_routing"]["generation"] = 2
 saved = images._normalize_state(saved)

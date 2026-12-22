@@ -200,6 +200,7 @@ from _hmb_mp4_verify import (
     validate_decodable_mp4_file as _validate_decodable_mp4_file,
 )
 import _hmb_shot_routing as _shot_routing
+import _hmb_generator_rows as _rows
 from _hmb_flow_map import record_generator_media_read
 from _hmb_shot_basket import SEEDANCE_SETUP_PENDING, initial_seedance_shot
 import _hmb_review as _review
@@ -301,6 +302,7 @@ _DRAFT_OWNERS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictiona
 _DRAFT_OWNERS_GUARD = threading.Lock()
 
 LOCAL_VIDEO_UPLOAD_GRIPTAPE = "Griptape Cloud"
+_LEGACY_GRIPTAPE_SERVICE = "Griptape Cloud (Existing)"
 LOCAL_VIDEO_UPLOAD_TOS = "Volcengine TOS"
 
 LOCAL_VIDEO_UPLOAD_SERVICES = (LOCAL_VIDEO_UPLOAD_GRIPTAPE, LOCAL_VIDEO_UPLOAD_TOS, _managed_seedance.BYTEPLUS_USE_TOKEN)
@@ -451,6 +453,13 @@ TASK_FIRST_LAST_FRAME = "First/Last Frame"
 TASK_REFERENCE_TO_VIDEO = "Reference to Video"
 TASK_VIDEO_EDITING = "Video Editing"
 TASK_VIDEO_EXTENSION = "Video Extension"
+# Binding filters the visible 2.6 menu and rejects new runs with an old
+# Only selection. Keep every value in TASK_STORAGE_CHOICES for save replay.
+ONLY_VIDEO_TASKS = (TASK_TEXT_ONLY, TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION)
+SHOT_TASK_NOTICE = (
+    "Text Only, Video Editing, Video Extension은 Only에서만 사용할 수 있습니다. "
+    "저장된 작업은 유지됩니다. Binding에서 실행하려면 Task를 다시 선택하세요."
+)
 TASK_STORAGE_CHOICES = (
     TASK_TEXT_ONLY,
     TASK_FIRST_LAST_FRAME,
@@ -646,17 +655,24 @@ INPUT_MODE_TASKS = {
 MODEL_NAME_SEEDANCE_2_0 = "Seedance 2.0"
 MODEL_NAME_SEEDANCE_2_0_FAST = "Seedance 2.0 Fast"
 MODEL_NAME_SEEDANCE_2_5 = "Seedance 2.5"
+MODEL_NAME_SEEDANCE_2_6 = "Seedance 2.6"
 
 SEEDANCE_2_0_MODEL_ID = "doubao-seedance-2-0-260128"
 SEEDANCE_2_0_FAST_MODEL_ID = "doubao-seedance-2-0-fast-260128"
 SEEDANCE_2_5_MODEL_ID = "doubao-seedance-2-5-260628"
+SEEDANCE_2_6_MODEL_ID = "doubao-seedance-2-6-261215"
+SEEDANCE_26_MAINTENANCE = (
+    "점검 중에는 Seedance 2.6 모델과 프로젝트별 전송 권한을 확인할 수 없습니다. "
+    "새 요청은 보내지 않았습니다. 점검 종료 후 다시 확인하세요. 이미 접수된 작업은 기존 ID로 조회하세요."
+)
 
-# The retired IDs are read/restore data. Only 2.5 can create a new render.
+# Retired aliases remain read/restore data. Only 2.5 supports Draft and Final.
 MODEL_TASK_CHOICES = {
     SEEDANCE_2_5_MODEL_ID: TASK_STORAGE_CHOICES,
+    SEEDANCE_2_6_MODEL_ID: TASK_STORAGE_CHOICES,
     KLING_4_MODEL_ID: (TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME, TASK_REFERENCE_TO_VIDEO, TASK_VIDEO_EDITING),
 }
-BROKER_SUPPORTED_MODEL_IDS = frozenset({SEEDANCE_2_5_MODEL_ID})
+BROKER_SUPPORTED_MODEL_IDS = frozenset({SEEDANCE_2_5_MODEL_ID, SEEDANCE_2_6_MODEL_ID})
 RETIRED_SEEDANCE_MODEL_VALUES = frozenset({
     MODEL_NAME_SEEDANCE_2_0,
     MODEL_NAME_SEEDANCE_2_0_FAST,
@@ -672,18 +688,21 @@ MODEL_ID_ALIASES = {
     MODEL_NAME_SEEDANCE_2_5: SEEDANCE_2_5_MODEL_ID,
     "dreamina-seedance-2-5-260628": SEEDANCE_2_5_MODEL_ID,
     SEEDANCE_2_5_MODEL_ID: SEEDANCE_2_5_MODEL_ID,
+    MODEL_NAME_SEEDANCE_2_6: SEEDANCE_2_6_MODEL_ID,
+    "dreamina-seedance-2-6-261215": SEEDANCE_2_6_MODEL_ID,
+    SEEDANCE_2_6_MODEL_ID: SEEDANCE_2_6_MODEL_ID,
     MODEL_NAME_KLING_4: KLING_4_MODEL_ID,
     KLING_4_MODEL_ID: KLING_4_MODEL_ID,
     **dict.fromkeys(RETIRED_SEEDANCE_MODEL_VALUES, SEEDANCE_2_5_MODEL_ID),
 }
-MODEL_DISPLAY_NAME_BY_ID = {SEEDANCE_2_5_MODEL_ID: MODEL_NAME_SEEDANCE_2_5, KLING_4_MODEL_ID: MODEL_NAME_KLING_4}
+MODEL_DISPLAY_NAME_BY_ID = {SEEDANCE_2_5_MODEL_ID: MODEL_NAME_SEEDANCE_2_5, SEEDANCE_2_6_MODEL_ID: MODEL_NAME_SEEDANCE_2_6, KLING_4_MODEL_ID: MODEL_NAME_KLING_4}
 UNSUPPORTED_VIDEO_RENDERER = "지원되는 영상 생성 모델을 선택하세요."
-MODEL_RESOLUTIONS = {SEEDANCE_2_5_MODEL_ID: ("480p", "720p", "1080p", "4k"), KLING_4_MODEL_ID: ("720p", "1080p", "4k")}
-MODEL_DEFAULT_RESOLUTIONS = {SEEDANCE_2_5_MODEL_ID: "480p", KLING_4_MODEL_ID: "1080p"}
-MODEL_DURATION_CHOICES = {SEEDANCE_2_5_MODEL_ID: tuple(range(4, 31)), KLING_4_MODEL_ID: KLING_4_DURATIONS}
+MODEL_RESOLUTIONS = {SEEDANCE_2_5_MODEL_ID: ("480p", "720p", "1080p", "4k"), SEEDANCE_2_6_MODEL_ID: ("720p", "1080p", "4k"), KLING_4_MODEL_ID: ("720p", "1080p", "4k")}
+MODEL_DEFAULT_RESOLUTIONS = {SEEDANCE_2_5_MODEL_ID: "480p", SEEDANCE_2_6_MODEL_ID: "720p", KLING_4_MODEL_ID: "1080p"}
+MODEL_DURATION_CHOICES = {SEEDANCE_2_5_MODEL_ID: tuple(range(4, 31)), SEEDANCE_2_6_MODEL_ID: tuple(range(4, 31)), KLING_4_MODEL_ID: KLING_4_DURATIONS}
 DURATION_STORAGE_CHOICES = (-1, *range(4, 31))
 LOCAL_DURATION_STORAGE_CHOICES = (-1, *KLING_4_DURATIONS)
-MODEL_REFERENCE_LIMITS = {SEEDANCE_2_5_MODEL_ID: (30, 10, 10), KLING_4_MODEL_ID: (10, 5, 0)}
+MODEL_REFERENCE_LIMITS = {SEEDANCE_2_5_MODEL_ID: (30, 10, 10), SEEDANCE_2_6_MODEL_ID: (30, 10, 10), KLING_4_MODEL_ID: (10, 5, 0)}
 
 
 RATIOS = ("adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
@@ -843,6 +862,8 @@ SHOT_NUMBER_PARAMETER = "shot_number"
 SHOT_NAME_PARAMETER = "shot_name"
 _SHOT_RENDER_EDIT_FIELDS = _RENDER_AUTHORING_FIELDS | {
     SHOT_SELECTOR_PARAMETER, "output_file", "last_frame_file", "draft_job_id", "resume_generation_id",
+    "mode", "kling_audio_source", "kling_audio", "kling_dynamic_range", "kling_output_file",
+    "kling_resume_generation_id", "byteplus_final_resolution",
     DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER,
     "poll_interval_seconds", "generation_timeout_seconds",
     SHOT_CHANNEL_UUID_PARAMETER, SHOT_UUID_PARAMETER, SHOT_NUMBER_PARAMETER, SHOT_NAME_PARAMETER,
@@ -916,6 +937,52 @@ _RETURN_TO_GENERATION_ROUTE = {
     "BytePlus": "Seedance 2.5로 돌아가 BytePlus 기존 작업 결과를 확인하세요.",
     "My Box": "Seedance 2.5의 Only에서 My Box를 선택하고 기존 작업 결과를 확인하세요.",
 }
+
+
+def _read_original_preview_file(source, driver, reads=None, key=None):
+    """Read one immutable path snapshot. This also runs off the editor thread."""
+    from _hmb_project import strip_windows_long_path_prefix
+    identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size,
+                             stat.st_mtime_ns, stat.st_ctime_ns)
+    cached = reads.get(key) if reads is not None else None
+    if cached is not None:
+        path, stamp, preview = cached
+        if identity(path.stat()) != stamp:
+            reads.pop(key, None)
+            return {}
+        preview = dict(preview)
+    else:
+        from stat import S_ISREG
+        resolved = File(relocate_production_projects_path(source)).resolve()
+        authored = strip_windows_long_path_prefix(str(getattr(resolved, "location", resolved)))
+        path = resolve_project_drive_path(Path(authored), strict=True)
+        before = path.stat()
+        if not S_ISREG(before.st_mode):
+            return {}
+        url = local_original_preview_url(driver, path, before)
+        if identity(before) != identity(path.stat()):
+            return {}  # Never bind a read URL across an original replacement.
+        preview = _seedance_local_preview_value({"source": source, "url": url})
+        if preview and reads is not None and Path(relocate_production_projects_path(source)) == path:
+            reads[key] = (path, identity(before), dict(preview))
+    return preview
+
+
+def _seedance_terminal_model_issue(checkpoint, job):
+    """Only send a bounded reason for a matching terminal task to the gallery."""
+    if (not job or checkpoint.get("task_id") != job or checkpoint.get("task_identity") != "broker_task"
+            or checkpoint.get("model_id") != SEEDANCE_2_6_MODEL_ID
+            or checkpoint.get("stage") != "terminal" or checkpoint.get("terminal") is not True
+            or checkpoint.get("status") != "failed"):
+        return ""
+    diagnostic = checkpoint.get("terminal_diagnostic")
+    if not isinstance(diagnostic, dict):
+        return ""
+    if str(diagnostic.get("error_code", "")).casefold() in {"modelnotopen", "model_not_open"}:
+        return "model_not_open"
+    if diagnostic.get("error_details") == "Volcengine 오류 · 상세 사유 미확인 · HTTP 404":
+        return "provider_http_404"
+    return ""
 
 
 def _seedance_local_preview_value(value: Any = None) -> dict[str, str]:
@@ -1812,7 +1879,8 @@ def _seedance_draft_ui_value(value: Any = None) -> dict[str, Any]:
     source = value if isinstance(value, dict) else {}
     preparable = source.get("prepare_final_resolutions")
     preparable = preparable if isinstance(preparable, (list, tuple)) else ()
-    return {"visible": source.get("visible") is True,
+    return {"supported": source.get("supported") is True,
+            "visible": source.get("visible") is True,
             **({"render_completed": True} if source.get("render_completed") is True else {}),
             "run_locked": source.get("run_locked") is True,
             "action": source.get("action") if source.get("action") in DRAFT_ACTION_CHOICES else DRAFT_ACTION_OFF,
@@ -2342,9 +2410,37 @@ def _tos_reference_host(value: Any) -> str:
     return host
 
 
+def _seedance_supports_last_frame(model_id: str, resolution: str) -> bool:
+    if model_id == SEEDANCE_2_6_MODEL_ID:
+        return resolution in MODEL_RESOLUTIONS[model_id]
+    return model_id == SEEDANCE_2_5_MODEL_ID and resolution in SEEDANCE_LAST_FRAME_RESOLUTIONS
+
+
+def _seedance_gallery_label(model_id: Any) -> str:
+    return MODEL_NAME_SEEDANCE_2_6 if MODEL_ID_ALIASES.get(str(model_id)) == SEEDANCE_2_6_MODEL_ID else "Seedance"
+
+
+def _project_seedance_26_shot_inputs(params: dict[str, Any]) -> None:
+    """Project only the exact Shot's media into the selected task, including during preflight."""
+    if params.get("model_id") != SEEDANCE_2_6_MODEL_ID:
+        return
+    task = params.get(TASK_PARAMETER)
+    if task not in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME}:
+        return
+    frames = (params.get("reference_images") or []) if task == TASK_FIRST_LAST_FRAME else []
+    if len(frames) > 2:
+        raise ValueError("Seedance 2.6 First/Last Frame requires one or two selected Shot images, in order.")
+    params.update(first_frame=frames[0] if frames else None, last_frame=frames[1] if len(frames) == 2 else None,
+                  reference_images=[], video_references=[], video_reference_slots=[], reference_audio=[])
+    # Keep the Shot source manifest for Prompt parity and registered frame imports.
+    for key in ("_hmb_analysis_media_bindings", "_hmb_analysis_video_references", "_hmb_surface_2d"):
+        params.pop(key, None)
+
+
+
 def _bound_shot_duration(model_id: str, authored_task: str | None, duration: Any) -> int:
     """Effective duration in the bound Shot's Reference-to-Video execution copy."""
-    if model_id == SEEDANCE_2_5_MODEL_ID:
+    if model_id in BROKER_SUPPORTED_MODEL_IDS:
         if authored_task == TASK_VIDEO_EDITING:
             return -1
         choices = DURATION_STORAGE_CHOICES
@@ -2453,7 +2549,7 @@ def _validate_captured_display_title_request(task_id: str, payload: dict[str, An
             or payload.get("schema") != "hmb-captured-display-title"
             or type(payload.get("version")) is not int or payload["version"] != 1
             or payload.get("provider") != "volcengine_ark"
-            or payload.get("model") not in {SEEDANCE_2_0_MODEL_ID, SEEDANCE_2_0_FAST_MODEL_ID, SEEDANCE_2_5_MODEL_ID}
+            or payload.get("model") not in {SEEDANCE_2_0_MODEL_ID, SEEDANCE_2_0_FAST_MODEL_ID, SEEDANCE_2_5_MODEL_ID, SEEDANCE_2_6_MODEL_ID}
             or not isinstance(payload.get("name"), str)
             or _review._public_shot_name(payload["name"]) != payload["name"] or not payload["name"]
             or not _review._public_id(payload.get("case_id"))
@@ -2554,6 +2650,7 @@ class _VerifiedStockProject:
     return_last_frame: bool = False
     reference_draft_only: bool = False
     mixed_references: bool = False
+    model_id: str = SEEDANCE_2_5_MODEL_ID
 
     def require_draft_output(self, output_format: str, return_last_frame: bool) -> None:
         if output_format not in self.draft_output_formats or (return_last_frame and not self.return_last_frame):
@@ -2671,12 +2768,15 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         | _REFERENCE_MODE_FIELDS
         | _SEEDANCE_V2_FIELDS
         | frozenset({"draft", "draft_job_id"}),
+        SEEDANCE_2_6_MODEL_ID: _COMMON_SEEDANCE_FIELDS | _REFERENCE_MODE_FIELDS | _SEEDANCE_V2_FIELDS,
     }
     def __init__(
         self, *, opener: Any | None = None, server_url: str | None = None,
     ) -> None:
         super().__init__(opener=opener, server_url=server_url)
         self._seedance_capabilities: dict[str, Any] | None = None
+        self._seedance_26_capabilities: dict[str, Any] | None = None
+        self._stock_26_project_scope = False
         self._stock_normal_project_scope = False
         self._stock_normal_scope_checked_at: float | None = None
         self._generation_mode_metadata_capability: dict[str, frozenset[str]] = {}
@@ -2976,6 +3076,10 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 or not isinstance(response.get("models"), dict)):
             return
         if response["version"] == BROKER_SEEDANCE_CAPABILITIES_VERSION:
+            normal_26 = response["models"].get(SEEDANCE_2_6_MODEL_ID)
+            self._stock_26_project_scope = (
+                isinstance(normal_26, dict) and normal_26.get("stock_request_scope") == "project"
+            )
             profile = response["models"].get(SEEDANCE_2_5_MODEL_ID)
             self._stock_normal_project_scope = (
                 isinstance(profile, dict) and profile.get("stock_request_scope") == "project"
@@ -3059,8 +3163,10 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         if (mode == "shot" and mode in capability.get("modes", ())
                 and self._generation_shot_metadata_supported and captured_shot):
             payload[GENERATION_SHOT_METADATA_FIELD] = captured_shot
-        if (mode == "only" and mode in capability.get("modes", ()) and self._only_named_metadata_supported
-                and captured_task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}
+        only_named = (self._generation_shot_metadata_supported if payload.get("model") == SEEDANCE_2_6_MODEL_ID
+                      else self._only_named_metadata_supported and captured_task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION})
+        if (mode == "only" and mode in capability.get("modes", ()) and only_named
+                and captured_task is not None
                 and captured_task in capability.get("tasks", ()) and only_shot):
             payload[GENERATION_SHOT_METADATA_FIELD] = only_shot
 
@@ -3077,7 +3183,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         draft: bool = False,
         resolution: str = "",
     ) -> str:
-        """Prove advanced 2.5 support before upload or billable submission.
+        """Prove model-specific support before upload or billable submission.
 
         The currently deployed Broker can continue serving the established v1
         Text/Frame MP4 contract. Explicit 2.5 Reference-to-Video, editing,
@@ -3092,20 +3198,24 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             raise _BrokerProtocolError("Seedance output format is unsupported.")
         if authored_task not in TASK_STORAGE_CHOICES:
             raise _BrokerProtocolError("Seedance Broker task is unsupported.")
-        if not self._seedance_v2_requested(
+        is_26 = model == SEEDANCE_2_6_MODEL_ID
+        if is_26 and (draft or (resolution or "720p") not in MODEL_RESOLUTIONS[model]):
+            raise _BrokerProtocolError("Seedance 2.6 only supports normal 720p, 1080p or 4k generation.")
+        if not is_26 and not self._seedance_v2_requested(
             task=authored_task,
             output_format=requested_format,
             return_last_frame=bool(return_last_frame),
             resolution=resolution,
         ) and not (refresh and model == SEEDANCE_2_5_MODEL_ID and self._seedance_capabilities is not None):
             return requested_format
-        if model != SEEDANCE_2_5_MODEL_ID:
+        if model not in BROKER_SUPPORTED_MODEL_IDS:
             raise _BrokerProtocolError(
-                "Advanced Seedance task/output features require Seedance 2.5."
+                "Advanced Seedance task/output features require an active Seedance model."
             )
 
         capability = (None if refresh else
                       getattr(self, "_seedance_draft_task_capabilities", None) if draft else
+                      self._seedance_26_capabilities if is_26 else
                       self._seedance_capabilities)
         if capability is None:
             try:
@@ -3121,7 +3231,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 raise
             except (TimeoutError, OSError) as exc:
                 raise _BrokerUnavailableError(
-                    "FN AI Broker Seedance 2.5 capabilities could not be reached. "
+                    "FN AI Broker Seedance capabilities could not be reached. "
                     "No render was submitted."
                 ) from exc
             if (
@@ -3136,10 +3246,10 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 )
             self._remember_generation_mode_capability(response)
             models = response["models"]
-            profile = models.get(SEEDANCE_2_5_MODEL_ID)
+            profile = models.get(model)
             if not isinstance(profile, dict):
                 raise _BrokerProtocolError(
-                    "FN AI Broker does not advertise the Seedance 2.5 profile."
+                    f"FN AI Broker does not advertise the {MODEL_DISPLAY_NAME_BY_ID[model]} profile."
                 )
             tasks = profile.get("tasks")
             formats = profile.get("draft_output_formats") if draft else profile.get("output_formats")
@@ -3156,8 +3266,13 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 or not isinstance(profile.get("return_last_frame"), bool)
             ):
                 raise _BrokerProtocolError(
-                    "FN AI Broker Seedance 2.5 capabilities are malformed."
+                    f"FN AI Broker {MODEL_DISPLAY_NAME_BY_ID[model]} capabilities are malformed."
                 )
+            if is_26 and (profile.get("draft_generation") is not False
+                          or not isinstance(profile.get("resolutions"), list)
+                          or any(not isinstance(item, str) or item not in MODEL_RESOLUTIONS[model]
+                                 for item in profile["resolutions"])):
+                raise _BrokerProtocolError("FN AI Broker Seedance 2.6 capabilities are malformed.")
             capability = {
                 "tasks": frozenset(tasks),
                 "output_formats": frozenset(
@@ -3165,19 +3280,24 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 ),
                 "return_last_frame": profile["return_last_frame"],
                 "supports_4k": isinstance(profile.get("resolutions"), list) and "4k" in profile["resolutions"],
+                "resolutions": tuple(profile["resolutions"]) if is_26 else (),
                 "stock_request_project_scope": draft and profile.get("stock_request_scope") == "project",
             }
             if draft:
                 self._seedance_draft_task_capabilities = capability
+            elif is_26:
+                self._seedance_26_capabilities = capability
             else:
                 self._seedance_capabilities = capability
 
+        if is_26 and (resolution or "720p") not in capability["resolutions"]:
+            raise _BrokerProtocolError("The Broker has not enabled this Seedance 2.6 resolution.")
         if resolution == "4k" and not capability.get("supports_4k"):
             raise _BrokerProtocolError("현재 브로커에서 Seedance 2.5 일반 생성의 4K 지원을 확인할 수 없습니다. 렌더를 제출하지 않았습니다.")
         task_slug = TASK_BROKER_SLUGS[authored_task]
         if task_slug not in capability["tasks"]:
             raise _BrokerProtocolError(
-                "FN AI Broker has not enabled the selected Seedance 2.5 task."
+                f"FN AI Broker has not enabled the selected {MODEL_DISPLAY_NAME_BY_ID[model]} task."
             )
         effective_format = self._resolve_advertised_output_format(requested_format, capability["output_formats"])
         if effective_format != requested_format and not allow_output_fallback:
@@ -3193,8 +3313,14 @@ class _HMBAIBrokerBridge(_BrokerTransport):
     def _stock_project_scope(
         self, project_id: str, *, draft: bool, timeout: float, expected_auth_digest: str,
         require_discovery: bool = True, reference_draft: bool = False,
+        model_id: str = SEEDANCE_2_5_MODEL_ID,
     ) -> dict[str, Any] | None:
         """Check the exact project on the authenticated company's Ark route."""
+        is_26 = model_id == SEEDANCE_2_6_MODEL_ID
+        if is_26 and (draft or reference_draft):
+            raise _StockDraftPreflightError("Seedance 2.6 has no Stock Draft operation.")
+        if is_26:
+            require_discovery = True
         profile = getattr(self, "_seedance_draft_task_capabilities", None)
         if not draft and require_discovery:
             checked = self._stock_normal_scope_checked_at
@@ -3207,19 +3333,19 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 except _DraftFinalPreflightError as exc:
                     raise _StockDraftPreflightError("The Broker account changed during Stock discovery.") from exc
                 except _BrokerError as exc:
-                    if self._stock_normal_project_scope:
+                    if (self._stock_26_project_scope if is_26 else self._stock_normal_project_scope):
                         raise _StockDraftPreflightError("The company's Stock Normal capability could not be rechecked.") from exc
                     return None
                 if (discovery_doc.get("schema") != BROKER_SEEDANCE_CAPABILITIES_SCHEMA
                         or discovery_doc.get("version") != BROKER_SEEDANCE_CAPABILITIES_VERSION
                         or not isinstance(discovery_doc.get("models"), dict)):
-                    if self._stock_normal_project_scope:
+                    if (self._stock_26_project_scope if is_26 else self._stock_normal_project_scope):
                         raise _StockDraftPreflightError("The company's Stock Normal capability response is invalid.")
                     return None
                 self._remember_generation_mode_capability(discovery_doc)
         discovery = (bool(getattr(self, "_stock_draft_project_scope", False)
                           or profile and profile.get("stock_request_project_scope")) if draft
-                     else self._stock_normal_project_scope)
+                     else self._stock_26_project_scope if is_26 else self._stock_normal_project_scope)
         if require_discovery and not (discovery or reference_draft):
             return None
         query = {"draft": "1"} if draft else {}
@@ -3240,12 +3366,14 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 or response.get("version") != version
                 or not isinstance(response.get("models"), dict)):
             raise _StockDraftPreflightError("The selected project's Seedance capability response is invalid.")
-        selected = response["models"].get(SEEDANCE_2_5_MODEL_ID)
+        selected = response["models"].get(model_id)
         stock = selected.get("stock_request") if isinstance(selected, dict) else None
         operation = "draft_preview" if draft else "normal_generation"
         if (not isinstance(stock, dict) or stock.get("schema") != _STOCK_DRAFT_CAPABILITY_SCHEMA
                 or stock.get(operation) is not True or stock.get("cloud_host") != _STOCK_DRAFT_CLOUD_HOST
                 or stock.get("project_id") != project_id):
+            return None
+        if is_26 and stock.get("draft_preview") is not False:
             return None
         if stock.get("route") != "ark":
             raise _StockDraftPreflightError("The selected project's Stock Seedance request is not enabled on the company Ark route.")
@@ -3262,11 +3390,12 @@ class _HMBAIBrokerBridge(_BrokerTransport):
     def _verify_stock_project(
         self, project_id: str, *, mode: str, draft: bool, timeout: float, required: bool = True,
         reference_draft: bool = False,
+        model_id: str = SEEDANCE_2_5_MODEL_ID,
     ) -> _VerifiedStockProject | None:
         digest = hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest()
         profile = self._stock_project_scope(project_id, draft=draft, timeout=timeout,
                                             expected_auth_digest=digest, require_discovery=not required,
-                                            reference_draft=reference_draft)
+                                            reference_draft=reference_draft, model_id=model_id)
         if profile is None:
             if required:
                 raise _StockDraftPreflightError(
@@ -3277,7 +3406,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         mixed = reference_draft and profile["stock_request"].get("reference_transports") == "mixed-v1"
         return _VerifiedStockProject(self, self.server_url, project_id, mode, draft, digest,
             tuple(item for item in formats if item in OUTPUT_FORMAT_CHOICES) if isinstance(formats, list) else (),
-            profile.get("return_last_frame") is True, reference_draft, mixed)
+            profile.get("return_last_frame") is True, reference_draft, mixed, model_id)
 
     def _stock_generation_wire(
         self, payload: dict[str, Any], *, task: str, timeout: float, draft: bool,
@@ -3305,10 +3434,14 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         if stock_scope is None:
             stock_scope = self._verify_stock_project(
                 project_id, mode=mode, draft=draft, timeout=timeout, required=False,
+                **({"model_id": SEEDANCE_2_6_MODEL_ID} if payload["model"] == SEEDANCE_2_6_MODEL_ID else {}),
                 reference_draft=self._uses_reference_draft_scope(
                     task=task, mode=mode, draft=draft, resolution=payload.get("resolution")),
             )
+            if stock_scope is None and payload["model"] == SEEDANCE_2_6_MODEL_ID:
+                return payload, None
         elif (stock_scope.bridge is not self or stock_scope.origin != self.server_url
+              or stock_scope.model_id != payload["model"]
               or stock_scope.project_id != project_id or stock_scope.mode != mode or stock_scope.draft != draft):
             raise _StockDraftPreflightError("The verified company Ark Stock project or operation changed.")
         if stock_scope is not None and stock_scope.reference_draft_only and not (
@@ -3328,7 +3461,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             return (wire if stock_scope is not None else legacy_project_request(payload, wire)), stock_scope
         except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
             raise _StockDraftPreflightError(
-                "The installed Stock Seedance 2.5 builder could not prepare this generation request."
+                "The installed Stock Seedance builder could not prepare this generation request."
             ) from None
 
     def require_seedance_draft_features(self, *, timeout: float = 10.0,
@@ -3454,7 +3587,19 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             raise _BrokerProtocolError(
                 "Selected Seedance model is not supported by the HMB Broker contract."
             )
+        account_26 = ""
+        if model == SEEDANCE_2_6_MODEL_ID:
+            chosen = payload.get("resolution", payload.get("quality", "720p"))
+            if ("draft" in payload or "draft_job_id" in payload or chosen not in MODEL_RESOLUTIONS[model]
+                    or payload.get("quality", chosen) != chosen):
+                raise _BrokerProtocolError("Seedance 2.6 requires normal 720p, 1080p or 4k output.")
+            payload = {**payload, "resolution": chosen, "quality": chosen}
+            # Pin the authenticated account across discovery, project selection and submission.
+            account_26 = hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest()
         admission = self.queue_admission(timeout=min(float(timeout), 15))
+        if model == SEEDANCE_2_6_MODEL_ID and (admission is not None or queue_only_headers is not None):
+            # Queue-only syntax cannot prove the live model and scoped Stock route.
+            raise _BrokerProtocolError(SEEDANCE_26_MAINTENANCE)
         if queue_only_headers is not None:
             import _hmb_queue_admission as queue
             expected_headers = queue.identity(queue_only_headers)
@@ -3581,7 +3726,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 raise _BrokerProtocolError(
                     "Selected Seedance model does not support the requested task."
                 )
-        elif model == SEEDANCE_2_5_MODEL_ID:
+        elif model in BROKER_SUPPORTED_MODEL_IDS:
             task = INPUT_MODE_TASKS.get(
                 str(request_payload.get("input_mode") or ""),
                 TASK_REFERENCE_TO_VIDEO,
@@ -3591,14 +3736,14 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             request_payload.get("output_format") or DEFAULT_OUTPUT_FORMAT
         ).strip().lower()
         requested_last_frame = request_payload.get("return_last_frame", False)
-        if model == SEEDANCE_2_5_MODEL_ID:
+        if model in BROKER_SUPPORTED_MODEL_IDS:
             if requested_format not in OUTPUT_FORMAT_CHOICES:
                 raise _BrokerProtocolError("Seedance output format is unsupported.")
             if not isinstance(requested_last_frame, bool):
                 raise _BrokerProtocolError(
                     "Seedance return_last_frame must be a boolean."
                 )
-            advanced_v2 = self._seedance_v2_requested(
+            advanced_v2 = model == SEEDANCE_2_6_MODEL_ID or self._seedance_v2_requested(
                 task=task,
                 output_format=requested_format,
                 return_last_frame=requested_last_frame,
@@ -3646,7 +3791,7 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             request_payload.get("project_selection_schema") in {ONLY_PROJECT_SELECTION_SCHEMA, PROJECT_SELECTION_SCHEMA} and
             request_payload.get(GENERATION_MODE_METADATA_FIELD) == "only"
         )
-        requires_stock_settings = _requires_stock_seedance_settings(
+        requires_stock_settings = model == SEEDANCE_2_5_MODEL_ID and _requires_stock_seedance_settings(
             task, request_payload.get("duration_seconds"), audio=request_payload.get("audio_urls"),
             visual=request_payload.get("image_urls") or request_payload.get("video_urls"),
         )
@@ -3661,8 +3806,20 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         prefer_async_draft = draft and native_project and shot_project
         self._apply_generation_mode_metadata(request_payload, task=task, timeout=timeout)
         priority = request_payload.get("priority")
+        if model == SEEDANCE_2_6_MODEL_ID and (
+            getattr(_BROKER_NATIVE_SUBMISSION_CONTEXT, "native_draft_preview", False) is True
+            or "project_selection_schema" in request_payload
+        ):
+            captured = request_payload.get(GENERATION_SHOT_METADATA_FIELD)
+            if (not (shot_project or only_project) or not captured
+                    or not _only_review_shot(captured.get("name"))
+                    or request_payload.get(GENERATION_TASK_METADATA_FIELD) != task
+                    or request_payload.get(GENERATION_MODE_METADATA_FIELD) != ("shot" if shot_project else "only")):
+                raise _BrokerProtocolError("Seedance 2.6 requires verified project shot attribution.")
+            if "episode" in request_payload and request_payload["episode"] != str(captured.get("name", ""))[:4].lower():
+                raise _BrokerProtocolError("Seedance 2.6 episode does not match the selected shot.")
         if priority not in (None, 0):
-            raise _BrokerProtocolError("Seedance 2.5 does not accept task priority.")
+            raise _BrokerProtocolError("Seedance does not accept task priority.")
         request_payload = {
             key: value for key, value in request_payload.items() if key in model_fields
         }
@@ -3673,6 +3830,8 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             raise _BrokerProtocolError(
                 "Seedance Broker client request ID is invalid."
             )
+        if account_26 and hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest() != account_26:
+            raise _BrokerProtocolError("The Broker account changed during Seedance 2.6 capability discovery.")
         if native_project and client_request_id:
             request_payload, stock_scope = self._stock_generation_wire(
                 request_payload, task=task, timeout=timeout, draft=draft,
@@ -3684,9 +3843,13 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             )
         if "seedance_stock_request" in request_payload and task != TASK_REFERENCE_TO_VIDEO:
             prefer_async_draft = False
+        if account_26 and (hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest() != account_26
+                           or stock_scope is not None and stock_scope.auth_digest != account_26):
+            raise _BrokerProtocolError("The Broker account changed before Seedance 2.6 submission.")
+        verified_account = account_26 or (stock_scope.auth_digest if stock_scope else "")
         return {"payload": request_payload, "idempotency_key": client_request_id,
                 **({"prefer_async_draft": True} if prefer_async_draft and client_request_id else {}),
-                **({"expected_auth_digest": stock_scope.auth_digest} if stock_scope is not None else {}),
+                **({"expected_auth_digest": verified_account} if verified_account else {}),
                 **queue_kwargs}
 
     def is_trusted_broker_url(self, url: str) -> bool:
@@ -3842,10 +4005,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     def _selected_model_is_seedance(self) -> bool:
         selected = self.get_parameter_value("model_id") or MODEL_NAME_SEEDANCE_2_5
-        return isinstance(selected, str) and MODEL_ID_ALIASES.get(selected) == SEEDANCE_2_5_MODEL_ID
+        return isinstance(selected, str) and MODEL_ID_ALIASES.get(selected) in BROKER_SUPPORTED_MODEL_IDS
 
     def _private_destination_selected(self) -> bool:
         return _my_box_node.is_selected(self)
+
+    _hmb_row_mode_schema = SEEDANCE_EXECUTION_MODE_SCHEMA
+
+    @property
+    def _hmb_row_execution_type(self):
+        return _GeneratorRowExecution
 
     def __init__(self, **kwargs: Any) -> None:
         metadata = kwargs.get("metadata")
@@ -3854,10 +4023,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # The SDK replays the user's last resize in metadata, including the
         # previous default size. Only nodes with no saved geometry need a size.
         if isinstance(metadata, dict) and "size" not in metadata:
-            kwargs["metadata"] = {**metadata, "size": {"width": 980, "height": 1260}}
+            # Reserve one native Render Route row (40px + 4px spacing) once,
+            # independently of Binding's variable shot rows and model switches.
+            kwargs["metadata"] = {**metadata, "size": {"width": 980, "height": 1304}}
         super().__init__(**kwargs)
         self.category = "HMB_GP_Production"
-        self.description = "Generate video with Seedance 2.5 through FN AI Broker or with Kling 4.0 through Griptape Cloud."
+        self.description = "Generate video with Seedance 2.5 or 2.6 through FN AI Broker or with Kling 4.0 through Griptape Cloud."
         self._temporary_video_uploads: list[
             tuple[GriptapeCloudStorageDriver, Path]
         ] = []
@@ -4214,22 +4385,22 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     )
         self.add_parameter(shot_widget_parameter)
 
-        # A separate, non-serializable property isolates inspection from Shot
-        # selection, Draft/Resume commands and all generation inputs.
+        # Retain the old read-only inspection channel for saved hosts. Recheck
+        # is now invoked by Reset and its results are shown on the shot rows.
         preflight_kwargs = {
             "name": SEEDANCE_PREFLIGHT_PARAMETER, "type": "dict",
             "default_value": {"schema": SEEDANCE_PREFLIGHT_SCHEMA, "version": 1,
                 "phase": "idle", "request_id": "", "rows": [], "issues": []},
             "allowed_modes": {ParameterMode.PROPERTY}, "serializable": False,
             "tooltip": "Read-only same-flow Shot readiness; never runs or submits a render.",
-            "ui_options": {"display_name": "", "is_full_width": True, "hide_label": True,
-                "hide_handles": True, "height": 38, "min_height": 38, "max_height": 38,
-                "widget_height": 38, "resizable": False, "expandable": False},
+            "hide": True, "hide_label": True, "hide_property": True,
+            "ui_options": {"display_name": "", "hide": True, "hide_property": True,
+                "hide_label": True, "hide_handles": True},
         }
-        if Widget is not None:
-            preflight_kwargs["traits"] = {Widget(name=SEEDANCE_SHOT_WIDGET_NAME,
-                library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME)}
         self.add_parameter(Parameter(**preflight_kwargs))
+        self.add_parameter(ParameterDict(name=_rows.STORE, default_value={},
+            allowed_modes={ParameterMode.PROPERTY}, hide=True, hide_label=True, hide_property=True,
+            ui_options={"hide": True, "hide_property": True, "hide_label": True, "hide_handles": True}))
 
         # A separate, zero-height custom-widget parameter carries one-shot
         # refresh commands. Reusing HMB_SEEDANCE_SHOT_UI would make Griptape
@@ -4297,6 +4468,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     Options(
                         choices=[
                             MODEL_NAME_SEEDANCE_2_5,
+                            MODEL_NAME_SEEDANCE_2_6,
                             MODEL_NAME_KLING_4,
                         ]
                     )
@@ -4371,7 +4543,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 name=TASK_PARAMETER,
                 default_value=TASK_REFERENCE_TO_VIDEO,
                 tooltip=(
-                    "Seedance 2.5 task. Only mode keeps the authored value; a "
+                    "Seedance 2.6 Binding supports First/Last Frame and Reference to Video. For 2.5, a "
                     "routed Shot executes Reference to Video with its exact "
                     "same-Shot media without changing the saved task."
                 ),
@@ -4631,7 +4803,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 ],
                 default_value=[],
                 tooltip=(
-                    "Optional ordered reference audio. Seedance 2.5 accepts up to "
+                    "Optional ordered reference audio. Seedance accepts up to "
                     "10 files with at least one reference image or video."
                 ),
                 allowed_modes={ParameterMode.INPUT},
@@ -4658,6 +4830,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 name="resolution",
                 default_value=MODEL_DEFAULT_RESOLUTIONS[SEEDANCE_2_5_MODEL_ID],
                 tooltip=(
+                    "Seedance 2.6 supports 720p (default), 1080p and 4k without Draft. "
                     "Seedance 2.5 starts with a 480p Draft in MOV. "
                     "Seedance 2.5 일반 생성 4K · 10-bit HEVC. Volcengine 공식 단가(100만 토큰당) "
                     "입력 영상 없음 31 CNY, 입력 영상 포함 19 CNY. "
@@ -4747,7 +4920,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             ParameterBool(
                 name="return_last_frame",
                 default_value=False,
-                tooltip="Save the last frame of a supported 1080p or 4K render as a local PNG.",
+                tooltip="Save a returned frame as PNG. Seedance 2.6 supports 720p, 1080p and 4K. Seedance 2.5 supports 1080p and 4K.",
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
                 hide=True,
             )
@@ -4775,7 +4948,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 name="output_format",
                 default_value=NEW_NODE_OUTPUT_FORMAT,
                 tooltip=(
-                    "Container requested from the Seedance 2.5 Broker. Local results "
+                    "Container requested from the Seedance Broker. Local results "
                     "are saved as HEVC Main 10 Rec.709 SDR MOV."
                 ),
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
@@ -4785,6 +4958,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     "simple_dropdown": list(OUTPUT_FORMAT_CHOICES),
                 },
                 hide=True,
+            )
+            ParameterString(
+                name="local_video_upload_service",
+                default_value=LOCAL_VIDEO_UPLOAD_TOS,
+                tooltip="Griptape Cloud and Volcengine TOS use the company Broker. BytePlus Use Token uses the installed Standard Seedance node and your Griptape account.",
+                allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
+                traits={Options(choices=list(LOCAL_VIDEO_UPLOAD_SERVICES))},
+                ui_options={"display_name": "Render Route"},
             )
         self.add_node_element(generation_settings)
         self._hmb_generation_settings = generation_settings
@@ -4878,14 +5059,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 tooltip="Render reference files use Griptape Cloud.",
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
                 ui_options={"display_name": "Auto Publish Local Videos"},
-            )
-            ParameterString(
-                name="local_video_upload_service",
-                default_value=LOCAL_VIDEO_UPLOAD_TOS,
-                tooltip="Griptape Cloud and Volcengine TOS use the company Broker. BytePlus Use Token uses the installed Standard Seedance node and your Griptape account.",
-                allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
-                traits={Options(choices=list(LOCAL_VIDEO_UPLOAD_SERVICES))},
-                ui_options={"display_name": "Render Route"},
             )
             ParameterString(
                 name=_managed_seedance.DRAFT_INPUT, default_value="",
@@ -5206,6 +5379,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         )
         self._hmb_my_box_parameters_ready = True
         self._update_parameter_visibility()
+        _rows.initialize(self)
         _shot_routing.schedule_post_registration_reconcile(self)
 
     def _hmb_my_box_controller(self) -> Any:
@@ -5449,6 +5623,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )
             if claim_channel == channel_uuid
         }
+        # Binding reserves the channel, not just the row currently expanded.
+        # A separate Only editor may bind after that manager releases it.
+        # Leave old per-shot identities intact until migration has inspected them.
+        if (len(claimed) == 1 and hasattr(self, "_hmb_row_defaults")
+                and self._hmb_seedance_mode_intent().get("mode") == "only"):
+            return {}
         current = self._shot_identity()
         current_uuid = (
             current["shot_uuid"]
@@ -5578,14 +5758,17 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if bool(getattr(self, "_hmb_node_deleted", False)):
                 return checkpoint
             owner = _RECOVERY_JOURNAL_OWNERS.get(identity)
-            if owner is not None and owner is not self and owner._runtime_node_is_live(require_registered=True):
+            if (owner is not None and owner is not self and owner._runtime_node_is_live(require_registered=True)
+                    and _rows.owns_record(owner, _rows.RECOVERY, identity)
+                    and _shot_routing._registered_row_parent(owner) is not _shot_routing._registered_row_parent(self)):
                 checkpoint = dict(checkpoint, journal_id=str(uuid4()))
                 identity = checkpoint["journal_id"]
                 changed = True
             previous = self._hmb_recovery_journal_owner_id
-            if previous != identity and _RECOVERY_JOURNAL_OWNERS.get(previous) is self:
+            if (previous != identity and _RECOVERY_JOURNAL_OWNERS.get(previous) is self
+                    and not _rows.owns_record(self, _rows.RECOVERY, previous, inactive_only=True)):
                 _RECOVERY_JOURNAL_OWNERS.pop(previous, None)
-            _RECOVERY_JOURNAL_OWNERS[identity] = self
+            _RECOVERY_JOURNAL_OWNERS[identity] = _shot_routing._registered_row_parent(self)
             if previous != identity:
                 self._hmb_recovery_journal_owner_id = identity
         if changed:
@@ -5686,14 +5869,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         return True
 
     def _record_local_gallery_video(self, model: str, generation: str, path: Any, sha: Any,
-                                    *, private: bool = False, origin=None, draft_parent: str = "") -> None:
+                                    *, private: bool = False, origin=None, draft_parent: str = "",
+                                    restored: bool = False) -> None:
         # Only after a verified, atomic save. No lookup, thumbnail or gallery
         # failure may change a completed render into an unsuccessful one.
         if getattr(self, "_hmb_node_deleted", False) or getattr(self, "_web_owner", None) is not None:
             return
         try:
             self._hmb_video_gallery.record(self, model, generation, path, sha, origin=origin, draft_parent=draft_parent,
-                                           private=private or str(generation).startswith("job-mybox-"))
+                                           private=private or str(generation).startswith("job-mybox-"), restored=restored)
         except Exception as exc:
             logger.warning("Local video gallery update unavailable (%s).", type(exc).__name__)
 
@@ -6114,6 +6298,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if not isinstance(current, dict) or parameter is None:
             return
         fields = self._shot_edit_widget_fields(self._shot_identity())
+        if current.get("shot_manager") is not None and hasattr(self, "_hmb_row_defaults"):
+            fields["shot_manager"] = _rows.view(self, current.get("shot_catalog"), {**current, **fields})
         if all(current.get(key) == value for key, value in fields.items()):
             return
         value = {**current, **fields}
@@ -6125,10 +6311,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _shot_edit_widget_fields(self, identity: Mapping[str, Any]) -> dict[str, Any]:
         locks = _shot_routing.shot_edit_locks(self)
         selected = {key: identity.get(key) for key in ("channel_uuid", "shot_uuid")}
-        return {"shot_edit_locks": locks, "shot_edit_fields": sorted(_SHOT_RENDER_EDIT_FIELDS) if selected in locks else []}
+        locked = selected in locks or _rows.key(selected) in getattr(self, "_hmb_row_runs", {})
+        return {"shot_edit_locks": locks, "shot_edit_fields": sorted(_SHOT_RENDER_EDIT_FIELDS) if locked else []}
 
     def _assert_render_setting_editable(self, name: str) -> None:
         locks = _shot_routing.shot_edit_locks(self)
+        if (getattr(self, "_hmb_row_runs", None) and _rows.active(self) in self._hmb_row_runs
+                and name != "prompt" and not getattr(self, "_hmb_row_opening", False)):
+            raise ValueError("이 샷은 작업 중입니다. 다른 샷을 선택해 편집할 수 있습니다.")
         if not locks or self._hmb_seedance_production_code_mode() == "only":
             return
         identity = self._shot_identity()
@@ -6226,11 +6416,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         diagnostic disk record, but never load it into a reopened saved node.
         A newly created node has a new UUID and no prior task or result.
         """
-        identity = _seedance_uuid_text(getattr(self, "_hmb_recovery_journal_owner_id", ""))
         with _RECOVERY_JOURNAL_OWNERS_GUARD:
-            owns_journal = bool(identity and _RECOVERY_JOURNAL_OWNERS.get(identity) is self)
-            if owns_journal:
-                _RECOVERY_JOURNAL_OWNERS.pop(identity, None)
+            for claimed, owner in list(_RECOVERY_JOURNAL_OWNERS.items()):
+                if owner is self:
+                    _RECOVERY_JOURNAL_OWNERS.pop(claimed, None)
+        with _DRAFT_OWNERS_GUARD:
+            for claimed, owner in list(_DRAFT_OWNERS.items()):
+                if owner is self:
+                    _DRAFT_OWNERS.pop(claimed, None)
         self._hmb_recovery_journal_owner_id = ""
         self._hmb_generation_recovery_restore_fingerprint = None
         self._hmb_last_saved_recovery_revision = 0
@@ -6690,7 +6883,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         threading.Thread(target=launch, name=f"{self.name}-gallery-open", daemon=True).start()
 
     def _restore_saved_generation_media_revision(
-        self, generation_id: str, artifact: Any,
+        self, generation_id: str, artifact: Any, *, verified_path: str = "",
     ) -> None:
         """Resume the counter from matching completed-file provenance, never UI."""
         if not generation_id or getattr(self, "_hmb_node_deleted", False):
@@ -6700,6 +6893,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         )
         if not source or source.get("task_id") != generation_id:
             return
+        previous = int(getattr(self, "_hmb_generation_media_revision", 0))
+        if previous >= source["result_revision"]:
+            # Nothing to advance. In particular, revisiting an already restored
+            # row must not resolve two remote paths just to keep the same value.
+            return
         output_id = str(self.parameter_output_values.get("generation_id") or "").strip()
         if output_id and output_id != generation_id:
             return
@@ -6708,17 +6906,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return
         if urlparse(location).scheme and not re.match(r"^[A-Za-z]:[\\/]", location):
             return
-        try:
-            resolved = File(location).resolve()
-            path = Path(str(getattr(resolved, "location", resolved))).resolve()
-            if not path.is_file() or path != Path(source["path"]).resolve():
+        if not (verified_path and location == verified_path == source["path"]):
+            try:
+                resolved = File(location).resolve()
+                path = Path(str(getattr(resolved, "location", resolved))).resolve()
+                if not path.is_file() or path != Path(source["path"]).resolve():
+                    return
+            except Exception:
                 return
-        except Exception:
-            return
-        previous = int(getattr(self, "_hmb_generation_media_revision", 0))
-        restored = max(previous, source["result_revision"])
-        if restored != previous:
-            self._hmb_generation_media_revision = restored
+        if source["result_revision"] > int(getattr(self, "_hmb_generation_media_revision", 0)):
+            self._hmb_generation_media_revision = source["result_revision"]
             # A later provenance replay must not be hidden by an earlier
             # recovery fingerprint made before that property was available.
             self._hmb_generation_recovery_restore_fingerprint = None
@@ -6765,7 +6962,82 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         await self._force_save_generation_recovery_checkpoint(required=False, reason="destination_save_failed")
         return True
 
-    def _restore_generation_recovery_preview(self) -> None:
+    def _defer_completed_row_preview(self, checkpoint):
+        """Resolve a saved share video without holding up a Binding row click.
+
+        The worker only inspects a path. The editor loop owns all recovery,
+        projection and publishing, and discards results for a superseded page.
+        """
+        artifact = self.parameter_output_values.get("VIDEO_OUT")
+        source = getattr(artifact, "value", None)
+        reads = getattr(getattr(self, "_hmb_row_preview_reads", None), "values", None)
+        if (reads is None or not isinstance(source, str) or len(source) > 4096
+                or re.search(r"[\x00-\x1f\x7f]", source)
+                or not relocate_production_projects_path(source).startswith("P:/projects/")
+                or ".." in Path(source).parts or not Path(source).is_absolute()
+                or checkpoint.get("stage") != "local_succeeded" or checkpoint.get("status") != "succeeded"
+                or not checkpoint.get("task_id") or checkpoint.get("terminal")
+                or self._uses_local_kling() or self._uses_managed_seedance() or _my_box_node.is_selected(self)):
+            return False
+        try:
+            from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
+            loop = asyncio.get_running_loop()
+            driver = self.engine.static_files_manager.storage_driver
+            if not isinstance(driver, LocalStorageDriver):
+                return False
+            key = (id(artifact), source, id(driver), driver.base_url)
+        except (ImportError, RuntimeError, AttributeError):
+            return False
+        page = _rows.active(self)
+        mode = self._hmb_seedance_mode_intent()
+        output_id = self.parameter_output_values.get("generation_id")
+        if output_id and output_id != checkpoint["task_id"]:
+            return False
+
+        def inspect():
+            present = HMBSeedanceGeneration._generation_artifact_is_locally_available(source)
+            try:
+                preview = _read_original_preview_file(source, driver) if present else {}
+            except Exception:
+                preview = {}
+            return present, preview
+
+        async def resolve():
+            try:
+                present, preview = await asyncio.to_thread(inspect)
+                with self._draft_workflow_context():
+                    if (getattr(self, "_hmb_row_preview_task", None) is not asyncio.current_task()
+                            or not self._runtime_node_is_live(require_registered=True)
+                            or page != _rows.active(self) or page in self._hmb_row_runs
+                            or mode != self._hmb_seedance_mode_intent() or self._render_edit_operation_active()
+                            or self._uses_local_kling() or self._uses_managed_seedance() or _my_box_node.is_selected(self)
+                            or self.parameter_output_values.get("VIDEO_OUT") is not artifact
+                            or artifact.value != source or self.parameter_output_values.get("generation_id") != output_id
+                            or self.engine.static_files_manager.storage_driver is not driver or driver.base_url != key[-1]
+                            or checkpoint != self._generation_recovery_state()):
+                        return
+                    # Share the verified result only for this synchronous delivery.
+                    local = self._hmb_row_preview_reads
+                    previous = getattr(local, "values", None)
+                    local.values = {"prepared": (key, preview)}
+                    try:
+                        before = self._hmb_generation_preview_state
+                        self._restore_generation_recovery_preview(verified_presence=present)
+                        if self._hmb_generation_preview_state is before:
+                            self._sync_seedance_shot_widget(emit_change=True)
+                    finally:
+                        local.values = previous
+            except Exception as exc:
+                logger.warning("Saved row preview unavailable (%s).", type(exc).__name__)
+            finally:
+                if getattr(self, "_hmb_row_preview_task", None) is asyncio.current_task():
+                    self._hmb_row_preview_task = None
+
+        reads["prepared"] = (key, {})
+        self._hmb_row_preview_task = loop.create_task(resolve())
+        return True
+
+    def _restore_generation_recovery_preview(self, *, verified_presence: bool | None = None) -> None:
         """Recreate only the same-task UI action after workflow hydration."""
 
         if bool(getattr(self, "_hmb_node_deleted", False)):
@@ -6773,6 +7045,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         checkpoint = self._generation_recovery_state()
         self._sync_render_edit_lock(checkpoint)
         generation_id = str(checkpoint.get("task_id") or "").strip()
+        if getattr(self, "_hmb_row_opening", False) and self._defer_completed_row_preview(checkpoint):
+            return
         refresh_native = getattr(self, "_refresh_native_local_video_preview", None)
         if callable(refresh_native):
             refresh_native()
@@ -6783,10 +7057,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             self._sync_kling_refresh_visibility()
             if not self._recovery_route_mismatch() and self._restore_local_kling_preview(current_video):
                 return
-        video_present = self._generation_artifact_is_locally_available(
-            current_video
-        )
-        if video_present:
+        video_present = (self._generation_artifact_is_locally_available(current_video)
+                         if verified_presence is None else verified_presence)
+        if verified_presence is True:
+            self._restore_saved_generation_media_revision(generation_id, current_video, verified_path=current_video.value)
+        elif video_present:
             self._restore_saved_generation_media_revision(generation_id, current_video)
         if not generation_id:
             fingerprint = ("idle", "", video_present)
@@ -7139,8 +7414,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _schedule_existing_generation_refresh(self) -> None:
         """Launch an overlay refresh after the current value-set request returns."""
 
+        origin = _rows.active(self) if hasattr(self, "_hmb_row_runs") else None
+
         def launch() -> None:
-            if bool(getattr(self, "_hmb_node_deleted", False)):
+            if (bool(getattr(self, "_hmb_node_deleted", False))
+                    or (origin is not None and origin != _rows.active(self))):
                 return
             self._request_existing_generation_refresh()
 
@@ -7211,7 +7489,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if event_loop is None or not event_loop.is_running():
                 raise ValueError("The engine event loop is unavailable; no Final was submitted.")
             with self._generation_refresh_lock:
-                if (self._generation_run_active.is_set() or self._generation_refresh_running
+                if (_rows.running(self) or self._generation_run_active.is_set() or self._generation_refresh_running
                         or self._hmb_draft_finalize_pending):
                     return NodeMessageResult(success=True, details="Generator is busy; no duplicate Final was scheduled.",
                                              response=_details, altered_workflow_state=False)
@@ -7395,23 +7673,17 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if urlparse(source).scheme and not re.match(r"^[A-Za-z]:[\\/]", source):
                 return {}
             from griptape_nodes.drivers.storage.local_storage_driver import LocalStorageDriver
-            from _hmb_project import strip_windows_long_path_prefix
 
             driver = self.engine.static_files_manager.storage_driver
             if not isinstance(driver, LocalStorageDriver):
                 return {}  # A cloud/custom driver must never receive this file.
-            resolved = File(relocate_production_projects_path(source)).resolve()
-            authored = strip_windows_long_path_prefix(str(getattr(resolved, "location", resolved)))
-            path = resolve_project_drive_path(Path(authored), strict=True)
-            if not path.is_file():
-                return {}
-            before = path.stat()
-            identity = lambda stat: (stat.st_dev, stat.st_ino, stat.st_size,
-                                     stat.st_mtime_ns, stat.st_ctime_ns)
-            url = local_original_preview_url(driver, path, before)
-            if identity(before) != identity(path.stat()):
-                return {}  # Never bind a read URL across an original replacement.
-            preview = _seedance_local_preview_value({"source": source, "url": url})
+            reads = getattr(getattr(self, "_hmb_row_preview_reads", None), "values", None)
+            key = (id(artifact), source, id(driver), driver.base_url)
+            ready = reads.get("prepared") if reads is not None else None
+            if ready and key == ready[0]:
+                preview = dict(ready[1])
+            else:
+                preview = _read_original_preview_file(source, driver, reads, key)
             if not preview:
                 return {}
             current = (self.parameter_output_values.get("VIDEO_OUT")
@@ -7437,8 +7709,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if artifact is None or getattr(self, "_hmb_node_deleted", False):
             return artifact
         try:
-            preview = self._local_original_generation_preview()
             source = str(getattr(artifact, "value", "") or "")
+            # The SDK projects video_url before VIDEO_OUT during a page swap.
+            # A URL or another row's output can never match the local source.
+            if not source or urlparse(source).scheme in {"http", "https"}:
+                return artifact
+            canonical = self.parameter_output_values.get("VIDEO_OUT")
+            if canonical and getattr(canonical, "value", None) != source:
+                return artifact
+            preview = self._local_original_generation_preview()
             if not preview or preview.get("source") != source:
                 return artifact
             url = preview["url"]
@@ -7700,7 +7979,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         replay = bool(bound and not native and not self._render_edit_operation_active()
                       and phase in {"queued", "running", "submission_unknown", "timed_out", "cancelled_locally"}
                       and not cp.get("terminal"))
+        issue = _seedance_terminal_model_issue(cp, job) if phase == "failed" and model == "Seedance" else ""
+        if model == "Seedance":
+            model = _seedance_gallery_label((cp.get("model_id") if bound else None) or self.get_parameter_value("model_id"))
         gallery.set_activity(self, {"phase": phase, "model": model, "shot": shot, "mode": mode,
+            **({"model_issue": issue} if issue else {}),
             **({"saved_wait": True} if replay else {}),
             "elapsed_seconds": preview.get("elapsed_seconds", 0) if timed else 0,
             "started_at_ms": preview.get("started_at_ms", 0) if timed else 0}, job)
@@ -7708,6 +7991,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _sync_seedance_shot_widget(
         self, *, emit_change: bool = False, available_catalog: dict[str, Any] | None = None,
     ) -> None:
+        # The accordion commits the native controls as one change. Intermediate
+        # UUID, name and prompt updates refer to different stages of that swap.
+        if getattr(self, "_hmb_row_opening", False):
+            return
         parameter = self.get_parameter_by_name(SEEDANCE_SHOT_WIDGET_PARAMETER)
         if parameter is None:
             return
@@ -7725,7 +8012,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             available_catalog = self._hmb_available_seedance_shot_catalog(
                 self._hmb_shot_catalog_snapshot
             )
-        draft_state = self._draft_ui_state()
+        draft_state = getattr(self, "_hmb_row_ready_draft", None)
+        if draft_state is None:
+            draft_state = self._draft_ui_state()
         # Optional display work cannot interrupt the render or its recovery.
         with suppress(Exception):
             self._sync_video_gallery_activity(draft_state)
@@ -7745,6 +8034,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             next_value.update(mode_fields())
             self._update_native_mode_choices()
         next_value.update(self._shot_edit_widget_fields(identity))
+        if hasattr(self, "_hmb_row_defaults"):
+            manager = _rows.view(self, available_catalog, next_value)
+            next_value["shot_manager"] = manager
+            _rows.layout(self, parameter, len(manager["rows"]))
         self._sync_only_shot_picker(next_value, emit_change=emit_change)
         try:
             current = self.get_parameter_value(SEEDANCE_SHOT_WIDGET_PARAMETER)
@@ -7973,6 +8266,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # output destinations and connected FileOutputSettings remain owned by
         # the user/workflow.
         self._sync_shot_output_filenames()
+        _rows.after_change(self)
         # Mutate silently here. The router's final status pass publishes one
         # complete widget state after any Agent route has also been pre-armed.
         # _sync_seedance_shot_widget remembers explicit publications, so an
@@ -8061,6 +8355,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     def _assert_shot_reassignment_editable(self, requested_uuid: str) -> None:
         identity = self._shot_identity()
+        if getattr(self, "_hmb_row_runs", None) and not requested_uuid:
+            raise ValueError("샷 실행을 마친 뒤 Only로 전환하세요.")
         if requested_uuid != identity["shot_uuid"]:
             _shot_routing.assert_shot_editable(self, identity["channel_uuid"], identity["shot_uuid"])
             catalog = getattr(self, "_hmb_shot_catalog_snapshot", None) or {}
@@ -8101,6 +8397,20 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             stamp["text"] = text
         return stamp
 
+    def _hmb_carry_only_prompt_stamp(self, previous: dict[str, Any]) -> None:
+        """Keep a verified Only draft across a row change without reading the Agent output."""
+        draft = self.metadata.pop(_HMB_ONLY_PROMPT_DRAFT_METADATA, None)
+        if not isinstance(draft, dict):
+            return
+        current = self._hmb_seedance_mode_intent()
+        text = draft.get("text")
+        if (previous.get("mode") == current.get("mode") == "shot"
+                and previous["channel_uuid"] == current["channel_uuid"]
+                and previous["revision"] + 1 == current["revision"]
+                and type(text) is str and type(draft.get("revision")) is int
+                and draft == self._hmb_only_prompt_stamp(previous, text)):
+            self.metadata[_HMB_ONLY_PROMPT_DRAFT_METADATA] = self._hmb_only_prompt_stamp(current, text)
+
     def _hmb_only_prompt_before_switch(self) -> str | None:
         owner = self._hmb_prompt_owner_for_mode_change()
         if not owner:
@@ -8133,13 +8443,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self.metadata[_HMB_ONLY_PROMPT_DRAFT_METADATA] = self._hmb_only_prompt_stamp(
             self._hmb_seedance_mode_intent(), draft)
 
-    def _hmb_commit_seedance_mode(self, requested_uuid: str = "") -> None:
+    def _hmb_commit_seedance_mode(self, requested_uuid: str = "", *, available_catalog=None) -> None:
         """Commit one explicit selection without touching media, tasks or controls."""
-        self._assert_shot_reassignment_editable(requested_uuid)
+        # Selecting another page does not relinquish the running row's lease.
+        if not (requested_uuid and getattr(self, "_hmb_row_opening", False)):
+            self._assert_shot_reassignment_editable(requested_uuid)
         selected = None
         catalog = getattr(self, "_hmb_shot_catalog_snapshot", None)
         if requested_uuid:
-            available = self._hmb_available_seedance_shot_catalog(catalog)
+            available = available_catalog if available_catalog is not None else self._hmb_available_seedance_shot_catalog(catalog)
             selected = next((row for row in (available or {}).get("shots", [])
                              if row.get("shot_uuid") == requested_uuid), None)
             if selected is None:
@@ -8152,6 +8464,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if selected is not None:
             value.update(channel_uuid=catalog["channel_uuid"], shot_uuid=selected["shot_uuid"],
                          shot_number=selected["number"], shot_name=selected["name"])
+        if (hasattr(self, "_hmb_row_defaults") and not getattr(self, "_hmb_row_migrating", False)
+                and not (self.metadata or {}).get(SEEDANCE_SETUP_PENDING)):
+            _rows.change_page(self, value)
         self.metadata = {**dict(getattr(self, "metadata", {}) or {}), SEEDANCE_EXECUTION_MODE_METADATA: value}
         self.metadata.pop(KLING_BOUND_SHOT_PROJECT_METADATA, None)
         if selected is not None:
@@ -8505,6 +8820,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 self._hmb_finish_receipt_source = None
         if getattr(target_parameter, "name", "") == "prompt":
             _sync_only_agent_connection(source_node, source_parameter, removed=True)
+            if getattr(self, "_hmb_pending_only_prompt", None) is not None:
+                from _hmb_workflow_migration import restore_migrated_only_prompt
+                restore_migrated_only_prompt(self, source_node, source_parameter)
         if getattr(target_parameter, "name", "") in {"prompt", SHOT_SOUND_INPUT_PARAMETER}:
             self._hmb_refresh_prompt_sound_audio()
         return result
@@ -8571,7 +8889,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if self._hmb_seedance_execution_mode() != "shot":
                 return False
             raw_model = str(self.get_parameter_value("model_id") or "").strip()
-            if MODEL_ID_ALIASES.get(raw_model, raw_model) not in BROKER_SUPPORTED_MODEL_IDS:
+            if not HMBSeedanceGeneration._hmb_accepts_reference_audio(
+                    MODEL_ID_ALIASES.get(raw_model, raw_model), self.get_parameter_value(TASK_PARAMETER)):
                 return False
             shot = self._hmb_shot_channel_subscription()
             scope = {key: shot[key] for key in ("channel_uuid", "shot_uuid")}
@@ -8792,6 +9111,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._set_seedance_shot_choices(labels)
         self._hmb_shot_selector_map = selector_map
         basket_pending = (getattr(self, "metadata", {}) or {}).get(SEEDANCE_SETUP_PENDING) is True
+        if (not intent and not identity.get("shot_uuid") and not suspended
+                and hasattr(self, "_hmb_row_defaults") and _rows.extra_node(self)):
+            self._hmb_commit_seedance_mode()
+            intent = self._hmb_seedance_mode_intent()
         if basket_pending and not intent and not identity.get("shot_uuid") and basket_shot_uuid:
             selected = next((row for row in available_shots if row["shot_uuid"] == basket_shot_uuid), None)
             if selected is not None:
@@ -9334,15 +9657,150 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             or self._draft_source_record().get("completed") is True
         )
 
-    def _model_reset_job_unresolved(self) -> bool:
+    def _model_reset_job_unresolved(self, *, include_broker: bool = True) -> bool:
         private = self.get_parameter_value(_my_box_node.CHECKPOINT_PARAMETER)
         return bool(
-            self._generation_recovery_blocks_new_submission()
+            (include_broker and self._generation_recovery_blocks_new_submission())
             or self._managed_seedance_pending()
             or self._local_kling_checkpoint().get("status") in KLING_4_PENDING
             or isinstance(private, dict) and private.get("stage")
             not in (None, "", "local_succeeded", "failed", "not_submitted")
         )
+
+    @hmb_binding_mutation
+    def _hmb_reset_selected_shot(self, target: dict[str, Any] | None = None) -> bool:
+        """Rearm one explicitly addressed page without discarding its video, inputs or Draft ownership."""
+        if self._hmb_seedance_routing_mode() != "shot":
+            return False
+        selected = target or self._shot_identity()
+        mounted = _rows.active(self)
+        channel, shot = selected["channel_uuid"], selected["shot_uuid"]
+        key = _rows.key(selected)
+        catalog = self._hmb_available_seedance_shot_catalog(self._hmb_shot_catalog_snapshot)
+        row = self._hmb_seedance_catalog_shot(catalog, channel, shot)
+        if (not row or row["number"] != selected["shot_number"] or mounted != _rows.key(self._shot_identity())
+                or getattr(self, "is_frozen", False) or getattr(self, "lock", False)
+                or not self._runtime_node_is_live(require_registered=True)):
+            raise ValueError("초기화할 샷을 다시 선택하세요.")
+        _shot_routing.assert_shot_editable(self, channel, shot)
+        preflight = self._hmb_preflight_task
+        with self._generation_refresh_lock:
+            if (key in self._hmb_row_runs or self._render_edit_operation_active() or self._hmb_model_reset_request
+                    or getattr(self, "_hmb_row_opening", False) or getattr(self, "_hmb_web_rerender_active_claim", None)
+                    or preflight is not None and not preflight.done()):
+                raise ValueError("샷 전환 또는 진행 중인 작업이 끝난 뒤 초기화하세요.")
+            self._generation_run_active.set()
+        try:
+            if mounted == key:
+                self._rearm_shot_page(key, mounted=True)
+            else:
+                _rows.reset_inactive(self, selected)
+            self._hmb_row_checks.pop(key, None)
+            self._hmb_row_error = ""
+        finally:
+            with self._generation_refresh_lock:
+                self._generation_run_active.clear()
+        if mounted == key:
+            _rows._cancel_preview(self)
+            self._publish_generation_preview("idle", generation_id="")
+        return True
+
+    def _rearm_shot_page(self, key: str, *, mounted: bool) -> None:
+        # A missing response never resets itself. Only the explicit Reset
+        # of this page may retire an unacknowledged local request key.
+        checkpoint = self._generation_recovery_state()
+        task = checkpoint["task_id"]
+        status = checkpoint["status"]
+        delivered = checkpoint["stage"] == "local_succeeded" and status in BROKER_SUCCESS_STATUSES
+        origin = checkpoint.get("generation_origin") or {}
+        uncertain = {"submission_unknown", "provider_overdue"}
+        response = self.parameter_output_values.get("provider_response")
+        if not isinstance(response, dict) or response.get("id") != task:
+            response = {}
+        retire_request = (
+            checkpoint["task_identity"] == "client_request"
+            and re.fullmatch(r"hmb-[0-9a-f]{32}", task) is not None
+            and _rows.key(origin) == key
+            and checkpoint["stage"] in {"pre_submit", "submission_unknown", "accepted", "refresh"}
+            and status in {"submitting", "submission_unknown"}
+            and not checkpoint.get("terminal")
+            and checkpoint.get("draft_action") != DRAFT_ACTION_FINAL
+            and response.get("provider_task_registered") is not True
+            and response.get("resubmit_allowed") is not False
+            and response.get("error_code") not in uncertain
+            and self.parameter_output_values.get("generation_id") in (None, "", task)
+        )
+        if (self._model_reset_job_unresolved(include_broker=not retire_request)
+                or not retire_request and checkpoint["stage"] in uncertain
+                or checkpoint.get("terminal_diagnostic", {}).get("error_code") in uncertain
+                or task and not retire_request and not delivered and status not in TERMINAL_FAILURE_STATUSES
+                or task and origin.get("shot_uuid") and _rows.key(origin) != key
+                or not task and getattr(self, "_submission_outcome_unknown", False)):
+            raise ValueError("이전 렌더의 접수 또는 결과를 확인해야 합니다. 기존 요청 ID로 먼저 조회하세요.")
+        # A manual resume for a different task is an input, not a stale
+        # status. Never silently turn it into a paid generation.
+        managed, kling = self._managed_seedance_checkpoint(), self._local_kling_checkpoint()
+        native_failures = []
+        resumes = []
+        for field, record, storage, active, failures in (
+            ("resume_generation_id", managed, _managed_seedance.CHECKPOINT, self._uses_managed_seedance(), TERMINAL_FAILURE_STATUSES),
+            (KLING_4_RESUME, kling, KLING_4_CHECKPOINT, self._uses_local_kling(), KLING_4_TERMINAL_FAILURES),
+        ):
+            if active and record:
+                saved_origin = record.get("origin") or {}
+                if (record.get("status") not in failures and record.get("status") != "succeeded"
+                        or saved_origin.get("shot_uuid") and _rows.key(saved_origin) != key):
+                    raise ValueError("현재 샷의 기존 작업 상태를 먼저 확인하세요.")
+                if record.get("status") in failures:
+                    native_failures.append(storage)
+            resume = str(self.get_parameter_value(field) or "").strip()
+            if not resume:
+                continue
+            if not ((field == "resume_generation_id" and task == resume and (retire_request or status in TERMINAL_FAILURE_STATUSES))
+                    or active and record.get("generation_id") == resume and record.get("status") in failures):
+                raise ValueError("재개할 작업 ID가 남아 있습니다. 해당 작업을 먼저 확인하세요.")
+            resumes.append(field)
+        draft = self._draft_source_record()
+        recovered = checkpoint.get("draft_source")
+        if recovered and not delivered and (not draft or draft["draft_job_id"] != recovered["draft_job_id"]
+                or self._draft_source_key(draft) != self._draft_source_key()):
+            raise ValueError("기존 Draft와 Final 연결을 확인한 뒤 다시 시도하세요.")
+        if key != _rows.active(self) or key != _rows.key(self._shot_identity()):
+            raise ValueError("샷 선택이 바뀌었습니다. 초기화할 샷을 다시 선택하세요.")
+        if retire_request:
+            # The next Run will write a fresh UUID to the active journal.
+            # Keep this request recoverable without overwriting newer disk evidence.
+            _write_seedance_recovery_journal(dict(checkpoint, journal_id=str(uuid4())))
+        if recovered and not delivered:
+            self._store_draft_source(draft)
+        for field in resumes:
+            self.set_parameter_value(field, "", emit_change=False)
+        for field in native_failures:
+            self.set_parameter_value(field, {}, emit_change=False)
+        if not delivered:
+            self._clear_generation_recovery_checkpoint()
+            self._hmb_saved_broker_task = ""
+        if not delivered or native_failures:
+            for field, value in (("generation_id", ""), ("generation_status", ""), ("provider_response", None)):
+                if mounted:
+                    self.publish_update_to_parameter(field, value)
+                else:
+                    self.parameter_output_values[field] = value
+        # Keep the receipt and Final reservations. A new successful render
+        # replaces the reset marker with its own input digest.
+        if self._received_render_digest() or draft or delivered:
+            records = dict(self.get_parameter_value(COMPLETED_RENDER_INPUTS_PARAMETER) or {})
+            records[self._draft_source_key()] = "reset:" + (task if delivered else "")
+            self.set_parameter_value(COMPLETED_RENDER_INPUTS_PARAMETER, records, emit_change=False)
+        self._hmb_draft_final_error = None
+        self._submission_outcome_unknown = False
+        self._execution_succeeded = None
+        self.status_component.clear_execution_status()
+        self._hmb_generation_started_at_ms = 0
+        self._hmb_generation_started_monotonic = None
+        self._hmb_generation_recovery_restore_fingerprint = None
+        if not mounted:
+            self._hmb_generation_preview_state = _seedance_generation_preview_value({"phase": "idle"})
 
     def _request_model_reset(self, previous_model: str, next_model: str) -> bool:
         if getattr(self, "_hmb_applying_model_reset", False) or previous_model == MODEL_ID_ALIASES[next_model]:
@@ -9391,6 +9849,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             selected = pending["to_model"]
             self.set_parameter_value("model_id", selected)
             self._reset_model_generation_settings(MODEL_ID_ALIASES[selected])
+            # Confirmation arrives on the shot widget. The native dropdown
+            # still has the pre-confirmation value until it gets its own echo.
+            _shot_routing.publish_source_widget_view(self, "model_id", self.get_parameter_value("model_id"))
         finally:
             self._hmb_applying_model_reset = False
             self._hmb_model_reset_request = None
@@ -9407,7 +9868,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._hmb_draft_final_status_future = None
         self._hmb_draft_final_status_scope = ()
         self._hmb_draft_final_status_cache = {}
-        self._hmb_restored_draft_pickers = {}
+        # A model reset affects only the visible row. Its siblings may still
+        # need their exact restored Picker to validate a completed Draft.
+        retained_jobs = self._saved_row_draft_jobs(self.get_parameter_value(_rows.STORE))
+        self._hmb_restored_draft_pickers = {
+            job: picker for job, picker in getattr(self, "_hmb_restored_draft_pickers", {}).items()
+            if job in retained_jobs}
         self._hmb_draft_pending_source = {}
         controller = self._hmb_my_box_controller_instance
         if controller is not None:
@@ -9486,6 +9952,22 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         workflows and to prevent an unknown model from silently becoming Full.
         """
 
+        if (param_name == SEEDANCE_SHOT_WIDGET_PARAMETER and isinstance(value, dict)
+                and value.get("schema") == _rows.ACTION):
+            if not initial_setup:
+                if value.get("action") == "open":
+                    reads = getattr(self, "_hmb_row_preview_reads", None)
+                    if reads is None:
+                        reads = self._hmb_row_preview_reads = threading.local()
+                    previous = getattr(reads, "values", None)
+                    reads.values = {}
+                    try:
+                        _rows.handle(self, value)
+                    finally:
+                        reads.values = previous
+                else:
+                    _rows.handle(self, value)
+            return
         if param_name == VIDEO_GALLERY and not initial_setup:
             # Consume ephemeral commands without installing them as parameter
             # state, invalidating a render, or changing downstream VIDEO_OUT.
@@ -9504,6 +9986,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 raise ValueError("선택 가능한 샷 목록이 바뀌었습니다. 남은 번호에서 선택하세요.")
             if param_name in _SHOT_RENDER_EDIT_FIELDS and value != self.get_parameter_value(param_name):
                 self._assert_render_setting_editable(param_name)
+        if param_name in {"mode", "draft_action", "resolution", "local_video_upload_service"} and (
+            MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) == SEEDANCE_2_6_MODEL_ID
+        ):
+            if ((param_name == "mode" and value in {"Draft", "Final"})
+                    or (param_name == "draft_action" and value in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL})
+                    or (param_name == "resolution" and value == "480p")
+                    or (param_name == "local_video_upload_service" and value == _managed_seedance.BYTEPLUS_USE_TOKEN)):
+                raise ValueError("Seedance 2.6 requires normal 720p, 1080p or 4k generation through the Ark Broker.")
         if (not initial_setup and ((param_name == "mode" and value == "Final")
                 or (param_name == "draft_action" and value == DRAFT_ACTION_FINAL))
                 and _only_disables_draft_final(self)):
@@ -9523,8 +10013,22 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 return
         if initial_setup and param_name in (DRAFT_SOURCE_PARAMETER, DRAFT_SOURCES_PARAMETER, SEEDANCE_RECOVERY_PARAMETER):
             self._remember_restored_draft_picker(param_name, value)
+        if initial_setup and param_name == _rows.STORE:
+            # The SDK can replay properties before incoming wires. Consume this
+            # once at successful load completion, never on Open or Reset.
+            self._hmb_loaded_draft_rows = bool(self._saved_row_draft_jobs(value))
+            # Restoring a saved page bypasses individual parameter setters.
+            pages = value.get("pages") if isinstance(value, dict) else None
+            if isinstance(pages, dict):
+                migrated = {k: {**page, "local_video_upload_service": LOCAL_VIDEO_UPLOAD_GRIPTAPE}
+                            for k, page in pages.items() if isinstance(page, dict)
+                            and page.get("local_video_upload_service") == _LEGACY_GRIPTAPE_SERVICE}
+                if migrated:
+                    value = {**value, "pages": {**pages, **migrated}}
         if param_name == "local_video_upload_service" and value not in LOCAL_VIDEO_UPLOAD_SERVICES:
-            value = LOCAL_VIDEO_UPLOAD_TOS
+            # Preserve the explicit Cloud choice serialized before the label was shortened.
+            value = (LOCAL_VIDEO_UPLOAD_GRIPTAPE if initial_setup and value == _LEGACY_GRIPTAPE_SERVICE
+                     else LOCAL_VIDEO_UPLOAD_TOS)
         elif param_name == "auto_publish_local_videos":
             value = True
         if param_name == ONLY_PROJECT_PARAMETER and not initial_setup and isinstance(value, str):
@@ -9924,6 +10428,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def before_value_set(self, parameter: Parameter, value: Any) -> Any:
         """Reject browser-supplied catalogs and canonicalize widget Shot requests."""
 
+        # The SDK runs this hook before set_parameter_value(skip_before_value_set=True).
+        # Leave ephemeral commands intact for validation by the row dispatcher.
+        if (parameter.name == SEEDANCE_SHOT_WIDGET_PARAMETER and isinstance(value, dict)
+                and value.get("schema") == _rows.ACTION):
+            return value
+        if (parameter.name == SEEDANCE_SHOT_WIDGET_PARAMETER and self._hmb_shot_syncing
+                and isinstance(value, dict) and "shot_manager" in value):
+            # Trusted projection built from the live catalogue, never a UI command.
+            return value
         if (parameter.name == SEEDANCE_SHOT_WIDGET_PARAMETER and isinstance(value, dict)
                 and value.get("schema") == MODEL_RESET_ACTION_SCHEMA):
             token, confirm = value.get("token"), value.get("confirm")
@@ -10046,6 +10559,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     self._generation_preview_for_widget(), getattr(self, "_hmb_remote_prompt_route", None), self._draft_ui_state())
                 canonical.update(current_mode())
                 canonical.update(self._shot_edit_widget_fields(self._shot_identity()))
+                if hasattr(self, "_hmb_row_defaults"):
+                    canonical["shot_manager"] = _rows.view(self, canonical.get("shot_catalog"), canonical)
                 return canonical
             if (not self._hmb_shot_syncing and callable(current_mode)
                     and isinstance(value, dict)
@@ -10075,6 +10590,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         self._generation_preview_for_widget(), getattr(self, "_hmb_remote_prompt_route", None), self._draft_ui_state())
                     canonical.update(fields)
                     canonical.update(self._shot_edit_widget_fields(self._shot_identity()))
+                    if hasattr(self, "_hmb_row_defaults"):
+                        canonical["shot_manager"] = _rows.view(self, canonical.get("shot_catalog"), canonical)
                     return canonical
             request = value.get("request") if isinstance(value, dict) else None
             action_only = bool(
@@ -10175,6 +10692,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return None
         authored_draft = self.get_parameter_value("draft_action")
         if (parameter.name == "resolution" and value == "480p" and authored_draft == DRAFT_ACTION_OFF
+                and MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) == SEEDANCE_2_5_MODEL_ID
                 and not self._hmb_draft_controls_syncing):
             if _my_box_node.is_selected(self):
                 cp = self._hmb_my_box_controller().checkpoint()
@@ -10230,8 +10748,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             SHOT_UUID_PARAMETER,
             SHOT_NUMBER_PARAMETER,
             SHOT_NAME_PARAMETER,
-        }:
+        } and not getattr(self, "_hmb_row_opening", False):
             self._update_parameter_visibility()
+            if parameter.name == TASK_PARAMETER and MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) == SEEDANCE_2_6_MODEL_ID:
+                self._hmb_refresh_prompt_sound_audio()
         if parameter.name in {"model_id", "kling_audio_source"}:
             _shot_routing.schedule_post_hydration_reconcile(self)
         if (
@@ -10240,7 +10760,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             and parameter.name == SEEDANCE_SHOT_WIDGET_PARAMETER
         ):
             if not self._hmb_autoclaim_in_progress:
-                self._hmb_suspended_shot_identity = None
                 self._set_hidden_control_value(
                     SHOT_AUTOCLAIM_ENABLED_PARAMETER,
                     False,
@@ -10255,6 +10774,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if manual_switch:
                 only_draft = self._hmb_only_prompt_before_switch()
                 commit_mode(self._shot_uuid(requested))
+            if not self._hmb_autoclaim_in_progress:
+                self._hmb_suspended_shot_identity = None
             self._apply_seedance_shot_selection(
                 requested,
                 fallback_to_available=bool(requested),
@@ -10265,7 +10786,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             self._update_parameter_visibility()
         elif not self._hmb_shot_syncing and parameter.name == SHOT_SELECTOR_PARAMETER:
             if not self._hmb_autoclaim_in_progress:
-                self._hmb_suspended_shot_identity = None
                 self._set_hidden_control_value(
                     SHOT_AUTOCLAIM_ENABLED_PARAMETER,
                     False,
@@ -10276,6 +10796,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if manual_switch:
                 only_draft = self._hmb_only_prompt_before_switch()
                 commit_mode(selected.get("shot_uuid", "") if isinstance(selected, dict) else "")
+            if not self._hmb_autoclaim_in_progress:
+                self._hmb_suspended_shot_identity = None
             self._apply_seedance_shot_selection(
                 selected.get("shot_uuid") if isinstance(selected, dict) else "",
                 fallback_to_available=isinstance(selected, dict),
@@ -10499,10 +11021,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             receipt = checkpoint.get("completed_delivery") or {}
             if (checkpoint.get("stage") == "local_succeeded" and receipt
                     and receipt.get("generation_id") == checkpoint.get("task_id")):
-                self._record_local_gallery_video("Seedance", receipt["generation_id"],
+                self._record_local_gallery_video(_seedance_gallery_label(checkpoint.get("model_id")), receipt["generation_id"],
                                                  receipt.get("path"), receipt.get("sha256"),
                                                  origin=checkpoint.get("generation_origin") or {},
-                                                 draft_parent=self._gallery_draft_parent(checkpoint))
+                                                 draft_parent=self._gallery_draft_parent(checkpoint), restored=True)
             self._schedule_legacy_gallery_restore()
         except Exception as exc:
             logger.warning("Local video gallery restoration deferred (%s).", type(exc).__name__)
@@ -10775,25 +11297,24 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         updated = current_path.with_name(filename)
         return filename if current_text == current_path.name else str(updated)
 
+    def _managed_shot_filename(self, name: str, value: Any, output_format: str, number: int) -> Any:
+        """Resolve the same automatic paths for visible and unopened shots."""
+        if not isinstance(value, str) or not value:
+            return value
+        filename = Path(value).name
+        if name == "output_file" and _AUTO_VIDEO_OUTPUT_NAME_PATTERN.fullmatch(filename):
+            requested = str(output_format or "").strip().lower()
+            if requested in OUTPUT_FORMAT_CHOICES:
+                return self._replace_managed_filename(value, self._default_output_filename(requested, number))
+        elif name == "last_frame_file" and _AUTO_LAST_FRAME_NAME_PATTERN.fullmatch(filename):
+            return self._replace_managed_filename(value, self._default_last_frame_filename(number))
+        return value
+
     def _sync_output_filename(self, output_format: str) -> None:
-        requested = str(output_format or "").strip().lower()
-        if requested not in OUTPUT_FORMAT_CHOICES:
-            return
         current_value = self.get_parameter_value("output_file")
-        if current_value in (None, ""):
-            return
-        current_text = str(current_value)
-        current_path = Path(current_text)
-        if _AUTO_VIDEO_OUTPUT_NAME_PATTERN.fullmatch(current_path.name) is None:
-            return
-        updated_value = self._replace_managed_filename(
-            current_text,
-            self._default_output_filename(
-                requested,
-                self._bound_output_shot_number(),
-            ),
-        )
-        if current_text == updated_value:
+        updated_value = self._managed_shot_filename(
+            "output_file", current_value, output_format, self._bound_output_shot_number())
+        if current_value == updated_value:
             return
         super().set_parameter_value("output_file", updated_value)
         with suppress(Exception):
@@ -10801,19 +11322,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     def _sync_last_frame_filename(self) -> None:
         current_value = self.get_parameter_value("last_frame_file")
-        if current_value in (None, ""):
-            return
-        current_text = str(current_value)
-        current_path = Path(current_text)
-        if _AUTO_LAST_FRAME_NAME_PATTERN.fullmatch(current_path.name) is None:
-            return
-        updated_value = self._replace_managed_filename(
-            current_text,
-            self._default_last_frame_filename(
-                self._bound_output_shot_number(),
-            ),
-        )
-        if current_text == updated_value:
+        updated_value = self._managed_shot_filename(
+            "last_frame_file", current_value, "", self._bound_output_shot_number())
+        if current_value == updated_value:
             return
         super().set_parameter_value("last_frame_file", updated_value)
         with suppress(Exception):
@@ -10853,7 +11364,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             ).strip().lower()
             if output_format not in OUTPUT_FORMAT_CHOICES:
                 output_format = DEFAULT_OUTPUT_FORMAT
-            if active_model != SEEDANCE_2_5_MODEL_ID:
+            if active_model not in BROKER_SUPPORTED_MODEL_IDS:
                 output_format = DEFAULT_OUTPUT_FORMAT
                 if self.get_parameter_value("output_format") != output_format:
                     super().set_parameter_value("output_format", output_format)
@@ -10940,11 +11451,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )
         self._hmb_visibility_bound = shot_enabled
         self._sync_prompt_visibility(shot_enabled)
-        # Shot routing fixes the effective reference operation.
+        # Keep older Shot routing fixed. Seedance 2.6 has an explicit per-shot task.
         kling = model_id == KLING_4_MODEL_ID
-        task_visible = bool(not shot_enabled and model_id in MODEL_TASK_CHOICES)
+        task_visible = model_id in MODEL_TASK_CHOICES and (not shot_enabled or model_id == SEEDANCE_2_6_MODEL_ID)
+        reselect_task = shot_enabled and model_id == SEEDANCE_2_6_MODEL_ID and task in ONLY_VIDEO_TASKS
         selector_contracts = (
-            (TASK_PARAMETER, task_visible, "Task"),
+            (TASK_PARAMETER, task_visible, "Task · 재선택" if reselect_task else "Task"),
             ("input_mode", False, "Input Mode"),
         )
         for name, visible, label in selector_contracts:
@@ -11015,6 +11527,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         seedance_25_active = model_id == SEEDANCE_2_5_MODEL_ID
         only_final_disabled = _only_disables_draft_final(self)
         draft_state = self._draft_ui_state()
+        if getattr(self, "_hmb_row_opening", False):
+            self._hmb_row_ready_draft = draft_state
         self._update_native_mode_choices()
         draft_parameter = self.get_parameter_by_name("draft_action")
         if draft_parameter is not None:
@@ -11033,17 +11547,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         (self.show_parameter_by_name if managed else self.hide_parameter_by_name)(_managed_seedance.DRAFT_OUTPUT)
         (self.hide_parameter_by_name if managed else self.show_parameter_by_name)(
             ["execution_expires_after", "poll_interval_seconds", "generation_timeout_seconds"])
-        draft_output_fixed = (
-            seedance_25_active
-            and not managed
-            and self._draft_mode_supported()
-            and (
-                draft_state["action"] in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}
-                or self._hmb_draft_finalize_pending
-                or isinstance(self._hmb_draft_final_context, dict)
-            )
-        )
-        manual_output_controls = seedance_25_active and not draft_output_fixed
         self.hide_parameter_by_name(ONLY_PROJECT_PARAMETER)
         if self._draft_only_mode():
             self.show_parameter_by_name(SEEDANCE_ONLY_SHOT_PARAMETER)
@@ -11055,7 +11558,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         legacy_source = self.get_parameter_by_name(_my_box_node.SOURCE_PARAMETER)
         if legacy_source is not None and (not legacy_source.hide or not legacy_source.hide_property):
             legacy_source.update_ui_options({"hide": True, "hide_property": True})
-        (self.show_parameter_by_name if manual_output_controls else self.hide_parameter_by_name)("output_format")
         (self.show_parameter_by_name if kling else self.hide_parameter_by_name)(
             ["kling_audio_source", "kling_output_file", KLING_4_RESUME])
         hdr_supported = kling and self.get_parameter_value("resolution") in KLING_4_HDR_RESOLUTIONS
@@ -11067,7 +11569,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
              "broker_connection_status", "broker_account", "broker_connect_refresh", "broker_notice"])
         self.hide_parameter_by_name("priority")
         self._update_last_frame_visibility(draft_state)
-        video_service_visible = seedance_25_active
+        video_service_visible = model_id in BROKER_SUPPORTED_MODEL_IDS
+        service = self.get_parameter_by_name("local_video_upload_service")
+        if service is not None:
+            services = [item for item in LOCAL_VIDEO_UPLOAD_SERVICES
+                        if item != _managed_seedance.BYTEPLUS_USE_TOKEN or model_id != SEEDANCE_2_6_MODEL_ID]
+            if service.ui_options.get("simple_dropdown") != services:
+                service.update_ui_options_key("simple_dropdown", services)
         update_video_service = self.show_parameter_by_name if video_service_visible else self.hide_parameter_by_name
         update_video_service("local_video_upload_service")
         self.hide_parameter_by_name(["tos_region", "tos_endpoint"])
@@ -11081,9 +11589,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     def _update_last_frame_visibility(self, draft_state: Mapping[str, Any]) -> None:
         model = str(self.get_parameter_value("model_id") or "")
-        normal = (MODEL_ID_ALIASES.get(model, model) == SEEDANCE_2_5_MODEL_ID
-                  and self.get_parameter_value("draft_action") == DRAFT_ACTION_OFF
-                  and self.get_parameter_value("resolution") in SEEDANCE_LAST_FRAME_RESOLUTIONS)
+        model_id = MODEL_ID_ALIASES.get(model, model)
+        # Dispatch and pre-start cancellation sync the widget without a full parameter refresh.
+        # Only this node's own Final overrides the authored Normal controls.
+        local_final = model_id == SEEDANCE_2_5_MODEL_ID and (
+            self._hmb_draft_finalize_pending or isinstance(self._hmb_draft_final_context, dict))
+        draft_output_fixed = (model_id == SEEDANCE_2_5_MODEL_ID
+                              and (local_final or draft_state.get("action") in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL})
+                              and not self._uses_managed_seedance() and self._draft_mode_supported())
+        normal = (not local_final and self.get_parameter_value("draft_action") == DRAFT_ACTION_OFF
+                  and _seedance_supports_last_frame(model_id, self.get_parameter_value("resolution")))
         final_available = draft_state.get("final_available") is True
         states = {draft_state.get("final_state"), *draft_state.get("finals_by_resolution", {}).values()}
         final_in_progress = draft_state.get("final_busy") is True or bool(states & {"reserved", "running"})
@@ -11098,7 +11613,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             final_parameter.settable = final_settable
         normal_requested = normal and bool(self.get_parameter_value("return_last_frame"))
         saved_frame = not self._uses_local_kling() and self.parameter_output_values.get("last_frame_url") is not None
-        for name, visible in (("return_last_frame", normal), (DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER, final),
+        for name, visible in (("output_format", model_id in BROKER_SUPPORTED_MODEL_IDS and not draft_output_fixed),
+                              ("return_last_frame", normal), (DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER, final),
                               ("last_frame_url", normal_requested or saved_frame), ("last_frame_file", normal_requested)):
             parameter = self.get_parameter_by_name(name)
             if parameter is not None and parameter.hide == visible:
@@ -11126,7 +11642,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             self.show_parameter_by_name("resolution")
 
     def _duration_control_choices(self, model_id: str, task: str) -> tuple[int, ...] | None:
-        if model_id == SEEDANCE_2_5_MODEL_ID:
+        if model_id in BROKER_SUPPORTED_MODEL_IDS:
             if task == TASK_VIDEO_EDITING:
                 return (-1,)
             route = self._hmb_seedance_execution_mode()
@@ -11134,7 +11650,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if route == "only":
                 with suppress(ValueError):
                     has_destination = _my_box_node.is_selected(self) or bool(self._selected_only_project())
-            if (task == TASK_VIDEO_EXTENSION
+            if (model_id == SEEDANCE_2_6_MODEL_ID or task == TASK_VIDEO_EXTENSION
                     or (has_destination and self.get_parameter_value("draft_action") in (None, DRAFT_ACTION_OFF, DRAFT_ACTION_PREVIEW))):
                 return DURATION_STORAGE_CHOICES
         return MODEL_DURATION_CHOICES.get(model_id)
@@ -11188,7 +11704,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         task_parameter = self.get_parameter_by_name(TASK_PARAMETER)
         task_choices = MODEL_TASK_CHOICES[model_id]
         if task_parameter is not None:
+            # Narrow the displayed list only. The storage choices must still
+            # accept an old Shot value, including during out-of-order restores.
             visible_task_choices = list(task_choices)
+            if model_id == SEEDANCE_2_6_MODEL_ID and self._hmb_shot_channel_subscription().get("enabled"):
+                visible_task_choices = [task for task in task_choices if task not in ONLY_VIDEO_TASKS]
             if task_parameter.ui_options.get("simple_dropdown") != visible_task_choices:
                 task_parameter.ui_options = {
                     **task_parameter.ui_options,
@@ -11235,20 +11755,18 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )):
                 self.set_parameter_value(
                     "duration",
-                    -1 if model_id == SEEDANCE_2_5_MODEL_ID and current_task == TASK_VIDEO_EDITING else 5,
+                    -1 if model_id in BROKER_SUPPORTED_MODEL_IDS and current_task == TASK_VIDEO_EDITING else 5,
                 )
 
-        # Editing, Only-mode First/Last Frame and Extension require adaptive
-        # ratio. Shot executes Reference to Video, so its authored frame/extend
-        # ratio remains independent until the node returns to Only mode.
+        # 2.6 honors the explicit Shot task. Older bound nodes always run Reference.
         ratio_choices = (
             ("adaptive",)
-            if model_id == SEEDANCE_2_5_MODEL_ID
+            if model_id in BROKER_SUPPORTED_MODEL_IDS
             and (
                 current_task == TASK_VIDEO_EDITING
                 or (
                     current_task in {TASK_FIRST_LAST_FRAME, TASK_VIDEO_EXTENSION}
-                    and not self._hmb_shot_channel_subscription().get("enabled")
+                    and (model_id == SEEDANCE_2_6_MODEL_ID or not self._hmb_shot_channel_subscription().get("enabled"))
                 )
             )
             else KLING_4_RATIOS if model_id == KLING_4_MODEL_ID else RATIOS
@@ -11266,6 +11784,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 }
             if self.get_parameter_value("ratio") not in ratio_choices:
                 self.set_parameter_value("ratio", "adaptive")
+        if model_id == SEEDANCE_2_6_MODEL_ID:
+            # The constructor and old 2.5 restores can supply Draft before the model.
+            if self.get_parameter_value("draft_action") not in (None, DRAFT_ACTION_OFF):
+                self.set_parameter_value("draft_action", DRAFT_ACTION_OFF)
+            if self.get_parameter_value("local_video_upload_service") == _managed_seedance.BYTEPLUS_USE_TOKEN:
+                self.set_parameter_value("local_video_upload_service", LOCAL_VIDEO_UPLOAD_GRIPTAPE)
         if migrated_retired_model:
             if self.get_parameter_value("draft_action") not in (None, DRAFT_ACTION_OFF):
                 self.set_parameter_value("draft_action", DRAFT_ACTION_OFF)
@@ -12088,22 +12612,24 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             duration = 5
         ratio = str(self.get_parameter_value("ratio") or "adaptive")
         if ratio not in RATIOS or (
-            model_id == SEEDANCE_2_5_MODEL_ID and authored_task == TASK_VIDEO_EDITING
+            model_id == SEEDANCE_2_6_MODEL_ID and authored_task in {TASK_FIRST_LAST_FRAME, TASK_VIDEO_EXTENSION}
+        ) or (
+            model_id in BROKER_SUPPORTED_MODEL_IDS and authored_task == TASK_VIDEO_EDITING
         ):
             ratio = "adaptive"
         output_format = str(
             self.get_parameter_value("output_format") or DEFAULT_OUTPUT_FORMAT
         ).strip().lower()
-        if output_format not in OUTPUT_FORMAT_CHOICES or model_id != SEEDANCE_2_5_MODEL_ID:
+        if output_format not in OUTPUT_FORMAT_CHOICES or model_id not in BROKER_SUPPORTED_MODEL_IDS:
             output_format = DEFAULT_OUTPUT_FORMAT
         draft_action = self.get_parameter_value("draft_action") or DRAFT_ACTION_OFF
-        if (draft_action not in DRAFT_ACTION_CHOICES
+        if (model_id == SEEDANCE_2_6_MODEL_ID or draft_action not in DRAFT_ACTION_CHOICES
                 or raw_model in RETIRED_SEEDANCE_MODEL_VALUES
                 or getattr(self, "_hmb_retired_model_migration_pending", False)):
             draft_action = DRAFT_ACTION_OFF
         return {
             "model_id": model_id,
-            "task": TASK_REFERENCE_TO_VIDEO,
+            "task": authored_task if model_id == SEEDANCE_2_6_MODEL_ID else TASK_REFERENCE_TO_VIDEO,
             "duration_seconds": duration if duration > 0 else None,
             "duration_mode": "explicit" if duration > 0 else "provider_smart",
             "aspect_ratio": ratio,
@@ -12112,10 +12638,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             "output_format": output_format,
             "draft_action": draft_action,
             "return_last_frame": bool(
-                model_id == SEEDANCE_2_5_MODEL_ID and draft_action == DRAFT_ACTION_OFF
-                and resolution in SEEDANCE_LAST_FRAME_RESOLUTIONS
+                draft_action == DRAFT_ACTION_OFF and _seedance_supports_last_frame(model_id, resolution)
                 and self.get_parameter_value("return_last_frame")),
         }
+
+    @staticmethod
+    def _hmb_accepts_reference_audio(model_id, task):
+        return model_id in BROKER_SUPPORTED_MODEL_IDS and not (
+            model_id == SEEDANCE_2_6_MODEL_ID and task in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME})
 
     def _hmb_accepts_prompt_audio_for(self, owner, *, channel_uuid, shot_uuid, model_id):
         """Match the physical Generator → Agent → Prompt chain without reopening a Shot document."""
@@ -12155,6 +12685,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # Capture the actual resolved execution branch, not the pre-reconcile
         # selector or the ImageAsset/manual project's provenance schema.
         params["_hmb_generation_mode"] = "shot" if subscription["enabled"] else "only"
+        if (subscription["enabled"] and params.get("model_id") == SEEDANCE_2_6_MODEL_ID
+                and params.get(TASK_PARAMETER) in ONLY_VIDEO_TASKS and not params.get("resume_generation_id")):
+            raise ValueError(SHOT_TASK_NOTICE)
         if not subscription["enabled"]:
             resolved = dict(params)
             resolved["prompt"] = str(params.get("prompt") or "")
@@ -12395,11 +12928,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             confirm_read = (getattr(finish_node, "_hmb_confirm_finish_shot_read", None)
                             if getattr(self, "_web_owner", None) is None else None)
             if callable(confirm_read):
-                previous = getattr(self, "_hmb_finish_receipt_source", None)
+                receiver = getattr(self, "_hmb_row_parent", self)
+                previous = getattr(receiver, "_hmb_finish_receipt_source", None)
                 if previous is not None and previous() is not finish_node:
-                    self._hmb_release_finish_receipt()
-                finish_link = _shot_routing.shot_receiver_link(finish_node, self)
-                self._hmb_finish_receipt_source = weakref.ref(finish_node)
+                    receiver._hmb_release_finish_receipt()
+                finish_link = _shot_routing.shot_receiver_link(finish_node, receiver)
+                receiver._hmb_finish_receipt_source = weakref.ref(finish_node)
             finish_subscription = self._finish_look_source_subscription(finish_node, subscription)
             if (
                 finish_subscription.get("channel_uuid") != subscription["channel_uuid"]
@@ -12433,7 +12967,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 expected_subscription=subscription,
             )
             finish_look_out = finish_snapshot["finish_look_out"]
-            if callable(confirm_read) and not confirm_read(finish_snapshot, receiver=self, link=finish_link):
+            if callable(confirm_read) and not confirm_read(finish_snapshot, receiver=receiver, link=finish_link):
                 raise RuntimeError("The selected Shot's Finish Look connection or settings changed during verification.")
 
         resolved = dict(params)
@@ -12444,7 +12978,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # after the upstream Agent has published its final text.
         resolved["_hmb_finish_look_out"] = finish_look_out
         resolved.pop("_hmb_surface_2d", None)
-        resolved[TASK_PARAMETER] = TASK_REFERENCE_TO_VIDEO
+        resolved[TASK_PARAMETER] = ((params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO)
+                                    if model_id == SEEDANCE_2_6_MODEL_ID else TASK_REFERENCE_TO_VIDEO)
         if "duration" in resolved:
             resolved["duration"] = _bound_shot_duration(model_id, params.get(TASK_PARAMETER), resolved["duration"])
         resolved["first_frame"] = None
@@ -12464,13 +12999,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         sound_snapshot, sound_tracks, sound_provenance = self._resolve_exact_shot_sound(subscription, params)
         # Kling's Audio selector only controls provider-generated audio or audio
         # on its first video reference. Retain the Sound contract for finishing.
-        reference_tracks = [] if model_id == KLING_4_MODEL_ID else [
+        accepts_audio = HMBSeedanceGeneration._hmb_accepts_reference_audio(model_id, resolved[TASK_PARAMETER])
+        reference_tracks = [] if not accepts_audio else [
             row for row in sound_tracks if row.get("purpose") in {"reference", "both"}]
         if sound_provenance.get("kind") == "sound_library" or sound_provenance.get("base_source_node"):
             sound_source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
             direct_media_reads[SHOT_SOUND_INPUT_PARAMETER] = (sound_source, [row["path"] for row in reference_tracks])
         audio = []
-        if model_id != KLING_4_MODEL_ID:
+        if accepts_audio:
             audio, audio_bindings = route_analysis_media("audio", [row["path"] for row in reference_tracks], (), originals)
             media_bindings.extend(audio_bindings)
         if media_bindings:
@@ -12503,10 +13039,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     resolved["_hmb_sound_tracks"] = []
                 elif direct := params.get(KLING_4_ONLY_AUDIO_INPUT):
                     resolved["_hmb_sound_tracks"] = self._resolve_kling_only_audio(direct)
-        if (image_bindings or video_bindings or (analysis_results_only and excluded.get("audio"))) and not (
+        if model_id != SEEDANCE_2_6_MODEL_ID and (image_bindings or video_bindings or (analysis_results_only and excluded.get("audio"))) and not (
             images or videos or audio
         ):
             resolved[TASK_PARAMETER] = TASK_TEXT_ONLY
+        _project_seedance_26_shot_inputs(resolved)
         resolved["input_mode"] = TASK_INPUT_MODES[resolved[TASK_PARAMETER]]
         if params.get("draft_action") == DRAFT_ACTION_PREVIEW:
             resolved["_hmb_draft_source_bindings"] = draft_source_bindings
@@ -12900,7 +13437,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return default if value is None else value
         model = str(read("model_id", MODEL_NAME_SEEDANCE_2_5)).strip()
         model = MODEL_ID_ALIASES.get(model, model)
-        task = TASK_REFERENCE_TO_VIDEO if bound else str(read(TASK_PARAMETER, TASK_REFERENCE_TO_VIDEO))
+        task = TASK_REFERENCE_TO_VIDEO if bound and model != SEEDANCE_2_6_MODEL_ID else str(read(TASK_PARAMETER, TASK_REFERENCE_TO_VIDEO))
         videos = self._get_list_input(VIDEO_REFERENCES_PARAMETER)
         if not videos and not self._list_input_is_authoritative(VIDEO_REFERENCES_PARAMETER):
             videos = [read(f"reference_video_{n}") for n in range(1, LEGACY_VIDEO_REFERENCE_SLOTS + 1)
@@ -12921,7 +13458,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if str(read("model_id", "")).strip() in RETIRED_SEEDANCE_MODEL_VALUES:
             params["draft_action"] = DRAFT_ACTION_OFF
         params.update(model_id=model, task=task, prompt=str(read("prompt", "")),
-            output_format=str(read("output_format", NEW_NODE_OUTPUT_FORMAT if model == SEEDANCE_2_5_MODEL_ID else DEFAULT_OUTPUT_FORMAT)).lower(),
+            output_format=str(read("output_format", NEW_NODE_OUTPUT_FORMAT if model in BROKER_SUPPORTED_MODEL_IDS else DEFAULT_OUTPUT_FORMAT)).lower(),
             reference_images=self._get_list_input("reference_images"), video_references=videos,
             reference_audio=self._get_list_input("reference_audio"), _hmb_draft_supported=True)
         if model == KLING_4_MODEL_ID:
@@ -12929,6 +13466,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                           kling_audio_source=read("kling_audio_source", KLING_4_DEFAULT_AUDIO_SOURCE), reference_audio=[])
         if model != SEEDANCE_2_5_MODEL_ID:
             params.update(draft_action=DRAFT_ACTION_OFF, priority=0)
+            if model == SEEDANCE_2_6_MODEL_ID:
+                params["draft_job_id"] = ""
         if params["draft_action"] in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}:
             params["resolution"] = "480p" if params["draft_action"] == DRAFT_ACTION_PREVIEW else "1080p"
             params["return_last_frame"] = False
@@ -12938,7 +13477,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             if not params["draft_job_id"] and isinstance(raw_source, dict):
                 params["draft_job_id"] = raw_source.get("draft_job_id", "")
         elif (not params["resume_generation_id"]
-                and params["resolution"] not in SEEDANCE_LAST_FRAME_RESOLUTIONS):
+                and not _seedance_supports_last_frame(model, params["resolution"])):
             params["return_last_frame"] = False
         if task == TASK_TEXT_ONLY:
             params.update(first_frame=None, last_frame=None, reference_images=[], video_references=[], reference_audio=[])
@@ -12973,7 +13512,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if params["model_id"] != KLING_4_MODEL_ID:
             audio, _audio_bindings = route_analysis_media("audio", params["reference_audio"], (), originals)
         params.update(reference_images=images, video_references=videos, reference_audio=audio)
-        if image_cache_ready and (image_bindings or video_bindings or (results_only and excluded["audio"])) and not (
+        if params["model_id"] != SEEDANCE_2_6_MODEL_ID and image_cache_ready and (image_bindings or video_bindings or (results_only and excluded["audio"])) and not (
             images or videos or audio
         ):
             params[TASK_PARAMETER] = TASK_TEXT_ONLY
@@ -13031,6 +13570,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         row.update(model=MODEL_DISPLAY_NAME_BY_ID.get(params["model_id"], "알 수 없는 모델"),
             task="기존 Task 조회" if params["resume_generation_id"] else "Draft Final" if sparse else params["task"] if params["task"] in TASK_STORAGE_CHOICES else "알 수 없는 작업",
             resolution=params["resolution"] if params["resolution"] in {item for values in MODEL_RESOLUTIONS.values() for item in values} else "확인 필요")
+        if bound and not sparse and params["model_id"] == SEEDANCE_2_6_MODEL_ID and params["task"] in ONLY_VIDEO_TASKS:
+            issue("shot_task", SHOT_TASK_NOTICE)
+            row["status"] = self._hmb_preflight_row_status(row)
+            return row
         edges = self._project_incoming_connections(self)
         def edge_source(target: str, port: str, kind: str) -> Any:
             matches = [edge for edge in edges if str(getattr(edge, "target_parameter_name", "")) == target]
@@ -13184,6 +13727,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             issue("sparse_existing_task", "기존 Task 조회/Final은 새 Prompt·미디어·Agent를 요구하지 않습니다.", "info")
             if params["draft_action"] == DRAFT_ACTION_FINAL:
                 issue("final_server_unverified", "Final 사용 가능 여부는 서버의 같은 Draft Task 상태 확인이 필요합니다.", "warning")
+        if bound and not sparse:
+            try:
+                _project_seedance_26_shot_inputs(params)
+            except ValueError as exc:
+                issue("shot_frames", str(exc))
         frame_count = sum(self._has_reference_value(params[field]) for field in ("first_frame", "last_frame"))
         row["media"] = {"images": len(params["reference_images"]) + frame_count,
                         "videos": len(params["video_references"]), "audio": len(params["reference_audio"])}
@@ -13201,6 +13749,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                                   reference_audio=[])
             elif source_issue and bound and not sparse and not (validation["reference_images"] or validation["video_references"]):
                 validation["reference_images"] = ["HMB unverified cached media placeholder"]
+            if (bound and not sparse and validation["model_id"] == SEEDANCE_2_6_MODEL_ID
+                    and validation[TASK_PARAMETER] in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME}):
+                validation.update(reference_images=[], video_references=[], reference_audio=[])
             if params["model_id"] == KLING_4_MODEL_ID:
                 if not params["resume_generation_id"]:
                     self._validate_local_kling_inputs(validation)
@@ -13260,7 +13811,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # Use the active model's resume ID and Draft settings, just as each
         # row does. Hidden Seedance controls can survive a switch to Kling.
         active = self._hmb_preflight_parameters(bound=bool(identity.get("shot_uuid")))
-        if active["resume_generation_id"] or active["draft_action"] == DRAFT_ACTION_FINAL:
+        if (active["resume_generation_id"] or active["draft_action"] == DRAFT_ACTION_FINAL) and not (
+                identity.get("enabled") and getattr(self, "_hmb_inspect_all_rows", False)):
             result["scope"] = "existing_task"
             result["rows"] = [self._hmb_preflight_row(identity, nodes=nodes)]
         elif not identity.get("enabled"):
@@ -13285,6 +13837,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             for shot in sorted(catalog["shots"], key=lambda item: item["number"]):
                 expected = {"channel_uuid": channel, "shot_uuid": shot["shot_uuid"], "shot_number": shot["number"], "shot_name": shot["name"]}
                 matches = [node for node in generators if all(node._hmb_shot_channel_subscription().get(key) == expected[key] for key in ("channel_uuid", "shot_uuid"))]
+                if not matches and getattr(self, "_hmb_inspect_all_rows", False):
+                    matches = [_rows.read_page(self, expected)]
                 if len(matches) != 1:
                     result["rows"].append({"number": shot["number"], "name": shot["name"], "channel_uuid": channel,
                         "shot_uuid": shot["shot_uuid"], "generator": " / ".join(str(node.name)[:128] for node in matches),
@@ -13316,6 +13870,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         result["ok"] = bool(result["rows"]) and all(row["status"] != "error" for row in result["rows"]) and not any(item["severity"] == "error" for item in result["issues"])
         return result
 
+    def _hmb_recheck_bound_shots(self) -> None:
+        if self._hmb_seedance_routing_mode() != "shot" or not self._runtime_node_is_live(require_registered=True):
+            return
+        self._hmb_row_checks = {}
+        self._hmb_row_inspection = uuid4().hex
+        self._hmb_handle_preflight_command({"action": "inspect", "request_id": self._hmb_row_inspection})
+
     def _hmb_publish_preflight(self, value: dict[str, Any]) -> None:
         if getattr(self, "_hmb_node_deleted", False):
             return
@@ -13327,6 +13888,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 publisher(SEEDANCE_PREFLIGHT_PARAMETER, deepcopy(value))
         finally:
             self._hmb_preflight_publishing = False
+        if value.get("request_id") and value["request_id"] == getattr(self, "_hmb_row_inspection", None):
+            _rows.checked(self, value)
 
     def _hmb_handle_preflight_command(self, value: Any) -> None:
         if not isinstance(value, dict) or value.get("action") not in {"inspect", "cancel"}:
@@ -13387,7 +13950,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 image_selection_changed = False
                 try:
                     if requested_identity.get("enabled"):
-                        report = self._hmb_render_preflight_report()
+                        self._hmb_inspect_all_rows = True
+                        try:
+                            report = self._hmb_render_preflight_report()
+                        finally:
+                            self._hmb_inspect_all_rows = False
                     else:
                         deferred = []
                         report = self._hmb_render_preflight_report(deferred_only_images=deferred)
@@ -13492,7 +14059,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             "watermark": bool(self.get_parameter_value("watermark")),
             "output_format": str(
                 self.get_parameter_value("output_format")
-                or (NEW_NODE_OUTPUT_FORMAT if model_id == SEEDANCE_2_5_MODEL_ID else DEFAULT_OUTPUT_FORMAT)
+                or (NEW_NODE_OUTPUT_FORMAT if model_id in BROKER_SUPPORTED_MODEL_IDS else DEFAULT_OUTPUT_FORMAT)
             ).strip().lower(),
             "return_last_frame": bool(
                 self.get_parameter_value("return_last_frame")
@@ -13528,6 +14095,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 params[KLING_4_ONLY_AUDIO_INPUT] = self._get_list_input(KLING_4_ONLY_AUDIO_INPUT)
         if model_id != SEEDANCE_2_5_MODEL_ID or params["_hmb_draft_supported"] is not True:
             params["draft_action"] = DRAFT_ACTION_OFF
+            if model_id == SEEDANCE_2_6_MODEL_ID:
+                params["draft_job_id"] = ""
         if params["draft_action"] == DRAFT_ACTION_FINAL and not params["resume_generation_id"] and _only_disables_draft_final(self):
             raise ValueError(ONLY_DRAFT_FINAL_DISABLED)
         if params["draft_action"] == DRAFT_ACTION_PREVIEW and not _my_box_node.is_selected(self):
@@ -13535,7 +14104,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if (not params["resume_generation_id"]
                 and (params["draft_action"] == DRAFT_ACTION_PREVIEW
                      or (params["draft_action"] == DRAFT_ACTION_OFF
-                         and params["resolution"] not in SEEDANCE_LAST_FRAME_RESOLUTIONS))):
+                         and not _seedance_supports_last_frame(model_id, params["resolution"])))):
             params["return_last_frame"] = False
         if params["local_video_upload_service"] == _managed_seedance.BYTEPLUS_USE_TOKEN:
             return params
@@ -13566,6 +14135,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         return bool(not identity.get("shot_uuid") and self.get_parameter_value(SHOT_SELECTOR_PARAMETER) == SHOT_ONLY_LABEL)
 
     def _draft_mode_supported(self) -> bool:
+        if MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) == SEEDANCE_2_6_MODEL_ID:
+            return False
         identity = self._shot_identity()
         return bool(self._draft_only_mode() or (identity.get("channel_uuid") and identity.get("shot_uuid")))
 
@@ -13576,10 +14147,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         changed = False
         with _DRAFT_OWNERS_GUARD:
             owner = _DRAFT_OWNERS.get(identifier)
-            if owner is not None and owner is not self and owner._runtime_node_is_live(require_registered=True):
+            if (owner is not None and owner is not self and owner._runtime_node_is_live(require_registered=True)
+                    and _rows.owns_record(owner, _rows.OWNER, identifier)
+                    and _shot_routing._registered_row_parent(owner) is not _shot_routing._registered_row_parent(self)):
                 identifier = str(uuid4())
                 changed = True
-            _DRAFT_OWNERS[identifier] = self
+            _DRAFT_OWNERS[identifier] = _shot_routing._registered_row_parent(self)
         if changed:
             # A live duplicate gets a new owner; a genuine reopen retains its
             # serialized owner after the old runtime object has gone away.
@@ -13613,7 +14186,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return {}
         model = self.get_parameter_value("model_id")
         task = self.get_parameter_value(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO
-        if MODEL_ID_ALIASES.get(model, model) != SEEDANCE_2_5_MODEL_ID:
+        if MODEL_ID_ALIASES.get(model, model) not in BROKER_SUPPORTED_MODEL_IDS:
             task = INPUT_MODE_TASKS.get(self.get_parameter_value("input_mode"), task)
         if task == TASK_TEXT_ONLY:
             return {}
@@ -13897,6 +14470,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             values["draft_action"] = draft_action
         identity = self._shot_identity()
         values["shot"] = [identity.get("channel_uuid"), identity.get("shot_uuid")]
+        if not identity.get("shot_uuid") and getattr(self, "_web_owner", None) is None and self._draft_only_mode():
+            # ParameterList reads only current child rows. A legacy Only save can
+            # still supply a retained top-level list to the actual render.
+            for name in ("reference_images", VIDEO_REFERENCES_PARAMETER, "reference_audio"):
+                if self.parameter_values.get(name) and not any(
+                    self._has_reference_value(item) for item in self._as_list(values[name])
+                ):
+                    retained = self._get_list_input(name)
+                    if retained:
+                        values[name] = retained
         if identity.get("shot_uuid"):
             agent = self._manual_agent_prompt_source()
             read = getattr(agent, "_hmb_render_input_preview", None)
@@ -13905,6 +14488,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 if not preview:
                     return ""
                 values["agent_inputs"] = preview
+                manager = getattr(agent, "_hmb_shot_manager_enabled", None)
+                if callable(manager) and manager():
+                    # The retained prompt port mirrors the most recently published
+                    # Agent result, which can belong to another concurrent Shot.
+                    # Only the exact Shot's authored preview is a render input here.
+                    values["prompt"] = ""
             # Read the selected row only. Another Shot's edits and catalog
             # revision changes do not invalidate a completed render.
             for port in (SHOT_ASSET_INPUT_PARAMETER, SHOT_PICKER_INPUT_PARAMETER, SHOT_FINISH_LOOK_INPUT_PARAMETER, SHOT_SOUND_INPUT_PARAMETER):
@@ -13969,11 +14558,19 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _matching_completed_render(self, draft_source: dict[str, Any] | None = None) -> bool:
         if getattr(self, "_web_owner", None) is not None or self.get_parameter_value("resume_generation_id"):
             return False
+        if self._selected_render_reset(self._received_render_digest()):
+            return False
         draft = self._draft_source_record() if draft_source is None else draft_source
         hashes = {item for item in (self._received_render_digest(), draft.get("render_input_sha256")) if isinstance(item, str) and item}
         if not hashes:
             return False
         return self._render_authoring_digest() in hashes
+
+    def _selected_render_reset(self, digest: Any) -> bool:
+        if not isinstance(digest, str) or not digest.startswith("reset:"):
+            return False
+        receipt = self.get_parameter_value(SEEDANCE_RECOVERY_PARAMETER) or {}
+        return isinstance(receipt, dict) and digest == "reset:" + str(receipt.get("task_id") or "")
 
     def _remember_completed_render(self, checkpoint: dict[str, Any]) -> None:
         digest = checkpoint.get("render_input_sha256")
@@ -14037,28 +14634,61 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 source = recovered
         return source
 
-    def _remember_restored_draft_picker(self, parameter: str, value: Any) -> None:
+    @staticmethod
+    def _saved_row_draft_jobs(store: Any) -> set[str]:
+        """Only completed receipts belonging to the saved Shot and Draft owner."""
+        if not isinstance(store, dict) or store.get("version") != 1 or not isinstance(store.get("pages"), dict):
+            return set()
+        jobs = set()
+        for key, page in store["pages"].items():
+            if key == _rows.ONLY or not isinstance(page, dict):
+                continue
+            sources = page.get(DRAFT_SOURCES_PARAMETER)
+            records = sources.get("sources") if isinstance(sources, dict) else None
+            recovery = page.get(SEEDANCE_RECOVERY_PARAMETER)
+            for item in (page.get(DRAFT_SOURCE_PARAMETER),
+                         recovery.get("draft_source") if isinstance(recovery, dict) else None,
+                         *(records.values() if isinstance(records, dict) else ())):
+                record = _seedance_draft_source_value(item)
+                if (record.get("render_input_sha256") and record.get("source_bindings", {}).get("video_picker")
+                        and record.get("owner_id") == page.get(DRAFT_OWNER_PARAMETER)
+                        and _rows.key(record.get("generation_origin", {})) == key):
+                    jobs.add(record["draft_job_id"])
+        return jobs
+
+    def _hmb_restore_loaded_draft_rows(self) -> None:
+        if getattr(self, "_hmb_loaded_draft_rows", False):
+            self._hmb_loaded_draft_rows = False
+            self._remember_restored_draft_picker(_rows.STORE, self.get_parameter_value(_rows.STORE))
+
+    def _remember_restored_draft_picker(self, parameter: str, value: Any, *, previous_node: Any = None) -> None:
         if not isinstance(value, dict):
             return
-        if parameter == DRAFT_SOURCES_PARAMETER:
-            sources = value.get("sources")
-            records = sources.values() if isinstance(sources, dict) else ()
+        if parameter == _rows.STORE:
+            jobs = self._saved_row_draft_jobs(value)
         else:
-            records = (value.get("draft_source") if parameter == SEEDANCE_RECOVERY_PARAMETER else value,)
-        drafts = [record for item in records if (record := _seedance_draft_source_value(item))
-                  and record.get("source_bindings", {}).get("video_picker") and record.get("render_input_sha256")]
-        if not drafts:
+            if parameter == DRAFT_SOURCES_PARAMETER:
+                sources = value.get("sources")
+                records = sources.values() if isinstance(sources, dict) else ()
+            else:
+                records = (value.get("draft_source") if parameter == SEEDANCE_RECOVERY_PARAMETER else value,)
+            jobs = {record["draft_job_id"] for item in records if (record := _seedance_draft_source_value(item))
+                    and record.get("source_bindings", {}).get("video_picker") and record.get("render_input_sha256")}
+        if not jobs:
             return
         try:
             picker = self._exact_incoming_source(SHOT_PICKER_INPUT_PARAMETER, "SHOT_PICKER_OUT", required=False)
+            if previous_node is not None and picker is not previous_node._exact_incoming_source(
+                    SHOT_PICKER_INPUT_PARAMETER, "SHOT_PICKER_OUT", required=False):
+                return
         except (ValueError, RuntimeError):
             return
         publisher = _seedance_uuid_text(getattr(picker, "_hmb_picker_publisher_uuid", ""))
         if publisher:
             if not hasattr(self, "_hmb_restored_draft_pickers"):
                 self._hmb_restored_draft_pickers = {}
-            for record in drafts:
-                self._hmb_restored_draft_pickers.setdefault(record["draft_job_id"], publisher)
+            for job in jobs:
+                self._hmb_restored_draft_pickers.setdefault(job, publisher)
 
     def _validate_draft_shot_binding(self, source: dict[str, Any]) -> None:
         origin = source.get("generation_origin") or {}
@@ -14085,7 +14715,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             snapshot_api = getattr(node, "_hmb_shot_routing_catalog" if kind == "image_asset" else "_hmb_shot_routing_snapshot", None)
             if not callable(snapshot_api):
                 raise ValueError("The Draft Shot source identity is unavailable.")
-            snapshot = snapshot_api() if kind == "image_asset" else snapshot_api(origin["channel_uuid"], validate_media=False)
+            scoped = getattr(node, "_hmb_shot_routing_snapshot_for", None)
+            if kind == "video_picker" and callable(scoped) and getattr(self, "_hmb_row_opening", False):
+                snapshot = scoped(channel_uuid=origin["channel_uuid"], shot_uuid=origin["shot_uuid"],
+                                  validate_media=False)
+            else:
+                snapshot = snapshot_api() if kind == "image_asset" else snapshot_api(origin["channel_uuid"], validate_media=False)
             if (not isinstance(snapshot, dict) or snapshot.get("channel_uuid") != origin["channel_uuid"]
                     or not any(isinstance(item, dict) and item.get("shot_uuid") == origin["shot_uuid"]
                                for item in snapshot.get("shots", []))):
@@ -14424,6 +15059,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         only_final_disabled = _only_disables_draft_final(self)
         if _my_box_node.is_selected(self):
             state = self._hmb_my_box_controller().draft_ui_state()
+            state["supported"] = MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) == SEEDANCE_2_5_MODEL_ID
             if only_final_disabled:
                 state.update(final_visible=False, final_available=False, final_busy=False,
                              source_completed=False, cancel_available=False)
@@ -14456,6 +15092,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                                     and checkpoint.get("status") in BROKER_SUCCESS_STATUSES)
         else:
             render_completed = bool(current and current == received_digest)
+        if self._selected_render_reset(received_digest):
+            render_completed = run_locked = False
         if not verifying and draft_digest and current != draft_digest:
             source = {}
         busy = bool(self._generation_run_active.is_set() or self._generation_refresh_running
@@ -14558,7 +15196,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         selected_final = source.get("final_resolution") if source_completed else None
         if final_busy and source_completed and pending.get("draft_job_id") == source["draft_job_id"]:
             selected_final = pending.get("final_resolution") or selected_final
-        return _seedance_draft_ui_value({"visible": supported and (resolution == "480p" or bool(source)),
+        return _seedance_draft_ui_value({"supported": supported, "visible": supported and (resolution == "480p" or bool(source)),
             "render_completed": render_completed and not verifying and not busy
                 and (not resume_id or resume_id == checkpoint.get("task_id")),
             "run_locked": (run_locked or (verifying and native_input and bool(received_digest or draft_digest or task_digest)
@@ -15021,9 +15659,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 raise _ImageSourceAdmissionError(f"{field} {index} ({name})", exc) from exc
 
         result = dict(params)
-        for field in ("first_frame", "last_frame"):
+        shot_frames = (params.get("model_id") == SEEDANCE_2_6_MODEL_ID
+                       and params.get(TASK_PARAMETER) == TASK_FIRST_LAST_FRAME
+                       and "_hmb_shot_image_sources" in params)
+        for index, field in enumerate(("first_frame", "last_frame"), 1):
             if self._has_reference_value(params.get(field)):
-                result[field] = checked(field, 1, params[field])
+                result[field] = checked(field, 1, params[field], token=f"@image{index}" if shot_frames else None)
         result["reference_images"] = [checked("참조 이미지", index, value, token=f"@image{index}")
                                       for index, value in enumerate(params["reference_images"], 1)]
         if restored_digests:
@@ -15054,6 +15695,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             cls._validate_task_id(resume_generation_id)
             return
 
+        if params.get("model_id") == SEEDANCE_2_6_MODEL_ID and (
+            params.get("draft_job_id") or params.get("draft") or params.get("mode") in {"Draft", "Final"}
+            or params.get("local_video_upload_service") == _managed_seedance.BYTEPLUS_USE_TOKEN
+        ):
+            raise ValueError("Seedance 2.6 does not support Draft, Final or BytePlus.")
         if cls._validate_draft_parameters(params) == DRAFT_ACTION_FINAL:
             # Finalization sends no new prompt/media/input/duration/audio settings.
             return
@@ -15099,7 +15745,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
         selection = params.get("_hmb_imageasset_project_selection")
         stock_settings_supported = (
-            params.get("_hmb_private_stock_options") is True
+            model_id == SEEDANCE_2_6_MODEL_ID or params.get("_hmb_private_stock_options") is True
             or (params.get("_hmb_generation_mode") in {"shot", "only"}
                 and isinstance(selection, dict)
                 and selection.get("schema") in {ONLY_PROJECT_SELECTION_SCHEMA, PROJECT_SELECTION_SCHEMA}
@@ -15108,9 +15754,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         duration = params["duration"]
         if not isinstance(duration, int) or isinstance(duration, bool):
             raise ValueError("Duration must be an integer.")
-        if model_id == SEEDANCE_2_5_MODEL_ID and task == TASK_VIDEO_EDITING:
+        if model_id in BROKER_SUPPORTED_MODEL_IDS and task == TASK_VIDEO_EDITING:
             duration_choices = (-1,)
-        elif model_id == SEEDANCE_2_5_MODEL_ID and (task == TASK_VIDEO_EXTENSION or stock_settings_supported):
+        elif model_id in BROKER_SUPPORTED_MODEL_IDS and (task == TASK_VIDEO_EXTENSION or stock_settings_supported):
             duration_choices = DURATION_STORAGE_CHOICES
         else:
             duration_choices = MODEL_DURATION_CHOICES[model_id]
@@ -15126,7 +15772,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     "Video Extension duration must be -1 or an integer from 4 "
                     "through 30."
                 )
-            if model_id == SEEDANCE_2_5_MODEL_ID:
+            if model_id in BROKER_SUPPORTED_MODEL_IDS:
                 raise ValueError(
                     f"{model_name} duration must be an integer from 4 through "
                     f"{maximum_duration}."
@@ -15169,10 +15815,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 raise ValueError(
                     "First/Last Frame mode does not accept multimodal reference lists."
                 )
-            if model_id == SEEDANCE_2_5_MODEL_ID and params["ratio"] != "adaptive":
+            if model_id in BROKER_SUPPORTED_MODEL_IDS and params["ratio"] != "adaptive":
                 raise ValueError(
-                    "Seedance 2.5 First/Last Frame mode requires adaptive ratio."
+                    f"{model_name} First/Last Frame mode requires adaptive ratio."
                 )
+            if model_id == SEEDANCE_2_6_MODEL_ID and not params["first_frame"]:
+                raise ValueError("Seedance 2.6 First/Last Frame requires a first frame.")
             if params["last_frame"] and not params["first_frame"]:
                 raise ValueError("Last Frame requires First Frame to be connected first.")
             if not has_frames and not params["prompt"].strip():
@@ -15193,7 +15841,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
         prompt = str(params["prompt"] or "").strip()
         if (
-            model_id == SEEDANCE_2_5_MODEL_ID
+            model_id in BROKER_SUPPORTED_MODEL_IDS
             and task == TASK_REFERENCE_TO_VIDEO
             and not has_references
         ):
@@ -15202,8 +15850,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "or audio input."
             )
         if task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}:
-            if model_id != SEEDANCE_2_5_MODEL_ID:
-                raise ValueError(f"{task} is supported only by Seedance 2.5.")
+            if model_id not in BROKER_SUPPORTED_MODEL_IDS:
+                raise ValueError(f"{task} is supported only by Seedance 2.5 / 2.6.")
             if not videos:
                 raise ValueError(f"{task} requires at least one reference video.")
             if params["ratio"] != "adaptive":
@@ -15225,14 +15873,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             raise ValueError("priority must be between 0 and 9.")
         if priority != 0:
             raise ValueError(
-                "Seedance 2.5 does not accept task priority."
+                "Seedance 2.5 / 2.6 does not accept task priority."
             )
 
     @staticmethod
     def _validate_broker_model(model_id: Any) -> None:
         if model_id not in BROKER_SUPPORTED_MODEL_IDS:
             raise ValueError(
-                "FN AI Broker Generator supports only Volcengine Seedance 2.5 for new renders."
+                "FN AI Broker Generator supports only Volcengine Seedance 2.5 / 2.6 for new renders."
             )
 
     def _get_parameters_for_start_validation(self) -> dict[str, Any]:
@@ -16643,7 +17291,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         expected_digest = restored_digests.get(str(value))
                         if expected_digest and hashlib.sha256(content).hexdigest() != expected_digest:
                             raise _RestoredImageChanged()
-                        if model == SEEDANCE_2_5_MODEL_ID:
+                        if model in BROKER_SUPPORTED_MODEL_IDS:
                             content, mime, name, notice = fit_validated_seedance_image_upload(
                                 content, mime, name, reference_ordinal=index + 1,
                             )
@@ -16851,8 +17499,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         from fractions import Fraction
         from _hmb_video_tools import probe_video
 
-        if model_id != SEEDANCE_2_5_MODEL_ID:
-            raise ValueError("Only Seedance 2.5 can prepare a new video render.")
+        if model_id not in BROKER_SUPPORTED_MODEL_IDS:
+            raise ValueError("Only Seedance 2.5 / 2.6 can prepare a new video render.")
         if not 0 < path.stat().st_size <= SEEDANCE_REFERENCE_VIDEO_MAX_BYTES:
             raise _UnsupportedOriginalVideoError(
                 f"참조 영상은 {SEEDANCE_REFERENCE_VIDEO_MAX_BYTES:,}바이트 이하의 비어 있지 않은 파일이어야 합니다."
@@ -16862,12 +17510,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         formats = "mov,mp4,m4a,3gp,3g2,mj2"
         if path.suffix.lower() not in {".mp4", ".mov"}:
             raise _UnsupportedOriginalVideoError(
-                "Seedance 2.5에는 H.264 또는 HEVC로 저장한 MP4/MOV 원본을 첨부하세요."
+                "Seedance 2.5 / 2.6에는 H.264 또는 HEVC로 저장한 MP4/MOV 원본을 첨부하세요."
             )
         metadata = probe_video(path, allowed_formats=formats)
         if metadata.get("video_codec") not in {"h264", "hevc"}:
             raise _UnsupportedOriginalVideoError(
-                "Seedance 2.5에는 H.264 또는 HEVC로 저장한 MP4/MOV 원본을 첨부하세요."
+                "Seedance 2.5 / 2.6에는 H.264 또는 HEVC로 저장한 MP4/MOV 원본을 첨부하세요."
             )
         # Accept fractional rates around 24 fps without rewriting the source.
         frame_rate = metadata["frame_rate"]
@@ -17137,6 +17785,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _public_creation_shot(cls, params: dict[str, Any]) -> dict[str, Any]:
         if issubclass(cls, _HMBWebRerenderExecution) or params.get("_hmb_generation_mode") != "shot":
             return {}
+        if params.get("model_id") == SEEDANCE_2_6_MODEL_ID:
+            origin = params.get("_hmb_generation_origin") or {}
+            name = str(origin.get("name") or "").lower()
+            code = str(params.get("_hmb_production_shot_code") or "").lower()
+            if code and re.match(r"^e[0-9]{3}", name) and name[:4] != code[:4]:
+                raise ValueError("Seedance 2.6 episode does not match the captured Shot.")
         return _generation_submission_shot(params.get("_hmb_generation_origin"),
             production_shot_code=params.get("_hmb_production_shot_code", ""))
 
@@ -17200,7 +17854,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 payload[GENERATION_MODE_METADATA_FIELD] = captured_mode
                 payload[GENERATION_TASK_METADATA_FIELD] = task
                 captured_shot = source._public_creation_shot(params)
-                if captured_mode == "only" and task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}:
+                if captured_mode == "only" and (params["model_id"] == SEEDANCE_2_6_MODEL_ID or task in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION}):
                     captured_shot = _only_review_shot(params.get("_hmb_production_shot_code"))
                 if captured_shot:
                     payload[GENERATION_SHOT_METADATA_FIELD] = captured_shot
@@ -17215,7 +17869,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if params.get("draft_action") == DRAFT_ACTION_PREVIEW:
             payload["draft"] = True
             params["_hmb_draft_project"] = {key: project[key] for key in ("project_id", "project_name")}
-        if params["model_id"] == SEEDANCE_2_5_MODEL_ID:
+        if params["model_id"] in BROKER_SUPPORTED_MODEL_IDS:
             payload["output_format"] = str(
                 params.get("output_format") or DEFAULT_OUTPUT_FORMAT
             )
@@ -17246,7 +17900,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         for field, kind, values in reference_fields:
             payload[field] = [
                 prepare_image(field, slot, value,
-                    fit_seedance=params["model_id"] == SEEDANCE_2_5_MODEL_ID)
+                    fit_seedance=params["model_id"] in BROKER_SUPPORTED_MODEL_IDS)
                 if kind == "image" else source._prepare_media_reference(kind, value)
                 for slot, value in enumerate(values, 1)
             ]
@@ -18667,10 +19321,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         ).strip().lower()
         effective_output_format = (
             requested_format
-            if effective_model_id == SEEDANCE_2_5_MODEL_ID
+            if effective_model_id in BROKER_SUPPORTED_MODEL_IDS
             else DEFAULT_OUTPUT_FORMAT
         )
-        normalize_delivery = effective_model_id == SEEDANCE_2_5_MODEL_ID
+        normalize_delivery = effective_model_id in BROKER_SUPPORTED_MODEL_IDS
         recovered = None
         if recovery_at_download.get("task_id") == generation_id and recovery_at_download.get("pending_delivery"):
             recovered = await self._run_blocking_generation_stage(
@@ -18709,7 +19363,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if not self._runtime_node_is_live(require_registered=True):
             return
         artifact = VideoUrlArtifact(value=saved.location, name=saved.name)
-        self._record_local_gallery_video("Seedance", generation_id, delivery_receipt.get("path"),
+        self._record_local_gallery_video(_seedance_gallery_label(effective_model_id), generation_id, delivery_receipt.get("path"),
                                          delivery_receipt.get("sha256"), origin=completed_origin,
                                          draft_parent=self._gallery_draft_parent(recovery_at_download))
         frame_artifact: ImageUrlArtifact | None = None
@@ -18719,10 +19373,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             else bool(self.get_parameter_value("return_last_frame"))
         )
         wants_last_frame = bool(
-            effective_model_id == SEEDANCE_2_5_MODEL_ID and requested_last_frame
+            effective_model_id in BROKER_SUPPORTED_MODEL_IDS and requested_last_frame
         )
-        if wants_last_frame:
-            last_frame_download_url = self._extract_last_frame_url(final_task)
+        last_frame_download_url = self._extract_last_frame_url(final_task) if wants_last_frame else None
+        if wants_last_frame and effective_model_id == SEEDANCE_2_6_MODEL_ID and not last_frame_download_url:
+            logger.info("Seedance 2.6 video saved. The Broker did not provide a separate last frame.")
+        elif wants_last_frame:
             frame_bytes = None
             if last_frame_download_url:
                 try:
@@ -18969,9 +19625,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return False
 
         if receipt:
-            self._record_local_gallery_video("Seedance", generation_id, path, receipt["sha256"],
+            self._record_local_gallery_video(_seedance_gallery_label(checkpoint.get("model_id")), generation_id, path, receipt["sha256"],
                                              origin=checkpoint.get("generation_origin") or {},
-                                             draft_parent=self._gallery_draft_parent(checkpoint))
+                                             draft_parent=self._gallery_draft_parent(checkpoint), restored=True)
         artifact = self.parameter_output_values.get("VIDEO_OUT")
         if artifact_path(artifact) != path:
             artifact = self.parameter_output_values.get("video_url")
@@ -19003,7 +19659,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         """Refresh the original route without ever creating a replacement task."""
         if not self._runtime_node_is_live(require_registered=True):
             return
-        if self._generation_run_active.is_set() and not from_active_run:
+        if _rows.running(self) or (self._generation_run_active.is_set() and not from_active_run):
             return
         if route := self._recovery_route_mismatch():
             self._set_status_results(was_successful=False, result_details=_RETURN_TO_GENERATION_ROUTE[route])
@@ -19225,7 +19881,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     if not (same_task and recovery_contract.get("pending_delivery")):
                         self._preflight_output_destination(
                             destination,
-                            DELIVERY_MOV_FORMAT if refresh_params["model_id"] == SEEDANCE_2_5_MODEL_ID else refresh_output_format,
+                            DELIVERY_MOV_FORMAT if refresh_params["model_id"] in BROKER_SUPPORTED_MODEL_IDS else refresh_output_format,
                         )
                 except (FileExistsError, _VideoDestinationError):
                     raise
@@ -19405,7 +20061,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )
         with self._generation_refresh_lock:
             if (
-                self._generation_refresh_running
+                _rows.running(self) or self._generation_refresh_running
                 or self._generation_run_active.is_set()
                 or self._hmb_draft_finalize_pending
             ):
@@ -19519,6 +20175,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             controller.invalidate(deleted=True)
         if not bool(getattr(self, "_hmb_node_deleted", False)):
             self._hmb_node_deleted = True
+            _rows.retire(self)
             self._hmb_video_gallery.close()
             self._stop_local_kling_publication_watch()
             if self._hmb_only_shot_catalog_task is not None:
@@ -19666,8 +20323,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         advanced_seedance_v2 = bool(
             not resume_generation_id
             and not draft_final
-            and params.get("model_id") == SEEDANCE_2_5_MODEL_ID
-            and _HMBAIBrokerBridge._seedance_v2_requested(
+            and (params.get("model_id") == SEEDANCE_2_6_MODEL_ID or (
+                params.get("model_id") == SEEDANCE_2_5_MODEL_ID and _HMBAIBrokerBridge._seedance_v2_requested(
                 task=str(
                     params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO
                 ),
@@ -19676,7 +20333,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 ),
                 return_last_frame=bool(params.get("return_last_frame")),
                 resolution=params.get("resolution"),
-            )
+            )))
         )
         if not resume_generation_id:
             # A new render can incur usage. Prove that this installation can
@@ -19701,7 +20358,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             # local output rejection before Broker authentication for this path.
             prevalidated_destination = self._build_generation_output_destination()
             self._preflight_output_destination(prevalidated_destination,
-                DELIVERY_MOV_FORMAT if params["model_id"] == SEEDANCE_2_5_MODEL_ID else DEFAULT_OUTPUT_FORMAT)
+                DELIVERY_MOV_FORMAT if params["model_id"] in BROKER_SUPPORTED_MODEL_IDS else DEFAULT_OUTPUT_FORMAT)
 
         self._set_generation_status("connecting_broker", generation_id="")
         broker_origin = (
@@ -19719,6 +20376,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             discover_queue = getattr(bridge, "queue_admission", None)
             admission = await asyncio.to_thread(discover_queue, refresh=True) if callable(discover_queue) else None
             if admission is not None:
+                if params["model_id"] == SEEDANCE_2_6_MODEL_ID:
+                    raise _BrokerProtocolError(SEEDANCE_26_MAINTENANCE)
                 selected_project = params.get("_hmb_imageasset_project_selection")
                 operation = "draft_final" if draft_final else "only" if isinstance(selected_project, dict) and selected_project.get("schema") == ONLY_PROJECT_SELECTION_SCHEMA else "video"
                 params["_hmb_queue_only_headers"] = bridge._queue_admission_headers(admission, operation)
@@ -19800,7 +20459,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 return
 
         stock_scope = None
-        requires_stock_settings = not resume_generation_id and not draft_final and _requires_stock_seedance_settings(
+        requires_stock_settings = params.get('model_id') == SEEDANCE_2_5_MODEL_ID and not resume_generation_id and not draft_final and _requires_stock_seedance_settings(
             str(params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO), params.get("duration"),
             audio=params.get("reference_audio"),
             visual=params.get("reference_images") or self._generation_video_reference_values(params),
@@ -19879,7 +20538,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             destination = (prevalidated_destination if prevalidated_destination is not None else
                            self._build_generation_output_destination(draft=draft_action != DRAFT_ACTION_OFF))
         draft_client_request_id = ""
-        delivery_format = (DELIVERY_MOV_FORMAT if params["model_id"] == SEEDANCE_2_5_MODEL_ID
+        delivery_format = (DELIVERY_MOV_FORMAT if params["model_id"] in BROKER_SUPPORTED_MODEL_IDS
                            else str(params.get("output_format") or DEFAULT_OUTPUT_FORMAT))
         if not resume_generation_id and draft_action != DRAFT_ACTION_OFF:
             context = self._active_draft_final_context()
@@ -20836,7 +21495,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return
         with self._generation_refresh_lock:
             if (
-                self._generation_refresh_running
+                _rows.running(self) or self._generation_refresh_running
                 or self._generation_run_active.is_set()
                 or self._hmb_model_reset_request is not None
                 or (self._hmb_draft_finalize_pending and asyncio.current_task() is not self._hmb_draft_finalize_task)
@@ -21452,6 +22111,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._set_status_results(was_successful=False, result_details=f"SKIPPED: {message}")
         logger.error("%s skipped: %s", self.name, message)
 
+class _GeneratorRowExecution(_rows.RowExecution, HMBSeedanceGeneration):
+    """Render an immutable shot selection using the native Generator pipeline."""
+
+    def _hmb_row_model_id(self):
+        model = str(self.get_parameter_value("model_id") or MODEL_NAME_SEEDANCE_2_5).strip()
+        return MODEL_ID_ALIASES.get(model, model)
+
+
 def _web_rerender_plain(value: Any) -> Any:
     """Stable private serialization of native reference artifacts, never repr()."""
     if value is None or type(value) in {str, bool, int, float}:
@@ -21539,10 +22206,12 @@ def _web_rerender_parent_execution_settings(frozen: dict[str, Any]) -> tuple[dic
     resolution = frozen.get("quality", frozen.get("resolution"))
     if model not in MODEL_RESOLUTIONS or resolution not in MODEL_RESOLUTIONS[model]:
         raise ValueError("web_rerender_parent_resolution_unsupported")
-    if model == SEEDANCE_2_5_MODEL_ID and "quality" in frozen and "resolution" in frozen and frozen["quality"] != frozen["resolution"]:
+    if model in BROKER_SUPPORTED_MODEL_IDS and "quality" in frozen and "resolution" in frozen and frozen["quality"] != frozen["resolution"]:
         raise ValueError("web_rerender_parent_resolution_conflict")
-    if model != SEEDANCE_2_5_MODEL_ID and omni is not None:
+    if model not in BROKER_SUPPORTED_MODEL_IDS and omni is not None:
         raise ValueError("web_rerender_parent_task_unsupported")
+    if model == SEEDANCE_2_6_MODEL_ID and ("draft" in frozen or "draft_job_id" in frozen):
+        raise ValueError("web_rerender_parent_draft_requires_seedance25_480p")
     if "draft" in frozen and type(frozen["draft"]) is not bool:
         raise ValueError("web_rerender_parent_draft_invalid_type")
     if frozen.get("draft") is True and (
@@ -21596,7 +22265,7 @@ def _web_rerender_apply_parent_settings(
         raise ValueError("web_rerender_parent_model_unsupported")
     if TASK_INPUT_MODES.get(settings["task"]) != settings["input_mode"]:
         raise ValueError("web_rerender_parent_task_mode_mismatch")
-    if settings["model_id"] != SEEDANCE_2_5_MODEL_ID and (
+    if settings["model_id"] not in BROKER_SUPPORTED_MODEL_IDS and (
         settings["output_format"] != DEFAULT_OUTPUT_FORMAT or settings["return_last_frame"] is not False
     ):
         raise ValueError("web_rerender_parent_output_settings_unsupported")
@@ -21912,6 +22581,8 @@ __all__ = [
     "LOCAL_VIDEO_UPLOAD_TOS",
     "MODEL_NAME_SEEDANCE_2_5",
     "SEEDANCE_2_5_MODEL_ID",
+    "MODEL_NAME_SEEDANCE_2_6",
+    "SEEDANCE_2_6_MODEL_ID",
     "MODEL_DURATION_CHOICES",
     "DURATION_STORAGE_CHOICES",
     "MODEL_REFERENCE_LIMITS",

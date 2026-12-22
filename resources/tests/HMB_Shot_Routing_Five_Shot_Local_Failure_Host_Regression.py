@@ -70,9 +70,12 @@ async def exercise(engine, phase, out):
         for kind in base.KINDS:
             names = [f"Isolated Generator {i}" for i in range(1, 6)] if kind == base.KINDS[-1] else [f"Isolated {kind}"]
             created = []
-            for name in names:
+            # Exercise independent failures on a legacy graph with five stored identities.
+            for index, name in enumerate(names):
                 result = host.send(engine, CreateNodeRequest(node_type=kind, specific_library_name=schema.name,
-                    node_name=name, create_error_proxy_on_failure=False))
+                    node_name=name, create_error_proxy_on_failure=False,
+                    **({"metadata": base.legacy_binding(t, state["shot_routing"]["shots"][index])}
+                       if kind == base.KINDS[-1] else {})))
                 node = engine.node_manager.get_node_by_name(result.node_name)
                 if kind == base.KINDS[0]:
                     node._hmb_initial_catalog_scan_pending = False

@@ -1,31 +1,48 @@
-"""Build a versioned Broker envelope by calling the installed stock Seedance builder.
+"""Assemble Seedance Broker requests from HMB's already prepared inputs.
 
-The caller negotiates which reference forms the Broker accepts. Cloud
-upload evidence is kept separately from the provider URL.
+The caller negotiates the project, account, capabilities and permitted transports.
+This module never resolves a local path, registers assets or submits a job.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 import re
 from urllib.parse import urlsplit
 
-from _hmb_seedance_managed import is_provider_asset_url, is_public_reference_url
-
-from griptape_nodes_library.video.seedance_2_5_video_generation import (
-    GenerationMode,
-    Seedance25VideoGeneration,
-    SeedanceTask,
-)
 
 STOCK_REQUEST_FIELD = "seedance_stock_request"
+_WIRE_MODEL = "dreamina-seedance-2-5-260628"
+WIRE_MODELS = {
+    "doubao-seedance-2-5-260628": _WIRE_MODEL,
+    "doubao-seedance-2-6-261215": "dreamina-seedance-2-6-261215",
+}
+
+
+class SeedanceTask(StrEnum):
+    """String values also used by the detached BytePlus node's task selector."""
+
+    TEXT_TO_VIDEO = "Text to Video"
+    FIRST_LAST_FRAME = "First/Last Frame"
+    REFERENCE_TO_VIDEO = "Reference to Video"
+    VIDEO_EDITING = "Video Editing"
+    VIDEO_EXTENSION = "Video Extension"
+
+
 _INPUT_TASKS = {
     "Text Only": SeedanceTask.TEXT_TO_VIDEO,
-    "Text to Video": SeedanceTask.TEXT_TO_VIDEO,
-    "First/Last Frame": SeedanceTask.FIRST_LAST_FRAME,
-    "Reference to Video": SeedanceTask.REFERENCE_TO_VIDEO,
-    "Video Editing": SeedanceTask.VIDEO_EDITING,
-    "Video Extension": SeedanceTask.VIDEO_EXTENSION,
+    **{task.value: task for task in SeedanceTask},
 }
+_REFERENCE_MODES = {
+    SeedanceTask.REFERENCE_TO_VIDEO: "reference",
+    SeedanceTask.VIDEO_EDITING: "edit",
+    SeedanceTask.VIDEO_EXTENSION: "extend",
+}
+_VIDEO_INTENT = {
+    SeedanceTask.VIDEO_EDITING: ("edit", "add", "delete", "remove", "modify", "replace", "change"),
+    SeedanceTask.VIDEO_EXTENSION: ("extend", "continue"),
+}
+_RATIOS = ("adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
 _OUTER_FIELDS = (
     "project_id", "project_name", "project_selection_schema", "client_request_id",
     "hmb_generation_mode", "hmb_shot", "draft_job_id",
@@ -35,11 +52,11 @@ _PRIVATE_OUTER_FIELDS = (
     "hmb_generation_mode", "hmb_generation_task", "draft_job_id",
 )
 _REFERENCE_SLOTS = (
-    ("first_frame", "image", "first_frame"),
-    ("last_frame", "image", "last_frame"),
-    ("image_urls", "image", "reference_image"),
-    ("video_urls", "video", "reference_video"),
-    ("audio_urls", "audio", "reference_audio"),
+    ("first_frame", "image", "first_frame", 1),
+    ("last_frame", "image", "last_frame", 1),
+    ("image_urls", "image", "reference_image", 30),
+    ("video_urls", "video", "reference_video", 10),
+    ("audio_urls", "audio", "reference_audio", 10),
 )
 _BROKER_DRAFT_ID = re.compile(r"job-[a-f0-9]{32}")
 _PRIVATE_DRAFT_ID = re.compile(r"job-mybox-[a-f0-9]{32}")
@@ -60,30 +77,53 @@ _LEGACY_STOCK_FIELDS = {
 }
 
 
-class PreparedStockSeedance(Seedance25VideoGeneration):
-    """Use stock request validation and media assembly without adding a graph node."""
+def _generation_settings(flat: Mapping[str, object], task: SeedanceTask, prompt: str) -> dict[str, object]:
+    """Normal and Draft share a wire format. Missing flags differ from explicit False."""
+    frames = flat.get("first_frame") or flat.get("last_frame")
+    references = flat.get("image_urls") or flat.get("video_urls") or flat.get("audio_urls")
+    if frames and task != SeedanceTask.FIRST_LAST_FRAME:
+        raise ValueError("Frame inputs require the First/Last Frame task.")
+    if references and task not in _REFERENCE_MODES:
+        raise ValueError("Choose a reference task or remove the reference lists.")
+    if task == SeedanceTask.REFERENCE_TO_VIDEO and not references:
+        raise ValueError("Reference to Video requires at least one image, video or audio reference.")
+    if task in _VIDEO_INTENT:
+        if not flat.get("video_urls"):
+            raise ValueError(f"{task} requires a reference video.")
+        words = _VIDEO_INTENT[task]
+        text = prompt.lower()
+        if not any(word in text for word in words):
+            raise ValueError(f"{task} requires a prompt containing one of: {', '.join(words)}.")
 
-    def __init__(self, values: Mapping[str, object]) -> None:
-        self._prepared_values = values
-        self._api_key_provider = None
-
-    @property
-    def name(self) -> str:
-        return "HMB Seedance Stock Request"
-
-    def get_parameter_value(self, name: str, *args, **kwargs):
-        return self._prepared_values.get(name)
-
-    def _log(self, message: str) -> None:
-        # The SDK may include the source URL in its diagnostic text.
-        pass
-
-    def _private_assets_active(self) -> bool:
-        # Company-Ark asset identifiers are already registered on that account.
-        return False
-
-    async def _prepare_frame_url_async(self, frame_input, *, frame_label):
-        return getattr(frame_input, "value", frame_input)
+    settings: dict[str, object] = {"model": WIRE_MODELS.get(flat["model"], flat["model"])}
+    if flat.get("draft"):
+        settings.update(draft=True, resolution="480p")
+    else:
+        resolution = flat.get("resolution") or "720p"
+        if resolution not in ("480p", "720p", "1080p", "4k"):
+            raise ValueError("Seedance 2.5 requires 480p, 720p, 1080p or 4k.")
+        settings["resolution"] = resolution
+    ratio = flat.get("aspect_ratio") or "adaptive"
+    if task in (SeedanceTask.TEXT_TO_VIDEO, SeedanceTask.REFERENCE_TO_VIDEO):
+        if ratio not in _RATIOS:
+            raise ValueError("Unsupported Seedance aspect ratio.")
+    elif ratio != "adaptive":
+        raise ValueError(f"{task} requires adaptive aspect ratio.")
+    settings["ratio"] = ratio
+    duration = flat.get("duration_seconds")
+    if duration is not None:
+        if duration != -1 and (task == SeedanceTask.VIDEO_EDITING or duration not in range(4, 31)):
+            raise ValueError("Use -1 for video edits, or -1 or 4–30 seconds for other tasks.")
+        settings["duration"] = int(duration)
+    if flat.get("generate_audio") is not None:
+        settings["generate_audio"] = bool(flat["generate_audio"])
+    settings["output_format"] = flat.get("output_format") or "mp4"
+    for flag in ("watermark", "return_last_frame"):
+        if flat.get(flag) is not None:
+            settings[flag] = bool(flat[flag])
+    if task in _REFERENCE_MODES:
+        settings["omni_reference_task_type"] = _REFERENCE_MODES[task]
+    return settings
 
 
 def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mixed: bool, *, allow_tos: bool = True) -> tuple[str, tuple[str, int] | None]:
@@ -92,7 +132,13 @@ def _read_prepared_reference(value: object, cloud_host: str, kind: str, allow_mi
     url, separator, evidence = value.partition("#")
     proof = _CLOUD_PROOF.fullmatch(evidence) if separator else None
     parts = urlsplit(url)
+    # Video and audio previously passed through direct-URL conversion. Reject
+    # inputs that would be rewritten instead of attaching a proof to changed bytes.
+    if kind != "image" and (url.rstrip() != url or not url.startswith(("https://", "asset://", "data:audio/"))):
+        raise ValueError("An audio or video reference must be an unchanged prepared URL.")
     if allow_mixed and not separator:
+        from _hmb_seedance_managed import is_provider_asset_url, is_public_reference_url
+
         if is_provider_asset_url(value) or (
             is_public_reference_url(value) and parts.hostname != cloud_host
         ):
@@ -117,7 +163,7 @@ async def build_stock_request(
     private: bool = False,
     allow_mixed: bool = False,
 ) -> dict[str, object]:
-    """Project HMB's verified references and authored settings onto the stock SDK.
+    """Serialize the Broker's stock contract without a Standard node or SDK session.
 
     The host is a trusted local Broker-profile value. Final uses the authorized
     provider Draft ID from the existing Broker receipt.
@@ -137,6 +183,14 @@ async def build_stock_request(
             raise ValueError("A My Box Stock request requires a private Only selection.")
     elif any(key in flat for key in ("my_box_selection", "my_box_title")):
         raise ValueError("A project Stock request cannot carry My Box fields.")
+    model = flat.get("model")
+    if not isinstance(model, str) or (model not in WIRE_MODELS and model not in WIRE_MODELS.values()):
+        raise ValueError("Unsupported Stock Seedance model.")
+    if WIRE_MODELS.get(model, model) != _WIRE_MODEL and (
+        "draft" in flat or "draft_job_id" in flat or provider_draft_id
+        or flat.get("resolution", "720p") not in ("720p", "1080p", "4k")
+    ):
+        raise ValueError("Seedance 2.6 supports normal 720p, 1080p or 4k generation only.")
     fields = _PRIVATE_OUTER_FIELDS if private else _OUTER_FIELDS
     envelope = {key: flat[key] for key in fields if key in flat}
     local_draft_id = flat.get("draft_job_id")
@@ -144,12 +198,19 @@ async def build_stock_request(
         parent_pattern = _PRIVATE_DRAFT_ID if private else _BROKER_DRAFT_ID
         if (not isinstance(local_draft_id, str) or not parent_pattern.fullmatch(local_draft_id)
                 or not isinstance(provider_draft_id, str) or not _ARK_DRAFT_ID.fullmatch(provider_draft_id)
-                or any(flat.get(field) for field, _, _ in _REFERENCE_SLOTS)):
+                or any(flat.get(field) for field, *_ in _REFERENCE_SLOTS)):
             raise ValueError("A Stock Final requires a proven Broker Draft and its provider Draft ID.")
-        values = dict(mode=GenerationMode.FINAL, draft_task_id=provider_draft_id,
-                      final_resolution=flat.get("resolution"), output_format=flat.get("output_format"),
-                      watermark=flat.get("watermark"), return_last_frame=flat.get("return_last_frame"))
-        payload = await PreparedStockSeedance(values)._build_payload()
+        resolution = flat.get("resolution") or "1080p"
+        if resolution not in ("1080p", "4k"):
+            raise ValueError("A Stock Final requires 1080p or 4k.")
+        # A Final references the existing Draft exclusively, even if the editor
+        # still holds the original prompt, ratio, duration or audio settings.
+        payload = {
+            "model": _WIRE_MODEL, "resolution": resolution,
+            "content": [{"type": "draft_task", "draft_task": {"id": provider_draft_id}}],
+            "output_format": flat.get("output_format") or "mp4",
+            "watermark": bool(flat.get("watermark")), "return_last_frame": bool(flat.get("return_last_frame")),
+        }
         envelope[STOCK_REQUEST_FIELD] = {"payload": payload, "cloud_proofs": []}
         return envelope
 
@@ -157,54 +218,32 @@ async def build_stock_request(
         raise ValueError("A Stock Normal or Draft cannot carry a prior provider task ID.")
     task = _INPUT_TASKS.get(str(flat.get("task") or flat.get("hmb_generation_task") or ""))
     if task is None:
-        raise ValueError("Choose a supported Seedance 2.5 task for the Stock request.")
-    values = dict(
-        mode=GenerationMode.DRAFT if flat.get("draft") else GenerationMode.NORMAL,
-        task=task,
-        prompt=flat.get("prompt"),
-        resolution=flat.get("resolution"),
-        ratio=flat.get("aspect_ratio"),
-        duration=flat.get("duration_seconds"),
-        output_format=flat.get("output_format"),
-        generate_audio=flat.get("generate_audio"),
-        watermark=flat.get("watermark"),
-        return_last_frame=flat.get("return_last_frame"),
-    )
-    expected_content, proofs = [], []
-    ready: dict[str, list[str]] = {}
-    for field, kind, role in _REFERENCE_SLOTS:
+        raise ValueError("Choose a supported Seedance task for the Stock request.")
+    prompt = flat.get("prompt") or ""
+    if not isinstance(prompt, str):
+        raise ValueError("The Stock prompt must be text.")
+    payload = _generation_settings(flat, task, prompt)
+    content = [{"type": "text", "text": prompt.strip()}]
+    proofs = []
+    # The text always owns index zero. Preserve duplicates, slot order, and
+    # the positions of proof-free references in a mixed request.
+    for field, kind, role, limit in _REFERENCE_SLOTS:
         refs = flat.get(field, [])
-        if not isinstance(refs, (list, tuple)) or (field in {"first_frame", "last_frame"} and len(refs) > 1):
-            raise ValueError("A Stock reference list contains an invalid number or shape of inputs.")
-        ready[field] = []
+        if not isinstance(refs, (list, tuple)) or len(refs) > limit:
+            raise ValueError(f"Stock input {field} requires a list of up to {limit} items.")
+        media_key = kind + "_url"
         for reference in refs:
             url, evidence = _read_prepared_reference(
                 reference, cloud_host, kind, allow_mixed and not private, allow_tos=not private,
             )
-            ready[field].append(url)
-            media_key = kind + "_url"
-            expected_content.append({"type": media_key, media_key: {"url": url}, "role": role})
             if evidence is not None:
                 digest, size = evidence
-                proofs.append({"content_index": len(expected_content), "bytes": size, "sha256": digest})
-    values.update(
-        first_frame=next(iter(ready["first_frame"]), None),
-        last_frame=next(iter(ready["last_frame"]), None),
-        reference_images=ready["image_urls"],
-        reference_videos=ready["video_urls"],
-        reference_audio=ready["audio_urls"],
-    )
-    payload = await PreparedStockSeedance(values)._build_payload()
-    # Detect an SDK change that drops, rewrites or reorders references before
-    # assigning source proofs to their exact positions.
-    if payload["content"][1:] != expected_content:
-        raise ValueError("Stock Seedance changed the prepared media order or URL.")
-    if (not private and task == SeedanceTask.FIRST_LAST_FRAME and not expected_content
-            and payload.get("ratio") == "adaptive" and "omni_reference_task_type" not in payload):
-        prompt = (flat.get("prompt") or "").strip()
-        if prompt and payload["content"] == [{"type": "text", "text": prompt}]:
-            # With no frames, the Stock provider body is identical to Text to Video.
-            envelope["hmb_generation_task"] = "First/Last Frame"
+                proofs.append({"content_index": len(content), "bytes": size, "sha256": digest})
+            content.append({"type": media_key, media_key: {"url": url}, "role": role})
+    payload["content"] = content
+    if not private and task == SeedanceTask.FIRST_LAST_FRAME and len(content) == 1 and prompt.strip():
+        # With no frames, the wire body is identical to Text to Video.
+        envelope["hmb_generation_task"] = task.value
     envelope[STOCK_REQUEST_FIELD] = {"payload": payload, "cloud_proofs": proofs}
     return envelope
 

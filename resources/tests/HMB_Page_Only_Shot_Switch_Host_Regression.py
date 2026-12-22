@@ -135,11 +135,18 @@ def prompt_native_pages(engine, prompt, prompts, images, pickers, cold):
                 counts["normalization_calls"] += 1
                 return original_normalize(*args, **kwargs)
             guards.enter_context(mock.patch.object(prompts, "_normalize_state", normalize))
+            original_parse = prompts._parse_state
+            def parse(value):
+                state = original_parse(value)
+                if type(value) is str and state.get("shot_documents"):
+                    counts["full_document_decodes"] += 1
+                return state
+            guards.enter_context(mock.patch.object(prompts, "_parse_state", parse))
             original_predicate = prompts._prompt_page_only_write
-            def predicate(previous, incoming):
-                answer = original_predicate(previous, incoming)
-                before = prompts._parse_state(previous) if not isinstance(previous, dict) else previous
-                after = prompts._parse_state(incoming) if not isinstance(incoming, dict) else incoming
+            def predicate(previous, incoming, *, read):
+                answer = original_predicate(previous, incoming, read=read)
+                before = read(previous)
+                after = read(incoming)
                 observation["predicate"].append({"answer": answer,
                     "before_shot": before.get("shot", {}).get("number"),
                     "after_shot": after.get("shot", {}).get("number")})
@@ -151,12 +158,15 @@ def prompt_native_pages(engine, prompt, prompts, images, pickers, cold):
             samples.append((time.perf_counter_ns() - started) / 1e6)
         observation["calls"] = dict(counts - before_count)
         observations.append(observation)
+        assert observation["calls"] == {"full_document_decodes": 2, "normalization_calls": 3}, observation
+        assert [item["answer"] for item in observation["predicate"]] == [True], observation
         assert prompt._current_state()["shot"]["shot_uuid"] == row["shot_uuid"]
+        assert prompt._hmb_shot_channel_subscription()["shot_uuid"] == row["shot_uuid"]
         assert prompt.parameter_output_values == before_outputs, (number, "A page flip published a different execution result")
     METRICS["prompt_native_page_writes"] = {**summary(samples), "calls": dict(counts), "observations": observations}
-    assert not {key: value for key, value in counts.items() if key != "normalization_calls"}, counts
     record("prompt_native_widget_page_writes_do_not_recompile_query_or_publish", native_requests=len(samples),
         execution_build_calls=0, source_queries=0, output_publication=0,
+        full_document_decodes=counts["full_document_decodes"],
         normalization_calls=counts["normalization_calls"])
 
 
@@ -178,14 +188,14 @@ def missing_display_callback_does_not_requeue_itself(prompt, row, channel):
     edge = types.SimpleNamespace(source_node=prompt, target_node=consumer)
     connections = types.SimpleNamespace(get_outgoing_connections_from_parameter=lambda *a: [edge])
     event_manager = types.SimpleNamespace(event_loop=PrivateLoop())
-    flow_manager = types.SimpleNamespace(get_connections=lambda: connections)
     cache = prompt._hmb_prompt_shot_views
     old_pending = getattr(prompt, "_hmb_prompt_view_warmup_pending", False)
     prompt._hmb_prompt_shot_views = {}
     prompt._hmb_prompt_view_warmup_pending = False
     try:
         with (mock.patch.object(GriptapeNodes, "EventManager", return_value=event_manager),
-              mock.patch.object(GriptapeNodes, "FlowManager", return_value=flow_manager),
+              # Both workflow-owned and legacy hosts resolve recipients here.
+              mock.patch.object(prompt, "_hmb_prompt_connections", return_value=connections),
               mock.patch.object(prompt, "_hmb_prepare_prompt_shot_views", return_value=None) as prepare):
             assert not prompt._hmb_prompt_shot_view(channel_uuid=channel, shot_uuid=row["shot_uuid"])
             assert len(queued) == 1 and prompt._hmb_prompt_view_warmup_pending is True

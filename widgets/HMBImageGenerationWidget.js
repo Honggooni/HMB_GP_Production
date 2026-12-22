@@ -123,6 +123,7 @@ function hmbNativeStockSafetyImplementation(element, props) {
   header.setAttribute("aria-label", "HMBImageGeneration");
   header.innerHTML = `
     <style>
+      .hmb-image-generation-header button:enabled:active{outline:2px solid #82cfff;outline-offset:-3px}
       .hmb-image-generation-header{
         position:relative;box-sizing:border-box;width:100%;min-width:0;
         height:64px;min-height:64px;max-height:64px;overflow:hidden;
@@ -210,7 +211,6 @@ function hmbNativeStockSafetyImplementation(element, props) {
     </div>`;
   element.appendChild(header);
 
-  const nativeHeader = hmbInstallNativeHeaderBridge(element, "HMBImageGeneration", ".hmb-image-generation-header");
   const generate = header.querySelector("[data-hmb-image-generate]");
   const win = element.ownerDocument.defaultView;
   let node = null;
@@ -266,7 +266,10 @@ function hmbNativeStockSafetyImplementation(element, props) {
     if (controller?.managed) controller.start();
     else original?.click();
   });
+  // The gallery can mount before the header. Publish the finished controls
+  // on the first ready event, including the current billing and run state.
   syncGenerate();
+  const nativeHeader = hmbInstallNativeHeaderBridge(element, "HMBImageGeneration", ".hmb-image-generation-header");
   const state = { active: true, header, handle: null };
   const handle = {
     update() {
@@ -295,6 +298,42 @@ function hmbNativeStockSafetyImplementation(element, props) {
 }
 
 const mountedGalleries = new WeakMap();
+const measuredCarriers = new WeakMap();
+
+function isMeasurementCarrier(container) {
+  const column = container?.closest?.(".absolute.left-0.right-0.pointer-events-none");
+  if (column?.style?.visibility !== "hidden") return false;
+  const node = container.closest(imageGenerationNode);
+  return Boolean(node && column.closest(imageGenerationNode) === node);
+}
+
+// The editor renders a second, hidden copy of every row to measure it.
+// It needs only the fixed dimensions. A second gallery would own the live
+// toolbar, issue another billing read and detach the controls on cleanup.
+function measureImageGeneration(container, gallery) {
+  const size = reserveWidgetHeight(container, gallery ? 200 : 64);
+  size.apply();
+  let live;
+  const handle = {
+    update(next) {
+      if (measuredCarriers.get(container) !== handle) return;
+      if (live) return live.update(next);
+      if (isMeasurementCarrier(container)) return size.apply();
+      // Some hosts reuse the measured element for a visible row.
+      size.restore();
+      live = hmbNativeStockSafetyContract(container, next, gallery ? mountImageGenerationGallery : hmbNativeStockSafetyImplementation);
+    },
+    cleanup() {
+      if (measuredCarriers.get(container) !== handle) return;
+      measuredCarriers.delete(container);
+      if (live) live.cleanup();
+      else size.restore();
+    },
+  };
+  measuredCarriers.set(container, handle);
+  return handle;
+}
+
 const imageJobLabels = {generating: "생성 중…", failed: "생성 실패", interrupted: "생성 중단"};
 
 function imageBillingControls(header, current) {
@@ -370,7 +409,7 @@ function galleryImageURL(value) {
   return "";
 }
 
-function hmbBindImageGalleryDrag(element, send) {
+function hmbBindImageGalleryDrag(element, send, canDrag) {
   const mime = "application/x-hmb-generated-image";
   const win = element.ownerDocument.defaultView;
   let active = null;
@@ -385,7 +424,8 @@ function hmbBindImageGalleryDrag(element, send) {
   function begin(event, id, image) {
     end();
     const canvas = element.closest(".react-flow");
-    if (!canvas || !event.dataTransfer || event.target?.closest?.(".hmb-image-generation-gallery__tile-button")) {
+    const tile = event.currentTarget;
+    if (!canvas || !event.dataTransfer || !canDrag(id, tile) || event.target?.closest?.(".hmb-image-generation-gallery__tile-button")) {
       event.preventDefault();
       return false;
     }
@@ -393,14 +433,19 @@ function hmbBindImageGalleryDrag(element, send) {
     event.dataTransfer.effectAllowed = "copy";
     event.stopPropagation();
     win.__hmbImageDragPreview?.(event, image);
-    active = {canvas, id, image};
+    active = {canvas, id, image, tile};
     canvas.addEventListener("dragover", onDragOver, true);
     canvas.addEventListener("drop", onDrop, true);
     return true;
   }
 
+  function validate() {
+    if (active && (!canDrag(active.id, active.tile) || element.closest(".react-flow") !== active.canvas)) end();
+    return Boolean(active);
+  }
+
   function dropPane(event) {
-    if (!active || !element.isConnected || element.closest(".react-flow") !== active.canvas) return null;
+    if (!validate()) return null;
     const target = event.target;
     const pane = target?.closest?.(".react-flow__pane");
     if (pane?.closest(".react-flow") !== active.canvas || target.closest(".react-flow__node,[data-hmb-color-lut-widget]")) return null;
@@ -437,7 +482,7 @@ function hmbBindImageGalleryDrag(element, send) {
     send({schema: "hmb-image-gallery-action-v1", action: "load", image_id: imageId, ...position}, canvas, image);
   }
 
-  return {begin, end, cleanup: end};
+  return {begin, end, validate, cleanup: end};
 }
 
 function mountImageGenerationGallery(element, props) {
@@ -456,6 +501,7 @@ function mountImageGenerationGallery(element, props) {
   gallery.setAttribute("aria-label", "생성 이미지 모아보기");
   gallery.innerHTML = `
     <style>
+      .hmb-image-generation-gallery button:enabled:active{outline:2px solid #82cfff;outline-offset:-3px}
       .hmb-image-generation-gallery{
         box-sizing:border-box;width:100%;height:100%;min-width:0;min-height:0;padding:10px;
         display:grid;grid-template-rows:auto minmax(0,1fr);gap:8px;color:#e6edf7;
@@ -578,7 +624,7 @@ function mountImageGenerationGallery(element, props) {
   const viewer = gallery.querySelector("dialog");
   const viewerName = viewer.querySelector("strong");
   const viewerStatus = viewer.querySelector(".hmb-image-generation-gallery__viewer-status");
-  const viewerImage = viewer.querySelector("img");
+  let viewerImage = viewer.querySelector("img");
   const viewerMissing = viewer.querySelector(".hmb-image-generation-gallery__missing");
   const viewerPrevious = viewer.querySelector(".hmb-image-generation-gallery__prev");
   const viewerNext = viewer.querySelector(".hmb-image-generation-gallery__next");
@@ -593,6 +639,7 @@ function mountImageGenerationGallery(element, props) {
   let previewedImageId = "";
   let lastValue;
   let currentProps = props;
+  let staleReadOnly = false;
   let latestAction = 0;
   let snapshot;
   let runtimeId = "";
@@ -609,7 +656,7 @@ function mountImageGenerationGallery(element, props) {
     get billing() { return snapshot?.billing; },
     get billingFailed() { return Boolean(billingFailed); },
     get billingBusy() {
-      return Boolean(billingPending || this.billing?.loading || currentProps?.disabled || currentProps?.locked
+      return Boolean(billingPending || this.billing?.loading || staleReadOnly || currentProps?.disabled || currentProps?.locked
         || typeof currentProps?.onChange !== "function");
     },
     get billingNotice() {
@@ -640,7 +687,7 @@ function mountImageGenerationGallery(element, props) {
       return confirmed + pending >= this.limit;
     },
     get disabled() {
-      return !snapshot || Boolean(this.billingNotice) || this.managed && (this.full || currentProps?.disabled === true
+      return staleReadOnly || !snapshot || Boolean(this.billingNotice) || this.managed && (this.full || currentProps?.disabled === true
         || currentProps?.locked === true || typeof currentProps?.onChange !== "function");
     },
     start: startGeneration,
@@ -744,7 +791,9 @@ function mountImageGenerationGallery(element, props) {
     return currentProps.onChange(JSON.stringify(payload));
   }
 
+  const readOnly = () => !active || staleReadOnly || !!currentProps?.disabled || !!currentProps?.locked;
   function sendAction(payload, canvas, image) {
+    if (readOnly() || !tiles.has(payload.image_id)) return;
     const action = ++latestAction;
     let dropSelection;
     const fail = () => {
@@ -763,7 +812,8 @@ function mountImageGenerationGallery(element, props) {
       Promise.resolve(result).then(value => { if (value?.success === false) fail(); }, fail);
     } catch { fail(); }
   }
-  const drag = hmbBindImageGalleryDrag(element, sendAction);
+  const drag = hmbBindImageGalleryDrag(element, sendAction, (id, tile) =>
+    !readOnly() && tile.isConnected && tiles.get(id)?.tile === tile && tile.dataset.available === "true");
 
   function createRemoveButton(getId, {viewerHeader = false} = {}) {
     const button = doc.createElement("button");
@@ -772,10 +822,11 @@ function mountImageGenerationGallery(element, props) {
       ? "hmb-image-generation-gallery__close hmb-image-generation-gallery__viewer-remove nodrag"
       : "hmb-image-generation-gallery__remove hmb-image-generation-gallery__tile-button nodrag";
     button.textContent = viewerHeader ? "삭제" : "×";
+    button.disabled = readOnly();
     button.addEventListener("click", event => {
       event.stopPropagation();
       const id = getId();
-      if (tiles.has(id)) sendAction({schema: "hmb-image-gallery-action-v1", action: "remove", image_id: id});
+      if (gallery.contains(button) && tiles.has(id)) sendAction({schema: "hmb-image-gallery-action-v1", action: "remove", image_id: id});
     });
     return button;
   }
@@ -789,14 +840,27 @@ function mountImageGenerationGallery(element, props) {
   viewer.querySelector("form").before(viewerRemove);
 
   function showViewer(entry) {
+    if (tiles.get(entry.id)?.tile.dataset.available !== "true") return;
     previewedImageId = entry.id;
     viewerName.textContent = entry.name;
     labelRemove(viewerRemove, entry.name);
     viewerStatus.textContent = "";
+    if (viewerImage.getAttribute("src") !== entry.url) {
+      // A delayed error from the previous URL must not hide its replacement.
+      const next = viewerImage.cloneNode(false);
+      next.addEventListener("error", () => {
+        if (viewer.open && next === viewerImage) {
+          next.hidden = true;
+          viewerMissing.hidden = false;
+        }
+      });
+      next.src = entry.url;
+      viewerImage.replaceWith(next);
+      viewerImage = next;
+    }
     viewerImage.alt = entry.name;
     viewerImage.hidden = false;
     viewerMissing.hidden = true;
-    viewerImage.src = entry.url;
     if (!viewer.open) viewer.showModal();
     updateViewerNavigation();
     updateViewerStrip();
@@ -809,8 +873,9 @@ function mountImageGenerationGallery(element, props) {
     const focused = doc.activeElement;
     const order = previewOrder();
     const index = order.indexOf(previewedImageId);
-    viewerPrevious.disabled = index <= 0;
-    viewerNext.disabled = index < 0 || index >= order.length - 1;
+    const first = index <= 0, last = index < 0 || index >= order.length - 1;
+    if (viewerPrevious.disabled !== first) viewerPrevious.disabled = first;
+    if (viewerNext.disabled !== last) viewerNext.disabled = last;
     if ((focused === viewerPrevious || focused === viewerNext) && focused.disabled) {
       viewer.querySelector("form button").focus({preventScroll: true});
     }
@@ -848,13 +913,17 @@ function mountImageGenerationGallery(element, props) {
         viewerThumbs.set(id, thumb);
       }
       const available = entry.tile.dataset.available === "true";
-      thumb.button.disabled = !available;
-      thumb.image.hidden = !available;
+      if (thumb.button.disabled === available) thumb.button.disabled = !available;
+      if (thumb.image.hidden === available) thumb.image.hidden = !available;
       if (available && thumb.image.getAttribute("src") !== entry.url) thumb.image.src = entry.url;
-      thumb.button.setAttribute("aria-label", entry.name);
-      thumb.button.title = entry.name;
-      thumb.button.setAttribute("aria-current", String(id === previewedImageId));
-      labelRemove(thumb.remove, entry.name);
+      if (thumb.name !== entry.name) {
+        thumb.name = entry.name;
+        thumb.button.setAttribute("aria-label", entry.name);
+        thumb.button.title = entry.name;
+        labelRemove(thumb.remove, entry.name);
+      }
+      const current = String(id === previewedImageId);
+      if (thumb.button.getAttribute("aria-current") !== current) thumb.button.setAttribute("aria-current", current);
       if (thumb.card !== cursor) viewerStrip.insertBefore(thumb.card, cursor);
       cursor = thumb.card.nextElementSibling;
     }
@@ -878,11 +947,6 @@ function mountImageGenerationGallery(element, props) {
     event.preventDefault();
     event.stopPropagation();
     movePreview(event.key === "ArrowLeft" ? -1 : 1);
-  });
-  viewerImage.addEventListener("error", () => {
-    if (!viewer.open) return;
-    viewerImage.hidden = true;
-    viewerMissing.hidden = false;
   });
   viewer.addEventListener("close", () => {
     if (viewer.open) return;
@@ -921,12 +985,14 @@ function mountImageGenerationGallery(element, props) {
       image.loading = "lazy";
       image.decoding = "async";
       image.addEventListener("error", () => {
+        if (!active || tiles.get(entry.id)?.tile !== tile) return;
         image.hidden = true;
         missing.hidden = false;
         tile.dataset.available = "false";
         media.disabled = select.disabled = true;
         media.draggable = tile.draggable = false;
-        if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
+        drag.validate();
+        if (viewer.open) syncPreview(orderedImageIds);
       });
       image.src = entry.url;
       media.appendChild(image);
@@ -936,11 +1002,11 @@ function mountImageGenerationGallery(element, props) {
       tile.addEventListener("dragend", drag.end);
       media.addEventListener("click", event => {
         event.stopPropagation();
-        if (!dragged || event.detail === 0) showViewer(entry);
+        if (tiles.get(entry.id)?.tile === tile && (!dragged || event.detail === 0)) showViewer(entry);
       });
       select.addEventListener("click", event => {
         event.stopPropagation();
-        if (entry.id !== selectedImageId || !selectionExplicit) {
+        if (tiles.get(entry.id)?.tile === tile && !select.disabled && (entry.id !== selectedImageId || !selectionExplicit)) {
           sendAction({schema: "hmb-image-gallery-action-v1", action: "select", image_id: entry.id});
         }
       });
@@ -951,7 +1017,7 @@ function mountImageGenerationGallery(element, props) {
     const remove = createRemoveButton(() => entry.id);
     labelRemove(remove, entry.name);
     tile.append(media, name, select, remove);
-    return {...entry, tile, select};
+    return {...entry, tile, select, remove, media};
   }
 
   function paintJobCards() {
@@ -992,8 +1058,8 @@ function mountImageGenerationGallery(element, props) {
       const shown = state !== "generating" && message && !/[가-힣]/.test(message)
         ? "다시 생성하기 전에 기존 작업 상태를 확인하세요." : message;
       if (record.details.textContent !== shown) record.details.textContent = shown;
-      record.details.hidden = !message;
-      record.card.title = message;
+      if (record.details.hidden !== !message) record.details.hidden = !message;
+      if (record.card.title !== message) record.card.title = message;
       if (record.card !== cursor) rail.insertBefore(record.card, cursor);
       cursor = record.card.nextElementSibling;
       last = record.card;
@@ -1007,9 +1073,11 @@ function mountImageGenerationGallery(element, props) {
   }
 
   function updateEmpty() {
-    rail.hidden = tiles.size + jobCards.size === 0;
-    empty.hidden = !rail.hidden;
-    empty.textContent = snapshot?.busy ? "첫 이미지를 생성 중…" : "아직 생성한 이미지가 없습니다.";
+    const noItems = tiles.size + jobCards.size === 0;
+    if (rail.hidden !== noItems) rail.hidden = noItems;
+    if (empty.hidden === noItems) empty.hidden = !noItems;
+    const message = snapshot?.busy ? "첫 이미지를 생성 중…" : "아직 생성한 이미지가 없습니다.";
+    if (empty.textContent !== message) empty.textContent = message;
   }
 
   function paintLocalJobs() {
@@ -1018,12 +1086,47 @@ function mountImageGenerationGallery(element, props) {
     syncGeneration();
   }
 
+  let previousReadOnly;
+  function syncEditability(imagesChanged = false) {
+    drag.validate();
+    const disabled = readOnly();
+    if (!imagesChanged && previousReadOnly === disabled) return;
+    previousReadOnly = disabled;
+    viewerRemove.disabled = disabled;
+    for (const {tile, select, remove, media} of tiles.values()) {
+      const available = tile.dataset.available === "true" && !disabled;
+      tile.draggable = media.draggable = available;
+      select.disabled = !available;
+      remove.disabled = disabled;
+    }
+    for (const thumb of viewerThumbs.values()) thumb.remove.disabled = disabled;
+  }
+  function syncPreview(previousOrder) {
+    const current = tiles.get(previewedImageId);
+    if (current?.tile.dataset.available === "true") {
+      if (viewerImage.getAttribute("src") !== current.url || viewerName.textContent !== current.name) showViewer(current);
+      else { updateViewerNavigation(); updateViewerStrip(); }
+      return;
+    }
+    const index = previousOrder.indexOf(previewedImageId);
+    const order = new Set(previewOrder());
+    const next = [...previousOrder.slice(index + 1), ...previousOrder.slice(0, index).reverse()]
+      .find(id => order.has(id)) ?? order.values().next().value;
+    if (!next) { viewer.close(); return; }
+    showViewer(tiles.get(next));
+    if (!viewerRemove.disabled) viewerRemove.focus();
+  }
   function update(nextProps) {
     if (!active) return;
     carrierHeight.apply();
-    const data = nextProps?.value === lastValue ? null : readImageGenerationUI(nextProps);
+    const sameValue = nextProps?.value === lastValue;
+    const data = sameValue ? null : readImageGenerationUI(nextProps);
     if (data?.kind !== "gallery" || !Array.isArray(data.images)) {
+      // A pending command echo cannot release a lock from the host.
+      if (staleReadOnly && !sameValue) return;
+      staleReadOnly = false;
       currentProps = nextProps;
+      syncEditability();
       syncGeneration();
       if (!billingChecked && generation.billing) win.queueMicrotask(checkBilling);
       return;
@@ -1031,8 +1134,22 @@ function mountImageGenerationGallery(element, props) {
     const nextRuntime = typeof data.gallery_runtime_id === "string" ? data.gallery_runtime_id : "";
     if (runtimeId && !nextRuntime) return;
     if (nextRuntime && retiredRuntimes.has(nextRuntime)) return;
-    if (nextRuntime && nextRuntime === runtimeId && data.gallery_revision < snapshot?.gallery_revision) return;
+    if (nextRuntime && nextRuntime === runtimeId && data.gallery_revision < snapshot?.gallery_revision) {
+      // Host permissions are independent of the gallery revision. Only tighten
+      // them here, retaining the accepted snapshot, billing and callbacks.
+      if (!staleReadOnly && (nextProps.locked === true || nextProps.disabled === true)) {
+        staleReadOnly = true;
+        syncEditability();
+        syncGeneration();
+      }
+      return;
+    }
+    staleReadOnly = false;
+    const runtimeChanged = nextRuntime !== runtimeId;
+    let imagesChanged = runtimeChanged;
     if (nextRuntime && nextRuntime !== runtimeId) {
+      drag.end();
+      latestAction++;
       if (runtimeId) {
         retiredRuntimes.add(runtimeId);
         for (const id of localJobs.keys()) clearLocalJob(id);
@@ -1060,15 +1177,17 @@ function mountImageGenerationGallery(element, props) {
     for (const id of Array.isArray(data.completed_job_ids) ? data.completed_job_ids : []) clearLocalJob(id);
     selectedImageId = typeof data.selected_image_id === "string" ? data.selected_image_id : "";
     selectionExplicit = data.selection_explicit === true;
-    const oldPreviewOrder = viewer.open ? previewOrder() : [];
+    const oldPreviewOrder = orderedImageIds;
     const retained = new Set();
     let cursor = paintJobCards();
     for (const image of data.images) {
       if (typeof image?.id !== "string" || !image.id || retained.has(image.id)) continue;
       const entry = {id: image.id, url: galleryImageURL(image.url), name: String(image.name || "생성 이미지")};
+      if (orderedImageIds[retained.size] !== entry.id) imagesChanged = true;
       retained.add(entry.id);
       let record = tiles.get(entry.id);
-      if (!record || record.url !== entry.url || record.name !== entry.name) {
+      if (runtimeChanged || !record || record.url !== entry.url || record.name !== entry.name) {
+        imagesChanged = true;
         const fresh = createTile(entry);
         if (record) {
           if (record.tile === cursor) cursor = fresh.tile;
@@ -1079,8 +1198,8 @@ function mountImageGenerationGallery(element, props) {
       }
       if (record.tile !== cursor) rail.insertBefore(record.tile, cursor);
       const selected = String(entry.id === selectedImageId);
-      record.tile.dataset.selected = selected;
-      record.select.setAttribute("aria-pressed", selected);
+      if (record.tile.dataset.selected !== selected) record.tile.dataset.selected = selected;
+      if (record.select.getAttribute("aria-pressed") !== selected) record.select.setAttribute("aria-pressed", selected);
       cursor = record.tile.nextElementSibling;
     }
     for (const [id, record] of tiles) {
@@ -1088,22 +1207,17 @@ function mountImageGenerationGallery(element, props) {
       record.tile.remove();
       tiles.delete(id);
     }
-    orderedImageIds = [...retained];
-    if (viewer.open && previewedImageId && !retained.has(previewedImageId)) {
-      const index = oldPreviewOrder.indexOf(previewedImageId);
-      const order = previewOrder();
-      const next = [...oldPreviewOrder.slice(index + 1), ...oldPreviewOrder.slice(0, index).reverse()]
-        .find(id => order.includes(id)) ?? order[0];
-      if (next) {
-        showViewer(tiles.get(next));
-        viewerRemove.focus();
-      } else viewer.close();
-    }
-    else if (viewer.open) { updateViewerNavigation(); updateViewerStrip(); }
+    // Job, billing and output selection updates must not scroll the open
+    // viewer back to its active thumbnail. Image errors sync it separately.
+    if (orderedImageIds.length !== retained.size) imagesChanged = true;
+    if (imagesChanged) orderedImageIds = [...retained];
+    if (viewer.open && imagesChanged) syncPreview(oldPreviewOrder);
+    syncEditability(imagesChanged);
     updateEmpty();
     syncGeneration();
     if (!billingChecked && generation.billing) win.queueMicrotask(checkBilling);
-    count.textContent = `${retained.size}장`;
+    const total = `${retained.size}장`;
+    if (count.textContent !== total) count.textContent = total;
   }
   const handle = {
     update,
@@ -1483,7 +1597,10 @@ export function mountHmbPanel(container, options) {
 export default function HMBImageGenerationWidget(container, props) {
   // A canvas remount can see an optimistic action before the engine returns
   // its gallery snapshot. Preserve the slot role without replaying the action.
-  const gallery = readImageGenerationUI(props)?.kind === "gallery"
-    || (props && Object.hasOwn(props, "parameterName") && props.parameterName === "HMB_IMAGE_GENERATION_GALLERY");
+  const measured = measuredCarriers.get(container);
+  if (measured) { measured.update(props); return measured; }
+  const gallery = (props && Object.hasOwn(props, "parameterName") && props.parameterName === "HMB_IMAGE_GENERATION_GALLERY")
+    || readImageGenerationUI(props)?.kind === "gallery";
+  if (isMeasurementCarrier(container)) return measureImageGeneration(container, gallery);
   return hmbNativeStockSafetyContract(container, props, gallery ? mountImageGenerationGallery : hmbNativeStockSafetyImplementation);
 }

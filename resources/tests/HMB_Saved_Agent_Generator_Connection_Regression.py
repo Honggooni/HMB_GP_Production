@@ -138,6 +138,29 @@ def retained_nodes(engine):
     return found
 
 
+def assert_replayed_edges(engine, nodes, original_edges):
+    """The four retired bindings must move together to the verified five-row owner."""
+    import _hmb_generator_rows as rows
+
+    owner, *peers = nodes[base.KINDS[5]]
+    expected_edges = original_edges
+    if rows.state(owner).get("legacy_binding_keys"):
+        routes = (
+            (base.KINDS[0], "SHOT_ASSET_OUT", "SHOT_ASSET_IN"),
+            (base.KINDS[1], "SHOT_PICKER_OUT", "SHOT_PICKER_IN"),
+            (base.KINDS[3], "output", "prompt"),
+            (base.KINDS[4], "SHOT_FINISH_LOOK_OUT", "SHOT_FINISH_LOOK_IN"),
+        )
+        def incoming(generator):
+            return {(nodes[kind].name, output, generator.name, port) for kind, output, port in routes}
+
+        retired = set().union(*(incoming(peer) for peer in peers))
+        assert len(retired) == 16 and retired | incoming(owner) <= original_edges
+        expected_edges = original_edges - retired
+    actual = common.edges(engine)
+    assert actual == expected_edges, dict(missing=expected_edges - actual, added=actual - expected_edges)
+
+
 def digest(value):
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf8")
     return hashlib.sha256(encoded).hexdigest()
@@ -220,7 +243,8 @@ def assert_reconnected_authoring(nodes, expected, publications):
     before["source_sync_revision"] = after["source_sync_revision"]
     assert before == after, "Active Shot authored data changed"
     expected["prompt_documents"][key] = actual["prompt_documents"][key]
-    assert actual == expected, "Other Shot documents, memberships, saved settings or results changed"
+    assert common.authoring_by_saved_shot(actual, nodes) == expected, (
+        "Other Shot documents, memberships, saved settings or results changed")
 
 
 async def replay(engine, modules, folder, artifact, expected, original_edges, scenario):
@@ -284,7 +308,7 @@ async def replay_observed(engine, modules, folder, artifact, expected, original_
     assert hashlib.sha256(artifact["original_path"].read_bytes()).hexdigest() == artifact["original_sha256"]
     if scenario == "idle":
         assert_idle(view)
-        assert common.edges(engine) == original_edges
+        assert_replayed_edges(engine, nodes, original_edges)
         record("cold_attached_save_replay_keeps_all_controls_and_five_Shot_results", capability=view)
         # Saved result status is presentation, not an active execution receipt.
         agent._hmb_shot_run_status = {"synthetic-retained-status": "running"}
@@ -302,7 +326,7 @@ async def replay_observed(engine, modules, folder, artifact, expected, original_
         # Cold replay can publish a new Picker receipt independently of the unlock.
         # Validate that receipt while still comparing all saved authoring and task IDs.
         common.assert_reopened_authoring(expected, common.authoring(nodes), nodes, artifact["picker_publisher_uuid"])
-        assert common.edges(engine) == original_edges
+        assert_replayed_edges(engine, nodes, original_edges)
         record("cold_saved_native_lock_is_retained_and_explicit_unlock_restores_controls", initial=view, after=after)
     elif scenario == "duplicate":
         assert view["prompt"]["can_disconnect"]
@@ -312,7 +336,7 @@ async def replay_observed(engine, modules, folder, artifact, expected, original_
             operation="disconnect", expected_state_token=current.state_token, broadcast_result=False))
         assert not refused.succeeded()
         common.assert_reopened_authoring(expected, common.authoring(nodes), nodes, artifact["picker_publisher_uuid"])
-        assert common.edges(engine) == original_edges
+        assert_replayed_edges(engine, nodes, original_edges)
         record("cold_saved_duplicate_identity_is_refused_without_mutation", capability=view)
     elif scenario == "detached":
         assert view["agent"]["detached"] and view["agent"]["can_reconnect"]
@@ -320,10 +344,10 @@ async def replay_observed(engine, modules, folder, artifact, expected, original_
         restored = await base.asend(engine, api.HMBManageNodeConnectionsRequest(node_name=agent.name,
             operation="reconnect", expected_state_token=current.state_token))
         assert not restored.detached and restored.can_disconnect
-        assert common.edges(engine) == original_edges
+        assert_replayed_edges(engine, nodes, original_edges)
         settled_seconds = await wait_for_reconnected_publications(nodes, publications)
         assert_reconnected_authoring(nodes, expected, publications)
-        assert common.edges(engine) == original_edges
+        assert_replayed_edges(engine, nodes, original_edges)
         record("cold_detached_Agent_reconnect_restores_exact_edges_and_TaskIDs", initial=view,
                after=capabilities(engine, nodes), settled_seconds=settled_seconds)
 

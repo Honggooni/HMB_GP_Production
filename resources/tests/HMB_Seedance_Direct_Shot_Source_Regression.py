@@ -686,6 +686,15 @@ for changed_key, changed_value in (
 # their one-way migration to full 2.0; adding 2.5 must not silently retarget them.
 SEEDANCE_2_5_MODEL_ID = "doubao-seedance-2-5-260628"
 SEEDANCE_2_5_BYTEPLUS_ALIAS = "dreamina-seedance-2-5-260628"
+SEEDANCE_2_6_MODEL_ID = "doubao-seedance-2-6-261215"
+SEEDANCE_2_6_BYTEPLUS_ALIAS = "dreamina-seedance-2-6-261215"
+assert target.SEEDANCE_2_6_MODEL_ID == SEEDANCE_2_6_MODEL_ID
+assert target.MODEL_NAME_SEEDANCE_2_6 == "Seedance 2.6"
+for model_alias in (SEEDANCE_2_6_MODEL_ID, SEEDANCE_2_6_BYTEPLUS_ALIAS, target.MODEL_NAME_SEEDANCE_2_6):
+    assert target.MODEL_ID_ALIASES[model_alias] == SEEDANCE_2_6_MODEL_ID
+assert target.MODEL_RESOLUTIONS[SEEDANCE_2_6_MODEL_ID] == ("720p", "1080p", "4k")
+assert target.MODEL_DEFAULT_RESOLUTIONS[SEEDANCE_2_6_MODEL_ID] == "720p"
+assert target.BROKER_SUPPORTED_MODEL_IDS == {SEEDANCE_2_5_MODEL_ID, SEEDANCE_2_6_MODEL_ID}
 assert target.MODEL_NAME_SEEDANCE_2_5 == "Seedance 2.5"
 assert target.SEEDANCE_2_5_MODEL_ID == SEEDANCE_2_5_MODEL_ID
 assert target.MODEL_ID_ALIASES[target.MODEL_NAME_SEEDANCE_2_5] == (
@@ -718,6 +727,7 @@ assert target.TASK_VIDEO_EXTENSION == TASK_VIDEO_EXTENSION
 assert target.TASK_STORAGE_CHOICES == TASK_STORAGE_CHOICES
 assert target.MODEL_TASK_CHOICES == {
     target.SEEDANCE_2_5_MODEL_ID: TASK_STORAGE_CHOICES,
+    target.SEEDANCE_2_6_MODEL_ID: TASK_STORAGE_CHOICES,
     target.KLING_4_MODEL_ID: (TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME, TASK_REFERENCE_TO_VIDEO, TASK_VIDEO_EDITING),
 }
 assert "task" in target._HMBAIBrokerBridge._ALLOWED_GENERATION_FIELDS
@@ -727,7 +737,9 @@ assert "omni_reference_task_type" in target._HMBAIBrokerBridge._MODEL_GENERATION
 assert "task" not in target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS[
     target.SEEDANCE_2_5_MODEL_ID
 ]
-assert set(target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS) == {SEEDANCE_2_5_MODEL_ID}
+assert set(target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS) == {SEEDANCE_2_5_MODEL_ID, SEEDANCE_2_6_MODEL_ID}
+assert target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS[SEEDANCE_2_6_MODEL_ID] == (
+    target._HMBAIBrokerBridge._MODEL_GENERATION_FIELDS[SEEDANCE_2_5_MODEL_ID] - {"draft", "draft_job_id"})
 for retired_model in target.RETIRED_SEEDANCE_MODEL_VALUES:
     assert target.MODEL_ID_ALIASES[retired_model] == SEEDANCE_2_5_MODEL_ID
 
@@ -751,7 +763,7 @@ def hydration_probe() -> tuple[
     parameters = {
         "model_id": types.SimpleNamespace(
             ui_options={
-                "simple_dropdown": [target.MODEL_NAME_SEEDANCE_2_5]
+                "simple_dropdown": [target.MODEL_NAME_SEEDANCE_2_5, target.MODEL_NAME_SEEDANCE_2_6, target.MODEL_NAME_KLING_4]
             }
         ),
         "resolution": types.SimpleNamespace(

@@ -77,7 +77,8 @@ node._hmb_connected_source_nodes = {prompt.SHOT_ASSET_INPUT_PARAMETER_NAME: Simp
     _hmb_shot_routing_snapshot=lambda **_kwargs: copy.deepcopy(snapshot),
     _hmb_project_identity=lambda: {"project_id": "superwings12", "project_name": "슈퍼윙즈12"})}
 before = copy.deepcopy(state)
-outputs_before = copy.deepcopy(getattr(node, "parameter_output_values", {}))
+# Copy all public values without following the SDK mapping's owning node and locks.
+outputs_before = copy.deepcopy(dict(getattr(node, "parameter_output_values", {})))
 raw_before = node.get_parameter_value(prompt.WIDGET_PARAMETER_NAME)
 cache_before = {key: copy.deepcopy(value) for key, value in vars(node).items()
     if key.startswith("_hmb_last_") or key in {"_hmb_current_shot_images", "_hmb_current_shot_videos", "_hmb_shot_route_status", "_hmb_source_input_fingerprints"}}

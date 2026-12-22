@@ -160,16 +160,16 @@ class Surface2DTests(unittest.TestCase):
         korean_machine = prompt._build_data_only_prompt_package(state)
         korean_visible = prompt._build_user_readable_prompt_package(state)
         state["ui"]["language"] = "en"
-        english_visible = prompt._build_user_readable_prompt_package(state)
-        self.assertIn("2DSurface: On", english_visible)
-        self.assertEqual(english_visible.count("2DSurface: On"), 1)
+        legacy_visible = prompt._build_user_readable_prompt_package(state)
+        self.assertEqual(korean_visible, legacy_visible)
+        self.assertEqual(legacy_visible.count("2D표현: 사용"), 1)
         self.assertEqual(korean_machine, prompt._build_data_only_prompt_package(state))
-        for visible in (korean_visible, english_visible):
+        for visible in (korean_visible, legacy_visible):
             for detailed in ("User-selected 2DSurface", "graphic mouth", "Custom:",
                              "Custom Type:", "Custom Role:", "Keep Out:", "TARGET GENERATOR:"):
                 self.assertNotIn(detailed, visible)
         state["images"][0]["surface_2d"] = False
-        self.assertNotIn("2DSurface", prompt._build_user_readable_prompt_package(state))
+        self.assertNotIn("2D표현", prompt._build_user_readable_prompt_package(state))
 
     def test_no_stale_instruction_after_uncheck_or_main_type_change(self):
         for main in prompt.IMAGE_MAIN_TYPE_CHOICES:

@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -360,6 +361,20 @@ def _review_media_tools() -> tuple[str, str]:
     return ffmpeg, _find_ffprobe(ffmpeg)
 
 
+def verify_mov_video(path: Path) -> None:
+    """Require a QuickTime-branded video for the web master, independent of grade support."""
+    # FFprobe's format_name is shared by MP4 and MOV. Check the major brand
+    # itself, then require a real, non-cover video stream (including alpha).
+    with path.open("rb") as stream:
+        header = stream.read(12)
+    if (path.suffix.lower() != ".mov" or header[4:12] != b"ftypqt  "
+            or not 16 <= int.from_bytes(header[:4], "big") <= path.stat().st_size):
+        raise ColorLUTError("웹 업로드에는 QuickTime MOV 영상이 필요합니다. HEVC 또는 ProRes로 다시 출력하세요.")
+    details = _color_details(path, review_tools=_review_media_tools())
+    if not details.get("codec_name") or not details.get("width") or not details.get("height"):
+        raise ColorLUTError("MOV 영상의 비디오 트랙을 확인할 수 없습니다.")
+
+
 def make_review_media(source: Path, directory: Path, cancel_event: threading.Event, *,
                       expected_sha256: str, on_stage: Callable[[str], None] | None = None,
                       video_filter: str = "") -> tuple[Path, Path]:
@@ -466,6 +481,10 @@ def build_color_filter(source_probe: Mapping[str, Any], codec: str, *, cube_name
     """Shared color conversion/LUT graph; cube_name is a controlled relative file."""
     if cube_name != "grade.cube":
         raise ColorLUTError("The internal LUT filename must be grade.cube.")
+    return _grade_filter(source_probe, codec, cube_name)
+
+
+def _grade_filter(source_probe: Mapping[str, Any], codec: str, cube_name: str) -> str:
     if codec not in CODEC_EXTENSIONS:
         raise ColorLUTError("Unknown Color LUT export codec.")
     matrix = source_probe["color_space"]
@@ -474,7 +493,7 @@ def build_color_filter(source_probe: Mapping[str, Any], codec: str, *, cube_name
     source_range = source_probe["color_range"]
     filters = [f"zscale=matrixin={matrix}:primariesin={primaries}:transferin={transfer}:rangein={source_range}:"
                "matrix=gbr:primaries=bt709:transfer=iec61966-2-1:range=full:agamma=0",
-               "format=gbrpf32le", "lut3d=file=grade.cube:interp=trilinear"]
+               "format=gbrpf32le", f"lut3d=file={cube_name}:interp=trilinear"]
     if codec == "ffv1":
         filters += ["zscale=matrixin=gbr:primariesin=bt709:transferin=iec61966-2-1:rangein=full:"
                     "matrix=gbr:primaries=bt709:transfer=iec61966-2-1:range=full:dither=none", "format=gbrp16le"]
@@ -716,6 +735,41 @@ def _run_export(command: list[str], cwd: Path, cancel_event: threading.Event | N
                 process.stdout.close()
 
 
+def _encoder_options(codec: str) -> list[str]:
+    if codec == "hevc10":
+        options = ["-c:v", "libx265", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
+                   "-x265-params", "log-level=error"]
+    elif codec == "prores":
+        options = ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
+    else:
+        options = ["-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1", "-slicecrc", "1", "-pix_fmt", "gbrp16le"]
+    return [*options, "-color_primaries", "bt709", "-color_trc", "iec61966-2-1" if codec == "ffv1" else "bt709",
+            "-colorspace", "rgb" if codec == "ffv1" else "bt709", "-color_range", "pc" if codec == "ffv1" else "tv"]
+
+
+def _check_sound_inputs(tracks: Sequence[Mapping[str, Any]], cancel_event: threading.Event | None) -> None:
+    for track in tracks:
+        current, captured = Path(track["path"]).stat(), track["_stat"]
+        if (current.st_size, current.st_mtime_ns, current.st_ino, current.st_dev) != (captured.st_size, captured.st_mtime_ns, captured.st_ino, captured.st_dev):
+            raise ColorLUTError("A sound source changed during export; the result was not published.")
+        if track.get("media_signature"):
+            digest = hashlib.sha256()
+            with Path(track["path"]).open("rb") as audio_file:
+                for chunk in iter(lambda: audio_file.read(1024 * 1024), b""):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ColorLUTError("Color LUT export was cancelled.")
+                    digest.update(chunk)
+            if digest.hexdigest() != track["media_signature"]:
+                raise ColorLUTError("A sound source no longer matches its selected bytes; the result was not published.")
+
+
+def _sound_metadata(tracks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    fields = ("source_uid", "instance_id", "media_signature", "path", "role", "purpose", "transcript",
+              "in_seconds", "out_seconds", "start_seconds", "gain_db", "loop")
+    return [{**{k: track.get(k) for k in fields}, **({"ranges": track["ranges"]} if "ranges" in track else {})}
+            for track in tracks]
+
+
 def export_video(source_path: Any, output_path: str | Path, settings: Any, codec: str = "hevc10",
                  cancel_event: threading.Event | None = None, progress: Callable[[float], None] | None = None,
                  *, sound_tracks: Sequence[Mapping[str, Any]] = (), original_audio: str = "preserve") -> dict[str, Any]:
@@ -770,18 +824,7 @@ def export_video(source_path: Any, output_path: str | Path, settings: Any, codec
                 command += ["-c:v", "copy"]
             else:
                 command += ["-vf", build_color_filter(source_probe, codec), "-enc_time_base", "filter"]
-            if video_copy:
-                pass
-            elif codec == "hevc10":
-                command += ["-c:v", "libx265", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
-                            "-x265-params", "log-level=error"]
-            elif codec == "prores":
-                command += ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
-            else:
-                command += ["-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1", "-slicecrc", "1", "-pix_fmt", "gbrp16le"]
-            if not video_copy:
-                command += ["-color_primaries", "bt709", "-color_trc", "iec61966-2-1" if codec == "ffv1" else "bt709",
-                            "-colorspace", "rgb" if codec == "ffv1" else "bt709", "-color_range", "pc" if codec == "ffv1" else "tv"]
+                command += _encoder_options(codec)
             if codec != "ffv1":
                 command += ["-movflags", "+faststart", "-f", "mov"]
             command += ["-progress", "pipe:1", str(staging)]
@@ -821,19 +864,7 @@ def export_video(source_path: Any, output_path: str | Path, settings: Any, codec
         current_stat = source.stat()
         if (current_stat.st_size, current_stat.st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
             raise ColorLUTError("The source changed during export; the result was not published.")
-        for track in tracks:
-            current, captured = Path(track["path"]).stat(), track["_stat"]
-            if (current.st_size, current.st_mtime_ns, current.st_ino, current.st_dev) != (captured.st_size, captured.st_mtime_ns, captured.st_ino, captured.st_dev):
-                raise ColorLUTError("A sound source changed during export; the result was not published.")
-            if track.get("media_signature"):
-                digest = hashlib.sha256()
-                with Path(track["path"]).open("rb") as audio_file:
-                    for chunk in iter(lambda: audio_file.read(1024 * 1024), b""):
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise ColorLUTError("Color LUT export was cancelled.")
-                        digest.update(chunk)
-                if digest.hexdigest() != track["media_signature"]:
-                    raise ColorLUTError("A sound source no longer matches its selected bytes; the result was not published.")
+        _check_sound_inputs(tracks, cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             raise ColorLUTError("Color LUT export was cancelled.")
         _publish_exclusive(staging, output)
@@ -843,11 +874,185 @@ def export_video(source_path: Any, output_path: str | Path, settings: Any, codec
                 "settings": normalized, "cube_size": CUBE_SIZE, "interpolation": "trilinear", "audio_mode": audio_mode,
                 "encoding_lossless": video_copy or codec == "ffv1", "working_space": "source" if video_copy else "sRGB", "color_assumptions": source_probe["color_assumptions"],
                 **({"video_mode": "copy" if video_copy else "encode", "original_audio": original_audio,
-                    "sound_tracks": [{**{key: track.get(key) for key in ("source_uid", "instance_id", "media_signature", "path", "role", "purpose", "transcript", "in_seconds", "out_seconds", "start_seconds", "gain_db", "loop")},
-                                      **({"ranges": track["ranges"]} if "ranges" in track else {})} for track in tracks]} if mixing else {}),
+                    "sound_tracks": _sound_metadata(tracks)} if mixing else {}),
                 "quality_note": "Original video stream copied without re-encoding; supplied audio mixed to AAC." if video_copy else
                     "Lossless encoding of graded 16-bit RGB pixels; source decoding and color conversion are not reversible."
                     if codec == "ffv1" else "High-quality 10-bit export with lossy video compression.",
                 "timestamp_policy": "Original timestamps passed through; container time-base precision may differ."}
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _timeline_sound(index: int, source: int, probe: Mapping[str, Any], clip: Mapping[str, Any], samples: int) -> list[str]:
+    """Rebase original audio to the video clock and give even a silent cut its exact span."""
+    if clip["mute"] or not probe["audio_streams"]:
+        return [f"anullsrc=r=48000:cl=stereo,atrim=end_sample={samples}[a{index}]"]
+    base = round(float(probe["start_time"] or 0) * 48000)
+    start = round((clip["b"] - 1) * 48000 / probe["frame_rate"])
+    end = round(clip["e"] * 48000 / probe["frame_rate"])
+    parts, labels = [], []
+    for stream in range(len(probe["audio_streams"])):
+        label = f"[a{index}_{stream}]"
+        parts.append(f"[{source}:a:{stream}]aresample=48000:async=1:first_pts={base},"
+                     "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                     f"apad=whole_len={end},atrim=start_sample={start}:end_sample={end},"
+                     f"apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB{label}")
+        labels.append(label)
+    parts.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0:dropout_transition=0[a{index}]")
+    return parts
+
+
+def _timeline_video(index: int, source: int, probe: Mapping[str, Any], clip: Mapping[str, Any],
+                    width: int, height: int, fps: Fraction, codec: str, cube: str) -> str:
+    filters = [f"trim=start_frame={clip['b'] - 1}:end_frame={clip['e']}", "setpts=PTS-STARTPTS"]
+    if not math.isclose(probe["frame_rate"], float(fps)):
+        # Convert only after taking the requested source frames. Hold the last
+        # frame for fractional rounding and single-frame high-rate clips.
+        extra = math.ceil(probe["frame_rate"] / fps) + 1
+        filters.extend(["settb=AVTB", f"setpts=N/{probe['frame_rate']:.12f}/TB",
+                        f"tpad=stop_mode=clone:stop={extra}", f"fps={fps}", f"trim=end_frame={clip['frames']}"])
+    if (probe["width"], probe["height"]) != (width, height):
+        filters.extend([f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"])
+    filters.extend(["setsar=1", _grade_filter(probe, codec, cube)])
+    return f"[{source}:{probe['video_stream_index']}]" + ",".join(filters) + f"[v{index}]"
+
+
+def export_timeline(clips: Sequence[Mapping[str, Any]], output_path: str | Path, codec: str = "hevc10", *,
+                    cancel_event: threading.Event | None = None, progress: Callable[[float], None] | None = None,
+                    sound_tracks: Sequence[Mapping[str, Any]] = (), original_audio: str = "preserve") -> dict[str, Any]:
+    """One video encode from the ordered original clips. b/e are inclusive, one-based source frames."""
+    if codec not in CODEC_EXTENSIONS or original_audio not in {"preserve", "mute"}:
+        raise ColorLUTError("Invalid timeline codec or original audio mode.")
+    if not isinstance(clips, (list, tuple)) or not clips:
+        raise ColorLUTError("Add at least one video to the timeline.")
+    output = resolve_project_drive_path(Path(relocate_production_projects_path(output_path)).expanduser())
+    if output.suffix.lower() != CODEC_EXTENSIONS[codec] or not output.parent.is_dir() or output.exists():
+        raise ColorLUTError(f"Choose a new {CODEC_EXTENSIONS[codec]} output in an existing folder.")
+
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ColorLUTError("Color LUT export was cancelled.")
+
+    _notify(progress, 0.0)
+    sources: dict[str, dict[str, Any]] = {}
+    signatures, timeline = {}, []
+    for raw in clips:
+        check_cancelled()
+        if not isinstance(raw, Mapping) or type(raw.get("mute", False)) is not bool:
+            raise ColorLUTError("Invalid timeline clip.")
+        source = resolve_source(raw.get("path"))
+        key = str(source)
+        if key not in sources:
+            signatures[source] = source.stat()
+            sources[key] = probe_source(source)
+        info = sources[key]
+        rate = info["frame_rate"]
+        if not math.isfinite(rate) or rate <= 0 or not math.isfinite(info["duration"]) or info["duration"] <= 0:
+            raise ColorLUTError("A timeline source has no usable video clock.")
+        if not timeline:
+            width, height = info["width"], info["height"]
+            if (codec == "hevc10" and (width % 2 or height % 2)) or (codec == "prores" and width % 2):
+                raise ColorLUTError("First clip dimensions are incompatible with the selected codec.")
+            fps = Fraction(rate).limit_denominator(1_000_000)
+        first, last = raw.get("b"), raw.get("e")
+        count = info["frame_count"] or max(1, round(rate * info["duration"]))
+        if type(first) is not int or type(last) is not int or not 1 <= first <= last <= count:
+            raise ColorLUTError(f"Cut {len(timeline) + 1} must be within source frames 1–{count}.")
+        timeline.append({"path": key, "b": first, "e": last, "mute": raw.get("mute", False),
+                         "g": normalize_settings(raw.get("g")),
+                         "frames": max(1, math.floor((last - first + 1) * float(fps) / rate + .5))})
+
+    frames = sum(c["frames"] for c in timeline)
+    duration = float(frames / fps)
+    tracks = _prepare_sound_tracks(sound_tracks, duration)
+    keep_audio = original_audio == "preserve" and any(
+        not c["mute"] and sources[c["path"]]["has_audio"] for c in timeline)
+    staging = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.part{output.suffix}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="hmb_lut_timeline_") as temp_dir:
+            work = Path(temp_dir)
+            command = [_find_ffmpeg(), "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-nostats", "-n",
+                       "-copyts", "-filter_complex_threads", "2"]
+            # Keep the existing Sound Library graph's input numbers (1..N).
+            cubes, graph = {}, []
+            cursor = 0
+            for i, clip in enumerate(timeline):
+                check_cancelled()
+                command += ["-protocol_whitelist", "file,pipe", "-threads", "1", "-noautorotate", "-i", clip["path"]]
+                if i == 0:
+                    for track in tracks:
+                        command += ["-protocol_whitelist", "file,pipe", "-i", track["path"]]
+                source_index = i + len(tracks) if i else 0
+                probe = sources[clip["path"]]
+                grade = clip["g"]
+                look = tuple(grade[k] for k in STEP_KEYS) if grade["enabled"] else ()
+                if look not in cubes:
+                    cubes[look] = f"grade{len(cubes)}.cube"
+                    write_cube(work / cubes[look], grade)
+                graph.append(_timeline_video(i, source_index, probe, clip, width, height, fps, codec, cubes[look]))
+                if keep_audio:
+                    # Round absolute boundaries so NTSC fractional samples do not accumulate drift.
+                    samples = round((cursor + clip["frames"]) * 48000 / fps) - round(cursor * 48000 / fps)
+                    graph.extend(_timeline_sound(i, source_index, probe, clip, samples))
+                cursor += clip["frames"]
+            n = len(timeline)
+            graph.append("".join(f"[v{i}]" for i in range(n))
+                         + f"concat=n={n}:v=1:a=0,settb={fps.denominator}/{fps.numerator},setpts=N[video]")
+            if keep_audio:
+                graph.append("".join(f"[a{i}]" for i in range(n))
+                             + f"concat=n={n}:v=0:a=1,asetpts=N/SR/TB[original]")
+            if tracks:
+                graph.append(_mix_audio_filter({"duration": duration}, tracks, "mute"))
+            audio = ["-an"]
+            audio_mode = "none"
+            if keep_audio or tracks:
+                label = "[original]" if keep_audio else "[mixed_audio]"
+                if keep_audio and tracks:
+                    label = "[timeline_audio]"
+                    graph.append("[original][mixed_audio]amix=inputs=2:duration=first:normalize=0[timeline_audio]")
+                audio_mode = "pcm_s24le" if codec == "ffv1" else "aac"
+                audio = ["-map", label, "-c:a", audio_mode, "-ar", "48000", "-ac", "2"]
+                if audio_mode == "aac":
+                    audio += ["-b:a", "320k"]
+            # Keep the filter graph out of Windows' command line length budget.
+            (work / "timeline.ffgraph").write_text(";\n".join(graph), encoding="utf-8")
+            command += ["-filter_complex_script", "timeline.ffgraph", "-map", "[video]", *audio,
+                        "-map_metadata", "-1", "-map_chapters", "-1", "-r:v", str(fps), "-fps_mode", "cfr",
+                        "-enc_time_base:v", "filter", *_encoder_options(codec)]
+            if codec != "ffv1":
+                command += ["-movflags", "+faststart", "-f", "mov"]
+            command += ["-progress", "pipe:1", str(staging)]
+            _run_export(command, work, cancel_event, progress, duration, 0)
+        check_cancelled()
+        details = _color_details(staging)
+        result = _basic_probe(staging, details)
+        if ((result["width"], result["height"]) != (width, height)
+                or result["video_codec"] != {"hevc10": "hevc", "prores": "prores", "ffv1": "ffv1"}[codec]
+                or abs(result["frame_rate"] - float(fps)) > .01
+                or abs(result["duration"] - duration) > .025
+                or (str(details.get("nb_frames", "")).isdigit() and int(details["nb_frames"]) != frames)):
+            raise ColorLUTError("Timeline output does not match the requested frames, resolution or codec.")
+        if len(details["audio_streams"]) != int(bool(keep_audio or tracks)):
+            raise ColorLUTError("Timeline output audio is missing or unexpected.")
+        if details["audio_streams"] and details["probe_backend"] == "ffprobe":
+            if abs(_stream_duration(details["audio_streams"][0]) - duration) > .05:
+                raise ColorLUTError("Timeline output audio is out of sync.")
+        for source, old in signatures.items():
+            current = source.stat()
+            if (current.st_size, current.st_mtime_ns, current.st_ino, current.st_dev) != (old.st_size, old.st_mtime_ns, old.st_ino, old.st_dev):
+                raise ColorLUTError("A timeline source changed during export.")
+        _check_sound_inputs(tracks, cancel_event)
+        check_cancelled()
+        _publish_exclusive(staging, output)
+        _notify(progress, 1.0)
+        return {**result, "path": str(output), "source_path": timeline[0]["path"], "operation": "color_lut_timeline",
+                "timeline": timeline, "frame_count": frames, "codec": codec, "settings": timeline[0]["g"],
+                "cube_size": CUBE_SIZE, "interpolation": "trilinear", "audio_mode": audio_mode,
+                "original_audio": original_audio, "sound_tracks": _sound_metadata(tracks),
+                "video_mode": "encode", "encoding_lossless": codec == "ffv1",
+                "working_space": "sRGB", "color_assumptions": sorted({v for p in sources.values() for v in p["color_assumptions"]}),
+                "quality_note": "Single video encode from original clips with per-cut grading.",
+                "timestamp_policy": "Contiguous cuts at the first clip's frame rate."}
     finally:
         staging.unlink(missing_ok=True)

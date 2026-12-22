@@ -162,7 +162,7 @@ assert merged["picker"]["run_id"] == "source-generation-21"
 assert merged["text"]["SCENE_CONTEXT"] == "latest UI context"
 assert merged["shot"]["shot_uuid"] == "shot-beta"
 assert merged["shot"]["selected_source_uids"] == ["image-beta"]
-assert merged["ui"]["language"] == "en"
+assert merged["ui"]["language"] == "ko"
 assert merged["ui"]["textarea_heights"]["video:1:keep_out"] == 333
 assert merged["source_intent_fallbacks"] == source["source_intent_fallbacks"]
 by_image_uid = {item["asset_source_uid"]: item for item in merged["images"]}

@@ -262,11 +262,12 @@ try{
  await button('LUT A','lock').click();await page.waitForFunction(()=>window.nodes.slice(0,2).every(node=>node.data.locked));
  assert.deepEqual(await page.evaluate(()=>window.sdk.filter(item=>item.type==='BatchSetNodeLockStateRequest').at(-1)),
   {type:'BatchSetNodeLockStateRequest',payload:{node_names:['LUT A','LUT B','Other'],lock:true}});
- await page.waitForFunction(()=>document.querySelector('.react-flow__node[data-id="LUT A"] [data-visible-carrier] [data-language-toggle]').disabled);
+ await page.waitForFunction(()=>document.querySelector('.react-flow__node[data-id="LUT A"] [data-visible-carrier] [data-shot-selector]').disabled);
  assert.equal(await button('LUT A','run').isDisabled(),true);
  assert.equal(await button('LUT A','unlock').isEnabled(),true,'Native unlock must not be disabled by the LUT widget guard');
+ assert.equal(await visible('LUT A').locator('[data-language-toggle]').count(),0);
  const beforeBlocked=await page.evaluate(()=>window.sdk.length);
- await visible('LUT A').locator('[data-language-toggle]').dispatchEvent('click');
+ await visible('LUT A').locator('[data-shot-selector]').dispatchEvent('change');
  assert.equal(await page.evaluate(()=>window.sdk.length),beforeBlocked,'LUT property commands remain blocked while locked');
  await visible('LUT A').locator('[data-hmb-native-identity] button[title="Rename node"]').click();
  const nativeRename=visible('LUT A').locator('[data-hmb-native-identity] input');
@@ -274,7 +275,7 @@ try{
  await nativeRename.fill('Temporary scratch name');await nativeRename.press('Escape');
  assert.equal(await visible('LUT A').locator('[data-hmb-native-identity]').innerText(),'LUT A (HMBColorLUTLibrary)');
  await button('LUT A','unlock').click();await page.waitForFunction(()=>window.nodes.every(node=>!node.data.locked));
- await page.waitForFunction(()=>!document.querySelector('.react-flow__node[data-id="LUT A"] [data-visible-carrier] [data-language-toggle]').disabled);
+ await page.waitForFunction(()=>!document.querySelector('.react-flow__node[data-id="LUT A"] [data-visible-carrier] [data-shot-selector]').disabled);
  assert.equal(await button('LUT A','run').isEnabled(),true);checks+=8;
  await page.evaluate(()=>{window.selected=['LUT B'];window.failLock=true;});
  const beforeRejected=await page.evaluate(()=>window.sdk.filter(item=>item.type==='BatchSetNodeLockStateRequest').length);

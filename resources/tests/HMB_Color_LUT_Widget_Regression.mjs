@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const source = fs.readFileSync(new URL("../../widgets/HMBColorLUTLibraryWidget.js", import.meta.url), "utf8");
+const library = process.env.HMB_TEST_LIBRARY || process.env.HMB_TEST_LIBRARY_ROOT || fileURLToPath(new URL("../../", import.meta.url));
+const source = fs.readFileSync(path.join(library, "widgets/HMBColorLUTLibraryWidget.js"), "utf8");
 const widget = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const defaults = widget.hmbColorLUTState();
 assert.equal(defaults.settings.enabled, false);
@@ -15,13 +18,20 @@ assert.deepEqual(widget.hmbColorLUTState({ value: JSON.stringify({ language: "en
   ...defaults.settings, enabled: true, exposure: 2,
 });
 assert.deepEqual(widget.hmbColorLUTState({ value: "invalid" }), defaults);
-assert.deepEqual(widget.hmbColorLUTShotOptions(defaults).map((s) => s.name), ["Only"]);
+assert.deepEqual(widget.hmbColorLUTShotOptions(defaults).map((s) => s.name), ["Binding", "Only"]);
+assert.equal(widget.hmbColorLUTShotOptions(defaults)[0].disabled, true);
 assert.equal(widget.hmbColorLUTShotAccent(defaults), "#64748B");
 const catalog = { schema: "hmb-shot-routing-catalog", version: 1, publisher_instance_uuid: "image-publisher", channel_uuid: "channel", generation: 3, metadata_sha256: "a".repeat(64),
   shots: [1, 3, 5].map((number) => ({ shot_uuid: `shot-${number}`, number, name: `Scene ${number}`, revision: number })) };
 const bound = widget.hmbColorLUTState({ shot_catalog: catalog, shot: { channel_uuid: "channel", shot_uuid: "shot-3" },
   source: { url: "https://media.invalid/three.mp4", path: "C:\\video\\three.mp4", shot_uuid: "shot-3", channel_uuid: "channel", revision: 1, fps: 24, duration: 2 } });
-assert.deepEqual(widget.hmbColorLUTShotOptions(bound).map((s) => s.number), [0, 1, 3, 5]);
+assert.deepEqual(widget.hmbColorLUTShotOptions(bound).map((s) => s.name), ["Binding", "Only"]);
+assert.deepEqual(widget.hmbColorLUTShotOptions(bound)[0].shot, bound.shot);
+const remembered = { ...bound, shot: {}, binding_shot: bound.shot };
+assert.equal(widget.hmbColorLUTShotOptions(remembered)[0].shot.shot_uuid, "shot-3");
+assert.equal(widget.hmbColorLUTShotOptions({ ...remembered, claimed_lut_shots: ["shot-1", "shot-3"] })[0].shot.shot_uuid, "shot-5");
+assert.equal(widget.hmbColorLUTShotOptions({ ...remembered, claimed_lut_shots: ["shot-1", "shot-3", "shot-5"] })[0].disabled, true);
+assert.equal(widget.hmbColorLUTShotOptions({ ...remembered, binding_shot: { ...bound.shot, channel_uuid: "other" } })[0].shot.shot_uuid, "shot-1");
 assert.equal(widget.hmbColorLUTShotAccent(bound), "#10B981");
 assert.equal(bound.shot.name, "Scene 3");
 assert.equal(widget.hmbColorLUTState({ ...bound, source: { ...bound.source, shot_uuid: "shot-1" } }).source.url, undefined, "Never grade another shot's late source.");
@@ -84,6 +94,18 @@ const command = widget.hmbColorLUTCommand("export", commandState, "captured-expo
 commandState.settings.exposure = -3;
 assert.equal(command.state.settings.exposure, 1, "Export owns an immutable snapshot, not a later slider value.");
 assert.equal(command.id, "captured-export-1");
+const repeated = widget.hmbColorLUTState({
+  ...bound, gallery:[{...bound.source, id:"source-three", frames:48}],
+  timeline:[{id:"source-three", b:1, e:2, g:grade}, {id:"source-three", b:35, e:48, g:grade, mute:true}]
+});
+const cutExport = widget.hmbColorLUTCommand("export", repeated, "captured-edit");
+repeated.timeline[1].g.exposure = 0;
+assert.equal(repeated.timeline[0].g.exposure, 1);
+assert.deepEqual(cutExport.state.timeline.map(c=>[c.id,c.b,c.e,c.mute,c.g.exposure]),
+  [["source-three",1,2,false,1],["source-three",35,48,true,1]], "Repeated clips own independent trim, grade and sound decisions.");
+assert.equal(cutExport.state.gallery[0].frames, 48);
+assert.equal(widget.hmbColorLUTCommand("refresh_cut_gallery", repeated).action, "refresh_cut_gallery");
+assert.equal(widget.hmbColorLUTCommand("refresh_cut_jobs", repeated).action, "refresh_cut_jobs");
 assert.throws(() => widget.hmbColorLUTCommand("generate", defaults));
 const personalPreset = { id: "personal-one", name: "개인 로컬 룩", project_id: "superwings12", settings: grade, deletable: true };
 const presetSelection = widget.hmbColorLUTState({ ...bound, project_id: "superwings12", preset_name: personalPreset.name,
@@ -108,19 +130,28 @@ for (const value of [
 
 for (const language of ["ko", "en"]) {
   const html = widget.hmbRenderColorLUTWidget({ ...bound, language });
+  const selector = html.match(/<select data-shot-selector[^>]*>(.*?)<\/select>/)[1];
+  assert.deepEqual([...selector.matchAll(/<option[^>]*>(.*?)<\/option>/g)].map(match => match[1]), ["Binding", "Only"]);
+  assert.doesNotMatch(html, /data-language-toggle|cl-lang/);
+  assert.equal(widget.hmbColorLUTState({ language }).language, "ko");
   assert.match(html, /HMB Color LUT/);
   assert.match(html, /Pretendard Variable/);
   assert.match(html, /data-preview/);
   assert.equal((html.match(/data-adjust=/g) || []).length, 6);
   assert.equal((html.match(/min="-12" max="12" step="1"/g) || []).length, 6);
   assert.match(html, /data-manual-output/);
+  assert.match(html, /data-cut-gallery[\s\S]*data-cut-screen[\s\S]*data-cut-transport[\s\S]*data-cut-timeline/);
+  assert.match(html, /data-cut-tab="color"[\s\S]*data-cut-tab="upload"/);
+  assert.match(html, /data-cut-scope[\s\S]*data-cut-copy/);
+  assert.doesNotMatch(html, /테이크 교체|뒤에 추가|data-cut-tab="edit"/);
   assert.match(html, /value="hevc10"/); assert.match(html, /value="prores"/); assert.match(html, /value="ffv1"/);
   assert.doesNotMatch(html, /data-profile-name|data-apply-profile|data-action="(?:save|delete)_profile"/);
-  assert.match(html, /<select data-episode disabled>/);
+  assert.doesNotMatch(html, /<select\b[^>]*\bdata-(?:project|episode|group-select)\b|<input\b[^>]*\bdata-group\b/);
   assert.doesNotMatch(html, /data-action="export_lut"|data-wipe type=|class="cl-compare"/);
   assert.match(html, /data-wipe-handle role="slider"/);
-  assert.match(html, /data-project disabled/);
-  assert.match(html, language === "ko" ? /출력 경로 직접 지정/ : /Set output path/);
+  assert.equal((html.match(/<button\b[^>]*data-action="export"/g) || []).length, 1);
+  assert.doesNotMatch(html, /data-action="upload_web"|class="cl-web-upload"/);
+  assert.match(html, /출력 경로 직접 지정/);
   assert.doesNotMatch(html, /data-action="(?:generate|render)"|sample|시연|filter:\s*(?:brightness|contrast|saturate)/i);
 }
 assert.doesNotMatch(widget.hmbRenderColorLUTWidget({ ...bound, profiles: [{ id: "project-1", name: '<img src=x onerror="alert(1)">' }] }), /<img src=x/);
@@ -175,7 +206,6 @@ function harness(initial) {
         clearRect() {}, drawImage(video) { draws.push(video); }, getImageData() { return { data: new Uint8ClampedArray([50, 100, 150, 255, 200, 150, 100, 255]) }; }, putImageData() {},
       }; }
     }
-    const project = this.children.find((el) => el.attrs.has("data-project")); if (project) project.options = defaults.profiles.map((p) => ({ value: p.id, textContent: p.name }));
   } });
   container.querySelectorAll = (selector) => container.children.filter((el) => matchSelector(el, selector));
   container.querySelector = (selector) => container.querySelectorAll(selector)[0] || null;
@@ -185,6 +215,36 @@ function harness(initial) {
     flushFrames() { const pending = [...frames.values()]; frames.clear(); pending.forEach((fn) => fn(0)); } };
 }
 const ui = harness(bound);
+// A stalled local clip must not turn every neighboring node update into a
+// full paint. Loading, failure, lock and source changes must still be visible.
+const slow = harness(bound);
+const loading = slow.videos[0];
+const toolbar = slow.q(".hmb-color-lut");
+let writes = 0;
+const originalSet = toolbar.setAttribute.bind(toolbar);
+toolbar.setAttribute = (name, value) => { writes++; originalSet(name, value); };
+const repeatHost = () => {
+  slow.controller.update(slow.props(bound));
+  writes = 0;
+  for (let i=0; i<20; i++) slow.controller.update(slow.props(structuredClone(bound)));
+  assert.equal(writes, 0);
+  assert.equal(slow.videos.length, 1);
+};
+repeatHost();
+loading.error = {code: 4};
+loading.dispatch("error");
+const localError = slow.q("[data-empty-caption]").textContent;
+assert.ok(localError);
+repeatHost();
+assert.equal(slow.q("[data-empty-caption]").textContent, localError);
+slow.controller.update(slow.props({...bound, shot_edit_locks:[bound.shot]}));
+assert.equal(toolbar.getAttribute("data-render-locked"), "true");
+slow.controller.update(slow.props({...bound, source:{...bound.source, revision:"retry"}}));
+assert.equal(toolbar.getAttribute("data-render-locked"), "false");
+assert.equal(slow.videos.length, 2);
+slow.videos[1].ready();
+assert.equal(slow.q("[data-empty]").hidden, true);
+slow.controller.cleanup();
 assert.equal(ui.container.mounts, 1);
 assert.equal(ui.videos.length, 1);
 const videoA = ui.videos[0]; videoA.ready(); ui.flushFrames(); assert.equal(ui.draws.at(-1), videoA);
@@ -206,7 +266,9 @@ ui.q("[data-play]").dispatch("click"); assert.equal(videoA.paused, false); asser
 ui.q("[data-play]").dispatch("click"); assert.equal(videoA.paused, true); assert.equal(videoA.frameCallbacks.size, 0);
 ui.q("[data-seek]").value = "12"; ui.q("[data-seek]").dispatch("input"); assert.equal(videoA.currentTime, 0.5);
 ui.q("[data-step]").dispatch("click"); assert.equal(videoA.currentTime, 13 / 24);
-ui.q("[data-language-toggle]").dispatch("click"); assert.equal(ui.q("[data-language-toggle]").textContent, "EN"); assert.equal(ui.container.mounts, 1);
+ui.controller.update(ui.props({ ...bound, revision: 99, language: "en" }));
+assert.equal(ui.container.mounts, 1);
+assert.equal(ui.videos.length, 1);
 const staleReady = [...videoA.listeners.get("loadeddata")][0];
 ui.controller.update(ui.props({ ...bound, revision: 100, source: { ...bound.source, revision: "new", url: "https://media.invalid/new.mp4" } }));
 assert.equal(ui.videos.length, 2); assert.equal(ui.q("[data-empty]").hidden, false);
@@ -215,8 +277,13 @@ const videoB = ui.videos[1]; videoB.ready(); ui.flushFrames(); assert.equal(ui.d
 ui.q("[data-play]").dispatch("click"); ui.doc.hidden = true; ui.doc.dispatch("visibilitychange");
 assert.equal(videoB.paused, true); assert.equal(videoB.frameCallbacks.size, 0); assert.equal(ui.frames.size, 0);
 ui.doc.hidden = false; ui.doc.dispatch("visibilitychange"); ui.flushFrames();
+const beforeInvalid = ui.publications.length;
 ui.q("[data-shot-selector]").value = "channel\u001fshot-5"; ui.q("[data-shot-selector]").dispatch("change");
-assert.equal(ui.publications.at(-1).shot.shot_uuid, "shot-5"); assert.equal(ui.q("[data-empty]").hidden, false);
+assert.equal(ui.publications.length, beforeInvalid, "Individual Shot keys are not mode choices.");
+ui.q("[data-shot-selector]").value = widget.HMB_COLOR_LUT_ONLY_SHOT_VALUE; ui.q("[data-shot-selector]").dispatch("change");
+assert.equal(ui.publications.at(-1).shot.shot_uuid, ""); assert.equal(ui.q("[data-empty]").hidden, false);
+ui.q("[data-shot-selector]").value = widget.HMB_COLOR_LUT_BINDING_VALUE; ui.q("[data-shot-selector]").dispatch("change");
+assert.deepEqual(ui.publications.at(-1).shot, bound.shot);
 assert.equal(ui.container.mounts, 1);
 assert.equal(widget.default(ui.container, ui.props(ui.publications.at(-1))), ui.controller, "Host repeated mount must reuse the controller.");
 ui.controller.cleanup(); assert.equal(ui.frames.size, 0); assert.equal(ui.timers.size, 0); assert.equal(ui.container.__hmbColorLUTController, undefined);

@@ -61,6 +61,12 @@ SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256 = "4af45dc09e3dc8f118f8086db554aa7f6facf1
 SUPPORTED_FLOW_WINDOW_HELPER_SHA256 = "84583526c3d7e878ede9dcec11f8cc5277a869d7ec8a6c782a960adcb20bafbb"
 SUPPORTED_PRE_BASKET_CANDIDATE_SHA256 = "e397894f30dd692011930648e7c2eea77fa9b99839c1320d3c9ac84711454dfb"
 SUPPORTED_PRE_BASKET_HELPER_SHA256 = "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+SUPPORTED_PRE_HANDOFF_CANDIDATE_SHA256 = "de0b15a277ab314906ec4e7e5884bd4f09ba373a28b4b8ed164b5bc1da8a7df3"
+SUPPORTED_PRE_HANDOFF_HELPER_SHA256 = "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+SUPPORTED_PRE_BASKET_FOCUS_CANDIDATE_SHA256 = "847a776b7025cce083ec51c09fd3fb1eb6a5e75d942fc7dacfccc1f85701ed2e"
+SUPPORTED_PRE_BASKET_FOCUS_HELPER_SHA256 = "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
+SUPPORTED_PRE_ARTWORK_FILTER_CANDIDATE_SHA256 = "6975596d5250b2276630df590025960583cf9bddc5593a9db0e2a5219c1f0281"
+SUPPORTED_PRE_ARTWORK_FILTER_HELPER_SHA256 = "6b9e525b2b0f9d3c92a9578758adc6169f4571fa5aed645545d8f50599ba7fd4"
 HELPER = REPO / "resources/editor/hmb-color-lut-native-header.js"
 DEFAULT_SOURCE = Path(os.environ.get("LOCALAPPDATA", "")) / (
     "ai.griptape.nodes.desktop/current/resources/editor-bundle/assets/" + EXPECTED_BUNDLE_NAME
@@ -133,6 +139,8 @@ def _legacy_flow_script() -> str:
     for filename, token in (
         ("hmb-rodong-mart-launcher.webp", "__HMB_RODONG_MART_ARTWORK__"),
         ("hmb-rodong-mart-launcher-extra.webp", "__HMB_RODONG_MART_EXTRA_ARTWORK__"),
+        ("hmb-rodong-mart-miners.webp", "__HMB_RODONG_MART_MINERS_ARTWORK__"),
+        ("hmb-rodong-mart-dinoster.webp", "__HMB_RODONG_MART_DINOSTER_ARTWORK__"),
         ("hmb-rodong-mart-header.webp", "__HMB_RODONG_MART_HEADER_ARTWORK__"),
     ):
         image = base64.b64encode((HELPER.parent / filename).read_bytes()).decode("ascii")
@@ -614,7 +622,14 @@ def _release_previous_candidates(descriptor: dict) -> list[dict]:
                        "helper_sha256": SUPPORTED_FLOW_WINDOW_HELPER_SHA256}
         pre_basket = {"bundle_sha256": SUPPORTED_PRE_BASKET_CANDIDATE_SHA256,
                       "helper_sha256": SUPPORTED_PRE_BASKET_HELPER_SHA256}
-        reviewed = [pre_basket, flow_window, flow_entry, link_modal, pre_confirm, sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
+        pre_handoff = {"bundle_sha256": SUPPORTED_PRE_HANDOFF_CANDIDATE_SHA256,
+                       "helper_sha256": SUPPORTED_PRE_HANDOFF_HELPER_SHA256}
+        pre_basket_focus = {"bundle_sha256": SUPPORTED_PRE_BASKET_FOCUS_CANDIDATE_SHA256,
+                            "helper_sha256": SUPPORTED_PRE_BASKET_FOCUS_HELPER_SHA256}
+        pre_artwork_filter = {"bundle_sha256": SUPPORTED_PRE_ARTWORK_FILTER_CANDIDATE_SHA256,
+                              "helper_sha256": SUPPORTED_PRE_ARTWORK_FILTER_HELPER_SHA256}
+        reviewed = [pre_artwork_filter, pre_basket_focus, pre_handoff, pre_basket, flow_window, flow_entry, link_modal, pre_confirm,
+                    sound_read_previous, rebind_previous, connection_previous, capsule_previous, current, latest, recent, older]
         if "previous_candidate" in descriptor or not any(candidates == reviewed[start:] for start in range(len(reviewed) - 1)):
             raise ValueError("Unsupported previous native editor candidates.")
         return list(candidates)
@@ -658,7 +673,8 @@ def _upgrade_previous_helper(original: bytes, descriptor: dict) -> bytes:
     replacement = HELPER.read_text(encoding="utf-8").encode("utf-8")
     candidate = original[:start] + replacement + original[end:]
     if original_sha in {SUPPORTED_FLOW_ENTRY_CANDIDATE_SHA256, SUPPORTED_FLOW_WINDOW_CANDIDATE_SHA256,
-                        SUPPORTED_PRE_BASKET_CANDIDATE_SHA256}:
+                        SUPPORTED_PRE_BASKET_CANDIDATE_SHA256, SUPPORTED_PRE_HANDOFF_CANDIDATE_SHA256,
+                        SUPPORTED_PRE_BASKET_FOCUS_CANDIDATE_SHA256, SUPPORTED_PRE_ARTWORK_FILTER_CANDIDATE_SHA256}:
         source = candidate.decode("utf-8")
         begin = "(() => {\n  // Full approved card bounds in sheet pixels,"
         end = "function g2r(){hmbUseNativeDeletionGuardHost();"
@@ -1276,12 +1292,12 @@ def _git_override_apply_active_unlocked() -> dict:
 
 
 EDITOR_0130_OVERLAY_INPUTS = {
-    "tools/hmb_editor_0130_header.py": "386a50740064168a89c1f3e169821cb0c13849b553b6fc6251dc1e908ef0fff7",
-    "tools/restore_rodong_local_editor.py": "83a1604d8197a9db0a055842be8e78b504ee88cee0c1d48f9c7a461b6364c65e",
-    "tools/hmb_rodong_editor_0130.py": "cd5f081fce9e4a1774911d659ce8f3d57182662027de3f96db46818c721692e5",
+    "tools/hmb_editor_0130_header.py": "a8b31e5f7656be6a7775253842817500ec079a6f28734576782ff4980c5588b5",
+    "tools/restore_rodong_local_editor.py": "767abb7e67f59d69893822cc6702c71cfebc3ff18e42916d073e1b29fa1371a6",
+    "tools/hmb_rodong_editor_0130.py": "a0b2f8d6c74e0efd0bbe6ba0079933efbbce69b48a3d683ad4a29c85db8a3dde",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
-    "resources/editor/hmb-header-0130.js": "8c6daf2e5d8c1eb4d568b0a88203100647551c6e4ef1217345065e3df224af02",
-    "resources/editor/hmb-rodong-editor-0130.js": "541f233ba657107d8c2ac14b09fe04021d499bcbad2d53da58df422864129530",
+    "resources/editor/hmb-header-0130.js": "8e78aa113dd6dfe8896ebfd6423383acfb19c5469c778c78b98ab1121cd88f61",
+    "resources/editor/hmb-rodong-editor-0130.js": "e60dad90fe5ce9aff13a235631f3b951f14d7fb6035a1a7480577ed5e95efcec",
     "resources/editor/hmb-continue-work-art.js": "419ba13a410851923241a8ec8bafa5f17c0d4cbf22162ca5b21216f05514c411",
     "resources/editor/hmb-continue-work-01-10.webp": "2b0f9df9cb56c9efda1e972010e5ea68ef9130f7791c2ee4301de084d03626d5",
     "resources/editor/hmb-continue-work-11-20.webp": "a5af41524cf68eeff7dab757b766964f2d75608763ecf532f66af2dd7304fd9d",

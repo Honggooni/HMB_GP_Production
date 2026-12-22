@@ -538,6 +538,7 @@ widget_state = target.default_widget_state()
 widget_state["language"] = "en"
 widget_state["finish_look"]["beauty"]["enabled"] = False
 node.after_value_set(parameters[target.WIDGET_PARAMETER_NAME], widget_state)
+assert node._widget_state["language"] == "ko"
 assert node.parameter_output_values[target.FINISH_LOOK_STATE_OUTPUT_PARAMETER_NAME] == {}
 node._hmb_reconcile_shot_routing(renamed_catalog)
 bound_widget = copy.deepcopy(node._widget_state)

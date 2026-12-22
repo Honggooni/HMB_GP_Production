@@ -6,6 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
+from hmb_host_workflow import run_in_fixture_workflow
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -296,8 +298,11 @@ def main():
         raise AssertionError("External network forbidden")
     with tempfile.TemporaryDirectory(prefix="hmb-two-way-",ignore_cleanup_errors=True) as tmp:
         environment = {key: str(Path(tmp) / key) for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA", "GTN_CONFIG_WORKSPACE_DIRECTORY")}
-        environment.update(HMB_IMAGE_BASH_STANDARD_LIBRARY_PATH=str(Path.home()/"Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"),
-            HMB_IMAGE_BASH_EDITOR_BUNDLE_PATH=str(Path.home()/"AppData/Local/ai.griptape.nodes.desktop/current/resources/editor-bundle"))
+        environment.update(
+            HMB_IMAGE_BASH_STANDARD_LIBRARY_PATH=os.environ.get("HMB_STANDARD_LIBRARY_ROOT",
+                str(Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard")),
+            HMB_IMAGE_BASH_EDITOR_BUNDLE_PATH=os.environ.get("HMB_IMAGE_BASH_EDITOR_BUNDLE_PATH",
+                str(Path.home() / "AppData/Local/ai.griptape.nodes.desktop/current/resources/editor-bundle")))
         with mock.patch.dict(os.environ, environment), mock.patch.object(socket.socket,"connect",local), \
              mock.patch.object(_hmb_cgt,"start_own_wait_after_commit",side_effect=AssertionError("CGT write forbidden")), \
              mock.patch.object(OSManager,"_is_cuda_available",return_value=False,create=True), \
@@ -307,7 +312,7 @@ def main():
             try:
                 os.chdir(tmp)
                 with engine_scope() as engine:
-                    asyncio.run(exercise(engine))
+                    asyncio.run(run_in_fixture_workflow(engine, "TwoWayA", exercise))
             finally:
                 os.chdir(previous)
 

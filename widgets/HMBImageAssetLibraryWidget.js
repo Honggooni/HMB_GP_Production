@@ -50,13 +50,12 @@ function syncProjectFolderProfiles(container, snapshot, receiptOnly = false) {
 function openProjectFolderCards(container, state, options) {
   container.__hmbFolderCards?.close();
   const doc = container.ownerDocument, sound = options.media === "sound";
-  const label = (ko, en) => state.language === "en" ? en : ko;
   const leaf = path => String(path || "").replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "";
   const memory = projectFolderMemory(container);
   let projects = new Map();
   const dialog = doc.createElement("dialog");
   dialog.className = "hmb-project-folders nodrag nopan nowheel";
-  dialog.setAttribute("aria-label", label("프로젝트 Add", "Project Add"));
+  dialog.setAttribute("aria-label", "프로젝트 Add");
   dialog.innerHTML = `<style>
 .hmb-project-folders{position:fixed;inset:0;margin:auto;height:fit-content;box-sizing:border-box;color-scheme:dark;width:min(540px,94vw);max-height:86vh;padding:0;background:#101725;color:#e6edf7;border:1px solid #46546d;border-radius:12px;box-shadow:0 16px 60px #000a;font:14px/1.4 system-ui,sans-serif;overflow:auto}
 .hmb-project-folders::backdrop{background:#06091099}
@@ -68,6 +67,7 @@ function openProjectFolderCards(container, state, options) {
 .hmb-project-folders label,.hmb-project-folders [data-pf-heading]{display:block;margin:0 0 6px;color:#c4cfdf;font-size:13px}
 .hmb-project-folders select,.hmb-project-folders button{font:inherit;color:inherit;background:#131c2c;border:1px solid #42506a;border-radius:6px;padding:6px 11px}
 .hmb-project-folders button{cursor:pointer}
+.hmb-project-folders button:enabled:active{outline:2px solid #89d5ff;outline-offset:-3px}
 .hmb-project-folders button:disabled{opacity:.45;cursor:default}
 .hmb-project-folders :focus-visible{outline:2px solid #65dbed;outline-offset:2px}
 .hmb-project-folders select{width:100%;height:36px;background:#0c1320}
@@ -77,7 +77,7 @@ function openProjectFolderCards(container, state, options) {
 .hmb-project-folders .pf-select{display:flex;align-items:center;gap:10px;width:100%;min-height:50px;text-align:left;border:0;background:transparent}
 .hmb-project-folders .pf-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 .hmb-project-folders .pf-icon{color:#7ccadc}
-.hmb-project-folders [data-pf-status]{min-height:1.5em;color:#9cabbf;font-size:12px;margin:9px 0}
+.hmb-project-folders [data-pf-status]{min-height:1.5em;color:#9cabbf;font-size:12px;margin:9px 0;overflow-wrap:anywhere}
 .hmb-project-folders footer{justify-content:flex-end;border-top:1px solid #334054;padding:10px 16px}
 .hmb-project-folders [data-pf-add]{background:#225368;border-color:#387f90}
 .hmb-project-folders .pf-controls{margin-top:14px}
@@ -90,12 +90,12 @@ function openProjectFolderCards(container, state, options) {
     + (sound ? '<button type="button" data-pf-done></button>' : '') + '</footer>';
   const find = name => dialog.querySelector("[data-pf-" + name + "]");
   const select = find("project"), closeButton = find("close"), add = find("add"), remove = find("remove"), done = find("done");
-  find("title").textContent = label("프로젝트 Add", "Project Add");
-  find("project-label").textContent = label("프로젝트", "Project");
-  find("heading").textContent = label("프로젝트 폴더", "Project folders");
-  add.textContent = label("추가", "Add"); remove.textContent = label("삭제", "Remove");
-  if (done) done.textContent = label("완료", "Done");
-  closeButton.setAttribute("aria-label", label("닫기", "Close"));
+  find("title").textContent = "프로젝트 Add";
+  find("project-label").textContent = "프로젝트";
+  find("heading").textContent = "프로젝트 폴더";
+  add.textContent = "추가"; remove.textContent = "삭제";
+  if (done) done.textContent = "완료";
+  closeButton.setAttribute("aria-label", "닫기");
   let project = memory.pending?.project_uid || memory.project, disposed = false, confirmRequest = "";
   const notice = (text, failed = false) => {
     const status = find("status");
@@ -130,8 +130,10 @@ function openProjectFolderCards(container, state, options) {
     if (project) memory.project = project;
     return changed;
   }
-  function paint() {
-    const grid = find("cards"); grid.replaceChildren();
+  function paint(focusSite = null) {
+    const grid = find("cards");
+    if (!focusSite && grid.contains(doc.activeElement)) focusSite = doc.activeElement.dataset.pfSite;
+    grid.replaceChildren();
     const links = profile()?.links || [];
     // The project root is a built-in card, never a removable external link.
     const base = projects.get(project)?.path || "";
@@ -154,12 +156,15 @@ function openProjectFolderCards(container, state, options) {
       icon.className = "pf-icon"; icon.textContent = "📁"; icon.setAttribute("aria-hidden","true");
       name.className = "pf-name"; name.textContent = item.label || leaf(item.root);
       button.append(icon,name); card.appendChild(button); grid.appendChild(card);
-      button.onclick = () => { memory.selections.set(project, item.id); paint(); notice(item.root); };
+      button.onclick = () => { memory.selections.set(project, item.id); paint(item.id); notice(item.root); };
     }
     select.disabled = !!pending;
     add.disabled = !project || !!pending;
     if (done) done.disabled = !project || !!pending;
     remove.disabled = !profile()?.revision || !!pending || !links.some(link => link.id === selected);
+    if (!pending && focusSite && focusSite === selected) {
+      grid.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+    }
   }
   function close() {
     if (disposed) return;
@@ -173,7 +178,7 @@ function openProjectFolderCards(container, state, options) {
     memory.pending = req;
     if (action === "confirm") confirmRequest = id;
     paint();
-    notice(action === "browse_add" ? label("추가할 폴더를 선택하고 확인을 누르세요.", "Choose a folder and confirm.") : label("폴더 설정 저장 중…", "Saving folder settings…"));
+    notice(action === "browse_add" ? "추가할 폴더를 선택하고 확인을 누르세요." : "폴더 설정 저장 중…");
     const fail = error => {
       if (memory.pending !== req) return;
       memory.pending = null;
@@ -194,14 +199,14 @@ function openProjectFolderCards(container, state, options) {
     if (!acknowledged) return;
     const {req,result} = acknowledged;
     if (!result.ok) {
-      notice(result.message || label("폴더 설정을 저장하지 못했습니다.", "Could not save the folder settings."), true); return;
+      notice(result.message || "폴더 설정을 저장하지 못했습니다.", true); return;
     }
     if (req.action === "confirm" && req.request_id === confirmRequest) {
       const savedSelection = req.selected_site_id === "hq" ? "" : req.selected_site_id;
       if (result.revision && result.revision === profile()?.revision && Array.isArray(result.links)
           && result.selected_site_id === savedSelection && profile()?.selected_site_id === savedSelection
           && !result.cancelled) close();
-      else notice(label("현재 폴더 설정을 다시 확인해 주세요.", "Review the current folder settings."));
+      else notice("현재 폴더 설정을 다시 확인해 주세요.");
       return;
     }
     const card = find("cards").querySelector('[aria-pressed="true"]');
@@ -228,7 +233,7 @@ function openProjectFolderCards(container, state, options) {
   container.__hmbFolderCards = {close, receive, failed:message=>{paint(); notice(message, true);}};
   syncProjectFolderProfiles(container, state);
   useSnapshot(state); paint(); doc.body.appendChild(dialog); dialog.showModal();
-  if (!project) notice(label("먼저 프로젝트 폴더를 선택하세요.", "Select a project folder first."));
+  if (!project) notice("먼저 프로젝트 폴더를 선택하세요.");
 }
 // End standalone project folder dialog.
 
@@ -972,9 +977,8 @@ const IMAGE_ASSET_UI_TEXT = {
   },
 };
 
-function imageAssetLanguage(state) {
-  const language = clean(state?.language).toLowerCase();
-  return language === "en" ? "en" : "ko";
+function imageAssetLanguage() {
+  return "ko";
 }
 
 export function hmbCgtStatusMessage(status, language = "ko") {
@@ -2191,7 +2195,7 @@ function normalizeState(value) {
     selected_source_view: selectedSourceView,
     my_upload_only: input.my_upload_only === true,
     search: clean(input.search).slice(0, 256),
-    language: clean(input.language).toLowerCase() === "en" ? "en" : "ko",
+    language: "ko",
     asset_view_mode: clean(input.asset_view_mode).toLowerCase() === "detail" ? "detail" : "image",
     [IMAGE_ASSET_UI_EDIT_REVISION_KEY]: Math.max(
       0,
@@ -2662,8 +2666,8 @@ function patchImageShotReadLock(container, state) {
         control.dataset.hmbReadLock = control.disabled ? "disabled" : "enabled";
         control.dataset.hmbReadTitle = control.title;
       }
-      control.title = message;
-      control.disabled = true;
+      if (control.title !== message) control.title = message;
+      if (!control.disabled) control.disabled = true;
     } else if (control.hasAttribute("data-hmb-read-lock")) {
       control.disabled = control.dataset.hmbReadLock === "disabled";
       control.title = control.dataset.hmbReadTitle;
@@ -4015,7 +4019,6 @@ function imageAssetFocusDescriptor(container) {
   const directAttributes = [
     "data-search",
     "data-project-set",
-    "data-language-toggle",
     "data-asset-view-toggle",
     "data-project-reload",
     "data-project-select",
@@ -4192,7 +4195,7 @@ function hmbSyncImageAssetAttributes(current, desired) {
   if (
     "value" in current
     && current.tagName !== "SELECT"
-    && !current.matches?.("[data-search],[data-shot-rename-input]")
+    && !current.matches?.("[data-search],[data-shot-rename-input],[data-hier-manual-name]")
     && current.value !== desired.value
   ) current.value = desired.value;
 }
@@ -7105,7 +7108,6 @@ function renderImageAssetFixedTop(state) {
         </div>
         <label>${escapeHtml(imageAssetText(state, "project"))}</label>
         <select data-project-select ${imageAssetScanLoading(state) ? "disabled" : ""}>${projectOptions(state)}</select>
-        <button type="button" class="language-button" data-language-toggle aria-label="${escapeHtml(imageAssetText(state, "language"))}">${imageAssetLanguage(state) === "ko" ? "한국어" : "EN"}</button>
       </div>
     </header>`;
 }
@@ -7129,12 +7131,15 @@ export function hmbPatchCompactImageAssetState(container, state) {
   if (fixedTop && desiredTop) hmbPatchImageAssetElement(fixedTop, desiredTop);
   const activeShot = activeImageAssetShot(state);
   const palette = hmbImageAssetShotPalette(activeShot?.number || 1);
-  root.setAttribute?.("data-shot-number", String(activeShot?.number || 1));
-  root.setAttribute?.("data-busy", imageAssetScanLoading(state) ? "true" : "false");
-  if (imageAssetScanLoading(state)) root.setAttribute?.("aria-busy", "true");
-  else root.removeAttribute?.("aria-busy");
-  root.style?.setProperty?.("--active-shot-accent", palette.accent);
-  root.style?.setProperty?.("--active-shot-rgb", palette.rgb);
+  const number = String(activeShot?.number || 1);
+  const busy = imageAssetScanLoading(state);
+  if (root.getAttribute?.("data-shot-number") !== number) root.setAttribute?.("data-shot-number", number);
+  if (root.getAttribute?.("data-busy") !== String(busy)) root.setAttribute?.("data-busy", String(busy));
+  if (busy) {
+    if (root.getAttribute?.("aria-busy") !== "true") root.setAttribute?.("aria-busy", "true");
+  } else root.removeAttribute?.("aria-busy");
+  if (root.style?.getPropertyValue?.("--active-shot-accent") !== palette.accent) root.style?.setProperty?.("--active-shot-accent", palette.accent);
+  if (root.style?.getPropertyValue?.("--active-shot-rgb") !== palette.rgb) root.style?.setProperty?.("--active-shot-rgb", palette.rgb);
   hmbInstallImageAssetNativeHeader(container)?.sync();
   hmbSetImageAssetCompactThumbnailsActive(summary, !summary.hidden);
   container.__hmbImageAssetLatestState = state;
@@ -7217,8 +7222,8 @@ function render(
       .hmb-image-assets .compact-shot-asset.drop-target{border-color:var(--shot-accent);box-shadow:inset 0 0 0 1px var(--shot-accent)}
       .hmb-image-assets{--bg:#090c16;--panel:#101523;--line:rgba(148,163,184,.19);--accent:#22d3ee;--pink:#f472b6;--asset-selection:#f472b6;--text:#e6edf7;--muted:#8fa3b8;--selection-rgb:244,114,182;--selection-deep-rgb:190,24,93;--selection-secondary-rgb:217,70,239;--selection-text:#f8c6df;--selection-soft:#f3a8ce;--selection-strong:#ffe4f2;--selection-panel:rgba(30,14,30,.9);--selection-card:rgba(61,23,49,.6);--header-tint:rgba(72,35,101,.44);container-type:inline-size;position:relative;width:100%;height:100%;min-height:680px;display:grid;grid-template-rows:58px minmax(0,1fr);overflow:hidden;border:1px solid var(--line);border-radius:11px;background:radial-gradient(circle at 8% -10%,rgba(168,85,247,.16),transparent 34%),linear-gradient(180deg,#0b1020,#060912);color:var(--text);font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;font-synthesis:none;-webkit-font-smoothing:antialiased;box-sizing:border-box}
       .hmb-image-assets *{box-sizing:border-box;min-width:0}.top{display:flex;align-items:center;gap:12px;padding:8px 13px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(72,35,101,.44),rgba(14,23,38,.9) 44%)}.mark{flex:0 0 35px;width:35px;height:35px;display:grid;place-items:center;border:1px solid rgba(34,211,238,.7);border-radius:8px;background:rgba(8,145,178,.12);color:var(--accent);font-size:11px;font-weight:950}.heading{display:flex;flex:0 1 auto;flex-direction:column;gap:2px;overflow:hidden}.heading b{overflow:hidden;font-size:15px;letter-spacing:.01em;white-space:nowrap;text-overflow:ellipsis}.heading span{max-width:360px;color:var(--muted);font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.project-switch{margin-left:auto;display:grid;grid-template-columns:auto auto minmax(150px,260px);align-items:center;gap:7px;min-width:0}.project-actions{display:flex;align-items:center;gap:5px}.project-action{width:31px;height:31px;display:grid;place-items:center;padding:0;border:1px solid rgba(96,165,250,.5);border-radius:7px;background:linear-gradient(180deg,rgba(37,99,235,.3),rgba(15,23,42,.9));color:#93c5fd;font-size:12px;font-weight:950;cursor:pointer}.project-action:hover{border-color:var(--accent);color:#fff;box-shadow:0 0 10px rgba(34,211,238,.2)}.project-action svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.project-switch label{min-width:max-content;color:#aebed0;font-size:8px;font-weight:900;letter-spacing:.08em;white-space:nowrap;word-break:keep-all}.project-switch select{width:100%;height:31px;border:1px solid rgba(148,163,184,.28);border-radius:7px;background:#080d17;color:#edf5ff;padding:0 8px;font-size:10px;outline:none}.project-switch select:focus{border-color:var(--accent)}.status{display:flex;flex:0 1 auto;flex-direction:column;align-items:flex-end;gap:2px;font-size:8px;color:var(--muted)}.status strong{max-width:260px;color:${state.error ? "#fda4af" : "#86efac"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .workspace{display:grid;grid-template-columns:minmax(230px,252px) minmax(0,1fr);gap:8px;min-height:0;padding:8px}.panel{min-height:0;border:1px solid var(--line);border-radius:9px;background:rgba(8,13,23,.76);overflow:hidden}.tree-panel{display:flex;flex-direction:column}.panel-title{height:35px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 10px;border-bottom:1px solid var(--line);background:rgba(19,27,42,.78);color:#bed0e3;font-size:9px;font-weight:900;letter-spacing:.07em}.panel-title>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;word-break:keep-all}.panel-title b{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--accent);font-size:8px}.tree{padding:6px;overflow:auto;scrollbar-gutter:stable}.tree-row{width:100%;min-height:30px;display:grid;grid-template-columns:13px minmax(0,1fr) auto;align-items:center;gap:5px;margin:0 0 3px;padding:5px 8px 5px calc(8px + var(--tree-depth,0) * 14px);border:1px solid transparent;border-radius:6px;background:transparent;color:#96a9bd;font-size:8px;text-align:left;cursor:pointer;transition:border-color 120ms ease,background-color 120ms ease,color 120ms ease}.tree-row i{color:#61778c;font-style:normal}.tree-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tree-row b{color:#587087}.tree-row:hover{border-color:rgba(34,211,238,.3);color:#def9ff}.tree-row.active{border-color:rgba(34,211,238,.52);background:linear-gradient(90deg,rgba(8,145,178,.2),rgba(8,145,178,.04));color:#e7fcff}.tree-row.root{min-height:35px;color:#fff;font-size:10px;font-weight:850}
-      .assets-panel{display:flex;flex-direction:column}.toolbar{height:44px;display:flex;align-items:center;gap:8px;padding:7px 9px;border-bottom:1px solid var(--line)}.toolbar [data-search]{flex:1;min-width:0;height:30px;border:1px solid rgba(148,163,184,.25);border-radius:7px;background:#070c15;color:#edf5ff;padding:0 9px;font-size:9px;outline:none}.toolbar [data-search]:focus{border-color:var(--accent)}.filter-chip{max-width:260px;padding:5px 8px;border:1px solid rgba(244,114,182,.3);border-radius:99px;background:rgba(131,24,67,.1);color:#f8c6df;font-size:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;padding:9px}.asset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}.asset-card{display:grid;grid-template-columns:112px minmax(0,1fr);gap:10px;min-height:152px;padding:9px;border:1px solid rgba(148,163,184,.16);border-radius:9px;background:linear-gradient(145deg,rgba(19,27,42,.86),rgba(9,14,24,.82));cursor:pointer;outline:none;content-visibility:auto;contain-intrinsic-size:167px;transition:border-color 120ms ease,box-shadow 120ms ease,background-color 120ms ease,opacity 120ms ease}.asset-card:hover{border-color:rgba(34,211,238,.34)}.asset-card:focus-visible{box-shadow:0 0 0 2px rgba(34,211,238,.45)}.asset-card.selected{border-color:var(--asset-selection);box-shadow:inset 0 0 0 .3px rgba(244,114,182,.45),0 0 15px rgba(244,114,182,.34),0 0 4px rgba(217,70,239,.55)}.asset-card.selection-blocked{opacity:.58}.asset-card.unregistered{cursor:default}.asset-card.unregistered .asset-state{color:#f3a8ce}.asset-thumb{position:relative;width:112px;height:132px;display:grid;grid-template-rows:2fr 1fr;overflow:hidden;border:1px solid rgba(148,163,184,.2);border-radius:7px;background:#050910;color:#648198;font-size:9px;font-weight:900}.asset-thumb-media{position:relative;display:grid;place-items:center;min-height:0;overflow:hidden;border-bottom:1px solid rgba(148,163,184,.18)}.asset-thumb-media img{width:100%;height:100%;object-fit:cover}.asset-thumb-media>span{display:none}.asset-thumb.fallback .asset-thumb-media img{display:none}.asset-thumb.fallback .asset-thumb-media>span{display:block}.asset-thumb-footer{display:flex;align-items:center;justify-content:center;gap:6px;min-height:0;padding:4px 6px;background:linear-gradient(180deg,#080d16,#050810)}.asset-source-name{min-width:0;flex:1;color:#a8bdd0;font-size:8px;font-weight:800;line-height:1.25;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-extension-badge{flex:0 0 auto;max-width:48px;padding:3px 5px;border:1px solid rgba(34,211,238,.4);border-radius:5px;background:rgba(8,145,178,.1);color:var(--accent);font-family:inherit;font-size:7px;font-weight:900;line-height:1;letter-spacing:.07em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-thumb-media .asset-add{position:absolute;right:5px;bottom:5px;z-index:2}.asset-add{min-width:56px;height:25px;padding:0 13px;border:1px solid rgba(244,114,182,.7);border-radius:99px;background:rgba(131,24,67,.26);color:#ffd5eb;font-size:9px;font-weight:950;letter-spacing:.04em;cursor:pointer;box-shadow:0 0 10px rgba(244,114,182,.16)}.asset-add:hover{border-color:#f9a8d4;background:rgba(190,24,93,.32);box-shadow:0 0 13px rgba(244,114,182,.3)}.asset-content{display:flex;flex-direction:column;gap:8px}.asset-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.asset-title-copy{display:flex;flex:1;flex-direction:column;gap:2px;min-width:0}.asset-state{color:var(--accent);font-size:7px;font-weight:900}.asset-id-line{display:flex;align-items:center;gap:5px;min-width:0;color:#9bacc0;font-size:7px;font-weight:500}.asset-id-line em{flex:0 0 auto;color:#6e859c;font-size:6px;font-style:normal;font-weight:900;letter-spacing:.05em}.asset-id-line span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-meta{display:flex;flex-direction:column;gap:3px;color:#71879c;font-size:7px}.asset-meta b,.asset-meta span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-meta b{color:#bcd0e2}.empty{grid-column:1/-1;padding:30px;border:1px dashed rgba(148,163,184,.2);border-radius:8px;color:#667e94;font-size:9px;text-align:center}.warnings{max-height:64px;overflow:auto;padding:6px 9px;border-top:1px solid rgba(251,191,36,.2);background:rgba(120,53,15,.1);color:#fcd34d;font-size:7px}
+      .workspace{display:grid;grid-template-columns:minmax(230px,252px) minmax(0,1fr);gap:8px;min-height:0;padding:8px}.panel{min-height:0;border:1px solid var(--line);border-radius:9px;background:rgba(8,13,23,.76);overflow:hidden}.tree-panel{display:flex;flex-direction:column}.panel-title{height:35px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 10px;border-bottom:1px solid var(--line);background:rgba(19,27,42,.78);color:#bed0e3;font-size:9px;font-weight:900;letter-spacing:.07em}.panel-title>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;word-break:keep-all}.panel-title b{flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--accent);font-size:8px}.tree{padding:6px;overflow:auto;scrollbar-gutter:stable}.tree-row{width:100%;min-height:30px;display:grid;grid-template-columns:13px minmax(0,1fr) auto;align-items:center;gap:5px;margin:0 0 3px;padding:5px 8px 5px calc(8px + var(--tree-depth,0) * 14px);border:1px solid transparent;border-radius:6px;background:transparent;color:#96a9bd;font-size:8px;text-align:left;cursor:pointer}.tree-row i{color:#61778c;font-style:normal}.tree-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tree-row b{color:#587087}.tree-row:hover{border-color:rgba(34,211,238,.3);color:#def9ff}.tree-row.active{border-color:rgba(34,211,238,.52);background:linear-gradient(90deg,rgba(8,145,178,.2),rgba(8,145,178,.04));color:#e7fcff}.tree-row.root{min-height:35px;color:#fff;font-size:10px;font-weight:850}
+      .assets-panel{display:flex;flex-direction:column}.toolbar{height:44px;display:flex;align-items:center;gap:8px;padding:7px 9px;border-bottom:1px solid var(--line)}.toolbar [data-search]{flex:1;min-width:0;height:30px;border:1px solid rgba(148,163,184,.25);border-radius:7px;background:#070c15;color:#edf5ff;padding:0 9px;font-size:9px;outline:none}.toolbar [data-search]:focus{border-color:var(--accent)}.filter-chip{max-width:260px;padding:5px 8px;border:1px solid rgba(244,114,182,.3);border-radius:99px;background:rgba(131,24,67,.1);color:#f8c6df;font-size:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;padding:9px}.asset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}.asset-card{display:grid;grid-template-columns:112px minmax(0,1fr);gap:10px;min-height:152px;padding:9px;border:1px solid rgba(148,163,184,.16);border-radius:9px;background:linear-gradient(145deg,rgba(19,27,42,.86),rgba(9,14,24,.82));cursor:pointer;outline:none;content-visibility:auto;contain-intrinsic-size:167px}.asset-card:hover{border-color:rgba(34,211,238,.34)}.asset-card:focus-visible{box-shadow:0 0 0 2px rgba(34,211,238,.45)}.asset-card.selected{border-color:var(--asset-selection);box-shadow:inset 0 0 0 .3px rgba(244,114,182,.45),0 0 15px rgba(244,114,182,.34),0 0 4px rgba(217,70,239,.55)}.asset-card.selection-blocked{opacity:.58}.asset-card.unregistered{cursor:default}.asset-card.unregistered .asset-state{color:#f3a8ce}.asset-thumb{position:relative;width:112px;height:132px;display:grid;grid-template-rows:2fr 1fr;overflow:hidden;border:1px solid rgba(148,163,184,.2);border-radius:7px;background:#050910;color:#648198;font-size:9px;font-weight:900}.asset-thumb-media{position:relative;display:grid;place-items:center;min-height:0;overflow:hidden;border-bottom:1px solid rgba(148,163,184,.18)}.asset-thumb-media img{width:100%;height:100%;object-fit:cover}.asset-thumb-media>span{display:none}.asset-thumb.fallback .asset-thumb-media img{display:none}.asset-thumb.fallback .asset-thumb-media>span{display:block}.asset-thumb-footer{display:flex;align-items:center;justify-content:center;gap:6px;min-height:0;padding:4px 6px;background:linear-gradient(180deg,#080d16,#050810)}.asset-source-name{min-width:0;flex:1;color:#a8bdd0;font-size:8px;font-weight:800;line-height:1.25;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-extension-badge{flex:0 0 auto;max-width:48px;padding:3px 5px;border:1px solid rgba(34,211,238,.4);border-radius:5px;background:rgba(8,145,178,.1);color:var(--accent);font-family:inherit;font-size:7px;font-weight:900;line-height:1;letter-spacing:.07em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-thumb-media .asset-add{position:absolute;right:5px;bottom:5px;z-index:2}.asset-add{min-width:56px;height:25px;padding:0 13px;border:1px solid rgba(244,114,182,.7);border-radius:99px;background:rgba(131,24,67,.26);color:#ffd5eb;font-size:9px;font-weight:950;letter-spacing:.04em;cursor:pointer;box-shadow:0 0 10px rgba(244,114,182,.16)}.asset-add:hover{border-color:#f9a8d4;background:rgba(190,24,93,.32);box-shadow:0 0 13px rgba(244,114,182,.3)}.asset-content{display:flex;flex-direction:column;gap:8px}.asset-title{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.asset-title-copy{display:flex;flex:1;flex-direction:column;gap:2px;min-width:0}.asset-state{color:var(--accent);font-size:7px;font-weight:900}.asset-id-line{display:flex;align-items:center;gap:5px;min-width:0;color:#9bacc0;font-size:7px;font-weight:500}.asset-id-line em{flex:0 0 auto;color:#6e859c;font-size:6px;font-style:normal;font-weight:900;letter-spacing:.05em}.asset-id-line span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-meta{display:flex;flex-direction:column;gap:3px;color:#71879c;font-size:7px}.asset-meta b,.asset-meta span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-meta b{color:#bcd0e2}.empty{grid-column:1/-1;padding:30px;border:1px dashed rgba(148,163,184,.2);border-radius:8px;color:#667e94;font-size:9px;text-align:center}.warnings{max-height:64px;overflow:auto;padding:6px 9px;border-top:1px solid rgba(251,191,36,.2);background:rgba(120,53,15,.1);color:#fcd34d;font-size:7px}
       .asset-window-nav{grid-column:1/-1;display:flex;justify-content:center;gap:8px}.asset-window-more{min-width:160px;min-height:34px;border:1px solid rgba(34,211,238,.3);border-radius:8px;background:rgba(8,145,178,.1);color:#a5f3fc;font-size:9px;font-weight:850;cursor:pointer}.asset-window-more:hover,.asset-window-more:focus-visible{border-color:var(--accent);outline:none;background:rgba(8,145,178,.18)}
       @keyframes hmb-image-leaf-turn{to{transform:rotate(1turn)}}
       .thumbnail-loading .thumbnail-placeholder,.thumbnail-loading .asset-thumb-placeholder,.thumbnail-loading .compact-shot-placeholder{display:grid!important;width:100%;height:100%;place-items:center;background:rgba(5,9,16,.82)}.thumbnail-loading .thumbnail-placeholder{min-width:100%;min-height:100%}.hmb-image-leaf-loader{position:relative;display:block!important;pointer-events:none;width:38px!important;height:38px!important;min-width:38px!important;min-height:38px!important;background:transparent!important}.hmb-image-leaf-loader>i{--leaf-angle:calc(var(--leaf-index) * 45deg);position:absolute;left:50%;top:50%;width:6px;height:12px;margin:-6px 0 0 -3px;border-radius:90% 12% 90% 12%;background:linear-gradient(135deg,#fff 4%,#cbd5e1 48%,#64748b 100%);transform:rotate(var(--leaf-angle)) translateY(-13px) rotate(45deg);transform-origin:50% 50%;opacity:calc(.98 - var(--leaf-index) * .11)}
@@ -7290,9 +7295,9 @@ function render(
       .hmb-image-assets[data-theme] .tray{border-color:rgba(var(--selection-rgb),.34);background:linear-gradient(180deg,var(--selection-panel),rgba(8,11,19,.96))}.hmb-image-assets[data-theme] .tray-head{border-bottom-color:rgba(var(--selection-rgb),.2)}.hmb-image-assets[data-theme] .tray-head b{color:var(--selection-text)}.hmb-image-assets[data-theme] .selected-card{border-color:rgba(var(--selection-rgb),.25);background:linear-gradient(145deg,var(--selection-card),rgba(12,17,28,.94))}.hmb-image-assets[data-theme] .selected-thumb{border-color:rgba(var(--selection-rgb),.25)}.hmb-image-assets[data-theme] .selected-copy em{color:var(--selection-soft)}.hmb-image-assets[data-theme] .tray-empty{border-color:rgba(var(--selection-rgb),.18);color:rgba(var(--selection-rgb),.48)}
       .hmb-image-assets[data-theme] .asset-passport{border-color:rgba(var(--selection-rgb),.62);background:radial-gradient(circle at 50% -8%,rgba(var(--selection-deep-rgb),.24),transparent 30%),linear-gradient(180deg,#111827,#090d17 45%,#060912);box-shadow:0 24px 70px rgba(0,0,0,.62),0 0 28px rgba(var(--selection-rgb),.2)}.hmb-image-assets[data-theme] .passport-head{border-bottom-color:rgba(var(--selection-rgb),.2)}.hmb-image-assets[data-theme] .passport-head small,.hmb-image-assets[data-theme] .passport-fields label span{color:var(--selection-soft)}.hmb-image-assets[data-theme] .passport-head h2{color:var(--selection-strong)}.hmb-image-assets[data-theme] .passport-head button{border-color:rgba(var(--selection-rgb),.25);color:var(--selection-text)}.hmb-image-assets[data-theme] .passport-photo{border-color:rgba(var(--selection-rgb),.38);box-shadow:0 0 18px rgba(var(--selection-rgb),.12)}.hmb-image-assets[data-theme] .passport-fields{border-top-color:rgba(var(--selection-rgb),.24)}.hmb-image-assets[data-theme] .passport-fields input:focus,.hmb-image-assets[data-theme] .passport-fields select:focus{box-shadow:0 0 0 1px rgba(var(--selection-rgb),.18)}.hmb-image-assets[data-theme] .passport-actions .passport-register{border-color:rgba(var(--selection-rgb),.62);background:linear-gradient(180deg,rgba(var(--selection-deep-rgb),.55),rgba(var(--selection-secondary-rgb),.42));color:var(--selection-strong);box-shadow:0 0 12px rgba(var(--selection-rgb),.18)}
       .hmb-image-assets[data-theme] .asset-card.selected{border-color:var(--active-shot-accent);box-shadow:inset 0 0 0 .3px rgba(var(--active-shot-rgb),.48),0 0 15px rgba(var(--active-shot-rgb),.34),0 0 4px rgba(var(--active-shot-rgb),.55)}
-      .project-switch{grid-template-columns:auto auto minmax(150px,260px) auto}.language-button{min-width:58px;height:31px;padding:0 11px;border:1px solid rgba(96,165,250,.5);border-radius:7px;background:linear-gradient(180deg,rgba(37,99,235,.3),rgba(15,23,42,.9));color:#93c5fd;font-size:10px;font-weight:950;cursor:pointer}.language-button:hover,.language-button:focus-visible{border-color:var(--accent);color:#fff;outline:none;box-shadow:0 0 10px rgba(34,211,238,.2)}
-      @container(max-width:1100px){.status{display:none}.heading{flex-basis:170px}.heading span{display:none}.project-switch{grid-template-columns:auto auto minmax(120px,210px) auto}}
-      @container(max-width:720px){.heading{display:none}.project-switch{grid-template-columns:auto minmax(120px,1fr) auto}.project-switch label{display:none}}
+      .hmb-image-assets :is(button:enabled,.asset-card:not(.selection-blocked,.unregistered)):not([aria-disabled="true"]):active{outline:2px solid var(--accent,#93c5fd);outline-offset:-2px;transition:none}
+      @container(max-width:1100px){.status{display:none}.heading{flex-basis:170px}.heading span{display:none}.project-switch{grid-template-columns:auto auto minmax(120px,210px)}}
+      @container(max-width:720px){.heading{display:none}.project-switch{grid-template-columns:auto minmax(120px,1fr)}.project-switch label{display:none}}
       .refresh-chooser[hidden]{display:none}
       .refresh-chooser:not([hidden]){position:absolute;top:52px;z-index:50;display:grid;grid-template-columns:repeat(2,1fr);gap:4px;width:max-content;max-width:calc(100% - 12px);padding:5px;border:1px solid rgba(147,197,253,.38);border-radius:11px;background:var(--panel);box-shadow:0 8px 22px #0007}
       .refresh-chooser button{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 12px;height:36px;font:inherit;font-size:13px;font-weight:700;color:var(--text);white-space:nowrap;background:rgba(148,163,184,.07);border:1px solid transparent;border-radius:7px;cursor:pointer}
@@ -7307,15 +7312,17 @@ function render(
         .toolbar-status strong{text-align:left}
         .toolbar .filter-chip{width:100%;justify-self:end}
       }
-      @container(max-width:920px){.workspace{grid-template-columns:1fr;grid-template-rows:minmax(150px,30%) minmax(0,1fr)}.tree-panel{display:flex}.project-switch{grid-template-columns:auto minmax(130px,1fr) auto}.project-switch label{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%)}.status{display:flex}}
+      @container(max-width:920px){.workspace{grid-template-columns:1fr;grid-template-rows:minmax(150px,30%) minmax(0,1fr)}.tree-panel{display:flex}.project-switch{grid-template-columns:auto minmax(130px,1fr)}.project-switch label{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%)}.status{display:flex}}
       @container(max-width:450px){
         .top{padding-inline:8px;gap:6px}
-        .project-switch{flex:1 1 auto;grid-template-columns:max-content minmax(0,1fr) auto;gap:4px}
+        .project-switch{flex:1 1 auto;grid-template-columns:max-content minmax(0,1fr);gap:4px}
         .project-action{flex:0 0 31px}
       }
       .hmb-image-assets[data-busy="true"] .project-switch{opacity:.72}.hmb-image-assets[data-busy="true"] .project-action svg{animation:hmb-image-spin .8s linear infinite}@keyframes hmb-image-spin{to{transform:rotate(360deg)}}
       .transport-status{position:absolute;z-index:70;top:48px;left:50%;max-width:min(520px,80%);transform:translateX(-50%);padding:7px 12px;border:1px solid rgba(248,113,113,.65);border-radius:8px;background:rgba(69,10,10,.96);color:#fecaca;font-size:9px;font-weight:800;box-shadow:0 8px 24px rgba(0,0,0,.35)}.transport-status:empty{display:none}
-      .library-expanded{height:100%;min-height:622px;display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}.library-expanded[hidden],.library-compact-summary[hidden]{display:none!important}.top[data-library-toggle-surface="header"]{cursor:default}.library-compact-summary{position:relative;width:100%;display:flex;flex-direction:column;gap:6px;padding:6px;background:#060912;cursor:default}.compact-shot-row{display:flex;flex-direction:column;gap:6px;padding:6px;border:1px solid rgba(var(--shot-rgb),.38);border-radius:7px;background:linear-gradient(90deg,rgba(var(--shot-rgb),.17),rgba(8,13,23,.86));color:#d9e6f3;overflow:hidden}.compact-shot-row.active{border-color:var(--shot-accent);box-shadow:inset 0 0 0 1px rgba(var(--shot-rgb),.16)}.compact-shot-head{height:28px;display:grid;grid-template-columns:34px minmax(90px,auto) minmax(120px,1fr) auto auto;align-items:center;gap:8px;padding:0 4px}.compact-shot-head small{color:var(--shot-accent);font-size:9px;font-weight:950}.compact-shot-head b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.compact-shot-head span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8ea3b8;font-size:7px}.compact-shot-head em{color:var(--shot-accent);font-size:8px;font-style:normal}.compact-shot-head i{color:#688096;font-size:7px;font-style:normal}.compact-shot-assets{height:132px;display:flex;align-items:stretch;gap:8px;padding:7px;overflow-x:auto;overflow-y:hidden;scrollbar-gutter:stable;border-top:1px solid rgba(var(--shot-rgb),.18)}.compact-shot-assets.empty{height:38px;display:grid;place-items:center}.compact-shot-empty{color:#688096;font-size:8px}.compact-shot-asset{position:relative;flex:0 0 120px;width:120px;height:118px;display:grid;grid-template-rows:81px minmax(0,1fr);gap:4px;padding:6px;border:1px solid rgba(var(--shot-rgb),.28);border-radius:8px;background:rgba(5,9,16,.82);overflow:hidden}.compact-shot-thumb{position:relative;width:106px;height:81px;display:grid;place-items:center;overflow:hidden;border-radius:6px;background:#050910}.compact-shot-thumb img{width:100%;height:100%;display:block;object-fit:cover}.compact-shot-thumb>small{position:absolute;top:3px;left:3px;min-width:22px;padding:2px 3px;border-radius:3px;background:rgba(0,0,0,.76);color:var(--shot-accent);font-size:7px;font-weight:950;text-align:center}.compact-shot-placeholder{width:100%;height:100%;background:linear-gradient(135deg,rgba(var(--shot-rgb),.17),rgba(15,23,42,.84))}.compact-shot-asset>b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#cbd8e5;font-size:7px}.hmb-image-assets[data-library-compact="true"]{height:auto!important;min-height:0!important;grid-template-rows:58px auto;background:#060912}.hmb-image-assets[data-library-compact="true"] .library-compact-summary{display:flex}
+      .library-expanded{height:100%;min-height:622px;display:grid;grid-template-rows:minmax(min(164px,70%),1fr) minmax(0,max-content);overflow:hidden}
+      @container(max-width:920px){.library-expanded{grid-template-rows:minmax(min(320px,70%),1fr) minmax(0,max-content)}}
+      .library-expanded[hidden],.library-compact-summary[hidden]{display:none!important}.top[data-library-toggle-surface="header"]{cursor:default}.library-compact-summary{position:relative;width:100%;display:flex;flex-direction:column;gap:6px;padding:6px;background:#060912;cursor:default}.compact-shot-row{display:flex;flex-direction:column;gap:6px;padding:6px;border:1px solid rgba(var(--shot-rgb),.38);border-radius:7px;background:linear-gradient(90deg,rgba(var(--shot-rgb),.17),rgba(8,13,23,.86));color:#d9e6f3;overflow:hidden}.compact-shot-row.active{border-color:var(--shot-accent);box-shadow:inset 0 0 0 1px rgba(var(--shot-rgb),.16)}.compact-shot-head{height:28px;display:grid;grid-template-columns:34px minmax(90px,auto) minmax(120px,1fr) auto auto;align-items:center;gap:8px;padding:0 4px}.compact-shot-head small{color:var(--shot-accent);font-size:9px;font-weight:950}.compact-shot-head b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.compact-shot-head span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8ea3b8;font-size:7px}.compact-shot-head em{color:var(--shot-accent);font-size:8px;font-style:normal}.compact-shot-head i{color:#688096;font-size:7px;font-style:normal}.compact-shot-assets{height:132px;display:flex;align-items:stretch;gap:8px;padding:7px;overflow-x:auto;overflow-y:hidden;scrollbar-gutter:stable;border-top:1px solid rgba(var(--shot-rgb),.18)}.compact-shot-assets.empty{height:38px;display:grid;place-items:center}.compact-shot-empty{color:#688096;font-size:8px}.compact-shot-asset{position:relative;flex:0 0 120px;width:120px;height:118px;display:grid;grid-template-rows:81px minmax(0,1fr);gap:4px;padding:6px;border:1px solid rgba(var(--shot-rgb),.28);border-radius:8px;background:rgba(5,9,16,.82);overflow:hidden}.compact-shot-thumb{position:relative;width:106px;height:81px;display:grid;place-items:center;overflow:hidden;border-radius:6px;background:#050910}.compact-shot-thumb img{width:100%;height:100%;display:block;object-fit:cover}.compact-shot-thumb>small{position:absolute;top:3px;left:3px;min-width:22px;padding:2px 3px;border-radius:3px;background:rgba(0,0,0,.76);color:var(--shot-accent);font-size:7px;font-weight:950;text-align:center}.compact-shot-placeholder{width:100%;height:100%;background:linear-gradient(135deg,rgba(var(--shot-rgb),.17),rgba(15,23,42,.84))}.compact-shot-asset>b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#cbd8e5;font-size:7px}.hmb-image-assets[data-library-compact="true"]{height:auto!important;min-height:0!important;grid-template-rows:58px auto;background:#060912}.hmb-image-assets[data-library-compact="true"] .library-compact-summary{display:flex}
       .image-bash-panel .shot-panel-head{display:flex;align-items:center;min-height:38px}.image-bash-panel .shot-panel-toggle{min-width:0;flex:1}.image-bash-panel .selected-actions{display:flex;gap:3px}.image-bash-panel .selected-actions button{min-width:18px}.image-bash-panel .selected-actions button:disabled{opacity:.3}.image-bash-card.compact-shot-asset{grid-template-rows:18px 60px 12px;gap:4px}.image-bash-card.compact-shot-asset .selected-thumb{width:100%;height:60px}.image-bash-card.compact-shot-asset .selected-card-top{margin:0}.image-bash-missing{font-size:8px;color:#94a3b8}.image-bash-panel .tray-scroll{min-height:110px}
       .hmb-image-assets .hmb-native-identity,.hmb-image-assets .hmb-native-actions{display:none;min-width:0;--node-header-text:#e8eef7}.hmb-image-assets[data-hmb-native-header="active"]>.top>.mark,.hmb-image-assets[data-hmb-native-header="active"]>.top>.heading{display:none}.hmb-image-assets[data-hmb-native-header="active"]>.top>.hmb-native-identity{display:flex;align-items:center;flex:1;min-width:0}.hmb-image-assets[data-hmb-native-header="active"]>.top>.hmb-native-actions{display:flex;align-items:center;flex:0 0 auto}.hmb-image-assets .hmb-native-identity>div{min-width:0;max-width:100%}.hmb-image-assets .hmb-native-actions svg{flex-shrink:0}.hmb-image-assets[data-hmb-native-header="active"]>.top{cursor:grab}.hmb-image-assets[data-hmb-native-header="active"]>.top:active{cursor:grabbing}
       @media (prefers-reduced-motion:reduce){.hmb-image-assets *{scroll-behavior:auto!important;animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
@@ -7993,8 +8000,23 @@ function hmbWatchImageAssetCompactGeometry(container) {
     // No polling or state publication. Native input rows change outside the
     // widget's props/update path; observe their layout, not thumbnail churn.
     if (view.MutationObserver) {
+      // React Flow translates the whole node while dragging. Measuring that
+      // unchanged layout at fractional zoom can move the rounded height by 1px.
+      const shellStyleKey = () => (nodeRoot.style.cssText || "")
+        .replace(/(^|;)\s*transform:[^;]*;/, "$1").trim();
+      let previousStyle = shellStyleKey();
       watch.mutations = new view.MutationObserver((records) => {
-        if (records.some(({ target }) => !container.contains?.(target))) schedule();
+        let checkStyle = false, changed = false;
+        for (const { target, attributeName } of records) {
+          if (target === nodeRoot && attributeName === "style") checkStyle = true;
+          else if (!container.contains?.(target)) changed = true;
+        }
+        if (checkStyle) {
+          const next = shellStyleKey();
+          if (next !== previousStyle) changed = true;
+          previousStyle = next;
+        }
+        if (changed) schedule();
       });
       watch.mutations.observe(nodeRoot, {
         subtree: true, childList: true, attributes: true,
@@ -8498,6 +8520,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   let cgtTimer = null;
   let confirmingCgt = false;
   let hierarchyClosed = false;
+  let selectionCommitted = false;
   let cgtPage = 0;
   const savedCgtMember = prior.members?.find(row => row.origin === "cgt");
   let cgtEpisode = savedCgtMember ? hmbHierarchyParseName(savedCgtMember.source_name).episode || "" : "";
@@ -8569,8 +8592,8 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     delete container.__hmbHierarchyDispose;
     dialog.close?.(); dialog.remove();
     if (container.__hmbHierarchyDialog === dialog) delete container.__hmbHierarchyDialog;
-    container.querySelector?.(container.__hmbImageAssetCompact ? "[data-compact-shot-add]" : "[data-shot-add]")?.focus?.({ preventScroll: true });
-    if (typeof options.onClose === "function") queueMicrotask(options.onClose);
+    if (!basketBinding) container.querySelector?.(container.__hmbImageAssetCompact ? "[data-compact-shot-add]" : "[data-shot-add]")?.focus?.({ preventScroll: true });
+    if (typeof options.onClose === "function") queueMicrotask(() => options.onClose({ committed: selectionCommitted }));
   };
   const notice = message => { dialog.querySelector("[data-hier-message]").textContent = message || repairMessage; };
   const changed = action => {
@@ -8709,7 +8732,7 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
     cgtRequest = "";
     if (response.operation === "cgt_confirm") {
       confirmingCgt = false;
-      if (response.outcome === "committed") { close(); return true; }
+      if (response.outcome === "committed") { selectionCommitted = true; close(); return true; }
       const status = response.state?.status || "SOURCE_CHANGED";
       // A local edit conflict does not invalidate the authenticated catalog.
       if (!["TIMEOUT", "EDIT_LOCKED", "PICKER_READ_BUSY", "PROJECT_IN_USE", "PROJECT_UNAVAILABLE", "SHOT_STRUCTURE_CHANGED", "APPLY_FAILED"].includes(status)) {
@@ -8856,6 +8879,9 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
         const next = { ...draft, members: [...draft.members, row] };
         validateDraft(state, makeRequest(next));
         draft.members = next.members;
+        // Only a successful manual add consumes the typed name. CGT redraws
+        // may reset a used slot but must leave this independent input alone.
+        dialog.querySelector("[data-hier-manual-name]").value = "";
       });
     };
     dialog.querySelector("[data-hier-add]").addEventListener("click", add, events);
@@ -8991,9 +9017,16 @@ export function hmbOpenShotHierarchyDialog(container, state, focusedShotUuid, co
   disposePositioning = hmbInstallShotHierarchyDragging(dialog, doc);
   try {
     // The modal belongs to the viewport, outside the graph node's zoom and transform.
-    renderDraft(); notice(repairMessage); (doc.body || root).appendChild(dialog); dialog.showModal();
+    renderDraft(); notice(repairMessage); (doc.body || root).appendChild(dialog);
+    const title = dialog.querySelector("#hmb-hierarchy-title");
+    if (basketBinding) {
+      title.tabIndex = -1;
+      title.setAttribute("autofocus", "");
+      options.beforeOpen?.(container.__hmbHierarchyDispose);
+    }
+    dialog.showModal();
     globalThis.__hmbStylePopupHeader?.(dialog.querySelector("[data-hier-drag-handle]"), dialog);
-    dialog.querySelector(basketBinding ? "[data-hier-cancel]" : "[data-hier-manual-name]").focus({ preventScroll: true });
+    (basketBinding ? title : dialog.querySelector("[data-hier-manual-name]")).focus({ preventScroll: true });
     cgtState = { ...cgtState, status: "loading", tasks: [] };
     if (!sendCgt("cgt_catalog")) cgtState = { ...cgtState, status: "SDK_UNAVAILABLE", tasks: [] };
     renderCgt();
@@ -9617,7 +9650,7 @@ function installEvents(container, state, props, remount, listeners) {
     hmbFlushImageAssetSelectionCommit(container);
     state = container.__hmbImageAssetLatestState || state;
     if (hmbOpenShotHierarchyDialog(container, state, state.shot_routing.active_shot_uuid, commitHierarchyRequest, null,
-      { bindOnly: true, onClose: event.detail?.onClose })) event.preventDefault();
+      { bindOnly: true, beforeOpen: event.detail?.beforeOpen, onClose: event.detail?.onClose })) event.preventDefault();
   });
   container.querySelectorAll("[data-shot-delete]").forEach((button) => {
     const shotUuid = clean(button.getAttribute("data-shot-delete"));
@@ -9789,20 +9822,38 @@ function installEvents(container, state, props, remount, listeners) {
     }, { projectRoot: path });
   });
 
-  on(container.querySelector("[data-language-toggle]"), "click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    state = container.__hmbImageAssetLatestState || state;
-    state.language = imageAssetLanguage(state) === "ko" ? "en" : "ko";
-    state = emit(props, state, container);
-    remount(state);
-  });
   on(container.querySelector("[data-asset-view-toggle]"), "click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    state.asset_view_mode = state.asset_view_mode === "detail" ? "image" : "detail";
-    state = emit(props, state, container);
-    remount(state);
+    // Publish any earlier selection in its original view. Its host response
+    // may synchronously refresh the catalog, replace the owner or lock editing.
+    if (container.__hmbImageAssetSelectionCommitPending) {
+      const owner = container.__hmbImageAssetMountToken;
+      const previous = container.__hmbImageAssetLatestState || state;
+      const scope = hmbImageAssetRefreshScope(previous);
+      hmbFlushImageAssetSelectionCommit(container);
+      const current = container.__hmbImageAssetLatestState;
+      if (!current || owner !== container.__hmbImageAssetMountToken
+          || previous.project_uid !== current.project_uid || scope !== hmbImageAssetRefreshScope(current)) return;
+    }
+    state = container.__hmbImageAssetLatestState || state;
+    const button = container.querySelector("[data-asset-view-toggle]");
+    const root = button?.closest(".hmb-image-assets");
+    if (!root || button.disabled || container.__hmbNativeUiContract?.props?.disabled) return;
+    const detail = state.asset_view_mode !== "detail";
+    const label = imageAssetText(state, detail ? "image_only_view" : "details_view");
+    state.asset_view_mode = detail ? "detail" : "image";
+    root.dataset.assetView = state.asset_view_mode;
+    button.setAttribute("aria-pressed", String(detail));
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    delete container.__hmbImageAssetCanonicalSerialization;
+    // The same cards serve both layouts. A newer synchronous reply owns its
+    // layout and thumbnail schedule, so never remount the outbound snapshot.
+    emit(props, state, container, null, { suppressMatchingEcho: true });
+    if (container.__hmbImageAssetLatestState === state) {
+      hmbScheduleImageAssetThumbnailRequest(container, state, props, { includeWindow: true });
+    }
   });
   on(container.querySelector("[data-project-set]"), "click", (event) => {
     event.preventDefault();
@@ -10782,13 +10833,13 @@ function hmbNativeUiImplementation(container, props) {
     if(canonicalCandidate?.schema==="hmb-image-asset-library-state" && hmbImageAssetWidgetLease(canonicalCandidate)===container.__hmbImageAssetWidgetLease
       && !hmbImageAssetHeldAuthorityIsNewer(container, canonicalCandidate)){
       container.__hmbImageAssetAuthorityCandidate=nextProps.value;
-      let acknowledged=-1;
+      let acknowledged=-1, wire, workspace;
       for(const [token,pending] of container.__hmbImageAssetPendingPublications||[]){
-        const wire=typeof nextProps.value==="string"?nextProps.value:JSON.stringify(nextProps.value);
+        wire ??= typeof nextProps.value==="string"?nextProps.value:JSON.stringify(nextProps.value);
         if(wire!==pending.wire&&!canonicalCandidate.image_bash_workspace_edit?.operation_id&&hmbImageAssetWidgetLease(canonicalCandidate)===pending.lease
           &&imageAssetThumbnailRuntimeId(canonicalCandidate)===pending.runtime&&hmbNormalizeImageAssetRevision(canonicalCandidate.ui_edit_revision)>=pending.ui
           &&clean(canonicalCandidate.project_root).replaceAll("\\","/")===pending.projectRoot
-          &&(pending.workspace===null||imageAssetScopeKey(hmbNormalizeImageBashWorkspace(canonicalCandidate.image_bash_workspace))===pending.workspace))acknowledged=Math.max(acknowledged,pending.ui);
+          &&(pending.workspace===null||(workspace ??= imageAssetScopeKey(hmbNormalizeImageBashWorkspace(canonicalCandidate.image_bash_workspace)))===pending.workspace))acknowledged=Math.max(acknowledged,pending.ui);
       }
       for(const [token,pending] of container.__hmbImageAssetPendingPublications||[])if(pending.lease===hmbImageAssetWidgetLease(canonicalCandidate)&&pending.ui<=acknowledged){
         clearTimeout(pending.timer);container.__hmbImageAssetPendingPublications.delete(token);
@@ -11543,7 +11594,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };

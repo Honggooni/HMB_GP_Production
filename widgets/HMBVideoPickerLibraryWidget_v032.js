@@ -245,9 +245,9 @@ export function hmbPickerShotPaletteStyle(value) {
 function hmbApplyPickerShotPalette(root, value) {
   if (!root?.style?.setProperty) return;
   const palette = hmbPickerShotPalette(value);
-  root.setAttribute?.("data-shot-number", String(palette.number));
+  hmbPatchPickerAttribute(root, "data-shot-number", String(palette.number));
   Object.entries(hmbPickerShotCssVariables(palette.number)).forEach(([name, color]) => {
-    root.style.setProperty(name, color);
+    if (root.style.getPropertyValue?.(name) !== color) root.style.setProperty(name, color);
   });
 }
 
@@ -402,7 +402,6 @@ const TEXT = {
     quality: "Quality",
     high: "High",
     generate: "Generate Playblast",
-    language: "EN",
     reference: "REF",
     mesh: "MESH",
     outputOn: "Included in Playblast",
@@ -513,7 +512,6 @@ const TEXT = {
     clearVideo: "현재 비디오 슬롯 지우기",
     moveVideoUp: "현재 비디오를 위로 이동",
     moveVideoDown: "현재 비디오를 아래로 이동",
-    language: "한국어",
     assigned: "지정",
     visible: "표시",
     hidden: "숨김",
@@ -4397,8 +4395,8 @@ export function hmbPickerOutputLengthText(state) {
 function hmbPatchPickerOutputLength(container, state) {
   const label = container?.querySelector?.("#frame-info-total-label");
   const value = container?.querySelector?.("#frame-info-total");
-  if (label) label.textContent = state?.language === "en" ? "TOTAL" : "총 길이";
-  if (value) value.textContent = hmbPickerOutputLengthText(state);
+  hmbPatchPickerLabel(label, state?.language === "en" ? "TOTAL" : "총 길이");
+  if (value) hmbPatchPickerLabel(value, hmbPickerOutputLengthText(state));
 }
 
 export function hmbPickerToolOutputDirectory(state, kind) {
@@ -4754,14 +4752,17 @@ export function hmbInstallPickerToolsPanelResizer(container, options = {}) {
   const paint = (height) => {
     const panel = q("[data-picker-tools-panel]"), handle = q("[data-picker-tools-resize]");
     if (!panel || !handle) return;
-    panel.style?.setProperty?.("--hmb-picker-tools-height", `${height}px`);
-    handle.setAttribute?.("aria-valuenow", String(height));
-    handle.setAttribute?.("aria-valuemin", "160");
-    handle.setAttribute?.("aria-valuemax", String(hmbPickerToolsPanelHeight(900, available())));
+    if (panel.style?.getPropertyValue?.("--hmb-picker-tools-height") !== `${height}px`) {
+      panel.style?.setProperty?.("--hmb-picker-tools-height", `${height}px`);
+    }
+    hmbPatchPickerAttribute(handle, "aria-valuenow", String(height));
+    hmbPatchPickerAttribute(handle, "aria-valuemin", "160");
+    hmbPatchPickerAttribute(handle, "aria-valuemax", String(hmbPickerToolsPanelHeight(900, available())));
   };
   const close = (save = false) => {
     if (!drag) return;
     const previous = drag; drag = null;
+    container.removeEventListener?.("pointermove", move, true);
     previous.handle.classList?.remove?.("is-resizing");
     q(".viewport-panel")?.removeAttribute?.("data-picker-tool-resizing");
     try { previous.handle.releasePointerCapture?.(previous.pointerId); } catch (_error) {}
@@ -4775,9 +4776,10 @@ export function hmbInstallPickerToolsPanelResizer(container, options = {}) {
     if (!handle) return;
     const active = container.__hmbVideoPickerExpanded === true && hmbPickerToolsEntry(state).active_tool !== "preview";
     if (drag && (!active || drag.context !== context(state))) close(false);
-    handle.hidden = !active;
+    hmbPatchPickerProperty(handle, "hidden", !active);
     const label = state.language === "en" ? "Drag upward to expand tool settings" : "위로 드래그하여 도구 설정 영역 확대";
-    handle.setAttribute?.("aria-label", label); handle.setAttribute?.("title", label);
+    hmbPatchPickerAttribute(handle, "aria-label", label);
+    hmbPatchPickerAttribute(handle, "title", label);
     if (active && !drag) paint(hmbPickerToolsPanelHeight(hmbPickerToolsEntry(state).panel_height, available()));
     if (typeof ResizeObserver === "function" && panel && panel !== observed) {
       observer ||= new ResizeObserver(() => { if (!disposed && !drag) refresh(); });
@@ -4790,29 +4792,30 @@ export function hmbInstallPickerToolsPanelResizer(container, options = {}) {
   };
   listen(container, "pointerdown", (event) => {
     const handle = event.target?.closest?.("[data-picker-tools-resize]");
-    if (!handle?.hasAttribute?.("data-picker-tools-resize") || handle.hidden || (event.button !== undefined && event.button !== 0)) return;
-    event.preventDefault?.(); event.stopImmediatePropagation?.(); close(false);
+    if (drag || !handle || handle !== q("[data-picker-tools-resize]") || handle.hidden || (event.button !== undefined && event.button !== 0)) return;
+    event.preventDefault?.(); event.stopImmediatePropagation?.();
     const panel = q("[data-picker-tools-panel]"), bounds = panel?.getBoundingClientRect?.();
     const height = Number(panel?.offsetHeight || 0) || hmbPickerToolsEntry(current()).panel_height;
     const scale = bounds?.height > 0 ? bounds.height / height : 1;
     drag = { pointerId: event.pointerId, handle, y: Number(event.clientY), height, startHeight: height, available: available(), scale: scale > .05 ? scale : 1, context: context(current()) };
+    container.addEventListener?.("pointermove", move, true);
     handle.classList?.add?.("is-resizing"); q(".viewport-panel")?.setAttribute?.("data-picker-tool-resizing", "true");
     try { handle.setPointerCapture?.(event.pointerId); } catch (_error) {}
   });
-  listen(container, "pointermove", (event) => {
+  const move = (event) => {
     if (!drag || event.pointerId !== drag.pointerId) return;
     event.preventDefault?.(); event.stopImmediatePropagation?.();
     drag.height = hmbPickerToolsPanelHeight(drag.startHeight + (drag.y - Number(event.clientY)) / drag.scale, drag.available);
     // Only local layout changes while dragging. No state serialization, command,
     // fit traversal, or backend traffic until a single pointer-up commit.
     paint(drag.height);
-  });
+  };
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) listen(container, name, (event) => {
     if (!drag || event.pointerId !== drag.pointerId) return;
     event.preventDefault?.(); event.stopImmediatePropagation?.(); close(name === "pointerup");
   });
   listen(container, "keydown", (event) => {
-    if (!event.target?.hasAttribute?.("data-picker-tools-resize") || event.target.hidden) return;
+    if (!event.target?.hasAttribute?.("data-picker-tools-resize") || event.target !== q("[data-picker-tools-resize]") || event.target.hidden) return;
     if (!["ArrowUp", "ArrowDown", "Home"].includes(event.key)) return;
     event.preventDefault?.(); event.stopImmediatePropagation?.();
     const previous = Number(event.target.getAttribute?.("aria-valuenow")) || 330;
@@ -4867,15 +4870,15 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     if (!overlay) return;
     const override = hmbPickerToolsOverride(state, container);
     const enabled = container.__hmbVideoPickerExpanded === true && tools.active_tool === "crop" && override?.crop === true && !!media && !media.hidden;
-    overlay.hidden = !enabled || (!media.paused && !cropDrag);
+    hmbPatchPickerProperty(overlay, "hidden", !enabled || (!media.paused && !cropDrag));
     if (media?.style) {
-      media.style.transform = enabled && tools.crop.zoom !== 1 ? `scale(${tools.crop.zoom})` : "";
-      media.style.transformOrigin = "center center";
+      hmbPatchPickerProperty(media.style, "transform", enabled && tools.crop.zoom !== 1 ? `scale(${tools.crop.zoom})` : "");
+      hmbPatchPickerProperty(media.style, "transformOrigin", "center center");
     }
     if (!enabled) return;
     const g = geometry(), stage = q(".viewport-stage"), bounds = stage?.getBoundingClientRect?.(), box = q("[data-picker-crop-box]");
     const size = sourceDimensions(), rect = draft || hmbPickerCropRectangle(tools.crop, size.width, size.height);
-    if (!g || !bounds || !box || !rect) { overlay.hidden = true; return; }
+    if (!g || !bounds || !box || !rect) { hmbPatchPickerProperty(overlay, "hidden", true); return; }
     const canvasScaleX = bounds.width / (stage.clientWidth || bounds.width);
     const canvasScaleY = bounds.height / (stage.clientHeight || bounds.height);
     Object.assign(box.style, {
@@ -4883,11 +4886,11 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
       top: `${(g.top + rect.y * g.scale - bounds.top) / canvasScaleY}px`,
       width: `${rect.width * g.scale / canvasScaleX}px`, height: `${rect.height * g.scale / canvasScaleY}px`,
     });
-    box.setAttribute("data-size", `${rect.width} × ${rect.height} · ${rect.x}, ${rect.y}`);
+    hmbPatchPickerAttribute(box, "data-size", `${rect.width} × ${rect.height} · ${rect.x}, ${rect.y}`);
   };
-  const refresh = (state = current(), { mediaOnly = false } = {}) => {
-    hmbPatchPickerOutputLength(container, state);
+  const refresh = (state = current(), { mediaOnly = false, workspaceState, cardsState } = {}) => {
     if (disposed) return;
+    hmbPatchPickerOutputLength(container, state);
     if (mediaOnly) { paintCrop(); return; }
     panelResizer.refresh(state);
     const panel = q("[data-picker-tools-panel]"), t = hmbPickerToolsLabels(state), tools = hmbPickerToolsEntry(state);
@@ -4899,21 +4902,26 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     }
     const context = `${state.active_picker_shot_uuid}:${tools.active_tool}:${tools.crop.source_uid}`;
     const contextChanged = lastContext !== context;
-    if (lastContext && contextChanged) { cropDrag = null; queueDrag = null; releaseSourceDrag(); }
+    if (lastContext && contextChanged) { releaseToolPointer(); releaseSourceDrag(); }
     if (contextChanged && tools.active_tool === "crop") pause();
-    if (contextChanged) {
-      hmbPatchVideoPickerShotWorkspace(container, state, TEXT[state.language] || TEXT.ko);
-      hmbReconcileVideoPickerCards(container, state, TEXT[state.language] || TEXT.ko);
+    // These references are valid only for this synchronous refresh. A direct
+    // tool click or an incomplete prior patch must update its own surfaces.
+    if (contextChanged && workspaceState !== state) {
+      hmbPatchVideoPickerShotWorkspace(container, state, TEXT[state.language] || TEXT.ko,
+        options.workspaceLocked?.(state), options.mediaLocked?.(state));
     }
+    const cardsPatched = cardsState === state || (contextChanged &&
+      hmbReconcileVideoPickerCards(container, state, TEXT[state.language] || TEXT.ko, options.mediaLocked?.(state)));
     lastContext = context;
-    q(".viewport-panel")?.setAttribute?.("data-picker-tool-mode", tools.active_tool);
+    hmbPatchPickerAttribute(q(".viewport-panel"), "data-picker-tool-mode", tools.active_tool);
     for (const selector of ["#snapshot-prev", "#snapshot-next"]) {
       const button = q(selector);
-      if (button) button.hidden = tools.active_tool !== "preview";
+      hmbPatchPickerProperty(button, "hidden", tools.active_tool !== "preview");
     }
     for (const tab of container.querySelectorAll?.("[data-picker-tool-tab]") || []) {
       const key = tab.getAttribute("data-picker-tool-tab");
-      tab.textContent = t[key]; tab.setAttribute("aria-pressed", String(tools.active_tool === key));
+      hmbPatchPickerLabel(tab, t[key]);
+      hmbPatchPickerAttribute(tab, "aria-pressed", String(tools.active_tool === key));
     }
     const visibleSettings = tools.active_tool === "crop" ? { ...tools.crop, zoom: 1 } : { ...tools.concatenate };
     // Committing the path on blur must not replace the Run button underneath
@@ -4921,7 +4929,7 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     delete visibleSettings.output_path;
     const sourceShotOrder = tools.active_tool === "concatenate" ? state.picker_shots?.map((shot) => shot.workspace_uuid) : null;
     const key = JSON.stringify([state.active_picker_shot_uuid, state.language, tools.active_tool, visibleSettings, state.video_tools_default_output_directory, state.scene_path, state.scene_request_path, sourceShotOrder, hmbPickerToolsAssets(state).map((v) => [v.video_uid, v.label, hmbVideoAssetPath(v), v.thumbnail_url, v.tool_source_shot, v.tool_source_label])]);
-    panel.hidden = tools.active_tool === "preview";
+    hmbPatchPickerProperty(panel, "hidden", tools.active_tool === "preview");
     if (renderKey !== key) {
       const focused = panel.ownerDocument?.activeElement;
       const focusedField = focused?.getAttribute?.("data-picker-tool-field");
@@ -4954,7 +4962,7 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     const destinationLabel = panel.querySelector?.("[data-picker-tool-destination]");
     if (destinationLabel) {
       const destination = hmbPickerConcatenateResultShot(state);
-      destinationLabel.textContent = destination ? `${state.language === "en" ? "Add result to" : "결과 추가"}: ${destination.name}` : "";
+      hmbPatchPickerLabel(destinationLabel, destination ? `${state.language === "en" ? "Add result to" : "결과 추가"}: ${destination.name}` : "");
     }
     const status = state.video_tools_status || {}, owner = clean(status.picker_shot_uuid);
     const own = !owner || owner === state.active_picker_shot_uuid;
@@ -4962,36 +4970,50 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     const resultPath = own ? clean(state.video_tools_output || status.output?.output_path || status.output?.path) : "";
     const statusRoot = q("[data-picker-tools-status]");
     if (statusRoot) {
-      statusRoot.hidden = tools.active_tool === "preview" && !running && !resultPath && !localError && !status.error;
+      hmbPatchPickerProperty(statusRoot, "hidden", tools.active_tool === "preview" && !running && !resultPath && !localError && !status.error);
       const ownerShot = (state.picker_shots || []).find((shot) => shot.workspace_uuid === owner);
       const prefix = !own ? `${ownerShot?.name || "Shot"} · ` : "";
       const message = localError || status.error || `${prefix}${t[status.status] || t.idle}${running ? ` ${Math.round(Math.max(0, Math.min(1, Number(status.progress) || 0)) * 100)}%` : ""}`;
       const label = statusRoot.querySelector("[data-picker-tool-message]");
       if (label) {
         const failed = localError || status.error || status.status === "failed";
-        label.title = failed ? message : "";
-        label.textContent = failed && !/[가-힣]/.test(message)
-          ? "영상 편집에 실패했습니다. 원본 영상과 출력 위치를 확인하세요." : message;
+        hmbPatchPickerProperty(label, "title", failed ? message : "");
+        hmbPatchPickerLabel(label, failed && !/[가-힣]/.test(message)
+          ? "영상 편집에 실패했습니다. 원본 영상과 출력 위치를 확인하세요." : message);
       }
       const progress = statusRoot.querySelector("progress");
-      if (progress) { progress.hidden = !running; progress.value = Number(status.progress) || 0; }
+      hmbPatchPickerProperty(progress, "hidden", !running);
+      hmbPatchPickerProperty(progress, "value", Number(status.progress) || 0);
       const capturedResultShot = (state.picker_shots || []).find((shot) => shot.workspace_uuid === status.result_picker_shot_uuid);
       const addLabel = capturedResultShot ? (state.language === "en" ? `Add to ${capturedResultShot.name}` : `${capturedResultShot.name}에 추가`) : t.add;
       for (const [action, visible, text] of [["cancel", running, t.cancel], ["result", !!resultPath, t.result], ["add_result", !!resultPath, addLabel]]) {
         const button = statusRoot.querySelector(`[data-picker-tool-action="${action}"]`);
-        if (button) { button.hidden = !visible; button.textContent = text; button.disabled = action === "add_result" && running; button.title = action === "add_result" ? t.selectHint : text; }
+        hmbPatchPickerProperty(button, "hidden", !visible);
+        hmbPatchPickerLabel(button, text);
+        hmbPatchPickerProperty(button, "disabled", action === "add_result" && running);
+        hmbPatchPickerProperty(button, "title", action === "add_result" ? t.selectHint : text);
       }
     }
     for (const button of panel.querySelectorAll?.("[data-picker-tool-action='concatenate'],[data-picker-tool-action='crop']") || []) {
-      button.disabled = running || (button.getAttribute("data-picker-tool-action") === "crop" ? !tools.crop.input : tools.concatenate.inputs.length < 2);
+      hmbPatchPickerProperty(button, "disabled", running || (button.getAttribute("data-picker-tool-action") === "crop" ? !tools.crop.input : tools.concatenate.inputs.length < 2));
     }
-    for (const card of container.querySelectorAll?.(".video-asset-card[data-video-uid]") || []) {
-      const reorder = card.hasAttribute?.("data-selected-video-uid") && hmbSelectedVideoAssets(state).length > 1;
-      card.setAttribute?.("draggable", tools.active_tool !== "preview" || reorder ? "true" : "false");
+    // Reconciliation already set drag ownership with the live lock. Otherwise
+    // only preview reordering needs to inspect the selected catalog, once.
+    if (!cardsPatched) {
+      const toolDrag = tools.active_tool !== "preview";
+      let canReorder;
+      for (const card of container.querySelectorAll?.(".video-asset-card[data-video-uid]") || []) {
+        const selected = card.hasAttribute?.("data-selected-video-uid");
+        if (!toolDrag && selected && canReorder === undefined) {
+          canReorder = !options.mediaLocked?.(state) && !pickerShotStatus(state, hmbActivePickerWorkspace(state))
+            && hmbSelectedVideoAssets(state).length > 1;
+        }
+        hmbPatchPickerAttribute(card, "draggable", toolDrag || (selected && canReorder) ? "true" : "false");
+      }
     }
     const dropStage = q(".viewport-stage");
-    if (tools.active_tool === "crop") dropStage?.setAttribute?.("data-picker-tool-drop", "crop");
-    else dropStage?.removeAttribute?.("data-picker-tool-drop");
+    if (tools.active_tool === "crop") hmbPatchPickerAttribute(dropStage, "data-picker-tool-drop", "crop");
+    else if (dropStage?.hasAttribute?.("data-picker-tool-drop")) dropStage.removeAttribute?.("data-picker-tool-drop");
     paintCrop();
   };
   const publish = (next, patchMedia = false) => {
@@ -5237,12 +5259,34 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     const from = dragIndex; dragIndex = -1; publish(hmbMovePickerToolQueue(current(), from, Number(card.getAttribute("data-picker-tool-queue"))), true);
   }, true);
   listen(container, "dragend", () => { releaseSourceDrag(); dragIndex = -1; for (const card of container.querySelectorAll?.("[data-picker-tool-queue].is-dragging") || []) card.classList.remove("is-dragging"); for (const drop of container.querySelectorAll?.("[data-picker-tool-drop]") || []) drop.classList?.remove?.("is-source-drop-target"); }, true);
+  const releaseToolPointer = () => {
+    const drag = queueDrag || cropDrag;
+    if (!drag) return;
+    if (queueDrag) {
+      for (const card of container.querySelectorAll?.("[data-picker-tool-queue]") || []) card.classList.remove("is-dragging", "is-drop-target");
+    }
+    queueDrag = cropDrag = null;
+    container.removeEventListener?.("pointermove", moveToolPointer, true);
+    container.ownerDocument?.defaultView?.removeEventListener?.("blur", cancelToolPointer);
+    try { drag.handle.releasePointerCapture?.(drag.pointerId); } catch (_error) {}
+  };
+  const cancelToolPointer = () => {
+    const repaint = !!cropDrag;
+    releaseToolPointer();
+    if (repaint) paintCrop();
+  };
+  const captureToolPointer = (drag) => {
+    container.addEventListener?.("pointermove", moveToolPointer, true);
+    container.ownerDocument?.defaultView?.addEventListener?.("blur", cancelToolPointer);
+    try { drag.handle.setPointerCapture?.(drag.pointerId); } catch (_error) {}
+  };
   listen(container, "pointerdown", (event) => {
+    if (queueDrag || cropDrag) return;
     const queueThumb = event.target?.closest?.("[data-picker-tool-drag]");
     if (queueThumb && event.button === 0) {
       event.preventDefault?.(); event.stopImmediatePropagation?.();
-      queueDrag = { pointerId: event.pointerId, from: Number(queueThumb.getAttribute("data-picker-tool-drag")), to: -1, x: event.clientX, y: event.clientY, moved: false, shot: current().active_picker_shot_uuid };
-      queueThumb.setPointerCapture?.(event.pointerId);
+      queueDrag = { handle: queueThumb, pointerId: event.pointerId, from: Number(queueThumb.getAttribute("data-picker-tool-drag")), x: event.clientX, y: event.clientY, moved: false, shot: current().active_picker_shot_uuid };
+      captureToolPointer(queueDrag);
       return;
     }
     const overlay = event.target?.closest?.("[data-picker-crop-overlay]");
@@ -5250,15 +5294,19 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     const g = geometry();
     if (!g || event.clientX < g.left || event.clientY < g.top || event.clientX > g.left + g.width || event.clientY > g.top + g.height) return;
     event.preventDefault?.(); event.stopImmediatePropagation?.(); pause();
-    const state = current(); cropDrag = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, geometry: g, shot: state.active_picker_shot_uuid, source: hmbPickerToolsEntry(state).crop.source_uid };
-    overlay.setPointerCapture?.(event.pointerId);
+    const state = current(); cropDrag = { handle: overlay, pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, geometry: g, shot: state.active_picker_shot_uuid, source: hmbPickerToolsEntry(state).crop.source_uid };
+    captureToolPointer(cropDrag);
   }, true);
-  listen(container, "pointermove", (event) => {
+  const queueCardAt = (event) => {
+    // Pointer capture keeps delivering events here even over a different Picker.
+    const card = container.ownerDocument?.elementFromPoint?.(event.clientX, event.clientY)?.closest?.("[data-picker-tool-queue]");
+    return card && container.contains?.(card) !== false ? card : null;
+  };
+  const moveToolPointer = (event) => {
     if (queueDrag && event.pointerId === queueDrag.pointerId) {
       event.preventDefault?.(); event.stopPropagation?.();
       queueDrag.moved ||= Math.hypot(event.clientX - queueDrag.x, event.clientY - queueDrag.y) > 5;
-      const underPointer = container.ownerDocument?.elementFromPoint?.(event.clientX, event.clientY)?.closest?.("[data-picker-tool-queue]");
-      queueDrag.to = underPointer ? Number(underPointer.getAttribute("data-picker-tool-queue")) : -1;
+      const underPointer = queueCardAt(event);
       for (const card of container.querySelectorAll?.("[data-picker-tool-queue]") || []) {
         card.classList.toggle("is-dragging", queueDrag.moved && Number(card.getAttribute("data-picker-tool-queue")) === queueDrag.from);
         card.classList.toggle("is-drop-target", queueDrag.moved && card === underPointer);
@@ -5269,20 +5317,21 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     event.preventDefault?.(); event.stopPropagation?.();
     cropDrag.end = { x: event.clientX, y: event.clientY };
     paintCrop(hmbPickerCropDragRectangle(cropDrag.start, cropDrag.end, cropDrag.geometry));
-  }, true);
+  };
   const endCrop = (event, cancelled = false) => {
     if (queueDrag && event.pointerId === queueDrag.pointerId) {
-      const drag = queueDrag; queueDrag = null;
+      const drag = queueDrag;
       event.preventDefault?.(); event.stopPropagation?.();
-      q(`[data-picker-tool-drag="${drag.from}"]`)?.releasePointerCapture?.(event.pointerId);
-      for (const card of container.querySelectorAll?.("[data-picker-tool-queue]") || []) card.classList.remove("is-dragging", "is-drop-target");
-      if (!cancelled && drag.moved && drag.to >= 0 && drag.to !== drag.from && drag.shot === current().active_picker_shot_uuid) publish(hmbMovePickerToolQueue(current(), drag.from, drag.to), true);
+      const target = !cancelled && drag.moved ? queueCardAt(event) : null;
+      releaseToolPointer();
+      const to = target ? Number(target.getAttribute("data-picker-tool-queue")) : -1;
+      if (to >= 0 && to !== drag.from && drag.shot === current().active_picker_shot_uuid) publish(hmbMovePickerToolQueue(current(), drag.from, to), true);
       return;
     }
     if (!cropDrag || event.pointerId !== cropDrag.pointerId) return;
-    const drag = cropDrag; cropDrag = null;
+    const drag = cropDrag;
     event.preventDefault?.(); event.stopPropagation?.();
-    q("[data-picker-crop-overlay]")?.releasePointerCapture?.(event.pointerId);
+    releaseToolPointer();
     if (cancelled || !drag.end || drag.shot !== current().active_picker_shot_uuid || drag.source !== hmbPickerToolsEntry(current()).crop.source_uid || Math.hypot(drag.end.x - drag.start.x, drag.end.y - drag.start.y) < 3) { paintCrop(); return; }
     const rect = hmbPickerCropDragRectangle(drag.start, drag.end, drag.geometry);
     update((tools) => {
@@ -5292,6 +5341,9 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
   };
   listen(container, "pointerup", (event) => endCrop(event), true);
   listen(container, "pointercancel", (event) => endCrop(event, true), true);
+  listen(container, "lostpointercapture", (event) => {
+    if (event.target === (queueDrag || cropDrag)?.handle) endCrop(event, true);
+  }, true);
   for (const event of ["loadedmetadata", "pause", "play"]) listen(container, event, (e) => {
     if (e.target?.id !== "picker-video") return;
     const tools = hmbPickerToolsEntry(current());
@@ -5304,7 +5356,7 @@ export function hmbInstallPickerVideoTools(container, options = {}) {
     }
     paintCrop();
   }, true);
-  const controller = { refresh, cleanup() { disposed = true; panelResizer.cleanup(); cropDrag = null; queueDrag = null; releaseSourceDrag(); listeners.forEach((remove) => remove()); resizeObserver?.disconnect?.(); const media = q("#picker-video"); if (media?.style) media.style.transform = ""; if (container.__hmbPickerToolsController === controller) delete container.__hmbPickerToolsController; clearOverride(); } };
+  const controller = { refresh, cleanup() { disposed = true; panelResizer.cleanup(); releaseToolPointer(); releaseSourceDrag(); listeners.forEach((remove) => remove()); resizeObserver?.disconnect?.(); const media = q("#picker-video"); if (media?.style) media.style.transform = ""; if (container.__hmbPickerToolsController === controller) delete container.__hmbPickerToolsController; clearOverride(); } };
   container.__hmbPickerToolsController = controller;
   refresh();
   return controller;
@@ -5555,7 +5607,7 @@ function normalize(value) {
   state.native_source_version = clean(state.native_source_version);
   state.native_metadata = state.native_metadata && typeof state.native_metadata === "object" ? { ...state.native_metadata } : {};
   state.outliner_search = clean(state.outliner_search);
-  state.language = clean(state.language).toLowerCase() === "en" ? "en" : "ko";
+  state.language = "ko";
   state.outliner_nodes = Array.isArray(state.outliner_nodes) ? state.outliner_nodes.filter((item) => item && typeof item === "object") : [];
   state.outliner_expanded = Array.isArray(state.outliner_expanded) ? state.outliner_expanded.map(clean).filter(Boolean) : [];
   state.cameras = Array.isArray(state.cameras) ? state.cameras.filter((item) => item && typeof item === "object") : [];
@@ -7589,6 +7641,10 @@ function hmbPatchPickerAttribute(element, name, value) {
   if (element && element.getAttribute?.(name) !== value) element.setAttribute?.(name, value);
 }
 
+function hmbPatchPickerProperty(element, name, value) {
+  if (element && element[name] !== value) element[name] = value;
+}
+
 export function hmbSyncVideoPickerPlayButtonState(
   container,
   activeUid = "",
@@ -8477,7 +8533,7 @@ export function hmbInstallVideoPickerNativeHeader(container) {
   };
   container.addEventListener?.("hmb-color-lut-header-state", onState);
   const api = {
-    sync() {
+    sync(publish = true) {
       if (disposed) return;
       const root = container.querySelector?.(".hmbvp");
       if (!root) return;
@@ -8490,7 +8546,7 @@ export function hmbInstallVideoPickerNativeHeader(container) {
       if (!container.hasAttribute?.("data-hmb-color-lut-widget")) container.setAttribute?.("data-hmb-color-lut-widget", "");
       if (container.getAttribute?.("data-hmb-native-node-type") !== "HMBVideoPickerLibrary") container.setAttribute?.("data-hmb-native-node-type", "HMBVideoPickerLibrary");
       apply();
-      if (announcedRoot !== root) { announcedRoot = root; announce("ready"); }
+      if (publish && announcedRoot !== root) { announcedRoot = root; announce("ready"); }
     },
     cleanup() {
       if (disposed) return;
@@ -8506,13 +8562,13 @@ export function hmbInstallVideoPickerNativeHeader(container) {
   return api;
 }
 
-export function hmbAdoptVideoPickerFixedTop(container) {
+export function hmbAdoptVideoPickerFixedTop(container, publish = true) {
   if (!container) return null;
   const retained = container.__hmbVideoPickerFixedTop || null;
   const incoming = container.querySelector?.(".top[data-picker-toggle-surface='header']") || null;
   if (!retained && incoming) {
     container.__hmbVideoPickerFixedTop = incoming;
-    hmbInstallVideoPickerNativeHeader(container)?.sync();
+    hmbInstallVideoPickerNativeHeader(container)?.sync(publish);
     return incoming;
   }
   if (!retained) return null;
@@ -8521,7 +8577,7 @@ export function hmbAdoptVideoPickerFixedTop(container) {
     const picker = container.querySelector?.(".hmbvp") || null;
     if (picker) picker.insertBefore?.(retained, picker.firstChild || null);
   }
-  hmbInstallVideoPickerNativeHeader(container)?.sync();
+  hmbInstallVideoPickerNativeHeader(container)?.sync(publish);
   return retained;
 }
 
@@ -10370,11 +10426,11 @@ export function hmbVideoPickerCompactStructureKey(value) {
   });
 }
 
-export function hmbReconcileVideoPickerCards(container, stateValue, tr = TEXT.en, locked = false) {
+export function hmbReconcileVideoPickerCards(container, stateValue, tr = TEXT.ko, locked = false, normalized = null) {
   const grid = container?.querySelector?.(".video-asset-grid");
   const ownerDocument = grid?.ownerDocument || (typeof document !== "undefined" ? document : null);
   if (!grid || !ownerDocument?.createElement) return false;
-  const authoredState = normalize(stateValue);
+  const authoredState = normalized === HMB_PICKER_NORMALIZED_PREVIEW ? stateValue : normalize(stateValue);
   const state = hmbPickerToolsSourceDisplayState(container, authoredState);
   const selected = hmbSelectedVideoAssets(state);
   const orderByUid = new Map(selected.map((item, index) => [clean(item.video_uid), index + 1]));
@@ -11332,8 +11388,9 @@ export function hmbPatchVideoPickerShotWorkspace(
   tr = TEXT.ko,
   locked = false,
   loadLocked = undefined,
+  normalized = null,
 ) {
-  const state = normalize(stateValue);
+  const state = normalized === HMB_PICKER_NORMALIZED_PREVIEW ? stateValue : normalize(stateValue);
   const reading = hmbPickerShotReadBusy(state, container);
   const sourceState = hmbPickerToolsSourceDisplayState(container, state);
   const resolvedLoadLocked = loadLocked == null
@@ -11840,8 +11897,8 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
   let empty = stage.querySelector?.(".viewport-empty");
   if (descriptor.kind === "video") {
     delete container.__hmbPendingPickerSnapshotImage;
-    if (snapshot) snapshot.hidden = true;
-    if (empty) empty.hidden = true;
+    hmbPatchPickerProperty(snapshot, "hidden", true);
+    hmbPatchPickerProperty(empty, "hidden", true);
     if (!video) {
       video = ownerDocument.createElement("video");
       video.id = "picker-video";
@@ -11851,7 +11908,7 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
       video.setAttribute?.("preload", "metadata");
       stage.insertBefore?.(video, status || stage.firstChild || null);
     }
-    video.hidden = false;
+    hmbPatchPickerProperty(video, "hidden", false);
     hmbPatchPickerAttribute(video, "data-video-uid", descriptor.videoUid);
     const sourceChanged = clean(video.getAttribute?.("src")) !== descriptor.url;
     const sourceSwapWillPause = sourceChanged && !video.paused && !video.ended;
@@ -11906,8 +11963,8 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
     delete container.__hmbPendingPickerSnapshotImage;
     hmbCancelVideoPickerPlaybackIntent(container, video);
     hmbPauseVideoPickerWithDebt(video);
-    if (video) video.hidden = true;
-    if (snapshot) snapshot.hidden = true;
+    hmbPatchPickerProperty(video, "hidden", true);
+    hmbPatchPickerProperty(snapshot, "hidden", true);
     if (!empty) {
       empty = ownerDocument.createElement("div");
       empty.className = "viewport-empty";
@@ -11917,11 +11974,11 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
       empty.appendChild?.(body);
       stage.insertBefore?.(empty, status || stage.firstChild || null);
     }
-    empty.hidden = false;
+    hmbPatchPickerProperty(empty, "hidden", false);
     const title = empty.querySelector?.("b");
     const body = empty.querySelector?.("span");
-    if (title) title.textContent = descriptor.tool ? (stateValue?.language === "en" ? "No tool input" : "입력 영상 없음") : tr.noPreviewTitle;
-    if (body) body.textContent = descriptor.tool ? (stateValue?.language === "en" ? "Drag one video card from the right into this tool." : "오른쪽의 영상 카드를 한 개씩 이 도구에 드래그하세요.") : tr.noPreviewBody;
+    hmbPatchPickerLabel(title, descriptor.tool ? (stateValue?.language === "en" ? "No tool input" : "입력 영상 없음") : tr.noPreviewTitle);
+    hmbPatchPickerLabel(body, descriptor.tool ? (stateValue?.language === "en" ? "Drag one video card from the right into this tool." : "오른쪽의 영상 카드를 한 개씩 이 도구에 드래그하세요.") : tr.noPreviewBody);
   }
   const isPlaying = descriptor.kind === "video"
     && !!video
@@ -11940,7 +11997,7 @@ export function hmbPatchVideoPickerPreviewDom(container, stateValue, tr = TEXT.e
     button.closest?.(".video-asset-thumb")?.classList?.toggle?.("is-playing", active);
   }
   const viewportLabel = container.querySelector?.(".viewport-title small");
-  if (viewportLabel) viewportLabel.textContent = `(${descriptor.kind === "snapshot" ? hmbSnapshotViewportLabel(hmbSnapshotHistory(stateValue).find((item) => clean(item.snapshot_uid) === descriptor.uid), tr) : (tr.preview || "Video")})`;
+  if (viewportLabel) hmbPatchPickerLabel(viewportLabel, `(${descriptor.kind === "snapshot" ? hmbSnapshotViewportLabel(hmbSnapshotHistory(stateValue).find((item) => clean(item.snapshot_uid) === descriptor.uid), tr) : (tr.preview || "Video")})`);
   container.__hmbPickerToolsController?.refresh?.(stateValue, { mediaOnly: true });
   return descriptor.kind === "video" ? video : descriptor.kind === "snapshot" ? snapshot : empty;
 }
@@ -12026,6 +12083,16 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     frameContext.start,
     frameContext.end,
   ));
+  // Chromium can truncate a frame boundary to the preceding microsecond.
+  // Nudge only frame-derived seeks, never zero or a stored playback cursor.
+  const frameSeekTime = (media, { start, fps }, frame) => {
+    const time = Math.max(0, (frame - start) / fps);
+    if (time === 0) return 0;
+    const duration = Number(media.duration);
+    const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+    const target = Math.min(time, limit);
+    return target + Math.min(0.0001, 0.1 / fps, (limit - target) / 2);
+  };
   // Keep the existing text nodes so playback ticks do not trigger the
   // editor's subtree observers and restyle every panel on the canvas.
   const setFrameReadout = (element, text) => {
@@ -12158,7 +12225,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       const frameContext = context();
       const frame = requestedFrame(frameContext);
       hmbBindPickerPlaybackPosition(container, media, liveState, preview.videoUid, preview.url,
-        (frame - frameContext.start) / frameContext.fps);
+        frameSeekTime(media, frameContext, frame));
       updateFrameUi();
       updatePlayUi();
     });
@@ -12303,7 +12370,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
       // An authored Shot frame belongs to its selected preview. A new card
       // within the same Shot starts at zero until it has a cursor of its own.
       const initialTime = previewIdentityChanged && !shotChanged
-        ? 0 : (requestedFrame(frameContext) - frameContext.start) / frameContext.fps;
+        ? 0 : frameSeekTime(media, frameContext, requestedFrame(frameContext));
       const retainedTime = !previewIdentityChanged && media.readyState >= 1 && media.currentTime > 0
         && !media.__hmbPickerPlaybackCursor
         ? media.currentTime : initialTime;
@@ -12314,25 +12381,25 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     const frameInput = container.querySelector?.("#video-frame-number");
     for (const control of [seek, frameInput]) {
       if (!control) continue;
-      control.min = String(frameContext.start);
-      control.max = String(frameContext.end);
-      control.disabled = !usableVideo || !frameContext.hasRange;
-      control.setAttribute?.("aria-disabled", control.disabled ? "true" : "false");
+      hmbPatchPickerProperty(control, "min", String(frameContext.start));
+      hmbPatchPickerProperty(control, "max", String(frameContext.end));
+      hmbPatchPickerProperty(control, "disabled", !usableVideo || !frameContext.hasRange);
+      hmbPatchPickerAttribute(control, "aria-disabled", control.disabled ? "true" : "false");
     }
     const playToggle = container.querySelector?.("#video-play-toggle");
     if (playToggle) {
-      playToggle.disabled = !usableVideo;
-      playToggle.setAttribute?.("aria-disabled", playToggle.disabled ? "true" : "false");
+      hmbPatchPickerProperty(playToggle, "disabled", !usableVideo);
+      hmbPatchPickerAttribute(playToggle, "aria-disabled", playToggle.disabled ? "true" : "false");
     }
     const snapshotCount = hmbSnapshotHistory(frameContext.state).length;
     for (const selector of ["#snapshot-prev", "#snapshot-next"]) {
       const button = container.querySelector?.(selector);
-      if (button) button.disabled = snapshotCount < 1;
+      hmbPatchPickerProperty(button, "disabled", snapshotCount < 1);
     }
     const fpsInfo = container.querySelector?.("#frame-info-fps");
-    if (fpsInfo) fpsInfo.textContent = Number.isInteger(frameContext.fps)
+    if (fpsInfo) hmbPatchPickerLabel(fpsInfo, Number.isInteger(frameContext.fps)
       ? String(frameContext.fps)
-      : frameContext.fps.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
+      : frameContext.fps.toFixed(3).replace(/0+$/, "").replace(/\.$/, ""));
     hmbPatchPickerOutputLength(container, frameContext.state);
     if (usableVideo && clean(media.getAttribute?.("src") || media.src) === nextDescriptor.url) {
       const time = media.__hmbPickerPlaybackCursor?.pending ?? media.currentTime ?? 0;
@@ -12350,7 +12417,7 @@ export function hmbCreateVideoPickerMediaController(container, options = {}) {
     stopFrameClock();
     const frame = Math.round(clamp(Number(requested), frameContext.start, frameContext.end));
     container.__hmbViewportFrame = frame;
-    const time = Math.max(0, (frame - frameContext.start) / frameContext.fps);
+    const time = frameSeekTime(media, frameContext, frame);
     const cursor = media.__hmbPickerPlaybackCursor;
     if (cursor?.pending != null) cursor.pending = time;
     media.currentTime = time;
@@ -12494,7 +12561,7 @@ export function hmbInstallPickerInteractionIsolation(container, cleanupList) {
   container.querySelectorAll(interactionSelector).forEach((element) => {
     if (!element.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]")) element.classList?.add("nodrag", "nopan");
   });
-  hmbInstallVideoPickerNativeHeader(container)?.sync();
+  hmbInstallVideoPickerNativeHeader(container)?.sync(false);
   const stopDelegatedInteraction = (event) => {
     if (event.button === 1) return;
     if (event?.target?.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]")) return;
@@ -14223,6 +14290,7 @@ function hmbNativeUiImplementation(container, props) {
       .hmbvp>.app-header.top[data-picker-toggle-surface="header"][data-picker-view-transition-pending="true"]{cursor:progress!important}
       .hmbvp .picker-shot-tabs[data-picker-shot-layout="expanded"]>.picker-shot-tab.active{border-color:color-mix(in srgb,var(--local-shot-accent) 48%,#263449)!important;box-shadow:none!important}.hmbvp .picker-shot-tabs[data-picker-shot-layout="expanded"] .picker-shot-activate[aria-pressed="true"]{outline:2px solid var(--local-shot-accent)!important;outline-offset:-3px;border-radius:6px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--local-shot-accent) 38%,transparent)!important}
       .hmbvp.hmbvp-compact .compact-shot-row.active{border-color:rgba(var(--shot-rgb),.38)!important;box-shadow:none!important}.hmbvp.hmbvp-compact .compact-shot-row.active .compact-shot-head>.picker-shot-number{outline:2px solid var(--shot-accent)!important;outline-offset:2px;border-radius:4px;box-shadow:none!important}
+    .hmbvp :is(button,select,input[type=range]):enabled:active:not([aria-disabled=true]){outline:2px solid var(--shot-accent,#8bbaff);outline-offset:-2px;transition:none!important}
     .hmbvp [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}
     .hmbvp [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
     </style>`;
@@ -14231,7 +14299,6 @@ function hmbNativeUiImplementation(container, props) {
         <div class="header-actions" data-no-picker-toggle>
           <span class="picker-active-shot-controls" data-picker-active-shot-controls="${escapeHtml(fixedTopActiveShot?.workspace_uuid || "")}"><b data-picker-shot-name>${escapeHtml(fixedTopActiveShot?.name || "Shot 1")}</b><button type="button" class="picker-shot-rename" data-picker-shot-rename="${escapeHtml(fixedTopActiveShot?.workspace_uuid || "")}" aria-label="Rename ${escapeHtml(fixedTopActiveShot?.name || "Shot 1")}" ${initialLocked ? "disabled" : ""}>✎</button></span>
           ${sharedImportInputMarkup}
-          <button type="button" class="language-button" id="language-toggle">${escapeHtml(tr.language)}</button>
         </div>
       </header>`;
   // Use the Shot row as the size container so a horizontal scrollbar cannot
@@ -14272,21 +14339,21 @@ function hmbNativeUiImplementation(container, props) {
       .hmbvp{--safe-x:16px;position:relative;width:100%;height:100%;min-width:0;min-height:960px;max-width:none;max-height:none;padding-left:var(--safe-x);padding-right:var(--safe-x);display:flex;flex-direction:column;flex:1 1 auto;background:#101820;color:#dbe4ec;border:1px solid rgba(148,163,184,.2);border-radius:11px;box-shadow:0 0 34px rgba(14,165,233,.12);overflow:hidden;resize:none;container-type:inline-size;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
       .hmbvp *{box-sizing:border-box;min-width:0}.hmbvp button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp select:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp input:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp textarea:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){font:inherit;pointer-events:auto}.hmbvp button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){color:inherit}.hmbvp .nodrag{touch-action:auto}.app-header{position:relative;z-index:30}.header-actions{position:relative;z-index:31}
       .setting-select{width:100%;height:27px;padding:0 8px;border:1px solid #2c3b46;border-radius:2px;background:#202d36;color:#d7dfe4;cursor:pointer;outline:0}.setting-select:disabled{opacity:.5;cursor:not-allowed}
-      .hmbvp button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp input:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp select:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){transition:border-color 80ms ease,color 80ms ease}
+      .hmbvp button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp input:not([data-hmb-native-identity] *,[data-hmb-native-actions] *),.hmbvp select:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){transition:border-color 50ms,color 50ms}
       .hmbvp .side-section,.hmbvp .viewport-panel{transition-property:background-color,border-color,opacity;transition-duration:140ms;transition-timing-function:ease}.viewport-panel.is-switching .viewport-stage{opacity:.78}.viewport-panel.is-switching .viewport-title small:after{content:" …"}
       .preview-load-status{position:absolute;z-index:8;left:12px;right:12px;bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid rgba(251,113,133,.72);border-radius:7px;background:rgba(64,14,26,.94);color:#ffe4e8;font-size:10px;line-height:1.35;box-shadow:0 8px 22px rgba(0,0,0,.36)}.preview-load-status[hidden]{display:none}.preview-load-status span{flex:1}.preview-load-status button{height:27px;flex:0 0 auto;padding:0 10px;border:1px solid rgba(255,255,255,.3);border-radius:5px;background:#71283a;color:#fff;cursor:pointer;font-weight:800}
       @media (prefers-reduced-motion:reduce){.hmbvp *{animation:none!important;transition:none!important}}
       .generate-playblast-toolbar{position:relative;z-index:22;min-height:42px;flex:0 0 42px;display:flex;align-items:center;padding:6px 10px;border-bottom:1px solid #2a353e;background:#151f27}.generate-playblast-toolbar .generate-button{height:29px;min-height:29px;line-height:27px}
       .snapshot-toolbar{position:relative;z-index:23;min-height:42px;display:grid;grid-template-columns:3fr 3fr minmax(112px,2fr);align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid #2a353e;background:#151f27}.snapshot-toolbar>button,.video-controls button{height:29px;padding:0 11px;border:1px solid #344550;border-radius:3px;background:#1a2833;color:#e4ebef;cursor:pointer}.snapshot-toolbar>button{min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:27px}.snapshot-toolbar #create-snapshot{width:auto;min-width:0;background:#1c3c62;border-color:#2c5b8d}.snapshot-toolbar #delete-snapshot{width:auto;min-width:0;background:#4d2328;border-color:#774047}.snapshot-toolbar .output-camera-inline{width:100%;height:29px;min-width:0;min-height:29px;margin-left:0;display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center}.snapshot-toolbar .output-camera-label{white-space:nowrap;line-height:29px}.snapshot-toolbar .picker-camera-control{width:100%;height:29px;min-width:0;min-height:29px}.snapshot-toolbar .camera-fixed,.snapshot-toolbar .camera-dropdown{width:100%;height:29px;min-width:0;min-height:29px;max-height:29px;align-self:center}.snapshot-toolbar>button:disabled,.video-controls button:disabled{opacity:.4;cursor:not-allowed}.preview-video{display:block;width:100%;height:100%;object-fit:contain;background:#10161b}.video-seekbar{height:28px;flex:0 0 28px;display:flex;align-items:center;padding:4px 12px;background:#111a21;border-top:1px solid #2b363e}.video-seekbar input{width:100%;height:18px;margin:0;accent-color:#4c8fd7;cursor:pointer}.video-seekbar input:disabled{opacity:.35;cursor:not-allowed}.video-controls{height:44px;flex:0 0 44px;display:flex;align-items:center;justify-content:center;gap:6px;padding:6px 10px;background:#111a21}.video-controls .transport-button{width:38px;padding:0;font-weight:800}.frame-number-label{display:flex;align-items:center;gap:6px;margin-left:0;color:#cbd5dc;font-size:10px}.frame-number-label input{width:92px;height:29px;padding:0 7px;border:1px solid #344550;border-radius:3px;background:#0d151c;color:#fff;font-variant-numeric:tabular-nums}
       .app-header{height:68px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 16px;background:linear-gradient(180deg,#121c25,#101820);border-bottom:1px solid #26313a}
-      .brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto;font-size:19px;font-weight:700;color:#f3f6f8;white-space:nowrap;overflow:hidden}.brand>span:last-child{overflow:hidden;text-overflow:ellipsis}.brand-mark{width:30px;height:30px;flex:0 0 30px;border:2px solid #dfe7ed;transform:rotate(30deg);display:grid;place-items:center}.brand-mark:after{content:"H";transform:rotate(-30deg);font-size:13px}.header-actions{display:flex;align-items:center;justify-content:flex-end;flex:0 0 auto;gap:7px}.header-actions button,.header-actions select{height:30px;border:1px solid #33414d;background:#18232d;border-radius:3px;padding:0 10px;cursor:pointer;color:inherit}.shot-selector-wrap{display:flex;align-items:center;gap:6px}.shot-selector-label{font-size:10px;font-weight:800;letter-spacing:.12em;color:#8296a7}.shot-selector{min-width:150px;max-width:260px}.shot-selector-conflict{color:#fda4af;font-size:10px;font-weight:700}.header-actions .read-button{background:#1c3c62;border-color:#2c5b8d}.header-actions .stop-button{background:#4d2328;border-color:#774047}.header-actions .language-button{min-width:58px}.header-actions button:disabled,.header-actions select:disabled{opacity:.4;cursor:not-allowed}
+      .brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto;font-size:19px;font-weight:700;color:#f3f6f8;white-space:nowrap;overflow:hidden}.brand>span:last-child{overflow:hidden;text-overflow:ellipsis}.brand-mark{width:30px;height:30px;flex:0 0 30px;border:2px solid #dfe7ed;transform:rotate(30deg);display:grid;place-items:center}.brand-mark:after{content:"H";transform:rotate(-30deg);font-size:13px}.header-actions{display:flex;align-items:center;justify-content:flex-end;flex:0 0 auto;gap:7px}.header-actions button,.header-actions select{height:30px;border:1px solid #33414d;background:#18232d;border-radius:3px;padding:0 10px;cursor:pointer;color:inherit}.shot-selector-wrap{display:flex;align-items:center;gap:6px}.shot-selector-label{font-size:10px;font-weight:800;letter-spacing:.12em;color:#8296a7}.shot-selector{min-width:150px;max-width:260px}.shot-selector-conflict{color:#fda4af;font-size:10px;font-weight:700}.header-actions .read-button{background:#1c3c62;border-color:#2c5b8d}.header-actions .stop-button{background:#4d2328;border-color:#774047}.header-actions button:disabled,.header-actions select:disabled{opacity:.4;cursor:not-allowed}
       .scene-load-bar{height:36px;flex:0 0 36px;display:grid;grid-template-columns:auto minmax(120px,1fr) auto auto max-content max-content max-content max-content;align-items:center;gap:6px;padding:3px 10px;background:#111a22;border-bottom:1px solid #293640}.scene-load-label{font-size:10px;font-weight:800;color:#aebbc4}.scene-path-input{height:25px;min-width:0;padding:0 9px;border:1px solid #33424e;border-radius:3px;background:#0d151c;color:#e2e8ed}.scene-path-input:focus{outline:0;border-color:#5797d1}.scene-load-bar button{height:25px;padding:0 10px;border:1px solid #3b4b57;border-radius:3px;background:#1a2833;color:#e1e8ed;cursor:pointer}.scene-load-bar .load-scene-button{background:#285b91;border-color:#346ba4;font-weight:800}.scene-load-bar button:disabled,.scene-path-input:disabled{opacity:.4;cursor:not-allowed}
       .main-grid{display:grid;grid-template-columns:minmax(230px,24%) minmax(420px,1fr) minmax(285px,26%);align-items:stretch;gap:8px;padding:8px;flex:1;min-height:0;overflow:auto;background:#0e161d}
       .center-stack{min-width:0;min-height:0;display:flex;flex-direction:column;gap:8px;overflow:hidden}.center-stack>.viewport-panel{height:auto;min-height:${HMB_PICKER_VIEWPORT_PANEL_MIN_HEIGHT}px;flex:1 1 0}.center-stack>.picker-bottom-row{height:${HMB_RIGHT_SECTION_DEFAULT_HEIGHTS.log}px;flex:0 0 ${HMB_RIGHT_SECTION_DEFAULT_HEIGHTS.log}px;min-height:${HMB_RIGHT_SECTION_DEFAULT_HEIGHTS.log}px;max-height:${HMB_RIGHT_SECTION_DEFAULT_HEIGHTS.log}px}
       .panel{min-width:0;min-height:0;background:#151f27;border:1px solid #2c3740;border-radius:10px;display:flex;flex-direction:column;overflow:hidden}.panel-title{height:34px;display:flex;align-items:center;padding:0 10px;border-bottom:1px solid #2b3740;background:#18232b;font-weight:700;color:#edf2f5}.panel-title.viewport-title{justify-content:center;text-align:center}.panel-title small{margin-left:5px;color:#aeb9c1;font-weight:500}.panel-title .grow{flex:1}
       .outliner-palette{padding:8px;border-bottom:1px solid #29343d;background:#111a21}.outliner-toolbar{display:flex;gap:6px;padding:8px;border-bottom:1px solid #29343d}.search-input{width:100%;height:29px;background:#101820;border:1px solid #2b3944;color:#dce5eb;padding:0 9px;border-radius:3px}.column-head{height:28px;display:flex;align-items:center;padding:0 8px;border-bottom:1px solid #2b353d;color:#b7c1c9;font-size:11px}.outliner-scroll{flex:1;min-height:0;overflow:auto;padding:3px}.outliner-list{display:flex;flex-direction:column}.outliner-virtual-spacer{width:1px;pointer-events:none}.outliner-row{display:flex;align-items:center;height:29px;min-height:29px;box-sizing:border-box;padding-right:5px;color:#d2d9df;border-radius:2px;cursor:pointer}.outliner-row:hover{background:#1c2a35}.outliner-row.selected{background:#25517e}.outliner-row.output-off{opacity:.48}.tree-toggle{width:19px;height:25px;border:0;background:transparent;padding:0;color:#a8b4bd;cursor:pointer}.tree-toggle.leaf{cursor:default}.eye-toggle{width:25px;height:25px;display:grid;place-items:center;border:0;background:transparent;padding:4px;cursor:pointer}.eye-toggle svg{width:17px;height:17px;fill:none;stroke:#68d26d;stroke-width:1.8}.eye-toggle.on svg circle{fill:#68d26d;stroke:none}.eye-toggle.off svg{stroke:#dd5c60}.node-icon{font-size:9px;color:#bcc6ce;margin-right:5px}.group-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ref-tag{font-size:9px;border:1px solid #5c6b76;border-radius:3px;padding:1px 4px;margin-right:5px;color:#adb8c0}.assigned-chip{width:14px;height:14px;border:1px solid rgba(255,255,255,.4);border-radius:2px;margin-right:6px}
       .viewport-panel{background:#131c23}.output-scope-inline{position:relative;z-index:20;min-height:38px;display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:4px 10px;border-bottom:1px solid #2a353e;background:#151f27;white-space:nowrap;overflow:visible}.output-scope-title{font-size:10px;font-weight:800;color:#d7dfe5;flex:0 0 auto;text-align:center}.output-scope-options{display:flex;align-items:center;justify-content:flex-start;gap:14px;min-width:max-content}.output-scope-option{display:flex;align-items:center;gap:5px;font-size:10px;color:#d7dfe5;cursor:pointer}.output-scope-option input{margin:0;accent-color:#4c8fd7}.output-scope-option span{white-space:nowrap}.output-camera-inline{display:flex;align-items:center;gap:7px;margin-left:auto;flex:0 0 auto}.output-camera-label{font-size:10px;font-weight:800;color:#d7dfe5}.camera-fixed,.camera-dropdown{position:relative;min-width:200px}.camera-fixed{height:28px;display:flex;align-items:center;gap:7px;padding:0 9px;background:#111a21;border:1px solid #33414c;border-radius:3px}.camera-fixed b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.camera-fixed em{font-size:9px;color:#79aee4;font-style:normal}.camera-fixed.disabled{opacity:.5}.camera-dropdown summary{list-style:none;height:29px;display:flex;align-items:center;gap:7px;padding:0 9px;background:#111a21;border:1px solid #33414c;border-radius:3px;cursor:pointer}.camera-dropdown summary::-webkit-details-marker{display:none}.camera-dropdown summary b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.camera-menu{position:absolute;z-index:60;left:0;right:0;top:32px;max-height:240px;overflow:auto;background:#17232c;border:1px solid #3b4a56;box-shadow:0 8px 18px rgba(0,0,0,.5);padding:4px}.camera-menu button{width:100%;display:flex;justify-content:space-between;align-items:center;border:0;background:transparent;padding:8px;text-align:left;cursor:pointer}.camera-menu button:hover,.camera-menu button.active{background:#24415e}.camera-menu button span{font-size:9px;color:#9dacb6}.viewport-stage{position:relative;flex:1;min-height:0;background:radial-gradient(circle at 50% 44%,#5a5a59 0,#373b3d 36%,#20282d 80%);display:flex;align-items:center;justify-content:center;overflow:hidden}.preview-image{width:100%;height:100%;object-fit:contain;background:#232a2e}.viewport-empty{position:relative;width:82%;height:76%;border:1px solid #3fa578;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#b5c0c8;text-align:center;gap:7px;background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(0,0,0,.08))}.viewport-empty .camera-frame{position:absolute;inset:5% 6%;border:1px solid rgba(65,173,124,.8)}.viewport-empty b,.viewport-empty span{position:relative;z-index:2}.viewport-empty span{max-width:420px;color:#93a0aa}.preview-nav{height:42px;flex:0 0 42px;border-top:1px solid #2b363e;background:#111a21;display:grid;grid-template-columns:38px minmax(0,1fr) 38px;align-items:center;gap:8px;padding:6px 10px}.preview-nav button{height:28px;border:1px solid #303e49;background:#1b2730;border-radius:3px;cursor:pointer;font-weight:800}.preview-nav button:disabled{opacity:.35;cursor:not-allowed}.preview-frame-label{min-width:0;text-align:center;color:#aeb9c1;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .right-stack{display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden;background:transparent}.side-section{position:relative;flex:0 0 auto;min-height:96px;background:#151f27;border:1px solid #2c3740;border-radius:10px;display:flex;flex-direction:column;overflow:hidden}.playblast-settings-section{min-height:150px}.video-assets-section{min-height:240px;flex:1 1 0}.section-head{height:34px;flex:0 0 34px;display:flex;align-items:center;padding:0 10px;border-bottom:1px solid #2c3740;background:#18232b;font-weight:700}.section-head .grow{flex:1}.section-head .section-tools{margin-left:auto;display:flex;align-items:center;gap:5px}.video-selected-count{margin-left:auto;color:#aeb9c1;font-size:10px;font-variant-numeric:tabular-nums}.import-video-button{height:24px;margin-left:8px;padding:0 8px;border:1px solid #35434e;border-radius:6px;background:#111a21;color:#dce5eb;cursor:pointer;font-size:9px}.activity-section{min-height:150px}.activity-section .section-head{justify-content:flex-start}.activity-clear{height:23px;border:1px solid #35434e;background:#111a21;color:#c7d0d7;border-radius:7px;padding:0 8px;cursor:pointer;font-size:9px}.activity-elapsed{min-width:74px;text-align:right;font-size:9px;color:#aeb9c1;font-variant-numeric:tabular-nums}.activity-body{flex:1;min-width:0;min-height:0;overflow:hidden;padding:0;background:#0e161d;contain:layout paint}.activity-log-view{display:block;width:100%;height:100%;min-width:0;min-height:0;max-width:100%;margin:0;padding:6px 8px;overflow-x:auto;overflow-y:auto;scrollbar-gutter:stable both-edges;color:#cbd5dc;background:transparent;font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;user-select:text;-webkit-user-select:text;pointer-events:auto}.activity-log-row{display:grid;grid-template-columns:68px 58px max-content;align-items:center;width:max-content;min-width:100%;height:18px;min-height:18px;max-height:18px;overflow:visible;white-space:nowrap;color:#cbd5dc}.activity-log-time{overflow:hidden;color:#7f8e99;font-variant-numeric:tabular-nums}.activity-log-level{overflow:hidden;font-weight:800}.activity-log-message{display:block;min-width:max-content;max-width:none;overflow:visible;text-overflow:clip;white-space:nowrap}.activity-log-row[data-level="ERROR"]{color:#fb7185}.activity-log-row[data-level="ERROR"] .activity-log-time{color:#fb7185}.activity-log-row[data-level="WARNING"]{color:#fbbf24}.activity-log-row[data-level="WARNING"] .activity-log-time{color:#d6a51d}.activity-log-row[data-level="SUCCESS"]{color:#4ade80}.activity-log-row[data-level="SUCCESS"] .activity-log-time{color:#3bbd6b}.activity-log-empty{padding:4px 0;color:#7f8e99;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.section-resize-handle{position:relative;left:auto;right:auto;bottom:auto;flex:0 0 10px;min-height:10px;height:10px;border-top:1px solid #2c3740;cursor:ns-resize;background:linear-gradient(90deg,transparent,rgba(148,163,184,.16),transparent);touch-action:none}.section-resize-handle:before{content:"";position:absolute;left:50%;top:3px;width:44px;height:3px;transform:translateX(-50%);border-radius:99px;background:rgba(148,163,184,.48)}.section-resize-handle:hover:before{background:#fff}.section-body{padding:9px}.side-section>.section-body{flex:1;min-height:0;overflow:auto;padding-bottom:9px}.palette-head{display:flex;flex-direction:column;align-items:stretch;gap:7px;min-width:0}.palette-group{display:grid;grid-template-columns:minmax(82px,92px) minmax(0,1fr);align-items:center;gap:6px;min-width:0}.palette-label{height:26px;min-width:0;display:flex;align-items:center;padding:0 7px;background:#26343f;border:1px solid #364652;border-radius:7px;color:#d5dde3;white-space:nowrap;font-size:10px}.palette-grid{display:flex;gap:4px;flex-wrap:wrap;min-width:0}.palette-button{width:20px;height:20px;border:2px solid transparent;border-radius:3px;cursor:pointer;padding:0}.palette-pattern-chip{position:relative;isolation:isolate;overflow:visible;width:20px;height:20px;flex:0 0 20px}.palette-pattern-chip>.palette-button{position:absolute;inset:0;z-index:1;width:20px;height:20px;background:transparent}.palette-pattern-visual{position:absolute;inset:0;z-index:0;border-radius:3px;transform:scale(1.1);transform-origin:center;pointer-events:none}.palette-pattern-chip>.palette-button:disabled+.palette-pattern-visual{opacity:.4}.palette-button.active{border-color:#f4f7f9;box-shadow:0 0 0 1px #111}.video-assets-body{flex:1;min-height:0;overflow:auto;padding:8px}.video-asset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-content:start;gap:8px}.video-assets-empty{grid-column:1/-1;min-height:130px;display:grid;place-items:center;padding:16px;border:1px dashed #35434e;border-radius:8px;color:#8998a3;text-align:center}.video-asset-card{position:relative;overflow:hidden;border:1px solid var(--hmb-line-soft,#344550);border-radius:9px;background:linear-gradient(145deg,rgba(255,255,255,.025),rgba(255,255,255,.006)),var(--hmb-field,#101820);transition:border-color 100ms ease,box-shadow 100ms ease}.video-asset-card[draggable="true"]{cursor:grab}.video-asset-card.dragging{opacity:.5;transform:scale(.985)}.video-asset-card.drop-target{border-color:rgb(var(--selection-rgb));box-shadow:0 0 0 1px rgba(var(--selection-rgb),.35)}.video-asset-card.selected{border-color:rgb(var(--selection-rgb));background:linear-gradient(145deg,rgba(var(--selection-rgb),.12),var(--selection-card));box-shadow:0 0 0 1px rgba(var(--selection-rgb),.16),0 0 18px rgba(var(--selection-rgb),.12)}.video-asset-thumb{position:relative;aspect-ratio:16/9;overflow:hidden;background:#080d14}.video-asset-thumb-media{width:100%;height:100%;object-fit:cover;pointer-events:none}.video-asset-thumb-fallback{position:absolute;inset:0;display:grid;place-items:center;color:#667684;font-size:10px;font-weight:800}.video-asset-role,.selected-video-order{position:absolute;top:7px;padding:3px 6px;border-radius:5px;background:rgba(5,8,18,.82);color:#fff;font-size:9px;font-weight:800}.video-asset-role{left:7px}.selected-video-order{right:7px;color:var(--selection-strong)}.video-asset-play{position:absolute;left:50%;top:50%;width:38px;height:38px;transform:translate(-50%,-50%);display:grid;place-items:center;border:1px solid rgba(255,255,255,.30);border-radius:50%;background:rgba(5,8,18,.76);color:#fff;cursor:pointer}.video-asset-delete{position:absolute;right:7px;bottom:7px;width:26px;height:26px;border:1px solid rgba(251,113,133,.45);border-radius:6px;background:rgba(76,5,25,.80);color:#ffe4e8;cursor:pointer}.video-asset-copy{padding:8px}.video-asset-copy>b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#edf2f5}.video-asset-footer{display:flex;align-items:center;gap:6px;margin-top:6px}.video-asset-footer>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8f9da7;font-size:9px}.video-asset-footer button,.video-order-actions button{height:25px;padding:0 7px;border:1px solid #35434e;border-radius:6px;background:#111a21;color:#dce5eb;cursor:pointer;font-size:9px}.video-order-actions{display:flex;justify-content:flex-end;gap:4px;margin-top:5px}.video-order-hint{flex:0 0 auto;padding:5px 8px;border-top:1px solid #2c3740;color:#7f8e99;font-size:9px;text-align:center}
+      .right-stack{display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden;background:transparent}.side-section{position:relative;flex:0 0 auto;min-height:96px;background:#151f27;border:1px solid #2c3740;border-radius:10px;display:flex;flex-direction:column;overflow:hidden}.playblast-settings-section{min-height:150px}.video-assets-section{min-height:240px;flex:1 1 0}.section-head{height:34px;flex:0 0 34px;display:flex;align-items:center;padding:0 10px;border-bottom:1px solid #2c3740;background:#18232b;font-weight:700}.section-head .grow{flex:1}.section-head .section-tools{margin-left:auto;display:flex;align-items:center;gap:5px}.video-selected-count{margin-left:auto;color:#aeb9c1;font-size:10px;font-variant-numeric:tabular-nums}.import-video-button{height:24px;margin-left:8px;padding:0 8px;border:1px solid #35434e;border-radius:6px;background:#111a21;color:#dce5eb;cursor:pointer;font-size:9px}.activity-section{min-height:150px}.activity-section .section-head{justify-content:flex-start}.activity-clear{height:23px;border:1px solid #35434e;background:#111a21;color:#c7d0d7;border-radius:7px;padding:0 8px;cursor:pointer;font-size:9px}.activity-elapsed{min-width:74px;text-align:right;font-size:9px;color:#aeb9c1;font-variant-numeric:tabular-nums}.activity-body{flex:1;min-width:0;min-height:0;overflow:hidden;padding:0;background:#0e161d;contain:layout paint}.activity-log-view{display:block;width:100%;height:100%;min-width:0;min-height:0;max-width:100%;margin:0;padding:6px 8px;overflow-x:auto;overflow-y:auto;scrollbar-gutter:stable both-edges;color:#cbd5dc;background:transparent;font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;user-select:text;-webkit-user-select:text;pointer-events:auto}.activity-log-row{display:grid;grid-template-columns:68px 58px max-content;align-items:center;width:max-content;min-width:100%;height:18px;min-height:18px;max-height:18px;overflow:visible;white-space:nowrap;color:#cbd5dc}.activity-log-time{overflow:hidden;color:#7f8e99;font-variant-numeric:tabular-nums}.activity-log-level{overflow:hidden;font-weight:800}.activity-log-message{display:block;min-width:max-content;max-width:none;overflow:visible;text-overflow:clip;white-space:nowrap}.activity-log-row[data-level="ERROR"]{color:#fb7185}.activity-log-row[data-level="ERROR"] .activity-log-time{color:#fb7185}.activity-log-row[data-level="WARNING"]{color:#fbbf24}.activity-log-row[data-level="WARNING"] .activity-log-time{color:#d6a51d}.activity-log-row[data-level="SUCCESS"]{color:#4ade80}.activity-log-row[data-level="SUCCESS"] .activity-log-time{color:#3bbd6b}.activity-log-empty{padding:4px 0;color:#7f8e99;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.section-resize-handle{position:relative;left:auto;right:auto;bottom:auto;flex:0 0 10px;min-height:10px;height:10px;border-top:1px solid #2c3740;cursor:ns-resize;background:linear-gradient(90deg,transparent,rgba(148,163,184,.16),transparent);touch-action:none}.section-resize-handle:before{content:"";position:absolute;left:50%;top:3px;width:44px;height:3px;transform:translateX(-50%);border-radius:99px;background:rgba(148,163,184,.48)}.section-resize-handle:hover:before{background:#fff}.section-body{padding:9px}.side-section>.section-body{flex:1;min-height:0;overflow:auto;padding-bottom:9px}.palette-head{display:flex;flex-direction:column;align-items:stretch;gap:7px;min-width:0}.palette-group{display:grid;grid-template-columns:minmax(82px,92px) minmax(0,1fr);align-items:center;gap:6px;min-width:0}.palette-label{height:26px;min-width:0;display:flex;align-items:center;padding:0 7px;background:#26343f;border:1px solid #364652;border-radius:7px;color:#d5dde3;white-space:nowrap;font-size:10px}.palette-grid{display:flex;gap:4px;flex-wrap:wrap;min-width:0}.palette-button{width:20px;height:20px;border:2px solid transparent;border-radius:3px;cursor:pointer;padding:0}.palette-pattern-chip{position:relative;isolation:isolate;overflow:visible;width:20px;height:20px;flex:0 0 20px}.palette-pattern-chip>.palette-button{position:absolute;inset:0;z-index:1;width:20px;height:20px;background:transparent}.palette-pattern-visual{position:absolute;inset:0;z-index:0;border-radius:3px;transform:scale(1.1);transform-origin:center;pointer-events:none}.palette-pattern-chip>.palette-button:disabled+.palette-pattern-visual{opacity:.4}.palette-button.active{border-color:#f4f7f9;box-shadow:0 0 0 1px #111}.video-assets-body{flex:1;min-height:0;overflow:auto;padding:8px}.video-asset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-content:start;gap:8px}.video-assets-empty{grid-column:1/-1;min-height:130px;display:grid;place-items:center;padding:16px;border:1px dashed #35434e;border-radius:8px;color:#8998a3;text-align:center}.video-asset-card{position:relative;overflow:hidden;border:1px solid var(--hmb-line-soft,#344550);border-radius:9px;background:linear-gradient(145deg,rgba(255,255,255,.025),rgba(255,255,255,.006)),var(--hmb-field,#101820);transition:border-color 60ms}.video-asset-card[draggable="true"]{cursor:grab}.video-asset-card.dragging{opacity:.5;transform:scale(.985)}.video-asset-card.drop-target{border-color:rgb(var(--selection-rgb));box-shadow:0 0 0 1px rgba(var(--selection-rgb),.35)}.video-asset-card.selected{border-color:rgb(var(--selection-rgb));background:linear-gradient(145deg,rgba(var(--selection-rgb),.12),var(--selection-card));box-shadow:0 0 0 1px rgba(var(--selection-rgb),.16),0 0 18px rgba(var(--selection-rgb),.12)}.video-asset-thumb{position:relative;aspect-ratio:16/9;overflow:hidden;background:#080d14}.video-asset-thumb-media{width:100%;height:100%;object-fit:cover;pointer-events:none}.video-asset-thumb-fallback{position:absolute;inset:0;display:grid;place-items:center;color:#667684;font-size:10px;font-weight:800}.video-asset-role,.selected-video-order{position:absolute;top:7px;padding:3px 6px;border-radius:5px;background:rgba(5,8,18,.82);color:#fff;font-size:9px;font-weight:800}.video-asset-role{left:7px}.selected-video-order{right:7px;color:var(--selection-strong)}.video-asset-play{position:absolute;left:50%;top:50%;width:38px;height:38px;transform:translate(-50%,-50%);display:grid;place-items:center;border:1px solid rgba(255,255,255,.30);border-radius:50%;background:rgba(5,8,18,.76);color:#fff;cursor:pointer}.video-asset-delete{position:absolute;right:7px;bottom:7px;width:26px;height:26px;border:1px solid rgba(251,113,133,.45);border-radius:6px;background:rgba(76,5,25,.80);color:#ffe4e8;cursor:pointer}.video-asset-copy{padding:8px}.video-asset-copy>b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#edf2f5}.video-asset-footer{display:flex;align-items:center;gap:6px;margin-top:6px}.video-asset-footer>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8f9da7;font-size:9px}.video-asset-footer button,.video-order-actions button{height:25px;padding:0 7px;border:1px solid #35434e;border-radius:6px;background:#111a21;color:#dce5eb;cursor:pointer;font-size:9px}.video-order-actions{display:flex;justify-content:flex-end;gap:4px;margin-top:5px}.video-order-hint{flex:0 0 auto;padding:5px 8px;border-top:1px solid #2c3740;color:#7f8e99;font-size:9px;text-align:center}
       .radio-list{display:flex;flex-direction:column;gap:9px}.radio-row{display:grid;grid-template-columns:18px 1fr;align-items:start;cursor:pointer}.radio-row input{margin-top:3px;accent-color:#4c8fd7}.radio-row b{display:block;font-size:11px}.radio-row span{display:block;font-size:9px;color:#8f9ca6;margin-top:2px}.settings-action{position:sticky;top:0;z-index:4;padding:0 0 8px;background:linear-gradient(180deg,var(--hmb-panel-top,#151f27) 82%,rgba(21,31,39,0));}.settings-action .setting-checks{margin-top:7px}.settings-grid{display:grid;grid-template-columns:78px minmax(0,1fr);gap:7px 8px;align-items:center;font-size:10px}.setting-value{height:27px;display:flex;align-items:center;padding:0 8px;background:#202d36;border:1px solid #2c3b46;color:#d7dfe4;border-radius:2px}.setting-value.split{justify-content:space-between}.setting-checks{display:flex;gap:12px;margin-top:0;font-size:9px;color:#aab6bf}.setting-checks label{display:flex;align-items:center;gap:5px}.setting-checks input{accent-color:#4c8fd7}.generate-button{width:100%;height:34px;margin:0;border:1px solid #346ba4;background:#285b91;color:#fff;font-weight:700;cursor:pointer}.generate-button:disabled,.palette-button:disabled{opacity:.4;cursor:not-allowed}
       .outliner-smooth{flex:0 0 22px;width:22px;height:22px;padding:0;border:1px solid transparent;border-radius:4px;background:transparent;color:#88d4f0;font:inherit;font-weight:700;cursor:pointer}.outliner-smooth[aria-pressed="false"]{color:#837e91;text-decoration:line-through}.outliner-smooth[aria-pressed="mixed"]{color:#e1b674}.outliner-smooth:hover:not(:disabled),.outliner-smooth:focus-visible{border-color:currentColor}.outliner-smooth:disabled{opacity:.45;cursor:default}
       .outliner-color-clear{flex:0 0 22px;width:22px;height:22px;padding:3px;border:1px solid transparent;border-radius:4px;background:transparent;color:#fb7185;cursor:pointer;display:flex;align-items:center;justify-content:center}.outliner-color-clear svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;pointer-events:none}.outliner-color-clear:not(:disabled):hover{background:rgba(251,113,133,.14);border-color:rgba(251,113,133,.5)}.outliner-color-clear:disabled{color:var(--hmb-muted,#8998a3);opacity:.3;cursor:default}
@@ -14534,7 +14601,9 @@ function hmbNativeUiImplementation(container, props) {
   if (activityLogView && pickerRenderMode === "mount") {
     activityLogView.__hmbPickerActivityLogSignature = hmbPickerActivityLogSignature(activityRows, tr);
   }
-  hmbAdoptVideoPickerFixedTop(container);
+  // Keep the portal slots attached through the expanded bootstrap, but let
+  // the editor measure only the final view when it receives header-ready.
+  hmbAdoptVideoPickerFixedTop(container, false);
   hmbEnforceVideoPickerLoadSurfaces(
     container,
     pickerExpanded,
@@ -15533,6 +15602,19 @@ function hmbNativeUiImplementation(container, props) {
     }
     return changed;
   };
+  const patchPickerWorkspaceAndCards = (visibleState, nextTr, locked, mediaLocked) => {
+    const workspacePatched = hmbPatchVideoPickerShotWorkspace(
+      container, visibleState, nextTr, locked, mediaLocked, HMB_PICKER_NORMALIZED_PREVIEW,
+    );
+    hmbApplyPickerShotFeedbackNormalized(container, visibleState, nextTr, locked);
+    const cardsPatched = hmbReconcileVideoPickerCards(
+      container, visibleState, nextTr, mediaLocked, HMB_PICKER_NORMALIZED_PREVIEW,
+    );
+    return {
+      workspaceState: workspacePatched ? visibleState : null,
+      cardsState: cardsPatched ? visibleState : null,
+    };
+  };
   const patchPickerWorkspaceExperience = (nextStateValue) => {
     const nextState = normalize(nextStateValue);
     const liveExpanded = container.__hmbVideoPickerExpanded === true;
@@ -15543,15 +15625,7 @@ function hmbNativeUiImplementation(container, props) {
       ? hmbMeasurePickerWorkspace(container) : null;
     container.__hmbViewportFrame = Number(nextState.viewport_mode === "snapshot" && !hmbPickerToolsOverride(nextState, container)
       ? nextState.snapshot_frame : (nextState.preview_frame || 0));
-    hmbPatchVideoPickerShotWorkspace(
-      container,
-      nextState,
-      nextTr,
-      locked,
-      pickerLocalInteractionLocked(nextState),
-    );
-    hmbApplyPickerShotFeedbackNormalized(container, nextState, nextTr, locked);
-    hmbReconcileVideoPickerCards(container, nextState, nextTr, immediateMediaLocked);
+    const patched = patchPickerWorkspaceAndCards(nextState, nextTr, locked, immediateMediaLocked);
     hmbPatchVideoPickerPreviewDom(container, nextState, nextTr, { [HMB_PICKER_NORMALIZED_PREVIEW]: true });
     const sceneChanged = patchSceneInput(nextState, true);
     if (liveExpanded && sceneChanged) {
@@ -15562,7 +15636,7 @@ function hmbNativeUiImplementation(container, props) {
       if (depthRange) depthRange.value = hmbNormalizeDepthSettings(nextState.depth_settings).range;
     } else if (liveExpanded) syncMaskCopy(nextState);
     mediaController?.refresh?.(nextState);
-    container.__hmbPickerToolsController?.refresh?.(nextState);
+    container.__hmbPickerToolsController?.refresh?.(nextState, patched);
     if (layout) for (const restore of layout.restore) restore();
     if (liveExpanded) schedulePickerFit();
     else if (hmbReconcileVideoPickerCompactGeometry(container, nextState)) {
@@ -15753,6 +15827,34 @@ function hmbNativeUiImplementation(container, props) {
       );
     }
   };
+  // The local engine owns both file dialogs. Keep failures visible in the
+  // compact view too, without replacing the row or moving any controls.
+  let browseAttempt = 0, browseNotice = null;
+  const clearBrowseNotice = () => {
+    browseNotice?.remove();
+    browseNotice = null;
+  };
+  const beginBrowse = (button) => {
+    clearBrowseNotice();
+    const attempt = ++browseAttempt;
+    const shot = button.getAttribute("data-picker-shot-load");
+    return () => {
+      if (disposed || attempt !== browseAttempt || !button.isConnected
+          || container.__hmbVideoPickerDeleted || button.getAttribute("data-picker-shot-load") !== shot) return;
+      const root = button.closest(".hmbvp");
+      if (!root) return;
+      const notice = button.ownerDocument.createElement("div");
+      notice.setAttribute("role", "alert");
+      notice.className = "picker-browse-error";
+      notice.style.cssText = "position:absolute;z-index:50;top:6px;left:50%;transform:translateX(-50%);max-width:80%;padding:6px 12px;border:1px solid #fb7185;border-radius:6px;background:#291929;color:#ffe4e6;font-size:12px;pointer-events:none";
+      notice.textContent = "파일 선택 창을 열지 못했습니다. 엔진 연결을 확인하고 다시 시도하세요.";
+      root.append(notice);
+      browseNotice = notice;
+    };
+  };
+  on(container, "pointerdown", clearBrowseNotice, true);
+  on(container, "keydown", clearBrowseNotice, true);
+  activeCleanup.push(clearBrowseNotice);
   hmbInstallVideoPickerShotWorkspaceDelegation(container, {
     add: (event) => {
       event?.preventDefault?.(); event?.stopPropagation?.();
@@ -15773,15 +15875,22 @@ function hmbNativeUiImplementation(container, props) {
       if (!sourceBrowsing && workspaceUuid !== liveState.active_picker_shot_uuid) {
         publishPickerWorkspaceMutation(hmbSwitchLocalPickerShot(liveState, workspaceUuid));
       }
+      const failed = beginBrowse(button);
       const result = dispatchCommand("browse_video_asset", {
         select_if_capacity: true,
         picker_shot_uuid: workspaceUuid,
         preserve_edit_workspace: sourceBrowsing,
       });
       if (!result.delivered && !result.duplicate) {
-        container.__hmbPendingImportPreserveEditWorkspace = sourceBrowsing;
-        hmbOpenVideoPickerFileInput(container, workspaceUuid);
-      }
+        // Only legacy desktop File objects can supply absolute local paths.
+        // A normal browser input would close without any importable files.
+        const filePrototype = button.ownerDocument?.defaultView?.File?.prototype;
+        if (filePrototype && "path" in filePrototype) {
+          container.__hmbPendingImportPreserveEditWorkspace = sourceBrowsing;
+          if (hmbOpenVideoPickerFileInput(container, workspaceUuid)) return;
+        }
+        failed();
+      } else result.deliveryPromise?.then(outcome => { if (!outcome.ok) failed(); });
     },
     activate: (event, button) => {
       event?.preventDefault?.(); event?.stopPropagation?.();
@@ -15952,23 +16061,13 @@ function hmbNativeUiImplementation(container, props) {
     }
     const nextLocked = pickerWorkspaceInteractionLocked(nextState);
     const immediateMediaLocked = pickerLocalInteractionLocked(nextState);
-    hmbPatchVideoPickerShotWorkspace(
-      container,
-      visibleState,
-      nextTr,
-      nextLocked,
-      pickerLocalInteractionLocked(nextState),
-    );
-    hmbApplyPickerShotFeedbackNormalized(container, visibleState, nextTr, nextLocked);
-    hmbReconcileVideoPickerCards(container, visibleState, nextTr, immediateMediaLocked);
+    const patched = patchPickerWorkspaceAndCards(visibleState, nextTr, nextLocked, immediateMediaLocked);
     hmbPatchVideoPickerPreviewDom(container, visibleState, nextTr, { [HMB_PICKER_NORMALIZED_PREVIEW]: true });
     patchSceneInput(visibleState);
     applyImmediateCommandUi(visibleState);
     const root = container.querySelector?.(".hmbvp");
-    root?.setAttribute?.("data-state-revision", String(Number(nextState.state_revision || 0)));
-    root?.setAttribute?.("data-picker-update-mode", "regional");
-    const languageButton = container.querySelector?.("#language-toggle");
-    if (languageButton) languageButton.textContent = nextTr.language;
+    hmbPatchPickerAttribute(root, "data-state-revision", String(Number(nextState.state_revision || 0)));
+    hmbPatchPickerAttribute(root, "data-picker-update-mode", "regional");
     const nextVideo = previewVideo(visibleState);
     const nextSelected = hmbSelectedVideoAssets(visibleState);
     const nextPreviewUid = clean(nextVideo?.video_uid || visibleState.preview_video_uid || visibleState.selected_video_uid);
@@ -15983,16 +16082,16 @@ function hmbNativeUiImplementation(container, props) {
     const frameInput = container.querySelector?.("#video-frame-number");
     for (const control of [seek, frameInput]) {
       if (!control) continue;
-      control.min = String(nextStart);
-      control.max = String(nextEnd);
-      if (control.ownerDocument?.activeElement !== control) control.value = String(nextFrame);
+      if (control.min !== String(nextStart)) control.min = String(nextStart);
+      if (control.max !== String(nextEnd)) control.max = String(nextEnd);
+      if (control.ownerDocument?.activeElement !== control && control.value !== String(nextFrame)) control.value = String(nextFrame);
     }
     const frameInfo = container.querySelector?.("#frame-info-frame");
     const timeInfo = container.querySelector?.("#frame-info-time");
-    if (frameInfo) frameInfo.textContent = `${nextFrame} / ${nextEnd}`;
-    if (timeInfo) timeInfo.textContent = formatFrameTimecode(nextFrame, nextStart, nextFps);
+    hmbPatchPickerLabel(frameInfo, `${nextFrame} / ${nextEnd}`);
+    hmbPatchPickerLabel(timeInfo, formatFrameTimecode(nextFrame, nextStart, nextFps));
     mediaController?.refresh(visibleState);
-    container.__hmbPickerToolsController?.refresh?.(visibleState);
+    container.__hmbPickerToolsController?.refresh?.(visibleState, patched);
     if (liveExpanded) {
       const outlinerKey = hmbPickerOutlinerStructureKey(visibleState, immediateMediaLocked);
       if (container.__hmbPickerOutlinerPatchKey !== outlinerKey) {
@@ -16027,7 +16126,7 @@ function hmbNativeUiImplementation(container, props) {
       hmbPickerStateEchoValue(incoming) !== hmbPickerStateEchoValue(currentWidgetState(false))
       || Boolean(nextProps?.disabled) !== Boolean(props?.disabled)
     ) {
-      container.querySelector?.(".hmbvp")?.setAttribute?.("data-picker-update-mode", "echo-noop");
+      hmbPatchPickerAttribute(container.querySelector?.(".hmbvp"), "data-picker-update-mode", "echo-noop");
       container.__hmbPickerEchoNoopCount = Number(container.__hmbPickerEchoNoopCount || 0) + 1;
       return true;
     }
@@ -16049,8 +16148,8 @@ function hmbNativeUiImplementation(container, props) {
       && !pendingIsNewer
     ) delete container.__hmbPendingPickerState;
     const root = container.querySelector?.(".hmbvp");
-    root?.setAttribute?.("data-state-revision", String(Number(incoming.state_revision || 0)));
-    root?.setAttribute?.("data-picker-update-mode", "echo-noop");
+    hmbPatchPickerAttribute(root, "data-state-revision", String(Number(incoming.state_revision || 0)));
+    hmbPatchPickerAttribute(root, "data-picker-update-mode", "echo-noop");
     container.__hmbPickerEchoNoopCount = Number(container.__hmbPickerEchoNoopCount || 0) + 1;
     return true;
   };
@@ -16364,6 +16463,8 @@ function hmbNativeUiImplementation(container, props) {
   activeCleanup.push(() => mediaController?.cleanup());
   const pickerToolsController = hmbInstallPickerVideoTools(container, {
     currentState: currentWidgetState,
+    workspaceLocked: pickerWorkspaceInteractionLocked,
+    mediaLocked: pickerLocalInteractionLocked,
     commit: (next, options) => {
       schedulePickerStatePublicationAfterPaint(next, { commitOptions: options });
       return { state: next, deferred: true };
@@ -16443,7 +16544,10 @@ function hmbNativeUiImplementation(container, props) {
   });
   on(frameNumberInput, "change", (event) => {
     mediaController.pause();
-    mediaController.seek(event.target.value);
+    if (mediaController.seek(event.target.value)) {
+      const committed = String(container.__hmbViewportFrame);
+      if (event.target.value !== committed) event.target.value = committed;
+    }
   });
 
   const appendImmediateLogLine = (level, message) => {
@@ -16751,6 +16855,7 @@ function hmbNativeUiImplementation(container, props) {
   on(container.querySelector("#browse-maya-scene"), "click", (event) => {
     event?.preventDefault?.();
     event?.stopPropagation?.();
+    const failed = beginBrowse(event.currentTarget);
     const currentLocal = currentWidgetState();
     const actionId = `browse-maya-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
     beginNativeSelectionPolling(hmbNativeMayaScenePath(container), actionId);
@@ -16759,7 +16864,8 @@ function hmbNativeUiImplementation(container, props) {
     }, actionId);
     if (!result.delivered) {
       if (stopNativeSelectionPolling(true, actionId)) {
-        appendImmediateLogLine("ERROR", "The native Maya scene browser command could not be delivered to HMB_PICKER_COMMAND.");
+        if (!result.duplicate) failed();
+        appendImmediateLogLine("ERROR", "Maya / Blender 파일 선택 요청을 전달하지 못했습니다.");
       }
     } else {
       appendImmediateLogLine("INFO", currentLocal.language === "en" ? "Opening the Maya / Blender scene browser." : "Maya / Blender 파일 찾아보기를 엽니다.");
@@ -16767,7 +16873,8 @@ function hmbNativeUiImplementation(container, props) {
         result.deliveryPromise.then((outcome) => {
           if (outcome?.ok) return;
           if (stopNativeSelectionPolling(true, actionId)) {
-            appendImmediateLogLine("ERROR", "The native Maya scene browser transport was rejected; background checks were stopped.");
+            failed();
+            appendImmediateLogLine("ERROR", "Maya / Blender 파일 선택 요청이 거부되었습니다.");
           }
         });
       }
@@ -16792,16 +16899,6 @@ function hmbNativeUiImplementation(container, props) {
     );
   }
 
-  on(container.querySelector("#language-toggle"), "click", (event) => {
-    event?.preventDefault?.();
-    event?.stopPropagation?.();
-    const currentLocal = currentWidgetState();
-    const nextLanguage = currentLocal.language === "ko" ? "en" : "ko";
-    const result = dispatchCommand("set_language", { language: nextLanguage });
-    if (!result.delivered) {
-      appendImmediateLogLine("ERROR", "Language command could not be delivered to HMB_PICKER_COMMAND.");
-    }
-  });
   const submitSceneRead = (requestedPath, sourceLabel = "READ") => {
     const currentLocal = currentWidgetState();
     const liveScenePath = clean(
@@ -17772,7 +17869,10 @@ function hmbNativeUiImplementation(container, props) {
     };
     activeCleanup.push(cancelOwnedSectionResize);
     on(handle, "pointerdown", (event) => {
-      if (event.button !== undefined && event.button !== 0) return;
+      if (disposed || pointerInteractionActive || nativeNodeResizeActive
+        || container.__hmbVideoPickerExpanded !== true || !container.contains(handle)
+        || event.target?.closest?.("[data-resize-section]") !== handle
+        || (event.button !== undefined && event.button !== 0)) return;
       event.preventDefault();
       event.stopPropagation();
       const key = clean(handle.getAttribute("data-resize-section"));
@@ -17831,8 +17931,9 @@ function hmbNativeUiImplementation(container, props) {
       };
       try { handle.setPointerCapture?.(pointerId); } catch (_error) {}
       const move = (moveEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
         moveEvent.preventDefault();
-        const screenDelta = Number(moveEvent.clientY || startY) - startY;
+        const screenDelta = Number(moveEvent.clientY ?? startY) - startY;
         latestHeight = clamp(Math.round(startHeight + screenDelta / safeScale), 96, 900);
         if (!sectionResizeFrame) sectionResizeFrame = requestSectionFrame(applySectionHeight);
       };
@@ -17843,7 +17944,7 @@ function hmbNativeUiImplementation(container, props) {
         dragClosed = true;
         window.removeEventListener("pointermove", move, true);
         window.removeEventListener("pointerup", end, true);
-        window.removeEventListener("pointercancel", cancel, true);
+        window.removeEventListener("pointercancel", cancelPointer, true);
         window.removeEventListener("blur", cancel, true);
         document.removeEventListener?.("visibilitychange", visibilityHandler);
         handle.removeEventListener?.("lostpointercapture", cancel);
@@ -17857,10 +17958,14 @@ function hmbNativeUiImplementation(container, props) {
         restoreSectionInlineSize();
         schedulePickerFit(true, true);
       };
+      const cancelPointer = (event) => {
+        if (event.pointerId === pointerId) cancel();
+      };
       const visibilityHandler = () => {
         if (document.visibilityState === "hidden") cancel();
       };
-      const end = () => {
+      const end = (event) => {
+        if (event.pointerId !== pointerId) return;
         if (!cleanupGesture()) return;
         section.style.height = `${latestHeight}px`;
         section.style.flexBasis = `${latestHeight}px`;
@@ -17877,7 +17982,7 @@ function hmbNativeUiImplementation(container, props) {
       };
       window.addEventListener("pointermove", move, true);
       window.addEventListener("pointerup", end, true);
-      window.addEventListener("pointercancel", cancel, true);
+      window.addEventListener("pointercancel", cancelPointer, true);
       window.addEventListener("blur", cancel, true);
       document.addEventListener?.("visibilitychange", visibilityHandler);
       handle.addEventListener?.("lostpointercapture", cancel);
@@ -17988,13 +18093,8 @@ function hmbNativeUiImplementation(container, props) {
 
   const scheduleNativeNodeResizeRepair = (finalize = false) => {
     nativeNodeResizeFinalize = nativeNodeResizeFinalize || finalize;
-    if (nativeNodeResizeFrame && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(nativeNodeResizeFrame);
-    }
-    const raf = typeof requestAnimationFrame === "function"
-      ? requestAnimationFrame
-      : (fn) => setTimeout(fn, 0);
-    nativeNodeResizeFrame = raf(() => {
+    if (nativeNodeResizeFrame) cancelPickerLayoutFrame(nativeNodeResizeFrame);
+    nativeNodeResizeFrame = requestPickerLayoutFrame(() => {
       nativeNodeResizeFrame = 0;
       const shouldFinalize = nativeNodeResizeFinalize;
       nativeNodeResizeFinalize = false;
@@ -18063,9 +18163,9 @@ function hmbNativeUiImplementation(container, props) {
     });
   };
 
-  if (pickerExpanded) {
-    // Size the first expanded paint after the shell's authored floor is set.
-    // ResizeObserver-driven fits must never write that floor again.
+  const fitInitialExpandedView = () => {
+    // Building the controls for a future expansion does not require growing
+    // a compact node to the expanded floor and immediately shrinking it.
     hmbApplyVideoPickerExpandedGeometryFloor(container, { force: true });
     const measuredInnerHeight = hmbPickerInnerRequiredHeight(container);
     hmbApplyPickerHostSizing(container, measuredInnerHeight);
@@ -18074,9 +18174,9 @@ function hmbNativeUiImplementation(container, props) {
       hmbVideoPickerExactReactFlowNode(container),
       measuredInnerHeight,
     );
-  } else {
-    delete container.__hmbPickerFitSignature;
-  }
+  };
+  if (desiredPickerExpanded) fitInitialExpandedView();
+  else delete container.__hmbPickerFitSignature;
   try {
     const ResizeObserverClass = window?.ResizeObserver;
     if (typeof ResizeObserverClass === "function") {
@@ -18092,75 +18192,78 @@ function hmbNativeUiImplementation(container, props) {
     }
   } catch (_error) {}
 
-  const pauseFitDuringPointer = (event) => {
-    const target = event?.target;
-    let localResizeControl = false;
-    let nativeResizeControl = false;
-    try {
-      localResizeControl = !!target?.closest?.("[data-resize-section]");
-      const shell = hmbVideoPickerExactReactFlowNode(container);
-      const control = target?.closest?.(
-        ".react-flow__resize-control,.react-flow__node-resizer,[class*='node-resizer']",
-      ) || null;
-      nativeResizeControl = !!control && !!shell?.contains?.(control);
-    } catch (_error) {}
-    if (target && localResizeControl) pointerInteractionActive = true;
-    else if (target && nativeResizeControl && container.__hmbVideoPickerExpanded === true) {
-      nativeNodeResizeActive = true;
-      const shellSize = hmbVideoPickerExpandedShellSize(container);
-      nativeNodeResizeSession = {
-        shell: shellSize.shell,
-        renderedHeight: shellSize.height || HMB_EXPANDED_NODE_MIN_HEIGHT,
-        availableHeight: hmbPickerAvailableHeightToShell(container, shellSize.shell),
-      };
-      scheduleNativeNodeResizeRepair(false);
-    }
+  // Local sections already own their drags on the handle. Only a native
+  // control belonging to this exact expanded node needs window tracking.
+  const beginNativeResize = (event) => {
+    if (disposed || nativeNodeResizeActive || pointerInteractionActive
+      || container.__hmbVideoPickerExpanded !== true || event.button !== 0) return;
+    const control = event.target?.closest?.(
+      ".react-flow__resize-control,.react-flow__node-resizer,[class*='node-resizer']",
+    );
+    if (!control) return;
+    const shell = hmbVideoPickerExactReactFlowNode(container);
+    if (!shell || hmbVideoPickerExactReactFlowNode(control) !== shell) return;
+    const shellSize = hmbVideoPickerExpandedShellSize(container);
+    nativeNodeResizeActive = true;
+    nativeNodeResizeFinalize = false;
+    nativeNodeResizeSession = {
+      pointerId: event.pointerId,
+      pointerType: event.pointerType,
+      shell,
+      renderedHeight: shellSize.height || HMB_EXPANDED_NODE_MIN_HEIGHT,
+      availableHeight: hmbPickerAvailableHeightToShell(container, shell),
+    };
+    window.addEventListener("pointermove", repairDuringNativePointer, true);
+    window.addEventListener("pointerup", settleAfterPointer, true);
+    window.addEventListener("pointercancel", settleAfterPointer, true);
+    window.addEventListener("lostpointercapture", settleAfterPointer, true);
+    window.addEventListener("mouseup", settleAfterPointer, true);
+    window.addEventListener("blur", settleAfterPointer);
+    document.addEventListener?.("visibilitychange", settleAfterVisibilityLoss);
+    scheduleNativeNodeResizeRepair(false);
   };
-  const repairDuringNativePointer = () => {
-    if (nativeNodeResizeActive) scheduleNativeNodeResizeRepair(false);
-  };
-  const settleAfterPointer = () => {
-    const localWasActive = pointerInteractionActive;
-    const nativeWasActive = nativeNodeResizeActive;
-    if (!localWasActive && !nativeWasActive) return;
-    pointerInteractionActive = false;
+  const releaseNativeResize = () => {
     nativeNodeResizeActive = false;
-    if (nativeWasActive && container.__hmbVideoPickerExpanded === true) {
+    window.removeEventListener("pointermove", repairDuringNativePointer, true);
+    window.removeEventListener("pointerup", settleAfterPointer, true);
+    window.removeEventListener("pointercancel", settleAfterPointer, true);
+    window.removeEventListener("lostpointercapture", settleAfterPointer, true);
+    window.removeEventListener("mouseup", settleAfterPointer, true);
+    window.removeEventListener("blur", settleAfterPointer);
+    document.removeEventListener?.("visibilitychange", settleAfterVisibilityLoss);
+  };
+  const repairDuringNativePointer = (event) => {
+    if (event.pointerId === nativeNodeResizeSession?.pointerId) scheduleNativeNodeResizeRepair(false);
+  };
+  const settleAfterPointer = (event) => {
+    if (!nativeNodeResizeActive) return;
+    if (event?.pointerId != null && event.pointerId !== nativeNodeResizeSession.pointerId) return;
+    if (event?.type === "mouseup" && (event.button !== 0 || (nativeNodeResizeSession.pointerType
+      && nativeNodeResizeSession.pointerType !== "mouse"))) return;
+    releaseNativeResize();
+    if (container.__hmbVideoPickerExpanded === true) {
       // This listener runs in capture phase. Defer the final repair until the
       // host's pointerup handler has written its last inline dimensions.
       scheduleNativeNodeResizeRepair(true);
       return;
     }
+    nativeNodeResizeSession = null;
     schedulePickerFit(true);
   };
   const settleAfterVisibilityLoss = () => {
     if (document.visibilityState === "hidden") settleAfterPointer();
   };
-  window.addEventListener("pointerdown", pauseFitDuringPointer, true);
-  window.addEventListener("pointermove", repairDuringNativePointer, true);
-  window.addEventListener("pointerup", settleAfterPointer, true);
-  window.addEventListener("pointercancel", settleAfterPointer, true);
-  window.addEventListener("mouseup", settleAfterPointer, true);
-  window.addEventListener("blur", settleAfterPointer, true);
-  document.addEventListener?.("visibilitychange", settleAfterVisibilityLoss);
+  window.addEventListener("pointerdown", beginNativeResize, true);
   activeCleanup.push(() => {
-    window.removeEventListener("pointerdown", pauseFitDuringPointer, true);
-    window.removeEventListener("pointermove", repairDuringNativePointer, true);
-    window.removeEventListener("pointerup", settleAfterPointer, true);
-    window.removeEventListener("pointercancel", settleAfterPointer, true);
-    window.removeEventListener("mouseup", settleAfterPointer, true);
-    window.removeEventListener("blur", settleAfterPointer, true);
-    document.removeEventListener?.("visibilitychange", settleAfterVisibilityLoss);
-    nativeNodeResizeActive = false;
+    window.removeEventListener("pointerdown", beginNativeResize, true);
+    if (nativeNodeResizeActive) releaseNativeResize();
     nativeNodeResizeSession = null;
     if (resizeFrame) cancelPickerLayoutFrame(resizeFrame);
     pendingCardOrders.clear();
     if (container.__hmbQueueVideoPickerCardOrder === queuePickerCardOrder) {
       delete container.__hmbQueueVideoPickerCardOrder;
     }
-    if (nativeNodeResizeFrame && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(nativeNodeResizeFrame);
-    }
+    if (nativeNodeResizeFrame) cancelPickerLayoutFrame(nativeNodeResizeFrame);
     resizeFrame = 0;
     nativeNodeResizeFrame = 0;
     nativeNodeResizeFinalize = false;
@@ -18325,8 +18428,10 @@ function hmbNativeUiImplementation(container, props) {
       hmbSyncVideoPickerHostMeasurement(container, state, false);
     } else {
       hmbRememberVideoPickerViewMode(container, true);
+      fitInitialExpandedView();
     }
   }
+  hmbInstallVideoPickerNativeHeader(container)?.sync();
   return container.__hmbVideoPickerControllerProxy;
 }
 
@@ -18421,7 +18526,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };

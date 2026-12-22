@@ -9,8 +9,8 @@ function fakeOption(value, label = value) {
   return { value: String(value), textContent: String(label), text: String(label) };
 }
 
-function rapidSelectFixture(values, initialValue) {
-  const options = values.map((value) => fakeOption(value));
+function rapidSelectFixture(values, initialValue, labels) {
+  const options = values.map((value, index) => fakeOption(value, labels[index]));
   let currentValue = String(initialValue);
   let innerHtmlWrites = 0;
   let valueWrites = 0;
@@ -77,7 +77,7 @@ function rangePreviewFixture() {
 // option lists are never rebuilt, so focus, scroll, geometry, and style object
 // identities survive retained-mode interaction bursts without a blank frame.
 const selectValues = ["Character", "Character Prop", "Environment / Background"];
-const rapidSelect = rapidSelectFixture(selectValues, selectValues[0]);
+const rapidSelect = rapidSelectFixture(selectValues, selectValues[0], ["캐릭터", "캐릭터 프랍", "환경 / 배경"]);
 const selectIdentity = rapidSelect.select;
 const optionIdentities = [...rapidSelect.options];
 const selectStyleIdentity = rapidSelect.select.style;

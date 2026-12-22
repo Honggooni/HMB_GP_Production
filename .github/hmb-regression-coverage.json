@@ -1006,6 +1006,20 @@
       "required": true
     },
     {
+      "name": "HMB_Generator_Rows_Host_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "reviewed_desktop"
+    },
+    {
+      "name": "HMB_Generator_Rows_Transport_Host_Regression.py",
+      "mode": "ci",
+      "coverage": "installed_sdk",
+      "required": true,
+      "sdk": "reviewed_desktop"
+    },
+    {
       "name": "HMB_Seedance_Render_Preflight_Host_Regression.py",
       "mode": "manual",
       "coverage": "installed_sdk",
@@ -1396,6 +1410,25 @@
       "required": true
     },
     {
+      "name": "HMB_Color_LUT_Cut_Editor_Regression.mjs",
+      "mode": "ci",
+      "coverage": "host_browser",
+      "required": true
+    },
+    {
+      "name": "HMB_Color_LUT_Cut_Node_Regression.py",
+      "mode": "manual",
+      "coverage": "installed_sdk",
+      "required": false,
+      "reason": "Requires the retained Desktop SDK and local FFmpeg for cut export and restoration in a disposable workspace."
+    },
+    {
+      "name": "HMB_Color_LUT_Timeline_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
+    },
+    {
       "name": "HMB_Color_LUT_Engine_Regression.py",
       "mode": "ci",
       "coverage": "python_contract",
@@ -1502,6 +1535,12 @@
       "coverage": "python_contract",
       "required": false,
       "reason": "Outside the current public CI baseline; explicitly retained for the local full regression audit."
+    },
+    {
+      "name": "HMB_File_Dialog_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
     },
     {
       "name": "HMB_Finish_Look_Beauty_Only_Regression.mjs",
@@ -3184,6 +3223,18 @@
       "required": true
     },
     {
+      "name": "HMB_Seedance_26_Shot_Regression.py",
+      "coverage": "python_contract",
+      "mode": "ci",
+      "required": true
+    },
+    {
+      "name": "HMB_Seedance_26_Matrix_Regression.py",
+      "coverage": "python_contract",
+      "mode": "ci",
+      "required": true
+    },
+    {
       "name": "HMB_Seedance_Capability_Routing_Regression.py",
       "coverage": "python_contract",
       "mode": "ci",
@@ -3429,7 +3480,7 @@
       "mode": "manual",
       "coverage": "host_browser",
       "required": false,
-      "reason": "Product preflight popup focus, single-owner, async response, Escape, cleanup and repeated lifecycle in isolated Chrome. No live workflow or paid calls."
+      "reason": "Generator accordion opening, asynchronous acknowledgements, stale echoes, per-shot execution locks and remounts in isolated Chrome without live rendering."
     },
     {
       "name": "HMB_VideoPicker_File_Chooser_Owner_Regression.mjs",

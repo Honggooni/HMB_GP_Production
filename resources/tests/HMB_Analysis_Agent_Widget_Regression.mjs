@@ -1,4 +1,5 @@
 import { listenBrowserSafeLoopback } from "./_hmb_browser_loopback.mjs";
+import { checkPostWidgetStartup } from "./_hmb_post_widget_startup.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -14,7 +15,9 @@ try {
   playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright"));
 }
 const executablePath = process.env.HMB_COLOR_LUT_TEST_BROWSER || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-const source = fs.readFileSync(new URL("../../widgets/HMBAnalysisAgentWidget.js", import.meta.url));
+const source = fs.readFileSync(process.env.HMB_TEST_LIBRARY
+  ? path.join(process.env.HMB_TEST_LIBRARY,"widgets","HMBAnalysisAgentWidget.js")
+  : new URL("../../widgets/HMBAnalysisAgentWidget.js", import.meta.url));
 const state = {
   revision: 3, channel_uuid: "channel", shot_uuid: "shot-1",
   result_text: "Generated observation",
@@ -34,7 +37,12 @@ import mount from '/widget.js';
 window.state = ${JSON.stringify(state).replaceAll("<", "\\u003c")};
 window.commands = []; window.locked = false;
 window.props = () => ({value:window.state, disabled:window.locked, onChange:v=>window.commands.push(v.__hmb_analysis_command)});
-window.controller = mount(document.getElementById('widget'), window.props()); window.ready = true;
+// The host can mount before a shot or an interval draft has arrived.
+const initial = {...window.props(), value:JSON.stringify({revision:1,shots:[]})};
+window.controller = mount(document.getElementById('widget'), initial);
+window.controller.update(initial);
+window.controller.update(window.props());
+window.ready = true;
 </script>`;
 const server = http.createServer((request, response) => {
   if (request.url === "/fixture.png") {
@@ -260,6 +268,93 @@ async function assertStableShell(page, operation) {
   assert.deepEqual(changed, [], `${operation} keeps the existing widget shell attached`);
 }
 
+async function assertRevisionUpdates(page) {
+  const metrics = await page.evaluate(() => {
+    const image = document.querySelector(".ha-preview img");
+    const editor = document.querySelector("[data-guidance]");
+    editor.value = "Keep this draft"; editor.focus(); editor.setSelectionRange(2, 7);
+    const create = document.createElement;
+    let templates = 0, sent;
+    document.createElement = function(name, ...args) {
+      if (name === "template") templates++;
+      return create.call(this, name, ...args);
+    };
+    const start = performance.now();
+    try {
+      for (let i = 0; i < 24; i++) {
+        window.state = {...window.state, revision: window.state.revision + 1};
+        const value = i < 12 ? window.state : JSON.stringify(window.state);
+        window.controller.update({value, onChange: payload => {
+          sent = {callback: i, revision: payload.__hmb_analysis_command.revision};
+          window.commands.push(payload.__hmb_analysis_command);
+        }});
+      }
+    } finally {
+      delete document.createElement;
+    }
+    const elapsed = performance.now() - start;
+    const preserved = document.querySelector(".ha-preview img") === image && image.naturalWidth === 1 &&
+      document.activeElement === editor && editor.value === "Keep this draft" &&
+      editor.selectionStart === 2 && editor.selectionEnd === 7;
+    editor.value = "";
+    const refresh = document.querySelector("[data-action=refresh]");
+    window.controller.update({value: {...window.state, revision: window.state.revision - 1, error: "오래된 오류"}});
+    refresh.click();
+    return {templates, elapsed, preserved, sent, revision: window.state.revision};
+  });
+  console.log("Analysis Agent 24 revision-only updates", metrics);
+  assert.equal(metrics.templates, 0, "A revision-only update avoids building a new template");
+  assert.equal(metrics.preserved, true);
+  assert.deepEqual(metrics.sent, {callback:23, revision:metrics.revision});
+  await page.evaluate(() => {
+    window.state = {...window.state, revision: window.state.revision + 1};
+    window.controller.update(window.props());
+  });
+  const refresh = page.locator("[data-action=refresh]");
+  assert.equal(await refresh.isDisabled(), true, "A revision without an acknowledgement leaves the request pending");
+  await page.evaluate(() => {
+    window.state = {...window.state, ack: window.commands.at(-1).id, error: "샷 확인 실패"};
+    window.controller.update(window.props());
+  });
+  assert.equal(await refresh.isEnabled(), true);
+  assert.equal(await page.locator(".ha-status").textContent(), "샷 확인 실패");
+  await page.evaluate(() => {
+    window.state.revision++;
+    window.state.error = "";
+    window.state.shot_edit_locks.push({channel_uuid:window.state.channel_uuid, shot_uuid:window.state.shot_uuid});
+    window.controller.update(window.props());
+  });
+  assert.equal(await page.locator("[data-guidance]").isDisabled(), true, "An in-place lock update must repaint");
+  await page.evaluate(() => {
+    window.state.shot_edit_locks.pop();
+    window.controller.update(window.props());
+  });
+  assert.equal(await page.locator("[data-guidance]").isEnabled(), true);
+}
+
+async function assertMutableSourceChange(page) {
+  const result = await page.evaluate(async () => {
+    const editor = document.querySelector("[data-result-text]");
+    const count = window.commands.length;
+    editor.value = "Draft for source A";
+    editor.dispatchEvent(new Event("input", {bubbles:true}));
+    window.state.revision++;
+    window.controller.update(window.props());
+    const sameSource = editor.value;
+    editor.dispatchEvent(new Event("change", {bubbles:true}));
+    // The host can recycle both the outer object and its nested slot and source.
+    window.state.revision++;
+    window.state.slot.source_id = window.state.source.source_id = "audio:replacement";
+    window.state.result_text = "Saved result for source B";
+    window.controller.update(window.props());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return {sameSource, replacement:document.querySelector("[data-result-text]").value,
+      commands:window.commands.length - count};
+  });
+  assert.deepEqual(result, {sameSource:"Draft for source A", replacement:"Saved result for source B", commands:0},
+    "A draft survives a revision, but must never follow an in-place source replacement");
+}
+
 let browser;
 try {
   browser = await playwright.chromium.launch({executablePath, headless: true});
@@ -268,7 +363,10 @@ try {
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
   await page.goto(`http://127.0.0.1:${server.address().port}`);
-  await page.waitForFunction(() => window.ready);
+  await page.waitForFunction(() => window.ready, null, {timeout:5000})
+    .catch(error => { throw new Error(errors.join("\n") || error.message); });
+  assert.equal(await page.evaluate(()=>window.commands.length),0,"Mounting with an empty shot must not emit edits");
+  await checkPostWidgetStartup(page, "HMB_ANALYSIS_UI_STATE");
   await page.evaluate(() => {
     const shell = document.createElement("section");
     shell.className = "react-flow__node";
@@ -529,6 +627,7 @@ try {
       });
     }
   }
+  await assertMutableSourceChange(page);
   await page.evaluate(() => {
     window.state = {...window.state, revision: window.state.revision + 1, categories: [],
       source: {kind: "image", source_id: "image:original", name: "Original image", preview_url: "/not-selected.png"},
@@ -537,6 +636,7 @@ try {
   });
   await page.waitForFunction(() => document.querySelector(".ha-preview img")?.naturalWidth === 1);
   assert.equal(await page.locator(".ha-preview img").getAttribute("src"), "/fixture.png");
+  await assertRevisionUpdates(page);
   assert.equal(await page.locator(".ha-interval-header").getByText("분석 프레임 구간", {exact: true}).isVisible(), true,
     "To Agent keeps the frame header even for an image");
   assert.equal(await page.locator("[data-action=toggle-range]").isDisabled(), true);

@@ -16,7 +16,13 @@ const instrumentedSource = source.replace('function normalize(value) {', `functi
       calls[2]?.includes('at descriptor ') || (calls[2]?.includes('hmbPatchVideoPickerPreviewDom') &&
         /patchMountedPicker|patchPickerWorkspaceExperience/.test(calls[3] || ''))
     )) window.previewNormalizationProbe.repeated++;
-  }`);
+  }`).replace(/export function (hmbPatchVideoPickerShotWorkspace|hmbReconcileVideoPickerCards)\([^)]*\) \{/g,
+    '$&\n  if (window.toolPatchProbe) window.toolPatchProbe.$1++;')
+  // Count direct drag checks separately from normalization and card rendering.
+  .replace('export function hmbSelectedVideoAssets(state) {', `$&
+    if (window.toolPatchProbe && /\\brefresh\\b/.test(String(new Error().stack).split('\\n')[2])) {
+      window.toolPatchProbe.hmbSelectedVideoAssets++;
+    }`);
 assert.notEqual(instrumentedSource,source);
 const promptSource = fs.readFileSync(process.env.HMB_PROMPT_TEST_ROOT || process.env.HMB_PICKER_TEST_ROOT
   ? path.join(process.env.HMB_PROMPT_TEST_ROOT || process.env.HMB_PICKER_TEST_ROOT,'widgets/HMBPromptLibraryScopedBindingWidget.js')
@@ -184,6 +190,53 @@ try {
     }
   };
   const activeShot = shots[2];
+  await check('Tool refresh reuses only completed patches for this state and preserves focus and locks',async()=>{
+    const result=await page.evaluate(async nextShot=>{
+      const {hmbUpdatePickerVideoTools}=await import('/widget.js');
+      const q=selector=>window.host.querySelector(selector);
+      const count=action=>{
+        const calls=window.toolPatchProbe={hmbPatchVideoPickerShotWorkspace:0,hmbReconcileVideoPickerCards:0,hmbSelectedVideoAssets:0};
+        try { action(); } finally { delete window.toolPatchProbe; }
+        return [calls.hmbPatchVideoPickerShotWorkspace,calls.hmbReconcileVideoPickerCards,calls.hmbSelectedVideoAssets];
+      };
+      const next=hmbUpdatePickerVideoTools(structuredClone(window.live()),tools=>{
+        tools.active_tool='concatenate';
+        tools.concatenate.manual_output_enabled=true;
+      });
+      next.state_revision++;
+      next.status='RUNNING';
+      const host=count(()=>window.controller.update(window.props(next)));
+      const locked=q('[data-delete-video-uid="s3-a"]').disabled;
+      window.controller.update(window.props({...next,status:'OUTLINER_READY',state_revision:next.state_revision+1}));
+      const restored=!q('[data-delete-video-uid="s3-a"]').disabled;
+      const field=q('[data-picker-tool-field="concatenate.output_path"]');
+      field.focus();
+      field.value='C:/unfinished';
+      const observer=new MutationObserver(()=>{});
+      observer.observe(window.host,{attributes:true,childList:true,characterData:true,subtree:true});
+      const repeat=count(()=>window.host.__hmbPickerToolsController.refresh(window.live()));
+      const writes=observer.takeRecords().length;
+      observer.disconnect();
+      const focused=document.activeElement===field && field.value==='C:/unfinished';
+      const direct=count(()=>q('[data-picker-tool-tab="preview"]').click());
+      const preview=count(()=>window.host.__hmbPickerToolsController.refresh(window.live()));
+      const drag=Array.from(window.host.querySelectorAll('.video-asset-card'),card=>card.draggable);
+      const shot=count(()=>q('[data-picker-shot-activate="'+nextShot+'"]').click());
+      return {host,locked,restored,repeat,writes,focused,direct,preview,drag,shot,active:window.active()};
+    },shots[0]);
+    console.log('Tool patch probe [workspace,cards,drag checks]',JSON.stringify(result));
+    for(const name of ['host','direct','shot'])assert.deepEqual(result[name].slice(0,2),[1,1],name);
+    assert.deepEqual(result.repeat,[0,0,0]);
+    assert.equal(result.writes,0);
+    assert.ok(result.locked && result.restored && result.focused);
+    assert.deepEqual(result.preview,[0,0,1]);
+    assert.deepEqual(result.drag,[true,true]);
+    assert.equal(result.active,shots[0]);
+  },(()=>{
+    const value=fixture(true);
+    value.picker_shots[2].selected_video_uids=['s3-a','s3-b'];
+    return value;
+  })());
   const durationCard = (video_uid, metadata) => ({ video_uid, source_uid: video_uid,
     video_path: `C:/fixture/${video_uid}.mp4`, label: video_uid, picker_shot_uuid: activeShot, ...metadata });
   const durationVideos = [

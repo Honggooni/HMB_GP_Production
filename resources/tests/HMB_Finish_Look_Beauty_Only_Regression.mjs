@@ -78,7 +78,7 @@ for (const input of [legacy, JSON.stringify(legacy), { value: legacy },
   { catalog: legacy.catalog, value: { language: "en", finish_look: legacy.finish_look } }]) {
   const normalized = widget.hmbFinishLookPublication(input);
   assertBeautyOnly(normalized);
-  assert.equal(normalized.language, "en");
+  assert.equal(normalized.language, "ko");
   assert.deepEqual(normalized.finish_look.beauty, legacy.finish_look.beauty);
   const restored = widget.hmbFinishLookPublication(JSON.parse(JSON.stringify(normalized)));
   assert.deepEqual(restored, normalized, "Save/reload cannot resurrect Film.");
@@ -95,7 +95,7 @@ assert.equal(widget.HMB_FILM_STOCK_CATALOG_FALLBACK, undefined);
 assert.doesNotMatch(source, /hmbStockDropdown|installStockDropdowns|exposureSteps|printerSteps|hmb-finish-look__stock|hmb-finish-look__printer/);
 
 // Execute the real retained widget handler with stale pre-removal DOM controls.
-// A delayed Film event must be harmless; normal Beauty/Language events retain
+// A delayed Film event must be harmless; normal Beauty events retain
 // existing publication, remote-lock and controller cleanup semantics.
 function element(attributes = {}) {
   const listeners = new Map();
@@ -164,7 +164,9 @@ beautySlider.fire("change");
 assert.equal(publications.length, 2);
 assert.equal(publications.at(-1).finish_look.beauty.brightness, 1.2);
 assertBeautyOnly(publications.at(-1));
+assert.equal(language.listenerCount("click"), 0);
 language.fire("click");
+assert.equal(publications.length, 2);
 assert.equal(publications.at(-1).language, "ko");
 assertBeautyOnly(publications.at(-1));
 
@@ -198,10 +200,10 @@ beautySlider.fire("change");
 filmToggle.fire("change");
 assert.equal(publications.length, countBeforeLock, "Remote locks authoring, including stale events.");
 language.fire("click");
-assert.equal(publications.length, countBeforeLock + 1, "Language remains independent of remote authoring lock.");
+assert.equal(publications.length, countBeforeLock, "Stale language events never publish.");
 assertBeautyOnly(publications.at(-1));
 controller.cleanup();
 beautyToggle.fire("change");
-assert.equal(publications.length, countBeforeLock + 1);
+assert.equal(publications.length, countBeforeLock);
 assert.equal(container.innerHTML, "");
 console.log("Finish Look beauty-only migration/UI regression: PASS (11 controls, 62 unchanged stops, default OFF, dependencies, stale Film events, remote/lifecycle)");

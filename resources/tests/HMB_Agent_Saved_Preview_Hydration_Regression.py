@@ -273,11 +273,28 @@ class SavedPreview(unittest.TestCase):
             self.assertEqual(node._hmb_shot_slots, slots_before)
             collapsed_ui = deepcopy(saved); collapsed_ui["shot_editor_expanded"] = False
             node.set_parameter_value(module._AGENT_WIDGET_PARAMETER, collapsed_ui, initial_setup=True)
-            self.assertFalse(node._hmb_shot_editor_expanded)
-            self.assertTrue(all(item.ui_options["hide"] for item in body))
+            self.assertTrue(node._hmb_shot_editor_expanded)
+            self.assertTrue(node.parameter_values[header.name]["shot_editor_expanded"])
+            self.assertFalse(collapsed_ui["shot_editor_expanded"])
+            self.assertTrue(all(not item.ui_options["hide"] for item in body))
             store["editor_expanded"] = False
             node.set_parameter_value(module._AGENT_SHOT_STORE_PARAMETER, store, initial_setup=True)
-            self.assertTrue(all(item.ui_options["hide"] for item in body))
+            self.assertTrue(all(not item.ui_options["hide"] for item in body))
+            self.assertEqual([row for row in rows if node.parameter_values[row.name]["expanded"]], rows[:1])
+            self.assertTrue(node.parameter_values[rows[0].name]["routing_pending"])
+            node.reorder_elements.assert_not_called()
+            self.assertFalse(any(name in native_before for name in writes))
+            # Late row snapshots used to publish the former selected row
+            # and immediately replace it with the header's canonical page.
+            writes.clear()
+            for row in reversed(rows):
+                stale = {**node.parameter_values[row.name], "expanded": row is rows[2],
+                         "selected": row is rows[2], "routing_pending": False}
+                node.set_parameter_value(row.name, stale, initial_setup=True)
+            self.assertEqual(writes, [])
+            self.assertEqual([row for row in rows if node.parameter_values[row.name]["expanded"]], rows[:1])
+            self.assertTrue(all(node.parameter_values[row.name]["routing_pending"] for row in rows))
+            node.reorder_elements.assert_not_called()
             self.assertEqual(node._hmb_shot_catalog_snapshot, {})
             self.assertEqual(node._hmb_agent_shot_subscriptions(), [])
             # An empty or cross-channel saved catalog is no presentation proof.

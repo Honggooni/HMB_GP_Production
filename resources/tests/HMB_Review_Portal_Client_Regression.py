@@ -82,7 +82,8 @@ def production_namespace(queued: list, opened: list, tokens: list) -> dict:
         GriptapeNodes=SimpleNamespace(EventManager=lambda: SimpleNamespace(event_loop=None)))
     for item in tree.body:
         if (isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name)
-                and item.targets[0].id in {"SEEDANCE_2_0_MODEL_ID", "SEEDANCE_2_0_FAST_MODEL_ID", "SEEDANCE_2_5_MODEL_ID"}):
+                and item.targets[0].id in {"SEEDANCE_2_0_MODEL_ID", "SEEDANCE_2_0_FAST_MODEL_ID",
+                                            "SEEDANCE_2_5_MODEL_ID", "SEEDANCE_2_6_MODEL_ID"}):
             namespace[item.targets[0].id] = ast.literal_eval(item.value)
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
                              *definitions], type_ignores=[])

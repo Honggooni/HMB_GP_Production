@@ -80,6 +80,47 @@ def authoring(nodes):
             for node in nodes[base.KINDS[5]]})
 
 
+def authoring_by_saved_shot(restored, nodes):
+    """Project a verified legacy multi-Generator transfer onto the original Shot owners."""
+    import _hmb_generator_rows as rows
+
+    generators = nodes[base.KINDS[5]]
+    owner = generators[0]
+    store = rows.state(owner)
+    keys = store.get("legacy_binding_keys")
+    if not keys:
+        assert not any(rows.state(node).get("legacy_source") for node in generators)
+        return restored
+
+    catalog = nodes[base.KINDS[0]]._hmb_shot_routing_catalog()
+    identities = [rows.identity(catalog, shot) for shot in catalog["shots"]]
+    assert len(identities) == len(generators) == 5
+    assert keys == [rows.key(identity) for identity in identities]
+    assert rows.active(owner) == keys[0] and set(store["pages"]) == set(keys[1:])
+    result = deepcopy(restored)
+    for node, identity in zip(generators[1:], identities[1:], strict=True):
+        archive = rows.state(node)["legacy_source"]
+        assert archive["identity"] == identity and rows.active(node) == rows.ONLY
+        values = rows.values_for(owner, identity)
+        assert values == archive["values"]
+        current = result["generators"][node.name]
+        assert not current["values"]["resume_generation_id"]
+        assert all(value is None for value in current["outputs"].values())
+        assert not node._generation_recovery_state()["task_id"]
+        # Read the actual mounted-page projection, without executing a row.
+        page = rows.read_page(owner, identity)
+        task = page.parameter_output_values["generation_id"]
+        assert task and task == values["resume_generation_id"] == values[rows.RECOVERY]["task_id"]
+        assert page._generation_recovery_state()["task_id"] == task
+        for field, value in current["values"].items():
+            if field != "resume_generation_id":
+                assert values[field] == value, (node.name, field)
+        current["values"]["resume_generation_id"] = values["resume_generation_id"]
+        current["outputs"] = {name: deepcopy(page.parameter_output_values.get(name)) for name in current["outputs"]}
+    assert len({item["outputs"]["generation_id"] for item in result["generators"].values()}) == 5
+    return result
+
+
 def assert_reopened_authoring(previous, restored, nodes, old_picker_id):
     """Recompute both publishers' evidence for the same saved, ordered media."""
     source, picker = (nodes[kind] for kind in base.KINDS[:2])
@@ -122,7 +163,17 @@ def assert_reopened_authoring(previous, restored, nodes, old_picker_id):
                 old_view[field] = new_view[field]
         assert old == new, key
         expected["prompt_documents"][key] = current
-    assert expected == restored
+    restored = authoring_by_saved_shot(restored, nodes)
+    assert expected == restored, {
+        "changed_sections": sorted(k for k in expected.keys() | restored.keys() if expected.get(k) != restored.get(k)),
+        "changed_generator_fields": {
+            name: {part: sorted(k for k in values[part].keys() | restored["generators"][name][part].keys()
+                                 if values[part].get(k) != restored["generators"][name][part].get(k))
+                   for part in ("values", "outputs")}
+            for name, values in expected["generators"].items()
+            if name in restored["generators"] and values != restored["generators"][name]
+        },
+    }
 
 
 def hooks(engine, modules, patches):
@@ -198,9 +249,17 @@ async def setup(engine, modules, folder, schema):
         agent._hmb_shot_results[key] = dict(status="succeeded", text=f"Retained output {number}", run_id=f"saved-result-{number}")
     agent._hmb_persist_shot_store()
     nodes[base.KINDS[5]] = []
+    # Exercise five *saved* explicit bindings. New palette nodes now start
+    # in Only after the first manager, so creation order cannot author them.
+    generator = modules[base.KINDS[5]]
     for number in range(1, 6):
+        shot = shots[number - 1]
+        saved_binding = dict(schema=generator.SEEDANCE_EXECUTION_MODE_SCHEMA, version=1,
+                             revision=1, mode="shot", channel_uuid=base.CHANNEL,
+                             shot_uuid=shot["shot_uuid"], shot_number=number, shot_name=shot["name"])
         result = base.send(engine, CreateNodeRequest(node_type=base.KINDS[5], specific_library_name=schema.name,
-            node_name=f"Retained Generator {number}", create_error_proxy_on_failure=False))
+            node_name=f"Retained Generator {number}", create_error_proxy_on_failure=False,
+            metadata={generator.SEEDANCE_EXECUTION_MODE_METADATA: saved_binding}))
         node = engine.node_manager.get_node_by_name(result.node_name)
         for key, value in dict(resolution="480p", duration=4+number, output_file=f"retained-{number}.mov", resume_generation_id="job-"+str(number)*32).items():
             node.set_parameter_value(key, value, initial_setup=True)
@@ -213,9 +272,10 @@ async def setup(engine, modules, folder, schema):
 
 
 async def exercise(engine, modules, folder, out):
-    from griptape_nodes.retained_mode.events.node_events import DeleteNodeRequest
+    from griptape_nodes.retained_mode.events.node_events import DeleteNodeRequest, ResetNodeToDefaultsRequest
     from griptape_nodes.retained_mode.events.workflow_events import SaveWorkflowRequest, RunWorkflowFromScratchRequest
     import _hmb_shot_routing as routing
+    import _hmb_deletion_guard as guard
     with ExitStack() as patches:
         library, schema, owner = hooks(engine, modules, patches)
         try:
@@ -252,6 +312,80 @@ async def exercise(engine, modules, folder, out):
             assert authoring(nodes) == expected and edges(engine) == original_edges
             assert before_metadata == {name:deepcopy(engine.node_manager.get_node_by_name(name).metadata) for name in before_metadata}
             record("live_refresh_repairs_exact_Agent_Prompt_identity_without_metadata_edges_or_authoring_changes")
+            setattr(agent, verified_source, object())
+            selected_slot = agent._hmb_active_slot_key
+            with mock.patch.object(agent, "_hmb_restore_current_ui", wraps=agent._hmb_restore_current_ui) as display:
+                recovery = await manage(agent, "recover")
+                assert recovery.succeeded() and recovery.refresh_confirmed, str(recovery)
+                # Recovery refreshes current bindings and the display. It must
+                # leave the saved graph and selected Agent slot unchanged.
+                assert not recovery.altered_workflow_state and recovery.connections == view.connections
+                assert selected_slot and agent._hmb_active_slot_key == selected_slot
+                assert getattr(agent, verified_source) is prompt
+                display.assert_called_once_with()
+                assert authoring(nodes) == expected and edges(engine) == original_edges
+            record("agent_recovery_refreshes_prompt_and_replays_header_rows_without_replacing_user_slots")
+            native = await engine.ahandle_request(ResetNodeToDefaultsRequest(node_name=agent.name, broadcast_result=False))
+            assert not native.succeeded() and not native.altered_workflow_state, str(native)
+            assert guard.CODE in str(native.result_details), str(native)
+            assert engine.node_manager.get_node_by_name(agent.name) is agent
+            assert agent._hmb_active_slot_key == selected_slot
+            assert authoring(nodes) == expected and edges(engine) == original_edges
+            record("connected_native_agent_reset_is_blocked_and_preserves_instance_edges_and_all_five_shot_results")
+            # A deleted Generator may have left its own disconnect recipe
+            # behind on several live sources. Never replay or erase the recipe.
+            original = deepcopy(agent.metadata)
+            try:
+                current_id, deleted_id = str(uuid4()), str(uuid4())
+                fence = dict(owner_id=deleted_id, kind="remote", source_id=current_id,
+                             target_id=deleted_id, source_kind="agent", target_kind="seedance",
+                             source_node_name=agent.name, target_node_name="Removed generator")
+                agent.metadata = {**original, api.IDENTITY: current_id, api.FENCES: [deepcopy(fence)]}
+                assert get(agent).missing_count == 1 and not get(agent).can_refresh
+                setattr(agent, verified_source, object())
+                recovery = await manage(agent, "recover")
+                assert recovery.succeeded() and recovery.refresh_confirmed and recovery.missing_count == 1
+                assert getattr(agent, verified_source) is prompt
+                assert agent.metadata[api.FENCES] == [fence] and not get(agent).can_refresh
+                assert authoring(nodes) == expected and edges(engine) == original_edges
+                # Missing input owners still hold their original target.
+                incoming = dict(fence, source_id=deleted_id, target_id=current_id,
+                                source_node_name="Removed source", target_node_name=agent.name)
+                agent.metadata = {**original, api.IDENTITY: current_id, api.FENCES: [incoming]}
+                held = await manage(agent, "recover")
+                assert held.succeeded() and not held.refresh_confirmed and held.missing_count == 1
+                assert agent.metadata[api.FENCES] == [incoming] and edges(engine) == original_edges
+            finally:
+                agent.metadata = original
+            record("recover_live_sources_with_removed_generator_preserves_outbound_and_incoming_leases")
+            preparing = ValueError("exact media is still preparing")
+            preparing.hmb_picker_media_preparing = True
+            with mock.patch.object(prompt, "_sync_prompt_output_now", side_effect=preparing), \
+                    mock.patch.object(prompt, "_schedule_prompt_sync") as schedule:
+                pending = await manage(prompt, "recover")
+                assert pending.succeeded() and not pending.refresh_confirmed
+                assert "미디어" in pending.details and "자동" in pending.details and schedule.called
+            assert (await manage(prompt, "recover")).refresh_confirmed
+            assert authoring(nodes) == expected and edges(engine) == original_edges
+            record("media_still_preparing_defers_sync_without_suggesting_a_broken_link")
+            generator = nodes[base.KINDS[5]][0]
+            with (mock.patch.object(generator, "_hmb_recheck_bound_shots", wraps=generator._hmb_recheck_bound_shots) as check,
+                  mock.patch.object(generator, "_hmb_handle_preflight_command") as inspect_rows,
+                  mock.patch.object(generator, "_hmb_reset_selected_shot", side_effect=deny) as reset_row):
+                stale = await manage(generator, "recover", token="stale")
+                assert not stale.succeeded() and not check.called
+                restored = await manage(generator, "recover")
+                assert restored.succeeded() and restored.refresh_confirmed and not restored.altered_workflow_state, str(restored)
+                check.assert_called_once_with()
+                inspect_rows.assert_called_once_with({"action": "inspect", "request_id": generator._hmb_row_inspection})
+                native = await engine.ahandle_request(ResetNodeToDefaultsRequest(node_name=generator.name, broadcast_result=False))
+                assert not native.succeeded() and not native.altered_workflow_state, str(native)
+                assert guard.CODE in str(native.result_details), str(native)
+                check.assert_called_once_with()
+                reset_row.assert_not_called()
+                assert engine.node_manager.get_node_by_name(generator.name) is generator
+                assert authoring(nodes) == expected and edges(engine) == original_edges
+            record("header_inspects_without_reset_and_connected_native_reset_preserves_queued_tasks")
             durations = []
             with ExitStack() as getter_guards:
                 for node in nodes[base.KINDS[5]]:
@@ -296,6 +430,7 @@ async def exercise(engine, modules, folder, out):
                 (busy_peer, "_broker_action_running", True),
                 (busy_peer, "_generation_refresh_running", True),
                 (busy_peer, "_generation_run_active", active_generation),
+                (busy_peer, "_hmb_row_runs", {"inactive-page": worker}),
                 (busy_peer, "_hmb_web_rerender_active_claim", object()),
                 (busy_peer, "_hmb_draft_finalize_pending", True),
                 (busy_peer, "_hmb_draft_finalize_future", future),
@@ -308,6 +443,7 @@ async def exercise(engine, modules, folder, out):
                         state = get(selected)
                         refusal = await manage(selected, "disconnect")
                         assert not state.can_disconnect and not refusal.succeeded(), field
+                        assert not (await manage(selected, "recover")).succeeded(), field
                         assert edges(engine) == original_edges and authoring(nodes) == expected, field
                 record("actual_Picker_Agent_Generator_busy_fields_and_common_worker_shapes_reject_mutation", branches=len(busy_shapes))
             finally:
@@ -329,6 +465,9 @@ async def exercise(engine, modules, folder, out):
             assert get(agent).detached and not get(agent).can_refresh
             refused_refresh = await manage(agent, "refresh")
             assert not refused_refresh.succeeded() and get(agent).detached
+            with mock.patch.object(routing, "reconcile_shot_routing", side_effect=deny):
+                recovery = await manage(agent, "recover")
+                assert recovery.succeeded() and recovery.detached and recovery.refresh_confirmed
             for _ in range(3):
                 routing.reconcile_shot_routing(nodes[base.KINDS[0]])
                 await asyncio.sleep(.03)
@@ -447,6 +586,10 @@ async def exercise(engine, modules, folder, out):
             await manage(only, "disconnect")
             await manage(only, "reconnect")
             assert not (await manage(only, "refresh")).succeeded()
+            with mock.patch.object(routing, "reconcile_shot_routing", side_effect=deny), \
+                    mock.patch.object(only, "_hmb_recheck_bound_shots", side_effect=deny):
+                recovery = await manage(only, "recover")
+                assert recovery.succeeded() and recovery.refresh_confirmed
             assert only._hmb_seedance_execution_mode() == "only"
             assert edges(engine) == before_only_edges and dict(only.parameter_values) == before_only_values
             record("unbound_explicit_Only_generator_cannot_gain_a_Shot_through_connection_controls")
@@ -771,7 +914,8 @@ async def fixture_smoke(engine, modules, folder, out):
 def main():
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/predeploy-usability-fixes-20261024/common-connection-sdk")
+    parser.add_argument("--out", type=Path, default=Path(os.environ["HMB_RUN_TEMP"]) / "common-connection-sdk"
+                        if os.environ.get("HMB_RUN_TEMP") else ROOT / "reports/predeploy-usability-fixes-20261024/common-connection-sdk")
     parser.add_argument("--fixture-only", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve(); out.mkdir(parents=True, exist_ok=True)

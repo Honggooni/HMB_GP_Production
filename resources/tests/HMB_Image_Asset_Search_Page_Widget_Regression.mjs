@@ -46,7 +46,7 @@ window.updateFull=full=>{window.full=full;window.wc.update({value:JSON.stringify
 const server=http.createServer((req,res)=>{res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8');res.end(req.url==='/widget.js'?widget:req.url==='/bridge.js'?bridge:html);});
 await listenBrowserSafeLoopback(server);
 let browser;
-const output=path.resolve('reports/feature123-local804-20261016/search');fs.mkdirSync(output,{recursive:true});
+const output=process.env.HMB_TEST_REPORT_DIR||path.resolve('reports/feature123-local804-20261016/search');fs.mkdirSync(output,{recursive:true});
 try{
   browser=await playwright.chromium.launch({executablePath:process.env.HMB_IMAGE_ASSET_TEST_BROWSER||'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',headless:true});
   const page=await browser.newPage({viewport:{width:1280,height:1080}});const errors=[];
@@ -500,7 +500,7 @@ try{
     if (vendor) {
       await enterRoot('$default');
       assert.deepEqual(await rows(),['HQOnly']);
-      await chooser.getByRole('button',{name:'Save in this folder'}).click();
+      await chooser.getByRole('button',{name:'여기에 저장'}).click();
       assert.match(await control('open').textContent(),/Ai_Ct_image/);
       assert.equal(await submit.isEnabled(),true);
       await control('open').click();
@@ -513,7 +513,7 @@ try{
     assert.deepEqual(await rows(),['BG','BG_lighting','CH']);
     await folder('BG').click();
     assert.deepEqual(await rows(),['e201','e202']);
-    await chooser.getByRole('button',{name:'Save in this folder'}).click();
+    await chooser.getByRole('button',{name:'여기에 저장'}).click();
     assert.match(await control('open').textContent(),/BG/);
     assert.equal(await submit.isEnabled(),true);
     await control('open').click();
@@ -590,7 +590,7 @@ try{
   await myUpload.check();
   await answerView('owned');
   await editor.locator(`[data-asset-key="${linkedOwner.asset_library_id}"] [data-asset-edit]`).click();
-  await editor.getByRole('dialog',{name:'Edit registration'}).waitFor();
+  await editor.getByRole('dialog',{name:'등록 정보 편집'}).waitFor();
   await editor.evaluate(() => {
     window.root.style.transformOrigin = "0 0";
     window.root.style.transform = "translate(190px, 130px) scale(0.62)";
@@ -636,7 +636,7 @@ try{
   assert.ok(narrowRegistration && narrowRegistration.x >= 0 && narrowRegistration.y >= 0
     && narrowRegistration.x + narrowRegistration.width <= 350 && narrowRegistration.y + narrowRegistration.height <= 420,
     'The enlarged registration dialog fits a narrow viewport.');
-  await editor.getByRole('button',{name:'Cancel',exact:true}).click();
+  await editor.getByRole('button',{name:'취소',exact:true}).click();
   await editor.setViewportSize(screen);
   assert.equal(await passport.count(), 0);
   await editor.evaluate(() => {
@@ -645,13 +645,13 @@ try{
     window.root.style.removeProperty("overflow");
   });
   await editor.locator(`[data-asset-key="${ownerRow.asset_library_id}"] [data-asset-edit]`).click();
-  await editor.getByRole('dialog',{name:'Edit registration'}).waitFor();
+  await editor.getByRole('dialog',{name:'등록 정보 편집'}).waitFor();
   const remove = editor.locator('[data-registration-delete]');
-  assert.equal(await remove.textContent(),'Remove registration');
+  assert.equal(await remove.textContent(),'등록 삭제');
   await remove.click();
   await editor.waitForFunction(() => window.writes.some(v => (v.edits || v).asset_registration_request?.request_id));
   assert.ok(await remove.isDisabled());
-  assert.match(await editor.locator('[data-registration-status]').innerText(),/Removing registration/);
+  assert.match(await editor.locator('[data-registration-status]').innerText(),/등록 삭제 중/);
   await remove.dispatchEvent('click');
   assert.equal(await editor.evaluate(() => window.writes.filter(v => (v.edits || v).asset_registration_request?.request_id).length),1);
   const removal = await editor.evaluate(() => window.writes.map(v => (v.edits || v).asset_registration_request).find(v => v?.request_id));
@@ -667,10 +667,10 @@ try{
       asset_library_id:request.asset_library_id,message:'Registration removed; the image file is kept.'};
     window.updateFull(full);
   }, removal);
-  await editor.getByRole('dialog',{name:'Edit registration'}).waitFor({state:'hidden'});
+  await editor.getByRole('dialog',{name:'등록 정보 편집'}).waitFor({state:'hidden'});
   assert.equal(await editor.locator('[data-asset-edit]').count(),1);
   await editor.locator(`[data-asset-key="${linkedOwner.asset_library_id}"] [data-asset-edit]`).click();
-  await editor.getByRole('dialog',{name:'Edit registration'}).waitFor();
+  await editor.getByRole('dialog',{name:'등록 정보 편집'}).waitFor();
   const pageRequestsBeforeUnlink = await editor.evaluate(() => window.requests.length);
   await editor.evaluate(site => {
     const full = structuredClone(window.full);
@@ -686,7 +686,7 @@ try{
     full.asset_registration_result = {};
     window.updateFull(full);
   }, site);
-  await editor.getByRole('dialog',{name:'Edit registration'}).waitFor({state:'hidden'});
+  await editor.getByRole('dialog',{name:'등록 정보 편집'}).waitFor({state:'hidden'});
   await answerView('owned');
   assert.deepEqual(await assetIds(),[]);
   assert.equal(await editor.getByRole('button',{name:/Partner Uploads/}).count(),0);
@@ -725,7 +725,7 @@ try{
   assert.equal(new Set(requests.map(v => v.request_id)).size,5);
   await Promise.all(clients.map(async (client,i) => {
     await client.clock.fastForward(16000);
-    assert.match(await client.locator('[data-registration-status]').textContent(),/waiting for registration/i);
+    assert.match(await client.locator('[data-registration-status]').textContent(),/등록 확인을 기다리고 있습니다/);
     const sendReceipt = receipt => client.evaluate(ticket => {
       const full = structuredClone(window.full);
       full.ui_edit_revision = window.writes.at(-1).ui_edit_revision;

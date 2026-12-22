@@ -28,7 +28,7 @@ if str(_THIS_DIR) not in sys.path:
 from _hmb_deletion_guard import hmb_binding_mutation
 from _hmb_shot_routing import (
     _HMB_SOURCE_PREPARE_RETRY_SECONDS, _HMB_SOURCE_PREPARE_TIMEOUT_SECONDS,
-    _HMBSourcePreparationError, _hmb_source_is_preparing,
+    _HMBSourcePreparationError, _hmb_source_is_preparing, _registered_row_parent,
 )
 
 
@@ -2292,6 +2292,7 @@ class _AgentEdit:
     def __init__(self):
         self.accepted_slot = "__hmb_only__"
         self.pending_slot = None
+        self.last_bound_slot = ""
         self.running_result = None
         self.pending_action = None
         self.persist = self.layout = self.preview = False
@@ -2838,7 +2839,6 @@ class HMBAgentLibrary(_BaseAgent):
         value = _agent_widget_value(shot, shot_catalog, execution_phase,
                                    getattr(self, "_hmb_shot_manager_mode", False) if shot_manager is None else shot_manager)
         value["execution_mode"] = "only" if getattr(self, "_hmb_explicit_only", False) else "shot"
-        value["shot_editor_expanded"] = bool(getattr(self, "_hmb_shot_editor_expanded", True))
         stage = str(getattr(self, "_hmb_execution_stage", ""))
         selected = shot if isinstance(shot, dict) else {}
         worker = getattr(self, "_hmb_shot_workers", {}).get(self._hmb_slot_key(selected.get("channel_uuid"), selected.get("shot_uuid")))
@@ -2871,6 +2871,83 @@ class HMBAgentLibrary(_BaseAgent):
         # without changing its selected Shot, inputs, output or native badge.
         self._hmb_request_editor_layout()
 
+    @hmb_binding_mutation
+    def _hmb_reset_selected_shot(self, *, target=None) -> bool:
+        """Rearm the addressed row without opening it or changing the mounted editor."""
+        from _hmb_shot_routing import assert_shot_editable
+
+        if not self._hmb_lifecycle_is_live():
+            raise ValueError("삭제된 Agent는 초기화할 수 없습니다.")
+        if not self._hmb_shot_manager_enabled():
+            return False
+        try:
+            self._hmb_assert_rebind_execution_ready()
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        selected = self._hmb_shot_channel_subscription()
+        channel = selected.get("channel_uuid")
+        mounted = self._hmb_slot_key(channel, selected.get("shot_uuid"))
+        shot = selected.get("shot_uuid") if target is None else target["shot_uuid"]
+        key = self._hmb_slot_key(channel, shot)
+        catalog = getattr(self, "_hmb_shot_catalog_snapshot", {})
+        matches = [row for row in catalog.get("shots", []) if isinstance(row, dict) and row.get("shot_uuid") == shot]
+        if (not selected.get("enabled") or not channel or not shot or catalog.get("channel_uuid") != channel
+                or len(matches) != 1 or (target is not None and matches[0] != target)
+                or not any(row.get("shot_uuid") == selected.get("shot_uuid")
+                           and row.get("number") == selected.get("shot_number") for row in catalog["shots"])
+                or getattr(self, "lock", False) or getattr(self, "is_frozen", False)
+                or self._hmb_active_slot_key != mounted or getattr(self, "_hmb_execution_shot_binding", None)
+                or self._hmb_edit.pending_slot is not None or self._hmb_edit.waiting_for_catalog
+                or self._hmb_edit.pending_action is not None or getattr(self, "_hmb_slot_switching", False)
+                or getattr(self, "_hmb_shot_catalog_syncing", False) or getattr(self, "_hmb_shot_store_syncing", False)
+                or getattr(self, "_hmb_editor_update_depth", 0) or getattr(self, "_hmb_manual_rebind_hydration_pending", False)):
+            raise ValueError("Agent의 샷 선택을 확인한 뒤 다시 초기화하세요.")
+        busy = "이 샷의 작업이 끝난 뒤 초기화하세요."
+        gate = self._hmb_shot_execution_locks.setdefault(key, threading.Lock())
+        if not gate.acquire(blocking=False):
+            raise ValueError(busy)
+        try:
+            assert_shot_editable(self, channel, shot)
+            with self._hmb_shot_result_lock:
+                if (not self._hmb_lifecycle_is_live() or self._hmb_active_slot_key != mounted
+                        or self._hmb_shot_catalog_snapshot != catalog
+                        or self._hmb_shot_channel_subscription() != selected):
+                    raise ValueError("Agent의 샷 선택을 확인한 뒤 다시 초기화하세요.")
+                if (key in self._hmb_shot_workers or self._hmb_shot_run_status.get(key) in {"preparing", "running"}
+                        or any(ticket["key"] == key for ticket in self._hmb_shot_request_records.values())):
+                    raise ValueError(busy)
+                # A saved proof requires its exact result. Remove that result only
+                # from the addressed row, leaving old saves and their proofs intact.
+                outputs = {"output": "", "logs": "", "agent": {}}
+                slot = self._hmb_shot_slots.get(key)
+                record = self._hmb_shot_results.pop(key, None)
+                if slot is not None:
+                    cleared = {**slot, "result": {}, "outputs": outputs}
+                    cleared.pop("publication_warnings", None)
+                    self._hmb_shot_slots[key] = cleared
+                if slot is not None or record is not None:
+                    try:
+                        self._hmb_persist_shot_store(emit_change=False, preserve_warnings=True)
+                    except BaseException:
+                        if slot is not None:
+                            self._hmb_shot_slots[key] = slot
+                        if record is not None:
+                            self._hmb_shot_results[key] = record
+                        raise
+                self._hmb_verified_shot_inputs.pop(key, None)
+                self._hmb_shot_run_status.pop(key, None)
+                self._hmb_stage_revisions[key] = self._hmb_stage_revisions.get(key, 0) + 1
+                self._hmb_completed_stage_revisions.pop(key, None)
+                self._hmb_stage_receivers.pop(key, None)
+            if key == mounted:
+                self._hmb_project_shot_outputs(key, outputs, {})
+            self._hmb_notify_shot_preview(channel_uuid=channel, shot_uuid=shot)
+            if target is None:
+                self._hmb_restore_current_ui()
+            return True
+        finally:
+            gate.release()
+
     def _hmb_invalidate_shot_stage(self, channel_uuid, shot_uuid):
         key = self._hmb_slot_key(channel_uuid, shot_uuid)
         revisions = getattr(self, "_hmb_stage_revisions", {})
@@ -2885,6 +2962,17 @@ class HMBAgentLibrary(_BaseAgent):
     @staticmethod
     def _hmb_slot_key(channel_uuid="", shot_uuid=""):
         return f"{channel_uuid}\x1f{shot_uuid}" if channel_uuid and shot_uuid else "__hmb_only__"
+
+    def _hmb_binding_page(self, catalog):
+        """Resolve a dormant page by identity against the current catalog only."""
+        channel = catalog.get("channel_uuid")
+        rows = catalog.get("shots") or []
+        if not channel or not rows:
+            return {}
+        last = self._hmb_edit.last_bound_slot
+        row = next((item for item in rows if self._hmb_slot_key(channel, item["shot_uuid"]) == last), rows[0])
+        return {"channel_uuid": channel, "shot_uuid": row["shot_uuid"],
+                "number": row["number"], "name": row["name"]}
 
     def _ensure_hmb_shot_store(self):
         if not _parameter_exists(self, _AGENT_SHOT_STORE_PARAMETER):
@@ -2906,10 +2994,13 @@ class HMBAgentLibrary(_BaseAgent):
             return
         self._hmb_shot_slots = copy.deepcopy(slots)
         self._hmb_shot_manager_mode = True
-        self._hmb_shot_editor_expanded = raw.get("editor_expanded", True) is not False
+        # Legacy stores persisted an all-closed accordion. Restoring settings
+        # and results must never close the selected page a second time.
         self._hmb_agent_migration_archives = copy.deepcopy(raw.get("migration_archives") or {})
         self._hmb_edit.accepted_slot = str(raw.get("active") or "__hmb_only__")
         self._hmb_edit.pending_slot = None
+        last = raw.get("last_bound_slot")
+        self._hmb_edit.last_bound_slot = last if isinstance(last, str) and last in slots and last.count("\x1f") == 1 else ""
         self._hmb_shot_results = copy.deepcopy(raw.get("results") or {})
         owner = raw.get("verified_receipt_owner")
         self._hmb_verified_receipt_owner = owner if isinstance(owner, str) and re.fullmatch(r"[0-9a-f]{32}", owner) else ""
@@ -2959,7 +3050,7 @@ class HMBAgentLibrary(_BaseAgent):
         else:
             self._hmb_layout_shot_editor()
 
-    def _hmb_persist_shot_store(self, *, emit_change=True):
+    def _hmb_persist_shot_store(self, *, emit_change=True, preserve_warnings=False):
         if getattr(self, "_hmb_shot_store_syncing", False) or getattr(self, "_hmb_node_deleted", False):
             return
         if getattr(self, "_hmb_editor_update_depth", 0):
@@ -2971,17 +3062,19 @@ class HMBAgentLibrary(_BaseAgent):
         # retain it if this attempt fails as well.
         store_warnings = []
         try:
-            for slot in self._hmb_shot_slots.values():
+            for slot in (() if preserve_warnings else self._hmb_shot_slots.values()):
                 warnings = slot.get("publication_warnings") if isinstance(slot, dict) else None
                 if isinstance(warnings, dict) and "store" in warnings:
                     store_warnings.append((warnings, warnings.pop("store")))
             value = {"schema": _AGENT_SHOT_STORE_SCHEMA, "version": 1,
                      "manager": True,
-                     "editor_expanded": bool(getattr(self, "_hmb_shot_editor_expanded", True)),
+                     "editor_expanded": True,
                      "migration_archives": getattr(self, "_hmb_agent_migration_archives", {}),
                      "active": self._hmb_active_slot_key,
                      "slots": self._hmb_shot_slots,
                      "results": self._hmb_shot_results}
+            if value["active"] == "__hmb_only__" and self._hmb_edit.last_bound_slot in self._hmb_shot_slots:
+                value["last_bound_slot"] = self._hmb_edit.last_bound_slot
             if getattr(self, "_hmb_verified_receipt_owner", ""):
                 value["verified_receipt_owner"] = self._hmb_verified_receipt_owner
             if getattr(self, "_hmb_manual_rebind", None):
@@ -3148,6 +3241,8 @@ class HMBAgentLibrary(_BaseAgent):
                     super().set_parameter_value(key, copy.deepcopy(value))
                 self.parameter_output_values[key] = copy.deepcopy(value)
             self._project_execution_result(copy.deepcopy(slot.get("result") or {}))
+            if target == "__hmb_only__":
+                self._hmb_edit.last_bound_slot = self._hmb_active_slot_key
             self._hmb_active_slot_key = target
             self._hmb_prompt_preview_active = False
             self._hmb_prompt_preview_value = ""
@@ -3297,9 +3392,10 @@ class HMBAgentLibrary(_BaseAgent):
             current = current_record.get("result", {})
             result = record.get("result", {})
             revision = self._hmb_stage_revisions.get(key)
-            bound = getattr(self, "_hmb_generator_binding_tokens", {}).get(id(generator))
+            receiver = _registered_row_parent(generator)
+            bound = getattr(self, "_hmb_generator_binding_tokens", {}).get(id(receiver))
             if (not ticket or ticket["generator"] is not generator or ticket["key"] != key
-                    or bound is None or bound[0] is not generator or ticket.get("binding") is not bound[1]
+                    or bound is None or bound[0] is not receiver or ticket.get("binding") is not bound[1]
                     or revision is None or ticket.get("stage_revision") != revision or record != ticket["record"]
                     or result.get("run_id") != run_id or result.get("status") != "succeeded"
                     or current.get("status") != "succeeded" or ticket.get("superseded_by_same_generator")):
@@ -3566,7 +3662,9 @@ class HMBAgentLibrary(_BaseAgent):
                   "output_sha256": _prompt_text_sha256(message)}
         slot = self._hmb_shot_slots.get(key)
         if not isinstance(slot, dict):
-            slot = {"values": {}, "children": {}}
+            # A cancelled first run can precede the first opening of this
+            # Shot. Keep the same native settings its worker was created with.
+            slot = self._hmb_default_native_slot()
         slot["result"] = copy.deepcopy(result)
         slot["outputs"] = {"output": message, "logs": "", "agent": {}}
         self._hmb_shot_slots[key] = slot
@@ -3794,10 +3892,13 @@ class HMBAgentLibrary(_BaseAgent):
         binding = None
         if generator is not None:
             with self._hmb_shot_result_lock:
+                # The receipt belongs to the physical edge. The per-run ticket
+                # below still authenticates its exact worker until release.
+                receiver = _registered_row_parent(generator)
                 bindings = vars(self).setdefault("_hmb_generator_binding_tokens", {})
-                if id(generator) not in bindings:
-                    bindings[id(generator)] = (generator, object())
-                binding = bindings[id(generator)][1]
+                if id(receiver) not in bindings:
+                    bindings[id(receiver)] = (receiver, object())
+                binding = bindings[id(receiver)][1]
         lock = self._hmb_shot_execution_locks.setdefault(key, threading.Lock())
         while not lock.acquire(blocking=False):
             if (not self._hmb_lifecycle_is_live(lifecycle_generation)
@@ -3820,7 +3921,15 @@ class HMBAgentLibrary(_BaseAgent):
             # Preparation may wait while this Shot's future settings are edited.
             # Capture current authored values only after exact sources are ready.
             subscription = self._hmb_current_run_subscription(**run_identity)
-            slot = copy.deepcopy(self._hmb_shot_slots.get(key) or self._hmb_default_native_slot())
+            saved_slot = self._hmb_shot_slots.get(key)
+            if (saved_slot and saved_slot.get("values") == {} and saved_slot.get("children") == {}
+                    and saved_slot.get("result", {}).get("status") == "failed"):
+                # Older failed/cancelled unopened Shots stored only a diagnostic.
+                # Restore the missing defaults without changing authored choices.
+                fallback = self._hmb_default_native_slot()
+                saved_slot["values"] = fallback["values"]
+                saved_slot["children"] = fallback["children"]
+            slot = copy.deepcopy(saved_slot or self._hmb_default_native_slot())
             stage_revision = vars(self).setdefault("_hmb_stage_revisions", {}).setdefault(key, 0)
             completed_stages = vars(self).setdefault("_hmb_completed_stage_revisions", {})
             execution = _HMBAgentShotExecution._from_owner(self, prompt_owner, document, subscription, slot, generator)
@@ -4215,7 +4324,9 @@ class HMBAgentLibrary(_BaseAgent):
                 for option in ("height", "min_height", "max_height", "widget_height", "default_height", "preferred_height", "initial_height"):
                     if (getattr(header_parameter, "ui_options", {}) or {}).get(option) != header_height:
                         header_parameter.update_ui_options_key(option, header_height)
-            expanded = only or manual_pending or bool(selected_uuid and getattr(self, "_hmb_shot_editor_expanded", True))
+            # One native body follows the selected UUID. No page is exposed
+            # while an unbound manager is still waiting for its first shot.
+            expanded = only or manual_pending or bool(selected_uuid)
             language_supported = only
             if expanded and not only and not manual_pending:
                 try:
@@ -4237,6 +4348,7 @@ class HMBAgentLibrary(_BaseAgent):
                     else:
                         item.ui_options = {**options, "hide": bool(hidden)}
             self._hmb_native_editor_collapsed = not expanded
+            self._hmb_shot_editor_expanded = expanded
             # Each row is a tiny SDK widget. Native controls stay one SDK-owned
             # set, immediately after the expanded row, with their original IDs.
             current = list(getattr(root, "children", []) or [])
@@ -4424,14 +4536,14 @@ class HMBAgentLibrary(_BaseAgent):
         if getattr(self, "_hmb_row_syncing", False) or not isinstance(value, dict):
             return
         action = value.get("action")
-        if not isinstance(action, dict) or action.get("kind") not in {"select", "run_selected", "cancel_selected", "refresh"}:
+        if not isinstance(action, dict) or action.get("kind") not in {"select", "run_selected", "cancel_selected", "refresh", "reset"}:
             return
         if getattr(self, "_hmb_manual_rebind", {}).get("required") and action.get("kind") != "refresh":
             raise RuntimeError("기존 Agent는 상단의 재연결 안내에서 먼저 샷을 선택하세요.")
         request_id = str(action.get("request_id") or "")
         if not re.fullmatch(r"[0-9a-f]{32}", request_id):
             return
-        if action["kind"] == "select" and request_id in self._hmb_shot_action_ids:
+        if action["kind"] in {"select", "reset"} and request_id in self._hmb_shot_action_ids:
             self._hmb_layout_shot_editor()
             return
         catalog = getattr(self, "_hmb_shot_catalog_snapshot", {})
@@ -4439,7 +4551,10 @@ class HMBAgentLibrary(_BaseAgent):
         requested = requested if isinstance(requested, dict) else {}
         exact = [item for item in catalog.get("shots", []) if item.get("shot_uuid") == requested.get("shot_uuid")
             and _AGENT_SHOT_ROW_PREFIX + str(item.get("number")) == parameter.name]
-        if len(exact) != 1 or requested.get("channel_uuid") != catalog.get("channel_uuid"):
+        reset = action["kind"] == "reset"
+        if (len(exact) != 1 or requested.get("channel_uuid") != catalog.get("channel_uuid")
+                or reset and (requested.get("number") != exact[0]["number"]
+                              or requested.get("revision", 0) != exact[0].get("revision", 0))):
             # This validation precedes every mutation/Run. Only this definite
             # rejection may release the matching frontend request lease.
             if not hasattr(self, "_hmb_row_action_rejections"):
@@ -4452,9 +4567,20 @@ class HMBAgentLibrary(_BaseAgent):
         if action["kind"] in {"run_selected", "cancel_selected"}:
             from _hmb_shot_routing import assert_shot_editable
             assert_shot_editable(self, catalog["channel_uuid"], requested["shot_uuid"])
-        if action["kind"] == "refresh":
-            # Read the current editor, even if the missing action never applied.
-            # No slot selection, input mutation, model or Run is replayed.
+        if reset:
+            self._hmb_shot_action_ids.add(request_id)
+            if len(self._hmb_shot_action_ids) > 256:
+                self._hmb_shot_action_ids = {request_id}
+            try:
+                if not self._hmb_reset_selected_shot(target=exact[0]):
+                    raise ValueError("샷 연결을 확인한 후 다시 초기화하세요.")
+            except (RuntimeError, ValueError):
+                self._hmb_row_action_rejections[parameter.name] = {
+                    "rejected_request_id": request_id, "error_code": "SHOT_RESET_BLOCKED"}
+                self._hmb_request_editor_layout()
+                raise
+        if reset or action["kind"] == "refresh":
+            # ACK only the addressed row. No slot selection or Run is replayed.
             if not hasattr(self, "_hmb_row_action_ack"):
                 self._hmb_row_action_ack = {}
             self._hmb_row_action_ack[self._hmb_slot_key(catalog["channel_uuid"], exact[0]["shot_uuid"])] = request_id
@@ -4477,13 +4603,7 @@ class HMBAgentLibrary(_BaseAgent):
                     "channel_uuid": catalog["channel_uuid"], "shot_uuid": shot["shot_uuid"],
                 })
             else:
-                raw = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
-                current = raw.get("shot", {}) if isinstance(raw, dict) else {}
-                same = current.get("shot_uuid") == shot["shot_uuid"] and current.get("channel_uuid") == catalog["channel_uuid"]
                 next_value = self._hmb_widget_value({"channel_uuid": catalog["channel_uuid"], **shot}, catalog)
-                next_value["shot_editor_expanded"] = (
-                    action["expanded"] if action_kind == "select" and type(action.get("expanded")) is bool
-                    else not self._hmb_shot_editor_expanded if same and action_kind == "select" else True)
                 if action_kind != "select":
                     next_value["action"] = {"kind": action_kind, "request_id": request_id}
                 self.set_parameter_value(_AGENT_WIDGET_PARAMETER, next_value)
@@ -5564,13 +5684,26 @@ class HMBAgentLibrary(_BaseAgent):
     def _hmb_initialize_start_mode(self):
         if getattr(self, "_hmb_start_mode_decided", False) or getattr(self, "_hmb_node_deleted", False):
             return
-        from _hmb_shot_routing import KIND_IMAGE_ASSET, _same_flow_nodes, _subscription_for
+        from _hmb_shot_routing import KIND_AGENT, KIND_IMAGE_ASSET, _same_flow_nodes, _subscription_for
         flow, nodes = _same_flow_nodes(self)
         if not flow or self not in nodes:
             return
         self._hmb_start_mode_decided = True
         current = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {}) or {}
-        if self._hmb_native_only_enabled() or (current.get("shot") or {}).get("shot_uuid"):
+        if self._hmb_native_only_enabled():
+            return
+        # Registration may run after a first catalog broadcast. Only the
+        # first new Agent in this exact flow may follow that broadcast.
+        # Saved modes are decided independently by the initial_setup replay.
+        for node in nodes:
+            if node is self:
+                break
+            subscription = _subscription_for(node)
+            if subscription and subscription.kind == KIND_AGENT:
+                self._hmb_edit.waiting_for_catalog = False
+                self.set_parameter_value(_AGENT_WIDGET_PARAMETER, {**current, "execution_mode": "only", "shot": {}})
+                return
+        if (current.get("shot") or {}).get("shot_uuid"):
             return
         for node in nodes:
             if node is not self:
@@ -5609,6 +5742,24 @@ class HMBAgentLibrary(_BaseAgent):
                 and bool(getattr(self, "_hmb_shot_catalog_snapshot", {}).get("shots"))):
             self._hmb_layout_shot_editor()
             self._hmb_refresh_analysis_model()
+
+    def _hmb_restore_current_ui(self) -> None:
+        """Replay the existing header and row views without switching slots or running the Agent."""
+        if getattr(self, "_hmb_node_deleted", False):
+            return
+        from _hmb_shot_routing import publish_source_widget_view
+
+        raw = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
+        if not isinstance(raw, dict):
+            return
+        self._hmb_layout_shot_editor()
+        header = self._hmb_widget_value(raw.get("shot"), raw.get("shot_catalog"),
+                                        raw.get("execution_phase", ""), self._hmb_shot_manager_enabled())
+        publish_source_widget_view(self, _AGENT_WIDGET_PARAMETER, header)
+        for number in range(1, 6):
+            name = _AGENT_SHOT_ROW_PREFIX + str(number)
+            publish_source_widget_view(self, name, self._native_parameter_value(name, {}))
+        self.emit_parameter_changes()
 
     def _hmb_prepare_initial_shot_selection(self, shot_uuid: Any = "") -> None:
         """Capture one unambiguous existing Prompt UUID before catalog adoption."""
@@ -5881,7 +6032,7 @@ class HMBAgentLibrary(_BaseAgent):
                 None,
             )
         if self._hmb_shot_manager_enabled() and selected is None and shots:
-            selected = shots[0]
+            selected = self._hmb_binding_page(self._hmb_shot_catalog_snapshot)
         if isinstance(selected, dict):
             try:
                 number = max(1, min(5, int(selected.get("number") or 1)))
@@ -6472,6 +6623,30 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_request_editor_layout()
         return True
 
+    def _hmb_resolve_widget_mode(self, value, requested_shot, catalog):
+        """Normalize both SDK setter hooks against the same mode and page."""
+        only = isinstance(value, dict) and value.get("execution_mode") == "only"
+        changing = only != self._hmb_native_only_enabled()
+        if changing and (
+                _agent_execution_gate(self).locked() or (getattr(self, "_hmb_only_run_task", None) and not self._hmb_only_run_task.done())
+                or any(lock.locked() for lock in getattr(self, "_hmb_shot_execution_locks", {}).values())):
+            raise RuntimeError("Agent 실행이 끝난 뒤 모드를 변경하세요.")
+        if only:
+            requested_shot = {}
+        elif changing and not getattr(self, "_hmb_restore_widget_write", False):
+            # A header echo may carry a saved or incomplete catalog. It is
+            # never authority to reopen a slot before live routing is ready.
+            catalog = _agent_widget_shot_catalog(getattr(self, "_hmb_shot_catalog_snapshot", None))
+            requested_shot = self._hmb_binding_page(catalog)
+        elif not (requested_shot or {}).get("shot_uuid") and catalog.get("shots"):
+            requested_shot = self._hmb_binding_page(catalog)
+        normalized = self._hmb_widget_value(
+            requested_shot, catalog, value.get("execution_phase", "") if isinstance(value, dict) else "",
+            shot_manager=not only,
+        )
+        normalized["execution_mode"] = "only" if only else "shot"
+        return normalized
+
     def before_value_set(self, parameter, value):
         """Keep the backend-accepted Shot catalog authoritative over widget echoes."""
 
@@ -6530,25 +6705,7 @@ class HMBAgentLibrary(_BaseAgent):
                     "number": current.get("shot_number", 1),
                     "name": current.get("shot_name", ""),
                 }
-            requested_manager = not (isinstance(value, dict) and value.get("execution_mode") == "only")
-            if (not requested_manager) != self._hmb_native_only_enabled() and (
-                    _agent_execution_gate(self).locked() or (getattr(self, "_hmb_only_run_task", None) and not self._hmb_only_run_task.done())
-                    or any(lock.locked() for lock in getattr(self, "_hmb_shot_execution_locks", {}).values())):
-                raise RuntimeError("Agent 실행이 끝난 뒤 모드를 변경하세요.")
-            if not requested_manager:
-                requested_shot = {}
-            if requested_manager:
-                available_catalog = _agent_widget_shot_catalog(authoritative_catalog)
-                if not str((requested_shot or {}).get("shot_uuid") or "") and available_catalog.get("shots"):
-                    first = available_catalog["shots"][0]
-                    requested_shot = {"channel_uuid": available_catalog["channel_uuid"],
-                                      "shot_uuid": first["shot_uuid"], "number": first["number"], "name": first["name"]}
-            normalized = self._hmb_widget_value(
-                requested_shot, available_catalog,
-                value.get("execution_phase", "") if isinstance(value, dict) else "",
-                shot_manager=requested_manager,
-            )
-            normalized["execution_mode"] = "shot" if requested_manager else "only"
+            normalized = self._hmb_resolve_widget_mode(value, requested_shot, available_catalog)
         if parameter_name == _AGENT_WIDGET_PARAMETER and isinstance(value, dict):
             current_ui = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
             old_shot = current_ui.get("shot", {}) if isinstance(current_ui, dict) else {}
@@ -6560,7 +6717,6 @@ class HMBAgentLibrary(_BaseAgent):
                 old_shot.get(key) != new_shot.get(key)
                 for key in ("channel_uuid", "shot_uuid")
             )
-            normalized["shot_editor_expanded"] = value.get("shot_editor_expanded", getattr(self, "_hmb_shot_editor_expanded", True)) is not False
         if parameter_name == _AGENT_WIDGET_PARAMETER and isinstance(value, dict) and isinstance(value.get("action"), dict):
             if not getattr(self, "_hmb_restore_widget_write", False):
                 self._hmb_edit.pending_action = copy.deepcopy(value["action"])
@@ -6581,7 +6737,6 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_handle_row_action(parameter, value)
             return result
         if str(getattr(parameter, "name", "") or "") == _AGENT_WIDGET_PARAMETER:
-            self._hmb_shot_editor_expanded = value.get("shot_editor_expanded", True) is not False if isinstance(value, dict) else True
             authoritative_catalog = getattr(self, "_hmb_shot_catalog_snapshot", None)
             if not authoritative_catalog and isinstance(value, dict):
                 authoritative_catalog = value.get("shot_catalog")
@@ -6606,25 +6761,9 @@ class HMBAgentLibrary(_BaseAgent):
                     "number": current.get("shot_number", 1),
                     "name": current.get("shot_name", ""),
                 }
-            requested_manager = not (isinstance(value, dict) and value.get("execution_mode") == "only")
-            if (not requested_manager) != self._hmb_native_only_enabled() and (
-                    _agent_execution_gate(self).locked() or (getattr(self, "_hmb_only_run_task", None) and not self._hmb_only_run_task.done())
-                    or any(lock.locked() for lock in getattr(self, "_hmb_shot_execution_locks", {}).values())):
-                raise RuntimeError("Agent 실행이 끝난 뒤 모드를 변경하세요.")
-            if not requested_manager:
-                requested_shot = {}
-            if requested_manager:
-                available_catalog = _agent_widget_shot_catalog(authoritative_catalog)
-                if not str((requested_shot or {}).get("shot_uuid") or "") and available_catalog.get("shots"):
-                    first = available_catalog["shots"][0]
-                    requested_shot = {"channel_uuid": available_catalog["channel_uuid"],
-                                      "shot_uuid": first["shot_uuid"], "number": first["number"], "name": first["name"]}
-            normalized = self._hmb_widget_value(
-                requested_shot, available_catalog,
-                value.get("execution_phase", "") if isinstance(value, dict) else "",
-                shot_manager=requested_manager,
-            )
-            normalized["execution_mode"] = "shot" if requested_manager else "only"
+            normalized = self._hmb_resolve_widget_mode(value, requested_shot, available_catalog)
+            requested_manager = normalized["execution_mode"] == "shot"
+            entering_manager = requested_manager and self._hmb_native_only_enabled()
             self._hmb_explicit_only = not requested_manager
             self._hmb_shot_manager_mode = requested_manager
             selected_slot = normalized.get("shot", {})
@@ -6672,7 +6811,7 @@ class HMBAgentLibrary(_BaseAgent):
                 if not getattr(self, "_hmb_shot_catalog_syncing", False):
                     self._hmb_initial_shot_autoclaim_pending = False
                     self._hmb_initial_shot_preferred_uuid = ""
-                if not self._hmb_shot_manager_enabled():
+                if not self._hmb_shot_manager_enabled() or entering_manager:
                     self._refresh_agent_shot_route()
             if getattr(self, "_hmb_ui_preview_required", True):
                 self._refresh_routed_prompt_preview()
@@ -6741,6 +6880,19 @@ class HMBAgentLibrary(_BaseAgent):
             raise RuntimeError("Agent 재연결을 확인하는 동안 입력을 변경할 수 없습니다.")
         if kwargs.get("initial_setup"):
             self._hmb_capture_saved_parameter_value(name, value)
+            if (normalized_name.startswith(_AGENT_SHOT_ROW_PREFIX.casefold())
+                    and getattr(self, "_hmb_native_editor_elements", None)
+                    and (getattr(self, "_hmb_restored_shot_row_catalog", None)
+                         or getattr(self, "_hmb_shot_catalog_snapshot", None))):
+                # Rows are derived views. Never install an old selection,
+                # unlocked state or ACK between two canonical layout passes.
+                self._hmb_layout_shot_editor()
+                return None
+        # Keep legacy source identity intact above. Normalize the presentation
+        # before SDK initial replay (which skips hooks) and UI echo comparison.
+        if (normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and isinstance(value, dict)
+                and value.get("shot_editor_expanded") is False):
+            value = {**value, "shot_editor_expanded": True}
         if (normalized_name == _AGENT_SHOT_PROMPT_INPUT_PARAMETER.casefold()
                 and self._hmb_shot_manager_enabled() and not kwargs.get("initial_setup")):
             # This shared dependency can publish another visible Prompt Shot.
@@ -6801,17 +6953,9 @@ class HMBAgentLibrary(_BaseAgent):
             restored_ui = self._native_parameter_value(_AGENT_WIDGET_PARAMETER, {})
             if normalized_name == _AGENT_WIDGET_PARAMETER.casefold() and isinstance(restored_ui, dict):
                 self._hmb_explicit_only = restored_ui.get("execution_mode") == "only"
-                self._hmb_shot_editor_expanded = restored_ui.get("shot_editor_expanded", True) is not False
                 self._hmb_restored_shot_row_catalog = {}
             self._hmb_layout_shot_editor(restored_catalog=(
                 restored_ui.get("shot_catalog") if isinstance(restored_ui, dict) else None))
-        elif (bool(kwargs.get("initial_setup", False))
-                and normalized_name.startswith(_AGENT_SHOT_ROW_PREFIX.casefold())
-                and getattr(self, "_hmb_restored_shot_row_catalog", None)):
-            # Saved row parameters follow the header in generated workflows.
-            # Their historical writable flag must not reopen controls before a
-            # registered live publisher has validated this runtime's catalog.
-            self._hmb_layout_shot_editor()
         if (
             normalized_name == _AGENT_SHOT_PROMPT_INPUT_PARAMETER.casefold()
             and not bool(getattr(self, "_hmb_prompt_preview_syncing", False))

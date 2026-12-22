@@ -139,6 +139,50 @@ try{
  const page=await browser.newPage({viewport:{width:1500,height:1100}}),errors=[];page.on('pageerror',error=>errors.push(error.message));
  await page.route('**/*',route=>route.request().url().startsWith('http://127.0.0.1:')?route.continue():route.abort());
  await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.ready);
+ const single=await page.evaluate(async()=>{
+   const {default:bridge}=await import('/bridge.js');
+   const node=document.createElement('article'),row=document.createElement('div'),host=document.createElement('div');
+   node.className='react-flow__node';node.dataset.id='Single';row.dataset.parameterName='HMB_IMAGE_ASSET_THUMBNAIL_PATCH';
+   node.append(row);row.append(host);document.body.append(node);
+   const id=crypto.randomUUID(),payload=value(id),calls=[];
+   const props=i=>({value:payload,onChange:()=>calls.push(i)});
+   const handle=bridge(host,props(0)),entry=()=>registry().get(id);
+   const observer=new MutationObserver(()=>{});
+   observer.observe(host,{attributes:true,attributeFilter:['aria-hidden']});
+   const computed=window.getComputedStyle;
+   let styleReads=0;
+   window.getComputedStyle=function(element,...args){
+     if(element===row||element===node)styleReads++;
+     return computed.call(this,element,...args);
+   };
+   try{
+     for(let i=1;i<=40;i++)handle.update(props(i));
+   }finally{window.getComputedStyle=computed;}
+   const hiddenWrites=observer.takeRecords().length;
+   const transport=entry().forNode('Single',node);
+   const request={operation:'hydrate',runtime_instance_id:id,request_id:crypto.randomUUID(),
+     project_uid:'fixture',manifest_signature:'fixture',asset_library_ids:['card']};
+   transport.dispatch(request);
+   const wrongScope=!entry().forNode('Other',node)&&!entry().forNode('Single',document.querySelector('[data-id="Synthetic Asset"]'));
+   const blocked=op=>{try{op();return false;}catch{return true;}};
+   const wrongLease=blocked(()=>transport.dispatch({...request,widget_runtime_lease:crypto.randomUUID()}));
+   node.remove();
+   const detached=!entry().forNode('')&&blocked(()=>entry().dispatch(request));
+   document.body.append(node);
+   node.dataset.id='Updated';
+   const moved=blocked(()=>transport.dispatch(request))&&!!entry().forNode('Updated',node);
+   host.setAttribute('aria-hidden','false');
+   observer.takeRecords();
+   handle.update(props(41));
+   const restored=observer.takeRecords().length===1&&host.getAttribute('aria-hidden')==='true';
+   observer.disconnect();
+   entry().forNode('Updated',node).dispatch(request);
+   handle.cleanup();node.remove();
+   return {styleReads,hiddenWrites,calls,wrongScope,wrongLease,detached,moved,restored,retired:!entry()};
+ });
+ console.log('Single bridge owner, 40 echoes',single);
+ assert.deepEqual(single,{styleReads:0,hiddenWrites:0,calls:[40,41],wrongScope:true,wrongLease:true,detached:true,
+   moved:true,restored:true,retired:true});checks++;
  assert.deepEqual(await page.evaluate(()=>['a','b','c'].map(id=>document.getElementById(id).getBoundingClientRect().height)),[0,0,0],'Transport mounts without a visible widget height');checks++;
  assert.equal(await page.evaluate(()=>['a','b','c'].some(id=>document.getElementById(id).querySelector('button,input,select,textarea,.react-flow__handle'))),false,'Transport exposes no authoring controls or connection handles');checks++;
  assert.equal(await page.evaluate(()=>registry().get(runtime).bridgeOwners.size),3);checks++;

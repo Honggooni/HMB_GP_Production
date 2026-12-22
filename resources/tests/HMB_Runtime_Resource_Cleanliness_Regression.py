@@ -49,6 +49,8 @@ DISTRIBUTION_ONLY_FILES = (
     "resources/editor/hmb-shot-basket.js",
     "resources/editor/hmb-rodong-mart-launcher.webp",
     "resources/editor/hmb-rodong-mart-launcher-extra.webp",
+    "resources/editor/hmb-rodong-mart-miners.webp",
+    "resources/editor/hmb-rodong-mart-dinoster.webp",
     "resources/editor/hmb-rodong-mart-header.webp",
     "resources/editor/native-editor-patch.json",
     "tools/hmb_editor_0130_header.py",

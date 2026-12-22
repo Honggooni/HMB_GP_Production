@@ -17,7 +17,7 @@ let playwright;
 try { playwright = require("playwright"); }
 catch { playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright")); }
 const outputArg = process.argv.indexOf("--out");
-const out = outputArg < 0 ? path.join(root, "reports/image-generation-header-gap-20261021") : path.resolve(process.argv[outputArg + 1]);
+const out = outputArg < 0 ? (process.env.HMB_TEST_REPORT_DIR || path.join(root, "reports/image-generation-header-gap-20261021")) : path.resolve(process.argv[outputArg + 1]);
 fs.mkdirSync(out, { recursive: true });
 const report = {
   passed: false, cases: [], external_page_requests: 0, local_preview_requests: 0, widget_commands: 0,
@@ -108,6 +108,67 @@ try {
   }
   report.geometries = geometries;
   report.cases.push("440/600/800/1200px actual Chrome geometry has fixed 64px height and no title/bottom/horizontal clipping");
+
+  // The SDK renders invisible measurement copies before or after the visible
+  // row. They must reserve height without claiming the gallery or its billing.
+  const copies = await page.evaluate(async () => {
+    const outcomes = [];
+    for (const hiddenFirst of [false, true]) {
+      const node = document.createElement("article");
+      node.className = "react-flow__node bg-card";
+      node.dataset.id = "generation";
+      node.innerHTML = '<div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden"></div><div data-stack-row></div>';
+      document.body.append(node);
+      const hidden = node.firstElementChild, visible = node.lastElementChild;
+      const carrier = parent => {
+        const el = parent.appendChild(document.createElement("div"));
+        el.className = "widget-container nowheel"; el.style.height = "40px";
+        return el;
+      };
+      const log = [];
+      const props = role => ({parameterName:"HMB_IMAGE_GENERATION_GALLERY", value:JSON.stringify({
+        kind:"gallery", generation_limit:5, gallery_runtime_id:"b".repeat(32), gallery_revision:1,
+        images:[], jobs:[], billing:{mode:"manual", ready:false, projects:[], revision:1}
+      }), onChange:raw => log.push([role, JSON.parse(raw).action])});
+      const mirror = carrier(hidden), small = carrier(hidden);
+      const measureHeader = headerModule.default(small, forbiddenContext);
+      const duplicate = () => headerModule.default(mirror, props("measure"));
+      const live = () => headerModule.default(carrier(visible), props("live"));
+      const first = hiddenFirst ? duplicate() : live();
+      const second = hiddenFirst ? live() : duplicate();
+      const [measurement, gallery] = hiddenFirst ? [first, second] : [second, first];
+      const header = carrier(visible);
+      const controls = () => Boolean(header.querySelector("[data-hmb-image-generate]:not([hidden])")
+        && header.querySelector("[data-image-billing]:not([hidden])"));
+      let ready = false;
+      document.addEventListener("hmb-color-lut-header-ready", () => { ready = controls(); }, {once:true});
+      const main = headerModule.default(header, forbiddenContext);
+      mirror.style.height = "40px";
+      measurement.update(props("measure"));
+      await Promise.resolve();
+      const measured = [small.offsetHeight, mirror.offsetHeight, hidden.querySelectorAll("button, img").length];
+      measurement.cleanup(); measureHeader.cleanup();
+      const retained = controls();
+      const restored = [small.offsetHeight, mirror.offsetHeight];
+      gallery.cleanup(); main.cleanup();
+      // Reuse a former measurement slot, then make sure its old cleanup
+      // cannot detach a later visible mount.
+      const reuse = headerModule.default(mirror, props("measure"));
+      visible.append(mirror); reuse.update(props("reused"));
+      await Promise.resolve();
+      const promoted = mirror.querySelectorAll(".hmb-image-generation-gallery").length;
+      reuse.cleanup(); measurement.cleanup();
+      outcomes.push({ready, log, measured, retained, restored, promoted, closed:mirror.offsetHeight});
+      node.remove();
+    }
+    return outcomes;
+  });
+  for (const copy of copies) assert.deepEqual(copy, {
+    ready:true, log:[["live","billing_refresh"],["reused","billing_refresh"]],
+    measured:[64,200,0], retained:true, restored:[40,40], promoted:1, closed:40,
+  });
+  report.widget_commands += 4;
+  report.cases.push("Both native measurement orders reserve only height, initialise live controls before ready and issue one billing read per visible gallery");
 
   // Frontend d8/YTr mounts into a 40px carrier for render(-1). Jkr measures
   // its wrapper; qkr allocates visible row height independently. This reproduces
@@ -469,6 +530,42 @@ try {
     return rail.scrollLeft > 0 && current.left >= stripBox.left && current.right <= stripBox.right;
   });
   assert.equal(currentThumbVisible, true);
+  const stripUpdates = await strip.evaluate(rail => {
+    const current = rail.querySelector('[aria-current="true"]').parentElement;
+    let reads = 0;
+    for (const target of [current, rail]) {
+      target.getBoundingClientRect = function () {
+        ++reads;
+        return Element.prototype.getBoundingClientRect.call(this);
+      };
+    }
+    try {
+      // The user has scrolled away from the selected thumbnail while jobs run.
+      rail.scrollLeft = 0;
+      for (let i = 0; i < 20; i++) {
+        gallery.update(galleryValue(longGallery, true, [{id:"pending-" + i, state:"generating"}]));
+      }
+      const repeats = {reads, scrollLeft:rail.scrollLeft,
+        latest:!!document.querySelector('[data-job-id="pending-19"]')};
+      const changed = [...longGallery];
+      [changed[0], changed[1]] = [changed[1], changed[0]];
+      gallery.update(galleryValue(changed));
+      const reordered = rail.querySelector(".hmb-image-generation-gallery__viewer-thumb").title === changed[0].name
+        && rail.scrollLeft > 0;
+      changed[0] = {...changed[0], name:"교체된 이미지", url:second.url};
+      gallery.update(galleryValue(changed));
+      const thumb = rail.querySelector(".hmb-image-generation-gallery__viewer-thumb");
+      const replaced = thumb.title === changed[0].name && thumb.querySelector("img").src === second.url;
+      document.querySelector('.hmb-image-generation-gallery__item img').dispatchEvent(new Event("error"));
+      return {repeats, reordered, replaced, unavailable:thumb.disabled && thumb.querySelector("img").hidden};
+    } finally {
+      for (const target of [current, rail]) delete target.getBoundingClientRect;
+    }
+  });
+  console.log("Image viewer after 20 job updates with 22 images", stripUpdates);
+  assert.deepEqual(stripUpdates, {repeats:{reads:0, scrollLeft:0, latest:true},
+    reordered:true, replaced:true, unavailable:true});
+  report.viewer_updates = stripUpdates;
   await page.keyboard.press("Escape");
   await page.evaluate(() => window.gallery.update(galleryValue([second, first, unavailable])));
   await page.evaluate(() => {
@@ -536,7 +633,7 @@ try {
   await page.evaluate(() => { window.galleryExplicit = false; window.gallery.update(galleryValue([second, first, unavailable])); });
   await firstSelect.click();
   assert.equal(await page.evaluate(() => galleryExplicit && galleryActions.length === 6), true);
-  report.widget_commands = 6;
+  report.widget_commands += 6;
   report.cases.push("selecting the automatic newest output makes it explicit for subsequent generations");
   const firstRemove = firstTile.getByRole("button", {name: "첫 번째 이미지 목록에서 삭제"});
   assert.ok((await firstSelect.boundingBox()).x < (await firstRemove.boundingBox()).x);
@@ -579,6 +676,84 @@ try {
     ({schema: "hmb-image-gallery-action-v1", action: "remove", image_id})));
   report.widget_commands += 4;
   report.cases.push("Preview delete matches Close and the smaller centered filmstrip X sits below the selection target; each action removes only its own card");
+  // A refreshed signed URL can replace the current image without changing its ID.
+  // The large preview, strip and delete target must agree before another click.
+  const ownership = await page.evaluate(() => {
+    const pane = document.querySelector(".react-flow__pane");
+    const carrier = document.querySelector("#gallery-carrier");
+    const media = () => carrier.querySelector(".hmb-image-generation-gallery__media");
+    const dialog = carrier.querySelector("dialog");
+    const one = {...first, id:"a".repeat(64)};
+    const two = {...second, id:"b".repeat(64)};
+    const changed = {...one, name:"교체된 이미지", url:first.url + "?updated"};
+    const writes = [];
+    let generation = 1, revision = 0;
+    function push(images, flags = {}) {
+      gallery.update({...flags, value:JSON.stringify({kind:"gallery", images, jobs:[],
+        gallery_runtime_id:generation.toString(16).padStart(32, "0"), gallery_revision:++revision}),
+        onChange:raw => { writes.push(JSON.parse(raw).action); }});
+    }
+    push([one,two]);
+    media().click();
+    const preview = () => {
+      const image = dialog.querySelector(".hmb-image-generation-gallery__viewer-body img");
+      const thumb = dialog.querySelector('[aria-current="true"]');
+      return [dialog.open, dialog.querySelector("strong").textContent, image.getAttribute("src"), image.hidden,
+        thumb?.title, thumb?.querySelector("img").getAttribute("src"),
+        dialog.querySelector(".hmb-image-generation-gallery__viewer-remove").getAttribute("aria-label")];
+    };
+    push([changed,two]);
+    const refreshed = preview();
+    push([{...changed,url:""},two]);
+    const lost = preview();
+    dialog.close();
+    const attempts = {};
+    for (const kind of ["unchanged","cancel","deleted","rebound","same-id-rebound","replaced",
+        "disabled-start","disabled-midway","locked-midway"]) {
+      const before = dropBegins.length;
+      push([one,two], {disabled:kind === "disabled-start"});
+      const source = media(), dataTransfer = new DataTransfer();
+      const fire = (target,type) => target.dispatchEvent(new DragEvent(type,
+        {bubbles:true, cancelable:true, dataTransfer, clientX:300, clientY:240}));
+      fire(source,"dragstart");
+      if (kind === "unchanged") push([one,two]);
+      if (kind === "cancel") fire(source,"dragend");
+      if (kind === "deleted") push([two]);
+      if (kind === "rebound" || kind === "same-id-rebound") {
+        generation++;
+        push(kind === "rebound" ? [two] : [one,two]);
+      }
+      if (kind === "replaced") push([changed,two]);
+      if (kind === "disabled-midway") push([one,two], {disabled:true});
+      if (kind === "locked-midway") push([one,two], {locked:true});
+      fire(pane,"dragover");
+      fire(pane,"drop");
+      fire(pane,"drop");
+      fire(source,"dragend");
+      attempts[kind] = {commands:writes.splice(0), tickets:dropBegins.length - before};
+    }
+    for (const flag of ["disabled","locked"]) {
+      push([one,two], {[flag]:true});
+      const tile = carrier.querySelector(".hmb-image-generation-gallery__item");
+      tile.querySelector(".hmb-image-generation-gallery__select").click();
+      tile.querySelector(".hmb-image-generation-gallery__remove").click();
+    }
+    const blocked = writes.splice(0);
+    push([one,two]);
+    carrier.querySelector(".hmb-image-generation-gallery__select").click();
+    carrier.querySelector(".hmb-image-generation-gallery__item .hmb-image-generation-gallery__remove").click();
+    return {refreshed, lost, attempts, blocked, enabled:writes, changed, two};
+  });
+  for (const [kind, result] of Object.entries(ownership.attempts)) {
+    assert.deepEqual(result, kind === "unchanged" ? {commands:["load"], tickets:1} : {commands:[], tickets:0}, kind);
+  }
+  for (const [actual, image] of [[ownership.refreshed, ownership.changed], [ownership.lost, ownership.two]]) {
+    assert.deepEqual(actual,[true, image.name, image.url, false, image.name, image.url, image.name + " 목록에서 삭제"]);
+  }
+  assert.deepEqual(ownership.blocked, []);
+  assert.deepEqual(ownership.enabled, ["select","remove"]);
+  report.widget_commands += 3;
+  report.cases.push("Preview follows replacement and unavailable images. Only a current editable drag can issue a loader ticket");
   await page.evaluate(() => { window.gallery.cleanup(); document.querySelector("#gallery-carrier").remove(); });
   assert.equal(await gallery.count(), 0);
   report.cases.push("earlier thumbnails and an open preview stay available over subsequent busy, failure and success updates; unavailable files are retained");

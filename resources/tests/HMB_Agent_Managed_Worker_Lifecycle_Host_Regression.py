@@ -401,6 +401,86 @@ async def exercise_workers(engine, out):
         harness.record("five_actual_protected_workers_finish_reverse_order_while_editor_switches",
             workers=5, native_model_calls=5, exact_individual_results=True, paid_calls=0)
 
+        # The last editor selection is Shot 5. A Generator still consuming
+        # this result must finish before Reset can invalidate its receipt.
+        selected = harness.SHOTS[4]
+        identity = dict(channel_uuid=harness.CHANNEL, shot_uuid=selected["shot_uuid"])
+        reset_key = owner._hmb_slot_key(**identity)
+        assert owner._hmb_active_slot_key == reset_key
+        for item, target in zip(harness.SHOTS, targets):
+            target._manual_agent_prompt_source = lambda: owner
+            target._hmb_shot_channel_subscription = lambda item=item: subscription(item)
+            target_scope = dict(channel_uuid=harness.CHANNEL, shot_uuid=item["shot_uuid"])
+            record = owner._hmb_agent_shot_result(**target_scope)
+            assert owner._hmb_ack_generator_shot_result(**target_scope, generator=target,
+                run_id=record["result"]["run_id"], record=record)
+        assert len(owner._hmb_completed_stage_revisions) == 5
+        try:
+            owner._hmb_reset_selected_shot()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Agent reset interrupted an outstanding Generator ticket")
+        last_run = owner._hmb_agent_shot_result(**identity)["result"]["run_id"]
+        assert owner._hmb_release_agent_shot_result(**identity, generator=targets[4], run_id=last_run)
+        before_slots = deepcopy(owner._hmb_shot_slots)
+        before_results = deepcopy(owner._hmb_shot_results)
+        cleared = {"output":"", "logs":"", "agent":{}}
+        before_slots[reset_key].update(result={}, outputs=cleared)
+        before_slots[reset_key].pop("publication_warnings", None)
+        before_results.pop(reset_key)
+        before_receipts = dict(owner._hmb_completed_stage_revisions)
+        before_receipts.pop(reset_key)
+        before_prompt = owner.get_parameter_value("prompt")
+        def reset_row(number, request_id):
+            field = agents._AGENT_SHOT_ROW_PREFIX + str(number)
+            current = owner.get_parameter_value(field)
+            owner.set_parameter_value(field, dict(current, action={"kind":"reset", "request_id":request_id}))
+            ack = owner.get_parameter_value(field)
+            assert ack["request_id"] == request_id and "action" not in ack
+            assert owner._hmb_active_slot_key == reset_key
+        with mock.patch.object(native_module, "run_agent", wraps=model_run) as inference:
+            reset_row(5, "5" * 32)
+            assert owner._hmb_completed_stage_revisions == before_receipts
+            assert owner._hmb_shot_slots == before_slots and owner._hmb_shot_results == before_results
+            assert all(owner.parameter_output_values.get(k) == v for k, v in cleared.items())
+            assert owner.get_parameter_value("prompt") == before_prompt
+            assert owner._hmb_active_slot_key == reset_key and reset_key not in owner._hmb_shot_run_status
+            assert reset_key not in owner._native_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER, {})["results"]
+            assert not owner.get_parameter_value(agents._AGENT_SHOT_ROW_PREFIX + "5")["stage_completed"]
+            assert all(owner.get_parameter_value(agents._AGENT_SHOT_ROW_PREFIX + str(n))["stage_completed"] for n in range(1, 5))
+            unchanged = await run(owner, source, harness.SHOTS[0], targets[0])
+            assert "reused_from_run_id" in unchanged["result"] and inference.call_count == 0
+            fresh = await run(owner, source, selected, targets[4])
+            assert "reused_from_run_id" not in fresh["result"] and inference.call_count == 1
+            assert reset_key in owner._native_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER, {})["results"]
+            reused = await run(owner, source, selected, targets[4])
+            assert reused["result"]["reused_from_run_id"] == fresh["result"]["run_id"] and inference.call_count == 1
+        harness.record("reset_only_selected_agent_shot_keeps_four_receipts_and_forces_one_fresh_execution", paid_calls=0)
+
+        # A button in row 3 can be used while the page for row 5 stays mounted.
+        dormant = dict(channel_uuid=harness.CHANNEL, shot_uuid=harness.SHOTS[2]["shot_uuid"])
+        dormant_key = owner._hmb_slot_key(**dormant)
+        old_run = owner._hmb_agent_shot_result(**dormant)["result"]["run_id"]
+        assert owner._hmb_release_agent_shot_result(**dormant, generator=targets[2], run_id=old_run)
+        old_outputs = {k:deepcopy(owner.parameter_output_values.get(k)) for k in ("output", "logs", "agent")}
+        mounted_prompt = owner.get_parameter_value("prompt")
+        remaining = dict(owner._hmb_completed_stage_revisions)
+        remaining.pop(dormant_key)
+        with mock.patch.object(native_module, "run_agent", side_effect=AssertionError("Reset started inference")):
+            reset_row(3, "3" * 32)
+            revision = owner._hmb_stage_revisions[dormant_key]
+            reset_row(3, "3" * 32)
+            assert owner._hmb_stage_revisions[dormant_key] == revision
+            assert owner._hmb_completed_stage_revisions == remaining
+            assert dormant_key not in owner._hmb_shot_results
+            assert owner._hmb_shot_slots[dormant_key]["outputs"] == cleared
+            assert owner.get_parameter_value(agents._AGENT_SHOT_ROW_PREFIX + "5")["expanded"]
+            assert not owner.get_parameter_value(agents._AGENT_SHOT_ROW_PREFIX + "3")["stage_completed"]
+            assert all(owner.parameter_output_values.get(k) == v for k, v in old_outputs.items())
+            assert owner.get_parameter_value("prompt") == mounted_prompt
+        harness.record("reset_agent_row_three_without_moving_mounted_five_or_replaying_duplicate", paid_calls=0)
+
         # A queued worker must derive mutable name/number only once it owns
         # the per-UUID lock, so renaming a queued Shot cannot become a failure.
         for row in harness.SHOTS:
@@ -780,7 +860,9 @@ async def exercise_workers(engine, out):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/critical-agent-isolation-20261020/native-worker")
+    temp = os.environ.get("HMB_TEST_REPORT_DIR") or os.environ.get("HMB_RUN_TEMP")
+    parser.add_argument("--out", type=Path, default=(Path(temp) / "native-worker" if temp
+                        else ROOT / "reports/critical-agent-isolation-20261020/native-worker"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     harness.PRODUCTS = ("HMBAgentLibrary.py", "HMBSeedanceGeneration.py")

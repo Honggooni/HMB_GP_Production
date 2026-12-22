@@ -1,5 +1,6 @@
 import { listenBrowserSafeLoopback } from "./_hmb_browser_loopback.mjs";
 import assert from "node:assert/strict";
+import { checkPostWidgetStartup } from "./_hmb_post_widget_startup.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -18,12 +19,12 @@ catch {
 const executablePath = process.env.HMB_COLOR_LUT_TEST_BROWSER || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const ffmpeg = process.env.HMB_COLOR_LUT_TEST_FFMPEG || "C:\\ffmpeg\\bin\\ffmpeg.exe";
 if (!fs.existsSync(executablePath) || !fs.existsSync(ffmpeg)) { console.log("HMB Color LUT browser regression: SKIP (optional local browser/FFmpeg unavailable)"); process.exit(0); }
-const workspace = fileURLToPath(new URL("../../", import.meta.url));
+const workspace = process.env.HMB_TEST_LIBRARY || process.env.HMB_TEST_LIBRARY_ROOT || fileURLToPath(new URL("../../", import.meta.url));
 const nodeSource = fs.readFileSync(path.join(workspace, "HMBColorLUTLibrary.py"), "utf8");
 const initialWidth = Number(/COLOR_LUT_WIDGET_WIDTH = (\d+)/.exec(nodeSource)[1]);
 const initialHeight = Number(/COLOR_LUT_WIDGET_HEIGHT = (\d+)/.exec(nodeSource)[1]);
 const minimumWidgetHeight = Number(/"min_height": (\d+)/.exec(nodeSource)[1]);
-const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "hmb-color-lut-browser-"));
+const temporary = fs.mkdtempSync(path.join(process.env.HMB_RUN_TEMP || os.tmpdir(), "hmb-color-lut-browser-"));
 const videoPath = path.join(temporary, "source.mp4");
 const generated = spawnSync(ffmpeg, ["-hide_banner", "-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", videoPath], { encoding: "utf8", timeout: 30000 });
 assert.equal(generated.status, 0, generated.stderr);
@@ -60,18 +61,21 @@ try {
   async function checkInitialLayout(label) {
     const layout = await page.locator('.hmb-color-lut').evaluate(el => {
       const root = el.getBoundingClientRect(), screen = el.querySelector('.cl-screen').getBoundingClientRect();
-      const preview = el.querySelector('.cl-preview').getBoundingClientRect(), grade = el.querySelector('.cl-grade').getBoundingClientRect();
-      const project = el.querySelector('[data-project]').getBoundingClientRect(), episode = el.querySelector('[data-episode]').getBoundingClientRect();
+      const preview = el.querySelector('.cl-preview').getBoundingClientRect(), side = el.querySelector('.cl-side').getBoundingClientRect();
+      const destinations = el.querySelectorAll('[data-group],[data-group-select],[data-project],[data-episode],[data-action="upload_web"],.cl-web-upload');
       return {width:el.clientWidth, height:el.clientHeight, scrollWidth:el.scrollWidth,
         contentBottom:el.querySelector('.cl-status').getBoundingClientRect().bottom-root.top,
-        previewRatio:screen.width/screen.height, panelsAligned:Math.abs(preview.top-grade.top)<1,
-        destinationAligned:Math.abs(project.top-episode.top)<1, presetControls:el.querySelectorAll('[data-profile-name],[data-apply-profile],[data-action="save_profile"],[data-action="delete_profile"]').length};
+        previewRatio:screen.width/screen.height, panelsAligned:Math.abs(preview.top-side.top)<1 && side.left>preview.right,
+        destinations:destinations.length, uploadActions:el.querySelectorAll('[data-action="export"]').length,
+        presetControls:el.querySelectorAll('[data-profile-name],[data-apply-profile],[data-action="save_profile"],[data-action="delete_profile"]').length};
     });
     assert.ok(layout.contentBottom <= layout.height, `${label}: output/status must fit at startup: ${JSON.stringify(layout)}`);
     assert.ok(layout.scrollWidth <= layout.width + 1, `${label}: no horizontal scrolling at startup`);
     assert.ok(layout.panelsAligned, `${label}: preview and grade panels remain side by side`);
-    assert.ok(Math.abs(layout.previewRatio - 1.6) < .01, `${label}: preserve the preview aspect ratio`);
-    assert.ok(layout.destinationAligned && layout.presetControls === 0, `${label}: destination row and no preset controls`);
+    assert.ok(Math.abs(layout.previewRatio - 16/9) < .01, `${label}: preserve the cut preview aspect ratio`);
+    assert.equal(layout.destinations, 0, `${label}: destination selection belongs in the upload dialog`);
+    assert.equal(layout.uploadActions, 1, `${label}: single upload entry point`);
+    assert.equal(layout.presetControls, 0, `${label}: no preset controls`);
     initialLayouts.push({label, ...layout});
   }
   page.setDefaultTimeout(10000);
@@ -80,11 +84,13 @@ try {
   await page.waitForFunction(() => window.ready && window.drawCount > 0 && window.media[0].readyState >= 2);
   assert.equal(await page.locator('[data-empty]').evaluate(el => getComputedStyle(el).display), 'none', 'Loaded preview must not leave its loading overlay visible.');
   await checkInitialLayout('Shot / ko');
+  assert.equal(await page.locator(".cl-screen [data-seek]").isVisible(), true);
+  assert.equal(await page.locator(".ct-scrub").isVisible(), false, "Source preview must have just one seek bar");
+  await checkPostWidgetStartup(page, "HMB_COLOR_LUT_UI_STATE");
   assert.equal(await page.evaluate(() => !!window.originalCanvas.getContext("webgl2")), true, "Real WebGL2 renderer must compile and draw.");
   assert.equal(await page.evaluate(() => window.glError), 0, "WebGL LUT/video upload must have no GL errors.");
   assert.equal(await page.locator('[data-wipe]').count(), 0);
   assert.equal(await page.locator('[data-action="export_lut"]').count(), 0);
-  assert.equal(await page.locator('[data-project]').isDisabled(), true);
   const echoes = await page.evaluate(async () => {
     const root = document.querySelector('.hmb-color-lut');
     const update = value => window.controller.update({ value, onChange: next => window.publications.push(next) });
@@ -112,6 +118,31 @@ try {
       retained: selected.isConnected && label.isConnected };
   });
   assert.deepEqual(echoes, { writes: 0, redraws: 0, locked: "true", unlocked: "false", decoders: 1, retained: true });
+  const revisionEchoes = await page.evaluate(async () => {
+    const root = document.querySelector(".hmb-color-lut");
+    const exposure = root.querySelector('[data-adjust="exposure"]');
+    const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const results = [];
+    for (const disabled of [true, false]) {
+      const update = () => window.controller.update({disabled,
+        value:{...structuredClone(window.state), revision:++window.state.revision},
+        onChange: next => window.publications.push(next)});
+      update();
+      await settle();
+      const before = window.drawCount;
+      const observer = new MutationObserver(() => {});
+      observer.observe(root, {subtree:true, attributes:true, childList:true, characterData:true});
+      for (let i=0; i<8; i++) update();
+      // The shared lock adapter may restore disabled attributes on complex
+      // props. No content, layout, or preview changes during that operation.
+      const writes = observer.takeRecords().filter(r => r.attributeName !== "disabled").length;
+      observer.disconnect();
+      await settle();
+      results.push({locked:exposure.disabled, writes, redraws:window.drawCount-before});
+    }
+    return results;
+  });
+  assert.deepEqual(revisionEchoes, [{locked:true,writes:0,redraws:0}, {locked:false,writes:0,redraws:0}]);
   const screen = await page.locator('.cl-screen').boundingBox();
   const handle = await page.locator('[data-wipe-handle]').boundingBox();
   await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
@@ -159,6 +190,15 @@ try {
   await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 1) < .005);
   await page.locator("[data-step]").click();
   await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 25 / 24) < .005);
+  await page.locator(".cl-screen").click({position:{x:74,y:85}});
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 1) < .005);
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 25 / 24) < .005);
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() => !window.media[0].paused && window.media[0].currentTime > 1.08);
+  await page.keyboard.press("Space");
+  assert.ok(await page.evaluate(() => window.media[0].paused));
   await page.locator('[data-seek]').evaluate(el => { el.value = el.max; el.dispatchEvent(new Event('input', { bubbles: true })); });
   await page.waitForFunction(() => !window.media[0].seeking && window.media[0].currentTime > 2.9);
   await page.locator('[data-play]').click();
@@ -176,13 +216,18 @@ try {
   assert.equal(await page.locator('[data-empty]').evaluate(el => getComputedStyle(el).display), 'none', 'End-to-start replay must not show a loading overlay.');
   await page.locator('[data-play]').click();
   await page.locator('[data-view="compare"]').click();
-  await page.locator("[data-language-toggle]").click();
-  assert.equal(await page.locator("[data-language-toggle]").innerText(), "EN");
-  assert.equal(await page.locator('[data-text="grade"]').innerText(), "Project look · Shot grade");
-  assert.equal(await page.locator('[data-text="manual"]').innerText(), "Set output path");
-  await checkInitialLayout('Shot / en');
+  assert.equal(await page.locator("[data-language-toggle]").count(), 0);
+  assert.equal(await page.locator('[data-text="grade"]').innerText(), "프로젝트 룩 · 샷 보정");
+  await page.locator('[data-cut-tab="upload"]').click();
+  await page.locator('[data-cut-scope]').selectOption("source");
+  assert.equal(await page.locator('[data-text="manual"]').innerText(), "출력 경로 직접 지정");
+  await checkInitialLayout('Shot / ko uploader');
   await page.locator('[data-action="export"]').click();
+  assert.equal(await page.locator(".hmb-lut-picker [data-project]").isDisabled(), true, "Bound project remains automatic.");
+  assert.equal(await page.locator(".hmb-lut-picker .selection input").inputValue(), "Shot 1");
+  await page.locator(".hmb-lut-picker [data-upload]").click();
   assert.deepEqual(await page.evaluate(() => { const c = window.publications.at(-1).__hmb_color_lut_command__; return { action: c.action, temperature: c.state.settings.temperature, precision: c.state.settings.precision_version, shot: c.state.shot.shot_uuid }; }), { action: "export_upload", temperature: 2.75, precision: 2, shot: "shot-1" });
+  await page.locator('[data-cut-tab="color"]').click();
   for (const key of ['exposure','temperature','contrast','saturation','shadows','highlights']) {
     const slider = page.locator(`[data-adjust="${key}"]`);
     assert.equal(await slider.getAttribute('min'), '-12');
@@ -193,14 +238,23 @@ try {
       const state = await page.evaluate(() => window.publications.at(-1));
       assert.equal(state.settings[key], step/4, `${key}/${step}: native keyboard value reaches the command state`);
       const label = await page.locator(`[data-value="${key}"]`).innerText();
-      assert.equal(label, step === 0 ? 'Neutral' : `${step>0?'+':'−'}${Math.abs(step)} stage`);
+      assert.equal(label, step === 0 ? '기본' : `${step>0?'+':'−'}${Math.abs(step)} 단계`);
       if (step < 12) await slider.press('ArrowRight');
     }
   }
   const wideScreenshot = path.join(temporary, "color-lut-production-wide.png");
   await page.screenshot({ path: wideScreenshot, fullPage: true });
-  await page.locator("[data-shot-selector]").selectOption("test-channel\u001fshot-2");
+  const selector = page.locator("[data-shot-selector]");
+  assert.deepEqual(await selector.locator("option").allTextContents(), ["Binding", "Only"]);
+  await selector.selectOption({label: "Only"});
   assert.equal(await page.locator("[data-empty]").isVisible(), true);
+  assert.equal(await page.evaluate(() => window.publications.at(-1).shot.shot_uuid), "");
+  await page.evaluate(() => {
+    const next = structuredClone(window.publications.at(-1));
+    next.revision++; next.claimed_lut_shots = ["shot-1"];
+    window.controller.update({ value: next, onChange: value => window.publications.push(value) });
+  });
+  await selector.selectOption({label: "Binding"});
   assert.equal(await page.evaluate(() => window.publications.at(-1).shot.shot_uuid), "shot-2");
   assert.equal(await page.evaluate(() => document.querySelector('[data-preview]') === window.originalCanvas), true);
   await page.evaluate(() => { const next = structuredClone(window.state); next.revision = window.publications.at(-1).revision + 1; next.shot = { channel_uuid: 'test-channel', shot_uuid: 'shot-2', number: 2, name: 'Shot 2' }; next.source = { ...next.source, shot_uuid: 'shot-2', revision: 'r2', url: location.origin + '/video.mp4?r2' }; window.controller.update({ value: next, onChange: value => window.publications.push(value) }); });
@@ -215,9 +269,11 @@ try {
   await page.locator('#widget').evaluate((el, size) => {el.style.width=`${size.width}px`;el.style.height=`${size.height}px`;}, {width:initialWidth, height:initialHeight});
   for (const [index, language] of ['ko', 'en'].entries()) {
     await page.evaluate(({language, revision}) => {window.controller.update({value:{...window.state, revision, language, shot:{}, source:{}}, onChange:value=>window.publications.push(value)});}, {language, revision:1000+index});
+    assert.equal(await page.locator('.hmb-color-lut').getAttribute('data-language'), 'ko');
     await checkInitialLayout(`Only / ${language}`);
   }
   const heightAllocations = [];
+  await page.locator('[data-cut-tab="upload"]').click();
   async function checkHeightAllocation(height, width, label) {
     // Editor 0.127 writes the same allocated height to its overflow-hidden
     // layout row and widget-container. Its global CSS uses border-box sizing.
@@ -232,11 +288,16 @@ try {
     }, {height, width});
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const allocation = await page.locator('.hmb-color-lut').evaluate(root => {
-      root.scrollTop = root.scrollHeight;
-      const own = root.getBoundingClientRect(), row = root.closest('#allocation-row').getBoundingClientRect();
-      const status = root.querySelector('.cl-status').getBoundingClientRect();
+      const statusNode = root.querySelector('.cl-status');
       const webExport = root.querySelector('[data-action="export"]');
-      const exportButton = (webExport.hidden ? root.querySelector('[data-export-local]') : webExport).getBoundingClientRect();
+      const action = webExport.hidden ? root.querySelector('[data-export-local]') : webExport;
+      // The timeline now sits below output. Both areas must remain reachable
+      // even when a narrow host cannot show both controls at the same scroll offset.
+      action.scrollIntoView({block:'nearest'});
+      const own = root.getBoundingClientRect(), row = root.closest('#allocation-row').getBoundingClientRect();
+      const exportButton = action.getBoundingClientRect();
+      root.scrollTop = root.scrollHeight;
+      const status = statusNode.getBoundingClientRect();
       return {height:own.height, rowHeight:row.height, bottomClip:Math.max(0,own.bottom-row.bottom),
         statusVisible:status.top>=row.top && status.bottom<=row.bottom,
         exportVisible:exportButton.top>=row.top && exportButton.bottom<=row.bottom,
@@ -266,7 +327,7 @@ try {
       upload_projects: [{ id: 'isolated-project-B', name: 'Isolated Project B' }],
       settings: { precision_version: 2, enabled: true, exposure: .5 } }, onChange: value => window.publications.push(value) });
     await new Promise(resolve => setTimeout(resolve, 250));
-    return { project: document.querySelector('[data-project]').value,
+    return { project: document.querySelector('.hmb-color-lut').getAttribute('data-project-id'),
       exposure: document.querySelector('[data-adjust="exposure"]').value,
       latePublications: window.publications.length - before,
       retainedCanvas: document.querySelector('[data-preview]') === window.originalCanvas };

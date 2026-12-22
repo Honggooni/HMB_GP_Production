@@ -62,6 +62,20 @@ class ErrorDetailTests(unittest.TestCase):
         )
         return node
 
+    def test_gallery_discloses_only_the_matching_terminal_model_reason(self):
+        cp = dict(task_id='job-a', task_identity='broker_task', model_id=target.SEEDANCE_2_6_MODEL_ID,
+                  terminal=True, stage='terminal', status='failed',
+                  terminal_diagnostic={'error_details': 'Volcengine 오류 · 상세 사유 미확인 · HTTP 404'})
+        issue = target._seedance_terminal_model_issue
+        self.assertEqual(issue(cp, 'job-a'), 'provider_http_404')
+        for changes in (dict(stage='accepted'), dict(status='running'), dict(terminal=False),
+                        dict(task_identity='client_request'), dict(model_id=target.SEEDANCE_2_5_MODEL_ID),
+                        dict(terminal_diagnostic={'error_details': '404: user message'})):
+            self.assertFalse(issue({**cp, **changes}, 'job-a'))
+        self.assertFalse(issue(cp, 'job-b'))
+        cp['terminal_diagnostic']['error_code'] = 'ModelNotOpen'
+        self.assertEqual(issue(cp, 'job-a'), 'model_not_open')
+
     def test_plain_failure_retains_reason_without_changing_control(self):
         before = self.task()
         after = self.task(error="Selected model is not enabled for this account", request_id="req-001")

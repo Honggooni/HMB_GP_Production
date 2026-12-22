@@ -202,8 +202,7 @@ assert.match(
 );
 assert.doesNotMatch(promptSource, /theme-control-button|data-theme-choice/, "The retired Prompt P/T selector must not return.");
 assert.match(promptSource, /HMB_JEWEL_NIGHT_SHOT_PALETTE/, "Prompt must use the single Jewel Night Shot palette.");
-assert.match(promptSource, /class="language-button" data-language-toggle[^>]*>\$\{uiLanguage\(state\) === "ko" \? "한국어" : "EN"\}<\/button>/, "Prompt language control must match the VideoPicker Korean/EN button.");
-assert.match(promptSource, /data-language-toggle[\s\S]*?state\.ui\.language = uiLanguage\(state\) === "ko" \? "en" : "ko";[\s\S]*?remount\(\);/, "Prompt language changes must repaint immediately.");
+assert.doesNotMatch(promptSource, /data-language-toggle|class="language-button"/, "Prompt header must have no language button or event binding.");
 assert.doesNotMatch(promptSource, /<select class="language-select"/, "The old Prompt language dropdown must not return.");
 assert.match(videoSource, /\.brand-mark:after\{content:"VP";transform:none;/, "VideoPicker must use the static rounded VP mark.");
 assert.match(assetSource, /class="mark">IA<\/div>/, "ImageAsset must retain the rounded IA mark.");
@@ -243,21 +242,25 @@ assert.match(assetSource, /data-project-set[^>]*>S<\/button>/, "The original S s
 assert.match(assetSource, /on\(container\.querySelector\("\[data-project-set\]"\)[\s\S]*?openProjectFolderCards\(container,live/, "The former Project Set slot must open the linked folder cards.");
 assert.doesNotMatch(assetSource, /project_set_request/, "Project Set root selection must not trigger default-folder creation.");
 assert.match(assetSource, /data-project-reload[^>]*aria-label="\$\{escapeHtml\(imageAssetText\(state, "reload_projects"\)\)\}"/, "Project reload must use a localized accessible icon button.");
-assert.match(assetSource, /<select data-project-select(?:\s[^>]*)?>[\s\S]*?<button type="button" class="language-button" data-language-toggle/, "The ImageAsset Korean/EN toggle must sit directly after the project selector even while asynchronous loading disables the selector.");
-assert.match(assetSource, /data-language-toggle[\s\S]*?state\.language = imageAssetLanguage\(state\) === "ko" \? "en" : "ko";/, "ImageAsset language must toggle between Korean and English.");
+assert.match(assetSource, /<select data-project-select(?:\s[^>]*)?>/, "Project selection remains available.");
+assert.doesNotMatch(assetSource, /data-language-toggle|class="language-button"/, "ImageAsset header must have no language control or binding.");
 assert.match(assetSource, /data-project-reload[\s\S]*?state\.refresh_revision = Math\.max\(0, Number\(state\.refresh_revision\) \|\| 0\) \+ 1/, "The reload icon must emit a monotonic rescan request.");
 assert.match(assetSource, /grid-template-rows:58px minmax\(0,1fr\)/, "The Shot accordion must stay inside the single rendered content row without reviving the removed output row.");
 assert.doesNotMatch(assetSource, /<div class="status">/, "The selection status must not consume header space.");
 assert.match(assetSource, /<div class="toolbar">[\s\S]*?data-asset-view-toggle[\s\S]*?<input data-search[\s\S]*?<div class="toolbar-status"[\s\S]*?<span class="filter-chip">/, "The Windows-style view toggle must lead the search/status/project-root toolbar.");
 assert.match(assetSource, /\.toolbar-status\{[^}]*flex:0 0 190px;[^}]*width:190px;[^}]*min-width:190px;[^}]*height:30px;/, "The bilingual selection status must retain a fixed 190px footprint.");
-assert.match(assetSource, /registered: "REG"[\s\S]*?unregistered: "UNREG"[\s\S]*?selected: "SEL"/, "English count labels must remain short enough for four-digit values.");
+assert.match(assetSource, /registered: "등록"[\s\S]*?unregistered: "미등록"[\s\S]*?selected: "선택"/);
 assert.match(assetSource, /class="toolbar-status" data-count-digits="4"/, "The toolbar status must declare its four-digit counter capacity.");
 assert.match(assetSource, /font-variant-numeric:tabular-nums;letter-spacing:-\.02em;text-align:right;white-space:nowrap/, "Four-digit counters must retain stable, single-line numeric geometry.");
 assert.match(assetSource, /\.toolbar \.filter-chip\{[^}]*flex:0 0 120px;[^}]*width:120px;[^}]*max-width:120px;/, "The project-root filter must retain a fixed 120px footprint beside the status.");
 assert.match(assetSource, /\.asset-view-toggle\{[^}]*flex:0 0 31px;[^}]*width:31px;[^}]*height:30px;/, "The compact Windows-style view toggle must retain a fixed footprint.");
 assert.match(assetSource, /details_view: "Details view"[\s\S]*?image_only_view: "Image-only view"[\s\S]*?details_view: "자세히 보기"[\s\S]*?image_only_view: "이미지만 보기"/, "The view toggle must remain localized without changing its icon geometry.");
 assert.match(assetSource, /data-asset-view="\$\{detailView \? "detail" : "image"\}"/, "The asset root must expose the persisted card view mode.");
-assert.match(assetSource, /data-asset-view-toggle[\s\S]*?state\.asset_view_mode = state\.asset_view_mode === "detail" \? "image" : "detail";[\s\S]*?remount\(state\);/, "The view button must toggle and immediately repaint image/detail layouts.");
+const toggleView = assetSource.slice(assetSource.indexOf('on(container.querySelector("[data-asset-view-toggle]")'),
+  assetSource.indexOf('on(container.querySelector("[data-project-set]")'));
+assert.match(toggleView, /root\.dataset\.assetView = state\.asset_view_mode;[\s\S]*?suppressMatchingEcho: true/,
+  "Update the layout before publishing it, and preserve the same cards on the matching reply.");
+assert.doesNotMatch(toggleView, /\bremount\s*\(/, "The view button must retain the mounted asset grid.");
 assert.match(assetSource, /\.project-switch label\{[^}]*min-width:max-content;[^}]*white-space:nowrap;[^}]*word-break:keep-all/, "PROJECT must stay horizontal when the node narrows.");
 assert.match(assetSource, /hmbCollapseNativeProjectRootRows/, "The hidden native PROJECT_ROOT row must remain collapsed.");
 assert.match(assetSource, /selected_folder_path/, "ImageAssetLibrary must persist the active real project folder.");
@@ -509,8 +512,8 @@ assert.equal(
     language: "en",
     status: { registered_asset_count: 9999, unregistered_asset_count: 9999, selected_count: 9999 },
   }),
-  "9999 REG | 9999 UNREG | 9999/50 SEL",
-  "The 190px status contract must support four-digit counters with shortened English labels.",
+  "9999 등록 | 9999 미등록 | 9999/50 선택",
+  "The status contract must use Korean even for an older English save.",
 );
 const assetStateProbe = assetModule.hmbNormalizeImageAssetState({
   language: "ko",
@@ -638,7 +641,7 @@ assert.equal(feedbackAttributes.get("aria-pressed"), "true");
 assert.equal(feedbackTrayCount.textContent, "1/50");
 assert.equal(feedbackTray.children[0]?.getAttribute?.("data-selected-key"), "asset-feedback", "Local feedback must populate the selected tray before the host round trip.");
 assert.equal(feedbackTray.scrollLeft, 17, "Local tray feedback must preserve its horizontal position.");
-assert.match(feedbackStatus.textContent, /1\/50 SEL/);
+assert.match(feedbackStatus.textContent, /1\/50 선택/);
 assert.deepEqual(
   feedbackState,
   assetModule.hmbNormalizeImageAssetState(feedbackState),
@@ -928,9 +931,10 @@ assert.match(
 );
 assert.match(
   agentSource,
-  /container\.innerHTML = hmbScopeWidgetStyleMarkup\([\s\S]*?renderAgentDashboard\(hmbAgentState\(props\), container\),[\s\S]*?"\.hmb-agent-dashboard",[\s\S]*?\);\s*hmbPrepareAgentCanvasGestures\(container\);/,
+  /const initialState = hmbAgentState\(props\);\s*compactAgentWidgetHost\(container, initialState\);[\s\S]*?container\.innerHTML = hmbScopeWidgetStyleMarkup\(\s*renderAgentDashboard\(initialState, container\),\s*"\.hmb-agent-dashboard",\s*\);\s*hmbRefreshAgentDashboard\(container, props\);/,
   "The first Agent mount must apply the native canvas gesture contract.",
 );
+assert.match(agentSource, /function hmbRefreshAgentDashboard\(container, props\) \{[^}]*?compactAgentWidgetHost\(container, state\);[\s\S]{0,180}hmbPrepareAgentCanvasGestures\(container\);/);
 assert.equal(
   (agentSource.match(/container\.innerHTML = hmbScopeWidgetStyleMarkup/g) || []).length,
   1,
@@ -1023,15 +1027,17 @@ assert.doesNotMatch(agentSource, /<button\b[^>]*class="agent-only-toggle\b/i,
   "The mode selector replaces the retired independent Only toggle.");
 assert.match(agentSource, /data-agent-shot="\$\{hmbAgentEscape\(state\.shot\.shot_uuid \|\| ""\)\}" aria-expanded="false"/,
   "Each native row must expose its exact Shot identity and accordion state.");
-assert.match(agentSource, /rawValue\?\.schema === "hmb-agent-shot-row"\) return hmbAgentShotRowWidget\(container, props\)/,
+assert.match(agentSource, /const isRow = rawValue\?\.schema === "hmb-agent-shot-row" \|\| \/\^HMB_AGENT_SHOT_ROW_\[1-5\]\$\/\.test\(name\);/,
+  "Agent identifies cold rows by parameter name even before their values arrive.");
+assert.match(agentSource, /function hmbNativeUiImplementation\(container, props\) \{[\s\S]{0,160}hmbAgentSlot\(container, props\);[\s\S]{0,140}if \(isRow\) return hmbAgentShotRowWidget\(container, props\)/,
   "Native row props must dispatch to the independent retained row controller.");
 assert.doesNotMatch(agentSource, /<(?:input|textarea)\b/i,
   "Agent model, prompt, tools and result fields must remain the native editor.");
 const agentCustomButtons = [...agentSource.matchAll(/<button\b[^>]*class="([^"]+)"/g)]
   .map((match) => match[1].split(/\s+/)[0]);
 assert.deepEqual([...new Set(agentCustomButtons)].sort(),
-  ["agent-only-run", "agent-rebind-confirm", "agent-shot-run", "agent-shot-tab"],
-  "Custom Agent buttons are limited to standalone and per-Shot execution, Shot selection, and explicit recovery.");
+  ["agent-only-run", "agent-rebind-confirm", "agent-shot-indicator", "agent-shot-reset", "agent-shot-run", "agent-shot-tab"],
+  "Custom Agent buttons are limited to execution, row selection, confirmed per-Shot reset and explicit recovery.");
 assert.match(agentSource, /panel\.style\.display\s*=\s*manual\.required\s*\?\s*"flex"\s*:\s*"none"/,
   "Explicit recovery controls must stay hidden during ordinary Agent use.");
 assert.match(agentSource, /if\(!ownsLifecycle\(\)\s*\|\|\s*!manual\?\.required\s*\|\|\s*live\.disabled\s*\|\|\s*container\.__hmbAgentManualPending/,
@@ -1326,10 +1332,11 @@ assert.doesNotMatch(
   "Selection-bearing backgrounds must update instantly instead of flashing through a transition.",
 );
 assert.equal(
-  (promptSource.match(/\bremount\(\);/g) || []).length,
+  (promptSource.match(/\bremount\(null, true, false, \{ capturedUiFor: state \}\);/g) || []).length,
   1,
-  "PromptLibrary must keep one initial full remount.",
+  "Prompt must mount the selected page once without capturing empty startup DOM.",
 );
+assert.doesNotMatch(promptSource, /\bremount\(\);/, "Startup must not rebuild a second empty page.");
 assert.equal(
   (promptSource.match(/\bremount\(null, !hadUncommittedText, publisherChanged\);/g) || []).length,
   1,
@@ -1337,7 +1344,7 @@ assert.equal(
 );
 assert.match(
   promptSource,
-  /export function hmbCommitLocalPromptStructure[\s\S]*?rollbackValue[\s\S]*?committedState = remount\(\) \|\| state[\s\S]*?hmbSchedulePromptInteractionCommit\(container, props, committedState,[\s\S]*?remount\(rollbackState\)/,
+  /export function hmbCommitLocalPromptStructure[\s\S]*?hmbCaptureUiBeforeStateEmit\(container, state\);[\s\S]*?rollbackValue[\s\S]*?committedState = remount\(null, false, false, \{ capturedUiFor: state \}\) \|\| state[\s\S]*?hmbSchedulePromptInteractionCommit\(container, props, committedState,[\s\S]*?remount\(rollbackState\)/,
   "Prompt structural source edits must repaint before publishing without waiting for a Picker props event.",
 );
 assert.match(

@@ -732,7 +732,9 @@ class HMBSoundLibrary(DataNode):
                     continue
                 raw = source.get_parameter_value("HMB_IMAGE_ASSET_STATE")
                 if isinstance(raw, str):
-                    raw = json.loads(raw)
+                    read_fields = getattr(source, "_hmb_normalized_project_fields", None)
+                    fields = read_fields(raw) if callable(read_fields) else None
+                    raw = fields if fields is not None else json.loads(raw)
                 if not isinstance(raw, dict) or not raw.get("project_root"):
                     continue
                 image_root = sound_project_path(raw["project_root"])

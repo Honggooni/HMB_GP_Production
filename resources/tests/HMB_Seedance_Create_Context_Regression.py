@@ -457,24 +457,27 @@ def current_sdk_workflow_boundary(engine, fixture, node_type):
     assert snapshot(engine) == empty
     assert fixture.library._node_types[node_type]._resolved is None
 
-    workflow_key = set_unsaved(engine)
-    without_flow = refuses_without_mutation(engine, request(node_type=node_type))
-    assert "Current Context was empty" in str(without_flow.result_details)
-    ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="CurrentSDKCreate"))
-    assert isinstance(ensured, EnsureWorkflowAndFlowResultSuccess), ensured
-    created = succeeds(engine, request(node_type=node_type))
-    active = engine.current_workflow()
-    assert engine.context_manager.get_current_workflow_name() == workflow_key
-    assert created.parent_flow_name == ensured.flow_name
-    assert type(active.context.get_current_flow().nodes[created.node_name]).__name__ == node_type
-    assert len(active.flows.name_to_parent_name) == 1
-    second_flow = send(engine, CreateFlowRequest(parent_flow_name=None, flow_name="ExplicitCreateTarget",
-        set_as_new_context=False))
-    assert isinstance(second_flow, CreateFlowResultSuccess), second_flow
-    explicit_node = succeeds(engine, request(node_type=node_type, node_name="ExplicitCreate",
-        override_parent_flow_name=second_flow.flow_name))
-    assert explicit_node.parent_flow_name == second_flow.flow_name
-    assert active.context.get_current_flow().name == created.parent_flow_name
+    selected = send(engine, SetWorkflowContextRequest(workflow_name=None, display_name="Isolated fixture"))
+    assert isinstance(selected, SetWorkflowContextSuccess), str(selected.result_details)
+    workflow_key = selected.workflow_name
+    with engine.bind_workflow(engine.open_workflows.get(selected.workflow_id)):
+        without_flow = refuses_without_mutation(engine, request(node_type=node_type))
+        assert "Current Context was empty" in str(without_flow.result_details)
+        ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="CurrentSDKCreate"))
+        assert isinstance(ensured, EnsureWorkflowAndFlowResultSuccess), ensured
+        created = succeeds(engine, request(node_type=node_type))
+        active = engine.current_workflow()
+        assert engine.context_manager.get_current_workflow_name() == workflow_key
+        assert created.parent_flow_name == ensured.flow_name
+        assert type(active.context.get_current_flow().nodes[created.node_name]).__name__ == node_type
+        assert len(active.flows.name_to_parent_name) == 1
+        second_flow = send(engine, CreateFlowRequest(parent_flow_name=None, flow_name="ExplicitCreateTarget",
+            set_as_new_context=False))
+        assert isinstance(second_flow, CreateFlowResultSuccess), second_flow
+        explicit_node = succeeds(engine, request(node_type=node_type, node_name="ExplicitCreate",
+            override_parent_flow_name=second_flow.flow_name))
+        assert explicit_node.parent_flow_name == second_flow.flow_name
+        assert active.context.get_current_flow().name == created.parent_flow_name
 
 
 async def main():

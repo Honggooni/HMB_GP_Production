@@ -192,6 +192,70 @@ class InstallerRepair(unittest.TestCase):
         self.assertEqual(self.calls,[])
 
 
+class InstallerProfileCleanup(unittest.TestCase):
+    def check_prepare(self, outcome):
+        prepare, = re.findall(r"(?ms)^    \$prepare = @'\n(.*?)^'@\n", TEXT)
+        # The real helper is a disposable Python process. The SDK keeps its
+        # log handler alive after engine_scope exits, which locks it on Windows.
+        fixture = """
+import logging, os, sys, tempfile
+from contextlib import nullcontext
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from types import SimpleNamespace
+
+tempfile.tempdir = str(Path.cwd())
+handler = None
+class Success:
+    dependencies_installed = 3
+
+async def install(request):
+    global handler
+    state = Path(os.environ["GTN_ENGINE_STATE_DIR"])
+    assert state.parent.parent == Path(tempfile.tempdir)
+    (state / "logs").mkdir()
+    handler = RotatingFileHandler(state / "logs/engine.log")
+    logging.getLogger().addHandler(handler)
+    logging.warning("test")
+    return Success() if sys.argv[2] == "ready" else None
+
+manager = SimpleNamespace(install_library_dependencies_request=install)
+sys.modules["griptape_nodes.retained_mode.engine"] = SimpleNamespace(
+    engine_scope=lambda: nullcontext(SimpleNamespace(library_manager=manager)))
+sys.modules["griptape_nodes.retained_mode.events.library_events"] = SimpleNamespace(
+    InstallLibraryDependenciesRequest=SimpleNamespace, InstallLibraryDependenciesResultSuccess=Success)
+try:
+    exec(sys.stdin.read(), {})
+finally:
+    assert handler is not None and handler.stream is None, "SDK log still open"
+"""
+        with tempfile.TemporaryDirectory(prefix="hmb-install-profile-test-") as directory:
+            base = Path(directory).resolve()
+            library = base / "library"
+            saved = {"library/griptape-nodes-library.json": b"{}", "library/.venv/pyvenv.cfg": b"fixture",
+                     "install-rollback/old.py": b"backup", "hmb-library-install-other/shot.py": b"original"}
+            for name, data in saved.items():
+                path = base / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            result = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", fixture, str(library), outcome],
+                                    input=prepare, cwd=base, text=True, capture_output=True, timeout=30)
+            self.assertNotIn("AssertionError", result.stderr, result.stderr)
+            self.assertEqual({p.name for p in base.iterdir()}, {"library", "install-rollback", "hmb-library-install-other"})
+            self.assertEqual({name: (base / name).read_bytes() for name in saved}, saved)
+            return result
+
+    def test_success_removes_only_the_install_profile(self):
+        result = self.check_prepare("ready")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "ready")
+
+    def test_failure_removes_only_the_install_profile(self):
+        result = self.check_prepare("failure")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Griptape could not prepare the library dependencies", result.stderr)
+
+
 @unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "Windows PowerShell installer transaction")
 class InstallerTransaction(unittest.TestCase):
     """Run the real transaction against a workspace-only installation fixture."""

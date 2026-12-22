@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import contextvars
+from contextlib import nullcontext
 from copy import deepcopy
 from collections import OrderedDict
 import hashlib
@@ -161,6 +162,11 @@ def _install_bash_creation_observer(engine: Any) -> None:
             return
         if kind == "HMBImageBash" and not getattr(created_node, "_hmb_palette_creation_layout_only", False):
             return
+        # A detached tick must not inherit request state or another open workflow.
+        bind_workflow = getattr(engine, "bind_workflow", None)
+        owner = getattr(created_node, "workflow", None) if bind_workflow is not None else None
+        if bind_workflow is not None and owner is None:
+            return
         loop = manager.event_loop
         if loop is None or loop.is_closed() or not loop.is_running():
             # Leave explicit Refresh available in synchronous hosts. Graph
@@ -171,19 +177,24 @@ def _install_bash_creation_observer(engine: Any) -> None:
         def reconcile() -> None:
             with engine_scope(engine):
                 try:
-                    if engine.node_manager.get_node_by_name(name) is not created_node:
+                    if owner is not None and (getattr(owner, "closed", False)
+                            or engine.open_workflows.find(owner.workflow_id) is not owner
+                            or created_node.workflow is not owner):
                         return
-                    if kind == "HMBImageBash":
-                        node = created_node
-                        if not _hmb_is_registered_node(node, "HMBImageBash") or getattr(node, "_hmb_user_binding_interacted", False):
+                    with bind_workflow(owner) if owner is not None else nullcontext():
+                        if engine.node_manager.get_node_by_name(name) is not created_node:
                             return
-                        node._hmb_auto_workspace_pending = True
-                        node._hmb_try_auto_workspace()
-                    else:
-                        flow = engine.flow_manager.get_flow_by_name(flow_name)
-                        for node in tuple(flow.nodes.values()):
-                            if _hmb_is_registered_node(node, "HMBImageBash") and getattr(node, "_hmb_auto_workspace_pending", False):
-                                node._hmb_try_auto_workspace()
+                        if kind == "HMBImageBash":
+                            node = created_node
+                            if not _hmb_is_registered_node(node, "HMBImageBash") or getattr(node, "_hmb_user_binding_interacted", False):
+                                return
+                            node._hmb_auto_workspace_pending = True
+                            node._hmb_try_auto_workspace()
+                        else:
+                            flow = engine.flow_manager.get_flow_by_name(flow_name)
+                            for node in tuple(flow.nodes.values()):
+                                if _hmb_is_registered_node(node, "HMBImageBash") and getattr(node, "_hmb_auto_workspace_pending", False):
+                                    node._hmb_try_auto_workspace()
                 except Exception:
                     # The node may be deleted or the flow closed before the tick.
                     return

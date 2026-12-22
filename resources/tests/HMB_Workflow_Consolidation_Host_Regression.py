@@ -16,7 +16,7 @@ import sys
 import tempfile
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 CHANNEL = "11111111-1111-4111-8111-111111111111"
@@ -122,6 +122,7 @@ def register_library(engine):
 
 async def canonical_case(engine, directory):
     engine.event_manager.initialize_queue()
+    import _hmb_generator_rows as rows
     import _hmb_workflow_migration as migration
     import _hmb_shot_routing as routing
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
@@ -168,23 +169,117 @@ async def canonical_case(engine, directory):
             generator = create("HMBSeedanceGeneration", f"Renamed Generator {number}")
             for key, value in (("shot_channel_uuid", CHANNEL), ("shot_uuid", shot["shot_uuid"]),
                 ("shot_number", number), ("shot_name", shot["name"]), ("resolution", "480p"),
+                ("duration", [5, 8, 8, 5, 10][number - 1]),
                 ("resume_generation_id", "job-" + str(number) * 32), ("draft_job_id", "job-" + str(number + 1) * 32)):
                 generator.set_parameter_value(key, value, initial_setup=True)
+            generator._draft_owner_id()  # Exercise a live claim, not only the persisted UUID.
+            status = "submission_unknown" if number <= 2 else "succeeded"
+            task = "job-" + str(number) * 32
+            generator.parameter_values[rows.RECOVERY] = generators._seedance_recovery_value({
+                **generator.get_parameter_value(rows.RECOVERY), "task_id": task, "task_identity": "broker_task",
+                "status": status, "stage": "accepted" if number <= 2 else "local_succeeded",
+                "revision": 1, "updated_at_ms": 10, "terminal": number > 2})
+            generator.parameter_output_values.update(generation_id=task, generation_status=status)
+            if number > 2:
+                generator.parameter_output_values["HMB_GENERATED_VIDEO_SOURCE"] = {
+                    "generation_id": task, "result_revision": number}
             generator_nodes.append(generator)
             for src, out, dst, inp in ((source, "SHOT_ASSET_OUT", prompt, "SHOT_ASSET_IN"),
                 (prompt, "PROMPT_OUT", agent, "SHOT_PROMPT_IN"), (agent, "output", generator, "prompt"),
                 (source, "SHOT_ASSET_OUT", generator, "SHOT_ASSET_IN")):
                 send(engine, CreateConnectionRequest(source_node_name=src.name, source_parameter_name=out,
                     target_node_name=dst.name, target_parameter_name=inp, initial_setup=True))
+            if number in (2, 4, 5):
+                intent = {"schema": generators.SEEDANCE_EXECUTION_MODE_SCHEMA, "version": 1,
+                    "mode": "shot", "revision": 7, **rows.identity(catalog, shot)}
+                generator.metadata[rows.MODE] = intent
+                generator.metadata[generators._HMB_ONLY_PROMPT_DRAFT_METADATA] = generator._hmb_only_prompt_stamp(
+                    intent, f"이전 Only {{{{한글}}}} OFF {number}")
+            if number > 1:
+                generator.parameter_values["prompt"] = ("Direct literal" if number == 5 else
+                                                        f"Preserved final text {number}")
         original = {node.name: migration._raw_node_state(node) for node in flow.nodes.values()}
+        records = {node.name: rows.capture(node) for node in generator_nodes}
         original_edges = migration._edge_records(engine, set(flow.nodes))
         exported = {node.name: node._hmb_export_agent_authoring_state() for node in agent_nodes}
-        result = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+        snapshots = []
+        dispatch = engine.handle_request
+        def observe(request, *args, **kwargs):
+            if type(request).__name__ in {"SerializeFlowToCommandsRequest", "SerializeNodeToCommandsRequest"}:
+                snapshots.append((type(request).__name__, request.broadcast_result))
+            return dispatch(request, *args, **kwargs)
+        with mock.patch.object(engine, "handle_request", side_effect=observe):
+            result = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+        assert ("SerializeFlowToCommandsRequest", False) in snapshots
+        assert snapshots.count(("SerializeNodeToCommandsRequest", False)) >= len(original)
         assert result["ok"] and result["code"] == "consolidated", result
         assert len(flow.nodes) == 8 and len(result["removed_nodes"]) == 8
         assert flow.nodes[prompt_nodes[0].name] is prompt_nodes[0] and flow.nodes[agent_nodes[0].name] is agent_nodes[0]
-        for node in generator_nodes:
-            assert migration._raw_node_state(node) == original[node.name], node.name
+        owner = generator_nodes[0]
+        keys = [CHANNEL + ":" + item["shot_uuid"] for item in SHOTS]
+        assert result["generator_rows"] == {"owner": owner.name, "keys": keys,
+            "only_nodes": [node.name for node in generator_nodes[1:]]}
+        assert rows.state(owner)["last"] == keys[0] and set(rows.state(owner)["pages"]) == set(keys[1:])
+        assert rows.active(owner) == keys[0]
+        for index, node in enumerate(generator_nodes):
+            assert flow.nodes[node.name] is node
+            before = records[node.name]
+            after = migration._raw_node_state(node)
+            original_state = deepcopy(original[node.name])
+            after["parameter_values"].pop(rows.STORE)
+            original_state["parameter_values"].pop(rows.STORE, None)
+            if index == 0:
+                assert after == original_state and rows.capture(node) == before
+                continue
+            assert node._hmb_seedance_routing_mode() == "only" and rows.active(node) == rows.ONLY
+            archive = rows.state(node)["legacy_source"]
+            assert rows.key(archive["identity"]) == keys[index] and archive["values"] == before
+            assert rows.values_for(owner, archive["identity"]) == before
+            assert owner._hmb_row_runtime[keys[index]][1]["generation_id"] == before[rows.RECOVERY]["task_id"]
+            assert generators._DRAFT_OWNERS[before[rows.OWNER]] is owner
+            assert generators._RECOVERY_JOURNAL_OWNERS[before[rows.RECOVERY]["journal_id"]] is owner
+            assert not node._generation_recovery_state()["task_id"]
+            assert not node.get_parameter_value("resume_generation_id") and not node.get_parameter_value("draft_job_id")
+            assert node.get_parameter_value(rows.OWNER) != before[rows.OWNER]
+            assert node.get_parameter_value(rows.RECOVERY)["journal_id"] != before[rows.RECOVERY]["journal_id"]
+            assert not node.parameter_output_values.get("generation_id")
+            assert not node.parameter_output_values.get("HMB_GENERATED_VIDEO_SOURCE")
+            # Only the explicit mode and transferred result fields may change.
+            after["metadata"].pop(rows.MODE)
+            original_state["metadata"].pop(rows.MODE, None)
+            original_state["parameter_values"].update(was_successful=False, result_details="")
+            for raw in (after, original_state):
+                for field in rows.RECORDS:
+                    raw["parameter_values"].pop(field, None)
+                for field in rows.RESULTS + rows.RECORDS:
+                    raw["parameter_output_values"].pop(field, None)
+            assert after == original_state, node.name
+        assert rows.state(owner)["pages"][keys[1]][rows.RECOVERY]["status"] == "submission_unknown"
+        assert rows.state(owner)["pages"][keys[2]]["HMB_GENERATED_VIDEO_SOURCE"]["result_revision"] == 3
+        # Two uncertain submissions and two downloaded results must coexist.
+        # Even a stale Resume entry must not divert the uncertain row's lookup.
+        pages = [rows._prepare_run(owner, rows.identity(catalog, shot)) for shot in SHOTS[:4]]
+        owner._hmb_row_runs.update(zip(keys, pages))
+        try:
+            pages[1].parameter_values["resume_generation_id"] = records[generator_nodes[2].name][rows.RECOVERY]["task_id"]
+            for index, page in enumerate(pages):
+                expected = records[generator_nodes[index].name]
+                checkpoint = page._generation_recovery_state()
+                assert checkpoint == expected[rows.RECOVERY]
+                assert page._generation_recovery_blocks_new_submission(checkpoint) == (index < 2)
+                assert page._authoritative_existing_generation_id() == checkpoint["task_id"]
+                assert page._draft_owner_id() == expected[rows.OWNER]
+                assert page.get_parameter_value("duration") == [5, 8, 8, 5][index]
+            assert len({page.get_parameter_value(rows.RECOVERY)["task_id"] for page in pages}) == 4
+            assert rows.capture(owner) == records[owner.name]
+            assert rows.state(owner)["pages"][keys[1]] == records[generator_nodes[1].name]
+        finally:
+            owner._hmb_row_runs.clear()
+            for page in pages:
+                page._hmb_video_gallery.close()
+            assert owner._generation_recovery_state() == records[owner.name][rows.RECOVERY]
+            owner._draft_owner_id()
+        print("PASS pending/pending/succeeded/succeeded independent lookup IDs, Draft UUIDs and submission guards")
         documents = prompt_nodes[0]._hmb_prompt_merge_snapshot()["materialized_documents"]
         for number, shot in enumerate(SHOTS, 1):
             document = json.loads(documents[CHANNEL + "/" + shot["shot_uuid"]])
@@ -200,9 +295,23 @@ async def canonical_case(engine, directory):
         assert all(backup["nodes"][name]["raw"] == value for name, value in original.items())
         assert len(result["aliases"]) == 10 and all(item["node_name"] in flow.nodes for item in result["aliases"].values())
         assert not migration.flow_migration_pending(engine, flow.name)
+        before_again = [migration._raw_node_state(node) for node in generator_nodes]
         again = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
         assert again["ok"] and again["code"] == "already_single"
+        assert "generator_rows" not in again and before_again == [migration._raw_node_state(node) for node in generator_nodes]
         print("PASS actual Prompt5+Agent5 -> one each; authored UUID/name/text/native rules/schema/results, Generator Resume/Draft/480p, exact edges and full recovery retained")
+        from griptape_nodes.retained_mode.events.connection_events import DeleteConnectionRequest
+        generator_nodes[3].parameter_values["prompt"] = "Edited after migration"
+        for node, expected in zip(generator_nodes[1:], (
+                "이전 Only {{한글}} OFF 2", "", "Edited after migration", "Direct literal")):
+            assert node._manual_agent_prompt_source() is agent_nodes[0]
+            send(engine, DeleteConnectionRequest(source_node_name=agent_nodes[0].name, source_parameter_name="output",
+                                                 target_node_name=node.name, target_parameter_name="prompt"))
+            assert node._manual_agent_prompt_source() is None
+            assert node.get_parameter_value("prompt") == expected, (node.name, node.parameter_values.get("prompt"))
+            assert not getattr(node, "_hmb_pending_only_prompt", None)
+        assert generator_nodes[1]._hmb_only_prompt_before_switch() == "이전 Only {{한글}} OFF 2"
+        print("PASS Only text restored after exact manager disconnect, projected text cleared, direct and later edits retained")
         # Restore the durable pre-migration document using real SDK node replay,
         # then force one final deletion to fail. A rollback must restore all 16.
         token = migration._INTERNAL.set(True)
@@ -211,6 +320,13 @@ async def canonical_case(engine, directory):
         finally:
             migration._INTERNAL.reset(token)
         assert migration._edge_records(engine, set(flow.nodes)) == original_edges
+        for node in generator_nodes:
+            before = records[node.name]
+            assert migration._raw_node_state(node) == original[node.name]
+            assert node._draft_owner_id() == before[rows.OWNER]
+            assert generators._DRAFT_OWNERS[before[rows.OWNER]] is node
+            assert generators._RECOVERY_JOURNAL_OWNERS[before[rows.RECOVERY]["journal_id"]] is node
+        assert not owner._hmb_row_runtime
         before_failure = migration._stamp(engine, flow)
         deleted = {"count": 0}
         original_send = migration._send
@@ -327,6 +443,233 @@ async def canonical_case(engine, directory):
         print("PASS unload invalidates queued coordinator and clears pending without changing the graph")
     finally:
         flow_contexts.close()
+        LibraryRegistry.unregister_library("HMB_GP_Production", event_manager=engine.event_manager)
+
+
+async def generator_only_case(engine, directory):
+    """An already-single editor graph must still upgrade the old Generator layout."""
+    import _hmb_generator_rows as rows
+    import _hmb_workflow_migration as migration
+    from griptape_nodes.node_library.library_registry import LibraryRegistry
+    from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
+    from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+    from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
+    from griptape_nodes.retained_mode.events.workflow_events import (
+        RunWorkflowWithCurrentStateRequest, SaveWorkflowFileFromSerializedFlowRequest)
+    from griptape_nodes.serialization.values import decode_value
+    engine.event_manager.initialize_queue()
+    library, _, images, _, _, generators = register_library(engine)
+    workflow_view = ExitStack()
+    try:
+        ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name="LegacyVideoPair"))
+        flow = engine.flow_manager.get_flow_by_name(ensured.flow_name)
+        migration.mark_flow_migration_pending(engine, flow.name)
+        def create(kind, name):
+            result = send(engine, CreateNodeRequest(node_type=kind, specific_library_name="HMB_GP_Production",
+                node_name=name, initial_setup=True))
+            return flow.nodes[result.node_name]
+        source = create("HMBImageAssetLibrary", "Publisher")
+        source._hmb_initial_catalog_scan_pending = False
+        state = source._current_state()
+        template = state["shot_routing"]["shots"][0]
+        state["shot_routing"].update(channel_uuid=CHANNEL, active_shot_uuid=SHOTS[0]["shot_uuid"],
+            shots=[dict(template, **shot, name_is_custom=True) for shot in SHOTS[:2]])
+        source.set_parameter_value(images.WIDGET_STATE_PARAMETER, images._json_text(state), initial_setup=True)
+        catalog = source._hmb_shot_routing_catalog()
+        assert len(catalog["shots"]) == 2
+        only, owner, peer = [create("HMBSeedanceGeneration", name)
+            for name in ("Existing Only", "First Binding", "Second Binding")]
+        from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest
+        picker = create("HMBVideoPickerLibrary", "Saved Picker")
+        for node in (owner, peer):
+            send(engine, CreateConnectionRequest(source_node_name=picker.name, source_parameter_name="SHOT_PICKER_OUT",
+                target_node_name=node.name, target_parameter_name="SHOT_PICKER_IN", initial_setup=True))
+        only._hmb_commit_seedance_mode()
+        only.set_parameter_value("prompt", "Only authoring 0 OFF", initial_setup=True)
+        for number, (node, shot) in enumerate(zip((owner, peer), catalog["shots"]), 1):
+            for field, value in (("shot_channel_uuid", catalog["channel_uuid"]), ("shot_uuid", shot["shot_uuid"]),
+                    ("shot_number", number), ("shot_name", shot["name"]), ("duration", 8 + 2 * number),
+                    ("resolution", "480p"), ("draft_job_id", "job-" + str(number + 2) * 32)):
+                node.set_parameter_value(field, value, initial_setup=True)
+            node.parameter_values[rows.RECOVERY] = generators._seedance_recovery_value({
+                **node.get_parameter_value(rows.RECOVERY), "task_id": "job-" + str(number) * 32,
+                "task_identity": "broker_task", "status": "succeeded", "stage": "local_succeeded",
+                "revision": 4, "updated_at_ms": 10, "terminal": True})
+            node.parameter_output_values["HMB_GENERATED_VIDEO_SOURCE"] = {
+                "generation_id": node.get_parameter_value(rows.RECOVERY)["task_id"], "result_revision": number}
+        old_picker = "55555555-5555-4555-8555-555555555555"
+        draft = {"draft_job_id": "job-" + "4" * 32, "completed": True, "created_at_ms": 1800000000000,
+            "project_id": "dinoster5", "project_name": "다이노스터", "broker_server_url": generators.AI_BROKER_INTERNAL_ORIGIN,
+            "generation_origin": {"channel_uuid": catalog["channel_uuid"], "source_node_instance_id": PUBLISHER,
+                "shot_uuid": catalog["shots"][1]["shot_uuid"], "number": 2, "name": catalog["shots"][1]["name"]},
+            "owner_id": peer.get_parameter_value(rows.OWNER), "source_bindings": {"video_picker": old_picker},
+            "render_input_sha256": "a" * 64}
+        assert generators._seedance_draft_source_value(draft) == draft
+        peer.set_parameter_value(generators.DRAFT_SOURCE_PARAMETER, draft, initial_setup=True)
+        assert peer._hmb_restored_draft_pickers[draft["draft_job_id"]] == picker._hmb_picker_publisher_uuid
+        first, second = rows.capture(owner), rows.capture(peer)
+        assert (first["duration"], second["duration"]) == (10, 12)
+        assert first["resolution"] == second["resolution"] == "480p"
+        before = {name: migration._raw_node_state(node) for name, node in flow.nodes.items()}
+        baseline = migration._stamp(engine, flow)
+        peer._generation_run_active.set()
+        try:
+            blocked = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+            assert not blocked["ok"] and blocked["stage"] == "generator_preflight"
+            assert not blocked["manual_rebind_editors"] and baseline == migration._stamp(engine, flow)
+        finally:
+            peer._generation_run_active.clear()
+        with mock.patch.dict(peer.parameter_values, {"shot_uuid": owner.get_parameter_value("shot_uuid")}):
+            same_shot = migration._stamp(engine, flow)
+            blocked = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+            assert blocked["code"] == "migration_conflict" and blocked["stage"] == "generator_preflight", blocked
+            assert same_shot == migration._stamp(engine, flow)
+            # Distinct requested Shots cannot authorize moving native values
+            # whose retained UUID still belongs to the other Generator.
+            intent = {"schema": generators.SEEDANCE_EXECUTION_MODE_SCHEMA, "version": 1, "mode": "shot",
+                      "revision": 1, **rows.identity(catalog, catalog["shots"][1])}
+            with mock.patch.dict(peer.metadata, {rows.MODE: intent}):
+                assert rows.active(peer) != rows.active(owner)
+                assert rows.key(peer._retained_shot_identity()) == rows.active(owner)
+                mismatched = migration._stamp(engine, flow)
+                blocked = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+                assert blocked["code"] == "migration_conflict" and blocked["stage"] == "generator_preflight", blocked
+                assert mismatched == migration._stamp(engine, flow) and Path(blocked["backup_path"]).is_file()
+        print("PASS duplicate Shots and conflicting native/requested UUIDs block import without mutating the graph")
+        with mock.patch.dict(peer.parameter_values, {rows.RECOVERY: {
+                **second[rows.RECOVERY], "task_id": first[rows.RECOVERY]["task_id"]}}):
+            same_job = migration._stamp(engine, flow)
+            blocked = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+            assert blocked["code"] == "migration_conflict" and blocked["stage"] == "import_generators", blocked
+            assert same_job == migration._stamp(engine, flow) and not blocked["manual_rebind_editors"]
+        project = rows._project
+        def injected(*args, **kwargs):
+            project(*args, **kwargs)
+            raise RuntimeError("Injected failure after the inactive result was moved")
+        with mock.patch.object(rows, "_project", injected):
+            failed = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+        assert not failed["ok"] and failed["stage"] == "import_generators" and failed["rollback"] == "verified", failed
+        assert baseline == migration._stamp(engine, flow) and not owner._hmb_row_runtime
+        assert rows.capture(peer) == second
+        result = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
+        assert result["ok"] and result["code"] == "already_single" and result["executed_nodes"] == 0, result
+        assert result["generator_rows"]["owner"] == owner.name and result["generator_rows"]["only_nodes"] == [peer.name]
+        assert result["removed_nodes"] == [] and migration._raw_node_state(only) == before[only.name]
+        backup = decode_value(json.loads(Path(result["backup_path"]).read_text(encoding="utf-8")))
+        assert all(backup["nodes"][name]["raw"] == raw for name, raw in before.items())
+        target = rows.identity(catalog, catalog["shots"][1])
+        assert rows.capture(owner) == first and rows.values_for(owner, target) == second
+        assert getattr(owner, "_hmb_restored_draft_pickers", {}).get(draft["draft_job_id"]) == picker._hmb_picker_publisher_uuid
+        assert rows.state(peer)["legacy_source"]["values"] == second and rows.active(peer) == rows.ONLY
+        assert peer.get_parameter_value("duration") == 12 and not peer.get_parameter_value(rows.RECOVERY)["task_id"]
+        store = deepcopy(rows.state(owner))
+        async def reopen(flow, path, store):
+            serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
+            assert store in serialized.unique_parameter_uuid_to_values.values()
+            old_name = flow.name
+            destination = directory / path
+            saved = await engine.ahandle_request(SaveWorkflowFileFromSerializedFlowRequest(
+                serialized_flow_commands=serialized, file_name=destination.stem, file_path=str(destination),
+                display_name="Generator pair fixture", broadcast_result=False))
+            assert saved.succeeded() and destination.is_file(), str(saved.result_details)
+            saved_bytes = destination.read_bytes()
+            with migration._LOCK:
+                migration._RESULTS.get(migration._migration_scope(engine), {}).pop(old_name, None)
+            if hasattr(engine, "close_workflow"):
+                from griptape_nodes.retained_mode.engine import NO_WORKFLOW
+                from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest
+                transition = await engine.ahandle_request(CloseWorkflowRequest(
+                    workflow_id=engine.current_workflow().workflow_id, broadcast_result=False))
+                assert transition.succeeded(), str(transition.result_details)
+                workflow_view.enter_context(engine.bind_workflow(NO_WORKFLOW))
+            else:
+                import _hmb_deletion_guard as deletion
+                transition = await engine.ahandle_request(deletion.HMBPrepareWorkflowTransitionRequest(broadcast_result=False))
+                assert transition.succeeded(), str(transition.result_details)
+            loaded = await engine.ahandle_request(RunWorkflowWithCurrentStateRequest(
+                file_path=str(destination), broadcast_result=False))
+            assert loaded.succeeded(), str(loaded.result_details)
+            assert destination.read_bytes() == saved_bytes
+            if getattr(loaded, "open_workflow", None) is not None:
+                workflow_view.enter_context(engine.bind_workflow(engine.open_workflows.get(loaded.workflow_id)))
+            reloaded = engine.flow_manager.get_flow_by_name(old_name)
+            for _ in range(100):
+                result = migration.last_migration_result(engine, reloaded.name)
+                if result is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert result and result["ok"] and "generator_rows" not in result, result
+            return reloaded
+
+        reloaded = await reopen(flow, "generator-pair-saved.py", store)
+        current = reloaded.nodes["First Binding"]
+        assert rows.state(current) == store and rows.values_for(current, target) == second
+        new_picker = reloaded.nodes["Saved Picker"]._hmb_picker_publisher_uuid
+        assert new_picker != picker._hmb_picker_publisher_uuid
+        assert current._hmb_restored_draft_pickers[draft["draft_job_id"]] == new_picker
+        # The same restored edge may acquire a new SDK publisher identity.
+        # A different Shot or a later Picker replacement is not a restore.
+        bindings = {"video_picker": new_picker}
+        snapshot = {"channel_uuid": catalog["channel_uuid"], "publisher_instance_uuid": new_picker,
+                    "shots": [catalog["shots"][1]]}
+        with mock.patch.dict(current.parameter_values, {generators.SHOT_PICKER_INPUT_PARAMETER: snapshot}):
+            assert current._matches_reopened_draft_picker(draft, bindings, draft["source_bindings"])
+            replacement = "66666666-6666-4666-8666-666666666666"
+            snapshot["publisher_instance_uuid"] = replacement
+            with mock.patch.object(reloaded.nodes["Saved Picker"], "_hmb_picker_publisher_uuid", replacement):
+                current._hmb_restore_loaded_draft_rows()
+                assert not current._matches_reopened_draft_picker(draft, {"video_picker": replacement}, draft["source_bindings"])
+        for record in ({generators.DRAFT_SOURCE_PARAMETER: draft},
+                       {generators.DRAFT_SOURCES_PARAMETER: {"sources": {"item": draft}}},
+                       {rows.RECOVERY: {"draft_source": draft}}):
+            page = {rows.OWNER: draft["owner_id"], **record}
+            def jobs(key, data):
+                return current._saved_row_draft_jobs({"version": 1, "pages": {key: data}})
+            assert jobs(rows.key(target), page) == {draft["draft_job_id"]}
+            assert not jobs(rows.ONLY, page)
+            assert not jobs(rows.active(current), page)
+            assert not jobs(rows.key(target), {**page, rows.OWNER: first[rows.OWNER]})
+        assert current.get_parameter_value(rows.RECOVERY)["task_id"] == first[rows.RECOVERY]["task_id"]
+        for name in ("Existing Only", "Second Binding"):
+            assert reloaded.nodes[name]._hmb_seedance_routing_mode() == "only"
+        assert rows.state(reloaded.nodes["Second Binding"])["legacy_source"]["values"] == second
+
+        def verify_selected(node, index):
+            expected = (first, second)[index]
+            assert rows.active(node) == rows.key(rows.identity(catalog, catalog["shots"][index]))
+            assert node._draft_owner_id() == expected[rows.OWNER]
+            assert node.get_parameter_value("draft_job_id") == expected["draft_job_id"]
+            actual_checkpoint = node._generation_recovery_state()
+            for field in ("task_id", "journal_id"):
+                assert actual_checkpoint[field] == expected[rows.RECOVERY][field], (index, field)
+
+        def select(node, index, request):
+            fields = node._hmb_seedance_mode_widget_fields()
+            rows.handle(node, {"schema": rows.ACTION, "version": 1, "request_id": request, "action": "open",
+                "expected_instance": fields["execution_mode_instance"], "expected_revision": fields["execution_mode_revision"],
+                "channel_uuid": catalog["channel_uuid"], "shot_uuid": catalog["shots"][index]["shot_uuid"]})
+            assert not node._hmb_row_error, node._hmb_row_error
+            verify_selected(node, index)
+
+        current._hmb_reconcile_shot_routing(reloaded.nodes["Publisher"]._hmb_shot_routing_catalog())
+        verify_selected(current, 0)
+        select(current, 1, "open-second")
+        reloaded = await reopen(reloaded, "generator-second-open.py", deepcopy(rows.state(current)))
+        current = reloaded.nodes["First Binding"]
+        current._hmb_reconcile_shot_routing(reloaded.nodes["Publisher"]._hmb_shot_routing_catalog())
+        verify_selected(current, 1)
+        select(current, 0, "first-again")
+        select(current, 1, "second-again")
+        select(current, 0, "reset-first")
+        new_picker = reloaded.nodes["Saved Picker"]._hmb_picker_publisher_uuid
+        before_reset = rows.values_for(current, target)
+        current._reset_previous_model_render()
+        assert current._hmb_restored_draft_pickers == {draft["draft_job_id"]: new_picker}
+        assert rows.values_for(current, target) == before_reset
+        print("PASS second Shot open during save, 2-1-2 switch after reload keeps journal, Draft owner and restored Picker")
+        print("PASS existing Only + 10s/12s pair; active-run block, post-transfer rollback, exact SDK save/reload and one owner")
+    finally:
+        workflow_view.close()
         LibraryRegistry.unregister_library("HMB_GP_Production", event_manager=engine.event_manager)
 
 
@@ -505,10 +848,36 @@ async def actual_saved_file_case(engine, directory, *, complete_manual_rebind=Fa
                     assert not exported["active_subscription"].get("enabled"), name
                     assert archive["unbound_slots"] and archive["source_digest"] == exported["digest"]
         assert len(unbound) == 2, unbound
+        import _hmb_generator_rows as rows
+        transferred = outcome.get("generator_rows", {})
         for name, saved in backup["nodes"].items():
             if saved["raw"]["metadata"].get("node_type") == "HMBSeedanceGeneration":
-                actual = migration._raw_node_state(flow.nodes[name])
+                node = flow.nodes[name]
+                actual = migration._raw_node_state(node)
                 expected_raw = deepcopy(saved["raw"])
+                if name == transferred.get("owner") or name in transferred.get("only_nodes", []):
+                    active = name == transferred["owner"]
+                    store = actual["parameter_values"].pop(rows.STORE)
+                    assert not expected_raw["parameter_values"].pop(rows.STORE, {})
+                    if active:
+                        assert store["legacy_binding_keys"] == transferred["keys"]
+                    else:
+                        archive = store["legacy_source"]
+                        assert rows.active(node) == rows.ONLY
+                        assert archive["values"] == rows.values_for(flow.nodes[transferred["owner"]], archive["identity"])
+                        assert not node.get_parameter_value(rows.RECOVERY)["task_id"]
+                        assert not node.get_parameter_value("resume_generation_id")
+                        assert actual["metadata"].pop(rows.MODE)["mode"] == "only"
+                        expected_raw["metadata"].pop(rows.MODE, None)
+                        expected_raw["parameter_values"].update(was_successful=False, result_details="")
+                        for field in rows.RECORDS:
+                            if field in expected_raw["parameter_values"]:
+                                assert archive["values"][field] == expected_raw["parameter_values"][field]
+                            for raw in (actual, expected_raw):
+                                raw["parameter_values"].pop(field, None)
+                        for field in rows.RECORDS + rows.RESULTS:
+                            for raw in (actual, expected_raw):
+                                raw["parameter_output_values"].pop(field, None)
                 before_signal = expected_raw["parameter_values"].get("SHOT_ASSET_IN")
                 after_signal = actual["parameter_values"].get("SHOT_ASSET_IN")
                 if before_signal != after_signal:
@@ -613,6 +982,8 @@ def main():
             stack.enter_context(mock.patch.object(generators.HMBSeedanceGeneration, "_process_generation", no_execution))
             logging.disable(logging.CRITICAL)
             from hmb_host_workflow import run_in_fixture_workflow
+            with engine_scope() as engine:
+                asyncio.run(run_in_fixture_workflow(engine, "LegacyVideoPair", generator_only_case, temporary))
             with engine_scope() as engine:
                 asyncio.run(run_in_fixture_workflow(engine, "CanonicalLegacyFive", canonical_case, temporary))
             with engine_scope() as engine:

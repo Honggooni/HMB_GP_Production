@@ -355,48 +355,18 @@ def run(root: Path) -> None:
             node._schedule_scene_selection.assert_not_called()
             assert "선택을 취소" in node._write_state.call_args.args[0]["message"]
 
-        # Dialog wiring only. No actual desktop windows, scene reads or network.
-        native = Mock(return_value="")
-        fake_tk = SimpleNamespace(Tk=Mock(), filedialog=SimpleNamespace(askopenfilename=native))
+        # Single and multiple matches require confirmation in the shared browser.
         with patch.dict(os.environ, HMB_MAYA_SCENE_TEST_SELECTION=""), \
-                patch.dict(sys.modules, tkinter=fake_tk), \
-                patch.object(picker, "_choose_shot_scene_match", return_value=str(chosen)) as multi:
+                patch("_hmb_file_dialog.choose_paths", side_effect=[[], [str(chosen)], []]) as dialog:
             assert picker._choose_maya_scene_file(matches=[chosen]) == ""
-            assert native.call_args.kwargs["initialfile"] == chosen.name
-            assert native.call_args.kwargs["initialdir"] == str(chosen.parent)
+            assert dialog.call_args.kwargs["initialfile"] == chosen.name
+            assert dialog.call_args.kwargs["initialdir"] == chosen.parent
             assert picker._choose_maya_scene_file(matches=matches) == str(chosen)
-            multi.return_value = ""
+            assert dialog.call_args.kwargs["matches"] == matches
             assert picker._choose_maya_scene_file(matches=matches) == ""
-            assert native.call_count == 1
-            multi.return_value = None
-            assert picker._choose_maya_scene_file(matches=matches) == ""
-            assert native.call_args.kwargs["initialdir"] == str(source)
-            assert native.call_args.kwargs["initialfile"] == ""
-
-        if os.name == "nt":
-            # The foreground editor is on a left-hand monitor. Use no real window handles.
-            import ctypes
-            from ctypes import wintypes
-            ui = Mock()
-            ui.GetForegroundWindow.return_value = 42
-            ui.MonitorFromWindow.return_value = 43
-
-            def monitor_info(handle, info):
-                info._obj.work = wintypes.RECT(-1920, 0, 0, 1040)
-                return True
-
-            def window_rect(handle, info):
-                info._obj.right, info._obj.bottom = 500, 300
-                return True
-
-            ui.GetMonitorInfoW.side_effect = monitor_info
-            ui.GetWindowRect.side_effect = window_rect
-            dialog = Mock()
-            dialog.wm_frame.return_value = "0x2c"
-            with patch.object(ctypes, "WinDLL", return_value=ui):
-                picker._center_shot_scene_dialog(dialog)
-                dialog.bind.call_args.args[1](SimpleNamespace(widget=dialog))
-            assert ui.SetWindowPos.call_args.args[2:4] == (-1210, 370)
+            assert dialog.call_args.kwargs["initialdir"] == source
+            assert dialog.call_args.kwargs["initialfile"] == ""
+            assert "*.blend" in dialog.call_args.kwargs["filetypes"][0][1]
 
 
 if __name__ == "__main__":

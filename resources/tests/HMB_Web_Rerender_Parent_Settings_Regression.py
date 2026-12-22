@@ -64,6 +64,32 @@ class ParentSettingsRegression(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 web.parent_generation_settings(freeze_command(request, bad))
 
+    def test_seedance26_parent_keeps_model_and_never_inherits_draft_settings(self):
+        request = worker_fixture.command()
+        original = {"model_id": g.SEEDANCE_2_5_MODEL_ID, "resolution": "480p", "draft_action": g.DRAFT_ACTION_PREVIEW,
+                    "draft_job_id": "job-" + "a" * 32, "_hmb_draft_source": {"completed": True}}
+        for resolution in ("720p", "1080p", "4k"):
+            for omni, task in (("reference", g.TASK_REFERENCE_TO_VIDEO), ("edit", g.TASK_VIDEO_EDITING),
+                               ("extend", g.TASK_VIDEO_EXTENSION)):
+                with self.subTest(resolution=resolution, task=task):
+                    wire = dict(wire_settings(), model=g.SEEDANCE_2_6_MODEL_ID, quality=resolution,
+                                resolution=resolution, omni_reference_task_type=omni, aspect_ratio="adaptive",
+                                output_format="mov", return_last_frame=True, duration_seconds=-1)
+                    frozen = web.parent_generation_settings(freeze_command(request, wire))
+                    settings, context = g._web_rerender_parent_execution_settings(frozen)
+                    params = g._web_rerender_apply_parent_settings(original, settings)
+                    self.assertEqual((context["model_id"], context["task"]), (g.SEEDANCE_2_6_MODEL_ID, task))
+                    self.assertEqual((params["model_id"], params["resolution"]), (g.SEEDANCE_2_6_MODEL_ID, resolution))
+                    self.assertEqual(params["draft_action"], g.DRAFT_ACTION_OFF)
+                    self.assertEqual(params["draft_job_id"], "")
+                    self.assertNotIn("_hmb_draft_source", params)
+                    self.assertTrue(params["return_last_frame"])
+        valid = dict(wire_settings(), model=g.SEEDANCE_2_6_MODEL_ID)
+        for changes in (dict(resolution="480p", quality="480p"), dict(quality="1080p"), dict(draft=True),
+                        dict(draft=False), dict(draft_job_id="job-" + "b" * 32)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                web.parent_generation_settings(freeze_command(request, dict(valid, **changes)))
+
     def test_ordinary_absent_or_false_draft_remains_off_without_source_inheritance(self):
         for frozen in (wire_settings(), {**wire_settings(), "draft": False}):
             settings, _ = g._web_rerender_parent_execution_settings(frozen)

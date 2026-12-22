@@ -285,6 +285,41 @@ async def exercise(engine, _phase, out):
             for definition in schema.nodes:
                 cls = getattr(importlib.import_module(definition.class_name), definition.class_name)
                 library.register_lazy_node_type(definition.class_name, definition.metadata, lambda cls=cls: cls)
+            import _hmb_connection_management as connections
+            assert guarded_types == set(connections._WIDGET_DISPLAYS)
+
+            async def verify_detached_recovery(node):
+                # Real palette constructors, retained values and SDK notifications.
+                # No incoming/outgoing wires are required to repair the display.
+                kind = node.metadata["node_type"]
+                if kind == "HMBImageGeneration":
+                    node._set_generation_ui(False)
+                detached = {connections.STATE: {"version": 1, "detached": True}}
+                with mock.patch.dict(node.metadata, detached), mock.patch.object(
+                        routing, "reconcile_shot_routing", side_effect=harness.deny):
+                    before = snapshot(engine)
+                    for basic in (False, True):
+                        with mock.patch.object(engine, "_hmb_basic_editor", basic, create=True):
+                            denied = await engine.ahandle_request(ResetNodeToDefaultsRequest(
+                                node_name=node.name, broadcast_result=False))
+                            assert not denied.succeeded(), (kind, basic)
+                    view = harness.send(engine, connections.HMBGetNodeConnectionsRequest(node_name=node.name))
+                    assert view.detached and not view.can_refresh
+                    with mock.patch.object(node, "execution_event", wraps=node.execution_event) as publish:
+                        result = await engine.ahandle_request(connections.HMBManageNodeConnectionsRequest(
+                            node_name=node.name, operation="recover", expected_state_token=view.state_token,
+                            broadcast_result=False))
+                        assert result.succeeded() and result.detached and result.refresh_confirmed, (kind, result)
+                        events = {getattr(call.args[0], "parameter_name", None): call.args[0]
+                                  for call in publish.call_args_list}
+                        assert connections._WIDGET_DISPLAYS[kind][0] in events, kind
+                        if kind == "HMBImageGeneration":
+                            assert "HMB_IMAGE_GENERATION_GALLERY" in events
+                            assert (events["HMB_IMAGE_GENERATION_UI"].value
+                                    == node.parameter_output_values["HMB_IMAGE_GENERATION_UI"])
+                    assert before == snapshot(engine), kind
+                    harness.record(kind + "_detached_reset_preserves_instance_and_republishes_widget")
+
             retry_name = harness.send(engine, CreateNodeRequest(node_type="HMBSeedanceGeneration",
                 specific_library_name=schema.name, node_name="Retired Kling Only", initial_setup=True,
                 create_error_proxy_on_failure=False)).node_name
@@ -318,6 +353,7 @@ async def exercise(engine, _phase, out):
             await blocked(DeleteNodeRequest(node_name=loader_name), "private_loader_connected_native_delete_is_refused")
             await harness.asend(engine, DeleteConnectionRequest(**loader_edge))
             loader = engine.node_manager.get_node_by_name(loader_name)
+            await verify_detached_recovery(loader)
             loader_plan = plan_for(loader)
             assert loader_plan.can_delete and not loader_plan.confirmation
             await harness.asend(engine, DeleteNodeRequest(node_name=loader_name))
@@ -434,8 +470,17 @@ async def exercise(engine, _phase, out):
                 generator.set_parameter_value(sibling, "untouched.png", initial_setup=True)
                 assert generator.parameter_values[row] == "fixture.png"
                 before = snapshot(engine)
+                # Per-shot initialization must not intercept the SDK's Reset Node.
                 reset = await engine.ahandle_request(ResetNodeToDefaultsRequest(node_name=gen_name, broadcast_result=False))
-                assert not reset.succeeded() and "HMB_" in str(reset.result_details) and before == snapshot(engine)
+                assert not reset.succeeded() and "HMB_" in str(reset.result_details)
+                if mode == "shot":
+                    forced = ResetNodeToDefaultsRequest(node_name=gen_name, broadcast_result=False)
+                    forced.force = True
+                    assert not (await engine.ahandle_request(forced)).succeeded()
+                    with engine.context_manager.node(node=generator):
+                        assert not (await engine.ahandle_request(ResetNodeToDefaultsRequest(broadcast_result=False))).succeeded()
+                    harness.record("native_reset_keeps_connected_binding_protected")
+                assert before == snapshot(engine)
                 generator._generation_run_active.set()
                 if mode == "shot":
                     assert not plan_for(generator).can_delete
@@ -495,6 +540,7 @@ async def exercise(engine, _phase, out):
                     node_name="Product " + kind, initial_setup=True, create_error_proxy_on_failure=False)
                 real_name = harness.send(engine, create_request()).node_name
                 real = engine.node_manager.get_node_by_name(real_name)
+                await verify_detached_recovery(real)
                 plan = plan_for(real)
                 if kind in guard._FIXED:
                     assert not plan.can_delete and not plan.check_token

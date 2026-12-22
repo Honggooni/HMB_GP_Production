@@ -162,6 +162,8 @@ async def exercise(engine, directory):
                 send(engine, CreateConnectionRequest(source_node_name=src.name, source_parameter_name=output,
                     target_node_name=dst.name, target_parameter_name=inp, initial_setup=True))
         original = {node.name: migration._raw_node_state(node) for node in flow.nodes.values()}
+        import _hmb_generator_rows as rows
+        generator_values = [rows.capture(node) for node in generator_nodes]
         before_exports = {node.name: node._hmb_finish_merge_snapshot() for node in finish_nodes}
         edges = migration._edge_records(engine, set(flow.nodes))
         result = await migration.migrate_flow(engine, flow.name, backup_root=directory / "backups")
@@ -176,23 +178,39 @@ async def exercise(engine, directory):
             assert merged["documents"][key] == old
             assert old["finish_look"] == authored[shot["shot_uuid"]], (number, old["finish_look"], authored[shot["shot_uuid"]])
             assert old["remote_revision"] == number * 10 and old["seen_remote_requests"] == [f"authored-remote-{number}"]
-        for node in generator_nodes:
-            assert migration._raw_node_state(node) == original[node.name], node.name
+        owner = generator_nodes[0]
+        assert result["generator_rows"]["owner"] == owner.name
+        for shot, node, values in zip(SHOTS, generator_nodes, generator_values):
+            assert flow.nodes[node.name] is node
+            assert rows.values_for(owner, rows.identity(catalog, shot)) == values
+            if node is not owner:
+                assert rows.active(node) == rows.ONLY and rows.state(node)["legacy_source"]["values"] == values
+                assert not node.get_parameter_value("resume_generation_id")
+                assert not node.get_parameter_value("draft_job_id")
         backup = decode_value(json.loads(Path(result["backup_path"]).read_text(encoding="utf-8")))
         assert len(backup["nodes"]) == 11 and backup["edges"] == edges
+        assert all(backup["nodes"][node.name]["raw"] == original[node.name] for node in generator_nodes)
         print("PASS real Finish5 + Generator5 contracts to Finish1 + Generator5; all Beauty values/ON-OFF, remote revision/history/snapshots and Generator authored controls retained")
 
-        # The editor stays on Shot1 while each Generator reads its own Shot.
+        # The Finish editor stays on Shot1 while each Generator row reads its own Shot.
         routed = routing.reconcile_shot_routing(source, _allow_unready_cleanup=True)
         assert routed["ok"], routed
-        for shot, generator in zip(SHOTS, generator_nodes):
+        for shot in SHOTS:
+            target = rows.identity(catalog, shot)
+            generator = rows._prepare_run(owner, target)
             snapshot = manager._hmb_finish_look_shot_snapshot_for(channel_uuid=CHANNEL, shot_uuid=shot["shot_uuid"])
             assert snapshot["finish_look_state"] == authored[shot["shot_uuid"]]
             assert snapshot["shot_uuid"] == shot["shot_uuid"] and snapshot["shot_name"] == shot["name"]
             declared = generator._finish_look_source_subscription(manager, generator._hmb_shot_channel_subscription())
             assert declared["shot_uuid"] == shot["shot_uuid"]
-            prepared = generator._resolve_exact_shot_generation_inputs({"model_id": generators.SEEDANCE_2_5_MODEL_ID,
-                "prompt": "Literal authored {{SIGN}} prompt", "duration": 4, "resolution": "480p"})
+            # Input validation requires the actual row lease. Do not schedule the render.
+            owner._hmb_row_runs[rows.key(target)] = generator
+            try:
+                prepared = generator._resolve_exact_shot_generation_inputs({"model_id": generators.SEEDANCE_2_5_MODEL_ID,
+                    "prompt": "Literal authored {{SIGN}} prompt", "duration": 4, "resolution": "480p"})
+            finally:
+                owner._hmb_row_runs.pop(rows.key(target))
+                generator._hmb_video_gallery.close()
             assert prepared["_hmb_finish_look_out"] == finishes.compile_finish_look_prompt(authored[shot["shot_uuid"]])
             assert prepared["prompt"] == "Literal authored {{SIGN}} prompt"
         assert manager._hmb_finish_merge_snapshot()["active_subscription"]["shot_uuid"] == SHOTS[0]["shot_uuid"]
@@ -212,7 +230,7 @@ async def exercise(engine, directory):
         finally:
             set_shot_edit_lock(generator_nodes[0], None)
         assert not manager.get_parameter_value(finishes.WIDGET_PARAMETER_NAME).get("shot_edit_locks")
-        print("PASS every bound Generator reads its exact per-Shot Finish context while the visible editor stays on another Shot; literal prompt unchanged")
+        print("PASS all five Generator rows read exact per-Shot Finish contexts while the visible editor stays on Shot 1; literal prompt unchanged")
 
         # Replay a fully saved single manager; hidden per-Shot settings survive
         # SDK serialization and the load coordinator takes its safe no-op path.
@@ -261,6 +279,11 @@ async def exercise(engine, directory):
                 break
             await asyncio.sleep(0.02)
         assert resumed and resumed["ok"] and resumed["code"] == "already_single", resumed
+        assert "generator_rows" not in resumed
+        reloaded_owner = flow.nodes[owner.name]
+        for shot, original_generator in zip(SHOTS[1:], generator_nodes[1:]):
+            assert rows.values_for(reloaded_owner, rows.identity(catalog, shot)) == generator_values[shot["number"] - 1]
+            assert flow.nodes[original_generator.name]._hmb_seedance_routing_mode() == "only"
         manager = flow.nodes[result["survivors"]["finish_look"]]
         reloaded_documents = manager._hmb_finish_merge_snapshot()["documents"]
         assert reloaded_documents == merged_documents, {

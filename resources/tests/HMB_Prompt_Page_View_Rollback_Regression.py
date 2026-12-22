@@ -43,6 +43,183 @@ def fixture():
 
 
 class PromptPageViewRollback(unittest.TestCase):
+    def test_initial_full_publish_fills_only_bound_missing_agent_pages_before_first_click(self):
+        from HMB_Agent_Page_View_Cache_Regression import view_fixture, module
+        node, state = fixture()
+        agent, _, _, rows, writes, publications, setter = view_fixture()
+        agent._hmb_prompt_display_owner = lambda: node
+        agent._hmb_request_editor_layout = mock.Mock(wraps=agent._hmb_request_editor_layout)
+        agent._hmb_hydrate_shot_prompt_from_source = mock.Mock()
+        agent._hmb_notify_shot_preview = mock.Mock()
+        node._hmb_last_prompt_output = node._hmb_last_machine_prompt_output = None
+        node._hmb_prompt_shot_views = {}
+        node._hmb_prompt_view_catalog_keys = None
+        def prepare(number):
+            shot = {"channel_uuid": "channel", "shot_uuid": f"shot-{number}", "number": number}
+            node._hmb_remember_prompt_shot_view(dict(state, shot=shot), f"Public page {number}")
+            return shot
+        def prepare_siblings(**_):
+            prepare(2)
+            return {"channel/shot-2"}
+        edge = SimpleNamespace(source_node=node, target_node=agent, target_parameter_name="SHOT_PROMPT_IN")
+        connections = SimpleNamespace(get_outgoing_connections_from_parameter=lambda *_: [edge, edge])
+        with (mock.patch.object(node, "_hmb_prompt_connections", return_value=connections),
+              mock.patch.object(node, "_hmb_prepare_prompt_shot_views", side_effect=prepare_siblings),
+              mock.patch.object(node, "_hmb_prompt_shot_document") as document,
+              mock.patch.object(prompt, "_stage_and_notify_prompt_output") as publish,
+              mock.patch.object(module._BaseAgent, "set_parameter_value", setter),
+              mock.patch.object(module._BaseAgent, "after_value_set", lambda *args: None)):
+            state["shot"] = prepare(1)
+            agent._hmb_layout_shot_editor()
+            self.assertIn("display_page", agent.parameter_values[rows[0].name])
+            self.assertNotIn("display_page", agent.parameter_values[rows[1].name])
+            agent.reorder_elements.reset_mock()
+            before = deepcopy(agent._hmb_shot_slots)
+            writes.clear()
+            publications.clear()
+            node._publish_compiled_prompt_state(state, "Public page 1", "Private", "first", publish_shot_media=False)
+            self.assertEqual(agent.parameter_values[rows[1].name]["display_page"]["prompt"], "Public page 2")
+            # A duplicate delivery must not refresh completed rows. Neither
+            # should a new page with a stale UUID, lock, or disconnected owner.
+            node._hmb_fill_restored_agent_pages()
+            prepare(3)
+            with mock.patch.dict(agent.parameter_values[rows[2].name]["shot"], shot_uuid="replaced"):
+                node._hmb_fill_restored_agent_pages()
+            with mock.patch.object(agent, "_hmb_prompt_display_owner", return_value=object()):
+                node._hmb_fill_restored_agent_pages()
+            with mock.patch.dict(agent._hmb_shot_catalog_snapshot, channel_uuid="foreign"):
+                node._hmb_fill_restored_agent_pages()
+            with mock.patch.object(agent, "lock", True, create=True):
+                node._hmb_fill_restored_agent_pages()
+            publish.assert_called_once()
+            agent._hmb_request_editor_layout.assert_called_once_with()
+            self.assertEqual(writes, [rows[1].name])
+            self.assertEqual(publications, writes)
+            self.assertNotIn("display_page", agent.parameter_values[rows[2].name])
+            self.assertTrue(agent.parameter_values[rows[0].name]["selected"])
+            self.assertEqual(agent._hmb_shot_slots, before)
+            agent.reorder_elements.assert_not_called()
+            agent._hmb_hydrate_shot_prompt_from_source.assert_not_called()
+            agent._hmb_notify_shot_preview.assert_not_called()
+            document.assert_not_called()
+
+    def test_restored_agent_publishes_late_row_before_first_click_without_reordering(self):
+        from HMB_Agent_Page_View_Cache_Regression import view_fixture, module
+        agent, source, _, rows, writes, publications, setter = view_fixture()
+        source._hmb_prompt_shot_views = {}
+        source._hmb_prompt_shot_view.side_effect = lambda **shot: source._hmb_prompt_shot_views.get(
+            prompt._prompt_document_key(shot))
+        agent._hmb_prompt_display_owner = lambda: source
+        agent._hmb_notify_shot_preview = mock.Mock()
+        agent._hmb_hydrate_shot_prompt_from_source = mock.Mock()
+        edge = SimpleNamespace(source_node=source, target_node=agent, target_parameter_name="SHOT_PROMPT_IN")
+        source._hmb_prompt_connections = lambda: SimpleNamespace(
+            get_outgoing_connections_from_parameter=lambda *_: [edge, edge])
+        with (mock.patch.object(prompt, "_get_parameter_obj", return_value=object()),
+              mock.patch.object(module._BaseAgent, "set_parameter_value", setter),
+              mock.patch.object(module._BaseAgent, "after_value_set", lambda *args: None)):
+            agent._hmb_layout_shot_editor()
+            self.assertNotIn("display_page", agent.parameter_values[rows[1].name])
+            writes.clear()
+            publications.clear()
+            agent.reorder_elements.reset_mock()
+            before = deepcopy(agent._hmb_shot_slots)
+            source._hmb_prompt_shot_views["channel/shot-2"] = {
+                "subscription": {"channel_uuid": "channel", "shot_uuid": "shot-2"},
+                "visible_prompt": "Restored Shot 2"}
+            for _ in range(2):
+                prompt.HMBPromptLibrary._notify_registered_prompt_views(source, {"channel/shot-2"})
+            self.assertEqual(writes, [rows[1].name])
+            self.assertEqual(publications, writes)
+            self.assertEqual(agent.parameter_values[rows[1].name]["display_page"]["prompt"], "Restored Shot 2")
+            self.assertTrue(agent.parameter_values[rows[0].name]["selected"])
+            self.assertEqual(agent._hmb_shot_slots, before)
+            agent.reorder_elements.assert_not_called()
+            agent._hmb_hydrate_shot_prompt_from_source.assert_not_called()
+            source._hmb_prompt_shot_document.assert_not_called()
+
+    def test_late_inactive_pages_refresh_only_the_exact_agent_rows_once(self):
+        node, _ = fixture()
+        key = prompt._prompt_document_key(ROWS[2])
+        selected = prompt._prompt_document_key(ROWS[0])
+        def agent(channel=CHANNEL, owner=node, locked=False):
+            return SimpleNamespace(lock=locked,
+                _hmb_shot_channel_subscription=lambda: dict(ROWS[0], enabled=True, channel_uuid=channel),
+                _hmb_shot_catalog_snapshot={"channel_uuid": channel, "shots": ROWS},
+                _hmb_prompt_display_owner=lambda: owner,
+                _hmb_hydrate_shot_prompt_from_source=mock.Mock(),
+                _hmb_request_editor_layout=mock.Mock())
+        exact, foreign, detached, locked = agent(), agent("other"), agent(owner=object()), agent(locked=True)
+        edges = [SimpleNamespace(source_node=node, target_node=item, target_parameter_name="SHOT_PROMPT_IN")
+                 for item in (exact, exact, foreign, detached, locked)]
+        connections = SimpleNamespace(get_outgoing_connections_from_parameter=lambda *_: edges)
+        with mock.patch.object(node, "_hmb_prompt_connections", return_value=connections):
+            node._notify_registered_prompt_views({prompt._prompt_document_key(ROWS[1])})
+            exact._hmb_request_editor_layout.assert_not_called()
+            node._notify_registered_prompt_views({key})
+            exact._hmb_request_editor_layout.assert_called_once_with()
+            for item in (foreign, detached, locked):
+                item._hmb_request_editor_layout.assert_not_called()
+            for item in (exact, foreign, detached, locked):
+                item._hmb_hydrate_shot_prompt_from_source.assert_not_called()
+            node._notify_registered_prompt_views({selected, key})
+            exact._hmb_hydrate_shot_prompt_from_source.assert_called_once_with(node, "PROMPT_OUT")
+            exact._hmb_request_editor_layout.assert_called_once_with()
+
+    def test_read_reuse_requires_the_same_complete_wire_and_write(self):
+        _, state = fixture()
+        wire = prompt._json_dumps(state)
+        changed = deepcopy(state)
+        changed["shot_documents"][prompt._prompt_document_key(ROWS[1])] = "{}"
+        read = prompt._prompt_write_reader()
+        first = read(wire)
+        self.assertIs(read(prompt._json_dumps(state)), first)
+        self.assertEqual(read(prompt._json_dumps(changed)), changed)
+        self.assertIs(read(state), state)
+        self.assertIsNot(prompt._prompt_write_reader()(wire), first)
+
+    def test_accordion_reuses_filtered_document_and_keeps_archived_edits_visible(self):
+        node, _ = fixture()
+        saved = prompt._parse_state(node._hmb_last_accepted_widget_state)
+        node._hmb_write_merged_prompt_state(prompt._json_dumps(prompt._store_prompt_shot_document(saved)))
+        for expanded in (False, True):
+            before = prompt._parse_state(node._hmb_last_accepted_widget_state)
+            incoming = deepcopy(before)
+            incoming["ui"]["shot_editor_expanded"] = expanded
+            incoming[prompt.UI_EDIT_REVISION_KEY] += 1
+            serialized = prompt._json_dumps(prompt._store_prompt_shot_document(incoming))
+            self.assertTrue(prompt._prompt_page_only_write(prompt._json_dumps(before), serialized))
+            stale = deepcopy(before)
+            stale["shot_documents"][prompt._prompt_document_key(before["shot"])] = "{}"
+            self.assertFalse(prompt._prompt_page_only_write(prompt._json_dumps(stale), serialized))
+            with (mock.patch.object(prompt, "_normalize_state", wraps=prompt._normalize_state) as normalize,
+                  mock.patch.object(node, "_schedule_prompt_sync") as schedule):
+                node.set_parameter_value(prompt.WIDGET_PARAMETER_NAME, serialized)
+            schedule.assert_not_called()
+            self.assertEqual(normalize.call_count, 1)
+            self.assertIs(node._current_state()["ui"]["shot_editor_expanded"], expanded)
+            self.assertEqual(node._hmb_last_accepted_widget_state, serialized)
+            incoming["shot_documents"][prompt._prompt_document_key(ROWS[1])] = serialized
+            self.assertFalse(prompt._prompt_page_only_write(
+                prompt._json_dumps(before), prompt._json_dumps(incoming)))
+
+    def test_inactive_locked_unchanged_archive_does_not_rebuild_editor(self):
+        node, state = fixture()
+        inactive = deepcopy(state)
+        inactive["shot"] = deepcopy(ROWS[1])
+        state["shot_documents"] = prompt._store_prompt_shot_document(inactive)["shot_documents"]
+        node._hmb_write_merged_prompt_state(prompt._json_dumps(state))
+        with (mock.patch("_hmb_shot_routing.shot_edit_locks", return_value=[ROWS[1]]),
+              mock.patch.object(prompt, "_select_prompt_shot_document", wraps=prompt._select_prompt_shot_document) as select):
+            node._hmb_check_locked_prompt_documents(state)
+            select.assert_not_called()
+            inactive["text"][next(iter(prompt.TEXT_FIELD_DEFAULTS))] = "Edited locked shot"
+            state["shot_documents"] = prompt._store_prompt_shot_document(inactive)["shot_documents"]
+            with mock.patch("_hmb_shot_routing.assert_shot_editable", side_effect=ValueError("locked")):
+                with self.assertRaisesRegex(ValueError, "locked"):
+                    node._hmb_check_locked_prompt_documents(state)
+            select.assert_called_once()
+
     def test_prepared_display_views_preserve_registered_owner_and_picker_authoring_archive(self):
         node, state = fixture()
         key = prompt._prompt_document_key(state["shot"])
@@ -89,9 +266,9 @@ class PromptPageViewRollback(unittest.TestCase):
 
     def rejected(self, node, incoming):
         with (mock.patch.object(node, "_hmb_apply_manual_rebind", return_value=False),
-              mock.patch.object(node, "_merge_widget_revision_axes", side_effect=lambda value: value),
+              mock.patch.object(node, "_merge_widget_revision_axes", side_effect=lambda value, **_: value),
               mock.patch.object(node, "_widget_state_write_is_stale", return_value=False),
-              mock.patch.object(node, "_hmb_filter_prompt_widget_write", side_effect=lambda value: value),
+              mock.patch.object(node, "_hmb_filter_prompt_widget_write", side_effect=lambda value, **_: value),
               mock.patch.object(prompt.DataNode, "set_parameter_value",
                   side_effect=RuntimeError("Synthetic native write rejected"))):
             with self.assertRaisesRegex(RuntimeError, "Synthetic native write rejected"):
@@ -158,6 +335,7 @@ class PromptPageViewRollback(unittest.TestCase):
         stored = prompt._parse_state(incoming["shot_documents"][key])
         stored["text"][field] = "New inactive literal from merged pending UI edit"
         incoming["shot_documents"][key] = prompt._json_dumps(stored)
+        incoming["ui"]["shot_editor_expanded"] = False
         incoming[prompt.UI_EDIT_REVISION_KEY] += 1
         with mock.patch.object(node, "_schedule_prompt_sync") as schedule:
             node.set_parameter_value(prompt.WIDGET_PARAMETER_NAME, prompt._json_dumps(incoming))
@@ -218,7 +396,12 @@ class PromptPageViewRollback(unittest.TestCase):
             node._hmb_remember_prompt_shot_view(edited, "Ready edited inactive Shot 3")
             return {key}
         before_outputs = deepcopy(dict(node.parameter_output_values))
-        with (mock.patch.object(GriptapeNodes, "FlowManager", return_value=flow),
+        # A detached real SDK node must not use the focused workflow's edges.
+        # Give it this fixture's owner. Older hosts expose only FlowManager.
+        owner = (mock.patch.object(node, "_workflow", SimpleNamespace(
+                    closed=False, flows=SimpleNamespace(connections=connections)))
+                 if hasattr(node, "_workflow") else mock.patch.object(GriptapeNodes, "FlowManager", return_value=flow))
+        with (owner,
               mock.patch.object(node, "_compile_current_prompt_pair", return_value=(state,
                   "Stable active Shot 1", "Stable private active Shot 1", "stable-active-fingerprint")),
               mock.patch.object(node, "_hmb_prepare_prompt_shot_views", side_effect=prepare),

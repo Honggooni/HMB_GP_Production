@@ -3,8 +3,11 @@ from __future__ import annotations
 """Deterministic host-independent tests for shot/state/export lifecycle races."""
 
 import copy
+import functools
+import hashlib
 import json
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -46,6 +49,18 @@ class ControlledThread:
 
 SHOT_A = dict(channel_uuid="channel-1", shot_uuid="shot-a", number=1, name="Shot A")
 SHOT_B = dict(channel_uuid="channel-1", shot_uuid="shot-b", number=2, name="Shot B")
+
+
+@functools.lru_cache(maxsize=4)
+def upload_fixture_bytes(color="red", extension="mov"):
+    """Distinct, real containers for the master-upload tests, generated once."""
+    from _hmb_color_lut import _find_ffmpeg
+    with tempfile.TemporaryDirectory(prefix="hmb_lut_video_") as temp:
+        path = Path(temp) / ("sample." + extension)
+        subprocess.run([_find_ffmpeg(), "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+                        f"color={color}:s=96x64:d=0.5:r=12", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(path)], timeout=30, check=True)
+        return path.read_bytes()
 
 
 class ColorLUTNodeRegression(unittest.TestCase):
@@ -127,6 +142,139 @@ class ColorLUTNodeRegression(unittest.TestCase):
         self.node._queue_source(self.source(**changes))
         self.drain()
 
+    def test_legacy_language_does_not_revert_grade(self):
+        self.apply(language="en", settings={"precision_version": 2, "enabled": True, "exposure": 0.5})
+        current = self.node._hmb_color_lut_state
+        self.assertEqual(current["language"], "ko")
+        self.assertEqual(current["settings"]["exposure"], 0.5)
+
+    def test_binding_gallery_uses_five_channel_shots_and_preserves_clip_ownership_on_import(self):
+        import _hmb_client_review_media as gallery
+        import _hmb_review as review
+        self.enterContext(mock.patch.object(gallery, "_gallery_root", return_value=self.root / "cards"))
+        channel = "11111111-1111-4111-8111-111111111111"
+        shots = [dict(number=n, shot_uuid=f"22222222-2222-4222-8222-{n:012d}", name=f"Take {n}", revision=1)
+                 for n in range(1, 6)]
+        source = dict(channel_uuid=channel, generation=1, shots=shots)
+        digest = hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        catalog = dict(source, schema="hmb-shot-routing-catalog", version=1,
+                       publisher_instance_uuid="fixture-lut", metadata_sha256=digest)
+        nodes = [self.node]
+        def generator(name, uid, owner=channel, *, enabled=True, wrong_card=False):
+            scope = gallery._gallery_scope(dict(channel_uuid=owner, shot_uuid=uid)) if uid else ""
+            path = Path(self.media(name))
+            record = dict(path=str(path), model="Seedance 2.6", scope="wrong" if wrong_card else scope, private=False,
+                          generation_id="job-" + name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            key = gallery._gallery_record_id(record)
+            review._write(gallery._gallery_root() / (key + ".json"), record)
+            cards = types.SimpleNamespace(scope=scope, records={key:record}, items={key:{"id":key}})
+            sub = types.SimpleNamespace(kind="seedance", channel_uuid=owner, shot_uuid=uid, enabled=enabled)
+            nodes.append(types.SimpleNamespace(_hmb_video_gallery=cards, subscription=sub))
+        for shot in shots:
+            generator(f"take-{shot['number']}.mp4", shot["shot_uuid"])
+        generator("only.mp4", "", "", enabled=False)
+        generator("foreign.mp4", shots[0]["shot_uuid"], "33333333-3333-4333-8333-333333333333")
+        generator("disabled.mp4", shots[0]["shot_uuid"], enabled=False)
+        generator("retired.mp4", shots[0]["shot_uuid"], wrong_card=True)
+        with (mock.patch.object(routing, "_same_flow_nodes", return_value=("flow", nodes)),
+              mock.patch.object(routing, "_subscription_for", side_effect=lambda node: node.subscription)):
+            self.node._hmb_reconcile_shot_routing(catalog)
+            self.select(dict(shots[2], channel_uuid=channel))
+            self.drain()
+            state = self.node._hmb_color_lut_state
+            self.assertEqual([row["shot_uuid"] for row in state["gallery"]], [s["shot_uuid"] for s in shots])
+            self.assertEqual(state["source"], {})
+            clip = copy.deepcopy(state["gallery"][1])
+            self.node._cut_load_gallery([clip["path"], self.media("manual.mp4")])
+            self.assertEqual(state["gallery"][1], clip)
+            self.assertEqual(state["gallery"][-1]["shot_uuid"], "")
+            self.assertEqual(state["gallery"][-1]["model"], "Local")
+            self.assertEqual(self.node._hmb_shot_channel_subscription()["shot_uuid"], shots[2]["shot_uuid"])
+            self.select(target._shot_only())
+            self.assertFalse(state.get("gallery"))
+            self.assertFalse(self.node._hmb_shot_channel_subscription()["enabled"])
+            self.assertIn("only.mp4", [Path(p).name for p, *_ in self.node._cut_candidates()])
+            saved = copy.deepcopy(state)
+            self.node._apply_ui(saved, initial_setup=True)
+            self.assertEqual(state["binding_shot"], {"channel_uuid": channel, "shot_uuid": shots[2]["shot_uuid"]})
+            self.assertFalse(self.node._hmb_shot_channel_subscription()["enabled"])
+            self.select(state["binding_shot"])
+            self.drain()
+            self.assertEqual({row["name"] for row in state["gallery"]},
+                             {"manual.mp4", *(f"take-{n}.mp4" for n in range(1, 6))})
+            self.assertEqual(state["source"], {})
+
+    def test_binding_only_expands_indexed_legacy_unopened_and_late_worker_cards(self):
+        import _hmb_client_review_media as gallery
+        import _hmb_generator_rows as rows
+        import _hmb_review as review
+        from uuid import UUID
+        self.enterContext(mock.patch.object(gallery, "_gallery_root", return_value=self.root / "cards"))
+        channel = "11111111-1111-4111-8111-111111111111"
+        shots = [dict(number=n, shot_uuid=f"22222222-2222-4222-8222-{n:012d}", name=f"Take {n}") for n in range(1, 6)]
+        catalog = dict(channel_uuid=channel, shots=shots)
+        targets = [rows.identity(catalog, s) for s in shots]
+        scopes = [gallery._gallery_scope(t) for t in targets]
+        self.node._hmb_color_lut_state.update(shot_catalog=catalog, shot=targets[0])
+        cards = gallery.LocalVideoGallery()
+        cards.channel, cards.slot, cards.scope = hashlib.sha256(UUID(channel).bytes).hexdigest(), 1, scopes[0]
+        generator = types.SimpleNamespace(_hmb_video_gallery=cards, _hmb_row_runs={}, _shot_identity=lambda: targets[0],
+            _hmb_seedance_routing_mode=lambda:"shot", _hmb_shot_catalog_snapshot=catalog,
+            _hmb_available_seedance_shot_catalog=lambda value:value, _hmb_seedance_catalog_shot=lambda *_:True)
+        def card(n, name, *, legacy=False, indexed=True, **fields):
+            path = Path(self.media(name + ".mp4"))
+            rec = dict(model="Seedance", path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                       generation_id="job-" + name, private=False, scope=scopes[n-1])
+            rec.update(fields)
+            if legacy:
+                rec.pop("scope")
+            key = gallery._gallery_record_id(rec)
+            review._write(gallery._gallery_root() / (key + ".json"), rec)
+            if indexed:
+                gallery._gallery_index(scopes[n-1], add=[key])
+            if n == 1:
+                cards._add(key, rec)
+            return key
+        card(1, "active")
+        card(1, "active-old", legacy=True)
+        card(2, "indexed-old", legacy=True)
+        retained = card(3, "retained")
+        card(3, "worker")
+        card(4, "unopened")
+        card(5, "fifth")
+        card(5, "private", private=True)
+        card(5, "foreign", scope="f"*64)
+        card(5, "my-box", generation_id="job-mybox-personal")
+        card(5, "changed", sha256="b"*64)
+        gallery._gallery_index(scopes[4], remove=[card(5, "removed")])
+        old = card(3, "unindexed-old", legacy=True, indexed=False)
+        saved = {targets[2]["shot_uuid"]: (targets[2], {rows.HISTORY: dict(
+            version=1, scope=scopes[2], ids=[retained, old])})}
+        subscription = types.SimpleNamespace(kind="seedance", enabled=True, channel_uuid=channel, shot_uuid=targets[0]["shot_uuid"])
+        with (mock.patch.object(routing, "_same_flow_nodes", return_value=("flow", [self.node, generator])),
+              mock.patch.object(routing, "_subscription_for", return_value=subscription),
+              mock.patch.object(rows, "saved_shots", return_value=saved),
+              mock.patch.object(review, "_write", side_effect=AssertionError("Gallery reads cannot enroll a card"))):
+            result = self.node._cut_candidates()
+            self.assertEqual([s["number"] for _, s, *_ in result], [1, 1, 2, 3, 3, 4, 5])
+            self.assertEqual({Path(p).stem for p, *_ in result},
+                {"active", "active-old", "indexed-old", "retained", "worker", "unopened", "fifth"})
+            with mock.patch.object(gallery, "_expanded_records", side_effect=AssertionError("Preview only")):
+                self.assertEqual([r["generation_id"] for r in self.node._cut_public_records()], ["job-active", "job-retained"])
+                self.node._hmb_color_lut_state["shot"] = target._shot_only()
+                self.assertEqual(len(self.node._cut_candidates()), 3)
+
+    def test_pending_gallery_import_cannot_follow_binding_only_binding_round_trip(self):
+        self.select()
+        with mock.patch.object(target, "_browse_gallery", return_value=[self.media("late.mp4")]):
+            self.node._command({"id":"late-gallery", "action":"browse_video", "gallery":True})
+            self.assertTrue(ControlledThread.pending)
+            self.select(target._shot_only())
+            self.select()
+            self.drain()
+        self.assertEqual(self.node._hmb_color_lut_state["shot"], SHOT_A)
+        self.assertFalse(self.node._hmb_color_lut_state.get("gallery"))
+
     def test_unchanged_status_and_process_do_not_republish_full_dashboard(self):
         self.node.publish_update_to_parameter.reset_mock()
         self.node._status("idle", "", 0)
@@ -146,7 +294,7 @@ class ColorLUTNodeRegression(unittest.TestCase):
             raise ValueError("Output already exists; not overwritten")
         if kwargs.get("cancel_event") is not None and kwargs["cancel_event"].is_set():
             raise ValueError("Cancelled")
-        destination.write_bytes(b"graded result")
+        destination.write_bytes(getattr(self, "graded_bytes", b"graded result"))
         return dict(path=str(destination), source_path=source, settings=copy.deepcopy(settings))
 
     def export(self, request_id="export-1", authored=None):

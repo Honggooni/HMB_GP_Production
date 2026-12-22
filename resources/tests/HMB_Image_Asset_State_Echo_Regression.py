@@ -37,6 +37,8 @@ with tempfile.TemporaryDirectory(prefix="hmb_asset_echo_", dir=TEMP_ROOT) as roo
     node = asset.HMBImageAssetLibrary(name="image_asset_state_echo")
     widget = asset._get_parameter_obj(node, asset.WIDGET_STATE_PARAMETER)
     initial = node._current_state()
+    legacy = asset._normalize_state({**initial, "language": "en", "search": "Clip A"})
+    assert legacy["language"] == "ko" and legacy["search"] == "Clip A"
 
     # B is accepted first. The delayed same-scan A transaction must be
     # canonicalized back to B before the host assigns or processes it.

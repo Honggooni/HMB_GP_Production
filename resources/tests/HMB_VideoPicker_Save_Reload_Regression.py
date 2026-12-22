@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import importlib.util
-import inspect
+import json
+import os
+from unittest.mock import patch
 import pickle
 from pathlib import Path
 import sys
@@ -323,11 +325,12 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-save-") as temporary:
     )
 
 
-# Windows dialogs must never use subprocess text readers whose implicit UTF-8
-# decoding can terminate on Korean legacy-console bytes.
-chooser_source = inspect.getsource(picker._choose_video_asset_files)
-assert "[Console]::OutputEncoding" in chooser_source
-assert "text=False" in chooser_source
-assert "_decode_maya_text" in chooser_source
+# The isolated chooser transports Unicode through JSON bytes without console decoding.
+with patch.dict(os.environ, HMB_VIDEO_ASSET_TEST_SELECTIONS="", HMB_VIDEO_ASSET_TEST_SELECTION=""), \
+        patch.object(picker.subprocess, "run", return_value=picker.subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=json.dumps(["한글 영상.mp4"]).encode())) as dialog:
+    assert picker._choose_video_asset_files() == ["한글 영상.mp4"]
+    assert dialog.call_args.kwargs["text"] is False
+    assert json.loads(dialog.call_args.kwargs["input"])["multiple"] is True
 
 print("HMB VideoPicker save/reload regression: PASS")

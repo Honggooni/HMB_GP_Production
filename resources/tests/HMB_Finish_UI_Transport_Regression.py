@@ -90,7 +90,8 @@ class FinishTransport(unittest.TestCase):
         self.assertEqual(wire(n)[m.UI_TRANSPORT_KEY]["status"],"remote_locked")
         self.assertEqual(n._last_valid_state["beauty"]["brightness"],2)
         language=request(n,sequence=3);language["language"]="en";n._apply_widget_value(language)
-        self.assertEqual(n._widget_state["language"],"en");self.assertEqual(wire(n)[m.UI_TRANSPORT_KEY]["status"],"accepted")
+        self.assertEqual(n._widget_state["language"],"ko");self.assertEqual(wire(n)[m.UI_TRANSPORT_KEY]["status"],"accepted")
+        self.assertEqual(n._last_valid_state["beauty"]["brightness"],2)
 
     def test_selection_only_reads_target_and_inactive_edit_keeps_view(self):
         n=node();select(n,4);edit(n,1.5);select(n,1)

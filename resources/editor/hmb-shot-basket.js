@@ -1,5 +1,9 @@
 (() => {
   // Full approved card bounds in sheet pixels, including the antialiased edge.
+  const pictureSheet = (url, colors) => ({
+    url, colors, sheetWidth: 2600, sheetHeight: 592,
+    cards: colors.map((_, i) => [4 + i % 5 * 520, 4 + Math.floor(i / 5) * 296, 512, 288]),
+  });
   const launcherSheets = [
     { url: "__HMB_RODONG_MART_ARTWORK__", sheetWidth: 1199, sheetHeight: 1312, cards: [
       [24, 68, 568, 210], [607, 68, 569, 210],
@@ -12,8 +16,33 @@
       [11, 48, 908, 297], [11, 387, 909, 290], [11, 721, 909, 293],
       [11, 1055, 909, 274], [11, 1370, 909, 299],
     ] },
+    pictureSheet("__HMB_RODONG_MART_MINERS_ARTWORK__", [
+      ["#b9e6ff", "#123c66"], ["#ffccad", "#682d1c"], ["#ffe3a3", "#60340c"],
+      ["#b6e9df", "#123f45"], ["#cbd5ec", "#273657"], ["#bad5ff", "#18386f"],
+      ["#bdedca", "#17482e"], ["#ffdc8b", "#64380e"], ["#e2c5ff", "#4b236e"],
+      ["#ffc9cf", "#6c2037"],
+    ]),
+    pictureSheet("__HMB_RODONG_MART_DINOSTER_ARTWORK__", [
+      ["#ffc2af", "#772b24"], ["#b6dbff", "#123967"], ["#caf0ab", "#224922"],
+      ["#f8bdda", "#6b2048"], ["#ffe79e", "#613706"], ["#adf2eb", "#103c4a"],
+      ["#ffd5a6", "#73381a"], ["#c6c6ff", "#28275b"], ["#b4e5cd", "#0a4d41"],
+      ["#ffbbbe", "#701f31"],
+    ]),
   ];
-  const launcherCards = launcherSheets.flatMap(({ cards, ...sheet }, sheetIndex) => cards.map(rect => ({ ...sheet, sheetIndex, rect })));
+  const launcherCards = launcherSheets.flatMap(({ cards, colors, ...sheet }, sheetIndex) =>
+    cards.map((rect, i) => ({ ...sheet, sheetIndex, rect, colors: colors?.[i] })));
+  // Use the printed card numbers even for cached selections. Retain all source
+  // cells, but count each approved replacement only once in the 25-card draw.
+  const replacements = new Map([
+    [2, 13], [12, 11], [15, 14],
+    [19, 18], [21, 20], [22, 18], [23, 20], [25, 24],
+    [30, 26], [31, 27],
+  ]);
+  const artworkIndex = index => {
+    const number = Number(index) + 1;
+    return (replacements.get(number) ?? number) - 1;
+  };
+  const artworkPool = [...new Set(launcherCards.map((_, index) => artworkIndex(index)))];
   const headerArtwork = "__HMB_RODONG_MART_HEADER_ARTWORK__";
   // The separate header sheet has fifteen 160px-wide illustrations in padded cells.
   const headerHeights = [112, 112, 114, 113, 106, 105, 101, 101, 114, 114, 92, 90, 91, 85, 92];
@@ -26,25 +55,16 @@
   // HMB_ONLY_CGT_CUT_END
   const popupHeaders = new WeakMap();
   function nextArtwork(previous) {
-    const draw = Math.floor(Math.random() * (launcherCards.length - Number(previous >= 0)));
-    return draw + Number(previous >= 0 && draw >= previous);
+    const skip = artworkPool.indexOf(artworkIndex(previous));
+    const draw = Math.floor(Math.random() * (artworkPool.length - Number(skip >= 0)));
+    return artworkPool[draw + Number(skip >= 0 && draw >= skip)];
   }
   function setArtworkCrop(node, { sheetWidth, sheetHeight, rect: [x, y, width, height] }) {
     node.style.setProperty("--hmb-mart-ratio", `${width} / ${height}`);
     node.style.setProperty("--hmb-mart-size", `${sheetWidth / width * 100}% ${sheetHeight / height * 100}%`);
     node.style.setProperty("--hmb-mart-position", `${x / (sheetWidth - width) * 100}% ${y / (sheetHeight - height) * 100}%`);
   }
-  function applyLauncherArtwork(node, index) {
-    const artwork = launcherCards[index];
-    const { url, sheetIndex } = artwork;
-    setArtworkCrop(node, artwork);
-    // Clip the atlas background outside the illustrated rounded card. Keep the
-    // button and its hover label unclipped, including on small viewports.
-    const [, , width, height] = artwork.rect;
-    const inset = sheetIndex === 0 ? 2 : 3;
-    const radius = sheetIndex === 0 ? 28 : 40;
-    node.style.setProperty("--hmb-mart-radius", `calc(var(--hmb-mart-width) * ${radius / width})`);
-    node.style.setProperty("--hmb-mart-clip", `inset(${inset / height * 100}% ${inset / width * 100}% round ${radius / width * 100}% / ${radius / height * 100}%)`);
+  function applyArtworkSheet(node, { url, sheetIndex }) {
     if (!url.startsWith("data:image/webp;base64,")) return;
     const doc = node.ownerDocument;
     const styleId = `hmb-mart-launcher-art-${sheetIndex}`;
@@ -56,9 +76,29 @@
     }
     node.dataset.hmbMartSheet = String(sheetIndex);
   }
+  function applyLauncherArtwork(node, index) {
+    const artwork = launcherCards[index];
+    setArtworkCrop(node, artwork);
+    applyArtworkSheet(node, artwork);
+    if (artwork.colors) {
+      node.style.setProperty("--hmb-mart-radius", "calc(var(--hmb-mart-width) * .044)");
+      node.style.setProperty("--hmb-mart-tint", artwork.colors[0]);
+      node.style.setProperty("--hmb-mart-ink", artwork.colors[1]);
+      return;
+    }
+    // Clip the atlas background outside the illustrated rounded card. Keep the
+    // button and its hover label unclipped, including on small viewports.
+    const [, , width, height] = artwork.rect;
+    const inset = artwork.sheetIndex === 0 ? 2 : 3;
+    const radius = artwork.sheetIndex === 0 ? 28 : 40;
+    node.style.setProperty("--hmb-mart-radius", `calc(var(--hmb-mart-width) * ${radius / width})`);
+    node.style.setProperty("--hmb-mart-clip", `inset(${inset / height * 100}% ${inset / width * 100}% round ${radius / width * 100}% / ${radius / height * 100}%)`);
+  }
   function mountHeaderArtwork(header, index, native = false) {
+    index = artworkIndex(index);
+    const picture = launcherCards[index]?.colors ? launcherCards[index] : null;
     const height = headerHeights[index];
-    if (!header || !height || !headerArtwork.startsWith("data:image/webp;base64,")) return;
+    if (!header || (!picture && !height) || !(picture?.url ?? headerArtwork).startsWith("data:image/webp;base64,")) return;
     const doc = header.ownerDocument;
     if (!doc.getElementById("hmb-mart-header-art-style")) {
       const style = doc.createElement("style");
@@ -66,10 +106,13 @@
       style.textContent = `
         [data-hmb-mart-header-position]{position:relative}
         :has(> .hmb-mart-header-art){isolation:isolate}
-        .hmb-mart-header-art{--hmb-mart-sheet:url("${headerArtwork}");position:absolute;z-index:-1;inset:0 auto 0 0;width:min(320px,76%);display:block;overflow:hidden;border-radius:inherit;pointer-events:none;user-select:none;
+        .hmb-mart-header-art:not([data-hmb-mart-sheet]){--hmb-mart-sheet:url("${headerArtwork}")}
+        .hmb-mart-header-art{position:absolute;z-index:-1;inset:0 auto 0 0;width:min(320px,76%);display:block;overflow:hidden;border-radius:inherit;pointer-events:none;user-select:none;
           mask-image:linear-gradient(90deg,#000 0%,#000 24%,rgba(0,0,0,.64) 58%,rgba(0,0,0,.21) 83%,transparent 100%)}
         .hmb-mart-header-art::before{content:"";position:absolute;inset:50% 0 auto;width:100%;aspect-ratio:var(--hmb-mart-ratio);transform:translateY(-44%);opacity:.9;
           background-image:var(--hmb-mart-sheet);background-size:var(--hmb-mart-size);background-position:var(--hmb-mart-position)}
+        .hmb-mart-header-art[data-hmb-mart-sheet]{width:auto;aspect-ratio:var(--hmb-mart-ratio);mask-image:linear-gradient(90deg,#000 0%,#000 54%,transparent)}
+        .hmb-mart-header-art[data-hmb-mart-sheet]::before{inset:0;transform:none}
         .hmb-mart-header-art::after{content:"";position:absolute;inset:0;
           background:linear-gradient(90deg,rgba(10,13,24,.26),rgba(10,13,24,.54) 25%,rgba(10,13,24,.36) 72%,transparent)}
         [data-hmb-mart-node-icon]{display:inline-flex;align-items:center;flex:none}
@@ -86,7 +129,8 @@
     if (native) art.dataset.hmbMartNative = "";
     art.dataset.hmbMartHeaderArtwork = String(index + 1);
     art.setAttribute("aria-hidden", "true");
-    setArtworkCrop(art, { sheetWidth: 840, sheetHeight: 372,
+    if (picture) applyArtworkSheet(art, picture);
+    setArtworkCrop(art, picture ?? { sheetWidth: 840, sheetHeight: 372,
       rect: [4 + index % 5 * 168, 4 + Math.floor(index / 5) * 124, 160, height] });
     const positioned = doc.defaultView.getComputedStyle(header).position === "static";
     const positionMarker = "data-hmb-mart-header-position";
@@ -153,6 +197,13 @@
 .hmb-shot-basket[data-empty-canvas=true] button.hmb-mart-artwork{display:block;position:relative;isolation:isolate;width:var(--hmb-mart-width);aspect-ratio:var(--hmb-mart-ratio);padding:0;border:0;border-radius:9px;font-size:0;background:none}
 .hmb-shot-basket[data-empty-canvas=true] button.hmb-mart-artwork:hover:not(:disabled){background:none}
 .hmb-shot-basket button.hmb-mart-artwork::before{content:"";position:absolute;inset:0;background-image:var(--hmb-mart-sheet);background-size:var(--hmb-mart-size);background-position:var(--hmb-mart-position);background-repeat:no-repeat;clip-path:var(--hmb-mart-clip)}
+/* A 16:9 picture at 56% of the button width gives the full card a 200:63 ratio. */
+.hmb-shot-basket[data-empty-canvas=true] button.hmb-mart-artwork.hmb-mart-captioned{aspect-ratio:200/63;border-radius:var(--hmb-mart-radius)}
+.hmb-shot-basket button.hmb-mart-artwork.hmb-mart-captioned::before{right:44%;border-radius:var(--hmb-mart-radius) 0 0 var(--hmb-mart-radius);clip-path:none}
+.hmb-shot-basket button.hmb-mart-artwork.hmb-mart-captioned::after{content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;box-shadow:inset 0 0 0 1.5px #fff9}
+.hmb-shot-basket button.hmb-mart-captioned .hmb-mart-title{position:absolute;inset:0 0 0 56%;display:grid;place-content:center;border-radius:0 var(--hmb-mart-radius) var(--hmb-mart-radius) 0;
+  background:linear-gradient(125deg,#fff7,transparent),var(--hmb-mart-tint);color:var(--hmb-mart-ink);font:800 calc(var(--hmb-mart-width) * .088)/1.08 "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif;
+  -webkit-text-stroke:.045em currentColor;letter-spacing:-.025em;text-align:center;white-space:pre;pointer-events:none}
 .hmb-shot-basket .hmb-mart-entry-label{position:absolute;bottom:3px;left:78%;transform:translate(-50%,5px) scale(1.3);transform-origin:50% 100%;opacity:0;pointer-events:none;display:inline-flex;align-items:center;gap:7px;min-height:22px;padding:2px 12px;border:1px solid #fff5;border-radius:6px;background:#1f1727;color:#fff;font-size:11px;line-height:1.2;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px #21152b4d;transition:opacity 120ms ease,transform 120ms ease}
 .hmb-shot-basket button.hmb-mart-artwork:is(:hover,:focus-visible):not(:disabled) .hmb-mart-entry-label{opacity:1;transform:translate(-50%,0) scale(1.3)}
 @media(max-width:560px),(max-height:695px){.hmb-shot-basket .hmb-mart-entry-label{bottom:-28px}}
@@ -161,6 +212,9 @@
 .hmb-shot-basket .hmb-mart-startup-dialog::backdrop{background:#10151f radial-gradient(ellipse at 50% 52%,#242d43,transparent 72%)}
 .hmb-mart-startup-choices{display:flex;align-items:stretch;gap:12px}
 .hmb-mart-startup-choices .hmb-shot-basket-launcher{min-width:0}
+@media(min-width:581px){.hmb-mart-startup-choices:has(.hmb-mart-captioned){--hmb-mart-width:min(544px,calc(100vw - 188px),72vh)}}
+@media(max-width:705px),(max-height:715px){.hmb-shot-basket button.hmb-mart-captioned .hmb-mart-entry-label{bottom:-28px}}
+@media(max-width:580px){.hmb-mart-startup-choices:has(.hmb-mart-captioned){gap:36px}}
 .hmb-shot-basket .hmb-mart-continue{min-width:144px;font-weight:650}
 @media(max-width:580px){.hmb-mart-startup-choices{flex-direction:column}.hmb-shot-basket .hmb-mart-continue{min-height:44px}}
 .hmb-mart-startup-status{position:absolute;right:12px;bottom:calc(100% + 12px);left:12px;margin:0;text-align:center;color:#ffd7e2}
@@ -169,6 +223,7 @@
 .hmb-basket-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px}
 .hmb-basket-header{border-bottom:1px solid #343d51;background:#1c2232}
 .hmb-basket-header h2{font-size:17px;margin:0}
+.hmb-shot-basket dialog[aria-label="샷 바구니"]>.hmb-basket-header>h2[autofocus]:focus{outline:none}
 .hmb-basket-main{padding:16px 18px;display:grid;gap:12px}
 .hmb-basket-message{padding:0 18px;color:#ffb9c0;overflow-wrap:anywhere}
 .hmb-basket-message:empty{display:none}
@@ -185,22 +240,27 @@
     button.setAttribute("aria-haspopup", "dialog");
     button.addEventListener("click", onOpen);
     const title = doc.createElement("span");
+    title.className = "hmb-mart-title";
     const action = doc.createElement("span");
     action.className = "hmb-mart-entry-label";
     action.setAttribute("aria-hidden", "true");
     action.textContent = "들어가기 →";
     button.append(title, action);
     let current = -1;
-    return { button, update(index, empty) {
+    return { button, update(index) {
+      index = artworkIndex(index);
       if (index >= 0 && current !== index) applyLauncherArtwork(button, index);
       current = index;
       if (index >= 0) button.dataset.hmbLauncherArtwork = String(index + 1);
       else delete button.dataset.hmbLauncherArtwork;
-      const art = empty && launcherCards[index]?.url.startsWith("data:image/webp;base64,") === true;
+      const art = launcherCards[index]?.url.startsWith("data:image/webp;base64,") === true;
       button.classList.toggle("hmb-mart-artwork", art);
       action.hidden = !art;
-      const label = empty ? "HMB 로동마트" : "샷 바구니 열기";
-      if (title.textContent !== label) title.textContent = label;
+      const label = "HMB 로동마트";
+      const captioned = art && Boolean(launcherCards[index].colors);
+      button.classList.toggle("hmb-mart-captioned", captioned);
+      const caption = captioned ? "HMB\n로동마트" : label;
+      if (title.textContent !== caption) title.textContent = caption;
       const accessibleLabel = art ? `${label} 들어가기` : label;
       if (button.getAttribute("aria-label") !== accessibleLabel) button.setAttribute("aria-label", accessibleLabel);
     } };
@@ -243,10 +303,11 @@
       launcher.button.focus();
     });
     previousLauncherCard = nextArtwork(previousLauncherCard);
-    launcher.update(previousLauncherCard, true);
+    launcher.update(previousLauncherCard);
     close.addEventListener("click", dismiss);
     dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
     const closeForHandoff = () => { if (busy && dialog.open) dialog.close(); };
+    doc.defaultView.addEventListener("hmb-rodong-mart-basket-opening", closeForHandoff);
     doc.defaultView.addEventListener("hmb-rodong-mart-basket-opened", closeForHandoff);
     entry.append(launcher.button);
     const choices = doc.createElement("div");
@@ -261,6 +322,7 @@
     launcher.button.focus({ preventScroll: true });
     return () => {
       disposed = true;
+      doc.defaultView.removeEventListener("hmb-rodong-mart-basket-opening", closeForHandoff);
       doc.defaultView.removeEventListener("hmb-rodong-mart-basket-opened", closeForHandoff);
       if (dialog.open) dialog.close();
       root.remove();
@@ -287,16 +349,18 @@
       return node;
     }
 
-    const { button: launcher, update: updateLauncher } = launcherControl(doc, open);
+    const { button: launcher, update: updateLauncher } = launcherControl(doc, () => {
+      if (entry.parentNode === root && !entry.hidden) open();
+    });
     const close = button("닫기", () => dialog.close(), { "aria-label": "샷 바구니 닫기" });
-    const heading = element("h2", {}, ["샷 바구니"]);
+    const heading = element("h2", { tabindex: "-1", autofocus: "" }, ["샷 바구니"]);
     const main = element("div", { class: "hmb-basket-main" });
     const error = element("div", { class: "hmb-basket-message", role: "alert" });
     const dialog = element("dialog", { "aria-label": "샷 바구니" }, [
       element("header", { class: "hmb-basket-header" }, [heading, close]), main, error,
     ]);
     const entry = element("div", { class: "hmb-shot-basket-launcher" }, [launcher]);
-    root.append(element("style", {}, [styles]), entry, dialog);
+    root.append(element("style", {}, [styles]), dialog);
     host.append(root);
 
     let state;
@@ -323,7 +387,7 @@
     }
 
     function openForOnlyProjectShot(source) {
-      if (!context.ready || !context.workflowName || !context.flowName || dialog.open || pending || destroyed) return false;
+      if (!context.ready || !context.workflowName || !context.flowName || dialog.open || imagePicker || pending || destroyed) return false;
       const {button: trigger, isCurrent, ...target} = source;
       if (!isCurrent()) return false;
       const picker = {trigger, committing:false};
@@ -490,6 +554,7 @@
       ]);
       stylePopupHeader(dialog.querySelector(".hmb-basket-header"), dialog);
       dialog.showModal();
+      syncEntry();
       void load(projectId);
       return true;
     }
@@ -730,8 +795,10 @@
 
     function resetImagePicker() {
       clearTimeout(imagePickerTimer);
+      const previous = imagePicker;
       imagePicker = undefined;
       imagePickerRetries = 0;
+      previous?.dispose?.();
     }
 
     function openImageShotPicker() {
@@ -744,19 +811,36 @@
       if (!trigger || trigger.disabled) return false;
       const operation = {};
       imagePicker = operation;
+      const handoff = dispose => {
+        if (imagePicker !== operation) return;
+        operation.dispose = dispose;
+        if (dialog.open) dialog.close();
+        syncEntry();
+      };
       const event = new doc.defaultView.CustomEvent("hmb-basket-open-shot-hierarchy", {
         cancelable: true,
-        detail: { projectId: state.project_id, onClose() {
-          if (imagePicker !== operation) return;
+        detail: { projectId: state.project_id, beforeOpen: handoff, async onClose(result) {
+          if (imagePicker !== operation || operation.returning || destroyed) return;
+          operation.returning = true;
+          operation.dispose = undefined;
+          statusRetries = 0;
+          // Cancel returns directly to this project. A committed selection
+          // must not bring the old dialog back during the binding refresh.
+          if (result?.committed === false && !dialog.open) dialog.showModal();
+          await run("status");
+          if (destroyed || imagePicker !== operation) return;
           imagePicker = undefined;
-          if (!destroyed && dialog.open) {
-            statusRetries = 0;
-            void run("status");
+          if (!dialog.open && result?.committed === undefined && !shotCreated()) {
+            dialog.showModal();
+            render();
+            if (["discovering", "preparing"].includes(state?.status)) retryStatusWhenReady();
           }
+          syncEntry();
         } },
       });
       trigger.dispatchEvent(event);
-      if (!event.defaultPrevented && imagePicker === operation) imagePicker = undefined;
+      if (event.defaultPrevented && dialog.open) handoff();
+      if (!event.defaultPrevented && imagePicker === operation && dialog.open) imagePicker = undefined;
       return event.defaultPrevented;
     }
 
@@ -774,12 +858,13 @@
     }
 
     function open(projectsHint = [], prepare = false) {
-      if (!context.ready || dialog.open || pending || destroyed) return false;
+      if (!context.ready || dialog.open || imagePicker || pending || destroyed) return false;
       if (context.empty && !state && Array.isArray(projectsHint) && projectsHint.length) {
         state = { status: "empty", projects: projectsHint, flow_name: context.flowName, shots: [] };
       }
-      if (!context.empty) entry.hidden = true;
+      entry.hidden = true;
       stylePopupHeader(dialog.querySelector(".hmb-basket-header"), dialog);
+      if (prepare) doc.defaultView.dispatchEvent(new doc.defaultView.Event("hmb-rodong-mart-basket-opening"));
       dialog.showModal();
       statusRetries = 0;
       void run(prepare ? "prepare" : "status");
@@ -814,7 +899,7 @@
         launcherCard = nextArtwork(previousLauncherCard);
         previousLauncherCard = launcherCard;
       }
-      updateLauncher(next.empty ? launcherCard : -1, next.empty);
+      if (next.ready && next.empty && !next.hasBasket) updateLauncher(launcherCard);
       context = { ...next };
       root.dataset.emptyCanvas = String(Boolean(next.empty));
       syncEntry();
@@ -827,7 +912,12 @@
     }
 
     function syncEntry() {
-      entry.hidden = context.ready !== true || context.empty !== true;
+      // Never leave a canvas launcher in a populated or loading flow, even
+      // when a previous basket preparation finishes after its dialog closes.
+      const empty = !destroyed && context.ready === true && context.empty === true && !context.hasBasket;
+      entry.hidden = !empty || dialog.open || !!imagePicker;
+      if (!empty) entry.remove();
+      else if (entry.parentNode !== root) root.insertBefore(entry, dialog);
       if (context.flowName && context.workflowName) openActiveFlow = openFlowMap;
       else if (openActiveFlow === openFlowMap) openActiveFlow = undefined;
       // HMB_ONLY_CGT_CUT_BEGIN
@@ -961,7 +1051,7 @@
     dialog.addEventListener("cancel", event => { if (onlyProjectShotPicker?.committing) event.preventDefault(); });
     // HMB_ONLY_CGT_CUT_END
     dialog.addEventListener("close", () => {
-      if (dialog.open) return;
+      if (dialog.open || imagePicker) return;
       // HMB_ONLY_CGT_CUT_BEGIN
       if (onlyProjectShotPicker) {
         const trigger = onlyProjectShotPicker.trigger;

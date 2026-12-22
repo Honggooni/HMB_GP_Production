@@ -9,6 +9,7 @@ try{
  const result=await page.evaluate(async source=>{
   const module=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(source+'\nexport {hmbNativeUiContract,hmbNativeUiLockedEchoKey};'))));
   const container=document.querySelector('main');container.innerHTML='<textarea>한글 편집</textarea>'+Array.from({length:50},(_,i)=>`<button>${i}</button>`).join('');
+  const elapsed=document.createElement('span');container.append(elapsed);
   const buttons=[...container.querySelectorAll('button')];let props,updates=0,calls=[],commands=[];
   const mount=(_c,p)=>{props=p;return {update(next){props=next;updates++;buttons[0].disabled=next.value==='blocked'||next.value?.blocked===true;},cleanup(){}}};
   const options={widget:'Synthetic',library:'HMB_GP_Production',height:300,hide_label:true};
@@ -17,6 +18,20 @@ try{
   const text=container.querySelector('textarea');text.focus();text.setSelectionRange(2,4);const firstCallback=props.onChange,activeBefore=document.activeElement;
   for(let i=0;i<10;i++)h.update({disabled:true,value:'same',ui_options:{...options},nodeName:'Fixture',parameterName:'UI',onChange:v=>calls.push(['new',v]),onCommand:v=>commands.push(['new',v])});
   await Promise.resolve();await Promise.resolve();const same={mutations,updates,allDisabled:buttons.every(b=>b.disabled),sameFocus:document.activeElement===activeBefore,selection:[text.selectionStart,text.selectionEnd]};
+  // Advance a progress label in separate observer deliveries, including empty text.
+  let scans=0,batches=0;
+  const delivered=new MutationObserver(()=>batches++);
+  delivered.observe(elapsed,{childList:true});
+  const query=container.querySelectorAll;
+  container.querySelectorAll=function(selector){scans++;return query.call(this,selector);};
+  const start=performance.now();
+  for(let i=1;i<=100;i++){
+    elapsed.textContent=i%3 ? String(i) : '';
+    await Promise.resolve();
+  }
+  const textOnly={batches,scans,elapsedMs:performance.now()-start,locked:buttons.every(b=>b.disabled)};
+  delete container.querySelectorAll;
+  delivered.disconnect();
   firstCallback({action:'cancel'});props.onCommand({action:'cancel'});
   let editRejected=false;try{firstCallback({action:'export'});}catch{editRejected=true;}
   options.height=301;h.update({disabled:true,value:'same',ui_options:options,nodeName:'Fixture',parameterName:'UI',onChange:v=>calls.push(['option',v])});
@@ -36,13 +51,17 @@ try{
   stale.update({disabled:true,value:'stale',onChange(){staleCalls++}});
   retainedCallback({action:'cancel'});stale.cleanup();
   const cycle={};cycle.self=cycle;
-  return {same,calls,commands,editRejected,originalOwnedDisabled,retired,complexUpdates,inPlacePreserved,
+  return {same,textOnly,calls,commands,editRejected,originalOwnedDisabled,retired,complexUpdates,inPlacePreserved,
    complexFallback:module.hmbNativeUiLockedEchoKey({disabled:true,value:cycle})===null,
    functionFallback:module.hmbNativeUiLockedEchoKey({disabled:true,value:'same',custom(){}})===null,
    staleEchoCallbackPreserved:acceptedCalls===1&&staleCalls===0,
    nestedOptionsFallback:module.hmbNativeUiLockedEchoKey({disabled:true,value:'same',ui_options:{nested:[]}})===null,optionMutationDetected};
  },source);
  assert.deepEqual(result.same,{mutations:0,updates:0,allDisabled:true,sameFocus:true,selection:[2,4]});
+ console.log('Locked text updates',JSON.stringify(result.textOnly));
+ assert.equal(result.textOnly.batches,100);
+ assert.equal(result.textOnly.scans,0);
+ assert.equal(result.textOnly.locked,true);
  assert.equal(result.calls[0][0],'new');assert.equal(result.commands[0][0],'new');
  for(const key of ['editRejected','originalOwnedDisabled','retired','inPlacePreserved','complexFallback','functionFallback','staleEchoCallbackPreserved','nestedOptionsFallback','optionMutationDetected'])assert.equal(result[key],true,key);
  assert.equal(result.complexUpdates,2);assert.equal(external,0);

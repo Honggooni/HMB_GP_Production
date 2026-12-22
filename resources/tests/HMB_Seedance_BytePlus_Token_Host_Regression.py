@@ -253,6 +253,13 @@ async def exercise(engine):
             owner._hmb_commit_seedance_mode(shot_uuid)
         owner._apply_seedance_shot_selection(shot_uuid, fallback_to_available=False)
         assert owner._hmb_seedance_execution_mode() == "shot"
+        # A fresh bound page must not consume the Only page's personal
+        # submission, checkpoint or upload settings. Configure its own Final.
+        assert owner.get_parameter_value(route) == "Volcengine TOS"
+        assert not owner.get_parameter_value(CHECKPOINT).get("generation_id")
+        assert not owner.get_parameter_value(DRAFT_INPUT)
+        owner.set_parameter_value(route, BYTEPLUS_USE_TOKEN)
+        owner.set_parameter_value("return_last_frame", True)
         set_test_shot_code(owner, hmb)
         owner.set_parameter_value("draft_action", hmb.DRAFT_ACTION_FINAL, initial_setup=True)
         assert owner.get_parameter_value("mode") == "Draft"

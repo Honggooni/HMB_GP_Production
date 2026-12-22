@@ -123,7 +123,15 @@ try {
   await page.evaluate(([name, url]) => handle.update({value:{state:"loading", name, url}}), [name, original]);
   await photo.evaluate(img => img.decode());
   assert.equal(await card.locator("button.hmb-image-loader__preview").isVisible(), true);
-  await page.evaluate(() => handle.update(payload));
+  const readyChanges = await page.evaluate(() => {
+    const observer = new MutationObserver(() => {});
+    observer.observe(carrier, {childList:true, attributes:true, subtree:true, characterData:true});
+    handle.update(payload);
+    const count = observer.takeRecords().length;
+    observer.disconnect();
+    return count;
+  });
+  assert.equal(readyChanges, 0, "Resolving the same catalog preview must leave the painted loader intact");
   await photo.evaluate(img => img.decode());
   assert.equal(await card.locator(".hmb-image-loader__name").textContent(), name);
   assert.equal(await photo.evaluate(img => img.naturalWidth), 640);
@@ -259,13 +267,19 @@ try {
   assert.equal(await viewer.isVisible(), false);
   assert.ok(previews.includes(original));
 
-  await page.evaluate(() => handle.update({value: {state: "ready", name: "gone.png", url: "http://127.0.0.1:8912/images/missing"}}));
+  const reservedHeight = await page.evaluate(() => {
+    handle.update({value: {state: "ready", name: "gone.png", url: "http://127.0.0.1:8912/images/missing"}});
+    return carrier.querySelector(".hmb-image-loader__media").offsetHeight;
+  });
   await card.getByText("원본 이미지 미리보기를 열 수 없습니다.", {exact: true}).waitFor();
+  assert.equal(await card.locator(".hmb-image-loader__media").evaluate(el => el.offsetHeight), reservedHeight,
+    "An offline preview keeps the reserved space and the Path output stationary.");
   assert.equal(await card.getByRole("button", {name: "이미지 확대"}).isVisible(), false);
   await page.evaluate(() => handle.update({value: {state: "preview_unavailable", name: "원본.png", url: ""}}));
   assert.equal(await card.getByText("원본 이미지 미리보기를 열 수 없습니다.", {exact: true}).isVisible(), true);
   assert.equal(await card.locator(".hmb-image-loader__name").textContent(), "원본.png");
   await page.evaluate(() => handle.update({value: {state: "missing", name: "없는 이미지.png"}}));
+  assert.ok(await card.locator(".hmb-image-loader__media").evaluate(el => el.offsetHeight) < reservedHeight);
   assert.equal(await card.getByText("원본 이미지를 찾을 수 없습니다.", {exact: true}).isVisible(), true);
   await page.evaluate(() => handle.update({value: {state: "ready", name: "<b>외부 이미지</b>", url: "https://example.invalid/asset.png"}}));
   assert.equal(await card.locator(".hmb-image-loader__name").textContent(), "<b>외부 이미지</b>");
@@ -384,15 +398,28 @@ try {
   assert.equal(await preparing.count(), 6);
   assert.ok((await preparing.first().textContent()).includes("Asset 000"));
   assert.deepEqual(await canvasPage.evaluate(() => transport.pendingBeforeDispatch), Array(6).fill(true));
-  await canvasPage.evaluate(async loaderUri => {
+  const mountedDrops = await canvasPage.evaluate(async loaderUri => {
     const module = await import(loaderUri);
     const viewport = document.querySelector(".react-flow__viewport");
+    const events = [];
+    const onMounted = event => events.push([
+      event.detail.ticket, event.target.querySelector(".hmb-image-loader__status").textContent,
+    ]);
+    viewport.addEventListener("hmb-image-loader-mounted", onMounted);
     for (const ticket of ["unrelated", ...Array.from({length: 6}, (_, i) => `hmb-image-canvas-drop-fixture-${i + 1}`)]) {
       const target = viewport.appendChild(document.createElement("div"));
-      module.default(target, {value: {state: "loading", drop_ticket: ticket}}).cleanup();
+      const payload = {value: {state: "loading", drop_ticket: ticket}};
+      const handle = module.default(target, payload);
+      handle.update(payload);
+      if (ticket === "unrelated") handle.update({value:{...payload.value, drop_ticket:"same-preview"}});
+      handle.cleanup();
       target.remove();
     }
+    viewport.removeEventListener("hmb-image-loader-mounted", onMounted);
+    return events;
   }, widgetModule("HMBImageLoaderWidget.js"));
+  assert.deepEqual(mountedDrops, ["unrelated", "same-preview", ...Array.from({length:6}, (_,i) => `hmb-image-canvas-drop-fixture-${i+1}`)]
+    .map(ticket => [ticket, "원본 이미지를 확인 중입니다."]), "Each ticket replaces its placeholder once after displaying the loader");
   assert.equal(await preparing.count(), 0);
   const blocked = await canvasPage.evaluate((ids) => ids.map(id => {
     const card = document.querySelector(`#catalog .asset-grid [data-asset-key="${id}"]`);

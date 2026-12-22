@@ -77,7 +77,12 @@ function optionMarkup(state) {
 
 export function hmbRenderImageBashHeader(input = {}) {
   const state = hmbImageBashHeaderState(input);
+  return renderHeader(state, optionMarkup(state));
+}
+
+function renderHeader(state, options) {
   return `<style>
+    .hmb-image-bash-header button:enabled:active{outline:2px solid #89d5ff;outline-offset:-3px}
 .hmb-image-bash-header{--ib-accent:#F472B6;--ib-rgb:244,114,182;width:100%;height:64px;min-height:64px;max-height:64px;box-sizing:border-box;overflow:hidden;border:1px solid rgba(var(--ib-rgb),.32);border-radius:16px;background:linear-gradient(100deg,rgba(var(--ib-rgb),.1),#101521 68%);color:#e8eef7;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;color-scheme:dark}
 .hmb-image-bash-header *{box-sizing:border-box;min-width:0}.hmb-image-bash-header__row{height:100%;display:flex;align-items:center;gap:10px;padding:8px 13px}.hmb-image-bash-header__mark{flex:0 0 32px;width:32px;height:32px;display:grid;place-items:center;border:1px solid rgba(var(--ib-rgb),.25);border-radius:50%;background:rgba(var(--ib-rgb),.09);color:var(--ib-accent);font-size:9px;font-weight:950;letter-spacing:.06em}.hmb-image-bash-header__identity{flex:1;min-width:110px}.hmb-image-bash-header__title{font-size:15px;font-weight:800;letter-spacing:.01em;white-space:nowrap}.hmb-image-bash-header__status{margin-top:3px;color:#a7b3c6;font-size:9px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.hmb-image-bash-header__count{flex:0 0 auto;color:#fbcfe8;border:1px solid rgba(var(--ib-rgb),.25);border-radius:999px;background:rgba(var(--ib-rgb),.08);padding:5px 8px;font-size:10px;font-weight:800;white-space:nowrap}.hmb-image-bash-header__source{flex:0 1 230px;width:230px;height:38px;padding:0 26px 0 10px;border:1px solid rgba(var(--ib-rgb),.32);border-radius:12px;background:#080d15;color:#fbcfe8;font:inherit;font-size:11px;font-weight:750;outline:none}.hmb-image-bash-header__source option{background:#0b111b;color:#e8eef7}.hmb-image-bash-header__refresh{flex:0 0 34px;width:34px;height:34px;border:1px solid #344057;border-radius:50%;background:#1b2533;color:#fbcfe8;font:inherit;font-size:20px;cursor:pointer}.hmb-image-bash-header :is(button,select):focus-visible:not([data-hmb-native-identity] *):not([data-hmb-native-actions] *){outline:2px solid var(--ib-accent);outline-offset:2px}.hmb-image-bash-header :disabled:not([data-hmb-native-identity] *):not([data-hmb-native-actions] *){opacity:.5;cursor:default}
 .react-flow__node[data-hmb-image-bash="true"] .react-flow__handle[data-handleid="input_images"]{background:#ef4444!important;border-color:#f87171!important}
@@ -107,7 +112,7 @@ export function hmbRenderImageBashHeader(input = {}) {
     <div class="hmb-image-bash-header__identity"><div data-hmb-native-identity></div><div class="hmb-image-bash-header__title">HMBImageBash</div>
       <div class="hmb-image-bash-header__status" data-bash-status role="status" aria-live="polite">${escape(state.status)}</div></div>
     <div data-hmb-native-actions class="nodrag"></div><span class="hmb-image-bash-header__count" data-bash-count>이미지 ${state.image_count}</span><button class="hmb-image-bash-header__retry nodrag" data-bash-retry type="button" hidden>다시 시도</button>
-    <select class="hmb-image-bash-header__source nodrag" data-bash-source aria-label="REMOTE Image Bash 이미지 라이브러리">${optionMarkup(state)}</select>
+    <select class="hmb-image-bash-header__source nodrag" data-bash-source aria-label="REMOTE Image Bash 이미지 라이브러리">${options}</select>
   </div></div>`;
 }
 
@@ -192,6 +197,8 @@ function watchTopology(container, notify) {
         if (member.getAttribute("data-hmb-native-node-type") === "HMBImageAssetLibrary") asset = true;
         if (member.hasAttribute("data-image-bash-panel")) workspaces.add(member.getAttribute("data-image-bash-panel"));
       }
+      // Only source membership matters. Losing the last marker is a removal.
+      if (!asset && !workspaces.size) return nodes.delete(element);
       const signature = JSON.stringify([element.getAttribute("data-id"), asset, [...workspaces].sort()]);
       if (nodes.get(element) === signature) return false;
       nodes.set(element, signature);
@@ -268,12 +275,19 @@ function restoreEdge(edge, owned) {
 
 const EDGE_SELECTOR = ".react-flow__edge[data-id][aria-label]";
 function reconcileEdges(controller, edges) {
-  const routes = Array.from(controller.entries.values());
+  // Labels narrow the search only. Multiple routes can share a label.
+  const byLabel = new Map();
+  for (const route of controller.entries.values()) {
+    const label = `Edge from ${route.source_node_name} to ${route.target_node_name}`;
+    if (!byLabel.has(label)) byLabel.set(label, []);
+    byLabel.get(label).push(route);
+  }
   for (const edge of edges) {
     let attribute = null;
     if (controller.layer.contains(edge) && edge.matches(EDGE_SELECTOR)) {
-      if (routes.some(route => hmbImageBashEdgeMatches(edge, route, "images"))) attribute = IMAGE_EDGE;
-      else if (routes.some(route => hmbImageBashEdgeMatches(edge, route, "context"))) attribute = CONTEXT_EDGE;
+      const routes = byLabel.get(edge.getAttribute("aria-label"));
+      if (routes?.some(route => hmbImageBashEdgeMatches(edge, route, "images"))) attribute = IMAGE_EDGE;
+      else if (routes?.some(route => hmbImageBashEdgeMatches(edge, route, "context"))) attribute = CONTEXT_EDGE;
     }
     const owned = controller.marked.get(edge);
     if (owned && attribute !== owned.attribute) {
@@ -357,7 +371,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
   const previous = container.__hmbImageBashController;
   if (previous) { previous.update(props); return previous; }
   let latestProps = props, state = hmbImageBashHeaderState(props), disposed = false;
-  let pending = false, refreshPending = false, message = "", epoch = 0, lastOptions = "";
+  let pending = false, refreshPending = false, message = "", epoch = 0, lastOptions = optionMarkup(state);
   let initialRefreshAttempted = false, initialRefreshFrame = null, focusRefreshFrame = null;
   let topologyRefreshNeeded = false, topologyRefreshFrame = null;
   let lastRefreshSources = null;
@@ -368,7 +382,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     ownedStyles.set(name, { value, old: container.style?.getPropertyValue(name) || "", priority: container.style?.getPropertyPriority(name) || "" });
     container.style?.setProperty(name, value, "important");
   }
-  container.classList?.add("nodrag"); container.innerHTML = hmbRenderImageBashHeader(state);
+  container.classList?.add("nodrag"); container.innerHTML = renderHeader(state, lastOptions);
   const releaseNode = scopeNode(container), select = container.querySelector("[data-bash-source]");
   const header = container.querySelector("[data-hmb-image-bash-header]"), status = container.querySelector("[data-bash-status]");
   const count = container.querySelector("[data-bash-count]");
@@ -535,10 +549,12 @@ function editorDocument(input) {
 function mountEditor(container, props = {}) {
   const doc = container.ownerDocument, win = doc.defaultView;
   const button = doc.createElement("button");
-  button.type = "button"; button.className = "nodrag";
+  button.type = "button"; button.className = "nodrag hmb-bash-open";
   button.textContent = "HMB Image Bash 편집기 열기";
   button.style.cssText = "width:100%;height:36px;border:1px solid #394358;border-radius:8px;background:#192131;color:#f5e7f2;cursor:pointer";
-  container.replaceChildren(button);
+  const pressStyle = doc.createElement("style");
+  pressStyle.textContent = "button.hmb-bash-open:enabled:active,.hmb-owned-bash button:enabled:active{outline:2px solid #89d5ff;outline-offset:-3px}";
+  container.replaceChildren(button, pressStyle);
   let latest = props, dialog = null, reconcile = null;
 
   function update(next) {
@@ -548,8 +564,10 @@ function mountEditor(container, props = {}) {
     const authority = record(projection(record(next.value).HMB_IMAGE_BASH_UI));
     const ready = authority.schema !== HMB_IMAGE_BASH_HEADER_SCHEMA
       || (authority.preparation?.phase === "ready" && authority.preparation?.editor_snapshot_id === snapshot && !authority.locked);
-    button.disabled = !!next.disabled || !snapshot || !ready;
-    if (dialog) reconcile?.(project, authority);
+    const disabled = !!next.disabled || !snapshot || !ready;
+    const availabilityChanged = button.disabled !== disabled;
+    if (availabilityChanged) button.disabled = disabled;
+    if (dialog) reconcile?.(project, authority, availabilityChanged);
   }
 
   function open() {
@@ -558,7 +576,7 @@ function mountEditor(container, props = {}) {
     if (dialog || button.disabled || !snapshot) return;
     let draft = structuredClone(initial), meta = draft.meta;
     let scene = structuredClone(meta.konva_json), selection = "", gesture = null, zoom = 1, epoch = 0;
-    let pending = "", stale = false, closed = false;
+    let pending = "", stale = false, closed = false, pausedEdit = null;
     let frame = null, saveDeadline = null;
     const history = [], redo = [], rasters = new Map();
     const width = finite(meta.hmb_canvas?.width ?? meta.canvas_size?.width, 1920);
@@ -569,7 +587,7 @@ function mountEditor(container, props = {}) {
     modal.className = "hmb-owned-bash"; modal.setAttribute("aria-labelledby", "hmb-owned-bash-title");
     modal.innerHTML = `<style>
 .hmb-owned-bash{width:min(1240px,95vw);height:min(850px,92vh);max-width:none;max-height:none;margin:auto;padding:0;overflow:hidden;border:1px solid #45435a;border-radius:16px;background:#101622;color:#e8edf6;color-scheme:dark;font:14px system-ui}
-.hmb-owned-bash::backdrop{background:#050810be}.hmb-owned-bash *{box-sizing:border-box}.hmb-owned-bash article{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto}.hmb-owned-bash header,.hmb-owned-bash footer,.hmb-owned-bash .tools{display:flex;align-items:center;gap:8px;padding:10px 14px}.hmb-owned-bash header{border-bottom:1px solid #33394e}.hmb-owned-bash header strong,.hmb-owned-bash footer output{flex:1}.hmb-owned-bash footer{border-top:1px solid #33394e}.hmb-owned-bash .body{display:grid;grid-template-columns:minmax(0,1fr) 265px;min-height:0}.hmb-owned-bash .stage{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0}.hmb-owned-bash .tools{flex-wrap:wrap}.hmb-owned-bash .view{overflow:auto;background:#090d15;display:grid;place-items:safe center;padding:14px}.hmb-owned-bash canvas{display:block;background:#fff;max-width:none;touch-action:none;box-shadow:0 0 0 1px #45435a}.hmb-owned-bash aside{border-left:1px solid #33394e;overflow:auto;padding:12px}.hmb-owned-bash [data-layers]{display:grid;gap:4px;margin:8px 0}.hmb-owned-bash [data-layer]{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hmb-owned-bash [aria-pressed=true]{border-color:#ed82ba;background:#592c48}.hmb-owned-bash .fields{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:12px}.hmb-owned-bash label{display:grid;gap:3px}.hmb-owned-bash button,.hmb-owned-bash select,.hmb-owned-bash input{font:inherit;color:inherit;min-width:0;padding:5px 8px;border:1px solid #43485d;border-radius:6px;background:#20283a}.hmb-owned-bash button{cursor:pointer}.hmb-owned-bash button:disabled{opacity:.46;cursor:default}.hmb-owned-bash button:focus-visible,.hmb-owned-bash input:focus-visible{outline:2px solid #f59acb;outline-offset:1px}.hmb-owned-bash .primary{background:#733f62;border-color:#b86c9a;font-weight:700}.hmb-owned-bash output{color:#bdc6d8}.hmb-owned-bash output[data-error=true]{color:#ffb6c3}.hmb-owned-bash input[type=color]{width:38px;height:29px;padding:3px}
+.hmb-owned-bash::backdrop{background:#050810be}.hmb-owned-bash *{box-sizing:border-box}.hmb-owned-bash article{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto}.hmb-owned-bash header,.hmb-owned-bash footer,.hmb-owned-bash .tools{display:flex;align-items:center;gap:8px;padding:10px 14px}.hmb-owned-bash header{border-bottom:1px solid #33394e}.hmb-owned-bash header strong,.hmb-owned-bash footer output{flex:1}.hmb-owned-bash footer{border-top:1px solid #33394e}.hmb-owned-bash .body{display:grid;grid-template-columns:minmax(0,1fr) 265px;min-height:0}.hmb-owned-bash .stage{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0;min-height:0}.hmb-owned-bash .tools{flex-wrap:wrap}.hmb-owned-bash .view{overflow:auto;background:#090d15;display:grid;place-items:safe center;padding:14px}.hmb-owned-bash canvas{display:block;background:#fff;max-width:none;touch-action:none;box-shadow:0 0 0 1px #45435a}.hmb-owned-bash aside{border-left:1px solid #33394e;overflow:auto;padding:12px}.hmb-owned-bash [data-layers]{display:grid;gap:4px;margin:8px 0}.hmb-owned-bash [data-layer]{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hmb-owned-bash [aria-pressed=true]{border-color:#ed82ba;background:#592c48}.hmb-owned-bash .fields{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:12px}.hmb-owned-bash label{display:grid;gap:3px}.hmb-owned-bash button,.hmb-owned-bash select,.hmb-owned-bash input{font:inherit;color:inherit;min-width:0;padding:5px 8px;border:1px solid #43485d;border-radius:6px;background:#20283a}.hmb-owned-bash button{cursor:pointer}.hmb-owned-bash button:disabled{opacity:.46;cursor:default}.hmb-owned-bash button:focus-visible,.hmb-owned-bash input:focus-visible{outline:2px solid #f59acb;outline-offset:1px}.hmb-owned-bash .primary{background:#733f62;border-color:#b86c9a;font-weight:700}.hmb-owned-bash output{color:#bdc6d8}.hmb-owned-bash output[data-error=true]{color:#ffb6c3}.hmb-owned-bash input[type=color]{width:38px;height:29px;padding:3px}
 </style><article><header><strong id="hmb-owned-bash-title">HMB Image Bash</strong><span data-size></span><button type="button" data-close aria-label="닫기">✕</button></header>
 <div class="body"><div class="stage"><div class="tools"><button type="button" data-undo>실행 취소</button><button type="button" data-redo>다시 실행</button>
 <label><select aria-label="도구" data-tool><option value="move">이동</option><option value="brush">브러시</option><option value="erase">지우개</option></select></label>
@@ -589,6 +607,7 @@ function mountEditor(container, props = {}) {
 
     const images = () => Array.isArray(scene.images) ? scene.images : [];
     const selected = () => images().find(layer => layer.id === selection);
+    const readOnly = () => button.disabled || stale || !!pending;
     function message(text, error = false) {
       status.textContent = error && !/[가-힣]/.test(text)
         ? "이미지 편집을 완료하지 못했습니다. 원본 파일과 저장 위치를 확인하세요." : text;
@@ -613,6 +632,27 @@ function mountEditor(container, props = {}) {
       }
       return rasters.get(source);
     }
+    // Moving a raster or adjusting its opacity does not alter brush ink.
+    // Undo, redo and host restoration all replace the scene object.
+    let inkScene = null;
+    function paintInk() {
+      if (inkScene === scene && !gesture?.line) return;
+      inkScene = null;
+      inkContext.clearRect(0, 0, width, height);
+      for (const line of scene.lines || []) {
+        const points = line.points;
+        if (!Array.isArray(points) || points.length < 2 || points.length % 2 || !points.every(Number.isFinite))
+          throw Error("저장된 브러시 경로를 읽을 수 없습니다.");
+        inkContext.save(); inkContext.lineWidth = finite(line.strokeWidth, 1); inkContext.lineCap = "round"; inkContext.lineJoin = "round";
+        inkContext.strokeStyle = line.stroke || "#000000";
+        inkContext.globalCompositeOperation = line.globalCompositeOperation === "destination-out" ? "destination-out" : "source-over";
+        inkContext.beginPath(); inkContext.moveTo(points[0], points[1]);
+        if (points.length === 2) inkContext.lineTo(points[0] + .01, points[1]);
+        for (let index = 2; index < points.length; index += 2) inkContext.lineTo(points[index], points[index + 1]);
+        inkContext.stroke(); inkContext.restore();
+      }
+      if (!gesture?.line) inkScene = scene;
+    }
     async function paint() {
       const id = ++epoch;
       apply.disabled = true;
@@ -632,44 +672,45 @@ function mountEditor(container, props = {}) {
           ctx.translate(finite(layer.x), finite(layer.y)); ctx.rotate(finite(layer.rotation) * Math.PI / 180);
           ctx.scale(finite(layer.scaleX, 1), finite(layer.scaleY, 1)); ctx.drawImage(bitmap, -w / 2, -h / 2, w, h); ctx.restore();
         });
-        inkContext.clearRect(0, 0, width, height);
-        for (const line of scene.lines || []) {
-          const points = line.points;
-          if (!Array.isArray(points) || points.length < 2 || points.length % 2 || !points.every(Number.isFinite))
-            throw Error("저장된 브러시 경로를 읽을 수 없습니다.");
-          inkContext.save(); inkContext.lineWidth = finite(line.strokeWidth, 1); inkContext.lineCap = "round"; inkContext.lineJoin = "round";
-          inkContext.strokeStyle = line.stroke || "#000000";
-          inkContext.globalCompositeOperation = line.globalCompositeOperation === "destination-out" ? "destination-out" : "source-over";
-          inkContext.beginPath(); inkContext.moveTo(points[0], points[1]);
-          if (points.length === 2) inkContext.lineTo(points[0] + .01, points[1]);
-          for (let index = 2; index < points.length; index += 2) inkContext.lineTo(points[index], points[index + 1]);
-          inkContext.stroke(); inkContext.restore();
-        }
+        paintInk();
         ctx.drawImage(ink, 0, 0);
-        apply.disabled = stale || !!pending || !!gesture;
+        apply.disabled = readOnly() || !!gesture;
         return true;
       } catch (error) {
         if (!closed && id === epoch && !stale) message(error.message, true);
         return false;
       }
     }
-    function syncControls() {
+    const fieldNumber = (layer, key) =>
+      finite(layer[key], ["scaleX", "scaleY", "opacity"].includes(key) ? 1 : 0) * (key === "opacity" ? 100 : 1);
+    function syncControls(preserveFields = false) {
       const group = $("[data-layers]"), layer = selected();
-      group.replaceChildren(...ordered(images()).reverse().map((item, index) => {
-        const row = doc.createElement("button"); row.type = "button"; row.dataset.layer = item.id;
-        row.setAttribute("aria-pressed", String(item.id === selection));
-        row.textContent = `${item.visible === false ? "숨김 · " : ""}${item.name || `레이어 ${index + 1}`}`;
-        return row;
-      }));
+      const disabled = readOnly();
+      const layers = ordered(images()).reverse();
+      // Keep the focused button attached while changing selection or editing a layer.
+      if (group.childElementCount !== layers.length ||
+          layers.some((item, index) => group.children[index].dataset.layer !== String(item.id))) {
+        group.replaceChildren(...layers.map(item => {
+          const row = doc.createElement("button"); row.type = "button"; row.dataset.layer = item.id;
+          return row;
+        }));
+      }
+      layers.forEach((item, index) => {
+        const row = group.children[index], pressed = String(item.id === selection);
+        const label = `${item.visible === false ? "숨김 · " : ""}${item.name || `레이어 ${index + 1}`}`;
+        if (row.getAttribute("aria-pressed") !== pressed) row.setAttribute("aria-pressed", pressed);
+        if (row.textContent !== label) row.textContent = label;
+      });
       for (const field of fields) {
         const key = field.dataset.field;
-        field.disabled = !layer || stale || !!pending;
+        field.disabled = !layer || disabled;
+        if (preserveFields) continue;
         if (key === "visible") field.checked = !!layer && layer.visible !== false;
-        else field.value = layer ? finite(layer[key], ["scaleX", "scaleY", "opacity"].includes(key) ? 1 : 0) * (key === "opacity" ? 100 : 1) : "";
+        else field.value = layer ? fieldNumber(layer, key) : "";
       }
-      for (const name of ["up", "down", "copy", "delete"]) $(`[data-${name}]`).disabled = !layer || stale || !!pending;
-      $("[data-undo]").disabled = !history.length || stale || !!pending;
-      $("[data-redo]").disabled = !redo.length || stale || !!pending;
+      for (const name of ["up", "down", "copy", "delete"]) $(`[data-${name}]`).disabled = !layer || disabled;
+      $("[data-undo]").disabled = !history.length || disabled;
+      $("[data-redo]").disabled = !redo.length || disabled;
     }
     function redraw() {
       if (frame !== null) return;
@@ -679,7 +720,7 @@ function mountEditor(container, props = {}) {
       history.push(structuredClone(scene)); if (history.length > 24) history.shift(); redo.length = 0;
     }
     function mutate(change) {
-      if (stale || pending) return;
+      if (readOnly()) return;
       checkpoint(); change(); syncControls(); redraw();
     }
     function reorder(direction) {
@@ -689,17 +730,22 @@ function mountEditor(container, props = {}) {
         layers.forEach((layer, position) => { layer.order = position + 1; }); scene.images = layers; });
     }
     function restore(stack, destination) {
-      if (!stack.length || stale || pending) return;
+      if (!stack.length || readOnly()) return;
       destination.push(scene); scene = stack.pop(); syncControls(); redraw();
     }
     $("[data-layers]").addEventListener("click", event => {
       const row = event.target.closest("[data-layer]"); if (row) { selection = row.dataset.layer; syncControls(); }
     });
-    for (const field of fields) field.addEventListener("change", () => {
+    function fieldEdit(field) {
       const layer = selected(), key = field.dataset.field;
-      if (!layer || (key !== "visible" && !Number.isFinite(field.valueAsNumber))) return;
-      mutate(() => { layer[key] = key === "visible" ? field.checked : key === "opacity"
-        ? Math.min(1, Math.max(0, field.valueAsNumber / 100)) : field.valueAsNumber; });
+      if (!layer || (key !== "visible" && !Number.isFinite(field.valueAsNumber))) return null;
+      const value = key === "visible" ? field.checked : key === "opacity"
+        ? Math.min(1, Math.max(0, field.valueAsNumber / 100)) : field.valueAsNumber;
+      return () => { layer[key] = value; };
+    }
+    for (const field of fields) field.addEventListener("change", () => {
+      const edit = fieldEdit(field);
+      if (edit) mutate(edit);
     });
     $("[data-up]").onclick = () => reorder(1); $("[data-down]").onclick = () => reorder(-1);
     $("[data-delete]").onclick = () => mutate(() => { scene.images = images().filter(layer => layer.id !== selection); selection = ""; });
@@ -731,7 +777,7 @@ function mountEditor(container, props = {}) {
       });
     }
     canvas.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || stale || pending) return;
+      if (event.button !== 0 || readOnly()) return;
       const [x, y] = point(event), tool = $("[data-tool]").value;
       const layer = tool === "move" ? hit(x, y) : null;
       if (tool === "move" && !layer) return;
@@ -740,12 +786,13 @@ function mountEditor(container, props = {}) {
       else {
         const line = {points:[x, y], stroke:$("[data-color]").value, strokeWidth:Math.max(1, Math.min(300, finite($("[data-brush-size]").value, 18))),
           globalCompositeOperation: tool === "erase" ? "destination-out" : "source-over"};
+        inkScene = null;
         (scene.lines ??= []).push(line); gesture = {line};
       }
       canvas.setPointerCapture(event.pointerId); syncControls(); redraw();
     });
     canvas.addEventListener("pointermove", event => {
-      if (!gesture || stale || !canvas.hasPointerCapture(event.pointerId)) return;
+      if (!gesture || readOnly() || !canvas.hasPointerCapture(event.pointerId)) return;
       const [x, y] = point(event);
       if (gesture.layer) { gesture.layer.x = gesture.startX + x - gesture.x; gesture.layer.y = gesture.startY + y - gesture.y; }
       else gesture.line.points.push(x, y);
@@ -753,11 +800,11 @@ function mountEditor(container, props = {}) {
     });
     canvas.addEventListener("lostpointercapture", () => { gesture = null; syncControls(); redraw(); });
     apply.onclick = async () => {
-      if (stale || pending || gesture || latest.disabled) return;
+      if (readOnly() || gesture) return;
       const commit = new Date().toISOString(); pending = commit; syncControls(); message("PNG 저장 확인 중…");
       try {
         if (frame !== null) { win.cancelAnimationFrame(frame); frame = null; }
-        if (!(await paint()) || closed || stale) throw Error("현재 장면을 출력할 수 없습니다.");
+        if (!(await paint()) || closed || stale || button.disabled) throw Error("현재 장면을 출력할 수 없습니다.");
         const png = canvas.toDataURL("image/png");
         if (!png.startsWith("data:image/png;base64,")) throw Error("PNG를 만들 수 없습니다.");
         const payload = {...draft, value:png, meta:{...meta, hmb_editor:EDITOR_SCHEMA,
@@ -770,22 +817,41 @@ function mountEditor(container, props = {}) {
         if (response?.success === false || response?.succeeded === false) throw Error("엔진에서 Apply 요청을 받지 못했습니다.");
       } catch (error) {
         if (!closed && pending === commit) {
-          win.clearTimeout(saveDeadline); pending = ""; syncControls(); redraw(); message(error.message || "Apply 요청을 전송할 수 없습니다.", true);
+          win.clearTimeout(saveDeadline); saveDeadline = null; pending = ""; syncControls(); redraw(); message(error.message || "Apply 요청을 전송할 수 없습니다.", true);
         }
       }
     };
-    reconcile = (project, authority) => {
+    reconcile = (project, authority, availabilityChanged) => {
       const next = project?.meta;
       if (pending && next?.hmb_image_bash?.apply?.editor_commit === pending && next.hmb_image_bash.apply.output_path) {
-        win.clearTimeout(saveDeadline); pending = ""; stale = false;
+        win.clearTimeout(saveDeadline); saveDeadline = null; pending = ""; stale = false;
         draft = structuredClone(project); meta = draft.meta; snapshot = meta.hmb_image_bash.editor_snapshot_id;
         scene = structuredClone(meta.konva_json); syncControls(); redraw(); message("PNG 저장 완료"); return;
       }
       if (next?.hmb_image_bash?.editor_snapshot_id !== snapshot && !(pending && next?.created_at === pending)) {
         stale = true; apply.disabled = true; syncControls(); message("연결 또는 장면이 바뀌었습니다. 편집기를 다시 열어 주세요.", true);
-      } else if (pending && authority.preparation?.phase === "error") {
+      } else if (pending && saveDeadline !== null && authority.preparation?.phase === "error") {
         win.clearTimeout(saveDeadline); stale = true; apply.disabled = true; syncControls();
         message(authority.preparation.error || "PNG 저장에 실패했습니다. 노드 상태를 확인하세요.", true);
+      } else if (availabilityChanged) {
+        // A temporary lock on this snapshot keeps the draft and its undo stack.
+        const dragging = !!gesture;
+        gesture = null;
+        apply.disabled = true;
+        // Disabling a focused number input fires change after it is already
+        // locked. Keep its edit on the original layer until editing resumes.
+        const field = doc.activeElement, layer = selected();
+        if (button.disabled && !stale && !pending && layer && fields.includes(field) && field.type === "number"
+            && field.valueAsNumber !== fieldNumber(layer, field.dataset.field)) {
+          pausedEdit = fieldEdit(field);
+        } else if (!readOnly() && pausedEdit) {
+          const edit = pausedEdit;
+          pausedEdit = null;
+          mutate(edit);
+          return;
+        }
+        syncControls(!!pausedEdit);
+        if (dragging || !readOnly()) redraw();
       }
     };
     const observer = new win.ResizeObserver(fit); observer.observe(view);
@@ -801,7 +867,7 @@ function mountEditor(container, props = {}) {
   }
 
   button.onclick = open; update(props);
-  return {update, cleanup() { dialog?.close(); button.remove(); }};
+  return {update, cleanup() { dialog?.close(); button.remove(); pressStyle.remove(); }};
 }
 
 // HMB_NATIVE_STOCK_SAFETY_V1_BEGIN

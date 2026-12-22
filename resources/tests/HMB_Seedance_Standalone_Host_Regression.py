@@ -6,6 +6,7 @@ import builtins
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from unittest.mock import AsyncMock, patch
@@ -35,7 +36,7 @@ def offline(event, args):
     raise AssertionError(f"Unexpected external transport: {event}")
 
 
-async def exercise(engine, work, view):
+async def exercise(engine, work, view, *, use_26):
     from griptape_nodes.exe_types.node_types import SuccessFailureNode
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events import context_events
@@ -87,6 +88,13 @@ async def exercise(engine, work, view):
                   only_project="superwings12", prompt="Standalone Seedance fixture", resolution="720p",
                   duration=4, output_format="mp4", output_file=str(work / "fixture.mp4"))
     original._hmb_commit_seedance_mode()
+    if use_26:
+        assert original.get_parameter_value("model_id") == generator.MODEL_NAME_SEEDANCE_2_5
+        original.set_parameter_value("model_id", generator.MODEL_NAME_SEEDANCE_2_6)
+        assert original.get_parameter_value("resolution") == "720p"
+        assert original.get_parameter_value("draft_action") == generator.DRAFT_ACTION_OFF
+        assert original._draft_ui_state()["supported"] is False
+        values.update(model_id=generator.MODEL_NAME_SEEDANCE_2_6, duration=-1, resolution="4k")
     from _hmb_seedance_shot_code_fixture import set_test_shot_code
     set_test_shot_code(original, generator, "e202_s079")
     for key, value in values.items():
@@ -111,12 +119,27 @@ async def exercise(engine, work, view):
     bridge = generator._HMBAIBrokerBridge(server_url="https://broker.example.invalid")
     posts = []
     def request_json(method, path, *, payload, **options):
+        if use_26 and (method, path) == ("GET", generator.BROKER_SEEDANCE_CAPABILITIES_PATH):
+            return {
+                "schema": generator.BROKER_SEEDANCE_CAPABILITIES_SCHEMA, "version": 2,
+                "models": {generator.SEEDANCE_2_6_MODEL_ID: {
+                    "tasks": ["text_to_video","first_last_frame","reference_to_video","video_editing","video_extension"],
+                    "resolutions": ["720p","1080p","4k"], "draft_generation": False,
+                    "return_last_frame": True, "output_formats": ["mp4","mov"]}},
+                "generation_mode_metadata": {"schema": generator.GENERATION_MODE_METADATA_SCHEMA,
+                    "field": "hmb_generation_mode", "task_field": "hmb_generation_task",
+                    "choices": ["shot","only"], "tasks": list(generator.TASK_STORAGE_CHOICES)},
+                "generation_shot_metadata": {"schema": generator.GENERATION_SHOT_METADATA_SCHEMA,
+                    "field": "hmb_shot", "version": 1, "enabled": True},
+            }
         assert (method, path) == ("POST", "/api/v1/generate/video"), (method, path)
         assert options["idempotency_key"] == payload["client_request_id"]
         posts.append(payload)
         return {"id": "job-" + "a" * 32, "status": "succeeded", "video_url": "https://media.example.invalid/fixture.mp4"}
 
     with ExitStack() as external:
+        external.enter_context(patch.object(bridge, "_load_access_token", return_value="standalone-synthetic-only"))
+        external.enter_context(patch.object(bridge, "_clear_access_token", side_effect=AssertionError("Unexpected login change")))
         external.enter_context(patch.object(node, "_ensure_broker_connected", AsyncMock(return_value=bridge)))
         external.enter_context(patch.object(node, "_get_broker_bridge", return_value=bridge))
         external.enter_context(patch.object(bridge, "_request_json", side_effect=request_json))
@@ -127,15 +150,18 @@ async def exercise(engine, work, view):
         completion = external.enter_context(patch.object(node, "_save_completed_task", AsyncMock()))
         await send(ResolveNodeRequest(node_name=name))
         assert len(posts) == 1, (posts, node.parameter_output_values.get("result_details"))
-        assert posts[0]["model"] == generator.SEEDANCE_2_5_MODEL_ID
+        assert posts[0]["model"] == (generator.SEEDANCE_2_6_MODEL_ID if use_26 else generator.SEEDANCE_2_5_MODEL_ID)
+        if use_26:
+            assert posts[0]["hmb_shot"] == {"kind": "only", "name": "e202_s079"}
+            assert posts[0]["duration_seconds"] == -1 and posts[0]["resolution"] == "4k"
+            assert not {"draft", "draft_job_id"} & posts[0].keys()
         assert posts[0]["prompt"] == values["prompt"]
         assert posts[0]["project_id"] == values["only_project"]
         completion.assert_awaited_once()
     assert not any(key == "griptape_nodes_library" or key.startswith("griptape_nodes_library.") for key in sys.modules)
 
 
-def main():
-    sys.addaudithook(offline)
+def exercise_version(use_26):
     with tempfile.TemporaryDirectory(prefix="hmb-seedance-standalone-") as temp, ExitStack() as patches:
         work = Path(temp)
         paths = {}
@@ -151,10 +177,21 @@ def main():
             patches.callback(configure_diagnostic_logging, log_to_file=False, buffer_lines=0)
             async def run():
                 with ExitStack() as view:
-                    await exercise(engine, work, view)
+                    await exercise(engine, work, view, use_26=use_26)
             asyncio.run(run())
     assert not UNEXPECTED_ACCESS, UNEXPECTED_ACCESS
-    print("HMB_SEEDANCE_STANDALONE=PASS saved, reopened, SDK Resolve, 1 simulated submission, no Standard modules")
+
+
+def main():
+    # Griptape's library registry is process-wide, including across engine scopes.
+    if len(sys.argv) == 1:
+        for version in ("2.5", "2.6"):
+            subprocess.run([sys.executable, "-B", __file__, version], check=True)
+        print("HMB_SEEDANCE_STANDALONE=PASS 2.5/2.6 saved, reopened, SDK Resolve, 1 simulated submission each, no Standard modules")
+        return
+    assert sys.argv[1:] in (["2.5"], ["2.6"])
+    sys.addaudithook(offline)
+    exercise_version(sys.argv[1] == "2.6")
 
 
 if __name__ == "__main__":

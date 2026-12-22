@@ -455,21 +455,17 @@ def assert_constructor_and_public_contract() -> None:
     assert target.MAX_REFERENCE_AUDIO == 10
     assert target.LEGACY_VIDEO_REFERENCE_SLOTS == 3
     assert target.MODEL_REFERENCE_LIMITS == {
-        target.SEEDANCE_2_0_MODEL_ID: (9, 3, 3),
-        target.SEEDANCE_2_0_FAST_MODEL_ID: (9, 3, 3),
         target.SEEDANCE_2_5_MODEL_ID: (30, 10, 10),
+        target.SEEDANCE_2_6_MODEL_ID: (30, 10, 10),
+        target.KLING_4_MODEL_ID: (10, 5, 0),
     }
     assert target.AI_BROKER_SERVER_URL == "https://app.funnyflux.kr/GripTapeServer"
-    assert target.MODEL_RESOLUTIONS[target.SEEDANCE_2_0_MODEL_ID] == (
-        "4k",
-        "1080p",
-        "720p",
-        "480p",
-    )
-    assert target.MODEL_RESOLUTIONS[target.SEEDANCE_2_0_FAST_MODEL_ID] == (
-        "720p",
-        "480p",
-    )
+    for legacy in (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID):
+        assert legacy in target.RETIRED_SEEDANCE_MODEL_VALUES
+        assert target.MODEL_ID_ALIASES[legacy] == target.SEEDANCE_2_5_MODEL_ID
+        assert legacy not in target.MODEL_RESOLUTIONS
+    assert target.MODEL_RESOLUTIONS[target.SEEDANCE_2_6_MODEL_ID] == ("720p", "1080p", "4k")
+    assert target.MODEL_RESOLUTIONS[target.KLING_4_MODEL_ID] == ("720p", "1080p", "4k")
     assert target.MODEL_RESOLUTIONS[target.SEEDANCE_2_5_MODEL_ID] == (
         "480p",
         "720p",
@@ -477,14 +473,14 @@ def assert_constructor_and_public_contract() -> None:
         "4k",
     )
     assert target.MODEL_DEFAULT_RESOLUTIONS == {
-        target.SEEDANCE_2_0_MODEL_ID: "1080p",
-        target.SEEDANCE_2_0_FAST_MODEL_ID: "720p",
         target.SEEDANCE_2_5_MODEL_ID: "480p",
+        target.SEEDANCE_2_6_MODEL_ID: "720p",
+        target.KLING_4_MODEL_ID: "1080p",
     }
     assert target.MODEL_DURATION_CHOICES == {
-        target.SEEDANCE_2_0_MODEL_ID: (-1, *range(4, 16)),
-        target.SEEDANCE_2_0_FAST_MODEL_ID: (-1, *range(4, 16)),
         target.SEEDANCE_2_5_MODEL_ID: (*range(4, 31),),
+        target.SEEDANCE_2_6_MODEL_ID: (*range(4, 31),),
+        target.KLING_4_MODEL_ID: target.KLING_4_DURATIONS,
     }
     assert target.TASK_STORAGE_CHOICES == (
         "Text Only",
@@ -494,9 +490,9 @@ def assert_constructor_and_public_contract() -> None:
         "Video Extension",
     )
     assert target.MODEL_TASK_CHOICES == {
-        target.SEEDANCE_2_0_MODEL_ID: target.TASK_STORAGE_CHOICES[:3],
-        target.SEEDANCE_2_0_FAST_MODEL_ID: target.TASK_STORAGE_CHOICES[:3],
         target.SEEDANCE_2_5_MODEL_ID: target.TASK_STORAGE_CHOICES,
+        target.SEEDANCE_2_6_MODEL_ID: target.TASK_STORAGE_CHOICES,
+        target.KLING_4_MODEL_ID: target.TASK_STORAGE_CHOICES[:4],
     }
 
     image_parameter = node.get_parameter_by_name("reference_images")
@@ -653,9 +649,9 @@ def assert_constructor_and_public_contract() -> None:
     assert fresh_payload["generate_audio"] is False
     assert fresh_payload["output_format"] == "mov"
     assert node.get_parameter_by_name("model_id").ui_options["simple_dropdown"] == [
-        target.MODEL_NAME_SEEDANCE_2_0,
-        target.MODEL_NAME_SEEDANCE_2_0_FAST,
         target.MODEL_NAME_SEEDANCE_2_5,
+        target.MODEL_NAME_SEEDANCE_2_6,
+        target.MODEL_NAME_KLING_4,
     ]
     task_parameter = node.get_parameter_by_name("task")
     assert task_parameter is not None
@@ -2220,6 +2216,8 @@ def assert_seedance_delete_recreate_shot1_publication_contract(engine) -> None:
 
 def assert_seedance_native_reset_fresh_recovery_contract(engine) -> None:
     """Check protected Reset and the supported native delete/recreate lifecycle."""
+    import _hmb_deletion_guard as guard
+
     async def scenario():
         GriptapeNodes.EventManager().initialize_queue()
         stamp = time.time_ns()
@@ -2245,7 +2243,13 @@ def assert_seedance_native_reset_fresh_recovery_contract(engine) -> None:
                     assert GriptapeNodes.NodeManager().get_node_by_name(name) is old
                     assert old._generation_recovery_state() == before
                     deleted = await GriptapeNodes.ahandle_request(DeleteNodeRequest(node_name=name))
-                    assert isinstance(deleted, DeleteNodeResultSuccess), deleted
+                    assert deleted.failed() and "HMB_LIBRARY_CONFIRM_REQUIRED" in str(deleted.result_details), deleted
+                    plan = GriptapeNodes.handle_request(guard.HMBCheckNodeDeletionRequest(
+                        node_names=[name], confirm_libraries=True))
+                    assert plan.can_delete and plan.check_token, plan
+                    deleted = await GriptapeNodes.ahandle_request(guard.HMBDeleteCheckedNodeRequest(
+                        node_name=name, check_token=plan.check_token, confirmed=True))
+                    assert deleted.succeeded(), deleted
                     fresh = create_host_node("HMBSeedanceGeneration", name)
                     assert fresh is not old and old._hmb_node_deleted
                     assert fresh._generation_recovery_state()["journal_id"] != identity
@@ -5109,6 +5113,13 @@ def assert_gallery_callback(engine) -> None:
         asyncio.run(close_workflow())
         target._broker_config.save_broker_base_url(original_broker_address)
 
+
+if "--reset-only" in sys.argv[1:]:
+    for check in (assert_seedance_native_reset_fresh_recovery_contract, assert_seedance_discarded_workflow_snapshot_contract):
+        with protected_seedance_host() as engine:
+            check(engine)
+        print(f"PASS {check.__name__}", flush=True)
+    raise SystemExit(0)
 
 if "--gallery-only" in sys.argv[1:]:
     assert_hidden_task_evidence_and_gallery_contract()

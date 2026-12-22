@@ -105,6 +105,7 @@ function Initialize-HmbEditEnvironment {
 import asyncio
 from contextlib import redirect_stdout
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -157,6 +158,8 @@ with tempfile.TemporaryDirectory(prefix='hmb-library-install-', ignore_cleanup_e
             result = asyncio.run(asyncio.wait_for(prepare(), timeout=180))
     finally:
         os.chdir(Path(sys.executable).parent)
+        # Release SDK state/logs handles before this isolated profile is removed.
+        logging.shutdown()
 print(json.dumps(result))
 '@
     Write-Host 'Preparing HMB Python dependencies before the first Desktop start...'
@@ -334,9 +337,9 @@ if ($records.Count -ne [int]$manifest.file_count) {
     throw 'HMB release manifest file_count does not match its file list.'
 }
 if (
-    [int]$manifest.install_file_count -ne 133 -or
-    [int]$manifest.distribution_file_count -ne 22 -or
-    $records.Count -ne 155
+    [int]$manifest.install_file_count -ne 135 -or
+    [int]$manifest.distribution_file_count -ne 24 -or
+    $records.Count -ne 159
 ) {
     throw 'HMB release manifest install/distribution boundary mismatch.'
 }
@@ -393,6 +396,8 @@ $expectedDistributionOnlyMembers = @(
     'resources\editor\hmb-shot-basket.js',
     'resources\editor\hmb-rodong-mart-launcher.webp',
     'resources\editor\hmb-rodong-mart-launcher-extra.webp',
+    'resources\editor\hmb-rodong-mart-miners.webp',
+    'resources\editor\hmb-rodong-mart-dinoster.webp',
     'resources\editor\hmb-rodong-mart-header.webp',
     'resources\editor\native-editor-patch.json',
     'tools\hmb_editor_0130_header.py',

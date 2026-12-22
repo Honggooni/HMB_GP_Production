@@ -494,6 +494,31 @@ class DraftFinalAuthoringTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(node.bridge.posts, [])
 
+    def test_direct_final_hides_normal_controls_until_release_without_dropping_saved_output(self):
+        node = self.make_node()
+        # The offline ProjectFileParameter stub does not register its filename field.
+        if t.ProjectFileParameter.__name__ == "StubProjectFileParameter":
+            node.add_parameter(SimpleNamespace(name="last_frame_file", hide=False))
+        node._store_draft_source(fixture.completed_source(node))
+        for resolution in ("1080p", "4k"):
+            for requested in (False, True):
+                for saved in (False, True):
+                    node.parameter_values.update(draft_action=t.DRAFT_ACTION_OFF,
+                                                 resolution=resolution, return_last_frame=requested)
+                    node.parameter_output_values["last_frame_url"] = "saved.png" if saved else None
+                    for phase in ("pending", "idle", "running", "idle"):
+                        with self.subTest(resolution=resolution, requested=requested, saved=saved, phase=phase):
+                            node._hmb_draft_finalize_pending = phase == "pending"
+                            node._hmb_draft_final_context = {} if phase == "running" else None
+                            node._sync_seedance_shot_widget()
+                            manual = phase == "idle"
+                            for key, visible in (("output_format", manual), ("return_last_frame", manual),
+                                                 ("last_frame_file", manual and requested),
+                                                 ("last_frame_url", saved or (manual and requested))):
+                                self.assertEqual(node.get_parameter_by_name(key).hide, not visible, key)
+                            self.assertIs(node.get_parameter_value("return_last_frame"), requested)
+        self.assertFalse(node.bridge.posts)
+
     def test_busy_projection_uses_active_operation_not_authored_final_selection(self):
         cases = (
             ('normal', t.DRAFT_ACTION_OFF, t.DRAFT_ACTION_OFF, False, False),

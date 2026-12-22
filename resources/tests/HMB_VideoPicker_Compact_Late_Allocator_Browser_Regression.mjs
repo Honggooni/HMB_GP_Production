@@ -133,11 +133,31 @@ try {
     await page.goto(origin); await page.waitForFunction(() => window.ready);
     const viewport = await page.evaluate(() => window.viewport());
     await page.evaluate(({ state, earlyRewrite, height }) => {
-      window.mountPicker(state);
+      window.readyViews = [];
+      document.addEventListener("hmb-color-lut-header-ready", ({detail}) => {
+        if (detail.container.id !== "widget") return;
+        const {view, rootHeight} = window.measure();
+        window.readyViews.push({view, rootHeight});
+      });
+      const style = document.getElementById("shell").style;
+      const setProperty = style.setProperty.bind(style);
+      window.mountHeights = [];
+      style.setProperty = (name, value, priority) => {
+        if (name === "height" || name === "min-height") window.mountHeights.push(parseFloat(value));
+        setProperty(name, value, priority);
+      };
+      try { window.mountPicker(state); } finally { delete style.setProperty; }
       if (earlyRewrite) document.getElementById("layout-row").style.height = `${height - 32}px`;
     }, { state, earlyRewrite, height: expectedHeight(state.picker_shots.length) });
     await page.waitForFunction(() => document.querySelector('.hmbvp[data-picker-view="compact"]'));
-    await settle(); return viewport;
+    await settle();
+    const {view, rootHeight, shellHeight} = await measure();
+    const heights = await page.evaluate(() => window.mountHeights);
+    assert.ok(heights.every(height => height <= shellHeight),
+      `Compact mount temporarily exceeded the settled shell height: ${heights.join(", ")}`);
+    assert.deepEqual(await page.evaluate(() => window.readyViews), [{view, rootHeight}],
+      "Publish the native header once at the final compact height, without exposing the expanded bootstrap.");
+    return viewport;
   };
   const lateRewrite = async (shotCount) => {
     const immediate = await page.evaluate((height) => {

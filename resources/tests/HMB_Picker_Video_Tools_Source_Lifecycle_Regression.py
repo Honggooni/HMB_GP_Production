@@ -86,13 +86,13 @@ with patch.object(picker, "_request_parameter_value", return_value=False), \
     assert paired["inputs"] == [str(paths[0]), str(paths[1]), str(paths[0])]
     assert paired["input_uids"] == ["", "B", "A"]
     if picker.os.name == "nt":
-        dialog_result = types.SimpleNamespace(returncode=0, stdout=(str(paths[0]) + "\n" + str(paths[1])).encode(), stderr=b"")
+        dialog_result = types.SimpleNamespace(returncode=0, stdout=json.dumps(list(map(str, paths[:2]))).encode(), stderr=b"")
         with patch.dict(picker.os.environ, {"HMB_VIDEO_ASSET_TEST_SELECTIONS": "", "HMB_VIDEO_ASSET_TEST_SELECTION": ""}), \
              patch.object(picker.subprocess, "run", return_value=dialog_result) as dialog:
             assert picker._choose_video_asset_files("", multiple=False) == [str(paths[0])]
-            assert "$d.Multiselect=$false" in dialog.call_args.args[0][-1]
+            assert not json.loads(dialog.call_args.kwargs["input"])["multiple"]
             assert picker._choose_video_asset_files("") == [str(paths[0]), str(paths[1])]
-            assert "$d.Multiselect=$true" in dialog.call_args.args[0][-1]
+            assert json.loads(dialog.call_args.kwargs["input"])["multiple"]
 
     # An independently authored, unbound tools workspace is meaningful even
     # before any external source card is dragged into an edit queue.

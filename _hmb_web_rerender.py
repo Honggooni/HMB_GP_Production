@@ -90,6 +90,12 @@ def parent_generation_settings(command: Any) -> dict[str, Any]:
     for left, right in (("duration", "duration_seconds"), ("ratio", "aspect_ratio")):
         if left in settings and right in settings and settings[left] != settings[right]:
             raise ValueError("web_rerender_parent_settings_alias_conflict")
+    if settings["model"] == "doubao-seedance-2-6-261215":
+        resolution = settings.get("resolution", settings.get("quality"))
+        if resolution not in ("720p", "1080p", "4k") or settings.get("quality", resolution) != resolution:
+            raise ValueError("web_rerender_parent_resolution_unsupported")
+        if "draft" in settings:
+            raise ValueError("web_rerender_parent_draft_unsupported")
     if settings.get("draft") is True and (
         settings.get("model") != "doubao-seedance-2-5-260628"
         or any(settings[key] != "480p" for key in ("quality", "resolution") if key in settings)
@@ -547,7 +553,7 @@ class CommandSubmissionOpener:
             if _project_identity(body, strict=True) != project:
                 raise ValueError("web_rerender_submitted_project_mismatch")
             frozen = parent_generation_settings(self.command)
-            if set(body) & {"seed", "camera_fixed", "codec", "video_codec", "task"}:
+            if set(body) & {"seed", "camera_fixed", "codec", "video_codec", "task", "draft_job_id"}:
                 raise ValueError("web_rerender_submitted_settings_unsupported")
             if body.get("model") != frozen["model"]:
                 raise ValueError("web_rerender_submitted_model_mismatch")

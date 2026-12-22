@@ -178,14 +178,14 @@ for (const [key, wirePair] of expected) {
   assert.deepEqual([item.source_type, item.control_role], wirePair);
   assert.equal(item.custom_control_role, "Authored note");
 }
-for (const [language, label] of [["ko", "레이아웃 참조"], ["en", "Layout Reference"]]) {
+for (const language of ["ko", "en"]) {
   const select = { options: [], innerHTML: "", value: "" };
   hmbSyncSelectOptions(
     select, compatibleVideoRoleChoices(layoutState.videos[0]), "Layout Reference", "",
     normalizeState({ ui: { language } }),
   );
   assert.equal(select.value, "Layout Reference");
-  assert.ok(select.innerHTML.includes(`value="Layout Reference" selected>${label}</option>`));
+  assert.ok(select.innerHTML.includes('value="Layout Reference" selected>레이아웃 참조</option>'));
   assert.equal((select.innerHTML.match(/<option /g) || []).length, 4);
 }
 

@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import * as product from '../../widgets/HMBImageAssetLibraryWidget.js';
 import {nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
-const report=path.join(root,'reports/cgt-work-start-local-20261028');
+const report=process.env.HMB_TEST_REPORT_DIR||path.join(root,'reports/cgt-work-start-local-20261028');
 fs.mkdirSync(report,{recursive:true});
 const makeNotice=status=>({schema:'hmb-cgt-work-start-notice-v1',status,
   request_id:'private-request-id',updated_count:2,already_work_count:1,skipped_count:1,failed_count:1,
@@ -55,7 +55,8 @@ try{
       await page.evaluate(({notice,language})=>update({cgt_work_start_notice:notice,language}),{notice,language});
       const text=await page.locator('.toolbar-status strong').innerText();
       if(['queued','running','completed'].includes(status)) assert.doesNotMatch(text,/CGT|Work/);
-      else assert.equal(text,product.hmbCgtWorkStartNoticeMessage(notice,language));
+      else assert.equal(text,product.hmbCgtWorkStartNoticeMessage(notice,'ko'));
+      assert.equal(await page.locator('[data-language-toggle]').count(),0);
       assert.doesNotMatch(await page.locator('#mount').innerText(),/secret-token|private-task|private-server|private-request/);
       assert.match(await page.locator('.toolbar-status strong').getAttribute('title'),/0\/50/);
       assert.deepEqual(await page.evaluate(()=>geometry()),geometry,'Notice changed existing geometry');

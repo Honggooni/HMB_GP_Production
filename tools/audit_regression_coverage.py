@@ -7,7 +7,7 @@ test passing. Required browser checks cannot silently exit zero after SKIP.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ".github/hmb-regression-coverage.json"
@@ -91,6 +91,39 @@ def classify_result(row: dict[str, Any], returncode: int, output: str) -> tuple[
     return "passed", "exit_zero_without_skip"
 
 
+# Older checks have dedicated output variables and otherwise write to fixed
+# checkout paths. Keep explicit evidence destinations outside our ownership.
+_LEGACY_OUTPUTS = (
+    "HMB_AUTHORITY_TIMEOUT_REPORT_DIR", "HMB_BASH_COLD_GAP_REPORT_DIR",
+    "HMB_BASH_COLD_WRAPPER_REPORT_DIR", "HMB_CONTINUE_ART_REPORT",
+    "HMB_INSTANCE_EDIT_REPORT_DIR", "HMB_LIFECYCLE_REPORT_DIR",
+    "HMB_POPUP_REPORT_DIR", "HMB_PREFLIGHT_REPORT_DIR", "HMB_PROMPT_ACK_REPORT_DIR",
+    "HMB_QUEUE_REPORT_DIR", "HMB_RETRY_REPORT_DIR", "HMB_RUNTIME_LEASE_REPORT_DIR",
+    "HMB_SESSION_BINDING_REPORT_DIR", "HMB_SESSION_EDIT_REPORT_DIR",
+)
+
+
+def redirect_test_outputs(env: dict[str, str], folder: Path) -> None:
+    inherited = env.get("HMB_TEST_REPORT_DIR")
+    env["HMB_TEST_REPORT_DIR"] = str(folder)
+    for name in _LEGACY_OUTPUTS:
+        if not env.get(name) or env[name] == inherited:
+            env[name] = str(folder)
+
+
+@contextmanager
+def run_workspace() -> Iterator[tuple[Path, dict[str, str]]]:
+    """Own just one fresh run. Wait for children before leaving this scope."""
+    with TemporaryDirectory(prefix="hmb-qa-") as name:
+        work = Path(name).resolve(strict=True)
+        reports = work / "reports"
+        reports.mkdir()
+        env = dict(os.environ, HMB_RUN_TEMP=str(work), TMPDIR=str(work),
+                   TEMP=str(work), TMP=str(work), PYTHONDONTWRITEBYTECODE="1")
+        redirect_test_outputs(env, reports)
+        yield work, env
+
+
 def run_registered(root: Path, rows: list[dict[str, Any]], language: str,
                    report: Path, *, node: str = "node") -> int:
     _configure_console()
@@ -128,17 +161,17 @@ def run_registered(root: Path, rows: list[dict[str, Any]], language: str,
         try:
             # Browser-to-Python fixtures also run on CI without a repository
             # .venv; their worker must use the interpreter selected here.
-            child_env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
-                             HMB_REGRESSION_PYTHON=python, HMB_TEST_PYTHON=python)
-            with ExitStack() as cleanup:
+            with run_workspace() as (profile, child_env):
+                child_env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
+                                 HMB_REGRESSION_PYTHON=python, HMB_TEST_PYTHON=python)
+                if row["name"] == "HMB_Connected_Deletion_Guard_Host_Regression.py":
+                    command += ["--out", str(profile / "evidence")]
                 if desktop is not None:
-                    profile = Path(cleanup.enter_context(TemporaryDirectory(prefix="hmb-desktop-audit-")))
                     for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR",
                                 "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
                         directory = profile / key.lower()
                         directory.mkdir()
                         child_env[key] = str(directory)
-                    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
                     child_env["HMB_STANDARD_LIBRARY_ROOT"] = reviewed_standard_root
                     child_env["HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"] = reviewed_standard_root
                     if "HMB_REVIEWED_STANDARD_DEPENDENCIES" in child_env:

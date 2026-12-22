@@ -81,7 +81,7 @@ try {
       <div class="react-flow"><div class="react-flow__pane"><div class="react-flow__viewport">
       <svg id="edge" width="1" height="1"><path class="react-flow__edge-path" stroke="#fb923c" stroke-width="2" fill="none"/></svg>
       <main class="react-flow__node" data-id="Generator" data-hmb-size-floor style="width:680px;display:flex;flex-direction:column;gap:4px">
-        <div data-parameter-name="HMB_SEEDANCE_PREFLIGHT"><div id="preflight" class="widget-container"></div></div>
+        <div data-parameter-name="HMB_SEEDANCE_SHOT_UI"><div id="generator-header" class="widget-container"></div></div>
         <div id="measure-output" style="position:absolute;visibility:hidden;pointer-events:none;width:100%">
           <div data-param-node="Generator" data-parameter-name="VIDEO_OUT">video_url</div>
         </div>
@@ -178,11 +178,12 @@ try {
     window.value = { ...fixture, items: [], activity: null };
     window.props = (snapshot, disabled = false) => ({ value: snapshot, disabled,
       onChange(command) { calls.push(structuredClone(command)); } });
-    window.preflightProps = {
-      ...props({ schema:"hmb-seedance-render-preflight", version:1, phase:"idle" }),
-      parameterName:"HMB_SEEDANCE_PREFLIGHT", nodeName:"Generator",
+    window.headerProps = {
+      ...props({ schema:"hmb-seedance-shot-ui", schema_version:2, shot_manager:{rows:[]}, execution_mode:"only",
+        requested_mode:"only", execution_mode_revision:1, execution_mode_state_revision:1, execution_mode_instance:"d".repeat(32) }),
+      parameterName:"HMB_SEEDANCE_SHOT_UI", nodeName:"Generator",
     };
-    window.preflightHandle = mount(document.querySelector("#preflight"), preflightProps);
+    window.headerHandle = mount(document.querySelector("#generator-header"), headerProps);
     // Griptape first measures a separate, hidden render(-1) with a 40px
     // carrier. The visible row clips to that measurement, even if its painted
     // descendant claims 200px. See HMB_Image_Generation_Header_Regression.
@@ -247,7 +248,7 @@ try {
     await board.locator("[data-gallery-expand]").click();
     assert.ok(await board.isHidden() && await viewer.isHidden());
   };
-  const jump = page.locator("#preflight [data-gallery-jump]");
+  const jump = page.locator("#generator-header [data-gallery-jump]");
   const report = page.locator("[data-gallery-report]");
   const command = () => page.evaluate(() => last());
   const count = () => page.evaluate(() => calls.length);
@@ -405,7 +406,7 @@ try {
       const props = (phase, extra) => ({value:{schema:"hmb-seedance-shot-ui",schema_version:2,
         generation:{schema:"hmb-seedance-generation-preview",version:1,phase,job_id:"local-1",...extra}}});
       const widget = mount(el, props("idle"));
-      return {set(phase, extra) { widget.update(props(phase, extra)); },
+      return {el, set(phase, extra) { widget.update(props(phase, extra)); },
         close() { widget.cleanup(); el.remove(); }};
     };
     const node = document.querySelector("main");
@@ -430,6 +431,21 @@ try {
   assert.ok(await mainActivity.isHidden());
   assert.match(await peerActivity.textContent(), /업로드 중/);
   await setActivity("failed");
+  const issueNote=async (model,model_issue,phase="failed") => page.evaluate(args => {
+    Object.assign(value.activity,args);
+    update({});
+    const note=host.querySelector("[data-activity-note]");
+    return [note.textContent,note.title,!note.hidden];
+  },{model,model_issue,phase});
+  const activation="운영 계정에서 Seedance 2.6을 활성화해야 합니다.";
+  const provider404="공급자 오류 HTTP 404로 종료됐습니다. 모델 사용 권한을 확인하세요.";
+  assert.deepEqual(await issueNote("Seedance 2.6","model_not_open"),[activation,activation,true]);
+  assert.deepEqual(await issueNote("Seedance 2.6","provider_http_404"),[provider404,provider404,true]);
+  for(const [model,issue,phase] of [["Seedance","model_not_open"],["Kling","provider_http_404"],
+      ["Seedance 2.6","unknown"],["Seedance 2.6","model_not_open","running"]]) {
+    assert.doesNotMatch((await issueNote(model,issue,phase))[0],/활성화|HTTP 404/);
+  }
+  await issueNote("Seedance 2.6","model_not_open");
   await page.evaluate(() => {
     shotHeader.set("failed", {action:"refresh_existing",save_failure:{kind:"permission_denied",winerror:5}});
     measurement.close();
@@ -437,7 +453,91 @@ try {
   assert.equal(await mainActivity.count(),1);
   assert.match(await mainActivity.textContent(), /저장 실패/);
   assert.match(await mainActivity.textContent(), /쓰기 권한.*Windows 오류 5/);
+  assert.doesNotMatch(await mainActivity.textContent(),/활성화|HTTP 404/);
   assert.equal(await retrieve.textContent(), "기존 결과 저장 재시도");
+  console.log("PASS Seedance 2.6 distinguishes account activation from provider HTTP 404 and preserves existing result recovery");
+  const previewEchoes = await page.evaluate(async () => {
+    const {hmbSeedanceSyncPreviewOverlay: sync} = await import("/widget.js?header");
+    const node = document.querySelector("main");
+    const header = shotHeader.el.querySelector(".hmb-seedance-shot");
+    const initial = header.__hmbGalleryPreview;
+    const counter = {preview:0, gallery:0};
+    const events = new AbortController();
+    node.addEventListener("hmb-gallery-preview", () => ++counter.preview, {signal:events.signal});
+    node.addEventListener("hmb-gallery-change", () => ++counter.gallery, {signal:events.signal});
+    const extra = {action:"refresh_existing",save_failure:{kind:"permission_denied",winerror:5}};
+    for (let i = 0; i < 20; i++) shotHeader.set("failed", structuredClone(extra));
+    const repeats = {...counter, retained:header.__hmbGalleryPreview === initial};
+    const generation = {schema:"hmb-seedance-generation-preview", version:1,
+      phase:"failed", job_id:"local-1", ...extra};
+    const calls = [];
+    const click = () => node.querySelector("[data-gallery-retrieve]").click();
+    sync(shotHeader.el, {generation}, () => calls.push("superseded"));
+    sync(shotHeader.el, {generation}, () => calls.push("latest"));
+    click();
+    sync(shotHeader.el, {generation, draft:{busy:true}}, () => calls.push("locked"));
+    click();
+    const locked = node.querySelector("[data-gallery-retrieve]").disabled;
+    const beforeChanges = counter.preview;
+    for (const patch of [{job_id:"local-2"}, {media_revision:1}]) {
+      Object.assign(generation, patch);
+      sync(shotHeader.el, {generation, draft:{busy:true}});
+    }
+    const identityChanges = counter.preview - beforeChanges;
+    shotHeader.el.style.visibility = "hidden";
+    shotHeader.set("failed", extra);
+    const hidden = !node.querySelector("[data-gallery-retrieve]");
+    shotHeader.el.style.removeProperty("visibility");
+    shotHeader.set("failed", extra);
+    events.abort();
+    // The same carrier and identical recovery may move between live nodes.
+    const other = document.querySelector("#other");
+    const anchor = shotHeader.el.nextSibling;
+    other.prepend(shotHeader.el);
+    shotHeader.set("failed", extra);
+    const moved = !node.querySelector("[data-gallery-retrieve]") && !!other.querySelector("[data-gallery-retrieve]");
+    node.insertBefore(shotHeader.el, anchor);
+    shotHeader.set("failed", extra);
+    const restored = !other.querySelector("[data-gallery-retrieve]") && !!node.querySelector("[data-gallery-retrieve]");
+    return {repeats, calls, locked, identityChanges, hidden, moved, restored};
+  });
+  console.log("Seedance gallery after 20 identical recovery updates", previewEchoes);
+  assert.deepEqual(previewEchoes, {repeats:{preview:0, gallery:0, retained:true},
+    calls:["latest"], locked:true, identityChanges:2, hidden:true, moved:true, restored:true});
+  const reorder = await page.evaluate(async () => {
+    const {hmbSeedanceSyncPreviewOverlay: sync} = await import("/widget.js?header");
+    const node = document.querySelector("main"), anchor = shotHeader.el.nextSibling;
+    const other = makeHeader(node);
+    const extra = {action:"refresh_existing",save_failure:{kind:"permission_denied",winerror:5}};
+    const generation = {schema:"hmb-seedance-generation-preview", version:1,
+      phase:"failed", job_id:"local-1", ...extra};
+    const calls = [], click = () => node.querySelector("[data-gallery-retrieve]").click();
+    const publish = (item, name) => sync(item.el, {generation}, () => calls.push(name));
+    publish(shotHeader, "A");
+    publish(other, "B");
+    click();
+    let events = 0;
+    const countEvent = () => events++;
+    node.addEventListener("hmb-gallery-preview", countEvent);
+    // Both headers stay visible. Even an echo from the outgoing owner must
+    // rebind the button, while an intervening stale click stays blocked.
+    node.insertBefore(shotHeader.el, other.el);
+    click();
+    publish(other, "B1");
+    publish(shotHeader, "A1");
+    click();
+    node.insertBefore(other.el, shotHeader.el);
+    publish(shotHeader, "A2");
+    publish(other, "B2");
+    click();
+    node.removeEventListener("hmb-gallery-preview", countEvent);
+    other.close();
+    node.insertBefore(shotHeader.el, anchor);
+    shotHeader.set("failed", extra);
+    return {calls, events};
+  });
+  console.log("Seedance visible recovery header reorder", reorder);
+  assert.deepEqual(reorder, {calls:["B","A1","B2"], events:2});
   assert.ok(await retrieve.evaluate(el => {
     const a = el.getBoundingClientRect(), b = el.closest("[data-gallery-activity]").getBoundingClientRect();
     return a.height >= 20 && a.top >= b.top && a.bottom <= b.bottom;
@@ -629,6 +729,16 @@ try {
   assert.ok(await page.evaluate(() => player.paused && !player.hasAttribute("src")));
   await expand();
   assert.ok(await activity.isVisible() && await card(0).isVisible());
+  await page.evaluate(() => {
+    value.activity.model = "Seedance 2.6";
+    value.items[2].model = "Seedance 2.6";
+    update({});
+  });
+  assert.equal(await activity.locator("[data-activity-model]").textContent(), "Seedance 2.6 · Only");
+  for (const [index, model] of ["Seedance", "Kling", "Seedance 2.6"].entries()) {
+    assert.equal(await card(index).getAttribute("title"), model + " · " + fixture.items[index].label);
+  }
+  console.log("PASS Seedance 2.6 activity and mixed saved Seedance, Kling and Seedance 2.6 cards");
   await page.keyboard.press("Escape");
   assert.ok(await activity.evaluate(fillsTrack) && await inlineVideo.isHidden());
   await setActivity(null, [fixture.items[1],fixture.items[0],...fixture.items.slice(2)]);
@@ -844,12 +954,29 @@ try {
   console.log("PASS single player, new-result isolation, navigation, paused seek, inline return");
 
   // A saved layout can allot only 40px, or leave only a visibility:hidden
-  // measurement copy. The same node's preflight shortcut must work in both.
+  // measurement copy. The same node's header shortcut must work in both.
   await page.evaluate(() => { document.querySelector("#row").style.height = "40px"; });
   assert.ok(await page.evaluate(() => player.getBoundingClientRect().bottom >
     document.querySelector("#row").getBoundingClientRect().bottom));
   await setActivity("running");
   assert.match(await jump.textContent(), /생성.*영상 5개/);
+  // The player and its measurement copy can send duplicate updates in one turn.
+  assert.equal(await page.evaluate(async () => {
+    const node = document.querySelector("#generator-header").closest(".react-flow__node");
+    const original = node.querySelectorAll;
+    let scans = 0;
+    node.querySelectorAll = function (selector) {
+      if (selector === ".hmb-video-gallery") scans++;
+      return original.call(this, selector);
+    };
+    try {
+      for (let i = 0; i < 4; i++) node.dispatchEvent(new Event("hmb-gallery-change"));
+      await Promise.resolve();
+      return scans;
+    } finally {
+      delete node.querySelectorAll;
+    }
+  }), 1);
   await jump.click();
   assert.ok(await page.evaluate(() => boardDialog.open && boardDialog.contains(inlineRail)));
   assert.ok(await board.locator("[data-gallery-activity]").isVisible());
@@ -902,30 +1029,19 @@ try {
   });
   const video = viewer.locator("video");
   assert.equal(await viewer.locator("[data-gallery-frame]").count(), 0);
-  const holdFrame = async (jitterAt = null) => {
-    await page.evaluate(() => {
-      window.armedAfter = null;
-      player.addEventListener("pointerdown", () => { window.pressAt = performance.now(); }, {once:true,capture:true});
-      const observer = new MutationObserver(() => {
-        if (player.hasAttribute("data-frame-armed")) {
-          window.armedAfter = performance.now() - pressAt;
-          observer.disconnect();
-        }
-      });
-      observer.observe(player, {attributes:true,attributeFilter:["data-frame-armed"]});
-    });
-    await page.mouse.down();
-    if (jitterAt) await page.mouse.move(...jitterAt);
-    await page.waitForFunction(() => !player.draggable && player.hasAttribute("data-frame-armed") && armedAfter !== null);
-    const elapsed = await page.evaluate(() => armedAfter);
-    assert.ok(elapsed >= 199 && elapsed < 340, `Expected a 200 ms hold before frame drag, measured ${elapsed} ms`);
-  };
-  const beginDrag = async (target = video, drift = 1) => {
+  const beginDrag = async (target = video, drift = 0) => {
     const box = await target.boundingBox();
-    await page.mouse.move(box.x + box.width/2, box.y + box.height/2);
-    await holdFrame([box.x + box.width/2 + drift, box.y + box.height/2]);
-    await page.mouse.move(box.x + box.width/2 + 36, box.y + box.height/2, {steps:5});
-    await page.waitForFunction(() => !boardDialog.open && !!document.querySelector("[data-hmb-frame-ghost]"));
+    const x = box.x + box.width/2, y = box.y + box.height/2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    if (drift) {
+      await page.mouse.move(x + drift, y);
+      assert.equal(await page.locator("[data-hmb-frame-ghost]").count(), drift >= 5 ? 1 : 0);
+    }
+    await page.mouse.move(x + 24, y);
+    assert.ok(await page.evaluate(() => !boardDialog.open && player.paused
+      && document.querySelectorAll("[data-hmb-frame-ghost]").length === 1),
+      "The first deliberate motion must start a drag without a hold or a second move");
   };
   const dropAt = async (x, y) => {
     await page.mouse.move(x, y, {steps:5});
@@ -958,21 +1074,17 @@ try {
   assert.deepEqual(await page.evaluate(() => frameTransitions), ["play","pause"]);
   await page.mouse.move(centerX,centerY);
   await page.mouse.down();
-  await page.mouse.move(centerX+24,centerY,{steps:3});
-  await page.waitForTimeout(400);
-  assert.equal(await video.evaluate(v => v.draggable || v.hasAttribute("data-frame-armed")), false);
-  await page.mouse.up();
-  await page.mouse.move(centerX,centerY);
-  await holdFrame();
+  await page.waitForTimeout(250);
+  assert.equal(await page.locator("[data-hmb-frame-ghost]").count(), 0);
   await page.mouse.up();
   assert.ok(await page.evaluate(() => player.paused && !player.draggable && !tickets.length && !document.fullscreenElement));
   assert.deepEqual(await page.evaluate(() => { frameObserver.disconnect(); return frameTransitions; }), ["play","pause"]);
-  console.log("PASS native play/pause, no modal flicker, early motion cancellation and hold without drag");
+  console.log("PASS native play/pause, no modal flicker and stationary hold without drag");
   const scrubY = controls.y + controls.height - 16;
   await page.mouse.move(controls.x + controls.width * 0.25, scrubY);
   await page.mouse.down();
   await page.waitForTimeout(400);
-  assert.equal(await video.evaluate(v => v.draggable || v.hasAttribute("data-frame-armed")), false);
+  assert.equal(await page.locator("[data-hmb-frame-ghost]").count(), 0);
   await page.mouse.move(controls.x + controls.width * 0.75, scrubY, {steps:8});
   await page.mouse.up();
   await ready();
@@ -981,7 +1093,7 @@ try {
     "Player clicks and timeline scrubbing must not start a frame drag");
   await page.evaluate(() => { player.pause(); player.currentTime = 1.25; });
   await ready();
-  await beginDrag(video, 8);
+  await beginDrag(video, 5);
   await page.keyboard.press("Escape");
   await page.mouse.up();
   await page.waitForFunction(() => boardDialog.open && !document.querySelector("[data-hmb-frame-ghost]"));
@@ -1073,7 +1185,7 @@ try {
   await ready();
   assert.ok(await page.evaluate(() => !boardDialog.open && player.paused && !player.draggable
     && tickets.length === 3 && calls.length === 3 && Math.abs(player.currentTime - 1.75) < .02));
-  console.log("PASS inline play/pause and single exact frame drop after a hold with pointer jitter");
+  console.log("PASS inline play/pause and single exact frame drop without a hold");
   await page.evaluate(async () => { player.currentTime = player.duration - .1; await player.play(); });
   await page.waitForFunction(() => player.ended);
   await beginDrag(inlineVideo, 3);
@@ -1214,7 +1326,7 @@ try {
 
   await page.setViewportSize({width:760,height:480});
   await page.evaluate(() => {
-    preflightHandle.update({ ...preflightProps, disabled:true });
+    headerHandle.update({ ...headerProps, disabled:true });
     update({}, true);
     inlineRail.scrollTop = 0;
   });
@@ -1233,7 +1345,7 @@ try {
   assert.equal(await sequence.getAttribute("aria-pressed"), "true");
   await closeBoard();
   assert.equal(await count(), 6);
-  await page.evaluate(() => { preflightHandle.update(preflightProps); update({}); });
+  await page.evaluate(() => { headerHandle.update(headerProps); update({}); });
   console.log("PASS locked gallery remains readable, report and removal stay disabled");
   await open(1);
   await ready();
@@ -1562,12 +1674,221 @@ try {
   assert.equal(await page.evaluate(() => peerCommands.length),4);
   console.log("PASS same saved video in two generators retains receipt without a second preview or submit");
   await closeBoard();
+  // Keep unrelated generators, including Only and a duplicate, on the canvas.
+  // A current Binding owns every slot behind its one gallery parameter.
+  await page.evaluate(item => {
+    window.shotCalls = [];
+    window.bound = {schema:value.schema,runtime_id:"8".repeat(32),slot:1,channel:"d".repeat(64),
+      revision:0,items:[item],latest_id:item.id,shots:[],activity:null,result:{}};
+    window.postShots = (disabled=false) => {
+      bound.revision++;
+      controller.update({value:structuredClone(bound),disabled,onChange(command) { shotCalls.push(structuredClone(command)); }});
+    };
+    window.siblings = [2,3,4,5].map(n => ({
+      runtime_id:String(n).repeat(32),slot:n,channel:bound.channel,revision:1,result:{},
+      items:[{...item,id:String(n).repeat(32),label:"Binding "+n,saved_at:n,
+        video_url:item.video_url.replace("/a.mp4","/slot-"+n+".mp4")}],
+    }));
+    postShots();
+  },fixture.items[0]);
+  await ready();
+  const shotAction = () => page.evaluate(() => shotCalls.at(-1));
+  const boundCard = n => rail.locator('[data-gallery-id="'+String(n).repeat(32)+'"]');
+  assert.equal(await shotAction(),undefined);
+  await expand();
+  const opening=await shotAction();
+  assert.match(opening.request_id,/^[0-9a-f]{32}$/);
+  assert.deepEqual(opening,{schema:"hmb-seedance-gallery-action-v1",action:"expand",slot:1,
+    channel:"d".repeat(64),runtime_id:"8".repeat(32),request_id:opening.request_id});
+  assert.equal(await rail.locator("article").count(),1);
+  await page.evaluate(() => {
+    bound.shots = [{...siblings[0],channel:"e".repeat(64),items:[{...bound.items[0],id:"f".repeat(32)}]},
+      {...siblings[0],slot:0}, {...siblings[0],runtime_id:bound.runtime_id}, ...siblings];
+    postShots();
+    postShots();
+  });
+  assert.equal(await rail.locator("article").count(),5);
+  assert.equal(await page.evaluate(() => shotCalls.length),1);
+  const accents=await rail.locator("article").evaluateAll(cards => cards.map(el => getComputedStyle(el).borderTopColor));
+  assert.equal(new Set(accents).size,5);
+  for(const n of [2,3,4,5]) {
+    await boundCard(n).locator("button").click();
+    await ready();
+    assert.equal(await page.evaluate(() => player.currentSrc),origin+"/external/slot-"+n+".mp4?v=1");
+  }
+  await star.click();
+  const targeted=await shotAction();
+  assert.deepEqual([targeted.action,targeted.runtime_id,targeted.id],["preview_report","5".repeat(32),"5".repeat(32)]);
+  await page.evaluate(() => {
+    const result={...shotCalls.at(-1),status:"confirm",confirmation_id:"9".repeat(32),message:"Shot 5"};
+    bound.result=result;
+    siblings[0].result=result;
+    siblings[0].revision++;
+    postShots();
+  });
+  assert.ok(await mergedReport.locator("[data-gallery-submit]").isHidden());
+  await page.evaluate(() => {
+    siblings[3].result=bound.result;
+    siblings[3].revision++;
+    postShots();
+  });
+  await mergedReport.locator("[data-gallery-submit]").click();
+  const shotSubmission=await shotAction();
+  assert.deepEqual([shotSubmission.action,shotSubmission.runtime_id,shotSubmission.id,shotSubmission.confirmation_id],
+    ["submit_report",targeted.runtime_id,targeted.id,"9".repeat(32)]);
+  await page.evaluate(() => {
+    siblings[3].result={...shotCalls.at(-1),status:"ok",message:"보고 완료"};
+    siblings[3].items[0].reported=true;
+    siblings[3].revision++;
+    postShots();
+  });
+  await mergedReport.locator("[data-gallery-close]").click();
+  assert.equal(await star.getAttribute("aria-pressed"),"true");
+  await remove.click();
+  const deleting=await shotAction();
+  assert.deepEqual([deleting.action,deleting.runtime_id,deleting.id],["remove",targeted.runtime_id,targeted.id]);
+  await closeBoard();
+  assert.equal((await shotAction()).action,"remove");
+  await page.evaluate(() => {
+    siblings[3].result={...shotCalls.at(-1),status:"ok",message:"목록에서만 삭제했습니다."};
+    siblings[3].items=[];
+    siblings[3].revision++;
+    postShots();
+  });
+  assert.equal((await shotAction()).action,"collapse");
+  assert.deepEqual(await page.evaluate(() => shotCalls.map(c=>c.action)),
+    ["expand","preview_report","submit_report","remove","collapse"]);
+  assert.equal(await page.evaluate(() => peerCommands.length),4);
+  console.log("PASS one Binding owns five slots, excludes other nodes, Only and mismatched channels, checks owner receipts and defers collapse during removal");
+  await page.evaluate(() => { bound.shots=[]; postShots(); });
+  await ready();
+  await page.evaluate(() => { player.pause(); player.currentTime=1.2; });
+  await ready();
+  await page.evaluate(() => {
+    window.loads=0;
+    player.addEventListener("loadstart",()=>loads++);
+    // Reused output URL and older card first, as after history reconciliation.
+    bound.latest_id="b".repeat(32);
+    bound.items.push({...bound.items[0],id:bound.latest_id,label:"Retake 2",saved_at:12});
+    postShots();
+  });
+  await page.waitForFunction(() => loads>0);
+  await ready();
+  assert.ok(await page.evaluate(() => player.currentSrc===bound.items[0].video_url && player.currentTime<0.1));
+  await expand();
+  assert.equal(await boundCard("b").getAttribute("aria-current"),"true");
+  await boundCard("a").locator("button").click();
+  await ready();
+  await page.evaluate(() => {
+    player.pause();
+    bound.shots=siblings;
+    siblings[0].revision++;
+    siblings[0].latest_id="6".repeat(32);
+    siblings[0].items.unshift({...siblings[0].items[0],id:siblings[0].latest_id,saved_at:50});
+    bound.result={status:"error",message:"실패"};
+    postShots();
+    postShots();
+  });
+  assert.equal(await boundCard("a").getAttribute("aria-current"),"true");
+  assert.equal(await boundCard(5).count(),0);
+  assert.equal(await rail.locator("article").count(),6);
+  await page.evaluate(url => {
+    bound.latest_id="c".repeat(32);
+    bound.items.push({...bound.items[0],id:bound.latest_id,label:"Retake 3",saved_at:13,video_url:url});
+    postShots();
+  },fixture.items[1].video_url);
+  await ready();
+  assert.equal(await boundCard("c").getAttribute("aria-current"),"true");
+  assert.equal(await page.evaluate(() => player.currentSrc),fixture.items[1].video_url);
+  await closeBoard();
+  await ready();
+  assert.equal(await page.evaluate(() => player.currentSrc),fixture.items[1].video_url);
+  // The same runtime survives row/channel changes. Include an overlapping
+  // card and a newer sibling so neither the old ID nor its rail index wins.
+  const scopeStart=await page.evaluate(() => {
+    window.switchGallery=(slot,channel,id,shared) => {
+      const owner={...bound.items[0],id:id.repeat(32),label:"Shot "+slot,saved_at:10,
+        video_url:new URL("/external/owner-"+id+".mp4",location.href).href};
+      const sibling={...siblings[2],channel};
+      sibling.items=[{...sibling.items[0],saved_at:100}];
+      Object.assign(bound,{slot,channel,items:[owner,shared],latest_id:"",shots:[sibling]});
+      postShots();
+    };
+    return shotCalls.length;
+  });
+  // An intermediate gallery can precede the selected row's acknowledgement.
+  // Do not clear the player or fetch the intervening shot in the inline view.
+  const heldSwitch=await page.evaluate(async()=>{
+    const stack=player.closest("main"), old=player.getAttribute("src"), shared=bound.items[2];
+    const sources=[];
+    const observer=new MutationObserver(records=>{
+      for (const change of records) sources.push(change.oldValue);
+    });
+    observer.observe(player,{attributes:true,attributeFilter:["src"],attributeOldValue:true});
+    stack.setAttribute("data-hmb-generator-hold","");
+    stack.setAttribute("data-hmb-generator-stack","switching");
+    switchGallery(4,bound.channel,"4",shared);
+    await new Promise(requestAnimationFrame);
+    const held=player.getAttribute("src")===old && player.paused && !player.hidden;
+    switchGallery(2,bound.channel,"7",shared);
+    await new Promise(requestAnimationFrame);
+    const before=player.getAttribute("src")===old && !sources.length;
+    stack.removeAttribute("data-hmb-generator-hold");
+    stack.setAttribute("data-hmb-generator-stack","open");
+    await new Promise(requestAnimationFrame);
+    observer.disconnect();
+    stack.removeAttribute("data-hmb-generator-stack");
+    return {held,before,onlyFinal:sources.length===1 && sources[0]===old,
+      final:player.getAttribute("src")===bound.items[0].video_url};
+  });
+  assert.deepEqual(heldSwitch,{held:true,before:true,onlyFinal:true,final:true});
+  await ready();
+  await expand();
+  assert.equal(await boundCard(7).getAttribute("aria-current"),"true");
+  await boundCard("c").locator("button").click();
+  await ready();
+  await page.evaluate(() => switchGallery(3,bound.channel,"d",bound.items[1]));
+  await ready();
+  assert.equal(await boundCard("d").getAttribute("aria-current"),"true");
+  assert.equal(await page.evaluate(() => player.currentSrc),origin+"/external/owner-d.mp4");
+  await boundCard("c").locator("button").click();
+  await ready();
+  await page.evaluate(() => switchGallery(3,"e".repeat(64),"e",bound.items[1]));
+  await ready();
+  assert.equal(await boundCard("e").getAttribute("aria-current"),"true");
+  await boundCard("c").locator("button").click();
+  await ready();
+  await page.evaluate(() => {
+    bound.shots[0].revision++;
+    bound.shots[0].items[0].saved_at++;
+    postShots();
+    postShots();
+  });
+  assert.equal(await boundCard("c").getAttribute("aria-current"),"true");
+  await closeBoard();
+  assert.deepEqual(await page.evaluate(start => shotCalls.slice(start).map(c=>[c.action,c.slot,c.channel[0]]),scopeStart),
+    [["expand",2,"d"],["expand",3,"d"],["expand",3,"e"],["collapse",3,"e"]]);
+  console.log("PASS a closed or open board resets selection across same-runtime slot and channel changes, stable updates preserve manual playback");
+  await page.evaluate(() => {
+    bound.slot=0;
+    bound.channel="";
+    bound.runtime_id="9".repeat(32);
+    bound.latest_id="";
+    bound.items=bound.items.slice(0,1);
+    postShots();
+  });
+  const beforeOnly=await page.evaluate(() => shotCalls.length);
+  await expand();
+  assert.equal(await rail.locator("article").count(),1);
+  await closeBoard();
+  assert.equal(await page.evaluate(() => shotCalls.length),beforeOnly);
+  console.log("PASS latest same-shot result reloads a reused URL and selects a new take, manual history selection survives refresh, peer completion and failure, Only stays isolated");
   await page.evaluate(() => {
     for (const {owner,handle} of Object.values(peers)) { handle.cleanup(); owner.remove(); }
   });
   console.log("PASS merged gallery from all 5 Shots and Only, unique colors and IDs, single owner-confirmed report, drag and removal");
   assert.ok(await page.evaluate(() => {
-    preflightHandle.cleanup();
+    headerHandle.cleanup();
     controller.cleanup();
     return !host.querySelector("video,dialog") && player.paused
       && !document.querySelector("[data-gallery-jump],[data-gallery-board],.hmb-gallery-output-bar,[data-gallery-expand]");

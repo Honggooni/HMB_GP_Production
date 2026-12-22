@@ -32,7 +32,11 @@ function decorateLoaderNode(container) {
         };
       }
     };
-    const observer = new node.ownerDocument.defaultView.MutationObserver(sync);
+    // The media card only changes its caption, status and preview. Its own
+    // updates cannot replace the stock output port or collapsed footer.
+    const observer = new node.ownerDocument.defaultView.MutationObserver(records => {
+      if (records.some(record => !container.contains(record.target))) sync();
+    });
     observer.observe(node, {subtree: true, childList: true, characterData: true});
     sync();
     // Keep the broad output-child selector out of :has() invalidation on
@@ -108,8 +112,12 @@ export default function HMBImageLoaderWidget(container, props) {
       .hmb-image-loader__preview{display:block;width:100%;margin:0;padding:0;border:0;
         background:transparent;cursor:zoom-in}
       .hmb-image-loader__preview:focus-visible{outline:2px solid #58aaff;outline-offset:-3px}
+      .hmb-image-loader button:enabled:active{outline:2px solid #82cfff;outline-offset:-3px}
       .hmb-image-loader__preview img{display:block;width:100%;height:auto;aspect-ratio:auto 16/9}
       .hmb-image-loader__status{margin:0;min-height:44px;padding:8px;display:grid;place-items:center;color:#aebbd0;text-align:center}
+      /* A failed request must not collapse the pending preview and move the
+         output ports. Empty loaders still use the compact message. */
+      .hmb-image-loader__status[data-preview-error]{box-sizing:border-box;width:100%;aspect-ratio:16/9}
       .hmb-image-loader__name{padding:0 3px 1px;min-width:0;color:#e6edf7;overflow:hidden;
         text-overflow:ellipsis;white-space:nowrap;line-height:1.45}
       .hmb-image-loader__dialog{box-sizing:border-box;position:fixed;inset:0;margin:auto;padding:12px;width:min(1120px,calc(100vw - 32px));
@@ -200,9 +208,11 @@ export default function HMBImageLoaderWidget(container, props) {
   const dialogImage = dialog.querySelector("img");
   let state;
   let acknowledgedDrop;
+  let retryWhenReady = false;
 
-  function showStatus(message) {
+  function showStatus(message, previewError = false) {
     preview.hidden = true;
+    status.toggleAttribute("data-preview-error", previewError);
     status.textContent = message;
     status.hidden = false;
   }
@@ -220,13 +230,57 @@ export default function HMBImageLoaderWidget(container, props) {
     dialog.showModal();
   });
   preview.addEventListener("dblclick", event => event.stopPropagation());
+  // The catalog URL can become available before or after its first error event.
+  // Only a request started during loading gets one more try when ready.
+  function retryLoadingPreview() {
+    if (!retryWhenReady || state.state !== "ready") return false;
+    retryWhenReady = false;
+    image.src = state.url;
+    return true;
+  }
   image.addEventListener("error", () => {
-    if (!state?.url) return;
+    if (mountedLoaders.get(container)?.handle !== handle) return;
+    if (!state?.url || !image.complete || image.naturalWidth || image.src !== state.url) return;
     if (dialog.open) dialog.close();
-    showStatus("원본 이미지 미리보기를 열 수 없습니다.");
+    if (retryLoadingPreview()) return;
+    showStatus("원본 이미지 미리보기를 열 수 없습니다.", true);
   });
   dialog.addEventListener("click", event => event.stopPropagation());
-  dialog.addEventListener("close", () => dialogImage.removeAttribute("src"));
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) dialogImage.removeAttribute("src");
+  });
+
+  function display(next) {
+    // The catalog preview usually becomes the final URL. Keep the painted
+    // preview and caption intact when only its loading state changes.
+    const unchanged = state && next.name === state.name && next.url === state.url
+      && (next.state === state.state || (next.url && !preview.hidden));
+    state = next;
+    if (unchanged) return;
+    filename.textContent = state.name;
+    filename.title = state.name;
+    filename.hidden = !state.name;
+    image.alt = state.name;
+    if (!state.url) {
+      retryWhenReady = false;
+      if (dialog.open) dialog.close();
+      image.removeAttribute("src");
+      if (state.state === "loading") showStatus("원본 이미지를 확인 중입니다.");
+      else if (state.state === "missing") showStatus("원본 이미지를 찾을 수 없습니다.");
+      else if (state.state === "preview_unavailable") showStatus("원본 이미지 미리보기를 열 수 없습니다.");
+      else showStatus("연결된 이미지가 없습니다.");
+      return;
+    }
+    if (image.getAttribute("src") !== state.url) {
+      retryWhenReady = state.state === "loading";
+      image.src = state.url;
+    } else if (!status.hidden && status.hasAttribute("data-preview-error") && !retryLoadingPreview()) {
+      return;
+    }
+    status.hidden = true;
+    preview.hidden = false;
+    if (dialog.open) showDialogImage();
+  }
 
   const handle = {
     update(nextProps) {
@@ -238,6 +292,9 @@ export default function HMBImageLoaderWidget(container, props) {
       }
       if (container.matches(".widget-container.nowheel")) container.classList.remove("nowheel");
       const next = loaderState(nextProps);
+      // The canvas removes its pending card synchronously on this event.
+      // Publish the replacement first, even for a ticket-only update.
+      display(next);
       // The properties panel also renders a copy of a selected loader.
       if (next.dropTicket && acknowledgedDrop !== next.dropTicket && container.closest(".react-flow__viewport")) {
         acknowledgedDrop = next.dropTicket;
@@ -246,25 +303,6 @@ export default function HMBImageLoaderWidget(container, props) {
           bubbles: true, detail: {ticket: next.dropTicket},
         }));
       }
-      if (state && next.name === state.name && next.url === state.url && next.state === state.state) return;
-      state = next;
-      filename.textContent = state.name;
-      filename.title = state.name;
-      filename.hidden = !state.name;
-      image.alt = state.name;
-      if (!state.url) {
-        if (dialog.open) dialog.close();
-        image.removeAttribute("src");
-        if (state.state === "loading") showStatus("원본 이미지를 확인 중입니다.");
-        else if (state.state === "missing") showStatus("원본 이미지를 찾을 수 없습니다.");
-        else if (state.state === "preview_unavailable") showStatus("원본 이미지 미리보기를 열 수 없습니다.");
-        else showStatus("연결된 이미지가 없습니다.");
-        return;
-      }
-      status.hidden = true;
-      preview.hidden = false;
-      if (image.getAttribute("src") !== state.url) image.src = state.url;
-      if (dialog.open) showDialogImage();
     },
     cleanup() {
       if (mountedLoaders.get(container)?.handle !== handle) return;

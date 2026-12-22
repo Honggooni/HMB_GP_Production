@@ -196,7 +196,7 @@ assert.ok(agentNativeHeader, "The native Agent header must remain present.");
 assert.match(agentNativeHeader[1], /data-hmb-native-identity/);
 assert.match(agentNativeHeader[1], /data-hmb-native-actions/);
 const onlyRunMarkup = /<button\b[^>]*class="agent-only-run nodrag"[^>]*\baria-label="Run Only Agent"[^>]*\bhidden>[^<]*<\/button>/;
-const modeMarkup = /<select\b[^>]*class="agent-mode nodrag"[^>]*\baria-label="Agent mode"[^>]*>\s*<option value="shot">Shot<\/option>\s*<option value="only">Only<\/option>\s*<\/select>/;
+const modeMarkup = /<select\b[^>]*class="agent-mode nodrag"[^>]*\baria-label="Agent mode"[^>]*>\s*<option value="shot">Binding<\/option>\s*<option value="only">Only<\/option>\s*<\/select>/;
 assert.match(agentNativeHeader[1], onlyRunMarkup, "The standalone run control must start hidden in Shot mode.");
 assert.match(agentNativeHeader[1], modeMarkup, "The Agent header must expose its Shot and Only modes.");
 assert.doesNotMatch(agentNativeHeader[1].replace(onlyRunMarkup, "").replace(modeMarkup, ""), /<(?:select|button)\b/i,
@@ -250,6 +250,8 @@ const agentRowRoot = fakeElement(agentRowContainer, "hmb-agent-dashboard");
 const agentRow = fakeElement(agentRowRoot, "agent-shot-row");
 const agentRowSelect = fakeElement(agentRow, "agent-shot-tab");
 const agentRowRun = fakeElement(agentRow, "agent-shot-run");
+const agentRowReset = fakeElement(agentRow, "agent-shot-reset");
+const agentRowIndicator = fakeElement(agentRow, "agent-shot-indicator");
 const agentRowNumber = fakeElement(agentRowSelect, "agent-row-number");
 const agentRowLabel = fakeElement(agentRowSelect, "");
 const agentRowStatus = fakeElement(agentRowSelect, "agent-row-status");
@@ -257,6 +259,7 @@ const agentRowChevron = fakeElement(agentRowSelect, "agent-row-chevron");
 const rowElements = new Map([
   [".hmb-agent-dashboard", agentRowRoot], [".agent-shot-row", agentRow],
   [".agent-shot-tab", agentRowSelect], [".agent-shot-run", agentRowRun],
+  [".agent-shot-reset", agentRowReset], [".agent-shot-indicator", agentRowIndicator],
 ]);
 agentRowContainer.querySelector = (selector) => rowElements.get(selector) || null;
 const rowLabels = new Map([
@@ -264,6 +267,7 @@ const rowLabels = new Map([
   [".agent-row-status", agentRowStatus], [".agent-row-chevron", agentRowChevron],
 ]);
 agentRowSelect.querySelector = (selector) => rowLabels.get(selector) || null;
+agentRowIndicator.querySelector = agentRowSelect.querySelector;
 const rowActions = [];
 const rowState = {
   schema: "hmb-agent-shot-row", version: 1,
@@ -298,8 +302,16 @@ for (const eventName of ["mousedown", "dblclick", "wheel"]) {
 }
 agentRowSelect.handler("click")();
 agentRowSelect.handler("click")();
+assert.equal(rowActions.length, 0, "The last open editor stays open without a new command.");
+assert.equal(agentRowSelect.getAttribute("aria-expanded"), "true");
+const inactiveProps = { ...rowProps, value: { ...rowState, selected: false, expanded: false } };
+agentRowController.update(inactiveProps);
+assert.equal(agentRowSelect.getAttribute("aria-expanded"), "false");
+agentRowSelect.handler("click")();
+agentRowSelect.handler("click")();
 assert.equal(rowActions.length, 1, "A page command must dispatch immediately even when frame callbacks are throttled.");
-assert.equal(agentRowSelect.getAttribute("aria-expanded"), "false", "Collapse feedback is immediate.");
+assert.equal(agentRowSelect.getAttribute("aria-expanded"), "true", "Switch feedback is immediate.");
+assert.equal(rowActions[0].action.expanded, true);
 paintAgentRowFrame();
 assert.equal(rowActions.length, 1, "Frame callbacks must not duplicate the pending native command.");
 paintAgentRowFrame();
@@ -309,10 +321,10 @@ assert.deepEqual(rowActions[0].shot, rowState.shot);
 assert.match(rowActions[0].action.request_id, /^[a-f0-9]{32}$/);
 await Promise.resolve();
 await Promise.resolve();
-agentRowController.update(rowProps);
+agentRowController.update(inactiveProps);
 assert.equal(agentRowRun.disabled, true, "An old state echo cannot release the pending native switch.");
-agentRowController.update({ ...rowProps, value: { ...rowState, expanded: false, status: "running", request_id: rowActions[0].action.request_id } });
-assert.equal(agentRowSelect.getAttribute("aria-expanded"), "false");
+agentRowController.update({ ...rowProps, value: { ...rowState, status: "running", request_id: rowActions[0].action.request_id } });
+assert.equal(agentRowSelect.getAttribute("aria-expanded"), "true");
 assert.equal(agentRowStatus.textContent, "Agent 실행 중…");
 assert.equal(agentRowRun.getAttribute("aria-label"), "Cancel Shot Agent");
 agentRowRun.handler("click")();

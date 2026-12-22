@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,6 +31,21 @@ with tempfile.TemporaryDirectory(prefix="hmb-coverage-inventory-") as directory:
     (root/".github").mkdir()
     test = root/"resources/tests/HMB_Example_Regression.py"
     test.write_text("import os, sys\nfrom pathlib import Path\nassert os.environ['PYTHONUTF8']=='1'\nassert os.environ['PYTHONIOENCODING']=='utf-8'\nassert Path(os.environ['HMB_REGRESSION_PYTHON']).resolve()==Path(sys.executable).resolve()\nprint('PASS 한글 😀 \\ufffd fixture')", encoding="utf-8")
+    with test.open("a", encoding="utf-8") as script:
+        script.write("""
+import tempfile
+work = Path(os.environ['HMB_RUN_TEMP'])
+assert Path(tempfile.gettempdir()).samefile(work)
+evidence = Path(os.environ['HMB_TEST_REPORT_DIR'])
+assert evidence.parent.samefile(work)
+if len(sys.argv) > 1:
+    assert Path(os.environ['HMB_LIFECYCLE_REPORT_DIR']).samefile(evidence)
+(work / 'shot.py').write_bytes(b'temporary save')
+(evidence / 'capture.png').write_bytes(b'capture')
+Path('scratch-path.txt').write_text(str(work), encoding='utf-8')
+if len(sys.argv) > 1:
+    sys.exit(int(sys.argv[1]))
+""")
     row = {"name": test.name, "mode": "ci", "coverage": "python_contract", "required": True,
            "manual_extensions": [{"coverage": "native_maya", "args": ["--live-maya"], "reason": "Maya not part of hostless CI"}]}
     registry = root/coverage.REGISTRY
@@ -36,9 +53,29 @@ with tempfile.TemporaryDirectory(prefix="hmb-coverage-inventory-") as directory:
     rows = coverage.validate_registry(root)
     report = root/"result.json"
     assert coverage.run_registered(root, rows, "python", report) == 0
+    assert not Path((root/"scratch-path.txt").read_text("utf-8")).exists()
     result = json.loads(report.read_text())
     assert result["summary"] == {"passed": 1, "failed": 0, "not_run": 1}
     assert result["results"][1]["coverage"] == "native_maya"
+    # A separate QA/install task may still be running when another finishes.
+    for sibling in ("original", "install-rollback", "reports"):
+        (root / sibling).mkdir()
+        (root / sibling / "shot.py").write_bytes(sibling.encode())
+    with coverage.run_workspace() as (active, active_env):
+        (active / "shot.py").write_bytes(b"busy")
+        active_env["HMB_LIFECYCLE_REPORT_DIR"] = active_env["HMB_TEST_REPORT_DIR"]
+        for code in (0, 7):
+            child = subprocess.run(
+                [sys.executable, "-B", str(ROOT/"tools/run_hmb_task.py"),
+                 sys.executable, "-B", str(test), str(code)],
+                cwd=root, env=dict(active_env, PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
+                                   HMB_REGRESSION_PYTHON=sys.executable), check=False)
+            assert child.returncode == code
+            assert not Path((root/"scratch-path.txt").read_text("utf-8")).exists()
+            assert (active / "shot.py").read_bytes() == b"busy"
+            for sibling in ("original", "install-rollback", "reports"):
+                assert (root / sibling / "shot.py").read_bytes() == sibling.encode()
+    assert not active.exists()
     unknown = root/"resources/tests/HMB_New_Regression.py"
     unknown.write_text("raise AssertionError('must not run automatically')", encoding="utf-8")
     try:

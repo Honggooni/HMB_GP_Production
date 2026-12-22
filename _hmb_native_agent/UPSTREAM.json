@@ -15,7 +15,7 @@
     },
     "griptape_nodes_library/__init__.py": {
       "original_sha256": "750a25b8106ee12c35a63452807738068f1a44e6df3d6532c271523efed936a4",
-      "local_sha256": "253ae4335b5fa6b0deb4dff4f77f07769b75c293540a6ad268106ed9d23a7cdf"
+      "local_sha256": "abac14f57d375c4cc48f937e6607a5ab39d37c871e7c40b8926e0e3d064ea51d"
     },
     "griptape_nodes_library/agents/__init__.py": {
       "original_sha256": "c2dfa0c85276214ca43c1d25366b7767bc884de3d97664ae188da543f64d063d",

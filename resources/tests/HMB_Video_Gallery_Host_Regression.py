@@ -159,6 +159,256 @@ def activity_projection(video, media, node):
     print("PASS transient saved Draft, two Final qualities, immutable Shot, Kling Only, BytePlus and private activity")
 
 
+async def offline_history(media, review, seed):
+    """Travel between machines without enrolling an unverified card in the PC's index."""
+    from _hmb_generator_rows import _merged_history
+
+    target = dict(channel_uuid=str(uuid4()), shot_uuid=str(uuid4()), number=1)
+    scope = media._gallery_scope(target)
+    node = SimpleNamespace(parameter_values={})
+    node.get_parameter_value = node.parameter_values.get
+    node.engine = SimpleNamespace(static_files_manager=SimpleNamespace(storage_driver=None))
+    base = dict(model="Seedance", path=str(seed), sha256=hashlib.sha256(seed.read_bytes()).hexdigest(),
+                private=False, scope=scope)
+    records = [dict(base, generation_id="job-" + uuid4().hex, **delta) for delta in
+               ({}, {"private": True}, {"scope": "a"*64}, {}, {})]
+    records[3].pop("scope")
+    records[4]["generation_id"] = "job-mybox-" + uuid4().hex
+    ids = [media._gallery_record_id(r) for r in records]
+    rejected, removed = uuid4().hex, uuid4().hex
+    media._gallery_index(scope, remove=[removed])
+    history = dict(version=1, scope=scope, ids=ids + [removed, rejected, "../bad", ids[0]], removed=[])
+    gallery = media.LocalVideoGallery()
+    gallery.stage_history(history)
+    gallery.bind(node, target)
+    gallery.restore(node)
+    assert not gallery.items and not gallery.records and not media._gallery_index(scope)["ids"]
+    dormant = json.loads(json.dumps(node.parameter_values[media.VIDEO_HISTORY]))
+    assert dormant["pending_ids"] == ids + [rejected] and not dormant["ids"] and dormant["removed"] == [removed]
+    gallery.bind(node, {})
+    assert not gallery.history().get("pending_ids")
+    gallery.stage_history(dict(version=1, scope="", ids=[uuid4().hex], removed=[]))
+    gallery.restore(node)
+    only = gallery.history()
+    gallery.bind(node, target)
+    assert gallery.history()["only"] == only and "pending_ids" not in gallery.history()
+    # Same scope, different process. Only a validated public card may now appear.
+    media._gallery_index(scope, remove=[rejected])
+    for key, row in zip(ids, records):
+        review._write(media._gallery_root() / (key + ".json"), row)
+    # The expanded view can recover a saved-only reference, but may never
+    # enroll a pending ID or a private/foreign/unscoped card into this index.
+    assert list(media._expanded_records(scope, dormant)) == ids[:1]
+    assert not media._expanded_records(scope, dict(dormant, scope="f"*64))
+    assert not media._expanded_records(scope, dict(dormant, removed=ids[:1]))
+    assert media._gallery_index(scope)["ids"] == []
+    restored = media.LocalVideoGallery()
+    restored.stage_history(dormant)
+    restored.bind(node, target)
+    restored.restore(node)
+    await asyncio.gather(*tuple(restored.tasks))
+    assert list(restored.records) == list(restored.items) == media._gallery_index(scope)["ids"] == ids[:1]
+    assert "pending_ids" not in restored.history() and rejected in restored.removed
+    previous = [uuid4().hex for _ in range(64)]
+    full = _merged_history(dict(dormant, ids=previous), restored.history())
+    assert full["ids"] == ids[:1] + previous[:-1] and not full.get("pending_ids")
+    assert _merged_history(dormant, restored.history())["pending_ids"] == ids[1:]
+    print("PASS scoped offline references, Only isolation, verified recovery, privacy, removals and capacity")
+
+
+async def indexed_restore(media, review, seed, kling):
+    """An older save, an independently completed row and a saturated gallery."""
+    def owner():
+        node = SimpleNamespace(parameter_values={}, engine=SimpleNamespace(
+            static_files_manager=SimpleNamespace(storage_driver=None)))
+        node.get_parameter_value = node.parameter_values.get
+        return node
+
+    def card(path, **extra):
+        row = dict(model="Seedance", generation_id="job-" + uuid4().hex, path=str(path),
+                   sha256=hashlib.sha256(path.read_bytes()).hexdigest(), private=False, **extra)
+        key = media._gallery_record_id(row)
+        review._write(media._gallery_root() / (key + ".json"), row)
+        return key
+
+    async def settle(gallery):
+        while gallery.tasks:
+            await asyncio.gather(*tuple(gallery.tasks))
+
+    node = owner()
+    target = dict(channel_uuid=str(uuid4()), shot_uuid=str(uuid4()), number=1)
+    scope = media._gallery_scope(target)
+    gallery = media.LocalVideoGallery()
+    with patch.object(media, "_gallery_media", return_value={"video_url": "/external/fixture.mp4"}):
+        legacy = card(kling, reported=True)  # Indexed before scope and saved_at existed.
+        media._gallery_index(scope, add=[legacy])
+        gallery.bind(node, target)
+        await settle(gallery)
+        stale = gallery.history()
+        fresh = card(seed, scope=scope, saved_at=200)
+        middle = card(seed, scope=scope, saved_at=100)
+        media._gallery_index(scope, add=[fresh, middle])
+        gallery.stage_history(stale)
+        gallery.restore(node)
+        await settle(gallery)
+        assert list(gallery.records) == [fresh, middle, legacy] and gallery.items[legacy]["reported"]
+        assert gallery.value()["latest_id"] == fresh
+        assert list(media._expanded_records(scope, stale)) == [fresh, middle, legacy]
+        # Replay neither dates a historical delivery today nor moves it ahead.
+        gallery.record(node, "Seedance", "job-" + uuid4().hex, kling,
+                       hashlib.sha256(kling.read_bytes()).hexdigest(), restored=True)
+        await settle(gallery)
+        replay = next(reversed(gallery.records))
+        assert gallery.items[replay]["saved_at"] == 0 and gallery.items[legacy]["reported"]
+        assert media._gallery_index(scope)["ids"] == [fresh, middle, legacy, replay]
+        media._gallery_index(scope, remove=[middle, replay])
+        gallery.stage_history({**stale, "ids": [legacy, replay, middle, fresh]})
+        gallery.restore(node)
+        assert list(gallery.records) == [fresh, legacy] and gallery.items[legacy]["reported"]
+        assert {middle, replay}.issubset(gallery.removed)
+        gallery.bind(node, {})
+        gallery.bind(node, target)
+        await settle(gallery)
+        assert list(gallery.records) == [fresh, legacy] and gallery.items[legacy]["reported"]
+
+        full = dict(target, shot_uuid=str(uuid4()), number=2)
+        scope = media._gallery_scope(full)
+        ids = [card(seed, scope=scope, saved_at=100, reported=i == 0) for i in range(64)]
+        media._gallery_index(scope, add=ids)
+        gallery.bind(node, full)
+        await settle(gallery)
+        assert list(gallery.records) == ids
+        stale = gallery.history()
+        worker, other = media.LocalVideoGallery(), owner()
+        worker.bind(other, full)
+        worker.record(other, "Seedance", "job-" + uuid4().hex, kling, hashlib.sha256(kling.read_bytes()).hexdigest())
+        await settle(worker)
+        latest = worker.latest_id
+        assert latest and media._gallery_index(scope)["ids"] == [latest, *ids[:-1]]
+        gallery.stage_history({**stale, "ids": ids[::-1]})
+        gallery.restore(node)
+        gallery.select_latest(node, latest)
+        await settle(gallery)
+        assert list(gallery.records) == list(gallery.items) == [latest, *ids[:-1]]
+        assert gallery.items[ids[0]]["reported"] and gallery.value()["latest_id"] == latest
+        assert gallery.items[latest]["video_url"] and gallery.history()["ids"] == [latest, *ids[:-1]]
+        assert not gallery.removed and node.parameter_values[media.VIDEO_HISTORY] == gallery.history()
+    print("PASS same-scope index, legacy selection, stale save, report and removal, new worker at 64 cards")
+
+
+async def row_open_preview(media, review, driver, clip):
+    """First row acknowledgement and later poster use the same verified local URL."""
+    from _hmb_project import local_original_preview_url
+    source = clip.with_name("switch 02.mov")
+    source.write_bytes(clip.read_bytes())
+    target = dict(channel_uuid=str(uuid4()), shot_uuid=str(uuid4()), number=2)
+    scope = media._gallery_scope(target)
+    record = dict(model="Seedance", generation_id="job-" + uuid4().hex, scope=scope, private=False,
+                  sha256=hashlib.sha256(source.read_bytes()).hexdigest(), path=str(source),
+                  stamp=media._gallery_stamp(source), saved_at=200)
+    key = media._gallery_record_id(record)
+    sidecar = media._gallery_root() / (key + ".json")
+    review._write(sidecar, record)
+    older = dict(record, saved_at=100, generation_id="job-" + uuid4().hex)
+    other = media._gallery_record_id(older)
+    review._write(media._gallery_root() / (other + ".json"), older)
+    media._gallery_index(scope, add=[key, other])
+    expected = local_original_preview_url(driver, source, source.stat())
+    assert expected
+    latest = {"version": 1, "scope": scope, "ids": [other, key]}
+    updates = []
+    node = SimpleNamespace(parameter_values={}, engine=SimpleNamespace(
+        static_files_manager=SimpleNamespace(storage_driver=driver)),
+        publish_update_to_parameter=lambda _name, state: updates.append(state))
+    node.get_parameter_value = node.parameter_values.get
+
+    def open_row(activity=None):
+        updates.clear()
+        gallery = media.LocalVideoGallery()
+        gallery.begin_row_open()
+        node._hmb_row_opening = True
+        gallery.stage_history(latest)
+        gallery.bind(node, target)
+        gallery.restore(node)
+        assert not updates
+        node._hmb_row_opening = False
+        gallery.set_activity(node, activity)
+        gallery.end_row_open(node)
+        assert len(updates) == 1 and gallery.tasks
+        return gallery
+
+    async def settle(gallery):
+        await asyncio.gather(*tuple(gallery.tasks))
+
+    with (patch.object(media.hashlib, "file_digest") as digest,
+          patch.object(media.subprocess, "run") as decode):
+        gallery = open_row()
+        first, second = updates[0]["items"]
+        digest.assert_not_called()
+        decode.assert_not_called()
+    await settle(gallery)
+    assert first["id"] == key and first["video_url"] == expected, "Blank first row preview"
+    assert not first["can_report"] and not first["thumbnail_url"] and not second["video_url"]
+    assert all(event["items"][0]["video_url"] == expected for event in updates)
+    assert gallery.items[key]["can_report"] and gallery.items[key]["thumbnail_url"]
+
+    # A browser may request a proxy before the original's poster is ready.
+    worker = asyncio.to_thread
+    async def delayed_poster(fn, row, storage, **options):
+        if fn is media._gallery_media and not options and row is gallery.records[key]:
+            await gallery._run(node, key, "prepare_playback", {}, None)
+            assert gallery.result["status"] == "ok"
+        return await worker(fn, row, storage, **options)
+
+    with patch.object(media.asyncio, "to_thread", delayed_poster):
+        gallery = open_row()
+        await settle(gallery)
+    assert record["sha256"] + ".mp4" in gallery.items[key]["video_url"] and gallery.items[key]["thumbnail_url"]
+    failed = {"phase": "failed", "model": "Seedance"}
+    gallery = open_row(failed)
+    assert updates[0]["activity"] == failed and not updates[0]["items"][0]["video_url"]
+    await settle(gallery)
+    assert gallery.activity == failed
+
+    # No original reads on the UI thread for an unstamped or changed card.
+    review._write(sidecar, {k: v for k, v in record.items() if k != "stamp"})
+    gallery = open_row()
+    assert not updates[0]["items"][0]["video_url"]
+    await settle(gallery)
+    assert gallery.items[key]["video_url"] == expected
+    gallery = open_row()
+    assert updates[0]["items"][0]["video_url"] == expected
+    source.write_bytes(b"replaced before the poster completed")
+    await settle(gallery)
+    assert gallery.items[key]["unavailable"] and not gallery.items[key]["video_url"]
+    with patch.object(media.hashlib, "file_digest") as digest:
+        gallery = open_row()
+        digest.assert_not_called()
+    assert not updates[0]["items"][0]["video_url"]
+    await settle(gallery)
+    assert gallery.items[key]["unavailable"]
+    source.unlink()
+    gallery = open_row()
+    assert not updates[0]["items"][0]["video_url"]
+    await settle(gallery)
+    assert gallery.items[key]["unavailable"]
+    media._gallery_index(scope, remove=[key])
+    gallery = open_row()
+    assert key not in gallery.items
+    await settle(gallery)
+    assert key not in gallery.items
+    with patch.object(Path, "lstat") as probe:
+        for path in ("//example.invalid/share/shot.mov", str(clip.with_suffix(".txt")), "relative.mov"):
+            assert not media._gallery_stamped_preview(dict(record, path=path), driver)
+        assert not media._gallery_stamped_preview(record, None)
+        if os.name == "nt":
+            import ctypes
+            with patch.object(ctypes.windll.kernel32, "GetDriveTypeW", return_value=4):
+                assert not media._gallery_stamped_preview(record, driver)
+        probe.assert_not_called()
+    print("PASS stamped first preview, delayed poster and proxy, failed activity, unverified, changed, missing, removed and UNC")
+
+
 async def shot_history(engine, schema, seed, kling):
     """Exercise the host lifecycle with a real publisher and disposable local media."""
     import HMBImageAssetLibrary as assets
@@ -166,6 +416,7 @@ async def shot_history(engine, schema, seed, kling):
     import _hmb_client_review_media as media
     import _hmb_connection_management as connections
     import _hmb_deletion_guard as guard
+    import _hmb_generator_rows as rows
     import _hmb_library_bootstrap as bootstrap
     import _hmb_review as review
     from griptape.artifacts import VideoUrlArtifact
@@ -177,6 +428,8 @@ async def shot_history(engine, schema, seed, kling):
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
     from HMB_Seedance_Execution_Mode_Host_Regression import CHANNEL, PUBLISHER, SHOTS, asend, select, send
 
+    await offline_history(media, review, seed)
+    await indexed_restore(media, review, seed, kling)
     opened = send(engine, EnsureWorkflowAndFlowRequest(flow_name="Shot gallery fixture"))
     workflow = engine.open_workflows.get(opened.workflow_id)
 
@@ -302,11 +555,108 @@ async def shot_history(engine, schema, seed, kling):
         for number in (5, 4, 3, 2, 1):
             await choose(node, number, [saved[number]])
 
-        # The protected Shot cannot be reset or deleted without confirmation.
-        for request_type in (ResetNodeToDefaultsRequest, DeleteNodeRequest):
-            result = await engine.ahandle_request(request_type(node_name=node.name, broadcast_result=False))
-            assert not result.succeeded() and "HMB_" in str(result.result_details)
-            assert workflow.objects.get(node.name) is node and [r["id"] for r in await cards(node)] == [first]
+        # Opening the shared player must not switch the form, mutate the
+        # active history, or admit a user-supplied channel/slot or Only row.
+        gallery = node._hmb_video_gallery
+        def expand(action="expand", **overrides):
+            set_value(node, media.VIDEO_GALLERY, {**dict(schema="hmb-seedance-gallery-action-v1",
+                action=action, runtime_id=gallery.runtime, channel=gallery.channel,
+                slot=gallery.slot, request_id=uuid4().hex), **overrides})
+
+        def children():
+            return {s["slot"]: s for s in node.get_parameter_value(media.VIDEO_GALLERY)["shots"]}
+
+        active_history = json.loads(json.dumps(node.get_parameter_value(media.VIDEO_HISTORY)))
+        with patch.object(media, "_expanded_records", side_effect=AssertionError("unexpected read")):
+            expand(channel="0"*64)
+            expand(slot=2)
+            assert not children() and not gallery.tasks
+        expand()
+        assert list(children()) == [2, 3, 4, 5] and all(not v["items"] for v in children().values())
+        await cards(node)
+        for number, child in children().items():
+            assert child["channel"] == gallery.channel and child["runtime_id"] != gallery.runtime
+            item, = child["items"]
+            assert item["id"] == saved[number] and item["video_url"] and item["can_report"]
+        assert len({s["runtime_id"] for s in children().values()}) == 4
+        assert node.get_parameter_value(media.VIDEO_HISTORY) == active_history
+        assert gallery.value()["latest_id"] == "" and list(gallery.records) == [first]
+        second_runtime = children()[2]["runtime_id"]
+        expand("remove", runtime_id=second_runtime, id=saved[3])
+        expand("remove", runtime_id=second_runtime, id=first)
+        assert not children()[2]["result"] and list(gallery.records) == [first]
+        expand("collapse")
+        expand("remove", runtime_id=second_runtime, id=saved[2])
+        assert not children()
+        inactive_origin = await choose(node, 2, [saved[2]])
+        newest = await add(node, "Seedance", seed)
+        assert gallery.value()["latest_id"] == newest and newest != saved[2]
+        assert gallery.items[newest]["video_url"] == gallery.items[saved[2]]["video_url"]
+        original = gallery.records[saved[2]]
+        gallery.record(node, "Seedance", original["generation_id"], seed, original["sha256"], restored=True)
+        assert gallery.value()["latest_id"] == newest
+        await choose(node, 1, [first])
+        expand()
+        await cards(node)
+        child = children()[2]
+        assert [v["id"] for v in child["items"]] == [newest, saved[2]]
+        # A running row can finish while another row is visible. Preserve
+        # card ownership and refresh that open slot without touching selection.
+        gallery.record(node, "Seedance 2.6", "job-" + uuid4().hex, seed,
+                       hashlib.sha256(seed.read_bytes()).hexdigest(), origin=inactive_origin)
+        await cards(node)
+        updated = children()[2]
+        late, *others = updated["items"]
+        assert late["video_url"] and late["model"] == "Seedance 2.6" and others == child["items"]
+        assert updated["runtime_id"] == child["runtime_id"] and not gallery.value()["latest_id"]
+        with (patch.object(media, "_gallery_reported", return_value=True),
+              patch.object(review, "gallery_report_preview", side_effect=AssertionError("reported twice")) as report):
+            expand("preview_report", runtime_id=child["runtime_id"], id=late["id"])
+            await asyncio.gather(*tuple(gallery._shots[child["runtime_id"]].tasks))
+            assert children()[2]["result"]["status"] == "ok" and children()[2]["items"][0]["reported"]
+            report.assert_not_called()
+        expand("remove", runtime_id=child["runtime_id"], id=late["id"])
+        expand("remove", runtime_id=child["runtime_id"], id=newest)
+        assert children()[2]["result"]["status"] == "ok" and seed.is_file()
+        assert [v["id"] for v in children()[2]["items"]] == [saved[2]]
+        assert node.get_parameter_value(media.VIDEO_HISTORY) == active_history
+        await choose(node, 2, [saved[2]])
+        assert not children()
+        await choose(node, 1, [first])
+        print("PASS Binding expands all 5 slots, owned actions, same-URL latest, inactive removal and collapse")
+
+        # Native Reset protects the connected node. Only the selected row's
+        # own command can rearm it without replacing the owner or history.
+        from copy import deepcopy
+        history = deepcopy(node.get_parameter_value(media.VIDEO_HISTORY))
+        selected = rows.active(node)
+        assert selected == rows.key(first_origin)
+        failure = {"status": "error", "detail": "offline gallery fixture"}
+        node._hmb_row_checks[selected] = failure.copy()
+        reset = await engine.ahandle_request(ResetNodeToDefaultsRequest(node_name=node.name, broadcast_result=False))
+        assert not reset.succeeded() and not reset.altered_workflow_state, str(reset)
+        assert guard.CODE in str(reset.result_details), str(reset)
+        assert rows.active(node) == selected and node._hmb_row_checks[selected] == failure
+        assert workflow.objects.get(node.name) is node and [r["id"] for r in await cards(node)] == [first]
+        assert node.get_parameter_value(media.VIDEO_HISTORY) == history
+        header = node.get_parameter_value(rows.HEADER)
+        command = dict(schema=rows.ACTION, version=1, action="reset", channel_uuid=CHANNEL,
+                       shot_uuid=SHOTS[0]["shot_uuid"], catalog_generation=catalog["generation"],
+                       expected_revision=header["execution_mode_revision"],
+                       expected_instance=header["execution_mode_instance"], request_id=uuid4().hex)
+        with patch.object(rows, "start", side_effect=AssertionError("Reset must not submit a render")) as submit:
+            set_value(node, rows.HEADER, command)
+            submit.assert_not_called()
+        receipt = node.get_parameter_value(rows.HEADER)["shot_manager"]
+        assert receipt["request_id"] == command["request_id"] and not receipt["error"], receipt
+        assert rows.active(node) == selected and selected not in node._hmb_row_checks
+        assert node._hmb_generation_preview_state["phase"] == "idle"
+        assert workflow.objects.get(node.name) is node and [r["id"] for r in await cards(node)] == [first]
+        assert node.get_parameter_value(media.VIDEO_HISTORY) == history
+        print("PASS connected native Reset blocked, selected row rearmed, gallery and binding retained")
+        result = await engine.ahandle_request(DeleteNodeRequest(node_name=node.name, broadcast_result=False))
+        assert not result.succeeded() and "HMB_" in str(result.result_details)
+        assert workflow.objects.get(node.name) is node and [r["id"] for r in await cards(node)] == [first]
         node._generation_run_active.set()
         try:
             busy = send(engine, guard.HMBCheckNodeDeletionRequest(node_names=[node.name], confirm_libraries=True))
@@ -371,8 +721,7 @@ async def shot_history(engine, schema, seed, kling):
             assert [row["id"] for row in await cards(new)] == [final, first]
         assert all(path.read_bytes() == original for path in (seed, *final_paths)) and kling.is_file()
 
-        # An independent detached Only node can be reset. Its replacement
-        # inherits ordinary cards without adopting private My Box output.
+        # Recovery keeps ordinary and private cards on their original owner.
         only = create("Gallery Only", detached=True)
         await choose(only, 0, [])
         owned = await add(only, "Kling", kling)
@@ -388,10 +737,15 @@ async def shot_history(engine, schema, seed, kling):
             assert [row["id"] for row in await cards(only)] == [private, owned]
         finally:
             only._generation_run_active.clear()
-        await asend(engine, ResetNodeToDefaultsRequest(node_name=name))
+        blocked = await engine.ahandle_request(ResetNodeToDefaultsRequest(node_name=name, broadcast_result=False))
+        assert not blocked.succeeded() and workflow.objects.get(name) is only
+        view = send(engine, connections.HMBGetNodeConnectionsRequest(node_name=name))
+        recovered = await asend(engine, connections.HMBManageNodeConnectionsRequest(
+            node_name=name, operation="recover", expected_state_token=view.state_token))
+        assert recovered.detached and recovered.refresh_confirmed
         reset = workflow.objects.get(name)
-        assert reset is not only and reset._hmb_seedance_execution_mode() == "only"
-        assert [row["id"] for row in await cards(reset)] == [owned]
+        assert reset is only and reset._hmb_seedance_execution_mode() == "only"
+        assert [row["id"] for row in await cards(reset)] == [private, owned]
         assert [row["id"] for row in await cards(new)] == [final, first]
         print("PASS Shot 01-05 history, two confirmed model changes, SDK reset/delete/rebind, "
               "Only/private and UUID isolation, removed and offline cards, delayed Draft -> 1080p -> 4K")
@@ -491,6 +845,13 @@ async def exercise(engine, folder):
             assert "Volcengine Advanced" not in rows
             advanced = next(r for r in rows["AI Broker"]["children"] if r["name"] == "Volcengine Advanced")
             assert "resume_generation_id" in {r["name"] for r in advanced["children"]}
+            route = "local_video_upload_service"
+            settings = rows["Generation Settings"]["children"]
+            assert route not in {r["name"] for r in advanced["children"]}
+            assert [r["name"] for r in settings][-2:] == ["output_format", route]
+            ui = settings[-1]["ui_options"]
+            assert ui["display_name"] == "Render Route" and not ui.get("hide")
+            assert list(ui["simple_dropdown"]) == ["Griptape Cloud", "Volcengine TOS", "BytePlus Use Token"]
             assert rows["video_url"]["ui_options"]["hide"] and node.get_parameter_by_name("video_url").hide
             assert rows["VIDEO_OUT"]["ui_options"]["display_name"] == "video_url"
             assert not rows["VIDEO_OUT"]["ui_options"]["hide_handles"]
@@ -519,6 +880,8 @@ async def exercise(engine, folder):
         # A saved video may be restored by two generator nodes at once.
         # They share derivatives, never the caller's source verification.
         driver = node.engine.static_files_manager.storage_driver
+        with patch.object(media, "_gallery_root", return_value=folder / "row-preview"):
+            await row_open_preview(media, review, driver, kling)
         record = {"path": str(seed), "sha256": hashes[0]}
         with (patch.object(media, "_gallery_root", return_value=folder / "cache-test"),
               patch.object(media.subprocess, "run", wraps=subprocess.run) as run):

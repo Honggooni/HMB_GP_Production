@@ -18,7 +18,7 @@ ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve(
 STANDARD = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH",
     Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"))
 sys.path[:0] = [str(ROOT), str(STANDARD)]
-START = {"width": 980, "height": 1260}
+START = {"width": 980, "height": 1260 + 40 + 4}
 
 
 async def exercise(engine):
@@ -81,7 +81,7 @@ async def exercise(engine):
         legacy = create(request("Saved at former default", previous))
         assert legacy.metadata["size"] == previous
         check_serialized_size(legacy, previous)
-        for version, width, height in [("0.7.78", 635, 1770), ("1.0.50", 661, 1576)]:
+        for version, width, height in [("0.7.78", 635, 1770), ("1.0.50", 661, 1576), ("pre-route", 980, 1260)]:
             size = {"width": width, "height": height}
             old = create(request("Saved with " + version, size))
             check_serialized_size(old, size)
@@ -96,7 +96,7 @@ async def exercise(engine):
         assert restored.metadata["position"] == initial["position"]
         assert restored.metadata["fixture"] == initial["fixture"]
         assert legacy.metadata["size"] == previous and new.metadata["size"] == START
-        print("PASS SDK new 980x1260, prior 750x1400, 635x1770, 661x1576, native resize, five serialized replays, expandable gallery")
+        print("PASS SDK new 980x1304, prior 980x1260, 750x1400, 635x1770, 661x1576, native resize, six serialized replays, expandable gallery")
 
 
 if __name__ == "__main__":

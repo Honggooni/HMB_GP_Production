@@ -136,6 +136,7 @@ function renderPreview(source, slot) {
 }
 
 const style = `
+  .hmb-analysis button:enabled:active{outline:2px solid #89d5ff;outline-offset:-3px}
   .react-flow__node:has(.hmb-analysis .ha-content[data-locked-shot="true"]) [data-parameter-name="HMB_ANALYSIS_FILE"]{filter:grayscale(1);pointer-events:none;interactivity:inert}
   .hmb-analysis [data-locked-shot="true"]{filter:grayscale(1)!important}
 .hmb-analysis :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
@@ -321,14 +322,19 @@ function analysisStatus(state) {
   return /[가-힣]/.test(detail) ? detail : "분석을 완료하지 못했습니다. 입력과 연결 상태를 확인하세요.";
 }
 
+// Until a shot arrives, two missing UUIDs must not make a null draft look current.
+function matchesDraft(draft, state) {
+  return draft != null && draft.shot_uuid === state.shot_uuid;
+}
+
 function render(state, view, locked, pending, notice) {
   const shots = list(state.shots).filter(shot => shot?.shot_uuid && Number.isInteger(shot.number) &&
     shot.number >= 1 && shot.number <= shotColors.length);
   const active = shots.find(shot => shot.shot_uuid === state.shot_uuid);
   const slot = dict(state.slot);
-  const deliveryDraft = view.deliveryDraft?.shot_uuid === state.shot_uuid ? view.deliveryDraft : null;
+  const deliveryDraft = matchesDraft(view.deliveryDraft, state) ? view.deliveryDraft : null;
   const source = dict(state.source);
-  const intervalDraft = view.intervalDraft?.shot_uuid === state.shot_uuid &&
+  const intervalDraft = matchesDraft(view.intervalDraft, state) &&
     view.intervalDraft.source_id === (slot.source_id || "") ? view.intervalDraft : null;
   const result = dict(slot.result);
   const observations = dict(result.observations);
@@ -399,10 +405,10 @@ function render(state, view, locked, pending, notice) {
     `<p><b>${escape(categoryLabels[key] || key)}</b> ${row.start != null ? `<small>${escape(row.start)}초${row.end != null ? `–${escape(row.end)}초` : ""}</small> ` : ""}
       ${escape(row.observation)}${row.interpretation ? ` <small>· 해석 ${escape(row.interpretation)}</small>` : ""}</p>`)).join("");
   const resultsOnly = deliveryDraft ? deliveryDraft.results_only : slot.results_only === true;
-  const resultText = view.resultTextDraft?.shot_uuid === state.shot_uuid
+  const resultText = matchesDraft(view.resultTextDraft, state)
     ? view.resultTextDraft.value : String(state.result_text ?? "");
   const field = view.promptField;
-  const fieldText = view.fieldDraft?.shot_uuid === state.shot_uuid && view.fieldDraft.field === field
+  const fieldText = matchesDraft(view.fieldDraft, state) && view.fieldDraft.field === field
     ? view.fieldDraft.value : String(dict(slot.fields)[field] ?? "");
   const fieldTabs = Object.entries(promptFields).map(([key, [label, title]]) =>
     `<button type="button" role="tab" aria-selected="${key === field}" data-field-tab="${key}" title="${title}"${disabled(locked || pending)}>${label}</button>`).join("");
@@ -524,11 +530,19 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     return container.__hmbAnalysisController;
   }
   const doc = container.ownerDocument;
-  let state = read(props);
+  const initial = read(props);
+  let lastPayload = props?.value ?? props?.parameterValue ?? props?.data;
+  // A host can mutate its slot in place. Keep command and draft ownership on
+  // our accepted JSON snapshot, reusing it when only the revision advances.
+  const paintShape = value => JSON.stringify({...value, revision: 0});
+  function snapshot(value, payload, shape, reusable) {
+    if (typeof payload === "string") return value; // read() already parsed a private copy.
+    return {...(reusable ?? JSON.parse(shape)), revision: value.revision};
+  }
+  let lastShape = paintShape(initial), lastDisabled = Boolean(props.disabled);
+  let state = snapshot(initial, lastPayload, lastShape);
   let latest = props;
-  let pending = "";
-  let pendingAction = "";
-  let pendingRouteOnly = false;
+  let pending = null;
   let displayPage = null;
   let timer;
   let deliveryTimer;
@@ -550,7 +564,8 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     if (disposed) return;
     // Canonical state continues to own all commands. A prepared page changes
     // only what is painted while its exact select request is in flight.
-    const shown = displayPage ? {...displayPage, shot_edit_locks: state.shot_edit_locks, shots: state.shots} : state;
+    const shown = displayPage ? {...displayPage, shot_edit_locks: state.shot_edit_locks, shots: state.shots}
+      : pending?.routeOnly && view.deliveryDraft ? {...state, status: "전달 설정 저장 중…", error: ""} : state;
     const scroll = frame.querySelector(".ha-content")?.scrollTop || 0;
     const fieldTabScroll = frame.querySelector(".ha-field-tabs")?.scrollLeft || 0;
     const currentEditor = frame.querySelector("[data-result-text],[data-field-text]");
@@ -572,13 +587,13 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
       frame.replaceChildren(template.content);
     }
     const content = frame.querySelector(".ha-content");
-    if (content) content.scrollTop = scroll;
+    if (content && scroll) content.scrollTop = scroll;
     const fieldTabs = frame.querySelector(".ha-field-tabs");
-    if (fieldTabs) fieldTabs.scrollLeft = fieldTabScroll;
+    if (fieldTabs && fieldTabScroll) fieldTabs.scrollLeft = fieldTabScroll;
     const editor = frame.querySelector("[data-result-text],[data-field-text]");
     if (editor && lastPaintScope !== scope) editor.style.height = resultHeights.get(scope) || "";
     if (resultSelection && lastPaintScope === scope &&
-        (view.resultTextDraft?.shot_uuid === state.shot_uuid || view.fieldDraft?.shot_uuid === state.shot_uuid)) {
+        (matchesDraft(view.resultTextDraft, state) || matchesDraft(view.fieldDraft, state))) {
       if (editor && !editor.disabled) {
         editor.focus({preventScroll: true});
         editor.setSelectionRange(resultSelection.start, resultSelection.end);
@@ -588,60 +603,13 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     lastMediaScope = mediaScope;
   }
 
-  function routeShape(value) {
-    return JSON.stringify({...value, revision: 0, ack: "", status: "", error: "",
-      slot: {...dict(value.slot), results_only: false, applied: false},
-      shots: list(value.shots).map(shot => ({...shot, applied: false}))});
-  }
-
-  function patchRouteOnly() {
-    const toggle = frame.querySelector("[data-results-only]");
-    if (toggle) {
-      toggle.checked = state.slot?.results_only === true;
-      toggle.disabled = Boolean(latest.disabled || renderLocked(state) || state.busy || pending || !state.shot_uuid);
-    }
-    const label = frame.querySelector(".ha-results-toggle-ui em");
-    if (label) label.textContent = toggle?.checked ? "ON" : "OFF";
-    const run = frame.querySelector("[data-action=analyze]");
-    if (run && run.dataset.routePrevDisabled !== undefined) {
-      run.disabled = run.dataset.routePrevDisabled === "true" ||
-        Boolean(latest.disabled || renderLocked(state) || state.busy || state.running);
-      delete run.dataset.routePrevDisabled;
-    }
-    const status = frame.querySelector(".ha-status");
-    if (status) {
-      status.textContent = analysisStatus(state);
-      status.title = state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "";
-      status.dataset.error = String(Boolean(state.error));
-    }
-    const tabs = new Map([...frame.querySelectorAll(".ha-tabs [data-shot]")].map(tab => [tab.dataset.shot, tab]));
-    for (const shot of list(state.shots)) {
-      const tab = tabs.get(shot.shot_uuid);
-      if (!tab) continue;
-      const suffix = shotStatus(state, shot);
-      const name = shot.name || `샷 ${shot.number}`;
-      const mark = tab.querySelector(".ha-check");
-      if (mark) mark.textContent = suffix;
-      tab.dataset.lockedShot = String(renderLocked(state, shot.shot_uuid));
-      tab.dataset.verifiedShot = String(Boolean(shot.applied && !shot.busy));
-      const number = tab.querySelector("[data-hmb-shot-check]");
-      if (number) {
-        number.dataset.hmbShotCheck = tab.dataset.verifiedShot;
-        number.title = shot.applied && !shot.busy ? "분석 완료" : "";
-      }
-      tab.title = `${name}${suffix}`;
-    }
-  }
-
   function command(action, fields = {}) {
     if (disposed || pending || latest.disabled || typeof latest.onChange !== "function") return;
     if (renderLocked(state) && !["select_shot", "refresh", "cancel"].includes(action)) return;
     const id = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
     const fail = () => {
-      if (pending !== id) return;
-      pending = "";
-      pendingAction = "";
-      pendingRouteOnly = false;
+      if (pending?.id !== id) return;
+      pending = null;
       displayPage = null;
       view.kind = state.slot?.kind || "image";
       clearTimeout(timer);
@@ -650,8 +618,10 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
       queuedNavigation = null;
       paint();
     };
-    pending = id;
-    pendingAction = action;
+    const routeOnly = action === "delivery" && typeof fields.results_only === "boolean" && fields.result_text === undefined &&
+      JSON.stringify(fields.categories) === JSON.stringify(list(state.slot?.categories)) &&
+      fields.results_only !== (state.slot?.results_only === true);
+    pending = {id, action, routeOnly, channel_uuid: state.channel_uuid, shot_uuid: state.shot_uuid};
     if(action === "select_shot" && state.shots?.some(row=>row.shot_uuid===fields.shot_uuid)){
       const page = state.display_pages?.[fields.shot_uuid];
       if(page && typeof page === "object"){
@@ -661,23 +631,10 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
         view.intervalDraft = null; view.selectedInterval = 0; view.videoRangesEnabled = false;
       }
     }
-    pendingRouteOnly = action === "delivery" && typeof fields.results_only === "boolean" && fields.result_text === undefined &&
-      JSON.stringify(fields.categories) === JSON.stringify(list(state.slot?.categories)) &&
-      fields.results_only !== (state.slot?.results_only === true);
     notice = "";
-    if (pendingRouteOnly) {
-      const toggle = frame.querySelector("[data-results-only]");
-      if (toggle) toggle.disabled = true;
-      const label = frame.querySelector(".ha-results-toggle-ui em");
-      if (label) label.textContent = fields.results_only ? "ON" : "OFF";
-      const run = frame.querySelector("[data-action=analyze]");
-      if (run) {
-        run.dataset.routePrevDisabled = String(run.disabled);
-        run.disabled = true;
-      }
-      const status = frame.querySelector(".ha-status");
-      if (status) status.textContent = "전달 설정 저장 중…";
-    } else paint();
+    // A revision can repaint the whole form before the ACK. Reconcile the
+    // same keyed controls at both ends, including editors and Shot tabs.
+    paint();
     timer = setTimeout(fail, 12000);
     try {
       Promise.resolve(latest.onChange({__hmb_analysis_command: {id, action,
@@ -713,7 +670,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
 
   function currentIntervals(spec = intervalSpec(state.slot?.kind, dict(state.source))) {
     if (!spec) return [];
-    const draft = view.intervalDraft?.shot_uuid === state.shot_uuid &&
+    const draft = matchesDraft(view.intervalDraft, state) &&
       view.intervalDraft.source_id === (state.slot?.source_id || "") ? view.intervalDraft : null;
     return normalizeIntervals(draft ? draft.ranges : spec.kind === "video" ? state.slot?.frame_ranges : state.slot?.time_ranges, spec);
   }
@@ -856,7 +813,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     clearTimeout(deliveryTimer);
     const route = destinations();
     const fields = {categories: selectedCategories(), ...route};
-    const textChanged = view.resultTextDraft?.shot_uuid === state.shot_uuid &&
+    const textChanged = matchesDraft(view.resultTextDraft, state) &&
       view.resultTextDraft.value !== String(state.result_text ?? "");
     if (includeText || textChanged) {
       fields.result_text = frame.querySelector("[data-result-text]")?.value ?? "";
@@ -868,7 +825,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
 
   function dirtyPromptField() {
     const draft = view.fieldDraft;
-    return state.role === "before" && draft?.shot_uuid === state.shot_uuid &&
+    return state.role === "before" && matchesDraft(draft, state) &&
       draft.value !== String(dict(state.slot?.fields)[draft.field] ?? "") ? draft : null;
   }
 
@@ -894,7 +851,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     else if (dirtyPromptField()) {
       queuedNavigation = next;
       savePromptField();
-    } else if (view.resultTextDraft?.shot_uuid === state.shot_uuid &&
+    } else if (matchesDraft(view.resultTextDraft, state) &&
         view.resultTextDraft.value !== String(state.result_text ?? "")) {
       queuedNavigation = next;
       deliver(true);
@@ -961,7 +918,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
 
   function input(event) {
     if (event.target.matches("[data-result-text]")) {
-      const prior = view.resultTextDraft?.shot_uuid === state.shot_uuid ? view.resultTextDraft : null;
+      const prior = matchesDraft(view.resultTextDraft, state) ? view.resultTextDraft : null;
       view.resultTextDraft = {shot_uuid: state.shot_uuid, value: event.target.value,
         categories: prior ? prior.categories : selectedCategories()};
     } else if (event.target.matches("[data-field-text]")) {
@@ -977,7 +934,9 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
   }
 
   function nativeHeader(event) {
-    view.nativeHeader = event.detail?.active === true;
+    const active = event.detail?.active === true;
+    if (disposed || event.target !== root || view.nativeHeader === active) return;
+    view.nativeHeader = active;
     if (view.nativeHeader) root.setAttribute("data-hmb-native-header", "active");
     else root.removeAttribute("data-hmb-native-header");
   }
@@ -999,23 +958,41 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     update(next = {}) {
       if (disposed) return;
       const previous = state;
+      const payload = next.value ?? next.parameterValue ?? next.data;
+      // An identical serialized host echo can still carry new callbacks.
+      // Do not skip acknowledgements, lock changes or mutable objects.
+      if (!pending && typeof payload === "string" && payload === lastPayload &&
+          Boolean(next.disabled) === lastDisabled) {
+        latest = next;
+        return;
+      }
       const incoming = read(next);
       if (incoming.__hmb_analysis_command || (pending && !Number.isSafeInteger(incoming.revision))) return;
       if (Number.isSafeInteger(incoming.revision) && incoming.revision < previous.revision) return;
+      const shape = paintShape(incoming);
+      const disabledChanged = Boolean(next.disabled) !== lastDisabled;
+      // A new revision is needed for the next command, but is never displayed.
+      const revisionOnly = !pending && !notice && !displayPage && !disabledChanged && shape === lastShape &&
+        Number.isSafeInteger(previous.revision) && Number.isSafeInteger(incoming.revision) && incoming.revision > previous.revision;
+      const changed = disabledChanged || shape !== lastShape || incoming.revision !== previous.revision;
+      state = snapshot(incoming, payload, shape, shape === lastShape ? previous : null);
+      lastPayload = payload;
+      lastShape = shape;
+      lastDisabled = Boolean(next.disabled);
       latest = next;
-      const inPlaceRoute = pendingRouteOnly && incoming.ack === pending &&
-        routeShape(incoming) === routeShape(previous);
-      state = incoming;
       if(displayPage && (state.channel_uuid !== previous.channel_uuid || state.role !== previous.role ||
           !list(state.shots).some(row=>row.shot_uuid===displayPage.shot_uuid))) displayPage=null;
-      if (state.ack && state.ack === pending) {
+      const contextChanged = state.channel_uuid !== previous.channel_uuid || state.shot_uuid !== previous.shot_uuid ||
+        state.role !== previous.role || state.slot?.kind !== previous.slot?.kind;
+      const sourceChanged = contextChanged || state.slot?.source_id !== previous.slot?.source_id;
+      if (sourceChanged) queuedNavigation = null;
+      if (pending && state.ack === pending.id && (pending.action !== "delivery" ||
+          (state.channel_uuid === pending.channel_uuid && state.shot_uuid === pending.shot_uuid))) {
         displayPage = null;
-        pending = "";
+        const completedAction = pending.action;
+        pending = null;
         clearTimeout(timer);
-        const completedAction = pendingAction;
         if (!state.error && completedAction === "analyze") view.intervalDraft = null;
-        pendingAction = "";
-        pendingRouteOnly = false;
         view.deliveryDraft = null;
         if (state.error) {
           queuedNavigation = null;
@@ -1024,23 +1001,22 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
           if (completedAction === "set_field") view.fieldDraft = null;
           if (queuedNavigation) {
             const next = queuedNavigation;
-            queuedNavigation = null;
-            queueMicrotask(() => { if (!disposed && !pending) finishNavigation(next); });
+            // A host update in this turn can still replace the Shot or source.
+            queueMicrotask(() => {
+              if (queuedNavigation !== next) return;
+              queuedNavigation = null;
+              if (!disposed && !pending) finishNavigation(next);
+            });
           } else if (completedAction === "delivery" && dirtyPromptField()) {
             queueMicrotask(() => { if (!disposed && !pending) savePromptField(); });
           }
         }
       }
-      if (state.channel_uuid !== previous.channel_uuid || state.shot_uuid !== previous.shot_uuid ||
-          state.role !== previous.role || state.slot?.kind !== previous.slot?.kind) {
-        view.kind = state.slot?.kind || "image";
-        view.deliveryDraft = null;
-        view.resultTextDraft = null;
-        view.fieldDraft = null;
-        view.intervalDraft = null;
-        view.selectedInterval = 0;
-        view.videoRangesEnabled = false;
-      } else if (state.slot?.source_id !== previous.slot?.source_id) {
+      if (sourceChanged) {
+        // Late blur and pointer events belong to the previous source.
+        clearTimeout(deliveryTimer);
+        rangeDragCleanup?.();
+        if (contextChanged) view.kind = state.slot?.kind || "image";
         view.deliveryDraft = null;
         view.resultTextDraft = null;
         view.fieldDraft = null;
@@ -1048,17 +1024,15 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
         view.selectedInterval = 0;
         view.videoRangesEnabled = false;
       }
-      if (JSON.stringify(state) !== JSON.stringify(previous) || Boolean(next.disabled) !== Boolean(props.disabled)) {
+      if (changed && !revisionOnly) {
         notice = "";
         const modelOption = frame.querySelector('[data-model] option[value=""]');
-        if (modelOption && Boolean(next.disabled) === Boolean(props.disabled) &&
+        if (modelOption && !disabledChanged &&
             state.default_model !== previous.default_model &&
             JSON.stringify({...state, default_model: previous.default_model}) === JSON.stringify(previous)) {
           modelOption.textContent = state.default_model || "None";
-        } else if (inPlaceRoute) patchRouteOnly();
-        else paint();
+        } else paint();
       }
-      props = next;
     },
     cleanup() {
       if (disposed) return;
@@ -1441,5 +1415,14 @@ export function mountHmbPanel(container, options) {
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
 export default function HMBAnalysisAgentWidget(container, props) {
+  // Stock owns the fixed height of its hidden ruler and footer handles.
+  // Only the live row should start a preview or claim the header portals.
+  const copy = container?.matches?.(".widget-container") && !container.closest?.("[data-stack-row]")
+    && container.closest?.('[data-parameter-name="HMB_ANALYSIS_UI_STATE"]')
+      ?.closest?.(".react-flow__node .absolute.pointer-events-none");
+  if (copy && ((copy.matches(".left-0.right-0") && copy.style.visibility === "hidden")
+      || copy.matches('.opacity-0[data-handle-param="HMB_ANALYSIS_UI_STATE"]'))) {
+    return { update() {}, cleanup() {} };
+  }
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }

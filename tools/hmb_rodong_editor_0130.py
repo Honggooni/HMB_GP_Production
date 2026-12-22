@@ -402,6 +402,8 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
     for suffix, placeholder in (
         ("launcher", "__HMB_RODONG_MART_ARTWORK__"),
         ("launcher-extra", "__HMB_RODONG_MART_EXTRA_ARTWORK__"),
+        ("miners", "__HMB_RODONG_MART_MINERS_ARTWORK__"),
+        ("dinoster", "__HMB_RODONG_MART_DINOSTER_ARTWORK__"),
         ("header", "__HMB_RODONG_MART_HEADER_ARTWORK__"),
     ):
         artwork = (EDITOR / f"hmb-rodong-mart-{suffix}.webp").read_bytes()
@@ -472,7 +474,7 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
                           "function ijn({onClose:e,onRodong:hmbOnRodong}={})")
     source = patch(
         source, '(0,Z.jsx)(`div`,{className:`mb-4`,children:(0,Z.jsx)(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`})})',
-        'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`}),'
+        'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,tabIndex:-1,ref:hmbOnRodong?hmbFocusWorkflowTitle:void 0,children:`Workflows`}),'
         'hmbOnRodong?Z.jsx(J,{variant:`outline`,onClick:hmbOnRodong,children:`HMB 로동마트`}):null]})',
     )
     return patch(
@@ -613,11 +615,11 @@ function hmb132Request(type, payload, options, workflowId = null) {
           "hmbArtworkRef=hmb130HeaderArtwork(e,hmbLibrary),hmbHeaderSlots=hmbUse130IntegratedHeader("
           "hmbHeaderHost,e,t,hmbLibrary,v,hmbArtworkRef);let C=pn()")
     patch("let e=T.nodeHeaderItems||[`lock`,`run`,`startFlow`];return Eze.filter",
-          "let e=hmb130HeaderItems(t,hmbHeaderSlots?hmbLibrary:null,T.nodeHeaderItems);return Eze.filter")
+          "let e=hmb130HeaderItems(t,hmbHeaderSlots||t===`HMBImageLoader`?hmbLibrary:null,T.nodeHeaderItems);return Eze.filter")
     patch("},[T.nodeHeaderItems,G]),_e=", "},[T.nodeHeaderItems,G,t,hmbLibrary,hmbHeaderSlots]),_e=")
     patch("onClick:e=>{e.preventDefault(),e.stopPropagation(),m()},style:U,type:`button`,children:(0,Z.jsx)(_T",
           "onClick:event=>{event.preventDefault(),event.stopPropagation(),hmbLibrary===`HMB_GP_Production`?"
-          "hmb130RefreshConnections(hmbHeaderNodeName,m):m()},style:U,type:`button`,children:(0,Z.jsx)(_T")
+          "hmb130RefreshConnections(hmbHeaderNodeName):m()},style:U,type:`button`,children:(0,Z.jsx)(_T")
     patch("[_,te,ne,l,s,c,u,d,f,m,h,ee,U,W,me,de,fe,pe,he,_e])",
           "[_,te,ne,l,s,c,u,d,f,m,h,ee,U,W,me,de,fe,pe,he,_e,hmbLibrary,hmbHeaderNodeName])")
     patch("be=Oze(t,!!ye.backgroundColor,F);return(0,Z.jsxs)(`div`,",
@@ -653,7 +655,7 @@ function hmb132Request(type, payload, options, workflowId = null) {
     patch("_?(0,Z.jsx)(uIn,{onClose:v}):null", "_&&!hmbMart.visible?(0,Z.jsx)(uIn,{onClose:v,onRodong:!n?hmbMart.reopen:void 0}):null")
     patch("function uIn({onClose:e}={})", "function uIn({onClose:e,onRodong:hmbOnRodong}={})")
     patch('(0,Z.jsx)(`div`,{className:`mb-4`,children:(0,Z.jsx)(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`})})',
-          'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`}),'
+          'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,tabIndex:-1,ref:hmbOnRodong?hmbFocusWorkflowTitle:void 0,children:`Workflows`}),'
           'hmbOnRodong?Z.jsx(`button`,{type:`button`,className:`rounded border px-3 py-1`,onClick:hmbOnRodong,children:`HMB 로동마트`}):null]})')
     patch("children:[(0,Z.jsx)(SYt,{isLoading:Yt||!n,workflowReady:n,",
           "children:[Z.jsx(hmbMartCanvas,{ready:n&&!Yt,empty:!x.length,"
@@ -673,6 +675,8 @@ function hmbUseViewportMotion(marker) {
         let startZoom = null;
         let zoomHandled = false;
         let releaseHint = null;
+        let startedAt = 0;
+        let lastMoveWasFit = false;
         function end() {
             root?.removeAttribute(marker);
             releaseHint?.();
@@ -686,10 +690,13 @@ function hmbUseViewportMotion(marker) {
             onMoveStart(_event, viewport) {
                 end();
                 root = ref.current;
+                startedAt = Number.isFinite(_event?.timeStamp) ? _event.timeStamp : 0;
+                lastMoveWasFit = !_event;
                 root?.setAttribute(marker, "");
                 startZoom = Number.isFinite(viewport?.zoom) ? viewport.zoom : null;
             },
             onMove(_event, viewport) {
+                if (root) lastMoveWasFit = !_event;
                 if (!root || root !== ref.current || zoomHandled || !Number.isFinite(viewport?.zoom)) return;
                 if (startZoom === null) startZoom = viewport.zoom;
                 if (Math.abs(viewport.zoom - startZoom) < 0.00001) return;
@@ -714,6 +721,10 @@ function hmbUseViewportMotion(marker) {
                 };
             },
             onMoveEnd(event, viewport) {
+                // XYFlow may deliver a previous wheel/fit completion after a new
+                // gesture. A fit that actually moved last owns the final zoom.
+                if (root && viewport && ((!event && !lastMoveWasFit) ||
+                        (Number.isFinite(event?.timeStamp) && event.timeStamp > 0 && event.timeStamp < startedAt))) return;
                 if (Number.isFinite(viewport?.zoom)) {
                     const canvas = ref.current?.querySelector(".react-flow__viewport");
                     if (canvas) {
@@ -723,9 +734,7 @@ function hmbUseViewportMotion(marker) {
                     }
                 }
 
-                // A delayed completion from a layout fit has no input event.
-                // It can arrive while a newer pointer gesture is still active.
-                if (event || !viewport) end();
+                end();
             },
         };
     }, [marker]);
@@ -811,29 +820,204 @@ def integrate_hmb_alignment_guides(source: str, *, editor_1350: bool) -> str:
     source = replace_once(source, component + "if(typeof n", component + "if(!e.hmbKeep&&typeof n")
     # Leave stock guide visibility, DPR, coordinates and pointer handling intact.
     # No line to draw means no backing bitmap, even if the viewport moves.
-    draw = "t=e?.getContext(`2d`);if(!t||!e)return;let c=window.devicePixelRatio;e.width=i*c,e.height=a*c"
-    return replace_once(
+    context = "t=e?.getContext(`2d`);if(!t||!e)return;let c=window.devicePixelRatio;"
+    draw = context + "e.width=i*c,e.height=a*c"
+    source = replace_once(
         source, "let e=s.current," + draw,
         'let e=s.current;if(typeof n!=="number"&&typeof r!=="number"){'
         'if(e&&(e.width||e.height))e.width=e.height=0;return}let ' + draw,
     )
+    if not editor_1350:
+        return source
+    # Carry the HMB flag through both React memo caches and the drawing
+    # effect, including transitions with unchanged guide coordinates.
+    source = replace_once(source,
+        "t[0]!==n||t[1]!==r?(i=(0,Z.jsx)(qbe,{horizontal:n,vertical:r})",
+        "t[0]!==n||t[1]!==r||t[2]?.props?.hmbKeep!==e.hmbKeep?"
+        "(i=(0,Z.jsx)(qbe,{horizontal:n,vertical:r,hmbKeep:e.hmbKeep})")
+    source = replace_once(source,
+        "function qbe(e){let t=(0,X.c)(8),",
+        "function qbe(e){const hmbKeep=e.hmbKeep;let t=(0,X.c)(8),")
+    source = replace_once(source,
+        "t[4]!==i?(c=()=>{let e=s.current;if(typeof n",
+        "t[4]!==i||t[6]?.[5]!==hmbKeep?(c=()=>{let e=s.current;if(typeof n")
+    source = replace_once(source, "l=[i,a,o,n,r],t[0]=a", "l=[i,a,o,n,r,hmbKeep],t[0]=a")
+    # Canvas dimensions truncate fractional CSS pixels times DPR. A write
+    # resets the context even for an identical size. Reset the transform
+    # and default stroke explicitly on reuse (an invalid CSS colour is ignored).
+    return replace_once(source,
+        draw + ",t.scale(c,c),t.clearRect(0,0,i,a)",
+        context + "if(hmbKeep){"
+        "const w=Math.trunc(i*c),h=Math.trunc(a*c);"
+        "if(e.width!==w)e.width=w;if(e.height!==h)e.height=h;"
+        't.setTransform(c,0,0,c,0,0);t.strokeStyle="#000"'
+        "}else{e.width=i*c,e.height=a*c,t.scale(c,c)}t.clearRect(0,0,i,a)")
+
+
+def integrate_header_first_paint(components: str) -> str:
+    """Join the widget header before paint on Desktop 0.33 and 0.34."""
+    components = replace_once(components, "  doc.head.append(face, style);", """  doc.head.append(face, style);
+  // Decode the embedded face before widgets start measuring labels.
+  doc.fonts?.load?.('14px "HMB Hangul UI"')?.catch(() => {});""")
+    components = replace_once(components, "  const [slots, setSlots] = Y.useState(null);", """  // Widget mount and retire events occur outside React. The external store
+  // commits a changed portal synchronously without forcing unrelated updates.
+  const [store] = Y.useState(() => {
+    let snapshot = null, listener;
+    return {
+      read: () => snapshot,
+      subscribe(callback) { listener = callback; return () => { listener = undefined; }; },
+      set(value) { if (snapshot !== value) { snapshot = value; listener?.(); } },
+    };
+  });
+  const slots = Y.useSyncExternalStore(store.subscribe, store.read);
+  const [primed, primeHeader] = Y.useState(false);""")
+    # On first mount React may not have subscribed to the store yet. Flush
+    # once in layout even when a sibling populates the slots in a passive
+    # effect. The stock-only loader and other libraries need no extra commit.
+    components = replace_once(components, """    discover();
+    return () => {
+      owner.cancel?.();""", """    discover();
+    if (!primed && nodeType !== "HMBImageLoader") primeHeader(true);
+    return () => {
+      owner.cancel?.();""")
+    components = replace_once(components, """    let active, frame = null, retired = null;
+    const discover = () => {
+      frame = null;""", """    let active, queued = false, disposed = false, retired = null;
+    const discover = () => {
+      queued = false;
+      if (disposed) return;""")
+    # compactHost() and its dedicated row change height on shot switches.
+    # Ignore only this known set of heights on the live pair. Retain every
+    # other inline property, priority and unexpected height in the key.
+    components = replace_once(components,
+        "    let active, queued = false, disposed = false, retired = null;",
+        """    let active, queued = false, disposed = false, retired = null;
+    let lastShotStyle;
+    const shotStyles = nodeType === "HMBSeedanceGeneration" ? new Map() : null;
+    const shotStyleKey = (element, widget) => {
+      const style = element.style;
+      return JSON.stringify([...style].map(name => {
+        const size = widget ? ["height","min-height","max-height","flex-basis"].includes(name)
+                            : name === "--hmb-generator-head-height";
+        const value = style.getPropertyValue(name);
+        const rowHeight = size && /^(64|106|148|190|232|274)px$/.test(value);
+        return [name, rowHeight ? "" : value, style.getPropertyPriority(name)];
+      }));
+    };""")
+    components = replace_once(components, "      if (candidate === active ||", """      if (shotStyles) {
+        shotStyles.clear();
+        const row = candidate?.container.closest("[data-hmb-generator-head]");
+        if (row && node.contains(row)) {
+          shotStyles.set(candidate.container, shotStyleKey(candidate.container, true));
+          shotStyles.set(row, shotStyleKey(row, false));
+        }
+      }
+      if (candidate === active ||""")
+    components = replace_once(components, '      if (change.target === node && change.attributeName === "style") {',
+        """      if (change.attributeName === "style" && active && shotStyles?.has(change.target)) {
+        // A batch exposes the final style even for its first mutation.
+        if (lastShotStyle === change.target) return false;
+        lastShotStyle = change.target;
+        return shotStyles.get(change.target) !== shotStyleKey(change.target, change.target === active.container);
+      }
+      if (change.target === node && change.attributeName === "style") {""")
+    components = replace_once(components, "      if (changes.some(needsHeader)) schedule();",
+        "      lastShotStyle = undefined;\n      if (changes.some(needsHeader)) schedule();")
+    components = replace_once(components,
+        'attributeFilter:["hidden", "style", "class", "data-hmb-color-lut-widget"',
+        'attributeFilter:["hidden", "style", "class", "data-hmb-generator-head", "data-hmb-color-lut-widget"')
+    components = replace_once(components, "      setSlots(candidate);", "      store.set(candidate);")
+    components = replace_once(components,
+        "    const schedule = () => { if (frame === null) frame = view.requestAnimationFrame(discover); };",
+        """    // One discovery per commit, after sibling widgets have mounted.
+    // Waiting for the next frame would paint both titles and shift the rows.
+    const schedule = () => {
+      if (!queued && !disposed) {
+        queued = true;
+        view.queueMicrotask(discover);
+      }
+    };""")
+    components = replace_once(components, "retired = active.container; active = null; setSlots(null); schedule();",
+                              "retired = active.container; active = undefined; schedule();")
+    components = replace_once(components, """      if (frame !== null) view.cancelAnimationFrame(frame);
+      doc.removeEventListener("hmb-color-lut-header-ready", ready);""",
+                              """      disposed = true;
+      doc.removeEventListener("hmb-color-lut-header-ready", ready);""")
+    components = replace_once(components, "[host, nodeName, nodeType, library, collapsed]);",
+                              "[host, nodeName, nodeType, library, collapsed, store]);")
+    # Generic parameter rows animate geometry and opacity for 300ms, clipping
+    # restored content while it is already at its final size. Keep colour feedback.
+    return replace_once(components, '      "{min-height:1200px!important}";',
+        '''      "{min-height:1200px!important}" +
+      rule + " [data-parameter-name].transition-all" +
+      "{transition-property:color,background-color,border-color,box-shadow!important}";''')
+
+
+def integrate_basket_reentry_0135(basket: str) -> str:
+    """Keep pending-dialog reentry and let the canvas own launcher visibility."""
+    # The in-flight operation already painted the dialog. Let its own
+    # response finish that view without starting a second request.
+    basket = replace_once(basket,
+        "      if (!context.ready || dialog.open || imagePicker || pending || destroyed) return false;",
+        """      if (!context.ready || dialog.open || imagePicker || destroyed) return false;
+      if (pending) {
+        if (prepare) return false;
+        entry.hidden = true;
+        dialog.showModal();
+        return true;
+      }""")
+    # A closed dialog can still own focus while its close event runs.
+    # Leave an already restored Only picker trigger alone.
+    return replace_once(basket,
+        "      if (!destroyed && !entry.hidden) launcher.focus();",
+        """      if (!destroyed && !entry.hidden &&
+          (context.empty || doc.activeElement === doc.body || dialog.contains(doc.activeElement))) {
+        launcher.focus({preventScroll:true});
+      }""")
+
+
+def integrate_file_dialog_history_0135(source: str) -> str:
+    # run_workspace() removes its hmb-qa-<8 chars> directory on exit. The
+    # stock browser remembers navigation before ListDirectory even responds.
+    # Filter the history only, leaving explicit navigation and errors intact.
+    return replace_once(source,
+        "function tin(){return Ot.getJson(jh.fileSystemModalLastDirectory,kn,null)}"
+        "function nin(e){Ot.setJson(jh.fileSystemModalLastDirectory,e)}", r"""
+function hmbTemporaryQaDirectory(path) {
+    return typeof path === "string" && /(?:^|[\\/])(?:temp|tmp)[\\/]+hmb-qa-[a-z0-9_]{8}(?:[\\/]|$)/i.test(path);
+}
+function tin() {
+    const path = Ot.getJson(jh.fileSystemModalLastDirectory,kn,null);
+    return hmbTemporaryQaDirectory(path) ? null : path;
+}
+function nin(path) {
+    if (!hmbTemporaryQaDirectory(path)) Ot.setJson(jh.fileSystemModalLastDirectory,path);
+}
+""")
 
 
 def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False) -> str:
     """Port the HMB surfaces to the separately verified Desktop 0.32 editor."""
     components = integrate_hmb_resize_outline(components)
+    if editor_1350:
+        # Desktop 0.33 and 0.34 share this editor. Keep older profiles byte-identical.
+        source = integrate_file_dialog_history_0135(source)
+        basket = integrate_basket_reentry_0135(basket)
+        components = integrate_header_first_paint(components)
+        components = replace_once(components, "HMBColorLUTLibrary:[1220,1160]", "HMBColorLUTLibrary:[1240,960]")
     # Reuse zoom rasters once several dashboards share the overview. A
     # single node or pair gains little. Count node siblings only, even
     # if the viewport also has edge, background or selection layers.
     # The React Flow node already has a transform, so its contents retain
     # their positioning and clipping. Release the hint for full-size text.
+    image_layer = ",[data-hmb-size-floor=HMBImageAssetLibrary]" if editor_1350 else ""
     components = replace_once(components,
         'style.textContent = rule + "{min-width:var(--hmb-floor-w)!important}" +',
         'style.textContent = ".react-flow__viewport:not([data-hmb-detail]) '
         ':is(:nth-last-child(n+3 of .react-flow__node),'
         ':nth-last-child(3 of .react-flow__node)~.react-flow__node).react-flow__node:is('
         '[data-hmb-size-floor=HMBVideoPickerLibrary],[data-hmb-size-floor=HMBPromptLibrary],'
-        '[data-hmb-size-floor=HMBSoundLibrary]){will-change:transform}" +\n'
+        '[data-hmb-size-floor=HMBSoundLibrary]' + image_layer + '){will-change:transform}" +\n'
         '      rule + "{min-width:var(--hmb-floor-w)!important}" +')
     def patch(old: str, new: str) -> None:
         nonlocal source
@@ -866,6 +1050,15 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "measured:{width:300,height:48}}:e)))};if(!hmbSet.getByType(`remove`).length)return hmbApply(hmbSet);"
           "hmb130GuardRemovals(hmbSet.toArray(),r.current,changes=>hmbApply(new hmbSet.constructor(changes)))},t[2]=h,t[3]=m,t[4]=_")
     source = integrate_header_0133(source, replace_once, editor_1350=editor_1350)
+    if editor_1350:
+        # XYFlow computes aspect ratio from the actual size at drag start.
+        # Apply the same geometry to the media outline and the final commit.
+        source = replace_once(source, "hmbResize=hmb130BeginResize(e.sourceEvent.currentTarget,g,m,S,hmbBounds);",
+            "hmbResize=hmb130BeginResize(e.sourceEvent.currentTarget,g,m,S,hmbBounds);"
+            "if(hmbResize&&g.data?.node_type==='HMBColorLUTLibrary'&&m.width>0&&m.height>0)"
+            "hmbResize.keepAspectRatio=true;")
+        source = replace_once(source, "hmbResize?.bounds??o.boundaries,o.keepAspectRatio,T,b,x)",
+            "hmbResize?.bounds??o.boundaries,hmbResize?.keepAspectRatio||o.keepAspectRatio,T,b,x)")
 
     # A connected editor may keep the old Workflows dialog open until the new
     # engine finishes restoring tabs. Let the stock empty-workspace decision
@@ -894,7 +1087,7 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "g&&!hmbShowMart&&!(hmbEmpty&&hmbMart.visible)?(0,Z.jsx)(fHn,{onClose:_,onRodong:hmbReady?hmbMart.reopen:void 0}):null")
     patch("function fHn({onClose:e}={})", "function fHn({onClose:e,onRodong:hmbOnRodong}={})")
     patch('(0,Z.jsx)(`div`,{className:`mb-4`,children:(0,Z.jsx)(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`})})',
-          'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,children:`Workflows`}),'
+          'Z.jsxs(`div`,{className:`mb-4 flex items-center gap-3`,children:[Z.jsx(`h2`,{className:`text-xl font-semibold text-foreground`,tabIndex:-1,ref:hmbOnRodong?hmbFocusWorkflowTitle:void 0,children:`Workflows`}),'
           'hmbOnRodong?Z.jsx(`button`,{type:`button`,className:`rounded border px-3 py-1`,onClick:hmbOnRodong,children:`HMB 로동마트`}):null]})')
     patch("children:[(0,Z.jsx)(X1t,{isLoading:Qt||!n,workflowReady:n,",
           "children:[Z.jsx(hmbMartCanvas,{ready:n&&!Qt,empty:!x.length,"

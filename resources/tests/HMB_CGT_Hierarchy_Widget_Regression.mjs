@@ -927,14 +927,14 @@ try{
   assert.equal(mounted.shot_routing.shots[0].shot_uuid,before.host.shot_routing.shots[0].shot_uuid);checks+=7;
  }
  await page.evaluate(()=>{window.targetProjects={};});
- // Actual English rendering uses fixed local copy, including an empty result.
+ // Old English saves must show the Korean failure and empty states.
  const englishState=await page.evaluate(()=>({...window.host,language:'en'}));
  await page.evaluate(value=>{window.openGraph(value);window.catalog={status:'SOURCE_SCHEMA',tasks:[]};},englishState);
  await openShots();await page.evaluate(()=>window.finish());
- assert.match(await page.locator('[data-hier-cgt-status]').innerText(),/data format could not be verified/);
+ assert.match(await page.locator('[data-hier-cgt-status]').innerText(),/데이터 형식을 확인할 수 없습니다/);
  await page.locator('[data-hier-cgt-refresh]').click();
  await page.evaluate(value=>{window.catalog={...value,tasks:[]};window.finish();},snapshot);
- assert.match(await page.locator('[data-hier-cgt-status]').innerText(),/No AI_Shot tasks are assigned/);
+ assert.match(await page.locator('[data-hier-cgt-status]').innerText(),/본인에게 배정된 AI_Shot 작업이 없습니다/);
  const englishDiagnostics=await page.evaluate(()=>['TRUST_CHANGED','INVALID_ORIGIN','READ_SCOPE_REJECTED','OWNERSHIP_CHANGED','INVALID_BINDING',
   'ACCESS_DENIED','RATE_LIMITED','SERVER_UNAVAILABLE','CONNECTION_FAILED','REQUEST_REJECTED','PICKER_READ_BUSY']
   .map(status=>window.w.hmbCgtStatusMessage(status,'en')));
@@ -946,10 +946,34 @@ try{
  await page.evaluate(({initial,snapshot})=>{
   window.openGraph(initial);window.catalog=snapshot;window.targetProjects={};window.rejected=false;
  },{initial,snapshot});
- const openedBasket=await page.locator('[data-shot-add]').first().evaluate(button=>
-  !button.dispatchEvent(new CustomEvent('hmb-basket-open-shot-hierarchy',
-   {cancelable:true,detail:{projectId:window.host.project_id}})));
- assert.ok(openedBasket,'The mounted basket handles the shot selection event');
+ await page.addScriptTag({content:readLibrary('resources/editor/hmb-shot-basket.js').toString('utf8')});
+ await page.evaluate(()=>{
+  const host=document.body.appendChild(document.createElement('div'));
+  const project_id=window.host.project_id;
+  const context={ready:true,empty:false,flowName:'main',workflowName:'fixture'};
+  window.basketRequests=[];
+  window.basket=window.__hmbMountShotBasket({host,context,async request(action){
+   window.basketRequests.push(action);
+   const shots=window.host.shot_hierarchy?.members||[];
+   return {ok:true,status:'ready',flow_name:'main',project_id,projects:[{project_id}],shots,
+    cgt_required:true,cgt_bound:shots.some(row=>row.origin==='cgt'),nodes:{image:'CGT Fixture'}};
+  }});
+  window.basket.open();
+ });
+ const returnBasket=page.getByRole('dialog',{name:'샷 바구니'});
+ const chooseCgt=returnBasket.getByRole('button',{name:'CGT 샷 선택',exact:true});
+ await chooseCgt.click();
+ await dialog.waitFor();
+ assert.equal(await page.locator('dialog[open]').count(),1);
+ await page.keyboard.press('Escape');
+ await returnBasket.waitFor();
+ assert.equal(await page.locator('dialog[open]').count(),1);
+ await chooseCgt.click();
+ await dialog.waitFor();
+ assert.equal(await returnBasket.isVisible(),false);
+ assert.equal(await dialog.evaluate(el=>document.activeElement===el.querySelector('h2')),true);
+ await page.keyboard.press('Enter');
+ assert.equal(await dialog.isVisible(),true,'A trailing Enter must not dismiss the CGT dialog');
  await page.waitForFunction(()=>window.pending?.operation==='cgt_catalog');
  await page.evaluate(()=>window.finish());
  await page.locator('[data-hier-cgt-episode]').selectOption('e201');
@@ -999,7 +1023,19 @@ try{
  assert.deepEqual(basketCommit.hierarchy_request.binding.members.map(m=>m.origin),['cgt','cgt','cgt','cgt','manual']);
  await page.evaluate(()=>window.finish());await dialog.waitFor({state:'detached'});
  assert.equal(await page.evaluate(()=>window.host.shot_hierarchy.members.at(-1).origin),'manual');
- checks+=7;
+ assert.deepEqual(await page.evaluate(()=>window.basketRequests),['status','status','status']);
+ assert.equal(await page.locator('dialog[open]').count(),0);
+ // A late picker callback belongs to the original workflow only.
+ await page.evaluate(value=>{window.openGraph(value);window.basket.open();},initial);
+ await chooseCgt.click();
+ await dialog.waitFor();
+ await page.evaluate(()=>window.basket.setContext({ready:true,empty:true,flowName:'main',workflowName:'other'}));
+ await dialog.waitFor({state:'detached'});
+ assert.equal(await page.locator('dialog[open]').count(),0);
+ assert.equal(await page.locator('.hmb-shot-basket-launcher:visible').count(),1);
+ assert.deepEqual(await page.evaluate(()=>window.basketRequests),['status','status','status','status']);
+ await page.evaluate(()=>window.basket.destroy());
+ checks+=16;
  const authorityReplies=await page.evaluate(()=>window.authorityReplies);
  assert(authorityReplies.length>0,'CGT fixture receives correlated read-only native authority before editable writes');
  assert(authorityReplies.every(reply=>reply.request_id&&reply.canonical_node_name==='CGT Fixture'

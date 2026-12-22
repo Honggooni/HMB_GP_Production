@@ -204,7 +204,8 @@ class KlingGenerationMixin:
                 or not isinstance(saved, str) or not isinstance(fingerprint, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or self._saved_video_path(artifact) != Path(saved)):
             return False
-        self._record_local_gallery_video("Kling", generation_id, saved, fingerprint, origin=checkpoint.get("origin") or {})
+        self._record_local_gallery_video("Kling", generation_id, saved, fingerprint,
+                                         origin=checkpoint.get("origin") or {}, restored=True)
         self._restore_saved_generation_media_revision(generation_id, artifact)
         state = self._hmb_generation_preview_state
         if state.get("phase") != "succeeded" or state.get("job_id") != generation_id or not state.get("has_existing_video"):

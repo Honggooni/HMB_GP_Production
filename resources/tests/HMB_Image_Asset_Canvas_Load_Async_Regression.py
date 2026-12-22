@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -251,11 +252,15 @@ async def test_canvas_load(root: Path):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="hmb-image-drop-async-", dir=ROOT / ".tmp", ignore_cleanup_errors=True) as workspace:
+    with tempfile.TemporaryDirectory(prefix="hmb-image-drop-async-") as workspace:
         root = Path(workspace)
         for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
                     "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR", "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY"):
             directory = root / key
             directory.mkdir()
             os.environ[key] = str(directory)
-        asyncio.run(test_canvas_load(root))
+        try:
+            asyncio.run(test_canvas_load(root))
+        finally:
+            # Release the SDK's log handle before removing this test profile on Windows.
+            logging.shutdown()

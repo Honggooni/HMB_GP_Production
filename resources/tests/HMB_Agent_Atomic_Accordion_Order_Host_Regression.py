@@ -73,6 +73,14 @@ def _exercise(engine):
     try:
         native.exercise(engine)
         node = engine.node_manager.get_node_by_name("Private native Agent")
+        # The native round-trip ends in Only, which deliberately has no rows.
+        # Reopen its retained binding before measuring the accordion.
+        with (mock.patch.object(node, "_refresh_agent_shot_route", return_value={}),
+              mock.patch.object(node, "_refresh_routed_prompt_preview", return_value=None)):
+            send(engine, SetParameterValueRequest(node_name=node.name,
+                parameter_name=agents._AGENT_WIDGET_PARAMETER,
+                value={"execution_mode": "shot", "shot": {}, "shot_editor_expanded": True}))
+        assert not node._hmb_native_only_enabled()
         root = node.root_ui_element
         body = list(node._hmb_native_editor_elements)
         body_ids = [(id(item), item.element_id) for item in body]
@@ -201,10 +209,15 @@ def _exercise(engine):
                 events = []
                 with mock.patch.object(engine.event_manager, "put_event", side_effect=lambda event: (events.append(event), original_put(event))[-1]):
                     select(number, expanded=False)
-                    assert not node._hmb_shot_editor_expanded
-                    assert all(item.ui_options.get("hide") is True for item in body)
-                    select(number, expanded=True)
+                    # Old clients can still request a collapsed page. Keep
+                    # the chosen page open without a hide/show pass.
                     assert node._hmb_shot_editor_expanded
+                    assert not node.get_parameter_by_name("prompt").ui_options.get("hide")
+                    assert [i for i in range(1, 6) if node._native_parameter_value(
+                        agents._AGENT_SHOT_ROW_PREFIX + str(i), {}).get("expanded")] == [number]
+                    visible = [item.ui_options.get("hide") for item in body]
+                    select(number, expanded=True)
+                    assert visible == [item.ui_options.get("hide") for item in body]
                 assert not [event for event in events if type(payload(event)).__name__ == "RemoveElementEvent"]
                 assert node.parameter_output_values["output"] == own_outputs[number]
                 assert_own_slots()

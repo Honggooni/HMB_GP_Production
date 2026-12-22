@@ -1,9 +1,56 @@
 // Exercise the HMB widget without loading any Griptape editor code or making requests.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import {nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 
-const source = fs.readFileSync(new URL('../../widgets/HMBImageBashWidget.js', import.meta.url), 'utf8');
+const source = fs.readFileSync(process.env.HMB_TEST_LIBRARY
+  ? path.join(process.env.HMB_TEST_LIBRARY, 'widgets', 'HMBImageBashWidget.js')
+  : new URL('../../widgets/HMBImageBashWidget.js', import.meta.url), 'utf8');
+
+async function assertLayerSelection(dialog) {
+  const metrics = await dialog.evaluate(root => {
+    const group = root.querySelector('[data-layers]');
+    const rows = [...group.children];
+    const observer = new MutationObserver(() => {});
+    observer.observe(group, {childList:true, subtree:true});
+    let focused = 0, correct = 0;
+    const start = performance.now();
+    for (let i = 0; i < 40; i++) {
+      const index = (i + 1) % 2, button = group.children[index];
+      button.focus(); button.click();
+      if (document.activeElement === rows[index]) focused++;
+      if (group.querySelector('[aria-pressed=true]') === group.children[index] &&
+          root.querySelector('[data-field=x]').valueAsNumber === (index ? 1 : 3)) correct++;
+    }
+    const elapsed = performance.now() - start;
+    const replacements = observer.takeRecords().length;
+    observer.disconnect();
+    return {replacements, focused, correct, elapsed};
+  });
+  console.log('Image Bash 40 layer selections', metrics);
+  assert.equal(metrics.replacements, 0, 'Selection keeps the layer buttons and labels attached');
+  assert.equal(metrics.focused, 40);
+  assert.equal(metrics.correct, 40);
+  const rows = dialog.locator('[data-layer]');
+  const visible = dialog.locator('[data-field=visible]');
+  await visible.uncheck();
+  assert.deepEqual(await rows.allTextContents(), ['숨김 · brush', 'asset']);
+  await visible.check();
+  await dialog.locator('[data-down]').click();
+  assert.deepEqual(await rows.allTextContents(), ['asset', 'brush']);
+  await dialog.locator('[data-undo]').click();
+  assert.deepEqual(await rows.allTextContents(), ['brush', 'asset']);
+  await dialog.locator('[data-redo]').click();
+  assert.deepEqual(await rows.allTextContents(), ['asset', 'brush']);
+  await dialog.locator('[data-up]').click();
+  await dialog.locator('[data-copy]').click();
+  assert.deepEqual(await rows.allTextContents(), ['brush', 'brush', 'asset']);
+  assert.equal(await rows.first().getAttribute('aria-pressed'), 'true');
+  await dialog.locator('[data-delete]').click();
+  assert.deepEqual(await rows.allTextContents(), ['brush', 'asset']);
+}
+
 const browser = await nativeTestPlaywright().chromium.launch({headless:true, executablePath:nativeTestBrowserPath()});
 try {
   const page = await browser.newPage({viewport:{width:1400,height:900}});
@@ -40,6 +87,7 @@ try {
   await page.evaluate(() => widget.update(props({...input,HMB_IMAGE_BASH_UI:authority('ready','snapshot-original')})));
   await open.click();
   const dialog = page.getByRole('dialog');
+  await assertLayerSelection(dialog);
   await dialog.getByRole('button', {name:'brush',exact:true}).click();
   await dialog.getByText('불투명도 %').locator('input').fill('50');
   await dialog.getByText('불투명도 %').locator('input').press('Tab');

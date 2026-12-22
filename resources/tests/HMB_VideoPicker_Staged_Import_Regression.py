@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+import json
 import sys
 import threading
 import uuid
@@ -60,7 +61,7 @@ unc_source = r"\\server\share\영상\clip.mp4"
 with patch.dict(os.environ, {"HMB_VIDEO_ASSET_TEST_SELECTIONS": "", "HMB_VIDEO_ASSET_TEST_SELECTION": ""}), \
         patch.object(picker.os, "name", "nt"), \
         patch.object(picker.subprocess, "run", return_value=SimpleNamespace(
-            stdout=(unc_source + "\r\n").encode("utf-8"), stderr=b"", returncode=0)), \
+            stdout=json.dumps([unc_source]).encode("ascii"), stderr=b"", returncode=0)), \
         patch.object(picker, "_norm_path", side_effect=AssertionError("UNC lookup before loading cards")):
     assert picker._choose_video_asset_files() == [unc_source]
 

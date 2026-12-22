@@ -277,15 +277,15 @@
     ],
     "author": "HMB Pipeline",
     "description": "Funny HMB_GP_Production",
-    "library_version": "1.0.89",
+    "library_version": "1.0.95",
     "engine_version": "",
     "agent_policy_delivery": {
-      "archive_source_count": 155,
+      "archive_source_count": 159,
       "mode": "bundled_signed_dat",
       "runtime_path": "resources/agent/superwings12/hmb_agent_core.dat",
-      "policy_version": "2026-12-17.new.preview-redraw.v1.3",
-      "envelope_sha256": "c2716bc24f3182b9a396f09c511999c4ad881c1c20ab44cf1be7923ec1ef713e",
-      "contract_sha256": "6167d0c19ad82a0464e0b4c710dcab1e7f2bb22e1c76c2512e6c00f1f3b13c99",
+      "policy_version": "2026-12-21.new.preview-redraw.v1.5",
+      "envelope_sha256": "13da177e736dab9dc7f7ab6bea81f07dbf1c66370c173b813f228f741db0f6cb",
+      "contract_sha256": "b1406eddbc5e1b052bb63e443614e32685712724605772f40772127ff2b2c8c8",
       "verification": "rsa3072_sha256_v3_contract_once_per_process",
       "default_project_id": "superwings12",
       "projects": [
@@ -717,7 +717,7 @@
       "file_path": "HMBSeedanceGeneration.py",
       "metadata": {
         "category": "HMB_GP_Production",
-        "description": "Generates Seedance 2.5 video and Kling 4.0 video using the installed Griptape Standard node for Kling. Shot resolves the exact same-Shot references.",
+        "description": "Generates Seedance 2.5, Seedance 2.6 and Kling 4.0 video using the installed Griptape Standard node for Kling. Shot resolves the exact same-Shot references.",
         "display_name": "HMB Video Generation",
         "declarations": [
           {
@@ -728,20 +728,20 @@
         "icon": "Sparkles",
         "group": "create",
         "width": 980,
-        "height": 1260,
+        "height": 1304,
         "default_width": 980,
-        "default_height": 1260,
+        "default_height": 1304,
         "initial_width": 980,
-        "initial_height": 1260,
+        "initial_height": 1304,
         "ui_options": {
           "width": 980,
-          "height": 1260,
+          "height": 1304,
           "default_width": 980,
-          "default_height": 1260,
+          "default_height": 1304,
           "initial_width": 980,
-          "initial_height": 1260,
-          "node_size": { "width": 980, "height": 1260 },
-          "initial_size": { "width": 980, "height": 1260 }
+          "initial_height": 1304,
+          "node_size": { "width": 980, "height": 1304 },
+          "initial_size": { "width": 980, "height": 1304 }
         },
         "tags": [
           "video",

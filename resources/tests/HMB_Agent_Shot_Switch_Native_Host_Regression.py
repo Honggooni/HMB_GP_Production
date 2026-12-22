@@ -147,6 +147,53 @@ def _exercise(engine):
     assert values == {key: node._native_parameter_value(key) for key in agents._AGENT_NATIVE_SETTING_KEYS}
     assert not node._hmb_shot_workers
 
+    # Header mode changes are separate from the five row commands. Keep the
+    # real native editor, SDK setter and durable slot store throughout.
+    def switch(mode):
+        send(engine, SetParameterValueRequest(node_name=node.name, parameter_name=agents._AGENT_WIDGET_PARAMETER,
+            value={"execution_mode": mode, "shot": {}, "shot_editor_expanded": True}))
+
+    with mock.patch.object(node, "_refresh_agent_shot_route", return_value={}), \
+            mock.patch.object(node, "_refresh_routed_prompt_preview", return_value=None):
+        switch("only")
+        assert node._hmb_native_only_enabled() and node._hmb_active_slot_key == "__hmb_only__"
+        assert node.get_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER)["last_bound_slot"] == active
+        node.set_parameter_value("prompt", "Independent draft {literal} OFF 0")
+        node.set_parameter_value("additional_context", "Independent native context")
+        node.set_parameter_value("output", "Independent final text")
+        node.parameter_output_values["output"] = "Independent final text"
+        node._project_execution_result({"status": "succeeded", "execution_mode": "only", "run_id": "synthetic-only"})
+        node._hmb_capture_active_slot()
+        only_store = deepcopy(node.get_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER))
+        only_native = node._hmb_native_slot_snapshot()
+        node._hmb_edit.last_bound_slot = ""
+        node.set_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER, deepcopy(only_store), initial_setup=True)
+        assert node._hmb_edit.last_bound_slot == active
+        with mock.patch.object(node, "_hmb_switch_native_slot", side_effect=deny), \
+                mock.patch.object(node, "_hmb_run_only_node", side_effect=deny):
+            node._hmb_restore_current_ui()
+            node._hmb_restore_current_ui()
+        assert node._hmb_native_only_enabled() and node._hmb_native_slot_snapshot() == only_native
+        assert node.get_parameter_value(agents._AGENT_SHOT_STORE_PARAMETER) == only_store
+        # Reorder without changing identity. The previous number must not
+        # choose a sibling when the binding is reopened.
+        shots[1]["number"], shots[2]["number"] = 3, 2
+        document.update(generation=2, shots=sorted(shots, key=lambda item: item["number"]))
+        node._hmb_shot_catalog_snapshot.update(**document,
+            metadata_sha256=hashlib.sha256(json.dumps(document, sort_keys=True, ensure_ascii=False,
+                separators=(",", ":")).encode()).hexdigest())
+        switch("shot")
+        assert node._hmb_active_slot_key == active
+        assert node.get_parameter_value(agents._AGENT_WIDGET_PARAMETER)["shot"]["number"] == 2
+        assert node._native_parameter_value("output") == "Exact result 3"
+        switch("only")
+        assert node._hmb_native_slot_snapshot() == only_native
+        assert node._hmb_shot_slots[active]["outputs"]["output"] == "Exact result 3"
+        assert body_ids == [(id(item), item.element_id) for item in node._hmb_native_editor_elements]
+        assert set(connections.connections) == edge_ids
+        assert child_ids == {name: (id(child), child.element_id, child.name) for name, child in children.items()}
+    print("HMB_AGENT_BINDING_ONLY_ROUNDTRIP=PASS (renumber, replay, independent draft and result, two passive resets)")
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="hmb-agent-switch-native-") as temporary:

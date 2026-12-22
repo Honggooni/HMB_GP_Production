@@ -31,7 +31,7 @@ from _hmb_node_controls import (
     _shot_only, set_output,
 )
 from _hmb_color_lut import CODEC_EXTENSIONS, default_settings, normalize_settings, normalize_audio_mix, probe_source, export_video, write_cube
-from _hmb_color_lut import UnsupportedGrade, make_mov_preview
+from _hmb_color_lut import UnsupportedGrade, make_mov_preview, verify_mov_video
 from _hmb_deletion_guard import hmb_binding_mutation
 from _hmb_project import (
     PRODUCTION_PROJECTS_ROOT, local_original_preview_url, project_display_name,
@@ -43,10 +43,10 @@ COMMAND = "HMB_COLOR_LUT_COMMAND"
 SOURCE = "COLOR_LUT_SOURCE_IN"
 SOUND_IN = "SOUND_IN"
 # Leave room for Griptape's title, flow row and video_url output around the widget.
-COLOR_LUT_NODE_WIDTH = 1220
-COLOR_LUT_NODE_HEIGHT = 1160
-COLOR_LUT_WIDGET_WIDTH = 1120
-COLOR_LUT_WIDGET_HEIGHT = 900
+COLOR_LUT_NODE_WIDTH = 1440
+COLOR_LUT_NODE_HEIGHT = 1150
+COLOR_LUT_WIDGET_WIDTH = 1320
+COLOR_LUT_WIDGET_HEIGHT = 990
 COLOR_LUT_NATIVE_GEOMETRY_HINT = "hmb_color_lut_native_initial_geometry"
 _COLOR_LUT_NATIVE_FACTORY_REQUEST = "hmb_color_lut_native_factory_request"
 
@@ -72,14 +72,15 @@ def _native_initial_geometry_hint(metadata: Any) -> dict[str, Any] | None:
             or not isinstance(temp_id, str) or not 1 <= len(temp_id) <= 160 or request.get("temp_id") != temp_id):
         return None
     return {"schema": "hmb-color-lut-native-initial-geometry-v1", "version": 1,
-            "width": 1225, "height": 1057, "factory_width": COLOR_LUT_NODE_WIDTH,
-            "factory_height": COLOR_LUT_NODE_HEIGHT, "token": uuid.uuid4().hex, "status": "pending"}
+            "width": 1225, "height": 1057, "factory_width": 1220,
+            "factory_height": 1160, "token": uuid.uuid4().hex, "status": "pending"}
 
 
 LOGGER = logging.getLogger("griptape_nodes")
 _PROFILE_LOCK = threading.RLock()
 _UPLOAD_LOCK = threading.RLock()
 _UPLOAD_ACTIVE: set[str] = set()
+_MOV_UPLOAD_NOTICE = "웹 업로드는 MOV만 가능합니다. HEVC 또는 ProRes를 선택하고 업로드 버튼으로 MOV를 출력하세요."
 _USAGE_LOCK = threading.RLock()
 _USAGE_ACTIVE: set[str] = set()
 COLOR_LUT_UPLOAD_SCHEMA = "hmb-color-lut-upload"
@@ -145,6 +146,21 @@ def _read_upload_receipt(identity: str) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _require_mov_upload(context: dict[str, Any]) -> None:
+    """Gate only new master POSTs. Old receipts must retain their exact GET identity."""
+    path = Path(context["path"])
+    if path.suffix.lower() != ".mov" or (context.get("manual") and Path(context["file_name"]).suffix.lower() != ".mov"):
+        raise ValueError(_MOV_UPLOAD_NOTICE)
+    info = path.stat()
+    if ((info.st_size, info.st_mtime_ns) != (context["size"], context["mtime_ns"])
+            or "st_ino" in context and (info.st_dev, info.st_ino) != (context["st_dev"], context["st_ino"])):
+        raise ValueError("보정 영상 파일이 변경되었습니다.")
+    stamp = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, context["sha256"])
+    if context.get("_verified_mov") != stamp:
+        verify_mov_video(path)
+        context.update(_verified_mov=stamp, st_dev=info.st_dev, st_ino=info.st_ino)
 
 
 def _bound_upload_id(context: Mapping[str, Any]) -> str:
@@ -534,6 +550,66 @@ def _source_identity(source: Any) -> tuple[str, str, str]:
             str(source.get("result_revision") or source.get("revision") or ""))
 
 
+def _saved_gallery_clips(target, record):
+    """Resolve only public cards retained by this exact Shot, honoring later removals."""
+    import _hmb_review as review
+    from _hmb_client_review_media import (
+        PUBLIC_GALLERY_MODELS, _SHA, _card_ids, _gallery_index, _gallery_record_id, _gallery_root, _gallery_scope,
+    )
+    from _hmb_generator_rows import HISTORY
+
+    history = record.get(HISTORY)
+    scope = _gallery_scope(target)
+    if not scope or not isinstance(history, dict) or history.get("scope") != scope or history.get("version") != 1:
+        return
+    removed = set(_card_ids(history.get("removed"))) | set(_gallery_index(scope)["removed"])
+    for key in _card_ids(history.get("ids")):
+        if key in removed:
+            continue
+        try:
+            card = review._read(_gallery_root() / (key + ".json"))
+            if (isinstance(card, dict) and card.get("scope") == scope and card.get("private") is False
+                    and card.get("model") in PUBLIC_GALLERY_MODELS
+                    and not str(card.get("generation_id", "")).startswith("job-mybox-")
+                    and _SHA.fullmatch(card["sha256"]) and _gallery_record_id(card) == key and card["path"]):
+                yield card
+        except (ValueError, TypeError, KeyError, OSError):
+            continue
+
+
+def _binding_gallery_rows(node, cards, channel, current, shots, hidden):
+    """Read the Generator's own local Shot indexes for preview, never upload proof."""
+    from _hmb_client_review_media import _expanded_records, _gallery_scope, _gallery_source
+    from _hmb_generator_rows import HISTORY, key
+
+    active = _gallery_scope({"channel_uuid": channel, "shot_uuid": current})
+    if not active or cards.scope != active:
+        return
+    slots = cards._binding_slots(node) if hasattr(cards, "_binding_slots") else {}
+    for uid, shot in shots.items():
+        target = {"channel_uuid": channel, "shot_uuid": uid}
+        scope = _gallery_scope(target)
+        if uid == current:
+            history = dict(version=1, scope=scope, ids=list(cards.records),
+                           removed=list(getattr(cards, "removed", ())),
+                           pending_ids=list(getattr(cards, "_pending_ids", ())))
+        elif scope and (scope, key(target)) in slots.values():
+            # An unopened page or a late worker completion may exist only in
+            # this exact index. A saved ID alone cannot authorize a legacy card.
+            history = hidden[uid][1].get(HISTORY) if uid in hidden else {}
+        else:
+            continue
+        for card, rec in _expanded_records(scope, history if isinstance(history, dict) else {}).items():
+            item = cards.items.get(card, {}) if uid == current else {}
+            if item.get("unavailable"):
+                continue
+            try:
+                _gallery_source(rec)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            yield rec, shot, item.get("video_url", "")
+
+
 def _output(value: Any) -> dict[str, Any]:
     raw = value if isinstance(value, Mapping) else {}
     return {"codec": raw.get("codec") if isinstance(raw.get("codec"), str) and raw.get("codec") in CODEC_EXTENSIONS else "hevc10",
@@ -559,23 +635,110 @@ def _same_media_path(left: Any, right: Any) -> bool:
     return relocate_production_projects_path(left) == relocate_production_projects_path(right)
 
 
+def _cut_stamp(path: Path) -> str:
+    info = path.stat()
+    return f"{info.st_size}:{info.st_mtime_ns}"
+
+
+def _cut_entry(source, shot=None, model=""):
+    """Only sources probed by this engine become editable gallery assets."""
+    path = Path(source["path"])
+    stamp = _cut_stamp(path)
+    fps = float(source.get("fps") or source.get("frame_rate") or 24)
+    duration = float(source.get("duration") or 0)
+    frames = max(1, int(source.get("frame_count") or round(duration * fps)))
+    shot = shot or {}
+    return {"id": _digest([str(path).casefold(), stamp]), "path": str(path), "stamp": stamp,
+            "name": path.name, "model": model or str(source.get("model") or "Local"),
+            "shot_uuid": str(shot.get("shot_uuid") or ""),
+            "shot_name": str(shot.get("name") or "") if shot.get("shot_uuid") else "",
+            "fps": fps, "duration": duration, "frames": frames, "url": source.get("url") or ""}
+
+
+def _cut_update(state, entry, *, primary=False):
+    gallery = state.setdefault("gallery", [])
+    existing = next((row for row in gallery if row["id"] == entry["id"]), None)
+    if existing is None:
+        gallery.append(entry)
+    else:
+        # A manual re-import or sibling with the same bytes can refresh the
+        # preview, but must not relabel a bound timeline's existing clip.
+        keep_owner = (not primary and state.get("shot", {}).get("shot_uuid")
+                      and existing.get("shot_uuid") != entry.get("shot_uuid"))
+        existing.update({k: v for k, v in entry.items() if (v or k not in existing)
+                         and not (keep_owner and k in {"shot_uuid", "shot_name", "model"})})
+    if primary:
+        state["cut_primary"] = entry["id"]
+        if "timeline" not in state:
+            state["timeline"] = [{"id": entry["id"], "b": 1, "e": entry["frames"],
+                                  "g": normalize_settings(state["settings"]), "mute": False}]
+
+
+def _cut_selection(state, raw):
+    if not isinstance(raw, list):
+        raise ValueError("타임라인을 다시 확인하세요.")
+    assets = {row["id"]: row for row in state.get("gallery", [])}
+    result = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or item["id"] not in assets:
+            raise ValueError("타임라인 원본을 찾을 수 없습니다. 갤러리를 갱신하세요.")
+        start, end = item.get("b"), item.get("e")
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= assets[item["id"]]["frames"]:
+            raise ValueError("편집 시작·끝 프레임을 확인하세요.")
+        result.append({"id": item["id"], "b": start, "e": end, "g": normalize_settings(item.get("g")),
+                       "mute": item.get("mute") is True})
+    return result
+
+
+def _cut_name(value):
+    if not value:
+        return ""
+    if (not isinstance(value, str) or value.strip() != value or len(value) > 120 or value.endswith(".")
+            or re.search(r'[\\/:*?"<>|#]', value) or any(unicodedata.category(c)[0] == "C" for c in value)
+            or re.fullmatch(r"(?i:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", value)):
+        raise ValueError("샷 이름과 파일명 길이를 확인하세요.")
+    return value
+
+
+def _cut_identity(state):
+    spec = state.get("cut_render")
+    if not spec:
+        return ""
+    return _digest([spec, state.get("timeline") if spec["scope"] != "source" else None])
+
+
+def _cut_sources(state):
+    spec = state.get("cut_render") or {}
+    if not spec or spec["scope"] == "source":
+        return []
+    timeline = _cut_selection(state, state.get("timeline"))
+    if spec["scope"] == "clip":
+        i = spec["index"]
+        timeline = timeline[i:i+1]
+    if not timeline:
+        raise ValueError("타임라인에 영상을 추가하세요.")
+    gallery = {row["id"]: row for row in state["gallery"]}
+    return [{**cut, "path": gallery[cut["id"]]["path"]} for cut in timeline]
+
+
+def _cut_verify_sources(clips):
+    for cut_id, path in {(clip["id"],clip["path"]) for clip in clips}:
+        if _digest([path.casefold(), _cut_stamp(Path(path))]) != cut_id:
+            raise ValueError("편집 원본이 변경되었습니다. 영상을 다시 불러오세요.")
+
+
+_VIDEO_TYPES = [("영상 · MP4 MOV MKV AVI WEBM", "*.mp4 *.mov *.mkv *.avi *.webm")]
+
+
+def _browse_gallery():
+    from _hmb_file_dialog import choose_paths
+    return choose_paths(title="갤러리 영상 불러오기", filetypes=_VIDEO_TYPES, multiple=True)
+
+
 def _browse() -> str:
-    # A dedicated native dialog process avoids Tk cross-thread ownership in the host.
-    if os.name == "nt":
-        script = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='Video|*.mp4;*.mov;*.mkv;*.avi;*.webm'; if($d.ShowDialog() -eq 'OK'){[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::Write($d.FileName)}"
-        result = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-Command", script], capture_output=True,
-                                encoding="utf-8-sig", timeout=600, creationflags=0x08000000)
-        if result.returncode:
-            raise RuntimeError("Could not open the video file browser.")
-        return result.stdout.strip()
-    import tkinter as tk
-    from tkinter import filedialog
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        return str(filedialog.askopenfilename(parent=root, filetypes=[("Video", "*.mp4 *.mov *.mkv *.avi *.webm")]) or "")
-    finally:
-        root.destroy()
+    from _hmb_file_dialog import choose_paths
+    paths = choose_paths(title="영상 불러오기", filetypes=_VIDEO_TYPES)
+    return paths[0] if paths else ""
 
 
 def _workflow_data_directory() -> Path:
@@ -603,11 +766,15 @@ class HMBColorLUTLibrary(DataNode):
         # Use the native initial-size contract once. Saved/manual sizes remain
         # authoritative and updates, shot binding and reset must not resize them.
         initial_size_setter = getattr(self, "set_initial_node_size", None)
+        # The prototype editor opts in to its own pinned factory-size handshake.
+        # Current Desktop placements use the cut editor's landscape geometry.
+        width, height = ((native_geometry_hint["factory_width"], native_geometry_hint["factory_height"])
+                         if native_geometry_hint else (COLOR_LUT_NODE_WIDTH, COLOR_LUT_NODE_HEIGHT))
         if callable(initial_size_setter):
-            initial_size_setter(width=COLOR_LUT_NODE_WIDTH, height=COLOR_LUT_NODE_HEIGHT)
+            initial_size_setter(width=width, height=height)
         else:
             self.metadata = dict(getattr(self, "metadata", None) or kwargs.get("metadata") or {})
-            self.metadata.setdefault("size", {"width": COLOR_LUT_NODE_WIDTH, "height": COLOR_LUT_NODE_HEIGHT})
+            self.metadata.setdefault("size", {"width": width, "height": height})
         if native_geometry_hint is not None:
             self.metadata[COLOR_LUT_NATIVE_GEOMETRY_HINT] = native_geometry_hint
         elif isinstance(self.metadata.get(COLOR_LUT_NATIVE_GEOMETRY_HINT), Mapping):
@@ -653,6 +820,10 @@ class HMBColorLUTLibrary(DataNode):
         self._hmb_initial_shot_preferred_uuid = ""
         self._seen_commands: list[str] = []
         self._source_token = 0
+        self._cut_jobs = self._cut_jobs_cancel = None
+        self._cut_cancel = threading.Event()
+        self._cut_refresh_id = ""
+        self._cut_context = 0
         self._pending_source_key: tuple[Any, ...] | None = None
         self._source_pending: tuple[Any, ...] | None = None
         self._restoring_source: dict[str, Any] = {}
@@ -756,6 +927,9 @@ class HMBColorLUTLibrary(DataNode):
                 _set_parameter_silently(self, UI, state)
                 publisher = getattr(self, "publish_update_to_parameter", None)
                 if callable(publisher):
+                    jobs = getattr(self, "_cut_jobs", None)
+                    if jobs and jobs[0]==_selection_key(state):
+                        state = {**state, "cgt_shots": jobs[1]}
                     publisher(UI, state)
             finally:
                 self._syncing = False
@@ -763,7 +937,7 @@ class HMBColorLUTLibrary(DataNode):
     def _upload_state_stamp(self, state: Mapping[str, Any]) -> str:
         """Small local invalidation key; no graph/network/hash work on a UI edit."""
         result = state.get("result") if isinstance(state.get("result"), Mapping) else {}
-        return _digest([_selection_key(state), _source_identity(state.get("source")),
+        return _digest([_selection_key(state), _source_identity(state.get("source")), _cut_identity(state),
                         normalize_settings(state.get("settings")), _audio_mix_identity(state), result.get("path"), result.get("job_id"),
                         (state.get("manual_group_id"), state.get("manual_group_owner"), state.get("manual_episode"))
                         if not state["shot"].get("shot_uuid") else ""])
@@ -898,14 +1072,15 @@ class HMBColorLUTLibrary(DataNode):
             if len(matches) != 1 or not actual(matches[0], "HMBSeedanceGeneration"):
                 raise ValueError("The finishing Generator is no longer available.")
             generator = matches[0]
-            current = generator._hmb_generated_video_source_snapshot()
+            from _hmb_shot_routing import _lut_generator_for_shot
+            page, current = _lut_generator_for_shot(generator, shot["channel_uuid"], shot["shot_uuid"])
             required = ("channel_uuid", "shot_uuid", "generation_id", "result_revision", "source_node_instance_id")
             if (not isinstance(current, dict) or current.get("completed") is not True
                     or not src.get("generation_id") or _source_identity(current) != _source_identity(src)
                     or any(current.get(key) != src.get(key) for key in required)
                     or (current.get("channel_uuid"), current.get("shot_uuid")) != (shot["channel_uuid"], shot["shot_uuid"])):
                 raise ValueError("The finishing video and captured Generator job no longer match.")
-            getter = getattr(generator, "_hmb_sound_finishing_snapshot", None)
+            getter = getattr(page, "_hmb_sound_finishing_snapshot", None)
             captured = getter() if callable(getter) else {}
             if captured:
                 origin = captured.get("origin") or {}
@@ -1329,9 +1504,12 @@ class HMBColorLUTLibrary(DataNode):
         generator = generators[0]
         sub = _subscription_for(generator)
         if (sub is None or sub.kind != "seedance" or not sub.enabled
-                or (sub.channel_uuid, sub.shot_uuid) != (shot.get("channel_uuid"), shot.get("shot_uuid"))):
+                or not sub.shot_uuid or sub.channel_uuid != shot.get("channel_uuid")):
             raise ValueError("Only Generator에서는 웹 업로드할 수 없습니다.")
-        actual = generator._hmb_generated_video_source_snapshot()
+        from _hmb_shot_routing import _lut_generator_for_shot
+        page, actual = _lut_generator_for_shot(generator, shot["channel_uuid"], shot["shot_uuid"])
+        if page is generator and sub.shot_uuid != shot["shot_uuid"]:
+            raise ValueError("현재 Generator 샷의 완료 영상을 확인하세요.")
         required = ("channel_uuid", "shot_uuid", "task_id", "generation_id", "source_node_instance_id", "result_revision")
         if (not isinstance(actual, dict) or actual.get("completed") is not True or not actual.get("task_id")
                 or actual.get("task_id") != actual.get("generation_id")
@@ -1492,6 +1670,8 @@ class HMBColorLUTLibrary(DataNode):
         # New exports retain the source title while using their actual delivery
         # container suffix. Older proofs keep their original idempotency identity.
         proof["upload_name_suffix"] = path.suffix.lower()
+        if state.get("cut_render"):
+            proof["cut_identity"] = _cut_identity(state)
         if isinstance(captured, dict) and captured.get("event"):
             proof["usage_event"] = copy.deepcopy(captured["event"])
         identity = _digest(proof)
@@ -1514,6 +1694,7 @@ class HMBColorLUTLibrary(DataNode):
         if (proof.get("schema") != "hmb-color-lut-local-export-v1" or _digest(proof) != result.get("web_export_proof")
                 or proof.get("settings") != normalize_settings(state["settings"])
                 or proof.get("audio_mix", normalize_audio_mix({})) != _audio_mix_identity(state)
+                or proof.get("cut_identity","") != _cut_identity(state)
                 or ("output" in proof and proof["output"] != _output(state["output"]))
                 or proof.get("source_identity") != list(_source_identity(state["source"]))
                 or proof.get("selection") != _export_selection(state) or not _same_media_path(proof.get("path"), path)
@@ -1522,9 +1703,76 @@ class HMBColorLUTLibrary(DataNode):
             raise ValueError("현재 설정으로 최종 출력한 보정 영상이 필요합니다.")
         return proof
 
+    def _private_cut_project(self, origin):
+        """Pin a bound edit to the authenticated My Box choice, never a client-supplied project."""
+        from _hmb_broker_config import load_broker_base_url
+        with self._lock:
+            projects = [p for p in self._manual_projects if p.get("id") == "my-box"]
+            if (not origin or origin != load_broker_base_url() or origin != self._manual_projects_origin
+                    or len(projects) != 1 or _upload_project(projects[0]) != projects[0]):
+                raise ValueError("연결된 프로젝트 서버의 마이박스 권한을 다시 확인하세요.")
+            project = dict(projects[0])
+            return project, self._group_owner, _digest([origin, self._group_owner, project])
+
+    def _delivery_context(self, state, artifact):
+        context = self._upload_source_context(state)
+        if artifact != "export" or not state.get("cut_render"):
+            return context
+        spec = state["cut_render"]
+        if "destination" in spec:
+            if (spec["destination"] != "my-box" or context.get("manual")
+                    or not state["shot"].get("shot_uuid") or spec.get("scope") not in ("source", "clip", "all")):
+                raise ValueError("편집본의 업로드 대상을 확인하세요.")
+            _cut_sources(state)
+            project, owner, scope = self._private_cut_project(context["server_url"])
+            if spec.get("destination_scope") != scope:
+                raise ValueError("마이박스 계정이나 위치가 변경되었습니다. 업로드 대상을 다시 선택하세요.")
+            # Retain graph checks locally, but never credit this private copy to the Generator task.
+            destination = {key: context[key] for key in ("flow", "server_url", "source_identity", "source_token", "route_epoch")}
+            destination.update(manual=True, project_id=project["id"], project_name=project["name"],
+                               private_owner=owner, original_task=context["source_task_id"],
+                               original_shot=context["shot_name"], file_name=Path(state["source"]["path"]).name)
+            return destination
+        if context.get("manual"):
+            return context
+        # Revalidate the real graph even for a composition. A new shot must
+        # never be attached to the first clip's Generator task.
+        name = _cut_name(state["cut_render"].get("name"))
+        clips = _cut_sources(state)
+        if ((not name or name == context["shot_name"])
+                and all(_same_media_path(c["path"], state["source"]["path"]) for c in clips)):
+            return context
+        from _hmb_broker_config import load_broker_base_url
+        if not name or context["server_url"] != load_broker_base_url():
+            raise ValueError("편집본의 샷 이름과 연결된 프로젝트 서버를 확인하세요.")
+        destination = {key: context[key] for key in ("flow", "server_url", "project_id", "project_name",
+                                                      "source_identity", "source_token", "route_epoch")}
+        destination.update(manual=True, cut_project=True, file_name=Path(state["source"]["path"]).name,
+                           original_shot=context["shot_name"], original_task=context["source_task_id"])
+        return destination
+
+    def _check_cut_project(self, bridge, cap, context, me, writable, name):
+        from urllib.parse import quote
+        group = me.get("company_group_id", "")
+        if group is None:
+            group = "ungrouped"
+        project = context["project_id"]
+        if (not isinstance(group, str) or group not in writable or project not in writable[group]["project_ids"]
+                or not _advertised_api_path_matches(cap.get("episodes_path"), _MANUAL_EPISODES_PATH, context["server_url"])):
+            raise ValueError("편집본을 업로드할 그룹과 프로젝트 권한을 확인하세요.")
+        episode = _episode_code(name[:4]) or _episode_code(context["original_shot"][:4])
+        query = _MANUAL_EPISODES_PATH.format(group_id=quote(group, safe=""), project_id=quote(project, safe=""))
+        page = bridge._request_json("GET", query, payload=None, timeout=12)
+        if (not episode or (page.get("group_id"), page.get("project_id")) != (group, project)
+                or not isinstance(page.get("items"), list) or not any(isinstance(row, dict)
+                    and _episode_code(row.get("episode")) == episode for row in page["items"])):
+            raise ValueError("현재 프로젝트에서 확인할 수 있는 에피소드를 선택하세요.")
+        context.update(group_id=group, episode=episode, upload_group={"id": group, "name": writable[group]["name"]},
+                       upload_group_status="confirmed")
+
     def _prepare_upload_context(self, state: dict[str, Any], *, recheck_file: bool = True,
                                 artifact: str = "export") -> dict[str, Any]:
-        context = self._upload_source_context(state)
+        context = self._delivery_context(state, artifact)
         if artifact == "source":
             path = resolve_project_drive_path(Path(state["source"]["path"]))
             info = path.stat()
@@ -1563,6 +1811,8 @@ class HMBColorLUTLibrary(DataNode):
             maximum = cap.get("max_bytes")
             if type(maximum) is not int or not 1 <= maximum <= 536870912 or info.st_size > maximum:
                 raise ValueError("보정 영상이 서버의 업로드 용량 제한을 초과했습니다.")
+            # Keep MP4 here for legacy receipt lookup and export readiness.
+            # _require_mov_upload gates every new master before journaling.
             if path.suffix.lower() not in {".mov", ".mp4"}:
                 raise ValueError("이 출력 형식은 웹 업로드를 지원하지 않습니다.")
             explicit = cap.get("group_destination") == "group-v1" and context["project_id"] != "my-box"
@@ -1575,11 +1825,22 @@ class HMBColorLUTLibrary(DataNode):
             owner = str(me.get("id") or me.get("user_id") or (me.get("user") or {}).get("id") or "")
             if not owner:
                 raise ValueError("브로커 로그인 계정을 확인하세요.")
-            self._check_upload_company(bridge, capabilities, context, me, state,
-                                       _writable_upload_groups(group_rows, projects) if explicit else None)
+            if context.get("private_owner") and context["private_owner"] != _digest([context["server_url"], owner]):
+                raise ValueError("마이박스 로그인 계정이 변경되었습니다. 업로드 대상을 다시 선택하세요.")
+            name = _cut_name((state.get("cut_render") or {}).get("name")) if artifact == "export" else ""
+            writable = _writable_upload_groups(group_rows, projects) if explicit else None
+            if context.get("cut_project"):
+                self._check_cut_project(bridge, cap, context, me, writable or {}, name)
+            else:
+                self._check_upload_company(bridge, capabilities, context, me, state, writable)
             if artifact == "export" and proof.get("upload_name_suffix") == path.suffix.lower():
                 context["source_file_name"] = context["file_name"]
                 context["file_name"] = str(Path(context["file_name"]).with_suffix(path.suffix.lower()))
+                if name:
+                    episode = "" if context["project_id"] == "my-box" else context.get("episode") or _episode_code(state.get("manual_episode"))
+                    if episode and any(code.lower() != episode for code in re.findall(r"e[0-9]{3}(?![0-9])", name, re.I)):
+                        raise ValueError("샷 이름의 에피소드와 업로드 대상이 다릅니다.")
+                    context["file_name"] = _episode_filename(name + path.suffix.lower(), episode)
             if client_media:
                 context.update(client_review_media="client-v1", st_dev=info.st_dev, st_ino=info.st_ino)
             context.update(path=str(path), size=info.st_size, mtime_ns=info.st_mtime_ns, sha256=proof["sha256"],
@@ -1590,6 +1851,8 @@ class HMBColorLUTLibrary(DataNode):
             context["upload_id"] = hashlib.sha256("\n".join((*destination, context["file_name"], context["sha256"],
                                                             context["settings_sha256"])).encode("utf-8")).hexdigest()
             context["receipt_id"] = _digest([context["server_url"], context["owner_id"], context["upload_id"]])
+            if cap.get("source_tasks") == "task-ids-v1" and context["project_id"] != "my-box":
+                context["source_task_protocol"] = True
             return context
         if (not isinstance(cap, dict) or cap.get("schema") != COLOR_LUT_UPLOAD_SCHEMA or type(cap.get("version")) is not int or cap.get("version") != 1
                 or cap.get("enabled") is not True or cap.get("display_name") != "HMB Color LUT"
@@ -1642,7 +1905,8 @@ class HMBColorLUTLibrary(DataNode):
     def _published_export_context(self, state, context):
         # A source-upload button and a graded export use different receipts.
         # Derive the export's identity once per ready context, entirely locally.
-        if not context.get("shot_uuid") or not state.get("result", {}).get("web_export_proof"):
+        if (not context.get("shot_uuid") or not state.get("result", {}).get("web_export_proof")
+                or (state.get("cut_render") or {}).get("destination") == "my-box"):
             return None
         try:
             proof = self._export_upload_proof(state, recheck_file=False)
@@ -1653,6 +1917,16 @@ class HMBColorLUTLibrary(DataNode):
         export["upload_id"] = _bound_upload_id(export)
         export["receipt_id"] = _digest([export["server_url"], export["owner_id"], export["upload_id"]])
         return export
+
+    def _export_recovery_receipt(self, state):
+        result = state.get("result") or {}
+        for key in ("web_upload_query", "review_media_retry"):
+            recovery = result.get(key)
+            if (isinstance(recovery, dict) and recovery.get("receipt")
+                    and recovery.get("stamp") == self._upload_state_stamp(state)
+                    and recovery.get("output") == state.get("output")):
+                return recovery["receipt"]
+        return ""
 
     def _schedule_upload_probe(self) -> None:
         with self._lock:
@@ -1714,8 +1988,15 @@ class HMBColorLUTLibrary(DataNode):
                     if local_error:
                         raise ValueError(error)
                     if monitored is None:
-                        context = self._prepare_upload_context(selected, recheck_file=False, artifact="source")
-                        export_context = self._published_export_context(selected, context)
+                        recovery = self._export_recovery_receipt(selected)
+                        private = (selected.get("cut_render") or {}).get("destination") == "my-box"
+                        artifact = "export" if recovery or private else "source"
+                        prepared = self._prepare_upload_context(selected, recheck_file=False, artifact=artifact)
+                        if recovery and prepared["receipt_id"] != recovery:
+                            raise ValueError("기존 업로드의 대상이나 계정이 변경되었습니다.")
+                        context = prepared
+                        if artifact == "source":
+                            export_context = self._published_export_context(selected, context)
                     else:
                         # Read reachability only while idle. Verify full ownership
                         # again on recovery and before any actual upload.
@@ -1744,10 +2025,16 @@ class HMBColorLUTLibrary(DataNode):
                                    and receipt.get("review_media_state") != "ready")
                     if retry_media and receipt.get("review_media_state") == "fallback":
                         reason = "원본 업로드 완료 · 서버에서 미리보기 준비 중"
+                    elif complete and context.get("artifact") == "export":
+                        reason = "편집본 업로드 완료 · 미리보기 상태 확인 및 복구" if retry_media else "편집본 업로드 완료"
                     elif complete:
                         reason = "원본 업로드 완료 · 미리보기 상태 확인 및 복구" if retry_media else "원본 웹 업로드 완료"
                     elif pending or absent:
                         reason = receipt.get("reason") or (_UPLOAD_ABSENT_REASON if absent else _UPLOAD_PENDING_REASON)
+                    elif context and Path(context["path"]).suffix.lower() != ".mov":
+                        reason = _MOV_UPLOAD_NOTICE
+                    elif context.get("artifact") == "export":
+                        reason = "편집본 업로드 대상을 확인하세요."
                     else:
                         reason = error or "최종 출력 없이 원본 영상을 바로 업로드합니다."
                     if context and context.get("library_shot_name") and context["library_shot_name"] != context.get("shot_name"):
@@ -1797,9 +2084,60 @@ class HMBColorLUTLibrary(DataNode):
         self._web_upload_wake.wait(seconds)
         return self._hmb_node_deleted
 
+    def _cut_source_task_ids(self, state, context, cancel):
+        """Resolve only bytes used by this upload to public, same-project generation receipts.
+
+        Called by the upload worker, never the UI, local save or an eligibility probe.
+        Gallery labels, filenames, selected shot and browser-supplied task IDs are not evidence.
+        """
+        from _hmb_client_review_media import _gallery_report_target
+        if not context.get("manual") or context["project_id"] == "my-box":
+            return []
+        records = self._cut_public_records()
+        if not records:
+            return []
+        direct = context["artifact"] == "source"
+        clips = [] if direct else _cut_sources(state)
+        if clips:
+            _cut_verify_sources(clips)
+        paths = dict.fromkeys(c["path"] for c in clips) or {state["source"]["path"]: None}
+        by_digest = {}
+        for rec in records:
+            by_digest.setdefault(rec["sha256"], []).append(rec)
+        seen, tasks = set(), []
+        for raw in paths:
+            if cancel.is_set():
+                raise ValueError("Upload cancelled.")
+            try:
+                path = resolve_project_drive_path(Path(raw), strict=True)
+                digest = context["sha256"] if direct else _verified_export_hash(path, cancel)["sha256"]
+            except (OSError, ValueError):
+                if cancel.is_set():
+                    raise
+                continue
+            if digest in seen:
+                continue
+            seen.add(digest)
+            matches = set()
+            for rec in by_digest.get(digest, ()):
+                try:
+                    # Includes the immutable Kling publication receipt, not its provider job ID.
+                    origin, task, project = _gallery_report_target(dict(rec))
+                except (KeyError, TypeError, OSError, ValueError):
+                    continue
+                if (origin == context["server_url"] and project == context["project_id"]
+                        and isinstance(task, str) and re.fullmatch(r"job-[0-9a-f]{32}", task)):
+                    matches.add(task)
+            if len(matches) == 1:
+                tasks.append(matches.pop())
+        if clips:
+            _cut_verify_sources(clips)
+        return list(dict.fromkeys(tasks))
+
     def _upload_metadata(self, context: dict[str, Any]) -> dict[str, Any]:
         if context.get("manual"):
             return {"schema": COLOR_LUT_MANUAL_UPLOAD_SCHEMA, "version": 1,
+                    **({"source_task_ids": context["source_task_ids"]} if context.get("source_task_ids") else {}),
                     **{key: context[key] for key in ("project_id", "file_name", "settings_sha256")},
                     **({"group_id": context["group_id"], "episode": context["episode"]} if "group_id" in context else {}),
                     "workflow_id": context["flow"], "color_lut_node_id": self._web_node_id,
@@ -1822,21 +2160,26 @@ class HMBColorLUTLibrary(DataNode):
         metadata = context.get("frozen_metadata") or self._upload_metadata(context)
         if retrieve:
             return bridge._request_json("GET", path + "/" + identity, payload=None, timeout=30)
+        _require_mov_upload(context)
+        if metadata.get("output_format") != "mov":
+            raise ValueError(_MOV_UPLOAD_NOTICE)
         boundary = "hmb-color-lut-" + uuid.uuid4().hex
-        extension = Path(context["path"]).suffix.lower()
         prefix = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n"
                   + json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
-                  + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"color-lut{extension}\"\r\nContent-Type: {'video/quicktime' if extension == '.mov' else 'video/mp4'}\r\n\r\n").encode("utf-8")
+                  + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"color-lut.mov\"\r\nContent-Type: video/quicktime\r\n\r\n").encode("utf-8")
         suffix = f"\r\n--{boundary}--\r\n".encode()
         node = self
         class Body:
             def __iter__(self):
-                yield prefix
                 with Path(context["path"]).open("rb") as stream:
                     stat = os.fstat(stream.fileno())
                     if (stat.st_size != context["size"] or stat.st_mtime_ns != context["mtime_ns"]
                             or "st_ino" in context and (stat.st_dev, stat.st_ino) != (context["st_dev"], context["st_ino"])):
                         raise ValueError("보정 영상 파일이 변경되었습니다.")
+                    if stream.read(12)[4:12] != b"ftypqt  ":
+                        raise ValueError(_MOV_UPLOAD_NOTICE)
+                    stream.seek(0)
+                    yield prefix
                     digest = hashlib.sha256()
                     while block := stream.read(1024 * 1024):
                         with node._lock:
@@ -1985,6 +2328,7 @@ class HMBColorLUTLibrary(DataNode):
             retry_media = media_state in ("pc_pending", "fallback")
             if context.get("artifact") == "export":
                 result = self._hmb_color_lut_state["result"]
+                result.pop("web_upload_query", None)
                 if retry_media or (media_state == "encoding" and context.get("workstation_media")):
                     result["review_media_retry"] = {"receipt": context["receipt_id"], "stamp": context["state_stamp"],
                                                     "output": copy.deepcopy(self._hmb_color_lut_state["output"])}
@@ -2009,6 +2353,10 @@ class HMBColorLUTLibrary(DataNode):
                 self._schedule_upload_probe()
             return
         check_only = check_only or (not chained and self._web_upload.get("phase") == "unknown")
+        check_receipt = self._web_upload_context.get("receipt_id") if check_only else ""
+        if check_only and not check_receipt:
+            self._status("error", "기존 업로드 접수 정보를 찾을 수 없습니다.")
+            return
         self._web_upload = {"enabled": False, "phase": "uploading",
                             "reason": "업로드 기록 확인 중…" if check_only else "웹 업로드 중…"}
         cancel = self._cancel = cancel_event if cancel_event is not None else threading.Event()
@@ -2022,12 +2370,21 @@ class HMBColorLUTLibrary(DataNode):
                     return
                 context = self._prepare_upload_context(state, artifact=artifact)
                 identity = context["upload_id"]
+                if check_only and check_receipt != context["receipt_id"]:
+                    raise ValueError("기존 업로드의 대상이나 계정이 변경되었습니다.")
                 if repair_receipt and repair_receipt != context["receipt_id"]:
                     raise ValueError("미리보기를 복구할 영상이나 계정이 변경되었습니다.")
-                current = self._upload_source_context(state)
+                current = self._delivery_context(state, artifact)
                 if any(current.get(key) != (context.get("source_file_name", context.get(key)) if key == "file_name"
                                             else context.get(key)) for key in current):
                     raise ValueError("원본 Generator 또는 샷 연결이 변경되었습니다.")
+                # Only a new operation may collect evidence. Never hold a node or
+                # process-wide upload lock across reads of potentially large files.
+                prior = _read_upload_receipt(context["receipt_id"])
+                if not check_only and not repair_receipt and prior.get("phase") not in {"complete", "pending", "unknown"}:
+                    _require_mov_upload(context)
+                if context.get("source_task_protocol") and not check_only and not repair_receipt and not prior:
+                    context["source_task_ids"] = self._cut_source_task_ids(state, context, cancel)
                 with self._lock:
                     if (cancel.is_set() or self._hmb_node_deleted or context["state_stamp"] != self._upload_state_stamp(self._hmb_color_lut_state)
                             or context["source_token"] != self._source_token or context["route_epoch"] != self._web_upload_epoch):
@@ -2036,6 +2393,8 @@ class HMBColorLUTLibrary(DataNode):
                     if identity in _UPLOAD_ACTIVE:
                         raise ValueError("동일한 보정 영상의 웹 업로드가 진행 중입니다.")
                     previous = _read_upload_receipt(context["receipt_id"])
+                    if check_only and previous.get("phase") not in {"pending", "unknown", "absent", "complete"}:
+                        raise ValueError("기존 업로드 접수 정보를 찾을 수 없습니다.")
                     if (context.get("upload_destination_issue") and not check_only
                             and previous.get("phase") not in {"complete", "pending", "unknown"}):
                         raise ValueError(context["upload_destination_issue"])
@@ -2050,6 +2409,11 @@ class HMBColorLUTLibrary(DataNode):
                         metadata = self._upload_metadata(context)
                         if previous.get("metadata"):
                             frozen = previous["metadata"]
+                            # An unknown result stays bound to the original metadata even
+                            # after a gallery change, application restart or capability update.
+                            metadata.pop("source_task_ids", None)
+                            if isinstance(frozen, dict) and "source_task_ids" in frozen:
+                                metadata["source_task_ids"] = frozen["source_task_ids"]
                             # A retry retains its original workflow/node IDs,
                             # while media/shot/source/settings preconditions
                             # must still be identical to the frozen operation.
@@ -2116,8 +2480,10 @@ class HMBColorLUTLibrary(DataNode):
                 workstation = needs_media and context.get("workstation_media") and context.get("client_review_media") == "client-v1"
                 if needs_media:
                     media_state = "encoding" if encoded is not None or workstation else "server"
+                    if check_only and workstation:
+                        media_state = "pc_pending"
                 self._complete_web_upload(context, response, durable, media_state)
-                if encoded is not None or workstation:
+                if not check_only and (encoded is not None or workstation):
                     try:
                         self._publish()
                     except Exception:
@@ -2148,6 +2514,13 @@ class HMBColorLUTLibrary(DataNode):
                 with self._lock:
                     if (not self._hmb_node_deleted and self._upload_state_stamp(state) == self._upload_state_stamp(self._hmb_color_lut_state)
                             and (not context or context.get("source_token") == self._source_token and context.get("route_epoch") == self._web_upload_epoch)):
+                        if sent and identity:
+                            self._web_upload_context = context
+                            if artifact == "export":
+                                self._hmb_color_lut_state["result"]["web_upload_query"] = {
+                                    "receipt": context["receipt_id"], "stamp": context["state_stamp"],
+                                    "output": copy.deepcopy(state["output"])}
+                                self._remember_selection()
                         self._web_upload = {"enabled": bool(sent), "phase": "absent" if absent else "unknown" if sent else "offline" if offline else "unavailable",
                                             "reason": reason}
             finally:
@@ -2162,8 +2535,8 @@ class HMBColorLUTLibrary(DataNode):
                         _UPLOAD_ACTIVE.discard(identity)
                 self._publish()
                 if artifact == "export" or offline:
-                    # The separate Web Upload button always represents the raw
-                    # source. The output button retries its own frozen export.
+                    # Re-probe after recording the exact pending export, before the
+                    # picker can request recovery of a different artifact.
                     with self._lock:
                         self._web_upload_probe_key = ""
                     self._schedule_upload_probe()
@@ -2184,9 +2557,261 @@ class HMBColorLUTLibrary(DataNode):
             self._hmb_color_lut_state["status"] = status
         self._publish()
 
+    def _cut_save(self):
+        state = self._hmb_color_lut_state
+        return copy.deepcopy({k:state[k] for k in ("gallery","timeline","cut_primary","cut_render") if k in state})
+
+    def _cut_restore(self, saved):
+        state = self._hmb_color_lut_state
+        for k in ("gallery", "timeline", "cut_primary", "cut_render"):
+            state.pop(k, None)
+        self._cut_refresh_id = uuid.uuid4().hex
+        self._cut_context += 1
+        spec = saved.get("cut_render")
+        gallery = saved.get("gallery", [])
+        if not isinstance(gallery, list) or (not gallery and not (isinstance(spec, dict) and spec.get("scope") == "source")):
+            return
+        # Never accept a media URL, codec decision, or external path from a live UI edit.
+        # Restored local paths are reopened in the worker and must match the saved file stamp.
+        try:
+            rows = []
+            for r in gallery:
+                if not isinstance(r,dict) or not isinstance(r.get("path"), str):
+                    raise ValueError()
+                path = Path(r["path"])
+                if (not path.is_absolute() or path.suffix.lower() not in {".mp4",".mov",".webm",".mkv",".avi",".m4v"}
+                        or _digest([str(path).casefold(),r.get("stamp")]) != r.get("id")):
+                    raise ValueError()
+                rows.append({k:r[k] for k in ("id","path","name","stamp","frames","fps","duration","model","shot_uuid","shot_name") if k in r})
+            if rows:
+                state["gallery"] = rows
+                # Binding can import sibling clips before its own Generator
+                # finishes. Keep the missing timeline distinct from a user
+                # clearing it so a future primary can still seed the first cut.
+                if "timeline" in saved or not state["shot"].get("shot_uuid"):
+                    state["timeline"] = _cut_selection(state,saved.get("timeline"))
+                state["cut_primary"] = str(saved.get("cut_primary") or "")
+            if isinstance(spec, dict) and spec.get("scope") in ("all", "clip", "source"):
+                index = spec.get("index", 0)
+                if type(index) is int and (spec["scope"] != "clip" or 0 <= index < len(state.get("timeline", []))):
+                    restored = {"scope": spec["scope"], "index": index, "name": _cut_name(spec.get("name"))}
+                    if "destination" in spec:
+                        if (not state["shot"].get("shot_uuid") or spec["destination"] != "my-box"
+                                or not re.fullmatch(r"[a-f0-9]{64}", str(spec.get("destination_scope") or ""))):
+                            return
+                        restored.update(destination="my-box", destination_scope=spec["destination_scope"])
+                    state["cut_render"] = restored
+        except (ValueError, TypeError, KeyError):
+            for key in ("gallery", "timeline", "cut_primary", "cut_render"):
+                state.pop(key, None)
+            LOGGER.warning("Invalid saved cut list, restoring the active source only")
+
+    def _cut_candidates(self):
+        """Only retained, visible cards from generators in this open flow."""
+        return [(rec["path"], shot, rec.get("model", ""), url)
+                for rec, shot, url in self._cut_gallery_rows(public=False)]
+
+    def _cut_public_records(self):
+        """Return copies of retained public generation records, never widget or timeline claims."""
+        from _hmb_client_review_media import PUBLIC_GALLERY_MODELS, _SHA, _SOURCE_EXTENSIONS, _TASK
+        records = []
+        for rec, _, _ in self._cut_gallery_rows(public=True):
+            model, generation = rec.get("model"), rec.get("generation_id")
+            path, digest = rec.get("path"), rec.get("sha256")
+            if (rec.get("private") is not False or model not in PUBLIC_GALLERY_MODELS or model == "Local"
+                    or not isinstance(generation, str) or not _TASK.fullmatch(generation)
+                    or generation.startswith("job-mybox-") or not isinstance(digest, str) or not _SHA.fullmatch(digest)
+                    or not isinstance(path, str) or not Path(path).is_absolute()
+                    or Path(path).suffix.lower() not in _SOURCE_EXTENSIONS):
+                continue
+            records.append(copy.deepcopy(rec))
+        return records
+
+    def _cut_gallery_rows(self, *, public):
+        from _hmb_client_review_media import _gallery_index, _gallery_record_id, _gallery_scope
+        from _hmb_shot_routing import _same_flow_nodes, _subscription_for
+        state = self._hmb_color_lut_state
+        catalog = state.get("shot_catalog", {})
+        channel = catalog.get("channel_uuid")
+        shots = {s["shot_uuid"]:s for s in catalog.get("shots", [])}
+        # The editor can read all five Shots of the bound channel. Public
+        # upload proof has its own stricter checks and is independent of mode.
+        bound = not public and bool(state["shot"].get("shot_uuid"))
+        if bound and (state["shot"].get("channel_uuid") != channel or state["shot"]["shot_uuid"] not in shots):
+            return
+        flow, nodes = _same_flow_nodes(self)
+        if not flow or self not in nodes:
+            return
+        for node in nodes:
+            cards = getattr(node, "_hmb_video_gallery", None)
+            if not cards or getattr(node,"_hmb_node_deleted",False):
+                continue
+            sub = _subscription_for(node)
+            if not sub or sub.kind != "seedance":
+                continue
+            if bound and (not sub.enabled or not sub.shot_uuid):
+                continue
+            if sub.shot_uuid and (sub.channel_uuid != channel or sub.shot_uuid not in shots):
+                continue
+            hidden = {}
+            if sub.shot_uuid and isinstance(getattr(node, "_hmb_row_runs", None), dict) and sub.enabled:
+                from _hmb_generator_rows import saved_shots
+                hidden = saved_shots(node, channel)
+            if bound:
+                yield from _binding_gallery_rows(node, cards, channel, sub.shot_uuid, shots, hidden)
+                continue
+            for uid in shots if hidden else (sub.shot_uuid,):
+                shot = shots.get(uid, {})
+                if uid == sub.shot_uuid:
+                    if public:
+                        scope = _gallery_scope({"channel_uuid": channel, "shot_uuid": uid}) if uid else ""
+                        if (uid and (not sub.enabled or not scope)) or cards.scope != scope:
+                            continue
+                        removed = set(cards.removed)
+                        if scope:
+                            try:
+                                removed.update(_gallery_index(scope)["removed"])
+                            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                                continue
+                    for card, rec in list(cards.records.items()):
+                        item = cards.items.get(card)
+                        if (not isinstance(item, dict) or item.get("unavailable")
+                                or not isinstance(rec, dict) or not rec.get("path")):
+                            continue
+                        if public:
+                            try:
+                                if (card in removed or rec.get("scope") != scope or item.get("id") != card
+                                        or _gallery_record_id(rec) != card):
+                                    continue
+                            except (TypeError, ValueError, KeyError):
+                                continue
+                        yield rec, shot, item.get("video_url", "")
+                elif uid in hidden:
+                    for rec in _saved_gallery_clips(*hidden[uid]):
+                        yield rec, shot, ""
+
+    def _hmb_refresh_completed_clip(self, path):
+        with self._lock:
+            state = self._hmb_color_lut_state
+            if (not path or self._hmb_node_deleted
+                    or not (state.get("source", {}).get("path") or state["shot"].get("shot_uuid"))
+                    or any(row.get("path") == path for row in state.get("gallery", ()))):
+                return
+            # Don't interrupt a user import or discard another pending scan.
+            worker = getattr(self, "_cut_worker", None)
+            if worker and worker.is_alive():
+                self._cut_pending_auto_key = _selection_key(state)
+                return
+            self._cut_load_gallery(automatic=True)
+
+    def _cut_load_gallery(self, requested=(), *, automatic=False, cancel=None, context=None):
+        with self._lock:
+            state = self._hmb_color_lut_state
+            if context is not None and context != self._cut_context:
+                return
+            key = _selection_key(state)
+            if automatic and getattr(self,"_worker",None) and self._worker.is_alive():
+                return
+            ticket = self._cut_refresh_id = uuid.uuid4().hex
+            existing = {row["path"]:row for row in state.get("gallery",[])}
+            choices = [(p, {}, "Local", "") for p in requested]
+            if not requested:
+                choices += [(p, {"name":r.get("shot_name"),"shot_uuid":r.get("shot_uuid")},r.get("model",""),"")
+                            for p,r in existing.items() if not r.get("url")]
+            def current():
+                return (not self._hmb_node_deleted and ticket == self._cut_refresh_id and key == _selection_key(state)
+                        and not (cancel and cancel.is_set()))
+        def load():
+            # Read persisted card IDs on the gallery worker to keep editor
+            # clicks and render callbacks responsive.
+            if not requested and current():
+                try:
+                    choices.extend(self._cut_candidates())
+                except Exception:
+                    LOGGER.debug("Generator cards are not ready",exc_info=True)
+            seen = set()
+            added = failed = 0
+            for p,shot,model,preview in choices:
+                if not current():
+                    return
+                if p in seen or (automatic and existing.get(p,{}).get("url")):
+                    continue
+                seen.add(p)
+                try:
+                    info = probe_source(p)
+                    media = Path(info["path"])
+                    record = _cut_entry({**info,"url":_media_url(media)},shot,model)
+                    if media.suffix.lower()==".mov" and (info.get("video_codec")!="h264" or info.get("pixel_format") not in ("yuv420p","yuvj420p")):
+                        if preview:
+                            record["url"] = preview
+                        else:
+                            if not getattr(self,"_cut_preview_dir",None):
+                                self._cut_preview_dir = tempfile.TemporaryDirectory(prefix="hmb-cut-",ignore_cleanup_errors=True)
+                            folder = Path(self._cut_preview_dir.name)/record["id"]
+                            folder.mkdir(exist_ok=True)
+                            record["url"] = _media_url(make_mov_preview(media,info,folder,cancel or self._cut_cancel))
+                    with self._lock:
+                        if not current():
+                            return
+                        if not state["source"].get("path") and not state["shot"].get("shot_uuid") and not self._pending_source_key:
+                            self._queue_source({"path":str(media)})
+                        previous = existing.get(p)
+                        if previous and previous["id"] != record["id"] and not requested:
+                            failed += 1
+                            continue
+                        _cut_update(state,record)
+                        added += 1
+                        if added==1 or added%5==0:
+                            state["revision"] += 1
+                            self._publish()
+                except Exception:
+                    failed += 1
+                    LOGGER.debug("Color LUT gallery item unavailable",exc_info=True)
+            with self._lock:
+                if current():
+                    if added or (failed and not automatic):
+                        state["revision"] += 1
+                        self._remember_selection()
+                        if failed and not automatic:
+                            self._status("error", f"불러오지 못한 영상 {failed}개 · 원본 경로와 코덱을 확인하세요.")
+                        else:
+                            self._publish()
+                    if not requested:
+                        self._cut_worker = None
+                        if getattr(self, "_cut_pending_auto_key", None) == key:
+                            self._cut_pending_auto_key = None
+                            self._cut_load_gallery(automatic=True)
+        if requested:
+            load()
+        else:
+            self._cut_worker=threading.Thread(target=contextvars.copy_context().run,args=(load,),name="HMB LUT gallery",daemon=True)
+            self._cut_worker.start()
+
+    def _cut_read_jobs(self):
+        state = self._hmb_color_lut_state
+        project = state.get("project_id") if state["shot"].get("shot_uuid") else state.get("manual_project",{}).get("id")
+        key = _selection_key(state)
+        if not project or project=="my-box":
+            return
+        if self._cut_jobs_cancel:
+            self._cut_jobs_cancel.set()
+        cancel = self._cut_jobs_cancel = threading.Event()
+        def load():
+            rows = _lut_cgt_shots(project, cancel)
+            with self._lock:
+                if not cancel.is_set() and not self._hmb_node_deleted and key==_selection_key(state):
+                    self._cut_jobs = (key,rows)
+                    try:
+                        self._publish()
+                    finally:
+                        self._cut_jobs = None
+        threading.Thread(target=contextvars.copy_context().run,args=(load,),name="HMB LUT shot list",daemon=True).start()
+
     def _remember_selection(self) -> None:
         self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)] = copy.deepcopy({
             key: self._hmb_color_lut_state[key] for key in ("settings", "audio_mix", "output", "source", "result", "preset_name", "preset_id")})
+        if "gallery" in self._hmb_color_lut_state:
+            self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)].update(self._cut_save())
         while len(self._hmb_color_lut_state["shot_states"]) > 128:
             del self._hmb_color_lut_state["shot_states"][next(iter(self._hmb_color_lut_state["shot_states"]))]
 
@@ -2200,6 +2825,10 @@ class HMBColorLUTLibrary(DataNode):
     def _switch(self, shot: Any, project: str | None = None) -> None:
         self._remember_selection()
         if shot != self._hmb_color_lut_state["shot"]:
+            previous = self._hmb_color_lut_state["shot"]
+            if previous.get("shot_uuid") and not shot.get("shot_uuid"):
+                self._hmb_color_lut_state["binding_shot"] = {
+                    key: previous[key] for key in ("channel_uuid", "shot_uuid")}
             selected = (_upload_project(self._hmb_color_lut_state.get("manual_project")) if not shot.get("shot_uuid")
                         else getattr(self, "_bound_project", {}))
             if selected:
@@ -2210,6 +2839,7 @@ class HMBColorLUTLibrary(DataNode):
             self._hmb_color_lut_state["project_id"] = project
         saved = self._hmb_color_lut_state["shot_states"].get(_selection_key(self._hmb_color_lut_state), {})
         saved = saved if isinstance(saved, Mapping) else {}
+        self._cut_restore(saved)
         self._hmb_color_lut_state["settings"] = normalize_settings(saved.get("settings"))
         self._hmb_color_lut_state["audio_mix"] = normalize_audio_mix(saved.get("audio_mix"))
         self._hmb_color_lut_state["preset_name"] = str(saved.get("preset_name") or "")
@@ -2218,6 +2848,7 @@ class HMBColorLUTLibrary(DataNode):
         self._hmb_color_lut_state["result"] = copy.deepcopy(saved.get("result", {}))
         self._restoring_source = copy.deepcopy(saved.get("source", {}))
         self._hmb_color_lut_state["source"] = {}
+        self._routed_shot_source = {}
         _set_parameter_silently(self, SOURCE, {})
         self._publish_result_url()
         self._hmb_color_lut_state["status"] = {"phase": "idle", "message": "", "progress": 0}
@@ -2287,6 +2918,13 @@ class HMBColorLUTLibrary(DataNode):
                     self._hmb_color_lut_state.update(project_id=manual["id"], project=copy.deepcopy(manual))
                 if isinstance(value.get("shot_catalog"), Mapping):
                     self._hmb_color_lut_state["shot_catalog"] = _normalize_shot_catalog(value["shot_catalog"], allow_sparse=True)
+                # This saved preference is only a hint for the mode selector.
+                # It must never register a route or replace the active Shot.
+                preferred = _normalize_shot_selection(value.get("binding_shot"), self._hmb_color_lut_state["shot_catalog"])
+                self._hmb_color_lut_state.pop("binding_shot", None)
+                if preferred.get("shot_uuid"):
+                    self._hmb_color_lut_state["binding_shot"] = {
+                        key: preferred[key] for key in ("channel_uuid", "shot_uuid")}
             try:
                 revision = max(0, int(value.get("revision") or 0))
             except (TypeError, ValueError, OverflowError):
@@ -2321,11 +2959,18 @@ class HMBColorLUTLibrary(DataNode):
                 if initial:
                     self._hmb_color_lut_state["result"] = copy.deepcopy(value.get("result")) if isinstance(value.get("result"), Mapping) else {}
                     self._hmb_color_lut_state["source"] = copy.deepcopy(value.get("source")) if isinstance(value.get("source"), Mapping) else {}
+                    self._cut_restore(value)
                     src = self._hmb_color_lut_state["source"]
                     if shot.get("shot_uuid") and (src.get("shot_uuid") != shot["shot_uuid"] or src.get("channel_uuid") != shot["channel_uuid"] or src.get("completed") is not True):
                         self._hmb_color_lut_state["source"], self._hmb_color_lut_state["result"] = {}, {}
+            if not initial and not changed and "timeline" in value and self._hmb_color_lut_state.get("gallery"):
+                try:
+                    self._hmb_color_lut_state["timeline"] = _cut_selection(self._hmb_color_lut_state,value["timeline"])
+                except ValueError as exc:
+                    self._status("error",str(exc))
+                    return
             self._hmb_initial_shot_autoclaim_pending = False
-            self._hmb_color_lut_state["language"] = "en" if value.get("language") == "en" else "ko"
+            self._hmb_color_lut_state["language"] = "ko"
             if initial or not changed:
                 self._hmb_color_lut_state["preset_name"] = str(value.get("preset_name") or "")[:80]
                 self._hmb_color_lut_state["preset_id"] = _profile_id(value.get("preset_id"))
@@ -2342,6 +2987,11 @@ class HMBColorLUTLibrary(DataNode):
         self._publish()
         if changed:
             self._reconcile()
+            with self._lock:
+                state = self._hmb_color_lut_state
+                if (not self._hmb_node_deleted and shot == state["shot"] and shot.get("shot_uuid")
+                        and state["shot_catalog"] and not state["source"] and not self._pending_source_key):
+                    self._cut_load_gallery(automatic=True)
         self._schedule_upload_probe()
         if command:
             self._command(command)
@@ -2419,7 +3069,8 @@ class HMBColorLUTLibrary(DataNode):
                         # A saved path or existing filename is not proof of a
                         # playable grade. Validate it before declaring success.
                         result_probe = probe_source(result["path"])
-                        if (result_probe.get("width"), result_probe.get("height")) != (info.get("width"), info.get("height")):
+                        expected = result if result.get("operation") == "color_lut_timeline" and result.get("timeline") else info
+                        if (result_probe.get("width"), result_probe.get("height")) != (expected.get("width"), expected.get("height")):
                             raise ValueError("The saved Color LUT video dimensions do not match its source.")
                     try:
                         source["url"] = _media_url(media)
@@ -2451,6 +3102,10 @@ class HMBColorLUTLibrary(DataNode):
                     if token != self._source_token or self._hmb_node_deleted:
                         continue
                     self._hmb_color_lut_state["source"] = source
+                    try:
+                        _cut_update(self._hmb_color_lut_state,_cut_entry(source,self._hmb_color_lut_state["shot"]),primary=True)
+                    except (ValueError, OSError):
+                        LOGGER.debug("No editable source for this preview",exc_info=True)
                     self._hmb_color_lut_state["result"] = result
                     self._hmb_color_lut_state["status"] = {"phase": "complete" if restored else "idle", "message": str(result["path"]) if restored else "", "progress": 1 if restored else 0}
                     def remember_warning(stage: str, exc: Exception) -> None:
@@ -2487,6 +3142,9 @@ class HMBColorLUTLibrary(DataNode):
                         # earlier optional cache or native notification failed.
                         self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)] = copy.deepcopy({
                             key: self._hmb_color_lut_state[key] for key in ("settings", "output", "source", "result", "preset_name", "preset_id")})
+                    self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)].update(self._cut_save())
+                    if token == self._source_token and self._hmb_color_lut_state.get("gallery"):
+                        self._cut_load_gallery(automatic=True)
                 if (media.suffix.lower() == ".mov" and info.get("video_codec")
                         and (info["video_codec"] != "h264" or info.get("pixel_format") not in ("yuv420p", "yuvj420p")
                              or info.get("audio_codec") not in ("", "aac", "mp3"))):
@@ -2504,6 +3162,9 @@ class HMBColorLUTLibrary(DataNode):
                                 continue
                             self._mov_preview_dir = preview_dir
                             source["url"] = url
+                            for item in self._hmb_color_lut_state.get("gallery",[]):
+                                if item["id"] == self._hmb_color_lut_state.get("cut_primary"):
+                                    item["url"] = url
                             self._publish()
                     except Exception as exc:
                         if not cancel.is_set():
@@ -2514,6 +3175,26 @@ class HMBColorLUTLibrary(DataNode):
         with self._lock:
             self._source_worker = threading.Thread(target=contextvars.copy_context().run, args=(load,), name="HMB LUT source", daemon=True)
             self._source_worker.start()
+
+    def _capture_picker_edits(self, authored):
+        """A destination command may be delivered before its debounced property change."""
+        state = self._hmb_color_lut_state
+        if not isinstance(authored, Mapping) or type(authored.get("revision")) is not int or authored["revision"] < state["revision"]:
+            return True
+        if "timeline" in authored and state.get("gallery"):
+            try:
+                state["timeline"] = _cut_selection(state, authored["timeline"])
+            except ValueError as exc:
+                self._status("error", str(exc))
+                return False
+        if "settings" in authored:
+            state["settings"] = normalize_settings(authored["settings"])
+        if "audio_mix" in authored:
+            state["audio_mix"] = normalize_audio_mix(authored["audio_mix"])
+        if isinstance(authored.get("output"), Mapping):
+            state["output"] = _output(authored["output"])
+        state["revision"] = min(2**53 - 2, authored["revision"])
+        return True
 
     def _command(self, value: Any) -> None:
         if isinstance(value, str):
@@ -2530,8 +3211,20 @@ class HMBColorLUTLibrary(DataNode):
             self._hydrated = True
             self._seen_commands = (self._seen_commands + [request_id])[-128:]
             action = str(value.get("action") or "")
+            local_only = value.get("local_only") is True
+            if local_only and action != "export":
+                self._status("error", "로컬 저장 요청에는 업로드를 지정할 수 없습니다."
+                             if self._hmb_color_lut_state["language"] == "ko" else "Local save cannot request an upload.")
+                return
+            if "cut_destination" in value and (action != "export_upload" or value["cut_destination"] != "my-box"
+                    or "cut_scope" not in value or not self._hmb_color_lut_state["shot"].get("shot_uuid")):
+                self._status("error", "업로드 대상을 다시 선택하세요.")
+                return
             if action == "cancel":
                 self._cancel.set()
+                return
+            if action=="refresh_cut_jobs":
+                self._cut_read_jobs()
                 return
             if action == "refresh_upload_projects":
                 self._schedule_manual_projects()
@@ -2547,6 +3240,9 @@ class HMBColorLUTLibrary(DataNode):
                 except ValueError as exc:
                     self._status("blocked", str(exc))
                     return
+            if action=="refresh_cut_gallery":
+                self._cut_load_gallery()
+                return
             if action in {"export", "export_upload", "browse_video", "upload_web"} and self._worker is not None and self._worker.is_alive():
                 self._status("busy", "A local operation is already running.")
                 return
@@ -2564,6 +3260,14 @@ class HMBColorLUTLibrary(DataNode):
                 # Delayed buttons belong to their original Project/Shot.
                 # Cancellation was handled above and may still stop that job.
                 return
+            if action in {"export_upload", "upload_web"} and "cut_scope" in value:
+                # Include recovery requests. A queued click must not undo a
+                # switch to local saving made after a picker was opened.
+                raw_output = authored.get("output") if isinstance(authored, Mapping) else None
+                if captured["output"]["manual_output_enabled"] or _output(raw_output)["manual_output_enabled"]:
+                    self._status("error", "업로드하려면 출력 경로 직접 지정을 끄세요."
+                                 if captured["language"] == "ko" else "Turn off manual output to upload.")
+                    return
             if action == "select_upload_group" and any(
                     worker is not None and worker.is_alive() for worker in (self._worker, self._web_upload_worker)):
                 self._publish()
@@ -2575,6 +3279,15 @@ class HMBColorLUTLibrary(DataNode):
                     and (authored.get("manual_group_id") or "") != (captured.get("manual_group_id") or "")):
                 self._publish()
                 return
+            if "expected_upload_target" in value:
+                project_id = captured["manual_project"].get("id", "")
+                target = {"group_id": self._upload_group.get("id", ""), "project_id": project_id,
+                          "episode": "" if project_id == "my-box" else captured["manual_episode"]}
+                if (action != "export_upload" or captured["shot"].get("shot_uuid") or not project_id
+                        or (project_id != "my-box" and not _episode_code(target["episode"]))
+                        or value["expected_upload_target"] != target):
+                    self._status("error", "업로드 위치가 변경되었습니다. 대상을 다시 선택하세요.")
+                    return
             if action == "select_upload_group":
                 from _hmb_broker_config import load_broker_base_url
                 identity = value.get("group_id")
@@ -2583,6 +3296,8 @@ class HMBColorLUTLibrary(DataNode):
                     self._publish()
                     return
                 if identity == self._upload_group.get("id"):
+                    return
+                if not self._capture_picker_edits(authored):
                     return
                 state = self._hmb_color_lut_state
                 self._remember_selection()
@@ -2612,8 +3327,11 @@ class HMBColorLUTLibrary(DataNode):
                 if raw != "" and not episode:
                     self._status("error", "에피소드는 e001부터 e999까지 선택하세요.")
                     return
+                if not self._capture_picker_edits(authored):
+                    return
                 self._hmb_color_lut_state["manual_episode"] = episode
                 self._hmb_color_lut_state["revision"] += 1
+                self._remember_selection()
                 self._web_upload_epoch += 1
                 self._web_upload_context = {}
                 self._web_upload_probe_key = ""
@@ -2630,6 +3348,8 @@ class HMBColorLUTLibrary(DataNode):
                 if project is None:
                     self._status("error", "서버 프로젝트 목록에서 선택하세요.")
                     self._schedule_manual_projects()
+                    return
+                if not self._capture_picker_edits(authored):
                     return
                 self._remember_selection()
                 if project != captured["manual_project"]:
@@ -2681,16 +3401,57 @@ class HMBColorLUTLibrary(DataNode):
                 self._hmb_color_lut_state["preset_name"] = captured["preset_name"]
                 self._hmb_color_lut_state["preset_id"] = captured["preset_id"]
                 self._remember_selection()
+            if local_only:
+                output = captured["output"]
+                if not output["manual_output_enabled"] or not output["path"].strip():
+                    self._status("error", "출력 경로 직접 지정을 켜고 저장할 파일 경로를 입력하세요."
+                                 if captured["language"] == "ko" else "Enable manual output and enter a file path.")
+                    return
+                # Transient command intent. Never carry it into a later upload.
+                captured["_local_only"] = True
             if action == "save_profile":
                 self._save_profile(captured, authored)
                 return
             if action == "upload_web":
-                retry_context = self._web_upload_context if self._web_upload.get("phase") == "media_retry" else {}
-                self._start_web_upload(captured, artifact=retry_context.get("artifact", "source"),
-                                       check_only=value.get("check_only") is True, repair_receipt=retry_context.get("receipt_id", ""))
+                phase = self._web_upload.get("phase")
+                check_only = value.get("check_only") is True or phase == "unknown"
+                repair = phase == "media_retry" and not check_only
+                previous = self._web_upload_context
+                if ((value.get("repair_only") is True and not repair) or (repair and not previous.get("receipt_id"))
+                        or ((captured.get("cut_render") or {}).get("destination") == "my-box" and not (repair or check_only))):
+                    self._publish()
+                    return
+                artifact = previous.get("artifact", "source") if check_only or repair or phase == "absent" else "source"
+                self._start_web_upload(captured, artifact=artifact, check_only=check_only,
+                                       repair_receipt=previous["receipt_id"] if repair else "")
                 return
             if action not in {"export", "export_upload", "browse_video"}:
                 return
+            if action in {"export", "export_upload"}:
+                try:
+                    spec = None
+                    if "cut_scope" in value:
+                        scope = value["cut_scope"]
+                        index = value.get("cut_index",0)
+                        if scope not in ("all","clip","source") or type(index) is not int or (scope=="clip" and index<0):
+                            raise ValueError("출력 대상을 다시 선택하세요.")
+                        captured["timeline"]=_cut_selection(captured,authored.get("timeline",[]) if isinstance(authored,Mapping) else [])
+                        spec={"scope":scope,"index":index if scope=="clip" else 0,"name":_cut_name(value.get("cut_name"))}
+                        if "cut_destination" in value:
+                            graph = self._upload_source_context(captured)
+                            _, _, destination_scope = self._private_cut_project(graph["server_url"])
+                            spec.update(destination="my-box", destination_scope=destination_scope)
+                        captured["cut_render"]=spec
+                        _cut_sources(captured)
+                        self._hmb_color_lut_state["timeline"]=copy.deepcopy(captured["timeline"])
+                    captured["cut_render"]=self._hmb_color_lut_state["cut_render"]=spec
+                    self._remember_selection()
+                except ValueError as exc:
+                    self._status("error",str(exc))
+                    return
+            if action=="browse_video" and value.get("gallery") is True:
+                captured["_add_gallery"]=True
+                captured["_gallery_context"] = self._cut_context
             self._cancel = threading.Event()
             self._job_id = request_id
             if action in {"export", "export_upload"}:
@@ -2710,8 +3471,8 @@ class HMBColorLUTLibrary(DataNode):
                         if self._upload_projection().get("phase") == "offline":
                             raise ValueError("브로커가 응답하지 않아 웹 업로드를 사용할 수 없습니다.")
                         self._upload_source_context(captured)
-                        if CODEC_EXTENSIONS[captured["output"]["codec"]] not in {".mov", ".mp4"}:
-                            raise ValueError("웹 업로드에는 MOV 또는 MP4 출력 형식을 선택하세요.")
+                        if CODEC_EXTENSIONS[captured["output"]["codec"]] != ".mov":
+                            raise ValueError(_MOV_UPLOAD_NOTICE)
                     except Exception as exc:
                         self._status("error", str(exc))
                         return
@@ -2724,7 +3485,7 @@ class HMBColorLUTLibrary(DataNode):
                 except Exception as exc:
                     self._status("error", f"Unable to resolve the workflow data folder: {exc}")
                     return
-                if action == "export":
+                if action == "export" and not local_only:
                     try:
                         self._capture_usage_operation(captured)
                     except Exception:
@@ -2814,6 +3575,8 @@ class HMBColorLUTLibrary(DataNode):
             "generation_id": state["source"].get("generation_id", ""), "settings": state["settings"],
             "audio_mix": _audio_mix_identity(state), "sound_tracks": result.get("sound_tracks", []),
             "codec": state["output"]["codec"], "lut_path": str(cube), "job_id": job_id}
+        if state.get("cut_render"):
+            record.update(cut_render=state["cut_render"],timeline=_cut_sources(state))
         record["source_media"] = {key: state["source"].get(key) for key in ("width", "height", "fps", "duration", "pixel_format")}
         record["output_media"] = {key: result.get(key) for key in ("width", "height", "frame_rate", "duration", "video_codec", "pixel_format", "working_space", "cube_size", "interpolation", "color_assumptions")}
         with metadata.open("x", encoding="utf-8") as stream:
@@ -2929,7 +3692,8 @@ class HMBColorLUTLibrary(DataNode):
         # Each notification is independent: a broken output subscriber or UI
         # bridge must not reclassify a successfully saved local video as error.
         callbacks = [("output_notification", lambda: self._publish_result_url(result.get("url", "")))] if current and not early_preview else []
-        callbacks.append(("upload_probe", self._schedule_upload_probe))
+        if not state.get("_local_only"):
+            callbacks.append(("upload_probe", self._schedule_upload_probe))
         for stage, callback in callbacks:
             with self._lock:
                 if self._hmb_node_deleted or self._job_id != job_id:
@@ -2996,6 +3760,16 @@ class HMBColorLUTLibrary(DataNode):
     def _run_command(self, action: str, state: dict[str, Any], job_id: str, key: str, cancel: threading.Event) -> None:
         try:
             if action == "browse_video":
+                if state.get("_add_gallery"):
+                    paths = _browse_gallery()
+                    context = state.get("_gallery_context")
+                    if paths and not cancel.is_set() and key==_selection_key(self._hmb_color_lut_state):
+                        self._cut_load_gallery(paths, cancel=cancel, context=context)
+                    with self._lock:
+                        if (context == self._cut_context and key == _selection_key(self._hmb_color_lut_state)
+                                and self._hmb_color_lut_state["status"]["phase"] == "working"):
+                            self._status("idle")
+                    return
                 path = _browse()
                 with self._lock:
                     if path and key == _selection_key(self._hmb_color_lut_state) and not self._hmb_node_deleted and not cancel.is_set():
@@ -3028,11 +3802,14 @@ class HMBColorLUTLibrary(DataNode):
                     raise ValueError("Load a video or explicitly choose an output path.")
                 suffix = CODEC_EXTENSIONS[codec]
                 original = Path(source)
-                destination = original.with_name(f"{original.stem}_LUT_{time.strftime('%Y%m%d_%H%M%S')}_{job_id[-6:]}{suffix}")
+                stem = _cut_name((state.get("cut_render") or {}).get("name")) or original.stem
+                destination = original.with_name(f"{stem}_LUT_{time.strftime('%Y%m%d_%H%M%S')}_{job_id[-6:]}{suffix}")
             if cancel.is_set():
                 if key == _selection_key(self._hmb_color_lut_state):
                     self._status("cancelled", "취소되었습니다." if self._hmb_color_lut_state["language"] == "ko" else "Cancelled.")
                 return
+            clips = _cut_sources(state)
+            _cut_verify_sources(clips)
             if action == "export_upload" and state["result"].get("web_export_proof"):
                 try:
                     reusable = self._export_upload_proof(state)
@@ -3041,10 +3818,16 @@ class HMBColorLUTLibrary(DataNode):
                 except (ValueError, OSError):
                     pass
                 else:
-                    # Also after restart/unknown receipt: retrieve the same
-                    # exported bytes rather than re-encoding a replacement.
-                    self._continue_export_upload(state, cancel, state["result"]["web_export_proof"])
-                    return
+                    # An old MP4 proof may still identify an accepted or
+                    # uncertain operation. Never replace its key on recovery.
+                    legacy = (Path(reusable["path"]).suffix.lower() != ".mov" or
+                              not reusable.get("upload_name_suffix") and Path(source).suffix.lower() != ".mov")
+                    if not legacy or _read_upload_receipt(self._prepare_upload_context(
+                            state, recheck_file=False, artifact="export")["receipt_id"]):
+                        self._continue_export_upload(state, cancel, state["result"]["web_export_proof"])
+                        return
+                    # No request exists for these legacy bytes. The explicit
+                    # output-and-upload click can safely create a new MOV.
             if action in {"export", "export_upload"}:
                 if not source:
                     raise ValueError("No matching completed video is loaded.")
@@ -3067,7 +3850,13 @@ class HMBColorLUTLibrary(DataNode):
                         shot_uuid=shot.get("shot_uuid", ""), project_id=state["_sound_snapshot"].get("project_id", ""))
                     tracks = [track for track in tracks if track.get("purpose", "both") in {"mix", "both"}]
                     audio_kwargs = {"sound_tracks": tracks, "original_audio": state["audio_mix"]["original_audio"]}
-                result = export_video(source, destination, state["settings"], codec=codec, cancel_event=cancel, progress=progress, **audio_kwargs)
+                if clips:
+                    from _hmb_color_lut import export_timeline
+                    result = export_timeline(clips,destination,codec=codec,cancel_event=cancel,progress=progress,**audio_kwargs)
+                    result["source_path"] = source
+                    result["cut_render"] = state["cut_render"]
+                else:
+                    result = export_video(source, destination, state["settings"], codec=codec, cancel_event=cancel, progress=progress, **audio_kwargs)
                 if state.get("audio_mix", {}).get("enabled"):
                     result["sound_contract_sha256"] = _digest(state["_sound_snapshot"])
             result = {**result, "shot": state["shot"], "project_id": state["project_id"], "settings": state["settings"], "job_id": job_id}
@@ -3084,7 +3873,7 @@ class HMBColorLUTLibrary(DataNode):
                         LOGGER.debug("Color LUT failed operation notification deferred", exc_info=True)
 
     def _export_operation_stamp(self, state: Mapping[str, Any]) -> str:
-        return _digest([_selection_key(state), _source_identity(state.get("source")),
+        return _digest([_selection_key(state), _source_identity(state.get("source")), _cut_identity(state),
                         normalize_settings(state.get("settings")), _audio_mix_identity(state), _output(state.get("output")),
                         state.get("manual_project"), state.get("manual_episode") if not state["shot"].get("shot_uuid") else ""])
 
@@ -3175,16 +3964,20 @@ class HMBColorLUTLibrary(DataNode):
             self._schedule_upload_probe()
 
     def _hmb_hydrate_color_lut_from_source(self, source: Any, source_parameter: str = "HMB_GENERATED_VIDEO_SOURCE") -> bool:
-        reader = getattr(source, "_hmb_generated_video_source_snapshot", None)
-        snapshot = reader() if callable(reader) else None
+        from _hmb_shot_routing import _lut_generator_for_shot
+        shot = self._hmb_color_lut_state["shot"]
+        _, snapshot = _lut_generator_for_shot(source, shot.get("channel_uuid"), shot.get("shot_uuid"))
         if not isinstance(snapshot, Mapping) or not snapshot:
             return False
-        shot = self._hmb_color_lut_state["shot"]
-        if snapshot.get("shot_uuid") != shot.get("shot_uuid") or snapshot.get("channel_uuid") != shot.get("channel_uuid"):
-            return False
-        _set_parameter_silently(self, SOURCE, snapshot)
-        self._queue_source(snapshot)
-        return True
+        with self._lock:
+            shot = self._hmb_color_lut_state["shot"]
+            if (self._hmb_node_deleted or snapshot.get("shot_uuid") != shot.get("shot_uuid")
+                    or snapshot.get("channel_uuid") != shot.get("channel_uuid")):
+                return False
+            self._routed_shot_source = copy.deepcopy(snapshot)
+            _set_parameter_silently(self, SOURCE, snapshot)
+            self._queue_source(snapshot)
+            return True
 
     def _reconcile(self) -> None:
         try:
@@ -3257,7 +4050,15 @@ class HMBColorLUTLibrary(DataNode):
             elif name == COMMAND:
                 self._command(value)
             elif name == SOURCE:
-                self._queue_source(value)
+                # One Generator port fans out to multiple LUTs. An SDK echo
+                # from a sibling must not replace this LUT's retained input.
+                shot = self._hmb_color_lut_state["shot"]
+                if (isinstance(value, Mapping) and value.get("shot_uuid") and shot.get("shot_uuid")
+                        and (value.get("channel_uuid"), value.get("shot_uuid")) != (shot["channel_uuid"], shot["shot_uuid"])):
+                    self.parameter_values[SOURCE] = copy.deepcopy(getattr(self, "_routed_shot_source", {}))
+                else:
+                    self._routed_shot_source = copy.deepcopy(value) if isinstance(value, Mapping) else {}
+                    self._queue_source(value)
             elif name == SOUND_IN:
                 self._receive_sound(value)
             return result
@@ -3276,6 +4077,12 @@ class HMBColorLUTLibrary(DataNode):
             if self._hmb_node_deleted:
                 return None
             self._hmb_node_deleted = True
+            if getattr(self,"_cut_jobs_cancel",None):
+                self._cut_jobs_cancel.set()
+            if getattr(self,"_cut_cancel",None):
+                self._cut_cancel.set()
+            if getattr(self,"_cut_preview_dir",None):
+                self._cut_preview_dir.cleanup()
             if getattr(self, "_mov_preview_cancel", None) is not None:
                 self._mov_preview_cancel.set()
             self._source_token += 1
@@ -3290,3 +4097,37 @@ class HMBColorLUTLibrary(DataNode):
             LOGGER.debug("Color LUT deletion reconciliation deferred", exc_info=True)
         parent = getattr(super(), "after_node_deleted", None)
         return parent(*args, **kwargs) if callable(parent) else None
+
+
+def _lut_cgt_shots(project_id: str, cancel: threading.Event) -> list[dict[str, str]]:
+    """Read the current project's assigned shots only for an open naming dialog."""
+    if (cancel.is_set() or not isinstance(project_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id) or project_id.casefold() == "my-box"):
+        return []
+    try:
+        import _hmb_cgt
+
+        # This is a display-only query. Never confirm bindings or start tasks.
+        snapshot = _hmb_cgt.catalog(project_id, cancel=cancel)
+        project = snapshot.get("project") or {}
+        tasks = snapshot.get("tasks")
+        if (cancel.is_set() or snapshot.get("schema") != _hmb_cgt.SCHEMA or snapshot.get("version") != 1
+                or snapshot.get("status") != "ready" or snapshot.get("can_bind") is not True
+                or snapshot.get("tls_verified") is not True or snapshot.get("hostname_verified") is not True
+                or not snapshot.get("account_id") or not project.get("id")
+                or project.get("entity", "").casefold() != project_id.casefold()
+                or not isinstance(tasks, list) or len(tasks) > _hmb_cgt.MAX_TASKS):
+            return []
+        rows = []
+        for task in tasks:
+            if cancel.is_set():
+                return []
+            fields = {key: task[key] for key in ("source_name", "artist", "status", "episode")}
+            if (not fields["source_name"] or any(not isinstance(v, str) or len(v) > 256
+                    or re.search(r"[\x00-\x1f\x7f]", v) for v in fields.values())):
+                return []
+            rows.append({"name": fields.pop("source_name"), **fields})
+        return rows
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+        # Losing CGT leaves the local catalog and manual naming available.
+        return []

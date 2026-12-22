@@ -307,12 +307,21 @@ async def exercise(engine):
         register(finish_manager)
         stack.enter_context(mock.patch.object(type(manager._model_access), "raise_if_selection_denied", lambda self: None))
         generators = []
-        for number in range(1, 6):
+        # Restore the five pre-manager identities before first reconciliation,
+        # as a legacy workflow does. Fresh additional generators intentionally
+        # start in Only mode and cannot claim an already bound channel.
+        for number, shot in enumerate(SHOTS, 1):
             generator = seedance_module.HMBSeedanceGeneration(name=f"offline_managed_generator_{number}")
-            register(generator)
+            for key, value in ((seedance_module.SHOT_CHANNEL_UUID_PARAMETER, CHANNEL),
+                               (seedance_module.SHOT_UUID_PARAMETER, shot["shot_uuid"]),
+                               (seedance_module.SHOT_NUMBER_PARAMETER, shot["number"]),
+                               (seedance_module.SHOT_NAME_PARAMETER, shot["name"]),
+                               (seedance_module.SHOT_SELECTOR_PARAMETER, shot["name"])):
+                generator.set_parameter_value(key, value, initial_setup=True)
             generator.set_parameter_value("model_id", seedance_module.MODEL_NAME_SEEDANCE_2_5, initial_setup=True)
             generator.set_parameter_value("resolution", "480p", initial_setup=True)
             generator.set_parameter_value("draft_action", seedance_module.DRAFT_ACTION_OFF, initial_setup=True)
+            register(generator)
             generators.append(generator)
 
         # Populate real manager catalogs before the explicit Agent opt-in.
@@ -382,13 +391,6 @@ async def exercise(engine):
         finish_ui_command("select", finish_widget)
         assert finish_manager._last_valid_state == finish_authored[1]
         print("PASS actual SDK Finish refresh/select/edit lease+CAS authors five exact documents; legacy nine-key native API remains compatible")
-        for generator, shot in zip(generators, SHOTS):
-            for key, value in ((seedance_module.SHOT_CHANNEL_UUID_PARAMETER, CHANNEL),
-                               (seedance_module.SHOT_UUID_PARAMETER, shot["shot_uuid"]),
-                               (seedance_module.SHOT_NUMBER_PARAMETER, shot["number"]),
-                               (seedance_module.SHOT_NAME_PARAMETER, shot["name"]),
-                               (seedance_module.SHOT_SELECTOR_PARAMETER, shot["name"])):
-                generator.set_parameter_value(key, value, initial_setup=True)
         result = routing.reconcile_shot_routing(source, _allow_unready_cleanup=True)
         assert result["ok"], result
         for node in [source, prompt, manager, *generators]:
@@ -399,7 +401,8 @@ async def exercise(engine):
         result = engine.handle_request(ListConnectionsForNodeRequest(node_name=manager.name))
         assert isinstance(result, ListConnectionsForNodeResultSuccess)
         assert sum(edge.target_parameter_name == "SHOT_PROMPT_IN" for edge in result.incoming_connections) == 1
-        for generator in generators:
+        for generator, shot in zip(generators, SHOTS):
+            assert generator._shot_identity()["shot_uuid"] == shot["shot_uuid"]
             assert generator._manual_agent_prompt_source() is manager
         print("PASS new Agent default size reserves header/rows/body; saved size preserved; one Finish manager owns five distinct Beauty documents")
 
@@ -420,7 +423,9 @@ async def exercise(engine):
         collapsed = deepcopy(manager.get_parameter_value(agent_module._AGENT_WIDGET_PARAMETER))
         collapsed["shot_editor_expanded"] = False
         manager.set_parameter_value(agent_module._AGENT_WIDGET_PARAMETER, collapsed)
-        assert all(item.ui_options.get("hide") is True for item in body)
+        assert {str(item.name): bool(item.ui_options.get("hide", False)) for item in body} == visible
+        assert manager.get_parameter_value(row3.name)["expanded"]
+        assert manager.get_parameter_value(agent_module._AGENT_WIDGET_PARAMETER)["shot_editor_expanded"]
         collapsed["shot_editor_expanded"] = True
         manager.set_parameter_value(agent_module._AGENT_WIDGET_PARAMETER, collapsed)
         assert {str(item.name): bool(item.ui_options.get("hide", False)) for item in body} == visible

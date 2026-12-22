@@ -145,7 +145,7 @@ try {
       const image = window.host.querySelector('#picker-snapshot-image');
       return image?.getAttribute('src')?.endsWith('/snap/' + role + '.svg') && !image.hidden && image.naturalWidth > 0;
     }, role);
-    assert.match(await page.locator('.viewport-title small').innerText(), new RegExp(role === "original" ? "Original" : role === "mask" ? "Mask" : "Depth"));
+    assert.match(await page.locator('.viewport-title small').innerText(), new RegExp(role === "original" ? "Original" : role === "mask" ? "마스크" : "Depth"));
   };
   for (let bits = 1; bits < 8; bits++) {
     const state = fixture(); await start(state);

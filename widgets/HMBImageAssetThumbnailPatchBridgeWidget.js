@@ -10,6 +10,7 @@ const HMB_IMAGE_ASSET_PRESENTATION_CACHE_KEY =
 const IMAGE_ASSET_AUTHORITY_ATTEMPT_MS = 3000;
 const IMAGE_ASSET_AUTHORITY_MAX_ATTEMPTS = 2;
 const IMAGE_ASSET_AUTHORITY_TOTAL_MS = 10000;
+const IMAGE_ASSET_AUTO_READ_COOLDOWN_MS = 60000;
 const authorityNow = () => globalThis.performance?.now?.() ?? Date.now();
 const IMAGE_ASSET_AUTHORITY_LOCAL_SUPERSEDED = Symbol.for("hmb-imageasset-authority-local-superseded-v1");
 const AUTHORITY_TIMEOUT_MESSAGE = "라이브러리 연결 확인 응답을 받지 못했습니다. 프로젝트를 다시 선택하세요.";
@@ -154,7 +155,7 @@ export function hmbImageAssetThumbnailPatchBridgeRegistry() {
 
 function makeContainerInert(container) {
   if (!container?.style) return;
-  container.setAttribute?.("aria-hidden", "true");
+  if (container.getAttribute?.("aria-hidden") !== "true") container.setAttribute?.("aria-hidden", "true");
   for (const [property, value] of [
     ["height", "0px"],
     ["min-height", "0px"],
@@ -177,7 +178,6 @@ function bridgeOwnerRank(container) {
   // This transport's own element is intentionally zero-height/transparent.
   // Rank its native host instead, so a measurement/footer clone cannot replace
   // a still-mounted interactive row solely because it mounted last.
-  if (container?.isConnected === false) return null;
   const view = container?.ownerDocument?.defaultView;
   let rank = 0;
   for (let element = container?.parentElement, depth = 0; element && depth < 32; element = element.parentElement, depth += 1) {
@@ -198,10 +198,14 @@ function bridgeLiveOwner(owners, nodeName = "", lease = "", nodeRoot = null) {
     if (nodeName && owner.nodeName !== nodeName) continue;
     if (nodeRoot && owner.nodeRoot !== nodeRoot) continue;
     if (lease && owner.widgetRuntimeLease !== lease) continue;
+    if (owner.container?.isConnected === false) continue;
+    // Visibility only breaks ties between mounted transports. A sole hidden
+    // carrier is valid after the visible one has been retired.
+    if (owners.size === 1) return owner;
     const rank = bridgeOwnerRank(owner.container);
     // Equal ranks retain the previous last-writer behavior. Real visible
     // native rows win over later hidden measurement/footer copies.
-    if (rank !== null && rank >= chosenRank) { chosen = owner; chosenRank = rank; }
+    if (rank >= chosenRank) { chosen = owner; chosenRank = rank; }
   }
   return chosen;
 }
@@ -282,9 +286,49 @@ function hmbNativeUiImplementation(container, props) {
     const root = container.closest?.(".react-flow__node") || null;
     return {root, name:clean(root?.getAttribute?.("data-id") || latestProps?.nodeName)};
   };
+  // Only a flat idle projection can repeat the automatic startup probe.
+  // Never cache a canonical view, a request, or the host's callback wrapper.
+  const view = document?.defaultView;
+  const reader = () => scopeName && (!workflowId || typeof activeWorkflow === "function")
+    ? view?.__hmbReadImageAssetAuthority0130 : undefined;
+  let cooldown = null;
+  const clearCooldown = () => {
+    if (!cooldown) return;
+    clearTimeout(cooldown.timer);
+    view?.removeEventListener?.("online", cooldown.resume);
+    cooldown = null;
+  };
+  const sameIdle = (probe, value) => {
+    if (latestProps.disabled || typeof latestProps.onChange !== "function" || container.isConnected === false
+        || probe.reader !== reader() || probe.workflow !== latestProps.hmbWorkflowId) return false;
+    const keys = Object.keys(value);
+    return keys.length === probe.keys.length && probe.keys.every(key => Object.hasOwn(value,key) && value[key] === probe.value[key]);
+  };
+  const pauseAutomaticRead = probe => {
+    const hold = cooldown = {probe, skipped:false, until:authorityNow()+IMAGE_ASSET_AUTO_READ_COOLDOWN_MS};
+    hold.resume = () => {
+      if (cooldown !== hold) return;
+      clearCooldown();
+      const scope = currentScope();
+      if (!disposed && !authority && scope.root === scopeRoot && scope.name === scopeName
+          && runtimeId === probe.value.runtime_instance_id && !retiredLeases.has(probe.value.widget_runtime_lease)) {
+        queryWidgetLease(probe.value).catch(() => {});
+      }
+    };
+    view?.addEventListener?.("online", hold.resume);
+    // Resume only a deferred echo. An idle canvas with no further updates
+    // must not start a new polling loop.
+    hold.timer = setTimeout(() => {
+      if (cooldown !== hold) return;
+      if (hold.skipped) hold.resume();
+      else clearCooldown();
+    }, IMAGE_ASSET_AUTO_READ_COOLDOWN_MS);
+    hold.timer?.unref?.();
+  };
   const refreshScope = () => {
     const scope = currentScope();
     if (scopeInitialized && (scope.root !== scopeRoot || scope.name !== scopeName)) {
+      clearCooldown();
       if (authority) { clearTimeout(authority.timer); authority.reject(new Error("Image library connection changed.")); authority = null; }
       widgetLease = ""; authoritySnapshot = null; deliveredResultKey = "";
     }
@@ -301,7 +345,8 @@ function hmbNativeUiImplementation(container, props) {
     }
   };
 
-  const queryWidgetLease = () => {
+  const queryWidgetLease = (automaticValue = null) => {
+    clearCooldown();
     refreshScope();
     if (latestProps.disabled) return Promise.reject(authorityError("locked"));
     if (!workflowIsCurrent() || registry?.get(runtimeId)?.bridgeOwners?.get(token)?.container !== container
@@ -311,6 +356,12 @@ function hmbNativeUiImplementation(container, props) {
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
     const pending = { requestId: "", promise, resolve, reject, timer: null, attempts:0,
       root:scopeRoot,name:scopeName,runtime:runtimeId,expectedLease:widgetLease||clean(bridgeValue(latestProps).widget_runtime_lease),deadline:authorityNow()+IMAGE_ASSET_AUTHORITY_TOTAL_MS };
+    if (automaticValue?.phase === "idle" && (!automaticValue.operation || automaticValue.operation === "idle")) {
+      const keys = Object.keys(automaticValue);
+      if (keys.every(key => ["string","number","boolean"].includes(typeof automaticValue[key]))) {
+        pending.auto = {keys,value:{...automaticValue},reader:reader(),workflow:latestProps.hmbWorkflowId,misses:0};
+      }
+    }
     authority = pending;
     const fail = error => { if(authority!==pending)return;clearTimeout(pending.timer);authority=null;reject(error); };
     const sendRead = () => {
@@ -326,8 +377,13 @@ function hmbNativeUiImplementation(container, props) {
       const requestId=pending.requestId=`widget-authority-${token}-${++authoritySequence}`;
       pending.timer=setTimeout(()=>{
         if(authority!==pending||pending.requestId!==requestId)return;
+        if (pending.auto) pending.auto.misses++;
         if(pending.attempts<IMAGE_ASSET_AUTHORITY_MAX_ATTEMPTS)sendRead();
-        else fail(new Error(AUTHORITY_TIMEOUT_MESSAGE));
+        else {
+          if (pending.auto?.misses === IMAGE_ASSET_AUTHORITY_MAX_ATTEMPTS
+              && sameIdle(pending.auto,bridgeValue(latestProps))) pauseAutomaticRead(pending.auto);
+          fail(new Error(AUTHORITY_TIMEOUT_MESSAGE));
+        }
       },Math.min(IMAGE_ASSET_AUTHORITY_ATTEMPT_MS,remaining));
       try {
         const request = { schema: "hmb-image-asset-thumbnail-bridge", version: 1,
@@ -338,7 +394,10 @@ function hmbNativeUiImplementation(container, props) {
             .then(value => {
               if (authority === pending && pending.requestId === requestId && isAuthorityResult(value)) register(value);
             })
-            .catch(() => {}); // The existing bounded timer can retry a dropped read.
+            .catch(() => {
+              // Keep the SDK's bounded retry but do not count a rejection as silence.
+              if (authority === pending && pending.requestId === requestId) pending.auto = null;
+            });
           return;
         }
         const result = latestProps.onChange(request);
@@ -527,6 +586,7 @@ function hmbNativeUiImplementation(container, props) {
     const initialRegistration=!registeredOnce;registeredOnce=true;
     refreshScope();
     if (latestProps.disabled) {
+      clearCooldown();
       if (authority) { clearTimeout(authority.timer); authority.reject(authorityError("locked")); authority = null; }
       authoritySnapshot = null;
     }
@@ -552,6 +612,7 @@ function hmbNativeUiImplementation(container, props) {
         return;
       }
     }
+    if (cooldown && (unlocked || authorityNow() >= cooldown.until || !sameIdle(cooldown.probe,value))) clearCooldown();
     if (runtimeId && runtimeId !== nextRuntimeId) {
       if (authority && !authorityResult) { clearTimeout(authority.timer); authority.reject(new Error("Image library connection changed.")); authority = null; }
       widgetLease = ""; authoritySnapshot = null; retiredLeases.clear(); deliveredResultKey = "";
@@ -578,7 +639,8 @@ function hmbNativeUiImplementation(container, props) {
     deliverResult(value);
     if (!latestProps.disabled && incomingLease && !retiredLeases.has(incomingLease) && !authority
         && (incomingLease !== widgetLease || !authoritySnapshot) && (!authorityResult || initialRegistration || unlocked)) {
-      queryWidgetLease().catch(() => {});
+      if (cooldown) cooldown.skipped = true;
+      else queryWidgetLease(value).catch(() => {});
     }
   };
   register(bridgeValue(latestProps));
@@ -586,6 +648,7 @@ function hmbNativeUiImplementation(container, props) {
   const cleanup = () => {
     if (disposed) return;
     disposed = true;
+    clearCooldown();
     if (authority) { clearTimeout(authority.timer); authority.reject(new Error("Image library connection was closed.")); authority = null; }
     const owners = runtimeId ? registry?.get(runtimeId)?.bridgeOwners : null;
     if (owners instanceof Map && owners.delete(token)) {
@@ -702,7 +765,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };

@@ -80,7 +80,7 @@ ARK_DRAFT_ID = 'cgt-20991129121112-fixture'
 STOCK_CAPABILITY = dict(schema=protocol.STOCK_SCHEMA, scope=protocol.SCOPE, route='ark',
     cloud_host=protocol.STOCK_CLOUD_HOST, workspace_id=WID, draft_preview=True,
     normal_generation=True, return_last_frame=True)
-FORBIDDEN_PROJECT_FIELDS = {'project_id','project_name','hmb_shot','user_id','owner_id',
+FORBIDDEN_PROJECT_FIELDS = {'project_id','project_name','hmb_shot','episode','web_search','content_filter','user_id','owner_id',
     'project_selection','hmb_project_selection','shot_id','shot_name','generation_origin'}
 
 def forbidden(*args, **kwargs):
@@ -561,6 +561,168 @@ class MyBoxNodeTests(unittest.TestCase):
             asyncio.run(self.node._aprocess_impl())
         private.assert_not_awaited(); prepare.assert_awaited_once(); process.assert_awaited_once()
         self.assertFalse(self.backend.calls)
+    def test_seedance26_private_reopen_and_refresh_keep_account_model_and_one_submission(self):
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        self.node.set_parameter_value('output_format', 'mov')
+        self.assertEqual(self.controller().preflight()['resolution'], '720p')
+        ui = self.controller().draft_ui_state()
+        self.assertFalse(ui['visible'] or ui['preview_available'] or ui['final_available'])
+        self.backend.create_error = protocol.MyBoxError('Synthetic response loss', submission_outcome_unknown=True)
+        self.run_node()
+        sent, = self.backend.created
+        self.assertEqual(sent['my_box_selection'], SELECTION)
+        self.assertFalse(set(sent) & (FORBIDDEN_PROJECT_FIELDS | {'draft', 'draft_job_id', protocol.STOCK_FIELD}))
+        self.assertEqual((sent['model'], sent['resolution']), (target.SEEDANCE_2_6_MODEL_ID, '720p'))
+        self.assertEqual(len(self.backend.features), 2)
+        kind, options = self.backend.features[-1]
+        self.assertEqual((kind, options['model_id'], options['resolution']), ('normal', sent['model'], '720p'))
+        self.assertIs(options['refresh'], True)
+        self.assertIs(options['allow_output_fallback'], False)
+        self.assertEqual(self.checkpoint()['client_request_id'], sent['client_request_id'])
+        self.node = self.reopen()
+        self.backend.create_error = None
+        self.run_node(refresh=True)
+        path = self.assert_success()
+        cp = self.checkpoint()
+        self.assertEqual(cp['model_id'], target.SEEDANCE_2_6_MODEL_ID)
+        self.assertFalse(cp['draft_preview'] or cp['draft_source_task_id'])
+        self.assertEqual(self.backend.posts('/refresh')[-1][1].split('/')[-2], sent['client_request_id'])
+        self.backend.jobs[cp['job_id']]['model'] = target.SEEDANCE_2_5_MODEL_ID
+        with mock.patch.object(self.controller(), '_reuse_local', new_callable=mock.AsyncMock) as reuse:
+            self.run_node(refresh=True)
+            reuse.assert_not_awaited()
+        self.run_node(final=True)
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(self.checkpoint()['job_id'], cp['job_id'])
+        self.assertEqual(path.read_bytes(), MOV)
+        self.media_schedule.assert_not_called()
+
+    def test_seedance26_private_identity_and_profile_change_after_upload_prevent_submission(self):
+        prepare = controller_module.MyBoxController._payload
+        for change in ('token', 'workspace', 'model', 'features', 'stock'):
+            with self.subTest(change=change):
+                node = self.create('Private 26 '+change)
+                node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+                self.backend.capabilities = deepcopy(CAPABILITIES)
+                self.backend.capabilities.update(stock_request=STOCK_CAPABILITY, stock_models=[target.SEEDANCE_2_6_MODEL_ID])
+                self.backend.workspace = deepcopy(WORKSPACE)
+                checks = []
+                def verify(**kwargs):
+                    checks.append(kwargs['model_id'])
+                    if change == 'features' and len(checks) == 2:
+                        raise ValueError('2.6 no longer available')
+                    return kwargs['output_format']
+                async def after_media(controller, *args, **kwargs):
+                    payload = await prepare(controller, *args, **kwargs)
+                    if change == 'token':
+                        self.backend.token += '-other'
+                    if change == 'workspace':
+                        other = 'mbx_'+'f'*32
+                        self.backend.workspace = dict(WORKSPACE, workspace_id=other, selection=dict(SELECTION,workspace_id=other))
+                        self.backend.capabilities['stock_request'] = dict(STOCK_CAPABILITY, workspace_id=other)
+                    if change == 'model':
+                        node.parameter_values['model_id'] = target.MODEL_NAME_SEEDANCE_2_5
+                    if change == 'stock':
+                        self.backend.capabilities['stock_models'] = [target.SEEDANCE_2_5_MODEL_ID]
+                    return payload
+                with mock.patch.object(controller_module.MyBoxController, '_payload', after_media), \
+                     mock.patch.object(self.backend.bridge, 'require_seedance_features', side_effect=verify):
+                    self.run_node(node)
+                self.assertEqual(checks, [target.SEEDANCE_2_6_MODEL_ID] * (2 if change == 'features' else 1))
+                self.assertFalse(self.backend.created)
+                self.assertEqual(self.checkpoint(node)['stage'], 'not_submitted')
+
+    def test_seedance26_private_720p_frame_requires_workspace_and_model_support(self):
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        self.assertEqual(self.node.get_parameter_value('resolution'), '720p')
+        self.assertIs(self.node.get_parameter_value('return_last_frame'), False)
+        self.assertFalse(self.node.get_parameter_by_name('return_last_frame').hide)
+        self.node.set_parameter_value('return_last_frame', True)
+        self.backend.capabilities['stock_models'] = [target.SEEDANCE_2_6_MODEL_ID]
+        for capability in (None, dict(STOCK_CAPABILITY, return_last_frame=False)):
+            if capability is not None:
+                self.backend.capabilities['stock_request'] = capability
+            self.run_node()
+            self.assertFalse(self.backend.features or self.backend.created)
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        with mock.patch.object(self.backend.bridge, 'require_seedance_features',
+                               side_effect=ValueError('2.6 last frame unavailable')):
+            self.run_node()
+        self.assertFalse(self.backend.created)
+        self.run_node()
+        self.assert_success()
+        sent, = self.backend.created
+        body = sent[protocol.STOCK_FIELD]['payload']
+        self.assertEqual(body['resolution'], '720p')
+        self.assertIs(body['return_last_frame'], True)
+        self.assertEqual(self.checkpoint()['saved_frame']['workspace_id'], WID)
+        self.assertTrue(Path(self.node.parameter_output_values['last_frame_url'].value).is_file())
+
+    def test_seedance26_private_flat_audio_only_and_auto_duration(self):
+        self.backend.capabilities.update(stock_request=STOCK_CAPABILITY, stock_models=[target.SEEDANCE_2_5_MODEL_ID])
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        self.node.set_parameter_value('resolution', '1080p')
+        self.node.set_parameter_value('task', target.TASK_REFERENCE_TO_VIDEO)
+        self.node.set_parameter_value('duration', -1)
+        cloud = CloudInputFixture(self.folder)
+        self.node._create_gt_cloud_storage_driver = mock.Mock(return_value=cloud)
+        self.node.set_parameter_value('reference_audio', [str(cloud.audio)])
+        self.assertEqual(self.controller().preflight()['duration'], -1)
+        self.run_node()
+        self.assert_success()
+        sent, = self.backend.created
+        self.assertFalse(set(sent) & (FORBIDDEN_PROJECT_FIELDS | {
+            'draft', 'draft_job_id', 'image_urls', 'video_urls', protocol.STOCK_FIELD}))
+        self.assertEqual((sent['model'], sent['resolution']), (target.SEEDANCE_2_6_MODEL_ID, '1080p'))
+        self.assertEqual(sent['duration_seconds'], -1)
+        self.assertEqual(sent['my_box_selection'], SELECTION)
+        (wav, url), = cloud.uploads
+        self.assertEqual(wav, cloud.audio.read_bytes())
+        self.assertEqual(sent['audio_urls'], [url])
+
+    def test_seedance26_private_stock_uses_only_its_own_profile_and_never_reuses_a_25_draft(self):
+        self.backend.enable_final()
+        self.run_node()
+        original = self.assert_success()
+        self.backend.capabilities['stock_request'] = STOCK_CAPABILITY
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        pending = self.node._hmb_model_reset_request
+        self.assertEqual(pending['from_model'], target.MODEL_NAME_SEEDANCE_2_5)
+        self.node.set_parameter_value(target.SEEDANCE_SHOT_WIDGET_PARAMETER, {
+            'schema': target.MODEL_RESET_ACTION_SCHEMA, 'token': pending['token'], 'confirm': True})
+        self.assertEqual(self.node.get_parameter_value('model_id'), target.MODEL_NAME_SEEDANCE_2_6)
+        self.assertFalse(self.checkpoint())
+        self.node.set_parameter_value('task', target.TASK_TEXT_ONLY)
+        self.node.set_parameter_value('resolution', '4k')
+        self.node.set_parameter_value('return_last_frame', True)
+        self.run_node(final=True)
+        self.assertEqual(len(self.backend.created), 1)
+        self.backend.capabilities['stock_models'] = [target.SEEDANCE_2_5_MODEL_ID]
+        self.run_node()
+        self.assertEqual(len(self.backend.created), 1)
+        self.backend.capabilities['stock_models'] = [target.SEEDANCE_2_5_MODEL_ID, target.SEEDANCE_2_6_MODEL_ID]
+        with mock.patch.object(self.backend.bridge, 'require_seedance_features',
+                               side_effect=ValueError('Missing selected model profile')):
+            self.run_node()
+        self.assertEqual(len(self.backend.created), 1)
+        with mock.patch.object(self.node, '_record_local_gallery_video') as record:
+            self.run_node()
+        self.assertEqual(record.call_args.args[0], target.MODEL_NAME_SEEDANCE_2_6)
+        self.assertIs(record.call_args.kwargs['private'], True)
+        self.assert_success()
+        self.assertEqual(len(self.backend.created), 2)
+        sent = self.backend.created[-1]
+        body = sent[protocol.STOCK_FIELD]['payload']
+        self.assertEqual(sent['my_box_selection'], SELECTION)
+        self.assertFalse(set(sent) & (FORBIDDEN_PROJECT_FIELDS | {'draft', 'draft_job_id'}))
+        self.assertEqual(sent['model'], target.SEEDANCE_2_6_MODEL_ID)
+        self.assertEqual((body['model'], body['resolution']), ('dreamina-seedance-2-6-261215', '4k'))
+        self.assertNotIn('draft', body)
+        self.assertTrue(body['return_last_frame'])
+        self.assertTrue(self.checkpoint()['saved_frame'])
+        self.assertEqual(original.read_bytes(), MOV)
+        self.media_schedule.assert_not_called()
+
     def test_explicit_workspace_creation_and_private_frozen_request(self):
         self.backend.workspace=None; self.backend.capabilities['workspace']=None
         before=self.authored(); self.run_node(); self.assert_success()
@@ -740,6 +902,60 @@ class MyBoxNodeTests(unittest.TestCase):
             self.assertIs(candidate,admission); candidate.require(operation); return candidate.headers
         self.backend.bridge._queue_admission_headers=bound
         return admission
+
+    def test_seedance26_maintenance_never_converts_or_submits_private_requests(self):
+        import _hmb_queue_admission as queue
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        self.backend.capabilities.update(stock_request=STOCK_CAPABILITY, stock_models=[target.SEEDANCE_2_6_MODEL_ID])
+        admission = self.enable_queue()
+        before = self.authored()
+        with mock.patch.object(self.controller(), '_payload', new_callable=mock.AsyncMock) as prepare:
+            self.run_node()
+            prepare.assert_not_awaited()
+        self.assertIn('점검 종료 후', self.node.parameter_output_values['result_details'])
+        self.assertFalse(self.backend.created or self.backend.features or self.checkpoint())
+        self.assertFalse(self.backend.posts('/workspace'))
+        self.assertEqual(self.authored(), before)
+        with self.assertRaisesRegex(queue.QueueAdmissionError, '점검 종료 후'):
+            protocol.prepare_invocation({'provider':'volcengine_ark', 'model':target.SEEDANCE_2_6_MODEL_ID,
+                'resolution':'720p', 'hmb_generation_task':target.TASK_TEXT_ONLY, 'prompt':'fixture'},
+                selection=SELECTION, title='fixture', client_request_id='private-26-fixture', queue_admission=admission)
+
+    def test_seedance26_maintenance_after_media_rejects_stock_without_flat_retry(self):
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        self.backend.capabilities.update(stock_request=STOCK_CAPABILITY, stock_models=[target.SEEDANCE_2_6_MODEL_ID])
+        prepare = self.controller()._payload
+        async def during_media(*args, **kwargs):
+            self.assertTrue(kwargs['stock'])
+            result = await prepare(*args, **kwargs)
+            self.enable_queue()
+            return result
+        with mock.patch.object(self.controller(), '_payload', side_effect=during_media) as media:
+            self.run_node()
+            media.assert_awaited_once()
+        self.assertIn('점검 종료 후', self.node.parameter_output_values['result_details'])
+        self.assertFalse(self.backend.created)
+        self.assertEqual(self.checkpoint()['stage'], 'not_submitted')
+        self.assertEqual(self.checkpoint()['model_id'], target.SEEDANCE_2_6_MODEL_ID)
+
+    def test_seedance26_maintenance_recovers_only_previously_accepted_key(self):
+        self.node.set_parameter_value('model_id', target.MODEL_NAME_SEEDANCE_2_6)
+        self.backend.create_error = protocol.MyBoxError('Synthetic response loss', submission_outcome_unknown=True)
+        self.run_node()
+        key = self.backend.created[0]['client_request_id']
+        self.assertEqual(self.checkpoint()['status'], 'submission_unknown')
+        self.node = self.reopen()
+        self.backend.create_error = None
+        self.enable_queue()
+        prior_calls = len(self.backend.calls)
+        with mock.patch.object(self.backend.bridge, 'queue_admission', side_effect=forbidden), \
+                mock.patch.object(self.backend.bridge, 'require_seedance_features', side_effect=forbidden):
+            self.run_node()
+        self.assert_success()
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertEqual(self.checkpoint()['client_request_id'], key)
+        self.assertEqual([(method, path) for method, path, _ in self.backend.calls[prior_calls:]],
+                         [('POST', '/api/v1/jobs/' + key + '/refresh')])
 
     def test_queue_only_pending_reopen_keeps_headers_and_same_task_without_create(self):
         admission=self.enable_queue()

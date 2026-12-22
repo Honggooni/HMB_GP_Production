@@ -160,6 +160,30 @@ def assert_graph(engine, flow, nodes, shots):
     return bindings
 
 
+async def check_binding_defaults(engine, flow, nodes, shots):
+    first, *extras = nodes[KINDS[5]]
+    assert len(shots) == 5 and len(extras) == 4
+
+    def default_ready():
+        return (first._hmb_shot_channel_subscription()["shot_uuid"] == shots[0]["shot_uuid"]
+                and all(g._hmb_seedance_routing_mode() == "only" for g in extras)
+                and all((g._hmb_shot_catalog_snapshot or {}).get("channel_uuid") == CHANNEL for g in extras))
+    await settle(default_ready)
+    assert_graph(engine, flow, {**nodes, KINDS[5]: [first]}, shots[:1])
+    graph = edges(engine, flow)
+    for g in extras:
+        assert not g._hmb_shot_channel_subscription()["enabled"]
+        assert not any(g.name in (src, dst) for src, _, dst, _ in graph)
+    assert first._hmb_shot_channel_subscription()["enabled"] and len(graph) == 7
+
+
+def legacy_binding(t, shot):
+    """Restore a per-shot identity without changing the single-owner default for new nodes."""
+    from HMB_Seedance_Execution_Mode_Host_Regression import CHANNEL as channel, intent
+    assert channel == CHANNEL
+    return {t.SEEDANCE_EXECUTION_MODE_METADATA: intent(t, "shot", shot)}
+
+
 async def scenario(engine, modules, state, order, label, replacement=None):
     from griptape_nodes.node_library.library_registry import LibraryRegistry
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
@@ -172,9 +196,11 @@ async def scenario(engine, modules, state, order, label, replacement=None):
     flow = engine.flow_manager.get_flow_by_name(send(engine, EnsureWorkflowAndFlowRequest(flow_name=label)).flow_name)
     nodes = {}
     guard_owner = None
-    def create(kind, name, seed_source=True):
+    defaults = label.startswith("BindingDefaults")
+    def create(kind, name, seed_source=True, bound=None):
         result = send(engine, CreateNodeRequest(node_type=kind, specific_library_name=schema.name,
-            node_name=name, create_error_proxy_on_failure=False))
+            node_name=name, create_error_proxy_on_failure=False,
+            **({"metadata": legacy_binding(generators, bound)} if bound is not None else {})))
         node = engine.node_manager.get_node_by_name(result.node_name)
         if kind == KINDS[0] and seed_source:
             node._hmb_initial_catalog_scan_pending = False
@@ -188,7 +214,8 @@ async def scenario(engine, modules, state, order, label, replacement=None):
     try:
         for kind in order:
             if kind == KINDS[5]:
-                nodes[kind] = [create(kind, f"Render-{letter}") for letter in "VNZBE"]
+                nodes[kind] = [create(kind, f"Render-{letter}", bound=None if defaults else shot)
+                               for letter, shot in zip("VNZBE", state["shot_routing"]["shots"], strict=True)]
             else:
                 nodes[kind] = create(kind, f"Native-{kind}")
             await asyncio.sleep(.02)
@@ -205,6 +232,12 @@ async def scenario(engine, modules, state, order, label, replacement=None):
             return [row["shot_uuid"] for row in shots] == expected_shots
 
         await settle(publisher_ready)
+        if defaults:
+            await check_binding_defaults(engine, flow, nodes, shots)
+            RESULTS.append(dict(case=label, order=list(order), passed=True, binding=1, only=4))
+            print("LIFECYCLE_CASE_PASS "+label, flush=True)
+            return
+
         def ready():
             try:
                 assert_graph(engine, flow, nodes, shots)
@@ -383,7 +416,22 @@ async def scenario(engine, modules, state, order, label, replacement=None):
                     request.initial_setup = True
                     send(engine,request)
             else:
-                replacement_node = create(kind,old.name,seed_source=kind!=KINDS[0])
+                if kind == KINDS[5]:
+                    # With other owners still present, reusing a name does not restore a shot.
+                    blank = create(kind, old.name)
+                    await settle(lambda: blank._hmb_seedance_routing_mode() == "only" and
+                                 (blank._hmb_shot_catalog_snapshot or {}).get("channel_uuid") == CHANNEL)
+                    assert not blank._hmb_shot_channel_subscription()["enabled"]
+                    assert not any(blank.name in (a, b) for a, _, b, _ in edges(engine, flow))
+                    survivors = [g for g in nodes[kind] if g is not old]
+                    assert_graph(engine, flow, {**nodes, kind: survivors},
+                                 [s for s in shots if s["shot_uuid"] != before_uuids[old.name]])
+                    await asend(engine, DeleteNodeRequest(node_name=blank.name))
+                    # Authoring is blank. Supply only the stored identity for the legacy graph.
+                    bound = next(s for s in shots if s["shot_uuid"] == before_uuids[old.name])
+                    replacement_node = create(kind, old.name, bound=bound)
+                else:
+                    replacement_node = create(kind,old.name,seed_source=kind!=KINDS[0])
             assert replacement_node is not old
             if kind == KINDS[5]:nodes[kind][2]=replacement_node
             else:nodes[kind]=replacement_node
@@ -548,7 +596,8 @@ def main():
                 source_state = create_project(modules[KINDS[0]],folder)
                 orders = [KINDS[i:]+KINDS[:i] for i in range(len(KINDS))]
                 orders += [tuple(reversed(KINDS)),(KINDS[2],KINDS[3],KINDS[4],KINDS[5],KINDS[1],KINDS[0])]
-                cases=[(order,f"LifecycleOrder{index}",None) for index,order in enumerate(orders)]
+                cases=[(order,f"BindingDefaults{index}",None) for index,order in enumerate(orders)]
+                cases += [(order,f"LifecycleOrder{index}",None) for index,order in enumerate(orders)]
                 cases += [(KINDS,f"HydratedReplacement{index}",(kind,True)) for index,kind in enumerate(KINDS)]
                 cases += [(KINDS,f"BlankReplacement{index}",(kind,False)) for index,kind in enumerate(KINDS)]
                 cases += [(KINDS, "ConfirmedBlankPrompt", (KINDS[2], False)),

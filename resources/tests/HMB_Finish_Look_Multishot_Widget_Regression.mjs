@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { checkPostWidgetStartup } from './_hmb_post_widget_startup.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,8 +8,8 @@ import {fileURLToPath} from 'node:url';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const require=createRequire(import.meta.url);let playwright;
 try{playwright=require('playwright');}catch{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
-const source=fs.readFileSync(path.join(root,'widgets/HMBFinishLookLibraryWidget.js'),'utf8');
-const report=path.join(root,'reports/ui-responsive-v804-20261015/finish');fs.mkdirSync(report,{recursive:true});
+const source=fs.readFileSync(path.join(process.env.HMB_TEST_LIBRARY || root,'widgets/HMBFinishLookLibraryWidget.js'),'utf8');
+const report=process.env.HMB_TEST_REPORT_DIR||path.join(root,'reports/ui-responsive-v804-20261015/finish');fs.mkdirSync(report,{recursive:true});
 const browser=await playwright.chromium.launch({headless:true,executablePath:process.env.HMB_WIDGET_TEST_BROWSER||'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'});
 const receipt={schema:'hmb-finish-unified-widget',external_requests:0,paid_calls:0,graph_calls:0,cases:[]};
 try{
@@ -27,6 +28,66 @@ try{
   window.controller=widget.default(mount,props);window.originalRoot=mount.querySelector('.hmb-finish-look');window.originalRanges=Array.from(mount.querySelectorAll('[data-finish-step]'));
  },source);
  await page.waitForTimeout(100);
+ await checkPostWidgetStartup(page, 'HMB_FINISH_LOOK_UI_STATE');
+ const geometry = await page.evaluate(async () => {
+   const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+   const node = document.createElement('article');
+   node.className = 'react-flow__node';
+   node.style.cssText = 'position:absolute;top:23px;padding:0;width:1600px;height:1750px;transform-origin:top left;transform:scale(.22)';
+   const header = node.appendChild(document.createElement('header'));
+   header.style.height = '50px';
+   const row = node.appendChild(document.createElement('div'));
+   row.dataset.stackRow = '';
+   row.style.height = '1750px';
+   const host = row.appendChild(document.createElement('div'));
+   host.style.cssText = 'height:1750px;max-height:1820px!important';
+   document.body.append(node);
+   const sample = async () => {
+     const heights = [];
+     for (let i = 0; i < 3; i++) { await next(); heights.push(host.offsetHeight); }
+     return heights;
+   };
+   const activate = active => {
+     header.hidden = active;
+     host.dispatchEvent(new CustomEvent('hmb-color-lut-header-state', {detail:{active}}));
+   };
+   const handle = widget.default(host, props);
+   try {
+     activate(true);
+     const first = await sample();
+     let writes = 0;
+     const observer = new MutationObserver(records => { writes += records.length; });
+     observer.observe(host, {attributes:true, attributeFilter:['style']});
+     for (let i=0; i<8; i++) { activate(true); handle.update({...props}); }
+     node.style.transform = 'translate(23px, 4px) scale(.71)';
+     await Promise.resolve();
+     writes += observer.takeRecords().length;
+     observer.disconnect();
+     activate(false);
+     const fallback = await sample();
+     node.style.height = '864px';
+     row.style.height = '814px';
+     await next();
+     const resized = await sample();
+     header.style.height = '90px';
+     row.style.height = '774px';
+     await next();
+     const allocated = await sample();
+     activate(true);
+     handle.cleanup();
+     await next();
+     const restored = [host.style.maxHeight, host.style.getPropertyPriority('max-height')];
+     node.style.height = 'auto';
+     row.style.height = 'auto';
+     const auto = widget.default(host, props);
+     const natural = await sample();
+     auto.cleanup();
+     return {first, writes, fallback, resized, allocated, restored, natural};
+   } finally { node.remove(); }
+ });
+ assert.deepEqual(geometry, {first:[1734,1734,1734], writes:0, fallback:[1684,1684,1684],
+   resized:[798,798,798], allocated:[758,758,758], restored:['1820px','important'], natural:[1750,1750,1750]});
+ receipt.cases.push('First paint is fitted at .22 zoom, portal return and resizing preserve the footer, cleanup restores owned styles');
  assert.equal(await page.locator('[data-finish-shot]').count(),5);assert.equal(await page.locator('.hmb-finish-look__content').count(),1);
  assert.equal(await page.locator('[data-shot-selector]').isVisible(),false);assert.equal(await page.locator('[data-finish-step]').count(),11);
  assert.equal(await page.evaluate(()=>Object.values(widget.HMB_FINISH_LOOK_STEPS).reduce((total,list)=>total+list.length,0)),62);
@@ -102,10 +163,11 @@ try{
  assert.equal(retained.stable.offset,retained.stable.expectedOffset);
  assert.equal(retained.stable.value,retained.stable.expectedValue);
  assert.equal(retained.stable.selected,'uuid-2');
- assert.deepEqual(retained.chrome.reads,{top:0,left:0,focus:0,templates:1});
+ assert.deepEqual(retained.chrome.reads,{top:0,left:0,focus:0,templates:0});
  assert.ok(retained.chrome.sameScroll&&retained.chrome.focused);
  assert.equal(retained.chrome.offset,retained.stable.expectedOffset);
- assert.equal(retained.chrome.language,'en');
+ assert.equal(retained.chrome.language,'ko');
+ assert.equal(await page.locator('[data-language-toggle]').count(),0);
  assert.equal(retained.replaced.reads.top,1);
  assert.equal(retained.replaced.reads.left,1);
  assert.equal(retained.replaced.reads.templates,1);

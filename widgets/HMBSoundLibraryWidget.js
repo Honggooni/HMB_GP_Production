@@ -50,13 +50,12 @@ function syncProjectFolderProfiles(container, snapshot, receiptOnly = false) {
 function openProjectFolderCards(container, state, options) {
   container.__hmbFolderCards?.close();
   const doc = container.ownerDocument, sound = options.media === "sound";
-  const label = (ko, en) => state.language === "en" ? en : ko;
   const leaf = path => String(path || "").replace(/[/\\]+$/, "").split(/[/\\]/).pop() || "";
   const memory = projectFolderMemory(container);
   let projects = new Map();
   const dialog = doc.createElement("dialog");
   dialog.className = "hmb-project-folders nodrag nopan nowheel";
-  dialog.setAttribute("aria-label", label("프로젝트 Add", "Project Add"));
+  dialog.setAttribute("aria-label", "프로젝트 Add");
   dialog.innerHTML = `<style>
 .hmb-project-folders{position:fixed;inset:0;margin:auto;height:fit-content;box-sizing:border-box;color-scheme:dark;width:min(540px,94vw);max-height:86vh;padding:0;background:#101725;color:#e6edf7;border:1px solid #46546d;border-radius:12px;box-shadow:0 16px 60px #000a;font:14px/1.4 system-ui,sans-serif;overflow:auto}
 .hmb-project-folders::backdrop{background:#06091099}
@@ -68,6 +67,7 @@ function openProjectFolderCards(container, state, options) {
 .hmb-project-folders label,.hmb-project-folders [data-pf-heading]{display:block;margin:0 0 6px;color:#c4cfdf;font-size:13px}
 .hmb-project-folders select,.hmb-project-folders button{font:inherit;color:inherit;background:#131c2c;border:1px solid #42506a;border-radius:6px;padding:6px 11px}
 .hmb-project-folders button{cursor:pointer}
+.hmb-project-folders button:enabled:active{outline:2px solid #89d5ff;outline-offset:-3px}
 .hmb-project-folders button:disabled{opacity:.45;cursor:default}
 .hmb-project-folders :focus-visible{outline:2px solid #65dbed;outline-offset:2px}
 .hmb-project-folders select{width:100%;height:36px;background:#0c1320}
@@ -77,7 +77,7 @@ function openProjectFolderCards(container, state, options) {
 .hmb-project-folders .pf-select{display:flex;align-items:center;gap:10px;width:100%;min-height:50px;text-align:left;border:0;background:transparent}
 .hmb-project-folders .pf-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 .hmb-project-folders .pf-icon{color:#7ccadc}
-.hmb-project-folders [data-pf-status]{min-height:1.5em;color:#9cabbf;font-size:12px;margin:9px 0}
+.hmb-project-folders [data-pf-status]{min-height:1.5em;color:#9cabbf;font-size:12px;margin:9px 0;overflow-wrap:anywhere}
 .hmb-project-folders footer{justify-content:flex-end;border-top:1px solid #334054;padding:10px 16px}
 .hmb-project-folders [data-pf-add]{background:#225368;border-color:#387f90}
 .hmb-project-folders .pf-controls{margin-top:14px}
@@ -90,12 +90,12 @@ function openProjectFolderCards(container, state, options) {
     + (sound ? '<button type="button" data-pf-done></button>' : '') + '</footer>';
   const find = name => dialog.querySelector("[data-pf-" + name + "]");
   const select = find("project"), closeButton = find("close"), add = find("add"), remove = find("remove"), done = find("done");
-  find("title").textContent = label("프로젝트 Add", "Project Add");
-  find("project-label").textContent = label("프로젝트", "Project");
-  find("heading").textContent = label("프로젝트 폴더", "Project folders");
-  add.textContent = label("추가", "Add"); remove.textContent = label("삭제", "Remove");
-  if (done) done.textContent = label("완료", "Done");
-  closeButton.setAttribute("aria-label", label("닫기", "Close"));
+  find("title").textContent = "프로젝트 Add";
+  find("project-label").textContent = "프로젝트";
+  find("heading").textContent = "프로젝트 폴더";
+  add.textContent = "추가"; remove.textContent = "삭제";
+  if (done) done.textContent = "완료";
+  closeButton.setAttribute("aria-label", "닫기");
   let project = memory.pending?.project_uid || memory.project, disposed = false, confirmRequest = "";
   const notice = (text, failed = false) => {
     const status = find("status");
@@ -130,8 +130,10 @@ function openProjectFolderCards(container, state, options) {
     if (project) memory.project = project;
     return changed;
   }
-  function paint() {
-    const grid = find("cards"); grid.replaceChildren();
+  function paint(focusSite = null) {
+    const grid = find("cards");
+    if (!focusSite && grid.contains(doc.activeElement)) focusSite = doc.activeElement.dataset.pfSite;
+    grid.replaceChildren();
     const links = profile()?.links || [];
     // The project root is a built-in card, never a removable external link.
     const base = projects.get(project)?.path || "";
@@ -154,12 +156,15 @@ function openProjectFolderCards(container, state, options) {
       icon.className = "pf-icon"; icon.textContent = "📁"; icon.setAttribute("aria-hidden","true");
       name.className = "pf-name"; name.textContent = item.label || leaf(item.root);
       button.append(icon,name); card.appendChild(button); grid.appendChild(card);
-      button.onclick = () => { memory.selections.set(project, item.id); paint(); notice(item.root); };
+      button.onclick = () => { memory.selections.set(project, item.id); paint(item.id); notice(item.root); };
     }
     select.disabled = !!pending;
     add.disabled = !project || !!pending;
     if (done) done.disabled = !project || !!pending;
     remove.disabled = !profile()?.revision || !!pending || !links.some(link => link.id === selected);
+    if (!pending && focusSite && focusSite === selected) {
+      grid.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+    }
   }
   function close() {
     if (disposed) return;
@@ -173,7 +178,7 @@ function openProjectFolderCards(container, state, options) {
     memory.pending = req;
     if (action === "confirm") confirmRequest = id;
     paint();
-    notice(action === "browse_add" ? label("추가할 폴더를 선택하고 확인을 누르세요.", "Choose a folder and confirm.") : label("폴더 설정 저장 중…", "Saving folder settings…"));
+    notice(action === "browse_add" ? "추가할 폴더를 선택하고 확인을 누르세요." : "폴더 설정 저장 중…");
     const fail = error => {
       if (memory.pending !== req) return;
       memory.pending = null;
@@ -194,14 +199,14 @@ function openProjectFolderCards(container, state, options) {
     if (!acknowledged) return;
     const {req,result} = acknowledged;
     if (!result.ok) {
-      notice(result.message || label("폴더 설정을 저장하지 못했습니다.", "Could not save the folder settings."), true); return;
+      notice(result.message || "폴더 설정을 저장하지 못했습니다.", true); return;
     }
     if (req.action === "confirm" && req.request_id === confirmRequest) {
       const savedSelection = req.selected_site_id === "hq" ? "" : req.selected_site_id;
       if (result.revision && result.revision === profile()?.revision && Array.isArray(result.links)
           && result.selected_site_id === savedSelection && profile()?.selected_site_id === savedSelection
           && !result.cancelled) close();
-      else notice(label("현재 폴더 설정을 다시 확인해 주세요.", "Review the current folder settings."));
+      else notice("현재 폴더 설정을 다시 확인해 주세요.");
       return;
     }
     const card = find("cards").querySelector('[aria-pressed="true"]');
@@ -228,7 +233,7 @@ function openProjectFolderCards(container, state, options) {
   container.__hmbFolderCards = {close, receive, failed:message=>{paint(); notice(message, true);}};
   syncProjectFolderProfiles(container, state);
   useSnapshot(state); paint(); doc.body.appendChild(dialog); dialog.showModal();
-  if (!project) notice(label("먼저 프로젝트 폴더를 선택하세요.", "Select a project folder first."));
+  if (!project) notice("먼저 프로젝트 폴더를 선택하세요.");
 }
 // End standalone project folder dialog.
 
@@ -295,7 +300,7 @@ export function hmbSoundState(props = {}) {
   let value = props?.value ?? props?.parameterValue ?? props?.data ?? props;
   if (typeof value === "string") { try { value = JSON.parse(value); } catch { value = {}; } }
   const raw = record(value), shot = record(raw.shot), catalog = record(raw.shot_catalog);
-  return {...raw, revision:Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
+  return {...raw, language:"ko", revision:Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
     busy:raw.busy === true, project_uid:String(raw.project_uid || ""), project_id:String(raw.project_id || ""),
     project_root:String(raw.project_root || ""), ack_command_id:String(raw.ack_command_id || ""),
     shot:{...shot,channel_uuid:String(shot.channel_uuid || ""),shot_uuid:String(shot.shot_uuid || "")},
@@ -348,6 +353,7 @@ export function hmbSoundFolders(state) {const map=new Map();for(const folder of 
 // Widgets are loaded independently as data URLs. Match the ImageAsset shot order.
 const shotColors = ['#F472B6', '#3B82F6', '#10B981', '#8B5CF6', '#EAB308'];
 const shotColor = shot => shotColors[Number(shot?.number) - 1] || shotColors[0];
+const shotLockBadge = ' <b data-shot-lock>로동중... 수정불가</b>';
 const assetLabel = (name, chosen) => name + (chosen ? " · 연결됨" : " · 선택한 샷에 연결");
 
 const soundExpandedFrame = '[data-hmb-sound-frame][data-sound-view="expanded"]';
@@ -371,6 +377,7 @@ const soundCompactFrameStyle = `
 `;
 
 const style = `
+.hmb-sound button:enabled:active{outline:2px solid #89d5ff;outline-offset:-3px}
 /* The editor gives a hidden parameter a fallback row (40px plus spacing).
    Collapse only the two internal rows, keeping their native buttons mounted. */
 ${soundStack} [data-stack-row].flex-shrink-0:has(> ${soundAuxField}):not(:has([data-parameter-name]:not(${soundAuxField}))){display:none!important}
@@ -394,7 +401,7 @@ ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:
 .hmb-sound .hs-head{height:58px;flex:0 0 58px;display:flex;align-items:center;gap:10px;padding:8px 13px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(72,35,101,.55),rgba(14,23,38,.92) 60%)}.hmb-sound .hs-mark{width:34px;height:34px;display:grid;place-items:center;border:1px solid #9a58b2;border-radius:8px;background:rgba(129,31,144,.3);color:#e6b6fb;box-shadow:inset 0 0 14px #a855f72b}.hmb-sound .hs-heading{display:flex;flex-direction:column;gap:2px}.hmb-sound .hs-heading strong{font-size:15px}.hmb-sound .hs-heading small{font-size:9px;color:#9aa8be}.hmb-sound .hs-actions{display:flex;gap:6px;margin-left:auto}.hmb-sound .hs-actions button{height:30px;min-width:30px;padding:0 9px;border-color:#3577a3;color:#93d7f8;background:linear-gradient(#12304a,#091325)}
 .hmb-sound .hs-main{display:grid;grid-template-columns:202px minmax(0,1fr);gap:8px;padding:8px;min-height:180px;flex:1 1 300px}.hmb-sound .hs-panel{min-height:0;border:1px solid var(--line);border-radius:8px;background:rgba(8,13,23,.8);overflow:hidden}.hmb-sound .hs-tree{display:flex;flex-direction:column}.hmb-sound .hs-panel-title{height:35px;flex:0 0 35px;display:flex;align-items:center;justify-content:space-between;padding:0 10px;border-bottom:1px solid var(--line);background:rgba(19,27,42,.78);font-size:10px;font-weight:800;color:#bbcbdd}.hmb-sound .hs-folder-list{padding:6px;overflow:auto}.hmb-sound .hs-tree button{width:100%;min-height:30px;margin-bottom:3px;display:flex;align-items:center;gap:7px;padding:5px 7px;text-align:left;border-color:transparent;background:transparent;color:#9dafc2;font-size:10px}.hmb-sound .hs-tree button svg{flex:0 0 15px;color:#22d3ee}.hmb-sound .hs-tree button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.hmb-sound .hs-tree button b{font-size:9px;font-weight:500;color:#8ca4ba}.hmb-sound .hs-tree button.active{border-color:#22d3ee80;color:#e4fbff;background:linear-gradient(90deg,#0891b22b,#0891b208)}.hmb-sound .hs-tree small{display:block;margin:12px 7px 6px;color:#62778d;font-size:9px}
 .hmb-sound .hs-browser{display:flex;flex-direction:column}.hmb-sound .hs-filter{height:43px;flex:0 0 43px;display:flex;align-items:center;gap:9px;padding:6px 9px;border-bottom:1px solid var(--line)}.hmb-sound .hs-filter input{height:29px;min-width:0;flex:1;padding:0 10px;background:#070c15;border:1px solid #34465b;border-radius:7px;outline:none}.hmb-sound .hs-filter b{font-size:9px;color:#63e6d4;white-space:nowrap}.hmb-sound .hs-catalog{overflow:auto;flex:1;min-height:0;padding:9px}.hmb-sound .hs-files{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:9px;align-content:start}
-.hmb-sound .hs-asset{position:relative;display:flex;flex-direction:column;justify-content:space-between;height:80px;padding:6px 8px;border:1px solid #344157;border-radius:8px;background:linear-gradient(145deg,#182031,#0b101d);transition:border-color .12s,box-shadow .12s}
+.hmb-sound .hs-asset{position:relative;display:flex;flex-direction:column;justify-content:space-between;height:80px;padding:6px 8px;border:1px solid #344157;border-radius:8px;background:linear-gradient(145deg,#182031,#0b101d);transition:border-color 60ms}
 .hmb-sound .hs-asset.selected{border-color:var(--active-shot-color);box-shadow:0 0 12px color-mix(in srgb,var(--active-shot-color) 28%,transparent)}
 .hmb-sound .hs-mark .hs-wave{width:100%;height:35px;stroke-width:1.5}
 .hmb-sound .hs-art{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none}
@@ -427,7 +434,7 @@ ${soundNativeRow} ${soundExpandedFrame},${soundNativeRow} .hmb-sound{min-height:
 .hmb-sound[data-sound-view=compact] .hs-shot-stack{max-height:min(390px,48vh);padding-top:8px}
 .hmb-sound .hs-shot-head [data-hmb-shot-check="true"]{display:inline-flex!important;align-items:center;justify-content:center;gap:2px!important;width:38px!important;min-width:38px!important;max-width:38px!important;height:30px!important;min-height:30px!important;max-height:30px!important;flex:none!important;padding:0!important;box-sizing:border-box!important;font:700 11px/1 system-ui!important;font-variant-numeric:tabular-nums;background:#12301d!important;color:#dcfce7!important;border:1px solid #4ade80!important;border-radius:5px!important;filter:none!important;opacity:1!important}.hmb-sound .hs-shot-head [data-hmb-shot-check="true"]::before{content:"✓";font:900 20px/1 system-ui;color:#4ade80;flex:none}
 `;
-function renderSoundResults(state, ui, active, selected, busy) {
+function renderSoundResults(state, ui, active, selected, busy, offset = 0) {
   if (state.catalog_folder === null) {
     return {count:0,content:'<div class="hs-empty">사운드 폴더를 선택하세요.</div>'};
   }
@@ -436,9 +443,11 @@ function renderSoundResults(state, ui, active, selected, busy) {
     (!ui.folder || String(asset.relative_path || "").replaceAll("\\", "/").startsWith(ui.folder + "/")) &&
     (!search || `${asset.name} ${asset.relative_path}`.toLocaleLowerCase().includes(search))
   );
-  const assets=list.slice(0,ui.limit).map(a=>{
-    const id=assetIdentity(a),chosen=selected.some(t=>String(t.source_uid||t.relative_path||"")===id),url=assetPreview(state,a);
-    const disabled=busy||chosen||!active||soundShotStatus(state,active);
+  const selectedIds=new Set(selected.map(t=>String(t.source_uid||t.relative_path||"")));
+  const blocked=busy||!active||soundShotStatus(state,active);
+  const assets=list.slice(offset,ui.limit).map(a=>{
+    const id=assetIdentity(a),chosen=selectedIds.has(id),url=assetPreview(state,a);
+    const disabled=blocked||chosen;
     const format=String(a.extension || /\.([^./\\]+)$/.exec(a.relative_path||"")?.[1] || "").replace(/^\./,"").toUpperCase();
     const playback=url?"전체 재생":"재생할 음원 경로가 없습니다";
     return `<article class="hs-asset${chosen?' selected':''}" data-asset="${escape(id)}">
@@ -448,6 +457,7 @@ function renderSoundResults(state, ui, active, selected, busy) {
       <button type="button" class="hs-asset-select" data-add="${escape(id)}" title="${escape(a.relative_path)}" aria-label="${escape(assetLabel(a.name,chosen))}" ${disabled?'disabled':'draggable="true"'}></button>
     </article>`;
   }).join("");
+  if(offset)return {count:list.length,content:assets};
   return {count:list.length, content:`<div class="hs-files">${assets}</div>${!list.length?'<div class="hs-empty">사운드가 없습니다.</div>':''}${list.length>ui.limit?'<button class="hs-more" data-more>더 보기</button>':''}`};
 }
 
@@ -472,7 +482,7 @@ function render(state, ui, pending) {
     const tracks=state.tracks.filter(t=>sameShot(t,row)),isActive=active===row;
     const locked = !!soundShotStatus(state,row);
     const verified = !!soundShotStatus(state,row,"verified_shots");
-    const badge = locked ? ' <b data-shot-lock>로동중... 수정불가</b>' : '';
+    const badge = locked ? shotLockBadge : '';
     return `<section data-render-locked="${locked}" class="hs-shot-row${isActive?' active':''}" data-shot-row="${escape(row.shot_uuid)}" style="--shot-color:${shotColor(row)}"><div class="hs-shot-title"><button class="hs-shot-head" data-shot="${escape(row.shot_uuid)}" aria-pressed="${isActive}" ${busy?'disabled':''}><i data-hmb-shot-check="${verified}" title="${verified?'검증 완료':''}">${row.legacy?'•':escape(String(row.number).padStart(2,'0'))}</i><strong>${escape(row.name)}${badge}</strong><span>${tracks.length}개</span></button></div>${tracks.length?`<div class="hs-bound-list nowheel">${tracks.map(t=>{
       const start=Number(t.in_seconds)||0,end=t.out_seconds==null?Number(t.duration_seconds)||0:Number(t.out_seconds);
       return `<article class="hs-bound" data-instance="${escape(t.instance_id)}"><button class="hs-preview" data-preview-track="${escape(t.instance_id)}" aria-label="${escape(t.name)} 재생" aria-pressed="false" ${trackPreview(state,t)?'':'disabled'}>${playIcon}</button><div><span class="hs-bound-name" title="${escape(t.name)}">${escape(t.name)}</span><input type="range" min="${start}" max="${end||1}" step="0.01" value="${start}" data-scrub="${escape(t.instance_id)}" aria-label="${escape(t.name)} 재생 위치" ${trackPreview(state,t)?'':'disabled'}><span class="hs-time" data-time="${escape(t.instance_id)}">0:00 / ${seconds(Math.max(0,end-start))}</span></div><button class="hs-remove" data-remove="${escape(t.instance_id)}" aria-label="${escape(t.name)} 연결 해제" ${busy||soundShotStatus(state,row)?'disabled':''}>×</button></article>`;
@@ -480,10 +490,98 @@ function render(state, ui, pending) {
   }).join("");
   return `<style>${style}</style><div class="hmb-sound nodrag nopan" data-hmb-node-type="HMBSoundLibrary" data-hmb-sound-widget style="--active-shot-color:${shotColor(active)}"><header class="hs-head group" data-sound-toggle-surface="header"><span class="hs-mark hs-brand">${wave('sound')}</span><div class="hs-heading hs-brand"><strong>HMB Sound Library</strong><small>사운드 에셋 · ${escape(active?.name||'샷 선택')}</small></div><div data-hmb-native-identity></div><div data-hmb-native-actions></div><div class="hs-actions nodrag"><button type="button" data-action="site-settings" aria-label="프로젝트 Add" title="프로젝트 Add">S</button><button type="button" data-action="refresh" aria-label="사운드 폴더 다시 읽기" title="사운드 폴더 다시 읽기" ${!ui.syncNotice&&(busy||!state.project_root)?'disabled':''}>${scanFolderIcon}</button><button data-action="cancel" ${busy?'':'hidden'}>준비 취소</button></div></header><div class="hs-main"><aside class="hs-panel hs-tree"><div class="hs-panel-title">사운드 폴더${hasCatalog?`<span title="현재 조회한 음원 수">${state.assets.length}개</span>`:""}</div><div class="hs-folder-list nowheel">${tree}</div></aside><section class="hs-panel hs-browser"><div class="hs-filter"><input data-search placeholder="⌕  사운드 검색" aria-label="사운드 검색" value="${escape(ui.search)}"><b>${selected.length} 선택 / ${results.count}개</b></div><div class="hs-catalog nowheel">${results.content}</div></section></div><div class="hs-shot-stack nowheel" aria-label="ImageAsset 샷 사운드">${shots||'<div class="hs-empty">ImageAsset의 샷을 연결하세요.</div>'}</div><div class="hs-status" role="status" title="${escape(state.error_code ? state.status || "" : "")}" data-error="${Boolean(state.error_code)}">${escape(ui.syncNotice||ui.commandNotice||ui.mediaNotice||(pending?'사운드 작업 적용 중…':soundDisplayStatus(state)))}${state.error_code?' · '+escape(state.error_code):''}</div></div>`;
 }
-function hmbSoundImplementation(container, props = {}) {
+const soundFrameStyle="height:100%;min-height:500px";
+const soundMeasurementMarkers=["data-hmb-host-measurement","data-host-measurement","data-measurement",
+  "data-measurement-copy","data-measurement-clone","data-hidden-measurement"];
+function soundMeasurementOwner(container) {
+  // An inactive tab may also be hidden. Only the allocator's specific
+  // measuring branch or an explicit measurement marker owns a copy.
+  for(let el=container;el&&!el.matches?.(".react-flow__node,.react-flow");el=el.parentElement){
+    if(soundMeasurementMarkers.some(name=>el.hasAttribute?.(name)
+      && !/^(false|0|off|no)$/i.test(el.getAttribute(name).trim())))return el;
+    if(!el.matches?.(".absolute.left-0.right-0.pointer-events-none"))continue;
+    if(el.hidden||el.getAttribute("aria-hidden")==="true"||el.style.visibility==="hidden"||el.style.display==="none")return el;
+    const style=el.ownerDocument.defaultView?.getComputedStyle(el);
+    if(style?.visibility==="hidden"||style?.visibility==="collapse"||style?.display==="none")return el;
+  }
+  return null;
+}
+
+function nextSoundSyncFloor(floor,transport,gap){
+  if(!gap)return floor;
+  if(floor?.stream_id===gap.stream_id)return {...floor,sequence:Math.max(floor.sequence,gap.sequence)};
+  return !floor||gap.stream_id!==transport?.stream_id?gap:floor;
+}
+function soundTransportApplicable(received,state,transport,floor){
+  if(received.kind==="ignored")return false;
+  // Only accept a full snapshot covering the pending gap, or a new publisher.
+  if(received.kind==="full"&&floor&&(!received.transport
+    ||(received.transport.stream_id===floor.stream_id?received.transport.sequence<floor.sequence
+      :received.transport.stream_id===transport?.stream_id)))return false;
+  return !!received.transport||received.state.revision>=state.revision;
+}
+function soundTransportCaughtUp(received,floor){
+  return !floor||(received.transport.stream_id===floor.stream_id&&received.transport.sequence>=floor.sequence);
+}
+function mountSoundMeasurement(container,props,owner,initial) {
+  // Do not publish a second native header, build a catalog, or request a
+  // snapshot from the live node while the editor is measuring this row.
+  const doc=container.ownerDocument,placeholder=doc.createElement("div");
+  placeholder.style.cssText=soundFrameStyle;
+  placeholder.setAttribute("aria-hidden","true");
+  container.replaceChildren(placeholder);
+  let live=null,latest=props,disposed=false;
+  const promote=()=>{
+    if(disposed||live||!container.isConnected||soundMeasurementOwner(container))return;
+    observer?.disconnect();
+    delete container.__hmbSoundController;
+    live=hmbSoundImplementation(container,latest,initial);
+    initial=latest=null;
+  };
+  const Observer=doc.defaultView?.MutationObserver||globalThis.MutationObserver;
+  const observer=Observer?new Observer(promote):null;
+  observer?.observe(owner,{attributes:true,childList:true,attributeFilter:["class","style","hidden","aria-hidden",...soundMeasurementMarkers]});
+  if(container.parentElement&&container.parentElement!==owner)observer?.observe(container.parentElement,{childList:true});
+  const controller={
+    update(next){
+      if(disposed)return;
+      if(live)return live.update(next);
+      latest=next;
+      // A promoted row can receive a delta or an echo as its last packet.
+      // Keep the cursor and catalog, without retaining a history of packets.
+      const received=hmbReduceSoundTransport(initial.state,initial.transport,next);
+      if(received.needsSync){
+        initial.gap=nextSoundSyncFloor(initial.gap,initial.transport,received.gap);
+        initial.needsSync=true;
+      }else if(soundTransportApplicable(received,initial.state,initial.transport,initial.gap)){
+        if(received.kind==="delta"&&initial.needsSync&&!soundTransportCaughtUp(received,initial.gap)){
+          received.gap=initial.gap;
+          received.needsSync=true;
+        }
+        initial=received;
+      }
+      promote();
+    },
+    cleanup(){
+      if(disposed)return;
+      disposed=true;
+      observer?.disconnect();
+      if(live)return live.cleanup();
+      initial=latest=null;
+      placeholder.remove();
+      if(container.__hmbSoundController===controller)delete container.__hmbSoundController;
+    },
+  };
+  container.__hmbSoundController=controller;
+  return controller;
+}
+
+function hmbSoundImplementation(container, props = {}, initial=null) {
   if (!container) return {update(){},cleanup(){}};
   if (container.__hmbSoundController) {container.__hmbSoundController.update(props);return container.__hmbSoundController;}
-  const initial=hmbReduceSoundTransport(read({}),null,props);
+  initial??=hmbReduceSoundTransport(read({}),null,props);
+  const measurement=soundMeasurementOwner(container);
+  if(measurement)return mountSoundMeasurement(container,props,measurement,initial);
   let latest=props,state=initial.state,transport=initial.transport,disposed=false,pending=null,preview=null,playGeneration=0,pendingSeek=null;
   const soundCardType = "application/x-hmb-sound-card";
   let draggedCard = null;
@@ -494,7 +592,7 @@ function hmbSoundImplementation(container, props = {}) {
   const readTarget=()=>syncFloor?.stream_id||transport?.stream_id||"";
   const doc=container.ownerDocument||globalThis.document;
   const ui={search:"",folder:Object.hasOwn(state,"catalog_folder")?state.catalog_folder:"",limit:80,mediaNotice:"",commandNotice:"",syncNotice:"",nativeHeader:false,compact:false};
-  const frame=doc.createElement("div");frame.style.cssText="height:100%;min-height:500px";
+  const frame=doc.createElement("div");frame.style.cssText=soundFrameStyle;
   frame.setAttribute("data-hmb-sound-frame", "");
   const initialNoDrag=container.classList.contains("nodrag");
   const root=()=>frame.querySelector("[data-hmb-sound-widget]");
@@ -502,6 +600,8 @@ function hmbSoundImplementation(container, props = {}) {
   concat.type="button";
   concat.dataset.action="concat";
   concat.className="hs-concat";
+  concat.textContent="이어붙이기";
+  concat.title="사용 중인 사운드 두 개 이상을 표시 순서대로 이어붙입니다.";
   function concatSelection(){
     if(disposed||pending||state.busy||syncWaiting||latest.disabled||!state.project_uid)return null;
     const shot=activeSoundShot(state);
@@ -515,18 +615,16 @@ function hmbSoundImplementation(container, props = {}) {
     const header=root()?.querySelector(".hs-shot-row.active .hs-shot-title");
     if(!header){concat.remove();return;}
     if(concat.parentElement!==header)header.append(concat);
-    const en=state.language==="en";
-    concat.textContent=en?"Concatenate":"이어붙이기";
-    concat.title=en?"Join two or more enabled sounds in the displayed order.":"사용 중인 사운드 두 개 이상을 표시 순서대로 이어붙입니다.";
-    concat.disabled=!concatSelection();
+    const disabled=!concatSelection();
+    if(concat.disabled!==disabled)concat.disabled=disabled;
   }
   const announceNativeHeader=phase=>{
     const Event=doc.defaultView?.CustomEvent;
     if(Event)doc.dispatchEvent(new Event(`hmb-color-lut-header-${phase}`,{detail:{container}}));
   };
   const applyNativeHeader=()=>{
-    const panel=root();
-    panel?.setAttribute("data-hmb-native-header",ui.nativeHeader?"active":"fallback");
+    const panel=root(),mode=ui.nativeHeader?"active":"fallback";
+    if(panel&&panel.getAttribute("data-hmb-native-header")!==mode)panel.setAttribute("data-hmb-native-header",mode);
     panel?.classList.toggle("nodrag",!ui.nativeHeader);
     container.classList.toggle("nodrag",!ui.nativeHeader);
   };
@@ -545,7 +643,11 @@ function hmbSoundImplementation(container, props = {}) {
   // This element remains connected while cards, Shot rows and status repaint.
   const audio=doc.createElement("audio");audio.preload="none";audio.hidden=true;audio.setAttribute("data-sound-preview-player","");
   container.replaceChildren(frame,audio);
-  const retireAudio=()=>{playGeneration++;preview=null;pendingSeek=null;try{audio.pause();audio.removeAttribute("src");audio.preload="none";audio.load();}catch{}};
+  let trimTimer=null;
+  function cancelTrimTimer(){
+    if(trimTimer!==null){clearTimeout(trimTimer);trimTimer=null;}
+  }
+  const retireAudio=()=>{cancelTrimTimer();playGeneration++;preview=null;pendingSeek=null;try{audio.pause();audio.removeAttribute("src");audio.preload="none";audio.load();}catch{}};
   const previewTrack=id=>{
     const t=state.tracks.find(t=>String(t.instance_id)===id);
     return t&&hmbSoundShotRows(state).some(row=>sameShot(t,row))?{kind:"track",id,url:trackPreview(state,t),identity:String(t.source_uid||t.relative_path||"")+String(t.media_signature||""),project:state.project_uid,start:Math.max(0,Number(t.in_seconds)||0),end:t.out_seconds==null?Number(t.duration_seconds)||null:Number(t.out_seconds)}:null;
@@ -573,7 +675,7 @@ function hmbSoundImplementation(container, props = {}) {
       const {button,card,seek,time,initialMin,initialMax,initialTime}=previewControls;
       showPlayButton(button,false);
       card?.classList.remove("playing");
-      if(seek){seek.min=initialMin;seek.max=initialMax;if(doc.activeElement!==seek)seek.value=initialMin;}
+      if(seek){seek.min=initialMin;seek.max=initialMax;if(!seek.matches(":active"))seek.value=initialMin;}
       if(time)time.textContent=initialTime;
       previewControls=null;
     }
@@ -585,11 +687,24 @@ function hmbSoundImplementation(container, props = {}) {
     previewControls={kind,id,button,card,seek,time,initialMin:seek?.min,initialMax:seek?.max,initialTime:time?.textContent};
     return previewControls;
   }
+  function syncTrimEnd({start,end}){
+    // A short clip can finish between timeupdate events. Always recheck the
+    // media clock on wakeup, since a seek or buffering can move the deadline.
+    cancelTrimTimer();
+    if(preview?.kind!=="track"||audio.paused||pendingSeek!==null||end<=start)return;
+    const remaining=end-audio.currentTime;
+    if(remaining<=0){
+      audio.pause();
+      if(remaining<0&&end<audio.duration)audio.currentTime=end;
+    }else if(end<audio.duration&&audio.readyState>=2&&!audio.seeking&&audio.playbackRate>0){
+      trimTimer=setTimeout(syncPlayback,Math.max(5,Math.ceil(remaining*1000/audio.playbackRate)));
+    }
+  }
   function syncPlayback(){
     if(disposed)return;
     const segment=bounds();
     if(preview&&audio.readyState>=2&&Number.isFinite(audio.duration)&&pendingSeek!==null){const seek=pendingSeek;try{audio.currentTime=Math.max(segment.start,Math.min(segment.end,seek));pendingSeek=null;}catch{}}
-    if(preview?.kind==="track"&&segment.end>segment.start&&audio.currentTime>=segment.end&&!audio.paused)audio.pause();
+    syncTrimEnd(segment);
     const controls=controlsForPreview();
     if(!controls)return;
     const playing=!audio.paused&&!audio.ended;
@@ -600,7 +715,7 @@ function hmbSoundImplementation(container, props = {}) {
     if(seek){
       if(seek.min!==String(start))seek.min=String(start);
       if(seek.max!==String(end||1))seek.max=String(end||1);
-      if(doc.activeElement!==seek)seek.value=String(audio.currentTime||start);
+      if(!seek.matches(":active")&&pendingSeek===null)seek.value=String(audio.currentTime||start);
     }
     const label=`${seconds(Math.max(0,(audio.currentTime||0)-start))} / ${seconds(Math.max(0,end-start))}`;
     if(time&&time.textContent!==label)time.textContent=label;
@@ -610,18 +725,50 @@ function hmbSoundImplementation(container, props = {}) {
     const message=(ui.syncNotice||ui.commandNotice||ui.mediaNotice||
       (pending?'사운드 작업 적용 중…':soundDisplayStatus(state)))+(state.error_code?' · '+state.error_code:'');
     if(status.dataset.error!==error)status.dataset.error=error;
-    status.title=state.error_code ? state.status || "" : "";
+    const title=state.error_code ? state.status || "" : "";
+    if(status.title!==title)status.title=title;
     if(status.textContent!==message)status.textContent=message;
     current.toggleAttribute("data-sound-sync-waiting",syncWaiting);
+    // Recovery can start while a command is already busy. Refresh becomes
+    // available for reconnecting even if none of the card locks changed.
+    const refresh=current.querySelector('[data-action="refresh"]');
+    const blocked=!ui.syncNotice&&Boolean(state.busy||pending||syncWaiting||!state.project_root||latest.disabled);
+    if(refresh.disabled!==blocked)refresh.disabled=blocked;
+  }
+  function paintShotFlags(current,view,busy){
+    const rows=hmbSoundShotRows(view);
+    let activeLockChanged=false;
+    for(const row of current.querySelectorAll("[data-shot-row]")){
+      const shot=rows.find(item=>String(item.shot_uuid)===row.dataset.shotRow);
+      if(!shot)return null;
+      const locked=Boolean(soundShotStatus(view,shot));
+      const verified=Boolean(soundShotStatus(view,shot,"verified_shots"));
+      const check=row.querySelector("[data-hmb-shot-check]");
+      if(check.dataset.hmbShotCheck!==String(verified)){
+        check.dataset.hmbShotCheck=String(verified);
+        check.title=verified?"검증 완료":"";
+      }
+      if(row.dataset.renderLocked===String(locked))continue;
+      row.dataset.renderLocked=String(locked);
+      const title=row.querySelector(".hs-shot-head strong");
+      title.textContent=shot.name??"";
+      if(locked)title.insertAdjacentHTML("beforeend",shotLockBadge);
+      for(const button of row.querySelectorAll("[data-remove]"))button.disabled=busy||locked;
+      if(row.classList.contains("active"))activeLockChanged=true;
+    }
+    return activeLockChanged;
   }
   function paintPreparedShot(view){
     // Catalog/track changes use the full renderer. Page and status changes
     // reuse the prepared cards, scroll positions and playing audio element.
     const current=root(),busy=Boolean(state.busy||pending||syncWaiting),disabled=Boolean(latest.disabled);
-    if(!painted || !current || !sameSoundValue(painted.ui,ui)
+    if(!painted || !current || ["folder","search","limit"].some(key=>painted.ui[key]!==ui[key])
       || !["project_uid","project_id","project_root","channel_uuid","catalog_folder","assets","folders","tracks",
-        "language","site_settings","shot_catalog","verified_shots","shot_edit_locks"].every(key=>sameSoundValue(painted.state[key],state[key])))return false;
-    if(painted.busy===busy && painted.disabled===disabled && sameSoundValue(painted.shot,view.shot)){
+        "language","site_settings","shot_catalog"].every(key=>sameSoundValue(painted.state[key],state[key])))return false;
+    const flagsChanged=["verified_shots","shot_edit_locks"].some(key=>!sameSoundValue(painted.state[key],state[key]));
+    const activeLockChanged=flagsChanged&&paintShotFlags(current,view,busy);
+    if(activeLockChanged===null)return false;
+    if(!activeLockChanged && painted.busy===busy && painted.disabled===disabled && sameSoundValue(painted.shot,view.shot)){
       paintStatus(current);
       painted.state=state;
       return true;
@@ -633,15 +780,21 @@ function hmbSoundImplementation(container, props = {}) {
     current.querySelector(".hs-heading small").textContent=`사운드 에셋 · ${active?.name||'샷 선택'}`;
     const count=current.querySelector(".hs-filter b");
     count.textContent=`${selected.length} 선택 / ${painted.filteredCount}개`;
+    const blocked=busy||disabled||!active||Boolean(soundShotStatus(view,active));
     for(const card of current.querySelectorAll("[data-asset]")){
       const chosen=selectedIds.has(card.dataset.asset),add=card.querySelector("[data-add]");
-      card.classList.toggle("selected",chosen);add.disabled=busy||latest.disabled||chosen||!active||!!soundShotStatus(view,active);
-      add.draggable=!add.disabled;
-      add.setAttribute("aria-label",assetLabel(card.querySelector(".hs-asset-name").textContent,chosen));
+      if(card.classList.contains("selected")!==chosen){
+        card.classList.toggle("selected",chosen);
+        add.setAttribute("aria-label",assetLabel(card.querySelector(".hs-asset-name").textContent,chosen));
+      }
+      if(add.disabled!==(blocked||chosen))add.disabled=blocked||chosen;
+      if(add.draggable===add.disabled)add.draggable=!add.disabled;
     }
     for(const row of current.querySelectorAll("[data-shot-row]")){
       const isActive=row.dataset.shotRow===active?.shot_uuid,head=row.querySelector("[data-shot]");
-      row.classList.toggle("active",isActive);head.setAttribute("aria-pressed",String(isActive));head.disabled=busy;
+      row.classList.toggle("active",isActive);
+      if(head.getAttribute("aria-pressed")!==String(isActive))head.setAttribute("aria-pressed",String(isActive));
+      if(head.disabled!==busy)head.disabled=busy;
       const hint=row.querySelector(".hs-row-empty");
       if(!isActive)hint?.remove();
       else if(!hint&&!row.querySelector(".hs-bound-list")){
@@ -650,26 +803,38 @@ function hmbSoundImplementation(container, props = {}) {
     }
     for(const button of current.querySelectorAll("[data-remove],[data-more]"))button.disabled=busy||button.closest?.('[data-render-locked="true"]')!=null;
     current.querySelector('[data-action="site-settings"]').disabled=Boolean(latest.disabled);
-    current.querySelector('[data-action="refresh"]').disabled=!ui.syncNotice&&(busy||!state.project_root);
+    if(Object.hasOwn(state,"catalog_folder")){
+      const folderLocked=busy||disabled||!state.project_root;
+      for(const folder of current.querySelectorAll("[data-folder]"))if(folder.disabled!==folderLocked)folder.disabled=folderLocked;
+    }
     current.querySelector('[data-action="cancel"]').hidden=!busy;
     paintConcat();
     paintStatus(current);
     Object.assign(painted,{state,shot:view.shot,busy,disabled});
     syncPlayback();return true;
   }
-  function paintSearchResults(){
+  function paintSearchResults(extend=false){
     const panel = root(), catalog = panel?.querySelector(".hs-catalog");
     if (!catalog) return;
     const rows = hmbSoundShotRows(state);
     const active = activeSoundShot(state,rows,pending?.displayShot || state.shot);
     const selected = active ? state.tracks.filter(track => sameShot(track, active)) : [];
     const busy = Boolean(state.busy || pending || syncWaiting);
-    const results = renderSoundResults(state, ui, active, selected, busy || latest.disabled);
-    catalog.innerHTML = results.content;
-    if(previewControls?.kind==="asset")previewControls=null;
-    panel.querySelector(".hs-filter b").textContent = `${selected.length} 선택 / ${results.count}개`;
+    // The More button extends the current filter in place. A changed search
+    // still replaces the catalog and leaves its focused input untouched.
+    const files = extend && catalog.querySelector(".hs-files");
+    const offset = files && files.childElementCount === painted?.ui.limit ? files.childElementCount : 0;
+    const results = renderSoundResults(state, ui, active, selected, busy || latest.disabled, offset);
+    if (offset) {
+      files.insertAdjacentHTML("beforeend", results.content);
+      if (ui.limit >= results.count) catalog.querySelector("[data-more]")?.remove();
+    } else {
+      catalog.innerHTML = results.content;
+      panel.querySelector(".hs-filter b").textContent = `${selected.length} 선택 / ${results.count}개`;
+    }
+    if(previewControls?.kind==="asset"&&(!offset||!previewControls.button))previewControls=null;
     const more = catalog.querySelector("[data-more]");
-    if (more) more.disabled = busy;
+    if (more && more.disabled !== busy) more.disabled = busy;
     if (painted) painted = {...painted, filteredCount:results.count, ui:{...ui}};
     if (preview) syncPlayback();
   }
@@ -695,6 +860,7 @@ function hmbSoundImplementation(container, props = {}) {
     const current=root();
     if(current){
       const liveHeader=current.firstElementChild;
+      current.style.setProperty("--active-shot-color",incoming.style.getPropertyValue("--active-shot-color"));
       liveHeader.querySelector(".hs-heading small").textContent=header.querySelector(".hs-heading small").textContent;
       liveHeader.querySelector('[data-action="site-settings"]').disabled=Boolean(latest.disabled);
       liveHeader.querySelector('[data-action="refresh"]').disabled=header.querySelector('[data-action="refresh"]').disabled;
@@ -762,6 +928,12 @@ function hmbSoundImplementation(container, props = {}) {
     if(readFromStockNode(receive))return;
     container.dispatchEvent(new Event("hmb-sound-read-snapshot",{detail:{expectedStreamId,receive}}));
   }
+  // A full snapshot can arrive in this same tick, before the mount/unlock
+  // callback runs. Never put a recovered editor back into read-only mode.
+  function queueWaitingSync(reset=false){
+    const cycle=syncCycle;
+    queueMicrotask(()=>{if(syncWaiting&&cycle===syncCycle)requestSync(reset);});
+  }
   function command(action,extra={}){
     if(disposed||((pending||state.busy||latest.disabled||syncWaiting)&&action!=="cancel"))return;
     const target = action === "concat" ? activeSoundShot(state)
@@ -788,15 +960,15 @@ function hmbSoundImplementation(container, props = {}) {
   }
   function choosePreview(next,shouldPlay=true){
     if(!next?.url||disposed)return;
-    ui.mediaNotice="";
+    if(ui.mediaNotice){ui.mediaNotice="";paintStatus(root());}
     const same=preview&&preview.kind===next.kind&&preview.id===next.id&&preview.url===next.url&&preview.identity===next.identity&&preview.project===next.project;
     if(same&&shouldPlay&&!audio.paused){
       if(next.kind==="asset"){retireAudio();syncPlayback();}
-      else audio.pause();
+      else {cancelTrimTimer();audio.pause();}
       return;
     }
     if(!same){
-      playGeneration++;audio.pause();preview=next;audio.preload="auto";audio.setAttribute("src",next.url);
+      cancelTrimTimer();playGeneration++;audio.pause();preview=next;audio.preload="auto";audio.setAttribute("src",next.url);
       // load() starts at zero. A deferred zero seek can undo a newer seek made during buffering.
       pendingSeek=next.start>0?next.start:null;
       audio.load();
@@ -832,7 +1004,7 @@ function hmbSoundImplementation(container, props = {}) {
       }else{ui.folder=folder;paint();}
       return;
     }
-    if(button.hasAttribute("data-more")){ui.limit+=80;paint();return;}
+    if(button.hasAttribute("data-more")){ui.limit+=80;paintSearchResults(true);return;}
     if(button.hasAttribute("data-shot")){if(button.dataset.shot!==state.shot.shot_uuid)command("shot",{shot_uuid:button.dataset.shot});return;}
     if(button.dataset.action==="concat"){
       const extra=concatSelection();
@@ -847,7 +1019,13 @@ function hmbSoundImplementation(container, props = {}) {
   const change=event=>{const el=event.target;if(el.hasAttribute?.("data-scrub")){event.stopPropagation();seek(el);}};
   const input=event=>{const el=event.target;if(el.hasAttribute?.("data-scrub")){event.stopPropagation();seek(el);return;}if(!el.hasAttribute?.("data-search"))return;event.stopPropagation();ui.search=el.value;ui.limit=80;paintSearchResults();};
   const localPointer=event=>{if(event.button===1)return;if(event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]"))return;if(event.target.closest?.("button,input,select,textarea,.hs-asset,.hs-bound,.hs-shot-row"))event.stopPropagation();};
-  const keydown=event=>{if(event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]"))return;event.stopPropagation();if(["Delete","Backspace"].includes(event.key)&&!event.target.matches?.("input,textarea,[contenteditable=true]"))event.preventDefault();};
+  const keydown=event=>{
+    if(event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]"))return;
+    event.stopPropagation();
+    // Bring the focused slider up to the media clock before its native step.
+    if(event.type==="keydown"&&event.target===previewControls?.seek&&/^Arrow/.test(event.key))syncPlayback();
+    if(["Delete","Backspace"].includes(event.key)&&!event.target.matches?.("input,textarea,[contenteditable=true]"))event.preventDefault();
+  };
   const dragstart = event => {
     if (event.target.closest?.("[data-hmb-native-identity],[data-hmb-native-actions]")) return;
     event.stopPropagation();
@@ -909,20 +1087,14 @@ function hmbSoundImplementation(container, props = {}) {
   };
   const listeners=[["wheel",scrollCardStrip],["click",click],["change",change],["input",input],["keydown",keydown],["keyup",keydown],["pointerdown",localPointer],["mousedown",localPointer],["dragstart",dragstart],["dragover",dragover],["drop",drop],["dragend",dragend],["dblclick",toggleView],["hmb-color-lut-header-state",nativeHeader]];
   for(const [name,fn]of listeners)container.addEventListener(name,fn);
-  const mediaEvents=["play","pause","ended","timeupdate","loadedmetadata","durationchange","canplay","canplaythrough","progress","error"];
+  const mediaEvents=["play","playing","pause","ended","timeupdate","seeking","seeked","ratechange","loadedmetadata","durationchange","canplay","canplaythrough","progress","error"];
   for(const name of mediaEvents)audio.addEventListener(name,syncPlayback);
   paint();
   container.setAttribute("data-hmb-color-lut-widget","");
   container.setAttribute("data-hmb-native-node-type","HMBSoundLibrary");
   function acceptTransport(received){
-    if(received.kind==="ignored")return false;
-    // A full snapshot can repair only the gaps it already includes. A new
-    // publisher's full snapshot may supersede an older recovery target.
-    if(received.kind==="full"&&syncFloor&&(!received.transport
-      ||(received.transport.stream_id===syncFloor.stream_id?received.transport.sequence<syncFloor.sequence
-        :received.transport.stream_id===transport?.stream_id)))return false;
+    if(!soundTransportApplicable(received,state,transport,syncFloor))return false;
     const incoming=received.state,epochChanged=Boolean(transport&&received.transport?.stream_id!==transport.stream_id);
-    if(!received.transport&&incoming.revision<state.revision)return false;
     if(!received.transport&&!epochChanged&&pending&&incoming.ack_command_id!==pending.id&&scopeKey(incoming)===pending.scope&&incoming.revision<=pending.revision)return false;
     if(!epochChanged&&!pending&&!syncWaiting&&!stockRead&&!container.__hmbFolderCards
       &&container.contains(frame)&&root()&&sameSoundValue(state,incoming)){
@@ -943,9 +1115,7 @@ function hmbSoundImplementation(container, props = {}) {
     if(Object.hasOwn(state,"catalog_folder"))ui.folder=state.catalog_folder;
     if (container.__hmbFolderCards) container.__hmbFolderCards.receive(state);
     else syncProjectFolderProfiles(container, state);
-    const caughtUp = received.kind==="delta" && syncWaiting && !pending
-      && (!syncFloor || (received.transport.stream_id===syncFloor.stream_id
-        && received.transport.sequence>=syncFloor.sequence));
+    const caughtUp = received.kind==="delta" && syncWaiting && !pending && soundTransportCaughtUp(received,syncFloor);
     if(received.kind==="full"||caughtUp){
       stockRead?.retire();
       clearTimeout(syncTimer);syncTimer=null;syncAttempts=0;syncWaiting=false;
@@ -958,21 +1128,18 @@ function hmbSoundImplementation(container, props = {}) {
     if(disposed)return;const disabledChanged=Boolean(latest.disabled)!==Boolean(next.disabled),unlocked=Boolean(latest.disabled)&&!next.disabled;latest=next;
     const received=hmbReduceSoundTransport(state,transport,next);
     if(received.needsSync){
-      const priorTarget=readTarget(), gap=received.gap;
-      if(gap){
-        if(syncFloor?.stream_id===gap.stream_id)syncFloor.sequence=Math.max(syncFloor.sequence,gap.sequence);
-        else if(!syncFloor||gap.stream_id!==transport?.stream_id)syncFloor=gap;
-      }
+      const priorTarget=readTarget();
+      syncFloor=nextSoundSyncFloor(syncFloor,transport,received.gap);
       const cycle=syncCycle;
       queueMicrotask(()=>{if(cycle===syncCycle)requestSync(unlocked||priorTarget!==readTarget());});
       return;
     }
     if(!acceptTransport(received)&&disabledChanged)paint();
-    if(unlocked&&syncWaiting)queueMicrotask(()=>requestSync(true));
+    if(unlocked&&syncWaiting)queueWaitingSync(true);
   },cleanup(){if(disposed)return;stockRead?.retire();container.__hmbFolderCards?.close();announceNativeHeader("retire");disposed=true;pending=null;clearTimeout(ackTimer);ackTimer=null;clearTimeout(syncTimer);syncTimer=null;retireAudio();for(const [name,fn]of listeners)container.removeEventListener(name,fn);for(const name of mediaEvents)audio.removeEventListener(name,syncPlayback);container.removeAttribute("data-hmb-color-lut-widget");container.removeAttribute("data-hmb-native-node-type");container.classList.toggle("nodrag",initialNoDrag);container.replaceChildren();if(container.__hmbSoundController===controller)delete container.__hmbSoundController;}};
   container.__hmbSoundController=controller;
   announceNativeHeader("ready");
-  if(initial.needsSync)queueMicrotask(()=>requestSync());
+  if(initial.needsSync)queueWaitingSync();
   return controller;
 }
 
@@ -1067,7 +1234,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };

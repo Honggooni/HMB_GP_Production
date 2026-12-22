@@ -10,7 +10,7 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const source=fs.readFileSync(path.join(root,'widgets/HMBAgentLibraryWidget.js'),'utf8');
 const require=createRequire(import.meta.url);let playwright;
 try{playwright=require('playwright');}catch{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
-const out=path.join(root,'reports/agent-ui-stall-fix-20261020');fs.mkdirSync(out,{recursive:true});
+const out=process.env.HMB_TEST_REPORT_DIR||path.join(root,'reports/agent-ui-stall-fix-20261020');fs.mkdirSync(out,{recursive:true});
 const receipt={schema:'hmb-agent-pending-editor-scope/v1',source_sha256:crypto.createHash('sha256').update(source).digest('hex'),cases:[],external_requests:0,model_calls:0,render_calls:0,live_editor_actions:0};
 const browser=await playwright.chromium.launch({headless:true,executablePath:process.env.HMB_WIDGET_TEST_BROWSER||'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'});
 try{

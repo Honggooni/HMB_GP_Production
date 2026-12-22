@@ -59,7 +59,11 @@ window.props=(value=window.current,token=window.token,disabled=false)=>({value,d
   next.route={...next.route,connected:Boolean(next.bound_source),source_node_name:next.bound_source};next.status='backend accepted';window.render(next,token,disabled);}
 }});
 window.render=(value=window.current,token=window.token,disabled=false)=>{window.current=structuredClone(value);window.token=token;window.controller=mount(document.getElementById('widget'),window.props(value,token,disabled));};
-window.render();window.initialSelect=document.querySelector('[data-bash-source]');window.initialHandle=window.controller;window.ready=true;
+const initialObserver=new MutationObserver(()=>{});
+initialObserver.observe(document.getElementById("widget"),{childList:true,subtree:true});
+window.render();window.initialSelect=document.querySelector('[data-bash-source]');window.initialHandle=window.controller;
+window.initialOptionReplacements=initialObserver.takeRecords().filter(row=>row.target===window.initialSelect).length;
+initialObserver.disconnect();window.ready=true;
 </script>`;
 const server=http.createServer((request,response)=>{
  response.setHeader('Content-Type',request.url==='/widget.js'?'text/javascript; charset=utf-8':'text/html; charset=utf-8');
@@ -73,6 +77,7 @@ try {
  page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(7000);
  await page.goto(`http://127.0.0.1:${server.address().port}`);await page.waitForFunction(()=>window.ready);
  await page.waitForFunction(()=>window.writes.length===1);
+ assert.equal(await page.evaluate(()=>initialOptionReplacements),0,'The initial source list must not be replaced on first sync');
  assert.equal((await page.evaluate(()=>window.writes))[0].payload.hmb_image_bash_command.operation,'refresh','Visible first mount requests a post-hydration projection once');
  await page.waitForTimeout(35);
  assert.equal(await page.evaluate(()=>window.writes.length),1,'Synchronous refresh echoes must not cause a refresh loop');

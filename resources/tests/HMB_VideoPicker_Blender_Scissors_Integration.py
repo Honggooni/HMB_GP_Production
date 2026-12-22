@@ -145,6 +145,33 @@ class BlenderScissorsPickerIntegration(unittest.TestCase):
         self.assertEqual(selected["active_picker_shot_uuid"], shot_uuid)
         return selected
 
+    def _read_new_shot(self, node: picker.HMBVideoPickerLibrary, state: dict, number: int) -> dict:
+        # A different workspace must never inherit the previous shot's READ,
+        # even when the request points to the very same .blend file.
+        self.assertFalse(state["native_read_ready"])
+        before = [row["video_uid"] for row in state["videos"]]
+        state.update(original_enabled=True, mask_enabled=False, depth_enabled=False,
+                     motion_guide_enabled=False, start_frame=1, end_frame=2,
+                     output_width=320, output_height=180)
+        node._write_state(state)
+        with patch.object(node, "_blender_execute_job") as worker:
+            with self.assertRaisesRegex(AssertionError, "Run READ for this Blender scene"):
+                self._call(node, "run_video")
+            worker.assert_not_called()
+        blocked = node._picker_state()
+        self.assertEqual(blocked["status"], "FAILED")
+        self.assertEqual([row["video_uid"] for row in blocked["videos"]], before)
+        self.assertFalse(_rows_for_shot(blocked, number))
+
+        read = self._call(node, "read_scene")
+        self.assertTrue(read["native_read_ready"])
+        self.assertEqual(read["scene_engine"], "blender")
+        self.assertEqual(read["selected_camera"], "|Product_camera")
+        self.assertEqual(read["picker_scene_owner_uuid"], _workspace(read, number)["workspace_uuid"])
+        read.update(start_frame=1, end_frame=2, current_frame=1, snapshot_frame=1,
+                    output_width=320, output_height=180)
+        return read
+
     def _assert_selected_output(self, state: dict, number: int, roles: tuple[str, ...]) -> None:
         workspace = _workspace(state, number)
         selected_uids = list(workspace["selected_video_uids"])
@@ -384,6 +411,10 @@ class BlenderScissorsPickerIntegration(unittest.TestCase):
                 completed_main: list[int] = []
                 for number in main_shots:
                     shot_state = self._select_shot(node, number)
+                    if number != 1:
+                        shot_state = self._read_new_shot(node, shot_state, number)
+                    root = next(row for row in shot_state["outliner_nodes"]
+                                if row["full_path"] == "|Scissors_ROOT")
                     shot_state.update({
                         "original_enabled": True,
                         "mask_enabled": True,
@@ -445,6 +476,10 @@ class BlenderScissorsPickerIntegration(unittest.TestCase):
                 # references and must not claim the hidden mask as a selected
                 # source UID or slot.
                 state = self._select_shot(node, 4)
+                if 4 not in completed_main:
+                    state = self._read_new_shot(node, state, 4)
+                root = next(row for row in state["outliner_nodes"]
+                            if row["full_path"] == "|Scissors_ROOT")
                 self.assertEqual(
                     len(_workspace(state, 5)["selected_video_uids"]), 5,
                     f"Shot 5 selection changed when switching to Shot 4: "

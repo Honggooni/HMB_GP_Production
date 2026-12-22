@@ -801,8 +801,17 @@ def _resolve_shot_owner(node: Any, kind: str, channel_uuid: str, shot_uuid: str)
 
 def _same_flow_nodes(node: Any) -> tuple[str, list[Any]]:
     """Resolve same-flow events against the owner's workflow, including worker callbacks."""
+    node = _registered_row_parent(node)
     with _shot_edit_workflow(node):
         return _registered_flow_nodes(node)
+
+
+def _registered_row_parent(node: Any) -> Any:
+    """Only a live, identity-matching execution can use the registered editor."""
+    parent = getattr(node, "_hmb_row_parent", None)
+    if parent is not None and getattr(parent, "_hmb_row_runs", {}).get(getattr(node, "_hmb_run_key", None)) is node:
+        return parent
+    return node
 
 
 def _registered_flow_nodes(node: Any) -> tuple[str, list[Any]]:
@@ -845,8 +854,9 @@ def shot_edit_locks(node: Any, *, prompt_document: bool = False) -> list[dict[st
     with _shot_edit_workflow(node):
         _, nodes = _same_flow_nodes(node)
     with _SHOT_EDIT_GUARD:
-        keys = {owner._hmb_render_edit_lock for owner in nodes
-                if _SHOT_EDIT_OWNERS.get(id(owner)) is owner
+        live = {id(item) for item in nodes}
+        keys = {owner._hmb_render_edit_lock for owner in tuple(_SHOT_EDIT_OWNERS.values())
+                if id(_registered_row_parent(owner)) in live
                 and not (prompt_document and getattr(owner, "_hmb_allow_prompt_edits", False))}
     return [{"channel_uuid": channel, "shot_uuid": shot} for channel, shot in sorted(keys)]
 
@@ -874,7 +884,7 @@ def set_shot_edit_lock(
             return
     with _shot_edit_workflow(owner):
         _, nodes = _same_flow_nodes(owner)
-    if key and not any(candidate is owner for candidate in nodes):
+    if key and not any(candidate is _registered_row_parent(owner) for candidate in nodes):
         return  # A constructor or isolated Web operation is outside this graph.
     with _SHOT_EDIT_GUARD:
         if unchanged():
@@ -1772,12 +1782,22 @@ def _create_connection(edge: ShotEdge) -> bool:
         return False
 
 
-def _ensure_edge(edge: ShotEdge, subscriptions: dict[str, ShotSubscription]) -> tuple[bool, str]:
+def _ensure_edge(edge: ShotEdge, subscriptions: dict[str, ShotSubscription],
+                 *, only_sound: ShotSubscription | None = None) -> tuple[bool, str]:
     from _hmb_connection_management import relationship_suspended
     if relationship_suspended(edge.source, edge.target, source_parameter=edge.source_parameter,
                               target_parameter=edge.target_parameter):
         return False, "connection management detached this relation"
-    if _seedance_execution_mode(edge.target) in {"only", "waiting"}:
+    mode = _seedance_execution_mode(edge.target)
+    # Only the Sound reconciler can supply its single verified publisher.
+    # This auxiliary input never conveys Shot ownership to a Kling Only node.
+    if (mode in {"only", "waiting"} or only_sound is not None) and not (
+        mode == "only" and only_sound is not None and only_sound.kind == KIND_SOUND
+        and only_sound.node is edge.source and subscriptions.get(only_sound.node_name) is only_sound
+        and edge.source_parameter == "SHOT_SOUND_OUT" and edge.target_parameter == "SHOT_SOUND_IN"
+        and _verified_only_sound_pair(subscriptions.get(edge.target.name), only_sound, edge.target)
+        and edge.target._uses_local_kling() is True and edge.target._hmb_uses_auto_sound_source() is True
+    ):
         return False, "Seedance execution mode does not accept a managed Shot route"
     if not _has_parameter(edge.source, edge.source_parameter):
         return False, f"missing source parameter {edge.source_parameter}"
@@ -1797,6 +1817,8 @@ def _ensure_edge(edge: ShotEdge, subscriptions: dict[str, ShotSubscription]) -> 
     ]
     if exact:
         return True, "existing"
+    if only_sound is not None and incoming:
+        return False, "foreign connection conflict"
 
     # A foreign/non-HMB source, or an HMB source using a different output, is
     # user-owned.  Never silently replace it.  Automatic routes always use the
@@ -1897,6 +1919,30 @@ def _color_lut_edge_would_cycle(
     return False
 
 
+def _verified_only_sound_pair(target: ShotSubscription | None, source: ShotSubscription, node: Any) -> bool:
+    """Require the live SDK owners, not a saved name or a lookalike subscription."""
+    from _hmb_connection_management import _busy, target_has_suspended_role
+    if target is None or target.node is not node or target.kind != KIND_SEEDANCE:
+        return False
+    try:
+        from griptape_nodes.node_library.library_registry import LibraryRegistry
+        from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+        library = LibraryRegistry.get_library("HMB_GP_Production")
+        manager = GriptapeNodes.NodeManager()
+        for item, kind in ((target, "HMBSeedanceGeneration"), (source, "HMBSoundLibrary")):
+            if (type(item.node) is not library.get_node_class(kind)
+                    or item.node.metadata.get("library") != "HMB_GP_Production"
+                    or item.node.metadata.get("node_type") != kind
+                    or manager.get_node_by_name(item.node_name) is not item.node
+                    or not _subscription_is_authoritative(item) or _busy(item.node)):
+                return False
+        flow = manager.get_node_parent_flow_by_name(target.node_name)
+        return bool(flow and flow == manager.get_node_parent_flow_by_name(source.node_name)
+                    and not target_has_suspended_role(target.node))
+    except Exception:
+        return False
+
+
 def _reconcile_sound_routes(values: list[ShotSubscription], subscriptions: dict[str, ShotSubscription], nodes: list[Any]) -> int:
     """Optional Sound is a third source; it never owns Shot identity or runs work."""
     from pathlib import Path
@@ -1936,17 +1982,39 @@ def _reconcile_sound_routes(values: list[ShotSubscription], subscriptions: dict[
                 continue
         except Exception:
             continue
-        uses_sound = getattr(target.node, "_hmb_uses_auto_sound_source", None)
-        eligible = (sound is not None and not relationship_suspended(sound, target.node)
-                    and (not callable(uses_sound) or uses_sound()))
-        sound_sub = _subscription_for(sound) if sound is not None else None
-        if eligible and target.enabled and (sound_sub is None or not sound_sub.enabled or sound_sub.channel_uuid != target.channel_uuid):
-            eligible = False
-        if not eligible:
-            removed, _detail = _clear_hmb_route(target.node, port, subscriptions, source_parameter="SHOT_SOUND_OUT")
-            changed += removed
-            continue
-        ok, detail = _ensure_edge(ShotEdge(sound, "SHOT_SOUND_OUT", target.node, port), subscriptions)
+        mode = _seedance_execution_mode(target.node) if target.kind == KIND_SEEDANCE else ""
+        if mode in {"only", "waiting"}:
+            source = subscriptions.get(sound.name) if sound is not None else None
+            if (source is None or source.kind != KIND_SOUND or source.node is not sound
+                    or subscriptions.get(target.node_name) is not target
+                    or relationship_suspended(sound, target.node, source_parameter="SHOT_SOUND_OUT",
+                                              target_parameter=port)):
+                continue
+            kling = getattr(target.node, "_uses_local_kling", None)
+            uses_sound = getattr(target.node, "_hmb_uses_auto_sound_source", None)
+            if (mode == "waiting" or not callable(kling) or kling() is not True
+                    or not callable(uses_sound) or uses_sound() is not True):
+                # Retire just this publisher's hidden route on a tab/model change.
+                if not _verified_only_sound_pair(target, source, target.node):
+                    continue
+                removed, _ = _clear_hmb_route(target.node, port, {source.node_name: source},
+                                               source_parameter="SHOT_SOUND_OUT")
+                changed += removed
+                continue
+            ok, detail = _ensure_edge(ShotEdge(sound, "SHOT_SOUND_OUT", target.node, port), subscriptions,
+                                      only_sound=source)
+        else:
+            uses_sound = getattr(target.node, "_hmb_uses_auto_sound_source", None)
+            eligible = (sound is not None and not relationship_suspended(sound, target.node)
+                        and (not callable(uses_sound) or uses_sound()))
+            sound_sub = _subscription_for(sound) if sound is not None else None
+            if eligible and target.enabled and (sound_sub is None or not sound_sub.enabled or sound_sub.channel_uuid != target.channel_uuid):
+                eligible = False
+            if not eligible:
+                removed, _detail = _clear_hmb_route(target.node, port, subscriptions, source_parameter="SHOT_SOUND_OUT")
+                changed += removed
+                continue
+            ok, detail = _ensure_edge(ShotEdge(sound, "SHOT_SOUND_OUT", target.node, port), subscriptions)
         changed += int(ok and detail == "created")
         if ok:
             hydrate = getattr(target.node, "_hmb_hydrate_sound_source", None)
@@ -1958,6 +2026,31 @@ def _reconcile_sound_routes(values: list[ShotSubscription], subscriptions: dict[
                 if callable(setter) and callable(snapshot):
                     setter(port, snapshot())
     return changed
+
+
+def _lut_generator_for_shot(node: Any, channel: str, shot: str) -> tuple[Any, dict]:
+    """Return the exact video and its owning settings without moving the editor."""
+    getter = getattr(node, "_hmb_generated_video_source_snapshot", None)
+    current = getter() if callable(getter) else None
+    if (isinstance(current, dict) and current.get("channel_uuid") == channel
+            and current.get("shot_uuid") == shot):
+        return node, current
+    if channel and shot and isinstance(getattr(node, "_hmb_row_runs", None), dict):
+        from _hmb_generator_rows import completed_shot, saved_shots
+        saved = saved_shots(node, channel).get(shot)
+        if saved:
+            return completed_shot(node, *saved)
+    return None, {}
+
+
+def _lut_generator_state(node: Any) -> tuple:
+    """Include inactive completions in the routing cache without loading media."""
+    other = ()
+    if isinstance(getattr(node, "_hmb_row_runs", None), dict):
+        from _hmb_generator_rows import state
+        other = tuple((key, record.get("HMB_GENERATED_VIDEO_SOURCE"))
+                      for key, record in state(node)["pages"].items() if isinstance(record, dict))
+    return node._hmb_generated_video_source_snapshot(), other
 
 
 def _reconcile_color_lut_routes(
@@ -1972,26 +2065,30 @@ def _reconcile_color_lut_routes(
     eligible = {id(item.node) for item in values}
     generators = {name: item for name, item in subscriptions.items()
                   if item.kind == KIND_SEEDANCE}
+    wanted = {(target.channel_uuid, target.shot_uuid) for target in subscriptions.values()
+              if target.kind == KIND_COLOR_LUT and target.enabled and id(target.node) in eligible}
+    inactive = set()
     for source in generators.values():
         if is_detached(source.node):
             continue
-        getter = getattr(source.node, "_hmb_generated_video_source_snapshot", None)
-        try:
-            snapshot = getter() if callable(getter) else None
-        except Exception:
-            continue
-        if (not isinstance(snapshot, dict)
-                or snapshot.get("schema") != "hmb-generated-video-source"
-                or snapshot.get("version") != 1 or snapshot.get("completed") is not True
-                or not snapshot.get("generation_id")
-                or snapshot.get("generation_id") != snapshot.get("task_id")
-                or type(snapshot.get("result_revision")) is not int
-                or snapshot["result_revision"] < 1
-                or not snapshot.get("path") or not snapshot.get("source_node_instance_id")):
-            continue
-        channel = _clean(snapshot.get("channel_uuid"), 128)
-        shot = _clean(snapshot.get("shot_uuid"), 128)
-        if channel and shot:
+        for channel, shot in wanted:
+            try:
+                page, snapshot = _lut_generator_for_shot(source.node, channel, shot)
+            except Exception:
+                continue
+            if (not channel or not shot or not isinstance(snapshot, dict)
+                    or snapshot.get("schema") != "hmb-generated-video-source"
+                    or snapshot.get("version") != 1 or snapshot.get("completed") is not True
+                    or not snapshot.get("generation_id")
+                    or snapshot.get("generation_id") != snapshot.get("task_id")
+                    or type(snapshot.get("result_revision")) is not int
+                    or snapshot["result_revision"] < 1
+                    or not snapshot.get("path") or not snapshot.get("source_node_instance_id")):
+                continue
+            if page is not source.node:
+                if not source.enabled or source.channel_uuid != channel:
+                    continue
+                inactive.add((id(source.node), channel, shot))
             completed.setdefault((channel, shot), []).append(source)
 
     changed = 0
@@ -2033,7 +2130,10 @@ def _reconcile_color_lut_routes(
             try:
                 if callable(hydrate) and hydrate(source.node, "HMB_GENERATED_VIDEO_SOURCE") is not True:
                     ok, detail = False, "completed source hydration failed"
-                if ok and callable(publish) and publish(force=detail == "created") is not True:
+                # The shared output is the visible page. Inactive Shots are
+                # delivered directly to their own LUT by the exact reader above.
+                if (ok and (id(source.node), target.channel_uuid, target.shot_uuid) not in inactive
+                        and callable(publish) and publish(force=detail == "created") is not True):
                     ok, detail = False, "completed source publication failed"
             except Exception:
                 ok, detail = False, "completed source publication failed"
@@ -2089,8 +2189,12 @@ def notify_color_lut_project_change(source: Any, state: dict[str, Any]) -> None:
         source._hmb_color_lut_project_identity = identity
 
 
-def reconcile_completed_video_routes(node: Any) -> dict[str, Any]:
+def reconcile_completed_video_routes(node: Any, *, completed: dict | None = None) -> dict[str, Any]:
     """Publish finishing routes without revisiting any generation dependencies."""
+    if _registered_row_parent(node) is not node:
+        # The worker is still building the receipt. Its owner publishes once
+        # the source, gallery and captured sound have all reached the row.
+        return {"ok": True, "code": "pending_row_commit", "changed": 0}
     flow_name, nodes = _same_flow_nodes(node)
     if not flow_name:
         return {"ok": True, "code": "not_registered", "changed": 0}
@@ -2120,6 +2224,21 @@ def reconcile_completed_video_routes(node: Any) -> dict[str, Any]:
             changed = _reconcile_color_lut_routes(values, subscriptions, nodes)
         finally:
             _ROUTING_PASS_LOCAL.incoming_by_node = previous_cache
+        # A sibling may finish after an open LUT has already loaded its own
+        # video. Only ask for a gallery refresh; never replace its source.
+        if completed and completed.get("completed") is True:
+            from _hmb_connection_management import is_detached, target_has_suspended_role
+            for target in subscriptions.values():
+                if (target.kind == KIND_COLOR_LUT and target.enabled
+                        and target.channel_uuid == completed.get("channel_uuid")
+                        and target.shot_uuid != completed.get("shot_uuid")
+                        and not is_detached(target.node) and not target_has_suspended_role(target.node)):
+                    refresh = getattr(target.node, "_hmb_refresh_completed_clip", None)
+                    if callable(refresh):
+                        try:
+                            refresh(completed.get("path"))
+                        except Exception:
+                            _LOGGER.debug("LUT gallery refresh deferred", exc_info=True)
         return {"ok": True, "code": "ready", "changed": changed}
 
 
@@ -2565,7 +2684,7 @@ def _image_catalog_route_shape(source, snapshot, participants, nodes):
         # did not move. Consult the same source contract as full reconciliation.
         lut = any(part.kind == KIND_COLOR_LUT for part in participants)
         generator_state = tuple((_seedance_execution_mode(part.node),
-            part.node._hmb_generated_video_source_snapshot() if lut else None)
+            _lut_generator_state(part.node) if lut else None)
             for part in participants if part.kind == KIND_SEEDANCE)
         return (members, wires, bindings, slots, snapshot["publisher_instance_uuid"], snapshot["channel_uuid"],
                 state.get("project_uid"), state.get("project_root"), state.get("catalog_root"),

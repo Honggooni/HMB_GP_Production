@@ -148,6 +148,10 @@ def install_clean_ci_griptape_stubs() -> None:
             # The host broadcasts this notification to its UI subscribers.
             pass
 
+        def emit_parameter_changes(self) -> None:
+            # SDK 0.34 flushes tracked editor events. This stub has no editor.
+            pass
+
         def get_parameter_value(self, name: str) -> Any:
             if name in self.parameter_values:
                 return self.parameter_values[name]
@@ -185,7 +189,7 @@ def install_clean_ci_griptape_stubs() -> None:
             parameter = self.get_parameter_by_name(name)
             if parameter is None:
                 # Some host-created parameters are supplied by a later write.
-                parameter = StubValue(name=name, default_value=value)
+                parameter = StubParameter(name=name, default_value=value)
                 self.add_parameter(parameter)
             final_value = value
             if not initial_setup and not skip_before_value_set:

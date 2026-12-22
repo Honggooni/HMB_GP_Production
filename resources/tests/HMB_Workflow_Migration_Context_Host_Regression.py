@@ -55,10 +55,11 @@ async def exercise(engine, directory):
         if has_element:
             assert manager.get_current_element() is caller["element"]
 
-    def observed_structure(host, flow, request, expected):
+    def observed_structure(host, flow, request, expected, *, broadcast_result=True):
         before = context_identity(host.context_manager)
-        result = original_structure(host, flow, request, expected)
+        result = original_structure(host, flow, request, expected, broadcast_result=broadcast_result)
         assert not inspect.isawaitable(result)
+        assert request.broadcast_result is broadcast_result
         assert context_identity(host.context_manager) == before
         structures.append(type(request).__name__)
         return result

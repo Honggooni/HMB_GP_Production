@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 import importlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -176,6 +177,8 @@ def main():
     # the SDK and all nodes below see an isolated, empty home and workspace.
     browser_env = dict(os.environ)
     with TemporaryDirectory(prefix="hmb-isolated-", ignore_cleanup_errors=True) as temporary, ExitStack() as stack:
+        # Close the SDK's log files after node teardown, before profile cleanup.
+        stack.callback(logging.shutdown)
         scratch = Path(temporary)
         env = {}
         for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",

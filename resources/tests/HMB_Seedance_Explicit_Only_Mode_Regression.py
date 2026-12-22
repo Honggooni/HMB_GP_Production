@@ -230,7 +230,7 @@ class ExplicitOnlyModeTests(unittest.TestCase):
     def edit(self, node, shot='', *, fields=None):
         node._generation_preview_for_widget = lambda: {}
         node._draft_ui_state = lambda: {}
-        node._update_parameter_visibility = lambda: None
+        node._update_parameter_visibility = lambda **kwargs: None
         fields = fields or node._hmb_seedance_mode_widget_fields()
         value = t._seedance_widget_value({'channel_uuid': CHANNEL if shot else '', 'shot_uuid': shot},
                                          node._hmb_shot_catalog_snapshot)

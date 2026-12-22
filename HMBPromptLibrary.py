@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import weakref
-from typing import Any, Dict, List, Sequence
+from typing import Any, Callable, Dict, List, Sequence
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -60,6 +60,21 @@ def _diagnostic(message: str) -> None:
 
 class _IssuedPromptDocument(dict):
     """Allow identity checks without retaining the selected Shot's media."""
+
+
+def _generation_settings_view(candidate, subscription, shot):
+    """Read the requested row without switching or writing the native controls."""
+    if subscription.shot_uuid == shot["shot_uuid"]:
+        if subscription.shot_number != shot["number"] or subscription.shot_name != shot["name"]:
+            return None
+        return candidate
+    if not isinstance(getattr(candidate, "_hmb_row_runs", None), dict):
+        return None
+    from _hmb_generator_rows import settings_view
+
+    # Respect legacy sibling claims and an unavailable or ambiguous source.
+    # Only and waiting subscriptions have already been excluded by the caller.
+    return settings_view(candidate, shot)
 
 
 def _diagnostic_exception(context: str, exc: BaseException) -> None:
@@ -1471,6 +1486,22 @@ def _parse_state(value: Any) -> Dict[str, Any]:
     return {_SOURCE_INTENT_FALLBACKS_KEY: [entry] if entry else []}
 
 
+def _prompt_write_reader() -> Callable[[Any], Dict[str, Any]]:
+    """Share read-only JSON inputs only within one synchronous widget write."""
+    documents: dict[str, Dict[str, Any]] = {}
+
+    def read(value: Any) -> Dict[str, Any]:
+        # Mutable caller objects keep their original copy/ownership rules.
+        # A merged or filtered wire must match in full, including dormant Shots.
+        if type(value) is not str:
+            return _parse_state(value)
+        if value not in documents:
+            documents[value] = _parse_state(value)
+        return documents[value]
+
+    return read
+
+
 def _slot_name(prefix: str, index: int) -> str:
     return f"{prefix}_{index:02d}"
 
@@ -2577,14 +2608,12 @@ def _normalize_ui(state: Dict[str, Any]) -> Dict[str, Any]:
         if KEEP_OUT_TEXTAREA_MIN_HEIGHT <= value <= KEEP_OUT_TEXTAREA_MAX_HEIGHT:
             textarea_heights[normalized_key] = value
 
-    language = _clean_string(ui.get("language")).lower()
-    language = "en" if language == "en" else "ko"
     return {
         "group_heights": group_heights,
         "textarea_heights": textarea_heights,
         "resize_mode": UI_RESIZE_MODE,
         "header_layout_version": UI_HEADER_LAYOUT_VERSION,
-        "language": language,
+        "language": "ko",
         "shot_editor_expanded": ui.get("shot_editor_expanded") is not False,
     }
 
@@ -4655,6 +4684,22 @@ def _shot_selection_contract(state: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def _normalized_prompt_catalog_fields(image_asset: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "shot_catalog": _normalize_shot_catalog(image_asset.get("shot_catalog")),
+        "shot_catalog_routing": _normalize_shot_catalog_routing(image_asset.get("shot_catalog_routing")),
+    }
+
+
+def _normalized_prompt_sound_controls(state: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "sound_overlays": _normalize_sound_overlays(state.get("sound_overlays")),
+        "sound_direction": _verbatim_text(state.get("sound_direction"))[:20000],
+        **({"sound_prompt": _verbatim_text(state["sound_prompt"])[:20000]}
+           if isinstance(state.get("sound_prompt"), str) else {}),
+    }
+
+
 def _normalize_state(state: Dict[str, Any]) -> Dict[str, Any]:
     try:
         source_sync_revision = int(state.get(SOURCE_SYNC_REVISION_KEY) or 0)
@@ -4830,12 +4875,7 @@ def _normalize_state(state: Dict[str, Any]) -> Dict[str, Any]:
             image_asset_source.get("dormant_asset_rows"),
             asset_rows=True,
         ),
-        "shot_catalog": _normalize_shot_catalog(
-            image_asset_source.get("shot_catalog")
-        ),
-        "shot_catalog_routing": _normalize_shot_catalog_routing(
-            image_asset_source.get("shot_catalog_routing")
-        ),
+        **_normalized_prompt_catalog_fields(image_asset_source),
         "shot_routing": _normalize_shot_routing(
             image_asset_source.get("shot_routing")
         ),
@@ -4861,10 +4901,7 @@ def _normalize_state(state: Dict[str, Any]) -> Dict[str, Any]:
         **({"analysis_generated_text": generated_text}
             if (generated_text := _normalize_analysis_generated_text(state.get("analysis_generated_text"))) else {}),
         "sound_sources": _normalize_prompt_sound_sources(state.get("sound_sources")),
-        "sound_overlays": _normalize_sound_overlays(state.get("sound_overlays")),
-        "sound_direction": _verbatim_text(state.get("sound_direction"))[:20000],
-        **({"sound_prompt": _verbatim_text(state["sound_prompt"])[:20000]}
-           if isinstance(state.get("sound_prompt"), str) else {}),
+        **_normalized_prompt_sound_controls(state),
         "sound_connection": {key: copy.deepcopy(value) for key, value in
             (state.get("sound_connection") if isinstance(state.get("sound_connection"), dict) else {}).items()
             if key in {"enabled", "project_id", "revision", "error"}},
@@ -5313,10 +5350,10 @@ def _prompt_document_intent_fingerprint(value: Any) -> str:
 
 def _prompt_same_authoring_write(previous: Any, incoming: Any) -> bool:
     """UI-only writes cannot hide an edit to a dormant Shot document."""
-    if _prompt_authoring_sync_fingerprint(previous) != _prompt_authoring_sync_fingerprint(incoming):
-        return False
     before = previous if isinstance(previous, dict) else _parse_state(previous)
     after = incoming if isinstance(incoming, dict) else _parse_state(incoming)
+    if _prompt_authoring_sync_fingerprint(before) != _prompt_authoring_sync_fingerprint(after):
+        return False
     old_docs = _normalize_prompt_shot_documents(before.get("shot_documents"))
     new_docs = _normalize_prompt_shot_documents(after.get("shot_documents"))
     return old_docs.keys() == new_docs.keys() and all(old_docs[key] == new_docs[key] or
@@ -5324,32 +5361,45 @@ def _prompt_same_authoring_write(previous: Any, incoming: Any) -> bool:
         for key in old_docs)
 
 
-def _prompt_page_only_write(previous: Any, incoming: Any) -> bool:
+def _prompt_page_only_write(previous: Any, incoming: Any, *, read=_parse_state) -> bool:
     """Recognize a durable editor-page move, without treating it as Run.
 
     Compare the requested page with the already saved document, including all
     authored controls. A combined edit+selection, changed source proof or stale
     document is deliberately left on the normal synchronization path.
     """
-    before = _parse_state(previous) if not isinstance(previous, dict) else previous
-    after = _parse_state(incoming) if not isinstance(incoming, dict) else incoming
+    before = read(previous) if not isinstance(previous, dict) else previous
+    after = read(incoming) if not isinstance(incoming, dict) else incoming
     if not before.get("multi_shot_enabled") or not after.get("multi_shot_enabled"):
         return False
     selected = _normalize_shot_selection(after.get("shot"))
-    if _prompt_document_key(before.get("shot")) == _prompt_document_key(selected):
-        return False
-    if not any(item["channel_uuid"] == selected["channel_uuid"] and
-               item["shot_uuid"] == selected["shot_uuid"]
-               for item in _verified_prompt_shot_catalog(before)):
-        return False
-    expected = _select_prompt_shot_document(copy.deepcopy(before), selected)
+    same_page = _prompt_document_key(before.get("shot")) == _prompt_document_key(selected)
+    if same_page:
+        # Expanding/collapsing the active row only changes one UI flag. Replay
+        # it against the accepted document before the full byte comparison.
+        ui = after.get("ui")
+        if not isinstance(ui, dict) or not isinstance(before.get("ui"), dict):
+            return False
+        expanded = ui.get("shot_editor_expanded")
+        if type(expanded) is not bool or expanded is before["ui"].get("shot_editor_expanded"):
+            return False
+        if _store_prompt_shot_document(before.copy()).get("shot_documents") != before.get("shot_documents"):
+            return False  # A stale active archive needs a semantic comparison too.
+        expected = {**before, "ui": {**before["ui"], "shot_editor_expanded": expanded}}
+    else:
+        if not any(item["channel_uuid"] == selected["channel_uuid"] and
+                   item["shot_uuid"] == selected["shot_uuid"]
+                   for item in _verified_prompt_shot_catalog(before)):
+            return False
+        expected = _select_prompt_shot_document(copy.deepcopy(before), selected)
     # A canonical page turn advances only the UI revision. Replay that one
     # field and the normal page archive, then compare the entire serialized
     # request (including every dormant Shot). No dict equality: False and 0
     # must stay distinct. All other writes retain the full semantic checks.
     revision = after.get(UI_EDIT_REVISION_KEY)
     if (type(previous) is str and type(incoming) is str and before.get("multi_shot_enabled") is True
-            and type(revision) is int and expected[UI_EDIT_REVISION_KEY] < revision <= MAX_SOURCE_SYNC_REVISION):
+            and type(revision) is int and type(expected.get(UI_EDIT_REVISION_KEY)) is int
+            and expected[UI_EDIT_REVISION_KEY] < revision <= MAX_SOURCE_SYNC_REVISION):
         projected = expected.copy()
         projected[UI_EDIT_REVISION_KEY] = revision
         if _json_dumps(_store_prompt_shot_document(projected)) == incoming:
@@ -5359,6 +5409,8 @@ def _prompt_page_only_write(previous: Any, incoming: Any) -> bool:
                 pass  # Let the existing fingerprint validation handle malformed text.
             else:
                 return True
+    if same_page:
+        return False
     if _prompt_authoring_sync_fingerprint(expected) != _prompt_authoring_sync_fingerprint(after):
         return False
     _store_prompt_shot_document(expected)
@@ -5379,7 +5431,21 @@ def _select_prompt_shot_document(state: Dict[str, Any], selected: Any) -> Dict[s
     if state.get("multi_shot_enabled") is not True:
         state["shot"] = selected
         return state
-    state = _normalize_state(state)
+    return _project_normalized_prompt_shot(_normalize_state(state), selected)
+
+
+def _read_archived_prompt_shot(state: Dict[str, Any], documents: Dict[str, str],
+                               current_key: str, key: str) -> Dict[str, Any]:
+    saved = _parse_state(documents.get(key, ""))
+    # The first chosen Shot adopts pre-publisher work. A read-only lookup
+    # need not serialize the outgoing editor to decide if any sibling exists.
+    if not saved and current_key == "__unbound__" and not any(k != current_key for k in documents):
+        return {k: v for k, v in state.items() if k != "shot_documents"}
+    return saved
+
+
+def _project_normalized_prompt_shot(state: Dict[str, Any], selected: Dict[str, Any]) -> Dict[str, Any]:
+    """Consume a private normalized multi-Shot state and normalized selection."""
     key = _prompt_document_key(selected)
     current_key = _prompt_document_key(state.get("shot"))
     if key == current_key:
@@ -5391,10 +5457,7 @@ def _select_prompt_shot_document(state: Dict[str, Any], selected: Any) -> Dict[s
         return state
     state = _store_prompt_shot_document(state)
     documents = state["shot_documents"]
-    saved = _parse_state(documents.get(key, ""))
-    if not saved and current_key == "__unbound__" and len(documents) == 1:
-        # The first chosen Shot adopts work authored before a publisher exists.
-        saved = {k: v for k, v in state.items() if k != "shot_documents"}
+    saved = _read_archived_prompt_shot(state, documents, current_key, key)
     target = _normalize_state(saved or _default_widget_state())
     target["multi_shot_enabled"] = True
     target["shot_documents"] = documents
@@ -5405,6 +5468,29 @@ def _select_prompt_shot_document(state: Dict[str, Any], selected: Any) -> Dict[s
         for field in fields:
             target[owner][field] = copy.deepcopy(state.get(owner, {}).get(field, [] if field == "shot_catalog" else {}))
     return target
+
+
+def _prompt_shot_sound_input(state: Dict[str, Any], channel_uuid: Any, shot_uuid: Any) -> Dict[str, Any]:
+    """Read current authoring for a Sound lookup without rebuilding or storing media rows."""
+    asset = state.get("image_asset") if isinstance(state.get("image_asset"), dict) else {}
+    controls = _normalized_prompt_sound_controls(state)
+    catalog = _verified_prompt_shot_catalog({"image_asset": _normalized_prompt_catalog_fields(asset)})
+    selected = next((row for row in catalog
+        if row["channel_uuid"] == channel_uuid and row["shot_uuid"] == shot_uuid), None)
+    if selected is None:
+        raise _hmb_sound.SoundError("SOUND_SHOT_MISMATCH", "현재 Prompt에 존재하는 샷의 사운드를 요청하세요.")
+    current_key = _prompt_document_key(_normalize_shot_selection(state.get("shot")))
+    key = _prompt_document_key(selected)
+    if key != current_key:
+        if state.get("multi_shot_enabled") is not True:
+            raise RuntimeError("Legacy Prompt owns a different Shot.")
+        documents = _normalize_prompt_shot_documents(state.get("shot_documents"))
+        saved = _read_archived_prompt_shot(
+            {"image_asset": asset, **controls}, documents, current_key, key)
+        asset = saved.get("image_asset") if isinstance(saved.get("image_asset"), dict) else {}
+        controls = _normalized_prompt_sound_controls(saved)
+    return {"shot": _normalize_shot_selection(selected),
+            "image_asset": {"project_id": _clean_string(asset.get("project_id"))}, **controls}
 
 
 _PROMPT_IMAGE_UI_FIELDS = (
@@ -11962,17 +12048,13 @@ class HMBPromptLibrary(DataNode):
 
     def _hmb_sound_snapshot_for(self, channel_uuid: Any = "", shot_uuid: Any = "") -> Dict[str, Any]:
         with self._hmb_sync_lock:
-            state = _normalize_state(self._current_state())
+            state = self._current_state()
             if channel_uuid or shot_uuid:
                 if self._hmb_node_deleted or self._hmb_manual_rebind_pending():
                     raise RuntimeError("The requested Prompt Shot is no longer bound.")
-                selected = next((row for row in _verified_prompt_shot_catalog(state)
-                    if row["channel_uuid"] == channel_uuid and row["shot_uuid"] == shot_uuid), None)
-                if selected is None:
-                    raise _hmb_sound.SoundError("SOUND_SHOT_MISMATCH", "현재 Prompt에 존재하는 샷의 사운드를 요청하세요.")
-                if not state.get("multi_shot_enabled") and _prompt_document_key(state.get("shot")) != _prompt_document_key(selected):
-                    raise RuntimeError("Legacy Prompt owns a different Shot.")
-                state = _select_prompt_shot_document(state, selected)
+                state = _prompt_shot_sound_input(state, channel_uuid, shot_uuid)
+            else:
+                state = _normalize_state(state)
             return copy.deepcopy(self._sound_snapshot_for_state(state))
 
     def _hmb_agent_sound_snapshot(self, expected_machine: Any) -> Dict[str, Any]:
@@ -12085,11 +12167,13 @@ class HMBPromptLibrary(DataNode):
             key = _prompt_document_key(lock)
             if key != active and key not in documents:
                 continue
-            # Switching pages archives the outgoing editor with fresh clocks.
-            # Compare authored fields, including a locked archived sibling.
-            expected = _select_prompt_shot_document(copy.deepcopy(before), lock)
             saved_before = (before.get("shot_documents") or {}).get(key)
             archived = documents.get(key)
+            if key != active and archived == saved_before:
+                continue
+            # Switching pages archives the outgoing editor with fresh clocks.
+            # Compare authored fields, including a changed locked sibling.
+            expected = _select_prompt_shot_document(copy.deepcopy(before), lock)
             for item in (incoming if key == active else None, archived if archived != saved_before else None):
                 if item is None:
                     continue
@@ -13221,6 +13305,7 @@ class HMBPromptLibrary(DataNode):
                 return
             parameter = _get_parameter_obj(self, "PROMPT_OUT")
             edges = connections.get_outgoing_connections_from_parameter(self, parameter) if parameter is not None else []
+            prepared = keys.intersection(self._hmb_prompt_shot_views) if keys else set()
             seen = set()
             for edge in edges:
                 target = getattr(edge, "target_node", None)
@@ -13239,6 +13324,19 @@ class HMBPromptLibrary(DataNode):
                                 if separator and shot:
                                     notify(channel_uuid=channel, shot_uuid=shot)
                         if _prompt_document_key(subscription) not in keys:
+                            # A restored inactive page can finish after the active
+                            # one. Refresh only the Agent's derived rows, never
+                            # hydrate its current prompt with another shot.
+                            layout = getattr(target, "_hmb_request_editor_layout", None)
+                            owner = getattr(target, "_hmb_prompt_display_owner", None)
+                            channel = subscription.get("channel_uuid")
+                            catalog = getattr(target, "_hmb_shot_catalog_snapshot", {}) or {}
+                            if (prepared and callable(layout) and callable(owner) and subscription.get("enabled")
+                                    and channel and catalog.get("channel_uuid") == channel
+                                    and any(f"{channel}/{row['shot_uuid']}" in prepared
+                                            for row in catalog.get("shots", ()))
+                                    and owner() is self):
+                                layout()
                             continue
                     refresh(self, "PROMPT_OUT")
                 except Exception:
@@ -13264,6 +13362,42 @@ class HMBPromptLibrary(DataNode):
                 continue
             seen.add(id(target))
             yield target
+
+    def _hmb_fill_restored_agent_pages(self):
+        """Complete already-bound rows after the first full Prompt publication."""
+        from _hmb_shot_routing import _shot_edit_workflow
+        with _shot_edit_workflow(self):
+            for target in self._hmb_connected_shot_agents():
+                try:
+                    if (getattr(target, "lock", False) or getattr(target, "_hmb_node_deleted", False)
+                            or not target._hmb_shot_manager_enabled()):
+                        continue
+                    selected = target._hmb_shot_channel_subscription()
+                    channel = selected.get("channel_uuid")
+                    catalog = target._hmb_shot_catalog_snapshot
+                    if not (selected.get("enabled") and channel and channel == catalog.get("channel_uuid")):
+                        continue
+                    for item in catalog.get("shots", ()):
+                        shot = item["shot_uuid"]
+                        if f"{channel}/{shot}" not in self._hmb_prompt_shot_views:
+                            continue
+                        row = target._native_parameter_value(f"HMB_AGENT_SHOT_ROW_{item['number']}", {})
+                        identity = row.get("shot", {})
+                        if (row.get("routing_pending") or row.get("display_page") is not None
+                                or identity.get("channel_uuid") != channel or identity.get("shot_uuid") != shot):
+                            continue
+                        page = self._hmb_prompt_shot_view(channel_uuid=channel, shot_uuid=shot)
+                        if (page.get("subscription") != {"channel_uuid": channel, "shot_uuid": shot}
+                                or not isinstance(page.get("visible_prompt"), str)):
+                            continue
+                        # The one layout pass only publishes changed rows. Do
+                        # not replay SHOT_PROMPT_IN, change selection or run.
+                        if target._hmb_prompt_display_owner() is self:
+                            target._hmb_request_editor_layout()
+                        break
+                except Exception:
+                    # A receiver can disappear during graph restoration.
+                    continue
 
     def _hmb_invalidate_agent_stages(self, keys):
         if not keys:
@@ -14006,15 +14140,19 @@ class HMBPromptLibrary(DataNode):
             or item["shot_uuid"] == current_uuid
         ]
 
-    def _hmb_filter_prompt_widget_write(self, value: Any) -> Any:
-        """Reject stale/browser attempts to claim another Prompt's Shot."""
+    def _hmb_filter_prompt_widget_write(self, value: Any, *, read=_parse_state) -> Dict[str, Any] | None:
+        """Return a private normalized document after checking Shot ownership."""
 
-        incoming = value if isinstance(value, dict) else _parse_state(value)
+        incoming = value if isinstance(value, dict) else read(value)
         if not isinstance(incoming, dict) or not incoming:
-            return value
+            return None
         # JSON parsing already produced a private document for this write.
         state = _normalize_state(copy.deepcopy(incoming) if isinstance(value, dict) else incoming)
-        baseline = self._current_state()
+        # Execution facades can override the state reader for a different Shot.
+        current_state = self._current_state
+        baseline = (current_state(read=read)
+                    if getattr(current_state, "__func__", None) is HMBPromptLibrary._current_state
+                    else current_state())
         if state.get("multi_shot_enabled"):
             state["shot_documents"] = {**_normalize_prompt_shot_documents(baseline.get("shot_documents")), **state["shot_documents"]}
         current = _normalize_shot_selection(baseline.get("shot"))
@@ -14027,7 +14165,7 @@ class HMBPromptLibrary(DataNode):
             image_asset.get("shot_catalog")
         )
         if not source_catalog:
-            return value
+            return None
         available_catalog = self._hmb_available_prompt_shot_catalog(
             source_catalog,
             current,
@@ -14036,26 +14174,31 @@ class HMBPromptLibrary(DataNode):
             item["shot_uuid"] for item in available_catalog
         }
         requested = _normalize_shot_selection(state.get("shot"))
-        if requested["shot_uuid"] and requested["shot_uuid"] not in available_uuids:
+        rejected = requested["shot_uuid"] and requested["shot_uuid"] not in available_uuids
+        if rejected:
             state["shot"] = (
                 current
                 if current["shot_uuid"] in available_uuids
                 else _normalize_shot_selection({})
             )
-        image_asset["shot_catalog"] = available_catalog
-        state["image_asset"] = image_asset
         picker = (
             state.get("picker")
             if isinstance(state.get("picker"), dict)
             else {}
         )
-        picker["shot_catalog"] = [
+        available_picker = [
             item
             for item in _normalize_shot_catalog(picker.get("shot_catalog"))
             if item["shot_uuid"] in available_uuids
         ]
+        if (not rejected and available_catalog == image_asset.get("shot_catalog")
+                and available_picker == picker.get("shot_catalog")):
+            return state
+        image_asset["shot_catalog"] = available_catalog
+        state["image_asset"] = image_asset
+        picker["shot_catalog"] = available_picker
         state["picker"] = picker
-        return _json_dumps(_normalize_state(state))
+        return _normalize_state(state)
 
     def _hmb_post_registration_shot_discovery(self):
         """Discover publishers even when a saved selection precludes autoclaim."""
@@ -14622,18 +14765,22 @@ class HMBPromptLibrary(DataNode):
             and not initial_setup
             and not getattr(self, "_hmb_restoring_widget_state", False)
         )
+        read = _prompt_write_reader() if guarded_widget_write and type(value) is str else _parse_state
         if reconcile_revision_axes:
-            value = self._merge_widget_revision_axes(value)
-        if guarded_widget_write and self._widget_state_write_is_stale(value):
+            value = self._merge_widget_revision_axes(value, read=read)
+        if guarded_widget_write and self._widget_state_write_is_stale(read(value) if type(value) is str else value):
             # A stale request can arrive either before or after the host has
             # assigned its raw parameter value. Restore the accepted canonical
             # baseline in both cases and never compile the older selection.
             self._restore_accepted_widget_state()
             return
+        filtered_state = None
         if guarded_widget_write:
-            value = self._hmb_filter_prompt_widget_write(value)
+            filtered_state = self._hmb_filter_prompt_widget_write(value, read=read)
+            if isinstance(filtered_state, dict):
+                value = _json_dumps(filtered_state)
             self._hmb_check_locked_prompt_documents(value)
-            before = _parse_state(getattr(self, "_hmb_last_accepted_widget_state", "")) or self._current_state()
+            before = read(getattr(self, "_hmb_last_accepted_widget_state", "")) or self._current_state()
             if resize_request is not None and (
                 _prompt_document_key(before.get("shot")) != resize_shot_key
                 or _prompt_document_key(_parse_state(value).get("shot")) != resize_shot_key
@@ -14665,10 +14812,11 @@ class HMBPromptLibrary(DataNode):
         previous_authoring = self._hmb_authoring_cache.checkpoint() if is_widget_write else None
         previous_ui_only_write = getattr(self, "_hmb_ui_only_widget_write", False)
         self._hmb_ui_only_widget_write = bool(guarded_widget_write and previous_widget_state
-            and (_prompt_page_only_write(previous_widget_state, value)
+            and (_prompt_page_only_write(previous_widget_state, value, read=read)
                  or _prompt_same_authoring_write(previous_widget_state, value)))
         if is_widget_write:
-            self._accept_widget_state_baseline(value)
+            self._accept_widget_state_baseline(value,
+                normalized=filtered_state if self._hmb_ui_only_widget_write else None)
             self._hmb_widget_write_in_progress = True
         try:
             if ParameterMode is None:
@@ -14731,7 +14879,9 @@ class HMBPromptLibrary(DataNode):
             self._hmb_initial_source_hydration_pending = False
         self._reconcile_initial_prompt_hydration(schedule_after=not defer)
 
-    def _reconcile_initial_prompt_hydration(self, *, schedule_after: bool = True) -> bool:
+    def _reconcile_initial_prompt_hydration(
+        self, *, schedule_after: bool = True, on_preparing: Callable[[], None] | None = None,
+    ) -> bool:
         if self._hmb_node_deleted or getattr(self, "_hmb_hydration_reconciling", False):
             return False
         self._hmb_initial_source_hydration_pending = False
@@ -14759,6 +14909,8 @@ class HMBPromptLibrary(DataNode):
                         source_burst=True,
                         publish_shot_media=pending_media_publication,
                     )
+                    if on_preparing is not None:
+                        on_preparing()
                 except Exception as retry_exc:
                     _diagnostic_exception("Initial source preparation retry scheduling failed", retry_exc)
             else:
@@ -14783,9 +14935,9 @@ class HMBPromptLibrary(DataNode):
                 return self._reconcile_initial_prompt_hydration()
         return False
 
-    def _current_state(self) -> Dict[str, Any]:
+    def _current_state(self, *, read=_parse_state) -> Dict[str, Any]:
         self._ensure_prompt_output()
-        state = _parse_state(_get_parameter_raw(self, WIDGET_PARAMETER_NAME))
+        state = read(_get_parameter_raw(self, WIDGET_PARAMETER_NAME))
         if not state:
             state = _default_widget_state()
         return state
@@ -14808,11 +14960,11 @@ class HMBPromptLibrary(DataNode):
             bounded_revision(UI_EDIT_REVISION_KEY),
         )
 
-    def _merge_widget_revision_axes(self, value: Any) -> Any:
+    def _merge_widget_revision_axes(self, value: Any, *, read=_parse_state) -> Any:
         """Resolve crossed source/UI clocks without dropping either writer."""
 
-        incoming = value if isinstance(value, dict) else _parse_state(value)
-        accepted = _parse_state(
+        incoming = value if isinstance(value, dict) else read(value)
+        accepted = read(
             getattr(self, "_hmb_last_accepted_widget_state", None)
         )
         incoming_pair = self._widget_revision_pair(incoming)
@@ -14854,11 +15006,13 @@ class HMBPromptLibrary(DataNode):
         )
         return merged if isinstance(value, dict) else _json_dumps(merged)
 
-    def _accept_widget_state_baseline(self, value: Any) -> None:
-        state = value if isinstance(value, dict) else _parse_state(value)
-        if not isinstance(state, dict) or not state:
-            return
-        normalized = _normalize_state(state)
+    def _accept_widget_state_baseline(self, value: Any, *, normalized=None) -> None:
+        # The filtered UI-only document is private to this setter invocation.
+        if not isinstance(normalized, dict):
+            state = value if isinstance(value, dict) else _parse_state(value)
+            if not isinstance(state, dict) or not state:
+                return
+            normalized = _normalize_state(state)
         self._hmb_authoring_cache.accept(value, normalized)
         self._seed_source_fingerprint_baseline_from_state(normalized)
 
@@ -15428,6 +15582,16 @@ class HMBPromptLibrary(DataNode):
                 prompt,
                 stage_output=False,
             )
+        # Initial setup clears both outputs. Unlike a later same-fingerprint
+        # refresh, this branch only delivered the shared native prompt. Agent
+        # rows published before the prepared views need a presentation pass.
+        if (cached_output is None and state.get("multi_shot_enabled")
+                and self._hmb_prompt_shot_views and not self._hmb_node_deleted):
+            try:
+                self._hmb_fill_restored_agent_pages()
+            except Exception as exc:
+                # A closed workflow must not turn completed output into a retry.
+                _diagnostic_exception("Restored Agent page refresh failed", exc)
         return state
 
     def _compile_current_prompt_pair(
@@ -15801,16 +15965,15 @@ class HMBPromptLibrary(DataNode):
                     subscription is None
                     or not subscription.enabled
                     or subscription.channel_uuid != shot["channel_uuid"]
-                    or subscription.shot_uuid != shot["shot_uuid"]
-                    or subscription.shot_number != shot["number"]
-                    or subscription.shot_name != shot["name"]
                 ):
                     continue
-                getter = getattr(candidate, "_hmb_agent_generation_settings", None)
-                if not callable(getter):
+                if not callable(getattr(candidate, "_hmb_agent_generation_settings", None)):
                     continue
                 try:
-                    settings = getter()
+                    view = _generation_settings_view(candidate, subscription, shot)
+                    if view is None:
+                        continue
+                    settings = view._hmb_agent_generation_settings()
                 except Exception:
                     continue
                 if _subscription_for(candidate) != subscription:
@@ -15861,7 +16024,11 @@ class HMBPromptLibrary(DataNode):
                     if valid:
                         snapshot[key] = value
                 accepts_audio = getattr(candidate, "_hmb_accepts_prompt_audio_for", None)
-                if exact_sound and snapshot.get("generate_audio") is False and callable(accepts_audio):
+                # Use the requested row, which may differ from the visible Generator controls.
+                supports_references = getattr(candidate, "_hmb_accepts_reference_audio", None)
+                if (exact_sound and snapshot.get("generate_audio") is False and callable(accepts_audio)
+                        and (not callable(supports_references)
+                             or supports_references(snapshot["model_id"], snapshot["task"]))):
                     if accepts_audio(registered_owner, **scope, model_id=snapshot["model_id"]):
                         if reference_audio:
                             snapshot["generate_audio"] = True

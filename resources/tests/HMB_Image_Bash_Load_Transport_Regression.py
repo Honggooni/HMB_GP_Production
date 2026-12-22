@@ -55,7 +55,8 @@ def check(label, condition):
 
 
 def main():
-    with engine_scope() as engine:
+    from hmb_host_workflow import scoped_fixture_workflow
+    with engine_scope() as engine, scoped_fixture_workflow(engine, "BashTransport"):
         engine.event_manager.initialize_queue()
         schema = LibrarySchema.model_validate_json((ROOT / "griptape-nodes-library.json").read_text("utf-8"))
         library = LibraryRegistry.generate_new_library(schema)

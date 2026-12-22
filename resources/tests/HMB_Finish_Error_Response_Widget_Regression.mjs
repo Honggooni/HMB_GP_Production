@@ -72,7 +72,7 @@ try{
         enabled:host.__hmbFinishLookLatestProps.value.finish_look.beauty.enabled,
         original,failedEdits:calls.filter(row=>row.ui_transport.operation==='edit').length};
       controller.cleanup();
-      return {failure,recovery,expected:widget.hmbFinishLookTransportFailureMessage(status,language)};
+      return {failure,recovery,expected:widget.hmbFinishLookTransportFailureMessage(status,"ko")};
     };
   },fs.readFileSync(path.join(root,'widgets/HMBFinishLookLibraryWidget.js'),'utf8'));
   const patterns={
@@ -85,10 +85,10 @@ try{
     invalid_command:[/요청의 형식/,/request is invalid/],
   };
   for(const [status,patternsForStatus] of Object.entries(patterns)){
-    for(const [index,language] of ['ko','en'].entries()){
+    for(const language of ['ko','en']){
       const result=await page.evaluate(({status,language})=>runFailure(status,language),{status,language});
       assert.match(result.failure.status,patternsForStatus[0],status+' '+language);
-      assert.match(result.failure.detail,patternsForStatus[index],status+' '+language);
+      assert.match(result.failure.detail,patternsForStatus[0],status+' '+language);
       assert.equal(result.failure.detail,result.expected);
       assert.equal(result.failure.tone,'error');
       assert.deepEqual(result.failure.current,result.recovery.original,'Rejected edit changed canonical state');

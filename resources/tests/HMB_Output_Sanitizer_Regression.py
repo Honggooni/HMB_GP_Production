@@ -6,6 +6,7 @@ import sys
 import types
 
 from _hmb_bundled_policy_session import install_bundled_policy_session
+from _hmb_agent_route_fixture import attach_prompt_shot
 
 ROOT = Path(__file__).resolve().parents[2]
 SEALED_TEST_FRAGMENT = ""
@@ -174,14 +175,6 @@ _sealed_policy, _sealed_binding = module._hmb._load_verified_behavior_documents(
 SEALED_TEST_FRAGMENT = module._split_behavior_rules(_sealed_policy, 4)[0].splitlines()[0]
 assert SEALED_TEST_FRAGMENT
 
-# Runtime activation is graph provenance, not a recognizable payload string.
-# This isolated regression has no host graph, so mark only the instances that
-# represent the canonical HMBPromptLibrary.PROMPT_OUT -> Agent.prompt edge.
-module.HMBAgentLibrary._has_canonical_hmb_prompt_connection = (
-    lambda self: bool(getattr(self, "_test_canonical_hmb_prompt", False))
-)
-
-
 if module.ParameterMode is None:
     # This suite already substitutes the Standard Agent with its host double.
     # Supply its public parameter modes as well so constructing the current
@@ -195,31 +188,22 @@ if module.ParameterMessage is None:
 
 def canonical_hmb_agent():
     instance = module.HMBAgentLibrary()
-    instance._test_canonical_hmb_prompt = True
-    # This sanitizer-focused host double has no real Prompt node or paired
-    # snapshot. Feed the same validated machine package through the router-owned
-    # hidden input and keep snapshot verification covered by its dedicated
-    # regressions.
+    # Give the host double a matching Prompt and Shot subscription. A missing
+    # binding would stop execution before the sanitizer is reached.
     instance.set_parameter_value(
         module._AGENT_SHOT_PROMPT_INPUT_PARAMETER,
         hmb_payload,
     )
-    instance._refresh_agent_shot_route = types.MethodType(
-        lambda _self, strict=False: {},
-        instance,
-    )
-    instance._refresh_routed_prompt_preview = types.MethodType(
-        lambda _self: None,
-        instance,
-    )
-    instance._assert_exact_prompt_shot_route = types.MethodType(
-        lambda _self: {"enabled": False},
-        instance,
-    )
-    instance._adopt_verified_execution_shot_binding = types.MethodType(
-        lambda _self, _subscription: None,
-        instance,
-    )
+    attach_prompt_shot(instance)
+    instance._refresh_routed_prompt_preview = lambda: None
+    assert not instance._hmb_uses_native_execution()
+    return instance
+
+
+def standalone_agent():
+    instance = module.HMBAgentLibrary()
+    instance._hmb_explicit_only = True
+    assert instance._hmb_uses_native_execution()
     return instance
 
 # Prompt owns taxonomy and serialization. Agent receives the verified paired
@@ -365,7 +349,7 @@ assert intermediate_leak.parameter_output_values.get("logs", "") == (
 )
 assert intermediate_leak._hmb_policy == ""
 
-standalone = module.HMBAgentLibrary()
+standalone = standalone_agent()
 standalone.set_parameter_value("prompt", "ordinary standalone prompt")
 standalone.set_parameter_value("additional_context", "CALLER CONTEXT")
 standalone.set_parameter_value("rulesets", ["USER RULE"])
@@ -387,7 +371,7 @@ assert standalone.parameter_output_values["agent"]["rulesets"] == [
 # With no HMBPromptLibrary package there is no HMB policy, injection, or output
 # scrub, including when the user's ordinary response happens to use HMB-reserved
 # words as plain JSON keys.
-standalone_json = module.HMBAgentLibrary()
+standalone_json = standalone_agent()
 standalone_json.output_override = '{"system":"user-requested standalone JSON"}'
 standalone_json.set_parameter_value("prompt", "ordinary standalone prompt")
 list(standalone_json.process())
@@ -398,7 +382,7 @@ for direct_payload in (
     '{"schema":"hmb-image-asset-library-binding","ordered_images":[{"image_name":"Idea"}]}',
     '{"schema":"hmb-video-picker-output","videos":[{"video_slot":2,"path":"motion.mp4"}]}',
 ):
-    direct = module.HMBAgentLibrary()
+    direct = standalone_agent()
     direct.set_parameter_value("prompt", direct_payload)
     list(direct.process())
     assert direct.native_calls == 1

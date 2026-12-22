@@ -57,7 +57,8 @@ for(const kind of Object.keys(mounts).filter(kind=>kind!=='agent')){
 window.step=(kind, n)=>{
   const root=document.getElementById(kind);
   const select=root.querySelector(kind==='agent'?'.agent-shot-select':kind==='seedance'?'.hmb-seedance-shot__select':'[data-shot-selector]');
-  const option=Array.from(select.options).find(item=>item.value.endsWith(ids[n-1]));
+  const option=Array.from(select.options).find(item=>kind==='lut'
+    ? item.textContent===(n?'Binding':'Only') : item.value.endsWith(ids[n-1]));
   if(!option)throw Error(kind+' missing Shot '+n);
   select.value=option.value; select.dispatchEvent(new Event('change',{bubbles:true}));
 };
@@ -77,7 +78,7 @@ window.rejectLast=(kind)=>window.rejections[kind].at(-1)(new Error('mock Shot sa
 window.localView=(kind)=>{
   const root=document.getElementById(kind);
   if(kind==='lut')root.querySelector('[data-view="graded"]').click();
-  if(kind==='finish')root.querySelector('[data-language-toggle]').click();
+  if(kind==='finish')root.querySelector('[data-enable="beauty"]').click();
 };
 window.visible=(kind)=>{
   const root=document.getElementById(kind);
@@ -85,7 +86,7 @@ window.visible=(kind)=>{
   const view=root.querySelector(kind==='agent'?'.hmb-agent-dashboard':kind==='seedance'?'.hmb-seedance-shot':kind==='finish'?'.hmb-finish-look':'.hmb-color-lut');
   return {selected:selector?.value||'',number:view?.getAttribute('data-shot-number')||'',published:window.published[kind].length,
     localView:kind==='lut'?root.querySelector('[data-view="graded"]')?.getAttribute('aria-pressed'):
-      kind==='finish'?view?.getAttribute('data-language'):''};
+      kind==='finish'?String(root.querySelector('[data-enable="beauty"]')?.checked):''};
 };
 // Agent's selected native editor is projected by distinct SDK row parameters.
 // A delayed main-header echo must never be used as a row/body state source.
@@ -116,7 +117,7 @@ window.agentClick=n=>agentRows[n-1].querySelector('[data-agent-shot]').click();
 window.agentAck=(index=window.agentRequests.length-1)=>{
   const request=window.agentRequests[index];const number=request.command.shot.number;
   if(request.command.action.kind!=='select')throw Error('Unexpected non-selection Agent action.');
-  agentExpanded=agentSelected===number?!agentExpanded:true;agentSelected=number;
+  agentExpanded=request.command.action.expanded;agentSelected=number;
   agentAcks[number]=request.command.action.request_id;
   // SDK value events can arrive before the transport Promise settles. Keep
   // that Promise pending so late rejection ownership is actually exercised.
@@ -166,6 +167,39 @@ try {
       const snapshots=[];
       const record=(label)=>snapshots.push({label,...window.visible(kind)});
       record('start');
+      if(kind==='lut'){
+        // LUT mode changes are local. Only the host can switch the bound shot.
+        const revision=()=>window.published.lut.at(-1)?.revision||0;
+        const onlyEcho=(generation)=>window.catalogEcho(kind,0,generation,5);
+        for(const n of [5,4,3,2,1]){
+          window.echo(kind,n,revision());record('host-'+n);
+          window.step(kind,0);record('only-'+n);
+          window.echo(kind,n,revision());record('stale-bound-'+n);
+          window.step(kind,n);record('select-'+n);
+          onlyEcho(1);record('stale-'+n);
+          window.ack(kind);
+        }
+        record('ack');
+        window.echo(kind,2,revision());record('external');
+        window.catalogEcho(kind,2,2,5);record('catalog-advanced');
+        window.catalogEcho(kind,5,2,5);
+        window.step(kind,0);window.ack(kind);
+        window.setSynchronousEcho(kind,0,2,5);
+        window.step(kind,5);record('select-again-5');
+        window.localView(kind);record('local-view');
+        window.catalogEcho(kind,0,1,4,true);record('older-catalog-echo');
+        window.catalogEcho(kind,2,3,4);record('deleted-target');
+        window.rejectLast(kind);
+        await new Promise(resolve=>setTimeout(resolve,0));record('late-rejection');
+        window.catalogEcho(kind,4,3,4);
+        window.step(kind,0);window.ack(kind);
+        window.step(kind,4);record('select-fail-4');
+        window.catalogEcho(kind,0,3,4);record('stale-fail-4');
+        window.rejectLast(kind);
+        await new Promise(resolve=>setTimeout(resolve,0));record('failed-4');
+        window.catalogEcho(kind,2,3,4);record('post-fail-echo');
+        return snapshots;
+      }
       for(const n of [5,4,3,2,1]){
         window.step(kind,n);record('select-'+n);
         // An asynchronous retained-mode echo of the previously selected Shot
@@ -189,11 +223,6 @@ try {
       window.rejectLast(kind);
       await new Promise((resolve)=>setTimeout(resolve,0));
       record('failed-4');
-      if(kind==='lut'){
-        // LUT has always reported a transport error locally rather than
-        // rolling back immediately; a subsequent host echo restores Shot 2.
-        window.catalogEcho(kind,2,3,4);record('post-fail-echo');
-      }
       return snapshots;
     },kind);
   }
@@ -218,9 +247,9 @@ try {
     }
     const originalId=window.agentCommands[0].shot.shot_uuid;
     if(!originalId||new Set(window.agentCommands.map(command=>command.action.request_id)).size!==5)throw Error('Agent request identity was reused.');
-    let expected=window.agentCommands.length+1;window.agentClick(1);await dispatched(expected);window.agentAck();record('collapsed');
-    window.agentEcho(1,1,5,false,true);record('collapse-stale-expanded');
-    expected=window.agentCommands.length+1;window.agentClick(4);await dispatched(expected);window.agentAck();record('reopened-4');
+    window.agentClick(1);record('active-click');
+    window.agentEcho(1,1,5,false,false);record('stale-collapse');
+    let expected=window.agentCommands.length+1;window.agentClick(4);await dispatched(expected);window.agentAck();record('reopened-4');
     window.agentRename(4,'Authoritative renamed asset');
     window.agentEcho(1,1,4,true);record('older-catalog');
     const renamed=document.querySelector('#agent [data-agent-sdk-row="4"] b').textContent;
@@ -245,6 +274,16 @@ try {
   assert.deepEqual(errors,[],`Browser errors: ${errors.join('; ')}`);
   const violations=[];
   for(const [kind,snapshots] of Object.entries(results)){
+    if(kind==='lut'){
+      for(const n of [5,4,3,2,1]){
+        for (const stage of ['host','select','stale','only','stale-bound']) {
+          const row=snapshots.find(item=>item.label===stage+'-'+n);
+          const only=stage==='only'||stage==='stale-bound';
+          assert.equal(row.number,only?'0':String(n),row.label);
+          assert.equal(row.selected,only?'__hmb_only__':'__hmb_binding__',row.label);
+        }
+      }
+    }
     for(const snapshot of snapshots.filter((item)=>/^(select|stale)-[1-5]$/.test(item.label))){
       const expected=Number(snapshot.label.split('-')[1]);
       if(snapshot.number!==String(expected)) violations.push(`${kind}: ${snapshot.label} showed Shot ${snapshot.number}, expected ${expected}`);
@@ -254,10 +293,10 @@ try {
     if(snapshots.find((item)=>item.label==='catalog-advanced')?.number!=='2') violations.push(`${kind}: catalog refresh lost Shot 2`);
     if(snapshots.find((item)=>item.label==='select-again-5')?.number!=='5') violations.push(`${kind}: new Shot 5 selection was delayed`);
     if(kind==='lut' && snapshots.find((item)=>item.label==='local-view')?.localView!=='true') violations.push('lut: graded tab did not select immediately');
-    if(kind==='finish' && snapshots.find((item)=>item.label==='local-view')?.localView!=='en') violations.push('finish: language view did not select immediately');
+    if(kind==='finish' && snapshots.find((item)=>item.label==='local-view')?.localView!=='true') violations.push('finish: beauty did not enable immediately');
     if(snapshots.find((item)=>item.label==='older-catalog-echo')?.number!=='5') violations.push(`${kind}: older catalog flashed another Shot`);
     if(kind==='lut' && snapshots.find((item)=>item.label==='older-catalog-echo')?.localView!=='true') violations.push('lut: stale Shot echo reset the graded tab');
-    if(kind==='finish' && snapshots.find((item)=>item.label==='older-catalog-echo')?.localView!=='en') violations.push('finish: stale Shot echo reset the language view');
+    if(kind==='finish' && snapshots.find((item)=>item.label==='older-catalog-echo')?.localView!=='true') violations.push('finish: stale Shot echo reset beauty');
     if(snapshots.find((item)=>item.label==='deleted-target')?.number!=='2') violations.push(`${kind}: deleted target was not released to authoritative Shot 2`);
     if(snapshots.find((item)=>item.label==='late-rejection')?.number!=='2') violations.push(`${kind}: superseded rejection rolled back a deleted Shot`);
     if(snapshots.find((item)=>item.label==='select-fail-4')?.number!=='4') violations.push(`${kind}: Shot 4 selection was delayed`);
@@ -280,8 +319,9 @@ try {
     }
     previous=n;
   }
-  for(const label of ['collapsed','collapse-stale-expanded']){
-    assert.deepEqual(agentSnapshot(label).selected,[1]);assert.deepEqual(agentSnapshot(label).expanded,[]);assert.equal(agentSnapshot(label).anchorHidden,true);
+  for(const label of ['active-click','stale-collapse']){
+    assert.deepEqual(agentSnapshot(label).selected,[1]);assert.deepEqual(agentSnapshot(label).expanded,[1]);assert.equal(agentSnapshot(label).anchorHidden,false);
+    assert.equal(agentSnapshot(label).commands,5);
   }
   assert.deepEqual(agentSnapshot('reopened-4').expanded,[4]);assert.deepEqual(agentSnapshot('older-catalog').selected,[4]);
   assert.equal(agentResults.renamed,'Authoritative renamed asset');
@@ -294,7 +334,7 @@ try {
   assert.equal(agentResults.failed.shot.number,3);assert.match(agentResults.failed.action.request_id,/^[0-9a-f]{32}$/);
   assert.equal(agentResults.sameRoots,true,'Stale main-header echoes must not remount any SDK row');
   assert.equal(agentResults.afterCleanup,0);assert.equal(agentResults.rowsAfterCleanup,0);
-  console.log("Other widget stale Shot echo: PASS (Agent SDK rows/collapse/ACK/deletion/cleanup, Seedance, Finish Look, Color LUT; 5→1, stale echoes, external update)");
+  console.log("Other widget stale Shot echo: PASS (Agent SDK rows/active-page/ACK/deletion/cleanup, Seedance, Finish Look, Color LUT; 5→1, stale echoes, external update)");
 } finally {
   await browser?.close();
   await new Promise((resolve)=>server.close(resolve));

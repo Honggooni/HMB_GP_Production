@@ -7,7 +7,121 @@ const main=fs.readFileSync(path.join(productRoot,'widgets/HMBImageAssetLibraryWi
 const baseline=process.argv.includes('--baseline'),browser=await nativeTestPlaywright().chromium.launch({headless:true,executablePath:nativeTestBrowserPath()});
 const proof={status:'RUNNING',scope:'Isolated real widgets; native void callback and optimistic/canonical event fixture. Virtual time is not measured production latency.',baseline,cases:{},external_requests:0,actual_Desktop:false,SDK_requests:0,paid_requests:0};
 const structuredCases=['state_changed_recovers','state_changed_persists','view_too_large','foreign_runtime_then_good','direct_sdk_reply'];
+async function checkAutomaticEchoes() {
+ const page=await browser.newPage(),errors=[];
+ page.on('pageerror',error=>errors.push(error.message));
+ await page.route('**/*',route=>{proof.external_requests++;return route.abort();});
+ await page.clock.install({time:new Date(0)});
+ await page.clock.pauseAt(new Date(60000));
+ try {
+  await page.evaluate(async source=>{
+   const bridge=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(source))));
+   let seq=0;
+   const uuid=()=>'80000000-0000-4000-8000-'+String(++seq).padStart(12,'0');
+   window.makeProbe=kind=>{
+    const node=document.createElement('article'),host=document.createElement('div');
+    node.className='react-flow__node';node.dataset.id=kind;node.append(host);document.body.append(node);
+    const value={schema:'hmb-image-asset-thumbnail-bridge',version:1,operation:'idle',phase:'idle',request_id:'',
+     runtime_instance_id:uuid(),widget_runtime_lease:uuid(),catalog_page_version:1};
+    const calls=[],started=performance.now();
+    let updates=0;
+    const props=(next=value)=>{
+     const index=++updates;
+     return {value:{...next},onChange:request=>{
+      calls.push({request,index,at:performance.now()-started});
+      if(kind==='reject')return Promise.reject(Error('synthetic refusal'));
+     }};
+    };
+    const handle=bridge.default(host,props());
+    const echo=(overrides={})=>handle.update({...props(),...overrides});
+    const owner=()=>bridge.hmbImageAssetThumbnailPatchBridgeRegistry().get(value.runtime_instance_id)?.forNode(node.dataset.id,node);
+    const answer=(i,error)=>handle.update(props({...calls[i].request,phase:'result',canonical_node_name:node.dataset.id,
+     widget_runtime_lease:value.widget_runtime_lease,authority_error:error,canonical_scope:{schema:'hmb-image-bash-widget-authority-v1',
+      widget_runtime_lease:value.widget_runtime_lease,publisher_instance_uuid:value.runtime_instance_id,channel_uuid:uuid()}}));
+    const close=()=>{handle.cleanup();node.remove();};
+    return {echo,close,owner,answer,node,calls,value,uuid};
+   };
+   const kinds=['steady','manual','locked','node','lease','runtime','catalog','callback','transport','online','disposed','reject','state_changed'];
+   window.cases=Object.fromEntries(kinds.map(kind=>[kind,makeProbe(kind)]));
+   cases.state_changed.answer(0,'state_changed');
+   window.echoTimer=setInterval(()=>cases.steady.echo(),1000);
+  },bridge);
+  await page.clock.runFor(6500);
+  const recovery=await page.evaluate(async()=>{
+   const f=cases;
+   for(const probe of Object.values(f))if(probe!==f.steady)probe.echo();
+   const suppressed=f.manual.calls.length;
+   f.manual.answer(0);
+   f.manual.echo();
+   const stale=!f.manual.owner().authoritySnapshot&&f.manual.calls.length===2;
+   const explicit=f.manual.owner().queryWidgetLease();
+   const immediate=f.manual.calls.length===3;
+   f.manual.answer(1);
+   const late=!f.manual.owner().authoritySnapshot;
+   f.manual.answer(2);
+   const confirmed=await explicit===f.manual.value.widget_runtime_lease;
+   f.locked.echo({disabled:true});f.locked.echo();
+   f.node.node.dataset.id='New owner';f.node.echo();
+   f.lease.value.widget_runtime_lease=f.lease.uuid();f.lease.echo();
+   f.runtime.value.runtime_instance_id=f.runtime.uuid();f.runtime.echo();
+   f.catalog.value.catalog_page_version++;f.catalog.echo();
+   f.callback.echo({onChange:undefined});f.callback.echo();
+   f.disposed.close();
+   const direct=[];
+   window.__hmbReadImageAssetAuthority0130=name=>{direct.push(name);return new Promise(()=>{});};
+   f.transport.echo();
+   delete window.__hmbReadImageAssetAuthority0130;
+   const counts=Object.fromEntries(Object.entries(f).map(([kind,probe])=>[kind,probe.calls.length]));
+   for(const [kind,probe] of Object.entries(f))if(!['steady','disposed'].includes(kind))probe.close();
+   return {suppressed,stale,immediate,late,confirmed,direct,counts};
+  });
+  assert.deepEqual(recovery,{suppressed:2,stale:true,immediate:true,late:true,confirmed:true,direct:['transport'],
+   counts:{steady:2,manual:3,locked:3,node:3,lease:3,runtime:3,catalog:3,callback:3,transport:2,online:2,disposed:2,reject:2,state_changed:3}});
+  await page.clock.runFor(58500);
+  const steady=await page.evaluate(()=>{
+   clearInterval(echoTimer);
+   return cases.steady.calls.map(c=>c.at);
+  });
+  assert.deepEqual(steady,[0,3000],'65s of identical idle echoes must not restart the two automatic reads');
+  await page.clock.runFor(1000);
+  const resumed=await page.evaluate(()=>{
+   const call=cases.steady.calls.at(-1);
+   cases.steady.close();
+   return {at:call.at,latest:call.index,disposed:cases.disposed.calls.length};
+  });
+  assert.deepEqual(resumed,{at:66000,latest:66,disposed:2});
+  await page.evaluate(()=>{
+   window.reads=[];
+   window.__hmbReadImageAssetAuthority0130=name=>{
+    reads.push(name);
+    return name==='refused'?Promise.reject(Error('refused')):new Promise(()=>{});
+   };
+   window.direct=makeProbe('direct');window.refused=makeProbe('refused');window.online=makeProbe('online');
+   window.fallback=makeProbe('fallback');
+  });
+  await page.clock.runFor(6100);
+  const sdk=await page.evaluate(()=>{
+   direct.echo();refused.echo();online.echo();
+   const silent=reads.filter(n=>n==='direct').length,rejected=reads.filter(n=>n==='refused').length;
+   const reader=window.__hmbReadImageAssetAuthority0130;
+   delete window.__hmbReadImageAssetAuthority0130;
+   fallback.echo();
+   const callback=fallback.calls.length;
+   fallback.close();
+   window.__hmbReadImageAssetAuthority0130=reader;
+   window.dispatchEvent(new Event('online'));
+   const reconnected=reads.filter(n=>n==='online').length;
+   delete window.__hmbReadImageAssetAuthority0130;
+   direct.close();refused.close();online.close();
+   return {silent,rejected,callback,reconnected};
+  });
+  assert.deepEqual(sdk,{silent:2,rejected:3,callback:1,reconnected:3});
+  assert.deepEqual(errors,[]);
+  return {steady,recovery,resumed,sdk};
+ } finally {await page.close();}
+}
 try{
+ if(!baseline)proof.automatic=await checkAutomaticEchoes();
  for(const kind of (baseline?['single_selection_drop_first','drop_first','late_first','callback_throw','callback_reject']:['single_selection_drop_first','drop_first','late_first','no_event','scope_changed','disposed','callback_throw','callback_reject','lease_recreated','expired_timer','late_after_deadline',...structuredCases])){
   const context=await browser.newContext({viewport:{width:1450,height:950}}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',r=>{if(r.request().url()==='http://127.0.0.1/authority-timeout')return r.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'});proof.external_requests++;return r.abort()});

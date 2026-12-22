@@ -27,8 +27,7 @@ for (const language of ["ko", "en"]) {
   ]) {
     const failed = { ...state, error: message };
     widget.hmbApplyCgtWorkStartNotice(container, failed);
-    if (language === "ko") assert.match(status.textContent, translated);
-    else assert.equal(status.textContent, message);
+    assert.match(status.textContent, translated);
     const text = status.textContent;
     status.textContent = "";
     widget.hmbShowImageAssetTransportError(container, new Error(message), failed);
@@ -42,7 +41,7 @@ for (const language of ["ko", "en"]) {
   ]) {
     assert.equal(markup.match(/data-thumbnail-failed="true"/g)?.length, 4);
     assert.doesNotMatch(markup, /hmb-image-leaf-loader/);
-    assert.match(markup, language === "ko" ? /연결된 원본 이미지/ : /connected source image/);
+    assert.match(markup, /연결된 원본 이미지/);
   }
   const ready = widget.hmbNormalizeImageAssetState({ ...state, assets: assets.map(asset => ({
     ...asset, media_ref_kind: "path", path: `X:/fixture/${asset.image_name}.png`,

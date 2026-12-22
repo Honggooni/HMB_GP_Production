@@ -89,12 +89,12 @@ class MultishotTests(unittest.TestCase):
         for _ in range(100):node._hmb_layout_shot_editor()
         self.assertEqual(changes,[]);node.reorder_elements.assert_not_called();node.set_parameter_value.assert_not_called()
         node._hmb_shot_editor_expanded=False;node._hmb_layout_shot_editor()
-        self.assertTrue(all(item.ui_options["hide"] for item in body))
-        node._hmb_shot_editor_expanded=True;node._hmb_layout_shot_editor()
+        self.assertEqual(changes,[]);node.reorder_elements.assert_not_called();node.set_parameter_value.assert_not_called()
+        self.assertTrue(node.parameter_values[rows[2].name]["expanded"])
         self.assertEqual([item.ui_options["hide"] for item in body],[False,False,False,True])
         self.assertTrue(all(parameters[item.name] is item for item in body))
 
-    def test_editor_collapse_and_identical_ui_echo_do_not_route_or_compile_prompt(self):
+    def test_legacy_collapse_echo_cannot_hide_relayout_or_compile_prompt(self):
         node,_=manager();parameters={};node.get_parameter_by_name=lambda name:parameters.get(name);node._hmb_shot_editor_expanded=True;node._hmb_shot_context={}
         catalog={"schema":"hmb-shot-routing-catalog","version":1,"publisher_instance_uuid":"publisher","channel_uuid":"channel","generation":1,"metadata_sha256":"a"*64,"shots":copy.deepcopy(node._hmb_shot_catalog_snapshot["shots"])}
         node._hmb_shot_catalog_snapshot=catalog;shot={"channel_uuid":"channel",**catalog["shots"][0]}
@@ -109,20 +109,21 @@ class MultishotTests(unittest.TestCase):
             self.parameter_values[name]=normalized;self.after_value_set(parameter,normalized)
         with patch.object(module._BaseAgent,"set_parameter_value",native_property_set),patch.object(module._BaseAgent,"after_value_set",lambda *args:None):
             node.set_parameter_value(module._AGENT_WIDGET_PARAMETER,collapsed)
-        self.assertFalse(node._hmb_shot_editor_expanded);node._refresh_agent_shot_route.assert_not_called();node._refresh_routed_prompt_preview.assert_not_called()
-        node._hmb_layout_shot_editor.assert_called_once();node._hmb_layout_shot_editor.reset_mock()
+        self.assertTrue(node._hmb_shot_editor_expanded);node._refresh_agent_shot_route.assert_not_called();node._refresh_routed_prompt_preview.assert_not_called()
+        self.assertTrue(node.parameter_values[module._AGENT_WIDGET_PARAMETER]["shot_editor_expanded"])
+        node._hmb_layout_shot_editor.assert_not_called()
         node._hmb_persist_shot_store.reset_mock();node._hmb_switch_native_slot.reset_mock()
         with patch.object(module._BaseAgent,"set_parameter_value",native_property_set),patch.object(module._BaseAgent,"after_value_set",lambda *args:None):
             for _ in range(100):node.set_parameter_value(module._AGENT_WIDGET_PARAMETER,copy.deepcopy(collapsed))
         node._hmb_layout_shot_editor.assert_not_called();node._hmb_persist_shot_store.assert_not_called();node._hmb_switch_native_slot.assert_not_called()
 
-    def test_row_replayed_select_nonce_cannot_toggle_twice(self):
+    def test_row_replayed_select_nonce_cannot_close_active_shot(self):
         node,_=manager();node._hmb_shot_editor_expanded=True;node._hmb_layout_shot_editor=Mock()
         node._native_parameter_value=lambda name,default=None:{"shot":{"channel_uuid":"channel","shot_uuid":"shot-2"}}
         node.set_parameter_value=Mock();parameter=SimpleNamespace(name=module._AGENT_SHOT_ROW_PREFIX+"2")
         row={"shot":{"channel_uuid":"channel","shot_uuid":"shot-2"},"action":{"kind":"select","request_id":"f"*32}}
         node._hmb_handle_row_action(parameter,row);node._hmb_handle_row_action(parameter,copy.deepcopy(row))
-        node.set_parameter_value.assert_called_once();self.assertFalse(node.set_parameter_value.call_args.args[1]["shot_editor_expanded"])
+        node.set_parameter_value.assert_called_once();self.assertTrue(node.set_parameter_value.call_args.args[1]["shot_editor_expanded"])
         self.assertEqual(node._hmb_row_action_ack["channel\x1fshot-2"],"f"*32)
 
     def test_row_explicit_expand_uses_exact_catalog_and_never_ingests_stale_native_values(self):

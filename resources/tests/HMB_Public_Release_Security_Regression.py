@@ -69,6 +69,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "HMBVideoPickerLibrary.py",
     "_hmb_agent_media.py",
     "_hmb_analysis_delivery.py",
+    "_hmb_file_dialog.py",
     "_hmb_reference_analysis.py",
     "_hmb_analysis_broker.py",
     "_hmb_sound.py",
@@ -106,6 +107,7 @@ EXPECTED_RUNTIME_INSTALL_FILES = (
     "_review_reference_thumbnail.py",
     "_hmb_web_rerender.py",
     "_hmb_shot_routing.py",
+    "_hmb_generator_rows.py",
     "_hmb_shot_basket.py",
     "_hmb_flow_map.py",
     "_hmb_flow_window.py",
@@ -171,6 +173,8 @@ EXPECTED_DISTRIBUTION_ONLY_FILES = (
     "resources/editor/hmb-shot-basket.js",
     "resources/editor/hmb-rodong-mart-launcher.webp",
     "resources/editor/hmb-rodong-mart-launcher-extra.webp",
+    "resources/editor/hmb-rodong-mart-miners.webp",
+    "resources/editor/hmb-rodong-mart-dinoster.webp",
     "resources/editor/hmb-rodong-mart-header.webp",
     "resources/editor/native-editor-patch.json",
     "tools/hmb_editor_0130_header.py",
@@ -651,7 +655,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         # All reviewed history pairs and the previously shipped suffix schemas
         # must bind the corresponding exact patcher constants.
         history = native_descriptor["previous_candidates"]
-        assert len(history) == 13
+        assert len(history) == 16
         for start in range(len(history) - 1):
             previous_schema = dict(native_descriptor, previous_candidates=history[start:])
             descriptor_file.write_text(json.dumps(previous_schema), encoding="utf-8")
@@ -659,7 +663,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         descriptor_file.write_text(json.dumps(native_descriptor), encoding="utf-8")
         patcher_file = native_root / native_descriptor["patcher_path"]
         original_patcher = patcher_file.read_bytes()
-        for profile, entry in zip(("PRE_BASKET", "FLOW_WINDOW", "FLOW_ENTRY"), history[:3], strict=True):
+        for profile, entry in zip(("PRE_ARTWORK_FILTER", "PRE_BASKET_FOCUS", "PRE_HANDOFF", "PRE_BASKET", "FLOW_WINDOW", "FLOW_ENTRY"),
+                                  history[:6], strict=True):
             for field, key in (("CANDIDATE", "bundle_sha256"), ("HELPER", "helper_sha256")):
                 old_constant = f'SUPPORTED_{profile}_{field}_SHA256 = "{entry[key]}"'
                 changed_patcher = original_patcher.replace(old_constant.encode(),
@@ -726,6 +731,17 @@ with tempfile.TemporaryDirectory(prefix="hmb-native-release-boundary-") as nativ
         else:
             raise AssertionError("Native editor accepted a changed Shot Basket UI.")
         basket_ui.write_bytes(original_basket_ui)
+        for sheet in ("launcher", "launcher-extra", "miners", "dinoster", "header"):
+            artwork = basket_ui.with_name(f"hmb-rodong-mart-{sheet}.webp")
+            original_artwork = artwork.read_bytes()
+            artwork.write_bytes(original_artwork + b"changed")
+            try:
+                builder.validate_native_editor_patch_sources()
+            except RuntimeError as exc:
+                assert "launcher artwork" in str(exc)
+            else:
+                raise AssertionError(f"Native editor accepted a changed Rodong Mart {sheet} sheet.")
+            artwork.write_bytes(original_artwork)
         legacy_previous = {
             "bundle_sha256": "7bad6f6517c781c54e6d2e0cf170f0b2ed3bdef28b3cca57be79cce54bdd11bf",
             "helper_sha256": "39e5901cc8aa37d1d11850a255bcc209ab4724afe488817fc3f684a72ab01b63",
@@ -1268,13 +1284,9 @@ with zipfile.ZipFile(io.BytesIO(first_archive), "r") as archive:
         assert not any(secret in content for secret in configured_secret_values)
         assert not any(marker in content for marker in FORBIDDEN_PACKAGE_POLICY_MARKERS)
         assert not any(marker in content for marker in RETIRED_USAGE_MARKERS)
-        provider_content = content
         if relative == "_hmb_seedance_stock_request.py":
-            # Permit only the installed Stock builder on the prepared URL adapter.
-            # The SDK's direct authentication, submit and refresh paths stay forbidden.
-            provider_content = content.replace(b"await PreparedStockSeedance(values)._build_payload()", b"")
-            assert not any(name in content for name in (b"_submit_generation", b"_process_generation", b"httpx", b"urllib.request"))
-        assert not any(marker in provider_content for marker in RETIRED_DIRECT_PROVIDER_MARKERS), relative
+            assert not any(name in content for name in (b"griptape_nodes_library", b"_submit_generation", b"_process_generation", b"httpx", b"urllib.request"))
+        assert not any(marker in content for marker in RETIRED_DIRECT_PROVIDER_MARKERS), relative
 
 # The exact signed runtime DAT is allowed, while all other DAT and policy
 # documents remain forbidden. Inspect nested ZIPs because installers may wrap

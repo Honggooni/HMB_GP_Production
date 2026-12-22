@@ -117,10 +117,11 @@ class NativeEditorInstall(unittest.TestCase):
         fixtures = self.m.HELPER.parent
         (fixtures / "hmb-shot-basket.js").write_text(
             'const fixtureArtwork=["__HMB_RODONG_MART_ARTWORK__",'
-            '"__HMB_RODONG_MART_EXTRA_ARTWORK__","__HMB_RODONG_MART_HEADER_ARTWORK__"];',
+            '"__HMB_RODONG_MART_EXTRA_ARTWORK__","__HMB_RODONG_MART_MINERS_ARTWORK__",'
+            '"__HMB_RODONG_MART_DINOSTER_ARTWORK__","__HMB_RODONG_MART_HEADER_ARTWORK__"];',
             encoding="utf-8",
         )
-        for kind in ("launcher", "launcher-extra", "header"):
+        for kind in ("launcher", "launcher-extra", "miners", "dinoster", "header"):
             (fixtures / f"hmb-rodong-mart-{kind}.webp").write_bytes(b"fixture artwork")
         # Selection and context menus contain distinct calls with identical syntax.
         transformations = (*actions, actions[-1], *connection_anchors)
@@ -131,6 +132,8 @@ class NativeEditorInstall(unittest.TestCase):
         # Keep the expected legacy anchor migration independent for the transaction tests.
         clean = b"unchanged editor prefix\n" + new_helper + upgraded
         self.candidate = self.m._install_flow_entry(clean.decode("utf-8")).encode("utf-8")
+        self.assertNotIn(b"__HMB_RODONG_MART_", self.candidate)
+        self.assertEqual(self.candidate.count(b"data:image/webp;base64,"), 5)
         self.m.HELPER.write_bytes(new_helper)
         self.m.SUPPORTED_PREVIOUS_CANDIDATE_SHA256 = self.m.sha256(previous)
         self.m.SUPPORTED_PREVIOUS_HELPER_SHA256 = self.m.sha256(old_helper)

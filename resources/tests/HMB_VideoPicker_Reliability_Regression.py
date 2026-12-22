@@ -790,8 +790,10 @@ assert "commitAndRemount" not in widget_source
 assert "HMBVideoPickerLibraryWidget(container, {" not in widget_source
 assert "emit(props, state);\n          remount();" not in prompt_widget_source
 assert "emit(props, state, container);\n        remount();" not in prompt_widget_source
-assert 'state.ui.language = uiLanguage(state) === "ko" ? "en" : "ko";' in prompt_widget_source
-assert prompt_widget_source.count("remount();") == 1  # Initial mount only.
+assert 'data-language-toggle' not in prompt_widget_source
+assert 'id="language-toggle"' not in widget_source
+assert "remount();" not in prompt_widget_source
+assert prompt_widget_source.count("remount(null, true, false, { capturedUiFor: state });") == 1
 assert prompt_widget_source.count("remount(null, !hadUncommittedText, publisherChanged);") == 1
 assert "hmbCommitLocalPromptStructure(container, props, state, remount)" in prompt_widget_source
 assert "if (!disabledChanged && hmbPromptCanonicalStatesEqual(normalizedCurrentState, normalizedNextState)) {" in prompt_widget_source
@@ -1288,7 +1290,7 @@ assert stale_node._picker_state()["backend_ack_action_id"] != "stale-command-1"
 
 # A valid command is applied, and replaying the same action ID is idempotent.
 language_node = install_engine_hooks(picker.HMBVideoPickerLibrary(name="reliability_language"))
-send_command(language_node, "set_language", "language-command-1", {"language": "ko"})
+send_command(language_node, "set_language", "language-command-1", {"language": "en"})
 wait_for(
     lambda: language_node._picker_state().get("backend_ack_action_id") == "language-command-1",
     message="language command was not acknowledged",

@@ -303,6 +303,79 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
                 runner.run_selected()
             start.assert_not_called()
 
+    def test_local_mcp_key_lifetime_and_existing_config(self):
+        import hmb_library_registration as registration
+
+        tools = vars(registration)
+        env = {"APPDATA": str(self.directory)}
+        clean = env.copy()
+        first = launcher._desktop_mcp_token(env, tools)
+        self.assertGreaterEqual(len(first), 32)
+        self.assertEqual(first, env[launcher._MCP_TOKEN])
+        self.assertNotEqual(first, launcher._desktop_mcp_token(clean.copy(), tools))
+        self.assertEqual("preset", launcher._desktop_mcp_token({**clean, launcher._MCP_TOKEN: "preset"}, tools))
+        self.assertIsNone(launcher._desktop_mcp_token({**clean, "GTN_MCP_SERVER_HOST": "0.0.0.0"}, tools))
+        self.assertIsNone(launcher._desktop_mcp_token({**clean, launcher._MCP_TOKEN: "a\nb"}, tools))
+        path = registration.desktop_config_path(clean)
+        self.assertFalse(path.exists())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        (path.parent / ".env").write_text("GTN_ENGINE_ACCESS_TOKEN=fixture", encoding="utf-8")
+        if importlib.util.find_spec("dotenv"):
+            self.assertEqual("fixture", launcher._desktop_mcp_token(clean, tools))
+            path.write_text(json.dumps({"workspace_directory": str(self.library)}), encoding="utf-8")
+            (self.library / ".env").write_text("GTN_ENGINE_ACCESS_TOKEN=workspace", encoding="utf-8")
+            self.assertEqual("workspace", launcher._desktop_mcp_token(clean, tools))
+        else:
+            self.assertIsNone(launcher._desktop_mcp_token(clean, tools))
+        self.assertNotIn(launcher._MCP_TOKEN, clean)
+
+    def test_local_mcp_requires_the_owned_listener_before_auth(self):
+        log, started, lines = self.session_fixture()
+        log.write_text("".join(lines), encoding="utf-8")
+        manifest = self.library / "griptape-nodes-library.json"
+        with (mock.patch.object(launcher.socket, "create_connection"),
+              mock.patch.object(launcher, "_is_desktop_listener", return_value=False) as owner,
+              mock.patch.object(launcher, "_query_running_hmb_library",
+                                return_value=(manifest, {"FixtureHMBNode"})) as query,
+              mock.patch("builtins.print") as notice):
+            def verify():
+                launcher.verify_running_hmb_library(self.library, os.environ, started_at=started,
+                                                    desktop=mock.Mock(), current=self.current, token="local-test")
+            verify()
+            query.assert_not_called()
+            self.assertIn("Node list not verified", notice.call_args.args[0])
+            owner.return_value = True
+            verify()
+            query.assert_called_once()
+            self.assertEqual("local-test", query.call_args.kwargs["token"])
+            self.assertNotIn("local-test", str(notice.call_args_list))
+
+    def test_local_mcp_includes_bearer_on_every_call(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {"mcp-session-id": "local-session"}
+        values = [
+            {"libraries": [launcher.PRODUCT]},
+            {"library_json_path": str(self.library / "griptape-nodes-library.json")},
+            {"node_types": ["FixtureHMBNode"]},
+        ]
+        response.read.side_effect = [b'{"result":{}}'] + [
+            encoded_json({"result": {"content": [{"text": json.dumps({"ok": True, **item})}]}})
+            for item in values
+        ]
+        with mock.patch.object(launcher, "build_opener") as opener:
+            opener.return_value.open.return_value = response
+            _, nodes = launcher._query_running_hmb_library(8125, 1, token="fixture")
+            self.assertEqual(nodes, {"FixtureHMBNode"})
+            self.assertIsInstance(opener.call_args.args[1], launcher._NoRedirect)
+            calls = opener.return_value.open.call_args_list
+            self.assertEqual(len(calls), 5)
+            for call in calls:
+                request = call.args[0]
+                self.assertEqual(request.full_url, "http://127.0.0.1:8125/mcp/")
+                self.assertEqual(request.get_header("Authorization"), "Bearer fixture")
+                self.assertNotIn(b"fixture", request.data)
+
     def test_runtime_registration_requires_the_approved_source_and_all_node_types(self):
         self.install_fixture("1.0.38")
         manifest = self.library / "griptape-nodes-library.json"
@@ -338,6 +411,119 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         started = (stamp - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=9)))
         prefix = stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z") + " | stdout | "
         return log, started, [prefix + line + "\n" for line in lines]
+
+    def test_desktop_034_early_divider_requires_exact_adjacent_records(self):
+        log, started, lines = self.session_fixture()
+        manifest = self.library / "griptape-nodes-library.json"
+        prefix = lines[0].split("│", 1)[0]
+
+        def cell(value):
+            return f"{prefix}│ │ {value:<34} │                                    │ │\n"
+
+        folder = cell(str(self.library) + os.sep)
+        divider, banner = lines[-2:]
+        filename = cell(manifest.name)
+        other = cell("! - Griptape Nodes Library v0.94.0")
+        records = "".join([*lines[:2], folder, divider, filename, other, divider, banner])
+        log.write_text(records, encoding="utf-8")
+        self.assertTrue(launcher._session_registration_ready(log, manifest, "1.0.88", started))
+        for label, invalid in {
+            "directory": records.replace(folder, cell(str(self.library) + "-other" + os.sep)),
+            "version": records.replace("v1.0.88", "v1.0.87"),
+            "failed": records.replace("(GOOD)", "(FLAWED)"),
+            "interleaved": records.replace(filename, other + filename),
+            "other time": records.replace(filename, filename.replace(prefix, started.isoformat() + " | stdout | ")),
+            "other stream": records.replace(filename, filename.replace("stdout", "stderr")),
+            "nonempty right": records.replace(filename, filename.replace("│                                    │", "│ Invalid │")),
+            "wrong file": records.replace(filename, cell("other-library.json")),
+            "no file": records.replace(filename, ""),
+            "no next status": records.replace(other, cell("partial")),
+            "same product": records.replace(other, cell("OK - HMB_GP_Production v1.0.88")),
+        }.items():
+            log.write_text(invalid, encoding="utf-8")
+            with self.subTest(label=label), self.assertRaises(launcher.LibraryRegistrationError):
+                launcher._session_registration_ready(log, manifest, "1.0.88", started)
+        log.write_text(records.replace(banner, ""), encoding="utf-8")
+        self.assertFalse(launcher._session_registration_ready(log, manifest, "1.0.88", started))
+
+    def test_desktop_034_swapped_path_tail_must_still_match_the_exact_manifest(self):
+        log, started, lines = self.session_fixture()
+        manifest = self.library / "griptape-nodes-library.json"
+        prefix = lines[0].split("│", 1)[0]
+
+        def cell(value):
+            return f"{prefix}│ │ {value:<34} │                                    │ │\n"
+
+        head = cell(str(self.library.parent) + os.sep)
+        folder = cell(self.library.name + os.sep)
+        filename = cell(manifest.name)
+        divider, banner = lines[-2:]
+        records = "".join([*lines[:2], head, filename, folder, divider, banner])
+        log.write_text(records, encoding="utf-8")
+        self.assertTrue(launcher._session_registration_ready(log, manifest, "1.0.88", started))
+        for label, invalid in {
+            "wrong root": records.replace(head, cell(str(self.directory / "elsewhere") + os.sep)),
+            "wrong folder": records.replace(folder, cell("other" + os.sep)),
+            "other filename": records.replace(filename, cell("other.json")),
+            "different timestamp": records.replace(folder, folder.replace(prefix, started.isoformat() + " | stdout | ")),
+            "intervening log": records.replace(folder, prefix + "unrelated\n" + folder),
+            "another row": records.replace(folder, divider + folder),
+            "other stream": records.replace(folder, folder.replace("stdout", "stderr")),
+            "diagnostic": records.replace(filename, filename.replace("│                                    │", "│ Invalid │")),
+            "failed": records.replace("(GOOD)", "(FLAWED)"),
+            "another version": records.replace("v1.0.88", "v1.0.87"),
+        }.items():
+            log.write_text(invalid, encoding="utf-8")
+            with self.subTest(label=label), self.assertRaises(launcher.LibraryRegistrationError):
+                launcher._session_registration_ready(log, manifest, "1.0.88", started)
+        log.write_text(records.replace(banner, ""), encoding="utf-8")
+        self.assertFalse(launcher._session_registration_ready(log, manifest, "1.0.88", started))
+
+    def test_desktop_034_path_head_before_ok_requires_one_exact_stdout_row(self):
+        log, started, lines = self.session_fixture()
+        prefix = lines[0].split("│", 1)[0]
+        banner = lines[-1]
+        divider = prefix + "│ ├" + "─" * 36 + "┼" + "─" * 36 + "┤ │\n"
+        manifest = Path("C:/Users/qa_hmb/Documents/GriptapeNodes/libraries/HMB_GP_Production/griptape-nodes-library.json")
+
+        def cell(left, right=""):
+            return f"{prefix}│ │ {left:<34} │ {right:<34} │ │\n"
+
+        head, folder, filename = [cell(str(manifest)[i:i + 34]) for i in range(0, len(str(manifest)), 34)]
+        status = cell("OK - HMB_GP_Production v1.0.96", "No problems detected.")
+        good = cell("(GOOD)")
+        records = "".join([divider, head, status, good, folder, filename, divider, banner])
+
+        def ready(text):
+            log.write_text(text, encoding="utf-8")
+            return launcher._session_registration_ready(log, manifest, "1.0.96", started)
+
+        self.assertTrue(ready(records))
+        self.assertFalse(ready(records.replace(banner, "")))
+        for label, invalid in {
+            "other root": records.replace("qa_hmb", "qa_old"),
+            "other directory": records.replace("Nodes", "Cache", 1),
+            "wrong manifest": records.replace(filename, cell("other.json")),
+            "missing separator": records.replace(divider, "", 1),
+            "missing final separator": records.replace(divider + banner, banner),
+            "extra record": records.replace(head, head + prefix + "unrelated\n"),
+            "another library": records.replace(head, head + cell("OK - Other v0.1")),
+            "different row": records.replace(head, head + divider),
+            "diagnostic": records.replace("No problems detected.", "Invalid library"),
+            "nonempty detail": records.replace(folder, folder.replace("│                                    │", "│ Invalid │")),
+            "other stream": records.replace(head, head.replace("stdout", "stderr")),
+            "failed": records.replace("(GOOD)", "(FLAWED)"),
+            "other version": records.replace("v1.0.96", "v1.0.95"),
+            "new session": records.replace(status, prefix + "• Loading Griptape\n" + status),
+            "new session before banner": records.replace(banner, prefix + "• Loading Griptape\n" + banner),
+        }.items():
+            with self.subTest(case=label), self.assertRaises(launcher.LibraryRegistrationError):
+                ready(invalid)
+        for i, line in enumerate(records.splitlines(keepends=True)[:-1]):
+            changed = records.splitlines(keepends=True)
+            changed[i] = line.replace(prefix, started.isoformat() + " | stdout | ")
+            with self.subTest(timestamp_record=i), self.assertRaises(launcher.LibraryRegistrationError):
+                ready("".join(changed))
 
     def test_access_denial_uses_fresh_session_without_retrying_mcp(self):
         log, started, lines = self.session_fixture()

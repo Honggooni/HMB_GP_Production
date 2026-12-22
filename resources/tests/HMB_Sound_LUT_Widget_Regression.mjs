@@ -9,7 +9,8 @@ import { hmbColorLUTState, hmbColorLUTCommand, hmbRenderColorLUTWidget } from ".
 assert.deepEqual(hmbColorLUTState().audio_mix, {enabled:false,original_audio:"preserve",source:"current"});
 assert.deepEqual(hmbColorLUTState({audio_mix:{enabled:"true",original_audio:"invalid"}}).audio_mix, {enabled:false,original_audio:"preserve",source:"current"});
 const value = {schema_version:1, revision:1, source:{path:"C:/synthetic/completed.mov",name:"completed.mov"},
-  sound:{connected:true,revision:"a".repeat(64)}, output:{codec:"prores"}, audio_mix:{enabled:false,original_audio:"preserve",source:"current"}};
+  sound:{connected:true,revision:"a".repeat(64)}, output:{codec:"prores",manual_output_enabled:true,path:"C:/synthetic/mixed.mov"},
+  audio_mix:{enabled:false,original_audio:"preserve",source:"current"}};
 assert.match(hmbRenderColorLUTWidget(value), /data-audio-enable/);
 assert.match(hmbRenderColorLUTWidget(value), /data-export-local/);
 const captured = hmbColorLUTCommand("export", value);
@@ -49,6 +50,8 @@ try {
   });
   await page.goto(origin);
   await page.waitForFunction(()=>window.ready);
+  await page.locator('[data-cut-tab="upload"]').click();
+  await page.locator('[data-cut-scope]').selectOption("source");
   const local=page.locator("[data-export-local]"), mix=page.locator("[data-audio-enable]"), original=page.locator("[data-original-audio]");
   const details=page.locator("[data-audio-details]");
   const statusFits=()=>page.locator(".hmb-color-lut").evaluate(root=>{
@@ -60,7 +63,8 @@ try {
   assert.equal(await statusFits(),true,"Default widget height keeps output and status in view.");
   assert.equal(await original.isDisabled(),true);
   assert.equal(await local.isEnabled(),true,"A local MOV needs no upload-project selection.");
-  assert.equal(await page.locator('[data-action="export"]').isDisabled(),true,"Upload remains gated by its project.");
+  const upload=page.locator('[data-action="export"]');
+  assert.equal(await upload.isDisabled(),true,"Manual output only allows local saving.");
   await mix.check();
   assert.equal(await details.isVisible(),true);
   assert.equal(await statusFits(),true,"Audio settings fit with output and status at the default height.");
@@ -69,9 +73,20 @@ try {
   await local.click();
   assert.equal(await page.evaluate(()=>window.commands.at(-1).action),"export");
   assert.deepEqual(await page.evaluate(()=>window.commands.at(-1).state.audio_mix),{enabled:true,original_audio:"mute",source:"current"});
-  assert.match(await page.locator('[data-action="upload_web"]').textContent(),/원본/);
+  assert.equal(await page.locator('[data-action="upload_web"]').count(),0);
+  await page.locator("[data-manual-output]").uncheck();
+  assert.ok(await local.isDisabled());
+  assert.ok(await upload.isEnabled());
+  await upload.click();
+  const picker=page.locator(".hmb-lut-picker");
+  assert.equal(await picker.locator("[data-project]").count(),1);
+  assert.equal(await picker.locator("[data-upload]").isDisabled(),true,"Sending still requires a destination.");
+  await picker.locator("[data-dismiss]").first().click();
+  assert.equal(await original.inputValue(),"mute","Cancelling destination selection keeps the mix.");
+  assert.equal(await page.evaluate(()=>window.commands.filter(c=>c.action==="export_upload" || c.action==="upload_web").length),0);
   await page.evaluate(()=>{window.state={...window.state,revision:100,audio_mix:{enabled:true,original_audio:'preserve'},sound:{connected:false,revision:''}};window.controller.update(window.props());});
   assert.equal(await local.isDisabled(),true,"Missing sound source must block an enabled mix.");
+  assert.equal(await upload.isDisabled(),true,"The same missing mix source blocks upload.");
   await mix.uncheck();
   assert.equal(await details.isHidden(),true);
   assert.equal(await local.isEnabled(),true,"Disabling Audio Mix restores ordinary local export.");

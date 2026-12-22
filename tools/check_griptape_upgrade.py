@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from hmb_griptape_update_preflight import (
     DELETION_CHECK, DESKTOP_NAME, OUT_ARGUMENT_CHECKS, PYTHON_ROOT, ROOT, TESTS, WORKFLOW_SCOPED_EDITOR_VERSIONS, check_inventory,
@@ -98,6 +99,12 @@ def run_installed_check(command: list[str], folder: Path, env: dict, *, timeout:
 
 def inspect_installed(desktop: Path, standard: Path, report_dir: Path, launcher_home: Path | None = None,
                       desktop_evidence: Path | None = None) -> dict:
+    with TemporaryDirectory(prefix="qa-", dir=report_dir) as scratch:
+        return _inspect_installed(desktop, standard, Path(scratch).resolve(), launcher_home, desktop_evidence)
+
+
+def _inspect_installed(desktop: Path, standard: Path, report_dir: Path, launcher_home: Path | None,
+                       desktop_evidence: Path | None) -> dict:
     report = {"status": "BLOCKED", "desktop_root": str(desktop), "sdk_checks": {}, "editor_bundle_reviewed": False,
               "stock_deletion_safety": False, "desktop_interaction_checked": False, "release_ready": False}
     try:

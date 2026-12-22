@@ -336,9 +336,11 @@ for command_name in (
 chooser_source = inspect.getsource(picker._choose_video_asset_files)
 assert "*.mp4" in chooser_source
 assert "multiple: bool = True" in chooser_source
-assert "'$true' if multiple else '$false'" in chooser_source
+assert "multiple=multiple" in chooser_source
+assert "maximum=maximum" in chooser_source
+assert "from _hmb_file_dialog import choose_paths" in chooser_source
 
-tmp_parent = ROOT / ".tmp"
+tmp_parent = Path(os.environ.get("HMB_RUN_TEMP") or ROOT / ".tmp")
 tmp_parent.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(
     prefix="hmb_video_asset_catalog_",

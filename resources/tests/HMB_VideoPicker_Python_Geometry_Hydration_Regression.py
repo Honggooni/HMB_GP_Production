@@ -5,6 +5,8 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -191,6 +193,22 @@ if picker.DataNode.__module__ == "_hmb_gp_production_common":
     picker._find_mayabatch = lambda: None
     picker._shot_routing.schedule_post_registration_reconcile = lambda _node: False
     picker._shot_routing.schedule_post_hydration_reconcile = lambda _node: False
+
+    # Only the SDK's explicit throwaway marker may suppress executable discovery.
+    # Names and missing support for the SDK marker must preserve normal startup.
+    for registry, expected in (
+        (SimpleNamespace(is_constructing_throwaway_node=lambda: True), 0),
+        (SimpleNamespace(is_constructing_throwaway_node=lambda: False), 1),
+        (SimpleNamespace(), 1),
+    ):
+        with patch.dict(sys.modules, {
+            "griptape_nodes.node_library.library_registry": SimpleNamespace(LibraryRegistry=registry),
+        }), patch.object(picker, "_find_mayabatch", return_value=Path("Maya2027/bin/mayabatch.exe")) as maya, \
+             patch.object(picker, "_find_blender", return_value=Path("Blender 5.0/blender.exe")) as blender:
+            probe = picker.HMBVideoPickerLibrary(name="REFERENCE NODE")
+            assert maya.call_count == blender.call_count == expected
+            boot = probe._picker_state()
+            assert boot["maya_available"] is boot["blender_available"] is bool(expected)
 
     first = picker.HMBVideoPickerLibrary(name="picker_geometry_first")
     second = picker.HMBVideoPickerLibrary(

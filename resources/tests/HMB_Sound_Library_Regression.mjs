@@ -108,8 +108,22 @@ try{
      </div></section>`;
    document.querySelector('#sound-param > div').append(mount);
    const product=await import('/widget.js');
-   window.measurement=product.default(document.querySelector('#measure'),window.props());
+   const measure=document.querySelector('#measure');
+   window.measureReads=0;
+   measure.addEventListener('hmb-sound-read-snapshot',()=>window.measureReads++);
+   window.gap={schema:'hmb-sound-ui-patch',version:1,values:{},removed:[],__hmb_sound_transport:{
+     schema:'hmb-sound-ui-transport',version:1,stream_id:'measure',catalog_key:'catalog',sequence:3,base_sequence:2,mode:'delta'}};
+   window.measurement=product.default(measure,{...window.props(),value:window.gap});
  });
+ assert.deepEqual(await scopedPage.evaluate(()=>{
+   window.measureState={...window.state,__hmb_sound_transport:{...window.gap.__hmb_sound_transport,mode:'full'}};
+   window.measurement.update({...window.props(),value:window.measureState});
+   window.measurement.update({...window.props(),value:{...window.gap,values:{status:'Updated'},
+     __hmb_sound_transport:{...window.gap.__hmb_sound_transport,sequence:4,base_sequence:3}}});
+   const el=document.querySelector('#measure');
+   return [window.measureReads,el.hasAttribute('data-hmb-color-lut-widget'),
+     el.querySelectorAll('audio,button,style,[data-asset]').length,window.nativeEvents];
+ }),[0,false,0,[['ready','widget']]],'The hidden measurement row must not request a snapshot, duplicate the catalog, or publish a header.');
  const allocation=()=>scopedPage.evaluate(()=>Object.fromEntries(
    ['.react-flow__node','#widget .hmb-sound','#spacer','#sibling','#measure'].map(s=>[s,document.querySelector(s).offsetHeight])
  ));
@@ -180,7 +194,93 @@ try{
  });
  await scopedPage.locator('#sound-param').evaluate(el=>el.dataset.parameterName='OTHER_PARAMETER');
  assert.deepEqual(await allocation(),{...expanded,'#widget .hmb-sound':620,'#spacer':112},'Other native parameters retain the stock allocator.');
- await scopedPage.evaluate(()=>window.measurement.cleanup());
+ assert.deepEqual(await scopedPage.evaluate(async()=>{
+   const el=document.querySelector('#measure');
+   el.closest('.absolute').style.visibility='visible';
+   await Promise.resolve();
+   const cards=el.querySelectorAll('[data-asset]').length,waiting=!!el.querySelector('[data-sound-sync-waiting]');
+   window.measurement.cleanup();
+   return [cards,waiting,window.measureReads,el.childElementCount,window.nativeEvents];
+ }),[2,false,0,0,[['ready','widget'],['ready','measure'],['retire','measure']]],'A reused measurement row must mount exactly once with the latest snapshot and delta.');
+ assert.deepEqual(await scopedPage.evaluate(async()=>{
+   const el=document.querySelector('#measure'),{default:mount}=await import('/widget.js');
+   const controller=mount(el,{...window.props(),value:window.gap});
+   controller.update({...window.props(),value:window.measureState});
+   await Promise.resolve();
+   const result=[window.measureReads,!!el.querySelector('[data-sound-sync-waiting]'),el.querySelectorAll('[data-asset]').length];
+   controller.cleanup();
+   return result;
+ }),[0,false,2],'A same-tick full snapshot must cancel initial recovery without locking a restored catalog.');
+ await scopedPage.evaluate(base=>{
+   const sample=base.assets[0];
+   window.state={...base,revision:4,catalog_folder:"",folders:["Dialogue"],assets:[sample,
+     ...Array.from({length:160},(_,i)=>({...sample,source_uid:"clip-"+i,name:"Clip "+i,relative_path:"Dialogue/"+i+".wav"}))]};
+   window.controller.update(window.props());
+ },state);
+ await scopedPage.locator('#widget [data-preview-asset="sound-1"]').click();
+ await scopedPage.waitForFunction(()=>document.querySelector('#widget audio').currentTime>0);
+ const paging=await scopedPage.evaluate(async()=>{
+   const host=document.getElementById("widget"),find=selector=>host.querySelector(selector);
+   const audio=find("audio"),time=audio.currentTime,player=find("[data-preview-asset]"),search=find("[data-search]");
+   const track=find("[data-instance]"),catalog=find(".hs-catalog"),folder=find("[data-folder]");
+   catalog.scrollTop=110;
+   const top=catalog.scrollTop,commands=window.commands.length;
+   const observer=new MutationObserver(()=>{});
+   observer.observe(find(".hmb-sound"),{subtree:true,childList:true});
+   const addedCards=()=>observer.takeRecords().flatMap(record=>[...record.addedNodes])
+     .reduce((n,node)=>n+(node.matches?.("[data-asset]")?1:node.querySelectorAll?.("[data-asset]").length||0),0);
+   const steps=[];
+   for(let step=0;step<2;step++){
+     const existing=[...host.querySelectorAll("[data-asset]")],more=find("[data-more]");
+     const start=performance.now();
+     more.click();
+     steps.push({ms:Number((performance.now()-start).toFixed(2)),added:addedCards(),retired:existing.filter(el=>!el.isConnected).length,
+       total:host.querySelectorAll("[data-asset]").length,button:step===0?more===find("[data-more]"):!find("[data-more]")});
+   }
+   const order=[...host.querySelectorAll("[data-asset]")].every((node,i)=>node.dataset.asset===window.state.assets[i].source_uid);
+   const playback=audio===find("audio")&&!audio.paused&&audio.currentTime>=time&&player===find("[data-preview-asset]")
+     &&player.getAttribute("aria-pressed")==="true"&&top>0&&catalog.scrollTop===top&&catalog.isConnected;
+   const toggle=()=>find("[data-sound-toggle-surface]").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));
+   toggle();
+   window.state={...window.state,revision:5,status:"Compact"};
+   window.controller.update(window.props());
+   toggle();
+   const compactAdds=addedCards();
+   find('[data-action="refresh"]').click();
+   const locked=find("[data-folder]").disabled&&find('[data-add="clip-159"]').disabled;
+   window.state={...window.state,revision:6,ack_command_id:window.commands.at(-1).__hmb_sound_command.id};
+   window.controller.update(window.props());
+   const unlocked=!find("[data-folder]").disabled&&!find('[data-add="clip-159"]').disabled&&find('[data-add="sound-1"]').disabled;
+   audio.pause();
+   audio.play=()=>Promise.reject(new Error("Synthetic preview failure"));
+   find("[data-preview-asset]").click();
+   await Promise.resolve();
+   delete audio.play;
+   const notice=find(".hs-status").textContent.includes("미리듣기"),noticeAdds=addedCards();
+   find("[data-preview-asset]").click();
+   const recovered=!find(".hs-status").textContent.includes("미리듣기");
+   observer.disconnect();
+   // A filter may hide the playing asset. Re-attach feedback when More
+   // makes its card visible again, without loading a second audio source.
+   const last='[data-preview-asset="clip-159"]';
+   find(last).click();
+   await audio.play();
+   const started=audio.currentTime;
+   const filter=find("[data-search]");
+   filter.value="Clip";
+   filter.dispatchEvent(new InputEvent("input",{bubbles:true}));
+   const hidden=!find(last);
+   find("[data-more]").click();
+   const restored=hidden&&find(last)?.getAttribute("aria-pressed")==="true"&&audio.currentTime>=started&&!audio.paused;
+   return {steps,order,playback,compactAdds,locked,unlocked,notice,noticeAdds,recovered,restored,
+     retained:search===find("[data-search]")&&track===find("[data-instance]")&&folder===find("[data-folder]"),
+     commands:window.commands.slice(commands).map(v=>v.__hmb_sound_command.action)};
+ });
+ console.log("Sound paging 80 + 80 + 1, compact status and preview error",paging);
+ assert.deepEqual({...paging,steps:paging.steps.map(({ms,...step})=>step)},{
+   steps:[{added:80,retired:0,total:160,button:true},{added:1,retired:0,total:161,button:true}],
+   order:true,playback:true,compactAdds:0,locked:true,unlocked:true,notice:true,noticeAdds:0,recovered:true,restored:true,retained:true,commands:["refresh"]
+ });
  await scopedPage.close();
  await page.evaluate(()=>{window.state={...window.state,folders:['새 폴더/빈 폴더','Music']};window.controller.update(window.props());});
  assert.equal(await page.locator('[data-folder="새 폴더/빈 폴더"] span').innerText(),'빈 폴더');
@@ -448,7 +548,7 @@ try{
  assert.equal(await page.locator('[data-instance="bound-1"]').count(),1);
  assert.equal(await page.locator('[data-instance="bound-shot3"]').count(),1);
  await publish({language:'en',shot:{},shot_catalog:{channel_uuid:channel,shots:[shots[1]]},tracks:inputs});
- assert.equal(await concat.innerText(),'Concatenate');
+ assert.equal(await concat.innerText(),'이어붙이기','Legacy English saves keep Korean controls');
  assert.equal(await concat.isEnabled(),true);
  await concat.click();
  const solo=await page.evaluate(()=>window.commands.at(-1).__hmb_sound_command);
@@ -466,7 +566,7 @@ try{
    return {hostWidth:host.width,hostHeight:host.height,rootHeight:root.height,shotTop:shotArea.top,shotBottom:shotArea.bottom,shotScrollHeight:stack.scrollHeight,footerTop:footer.top,headers:headers.map(r=>[r.top,r.bottom]),allFiveShotHeadersVisible:headers.length===5&&headers.every(r=>r.top>=shotArea.top&&r.bottom<=shotArea.bottom),footerVisible:footer.bottom<=host.bottom+.5&&footer.top>=host.top,rootWithinHost:root.bottom<=host.bottom+.5};
  });
  assert.equal(defaultGeometry.hostWidth,1560);assert.equal(defaultGeometry.hostHeight,620);assert.equal(defaultGeometry.allFiveShotHeadersVisible,true,JSON.stringify(defaultGeometry));assert.equal(defaultGeometry.footerVisible,true,JSON.stringify(defaultGeometry));assert.equal(defaultGeometry.rootWithinHost,true,JSON.stringify(defaultGeometry));
- const defaultScreenshot=path.resolve('reports/sound-start-size-20261104/Sound-Library-Default-1560x620.png');fs.mkdirSync(path.dirname(defaultScreenshot),{recursive:true});await page.locator('#widget').screenshot({path:defaultScreenshot});
+ const defaultScreenshot=path.resolve(process.env.HMB_TEST_REPORT_DIR||'reports/sound-start-size-20261104','Sound-Library-Default-1560x620.png');fs.mkdirSync(path.dirname(defaultScreenshot),{recursive:true});await page.locator('#widget').screenshot({path:defaultScreenshot});
  for(const height of [675,500]){
    const custom=await page.evaluate(async height=>{const host=document.getElementById('widget');host.style.height=height+'px';await new Promise(resolve=>requestAnimationFrame(resolve));return {height:host.getBoundingClientRect().height,footer:document.querySelector('.hs-status').getBoundingClientRect().bottom,hostBottom:host.getBoundingClientRect().bottom};},height);
    assert.equal(custom.height,height);assert.ok(custom.footer<=custom.hostBottom+.5,'Custom widget height keeps a visible footer and scrolls its contents.');
@@ -485,6 +585,14 @@ try{
  assert.deepEqual(beforeMode.events,[['ready','widget']]);
  assert.equal(await page.locator('#widget').getAttribute('data-hmb-native-node-type'),'HMBSoundLibrary');
  assert.equal(await page.locator('[data-hmb-sound-widget]').getAttribute('data-hmb-native-header'),'active');
+ assert.equal(await page.evaluate(()=>{
+   const host=document.getElementById('widget'),watch=new MutationObserver(()=>{});
+   watch.observe(host,{attributes:true,childList:true,subtree:true});
+   for(let n=0;n<20;n++)host.dispatchEvent(new CustomEvent('hmb-color-lut-header-state',{detail:{active:true}}));
+   const edits=watch.takeRecords().length;
+   watch.disconnect();
+   return edits;
+ }),0,'Repeated ready notifications must not mutate the active header.');
  await page.locator('[data-search]').fill('Wing');
  assert.equal(await page.evaluate(()=>window.soundModeRefs.search === document.activeElement
    && window.soundModeRefs.search === document.querySelector('[data-search]')),true,
@@ -518,7 +626,7 @@ try{
  assert.deepEqual(await page.evaluate(()=>window.geometryUpdates),['sound-node','sound-node']);
  assert.equal(await page.evaluate(()=>window.commands.length),beforeMode.commands,'Changing presentation never sends an engine command.');
  await page.evaluate(()=>document.getElementById('widget').dispatchEvent(new CustomEvent('hmb-color-lut-header-state',{detail:{active:false}})));
- const screenshot=process.env.HMB_SOUND_LIBRARY_SCREENSHOT||path.resolve('reports/local0860-sound/Sound-Library-A.png');fs.mkdirSync(path.dirname(screenshot),{recursive:true});await page.locator('#widget').screenshot({path:screenshot});
+ const screenshot=process.env.HMB_SOUND_LIBRARY_SCREENSHOT||path.resolve(process.env.HMB_TEST_REPORT_DIR||'reports/local0860-sound','Sound-Library-A.png');fs.mkdirSync(path.dirname(screenshot),{recursive:true});await page.locator('#widget').screenshot({path:screenshot});
  // An older stock host can echo an earlier unordered snapshot after a native full.
  // Its missing read bridge must not lock current cards on a healthy ordered stream.
  await page.locator('[data-search]').fill('');

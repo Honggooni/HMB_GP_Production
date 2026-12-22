@@ -430,6 +430,44 @@ class PreflightGuardTests(unittest.TestCase):
 
 
 class TeamPublicationGuardTests(unittest.TestCase):
+    @staticmethod
+    def _job(name, *steps):
+        return {"name": name, "conclusion": "success",
+                "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+
+    def test_parallel_release_checks_require_both_suites_and_their_own_receipts(self):
+        jobs = [
+            self._job(publisher.WIDGET_JOB, publisher.WIDGET_STEP, publisher.RECEIPT_STEP),
+            self._job(publisher.PYTHON_JOB, *publisher.PYTHON_STEPS, publisher.RECEIPT_STEP),
+            self._job(publisher.WINDOWS_JOB, "Require both Windows regression suites"),
+        ]
+        publisher.require_windows_checks(jobs)
+        for idx, job in enumerate(jobs):
+            with self.subTest(job=job["name"]):
+                with self.assertRaises(ValueError):
+                    publisher.require_windows_checks(jobs[:idx] + jobs[idx + 1:])
+                with self.assertRaises(ValueError):
+                    publisher.require_windows_checks([*jobs, job])
+                for status in ("failure", "skipped", "cancelled"):
+                    partial = deepcopy(jobs)
+                    partial[idx]["conclusion"] = status
+                    with self.assertRaises(ValueError):
+                        publisher.require_windows_checks(partial)
+                for step in range(len(job["steps"])):
+                    partial = deepcopy(jobs)
+                    partial[idx]["steps"][step]["conclusion"] = "skipped"
+                    with self.assertRaises(ValueError):
+                        publisher.require_windows_checks(partial)
+
+    def test_previous_single_job_runs_still_need_both_suites_and_package_checks(self):
+        prior = self._job(publisher.WINDOWS_JOB, publisher.WIDGET_STEP, *publisher.PYTHON_STEPS)
+        publisher.require_windows_checks([prior])
+        with self.assertRaises(ValueError):
+            publisher.require_windows_checks([prior, self._job(publisher.WIDGET_JOB)])
+        prior["steps"].pop(0)
+        with self.assertRaises(ValueError):
+            publisher.require_windows_checks([prior])
+
     def test_team_push_requires_approval_for_the_exact_commit_before_remote_access(self):
         commit = "a" * 40
         approval = Path("approved-desktop-pair.json")

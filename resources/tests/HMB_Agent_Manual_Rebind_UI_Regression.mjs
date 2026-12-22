@@ -10,7 +10,7 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const code=fs.readFileSync(path.join(root,'widgets/HMBAgentLibraryWidget.js'),'utf8');
 const require=createRequire(import.meta.url);let playwright;
 try{playwright=require('playwright');}catch{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
-const out=path.join(root,'reports/critical-agent-isolation-20261020');fs.mkdirSync(out,{recursive:true});
+const out=process.env.HMB_TEST_REPORT_DIR||path.join(root,'reports/critical-agent-isolation-20261020');fs.mkdirSync(out,{recursive:true});
 const report={passed:false,cases:[],external_requests:0,live_editor_actions:0,model_calls:0,render_calls:0,
   source_sha256:crypto.createHash('sha256').update(code).digest('hex')};
 const browser=await playwright.chromium.launch({headless:true,executablePath:process.env.HMB_WIDGET_TEST_BROWSER||'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'});

@@ -139,6 +139,80 @@ class PromptSoundRegression(unittest.TestCase):
             with self.assertRaises(sound.SoundError):
                 self.node._apply_sound_source(deepcopy(empty))
 
+    def test_scoped_sound_matches_full_selection_without_rebuilding_media_or_storing_pages(self):
+        archived = prompt._select_prompt_shot_document(deepcopy(self.state), SHOTS[1])
+        archived["sound_overlays"] = {"track-3": {"transcript": "  archived OFF  ", "gain_db": -3}}
+        self.state["shot_documents"] = prompt._store_prompt_shot_document(archived)["shot_documents"]
+        self.state["sound_overlays"] = {"track-1": {"enabled": False}}
+        before = deepcopy(self.state)
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            for shot in SHOTS:
+                with self.subTest(shot=shot["number"]):
+                    previous = prompt._select_prompt_shot_document(prompt._normalize_state(deepcopy(self.state)), shot)
+                    expected = self.node._sound_snapshot_for_state(previous)
+                    with (patch.object(prompt, "_normalize_state", side_effect=AssertionError("rebuilt editor")),
+                          patch.object(prompt, "_normalize_image_item", side_effect=AssertionError("rebuilt image")),
+                          patch.object(prompt, "_store_prompt_shot_document", side_effect=AssertionError("stored page"))):
+                        actual = self.node._hmb_sound_snapshot_for(CHANNEL, shot["shot_uuid"])
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(self.state, before)
+            with self.assertRaises(sound.SoundError) as mismatch:
+                self.node._hmb_sound_snapshot_for(CHANNEL, "missing")
+            self.assertEqual(mismatch.exception.code, "SOUND_SHOT_MISMATCH")
+
+    def test_scoped_sound_rechecks_archived_project_edits_and_live_sources_without_clock_changes(self):
+        key = prompt._prompt_document_key(SHOTS[1])
+        clips = [dict(in_seconds=0, out_seconds=1, start_seconds=0)]
+        archived = {"image_asset": {"project_id": " superwings12 "},
+                    "sound_overlays": {"track-3": {"ranges": clips, "range_enabled": True}},
+                    "sound_direction": "@audio1 1번 구간을 0.5초 늦게 시작", "sound_prompt": ""}
+        self.state["shot_documents"][key] = archived
+        def read():
+            return self.node._hmb_sound_snapshot_for(CHANNEL, SHOTS[1]["shot_uuid"])["tracks"][2]
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            first = read()
+            self.assertEqual(first["ranges"][0]["start_seconds"], 0)
+            first["ranges"][0]["start_seconds"] = 42
+            archived.pop("sound_prompt")
+            self.assertEqual(read()["ranges"][0]["start_seconds"], 0.5)
+            archived["sound_overlays"]["track-3"]["range_enabled"] = False
+            self.snapshot["tracks"][2]["transcript"] = "  latest OFF  "
+            latest = read()
+            self.assertNotIn("ranges", latest)
+            self.assertEqual(latest["transcript"], "  latest OFF  ")
+            archived["image_asset"]["project_id"] = "other"
+            with self.assertRaises(sound.SoundError) as mismatch:
+                read()
+            self.assertEqual(mismatch.exception.code, "SOUND_PROJECT_MISMATCH")
+            archived["image_asset"]["project_id"] = "superwings12"
+            self.snapshot["preparing"] = True
+            with self.assertRaises(sound.SoundPreparingError):
+                read()
+
+    def test_scoped_sound_preserves_unbound_adoption_and_rejects_wrong_owners(self):
+        self.state["shot"] = {}
+        self.state["sound_overlays"] = {"track-1": {"transcript": "First chosen Shot"}}
+        def read():
+            return self.node._hmb_sound_snapshot_for(CHANNEL, SHOTS[0]["shot_uuid"])["tracks"][0]
+        with patch.object(self.node, "_registered_sound_source", return_value=self.source):
+            self.assertEqual(read()["transcript"], "First chosen Shot")
+            self.state["shot_documents"]["__unbound__"] = "{}"
+            self.assertEqual(read()["transcript"], "First chosen Shot")
+            self.state["shot_documents"][prompt._prompt_document_key(SHOTS[1])] = "{}"
+            self.assertEqual(read()["transcript"], self.snapshot["tracks"][0]["transcript"])
+            self.state["multi_shot_enabled"] = False
+            with self.assertRaisesRegex(RuntimeError, "Legacy"):
+                read()
+            self.state["shot"] = SHOTS[0]
+            self.assertEqual(read()["transcript"], "First chosen Shot")
+            self.state["image_asset"]["shot_catalog_routing"]["metadata_sha256"] = "invalid"
+            with self.assertRaises(sound.SoundError) as mismatch:
+                read()
+            self.assertEqual(mismatch.exception.code, "SOUND_SHOT_MISMATCH")
+            for name, value in (("_hmb_node_deleted", True), ("_hmb_manual_rebind", {})):
+                with patch.object(self.node, name, value, create=True), self.assertRaisesRegex(RuntimeError, "no longer bound"):
+                    read()
+
     def test_exact_scope_instance_overlays_and_literal_public_directions(self):
         self.state["text"]["EMOTION_INTENT"] = "keep performance 0 OFF"
         self.state["text"]["VIDEO_VFX"] = "keep VFX {unchanged}"

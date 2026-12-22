@@ -9889,7 +9889,7 @@ def _parse_state(value: Any) -> Dict[str, Any]:
             state[key] = float(state.get(key) or 0.0)
         except Exception:
             state[key] = 0.0
-    state["language"] = "en" if _clean(state.get("language")).lower() == "en" else "ko"
+    state["language"] = "ko"
     state["outliner_search"] = _clean(state.get("outliner_search"))
     outliner_nodes = state.get("outliner_nodes") if isinstance(state.get("outliner_nodes"), list) else []
     cameras = state.get("cameras") if isinstance(state.get("cameras"), list) else []
@@ -12581,172 +12581,25 @@ def _picker_auto_maya_source(source: Path, shot_name: str) -> str:
         return ""
 
 
-def _center_shot_scene_dialog(dialog: Any) -> None:
-    """Tk defaults to the primary monitor when the native chooser's parent is hidden."""
-    if os.name != "nt":
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class MonitorInfo(ctypes.Structure):
-            _fields_ = [("size", wintypes.DWORD), ("bounds", wintypes.RECT),
-                        ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
-
-        ui = ctypes.WinDLL("user32")
-        ui.GetForegroundWindow.restype = wintypes.HWND
-        ui.MonitorFromWindow.restype = wintypes.HANDLE
-        owner = wintypes.HWND(ui.GetForegroundWindow())
-        monitor = wintypes.HANDLE(ui.MonitorFromWindow(owner, 2))
-        info = MonitorInfo(ctypes.sizeof(MonitorInfo))
-        if not monitor or not ui.GetMonitorInfoW(monitor, ctypes.byref(info)):
-            return
-
-        def place(event):
-            if event.widget is not dialog:
-                return
-            handle = wintypes.HWND(int(dialog.wm_frame(), 0))
-            rect = wintypes.RECT()
-            if ui.GetWindowRect(handle, ctypes.byref(rect)):
-                x = (info.work.left + info.work.right - (rect.right - rect.left)) // 2
-                y = (info.work.top + info.work.bottom - (rect.bottom - rect.top)) // 2
-                ui.SetWindowPos(handle, None, x, y, 0, 0, 0x0015)  # Move only.
-
-        dialog.bind("<Map>", place, add="+")
-    except (AttributeError, OSError, ValueError):
-        return  # Native Tk placement is still available.
-
-
-def _choose_shot_scene_match(root: Any, matches: Sequence[Path]) -> Optional[str]:
-    """An empty string cancels. None continues to manual Browse."""
-    import tkinter as tk
-    from tkinter import simpledialog, ttk
-
-    class SceneChoice(simpledialog.Dialog):
-        def body(self, master):
-            self.result = ""
-            _center_shot_scene_dialog(self)
-            self.attributes("-topmost", True)
-            ttk.Label(master, text="사용할 원본을 선택하세요. READ는 별도로 실행합니다.").pack(anchor="w", pady=6)
-            self.files = tk.Listbox(master, width=55, height=min(len(matches), 12), exportselection=False)
-            if len(matches) > 12:
-                scroll = ttk.Scrollbar(master, orient="vertical", command=self.files.yview)
-                self.files.configure(yscrollcommand=scroll.set)
-                scroll.pack(side="right", fill="y")
-            for path in matches:
-                self.files.insert("end", f"{path.parent.name}  /  {path.name}")
-            self.files.pack(fill="both", expand=True)
-            self.files.bind("<Double-Button-1>", self.ok)
-            return self.files
-
-        def buttonbox(self):
-            buttons = ttk.Frame(self)
-            buttons.pack(fill="x", padx=5, pady=6)
-            ttk.Button(buttons, text="직접 찾아보기", command=self.manual).pack(side="left")
-            ttk.Button(buttons, text="취소", command=self.cancel).pack(side="right")
-            ttk.Button(buttons, text="선택", command=self.ok).pack(side="right", padx=5)
-            self.bind("<Return>", self.ok)
-            self.bind("<Escape>", self.cancel)
-
-        def manual(self):
-            self.result = None
-            self.cancel()
-
-        def validate(self):
-            return bool(self.files.curselection())
-
-        def apply(self):
-            self.result = str(matches[self.files.curselection()[0]])
-
-    return SceneChoice(root, title="샷 원본 선택").result
-
-
 def _choose_maya_scene_file(initial_value: Any = "", *, matches: Sequence[Path] = ()) -> str:
-    """Open a Maya/Blender scene dialog. Even a single match needs confirmation."""
+    """Even one auto-matched scene requires explicit confirmation."""
+    from _hmb_file_dialog import choose_paths
     test_selection = _clean(os.environ.get("HMB_MAYA_SCENE_TEST_SELECTION"))
     if test_selection:
         return str(_norm_path(test_selection))
-    initial_path = _norm_path(initial_value) if _clean(initial_value) else None
+    initial_path = Path(_clean(initial_value)) if _clean(initial_value) else None
     initial_dir = initial_path.parent if initial_path and initial_path.suffix else initial_path
     initial_file = ""
     if len(matches) == 1:
         initial_dir, initial_file = matches[0].parent, matches[0].name
     elif matches:
         initial_dir = Path(os.path.commonpath([item.parent for item in matches]))
-    title = "샷 원본 확인 · Maya / Blender" if matches else "Maya / Blender 파일 선택"
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            root.attributes("-topmost", True)
-        except Exception as exc:
-            _diagnostic_exception("Native file dialog topmost configuration failed", exc)
-        try:
-            if len(matches) > 1:
-                choice = _choose_shot_scene_match(root, matches)
-                if choice is not None:
-                    return choice
-            selected = filedialog.askopenfilename(
-                parent=root,
-                title=title,
-                initialfile=initial_file,
-                initialdir=str(initial_dir) if initial_dir and initial_dir.is_dir() else None,
-                filetypes=[
-                    ("Maya / Blender Scene", "*.mb *.ma *.blend"),
-                    ("Maya Binary", "*.mb"),
-                    ("Maya ASCII", "*.ma"),
-                    ("Blender Scene", "*.blend"),
-                ],
-            )
-        finally:
-            root.destroy()
-    except Exception as tkinter_exc:
-        if os.name != "nt":
-            raise RuntimeError(
-                f"Maya / Blender 파일 찾아보기를 열 수 없습니다. 파일 경로를 직접 입력하세요. {tkinter_exc}"
-            ) from tkinter_exc
-        initial_directory = str(initial_dir) if initial_dir and initial_dir.is_dir() else ""
-        escaped_initial = initial_directory.replace("'", "''")
-        escaped_file = initial_file.replace("'", "''")
-        places = "".join(
-            "$d.CustomPlaces.Add('" + str(folder).replace("'", "''") + "'); "
-            for folder in list(dict.fromkeys(item.parent for item in matches))[:12] if folder != initial_dir
-        )
-        script = (
-            "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$d=New-Object System.Windows.Forms.OpenFileDialog; "
-            f"$d.Title='{title}'; "
-            "$d.Filter='Maya / Blender Scene (*.mb;*.ma;*.blend)|*.mb;*.ma;*.blend|Maya Binary (*.mb)|*.mb|Maya ASCII (*.ma)|*.ma|Blender Scene (*.blend)|*.blend'; "
-            "$d.Multiselect=$false; "
-            f"$d.InitialDirectory='{escaped_initial}'; "
-            f"$d.FileName='{escaped_file}'; {places}"
-            "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.FileName)}"
-        )
-        try:
-            completed = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
-                capture_output=True,
-                text=False,
-                timeout=600,
-                creationflags=_creation_flags(),
-                check=False,
-            )
-            selected = _decode_maya_text(bytes(completed.stdout or b""))
-            if completed.returncode != 0:
-                raise RuntimeError(
-                    _decode_maya_text(bytes(completed.stderr or b""))
-                    or "PowerShell file dialog failed."
-                )
-        except Exception as powershell_exc:
-            raise RuntimeError(
-                "Maya / Blender 파일 찾아보기를 열 수 없습니다. 파일 경로를 직접 입력하세요. "
-                f"{powershell_exc}"
-            ) from powershell_exc
-    return str(_norm_path(selected)) if _clean(selected) else ""
+    selected = choose_paths(
+        title="샷 원본 확인 · Maya / Blender" if matches else "Maya / Blender 파일 불러오기",
+        initialdir=initial_dir, initialfile=initial_file, matches=matches,
+        filetypes=[("전체 장면 · MB MA BLEND", "*.mb *.ma *.blend"),
+                   ("마야 바이너리 · MB", "*.mb"), ("마야 텍스트 · MA", "*.ma"), ("블렌더 · BLEND", "*.blend")])
+    return str(_norm_path(selected[0])) if selected else ""
 
 
 def _choose_video_asset_files(initial_value: Any = "", *, multiple: bool = True) -> List[str]:
@@ -12774,93 +12627,11 @@ def _choose_video_asset_files(initial_value: Any = "", *, multiple: bool = True)
     test_selection = _clean(os.environ.get("HMB_VIDEO_ASSET_TEST_SELECTION"))
     if test_selection:
         return [test_selection]
-    initial_path = _norm_path(initial_value) if _clean(initial_value) else None
+    from _hmb_file_dialog import choose_paths
+    initial_path = Path(_clean(initial_value)) if _clean(initial_value) else None
     initial_dir = initial_path.parent if initial_path and initial_path.suffix else initial_path
-    if os.name == "nt":
-        # The Picker command runs on a worker. Tk may silently hang when it is
-        # created from that thread, so Windows uses an independent STA WinForms
-        # dialog. Wrap the actual foreground Griptape HWND as IWin32Window: an
-        # invisible topmost owner can leave the common dialog behind Electron
-        # or on another monitor even though the command was delivered.
-        initial_directory = (
-            str(initial_dir) if initial_dir and initial_dir.is_dir() else ""
-        )
-        escaped_initial = initial_directory.replace("'", "''")
-        script = (
-            "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; using System.Windows.Forms; public sealed class HmbPickerOwner : IWin32Window { public HmbPickerOwner(IntPtr handle) { Handle = handle; } public IntPtr Handle { get; private set; } } public static class HmbPickerNative { [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); }'; "
-            "$foreground=[HmbPickerNative]::GetForegroundWindow(); "
-            "$owner=if($foreground -ne [IntPtr]::Zero){[HmbPickerOwner]::new($foreground)}else{$null}; "
-            "$d=New-Object System.Windows.Forms.OpenFileDialog; "
-            "$d.Title='Import MP4 Videos'; "
-            "$d.Filter='MP4 Video (*.mp4)|*.mp4'; "
-            f"$d.Multiselect={'$true' if multiple else '$false'}; $d.CheckFileExists=$true; $d.RestoreDirectory=$true; "
-            f"$d.InitialDirectory='{escaped_initial}'; "
-            "$result=if($owner){$d.ShowDialog($owner)}else{$d.ShowDialog()}; "
-            "if($result -eq [System.Windows.Forms.DialogResult]::OK){$d.FileNames | ForEach-Object {[Console]::Out.WriteLine($_)}}; "
-            "$d.Dispose()"
-        )
-        completed = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-STA",
-                "-Command",
-                script,
-            ],
-            capture_output=True,
-            text=False,
-            timeout=600,
-            creationflags=_creation_flags(),
-            check=False,
-        )
-        stdout_text = _decode_maya_text(bytes(completed.stdout or b""))
-        selected = [
-            line.strip()
-            for line in stdout_text.splitlines()
-            if line.strip()
-        ]
-        if completed.returncode != 0:
-            raise RuntimeError(
-                _decode_maya_text(bytes(completed.stderr or b""))
-                or "The Windows MP4 file dialog failed."
-            )
-    else:
-        try:
-            import tkinter as tk
-            from tkinter import filedialog
-
-            root = tk.Tk()
-            root.withdraw()
-            try:
-                root.attributes("-topmost", True)
-            except Exception as exc:
-                _diagnostic_exception(
-                    "Native video dialog topmost configuration failed",
-                    exc,
-                )
-            try:
-                choose = filedialog.askopenfilenames if multiple else filedialog.askopenfilename
-                selected = choose(
-                    parent=root,
-                    title="Import MP4 Videos",
-                    initialdir=(
-                        str(initial_dir)
-                        if initial_dir and initial_dir.is_dir()
-                        else None
-                    ),
-                    filetypes=[("MP4 Video", "*.mp4")],
-                )
-            finally:
-                root.destroy()
-        except Exception as tkinter_exc:
-            raise RuntimeError(
-                f"The native MP4 browser could not be opened: {tkinter_exc}"
-            ) from tkinter_exc
-    if isinstance(selected, (str, Path)):
-        selected = [selected] if _clean(selected) else []
+    selected = choose_paths(title="MP4 영상 불러오기", filetypes=[("영상 · MP4", "*.mp4")],
+                            initialdir=initial_dir, multiple=multiple, maximum=maximum)
     # Preserve the selected names lexically. Path.resolve() contacts a UNC
     # server on Windows, so doing it here leaves the UI empty after the dialog
     # closes. The import worker resolves/validates paths AFTER reservations are
@@ -15508,7 +15279,14 @@ class HMBVideoPickerLibrary(DataNode):
                 "SUCCESS",
                 "Previous runtime state was normalized without replaying its one-shot command.",
             )
-        mayabatch = _find_mayabatch()
+        # The SDK creates a private comparison node while serializing a flow.
+        # Its runtime handshake is never shown and needs no executable lookup.
+        try:
+            from griptape_nodes.node_library.library_registry import LibraryRegistry
+            reference = LibraryRegistry.is_constructing_throwaway_node() is True
+        except (ImportError, AttributeError):
+            reference = False
+        mayabatch = None if reference else _find_mayabatch()
         if mayabatch is not None:
             state["maya_executable"] = str(mayabatch).replace("\\", "/")
             state["maya_version"] = _maya_display_version(mayabatch)
@@ -15527,7 +15305,7 @@ class HMBVideoPickerLibrary(DataNode):
                 "WARNING",
                 "No mayabatch was detected at node startup. READ remains disabled until Maya is available.",
             )
-        blender = _find_blender()
+        blender = None if reference else _find_blender()
         if blender is not None:
             state["blender_executable"] = str(blender).replace("\\", "/")
             state["blender_version"] = _blender_display_version(blender)
@@ -21574,6 +21352,17 @@ class HMBVideoPickerLibrary(DataNode):
             duplicate_state["backend_ack_action_id"] = action_id
             self._write_state(duplicate_state)
             return
+        if action == "set_language":
+            # Old widgets can send this request with stale workspace and scene hints.
+            if _clean(payload.get("language")).lower() not in {"en", "ko"}:
+                raise ValueError("Language command must be 'en' or 'ko'.")
+            with self._hmb_catalog_state_commit():
+                state = self._picker_state()
+                state["backend_ack_action_id"] = action_id
+                if state.get("pending_action") == action and state.get("pending_action_id") == action_id:
+                    state.update(pending_action="", pending_action_id="")
+                self._write_state(state)
+            return
         if action in PICKER_WORKSPACE_SENSITIVE_ACTIONS or action in {"delete_video_asset", "remove_video_asset", "delete_video", "video_tools"}:
             state = self._picker_state()
             workspace = payload.get("picker_shot_uuid") or payload.get("workspace_uuid") or state.get("active_picker_shot_uuid")
@@ -21880,17 +21669,6 @@ class HMBVideoPickerLibrary(DataNode):
                 or state.get("preview_video_uid")
                 or state.get("selected_video_uid")
             )
-
-        if action == "set_language":
-            language = _clean(payload.get("language")).lower()
-            if language not in {"en", "ko"}:
-                raise ValueError("Language command must be 'en' or 'ko'.")
-            state["language"] = language
-            state["scene_stage"] = _clean(self._picker_state().get("scene_stage")) or "EMPTY"
-            state["message"] = "한국어로 전환했습니다." if language == "ko" else "Language changed to English."
-            _append_activity_log(state, "INFO", state["message"])
-            self._write_state(state)
-            return
 
         if action == "clear_log":
             state["activity_log"] = []

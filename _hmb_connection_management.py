@@ -16,7 +16,7 @@ from copy import deepcopy
 import hashlib
 import json
 import threading
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID, uuid4
 import weakref
 
@@ -27,6 +27,23 @@ FENCES = "hmb_connection_fences_v1"
 _INTERNAL = ContextVar("hmb_connection_management_internal", default=False)
 _LOCK = threading.RLock()
 _HANDLERS = globals().get("_HANDLERS", weakref.WeakKeyDictionary())
+
+# Display projections only. Never replay a command, credential, saved state
+# input or output through a setter when repairing a mounted editor.
+_WIDGET_DISPLAYS = {
+    "HMBImageAssetLibrary": ("HMB_IMAGE_ASSET_STATE",),
+    "HMBVideoPickerLibrary": ("HMB_PICKER_STATE",),
+    "HMBSoundLibrary": ("HMB_SOUND_UI_STATE",),
+    "HMBPromptLibrary": ("HMB_UI_STATE",),
+    "HMBAgentLibrary": ("HMB_AGENT_UI", *(f"HMB_AGENT_SHOT_ROW_{i}" for i in range(1, 6))),
+    "HMBAnalysisAgent": ("HMB_ANALYSIS_UI_STATE",),
+    "HMBSeedanceGeneration": ("HMB_SEEDANCE_SHOT_UI", "HMB_SEEDANCE_ONLY_SHOT_UI", "HMB_SEEDANCE_GALLERY"),
+    "HMBFinishLookLibrary": ("HMB_FINISH_LOOK_UI_STATE",),
+    "HMBColorLUTLibrary": ("HMB_COLOR_LUT_UI_STATE",),
+    "HMBImageBash": ("HMB_IMAGE_BASH_UI",),
+    "HMBImageGeneration": ("HMB_IMAGE_GENERATION_UI", "HMB_IMAGE_GENERATION_GALLERY"),
+    "HMBImageLoader": ("HMB_IMAGE_LOADER_UI",),
+}
 
 
 def _metadata(node: Any) -> dict:
@@ -189,7 +206,7 @@ def _busy(node: Any, *, allow_retired: bool = False) -> bool:
     locks.append(getattr(node, "_hmb_process_lock", None))
     if any(callable(getattr(lock, "locked", None)) and lock.locked() for lock in locks):
         return True
-    if bool(getattr(node, "_hmb_shot_workers", {})):
+    if getattr(node, "_hmb_shot_workers", {}) or getattr(node, "_hmb_row_runs", {}):
         return True
     callback = getattr(node, "_hmb_web_rerender_busy", None)
     if callable(callback) and callback() is True:
@@ -472,7 +489,24 @@ def _validate_shots(row: dict, source: Any, target: Any) -> None:
                 raise ValueError("원래 샷 UUID가 현재 바인딩과 다릅니다.")
 
 
-def describe(engine: Any, node_name: str) -> dict:
+def _recovery_mode(node: Any) -> str:
+    if is_detached(node) or getattr(node, "_hmb_explicit_only", False):
+        return "only"
+    if target_has_suspended_role(node) or getattr(node, "_hmb_manual_rebind", {}).get("required"):
+        return "held"
+    routing_mode = getattr(node, "_hmb_seedance_routing_mode", None)
+    if callable(routing_mode):
+        return routing_mode()
+    from _hmb_shot_routing import SINGLETON_KINDS, _is_shot_manager, _subscription_for
+    sub = _subscription_for(node)
+    if sub is None:
+        return "retained"
+    if sub.enabled or _is_shot_manager(node) or sub.kind in SINGLETON_KINDS:
+        return "shot"
+    return "only"
+
+
+def describe(engine: Any, node_name: str, *, _recover_live: bool = False) -> dict:
     nodes, parents = _inventory(engine)
     context = _context(engine)
     node = nodes.get(node_name)
@@ -485,6 +519,17 @@ def describe(engine: Any, node_name: str) -> dict:
         raise ValueError("보존된 연결 복구 정보가 올바르지 않습니다.")
     reason = ""
     missing, missing_reason = _missing_records(node, nodes, parents, context[1])
+    if _recover_live and rows and missing and not missing_reason and not detached:
+        # Old workflows can retain outbound fences owned by deleted consumers.
+        # They are not live input leases. Refresh the actual graph only, never
+        # pass the saved names to a callback or erase the deletion records.
+        source_id = _id(node)
+        present = {_id(peer) for peer in nodes.values()}
+        if source_id and all(
+            row.get("source_id") == source_id and row.get("target_id") == row.get("owner_id")
+            and row.get("target_id") not in present for row in missing
+        ):
+            missing = []
     displayed = {_record_key(row) for row in rows}
     for row in missing:
         if _record_key(row) not in displayed:
@@ -526,6 +571,7 @@ def describe(engine: Any, node_name: str) -> dict:
             reason = str(exc)
     token = hashlib.sha256(json.dumps({
         "context": context, "node": (node.name, id(node), _id(node)), "state": state,
+        "mode": _recovery_mode(node),
         "relations": rows, "peers": [(name, id(nodes.get(name)), _id(nodes[name]) if name in nodes else "")
                                           for name in sorted(name for name in peers if isinstance(name, str))],
     }, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
@@ -601,7 +647,8 @@ def _native(engine: Any, operation: str, row: dict) -> None:
         raise ValueError(str(result.result_details))
 
 
-def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, verify: Any, *, detached: bool = False) -> bool:
+def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, verify: Any, *,
+                               detached: bool = False, on_preparing: Callable[[], None] | None = None) -> bool:
     """Rehydrate approved live projections without replaying graph callbacks."""
     callbacks = {}
     shot_targets = {}
@@ -639,6 +686,8 @@ def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, 
         method, args, kwargs, key, requires_true = "", (), {}, (id(target), port), False
         if kind == "HMBPromptLibrary" and port in {"IMAGE_ASSET_IN", "PICKER_IN", "SHOT_ASSET_IN", "SHOT_PICKER_IN", "SOUND_IN"}:
             method, kwargs, key = "_reconcile_initial_prompt_hydration", {"schedule_after": False}, id(target)
+            if on_preparing is not None:
+                kwargs["on_preparing"] = on_preparing
             requires_true = True
         elif kind == "HMBAgentLibrary" and (output, port) == ("PROMPT_OUT", "SHOT_PROMPT_IN"):
             method, args = "_hmb_refresh_retained_prompt_binding", (source,)
@@ -675,14 +724,116 @@ def _refresh_retained_bindings(engine: Any, relations: list[dict], nodes: dict, 
     return bool(relations) and all_confirmed
 
 
+def _recover_node(engine: Any, node: Any, before: dict, nodes: dict, parents: dict, context: tuple) -> dict:
+    """Recover display and eligible automatic bindings in place, without execution."""
+    name = node.name
+    mode = _recovery_mode(node)
+    scope = {key: value for key, value in nodes.items() if parents[key] == context[1]}
+
+    def verify():
+        if (_context(engine) != context or any(engine.node_manager.get_node_by_name(key) is not value
+                                               for key, value in scope.items())):
+            raise ValueError("복구 중 워크플로 또는 노드가 변경되었습니다.")
+
+    if _busy(node):
+        raise ValueError("실행을 마치고 노드 잠금을 해제한 뒤 다시 시도하세요.")
+    verify()
+    preparing = False
+
+    def on_preparing():
+        nonlocal preparing
+        preparing = True
+
+    confirmed = mode != "held"
+    details = "현재 설정과 작업을 유지하고 화면을 갱신했습니다."
+    retained_removals = before["missing_count"] if mode not in ("only", "held") else 0
+    _, invalid = _missing_records(node, nodes, parents, context[1]) if mode != "only" else ([], "")
+    if retained_removals:
+        before = describe(engine, name, _recover_live=True)
+    if invalid:
+        confirmed = False
+        details = invalid
+    elif mode == "held" or (mode != "only" and before["missing_count"]):
+        confirmed = False
+        details = "기존 작업과 연결 해제 상태를 유지했습니다. HMB Flow에서 원본 연결을 확인하세요."
+    elif mode != "only":
+        # Reconciliation may discover a source which is not in the previous
+        # graph. Guard the actual same-flow participants before that pass.
+        from _hmb_shot_routing import reconcile_shot_routing
+        if ((before["connections"] and not before["can_refresh"])
+                or (_id(node) and sum(_id(peer) == _id(node) for peer in nodes.values()) != 1)):
+            raise ValueError(before["details"])
+        if mode != "retained":
+            if any(_busy(peer) for peer in scope.values()
+                   if _metadata(peer).get("library") == LIBRARY and callable(getattr(peer, "_hmb_shot_channel_subscription", None))):
+                raise ValueError("샷 연결을 사용하는 작업이 끝난 뒤 다시 시도하세요.")
+            status = reconcile_shot_routing(node)
+            verify()
+            confirmed = status.get("ok") is True and status.get("code") == "ready"
+        current = describe(engine, name, _recover_live=True)
+        active = _recovery_mode(node)
+        if active in {"waiting", "held", "only"}:
+            confirmed = False
+        elif confirmed and current["connections"]:
+            confirmed = current["can_refresh"] and _refresh_retained_bindings(
+                engine, current["connections"], scope, verify, on_preparing=on_preparing)
+        if confirmed and _metadata(node).get("node_type") == "HMBSeedanceGeneration":
+            confirmed = active == "shot"
+            if confirmed:
+                verify()
+                node._hmb_recheck_bound_shots()
+        if preparing:
+            details = "현재 샷의 미디어를 확인 중입니다. 준비되면 프롬프트에 자동으로 반영합니다."
+        elif not confirmed:
+            details = "샷 또는 입력 연결을 확인하지 못했습니다. HMB Flow에서 원본 연결을 확인하세요."
+        elif retained_removals:
+            details = "현재 연결과 화면을 갱신했습니다. 삭제된 노드의 연결 기록은 유지했습니다."
+        elif current["connections"]:
+            details = "연결과 화면을 갱신했습니다."
+    verify()
+    # SDK publish_update_to_parameter also writes parameter_output_values.
+    # Use the same display-only path as shot checks and edit locks.
+    from _hmb_shot_routing import publish_source_widget_view
+    node_type = _metadata(node).get("node_type")
+    fields = _WIDGET_DISPLAYS.get(node_type, ())
+    displayed = False
+    # The Agent's SDK row layout, as well as its header, is dynamic. Other
+    # restore hooks run workflow hydration and must not run during recovery.
+    if node_type == "HMBAgentLibrary" and callable(getattr(node, "_hmb_restore_current_ui", None)):
+        node._hmb_restore_current_ui()
+        fields = ()
+        displayed = True
+    for field in fields:
+        if node.get_parameter_by_name(field) is None:
+            continue
+        # Image Generation publishes its live busy/revision header only to
+        # the output cache. The parameter itself retains the initial revision.
+        if field == "HMB_IMAGE_GENERATION_UI" and field in node.parameter_output_values:
+            value = node.parameter_output_values[field]
+        else:
+            value = node.get_parameter_value(field)
+        if value is not None:
+            verify()
+            publish_source_widget_view(node, field, deepcopy(value))
+            displayed = True
+    if not displayed:
+        confirmed = False
+        details = "화면 정보를 확인하지 못했습니다. 기존 설정과 작업은 유지됩니다."
+    verify()
+    return {**describe(engine, name), "refresh_confirmed": confirmed, "details": details}
+
+
 @hmb_binding_management
 def manage(engine: Any, node_name: str, operation: str, expected_state_token: str) -> dict:
-    if operation not in {"disconnect", "reconnect", "refresh", "forget_missing"} or not isinstance(expected_state_token, str) or not expected_state_token:
+    if operation not in {"disconnect", "reconnect", "refresh", "recover", "forget_missing"} or not isinstance(expected_state_token, str) or not expected_state_token:
         raise ValueError("연결 관리 요청이 올바르지 않습니다.")
     with _LOCK:
         before = describe(engine, node_name)
         if before["state_token"] != expected_state_token:
             raise ValueError("연결 상태가 변경되었습니다. 다시 조회한 뒤 시도하세요.")
+        if operation == "recover":
+            nodes, parents = _inventory(engine)
+            return _recover_node(engine, nodes[node_name], before, nodes, parents, _context(engine))
         if not before["can_" + operation]:
             raise ValueError((before.get("forget_missing_reason") if operation == "forget_missing" else before["details"])
                              or "이 연결 상태에서 실행할 수 없습니다.")

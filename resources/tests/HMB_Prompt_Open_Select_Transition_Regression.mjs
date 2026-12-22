@@ -70,7 +70,11 @@ window.start = (raw) => {
 window.updateSibling = (kind) => {
   const next = structuredClone(window.latest);
   if (kind === "shot") {
-    next.ui.language = next.ui.language === "ko" ? "en" : "ko";
+    next.ui.language = "en";
+    if (next.images?.[0]) {
+      next.images[0].label += " updated";
+      next.source_sync_revision = (next.source_sync_revision || 0) + 1;
+    }
     next.ui_edit_revision = (next.ui_edit_revision || 0) + 1;
   } else {
     next[kind === "image" ? "images" : "videos"][0].label += " updated";
@@ -104,12 +108,13 @@ try {
   assert.equal(await unboundSelector.locator("option").textContent(), "ImageAsset 샷 연결 필요");
   assert.equal(await unboundSelector.locator("option").getAttribute("value"), "");
   await page.evaluate(() => window.updateSibling("shot"));
-  assert.equal(await unboundSelector.locator("option").textContent(), "Connect an ImageAsset Shot");
+  assert.equal(await unboundSelector.locator("option").textContent(), "ImageAsset 샷 연결 필요");
+  assert.equal(await page.locator("[data-language-toggle]").count(), 0);
   await page.evaluate((value) => window.start(value), { ...unbound, multi_shot_enabled: true });
   assert.equal(await page.locator(".prompt-shot-empty").count(), 1);
   assert.match(await page.locator(".prompt-shot-empty").textContent(), /같은 워크플로의 HMB ImageAsset Library/);
   await page.evaluate(() => window.updateSibling("shot"));
-  assert.match(await page.locator(".prompt-shot-empty").textContent(), /this workflow’s HMB ImageAsset Library/);
+  assert.match(await page.locator(".prompt-shot-empty").textContent(), /같은 워크플로의 HMB ImageAsset Library/);
   console.log("PASS unbound Prompt: connection guidance in both layouts, no Only option");
 
   const cases = [
@@ -129,9 +134,9 @@ try {
     }, selector);
     assert.equal(await page.evaluate(() => document.activeElement === window.openSelect), true);
     await page.evaluate((kind) => window.updateSibling(kind), sibling);
-    await page.waitForFunction((kind) => kind === "shot"
-      ? document.querySelector(".language-button")?.textContent === "EN"
-      : document.querySelector(`.source-row.${kind}[data-index='0'] [data-field='label']`)?.value.endsWith(" updated"), sibling);
+    await page.waitForFunction((kind) =>
+      document.querySelector(`.source-row.${kind}[data-index='0'] [data-field='label']`)?.value.endsWith(" updated"),
+    sibling === "shot" ? "image" : sibling);
     assert.equal(await page.evaluate((key) => (
       window.openSelect.isConnected
       && document.activeElement === window.openSelect

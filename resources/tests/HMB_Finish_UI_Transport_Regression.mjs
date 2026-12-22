@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const require=createRequire(import.meta.url);let playwright;
 try{playwright=require('playwright');}catch{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
-const report=path.join(root,'reports/feature123-local804-20261016/finish');fs.mkdirSync(report,{recursive:true});
+const report=process.env.HMB_TEST_REPORT_DIR||path.join(root,'reports/feature123-local804-20261016/finish');fs.mkdirSync(report,{recursive:true});
 const regressionPython=process.env.HMB_REGRESSION_PYTHON||path.join(root,'.venv/Scripts/python.exe');
 const worker=spawn(regressionPython,['-B','-u',path.join(root,'resources/tests/HMB_Finish_UI_Transport_Regression.py'),'--bridge'],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 let stderr='';worker.stderr.on('data',chunk=>stderr+=chunk.toString());
@@ -111,10 +111,11 @@ try{
  await backend({kind:'lock',locked:true});await page.evaluate(()=>release());await settle();
  assert.equal(await page.locator('[data-enable="beauty"]').isDisabled(),true);assert.equal((await backend({kind:'read'})).snapshots['uuid-3'].finish_look_state.beauty.brightness,1.5);
  assert.equal(await page.locator('[data-finish-shot="uuid-4"]').isDisabled(),false);
- await page.locator('[data-language-toggle]').click();await settle();assert.equal((await backend({kind:'read'})).value.language,'en');
+ assert.equal(await page.locator('[data-language-toggle]').count(),0);
  const lockedInitial=(await backend({kind:'read'})).value;
- await page.evaluate(value=>{controller.cleanup();props={...props,value};controller=widget.default(mount,props);},lockedInitial);
- await page.locator('[data-language-toggle]').click();await settle();assert.equal((await backend({kind:'read'})).value.language,'ko');
+ await page.evaluate(value=>{controller.cleanup();props={...props,value};controller=widget.default(mount,props);},{...lockedInitial,language:'en'});
+ assert.equal(await page.locator('.hmb-finish-look').getAttribute('data-language'),'ko');
+ assert.equal((await backend({kind:'read'})).value.language,'ko');
  receipt.cases.push('physical Remote lock rejects a pending edit and disables controls while retaining Shot navigation');
  await reset();await page.locator('[data-finish-shot="uuid-2"]').click();await settle();
  await page.evaluate(()=>{window.nativeTimeout=setTimeout;window.setTimeout=(callback,delay,...args)=>nativeTimeout(callback,delay===15000?10:delay,...args);hold='edit';changeBrightness(2.5);});
@@ -137,9 +138,10 @@ try{
  receipt.cases.push('deleting a requested UUID rejects its pending selection and leaves the surviving canonical selection intact');
  await reset();await page.locator('[data-finish-shot="uuid-2"]').click();await settle();
  const stable=await page.evaluate(async()=>{const value=structuredClone(replies.at(-1)),records=[],observer=new MutationObserver(rows=>records.push(...rows));observer.observe(mount,{subtree:true,attributes:true,childList:true,characterData:true});const before=sent.length;for(let n=0;n<300;n++)controller.update({...props,value:structuredClone(value)});await Promise.resolve();observer.disconnect();return {mutations:records.length,commands:sent.length-before};});
- assert.deepEqual(stable,{mutations:0,commands:0});await page.locator('[data-language-toggle]').click();await settle();
- assert.equal((await backend({kind:'read'})).value.language,'en');
- receipt.cases.push('300 identical clocked echoes mutate nothing, and language authoring still persists without changing Beauty compiler input');
+ assert.deepEqual(stable,{mutations:0,commands:0});await page.evaluate(()=>changeBrightness(1.5));await settle();
+ assert.equal((await backend({kind:'read'})).value.language,'ko');
+ assert.equal((await backend({kind:'read'})).snapshots['uuid-2'].finish_look_state.beauty.brightness,1.5);
+ receipt.cases.push('300 identical clocked echoes mutate nothing, and Beauty authoring persists with Korean chrome');
  await page.screenshot({path:path.join(report,'finish-clocked-selected.png')});
  await reset();const retired=await page.evaluate(async()=>{mount.querySelector('[data-finish-shot="uuid-4"]').click();controller.cleanup();await new Promise(resolve=>setTimeout(resolve,150));return sent.length;});
  assert.equal(retired,0);assert.deepEqual(errors,[]);assert.equal(receipt.external_requests,0);

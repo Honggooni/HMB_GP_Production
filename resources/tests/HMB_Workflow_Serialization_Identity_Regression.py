@@ -223,26 +223,29 @@ async def legacy_metadata_context(engine, stale_case=None):
 
 async def runtime_metadata_context(engine):
     """Modern SDK owns workflow identity; no legacy context-stack alias exists."""
+    from contextlib import nullcontext
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.workflow_events import GetWorkflowMetadataRequest, SaveWorkflowRequest
     engine.event_manager.initialize_queue()
     created = engine.handle_request(EnsureWorkflowAndFlowRequest(flow_name="MetadataRuntimeFixture"))
     check("modern native workflow opens through public API", created.succeeded())
-    workflow = engine.current_workflow()
-    flow = engine.flow_manager.get_flow_by_name(created.flow_name)
-    name = engine.context_manager.get_current_workflow_name()
-    result = engine.handle_request(GetWorkflowMetadataRequest(workflow_name=name))
-    check("modern SDK resolves its exact native workflow metadata", result.succeeded())
-    check("metadata read preserves runtime and flow identity", engine.current_workflow() is workflow
-        and engine.flow_manager.get_flow_by_name(flow.name) is flow)
-    saved = await engine.ahandle_request(SaveWorkflowRequest(
-        file_name=str(Path(private.name) / "native-metadata.py"), display_name="Native metadata identity", broadcast_result=False))
-    check("modern native metadata allows a real save", saved.succeeded() and Path(saved.file_path).is_file())
-    check("native save retains the exact runtime and flow", engine.current_workflow() is workflow
-        and engine.flow_manager.get_flow_by_name(flow.name) is flow)
+    scope = (engine.bind_workflow(engine.open_workflows.get(created.workflow_id))
+             if hasattr(engine, "bind_workflow") else nullcontext())
+    with scope:
+        workflow = engine.current_workflow()
+        flow = engine.flow_manager.get_flow_by_name(created.flow_name)
+        name = engine.context_manager.get_current_workflow_name()
+        result = engine.handle_request(GetWorkflowMetadataRequest(workflow_name=name))
+        check("modern SDK resolves its exact native workflow metadata", result.succeeded())
+        check("metadata read preserves runtime and flow identity", engine.current_workflow() is workflow
+            and engine.flow_manager.get_flow_by_name(flow.name) is flow)
+        saved = await engine.ahandle_request(SaveWorkflowRequest(
+            file_name=str(Path(private.name) / "native-metadata.py"), display_name="Native metadata identity", broadcast_result=False))
+        check("modern native metadata allows a real save", saved.succeeded() and Path(saved.file_path).is_file())
+        check("native save retains the exact runtime and flow", engine.current_workflow() is workflow
+            and engine.flow_manager.get_flow_by_name(flow.name) is flow)
 
-try:
-    host = target._host()
+def acquire_legacy_guard(host, first_owner, second_owner):
     check("exact SDK method recognized", host is not None and target._known_descriptor(original, *host))
     # The unchecked native function must exhibit the concrete bug before the
     # fix is tested. The allocated IDs are real, never supplied by a mock.
@@ -263,13 +266,15 @@ try:
     check("native regression reproduced before correction", restored(second, pool) != [])
     del value, tracker, pool
 
-    first_owner, second_owner = Owner(), Owner()
     check("first owner acquires", target.acquire(first_owner))
     check("duplicate acquire is idempotent", target.acquire(first_owner) and target.diagnostics()["owner_count"] == 1)
     guarded = NodeManager.__dict__[target._METHOD]
     check("descriptor remains staticmethod", type(guarded) is staticmethod)
     check("second owner acquires same wrapper", target.acquire(second_owner) and NodeManager.__dict__[target._METHOD] is guarded)
+    return guarded
 
+
+def check_value_lifetime():
     tracker = SerializedParameterValueTracker()
     pool = {}
     image = ImageUrlArtifact("https://example.invalid/diagnostic-image.png")
@@ -317,6 +322,8 @@ try:
     gc.collect()
     check("failed save releases tracker and media", tracker_ref() is None and live_value() is None)
 
+
+def check_legacy_unload(host, first_owner, second_owner, guarded):
     # Importing the advanced library under another name/reloading it must not
     # add a second wrapper or lose the ownership of its first import.
     spec = importlib.util.spec_from_file_location("_hmb_save_guard_second_import", ROOT / "_hmb_workflow_serialization_compat.py")
@@ -348,6 +355,36 @@ try:
     check("non-weak owner does not install partial guard", not target.acquire(object())
         and NodeManager.__dict__[target._METHOD] is original)
     check("foreign static function fails source recognition", not target._known_descriptor(foreign, *host))
+
+
+try:
+    host = target._host()
+    check("real SDK serializer and tracker resolved", host is not None and type(original) is staticmethod)
+    first_owner, second_owner = Owner(), Owner()
+    native_hold = callable(getattr(SerializedParameterValueTracker, "get_uuid_for_value", None))
+    if native_hold:
+        # The object-based SDK tracker retains the value itself. It must
+        # satisfy the same lifetime checks without the legacy ID-only patch.
+        check("object tracker needs no legacy wrapper", not target._known_descriptor(original, *host))
+        for owner in (first_owner, second_owner):
+            check("object tracker remains native on acquire", not target.acquire(owner)
+                and NodeManager.__dict__[target._METHOD] is original)
+        tracker = SerializedParameterValueTracker()
+        pool = {}
+        shared = TrackedList(["only the first parameter opts out"])
+        check("opt-out omits one parameter", call(shared, tracker, pool,
+            supplied_parameter=SimpleNamespace(serializable=False)) is None)
+        command = call(shared, tracker, pool)
+        check("a serializable alias is retained", tracker.get_uuid_for_value(shared) == command.unique_value_uuid
+            and restored(command, pool) == encode_value(shared))
+        check_value_lifetime()
+        for owner in (first_owner, second_owner):
+            target.release(owner)
+            check("object tracker remains native after unload", NodeManager.__dict__[target._METHOD] is original)
+    else:
+        guarded = acquire_legacy_guard(host, first_owner, second_owner)
+        check_value_lifetime()
+        check_legacy_unload(host, first_owner, second_owner, guarded)
     from griptape_nodes.retained_mode.engine import engine_scope
     with engine_scope() as engine:
         modern_runtime = callable(getattr(engine, 'current_workflow_or_none', None))
@@ -357,11 +394,12 @@ try:
             with engine_scope() as engine:
                 asyncio.run(legacy_metadata_context(engine, stale_case))
     print(json.dumps({"passed": True, "checks": checks, "count": len(checks),
+        "serializer_scope": "native_object_tracker" if native_hold else "legacy_id_guard",
         "metadata_scope": "native_workflow_runtime" if modern_runtime else "legacy_context_stack_alias",
         "scope": "real SDK static serializer and library guard lifecycle; no live editor or render"}, ensure_ascii=False))
 finally:
     NodeManager._handle_value_hashing = original
-    for name in ("first_owner", "second_owner", "third_owner"):
+    for name in ("first_owner", "second_owner"):
         if name in globals():
             target.release(globals()[name])
     logging.shutdown()

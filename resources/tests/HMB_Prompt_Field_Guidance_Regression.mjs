@@ -64,7 +64,7 @@ assert.equal(cameraComposition.scope, "Camera framing / composition only");
 assert.ok(!widget.imageTargetChoicesForRow(cameraComposition, []).includes("Camera / Composition"));
 assert.match(
   widget.hmbImageSubtypeAuthorityHint(cameraComposition, { ui: { language: "en" } }),
-  /framing, layout and composition evidence only/i,
+  /카메라 프레이밍·레이아웃·구도 참고만 제공합니다/,
 );
 assert.equal(
   widget.hmbImageCustomTargetInstructionVisible({
@@ -153,9 +153,9 @@ for (const subtype of [
     targetedReference,
     { ui: { language: "en" } },
   );
-  assert.match(targetedHint, /selected (?:Target|sources)/i);
-  assert.doesNotMatch(targetedHint, /apply to every visible|applies globally/i);
-  assert.match(targetedHint, /never copied/i);
+  assert.match(targetedHint, /선택한 대상/);
+  assert.doesNotMatch(targetedHint, /모든 대상에 적용|기본적으로 전체 룩/);
+  assert.match(targetedHint, /복제하지 않습니다|복제를 금지합니다/);
 }
 
 for (const subtype of ["Lighting / Atmosphere", "Color / Look / Lighting"]) {
@@ -178,11 +178,11 @@ for (const subtype of ["Lighting / Atmosphere", "Color / Look / Lighting"]) {
     sharedLightingReference,
     { ui: { language: "en" } },
   );
-  assert.match(sharedHint, /Global Look by default/i);
-  assert.match(sharedHint, /affected properties/i);
-  assert.match(sharedHint, /named Target or Custom instruction/i);
-  assert.match(sharedHint, /local scope/i);
-  assert.match(sharedHint, /blank Target is also preserved/i);
+  assert.match(sharedHint, /기본적으로 전체 룩/);
+  assert.match(sharedHint, /영향 속성/);
+  assert.match(sharedHint, /개별 대상 또는 사용자 지정 지시/);
+  assert.match(sharedHint, /로컬 범위/);
+  assert.match(sharedHint, /빈 대상도 그대로 유지합니다/);
   sharedLightingReference.owner = "Custom";
   const restored = widget.normalizeState(JSON.parse(JSON.stringify({
     images: [sharedLightingReference],
@@ -201,9 +201,9 @@ assert.match(
 );
 
 for (const [subtype, target, phrase] of [
-  ["ch_Scale", "ch_all", /character\/Character Prop size/i],
-  ["bg_Scale", "bg_all", /background size and placement/i],
-  ["ch_Scale / bg_Scale", "ch_all / bg_all", /character\/background relative size/i],
+  ["ch_Scale", "ch_all", /캐릭터·캐릭터 프랍의 상대 크기/],
+  ["bg_Scale", "bg_all", /배경 크기와 배치/],
+  ["ch_Scale / bg_Scale", "ch_all / bg_all", /캐릭터와 배경의 상대 크기/],
 ]) {
   const scaleReference = {
     image_main_type: "Look Reference",
@@ -220,7 +220,7 @@ for (const [subtype, target, phrase] of [
     { ui: { language: "en" } },
   );
   assert.match(hint, phrase);
-  assert.match(hint, /never (?:copy|renderable)/i);
+  assert.match(hint, /절대 (?:복제하지 않습니다|렌더 콘텐츠가 아닙니다)/);
 }
 
 assert.doesNotMatch(source, /장면 전체 적용 · 컬러 픽 없음/);

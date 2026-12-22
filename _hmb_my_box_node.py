@@ -357,15 +357,18 @@ class MyBoxController:
             self._guard(epoch, origin)
             current = self.checkpoint()
             if any(current.get(key) != cp.get(key) for key in (
-                    "journal_id", "broker_server_url", "selection", "client_request_id", "job_id")):
+                    "journal_id", "broker_server_url", "selection", "client_request_id", "job_id", "model_id", "task")):
                 raise protocol.MyBoxError("The saved My Box task changed during retrieval.", code="MY_BOX_IDENTITY_MISMATCH")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("My Box retrieval time limit reached. Retrieve this same Task; it can continue remotely.")
             try:
-                return await asyncio.to_thread(broker.refresh, identifier, selection=cp["selection"],
+                job = await asyncio.to_thread(broker.refresh, identifier, selection=cp["selection"],
                     client_request_id=cp["client_request_id"], timeout=min(timeout, remaining),
                     expected_auth_digest=auth_digest)
+                # A completed local copy can be reused without passing through _adopt.
+                self._check_job_identity(cp, job)
+                return job
             except Exception as exc:
                 status = getattr(exc, "status_code", None)
                 cause = exc.__cause__
@@ -499,10 +502,13 @@ class MyBoxController:
                 raise ValueError("Private queue request exceeds the Broker size limit.")
         return payload
 
-    async def _create(self, broker: Any, invocation: Any, *, epoch: int, origin: str) -> dict[str, Any]:
+    async def _create(self, broker: Any, invocation: Any, *, epoch: int, origin: str, auth_digest: str) -> dict[str, Any]:
         cancelled = threading.Event()
+        m = _host(self.node)
+        recheck = invocation.model == m.SEEDANCE_2_6_MODEL_ID
         def permitted() -> bool:
-            return not cancelled.is_set() and self._alive(epoch, origin)
+            return (not cancelled.is_set() and self._alive(epoch, origin)
+                    and (not recheck or m.MODEL_ID_ALIASES.get(self.node.get_parameter_value("model_id")) == invocation.model))
         def guard() -> None:
             if not permitted():
                 raise protocol.MyBoxError("The queued private submission was stopped before HTTP.", code="MY_BOX_CANCELLED")
@@ -519,8 +525,14 @@ class MyBoxController:
             try:
                 # Mark conservatively for injected transports which do not expose
                 # native before-HTTP callbacks; known rejection flags undo it.
-                self._post_started = True
-                job = broker.create(invocation, is_alive=permitted, timeout=300)
+                self._post_started = not recheck
+                options = ({"expected_auth_digest": auth_digest,
+                            "on_submission_prepared": lambda _: started()} if recheck else {})
+                try:
+                    job = broker.create(invocation, is_alive=permitted, timeout=300, **options)
+                except m._DraftFinalPreflightError:
+                    self._post_started = False
+                    raise
                 self.node._observe_reference_lease(job, bridge=broker._bridge, origin=origin,
                     requested_id=invocation.client_request_id, identifier=reference_lease, private_scope=True)
                 return job
@@ -541,13 +553,17 @@ class MyBoxController:
             cancelled.set()
             raise
 
-    async def _adopt(self, cp: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _check_job_identity(cp: dict[str, Any], job: dict[str, Any]) -> None:
         if job["model"] != cp["model_id"] or job.get("task") != cp["task"]:
             raise protocol.MyBoxError("My Box result changed the submitted model or task.", code="MY_BOX_IDENTITY_MISMATCH")
         source = cp.get("draft_source", {})
         if ((source.get("finals_by_resolution") or _has_stock_draft_source(source)) and cp.get("draft_source_task_id")
                 and job.get("draft_parent_task_id") != cp["draft_source_task_id"]):
             raise protocol.MyBoxError("Private Final belongs to a different Draft.", code="MY_BOX_IDENTITY_MISMATCH")
+
+    async def _adopt(self, cp: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+        self._check_job_identity(cp, job)
         await self.node._run_blocking_generation_stage(self._observe_reference_job, cp, job)
         cp = {**cp, "job_id": job["job_id"], "status": job["status"],
               "stage": "remote_completed" if job["status"] == "completed" else "failed" if job["status"] == "failed" else "polling"}
@@ -643,7 +659,7 @@ class MyBoxController:
         node._hmb_last_success_video = artifact
         self._output("video_url", node._native_local_video_preview_artifact(artifact))
         node._hmb_generation_media_revision += 1
-        node._record_local_gallery_video("Seedance", cp["job_id"], cp["output_file"],
+        node._record_local_gallery_video(m._seedance_gallery_label(cp["model_id"]), cp["job_id"], cp["output_file"],
                                          cp.get("saved_file_sha256"), private=True, origin={})
 
     def _set_frame_output(self, path: Path | None) -> None:
@@ -661,7 +677,8 @@ class MyBoxController:
         current = self.checkpoint()
         return (current.get("stage") == "local_succeeded" and cp["journal_id"] == self._journal_owner()
                 and all(current.get(field) == cp.get(field) for field in
-                        ("journal_id", "selection", "job_id", "broker_server_url", "output_file", "saved_file_sha256", "saved_frame")))
+                        ("journal_id", "selection", "job_id", "model_id", "task", "broker_server_url",
+                         "output_file", "saved_file_sha256", "saved_frame")))
 
     async def _forget_frame(self, cp: dict[str, Any]) -> dict[str, Any]:
         self._set_frame_output(None)
@@ -914,7 +931,8 @@ class MyBoxController:
             final_visible = any(value not in hidden for value in states.values()) if slots else state not in hidden
             return m._seedance_draft_ui_value({"visible": supported
                 and (node.get_parameter_value("resolution") == "480p" or bool(cp.get("draft_preview")) or source_completed),
-                "action": node.get_parameter_value("draft_action"), "preview_available": not self._busy and node.get_parameter_value("resolution") == "480p",
+                "action": node.get_parameter_value("draft_action") if supported else m.DRAFT_ACTION_OFF,
+                "preview_available": supported and not self._busy and node.get_parameter_value("resolution") == "480p",
                 "final_available": available, "job_id": parent_id if child_of_draft else cp.get("job_id", "") if cp.get("draft_preview") else "",
                 "source_completed": source_completed, "final_resolution": selected_final or cp.get("draft_final_resolution"),
                 "run_locked": (cp.get("stage") == "local_succeeded" and matches or verifying and
@@ -987,7 +1005,8 @@ class MyBoxController:
             may_create = not refresh and not resume and (not cp or cp.get("stage") in {"local_succeeded", "not_submitted", "failed"})
             if may_create and not final and shot_code_error is not None:
                 raise shot_code_error
-            if may_create and final and frozen_params["model_id"] != _host(self.node).SEEDANCE_2_5_MODEL_ID:
+            if may_create and final and (frozen_params["model_id"] != _host(self.node).SEEDANCE_2_5_MODEL_ID
+                    or cp.get("model_id") != _host(self.node).SEEDANCE_2_5_MODEL_ID):
                 raise ValueError("Private Draft final requires Seedance 2.5.")
             if (manual_paths and may_create and
                     (self.node._manual_reference_unverified() or (not final and cp.get("render_input_sha256") != frozen_digest))):
@@ -1020,9 +1039,15 @@ class MyBoxController:
             del token
             self._capabilities = None
             self._projection_checked_at = 0.0
-            self._capabilities = await asyncio.to_thread(broker.capabilities)
-            self._guard(epoch, origin)
-            current_workspace = self._capabilities.workspace
+            # An accepted 2.6 key remains retrievable even when the maintenance
+            # adapter has no model catalogue. The authenticated refresh checks
+            # its original request, account workspace, model and task.
+            if refreshing and cp.get("model_id") == _host(self.node).SEEDANCE_2_6_MODEL_ID:
+                current_workspace = None
+            else:
+                self._capabilities = await asyncio.to_thread(broker.capabilities)
+                self._guard(epoch, origin)
+                current_workspace = self._capabilities.workspace
             if cp and (refreshing or final) and current_workspace is not None and current_workspace["workspace_id"] != cp["selection"]["workspace_id"]:
                 cp = await self._forget_frame(cp)
                 raise ValueError("Restore the original account workspace to retrieve this private My Box Task.")
@@ -1084,7 +1109,7 @@ class MyBoxController:
                 if not final or not projection.get("child_task_id"):
                     if shot_code_error is not None:
                         raise shot_code_error
-                    self._capabilities.require_submission("draft_final" if final else "only")
+                    self._capabilities.require_submission("draft_final" if final else "only", model=frozen_params["model_id"])
                     params = frozen_params
                     if destination_error is not None:
                         raise destination_error
@@ -1116,14 +1141,14 @@ class MyBoxController:
                             # Creating a workspace can make its private Stock capability visible.
                             self._capabilities = await asyncio.to_thread(broker.capabilities)
                             self._guard(epoch, origin)
-                            self._capabilities.require_submission("only")
-                    capability = getattr(self._capabilities, "stock_request", None)
+                            self._capabilities.require_submission("only", model=params["model_id"])
+                    capability = self._capabilities.stock_for_model(params["model_id"])
                     stock = (capability if self._capabilities._queue_admission is None and capability
                              and capability["workspace_id"] == selection["workspace_id"] else None)
                     stock_source = projection.get("stock_draft_source") if final else None
                     stock_enabled = (stock_required if final else bool(stock and stock.get(
                         "draft_preview" if params.get("_private_draft_preview") else "normal_generation") is True))
-                    if not final:
+                    if not final and params["model_id"] == _host(self.node).SEEDANCE_2_5_MODEL_ID:
                         m = _host(self.node)
                         if m._requires_stock_seedance_settings(params["task"], params["duration"], audio=params["reference_audio"],
                                 visual=params["reference_images"] or params["video_references"] or frozen_source):
@@ -1148,8 +1173,11 @@ class MyBoxController:
                             raise ValueError("This My Box workspace cannot use the selected Stock Final output format.")
                         params["output_format"] = output_format
                     else:
+                        profile = ({"resolution": params["resolution"], "refresh": True}
+                                   if params["model_id"] == _host(self.node).SEEDANCE_2_6_MODEL_ID else {})
                         params["output_format"] = await asyncio.to_thread(bridge.require_seedance_features,
-                            model_id=params["model_id"], task=params["task"], output_format=params["output_format"], return_last_frame=params["return_last_frame"], allow_output_fallback=True)
+                            model_id=params["model_id"], task=params["task"], output_format=params["output_format"],
+                            return_last_frame=params["return_last_frame"], allow_output_fallback=True, **profile)
                     self._guard(epoch, origin)
                     base = await self._payload(params, broker, selection, client_id, epoch=epoch, origin=origin,
                         final_source=source_cp, stock=stock_enabled)
@@ -1187,7 +1215,7 @@ class MyBoxController:
                     self._guard(epoch, origin)
                     self._status("submitting", client_id)
                     submitted_this_run = True
-                    job = await self._create(broker, invocation, epoch=epoch, origin=origin)
+                    job = await self._create(broker, invocation, epoch=epoch, origin=origin, auth_digest=auth_digest)
                     self._guard(epoch, origin)
                     cp = await self._adopt(cp, job)
             deadline = time.monotonic() + params["generation_timeout_seconds"]

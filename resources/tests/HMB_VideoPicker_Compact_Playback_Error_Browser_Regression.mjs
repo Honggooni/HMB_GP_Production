@@ -77,8 +77,9 @@ try {
   assert.equal(await page.locator('[data-compact-preview-load-status="a"]').getAttribute('role'),'alert');
   const failure = page.locator('[data-compact-preview-load-status="a"] span');
   assert.match(await failure.innerText(), /[가-힣]/);
-  assert.match(await failure.getAttribute('title'), /Video playback/);
-  assert.equal(await page.locator('[data-retry-compact-video-uid="a"]').innerText(),'Retry');
+  assert.equal(await page.locator('#language-toggle').count(), 0);
+  assert.match(await failure.getAttribute('title'), /비디오 재생/);
+  assert.equal(await page.locator('[data-retry-compact-video-uid="a"]').innerText(),'다시 시도');
   assert.equal(await page.locator('[data-play-video-uid="a"]').getAttribute('aria-pressed'),'false');
   assert.deepEqual(await page.locator('[data-video-uid="a"]').first().evaluate(el=>({width:el.offsetWidth,height:el.offsetHeight,border:getComputedStyle(el).borderColor,background:getComputedStyle(el).backgroundColor})),geometry,'Error feedback preserves the existing card geometry/palette.');
   await page.evaluate(()=>{window.failedStatus=window.root.__hmbCompactPlaybackFailure.status;window.ownedMedia=window.root.__hmbCompactSharedVideoPlayer;window.retryLoads=window.loads.get(window.ownedMedia)||0;});

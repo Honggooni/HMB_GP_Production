@@ -9,6 +9,7 @@ import copy
 import importlib.util
 from pathlib import Path
 import sys
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -64,6 +65,123 @@ def node_fixture():
 
 
 class AgentStoreHydrationTests(unittest.TestCase):
+    def reset_fixture(self):
+        node = node_fixture()
+        raw = saved_store()
+        active = raw["active"]
+        raw["slots"]["channel\x1fshot-1"]["publication_warnings"] = {"store": "Retry"}
+        raw["results"][active] = {"result": {"run_id": "saved-2"}, "text": "Previous 2"}
+        node.set_parameter_value(STORE, copy.deepcopy(raw), initial_setup=True)
+        node._hmb_shot_catalog_snapshot = {"channel_uuid": "channel",
+            "shots": [{"number": n, "shot_uuid": f"shot-{n}"} for n in (1, 2, 3)]}
+        node._hmb_shot_channel_subscription = Mock(return_value=dict(
+            enabled=True, channel_uuid="channel", shot_uuid="shot-2", shot_number=2))
+        node._hmb_shot_execution_locks = {}
+        node._hmb_shot_result_lock = threading.RLock()
+        node._hmb_shot_workers = {}
+        node._hmb_shot_request_records = {}
+        node._hmb_verified_shot_inputs = {active: {"digest": "verified"}}
+        node._hmb_shot_run_status = {active: "succeeded"}
+        node._hmb_stage_revisions = {active: 8}
+        node._hmb_completed_stage_revisions = {active: 8}
+        node._hmb_stage_receivers = {active: {"receiver"}}
+        node._hmb_restore_current_ui = Mock()
+        node._hmb_project_shot_outputs = Mock()
+        node._hmb_notify_shot_preview = Mock()
+        return node, raw
+
+    def test_reset_clears_result_without_changing_prompt_or_other_slots(self):
+        node, raw = self.reset_fixture()
+        key = raw["active"]
+        other = node._hmb_shot_execution_locks["channel\x1fshot-3"] = threading.Lock()
+        with other:
+            self.assertTrue(node._hmb_reset_selected_shot())
+        expected = copy.deepcopy(raw)
+        expected["results"].pop(key)
+        expected["slots"][key].update(result={}, outputs={"output": "", "logs": "", "agent": {}})
+        self.assertEqual(node.parameter_values[STORE], expected)
+        self.assertEqual(node._hmb_stage_revisions, {key: 9})
+        self.assertNotIn(key, node._hmb_completed_stage_revisions)
+        self.assertNotIn(key, node._hmb_stage_receivers)
+        self.assertNotIn(key, node._hmb_verified_shot_inputs)
+        restored = node_fixture()
+        restored.set_parameter_value(STORE, copy.deepcopy(node.parameter_values[STORE]), initial_setup=True)
+        self.assertEqual(restored._hmb_shot_results, expected["results"])
+        self.assertEqual(restored._hmb_shot_slots, expected["slots"])
+        node._hmb_notify_shot_preview.assert_called_once_with(channel_uuid="channel", shot_uuid="shot-2")
+
+    def test_reset_closed_row_without_projection(self):
+        node, raw = self.reset_fixture()
+        target = node._hmb_shot_catalog_snapshot["shots"][0]
+        self.assertTrue(node._hmb_reset_selected_shot(target=target))
+        expected = copy.deepcopy(raw)
+        key = "channel\x1fshot-1"
+        expected["results"].pop(key)
+        expected["slots"][key].pop("publication_warnings")
+        expected["slots"][key].update(result={}, outputs={"output": "", "logs": "", "agent": {}})
+        self.assertEqual(node.parameter_values[STORE], expected)
+        node._hmb_project_shot_outputs.assert_not_called()
+        node._hmb_notify_shot_preview.assert_called_once_with(channel_uuid="channel", shot_uuid="shot-1")
+
+    def test_reset_removes_only_failed_diagnostic_and_keeps_inputs(self):
+        node, raw = self.reset_fixture()
+        key = raw["active"]
+        node._hmb_shot_results.pop(key)
+        node._hmb_shot_slots[key].update(result={"status": "failed"}, outputs={"output": "failed"})
+        node._hmb_shot_run_status[key] = "failed"
+        node._hmb_project_shot_outputs = Mock()
+        self.assertTrue(node._hmb_reset_selected_shot())
+        expected = copy.deepcopy(raw["slots"])
+        cleared = {"output": "", "logs": "", "agent": {}}
+        expected[key].update(result={}, outputs=cleared)
+        self.assertEqual(node.parameter_values[STORE]["slots"], expected)
+        self.assertNotIn(key, node._hmb_shot_run_status)
+        node._hmb_project_shot_outputs.assert_called_once_with(key, cleared, {})
+
+    def test_failed_reset_keeps_completion_and_proof_and_releases_the_gate(self):
+        node, raw = self.reset_fixture()
+        key = raw["active"]
+        with patch.object(node, "_hmb_persist_shot_store", side_effect=RuntimeError("SDK rejected store")):
+            with self.assertRaisesRegex(RuntimeError, "SDK rejected store"):
+                node._hmb_reset_selected_shot()
+        self.assertEqual(node.parameter_values[STORE], raw)
+        self.assertEqual(node._hmb_stage_revisions, {key: 8})
+        self.assertEqual(node._hmb_completed_stage_revisions, {key: 8})
+        self.assertEqual(node._hmb_stage_receivers, {key: {"receiver"}})
+        self.assertEqual(node._hmb_shot_run_status, {key: "succeeded"})
+        self.assertEqual(node._hmb_verified_shot_inputs, {key: {"digest": "verified"}})
+        self.assertEqual(node._hmb_shot_results, raw["results"])
+        self.assertFalse(node._hmb_shot_execution_locks[key].locked())
+        node._hmb_restore_current_ui.assert_not_called()
+        self.assertTrue(node._hmb_reset_selected_shot())
+
+    def test_reset_rejects_busy_stale_or_unbound_selection_and_leaves_only_untouched(self):
+        node, raw = self.reset_fixture()
+        key = raw["active"]
+        lock = node._hmb_shot_execution_locks[key] = threading.Lock()
+        with lock, self.assertRaises(ValueError):
+            node._hmb_reset_selected_shot()
+        with patch("_hmb_shot_routing.assert_shot_editable", side_effect=ValueError("render")), self.assertRaises(ValueError):
+            node._hmb_reset_selected_shot()
+        old = node._hmb_shot_channel_subscription.return_value
+        with patch.object(node, "_hmb_shot_channel_subscription", side_effect=[old, dict(old, shot_uuid="shot-3", shot_number=3)]):
+            with self.assertRaises(ValueError):
+                node._hmb_reset_selected_shot()
+        for changes in ({"_hmb_slot_switching": True}, {"_hmb_shot_catalog_snapshot": {}},
+                        {"_hmb_manual_rebind": {"required": True}}, {"_hmb_node_deleted": True},
+                        {"_hmb_shot_workers": {key: object()}}, {"_hmb_shot_run_status": {key: "preparing"}}):
+            with self.subTest(changes=changes), patch.dict(vars(node), changes), self.assertRaises(ValueError):
+                node._hmb_reset_selected_shot()
+        node._hmb_shot_channel_subscription.return_value.update(shot_uuid="shot-3", shot_number=3)
+        with self.assertRaises(ValueError):
+            node._hmb_reset_selected_shot()
+        node._hmb_explicit_only = True
+        self.assertFalse(node._hmb_reset_selected_shot())
+        node._hmb_restore_current_ui.assert_not_called()
+        self.assertEqual(node.parameter_values[STORE], raw)
+        self.assertEqual(node._hmb_completed_stage_revisions, {key: 8})
+        self.assertEqual(node._hmb_shot_results, raw["results"])
+
     def test_initial_store_restores_private_slots_and_active_without_after_hook(self):
         node = node_fixture()
         raw = saved_store()

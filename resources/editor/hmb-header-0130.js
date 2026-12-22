@@ -87,18 +87,9 @@ function hmb130HeaderItems(nodeType, library, nativeItems) {
 }
 
 const hmb130PendingRefreshes = new Map();
-async function hmb130RefreshConnections(nodeName, nativeReset) {
-  const root = [...document.querySelectorAll(".react-flow__node[data-id]")]
-    .find(candidate => candidate.getAttribute("data-id") === nodeName);
-  if (!root?.querySelector("[data-hmb-flow-map-button]")) {
-    return nativeReset?.();
-  }
-  const selector = root.querySelector(".hmb-seedance-shot__select");
-  if (selector && !selector.disabled && selector.value === "__hmb_shot_only__") {
-    selector.focus();
-    try { selector.showPicker?.(); } catch { /* Keep the existing selector focused. */ }
-    return;
-  }
+async function hmb130RefreshConnections(nodeName) {
+  // Library ownership was checked by the header. A recycled DOM slot, Only
+  // or an intentionally detached node must never trigger native replacement.
   const epoch = hmbNativeStudioFlowEpoch;
   if (hmb130PendingRefreshes.get(nodeName) === epoch) return;
   hmb130PendingRefreshes.set(nodeName, epoch);
@@ -107,20 +98,15 @@ async function hmb130RefreshConnections(nodeName, nativeReset) {
     const status = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(
       "HMBGetNodeConnectionsRequest", node, {timeoutMs:10000}), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
-    if (status.detached) return nativeReset?.();
-    if (!status.can_refresh) {
-      z.warning("다시 적용할 연결을 확인하세요", {description:hmb130ConnectionError(status.details), style:{color:"#facc15"}});
-      return;
-    }
     const refreshed = hmbNativeConnectionSnapshot(await hmb130ConnectionRequest(
-      "HMBManageNodeConnectionsRequest", {...node, operation:"refresh", expected_state_token:status.state_token},
+      "HMBManageNodeConnectionsRequest", {...node, operation:"recover", expected_state_token:status.state_token},
       {timeoutMs:10000}), nodeName);
     if (epoch !== hmbNativeStudioFlowEpoch) return;
     if (refreshed.altered_workflow_state === true) hmbNativeConnectionDirty();
-    if (refreshed.refresh_confirmed === true) z.success("재 연결 완료", {style:{color:"#4ade80"}});
-    else z.warning("연결 대상을 확인하세요", {description:hmb130ConnectionError(refreshed.details), style:{color:"#facc15"}});
+    if (refreshed.refresh_confirmed === true) z.success(refreshed.details || "화면을 갱신했습니다.", {style:{color:"#4ade80"}});
+    else z.warning("복구 상태를 확인하세요", {description:hmb130ConnectionError(refreshed.details), style:{color:"#facc15"}});
   } catch (error) {
-    if (epoch === hmbNativeStudioFlowEpoch) z.error("연결 요청에 실패했습니다", {description:hmb130ConnectionError(error), style:{color:"#f87171"}});
+    if (epoch === hmbNativeStudioFlowEpoch) z.error("복구 요청에 실패했습니다", {description:hmb130ConnectionError(error), style:{color:"#f87171"}});
   } finally {
     if (hmb130PendingRefreshes.get(nodeName) === epoch) hmb130PendingRefreshes.delete(nodeName);
   }
@@ -299,11 +285,31 @@ function hmbUse130IntegratedHeader(host, nodeName, nodeType, library, collapsed,
     };
     const selector = `${hmb130HeaderWidget},${hmb130HeaderSlots}`;
     const containsSlot = element => element.nodeType === 1 && (element.matches(selector) || element.querySelector(selector));
+    // React Flow moves selected nodes with inline transforms. Never measure
+    // the header on that path. ResizeObserver covers real size changes.
+    const visibilityKey = () => {
+      const s = node.style;
+      return [s.display, s.visibility, s.opacity, s.contentVisibility].join("|");
+    };
+    let visibility = visibilityKey();
+    const needsHeader = change => {
+      if (change.type !== "attributes") {
+        if (active && active.container.contains(change.target) && active.identity.isConnected &&
+            active.actions.isConnected && active.surface?.contains(active.identity) &&
+            active.surface.contains(active.actions)) return false;
+        return [...change.addedNodes, ...change.removedNodes].some(containsSlot);
+      }
+      if (change.target === node && change.attributeName === "style") {
+        const next = visibilityKey();
+        if (next === visibility) return false;
+        visibility = next;
+        return true;
+      }
+      return change.attributeName === hmb130IdentitySlot || change.attributeName === hmb130ActionsSlot
+        || change.target === node || (active ? change.target.contains(active.container) : containsSlot(change.target));
+    };
     const observer = new view.MutationObserver(changes => {
-      if (changes.some(change => change.type === "attributes"
-        ? change.attributeName === hmb130IdentitySlot || change.attributeName === hmb130ActionsSlot
-          || change.target === node || (active ? change.target.contains(active.container) : containsSlot(change.target))
-        : [...change.addedNodes, ...change.removedNodes].some(containsSlot))) schedule();
+      if (changes.some(needsHeader)) schedule();
     });
     observer.observe(node, {childList:true, subtree:true, attributes:true,
       attributeFilter:["hidden", "style", "class", "data-hmb-color-lut-widget", "data-hmb-native-node-type",

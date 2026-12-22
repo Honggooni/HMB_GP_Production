@@ -87,6 +87,67 @@ def authored(t, node):
                 reference_audio=deepcopy(node._get_list_input("reference_audio")))
 
 
+def check_only_legacy_render_inputs(t, node):
+    """The completion guard must see the same old Only references as submission."""
+    assert node._draft_only_mode()
+    baseline = node._render_authoring_digest()
+    assert baseline
+    for field, suffix in (("reference_images", "png"), (t.VIDEO_REFERENCES_PARAMETER, "mp4"), ("reference_audio", "wav")):
+        old = [f"https://media.invalid/old.{suffix}"]
+        new = [f"https://media.invalid/new.{suffix}"]
+        # Match a legacy restore without a native child entry or a new list edit.
+        before = node.parameter_values.get(field)
+        existed = field in node.parameter_values
+        try:
+            node.parameter_values[field] = old
+            assert not node.get_parameter_value(field) and node._get_list_input(field) == old
+            previous = node._render_authoring_digest()
+            completed = {"render_input_sha256": previous}
+            assert previous and previous != baseline and node._matching_completed_render(completed), field
+            node.parameter_values[field] = new
+            assert node._get_list_input(field) == new and not node._matching_completed_render(completed), field
+            node.parameter_values[field] = old
+            assert node._matching_completed_render(completed), field
+            # An explicit clear or an incoming wire owns even an empty list.
+            with mock.patch.object(node, "_hmb_explicit_list_authority", {field}):
+                assert not node._get_list_input(field) and node._render_authoring_digest() == baseline
+            with mock.patch.object(node, "_has_incoming_parameter_connection", side_effect=lambda key: key == field):
+                assert not node._get_list_input(field) and node._render_authoring_digest() == baseline
+        finally:
+            if existed:
+                node.parameter_values[field] = before
+            else:
+                node.parameter_values.pop(field, None)
+    assert node._render_authoring_digest() == baseline
+    record("only_legacy_reference_list_completion_matches_render", combinations=3, provider_calls=0)
+
+
+def check_saved_reference_service(t, node):
+    key = "local_video_upload_service"
+    assert node.get_parameter_value(key) == t.LOCAL_VIDEO_UPLOAD_TOS
+    for stored, expected in (("Griptape Cloud (Existing)", t.LOCAL_VIDEO_UPLOAD_GRIPTAPE),
+                             ("Griptape Cloud (Other)", t.LOCAL_VIDEO_UPLOAD_TOS),
+                             (t.LOCAL_VIDEO_UPLOAD_GRIPTAPE, t.LOCAL_VIDEO_UPLOAD_GRIPTAPE),
+                             (t.LOCAL_VIDEO_UPLOAD_TOS, t.LOCAL_VIDEO_UPLOAD_TOS)):
+        node.set_parameter_value(key, stored, initial_setup=True)
+        node._update_parameter_visibility()
+        assert node.get_parameter_value(key) == expected
+        assert node._hmb_preflight_parameters(bound=False)[key] == expected
+        assert node.get_parameter_by_name("tos_url_validity_seconds").hide == (expected != t.LOCAL_VIDEO_UPLOAD_TOS)
+    store = t._rows.STORE
+    before = node.get_parameter_value(store)
+    legacy = {"version": 1, "pages": {"a": {key: "Griptape Cloud (Existing)"}, "b": {key: t.LOCAL_VIDEO_UPLOAD_TOS}}}
+    try:
+        node.set_parameter_value(store, legacy, initial_setup=True)
+        restored = node.get_parameter_value(store)
+        assert restored["pages"]["a"][key] == t.LOCAL_VIDEO_UPLOAD_GRIPTAPE
+        assert restored["pages"]["b"] == legacy["pages"]["b"]
+        assert legacy["pages"]["a"][key] == "Griptape Cloud (Existing)"
+    finally:
+        node.set_parameter_value(store, before, initial_setup=True)
+    record("legacy_reference_service_preserves_explicit_cloud_only", combinations=6, provider_calls=0)
+
+
 def configure(t, node, number):
     values = dict(model_id=t.MODEL_NAME_SEEDANCE_2_5, task=t.TASK_REFERENCE_TO_VIDEO,
                   prompt=f"Literal mode {number} {{RGB(12, 34, 56)}} OFF 0 한국어",
@@ -532,9 +593,12 @@ def check_kling_transition_retains_compatible_settings(t, node):
     pending = node._hmb_model_reset_request
     assert pending and node.get_parameter_value("model_id") == t.MODEL_NAME_SEEDANCE_2_5
     assert node.parameter_output_values["video_url"] == "completed-fixture.mov"
-    node.set_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER, {
-        "schema": t.MODEL_RESET_ACTION_SCHEMA, "token": pending["token"], "confirm": True,
-    })
+    action = {"schema": t.MODEL_RESET_ACTION_SCHEMA, "token": pending["token"], "confirm": True}
+    with mock.patch.object(t._shot_routing, "publish_source_widget_view") as publish:
+        node.set_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER, action)
+        node.set_parameter_value(t.SEEDANCE_SHOT_WIDGET_PARAMETER, action)
+        assert [call.args for call in publish.call_args_list if call.args[1] == "model_id"] == [
+            (node, "model_id", t.MODEL_NAME_KLING_4)]
     assert node.get_parameter_value("model_id") == t.MODEL_NAME_KLING_4
     assert node.get_parameter_value("task") == t.TASK_TEXT_ONLY
     assert node.get_parameter_value("ratio") == "9:16"
@@ -1287,6 +1351,9 @@ def check_single_run_scope(engine, generators):
 
 def check_only_prompt_round_trip(engine, t, generator, manager):
     """Move a real native wire at selection time, without running a model."""
+    from itertools import product
+
+    import _hmb_generator_rows as rows
     from griptape_nodes.retained_mode.events.connection_events import CreateConnectionRequest, DeleteConnectionRequest
     from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
 
@@ -1312,7 +1379,8 @@ def check_only_prompt_round_trip(engine, t, generator, manager):
           mock.patch.object(manager, "_hmb_agent_shot_preview",
                             side_effect=lambda **scope: dict(shot=scope, text=projected))):
         generator._hmb_reconcile_shot_routing(catalog(t))
-        for literal, corrupt in (("한글 {{Only}} 0 OFF", False), ("", False), ("Rejected draft", True)):
+        cases = (("한글 {{Only}} 0 OFF", False), ("", False), ("Rejected draft", True))
+        for switch, (literal, corrupt) in product((False, True), cases):
             send(engine, SetParameterValueRequest(node_name=generator.name, parameter_name="prompt",
                                                  value=literal, data_type="str", initial_setup=False))
             select(engine, t, generator, SHOTS[0]["shot_uuid"])
@@ -1322,11 +1390,26 @@ def check_only_prompt_round_trip(engine, t, generator, manager):
             assert draft["text"] == literal
             if corrupt:
                 draft["revision"] += 1
+            if switch:
+                fields = generator._hmb_seedance_mode_widget_fields()
+                command = dict(schema=rows.ACTION, version=1, request_id=uuid4().hex, action="open",
+                    expected_instance=fields["execution_mode_instance"],
+                    expected_revision=fields["execution_mode_revision"],
+                    channel_uuid=CHANNEL, shot_uuid=SHOTS[1]["shot_uuid"])
+                send(engine, SetParameterValueRequest(node_name=generator.name, parameter_name=rows.HEADER,
+                                                     value=command, initial_setup=False))
+                assert not generator._hmb_row_error and generator._shot_identity()["shot_uuid"] == SHOTS[1]["shot_uuid"]
+                assert generator._manual_agent_prompt_source() is manager
+                assert generator.parameter_values["prompt"] == projected
+                saved = generator.metadata.get(t._HMB_ONLY_PROMPT_DRAFT_METADATA)
+                assert saved == (None if corrupt else generator._hmb_only_prompt_stamp(
+                    generator._hmb_seedance_mode_intent(), literal))
             select(engine, t, generator)
             assert generator._manual_agent_prompt_source() is None
             assert generator.get_parameter_value("prompt") == ("" if corrupt else literal)
             assert "text" not in generator.metadata[t._HMB_ONLY_PROMPT_DRAFT_METADATA]
     record("managed_wire_preserves_direct_only_text_and_explicit_clear_and_rejects_stale_revision")
+    record("managed_row_switch_preserves_only_text_and_explicit_clear_and_rejects_stale_revision")
 
 
 def check_connected_only_agent(engine, t, agents, generator):
@@ -1582,6 +1665,8 @@ async def exercise(engine, phase, out):
         fresh._apply_seedance_shot_selection("", fallback_to_available=False)
         record("fresh_generator_starts_only_and_binds_when_a_real_catalog_arrives")
         only = create("Mode Only")
+        check_saved_reference_service(t, only)
+        check_only_legacy_render_inputs(t, only)
         configure(t, only, 6)
         only._hmb_clear_shot_routing_catalog()
         select(engine, t, only)
@@ -2005,7 +2090,8 @@ def run_phase(phase, out, *, workspace=None, exercise_flow=None, use_standard=Tr
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", choices=("save", "reopen"))
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/only-explicit-mode-local808-20261019/sdk/manual")
+    parser.add_argument("--out", type=Path, default=Path(os.environ["HMB_RUN_TEMP"]) / "execution-mode"
+                        if os.environ.get("HMB_RUN_TEMP") else ROOT / "reports/only-explicit-mode-local808-20261019/sdk/manual")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.phase:

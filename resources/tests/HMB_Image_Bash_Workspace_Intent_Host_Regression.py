@@ -18,6 +18,8 @@ import tempfile
 from unittest import mock
 from uuid import uuid4
 
+from hmb_host_workflow import run_in_fixture_workflow
+
 ROOT=Path(__file__).resolve().parents[2]
 PRODUCT=Path(os.environ.get('HMB_WORKSPACE_INTENT_SOURCE_ROOT',str(ROOT)))
 OUT=Path(os.environ.get('HMB_WORKSPACE_INTENT_REPORT_DIR',str(ROOT/'reports/regression-checks/HMB_Image_Bash_Workspace_Intent_Host_Regression')))
@@ -213,5 +215,5 @@ if __name__=='__main__':
             os.chdir(folder);logging.disable(logging.CRITICAL)
             try:
                 from griptape_nodes.retained_mode.engine import engine_scope
-                with engine_scope() as engine:asyncio.run(exercise(engine))
+                with engine_scope() as engine:asyncio.run(run_in_fixture_workflow(engine, "ExplicitWorkspaceIntents", exercise))
             finally:os.chdir(previous);logging.shutdown()

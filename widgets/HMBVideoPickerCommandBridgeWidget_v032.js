@@ -32,20 +32,21 @@ export function hmbCollapseCommandBridgeLayoutRow(container) {
   return 0;
 }
 
+const inertStyles = [
+  ["height", "0px"], ["min-height", "0px"], ["max-height", "0px"],
+  ["margin", "0px"], ["padding", "0px"], ["border", "0px"],
+  ["overflow", "hidden"], ["opacity", "0"], ["pointer-events", "none"],
+];
+
 function makeContainerInert(container) {
-  if (!container?.style) return;
-  container.setAttribute?.("aria-hidden", "true");
-  for (const [property, value] of [
-    ["height", "0px"],
-    ["min-height", "0px"],
-    ["max-height", "0px"],
-    ["margin", "0"],
-    ["padding", "0"],
-    ["border", "0"],
-    ["overflow", "hidden"],
-    ["opacity", "0"],
-    ["pointer-events", "none"],
-  ]) container.style.setProperty?.(property, value, "important");
+  const style = container?.style;
+  if (!style) return;
+  if (container.getAttribute?.("aria-hidden") !== "true") container.setAttribute?.("aria-hidden", "true");
+  for (const [property, value] of inertStyles) {
+    if (style.getPropertyValue?.(property) !== value || style.getPropertyPriority?.(property) !== "important") {
+      style.setProperty?.(property, value, "important");
+    }
+  }
 }
 
 function bridgeValue(props) {
@@ -64,10 +65,9 @@ function hmbNativeUiImplementation(container, props) {
     };
   }
   container.__hmbVideoPickerCommandBridgeCleanup?.();
-  makeContainerInert(container);
-
   let latestProps = props || {};
   let runtimeId = "";
+  let shadowedBy = null;
   const token = `hmb-command-bridge-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const registry = commandRegistry();
 
@@ -95,9 +95,22 @@ function hmbNativeUiImplementation(container, props) {
 
   const register = (nextRuntimeId) => {
     const nextId = clean(nextRuntimeId);
+    const owner = registry?.get(nextId);
+    // dispatch reads latestProps. A repeated echo must not re-register the
+    // bridge or force a layout read for an unchanged pair of transports.
+    if (runtimeId === nextId && owner && (owner.token === token || owner.token === shadowedBy)) return;
     if (runtimeId && registry?.get(runtimeId)?.token === token) registry.delete(runtimeId);
     runtimeId = nextId;
-    if (runtimeId && registry) registry.set(runtimeId, { token, dispatch });
+    shadowedBy = null;
+    if (!runtimeId || !registry) return;
+    // The editor can also mount this transport in its hidden measurement
+    // copy. Only check inherited visibility on a collision. The intentional
+    // opacity:0 on the live bridge must not suppress its command callback.
+    if (owner && container.checkVisibility?.({ visibilityProperty: true }) === false) {
+      shadowedBy = owner.token;
+      return;
+    }
+    registry.set(runtimeId, { token, dispatch });
   };
   register(bridgeValue(latestProps).runtime_instance_id);
 
@@ -114,7 +127,6 @@ function hmbNativeUiImplementation(container, props) {
     update(nextProps) {
       latestProps = nextProps || {};
       register(bridgeValue(latestProps).runtime_instance_id);
-      makeContainerInert(container);
     },
   };
 }
@@ -210,7 +222,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };
@@ -262,6 +281,21 @@ function hmbNativeUiContract(container, props, mount, policy) {
 }
 // HMB_NATIVE_DISABLED_ADAPTER_V1_END
 
+// A locked echo may skip the transport update. Still repair any host changes
+// to this element, keeping the same controller for the lifetime of the mount.
+const bridgeHandles = new WeakMap();
 export default function HMBVideoPickerCommandBridgeWidget(container, props) {
-  return hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "picker-bridge", allowControl: null });
+  const controller = hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "picker-bridge", allowControl: null });
+  if (!container) return controller;
+  makeContainerInert(container);
+  if (!bridgeHandles.has(controller)) {
+    bridgeHandles.set(controller, {
+      cleanup: controller.cleanup,
+      update(nextProps) {
+        controller.update(nextProps);
+        if (container.__hmbNativeUiContract?.proxy === controller) makeContainerInert(container);
+      },
+    });
+  }
+  return bridgeHandles.get(controller);
 }

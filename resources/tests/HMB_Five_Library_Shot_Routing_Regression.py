@@ -1073,7 +1073,8 @@ assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
 assert 'rawValue?.schema === "hmb-agent-shot-row"' in agent_widget
 assert 'hmb-agent-shot-accordion' in agent_widget and 'class="agent-shot-tab nodrag"' in agent_widget
 assert 'aria-expanded=' in agent_widget and 'class="agent-shot-run nodrag"' in agent_widget
-assert 'const selectClick=()=>send("select")' in agent_widget
+select_click = agent_widget.split("const selectClick=event=>{", 1)[1].split("const runClick=", 1)[0]
+assert select_click.index("event?.stopPropagation()") < select_click.index('send("select")')
 assert '?"cancel_selected":"run_selected"' in agent_widget
 assert 'class="agent-shot-select' not in agent_widget
 assert 'class="agent-only-toggle' not in agent_widget

@@ -117,16 +117,12 @@ for (const language of ["ko", "en"]) {
   const select = { options: [], innerHTML: "", value: "" };
   prompt.hmbSyncSelectOptions(select, ["", "Cyan", "Lavender"], "Cyan", "—", restored);
   assert.equal(select.value, "Cyan");
-  assert.match(select.innerHTML, language === "ko"
-    ? /value="Cyan" selected>시안<\/option>/
-    : /value="Cyan" selected>Cyan<\/option>/);
-  assert.match(select.innerHTML, language === "ko"
-    ? /value="Lavender" >라벤더<\/option>/
-    : /value="Lavender" >Lavender<\/option>/);
+  assert.equal(restored.ui.language, "ko");
+  assert.match(select.innerHTML, /value="Cyan" selected>시안<\/option>/);
+  assert.match(select.innerHTML, /value="Lavender" >라벤더<\/option>/);
   const labels = [["Teal", "틸"], ["Brown", "브라운"], ["Olive", "올리브"], ["Dusty Plum", "더스티 플럼"], ["Sage", "세이지"]];
   prompt.hmbSyncSelectOptions(select, labels.map(([name]) => name), "Dusty Plum", "—", restored);
-  for (const [name, korean] of labels) {
-    const label = language === "ko" ? korean : name;
+  for (const [name, label] of labels) {
     assert.match(select.innerHTML, new RegExp(`value="${name}"[^>]*>${label}</option>`));
   }
 }

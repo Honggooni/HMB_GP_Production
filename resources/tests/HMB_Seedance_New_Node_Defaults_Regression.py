@@ -79,6 +79,7 @@ assert grouped_defaults == {
     target.DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER: False,
     target.PROMPT_SOUND_AUDIO_DISPLAY_PARAMETER: None,
     "output_format": "mov",
+    "local_video_upload_service": target.LOCAL_VIDEO_UPLOAD_TOS,
 }
 assert node._output_file._default_filename == "volcengine_seedance_video.mov"
 

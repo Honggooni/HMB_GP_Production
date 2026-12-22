@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
-from HMB_Color_LUT_Node_Regression import ColorLUTNodeRegression as Fixture, ControlledThread, SHOT_A, SHOT_B
+from HMB_Color_LUT_Node_Regression import ColorLUTNodeRegression as Fixture, ControlledThread, SHOT_A, SHOT_B, upload_fixture_bytes
 import HMBColorLUTLibrary as target
 import _hmb_shot_routing as routing
 import _hmb_review as review
@@ -34,7 +34,9 @@ class ColorLUTUploadRegression(unittest.TestCase):
         self.asset = types.SimpleNamespace(name="Assets", _hmb_shot_routing_catalog=lambda: {
             "channel_uuid": SHOT_A["channel_uuid"], "shots": [{**SHOT_A, "name": "e201s001c001__"}, SHOT_B]},
             _hmb_project_identity=lambda: copy.deepcopy(self.project))
-        self.source = {**self.fixture.source(), "schema": "hmb-generated-video-source", "version": 1,
+        self.fixture.graded_bytes = upload_fixture_bytes("blue")
+        (self.root / "original.mov").write_bytes(upload_fixture_bytes())
+        self.source = {**self.fixture.source(name="original.mov"), "schema": "hmb-generated-video-source", "version": 1,
                        "task_id": "job-offline-lut", "generation_id": "job-offline-lut", "result_revision": 1,
                        "source_node_instance_id": "original-generator-instance"}
         self.generator = types.SimpleNamespace(name="Generator", _hmb_generated_video_source_snapshot=lambda: copy.deepcopy(self.source))
@@ -62,7 +64,7 @@ class ColorLUTUploadRegression(unittest.TestCase):
             patch.start(); self.addCleanup(patch.stop)
         self.node._hmb_color_lut_state["source"] = copy.deepcopy(self.source)
         path = self.root / "graded.mov"
-        path.write_bytes(b"offline-graded-video")
+        path.write_bytes(self.fixture.graded_bytes)
         result = {"path": str(path), "source_path": self.source["path"], "job_id": "local-export-1", "settings": copy.deepcopy(self.node._hmb_color_lut_state["settings"])}
         self.node._record_export_proof(copy.deepcopy(self.node._hmb_color_lut_state), result, threading.Event())
         self.node._hmb_color_lut_state["result"] = result
@@ -79,6 +81,117 @@ class ColorLUTUploadRegression(unittest.TestCase):
                 "display_name": "HMB Color LUT", "source_kind": "HMB Color LUT", "bytes": context["size"], "created": True,
                 **{key: context[key] for key in
                 ("source_task_id", "project_id", "project_name", "channel_uuid", "shot_uuid", "sha256", "shot_name")}}
+
+    def prepare_private_picker(self):
+        base = target.COLOR_LUT_MANUAL_UPLOAD_PATH
+        origin = self.bridge.server_url
+        self.enterContext(mock.patch("_hmb_broker_config.load_broker_base_url", return_value=origin))
+        self.node._manual_projects_origin = origin
+        self.node._manual_projects = [{"id": "my-box", "name": "마이박스"}]
+        self.node._group_owner = target._digest([origin, "owner-one"])
+        projects = copy.deepcopy(self.node._manual_projects)
+        capabilities = self.bridge.review_capabilities()
+        capabilities["color_lut_manual_upload"] = dict(
+            schema=target.COLOR_LUT_MANUAL_UPLOAD_SCHEMA, version=1, enabled=True, max_bytes=1048576,
+            display_name="HMB Color LUT", upload_path=base, status_path=base + "/{idempotency_key}",
+            projects_path=base + "/projects", group_destination="group-v1")
+        self.bridge.review_capabilities = lambda: capabilities
+        old = self.bridge._request_json
+
+        def request(method, path, **kwargs):
+            self.assertEqual(method, "GET")
+            if path == base + "/projects":
+                return dict(schema="hmb-color-lut-manual-projects", version=1, projects=projects)
+            return old(method, path, **kwargs)
+        self.bridge._request_json = request
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"], state["shot"]), primary=True)
+        return state, projects
+
+    def test_bound_private_cut_recovers_its_exact_export_without_publication(self):
+        state, projects = self.prepare_private_picker()
+        original = copy.deepcopy(state)
+        calls = []
+
+        def transport(c, *, retrieve, cancel):
+            calls.append((c["receipt_id"], c["artifact"], c["project_id"], retrieve))
+            self.assertEqual(c["file_name"], "my-cut.mov")
+            self.assertFalse({"source_task_id", "channel_uuid", "shot_uuid", "group_id", "episode"} & set(c))
+            if not retrieve:
+                raise TimeoutError("lost receipt")
+            return dict(schema="hmb-color-lut-manual-upload-result", version=1, manual=True, asset_id="a-private",
+                        derived_task_id="d-private", created=False, display_name="HMB Color LUT", source_kind="HMB Color LUT",
+                        bytes=c["size"], **{k: c[k] for k in ("project_id", "project_name", "sha256", "file_name")})
+
+        with mock.patch.object(target, "export_video", side_effect=self.fixture.successful_export) as encode, \
+             mock.patch.object(self.node, "_upload_request", side_effect=transport):
+            command = dict(action="export_upload", cut_scope="source", cut_name="my-cut", cut_destination="my-box")
+            self.node._command(dict(id="private", **command, state=copy.deepcopy(state)))
+            self.fixture.drain()
+            self.assertEqual(self.node._upload_projection()["phase"], "unknown", str(state["status"]))
+            self.assertEqual([state[k] for k in ("shot", "source", "project", "manual_project")],
+                             [original[k] for k in ("shot", "source", "project", "manual_project")])
+            saved = self.node._cut_save()
+            self.node._cut_restore(saved)
+            self.assertEqual(state["cut_render"]["destination"], "my-box")
+            self.node._export_upload_proof(state)
+            changed = copy.deepcopy(state)
+            del changed["cut_render"]["destination"]
+            with self.assertRaises(ValueError):
+                self.node._export_upload_proof(changed)
+            self.node._web_upload_context = {}
+            self.node._web_upload_probe_key = ""
+            self.node._schedule_upload_probe()
+            self.fixture.drain()
+            with mock.patch.object(self.node, "_start_web_upload") as shifted:
+                self.node._command(dict(id="repair-during-unknown", action="upload_web", repair_only=True,
+                                        state=copy.deepcopy(state)))
+                shifted.assert_not_called()
+            self.node._command(dict(id="check", action="upload_web", check_only=True, state=copy.deepcopy(state)))
+            self.fixture.drain()
+            self.node._command(dict(id="stale-repair", action="upload_web", repair_only=True, state=copy.deepcopy(state)))
+            self.fixture.drain()
+            self.node._command(dict(id="already-sent", **command, state=copy.deepcopy(state)))
+            self.fixture.drain()
+            self.assertEqual(calls, [(calls[0][0], "export", "my-box", check) for check in (False, True)])
+            encode.assert_called_once()
+            self.assertEqual(self.node._upload_projection()["phase"], "complete")
+            self.assertNotIn("published_shot", self.node._upload_projection())
+            self.assertIsNone(self.node._published_export_context(state, self.node._upload_graph_context(state)))
+            self.node._cut_restore({"cut_render": saved["cut_render"]})
+            self.node._export_upload_proof(state)
+            self.node._cut_restore(saved)
+            original_get = self.bridge._request_json
+            with mock.patch.object(self.bridge, "_request_json", side_effect=lambda method, path, **kw:
+                                   {"id": "different-owner"} if path == "/api/me" else original_get(method, path, **kw)):
+                with self.assertRaises(ValueError):
+                    self.node._prepare_upload_context(state)
+            projects.clear()
+            with self.assertRaises(ValueError):
+                self.node._prepare_upload_context(state)
+
+    def test_bound_my_box_is_not_a_free_form_destination_override(self):
+        state, _ = self.prepare_private_picker()
+        with mock.patch.object(target, "export_video") as encode, mock.patch.object(self.node, "_upload_request") as send:
+            for i, extra in enumerate(({}, {"cut_scope": "other"}, {"cut_scope": "clip", "cut_index": 30},
+                                       {"cut_scope": "source", "action": "export"},
+                                       {"cut_scope": "source", "cut_destination": "other"})):
+                command = dict(action="export_upload", cut_destination="my-box", id=f"bad-{i}", state=copy.deepcopy(state))
+                command.update(extra)
+                self.node._command(command)
+                self.fixture.drain()
+                self.assertEqual(state["status"]["phase"], "error")
+            request = dict(action="export_upload", cut_destination="my-box", cut_scope="source", state=copy.deepcopy(state))
+            with mock.patch.object(routing, "_incoming_connections", return_value=[]):
+                self.node._command(dict(id="removed-edge", **request))
+            with mock.patch.object(review, "task_origin", return_value="https://unrelated.test"):
+                self.node._command(dict(id="other-origin", **request))
+            self.node._manual_projects = []
+            request["state"]["upload_projects"] = [{"id": "my-box", "name": "forged"}]
+            self.node._command(dict(id="forged-cache", **request))
+            self.fixture.drain()
+            encode.assert_not_called()
+            send.assert_not_called()
 
     def test_bound_upload_uses_its_broker_membership_and_captured_shot(self):
         group_id = "grp-" + "a" * 32
@@ -504,13 +617,13 @@ class ColorLUTUploadRegression(unittest.TestCase):
         metadata = json.loads(body.split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0])
         self.assertEqual(set(metadata), {"schema", "version", "source_task_id", "source_revision", "channel_uuid", "shot_uuid", "workflow_id", "generator_node_id", "color_lut_node_id", "export_sha256", "export_bytes", "output_format", "settings_sha256"})
         self.assertNotIn(str(self.root).encode(), body)
-        suffix = "mov" if artifact == "export" else "mp4"
+        suffix = "mov"
         self.assertEqual(metadata["output_format"], suffix)
         self.assertIn(f'filename="color-lut.{suffix}"'.encode(), body)
-        self.assertIn(b"Content-Type: video/quicktime" if artifact == "export" else b"Content-Type: video/mp4", body)
+        self.assertIn(b"Content-Type: video/quicktime", body)
         self.assertIn(Path(context["path"]).read_bytes(), body)
         if artifact == "source":
-            self.assertNotIn(b"offline-graded-video", body)
+            self.assertNotIn(self.fixture.graded_bytes, body)
         expected = __import__("hashlib").sha256("\n".join(("hmb-color-lut-upload-v1", context["source_task_id"], context["sha256"], context["settings_sha256"], context["shot_uuid"])).encode()).hexdigest()
         self.assertEqual(context["upload_id"], expected)
 

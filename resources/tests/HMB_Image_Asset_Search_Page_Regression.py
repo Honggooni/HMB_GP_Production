@@ -6,6 +6,7 @@ import contextvars
 from collections import OrderedDict
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -265,7 +266,7 @@ for number in range(100):
 query_ms = (time.perf_counter() - start) * 1000
 result.update(index_5000_build_ms=round(build_ms, 2), synthetic_100000_build_ms=round(stress_build_ms, 2),
     synthetic_100_queries_ms=round(query_ms, 2), synthetic_candidate_checks=large.stats["candidate_checks"])
-out = ROOT / "reports/feature123-local804-20261016/search"
+out = Path(os.environ.get("HMB_TEST_REPORT_DIR") or ROOT / "reports/feature123-local804-20261016/search")
 out.mkdir(parents=True, exist_ok=True)
 (out / "search-index-benchmark.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
 print("PASS ImageAsset search pages: parity, detached index, full authority, latest-only, epochs, metadata rebuild, 5k/100k budgets.")

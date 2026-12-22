@@ -150,7 +150,7 @@ export function hmbAgentState(props) {
     ...hmbAgentPublicProgress(state),
     execution_mode: state.execution_mode === "only" ? "only" : "shot",
     shot_manager: state.execution_mode !== "only",
-    shot_editor_expanded: state.shot_editor_expanded !== false,
+    shot_editor_expanded: true,
     shot_states: Object.fromEntries(Object.entries(state.shot_states || {}).filter(([, value]) => ["preparing", "running", "succeeded", "failed", "cancelled"].includes(value))),
     shot_catalog: catalogMatchesChannel ? catalog : {},
     ...(manual ? {manual_rebind:manual} : {}),
@@ -298,7 +298,13 @@ function renderAgentDashboard(state, container) {
       .hmb-agent-dashboard .agent-shot-row[data-active="true"]{box-shadow:inset 3px 0 var(--hmb-shot-accent);background:linear-gradient(90deg,rgba(var(--row-rgb),.23),rgba(var(--row-rgb),.04))}
       .hmb-agent-dashboard .agent-shot-tab{flex:1;display:flex;align-items:center;gap:10px;height:100%;padding:4px 8px;border:0;background:transparent;color:var(--hmb-text);text-align:left;font:inherit;font-size:11px}
       .hmb-agent-dashboard .agent-row-number{width:29px;height:29px;display:grid;place-items:center;border:1px solid var(--hmb-shot-accent);border-radius:7px;color:var(--hmb-shot-accent);font-weight:850}
-      .hmb-agent-dashboard .agent-shot-tab b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hmb-agent-dashboard .agent-row-status{margin-left:auto;color:var(--hmb-muted);font-size:9px}
+      .hmb-agent-dashboard .agent-shot-tab{min-width:0}
+      .hmb-agent-dashboard .agent-row-number{flex:none}
+      .hmb-agent-dashboard .agent-shot-tab b,.hmb-agent-dashboard .agent-row-status{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .hmb-agent-dashboard .agent-shot-reset{flex:0 0 62px;height:27px;padding:0;white-space:nowrap;border:1px solid rgba(var(--row-rgb),.48);border-radius:6px;background:rgba(var(--row-rgb),.1);color:#e6edf7;font-weight:700;font-size:11px}
+      .hmb-agent-dashboard .agent-shot-reset:enabled:hover{background:rgba(var(--row-rgb),.25)}
+      .hmb-agent-dashboard .agent-shot-indicator{flex:0 0 101px;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:6px;height:100%;padding:0 4px;border:0;background:transparent;color:var(--hmb-muted);font-size:10px}
+      .hmb-agent-dashboard .agent-row-chevron{flex:none}
       .hmb-agent-dashboard .agent-shot-run{flex:0 0 29px;height:29px;margin-right:6px;border:1px solid rgba(var(--row-rgb),.5);border-radius:7px;background:rgba(var(--row-rgb),.12);color:var(--hmb-shot-accent);font-size:16px}
       .hmb-agent-dashboard .agent-native-identity,.hmb-agent-dashboard .agent-native-actions{display:none;min-width:0;--node-header-text:var(--hmb-text)}
       .hmb-agent-dashboard [data-hmb-native-actions] button:has(svg:is(.lucide-square-play,.lucide-play-square,.lucide-fast-forward)){display:none!important}
@@ -309,6 +315,7 @@ function renderAgentDashboard(state, container) {
       .hmb-agent-dashboard[data-hmb-native-header="active"] .agent-topbar{cursor:grab}.hmb-agent-dashboard[data-hmb-native-header="active"] .agent-topbar:active{cursor:grabbing}
       .hmb-agent-dashboard[data-hmb-managed-shot=true] [data-hmb-native-actions] div:is(.bg-green-600,.bg-blue-600):has(>span.leading-none){display:none!important}
       .hmb-agent-dashboard .agent-shot-row[data-render-locked=true]{filter:grayscale(1)!important}
+      .hmb-agent-dashboard button:enabled:not([aria-disabled="true"]):active{outline:2px solid #d9bbff;outline-offset:-2px}
 .hmb-agent-dashboard :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmb-agent-dashboard .agent-shot-row[data-render-locked=true]{--hmb-shot-accent:#939aa6;background:#232630;color:#c1c4cb;box-shadow:none;border-color:#555d68}
       .hmb-agent-dashboard .agent-shot-row[data-stage-completed=true]:not([data-render-locked=true]) .agent-row-status{color:#92e5ad}
@@ -323,7 +330,7 @@ function renderAgentDashboard(state, container) {
         <span class="agent-publication-status" role="status" aria-live="polite" aria-atomic="true">${hmbAgentEscape(executionStatus)}</span>
         <div class="agent-native-actions nodrag" data-hmb-native-actions></div>
         <button type="button" class="agent-only-run nodrag" aria-label="Run Only Agent" title="이 Agent만 실행" hidden>▷</button>
-        <select class="agent-mode nodrag" aria-label="Agent mode"><option value="shot">Shot</option><option value="only">Only</option></select>
+        <select class="agent-mode nodrag" aria-label="Agent mode"><option value="shot">Binding</option><option value="only">Only</option></select>
       </header>
       <div class="agent-rebind-panel nodrag"><span role="status"></span><select class="agent-rebind-select" aria-label="기존 Agent를 연결할 샷 선택"></select><button type="button" class="agent-rebind-confirm">직접 재연결</button></div>
     </div>`;
@@ -339,6 +346,33 @@ function setAgentWidgetHostHeight(container, height) {
 
 function compactAgentWidgetHost(container, state = null) {
   setAgentWidgetHostHeight(container, hmbAgentWidgetHeight(state));
+}
+
+function hmbAgentDashboardBusy(state, props) {
+  return Boolean(props?.disabled || state.execution_phase ||
+    Object.values(state.shot_states).some(phase => phase === "preparing" || phase === "running"));
+}
+
+function hmbSyncAgentRunStatus(container, state, busy, mode, failed = false) {
+  // A host-driven Shot change or execution update supersedes a late error,
+  // but cannot settle the Only request. Keep its guard until delivery settles.
+  const ticket = container.__hmbAgentOnlyPending;
+  const only = state.execution_mode === "only";
+  if (ticket && (!only || state.execution_phase)) ticket.superseded = true;
+  const sending = Boolean(only && ticket && !state.execution_phase);
+  const modeLocked = busy || sending || Boolean(state.manual_rebind?.required);
+  if (mode && mode.disabled !== modeLocked) mode.disabled = modeLocked;
+  const run = hmbAgentDashboardRoot(container)?.querySelector?.(".agent-only-run");
+  if (run) {
+    const hidden = !only;
+    if (run.hidden !== hidden) run.hidden = hidden;
+    if (run.disabled !== (busy || sending)) run.disabled = busy || sending;
+    hmbAgentSetAttribute(run, "aria-busy", sending);
+  }
+  const error = container.__hmbAgentShotChangeError;
+  const message = sending ? "전달 중…" : failed ? "Agent 실행 요청 실패"
+    : error ? "저장 실패 · 이전 샷으로 복원했습니다." : hmbAgentDashboardStatus(state);
+  hmbSetAgentStatus(container, message, sending || failed ? message : error || message);
 }
 
 function hmbRefreshAgentDashboard(container, props) {
@@ -359,36 +393,15 @@ function hmbRefreshAgentDashboard(container, props) {
   hmbAgentSetAttribute(root,"data-hmb-managed-shot",String(Boolean(state.shot?.shot_uuid)));
   hmbAgentSetAttribute(root,"data-execution-phase",state.execution_phase || "");
   const mode = root.querySelector?.(".agent-mode");
-  const busy = Boolean(props?.disabled || state.execution_phase || Object.values(state.shot_states || {}).includes("running"));
-  if (mode) {
-    const choices = hmbAgentShotOptions(state);
-    const markup = (choices.length ? choices.map(item =>
-      `<option value="${hmbAgentEscape(item.key)}">${hmbAgentEscape(hmbAgentShotOptionLabel(item))}</option>`
-    ).join("") : '<option value="shot">Shot</option>') + '<option value="only">Only</option>';
-    if (mode.__hmbMarkup !== markup) {
-      mode.innerHTML = markup;
-      mode.__hmbMarkup = markup;
-    }
-    mode.value = state.execution_mode === "only" ? "only" : hmbAgentShotKey(state) || choices[0]?.key || "shot";
-    mode.disabled = busy || Boolean(state.manual_rebind?.required);
-  }
-  const run = root.querySelector?.(".agent-only-run");
-  if (run) {
-    run.hidden = state.execution_mode !== "only";
-    run.disabled = busy;
-  }
+  const busy = hmbAgentDashboardBusy(state, props);
+  if (mode && mode.value !== state.execution_mode) mode.value = state.execution_mode;
   const select = root.querySelector?.(".agent-shot-select");
   if (select) {
     hmbSyncAgentShotSelect(select, state);
     select.style.display = state.shot_manager ? "none" : "";
   }
-  const executionStatus = hmbAgentDashboardStatus(state);
   hmbRefreshManualAgentRebind(container,state);
-  hmbSetAgentStatus(
-    container,
-    error ? "저장 실패 · 이전 샷으로 복원했습니다." : executionStatus,
-    error || executionStatus,
-  );
+  hmbSyncAgentRunStatus(container, state, busy, mode);
   if (select) select.disabled = Boolean(state.execution_phase);
   return true;
 }
@@ -433,7 +446,9 @@ function hmbAgentResolveShotEcho(container, incomingProps) {
     && Number(incoming.shot_catalog.generation || 0) < Number(selected.shot_catalog.generation || 0);
   const catalog = catalogOlder ? selected.shot_catalog : incoming.shot_catalog;
   const incomingKey = hmbAgentShotKey(incoming);
-  if (incomingKey === pending.targetKey && incoming.shot_manager === pending.targetMode) {
+  // A mode-only request has no target UUID. The engine projects its last
+  // validated selection, including renumbered rows, on return to Binding.
+  if ((incomingKey === pending.targetKey || pending.modeOnly) && incoming.shot_manager === pending.targetMode) {
     delete container.__hmbAgentPendingShot;
     return { props: incomingProps, stale: false };
   }
@@ -441,11 +456,13 @@ function hmbAgentResolveShotEcho(container, incomingProps) {
     (shot) => `${catalog.channel_uuid}\u001f${shot.shot_uuid}` === pending.targetKey,
   );
   const previousModeEcho = incomingKey === pending.targetKey && incoming.shot_manager !== pending.targetMode;
-  if (!targetAvailable || (!pending.blockedKeys.has(incomingKey) && !previousModeEcho)) {
+  if (incoming.manual_rebind?.required || (!pending.modeOnly &&
+      (!targetAvailable || (!pending.blockedKeys.has(incomingKey) && !previousModeEcho)))) {
     delete container.__hmbAgentPendingShot;
     return { props: incomingProps, stale: false };
   }
-  const retained = { ...incoming, shot_catalog: catalog, shot: selected.shot, shot_manager:selected.shot_manager };
+  const retained = { ...incoming, shot_catalog: catalog, shot: selected.shot,
+    execution_mode:selected.execution_mode, shot_manager:selected.shot_manager };
   return {
     props: { ...incomingProps, value: retained, parameterValue: retained, defaultValue: retained },
     stale: true,
@@ -546,9 +563,10 @@ function hmbAgentOutputLanguageWidget(container, initialProps) {
     .hmb-agent-output-language button[aria-checked="true"]:hover:not(:disabled){background:#d2aaff}
     .hmb-agent-output-language button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}
     .hmb-agent-output-language button:disabled{opacity:.6}
+    .hmb-agent-output-language button:enabled:active{outline:2px solid #d9bbff;outline-offset:-2px}
   </style><div class="hmb-agent-output-language nodrag" role="radiogroup" aria-label="출력 언어">
     <button type="button" role="radio" data-agent-language="ko" lang="ko">한국어</button>
-    <button type="button" role="radio" data-agent-language="en" lang="en">English</button>
+    <button type="button" role="radio" data-agent-language="en" lang="ko">영어</button>
   </div>`;
   const group = container.querySelector(".hmb-agent-output-language");
   const buttons = [...group.querySelectorAll("button")];
@@ -561,12 +579,14 @@ function hmbAgentOutputLanguageWidget(container, initialProps) {
   const sync = () => {
     setAgentWidgetHostHeight(container, 38);
     const active = (pending?.value ?? authored()) === "en" ? "en" : "ko";
-    group.setAttribute("aria-busy", String(Boolean(pending)));
+    hmbAgentSetAttribute(group, "aria-busy", Boolean(pending));
+    const locked = disabled();
     for (const button of buttons) {
       const selected = button.dataset.agentLanguage === active;
-      button.setAttribute("aria-checked", String(selected));
-      button.tabIndex = selected ? 0 : -1;
-      button.disabled = disabled();
+      hmbAgentSetAttribute(button, "aria-checked", selected);
+      const tabIndex = selected ? 0 : -1;
+      if (button.tabIndex !== tabIndex) button.tabIndex = tabIndex;
+      if (button.disabled !== locked) button.disabled = locked;
     }
   };
 
@@ -623,11 +643,53 @@ function hmbAgentOutputLanguageWidget(container, initialProps) {
   return handle;
 }
 
-function hmbNativeUiImplementation(container, props) {
+function hmbAgentSlot(container, props) {
+  // A newly mounted SDK slot can receive its parameter name before its
+  // first value. Pick the right view immediately, including on a cold load.
   const rawValue = props?.value ?? props?.parameterValue ?? props?.defaultValue;
+  const name = props?.parameterName || container.closest?.("[data-parameter-name]")?.getAttribute?.("data-parameter-name");
+  const isRow = rawValue?.schema === "hmb-agent-shot-row" || /^HMB_AGENT_SHOT_ROW_[1-5]$/.test(name);
+  return {name, isRow};
+}
+
+const hmbAgentMeasurements = new WeakMap();
+function hmbAgentMeasuring(container) {
+  return !container?.closest?.("[data-stack-row]") && container?.closest?.(".absolute.pointer-events-none");
+}
+
+// A sizing copy owns no channels or listeners. A host may promote that same
+// slot with an identical, locked value, so check visibility before echo filtering.
+function hmbMeasureAgent(container, props) {
+  const {name, isRow} = hmbAgentSlot(container, props);
+  let live;
+  const handle = {
+    update(next = props) {
+      if (live) return live.update(next);
+      if (hmbAgentMeasurements.get(container) !== handle) return;
+      if (hmbAgentMeasuring(container)) {
+        setAgentWidgetHostHeight(container,
+          isRow ? 42 : name === "output_language" ? 38 : hmbAgentWidgetHeight(hmbAgentState(next)));
+        return;
+      }
+      hmbAgentMeasurements.delete(container);
+      const incoming = name && !next?.parameterName ? {...next, parameterName:name} : next;
+      live = hmbNativeStockSafetyContract(container, incoming, hmbNativeStockSafetyImplementation);
+    },
+    cleanup() {
+      if (live) live.cleanup();
+      else if (hmbAgentMeasurements.get(container) === handle) hmbAgentMeasurements.delete(container);
+    },
+  };
+  hmbAgentMeasurements.set(container, handle);
+  handle.update(props);
+  return handle;
+}
+
+function hmbNativeUiImplementation(container, props) {
   if (!container) return { cleanup() {}, update() {} };
-  if (props?.parameterName === "output_language") return hmbAgentOutputLanguageWidget(container, props);
-  if (rawValue?.schema === "hmb-agent-shot-row") return hmbAgentShotRowWidget(container, props);
+  const {name, isRow} = hmbAgentSlot(container, props);
+  if (name === "output_language") return hmbAgentOutputLanguageWidget(container, props);
+  if (isRow) return hmbAgentShotRowWidget(container, props);
   // The host can call the factory again without replacing the mounted DOM.
   // Keep callbacks/state pointed at the newest props instead of the first
   // mount's closure.
@@ -682,16 +744,16 @@ function hmbNativeUiImplementation(container, props) {
     !disposed && container.__hmbAgentLifecycleEpoch === lifecycleEpoch
   );
 
-  compactAgentWidgetHost(container, hmbAgentState(props));
+  const initialState = hmbAgentState(props);
+  compactAgentWidgetHost(container, initialState);
   const hadContainerNoDrag = container.classList?.contains("nodrag");
   container.setAttribute?.("data-hmb-node-delete-protected", "true");
   container.setAttribute?.("data-hmb-color-lut-widget", "");
   container.setAttribute?.("data-hmb-native-node-type", "HMBAgentLibrary");
   container.innerHTML = hmbScopeWidgetStyleMarkup(
-    renderAgentDashboard(hmbAgentState(props), container),
+    renderAgentDashboard(initialState, container),
     ".hmb-agent-dashboard",
   );
-  hmbPrepareAgentCanvasGestures(container);
   hmbRefreshAgentDashboard(container, props);
   const documentRef = container.ownerDocument || (typeof document !== "undefined" ? document : null);
   const announceNativeHeader = (phase) => {
@@ -730,7 +792,6 @@ function hmbNativeUiImplementation(container, props) {
     try{Promise.resolve(live.onChange(next)).catch(uncertain);}catch{uncertain();}
   };
   manualSelect?.addEventListener?.("change",manualSelectHandler);manualConfirm?.addEventListener?.("click",manualConfirmHandler);
-  hmbRefreshManualAgentRebind(container,hmbAgentState(props));
   const shotChangeHandler = (requestedState = null) => {
     const liveProps = container.__hmbAgentLatestProps || props || {};
     const option = hmbAgentShotOptions(hmbAgentState(liveProps)).find((item) => item.key === shotSelect?.value);
@@ -751,7 +812,8 @@ function hmbNativeUiImplementation(container, props) {
     const previousKey = hmbAgentShotKey(hmbAgentState(liveProps));
     const blockedKeys = new Set(container.__hmbAgentPendingShot?.blockedKeys || []);
     blockedKeys.add(previousKey);
-    container.__hmbAgentPendingShot = { targetKey: hmbAgentShotKey(next), targetMode:next.shot_manager, blockedKeys };
+    container.__hmbAgentPendingShot = { targetKey: hmbAgentShotKey(next), targetMode:next.shot_manager,
+      modeOnly: Boolean(requestedState), blockedKeys };
     const optimisticState = hmbAgentState({ value: next });
     const optimisticProps = { ...liveProps, value: optimisticState, parameterValue: optimisticState, defaultValue: optimisticState };
     const accept = () => {
@@ -786,26 +848,37 @@ function hmbNativeUiImplementation(container, props) {
   const modeSelect = container.querySelector?.(".agent-mode");
   const changeMode = () => {
     const state = hmbAgentState(container.__hmbAgentLatestProps || props);
-    const selected = hmbAgentShotOptions(state).find(item => item.key === modeSelect.value);
+    if (!ownsLifecycle() || modeSelect.disabled || state.execution_mode === modeSelect.value ||
+        (state.execution_mode === "only" && container.__hmbAgentOnlyPending)) {
+      modeSelect.value = state.execution_mode;
+      return;
+    }
     state.execution_mode = modeSelect.value === "only" ? "only" : "shot";
     state.shot_manager = state.execution_mode === "shot";
-    state.shot = selected ? {channel_uuid:selected.channel_uuid, shot_uuid:selected.shot_uuid,
-      number:selected.number, name:selected.name} : {channel_uuid:"",shot_uuid:"",number:1,name:""};
+    state.shot = {channel_uuid:"",shot_uuid:"",number:1,name:""};
     shotChangeHandler(state);
   };
   const onlyRun = container.querySelector?.(".agent-only-run");
   const runOnly = async () => {
     const live = container.__hmbAgentLatestProps || props;
     const current = hmbAgentState(live);
-    if (current.execution_mode !== "only" || live?.disabled || onlyRun.disabled || !live?.onChange) return;
-    onlyRun.disabled = true;
+    if (!ownsLifecycle() || current.execution_mode !== "only" || container.__hmbAgentOnlyPending
+        || hmbAgentDashboardBusy(current, live) || onlyRun.disabled || typeof live?.onChange !== "function") return;
+    const ticket = {superseded:false};
+    container.__hmbAgentOnlyPending = ticket;
+    hmbSyncAgentRunStatus(container, current, false, modeSelect);
+    let failed = false;
     try {
       await live.onChange({...current, action:{kind:"run_only", request_id:Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("")}});
     } catch {
-      if (ownsLifecycle()) hmbSetAgentStatus(container, "Agent 실행 요청 실패", "Agent 실행 요청 실패");
-    } finally {
-      if (ownsLifecycle()) onlyRun.disabled = Boolean(hmbAgentState(container.__hmbAgentLatestProps || props).execution_phase);
+      failed = true;
     }
+    if (!ownsLifecycle() || container.__hmbAgentOnlyPending !== ticket) return;
+    delete container.__hmbAgentOnlyPending;
+    const latest = container.__hmbAgentLatestProps || props;
+    const state = hmbAgentState(latest);
+    if (state.execution_mode !== "only") return;
+    hmbSyncAgentRunStatus(container, state, hmbAgentDashboardBusy(state, latest), modeSelect, failed && !ticket.superseded);
   };
   onlyRun?.addEventListener?.("click", runOnly);
   modeSelect?.addEventListener?.("change", changeMode);
@@ -841,6 +914,7 @@ function hmbNativeUiImplementation(container, props) {
     container.removeEventListener?.("pointerdown", stopInteriorNodeSelection);
     container.removeEventListener?.("hmb-color-lut-header-state", nativeHeaderState);
     onlyRun?.removeEventListener?.("click", runOnly);
+    delete container.__hmbAgentOnlyPending;
     modeSelect?.removeEventListener?.("change", changeMode);
     shotSelect?.removeEventListener?.("change", legacyShotChangeHandler);
     manualSelect?.removeEventListener?.("change",manualSelectHandler);manualConfirm?.removeEventListener?.("click",manualConfirmHandler);
@@ -902,9 +976,13 @@ export function hmbAgentShotRowState(props) {
     && typeof shot.channel_uuid === "string" && shot.channel_uuid.trim()
     && typeof shot.shot_uuid === "string" && shot.shot_uuid.trim()
     && Number.isInteger(number) && number >= 1 && number <= 5;
+  const selected = Boolean(valid && raw.selected === true);
+  // Pre-tab saves can mark the confirmed selection as folded. Wait for the
+  // publisher before opening a still-unconfirmed row on a restored channel.
+  const expanded = selected && (raw.routing_pending !== true || raw.expanded === true);
   return {schema:"hmb-agent-shot-row",version:1,
     shot:valid ? {channel_uuid:shot.channel_uuid,shot_uuid:shot.shot_uuid,number,name:String(shot.name || `Shot ${number}`).slice(0,128),revision:Number(shot.revision)||0} : {},
-    selected:valid && raw.selected === true,expanded:valid && raw.expanded === true,
+    selected, expanded,
     render_locked:valid && Array.isArray(raw.shot_edit_locks) && raw.shot_edit_locks.some(
       lock=>lock?.channel_uuid===shot.channel_uuid && lock?.shot_uuid===shot.shot_uuid),
     stage_completed:valid && raw.stage_completed===true && raw.status==="succeeded",
@@ -913,7 +991,7 @@ export function hmbAgentShotRowState(props) {
         .filter(key=>typeof raw.display_page[key]==="string").map(key=>[key,raw.display_page[key]]))} : {}),
     ...(raw?.routing_pending===true ? {routing_pending:true} : {}),
     request_id:/^[0-9a-f]{32}$/.test(String(raw?.request_id || "")) ? raw.request_id : "",
-    ...(/^[0-9a-f]{32}$/.test(String(raw?.rejected_request_id || "")) && raw?.error_code==="SHOT_IDENTITY_UNAVAILABLE"
+    ...(/^[0-9a-f]{32}$/.test(String(raw?.rejected_request_id || "")) && ["SHOT_IDENTITY_UNAVAILABLE","SHOT_RESET_BLOCKED"].includes(raw?.error_code)
       ? {rejected_request_id:raw.rejected_request_id,error_code:raw.error_code} : {}),
     ...hmbAgentPublicProgress(raw),
     status:["preparing","running","succeeded","failed","cancelled"].includes(raw?.status) ? raw.status : ""};
@@ -922,6 +1000,231 @@ export function hmbAgentShotRowState(props) {
 // One Agent manager owns one channel. All five row widgets share this short
 // command lease, so a second Shot/Run cannot overtake a pending native switch.
 const hmbAgentRowChannels = new Map();
+
+// The SDK commits the native form's order separately from its live text.
+// While that text is projected, sort only the surrounding header and tabs
+// visually. React keeps every field in its original slot until confirmation.
+// Desktop commits the live value, the saved page and the row order separately.
+// Present the two prepared text fields together until the native form catches up.
+// These read-only views never write a value into the SDK or a downstream port.
+function hmbAgentMeasureText(container, page) {
+  const stack=container.closest?.("[data-stack-row]")?.parentElement;
+  const win=container.ownerDocument?.defaultView;
+  if (!stack?.isConnected || !win?.requestAnimationFrame) return null;
+  const field=(name,tag)=>stack.querySelector(`[data-stack-row] [data-parameter-name="${name}"] ${tag}`);
+  const fields=[];
+  for (const key of ["prompt","output"]) {
+    const el=field(key,"textarea");
+    if (!el?.parentElement.classList.contains("param-field") || typeof page[key]!=="string" ||
+        el.offsetParent!==el.parentElement || !el.offsetHeight) return null;
+    // offset* rounds the native box to whole CSS pixels. A fractional node
+    // width can otherwise rewrap the last word while waiting for the SDK.
+    let left=el.offsetLeft, top=el.offsetTop, width=el.offsetWidth, height=el.offsetHeight;
+    const css=win.getComputedStyle?.(el);
+    if (css?.boxSizing==="border-box") {
+      const box=el.getBoundingClientRect(), parent=el.parentElement;
+      const origin=parent.getBoundingClientRect();
+      // Computed styles serialize rounded decimals. Snap back to the
+      // Chromium layout unit before assigning pixel values.
+      const unit=value=>Math.round(value*64)/64;
+      width=unit(parseFloat(css.width)) || width;
+      height=unit(parseFloat(css.height)) || height;
+      // The node canvas scales both rectangles. Convert their difference
+      // back into the positioning parent's unscaled padding coordinates.
+      if (box.width && box.height) {
+        const x=unit((box.left-origin.left)*width/box.width-parent.clientLeft+parent.scrollLeft);
+        const y=unit((box.top-origin.top)*height/box.height-parent.clientTop+parent.scrollTop);
+        if (Math.abs(x-left)<1) left=x;
+        if (Math.abs(y-top)<1) top=y;
+      }
+    }
+    fields.push({el,previous:el.value,value:page[key].replace(/\r\n?/g,"\n"),left,top,width,height});
+  }
+  return {stack,win,fields};
+}
+
+function hmbAgentPreparedText(container, page, entry, layout=hmbAgentMeasureText(container,page)) {
+  if (!layout) return null;
+  const {stack,win,fields}=layout;
+  // A synchronous SDK update may have replaced the native controls.
+  if (!stack.isConnected || !stack.contains(container) || fields.some(({el})=>!stack.contains(el))) return null;
+  // A different context also requires the SDK's ordinary live projection.
+  const context=stack.querySelector('[data-stack-row] [data-parameter-name="additional_context"] input');
+  const needsLive=context && typeof page.additional_context==="string" && context.value!==page.additional_context;
+  const mirrors=[];
+  const directInput=["pointerdown","focusin","beforeinput","input"];
+  let timer, frame;
+  const release=()=>{
+    if (entry.releaseText===release) delete entry.releaseText;
+    if (frame!=null) win.cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    for (const {el} of fields) for (const name of directInput) el.removeEventListener(name,release,true);
+    for (const copy of mirrors) copy.remove();
+  };
+  release.owner=container;
+  entry.releaseText=release;
+  try {
+    for (const {el,value,left,top,width,height} of fields) {
+      const copy=el.ownerDocument.createElement("textarea");
+      copy.className=el.className;
+      copy.readOnly=true;
+      copy.inert=true;
+      copy.tabIndex=-1;
+      copy.setAttribute("aria-hidden","true");
+      copy.setAttribute("data-hmb-prepared-text","");
+      copy.placeholder=el.placeholder;
+      copy.value=value;
+      Object.assign(copy.style,{position:"absolute",left:left+"px",top:top+"px",width:width+"px",
+        boxSizing:"border-box",height:height+"px",margin:"0",pointerEvents:"none",opacity:"1",backgroundColor:"inherit"});
+      mirrors.push(copy);
+      el.parentElement.append(copy);
+    }
+  } catch { release(); return null; }
+  return {needsLive, finish(committed) {
+    if (!committed || entry.releaseText!==release) return release();
+    // Never cover an interactive edit once the pending-shot lock is gone.
+    for (const {el} of fields) for (const name of directInput) el.addEventListener(name,release,true);
+    // The SDK removes a trailing newline from a native prompt.
+    const ready=({el,value})=>!el.isConnected || el.value===value ||
+      (value.endsWith("\n") && el.value===value.slice(0,-1));
+    const grace=win.performance.now()+300;
+    let matches=0;
+    const check=()=>{
+      if (entry.releaseText!==release) return;
+      matches=fields.every(ready) ? matches+1 : 0;
+      // A late output can still contain the previous shot after the prompt
+      // commits. Extend only for that old value, never a different SDK edit.
+      if (!matches && win.performance.now()>=grace &&
+          fields.some(field=>!ready(field) && field.el.value!==field.previous)) return release();
+      if (matches>=2) release();
+      else frame=win.requestAnimationFrame(check);
+    };
+    timer=setTimeout(release,1000);
+    check();
+  }};
+}
+
+// Restored rows can arrive before the Prompt owner has published its page.
+// Leave the existing editor at its old position until its native text catches
+// up with the matching ACK. Never send the old text back as a live value.
+function hmbAgentHoldNativeOrder(container,entry,ticket) {
+  const stack=container.closest?.("[data-stack-row]")?.parentElement;
+  const win=container.ownerDocument?.defaultView;
+  const output=stack?.querySelector?.('[data-stack-row] [data-parameter-name="output"] textarea');
+  if (!output?.isConnected || !win?.requestAnimationFrame) return;
+  // Group headings (e.g. Tools and Behaviors) are ordinary flex siblings,
+  // not data-stack-row elements. They must stay between prompt and output.
+  const rows=Array.from(stack.children);
+  if (rows.some(el=>el.style.order) || rows.length<2) return;
+  const original=output.value;
+  const order=rows.map((el,index)=>[el,String(index-rows.length)]);
+  for (const [el,index] of order) el.style.order=index;
+  let timer, frame;
+  const restore=()=>{
+    if (entry.placement?.restore!==restore) return;
+    delete entry.placement;
+    if (frame!=null) win.cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    for (const [el,index] of order) if (el.style.order===index) el.style.removeProperty("order");
+  };
+  entry.placement={owner:container,restore};
+  ticket.liveCleanup=()=>{
+    if (!ticket.committed || entry.placement?.restore!==restore) return restore();
+    // A matching prepared page is sometimes available for the first time
+    // on the reply itself. Reveal it atomically while the SDK updates.
+    const preview=ticket.replyPage && hmbAgentPreparedText(container,ticket.replyPage,entry);
+    if (preview) {
+      restore();
+      const release=hmbPreviewAgentRowOrder(container,entry);
+      release(true,()=>preview.finish(true));
+      return;
+    }
+    let remaining=4;
+    const check=()=>{
+      if (!output.isConnected || output.value!==original || --remaining<=0) restore();
+      else frame=win.requestAnimationFrame(check);
+    };
+    timer=setTimeout(restore,200);
+    check();
+  };
+}
+
+function hmbPreviewAgentRowOrder(container, entry) {
+  let handled = false;
+  const immediate = (_committed, afterRestore) => {
+    if (handled) return;
+    handled = true;
+    afterRestore?.();
+  };
+  const target = container.closest?.("[data-stack-row]");
+  const stack = target?.parentElement;
+  if (!stack?.matches?.(".flex.flex-col")) return immediate;
+  const tabs = new Set();
+  for (const owner of entry.owners) {
+    const slot = owner.container.closest?.("[data-stack-row]");
+    if (slot?.parentElement === stack) tabs.add(slot);
+  }
+  if (tabs.size < 2 || !tabs.has(target)) return immediate;
+  const siblings = Array.from(stack.children);
+  if (siblings.some(el => el.style.order)) return immediate;
+  const beforeBody = tab => {
+    const next = tab.nextElementSibling;
+    return next && !tabs.has(next) && !next.matches("[aria-hidden=true],.absolute.pointer-events-none");
+  };
+  const openTabs = Array.from(tabs).filter(beforeBody);
+  if (openTabs.includes(target) || !openTabs.length) return immediate;
+  const start = siblings.findIndex(el => tabs.has(el)), split = siblings.indexOf(target);
+  const changed = [];
+  // The SDK omits its row gap only on the last DOM row. When the form
+  // crosses the last tab, move that omission with the visual order. Leave
+  // React's physical margins untouched so a commit or rejection can win.
+  const spacing = [];
+  const lastTab = siblings.findLast(el => tabs.has(el));
+  if (openTabs.length === 1 && (target === lastTab || openTabs[0] === lastTab)) {
+    const bodyTail = siblings.findLast((el,index) => index > start && !tabs.has(el)
+      && !el.matches("[aria-hidden=true],.absolute.pointer-events-none"));
+    const [oldEnd,newEnd] = target === lastTab ? [lastTab,bodyTail] : [bodyTail,lastTab];
+    const gap = newEnd?.style.marginBottom;
+    if (oldEnd?.style.marginBottom === "0px" && parseFloat(gap) > 0
+        && !oldEnd.style.marginBlockEnd && !newEnd.style.marginBlockEnd) {
+      spacing.push([oldEnd,gap],[newEnd,"0px"]);
+      for (const [el,value] of spacing) el.style.marginBlockEnd = value;
+    }
+  }
+  siblings.forEach((el, index) => {
+    const order = index < start || (tabs.has(el) && index <= split) ? "-1"
+      : tabs.has(el) ? "1" : el.matches("[aria-hidden=true].grow.shrink-0.basis-0") ? "2" : "";
+    if (!order) return;
+    el.style.order = order;
+    changed.push([el,order]);
+  });
+  let observer, expiry, onRestored;
+  const restore = () => {
+    if (entry.placement?.restore !== restore) return;
+    delete entry.placement;
+    observer?.disconnect();
+    clearTimeout(expiry);
+    for (const [el,order] of changed) if (el.style.order === order) el.style.removeProperty("order");
+    for (const [el,value] of spacing) if (el.style.marginBlockEnd === value) el.style.removeProperty("margin-block-end");
+    onRestored?.();
+  };
+  entry.placement = {owner:container, restore};
+  return (committed, afterRestore) => {
+    if (handled) return;
+    if (entry.placement?.restore !== restore) return immediate(committed, afterRestore);
+    handled = true;
+    onRestored = afterRestore;
+    // The row ACK may arrive one UI event before the new structural order.
+    // Keep the live position until the SDK commits, with no full-tree scan.
+    const Observer = container.ownerDocument?.defaultView?.MutationObserver;
+    if (!committed || !Observer || beforeBody(target)) return restore();
+    observer = new Observer(() => {
+      if (target.parentElement !== stack || beforeBody(target)) restore();
+    });
+    observer.observe(stack,{childList:true});
+    expiry = setTimeout(restore,1000);
+  };
+}
 
 function hmbGuardPendingAgentEditor(container,ticket) {
   const host=hmbAgentNodeRoot(container);
@@ -933,7 +1236,7 @@ function hmbGuardPendingAgentEditor(container,ticket) {
   const guard=event=>{
     if(Number(event.button)===1 || event.target?.closest?.(".react-flow__handle,.react-flow__resize-control,.react-flow__node-resizer,[class*='node-resizer']"))return;
     if(ticket.recovering && event.target?.closest?.(".agent-shot-run")===container.querySelector?.(".agent-shot-run"))return;
-    const action=event.target?.closest?.(".agent-shot-tab,.agent-shot-run");
+    const action=event.target?.closest?.(".agent-shot-tab,.agent-shot-run,.agent-shot-reset,.agent-shot-indicator");
     const parameter=event.target?.closest?.("[data-parameter-name],[data-parameter],[data-parameter-key]");
     const name=String(parameter?.getAttribute?.("data-parameter-name") || parameter?.getAttribute?.("data-parameter") || parameter?.getAttribute?.("data-parameter-key") || "");
     const nativeEditor=parameter && host.contains?.(parameter) && name!=="HMB_AGENT_UI" && !/^HMB_AGENT_SHOT_ROW_[1-5]$/.test(name);
@@ -957,18 +1260,40 @@ function hmbProtectAgentRenderInputs(container) {
   const owned = new Map();
   const authored = row => /^(?:model_provider|model|agent|include_details|output_language|output_schema|additional_context|agent_memory|prompt|tools|rulesets|tools_.+|rulesets_.+|behavior.*)$/i.test(row.getAttribute("data-parameter-name"));
   const restore = (row,filter) => {row.inert = false; row.style.filter = filter; owned.delete(row);};
-  const protect = () => {
-    for (const [row,filter] of owned) if (!host.contains(row) || !authored(row)) restore(row,filter);
-    for (const row of host.querySelectorAll("[data-parameter-name]")) {
-      if (!authored(row) || row.inert) continue;
-      owned.set(row, row.style.filter);
-      row.inert = true;
-      row.style.filter = "saturate(.2)";
+  const protectRow = row => {
+    if (!authored(row) || !host.contains(row)) {
+      if (owned.has(row)) restore(row, owned.get(row));
+      return;
     }
+    if (row.inert) return;
+    if (!owned.has(row)) owned.set(row, row.style.filter);
+    row.inert = true;
+    row.style.filter = "saturate(.2)";
   };
-  protect();
+  const selector = "[data-parameter-name]";
+  for (const row of host.querySelectorAll(selector)) protectRow(row);
+  // Progress text is repainted frequently while rendering. Only newly added
+  // subtrees and renamed native rows can introduce additional inputs.
+  const protectChanges = records => {
+    let removed = false;
+    for (const change of records) {
+      if (change.type === "attributes") {
+        protectRow(change.target);
+        continue;
+      }
+      if (!removed) for (const node of change.removedNodes) {
+        if (node.nodeType === 1) { removed = true; break; }
+      }
+      for (const node of change.addedNodes) {
+        if (node.nodeType !== 1 || !host.contains(node)) continue;
+        if (node.matches(selector)) protectRow(node);
+        if (node.childElementCount) for (const row of node.querySelectorAll(selector)) protectRow(row);
+      }
+    }
+    if (removed) for (const [row,filter] of owned) if (!host.contains(row)) restore(row,filter);
+  };
   const Observer = host.ownerDocument?.defaultView?.MutationObserver;
-  const observer = Observer ? new Observer(protect) : null;
+  const observer = Observer ? new Observer(protectChanges) : null;
   observer?.observe(host, {subtree:true,childList:true,attributes:true,attributeFilter:["data-parameter-name"]});
   const owners = new Set([container]);
   const release = owner => {
@@ -982,6 +1307,67 @@ function hmbProtectAgentRenderInputs(container) {
   return () => release(container);
 }
 
+let hmbAgentRowCss;
+function hmbAcquireAgentRowStyle(container) {
+  // WidgetLoader may import a separate module for every row. Keep one sheet
+  // outside the reordered stack, shared by the rows in this document or shadow.
+  const doc = container.ownerDocument, root = container.getRootNode?.();
+  const host = root?.host ? root : doc?.head;
+  const css = () => hmbAgentRowCss ??= hmbScopeWidgetStyleMarkup(
+    renderAgentDashboard(hmbAgentState({value:{}}),container),".hmb-agent-dashboard",
+  ).match(/<style>([\s\S]*?)<\/style>/)?.[1] || "";
+  if (!host?.appendChild || !doc?.createElement) return {style:`<style>${css()}</style>`};
+  const key = "__HMB_AGENT_ROW_STYLE_V1__";
+  let shared = host[key];
+  if (!shared || shared.sheet.parentNode !== host) {
+    const sheet = doc.createElement("style");
+    sheet.setAttribute("data-hmb-agent-row-style", "");
+    sheet.textContent = css();
+    host.appendChild(sheet);
+    shared = host[key] = {sheet, users:0};
+  }
+  shared.users++;
+  return {style:"", release(){
+    if (--shared.users === 0 && host[key] === shared) {
+      shared.sheet.remove();
+      delete host[key];
+    }
+  }};
+}
+// The modal captures a specific row, never the editor's current selection at confirmation.
+function hmbConfirmShotReset(button, shot, title, message, valid, accept) {
+  const doc = button.ownerDocument;
+  const modal = doc.createElement("dialog");
+  modal.className = "hmb-confirm-shot-reset nodrag nopan";
+  modal.setAttribute("aria-label", title);
+  modal.innerHTML = `<style>
+    .hmb-confirm-shot-reset{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(440px,94vw);padding:20px;border:1px solid #9c5477;border-radius:12px;background:#101727;color:#edf1f8;box-shadow:0 18px 48px #0008;font:600 15px/1.6 "Pretendard Variable",Pretendard,"Noto Sans KR",sans-serif}
+    .hmb-confirm-shot-reset::backdrop{background:#040712a8}
+    .hmb-confirm-shot-reset h3{margin:7px 0 0;font:inherit;font-size:17px;word-break:keep-all}
+    .hmb-confirm-shot-reset strong{display:block;overflow-wrap:anywhere;color:#f6aace}
+    .hmb-confirm-shot-reset p{margin:10px 0 18px;text-wrap:pretty;word-break:keep-all}
+    .hmb-confirm-shot-reset footer{display:flex;justify-content:flex-end;gap:8px}
+    .hmb-confirm-shot-reset button{min-width:78px;padding:6px 14px;border:1px solid #52607b;border-radius:6px;background:#1b253a;color:inherit;font:inherit}
+    .hmb-confirm-shot-reset [data-reset-yes]{background:#8f305d;border-color:#db71a4}
+    .hmb-confirm-shot-reset button:focus-visible{outline:2px solid #f9c4df;outline-offset:2px}
+  </style><strong></strong><h3></h3><p></p><footer><button type="button" data-reset-no autofocus>아니오</button><button type="button" data-reset-yes>예</button></footer>`;
+  modal.querySelector("strong").textContent = String(shot.number).padStart(2, "0") + " · " + shot.name;
+  modal.querySelector("h3").textContent = title;
+  modal.querySelector("p").textContent = message;
+  const close = () => { if (modal.open) modal.close(); modal.remove(); };
+  modal.querySelector("[data-reset-no]").onclick = close;
+  modal.oncancel = event => { event.preventDefault(); close(); };
+  modal.onkeydown = event => event.stopPropagation();
+  modal.querySelector("[data-reset-yes]").onclick = () => {
+    if (!modal.open) return;
+    close();
+    if (button.isConnected && !button.disabled && valid()) accept();
+  };
+  doc.body.append(modal);
+  modal.showModal();
+  return {close, valid, modal};
+}
+
 function hmbAgentShotRowWidget(container, initialProps) {
   if (!container) return {cleanup(){},update(){}};
   if (container.__hmbAgentRowHandle) {
@@ -991,10 +1377,25 @@ function hmbAgentShotRowWidget(container, initialProps) {
   let props=initialProps || {};let disposed=false;let channel="";let acceptedAck="";let lastError="";let lastRejected=false;
   const retiredAcks=new Set();
   const channelEntry=()=>hmbAgentRowChannels.get(channel);
-  const refreshChannel=()=>{for(const owner of channelEntry()?.owners || [])owner.refresh();};
-  const unregister=()=>{const entry=channelEntry();if(!entry)return;if(entry.pending?.owner===container)finish(entry.pending);entry.owners.delete(owner);if(!entry.owners.size)hmbAgentRowChannels.delete(channel);};
+  const refreshChannel=()=>{const themed=new Set();for(const owner of channelEntry()?.owners || [])owner.refresh(themed);};
+  const unregister=()=>{
+    const entry=channelEntry();if(!entry)return;
+    if(entry.pending?.owner===container)finish(entry.pending);
+    if(entry.placement?.owner===container)entry.placement.restore();
+    if(entry?.releaseText?.owner===container)entry.releaseText();
+    entry.owners.delete(owner);
+    if(!entry.owners.size)hmbAgentRowChannels.delete(channel);
+  };
   const register=()=>{const next=hmbAgentShotRowState(props).shot.channel_uuid || "";if(next===channel)return;unregister();channel=next;acceptedAck="";retiredAcks.clear();if(channel){if(!hmbAgentRowChannels.has(channel))hmbAgentRowChannels.set(channel,{owners:new Set(),pending:null,themes:new WeakMap()});channelEntry().owners.add(owner);}};
-  const rememberTheme=state=>{const host=hmbAgentNodeRoot(container);if(state.selected && host)channelEntry()?.themes.set(host,{shotUuid:state.shot.shot_uuid,number:state.shot.number});};
+  const rowHost=target=>hmbAgentNodeRoot(target) || target.parentElement;
+  const rememberTheme=state=>{const host=rowHost(container);if(state.selected && host)channelEntry()?.themes.set(host,{shotUuid:state.shot.shot_uuid,number:state.shot.number});};
+  // The new row's ACK can precede the old row's deselection by one or more
+  // frames. Use the same confirmed UUID as this Agent's header in that gap.
+  const superseded=state=>{
+    if(!state.selected)return false;
+    const confirmed=channelEntry()?.themes.get(rowHost(container));
+    return Boolean(confirmed && confirmed.shotUuid!==state.shot.shot_uuid);
+  };
   const finish=(ticket,error)=>{const entry=channelEntry();if(entry?.pending!==ticket)return;for(const id of ticket.frames)cancelAnimationFrame(id);clearTimeout(ticket.fallback);clearTimeout(ticket.expiry);ticket.liveCleanup?.();ticket.guardCleanup?.();entry.pending=null;if(error && !disposed)lastError=String(error?.message||error);refreshChannel();};
   const recover=(ticket,error)=>{if(disposed || channelEntry()?.pending!==ticket)return;ticket.liveCleanup?.();ticket.liveCleanup=null;ticket.recovering=true;lastRejected=false;lastError=String(error?.message||error);clearTimeout(ticket.expiry);refreshChannel();};
   const reject=(ticket,error)=>{
@@ -1006,16 +1407,19 @@ function hmbAgentShotRowWidget(container, initialProps) {
   container.classList?.add("nodrag");container.classList?.remove("nopan");
   container.setAttribute?.("data-hmb-node-delete-protected","true");
   const state=hmbAgentShotRowState(props);
-  const header=hmbScopeWidgetStyleMarkup(renderAgentDashboard(hmbAgentState({value:{}}),container),".hmb-agent-dashboard");
-  const style=header.match(/<style>[\s\S]*?<\/style>/)?.[0] || "";
-  container.innerHTML=style+`<div class="hmb-agent-dashboard hmb-agent-shot-accordion nodrag" style="height:42px;border-radius:7px;box-shadow:none" data-shot-number="${state.shot.number || 1}"><div class="agent-shot-row" style="height:40px" data-shot-number="${state.shot.number || 1}"><button type="button" class="agent-shot-tab nodrag" data-agent-shot="${hmbAgentEscape(state.shot.shot_uuid || "")}" aria-expanded="false"><span class="agent-row-number"></span><b></b><span class="agent-row-status"></span><span class="agent-row-chevron" aria-hidden="true"></span></button><button type="button" class="agent-shot-run nodrag" aria-label="Run Shot Agent"></button></div></div>`;
+  const {style, release:releaseRowStyle}=hmbAcquireAgentRowStyle(container);
+  container.innerHTML=style+`<div class="hmb-agent-dashboard hmb-agent-shot-accordion nodrag" style="height:42px;border-radius:7px;box-shadow:none" data-shot-number="${state.shot.number || 1}"><div class="agent-shot-row" style="height:40px" data-shot-number="${state.shot.number || 1}"><button type="button" class="agent-shot-tab nodrag" data-agent-shot="${hmbAgentEscape(state.shot.shot_uuid || "")}" aria-expanded="false"><span class="agent-row-number"></span><b></b></button><button type="button" class="agent-shot-reset nodrag">초기화</button><button type="button" class="agent-shot-indicator nodrag" tabindex="-1"><span class="agent-row-status"></span><span class="agent-row-chevron" aria-hidden="true"></span></button><button type="button" class="agent-shot-run nodrag" aria-label="Run Shot Agent"></button></div></div>`;
   const root=container.querySelector(".hmb-agent-dashboard"),row=container.querySelector(".agent-shot-row"),select=container.querySelector(".agent-shot-tab"),run=container.querySelector(".agent-shot-run");
   let releaseNativeEditor = null;
-  const number=select.querySelector(".agent-row-number"),label=select.querySelector("b"),status=select.querySelector(".agent-row-status"),chevron=select.querySelector(".agent-row-chevron");
+  const resetButton=container.querySelector(".agent-shot-reset"),indicator=container.querySelector(".agent-shot-indicator");
+  let confirmation=null;
+  const number=select.querySelector(".agent-row-number"),label=select.querySelector("b"),status=indicator.querySelector(".agent-row-status"),chevron=indicator.querySelector(".agent-row-chevron");
   let presentationSignature="";
-  const refresh=()=>{
-    const canonical=hmbAgentShotRowState(props);const shot=canonical.shot;
-    const ticket=channelEntry()?.pending;const switching=ticket?.kind==="select" && !ticket.recovering;
+  const refresh=(themed)=>{
+    const raw=hmbAgentShotRowState(props);const shot=raw.shot;
+    const canonical=superseded(raw) ? {...raw,selected:false,expanded:false} : raw;
+    const ticket=channelEntry()?.pending;const switching=ticket?.kind==="select" && !ticket.recovering
+      && rowHost(ticket.owner)===rowHost(container);
     const own=ticket?.owner===container;
     const current=switching ? {...canonical,selected:own,expanded:own && ticket.expanded} : canonical;
     const protectEditor = canonical.selected && canonical.expanded && canonical.render_locked;
@@ -1030,10 +1434,14 @@ function hmbAgentShotRowWidget(container, initialProps) {
     const disabled=Boolean(ticket) || Boolean(canonical.routing_pending) || !shot.shot_uuid,runDisabled=canonical.render_locked || (disabled && (!recovering || Boolean(canonical.routing_pending)));
     // The host may update geometry independently of the authored value.
     for(const [key,value] of [["height","42px"],["min-height","42px"],["max-height","42px"],["flex","0 0 42px"],["overflow","hidden"]])if(container.style?.getPropertyValue?.(key)!==value)container.style?.setProperty?.(key,value,"important");
-    const resultTitle=resultAvailable ? "클릭하여 저장된 FINAL TEXT를 확인합니다.\n"+savedResult.slice(0,600) : "클릭하여 이 샷을 펼치거나 접습니다.";
+    const resultTitle=resultAvailable ? "클릭하여 저장된 FINAL TEXT를 확인합니다.\n"+savedResult.slice(0,600)
+      : current.expanded ? "현재 편집 중인 샷입니다." : "클릭하여 이 샷을 엽니다.";
     const signature=JSON.stringify([shot,current.selected,current.expanded,current.stage_completed,current.render_locked,text,runText,title,resultTitle,Boolean(ticket),disabled,runDisabled,Boolean(props.disabled)]);
+    if(confirmation && (!confirmation.modal.open || !confirmation.valid())){confirmation.close();confirmation=null;}
     if(signature===presentationSignature)return;
     presentationSignature=signature;
+    const visibility=shot.shot_uuid ? "" : "hidden";
+    if(row.style.visibility!==visibility)row.style.visibility=visibility;
     hmbAgentSetAttribute(root,"data-shot-number",String(shot.number || 1));hmbAgentSetAttribute(row,"data-shot-number",String(shot.number || 1));
     hmbAgentSetAttribute(row,"data-active",String(current.selected));hmbAgentSetAttribute(row,"data-shot-uuid",shot.shot_uuid || "");
     hmbAgentSetAttribute(row,"data-render-locked",String(current.render_locked));
@@ -1050,27 +1458,46 @@ function hmbAgentShotRowWidget(container, initialProps) {
     hmbAgentSetAttribute(run,"aria-label",recovering?"Refresh Agent Shot":running?"Cancel Shot Agent":"Run Shot Agent");hmbAgentSetAttribute(run,"title",title);
     hmbAgentSetAttribute(row,"aria-busy",String(Boolean(ticket)));
     if(select.disabled!==disabled)select.disabled=disabled;
+    if(indicator.disabled!==disabled)indicator.disabled=disabled;
+    hmbAgentSetAttribute(indicator,"title",text || resultTitle);
+    hmbAgentSetAttribute(indicator,"aria-label","샷 열기");
+    hmbAgentSetAttribute(resetButton,"aria-label",(shot.name || "")+" 초기화");
+    const resetDisabled=disabled || canonical.render_locked || running || Boolean(props.disabled);
+    if(resetButton.disabled!==resetDisabled)resetButton.disabled=resetDisabled;
     if(run.disabled!==runDisabled)run.disabled=runDisabled;
-    const host=hmbAgentNodeRoot(container),header=host?.querySelector?.(".hmb-agent-dashboard:not(.hmb-agent-shot-accordion)");
+    const host=hmbAgentNodeRoot(container);
+    if (themed?.has(host)) return;
+    themed?.add(host);
+    const header=host?.querySelector?.(".hmb-agent-dashboard:not(.hmb-agent-shot-accordion)");
     const headerContainer=header?.parentElement,headerProps=headerContainer?.__hmbAgentLatestProps;
     if(headerProps)hmbAgentSetAttribute(header,"data-shot-number",String(hmbAgentDisplayShotNumber(headerContainer,hmbAgentState(headerProps))));
   };
   const send=(kind)=>{
+    if(kind==="reset" && resetButton.disabled)return;
     if (!["select","refresh"].includes(kind) && hmbAgentShotRowState(props).render_locked) return;
     const previous=channelEntry()?.pending;
     if(disposed || (previous && !(kind==="refresh" && previous.recovering && previous.owner===container)) || typeof props.onChange!=="function")return;
     const current=hmbAgentShotRowState(props);if(!current.shot.shot_uuid || current.routing_pending)return;
+    // A selection changes pages. The last open page stays open, without
+    // even a pending highlight or a redundant SDK round trip.
+    if(kind==="select" && current.selected && current.expanded && !superseded(current))return;
     const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);
     const requestId=Array.from(bytes,byte=>byte.toString(16).padStart(2,"0")).join("");
     const acceptedIds=new Set([...(previous?.acceptedIds || []),requestId]);
     while(acceptedIds.size>256)acceptedIds.delete(acceptedIds.values().next().value);
     const mutationIds=new Set(previous?.mutationIds || []),rejectedIds=new Set(previous?.rejectedIds || []);
     if(kind!=="refresh")mutationIds.add(requestId);
-    const ticket={owner:container,kind,requestId,acceptedIds,mutationIds,rejectedIds,shotNumber:current.shot.number,expanded:current.selected ? !current.expanded : true,frames:[],dispatched:false};
+    const ticket={owner:container,kind,requestId,acceptedIds,mutationIds,rejectedIds,shotNumber:current.shot.number,expanded:true,frames:[],dispatched:false};
     const {rejected_request_id:_rejectedRequest,error_code:_errorCode,display_page:_displayPage,...commandState}=current;
     const next={...commandState,action:{kind,request_id:requestId,...(kind==="select" ? {expanded:ticket.expanded} : {})}};
     lastError="";lastRejected=false;
     if(previous)finish(previous);
+    channelEntry().placement?.restore();
+    channelEntry().releaseText?.();
+    // Read the stable form before changing the busy flags, theme and tab order.
+    // Otherwise reading the textarea bounds forces layout of the entire flow.
+    const layout=kind==="select" && current.display_page && typeof props.onLiveChange==="function"
+      ? hmbAgentMeasureText(container,current.display_page) : null;
     channelEntry().pending=ticket;ticket.guardCleanup=hmbGuardPendingAgentEditor(container,ticket);refreshChannel();
     const dispatch=()=>{
       if(disposed || channelEntry()?.pending!==ticket || ticket.dispatched)return;
@@ -1083,9 +1510,26 @@ function hmbAgentShotRowWidget(container, initialProps) {
       // A synchronous ACK already finished the lease and must win over preview.
       if(kind==="select" && ticket.expanded && channelEntry()?.pending===ticket &&
           current.display_page && typeof props.onLiveChange==="function"){
-        const live=props.onLiveChange;
-        ticket.liveCleanup=()=>{try{live(Object.fromEntries(Object.keys(current.display_page).map(key=>[key,undefined])));}catch{}};
-        try{live(current.display_page);}catch{/* Hosts without live projection keep the normal native page. */}
+        const entry=channelEntry(), live=props.onLiveChange;
+        const preview=hmbAgentPreparedText(container,current.display_page,entry,layout);
+        const useLive=!preview || preview.needsLive;
+        let restoreOrder;
+        const clearPage=()=>{
+          if (useLive) {
+            try{live(Object.fromEntries(Object.keys(current.display_page).map(key=>[key,undefined])));}catch{}
+          }
+          preview?.finish(ticket.committed);
+        };
+        ticket.liveCleanup=()=>{
+          if (restoreOrder) restoreOrder(ticket.committed,clearPage);
+          else clearPage();
+        };
+        try {
+          if (useLive) live(current.display_page);
+          if (entry.pending===ticket) restoreOrder=hmbPreviewAgentRowOrder(container,entry);
+        } catch { /* Hosts without live projection keep the normal native page. */ }
+      } else if (kind==="select" && channelEntry()?.pending===ticket) {
+        hmbAgentHoldNativeOrder(container,channelEntry(),ticket);
       }
       // Resolution alone only confirms delivery. Keep the row/Run lease until
       // its canonical request ID acknowledges the actual native editor change.
@@ -1096,11 +1540,35 @@ function hmbAgentShotRowWidget(container, initialProps) {
     // visible delay and could stall indefinitely in a throttled Desktop view.
     dispatch();
   };
-  const selectClick=()=>send("select"),runClick=()=>send(channelEntry()?.pending?.recovering ? "refresh" : ["preparing","running"].includes(hmbAgentShotRowState(props).status)?"cancel_selected":"run_selected");
+  const selectClick=event=>{
+    // A shot switch is local to this Agent. Selecting the enclosing Flow node
+    // as well forces a second editor commit before the first frame can paint.
+    event?.stopPropagation();
+    send("select");
+  };
+  const runClick=()=>send(channelEntry()?.pending?.recovering ? "refresh" : ["preparing","running"].includes(hmbAgentShotRowState(props).status)?"cancel_selected":"run_selected");
+  const resetClick=event=>{
+    event.stopPropagation();
+    if(event.detail>1 || confirmation?.modal.open || resetButton.disabled)return;
+    const before=hmbAgentShotRowState(props),shot=before.shot;
+    const active=()=>channelEntry()?.themes.get(rowHost(container))?.shotUuid;
+    const selected=active();
+    const valid=()=>{
+      const current=hmbAgentShotRowState(props);
+      return !disposed && !channelEntry()?.pending && !props.disabled && !current.routing_pending &&
+        !current.render_locked && !["running","preparing"].includes(current.status) &&
+        current.selected===before.selected && selected===active() && current.shot.shot_uuid===shot.shot_uuid &&
+        current.shot.channel_uuid===shot.channel_uuid && current.shot.number===shot.number &&
+        current.shot.name===shot.name && current.shot.revision===shot.revision;
+    };
+    if(valid())confirmation=hmbConfirmShotReset(resetButton,shot,"선택한 샷의 에이전트를 초기화 할까요?",
+      "프롬프트와 연결은 유지하고 해당 샷의 에이전트 결과와 실행 상태만 초기화",valid,()=>send("reset"));
+  };
+  indicator.addEventListener("click",selectClick);resetButton.addEventListener("click",resetClick);
   const keydown=event=>{if(["Backspace","Delete"].includes(event.key))event.stopPropagation?.();};
   const pointerdown=event=>{if(Number(event.button)!==1)event.stopPropagation?.();};
   select.addEventListener("click",selectClick);run.addEventListener("click",runClick);container.addEventListener?.("keydown",keydown);container.addEventListener?.("pointerdown",pointerdown);
-  const owner={refresh};
+  const owner={refresh,container};
   const handle={update(next){
     if(disposed)return;
     const incoming=hmbAgentShotRowState(next || props),previous=hmbAgentShotRowState(props);
@@ -1109,7 +1577,7 @@ function hmbAgentShotRowWidget(container, initialProps) {
     const rejected=pending?.owner===container && pending.acceptedIds.has(incoming.rejected_request_id);
     if(rejected){
       pending.rejectedIds.add(incoming.rejected_request_id);
-      const error=new Error("샷 목록이 변경되어 요청이 적용되지 않았습니다. 현재 샷을 다시 선택하세요.");
+      const error=new Error(incoming.error_code==="SHOT_RESET_BLOCKED"?"실행 또는 잠금 상태를 확인한 뒤 다시 초기화하세요.":"샷 목록이 변경되어 요청이 적용되지 않았습니다. 현재 샷을 다시 선택하세요.");
       // A rejection of a later read-only Refresh says nothing about an older
       // uncertain mutation. Keep that lease until its own NACK or exact ACK.
       if([...pending.mutationIds].every(id=>pending.rejectedIds.has(id)))reject(pending,error);
@@ -1126,6 +1594,8 @@ function hmbAgentShotRowWidget(container, initialProps) {
     const ticket=channelEntry()?.pending;
     if(ticket?.owner===container && (!same || ticket.acceptedIds.has(incoming.request_id))){
       if(ticket.acceptedIds.has(incoming.request_id)){
+        ticket.committed=same && incoming.selected && incoming.expanded;
+        if (ticket.committed) ticket.replyPage=incoming.display_page;
         for(const id of ticket.acceptedIds)if(id!==incoming.request_id)retiredAcks.add(id);
         if(acceptedAck)retiredAcks.add(acceptedAck);acceptedAck=incoming.request_id;lastError="";
       }
@@ -1136,6 +1606,9 @@ function hmbAgentShotRowWidget(container, initialProps) {
   },cleanup(){
     releaseNativeEditor?.();
     if(disposed)return;disposed=true;unregister();
+    releaseRowStyle?.();
+    confirmation?.close();confirmation=null;
+    indicator.removeEventListener("click",selectClick);resetButton.removeEventListener("click",resetClick);
     select.removeEventListener("click",selectClick);run.removeEventListener("click",runClick);container.removeEventListener?.("keydown",keydown);container.removeEventListener?.("pointerdown",pointerdown);container.removeAttribute?.("data-hmb-node-delete-protected");delete container.__hmbAgentRowHandle;container.innerHTML="";
   }};
   container.__hmbAgentRowHandle=handle;register();rememberTheme(state);refresh();return handle;
@@ -1232,7 +1705,14 @@ function hmbNativeUiContract(container, props, mount, policy) {
       }
       if (!c.observer) {
         const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-        if (Observer) c.observer = new Observer(() => c.sync());
+        if (Observer) c.observer = new Observer(records => {
+          // Progress labels replace text nodes without changing any controls.
+          for (const record of records) {
+            if (record.type !== "childList") return c.sync();
+            for (const node of record.addedNodes) if (node.nodeType !== 3) return c.sync();
+            for (const node of record.removedNodes) if (node.nodeType !== 3) return c.sync();
+          }
+        });
       }
       c.observer?.observe?.(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "contenteditable"] });
     };
@@ -1648,5 +2128,8 @@ export function mountHmbPanel(container, options) {
 // HMB_NATIVE_STOCK_SAFETY_V1_END
 
 export default function HMBAgentLibraryWidget(container, props) {
+  const measured = hmbAgentMeasurements.get(container);
+  if (measured) { measured.update(props); return measured; }
+  if (!container?.__hmbNativeUiContract && hmbAgentMeasuring(container)) return hmbMeasureAgent(container, props);
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }

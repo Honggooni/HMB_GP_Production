@@ -262,6 +262,48 @@ class CatalogPresentationTests(unittest.TestCase):
                 node._hmb_hydrate_shot_prompt_from_source.assert_not_called()
                 self.assertIsNone(getattr(node, module._VERIFIED_PROMPT_SOURCE_ATTRIBUTE))
 
+    def test_additional_new_agent_stays_only_after_catalog_and_saved_binding_is_not_replaced(self):
+        import _hmb_shot_routing as routing
+        first, _ = manager()
+        first.name = "Original Agent"
+        node, _, _, _, _, _, setter = surface()
+        node._refresh_routed_prompt_preview = Mock()
+        first_state = copy.deepcopy(first.parameter_values)
+        with patch.object(routing, "_same_flow_nodes", return_value=("Synthetic", [first, node])), \
+                patch.object(module._BaseAgent, "set_parameter_value", setter), \
+                patch.object(module._BaseAgent, "after_value_set", lambda *args: None):
+            node._hmb_initialize_start_mode()
+            self.assertTrue(node._hmb_native_only_enabled())
+            self.assertFalse(node._hmb_edit.waiting_for_catalog)
+            node._hmb_reconcile_shot_routing(catalog(2))
+            self.assertTrue(node._hmb_native_only_enabled())
+            self.assertFalse(node._hmb_agent_shot_subscriptions())
+            self.assertEqual(node.get_parameter_by_name(module._AGENT_WIDGET_PARAMETER).default_value["execution_mode"], "only")
+            saved, _, _, _, _, _, _ = surface()
+            with patch.object(routing, "_same_flow_nodes", return_value=("Synthetic", [first, saved])):
+                header = saved.parameter_values[module._AGENT_WIDGET_PARAMETER]
+                saved.set_parameter_value(module._AGENT_WIDGET_PARAMETER, copy.deepcopy(header), initial_setup=True)
+                saved._hmb_initialize_start_mode()
+                self.assertTrue(saved._hmb_shot_manager_enabled())
+                self.assertEqual(saved.parameter_values[module._AGENT_WIDGET_PARAMETER], header)
+        self.assertEqual(first.parameter_values, first_state)
+
+    def test_return_to_binding_never_uses_the_widget_as_a_catalog_or_a_different_channel(self):
+        node, _, _, _, _, _, _ = surface()
+        node._hmb_explicit_only = True
+        node._hmb_shot_catalog_snapshot = {}
+        node._hmb_edit.last_bound_slot = node._hmb_slot_key("channel", "shot-4")
+        parameter = node.get_parameter_by_name(module._AGENT_WIDGET_PARAMETER)
+        echo = {"execution_mode": "shot", "shot_catalog": catalog(1),
+                "shot": {"channel_uuid": "channel", **catalog(1)["shots"][2]}}
+        self.assertFalse(node.before_value_set(parameter, echo)["shot"]["shot_uuid"])
+        node._hmb_shot_catalog_snapshot = catalog(2)
+        self.assertEqual(node.before_value_set(parameter, echo)["shot"]["shot_uuid"], "shot-4")
+        node._hmb_edit.last_bound_slot = node._hmb_slot_key("other-channel", "shot-4")
+        self.assertEqual(node.before_value_set(parameter, echo)["shot"]["shot_uuid"], "shot-1")
+        node._hmb_edit.last_bound_slot = node._hmb_slot_key("channel", "removed-shot")
+        self.assertEqual(node.before_value_set(parameter, echo)["shot"]["shot_uuid"], "shot-1")
+
     def test_blank_new_manager_discovers_existing_catalog_without_legacy_autoclaim(self):
         node, _ = manager()
         node._hmb_initial_shot_autoclaim_pending = False

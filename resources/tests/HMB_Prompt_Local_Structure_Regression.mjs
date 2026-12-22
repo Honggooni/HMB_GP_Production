@@ -167,7 +167,7 @@ const selectState = widget.normalizeState({ ui: { language: "en" } });
 const stableRoleSelect = {
   options: [
     { value: "", textContent: "optional" },
-    { value: "Timing Only", textContent: "Timing Only" },
+    { value: "Timing Only", textContent: "타이밍만" },
   ],
   value: "Timing Only",
   writes: 0,
@@ -381,7 +381,9 @@ assert.equal(
 assert.doesNotMatch(colorRefreshSource, /select\.innerHTML\s*=/);
 
 state.images.push({ slot: 2, label: "", present: false, manual: true });
-widget.hmbCommitLocalPromptStructure(container, props, state, () => {
+widget.hmbCommitLocalPromptStructure(container, props, state, (nextState, _normalized, _replace, options) => {
+  assert.equal(nextState, null);
+  assert.equal(options.capturedUiFor, state, "Only the same synchronous repaint may reuse its UI capture.");
   commitOrder.push("remount");
   remounts += 1;
   return state;
@@ -417,7 +419,7 @@ assert.equal(JSON.parse(emitted).images.length, 1, "Deletion must repaint and pe
 
 assert.match(
   source,
-  /export function hmbCommitLocalPromptStructure[\s\S]*?hmbCaptureUiBeforeStateEmit\(container, state\);[\s\S]*?rollbackValue[\s\S]*?remount\(\)[\s\S]*?hmbSchedulePromptInteractionCommit\(container, props, committedState,[\s\S]*?remount\(rollbackState\)/,
+  /export function hmbCommitLocalPromptStructure[\s\S]*?hmbCaptureUiBeforeStateEmit\(container, state\);[\s\S]*?rollbackValue[\s\S]*?remount\(null, false, false, \{ capturedUiFor: state \}\)[\s\S]*?hmbSchedulePromptInteractionCommit\(container, props, committedState,[\s\S]*?remount\(rollbackState\)/,
   "Structural commits must capture geometry, repaint locally, then persist through the host.",
 );
 
@@ -602,7 +604,7 @@ try {
 }
 assert.match(
   source,
-  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false(?:, \{coldShotVisit = false\} = \{\})?\) => \{[\s\S]*?if \(!replaceEditor && !container\.__hmbPromptShotSwitchInProgress\) \{[\s\S]*?hmbCapturePromptControlFocus\(container\);[\s\S]*?hmbRestoreSourceScroll\(container, Boolean\(container\.__hmbPromptShotSwitchInProgress\)\);\s*hmbRestorePromptControlFocus\(container\);/,
+  /const remount = \(nextState = null, stateIsNormalized = false, replaceEditor = false, \{coldShotVisit = false, capturedUiFor = null\} = \{\}\) => \{[\s\S]*?if \(!replaceEditor && !container\.__hmbPromptShotSwitchInProgress\) \{[\s\S]*?hmbCapturePromptControlFocus\(container\);\s*if \(capturedUiFor !== state\) hmbCaptureUiBeforeStateEmit\(container, state\);[\s\S]*?hmbRestoreSourceScroll\(container, !dashboardMounted \|\| Boolean\(container\.__hmbPromptShotSwitchInProgress\)\);\s*hmbRestorePromptControlFocus\(container\);/,
   "Local remounts must preserve source scrolling and keyboard focus without capturing focus from a previous publisher.",
 );
 assert.match(

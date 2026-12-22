@@ -8,15 +8,16 @@ import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 let pw;try{pw=require('playwright');}catch{pw=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
 const root=path.resolve(import.meta.dirname,'../..');
-const out=path.join(root,'reports/local-v0870-agent-switch-20261112');
+const fixtureDir=path.join(root,'reports/local-v0870-agent-switch-20261112');
+const out=process.env.HMB_TEST_REPORT_DIR||fixtureDir;
 const browser=await pw.chromium.launch({headless:true,executablePath:process.env.HMB_WIDGET_TEST_BROWSER||'C:/Program Files/Google/Chrome/Application/chrome.exe'});
 const results={transport_delay_ms:180,environment:'isolated Chromium SDK callback fixture',paid_calls:0,rows:[]};
 try{
- const baseline=path.join(out,'before');
+ const baseline=path.join(fixtureDir,'before');
  const variants=fs.existsSync(path.join(baseline,'HMBAgentLibraryWidget.js'))?['before','after']:['after'];
  for(const variant of variants)for(const kind of ['Agent','Analysis']){
   const file=kind==='Agent'?'HMBAgentLibraryWidget.js':'HMBAnalysisAgentWidget.js';
-  const code=fs.readFileSync(path.join(root,variant==='before'?'reports/local-v0870-agent-switch-20261112/before':'widgets',file),'utf8');
+  const code=fs.readFileSync(path.join(variant==='before'?baseline:path.join(root,'widgets'),file),'utf8');
   const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*',route=>route.abort());
   await page.setContent('<main id="sdk" class="react-flow__node" data-id="agent"><div id="widget" style="width:950px;height:1400px"></div><div id="native" data-parameter-name="prompt"><textarea id="prompt">Prompt 1</textarea></div></main>');

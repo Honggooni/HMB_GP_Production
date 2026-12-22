@@ -11,7 +11,7 @@ const sourcePath=process.env.HMB_AGENT_PRESENTATION_WIDGET || path.join(root,'wi
 const source=fs.readFileSync(sourcePath,'utf8');
 const require=createRequire(import.meta.url);let playwright;
 try{playwright=require('playwright');}catch{playwright=require(path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));}
-const out=path.join(root,'reports/prompt-agent-lifecycle-local804-20261016/agent/browser');fs.mkdirSync(out,{recursive:true});
+const out=process.env.HMB_TEST_REPORT_DIR||path.join(root,'reports/prompt-agent-lifecycle-local804-20261016/agent/browser');fs.mkdirSync(out,{recursive:true});
 const label=process.env.HMB_AGENT_PRESENTATION_LABEL || 'current';
 const receipt={schema:'hmb-agent-catalog-presentation-browser-v1',source_sha256:crypto.createHash('sha256').update(source).digest('hex'),
  cases:[],external_requests:0,model_calls:0,render_calls:0,
@@ -77,16 +77,29 @@ try{
  });
  assert.equal(cleanup.same,true);assert.equal(cleanup.status,'');assert.equal(cleanup.selected,'false');assert.equal(cleanup.blocked,false);
  receipt.cases.push('Late rejection/update from a disposed row cannot affect its new same-container instance');
+ const legacy=await page.evaluate(()=>{
+  const value={...rowValue(1),expanded:false};
+  const before=calls.length;
+  handles[0].update({value,onChange:onRow});
+  const tab=rows[0].querySelector('.agent-shot-tab');
+  tab.click();
+  const normalize=patch=>widget.hmbAgentShotRowState({value:{...value,...patch}}).expanded;
+  return {expanded:tab.getAttribute('aria-expanded'),writes:calls.length-before,unchanged:value.expanded===false,
+    unselected:normalize({selected:false,expanded:true}),unbound:normalize({shot:{}}),
+    pending:normalize({routing_pending:true}),pendingOpen:normalize({routing_pending:true,expanded:true})};
+ });
+ assert.deepEqual(legacy,{expanded:'true',writes:0,unchanged:true,unselected:false,unbound:false,pending:false,pendingOpen:true});
+ receipt.cases.push('A legacy folded selection opens once without authoring the row or opening another or an unconfirmed Shot');
  const result=await page.evaluate(()=>{
-  const completed={...rowValue(1),status:'succeeded',selected:true,expanded:false,
+  const completed={...rowValue(2),status:'succeeded',selected:false,expanded:false,
     display_page:{prompt:'한글 입력',output:'한글 FINAL TEXT 결과',additional_context:''}};
-  handles[0].update({value:completed,onChange:onRow});
-  const legacyCheck = rows[0].querySelector('[data-hmb-shot-check]').dataset.hmbShotCheck;
-  const legacyTitle = rows[0].querySelector('.agent-shot-tab').title;
-  handles[0].update({value:{...completed,stage_completed:true},onChange:onRow});
-  const status=rows[0].querySelector('.agent-row-status').textContent;
-  const title=rows[0].querySelector('.agent-shot-tab').title;
-  const beforeCalls=calls.length;rows[0].querySelector('.agent-shot-tab').click();
+  handles[1].update({value:completed,onChange:onRow});
+  const legacyCheck = rows[1].querySelector('[data-hmb-shot-check]').dataset.hmbShotCheck;
+  const legacyTitle = rows[1].querySelector('.agent-shot-tab').title;
+  handles[1].update({value:{...completed,stage_completed:true},onChange:onRow});
+  const status=rows[1].querySelector('.agent-row-status').textContent;
+  const title=rows[1].querySelector('.agent-shot-tab').title;
+  const beforeCalls=calls.length;rows[1].querySelector('.agent-shot-tab').click();
   return {status,title,beforeCalls,legacyCheck,legacyTitle};
  });
  assert.equal(result.status,'완료 · 결과 보기');assert.ok(result.title.includes('한글 FINAL TEXT 결과'));

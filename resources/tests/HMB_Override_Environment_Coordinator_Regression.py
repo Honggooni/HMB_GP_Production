@@ -367,7 +367,7 @@ class NativeEditorCoordinator(unittest.TestCase):
         return json.loads(self.descriptor.read_bytes())
     def test_library_load_hook_launches_real_release_patcher_in_disposable_desktop(self):
         release=self.copy_release_support()
-        self.assertEqual(len(release['additional_profiles'][0]['previous_candidate_sha256']),21)
+        self.assertEqual(len(release['additional_profiles'][0]['previous_candidate_sha256']),22)
         self.child_function()
         library=next(n for n in TREE.body if isinstance(n,ast.ClassDef) and n.name=='HMBProductionLibrary')
         hook=next(n for n in library.body if isinstance(n,ast.FunctionDef) and n.name=='before_library_nodes_loaded')
@@ -410,6 +410,18 @@ class NativeEditorCoordinator(unittest.TestCase):
         prior_1330 = ('EDITOR_1330', '1e6bc81e2dc55e579f600918cec362b6368c3bc60c63680ab3b011615ea391bb',
                       '5467ff383d8e5b3ac4707c85f851b11aaafb5ce4f74b816dfc2a4bf1956b76eb')
         historical = (
+            ('EDITOR_1300', '8932b633dd9f04902270c3f1e50c299907e4dd3be8700131a5d5822216272f82',
+             'bc27031d06313630a55e9cc43bb8f1b0615c8b718e04a6bdde9c6a597d08bea1'),
+            ('EDITOR_1302', 'ddcd0341857d505421a5581fc69245c79b2e2958213b9c6690fc621f45d80871',
+             '9879cb6a0e3c066a98d3081ee341d1c5636f6c45af253fbdd65fea4cdcd89da7'),
+            ('EDITOR_1303', '56a10f1ac1887a92d3bae05a4e2121fd6ea2c7ae85f2600bad53e63b642d1a46',
+             '88a0815c6069a1b6a5632798c100344e7fd1fc9fd39e6a39ae56b333a6b366c5'),
+            ('EDITOR_1320', 'b4dc654aa9752e0b0959fef3b0230ddd796154c36ba2062d4006d823e7f4ad17',
+             '4b36014701d9992003a67fe3733ac73e63e970f0ac126bac27b6dd9b3eb59f5b'),
+            ('EDITOR_1330', 'c084c496ea53bdb70698f3574efdc35da9eff5ae95def611336ae57dcccfa060',
+             '4257346cc80ebb22fe5e574ba028e7265514e802c5926228ec902ffb6f081669'),
+            ('EDITOR_1350', 'dd57be3215640ad416d9587bb8063b273b08c57b1fad93e77d01d017cd2d66b1',
+             '05d9f4eb8b801bc5c6bd4de93005f56da818e795a8908da02788e72ef5053b6d'),
             ('EDITOR_1300', '0d5ca2be60e82e1bea1a59ad5a3b0db0a37e0a1aecb49cfb6a605d7a5683adfe',
              '6fc53a3572a3f725f1ca6cf07c91b3e134547f124bf1f4e3480962b0112045e0'),
             ('EDITOR_1300', '1668fea54a4b8ab31106f6ea87891e53c74784866f972696dd23a095a1486075',
@@ -485,15 +497,34 @@ class NativeEditorCoordinator(unittest.TestCase):
              '81c88f16114020ef76519c6f92b5fd9c5294619adb7db20516308c8736905666'),
             ('EDITOR_1350', 'a4bafb33be5b9b256a3e6460f5a8796a374b65b40249fbec06911eba7848a81e',
              'b33c9da4aa14ce435b8f263659fa58cbc1b381c3678c829fe1f58341fe6d596c'),
+            ('EDITOR_1350', '9482bcc10c551ee09a55f28bb54bd03721a18cb4ae144bb0127fef88bc1979e2',
+             '56e8a230c2499e3d6c6c7542f2708758bac5968afdae19c03180b21a95d30cf1'),
+            ('EDITOR_1300', '1fa2403e5bee6cdac35d64e2347bc38f3e4979e86a0418414d2cb0fe3a930e0e',
+             '4ad8b08cd96c1b702e81e5871f93baf8cc7f49714b110d13f2e626e1a41d99ac'),
+            ('EDITOR_1302', 'e4eedab754ae860b8bf177eada4a97a3e770dce8263d1100d21f3243a935ae1f',
+             'aaac7d8ac6bb5d26e43edea6be238f696c8ece0a48f0cb36d88d19e71652ff80'),
+            ('EDITOR_1303', '22b80b8a314a7c9a62ce03526098b8cccc95bf27d965856f893a78683bd143a7',
+             'b1337af85b2eba45e02ed4d9378ccf8b73323e059054236a76e8ea976e6d7793'),
+            ('EDITOR_1320', '09e9182353e2d0ef0e32101841898e1d03b844dd15dc3a1a356884698694e90c',
+             '37404f25fdd86dea9b54af4eb7cd4eb36927be187b3e8e4beb7503754f6795fe'),
+            ('EDITOR_1330', '6f90cd517b6b7db936d1cd7ec09cfd2b52d927e3f2b25ced8ef1631262898646',
+             '1eff7dce28489041fdfd995cbe1810cd3a361fa970c4c3f4318e4d5860db0ac5'),
+            ('EDITOR_1350', 'e57a79e05a984699cb7bb8b170dcacb04a0fe8a272171f98bef01e9428002b74',
+             '0d02268806589f550e867bf65659c8a0194db19b5b1474f97bd7cd16a4858e1a'),
+            ('EDITOR_1350', '241b5a8e1625e3b06e7f6b1cb3d98d53dd2e07f286a4465386b66c846f558086',
+             '8e90f9c0f221df8779b9b746751b24d40823637091c2ebdb0739685dd451dd47'),
+            ('EDITOR_1350', 'c9ef58b33dfdd8b2da6cb1eea8cee88bf7be0aa385fca7be5813aa1b6a3c1082',
+             'e052829d37a5275fa2752c736e6324e4bcd75a4763d1e9bc1ac0b7f9f5d739dc'),
+            ('EDITOR_1350', 'dc5ca41d48ed861e34487b9d294658cdfb092ce183c57dd3822a5d63a3eb450c',
+             '2a3dce07157ed8f534f9e6e1a6a988d5b3babd70df9284a4ff83b5b3237bdb7e'),
+            ('EDITOR_1350', '9e22bd5692844729dd58ace07694e00c6e1e2c6f3b0abbb04d2679cd73d66c12',
+             'b14bd4ebe92f533c976351582a64815077e957212301c5a4d912f4ce62efbcc4'),
         )
         current_entry_sha256 = {
-            'EDITOR_1300': '1fa2403e5bee6cdac35d64e2347bc38f3e4979e86a0418414d2cb0fe3a930e0e',
-            'EDITOR_1302': 'e4eedab754ae860b8bf177eada4a97a3e770dce8263d1100d21f3243a935ae1f',
-            'EDITOR_1303': '22b80b8a314a7c9a62ce03526098b8cccc95bf27d965856f893a78683bd143a7',
-            'EDITOR_1320': '09e9182353e2d0ef0e32101841898e1d03b844dd15dc3a1a356884698694e90c',
-            'EDITOR_1330': '6f90cd517b6b7db936d1cd7ec09cfd2b52d927e3f2b25ced8ef1631262898646',
-            'EDITOR_1350': '9482bcc10c551ee09a55f28bb54bd03721a18cb4ae144bb0127fef88bc1979e2',
+            'EDITOR_1350': '37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e',
         }
+        self.assertEqual(adapter['EDITOR_1350'].overlay_digest,
+            '275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc')
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
@@ -532,7 +563,10 @@ class NativeEditorCoordinator(unittest.TestCase):
             old_pair=('2fa27383826cec99c81d4784643aa658d5ab797821cd7410ab84406540c7a586',
                 '6520db2fe138c84b694edd0cc58d7c652b3080e614a6eed515dcef633b52732f')
             _, prior_entry, prior_overlay = prior_1330
+            _, old_html, old_js = historical[5]
+            self.assertEqual((entry,overlay),(current_entry_sha256['EDITOR_1350'],adapter['EDITOR_1350'].overlay_digest))
             for html,js in (old_pair,(old_pair[0],overlay),(entry,old_pair[1]),
+                            (old_html,overlay),(entry,old_js),(entry,overlay[:-2]+'00'),
                             (prior_entry,overlay),(entry,prior_overlay)):
                 self.runtime=(target,html,js)
                 process.communicate.return_value=json.dumps(dict(reply,entry_candidate_sha256=html,candidate_sha256=js)).encode(),None
