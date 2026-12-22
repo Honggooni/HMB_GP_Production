@@ -283,9 +283,9 @@
       "archive_source_count": 159,
       "mode": "bundled_signed_dat",
       "runtime_path": "resources/agent/superwings12/hmb_agent_core.dat",
-      "policy_version": "2026-12-21.new.preview-redraw.v1.5",
-      "envelope_sha256": "13da177e736dab9dc7f7ab6bea81f07dbf1c66370c173b813f228f741db0f6cb",
-      "contract_sha256": "b1406eddbc5e1b052bb63e443614e32685712724605772f40772127ff2b2c8c8",
+      "policy_version": "2026-12-23.new.preview-redraw.v1.6",
+      "envelope_sha256": "b6ec1d1860d1de134dfa9c7e07c7ad69b62d78f91eb4d90323c9e5bac7fa9248",
+      "contract_sha256": "f67386cad7c60db1335b2b6f7e1019d58390bc18106412b8126e1d3b3655541e",
       "verification": "rsa3072_sha256_v3_contract_once_per_process",
       "default_project_id": "superwings12",
       "projects": [
